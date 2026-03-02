@@ -1,0 +1,582 @@
+import {
+  CR3BP_SYSTEMS as DEFAULT_CR3BP_SYSTEMS,
+  bodyColors as DEFAULT_BODY_COLORS,
+  bodyMuFallback as DEFAULT_BODY_MU_FALLBACK,
+  presets as DEFAULT_PRESETS,
+} from "../app/constants.js";
+
+function toTitleCase(name) {
+  if (!name) return "";
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+function parseCsvNumbers(raw) {
+  return raw
+    .split(",")
+    .map((part) => parseFloat(part.trim()));
+}
+
+function getBodyName(body) {
+  if (!body) return "";
+  return body.id || body.name || "";
+}
+
+function parseOptionalJson(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+function getRequiredElement(root, id) {
+  const el = root.getElementById(id);
+  if (!el) throw new Error(`Missing required element #${id}`);
+  return el;
+}
+
+export function createSimulationFormController(config) {
+  const {
+    root,
+    fetchImpl = typeof fetch === "function" ? fetch.bind(globalThis) : null,
+    apiBaseUrl = "/api",
+    focusOnBody = () => {},
+    renderResults = () => {},
+    handleSimulationResult = () => {},
+    onPlaybackReady = () => {},
+    addSpacecraftFocusButton = () => {},
+    onSimulationError = ({ error }) => {
+      if (typeof window !== "undefined" && typeof window.alert === "function") {
+        window.alert(`Simulation failed: ${error.message}`);
+      }
+    },
+    bodyColors = DEFAULT_BODY_COLORS,
+    bodyMuFallback = DEFAULT_BODY_MU_FALLBACK,
+    cr3bpSystems = DEFAULT_CR3BP_SYSTEMS,
+    presets = DEFAULT_PRESETS,
+    initialModels = [],
+    initialBodyCatalog = [],
+  } = config || {};
+
+  if (!root) {
+    throw new Error("createSimulationFormController requires a root document");
+  }
+  if (!fetchImpl) {
+    throw new Error("createSimulationFormController requires fetchImpl");
+  }
+
+  const dynTypeEl = getRequiredElement(root, "dynType");
+  const builtinSectionEl = getRequiredElement(root, "builtinSection");
+  const customSectionEl = getRequiredElement(root, "customSection");
+  const nbodySectionEl = getRequiredElement(root, "nbodySection");
+  const modelSelectEl = getRequiredElement(root, "modelSelect");
+  const paramInputsEl = getRequiredElement(root, "paramInputs");
+  const centralBodyEl = getRequiredElement(root, "centralBody");
+  const centralBodyLabelEl = getRequiredElement(root, "centralBodyLabel");
+  const stateTypeLabelEl = getRequiredElement(root, "stateTypeLabel");
+  const stateTypeEl = getRequiredElement(root, "stateType");
+  const cartesianStateLabelEl = getRequiredElement(root, "cartesianStateLabel");
+  const cr3bpHintEl = getRequiredElement(root, "cr3bpHint");
+  const presetBtnsEl = getRequiredElement(root, "presetBtns");
+  const cartesianInputsEl = getRequiredElement(root, "cartesianInputs");
+  const keplerianInputsEl = getRequiredElement(root, "keplerianInputs");
+  const y0InputEl = getRequiredElement(root, "y0Input");
+  const t0InputEl = getRequiredElement(root, "t0");
+  const tfInputEl = getRequiredElement(root, "tf");
+  const nptsInputEl = getRequiredElement(root, "npts");
+  const eqInputEl = getRequiredElement(root, "eqInput");
+  const constInputEl = getRequiredElement(root, "constInput");
+  const epochInputEl = getRequiredElement(root, "epochInput");
+  const coeAInputEl = getRequiredElement(root, "coe_a");
+  const coeEInputEl = getRequiredElement(root, "coe_e");
+  const coeIInputEl = getRequiredElement(root, "coe_i");
+  const coeRaanInputEl = getRequiredElement(root, "coe_raan");
+  const coeAopInputEl = getRequiredElement(root, "coe_aop");
+  const coeTaInputEl = getRequiredElement(root, "coe_ta");
+  const methodEl = getRequiredElement(root, "method");
+  const rtolEl = getRequiredElement(root, "rtol");
+  const atolEl = getRequiredElement(root, "atol");
+  const runBtnEl = getRequiredElement(root, "runBtn");
+  const bodyGridEl = getRequiredElement(root, "bodyGrid");
+  const focusBtnsEl = getRequiredElement(root, "focusBtns");
+
+  let models = Array.isArray(initialModels) ? [...initialModels] : [];
+  let bodyCatalog = Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [];
+  let cr3bpMode = false;
+  let lastResult = null;
+
+  function setModels(nextModels) {
+    models = Array.isArray(nextModels) ? [...nextModels] : [];
+  }
+
+  function getModels() {
+    return [...models];
+  }
+
+  function setBodyCatalog(nextBodyCatalog) {
+    bodyCatalog = Array.isArray(nextBodyCatalog) ? [...nextBodyCatalog] : [];
+  }
+
+  function getBodyCatalog() {
+    return [...bodyCatalog];
+  }
+
+  function isCr3bpMode() {
+    return cr3bpMode;
+  }
+
+  function getLastResult() {
+    return lastResult;
+  }
+
+  function populateModelSelect() {
+    modelSelectEl.innerHTML = "";
+    for (const model of models) {
+      const option = root.createElement("option");
+      option.value = model.id;
+      option.textContent = model.name;
+      modelSelectEl.appendChild(option);
+    }
+  }
+
+  function populateCentralBodySelect() {
+    centralBodyEl.innerHTML = "";
+    for (const body of bodyCatalog) {
+      const id = getBodyName(body);
+      if (!id) continue;
+      const option = root.createElement("option");
+      option.value = id;
+      option.textContent = toTitleCase(id);
+      centralBodyEl.appendChild(option);
+    }
+    if (centralBodyEl.querySelector('option[value="earth"]')) {
+      centralBodyEl.value = "earth";
+    }
+  }
+
+  function populateCentralBodyFallback() {
+    centralBodyEl.innerHTML = "";
+    for (const id of Object.keys(bodyColors)) {
+      const option = root.createElement("option");
+      option.value = id;
+      option.textContent = toTitleCase(id);
+      centralBodyEl.appendChild(option);
+    }
+    if (centralBodyEl.querySelector('option[value="earth"]')) {
+      centralBodyEl.value = "earth";
+    }
+  }
+
+  function getBodyMu(name) {
+    const key = (name || "").toLowerCase();
+    const hit = bodyCatalog.find((body) => getBodyName(body) === key);
+    if (hit && Number.isFinite(hit.mu)) return hit.mu;
+    return bodyMuFallback[key];
+  }
+
+  function getCr3bpSystemSpec(systemId) {
+    return cr3bpSystems.find((spec) => spec.id === systemId) || cr3bpSystems[0];
+  }
+
+  function computeCr3bpMu(systemId) {
+    const spec = getCr3bpSystemSpec(systemId);
+    const muPrimary = getBodyMu(spec.primary);
+    const muSecondary = getBodyMu(spec.secondary);
+    return muSecondary / (muPrimary + muSecondary);
+  }
+
+  function populateCentralBodyAsSystems() {
+    centralBodyEl.innerHTML = "";
+    for (const spec of cr3bpSystems) {
+      const option = root.createElement("option");
+      option.value = spec.id;
+      option.textContent = spec.label;
+      centralBodyEl.appendChild(option);
+    }
+    centralBodyEl.value = "earth_moon";
+  }
+
+  function toggleStateType() {
+    const stateType = stateTypeEl.value;
+    cartesianInputsEl.style.display = stateType === "cartesian" ? "block" : "none";
+    keplerianInputsEl.style.display = stateType === "keplerian" ? "block" : "none";
+  }
+
+  function setCr3bpMode(enabled) {
+    cr3bpMode = !!enabled;
+
+    if (cr3bpMode) {
+      populateCentralBodyAsSystems();
+      centralBodyLabelEl.textContent = "System";
+      stateTypeLabelEl.textContent = "State Type";
+      stateTypeEl.innerHTML = '<option value="cartesian">Non-dimensional</option>';
+      stateTypeEl.value = "cartesian";
+      cartesianStateLabelEl.textContent = "x, y, z, vx, vy, vz (non-dimensional, rotating frame)";
+      keplerianInputsEl.style.display = "none";
+      cartesianInputsEl.style.display = "block";
+      cr3bpHintEl.style.display = "block";
+      presetBtnsEl.style.display = "none";
+      y0InputEl.value = "0.994, 0, 0, 0, -2.0317326295573368, 0";
+      t0InputEl.value = "0";
+      tfInputEl.value = "11.124";
+      nptsInputEl.value = "3000";
+    } else {
+      if (bodyCatalog.length) populateCentralBodySelect();
+      else populateCentralBodyFallback();
+      centralBodyLabelEl.textContent = "Central Body";
+      stateTypeLabelEl.textContent = "State Type";
+      stateTypeEl.innerHTML = [
+        '<option value="cartesian">Cartesian</option>',
+        '<option value="keplerian">Keplerian (COE)</option>',
+      ].join("");
+      stateTypeEl.value = "cartesian";
+      cartesianStateLabelEl.textContent = "x, y, z, vx, vy, vz (km, km/s)";
+      cr3bpHintEl.style.display = "none";
+      presetBtnsEl.style.display = "";
+    }
+
+    toggleStateType();
+  }
+
+  function onModelChange() {
+    const selected = models.find((model) => model.id === modelSelectEl.value);
+    if (!selected) return;
+
+    paramInputsEl.innerHTML = "";
+    if (selected.id === "cr3bp") {
+      setCr3bpMode(true);
+      const label = root.createElement("label");
+      label.textContent = "mu (computed from System)";
+      const input = root.createElement("input");
+      input.type = "text";
+      input.id = "param_mu_computed";
+      input.readOnly = true;
+      const mu = computeCr3bpMu(centralBodyEl.value);
+      input.value = mu.toPrecision(12);
+      paramInputsEl.appendChild(label);
+      paramInputsEl.appendChild(input);
+      return;
+    }
+
+    if (cr3bpMode) setCr3bpMode(false);
+
+    for (const paramName of selected.params || []) {
+      const label = root.createElement("label");
+      label.textContent = paramName;
+      const input = root.createElement("input");
+      input.type = "number";
+      input.id = `param_${paramName}`;
+      input.step = "any";
+      if (paramName === "mu" && selected.id === "two_body") {
+        input.value = "398600.4418";
+      } else {
+        input.value = "1";
+      }
+      paramInputsEl.appendChild(label);
+      paramInputsEl.appendChild(input);
+    }
+
+    y0InputEl.value = "7000, 0, 0, 0, 7.546, 0";
+    tfInputEl.value = "5400";
+    nptsInputEl.value = "2000";
+  }
+
+  function toggleDynType() {
+    const dynType = dynTypeEl.value;
+    builtinSectionEl.style.display = dynType === "builtin" ? "block" : "none";
+    customSectionEl.style.display = dynType === "custom" ? "block" : "none";
+    nbodySectionEl.style.display = dynType === "nbody" ? "block" : "none";
+
+    if (dynType !== "builtin" && cr3bpMode) {
+      setCr3bpMode(false);
+    }
+    if (dynType === "builtin") {
+      onModelChange();
+    }
+    if (dynType === "nbody") {
+      applyPreset("leo");
+    }
+  }
+
+  function buildBodyGrid() {
+    bodyGridEl.innerHTML = "";
+    focusBtnsEl.innerHTML = "";
+
+    for (const body of bodyCatalog) {
+      const id = getBodyName(body);
+      if (!id) continue;
+      const chip = root.createElement("div");
+      chip.className = "body-chip selected";
+      chip.dataset.body = id;
+      chip.innerHTML = `<span class="dot" style="background:${body.color}"></span>${id}`;
+      chip.onclick = () => chip.classList.toggle("selected");
+      bodyGridEl.appendChild(chip);
+
+      const btn = root.createElement("button");
+      btn.textContent = id;
+      btn.onclick = () => focusOnBody(id);
+      focusBtnsEl.appendChild(btn);
+    }
+  }
+
+  function buildBodyGridFallback() {
+    bodyGridEl.innerHTML = "";
+    focusBtnsEl.innerHTML = "";
+
+    for (const [id, color] of Object.entries(bodyColors)) {
+      const chip = root.createElement("div");
+      chip.className = "body-chip selected";
+      chip.dataset.body = id;
+      chip.innerHTML = `<span class="dot" style="background:${color}"></span>${id}`;
+      chip.onclick = () => chip.classList.toggle("selected");
+      bodyGridEl.appendChild(chip);
+
+      const btn = root.createElement("button");
+      btn.textContent = id;
+      btn.onclick = () => focusOnBody(id);
+      focusBtnsEl.appendChild(btn);
+    }
+  }
+
+  function getSelectedBodies() {
+    return Array.from(bodyGridEl.querySelectorAll(".body-chip.selected"))
+      .map((chip) => chip.dataset.body)
+      .filter(Boolean);
+  }
+
+  function ensureBodyChipSelected(bodyId) {
+    const chip = bodyGridEl.querySelector(`.body-chip[data-body="${bodyId}"]`);
+    if (chip) chip.classList.add("selected");
+  }
+
+  function applyPreset(key) {
+    const preset = presets[key];
+    if (!preset) return;
+
+    if (preset.body) centralBodyEl.value = preset.body;
+    if (preset.stateType) {
+      stateTypeEl.value = preset.stateType;
+      toggleStateType();
+    }
+    if (preset.coe) {
+      coeAInputEl.value = String(preset.coe.a);
+      coeEInputEl.value = String(preset.coe.e);
+      coeIInputEl.value = String(preset.coe.i);
+      coeRaanInputEl.value = String(preset.coe.raan);
+      coeAopInputEl.value = String(preset.coe.aop);
+      coeTaInputEl.value = String(preset.coe.ta);
+    }
+    if (preset.y0) y0InputEl.value = preset.y0;
+    if (preset.t0) t0InputEl.value = preset.t0;
+    if (preset.tf) tfInputEl.value = preset.tf;
+    if (preset.npts) nptsInputEl.value = preset.npts;
+  }
+
+  function updateCr3bpMuDisplay() {
+    const muDisplay = root.getElementById("param_mu_computed");
+    if (!muDisplay) return;
+    const mu = computeCr3bpMu(centralBodyEl.value);
+    muDisplay.value = mu.toPrecision(12);
+  }
+
+  function buildSimulationPayload() {
+    const dynType = dynTypeEl.value;
+    const stateType = stateTypeEl.value;
+    const centralBody = centralBodyEl.value;
+    let dynamics;
+    let selectedModel = null;
+
+    if (dynType === "builtin") {
+      const modelId = modelSelectEl.value;
+      selectedModel = models.find((model) => model.id === modelId);
+      if (!selectedModel) {
+        throw new Error(`Unknown built-in model "${modelId}"`);
+      }
+
+      if (selectedModel.id === "cr3bp") {
+        const mu = computeCr3bpMu(centralBody);
+        updateCr3bpMuDisplay();
+        dynamics = {
+          type: "builtin",
+          model_id: modelId,
+          params: { mu },
+          system: centralBody,
+        };
+      } else {
+        const params = {};
+        for (const name of selectedModel.params || []) {
+          const valueEl = root.getElementById(`param_${name}`);
+          params[name] = parseFloat(valueEl ? valueEl.value : "0");
+        }
+        dynamics = { type: "builtin", model_id: modelId, params };
+      }
+    } else if (dynType === "custom") {
+      const equations = eqInputEl.value
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+      dynamics = {
+        type: "custom",
+        equations,
+        constants: parseOptionalJson(constInputEl.value),
+      };
+    } else {
+      const selectedBodies = getSelectedBodies();
+      if (centralBody && !selectedBodies.includes(centralBody) && !cr3bpMode) {
+        selectedBodies.push(centralBody);
+      }
+      if (!selectedBodies.includes("sun")) {
+        selectedBodies.push("sun");
+      }
+      dynamics = {
+        type: "nbody",
+        bodies: [...new Set(selectedBodies)],
+        epoch: epochInputEl.value,
+      };
+    }
+
+    let initialState;
+    if (cr3bpMode || stateType === "cartesian") {
+      initialState = parseCsvNumbers(y0InputEl.value);
+    } else {
+      initialState = [
+        parseFloat(coeAInputEl.value),
+        parseFloat(coeEInputEl.value),
+        parseFloat(coeIInputEl.value),
+        parseFloat(coeRaanInputEl.value),
+        parseFloat(coeAopInputEl.value),
+        parseFloat(coeTaInputEl.value),
+      ];
+    }
+
+    const payload = {
+      dynamics,
+      initial_state: initialState,
+      time_span: [parseFloat(t0InputEl.value), parseFloat(tfInputEl.value)],
+      num_points: parseInt(nptsInputEl.value, 10),
+      integrator: {
+        method: methodEl.value,
+        rtol: parseFloat(rtolEl.value),
+        atol: parseFloat(atolEl.value),
+      },
+      central_body: centralBody,
+      state_type: stateType,
+      epoch: epochInputEl.value,
+    };
+
+    return {
+      payload,
+      context: {
+        dynType,
+        stateType,
+        centralBody,
+        selectedModel,
+        cr3bpMode,
+      },
+    };
+  }
+
+  async function defaultSimulateRequest(payload) {
+    const response = await fetchImpl(`${apiBaseUrl}/simulate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      const errBody = await response.json();
+      throw new Error(errBody.detail || JSON.stringify(errBody));
+    }
+
+    return response.json();
+  }
+
+  async function runSim(runOptions) {
+    const options = runOptions || {};
+    const simulateRequest = options.simulateRequest || defaultSimulateRequest;
+    runBtnEl.disabled = true;
+    runBtnEl.textContent = "Running...";
+
+    try {
+      const { payload, context } = buildSimulationPayload();
+      const result = await simulateRequest(payload, context);
+      lastResult = result;
+
+      renderResults(result, context);
+
+      const focusTarget = context.selectedModel && context.selectedModel.id === "cr3bp"
+        ? getCr3bpSystemSpec(context.centralBody).primary
+        : context.centralBody;
+
+      handleSimulationResult(result, payload.epoch, focusTarget, context);
+
+      if (result.times && result.times.length > 1) {
+        onPlaybackReady(result.times, result, context);
+        addSpacecraftFocusButton();
+      }
+
+      return result;
+    } catch (error) {
+      onSimulationError({ error });
+      throw error;
+    } finally {
+      runBtnEl.disabled = false;
+      runBtnEl.textContent = "Run Simulation";
+    }
+  }
+
+  function onCentralBodyChange() {
+    const value = centralBodyEl.value;
+    if (cr3bpMode) {
+      updateCr3bpMuDisplay();
+      return;
+    }
+    if (dynTypeEl.value === "nbody") {
+      ensureBodyChipSelected(value);
+    }
+  }
+
+  function bindEvents() {
+    dynTypeEl.onchange = toggleDynType;
+    modelSelectEl.onchange = onModelChange;
+    stateTypeEl.onchange = toggleStateType;
+    centralBodyEl.onchange = onCentralBodyChange;
+    runBtnEl.onclick = () => {
+      void runSim();
+    };
+  }
+
+  return {
+    populateModelSelect,
+    populateCentralBodySelect,
+    populateCentralBodyFallback,
+    populateCentralBodyAsSystems,
+    buildBodyGrid,
+    buildBodyGridFallback,
+    getSelectedBodies,
+    ensureBodyChipSelected,
+    getCr3bpSystemSpec,
+    computeCr3bpMu,
+    isCr3bpMode,
+    setCr3bpMode,
+    onModelChange,
+    toggleDynType,
+    toggleStateType,
+    applyPreset,
+    buildSimulationPayload,
+    runSim,
+    bindEvents,
+    setModels,
+    getModels,
+    setBodyCatalog,
+    getBodyCatalog,
+    getLastResult,
+  };
+}
+
+export {
+  DEFAULT_BODY_COLORS,
+  DEFAULT_BODY_MU_FALLBACK,
+  DEFAULT_CR3BP_SYSTEMS,
+  DEFAULT_PRESETS,
+};

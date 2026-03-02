@@ -1,0 +1,444 @@
+/// Recursive-descent parser for mathematical expressions.
+///
+/// Grammar (precedence low → high):
+///   expr   = term (('+' | '-') term)*
+///   term   = power (('*' | '/') power)*
+///   power  = unary ('^' power)?          // right-associative
+///   unary  = '-' unary | call
+///   call   = IDENT '(' args ')'  |  atom
+///   atom   = NUMBER | 't' | 'y' '[' NUMBER ']' | IDENT | '(' expr ')'
+
+#[derive(Debug, Clone)]
+pub enum Ast {
+    Num(f64),
+    VarT,
+    VarY(usize),
+    Param(String),
+    BinOp(BinOp, Box<Ast>, Box<Ast>),
+    UnaryNeg(Box<Ast>),
+    Call(Func, Vec<Ast>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Func {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Exp,
+    Log,
+    Sqrt,
+    Abs,
+    Atan2,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone)]
+enum Token {
+    Number(f64),
+    Ident(String),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Eof,
+}
+
+struct Lexer {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl Lexer {
+    fn new(input: &str) -> Self {
+        Self {
+            chars: input.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn advance(&mut self) -> Option<char> {
+        let c = self.chars.get(self.pos).copied();
+        if c.is_some() {
+            self.pos += 1;
+        }
+        c
+    }
+
+    fn skip_whitespace(&mut self) {
+        while let Some(c) = self.peek() {
+            if c.is_whitespace() {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn next_token(&mut self) -> Result<Token, String> {
+        self.skip_whitespace();
+        match self.peek() {
+            None => Ok(Token::Eof),
+            Some(c) => match c {
+                '+' => {
+                    self.advance();
+                    Ok(Token::Plus)
+                }
+                '-' => {
+                    self.advance();
+                    Ok(Token::Minus)
+                }
+                '*' => {
+                    self.advance();
+                    if self.peek() == Some('*') {
+                        self.advance();
+                        Ok(Token::Caret)
+                    } else {
+                        Ok(Token::Star)
+                    }
+                }
+                '/' => {
+                    self.advance();
+                    Ok(Token::Slash)
+                }
+                '^' => {
+                    self.advance();
+                    Ok(Token::Caret)
+                }
+                '(' => {
+                    self.advance();
+                    Ok(Token::LParen)
+                }
+                ')' => {
+                    self.advance();
+                    Ok(Token::RParen)
+                }
+                '[' => {
+                    self.advance();
+                    Ok(Token::LBracket)
+                }
+                ']' => {
+                    self.advance();
+                    Ok(Token::RBracket)
+                }
+                ',' => {
+                    self.advance();
+                    Ok(Token::Comma)
+                }
+                _ if c.is_ascii_digit() || c == '.' => self.read_number(),
+                _ if c.is_ascii_alphabetic() || c == '_' => self.read_ident(),
+                _ => Err(format!("unexpected character: '{c}'")),
+            },
+        }
+    }
+
+    fn read_number(&mut self) -> Result<Token, String> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || c == '.' {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        if let Some(c) = self.peek() {
+            if c == 'e' || c == 'E' {
+                self.advance();
+                if let Some(s) = self.peek() {
+                    if s == '+' || s == '-' {
+                        self.advance();
+                    }
+                }
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_digit() {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let text: String = self.chars[start..self.pos].iter().collect();
+        let value: f64 = text
+            .parse()
+            .map_err(|_| format!("invalid number literal: '{text}'"))?;
+        Ok(Token::Number(value))
+    }
+
+    fn read_ident(&mut self) -> Result<Token, String> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let text: String = self.chars[start..self.pos].iter().collect();
+        Ok(Token::Ident(text))
+    }
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> &Token {
+        self.tokens.get(self.pos).unwrap_or(&Token::Eof)
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.tokens.get(self.pos).cloned().unwrap_or(Token::Eof);
+        self.pos += 1;
+        tok
+    }
+
+    fn expect_rparen(&mut self) -> Result<(), String> {
+        if matches!(self.peek(), Token::RParen) {
+            self.advance();
+            Ok(())
+        } else {
+            Err("expected ')'".into())
+        }
+    }
+
+    fn expect_rbracket(&mut self) -> Result<(), String> {
+        if matches!(self.peek(), Token::RBracket) {
+            self.advance();
+            Ok(())
+        } else {
+            Err("expected ']'".into())
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Ast, String> {
+        let mut node = self.parse_term()?;
+        loop {
+            match self.peek() {
+                Token::Plus => {
+                    self.advance();
+                    let rhs = self.parse_term()?;
+                    node = Ast::BinOp(BinOp::Add, Box::new(node), Box::new(rhs));
+                }
+                Token::Minus => {
+                    self.advance();
+                    let rhs = self.parse_term()?;
+                    node = Ast::BinOp(BinOp::Sub, Box::new(node), Box::new(rhs));
+                }
+                _ => break,
+            }
+        }
+        Ok(node)
+    }
+
+    fn parse_term(&mut self) -> Result<Ast, String> {
+        let mut node = self.parse_power()?;
+        loop {
+            match self.peek() {
+                Token::Star => {
+                    self.advance();
+                    let rhs = self.parse_power()?;
+                    node = Ast::BinOp(BinOp::Mul, Box::new(node), Box::new(rhs));
+                }
+                Token::Slash => {
+                    self.advance();
+                    let rhs = self.parse_power()?;
+                    node = Ast::BinOp(BinOp::Div, Box::new(node), Box::new(rhs));
+                }
+                _ => break,
+            }
+        }
+        Ok(node)
+    }
+
+    fn parse_power(&mut self) -> Result<Ast, String> {
+        let base = self.parse_unary()?;
+        if matches!(self.peek(), Token::Caret) {
+            self.advance();
+            let exp = self.parse_power()?;
+            Ok(Ast::BinOp(BinOp::Pow, Box::new(base), Box::new(exp)))
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn parse_unary(&mut self) -> Result<Ast, String> {
+        if matches!(self.peek(), Token::Minus) {
+            self.advance();
+            let inner = self.parse_unary()?;
+            Ok(Ast::UnaryNeg(Box::new(inner)))
+        } else {
+            self.parse_call()
+        }
+    }
+
+    fn parse_call(&mut self) -> Result<Ast, String> {
+        if let Token::Ident(ref name) = self.peek().clone() {
+            let name = name.clone();
+
+            // pow(a, b) is syntactic sugar for a ^ b
+            if name == "pow" {
+                self.advance();
+                if !matches!(self.peek(), Token::LParen) {
+                    return Err("expected '(' after 'pow'".into());
+                }
+                self.advance();
+                let base = self.parse_expr()?;
+                if !matches!(self.peek(), Token::Comma) {
+                    return Err("pow() requires 2 arguments".into());
+                }
+                self.advance();
+                let exp = self.parse_expr()?;
+                self.expect_rparen()?;
+                return Ok(Ast::BinOp(BinOp::Pow, Box::new(base), Box::new(exp)));
+            }
+
+            if let Some(func) = resolve_func(&name) {
+                self.advance();
+                if !matches!(self.peek(), Token::LParen) {
+                    return Err(format!("expected '(' after function '{name}'"));
+                }
+                self.advance();
+                let mut args = vec![self.parse_expr()?];
+                while matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                    args.push(self.parse_expr()?);
+                }
+                self.expect_rparen()?;
+                let expected = func_arity(func);
+                if args.len() != expected {
+                    return Err(format!(
+                        "{name}() expects {expected} argument(s), got {}",
+                        args.len()
+                    ));
+                }
+                return Ok(Ast::Call(func, args));
+            }
+        }
+        self.parse_atom()
+    }
+
+    fn parse_atom(&mut self) -> Result<Ast, String> {
+        match self.peek().clone() {
+            Token::Number(v) => {
+                self.advance();
+                Ok(Ast::Num(v))
+            }
+            Token::Ident(ref name) => {
+                let name = name.clone();
+                self.advance();
+                if name == "t" {
+                    return Ok(Ast::VarT);
+                }
+                if name == "y" {
+                    if !matches!(self.peek(), Token::LBracket) {
+                        return Err("expected '[' after 'y'".into());
+                    }
+                    self.advance();
+                    if let Token::Number(idx) = self.peek().clone() {
+                        let i = idx as usize;
+                        self.advance();
+                        self.expect_rbracket()?;
+                        return Ok(Ast::VarY(i));
+                    }
+                    return Err("expected integer index inside y[...]".into());
+                }
+                if name == "pi" {
+                    return Ok(Ast::Num(std::f64::consts::PI));
+                }
+                if name == "e" {
+                    return Ok(Ast::Num(std::f64::consts::E));
+                }
+                Ok(Ast::Param(name))
+            }
+            Token::LParen => {
+                self.advance();
+                let inner = self.parse_expr()?;
+                self.expect_rparen()?;
+                Ok(inner)
+            }
+            Token::Minus => {
+                self.advance();
+                let inner = self.parse_unary()?;
+                Ok(Ast::UnaryNeg(Box::new(inner)))
+            }
+            other => Err(format!("unexpected token: {other:?}")),
+        }
+    }
+}
+
+fn resolve_func(name: &str) -> Option<Func> {
+    match name {
+        "sin" => Some(Func::Sin),
+        "cos" => Some(Func::Cos),
+        "tan" => Some(Func::Tan),
+        "asin" => Some(Func::Asin),
+        "acos" => Some(Func::Acos),
+        "atan" => Some(Func::Atan),
+        "exp" => Some(Func::Exp),
+        "log" | "ln" => Some(Func::Log),
+        "sqrt" => Some(Func::Sqrt),
+        "abs" => Some(Func::Abs),
+        "atan2" => Some(Func::Atan2),
+        "min" => Some(Func::Min),
+        "max" => Some(Func::Max),
+        _ => None,
+    }
+}
+
+fn func_arity(f: Func) -> usize {
+    match f {
+        Func::Atan2 | Func::Min | Func::Max => 2,
+        _ => 1,
+    }
+}
+
+pub fn parse(input: &str) -> Result<Ast, String> {
+    let mut lexer = Lexer::new(input);
+    let mut tokens = Vec::new();
+    loop {
+        let tok = lexer.next_token()?;
+        let is_eof = matches!(tok, Token::Eof);
+        tokens.push(tok);
+        if is_eof {
+            break;
+        }
+    }
+    let mut parser = Parser::new(tokens);
+    let ast = parser.parse_expr()?;
+    if !matches!(parser.peek(), Token::Eof) {
+        return Err(format!(
+            "trailing tokens after expression: {:?}",
+            parser.peek()
+        ));
+    }
+    Ok(ast)
+}

@@ -1,0 +1,12 @@
+[package]
+name = "native_integrators"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "_native_integrators"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.28.2", features = ["extension-module"] }
+numpy = "0.28.0"

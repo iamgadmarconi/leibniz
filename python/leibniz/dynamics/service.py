@@ -1,0 +1,476 @@
+"""Simulation and dynamics orchestration helpers for server integrations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Mapping
+
+import numpy as np
+
+from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, get_body_state, load_kernels
+from leibniz.astro.catalog import _CR3BP_DISTANCE_SCALE_KM, _CR3BP_SYSTEMS
+
+try:
+    from leibniz import _native_integrators as _native
+except Exception as _exc:  # pragma: no cover - import error path
+    try:
+        import _native_integrators as _native  # type: ignore
+    except Exception as _exc2:  # pragma: no cover - import error path
+        _native = None
+        _NATIVE_IMPORT_ERROR = _exc2
+    else:
+        _NATIVE_IMPORT_ERROR = None
+else:
+    _NATIVE_IMPORT_ERROR = None
+
+
+_NO_OFFSET_MODELS = {"cr3bp"}
+
+_MISSING = object()
+
+
+@dataclass(slots=True)
+class SimulationResult:
+    times: list[float]
+    states: list[list[float]]
+    derivatives: list[list[float]]
+    accepted_steps: int
+    rejected_steps: int
+    body_ephemeris: dict[str, list[list[float]]] | None = None
+
+
+def _require_native() -> None:
+    if _native is None:  # pragma: no cover - environment-dependent
+        raise ImportError(
+            "Failed to import `leibniz._native_integrators`. "
+            "Build/install the extension with maturin first."
+        ) from _NATIVE_IMPORT_ERROR
+
+
+def _field(obj: Any, name: str, default: Any = _MISSING) -> Any:
+    if isinstance(obj, Mapping):
+        if default is _MISSING:
+            return obj[name]
+        return obj.get(name, default)
+    if default is _MISSING:
+        return getattr(obj, name)
+    return getattr(obj, name, default)
+
+
+def _dynamics_kind(dynamics: Any) -> str | None:
+    kind = _field(dynamics, "type", None)
+    if isinstance(kind, str):
+        return kind.lower()
+    if _field(dynamics, "model_id", None) is not None:
+        return "builtin"
+    if _field(dynamics, "equations", None) is not None:
+        return "custom"
+    if _field(dynamics, "bodies", None) is not None:
+        return "nbody"
+    return None
+
+
+def list_models() -> list[dict[str, Any]]:
+    _require_native()
+    return _native.list_models()
+
+
+def validate_equations(equations: list[str], constants: Mapping[str, float] | None = None) -> None:
+    _require_native()
+    _native.validate_equations(list(equations), dict(constants or {}))
+
+
+def is_cr3bp_builtin(req: Any) -> bool:
+    dynamics = _field(req, "dynamics")
+    return (
+        _dynamics_kind(dynamics) == "builtin"
+        and str(_field(dynamics, "model_id", "")).lower() == "cr3bp"
+    )
+
+
+def _coe_to_cartesian(
+    a: float,
+    e: float,
+    i_deg: float,
+    raan_deg: float,
+    aop_deg: float,
+    ta_deg: float,
+    mu: float,
+) -> list[float]:
+    """Convert classical orbital elements to Cartesian [x,y,z,vx,vy,vz] (km, km/s)."""
+    i = math.radians(i_deg)
+    raan = math.radians(raan_deg)
+    aop = math.radians(aop_deg)
+    ta = math.radians(ta_deg)
+
+    p = a * (1.0 - e * e)
+    r_mag = p / (1.0 + e * math.cos(ta))
+    sqrt_mu_p = math.sqrt(mu / p)
+
+    r_pqw = [r_mag * math.cos(ta), r_mag * math.sin(ta), 0.0]
+    v_pqw = [-sqrt_mu_p * math.sin(ta), sqrt_mu_p * (e + math.cos(ta)), 0.0]
+
+    co, so = math.cos(raan), math.sin(raan)
+    ci, si = math.cos(i), math.sin(i)
+    cw, sw = math.cos(aop), math.sin(aop)
+
+    rot = [
+        [co * cw - so * sw * ci, -co * sw - so * cw * ci, so * si],
+        [so * cw + co * sw * ci, -so * sw + co * cw * ci, -co * si],
+        [sw * si, cw * si, ci],
+    ]
+
+    r_ijk = [sum(rot[row][j] * r_pqw[j] for j in range(3)) for row in range(3)]
+    v_ijk = [sum(rot[row][j] * v_pqw[j] for j in range(3)) for row in range(3)]
+    return r_ijk + v_ijk
+
+
+def _cr3bp_system_info(system_id: str) -> dict[str, str | float]:
+    key = system_id.lower()
+    if key not in _CR3BP_SYSTEMS:
+        raise ValueError(
+            f"unknown CR3BP system '{system_id}', expected one of: {', '.join(_CR3BP_SYSTEMS.keys())}"
+        )
+    if key not in _CR3BP_DISTANCE_SCALE_KM:
+        raise ValueError(f"missing CR3BP distance scale for system '{system_id}'")
+
+    primary, secondary = _CR3BP_SYSTEMS[key]
+    mu_primary = BODY_CATALOG[primary].mu
+    mu_secondary = BODY_CATALOG[secondary].mu
+    mu_total = mu_primary + mu_secondary
+
+    distance_scale_km = _CR3BP_DISTANCE_SCALE_KM[key]
+    mean_motion = math.sqrt(mu_total / (distance_scale_km**3))
+    time_scale_s = 1.0 / mean_motion
+    velocity_scale_km_s = distance_scale_km * mean_motion
+
+    return {
+        "key": key,
+        "primary": primary,
+        "secondary": secondary,
+        "mu_primary": float(mu_primary),
+        "mu_secondary": float(mu_secondary),
+        "mu_total": float(mu_total),
+        "mu": float(mu_secondary / mu_total),
+        "distance_scale_km": float(distance_scale_km),
+        "time_scale_s": float(time_scale_s),
+        "velocity_scale_km_s": float(velocity_scale_km_s),
+    }
+
+
+def _cr3bp_mu_for_system(system_id: str) -> float:
+    info = _cr3bp_system_info(system_id)
+    return float(info["mu"])
+
+
+def cr3bp_mu_for_system(system_id: str) -> float:
+    return _cr3bp_mu_for_system(system_id)
+
+
+def _cr3bp_state_geometry(system_id: str, state: np.ndarray) -> dict[str, float | bool]:
+    info = _cr3bp_system_info(system_id)
+    mu = float(info["mu"])
+    mu1 = 1.0 - mu
+    x = float(state[0])
+    y = float(state[1])
+    z = float(state[2])
+
+    dx1 = x + mu
+    dx2 = x - mu1
+    r1 = math.sqrt(dx1 * dx1 + y * y + z * z)
+    r2 = math.sqrt(dx2 * dx2 + y * y + z * z)
+
+    out: dict[str, float | bool] = {
+        "x": x,
+        "y": y,
+        "z": z,
+        "r1": r1,
+        "r2": r2,
+        "mu": mu,
+    }
+
+    scale_km = float(info["distance_scale_km"])
+    primary = str(info["primary"])
+    secondary = str(info["secondary"])
+    if scale_km > 0.0:
+        primary_surface = BODY_CATALOG[primary].radius_km / scale_km
+        secondary_surface = BODY_CATALOG[secondary].radius_km / scale_km
+        out["primary_surface_radius"] = primary_surface
+        out["secondary_surface_radius"] = secondary_surface
+        out["inside_primary"] = r1 <= primary_surface
+        out["inside_secondary"] = r2 <= secondary_surface
+
+    return out
+
+
+def cr3bp_state_geometry(system_id: str, state: np.ndarray) -> dict[str, float | bool]:
+    return _cr3bp_state_geometry(system_id, state)
+
+
+def _prepare_initial_state(req: Any) -> np.ndarray:
+    """Resolve initial state: convert COEs if needed, offset to Sun-centered for N-body."""
+    raw = list(_field(req, "initial_state"))
+    cb = str(_field(req, "central_body")).lower()
+    dynamics = _field(req, "dynamics")
+    kind = _dynamics_kind(dynamics)
+
+    skip_transforms = (
+        kind == "builtin"
+        and str(_field(dynamics, "model_id", "")).lower() in _NO_OFFSET_MODELS
+    )
+
+    if str(_field(req, "state_type")) == "keplerian" and not skip_transforms:
+        if len(raw) != 6:
+            raise ValueError("keplerian state requires exactly 6 elements: a, e, i, RAAN, AoP, TA")
+        if cb not in BODY_CATALOG:
+            raise ValueError(f"unknown central body '{cb}' for keplerian conversion")
+        mu = BODY_CATALOG[cb].mu
+        raw = _coe_to_cartesian(raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], mu)
+
+    if kind == "nbody" and cb != "sun":
+        if cb not in BODY_CATALOG:
+            raise ValueError(f"unknown central body '{cb}' for n-body initialization")
+        load_kernels()
+        epoch_et = epoch_to_et(str(_field(dynamics, "epoch")))
+        body_state = get_body_state(cb, epoch_et + float(_field(req, "time_span")[0]))
+        for j in range(min(len(raw), 6)):
+            raw[j] += body_state[j]
+
+    return np.array(raw, dtype=np.float64)
+
+
+def simulate_request(req: Any) -> SimulationResult:
+    _require_native()
+    time_span = _field(req, "time_span")
+    t_eval = np.linspace(time_span[0], time_span[1], int(_field(req, "num_points")))
+    dynamics = _field(req, "dynamics")
+    kind = _dynamics_kind(dynamics)
+    is_cr3bp = kind == "builtin" and str(_field(dynamics, "model_id", "")).lower() == "cr3bp"
+    cr3bp_system_id = _field(dynamics, "system", None) if is_cr3bp else None
+    if is_cr3bp:
+        cr3bp_system_id = cr3bp_system_id or "earth_moon"
+
+    y0 = _prepare_initial_state(req)
+    cfg = _field(req, "integrator")
+    nbody_body_names: list[str] | None = None
+
+    if kind == "builtin":
+        params = dict(_field(dynamics, "params"))
+        if is_cr3bp:
+            params["mu"] = _cr3bp_mu_for_system(str(cr3bp_system_id))
+        result = _native.integrate_native(
+            str(_field(dynamics, "model_id")),
+            params,
+            y0,
+            t_eval,
+            method=_field(cfg, "method"),
+            rtol=_field(cfg, "rtol"),
+            atol=_field(cfg, "atol"),
+            max_step=_field(cfg, "max_step"),
+            min_step=_field(cfg, "min_step"),
+            max_steps=_field(cfg, "max_steps"),
+            order=_field(cfg, "order"),
+        )
+    elif kind == "custom":
+        result = _native.integrate_jit(
+            list(_field(dynamics, "equations")),
+            dict(_field(dynamics, "constants")),
+            y0,
+            t_eval,
+            method=_field(cfg, "method"),
+            rtol=_field(cfg, "rtol"),
+            atol=_field(cfg, "atol"),
+            max_step=_field(cfg, "max_step"),
+            min_step=_field(cfg, "min_step"),
+            max_steps=_field(cfg, "max_steps"),
+            order=_field(cfg, "order"),
+        )
+    elif kind == "nbody":
+        load_kernels()
+        epoch_et = epoch_to_et(str(_field(dynamics, "epoch")))
+        span_start, span_end = _field(req, "time_span")
+        n_samples = max(1000, int((span_end - span_start) / 600))
+        body_names = [str(b).lower() for b in _field(dynamics, "bodies")]
+        cb = str(_field(req, "central_body")).lower()
+        if cb in BODY_CATALOG and cb not in body_names:
+            body_names.append(cb)
+        if "sun" not in body_names:
+            body_names.insert(0, "sun")
+        nbody_body_names = body_names
+
+        ephem = get_body_positions(body_names, epoch_et, span_start, span_end, n_samples)
+        sample_times_list = ephem["sample_times"]
+
+        body_mus = np.array(
+            [BODY_CATALOG[b].mu for b in body_names], dtype=np.float64
+        )
+        body_positions_flat = np.array(
+            [
+                coord
+                for b in body_names
+                for pos in ephem["bodies"][b]["positions"]
+                for coord in pos
+            ],
+            dtype=np.float64,
+        )
+        # Native N-body interpolator expects the same relative time basis as t_eval.
+        sample_times_arr = np.array(sample_times_list, dtype=np.float64) - float(epoch_et)
+
+        result = _native.integrate_nbody(
+            body_mus,
+            body_positions_flat,
+            sample_times_arr,
+            len(body_names),
+            y0,
+            t_eval,
+            method=_field(cfg, "method"),
+            rtol=_field(cfg, "rtol"),
+            atol=_field(cfg, "atol"),
+            max_step=_field(cfg, "max_step"),
+            min_step=_field(cfg, "min_step"),
+            max_steps=_field(cfg, "max_steps"),
+        )
+    else:
+        raise ValueError("invalid dynamics type")
+
+    times_arr, states_arr, derivs_arr, accepted, rejected, *_ = result
+
+    output_times = times_arr.tolist()
+    output_states = states_arr.tolist()
+    cb = str(_field(req, "central_body")).lower()
+    body_ephem = None
+
+    if is_cr3bp:
+        system_info = _cr3bp_system_info(str(cr3bp_system_id))
+        distance_scale_km = float(system_info["distance_scale_km"])
+        time_scale_s = float(system_info["time_scale_s"])
+        velocity_scale_km_s = float(system_info["velocity_scale_km_s"])
+        mu = float(system_info["mu"])
+        primary = str(system_info["primary"])
+        secondary = str(system_info["secondary"])
+
+        raw_times_nd = list(output_times)
+        for i, s in enumerate(output_states):
+            tau = float(raw_times_nd[i])
+            c = math.cos(tau)
+            s_t = math.sin(tau)
+
+            x_rot = float(s[0])
+            y_rot = float(s[1])
+            z_rot = float(s[2])
+
+            x_in = c * x_rot - s_t * y_rot
+            y_in = s_t * x_rot + c * y_rot
+            z_in = z_rot
+
+            s[0] = x_in * distance_scale_km
+            s[1] = y_in * distance_scale_km
+            s[2] = z_in * distance_scale_km
+
+            if len(s) >= 6:
+                vx_rot = float(s[3])
+                vy_rot = float(s[4])
+                vz_rot = float(s[5])
+                vx_in = c * vx_rot - s_t * vy_rot - y_in
+                vy_in = s_t * vx_rot + c * vy_rot + x_in
+                s[3] = vx_in * velocity_scale_km_s
+                s[4] = vy_in * velocity_scale_km_s
+                s[5] = vz_rot * velocity_scale_km_s
+
+        primary_positions: list[list[float]] = []
+        secondary_positions: list[list[float]] = []
+        for tau in raw_times_nd:
+            tau_f = float(tau)
+            c = math.cos(tau_f)
+            s_t = math.sin(tau_f)
+            primary_positions.append(
+                [-mu * c * distance_scale_km, -mu * s_t * distance_scale_km, 0.0]
+            )
+            secondary_positions.append(
+                [(1.0 - mu) * c * distance_scale_km, (1.0 - mu) * s_t * distance_scale_km, 0.0]
+            )
+        body_ephem = {
+            primary: primary_positions,
+            secondary: secondary_positions,
+        }
+
+        output_times = [float(t_nd) * time_scale_s for t_nd in raw_times_nd]
+
+    elif kind == "nbody":
+        render_names = nbody_body_names or [str(b).lower() for b in _field(dynamics, "bodies")]
+        render_ephem = get_body_positions(
+            render_names,
+            epoch_to_et(str(_field(dynamics, "epoch"))),
+            output_times[0],
+            output_times[-1],
+            len(output_times),
+        )
+        body_ephem = {
+            name: data["positions"]
+            for name, data in render_ephem["bodies"].items()
+        }
+
+    elif cb != "sun" and cb in BODY_CATALOG and not (
+        kind == "builtin"
+        and str(_field(dynamics, "model_id", "")).lower() in _NO_OFFSET_MODELS
+    ):
+        epoch_str = _field(req, "epoch", None) or (
+            _field(dynamics, "epoch")
+            if kind == "nbody"
+            else "2025-01-01T00:00:00"
+        )
+        try:
+            load_kernels()
+            epoch_et = epoch_to_et(str(epoch_str))
+            body_names = list(BODY_CATALOG.keys())
+            render_ephem = get_body_positions(
+                body_names,
+                epoch_et,
+                output_times[0],
+                output_times[-1],
+                len(output_times),
+            )
+            body_ephem = {
+                name: data["positions"]
+                for name, data in render_ephem["bodies"].items()
+            }
+
+            cb_positions = render_ephem["bodies"][cb]["positions"]
+            n_out = len(output_states)
+            for i, s in enumerate(output_states):
+                bp = cb_positions[i]
+                s[0] += bp[0]
+                s[1] += bp[1]
+                s[2] += bp[2]
+                if len(s) >= 6:
+                    i0 = max(i - 1, 0)
+                    i1 = min(i + 1, n_out - 1)
+                    dt = output_times[i1] - output_times[i0]
+                    if dt > 0:
+                        p0, p1 = cb_positions[i0], cb_positions[i1]
+                        s[3] += (p1[0] - p0[0]) / dt
+                        s[4] += (p1[1] - p0[1]) / dt
+                        s[5] += (p1[2] - p0[2]) / dt
+        except Exception:
+            pass
+
+    return SimulationResult(
+        times=output_times,
+        states=output_states,
+        derivatives=derivs_arr.tolist(),
+        accepted_steps=int(accepted),
+        rejected_steps=int(rejected),
+        body_ephemeris=body_ephem,
+    )
+
+
+__all__ = [
+    "SimulationResult",
+    "list_models",
+    "validate_equations",
+    "is_cr3bp_builtin",
+    "cr3bp_mu_for_system",
+    "cr3bp_state_geometry",
+    "simulate_request",
+]

@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
+from leibniz.dynamics import (
+    list_models as list_dynamics_models,
+    simulate_request,
+    validate_equations as validate_dynamics_equations,
+)
+from leibniz.frames import apply_frame
+
+from .schemas import (
+    BodyInfo,
+    Diagnostics,
+    EphemerisRequest,
+    ModelSchema,
+    ReframeRequest,
+    SimulationRequest,
+    SimulationResponse,
+    ValidateRequest,
+    ValidateResponse,
+)
+
+app = FastAPI(
+    title="Leibniz Astrodynamics Toolkit",
+    version="0.1.0",
+    description="API-first astrodynamics simulation toolkit powered by native Rust integrators.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_last_result: dict | None = None
+
+
+def _cache_result(
+    body_ephemeris: dict[str, list[list[float]]],
+    trajectory_states: list[list[float]] | None = None,
+    trajectory_times: list[float] | None = None,
+) -> None:
+    global _last_result
+    _last_result = {
+        "body_ephemeris": body_ephemeris,
+        "trajectory_states": trajectory_states,
+        "trajectory_times": trajectory_times,
+    }
+
+
+@app.get("/api/models", response_model=list[ModelSchema])
+def get_models():
+    return list_dynamics_models()
+
+
+@app.post("/api/simulate", response_model=SimulationResponse)
+def simulate(req: SimulationRequest):
+    t0 = time.perf_counter()
+    try:
+        sim = simulate_request(req)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+
+    if sim.body_ephemeris is not None:
+        _cache_result(sim.body_ephemeris, sim.states, sim.times)
+
+    return SimulationResponse(
+        times=sim.times,
+        states=sim.states,
+        derivatives=sim.derivatives,
+        diagnostics=Diagnostics(
+            accepted_steps=sim.accepted_steps,
+            rejected_steps=sim.rejected_steps,
+            wall_time_ms=round(wall_ms, 3),
+        ),
+        body_ephemeris=sim.body_ephemeris,
+    )
+
+
+@app.get("/api/bodies", response_model=list[BodyInfo])
+def get_bodies():
+    return [
+        BodyInfo(
+            id=name,
+            spice_id=entry.spice_id,
+            mu=entry.mu,
+            radius_km=entry.radius_km,
+            color=entry.color,
+        )
+        for name, entry in BODY_CATALOG.items()
+    ]
+
+
+@app.post("/api/ephemeris")
+def get_ephemeris(req: EphemerisRequest):
+    try:
+        load_kernels()
+    except FileNotFoundError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    epoch_et = epoch_to_et(req.epoch)
+    raw = get_body_positions(req.bodies, epoch_et, req.t0_offset, req.tf_offset, req.n_samples)
+
+    body_ephem = {
+        name: data["positions"]
+        for name, data in raw["bodies"].items()
+    }
+    _cache_result(body_ephem)
+
+    return raw
+
+
+@app.post("/api/reframe")
+def reframe(req: ReframeRequest):
+    if _last_result is None:
+        raise HTTPException(400, "no cached result to reframe; run a simulation or load ephemeris first")
+
+    try:
+        result = apply_frame(
+            _last_result["body_ephemeris"],
+            _last_result["trajectory_states"],
+            req.frame_type,
+            req.reference_body,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+    return {
+        "body_ephemeris": result["body_ephemeris"],
+        "trajectory_states": result["trajectory_states"],
+        "trajectory_times": _last_result["trajectory_times"],
+    }
+
+
+@app.post("/api/validate", response_model=ValidateResponse)
+def validate_equations(req: ValidateRequest):
+    try:
+        validate_dynamics_equations(req.equations, req.constants)
+        return ValidateResponse(valid=True)
+    except Exception as exc:
+        return ValidateResponse(valid=False, error=str(exc))
+
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+if WEB_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")

@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Leibniz Astrodynamics Toolkit</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+:root {
+  --bg: #0f1117;
+  --surface: #1a1d27;
+  --border: #2a2d3a;
+  --text: #e0e0e6;
+  --muted: #8b8fa3;
+  --accent: #6c8cff;
+  --accent-hover: #8aa4ff;
+  --danger: #ff5c5c;
+  --success: #4cdf8b;
+  --mono: 'SF Mono', 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  height: 100vh;
+  display: grid;
+  grid-template-columns: 380px 1fr;
+  grid-template-rows: auto 1fr;
+  overflow: hidden;
+}
+header {
+  grid-column: 1 / -1;
+  padding: 14px 24px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+header h1 { font-size: 16px; font-weight: 600; letter-spacing: 0.5px; }
+header span { color: var(--muted); font-size: 13px; }
+
+.sidebar {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.main {
+  display: grid;
+  grid-template-rows: 1fr auto auto auto;
+  overflow: hidden;
+}
+.scene-container {
+  position: relative;
+  overflow: hidden;
+  min-height: 0;
+}
+.scene-container canvas {
+  width: 100% !important;
+  height: 100% !important;
+  display: block;
+}
+.frame-bar {
+  padding: 6px 16px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+.frame-bar select {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+.playback-bar {
+  padding: 8px 16px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+.playback-bar input[type="range"] {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 260px;
+  accent-color: var(--accent);
+  height: 4px;
+}
+.playback-bar button {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 4px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.playback-bar button:hover { border-color: var(--accent); }
+.playback-bar select {
+  flex: 0 0 auto;
+  width: 100px;
+  min-width: 100px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.secondary-panel {
+  border-top: 1px solid var(--border);
+  max-height: 260px;
+  overflow: hidden;
+}
+.secondary-panel.collapsed { max-height: 36px; }
+.secondary-panel .tabs {
+  display: flex;
+  gap: 2px;
+  background: var(--bg);
+  padding: 4px;
+}
+.secondary-panel .tabs button {
+  flex: none;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  padding: 6px 14px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: background 0.15s, color 0.15s;
+}
+.secondary-panel .tabs button.active { background: var(--surface); color: var(--text); }
+.secondary-panel .tabs button:hover:not(.active) { color: var(--text); }
+.secondary-panel .tabs .toggle-btn {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--muted);
+}
+.secondary-panel .tabs .phase-axis-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 10px;
+}
+.secondary-panel .tabs .phase-axis-controls label {
+  margin: 0;
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.secondary-panel .tabs .phase-axis-controls select {
+  width: 88px;
+  min-width: 88px;
+  padding: 2px 6px;
+  font-size: 10px;
+  border-radius: 4px;
+}
+.secondary-panel .plot-area { height: 220px; background: var(--surface); }
+.secondary-panel .plot-area > div { width: 100%; height: 100%; }
+
+fieldset {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px;
+}
+legend {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: var(--muted);
+  padding: 0 6px;
+}
+label {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+  margin-top: 10px;
+}
+label:first-of-type { margin-top: 0; }
+select, input, textarea {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 8px 10px;
+  font-size: 13px;
+  font-family: var(--mono);
+  outline: none;
+  transition: border-color 0.15s;
+}
+select:focus, input:focus, textarea:focus { border-color: var(--accent); }
+textarea { resize: vertical; min-height: 100px; }
+.row { display: flex; gap: 10px; }
+.row > * { flex: 1; }
+
+.body-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 6px;
+  margin-top: 8px;
+}
+.body-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+.body-chip.selected { border-color: var(--accent); background: rgba(108,140,255,0.1); }
+.body-chip .dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.focus-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.focus-btns button {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 4px 10px;
+  border-radius: 4px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.focus-btns button:hover { border-color: var(--accent); }
+
+button.run {
+  width: 100%;
+  padding: 12px;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+button.run:hover { background: var(--accent-hover); }
+button.run:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.diag {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  padding: 8px 16px;
+  display: flex;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+.diag b { color: var(--text); }
+.diag:empty { display: none; }
+#customSection, #nbodySection { display: none; }
+#builtinSection { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LEIBNIZ</h1>
+  <span>Astrodynamics Toolkit</span>
+</header>
+
+<div class="sidebar">
+  <fieldset>
+    <legend>Dynamics</legend>
+    <label>Source</label>
+    <select id="dynType">
+      <option value="builtin">Built-in Model</option>
+      <option value="custom">Custom Equations</option>
+      <option value="nbody">N-Body (Solar System)</option>
+    </select>
+
+    <div id="builtinSection">
+      <label>Model</label>
+      <select id="modelSelect"></select>
+      <div id="paramInputs"></div>
+    </div>
+
+    <div id="customSection">
+      <label>Equations (one per line, dy[i]/dt = ...)</label>
+      <textarea id="eqInput" placeholder="y[3]&#10;y[4]&#10;y[5]&#10;-mu*y[0]/pow(y[0]*y[0]+y[1]*y[1]+y[2]*y[2], 1.5)&#10;-mu*y[1]/pow(y[0]*y[0]+y[1]*y[1]+y[2]*y[2], 1.5)&#10;-mu*y[2]/pow(y[0]*y[0]+y[1]*y[1]+y[2]*y[2], 1.5)"></textarea>
+      <label>Constants (JSON)</label>
+      <input id="constInput" value='{"mu": 398600.4418}'>
+    </div>
+
+    <div id="nbodySection">
+      <label>Gravitating Bodies</label>
+      <div class="body-grid" id="bodyGrid"></div>
+    </div>
+
+    <label>Epoch (UTC)</label>
+    <input id="epochInput" value="2025-01-01T00:00:00">
+    <label style="margin-top:12px; font-size:11px;">Focus Camera</label>
+    <div class="focus-btns" id="focusBtns"></div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Initial State</legend>
+    <div class="row">
+      <div>
+        <label id="centralBodyLabel">Central Body</label>
+        <select id="centralBody"></select>
+      </div>
+      <div>
+        <label id="stateTypeLabel">State Type</label>
+        <select id="stateType">
+          <option value="cartesian">Cartesian</option>
+          <option value="keplerian">Keplerian (COE)</option>
+        </select>
+      </div>
+    </div>
+    <div id="cr3bpHint" style="display:none; margin-top:8px; font-size:11px; color:var(--muted);">
+      CR3BP uses rotating-frame, non-dimensional states.
+    </div>
+
+    <div id="cartesianInputs">
+      <label id="cartesianStateLabel">x, y, z, vx, vy, vz (km, km/s)</label>
+      <input id="y0Input" value="7000, 0, 0, 0, 7.546, 0">
+    </div>
+
+    <div id="keplerianInputs" style="display:none">
+      <div class="row">
+        <div><label>a (km)</label><input id="coe_a" type="number" value="7000" step="any"></div>
+        <div><label>e</label><input id="coe_e" type="number" value="0" step="0.0001" min="0"></div>
+      </div>
+      <div class="row">
+        <div><label>i (&deg;)</label><input id="coe_i" type="number" value="28.5" step="any"></div>
+        <div><label>&Omega; (&deg;)</label><input id="coe_raan" type="number" value="0" step="any"></div>
+      </div>
+      <div class="row">
+        <div><label>&omega; (&deg;)</label><input id="coe_aop" type="number" value="0" step="any"></div>
+        <div><label>&nu; (&deg;)</label><input id="coe_ta" type="number" value="0" step="any"></div>
+      </div>
+    </div>
+
+    <div id="presetBtns" style="margin-top: 8px;">
+      <label style="font-size:11px;">Presets</label>
+      <div class="focus-btns" id="presetBtnContainer">
+        <button onclick="setPreset('leo')">LEO</button>
+        <button onclick="setPreset('geo')">GEO</button>
+        <button onclick="setPreset('lunar')">Lunar Transfer</button>
+        <button onclick="setPreset('mars')">Mars Transfer</button>
+      </div>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Time</legend>
+    <div class="row">
+      <div><label>t0 (s)</label><input id="t0" type="number" value="0"></div>
+      <div><label>tf (s)</label><input id="tf" type="number" value="5400"></div>
+    </div>
+    <label>Points</label>
+    <input id="npts" type="number" value="2000" min="10" max="100000">
+  </fieldset>
+
+  <fieldset>
+    <legend>Integrator</legend>
+    <label>Method</label>
+    <select id="method">
+      <option value="dop853" selected>DOP853 (8th order)</option>
+      <option value="rk45">RK45 (adaptive)</option>
+      <option value="rk4">RK4 (fixed)</option>
+      <option value="rk6">RK6 (fixed)</option>
+      <option value="rk8">RK8 (fixed)</option>
+    </select>
+    <div class="row">
+      <div><label>rtol</label><input id="rtol" value="1e-12"></div>
+      <div><label>atol</label><input id="atol" value="1e-12"></div>
+    </div>
+  </fieldset>
+
+  <button class="run" id="runBtn">Run Simulation</button>
+</div>
+
+<div class="main">
+  <div class="scene-container" id="sceneContainer">
+    <canvas id="solarCanvas"></canvas>
+  </div>
+
+  <div class="frame-bar" id="frameBar">
+    <label style="font-size:11px; color:#8b8fa3; margin-right:6px;">Frame:</label>
+    <select id="frameSelect">
+      <option value="sun_inertial">Sun Inertial</option>
+      <option value="body_inertial" selected>Body Inertial</option>
+      <option value="body_rotating">Body Rotating</option>
+    </select>
+    <select id="frameBody" style="display:none;"></select>
+  </div>
+
+  <div class="playback-bar" id="playbackBar" style="display:none;">
+    <button id="playPauseBtn">&#9654;</button>
+    <input type="range" id="timeScrubber" min="0" max="1000" value="0" step="1" title="Simulation point selector">
+    <span id="pointReadout">pt 0/0</span>
+    <span id="timeReadout">0.0 s</span>
+    <select id="speedSelect">
+      <option value="0.1">0.1x</option>
+      <option value="0.5">0.5x</option>
+      <option value="1" selected>1x</option>
+      <option value="2">2x</option>
+      <option value="5">5x</option>
+      <option value="10">10x</option>
+      <option value="100">100x</option>
+      <option value="1000">1000x</option>
+    </select>
+  </div>
+
+  <div class="diag" id="diagPanel"></div>
+
+  <div class="secondary-panel" id="secondaryPanel">
+    <div class="tabs">
+      <button class="active" data-tab="timeseries">Time Series</button>
+      <button data-tab="phase">Phase Space</button>
+      <div class="phase-axis-controls" id="phaseAxisControls" style="display:none;">
+        <label for="phaseXSelect">X</label>
+        <select id="phaseXSelect" aria-label="Phase plot X axis"></select>
+        <label for="phaseYSelect">Y</label>
+        <select id="phaseYSelect" aria-label="Phase plot Y axis"></select>
+      </div>
+      <button class="toggle-btn" id="panelToggle">&#9660;</button>
+    </div>
+    <div class="plot-area">
+      <div id="timeseries"></div>
+      <div id="phase" style="display:none"></div>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="./js/app/bootstrap.js"></script>
+</body>
+</html>

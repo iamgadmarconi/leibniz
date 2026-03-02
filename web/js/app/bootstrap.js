@@ -1,0 +1,166 @@
+import {
+  focusOnBody,
+  handleSimulationResult,
+  loadInitialView,
+  setAnimationPlaying,
+  setAnimationSpeed,
+  setAnimationTime,
+  setReferenceFrame,
+  setScrubberCallback,
+} from "../main.js";
+import { fetchBodies, fetchModels, runSimulation } from "../data/api-client.js";
+import { createFrameControlsController } from "../ui/frame-controls.js";
+import { setupPlayback, bindPlaybackControls } from "../ui/playback.js";
+import { createPlotController } from "../ui/plots.js";
+import { createSimulationFormController } from "../ui/simulation-form.js";
+import {
+  CR3BP_SYSTEMS,
+  bodyColors,
+  bodyMuFallback,
+  presets,
+} from "./constants.js";
+import {
+  getLastResult,
+  setBodyCatalog,
+  setLastResult,
+  setModels,
+} from "./state.js";
+
+function getRequiredElement(id) {
+  const element = document.getElementById(id);
+  if (!element) {
+    throw new Error(`Missing required element #${id}`);
+  }
+  return element;
+}
+
+function addSpacecraftFocusButton() {
+  const focusBtns = getRequiredElement("focusBtns");
+  if (focusBtns.querySelector('[data-focus="spacecraft"]')) {
+    return;
+  }
+  const button = document.createElement("button");
+  button.textContent = "spacecraft";
+  button.dataset.focus = "spacecraft";
+  button.style.borderColor = "#44ffff";
+  button.style.color = "#44ffff";
+  button.onclick = () => focusOnBody("spacecraft");
+  focusBtns.appendChild(button);
+}
+
+function setupPanelToggle() {
+  const panel = getRequiredElement("secondaryPanel");
+  const panelToggle = getRequiredElement("panelToggle");
+  panelToggle.onclick = () => {
+    panel.classList.toggle("collapsed");
+    panelToggle.innerHTML = panel.classList.contains("collapsed") ? "&#9650;" : "&#9660;";
+  };
+}
+
+function setupPresetGlobal(simulationController) {
+  window.setPreset = (key) => simulationController.applyPreset(key);
+}
+
+function setupPlaybackUI(times) {
+  const playbackBar = getRequiredElement("playbackBar");
+  const playPauseBtn = getRequiredElement("playPauseBtn");
+  playbackBar.style.display = "flex";
+  playPauseBtn.textContent = "\u25B6";
+  setAnimationPlaying(false);
+  setupPlayback(times, { root: document, setAnimationTime, setScrubberCallback });
+}
+
+async function init() {
+  const plotController = createPlotController({
+    root: document,
+    plotly: window.Plotly,
+  });
+  plotController.bindPhaseAxisHandlers(getLastResult);
+  bindPlaybackControls({
+    root: document,
+    setAnimationPlaying,
+    setAnimationSpeed,
+  });
+
+  const simulationController = createSimulationFormController({
+    root: document,
+    focusOnBody,
+    renderResults: (result) => {
+      setLastResult(result);
+      plotController.renderResults(result);
+    },
+    handleSimulationResult,
+    onPlaybackReady: (times) => setupPlaybackUI(times),
+    addSpacecraftFocusButton,
+    bodyColors,
+    bodyMuFallback,
+    cr3bpSystems: CR3BP_SYSTEMS,
+    presets,
+    onSimulationError: ({ error }) => {
+      alert(`Simulation failed: ${error.message}`);
+    },
+  });
+
+  const frameController = createFrameControlsController({
+    root: document,
+    setReferenceFrame,
+    bodyColors,
+    onFrameApplied: async ({ frameType, referenceBody, result }) => {
+      if (!result || !result.trajectory_states || !result.trajectory_times) return;
+      const prior = getLastResult();
+      if (!prior) return;
+      const merged = {
+        ...prior,
+        states: result.trajectory_states,
+        times: result.trajectory_times,
+      };
+      setLastResult(merged);
+      plotController.renderResults(merged);
+    },
+  });
+
+  simulationController.bindEvents();
+  frameController.bindEvents();
+  setupPanelToggle();
+  setupPresetGlobal(simulationController);
+
+  const runBtn = getRequiredElement("runBtn");
+  runBtn.onclick = () => {
+    void simulationController.runSim({
+      simulateRequest: (payload) => runSimulation(payload),
+    }).then(() => frameController.handleFrameSelectChange());
+  };
+
+  try {
+    const models = await fetchModels();
+    setModels(models);
+    simulationController.setModels(models);
+    simulationController.populateModelSelect();
+    simulationController.onModelChange();
+  } catch (error) {
+    console.error("Failed to load models:", error);
+  }
+
+  try {
+    const bodies = await fetchBodies();
+    setBodyCatalog(bodies);
+    simulationController.setBodyCatalog(bodies);
+    frameController.setBodyCatalog(bodies);
+
+    simulationController.buildBodyGrid();
+    frameController.populateFrameBodySelect();
+    if (!simulationController.isCr3bpMode()) {
+      simulationController.populateCentralBodySelect();
+    }
+    loadInitialView();
+  } catch (error) {
+    console.warn("Could not load body catalog from backend:", error);
+    simulationController.buildBodyGridFallback();
+    frameController.populateFrameBodySelect();
+    if (!simulationController.isCr3bpMode()) {
+      simulationController.populateCentralBodyFallback();
+    }
+  }
+}
+
+void init();
