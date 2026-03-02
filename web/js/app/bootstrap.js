@@ -35,17 +35,14 @@ function getRequiredElement(id) {
 }
 
 function addSpacecraftFocusButton() {
-  const focusBtns = getRequiredElement("focusBtns");
-  if (focusBtns.querySelector('[data-focus="spacecraft"]')) {
+  const focusSelect = getRequiredElement("focusSelect");
+  if (focusSelect.querySelector('option[value="spacecraft"]')) {
     return;
   }
-  const button = document.createElement("button");
-  button.textContent = "spacecraft";
-  button.dataset.focus = "spacecraft";
-  button.style.borderColor = "#44ffff";
-  button.style.color = "#44ffff";
-  button.onclick = () => focusOnBody("spacecraft");
-  focusBtns.appendChild(button);
+  const option = document.createElement("option");
+  option.value = "spacecraft";
+  option.textContent = "spacecraft";
+  focusSelect.appendChild(option);
 }
 
 function setupPanelToggle() {
@@ -95,7 +92,15 @@ async function init() {
   const simulationController = createSimulationFormController({
     root: document,
     focusOnBody,
-    renderResults: (result) => {
+    renderResults: (result, context = {}) => {
+      const nextCentralBody = context.centralBody;
+      if (
+        typeof nextCentralBody === "string" &&
+        frameBodyEl.querySelector(`option[value="${nextCentralBody}"]`)
+      ) {
+        frameBodyEl.value = nextCentralBody;
+        currentReferenceBody = nextCentralBody;
+      }
       setLastResult(result);
       plotController.renderResults(result, {
         frameType: currentFrameType,

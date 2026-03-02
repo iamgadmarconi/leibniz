@@ -98,7 +98,7 @@ export function createSimulationFormController(config) {
   const atolEl = getRequiredElement(root, "atol");
   const runBtnEl = getRequiredElement(root, "runBtn");
   const bodyGridEl = getRequiredElement(root, "bodyGrid");
-  const focusBtnsEl = getRequiredElement(root, "focusBtns");
+  const focusSelectEl = getRequiredElement(root, "focusSelect");
 
   let models = Array.isArray(initialModels) ? [...initialModels] : [];
   let bodyCatalog = Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [];
@@ -300,7 +300,7 @@ export function createSimulationFormController(config) {
 
   function buildBodyGrid() {
     bodyGridEl.innerHTML = "";
-    focusBtnsEl.innerHTML = "";
+    focusSelectEl.innerHTML = "";
 
     for (const body of bodyCatalog) {
       const id = getBodyName(body);
@@ -311,17 +311,22 @@ export function createSimulationFormController(config) {
       chip.innerHTML = `<span class="dot" style="background:${body.color}"></span>${id}`;
       chip.onclick = () => chip.classList.toggle("selected");
       bodyGridEl.appendChild(chip);
+      const option = root.createElement("option");
+      option.value = id;
+      option.textContent = id;
+      focusSelectEl.appendChild(option);
+    }
 
-      const btn = root.createElement("button");
-      btn.textContent = id;
-      btn.onclick = () => focusOnBody(id);
-      focusBtnsEl.appendChild(btn);
+    if (focusSelectEl.querySelector('option[value="earth"]')) {
+      focusSelectEl.value = "earth";
+    } else if (focusSelectEl.options.length > 0) {
+      focusSelectEl.selectedIndex = 0;
     }
   }
 
   function buildBodyGridFallback() {
     bodyGridEl.innerHTML = "";
-    focusBtnsEl.innerHTML = "";
+    focusSelectEl.innerHTML = "";
 
     for (const [id, color] of Object.entries(bodyColors)) {
       const chip = root.createElement("div");
@@ -330,11 +335,16 @@ export function createSimulationFormController(config) {
       chip.innerHTML = `<span class="dot" style="background:${color}"></span>${id}`;
       chip.onclick = () => chip.classList.toggle("selected");
       bodyGridEl.appendChild(chip);
+      const option = root.createElement("option");
+      option.value = id;
+      option.textContent = id;
+      focusSelectEl.appendChild(option);
+    }
 
-      const btn = root.createElement("button");
-      btn.textContent = id;
-      btn.onclick = () => focusOnBody(id);
-      focusBtnsEl.appendChild(btn);
+    if (focusSelectEl.querySelector('option[value="earth"]')) {
+      focusSelectEl.value = "earth";
+    } else if (focusSelectEl.options.length > 0) {
+      focusSelectEl.selectedIndex = 0;
     }
   }
 
@@ -541,6 +551,11 @@ export function createSimulationFormController(config) {
     modelSelectEl.onchange = onModelChange;
     stateTypeEl.onchange = toggleStateType;
     centralBodyEl.onchange = onCentralBodyChange;
+    focusSelectEl.onchange = () => {
+      if (focusSelectEl.value) {
+        focusOnBody(focusSelectEl.value);
+      }
+    };
     runBtnEl.onclick = () => {
       void runSim();
     };
