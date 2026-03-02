@@ -86,7 +86,13 @@ class EphemerisRequest(BaseModel):
 
 
 class ReframeRequest(BaseModel):
-    frame_type: Literal["sun_inertial", "body_inertial", "body_rotating"] = "sun_inertial"
+    frame_type: Literal[
+        "sun_inertial",
+        "body_inertial",
+        "body_orbital_rotating",
+        "body_fixed_rotating",
+        "body_rotating",  # backward-compatible alias -> body_orbital_rotating
+    ] = "sun_inertial"
     reference_body: str = "sun"
 
 
