@@ -35,6 +35,7 @@ export function setupPlayback(times, deps) {
     root = typeof document !== "undefined" ? document : null,
     setAnimationTime,
     setScrubberCallback,
+    onTimeUpdate = null,
   } = deps || {};
 
   if (!root) throw new Error("setupPlayback requires a root document");
@@ -65,12 +66,18 @@ export function setupPlayback(times, deps) {
     const t = times[idx];
     updateReadouts(idx, t);
     setAnimationTime(t);
+    if (typeof onTimeUpdate === "function") {
+      onTimeUpdate(t);
+    }
   };
 
   setScrubberCallback((t) => {
     const bestIdx = findNearestTimeIndex(times, t);
     scrubberEl.value = bestIdx;
     updateReadouts(bestIdx, t);
+    if (typeof onTimeUpdate === "function") {
+      onTimeUpdate(t);
+    }
   });
 }
 

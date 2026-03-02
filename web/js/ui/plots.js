@@ -9,6 +9,14 @@ const DEFAULT_PLOT_LAYOUT = {
 
 const DEFAULT_PLOT_CONFIG = { responsive: true, displayModeBar: false };
 const DEFAULT_BASE_STATE_NAMES = ["x", "y", "z", "vx", "vy", "vz"];
+const GROUND_TRACK_TEXTURES = {
+  sun: "textures/sun.jpg",
+  mercury: "textures/mercury.jpg",
+  venus: "textures/venus.jpg",
+  earth: "textures/earth.jpg",
+  moon: "textures/moon.jpg",
+  mars: "textures/mars.jpg",
+};
 
 function getRequiredElement(root, id) {
   const el = root.getElementById(id);
@@ -31,6 +39,88 @@ function parseAxisIndex(value, fallback, dim) {
   return Math.max(0, Math.min(dim - 1, idx));
 }
 
+function findNearestTimeIndex(times, t) {
+  if (!times || times.length === 0) return 0;
+  const lastIdx = times.length - 1;
+  if (t <= times[0]) return 0;
+  if (t >= times[lastIdx]) return lastIdx;
+
+  let lo = 0;
+  let hi = lastIdx;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] <= t) lo = mid;
+    else hi = mid;
+  }
+  return Math.abs(times[lo] - t) <= Math.abs(times[hi] - t) ? lo : hi;
+}
+
+function clampAngleDeg(angle) {
+  if (!Number.isFinite(angle)) return 0;
+  let wrapped = angle;
+  while (wrapped > 180) wrapped -= 360;
+  while (wrapped < -180) wrapped += 360;
+  return wrapped;
+}
+
+function buildGroundTrack(states) {
+  const markerLon = [];
+  const markerLat = [];
+  const lineLon = [];
+  const lineLat = [];
+
+  if (!Array.isArray(states) || states.length === 0) {
+    return { markerLon, markerLat, lineLon, lineLat };
+  }
+
+  let prevLon = null;
+  for (const row of states) {
+    if (!Array.isArray(row) || row.length < 3) continue;
+    const x = row[0];
+    const y = row[1];
+    const z = row[2];
+    const rho = Math.hypot(x, y);
+    const lon = clampAngleDeg((Math.atan2(y, x) * 180) / Math.PI);
+    const lat = (Math.atan2(z, rho) * 180) / Math.PI;
+
+    markerLon.push(lon);
+    markerLat.push(lat);
+
+    if (prevLon != null && Math.abs(lon - prevLon) > 180) {
+      lineLon.push(null);
+      lineLat.push(null);
+    }
+    lineLon.push(lon);
+    lineLat.push(lat);
+    prevLon = lon;
+  }
+
+  return { markerLon, markerLat, lineLon, lineLat };
+}
+
+function getGroundTrackBackdropImage(referenceBody) {
+  const key = typeof referenceBody === "string" ? referenceBody.toLowerCase() : "";
+  const source = GROUND_TRACK_TEXTURES[key];
+  if (!source) return [];
+
+  return [
+    {
+      source,
+      xref: "x",
+      yref: "y",
+      x: -180,
+      y: 90,
+      sizex: 360,
+      sizey: 180,
+      xanchor: "left",
+      yanchor: "top",
+      sizing: "stretch",
+      layer: "below",
+      opacity: 0.85,
+    },
+  ];
+}
+
 export function createPlotController(config) {
   const {
     root = typeof document !== "undefined" ? document : null,
@@ -49,10 +139,16 @@ export function createPlotController(config) {
 
   const timeseriesEl = getRequiredElement(root, "timeseries");
   const phaseEl = getRequiredElement(root, "phase");
+  const groundTrackEl = getRequiredElement(root, "groundtrack");
   const diagPanelEl = getRequiredElement(root, "diagPanel");
   const phaseXSelectEl = getRequiredElement(root, "phaseXSelect");
   const phaseYSelectEl = getRequiredElement(root, "phaseYSelect");
   const phaseAxisControlsEl = getRequiredElement(root, "phaseAxisControls");
+  let latestResult = null;
+  let latestFrameType = "body_inertial";
+  let latestReferenceBody = "earth";
+  let latestTrack = { times: [], markerLon: [], markerLat: [] };
+  let latestCurrentTime = null;
 
   function populatePhaseAxisSelectors(dim) {
     const labels = getStateLabels(dim, baseStateNames);
@@ -116,7 +212,11 @@ export function createPlotController(config) {
     );
   }
 
-  function renderResults(result) {
+  function renderResults(result, context = {}) {
+    latestResult = result;
+    latestFrameType = context.frameType || latestFrameType;
+    latestReferenceBody = context.referenceBody || latestReferenceBody;
+
     diagPanelEl.innerHTML = `
     <span>Accepted: <b>${result.diagnostics.accepted_steps}</b></span>
     <span>Rejected: <b>${result.diagnostics.rejected_steps}</b></span>
@@ -153,6 +253,101 @@ export function createPlotController(config) {
 
     populatePhaseAxisSelectors(dim);
     renderPhasePlot(result);
+    renderGroundTrack(result, {
+      frameType: latestFrameType,
+      referenceBody: latestReferenceBody,
+      currentTime: result.times && result.times.length > 0 ? result.times[0] : null,
+    });
+  }
+
+  function renderGroundTrack(result, context) {
+    const frameType = context?.frameType || latestFrameType;
+    const referenceBody = context?.referenceBody || latestReferenceBody;
+    const currentTime = context?.currentTime;
+    const states = result && result.states;
+    const times = Array.isArray(result?.times) ? result.times : [];
+    const { markerLon, markerLat, lineLon, lineLat } = buildGroundTrack(states);
+
+    latestTrack = { times, markerLon, markerLat };
+    const activeTime = currentTime != null ? currentTime : latestCurrentTime;
+    const idx = activeTime == null ? 0 : findNearestTimeIndex(times, activeTime);
+    const hasMarker = markerLon.length > 0 && markerLat.length > 0;
+    const markerX = hasMarker ? markerLon[Math.max(0, Math.min(idx, markerLon.length - 1))] : null;
+    const markerY = hasMarker ? markerLat[Math.max(0, Math.min(idx, markerLat.length - 1))] : null;
+    const warnFrame = frameType !== "body_rotating";
+    const refLabel = referenceBody || "body";
+    const backdropImages = getGroundTrackBackdropImage(referenceBody);
+
+    plotly.react(
+      groundTrackEl.id,
+      [
+        {
+          x: lineLon,
+          y: lineLat,
+          mode: "lines",
+          line: { color: "#44ffff", width: 1.5 },
+          hovertemplate: "Lon: %{x:.3f} deg<br>Lat: %{y:.3f} deg<extra></extra>",
+        },
+        {
+          x: markerX == null ? [] : [markerX],
+          y: markerY == null ? [] : [markerY],
+          mode: "markers",
+          marker: { color: "#ffcc66", size: 8 },
+          hovertemplate: "SC<br>Lon: %{x:.3f} deg<br>Lat: %{y:.3f} deg<extra></extra>",
+        },
+      ],
+      {
+        ...plotLayout,
+        xaxis: {
+          ...plotLayout.xaxis,
+          title: "Longitude (deg)",
+          range: [-180, 180],
+          dtick: 30,
+        },
+        yaxis: {
+          ...plotLayout.yaxis,
+          title: "Latitude (deg)",
+          range: [-90, 90],
+          dtick: 30,
+        },
+        showlegend: false,
+        images: backdropImages,
+        annotations: warnFrame
+          ? [
+              {
+                xref: "paper",
+                yref: "paper",
+                x: 0.01,
+                y: 1.08,
+                showarrow: false,
+                align: "left",
+                font: { color: "#8b8fa3", size: 10 },
+                text: `Frame is ${frameType}. Switch to Body Rotating (${refLabel}) for true ground track.`,
+              },
+            ]
+          : [],
+      },
+      plotConfig,
+    );
+  }
+
+  function updateGroundTrackMarker(t) {
+    if (!latestTrack.times || latestTrack.times.length === 0) return;
+    if (!latestTrack.markerLon || latestTrack.markerLon.length === 0) return;
+    latestCurrentTime = t;
+    const idx = findNearestTimeIndex(latestTrack.times, t);
+    const clamped = Math.max(0, Math.min(idx, latestTrack.markerLon.length - 1));
+    const lon = latestTrack.markerLon[clamped];
+    const lat = latestTrack.markerLat[clamped];
+
+    plotly.restyle(
+      groundTrackEl.id,
+      {
+        x: [[lon]],
+        y: [[lat]],
+      },
+      [1],
+    );
   }
 
   function bindPhaseAxisHandlers(getLastResult) {
@@ -185,6 +380,13 @@ export function createPlotController(config) {
         const result = getLastResult();
         if (result) {
           if (tab === "phase") renderPhasePlot(result);
+          if (tab === "groundtrack") {
+            renderGroundTrack(result, {
+              frameType: latestFrameType,
+              referenceBody: latestReferenceBody,
+              currentTime: latestCurrentTime,
+            });
+          }
           const target = root.getElementById(tab);
           if (target) plotly.Plots.resize(target);
         }
@@ -195,6 +397,8 @@ export function createPlotController(config) {
   return {
     renderResults,
     renderPhasePlot,
+    renderGroundTrack,
+    updateGroundTrackMarker,
     populatePhaseAxisSelectors,
     bindPhaseAxisHandlers,
   };

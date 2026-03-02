@@ -61,16 +61,26 @@ function setupPresetGlobal(simulationController) {
   window.setPreset = (key) => simulationController.applyPreset(key);
 }
 
-function setupPlaybackUI(times) {
+function setupPlaybackUI(times, onTimeUpdate) {
   const playbackBar = getRequiredElement("playbackBar");
   const playPauseBtn = getRequiredElement("playPauseBtn");
   playbackBar.style.display = "flex";
   playPauseBtn.textContent = "\u25B6";
   setAnimationPlaying(false);
-  setupPlayback(times, { root: document, setAnimationTime, setScrubberCallback });
+  setupPlayback(times, {
+    root: document,
+    setAnimationTime,
+    setScrubberCallback,
+    onTimeUpdate,
+  });
 }
 
 async function init() {
+  const frameSelectEl = getRequiredElement("frameSelect");
+  const frameBodyEl = getRequiredElement("frameBody");
+  let currentFrameType = frameSelectEl.value || "body_inertial";
+  let currentReferenceBody = frameBodyEl.value || "earth";
+
   const plotController = createPlotController({
     root: document,
     plotly: window.Plotly,
@@ -87,10 +97,13 @@ async function init() {
     focusOnBody,
     renderResults: (result) => {
       setLastResult(result);
-      plotController.renderResults(result);
+      plotController.renderResults(result, {
+        frameType: currentFrameType,
+        referenceBody: currentReferenceBody,
+      });
     },
     handleSimulationResult,
-    onPlaybackReady: (times) => setupPlaybackUI(times),
+    onPlaybackReady: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
     addSpacecraftFocusButton,
     bodyColors,
     bodyMuFallback,
@@ -106,6 +119,8 @@ async function init() {
     setReferenceFrame,
     bodyColors,
     onFrameApplied: async ({ frameType, referenceBody, result }) => {
+      currentFrameType = frameType;
+      currentReferenceBody = referenceBody;
       if (!result || !result.trajectory_states || !result.trajectory_times) return;
       const prior = getLastResult();
       if (!prior) return;
@@ -115,7 +130,10 @@ async function init() {
         times: result.trajectory_times,
       };
       setLastResult(merged);
-      plotController.renderResults(merged);
+      plotController.renderResults(merged, {
+        frameType: currentFrameType,
+        referenceBody: currentReferenceBody,
+      });
     },
   });
 

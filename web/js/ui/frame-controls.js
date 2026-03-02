@@ -53,6 +53,11 @@ export function createFrameControlsController(config) {
     return Object.keys(bodyColors);
   }
 
+  function firstNonSunReference() {
+    const names = getFrameBodyNames();
+    return names.find((name) => name.toLowerCase() !== "sun") || names[0] || "sun";
+  }
+
   function populateFrameBodySelect() {
     frameBodyEl.innerHTML = "";
     for (const name of getFrameBodyNames()) {
@@ -63,6 +68,8 @@ export function createFrameControlsController(config) {
     }
     if (frameBodyEl.querySelector('option[value="earth"]')) {
       frameBodyEl.value = "earth";
+    } else if (frameBodyEl.querySelector('option[value="sun"]')) {
+      frameBodyEl.value = firstNonSunReference();
     }
   }
 
@@ -80,7 +87,11 @@ export function createFrameControlsController(config) {
       }
       return;
     }
-    const referenceBody = frameBodyEl.value;
+    let referenceBody = frameBodyEl.value;
+    if (referenceBody.toLowerCase() === "sun") {
+      referenceBody = firstNonSunReference();
+      frameBodyEl.value = referenceBody;
+    }
     const result = await setReferenceFrame(frameType, referenceBody);
     if (typeof onFrameApplied === "function") {
       await onFrameApplied({
@@ -93,7 +104,11 @@ export function createFrameControlsController(config) {
 
   async function handleFrameBodyChange() {
     const frameType = frameSelectEl.value;
-    const referenceBody = frameBodyEl.value;
+    let referenceBody = frameBodyEl.value;
+    if (frameType !== "sun_inertial" && referenceBody.toLowerCase() === "sun") {
+      referenceBody = firstNonSunReference();
+      frameBodyEl.value = referenceBody;
+    }
     const result = await setReferenceFrame(frameType, referenceBody);
     if (typeof onFrameApplied === "function") {
       await onFrameApplied({
