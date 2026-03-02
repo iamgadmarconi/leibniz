@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
 from leibniz.dynamics import (
+    is_cr3bp_builtin,
     list_models as list_dynamics_models,
     simulate_request,
     validate_equations as validate_dynamics_equations,
@@ -20,6 +21,7 @@ from .schemas import (
     Diagnostics,
     EphemerisRequest,
     ModelSchema,
+    NBodyDynamics,
     ReframeRequest,
     SimulationRequest,
     SimulationResponse,
@@ -47,12 +49,16 @@ def _cache_result(
     body_ephemeris: dict[str, list[list[float]]],
     trajectory_states: list[list[float]] | None = None,
     trajectory_times: list[float] | None = None,
+    sample_times_et: list[float] | None = None,
+    trajectory_times_et: list[float] | None = None,
 ) -> None:
     global _last_result
     _last_result = {
         "body_ephemeris": body_ephemeris,
         "trajectory_states": trajectory_states,
         "trajectory_times": trajectory_times,
+        "sample_times_et": sample_times_et,
+        "trajectory_times_et": trajectory_times_et,
     }
 
 
@@ -74,7 +80,22 @@ def simulate(req: SimulationRequest):
     wall_ms = (time.perf_counter() - t0) * 1000.0
 
     if sim.body_ephemeris is not None:
-        _cache_result(sim.body_ephemeris, sim.states, sim.times)
+        epoch_et = None
+        if not is_cr3bp_builtin(req):
+            if isinstance(req.dynamics, NBodyDynamics):
+                epoch_et = epoch_to_et(req.dynamics.epoch)
+            elif req.epoch:
+                epoch_et = epoch_to_et(req.epoch)
+        sample_times_et = (
+            [epoch_et + t for t in sim.times] if epoch_et is not None else None
+        )
+        _cache_result(
+            sim.body_ephemeris,
+            sim.states,
+            sim.times,
+            sample_times_et=sample_times_et,
+            trajectory_times_et=sample_times_et,
+        )
 
     return SimulationResponse(
         times=sim.times,
@@ -116,7 +137,10 @@ def get_ephemeris(req: EphemerisRequest):
         name: data["positions"]
         for name, data in raw["bodies"].items()
     }
-    _cache_result(body_ephem)
+    _cache_result(
+        body_ephem,
+        sample_times_et=list(raw.get("sample_times", [])),
+    )
 
     return raw
 
@@ -132,6 +156,8 @@ def reframe(req: ReframeRequest):
             _last_result["trajectory_states"],
             req.frame_type,
             req.reference_body,
+            sample_times_et=_last_result.get("sample_times_et"),
+            trajectory_times_et=_last_result.get("trajectory_times_et"),
         )
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc

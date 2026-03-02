@@ -122,6 +122,15 @@ header span { color: var(--muted); font-size: 13px; }
   border-radius: 4px;
   font-size: 11px;
 }
+.frame-help {
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: 11px;
+  opacity: 0.9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .playback-bar {
   padding: 8px 16px;
   background: var(--surface);
@@ -458,11 +467,13 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
   <div class="frame-bar" id="frameBar">
     <label style="font-size:11px; color:#8b8fa3; margin-right:6px;">Frame:</label>
     <select id="frameSelect">
-      <option value="sun_inertial">Sun Inertial</option>
+      <option value="sun_inertial">Sun Inertial (Heliocentric)</option>
       <option value="body_inertial" selected>Body Inertial</option>
-      <option value="body_rotating">Body Rotating</option>
+      <option value="body_orbital_rotating">Orbital Rotating (Sun-locked)</option>
+      <option value="body_fixed_rotating">Body-Fixed Rotating (Surface-locked)</option>
     </select>
     <select id="frameBody" style="display:none;"></select>
+    <span class="frame-help" id="frameHelp"></span>
   </div>
 
   <div class="playback-bar" id="playbackBar" style="display:none;">

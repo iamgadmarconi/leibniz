@@ -1,5 +1,36 @@
 import { bodyColors as DEFAULT_BODY_COLORS } from "../app/constants.js";
 
+const FRAME_DEFINITIONS = {
+  sun_inertial: {
+    apiKey: "sun_inertial",
+    requiresReferenceBody: false,
+    description: "Heliocentric inertial frame (axes fixed).",
+    groundTrackMode: "inertial",
+  },
+  body_inertial: {
+    apiKey: "body_inertial",
+    requiresReferenceBody: true,
+    description: "Body-centered inertial frame (origin at selected body, axes fixed).",
+    groundTrackMode: "inertial",
+  },
+  body_orbital_rotating: {
+    apiKey: "body_orbital_rotating",
+    requiresReferenceBody: true,
+    description: "Body-centered orbital rotating frame (Sun-locked).",
+    groundTrackMode: "orbital_rotating",
+  },
+  body_fixed_rotating: {
+    apiKey: "body_fixed_rotating",
+    requiresReferenceBody: true,
+    description: "Body-centered fixed rotating frame (surface-locked).",
+    groundTrackMode: "body_fixed",
+  },
+};
+
+const FRAME_ALIASES = {
+  body_rotating: "body_orbital_rotating",
+};
+
 function toTitleCase(name) {
   if (!name) return "";
   return name.charAt(0).toUpperCase() + name.slice(1);
@@ -34,6 +65,7 @@ export function createFrameControlsController(config) {
 
   const frameSelectEl = getRequiredElement(root, "frameSelect");
   const frameBodyEl = getRequiredElement(root, "frameBody");
+  const frameHelpEl = getRequiredElement(root, "frameHelp");
   let bodyCatalog = Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [];
 
   function setBodyCatalog(nextBodyCatalog) {
@@ -58,6 +90,16 @@ export function createFrameControlsController(config) {
     return names.find((name) => name.toLowerCase() !== "sun") || names[0] || "sun";
   }
 
+  function resolveFrameDefinition(rawFrameType) {
+    const normalized = FRAME_ALIASES[rawFrameType] || rawFrameType;
+    return FRAME_DEFINITIONS[normalized] || FRAME_DEFINITIONS.sun_inertial;
+  }
+
+  function setFrameHelpText(text) {
+    frameHelpEl.textContent = text || "";
+    frameHelpEl.title = text || "";
+  }
+
   function populateFrameBodySelect() {
     frameBodyEl.innerHTML = "";
     for (const name of getFrameBodyNames()) {
@@ -73,47 +115,53 @@ export function createFrameControlsController(config) {
     }
   }
 
+  function applyFrameUiState(frameDef) {
+    frameBodyEl.style.display = frameDef.requiresReferenceBody ? "" : "none";
+    setFrameHelpText(frameDef.description);
+  }
+
+  function normalizeReferenceForFrame(frameDef, rawReferenceBody) {
+    if (!frameDef.requiresReferenceBody) return { referenceBody: "sun", adjusted: false };
+    let referenceBody = rawReferenceBody || frameBodyEl.value || "sun";
+    if (referenceBody.toLowerCase() !== "sun") {
+      return { referenceBody, adjusted: false };
+    }
+    referenceBody = firstNonSunReference();
+    frameBodyEl.value = referenceBody;
+    return { referenceBody, adjusted: true };
+  }
+
   async function handleFrameSelectChange() {
-    const frameType = frameSelectEl.value;
-    frameBodyEl.style.display = frameType === "sun_inertial" ? "none" : "";
-    if (frameType === "sun_inertial") {
-      const result = await setReferenceFrame("sun_inertial", "sun");
-      if (typeof onFrameApplied === "function") {
-        await onFrameApplied({
-          frameType: "sun_inertial",
-          referenceBody: "sun",
-          result,
-        });
-      }
-      return;
+    const frameDef = resolveFrameDefinition(frameSelectEl.value);
+    applyFrameUiState(frameDef);
+    const { referenceBody, adjusted } = normalizeReferenceForFrame(frameDef, frameBodyEl.value);
+    if (adjusted) {
+      setFrameHelpText(`${frameDef.description} Reference adjusted to ${toTitleCase(referenceBody)}.`);
     }
-    let referenceBody = frameBodyEl.value;
-    if (referenceBody.toLowerCase() === "sun") {
-      referenceBody = firstNonSunReference();
-      frameBodyEl.value = referenceBody;
-    }
-    const result = await setReferenceFrame(frameType, referenceBody);
+    const result = await setReferenceFrame(frameDef.apiKey, referenceBody);
     if (typeof onFrameApplied === "function") {
       await onFrameApplied({
-        frameType,
+        frameType: frameDef.apiKey,
         referenceBody,
+        frameMeta: frameDef,
         result,
       });
     }
   }
 
   async function handleFrameBodyChange() {
-    const frameType = frameSelectEl.value;
-    let referenceBody = frameBodyEl.value;
-    if (frameType !== "sun_inertial" && referenceBody.toLowerCase() === "sun") {
-      referenceBody = firstNonSunReference();
-      frameBodyEl.value = referenceBody;
+    const frameDef = resolveFrameDefinition(frameSelectEl.value);
+    applyFrameUiState(frameDef);
+    const { referenceBody, adjusted } = normalizeReferenceForFrame(frameDef, frameBodyEl.value);
+    if (adjusted) {
+      setFrameHelpText(`${frameDef.description} Reference adjusted to ${toTitleCase(referenceBody)}.`);
     }
-    const result = await setReferenceFrame(frameType, referenceBody);
+    const result = await setReferenceFrame(frameDef.apiKey, referenceBody);
     if (typeof onFrameApplied === "function") {
       await onFrameApplied({
-        frameType,
+        frameType: frameDef.apiKey,
         referenceBody,
+        frameMeta: frameDef,
         result,
       });
     }
@@ -128,6 +176,8 @@ export function createFrameControlsController(config) {
     };
   }
 
+  applyFrameUiState(resolveFrameDefinition(frameSelectEl.value));
+
   return {
     setBodyCatalog,
     getBodyCatalog,
@@ -135,6 +185,8 @@ export function createFrameControlsController(config) {
     handleFrameSelectChange,
     handleFrameBodyChange,
     bindEvents,
+    resolveFrameDefinition,
+    FRAME_DEFINITIONS,
   };
 }
 

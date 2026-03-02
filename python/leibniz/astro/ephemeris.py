@@ -52,6 +52,19 @@ def get_body_state(body_name: str, epoch_et: float) -> list[float]:
     return [float(v) for v in state]
 
 
+def body_fixed_frame_name(body_name: str) -> str:
+    """Return canonical SPICE body-fixed frame name (e.g. IAU_EARTH)."""
+    return f"IAU_{body_name.upper()}"
+
+
+def validate_body_fixed_frame(body_name: str) -> str:
+    """Return body-fixed frame name if known to loaded kernels, else raise."""
+    frame_name = body_fixed_frame_name(body_name)
+    if spiceypy.namfrm(frame_name) == 0:
+        raise ValueError(f"body-fixed frame '{frame_name}' is unavailable in loaded kernels")
+    return frame_name
+
+
 def get_body_positions(
     body_names: list[str],
     epoch_et: float,
@@ -91,5 +104,7 @@ __all__ = [
     "load_kernels",
     "epoch_to_et",
     "get_body_state",
+    "body_fixed_frame_name",
+    "validate_body_fixed_frame",
     "get_body_positions",
 ]

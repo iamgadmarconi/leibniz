@@ -18,6 +18,19 @@ const GROUND_TRACK_TEXTURES = {
   mars: "textures/mars.jpg",
 };
 
+function normalizeFrameType(frameType) {
+  if (!frameType) return "body_inertial";
+  if (frameType === "body_rotating") return "body_orbital_rotating";
+  return frameType;
+}
+
+function getGroundTrackFrameMode(frameType) {
+  const normalized = normalizeFrameType(frameType);
+  if (normalized === "body_fixed_rotating") return "body_fixed";
+  if (normalized === "body_orbital_rotating") return "orbital_rotating";
+  return "inertial";
+}
+
 function getRequiredElement(root, id) {
   const el = root.getElementById(id);
   if (!el) throw new Error(`Missing required element #${id}`);
@@ -274,9 +287,35 @@ export function createPlotController(config) {
     const hasMarker = markerLon.length > 0 && markerLat.length > 0;
     const markerX = hasMarker ? markerLon[Math.max(0, Math.min(idx, markerLon.length - 1))] : null;
     const markerY = hasMarker ? markerLat[Math.max(0, Math.min(idx, markerLat.length - 1))] : null;
-    const warnFrame = frameType !== "body_rotating";
+    const frameMode = getGroundTrackFrameMode(frameType);
     const refLabel = referenceBody || "body";
-    const backdropImages = getGroundTrackBackdropImage(referenceBody);
+    const backdropImages = frameMode === "body_fixed"
+      ? getGroundTrackBackdropImage(referenceBody)
+      : [];
+    const annotations = [];
+    if (frameMode === "inertial") {
+      annotations.push({
+        xref: "paper",
+        yref: "paper",
+        x: 0.01,
+        y: 1.08,
+        showarrow: false,
+        align: "left",
+        font: { color: "#8b8fa3", size: 10 },
+        text: `Inertial frame selected. Switch to Body-Fixed Rotating (${refLabel}) for true ground track.`,
+      });
+    } else if (frameMode === "orbital_rotating") {
+      annotations.push({
+        xref: "paper",
+        yref: "paper",
+        x: 0.01,
+        y: 1.08,
+        showarrow: false,
+        align: "left",
+        font: { color: "#8b8fa3", size: 10 },
+        text: `Orbital rotating frame (Sun-locked). Use Body-Fixed Rotating (${refLabel}) for surface-fixed track.`,
+      });
+    }
 
     plotly.react(
       groundTrackEl.id,
@@ -312,20 +351,7 @@ export function createPlotController(config) {
         },
         showlegend: false,
         images: backdropImages,
-        annotations: warnFrame
-          ? [
-              {
-                xref: "paper",
-                yref: "paper",
-                x: 0.01,
-                y: 1.08,
-                showarrow: false,
-                align: "left",
-                font: { color: "#8b8fa3", size: 10 },
-                text: `Frame is ${frameType}. Switch to Body Rotating (${refLabel}) for true ground track.`,
-              },
-            ]
-          : [],
+        annotations,
       },
       plotConfig,
     );

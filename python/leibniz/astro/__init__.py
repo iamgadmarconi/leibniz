@@ -9,10 +9,12 @@ from .catalog import (
 from .ephemeris import (
     KERNELS_DIR,
     KERNEL_FILES,
+    body_fixed_frame_name,
     epoch_to_et,
     get_body_positions,
     get_body_state,
     load_kernels,
+    validate_body_fixed_frame,
 )
 
 __all__ = [
@@ -23,6 +25,8 @@ __all__ = [
     "KERNELS_DIR",
     "KERNEL_FILES",
     "load_kernels",
+    "body_fixed_frame_name",
+    "validate_body_fixed_frame",
     "epoch_to_et",
     "get_body_state",
     "get_body_positions",
