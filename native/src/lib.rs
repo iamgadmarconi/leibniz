@@ -1,0 +1,885 @@
+mod coefficients;
+mod dynamics;
+mod frames;
+mod integrators;
+mod jit;
+mod polynomial;
+mod utils;
+
+use std::collections::HashMap;
+
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1};
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyDict, PyList, PyModule};
+
+use dynamics::DynamicsModel;
+
+type PyIntegrateReturn<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray2<f64>>,
+    usize,
+    usize,
+    bool,
+    Option<f64>,
+    Option<Bound<'py, PyArray1<f64>>>,
+);
+
+fn validate_direction(direction: i32) -> PyResult<()> {
+    if !(-1..=1).contains(&direction) {
+        return Err(PyValueError::new_err("direction must be -1, 0, or 1"));
+    }
+    Ok(())
+}
+
+fn validate_event_tolerances(xtol: f64, gtol: f64) -> PyResult<()> {
+    if !xtol.is_finite() || xtol <= 0.0 {
+        return Err(PyValueError::new_err("xtol must be finite and > 0"));
+    }
+    if !gtol.is_finite() || gtol <= 0.0 {
+        return Err(PyValueError::new_err("gtol must be finite and > 0"));
+    }
+    Ok(())
+}
+
+fn validate_tol(rtol: f64, atol: f64) -> PyResult<()> {
+    if !rtol.is_finite() || rtol <= 0.0 {
+        return Err(PyValueError::new_err("rtol must be finite and > 0"));
+    }
+    if !atol.is_finite() || atol <= 0.0 {
+        return Err(PyValueError::new_err("atol must be finite and > 0"));
+    }
+    Ok(())
+}
+
+fn validate_steps(max_step: f64, min_step: f64, max_steps: usize) -> PyResult<()> {
+    if !max_step.is_finite() && !max_step.is_infinite() {
+        return Err(PyValueError::new_err("max_step must be finite or +inf"));
+    }
+    if max_step <= 0.0 {
+        return Err(PyValueError::new_err("max_step must be > 0"));
+    }
+    if !min_step.is_finite() || min_step <= 0.0 {
+        return Err(PyValueError::new_err("min_step must be finite and > 0"));
+    }
+    if max_step < min_step {
+        return Err(PyValueError::new_err("max_step must be >= min_step"));
+    }
+    if max_steps == 0 {
+        return Err(PyValueError::new_err("max_steps must be > 0"));
+    }
+    Ok(())
+}
+
+fn validate_callable(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<()> {
+    if !obj.is_callable() {
+        return Err(PyTypeError::new_err(format!("{name} must be callable")));
+    }
+    Ok(())
+}
+
+fn read_vec1(name: &str, arr: PyReadonlyArray1<'_, f64>, require_non_empty: bool) -> PyResult<Vec<f64>> {
+    let vec: Vec<f64> = arr.as_array().iter().copied().collect();
+    if require_non_empty && vec.is_empty() {
+        return Err(PyValueError::new_err(format!("{name} must be non-empty")));
+    }
+    if vec.iter().any(|v| !v.is_finite()) {
+        return Err(PyValueError::new_err(format!("{name} must contain only finite values")));
+    }
+    Ok(vec)
+}
+
+fn validate_time_array(t: &[f64], name: &str) -> PyResult<()> {
+    if t.len() < 2 {
+        return Err(PyValueError::new_err(format!("{name} must have at least two entries")));
+    }
+    for w in t.windows(2) {
+        if w[1] <= w[0] {
+            return Err(PyValueError::new_err(format!(
+                "{name} must be strictly increasing (forward integration only)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn call_rhs(py: Python<'_>, rhs: &Bound<'_, PyAny>, t: f64, y: &[f64], dim: usize) -> PyResult<Vec<f64>> {
+    let y_arr = PyArray1::from_vec(py, y.to_vec());
+    let out = rhs.call1((t, y_arr))?;
+    let values: Vec<f64> = out.extract()?;
+    if values.len() != dim {
+        return Err(PyValueError::new_err(format!(
+            "rhs output length mismatch: expected {dim}, got {}",
+            values.len()
+        )));
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(PyValueError::new_err("rhs output must contain only finite values"));
+    }
+    Ok(values)
+}
+
+fn call_event(py: Python<'_>, event_fn: &Bound<'_, PyAny>, t: f64, y: &[f64]) -> PyResult<f64> {
+    let y_arr = PyArray1::from_vec(py, y.to_vec());
+    let value: f64 = event_fn.call1((t, y_arr))?.extract()?;
+    if !value.is_finite() {
+        return Err(PyValueError::new_err("event_fn must return a finite scalar"));
+    }
+    Ok(value)
+}
+
+fn pack_result<'py>(
+    py: Python<'py>,
+    result: integrators::IntegrationResult,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    let times_obj = PyArray1::from_vec(py, result.times);
+    let states_obj = PyArray2::from_vec2(py, &result.states)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let derivs_obj = PyArray2::from_vec2(py, &result.derivatives)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let event_state_obj = result.event_state.map(|v| PyArray1::from_vec(py, v));
+    Ok((
+        times_obj,
+        states_obj,
+        derivs_obj,
+        result.accepted_steps,
+        result.rejected_steps,
+        result.event_hit,
+        result.event_time,
+        event_state_obj,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (rhs, y0, t_vals, order=4, event_fn=None, direction=0, terminal=true, xtol=1e-12, gtol=1e-12))]
+fn integrate_fixed<'py>(
+    py: Python<'py>,
+    rhs: &Bound<'py, PyAny>,
+    y0: PyReadonlyArray1<'py, f64>,
+    t_vals: PyReadonlyArray1<'py, f64>,
+    order: u8,
+    event_fn: Option<&Bound<'py, PyAny>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    validate_callable("rhs", rhs)?;
+    validate_direction(direction)?;
+    validate_event_tolerances(xtol, gtol)?;
+    if !matches!(order, 4 | 6 | 8) {
+        return Err(PyValueError::new_err("order must be 4, 6, or 8"));
+    }
+
+    let y0_vec = read_vec1("y0", y0, true)?;
+    let t_vec = read_vec1("t_vals", t_vals, true)?;
+    validate_time_array(&t_vec, "t_vals")?;
+
+    let dim = y0_vec.len();
+    let mut rhs_cb = |t: f64, y: &[f64]| call_rhs(py, rhs, t, y, dim);
+
+    let result = if let Some(ev) = event_fn {
+        validate_callable("event_fn", ev)?;
+        let mut event_cb = |t: f64, y: &[f64]| call_event(py, ev, t, y);
+        let event_obj: &mut integrators::EventCallback<'_> = &mut event_cb;
+        integrators::fixed::integrate_fixed(
+            &mut rhs_cb,
+            &y0_vec,
+            &t_vec,
+            order,
+            Some(event_obj),
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        )?
+    } else {
+        integrators::fixed::integrate_fixed(
+            &mut rhs_cb,
+            &y0_vec,
+            &t_vec,
+            order,
+            None,
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        )?
+    };
+
+    pack_result(py, result)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    rhs,
+    y0,
+    t_eval,
+    rtol=1e-9,
+    atol=1e-9,
+    max_step=1e300,
+    min_step=1e-12,
+    max_steps=1_000_000,
+    event_fn=None,
+    direction=0,
+    terminal=true,
+    xtol=1e-12,
+    gtol=1e-12
+))]
+fn integrate_rk45<'py>(
+    py: Python<'py>,
+    rhs: &Bound<'py, PyAny>,
+    y0: PyReadonlyArray1<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+    event_fn: Option<&Bound<'py, PyAny>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    validate_callable("rhs", rhs)?;
+    validate_direction(direction)?;
+    validate_event_tolerances(xtol, gtol)?;
+    validate_tol(rtol, atol)?;
+    validate_steps(max_step, min_step, max_steps)?;
+
+    let y0_vec = read_vec1("y0", y0, true)?;
+    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    validate_time_array(&t_vec, "t_eval")?;
+
+    let dim = y0_vec.len();
+    let mut rhs_cb = |t: f64, y: &[f64]| call_rhs(py, rhs, t, y, dim);
+
+    let result = if let Some(ev) = event_fn {
+        validate_callable("event_fn", ev)?;
+        let mut event_cb = |t: f64, y: &[f64]| call_event(py, ev, t, y);
+        let event_obj: &mut integrators::EventCallback<'_> = &mut event_cb;
+        integrators::rk45::integrate_rk45(
+            &mut rhs_cb,
+            &y0_vec,
+            &t_vec,
+            rtol,
+            atol,
+            max_step,
+            min_step,
+            max_steps,
+            Some(event_obj),
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        )?
+    } else {
+        integrators::rk45::integrate_rk45(
+            &mut rhs_cb,
+            &y0_vec,
+            &t_vec,
+            rtol,
+            atol,
+            max_step,
+            min_step,
+            max_steps,
+            None,
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        )?
+    };
+
+    pack_result(py, result)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    rhs,
+    y0,
+    t_eval,
+    rtol=1e-9,
+    atol=1e-9,
+    max_step=1e300,
+    min_step=1e-12,
+    max_steps=1_000_000,
+    event_fn=None,
+    direction=0,
+    terminal=true,
+    xtol=1e-12,
+    gtol=1e-12
+))]
+fn integrate_dop853<'py>(
+    py: Python<'py>,
+    rhs: &Bound<'py, PyAny>,
+    y0: PyReadonlyArray1<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+    event_fn: Option<&Bound<'py, PyAny>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    validate_callable("rhs", rhs)?;
+    validate_direction(direction)?;
+    validate_event_tolerances(xtol, gtol)?;
+    validate_tol(rtol, atol)?;
+    validate_steps(max_step, min_step, max_steps)?;
+
+    let y0_vec = read_vec1("y0", y0, true)?;
+    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    validate_time_array(&t_vec, "t_eval")?;
+
+    let dim = y0_vec.len();
+    let mut rhs_cb = |t: f64, y: &[f64]| call_rhs(py, rhs, t, y, dim);
+
+    let result = if let Some(ev) = event_fn {
+        validate_callable("event_fn", ev)?;
+        let mut event_cb = |t: f64, y: &[f64]| call_event(py, ev, t, y);
+        let event_obj: &mut integrators::EventCallback<'_> = &mut event_cb;
+        integrators::dop853::integrate_dop853(
+            &mut rhs_cb,
+            &y0_vec,
+            &t_vec,
+            rtol,
+            atol,
+            max_step,
+            min_step,
+            max_steps,
+            Some(event_obj),
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        )?
+    } else {
+        integrators::dop853::integrate_dop853(
+            &mut rhs_cb,
+            &y0_vec,
+            &t_vec,
+            rtol,
+            atol,
+            max_step,
+            min_step,
+            max_steps,
+            None,
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        )?
+    };
+
+    pack_result(py, result)
+}
+
+/// Extract `jac_h` from a Python `list[list[numpy.ndarray]]`.
+///
+/// The Python arrays may be complex128 (from Numba typed lists); we take the
+/// real part of every element since the symplectic integrator operates in R.
+fn extract_jac_h(obj: &Bound<'_, PyList>) -> PyResult<Vec<Vec<Vec<f64>>>> {
+    let n_vars = obj.len();
+    let mut jac_h = Vec::with_capacity(n_vars);
+    for var_idx in 0..n_vars {
+        let inner_obj = obj.get_item(var_idx)?;
+        let inner_list: Bound<'_, PyList> = inner_obj.extract()?;
+        let n_degrees = inner_list.len();
+        let mut degrees = Vec::with_capacity(n_degrees);
+        for d in 0..n_degrees {
+            let arr_any = inner_list.get_item(d)?;
+            // Try f64 first, then fall back to complex128 (take real part).
+            // Use Python .real attribute as the most robust approach.
+            let real_arr = if arr_any.getattr("dtype")?.str()?.to_string().contains("complex") {
+                arr_any.getattr("real")?
+            } else {
+                arr_any.clone()
+            };
+            let values: Vec<f64> = real_arr.extract()?;
+            degrees.push(values);
+        }
+        jac_h.push(degrees);
+    }
+    Ok(jac_h)
+}
+
+/// Extract `clmo_h` from a Python `list[numpy.ndarray]` of uint32 arrays.
+fn extract_clmo_h(obj: &Bound<'_, PyList>) -> PyResult<Vec<Vec<u32>>> {
+    let n_degrees = obj.len();
+    let mut clmo = Vec::with_capacity(n_degrees);
+    for d in 0..n_degrees {
+        let arr_any = obj.get_item(d)?;
+        let values: Vec<u32> = arr_any.extract()?;
+        clmo.push(values);
+    }
+    Ok(clmo)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    jac_h,
+    clmo_h,
+    y0,
+    t_vals,
+    order,
+    c_omega_heuristic,
+    event_fn = None,
+    direction = 0,
+    terminal = true,
+    xtol = 1e-12,
+    gtol = 1e-12,
+))]
+fn integrate_symplectic<'py>(
+    py: Python<'py>,
+    jac_h: &Bound<'py, PyList>,
+    clmo_h: &Bound<'py, PyList>,
+    y0: PyReadonlyArray1<'py, f64>,
+    t_vals: PyReadonlyArray1<'py, f64>,
+    order: usize,
+    c_omega_heuristic: f64,
+    event_fn: Option<&Bound<'py, PyAny>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    validate_direction(direction)?;
+    validate_event_tolerances(xtol, gtol)?;
+
+    if order < 2 || order % 2 != 0 {
+        return Err(PyValueError::new_err(
+            "Symplectic integrator order must be even and >= 2",
+        ));
+    }
+    if !c_omega_heuristic.is_finite() || c_omega_heuristic <= 0.0 {
+        return Err(PyValueError::new_err(
+            "c_omega_heuristic must be finite and > 0",
+        ));
+    }
+
+    let y0_vec = read_vec1("y0", y0, true)?;
+    let t_vec = read_vec1("t_vals", t_vals, true)?;
+
+    if t_vec.len() < 2 {
+        return Err(PyValueError::new_err("t_vals must have at least two entries"));
+    }
+    if y0_vec.len() != 6 {
+        return Err(PyValueError::new_err(
+            "y0 must have exactly 6 elements (2 * 3 DOF)",
+        ));
+    }
+
+    let jac_data = extract_jac_h(jac_h)?;
+    let clmo_data = extract_clmo_h(clmo_h)?;
+
+    if jac_data.len() != 6 {
+        return Err(PyValueError::new_err(
+            "jac_h must contain exactly 6 variable entries",
+        ));
+    }
+
+    let poly_sys = polynomial::PolynomialSystem {
+        jac_h: jac_data,
+        clmo: clmo_data,
+    };
+
+    let result = if let Some(ev) = event_fn {
+        validate_callable("event_fn", ev)?;
+        let mut event_cb = |t: f64, y: &[f64]| call_event(py, ev, t, y);
+        let event_obj: &mut integrators::EventCallback<'_> = &mut event_cb;
+        integrators::symplectic::integrate_symplectic_until_event(
+            &y0_vec,
+            &t_vec,
+            &poly_sys,
+            order,
+            c_omega_heuristic,
+            event_obj,
+            direction,
+            xtol,
+            gtol,
+            terminal,
+        )?
+    } else {
+        integrators::symplectic::integrate_symplectic(
+            &y0_vec,
+            &t_vec,
+            &poly_sys,
+            order,
+            c_omega_heuristic,
+        )
+    };
+
+    pack_result(py, result)
+}
+
+fn extract_params(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, f64>> {
+    let mut map = HashMap::new();
+    for (key, value) in dict.iter() {
+        let k: String = key.extract()?;
+        let v: f64 = value.extract()?;
+        map.insert(k, v);
+    }
+    Ok(map)
+}
+
+fn make_native_rhs(
+    model: Box<dyn dynamics::DynamicsModel>,
+) -> impl FnMut(f64, &[f64]) -> PyResult<Vec<f64>> {
+    let dim = model.dim();
+    move |t: f64, y: &[f64]| -> PyResult<Vec<f64>> {
+        let mut dy = vec![0.0; dim];
+        model.rhs(t, y, &mut dy);
+        Ok(dy)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    model_id,
+    params,
+    y0,
+    t_eval,
+    method = "dop853",
+    rtol = 1e-9,
+    atol = 1e-9,
+    max_step = 1e300,
+    min_step = 1e-12,
+    max_steps = 1_000_000,
+    order = 4,
+))]
+fn integrate_native<'py>(
+    py: Python<'py>,
+    model_id: &str,
+    params: &Bound<'py, PyDict>,
+    y0: PyReadonlyArray1<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+    method: &str,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+    order: u8,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    let params_map = extract_params(params)?;
+    let model = dynamics::create_model(model_id, &params_map)
+        .map_err(PyValueError::new_err)?;
+    let dim = model.dim();
+
+    let y0_vec = read_vec1("y0", y0, true)?;
+    if y0_vec.len() != dim {
+        return Err(PyValueError::new_err(format!(
+            "y0 length ({}) does not match model dimension ({dim})",
+            y0_vec.len()
+        )));
+    }
+    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    validate_time_array(&t_vec, "t_eval")?;
+
+    let mut rhs_cb = make_native_rhs(model);
+
+    let result = match method {
+        "rk4" | "rk6" | "rk8" => {
+            let ord: u8 = match method {
+                "rk4" => 4,
+                "rk6" => 6,
+                "rk8" => 8,
+                _ => unreachable!(),
+            };
+            integrators::fixed::integrate_fixed(
+                &mut rhs_cb, &y0_vec, &t_vec, ord, None, 0, true, 1e-12, 1e-12,
+            )?
+        }
+        "rk45" => {
+            validate_tol(rtol, atol)?;
+            validate_steps(max_step, min_step, max_steps)?;
+            integrators::rk45::integrate_rk45(
+                &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps, None, 0,
+                true, 1e-12, 1e-12,
+            )?
+        }
+        "dop853" => {
+            validate_tol(rtol, atol)?;
+            validate_steps(max_step, min_step, max_steps)?;
+            integrators::dop853::integrate_dop853(
+                &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps, None, 0,
+                true, 1e-12, 1e-12,
+            )?
+        }
+        "fixed" => {
+            if !matches!(order, 4 | 6 | 8) {
+                return Err(PyValueError::new_err("order must be 4, 6, or 8"));
+            }
+            integrators::fixed::integrate_fixed(
+                &mut rhs_cb, &y0_vec, &t_vec, order, None, 0, true, 1e-12, 1e-12,
+            )?
+        }
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "unknown method: '{method}'"
+            )));
+        }
+    };
+
+    pack_result(py, result)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    equations,
+    constants,
+    y0,
+    t_eval,
+    method = "dop853",
+    rtol = 1e-9,
+    atol = 1e-9,
+    max_step = 1e300,
+    min_step = 1e-12,
+    max_steps = 1_000_000,
+    order = 4,
+))]
+fn integrate_jit<'py>(
+    py: Python<'py>,
+    equations: Vec<String>,
+    constants: &Bound<'py, PyDict>,
+    y0: PyReadonlyArray1<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+    method: &str,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+    order: u8,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    let const_map = extract_params(constants)?;
+    let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
+    let system = jit::JitSystem::compile(&expr_refs, &const_map)
+        .map_err(PyValueError::new_err)?;
+    system.validate_indices().map_err(PyValueError::new_err)?;
+
+    let dim = system.dim();
+    let y0_vec = read_vec1("y0", y0, true)?;
+    if y0_vec.len() != dim {
+        return Err(PyValueError::new_err(format!(
+            "y0 length ({}) does not match number of equations ({dim})",
+            y0_vec.len()
+        )));
+    }
+    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    validate_time_array(&t_vec, "t_eval")?;
+
+    let model: Box<dyn dynamics::DynamicsModel> = Box::new(system);
+    let mut rhs_cb = make_native_rhs(model);
+
+    let result = match method {
+        "rk4" | "rk6" | "rk8" => {
+            let ord: u8 = match method {
+                "rk4" => 4,
+                "rk6" => 6,
+                "rk8" => 8,
+                _ => unreachable!(),
+            };
+            integrators::fixed::integrate_fixed(
+                &mut rhs_cb, &y0_vec, &t_vec, ord, None, 0, true, 1e-12, 1e-12,
+            )?
+        }
+        "rk45" => {
+            validate_tol(rtol, atol)?;
+            validate_steps(max_step, min_step, max_steps)?;
+            integrators::rk45::integrate_rk45(
+                &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps, None, 0,
+                true, 1e-12, 1e-12,
+            )?
+        }
+        "dop853" => {
+            validate_tol(rtol, atol)?;
+            validate_steps(max_step, min_step, max_steps)?;
+            integrators::dop853::integrate_dop853(
+                &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps, None, 0,
+                true, 1e-12, 1e-12,
+            )?
+        }
+        "fixed" => {
+            if !matches!(order, 4 | 6 | 8) {
+                return Err(PyValueError::new_err("order must be 4, 6, or 8"));
+            }
+            integrators::fixed::integrate_fixed(
+                &mut rhs_cb, &y0_vec, &t_vec, order, None, 0, true, 1e-12, 1e-12,
+            )?
+        }
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "unknown method: '{method}'"
+            )));
+        }
+    };
+
+    pack_result(py, result)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    body_mus,
+    body_positions_flat,
+    sample_times,
+    n_bodies,
+    y0,
+    t_eval,
+    method = "dop853",
+    rtol = 1e-9,
+    atol = 1e-9,
+    max_step = 1e300,
+    min_step = 1e-12,
+    max_steps = 1_000_000,
+))]
+fn integrate_nbody<'py>(
+    py: Python<'py>,
+    body_mus: PyReadonlyArray1<'py, f64>,
+    body_positions_flat: PyReadonlyArray1<'py, f64>,
+    sample_times: PyReadonlyArray1<'py, f64>,
+    n_bodies: usize,
+    y0: PyReadonlyArray1<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+    method: &str,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    let mus: Vec<f64> = body_mus.as_array().iter().copied().collect();
+    let positions: Vec<f64> = body_positions_flat.as_array().iter().copied().collect();
+    let stimes: Vec<f64> = sample_times.as_array().iter().copied().collect();
+
+    if mus.len() != n_bodies {
+        return Err(PyValueError::new_err(format!(
+            "body_mus length ({}) != n_bodies ({n_bodies})",
+            mus.len()
+        )));
+    }
+
+    let model = dynamics::n_body::NBody::new(mus, positions, stimes)
+        .map_err(PyValueError::new_err)?;
+
+    let y0_vec = read_vec1("y0", y0, true)?;
+    if y0_vec.len() != 6 {
+        return Err(PyValueError::new_err("y0 must have 6 elements for n-body"));
+    }
+    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    validate_time_array(&t_vec, "t_eval")?;
+
+    let mut rhs_cb = make_native_rhs(Box::new(model));
+
+    let result = match method {
+        "rk45" => {
+            validate_tol(rtol, atol)?;
+            validate_steps(max_step, min_step, max_steps)?;
+            integrators::rk45::integrate_rk45(
+                &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps,
+                None, 0, true, 1e-12, 1e-12,
+            )?
+        }
+        "dop853" => {
+            validate_tol(rtol, atol)?;
+            validate_steps(max_step, min_step, max_steps)?;
+            integrators::dop853::integrate_dop853(
+                &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps,
+                None, 0, true, 1e-12, 1e-12,
+            )?
+        }
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "n-body only supports rk45/dop853, got '{method}'"
+            )));
+        }
+    };
+
+    pack_result(py, result)
+}
+
+#[pyfunction]
+fn list_models<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+    let models = dynamics::list_models();
+    let list = PyList::empty(py);
+    for m in &models {
+        let dict = PyDict::new(py);
+        dict.set_item("id", m.id)?;
+        dict.set_item("name", m.display_name)?;
+        dict.set_item("dim", m.dim)?;
+        dict.set_item("params", PyList::new(py, m.param_names)?)?;
+        dict.set_item("states", PyList::new(py, m.state_names)?)?;
+        dict.set_item("description", m.description)?;
+        list.append(dict)?;
+    }
+    Ok(list)
+}
+
+#[pyfunction]
+fn validate_equations(equations: Vec<String>, constants: &Bound<'_, PyDict>) -> PyResult<bool> {
+    let const_map = extract_params(constants)?;
+    let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
+    let system = jit::JitSystem::compile(&expr_refs, &const_map)
+        .map_err(PyValueError::new_err)?;
+    system.validate_indices().map_err(PyValueError::new_err)?;
+    Ok(true)
+}
+
+#[pyfunction]
+#[pyo3(signature = (positions_flat, ref_positions_flat, n_points, frame_type))]
+fn transform_frame<'py>(
+    py: Python<'py>,
+    positions_flat: PyReadonlyArray1<'py, f64>,
+    ref_positions_flat: PyReadonlyArray1<'py, f64>,
+    n_points: usize,
+    frame_type: &str,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let pos = positions_flat.as_slice()?;
+    let ref_pos = ref_positions_flat.as_slice()?;
+
+    if pos.len() != n_points * 3 || ref_pos.len() != n_points * 3 {
+        return Err(PyValueError::new_err(format!(
+            "expected {} elements (n_points={} * 3), got positions={} ref={}",
+            n_points * 3,
+            n_points,
+            pos.len(),
+            ref_pos.len()
+        )));
+    }
+
+    let result = match frame_type {
+        "sun_inertial" => pos.to_vec(),
+        "body_inertial" => frames::body_inertial(pos, ref_pos, n_points),
+        "body_rotating" => frames::body_rotating(pos, ref_pos, n_points),
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "unknown frame_type '{}', expected sun_inertial|body_inertial|body_rotating",
+                frame_type
+            )));
+        }
+    };
+
+    Ok(PyArray1::from_vec(py, result))
+}
+
+#[pymodule]
+fn _native_integrators(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(integrate_fixed, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_rk45, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_dop853, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_symplectic, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_native, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_jit, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_nbody, m)?)?;
+    m.add_function(wrap_pyfunction!(list_models, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_equations, m)?)?;
+    m.add_function(wrap_pyfunction!(transform_frame, m)?)?;
+    Ok(())
+}

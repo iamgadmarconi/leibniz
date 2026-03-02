@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class BuiltinDynamics(BaseModel):
+    type: Literal["builtin"] = "builtin"
+    model_id: str
+    params: dict[str, float]
+    system: str | None = None
+
+
+class CustomDynamics(BaseModel):
+    type: Literal["custom"] = "custom"
+    equations: list[str]
+    constants: dict[str, float] = Field(default_factory=dict)
+
+
+class NBodyDynamics(BaseModel):
+    type: Literal["nbody"] = "nbody"
+    bodies: list[str]
+    epoch: str  # ISO 8601 UTC
+    frame: str = "ECLIPJ2000"
+
+
+class IntegratorConfig(BaseModel):
+    method: Literal["rk4", "rk6", "rk8", "rk45", "dop853"] = "dop853"
+    rtol: float = 1e-12
+    atol: float = 1e-12
+    max_step: float = 1e300
+    min_step: float = 1e-15
+    max_steps: int = 1_000_000
+    order: int = 4
+
+
+class SimulationRequest(BaseModel):
+    dynamics: BuiltinDynamics | CustomDynamics | NBodyDynamics
+    initial_state: list[float]
+    time_span: tuple[float, float]
+    num_points: int = 1000
+    integrator: IntegratorConfig = Field(default_factory=IntegratorConfig)
+    central_body: str = "sun"
+    state_type: Literal["cartesian", "keplerian"] = "cartesian"
+    epoch: str | None = None
+
+
+class Diagnostics(BaseModel):
+    accepted_steps: int
+    rejected_steps: int
+    wall_time_ms: float
+
+
+class SimulationResponse(BaseModel):
+    times: list[float]
+    states: list[list[float]]
+    derivatives: list[list[float]]
+    diagnostics: Diagnostics
+    body_ephemeris: dict[str, list[list[float]]] | None = None
+
+
+class ModelSchema(BaseModel):
+    id: str
+    name: str
+    dim: int
+    params: list[str]
+    states: list[str]
+    description: str
+
+
+class BodyInfo(BaseModel):
+    id: str
+    spice_id: int
+    mu: float
+    radius_km: float
+    color: str
+
+
+class EphemerisRequest(BaseModel):
+    bodies: list[str]
+    epoch: str
+    t0_offset: float = 0.0
+    tf_offset: float = 86400.0
+    n_samples: int = 1000
+
+
+class ReframeRequest(BaseModel):
+    frame_type: Literal["sun_inertial", "body_inertial", "body_rotating"] = "sun_inertial"
+    reference_body: str = "sun"
+
+
+class ValidateRequest(BaseModel):
+    equations: list[str]
+    constants: dict[str, float] = Field(default_factory=dict)
+
+
+class ValidateResponse(BaseModel):
+    valid: bool
+    error: str | None = None

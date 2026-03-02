@@ -1,0 +1,43 @@
+use super::DynamicsModel;
+
+/// Keplerian two-body dynamics.
+///
+/// State vector: [x, y, z, vx, vy, vz]
+///   - position (km) and velocity (km/s) in an inertial frame.
+///
+/// Parameter:
+///   - mu: gravitational parameter (km^3/s^2)
+pub struct TwoBody {
+    mu: f64,
+}
+
+impl TwoBody {
+    pub fn new(mu: f64) -> Self {
+        Self { mu }
+    }
+}
+
+impl DynamicsModel for TwoBody {
+    fn name(&self) -> &'static str {
+        "two_body"
+    }
+
+    fn dim(&self) -> usize {
+        6
+    }
+
+    fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) {
+        let (x, y_pos, z) = (y[0], y[1], y[2]);
+        let r2 = x * x + y_pos * y_pos + z * z;
+        let r = r2.sqrt();
+        let r3_inv = 1.0 / (r * r2);
+        let neg_mu_r3 = -self.mu * r3_inv;
+
+        dy[0] = y[3];
+        dy[1] = y[4];
+        dy[2] = y[5];
+        dy[3] = neg_mu_r3 * x;
+        dy[4] = neg_mu_r3 * y_pos;
+        dy[5] = neg_mu_r3 * z;
+    }
+}

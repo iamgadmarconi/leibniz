@@ -1,0 +1,10 @@
+numpy
+pytest
+scipy
+maturin
+fastapi
+uvicorn
+pydantic
+requests
+httpx
+spiceypy
