@@ -245,33 +245,22 @@ export function createSimulationFormController(config) {
     paramInputsEl.innerHTML = "";
     if (selected.id === "cr3bp") {
       setCr3bpMode(true);
-      const label = root.createElement("label");
-      label.textContent = "mu (computed from System)";
-      const input = root.createElement("input");
-      input.type = "text";
-      input.id = "param_mu_computed";
-      input.readOnly = true;
-      const mu = computeCr3bpMu(centralBodyEl.value);
-      input.value = mu.toPrecision(12);
-      paramInputsEl.appendChild(label);
-      paramInputsEl.appendChild(input);
       return;
     }
 
     if (cr3bpMode) setCr3bpMode(false);
 
     for (const paramName of selected.params || []) {
+      // mu for two_body is derived from central body, not user-editable
+      if (paramName === "mu" && selected.id === "two_body") continue;
+
       const label = root.createElement("label");
       label.textContent = paramName;
       const input = root.createElement("input");
       input.type = "number";
       input.id = `param_${paramName}`;
       input.step = "any";
-      if (paramName === "mu" && selected.id === "two_body") {
-        input.value = "398600.4418";
-      } else {
-        input.value = "1";
-      }
+      input.value = "1";
       paramInputsEl.appendChild(label);
       paramInputsEl.appendChild(input);
     }
@@ -415,6 +404,11 @@ export function createSimulationFormController(config) {
       } else {
         const params = {};
         for (const name of selectedModel.params || []) {
+          if (name === "mu" && selectedModel.id === "two_body") {
+            const mu = getBodyMu(centralBody);
+            params.mu = Number.isFinite(mu) ? mu : getBodyMu("earth");
+            continue;
+          }
           const valueEl = root.getElementById(`param_${name}`);
           params[name] = parseFloat(valueEl ? valueEl.value : "0");
         }
