@@ -195,3 +195,4 @@ Cargo.lock
 .cursor/
 _debug/
 _scripts/
+data/

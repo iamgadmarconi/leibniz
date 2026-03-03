@@ -1,5 +1,6 @@
 pub mod cr3bp;
 pub mod n_body;
+pub mod perturbations;
 pub mod two_body;
 
 use std::collections::HashMap;

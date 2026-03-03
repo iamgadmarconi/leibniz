@@ -14,7 +14,7 @@ from leibniz.dynamics import (
     simulate_request,
     validate_equations as validate_dynamics_equations,
 )
-from leibniz.frames import apply_frame
+from leibniz.frames import apply_frame, compute_ground_track_terminator
 
 from .schemas import (
     BodyInfo,
@@ -79,6 +79,7 @@ def simulate(req: SimulationRequest):
 
     wall_ms = (time.perf_counter() - t0) * 1000.0
 
+    terminator = None
     if sim.body_ephemeris is not None:
         epoch_et = None
         if not is_cr3bp_builtin(req):
@@ -88,6 +89,12 @@ def simulate(req: SimulationRequest):
                 epoch_et = epoch_to_et(req.epoch)
         sample_times_et = (
             [epoch_et + t for t in sim.times] if epoch_et is not None else None
+        )
+        terminator = compute_ground_track_terminator(
+            sim.body_ephemeris,
+            req.central_body,
+            "sun_inertial",
+            len(sim.times),
         )
         _cache_result(
             sim.body_ephemeris,
@@ -107,6 +114,7 @@ def simulate(req: SimulationRequest):
             wall_time_ms=round(wall_ms, 3),
         ),
         body_ephemeris=sim.body_ephemeris,
+        ground_track_terminator=terminator,
     )
 
 
@@ -162,10 +170,18 @@ def reframe(req: ReframeRequest):
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
+    terminator = compute_ground_track_terminator(
+        result["body_ephemeris"],
+        req.reference_body,
+        req.frame_type,
+        len(_last_result["trajectory_times"]) if _last_result["trajectory_times"] else 0,
+    )
+
     return {
         "body_ephemeris": result["body_ephemeris"],
         "trajectory_states": result["trajectory_states"],
         "trajectory_times": _last_result["trajectory_times"],
+        "ground_track_terminator": terminator,
     }
 
 

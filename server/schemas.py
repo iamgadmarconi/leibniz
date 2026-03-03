@@ -35,6 +35,32 @@ class IntegratorConfig(BaseModel):
     order: int = 4
 
 
+class GravityConfig(BaseModel):
+    enabled: bool = False
+    degree: int = 2
+
+
+class DragConfig(BaseModel):
+    enabled: bool = False
+    cd: float = 2.2
+    area_m2: float = 10.0
+    mass_kg: float = 1000.0
+    atmosphere: Literal["exponential"] = "exponential"
+
+
+class SRPConfig(BaseModel):
+    enabled: bool = False
+    cr: float = 1.2
+    area_m2: float = 10.0
+    mass_kg: float = 1000.0
+
+
+class PerturbationConfig(BaseModel):
+    gravity: GravityConfig = Field(default_factory=GravityConfig)
+    drag: DragConfig = Field(default_factory=DragConfig)
+    srp: SRPConfig = Field(default_factory=SRPConfig)
+
+
 class SimulationRequest(BaseModel):
     dynamics: BuiltinDynamics | CustomDynamics | NBodyDynamics
     initial_state: list[float]
@@ -44,6 +70,7 @@ class SimulationRequest(BaseModel):
     central_body: str = "sun"
     state_type: Literal["cartesian", "keplerian"] = "cartesian"
     epoch: str | None = None
+    perturbations: PerturbationConfig | None = None
 
 
 class Diagnostics(BaseModel):
@@ -58,6 +85,7 @@ class SimulationResponse(BaseModel):
     derivatives: list[list[float]]
     diagnostics: Diagnostics
     body_ephemeris: dict[str, list[list[float]]] | None = None
+    ground_track_terminator: dict[str, list[list[float]] | list[float]] | None = None
 
 
 class ModelSchema(BaseModel):
