@@ -329,10 +329,14 @@ export function handleSimulationResult(result, epoch, focusBodyId) {
   const target = focusBodyId || 'earth';
   const mesh = bodyMeshes[target];
   if (mesh) {
-    cameraController.focusBody(target, mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
+    if (cameraController.currentFocus !== target) {
+      cameraController.focusBody(target, mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
+    }
   } else if (bodyMeshes.earth) {
     const m = bodyMeshes.earth;
-    cameraController.focusBody('earth', m.position, m.userData.radiusKm * SCENE_SCALE);
+    if (cameraController.currentFocus !== 'earth') {
+      cameraController.focusBody('earth', m.position, m.userData.radiusKm * SCENE_SCALE);
+    }
   }
 }
 
@@ -483,7 +487,9 @@ export async function setReferenceFrame(frameType, referenceBody) {
 
     const refMesh = bodyMeshes[referenceBody];
     if (refMesh) {
-      cameraController.focusBody(referenceBody, refMesh.position, refMesh.userData.radiusKm * SCENE_SCALE);
+      if (cameraController.currentFocus !== referenceBody) {
+        cameraController.focusBody(referenceBody, refMesh.position, refMesh.userData.radiusKm * SCENE_SCALE);
+      }
     }
     return data;
   } catch (e) {

@@ -6,22 +6,11 @@ export function createScene(canvas) {
   renderer.setSize(canvas.clientWidth, canvas.clientHeight);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x000000);
-
-  const starCount = 2000;
-  const starPositions = new Float32Array(starCount * 3);
-  for (let i = 0; i < starCount; i++) {
-    const theta = Math.random() * Math.PI * 2;
-    const phi = Math.acos(2 * Math.random() - 1);
-    const r = 50000;
-    starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-    starPositions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
-    starPositions[i * 3 + 2] = r * Math.cos(phi);
-  }
-  const starGeometry = new THREE.BufferGeometry();
-  starGeometry.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
-  const starMaterial = new THREE.PointsMaterial({ color: 0xffffff, size: 1.5, sizeAttenuation: false });
-  scene.add(new THREE.Points(starGeometry, starMaterial));
+  const textureLoader = new THREE.TextureLoader();
+  const skyTexture = textureLoader.load('/textures/8k_stars_milky_way.jpg');
+  skyTexture.colorSpace = THREE.SRGBColorSpace;
+  skyTexture.mapping = THREE.EquirectangularReflectionMapping;
+  scene.background = skyTexture;
 
   const hemiLight = new THREE.HemisphereLight(0x4466aa, 0x222222, 0.3);
   scene.add(hemiLight);
