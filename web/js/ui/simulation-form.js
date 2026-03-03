@@ -16,6 +16,12 @@ function parseCsvNumbers(raw) {
     .map((part) => parseFloat(part.trim()));
 }
 
+function parseOptionalCsvNumbers(raw) {
+  if (!raw || !raw.trim()) return null;
+  const values = parseCsvNumbers(raw).filter((v) => Number.isFinite(v));
+  return values.length > 0 ? values : null;
+}
+
 function getBodyName(body) {
   if (!body) return "";
   return body.id || body.name || "";
@@ -117,6 +123,12 @@ export function createSimulationFormController(config) {
   const dragF107El = root.getElementById("dragF107");
   const dragF107aEl = root.getElementById("dragF107a");
   const dragApEl = root.getElementById("dragAp");
+  const dragApHistoryEl = root.getElementById("dragApHistory");
+  const dragWeatherTimesEl = root.getElementById("dragWeatherTimes");
+  const dragF107SeriesEl = root.getElementById("dragF107Series");
+  const dragF107aSeriesEl = root.getElementById("dragF107aSeries");
+  const dragApSeriesFlatEl = root.getElementById("dragApSeriesFlat");
+  const dragAllowFallbackEl = root.getElementById("dragAllowFallback");
   const srpEnabledEl = root.getElementById("srpEnabled");
   const srpParamsEl = root.getElementById("srpParams");
   const srpCrEl = root.getElementById("srpCr");
@@ -520,6 +532,22 @@ export function createSimulationFormController(config) {
                 f107: parseFloat(dragF107El?.value ?? "150") || 150,
                 f107a: parseFloat(dragF107aEl?.value ?? "150") || 150,
                 ap: parseFloat(dragApEl?.value ?? "4") || 4,
+                ...(dragAllowFallbackEl ? { allow_fallback: !!dragAllowFallbackEl.checked } : {}),
+                ...(dragApHistoryEl && parseOptionalCsvNumbers(dragApHistoryEl.value)
+                  ? { ap_history: parseOptionalCsvNumbers(dragApHistoryEl.value) }
+                  : {}),
+                ...(dragWeatherTimesEl && parseOptionalCsvNumbers(dragWeatherTimesEl.value)
+                  ? { weather_sample_times: parseOptionalCsvNumbers(dragWeatherTimesEl.value) }
+                  : {}),
+                ...(dragF107SeriesEl && parseOptionalCsvNumbers(dragF107SeriesEl.value)
+                  ? { f107_series: parseOptionalCsvNumbers(dragF107SeriesEl.value) }
+                  : {}),
+                ...(dragF107aSeriesEl && parseOptionalCsvNumbers(dragF107aSeriesEl.value)
+                  ? { f107a_series: parseOptionalCsvNumbers(dragF107aSeriesEl.value) }
+                  : {}),
+                ...(dragApSeriesFlatEl && parseOptionalCsvNumbers(dragApSeriesFlatEl.value)
+                  ? { ap_series_flat: parseOptionalCsvNumbers(dragApSeriesFlatEl.value) }
+                  : {}),
               }
             : {}),
         };

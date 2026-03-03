@@ -479,6 +479,17 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
           </div>
           <label>Ap</label>
           <input id="dragAp" type="number" value="4" step="any">
+          <label>Ap[1..7] (optional CSV)</label>
+          <input id="dragApHistory" type="text" placeholder="4,4,4,4,4,4,4">
+          <label>Weather sample times in seconds (optional CSV)</label>
+          <input id="dragWeatherTimes" type="text" placeholder="0,3600,7200">
+          <label>F10.7 series (optional CSV)</label>
+          <input id="dragF107Series" type="text" placeholder="150,152,149">
+          <label>F10.7a series (optional CSV)</label>
+          <input id="dragF107aSeries" type="text" placeholder="150,150,151">
+          <label>Ap series flat (7*N optional CSV)</label>
+          <textarea id="dragApSeriesFlat" rows="2" placeholder="4,4,4,4,4,4,4,5,5,5,5,5,5,5"></textarea>
+          <label class="pert-check"><input type="checkbox" id="dragAllowFallback"> Allow exponential fallback if NRLMSIS fails</label>
         </div>
       </div>
     </div>

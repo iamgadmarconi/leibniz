@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::atmosphere::{AtmosphereModel, ExponentialAtmosphere, Nrlmsis21Atmosphere};
 use super::ephemeris::EphemerisProvider;
+use super::rotation::RotationProvider;
 use super::Perturbation;
 
 /// Atmospheric drag perturbation backed by a pluggable atmosphere model.
@@ -14,6 +15,7 @@ pub struct DragWithAtmosphereModel {
     body_radius_km: f64,
     omega: [f64; 3],
     cb_provider: Option<Arc<EphemerisProvider>>,
+    rotation_provider: Option<Arc<RotationProvider>>,
     atmosphere: Box<dyn AtmosphereModel>,
 }
 
@@ -31,6 +33,7 @@ impl DragWithAtmosphereModel {
         scale_height_km: f64,
         omega: [f64; 3],
         cb_provider: Option<Arc<EphemerisProvider>>,
+        rotation_provider: Option<Arc<RotationProvider>>,
     ) -> Self {
         Self::new_with_atmosphere(
             cd,
@@ -39,6 +42,7 @@ impl DragWithAtmosphereModel {
             body_radius_km,
             omega,
             cb_provider,
+            rotation_provider,
             Box::new(ExponentialAtmosphere::new(
                 rho0_kg_m3,
                 h0_km,
@@ -58,9 +62,18 @@ impl DragWithAtmosphereModel {
         f107: f64,
         f107a: f64,
         ap: f64,
+        ap_history: Option<[f64; 7]>,
+        epoch_day: f64,
+        epoch_utsec: f64,
+        sample_times: Option<Vec<f64>>,
+        f107_series: Option<Vec<f64>>,
+        f107a_series: Option<Vec<f64>>,
+        ap_series_flat: Option<Vec<f64>>,
+        allow_fallback: bool,
         fallback_rho0_kg_m3: f64,
         fallback_h0_km: f64,
         fallback_scale_height_km: f64,
+        rotation_provider: Option<Arc<RotationProvider>>,
     ) -> Self {
         Self::new_with_atmosphere(
             cd,
@@ -69,10 +82,19 @@ impl DragWithAtmosphereModel {
             body_radius_km,
             omega,
             cb_provider,
+            rotation_provider,
             Box::new(Nrlmsis21Atmosphere::new(
                 f107,
                 f107a,
                 ap,
+                ap_history,
+                epoch_day,
+                epoch_utsec,
+                sample_times,
+                f107_series,
+                f107a_series,
+                ap_series_flat,
+                allow_fallback,
                 fallback_rho0_kg_m3,
                 fallback_h0_km,
                 fallback_scale_height_km,
@@ -87,6 +109,7 @@ impl DragWithAtmosphereModel {
         body_radius_km: f64,
         omega: [f64; 3],
         cb_provider: Option<Arc<EphemerisProvider>>,
+        rotation_provider: Option<Arc<RotationProvider>>,
         atmosphere: Box<dyn AtmosphereModel>,
     ) -> Self {
         Self {
@@ -95,6 +118,7 @@ impl DragWithAtmosphereModel {
             body_radius_km,
             omega,
             cb_provider,
+            rotation_provider,
             atmosphere,
         }
     }
@@ -118,8 +142,15 @@ impl Perturbation for DragWithAtmosphereModel {
             return;
         }
 
-        let lat = rz.atan2((rx * rx + ry * ry).sqrt());
-        let lon = ry.atan2(rx);
+        let (lat, lon) = if let Some(rot) = &self.rotation_provider {
+            let fixed = rot.inertial_to_fixed(t, &[rx, ry, rz]);
+            (
+                fixed[2].atan2((fixed[0] * fixed[0] + fixed[1] * fixed[1]).sqrt()),
+                fixed[1].atan2(fixed[0]),
+            )
+        } else {
+            (rz.atan2((rx * rx + ry * ry).sqrt()), ry.atan2(rx))
+        };
         let rho = self.atmosphere.density_kg_m3(t, h, lat, lon);
         if !rho.is_finite() || rho < 1.0e-30 {
             return;

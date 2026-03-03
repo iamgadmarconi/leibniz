@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 from pathlib import Path
 from typing import Any, Mapping
@@ -257,6 +258,41 @@ _DEFAULT_EGM2008_COEFF_PATH = (
 )
 
 
+def _epoch_day_utsec(epoch_iso: str) -> tuple[float, float]:
+    text = str(epoch_iso).strip()
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    day = float(dt.timetuple().tm_yday)
+    utsec = (
+        float(dt.hour * 3600 + dt.minute * 60 + dt.second)
+        + float(dt.microsecond) / 1e6
+    )
+    return day, utsec
+
+
+def _optional_float_list(value: Any) -> list[float] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        tokens = [t.strip() for t in text.replace(";", ",").split(",") if t.strip()]
+        if not tokens:
+            return None
+        return [float(tok) for tok in tokens]
+    if isinstance(value, (list, tuple)):
+        if len(value) == 0:
+            return None
+        return [float(v) for v in value]
+    return None
+
+
 def _build_perturbation_args(
     req: Any,
     cb: str,
@@ -294,7 +330,7 @@ def _build_perturbation_args(
         epoch_str = "2025-01-01T00:00:00"
 
     epoch_et: float | None = None
-    if gravity_enabled or srp_enabled:
+    if gravity_enabled or srp_enabled or drag_enabled:
         try:
             load_kernels()
             epoch_et = epoch_to_et(str(epoch_str))
@@ -384,6 +420,59 @@ def _build_perturbation_args(
             drag_dict["f107"] = float(_field(drag, "f107", 150.0) or 150.0)
             drag_dict["f107a"] = float(_field(drag, "f107a", drag_dict["f107"]) or drag_dict["f107"])
             drag_dict["ap"] = float(_field(drag, "ap", 4.0) or 4.0)
+            drag_dict["allow_fallback"] = bool(_field(drag, "allow_fallback", False))
+            try:
+                epoch_day, epoch_utsec = _epoch_day_utsec(str(epoch_str))
+            except Exception:
+                epoch_day, epoch_utsec = (1.0, 0.0)
+            drag_dict["epoch_day"] = epoch_day
+            drag_dict["epoch_utsec"] = epoch_utsec
+
+            ap_history = _optional_float_list(_field(drag, "ap_history", None))
+            if ap_history is not None and len(ap_history) == 7:
+                drag_dict["ap_history"] = ap_history
+
+            weather_sample_times = _optional_float_list(
+                _field(drag, "weather_sample_times", None)
+            )
+            f107_series = _optional_float_list(_field(drag, "f107_series", None))
+            f107a_series = _optional_float_list(_field(drag, "f107a_series", None))
+            ap_series_flat = _optional_float_list(_field(drag, "ap_series_flat", None))
+            if (
+                weather_sample_times is not None
+                and f107_series is not None
+                and f107a_series is not None
+                and ap_series_flat is not None
+            ):
+                n_sw = len(weather_sample_times)
+                if (
+                    n_sw > 0
+                    and len(f107_series) == n_sw
+                    and len(f107a_series) == n_sw
+                    and len(ap_series_flat) == 7 * n_sw
+                ):
+                    drag_dict["weather_sample_times"] = weather_sample_times
+                    drag_dict["f107_series"] = f107_series
+                    drag_dict["f107a_series"] = f107a_series
+                    drag_dict["ap_series_flat"] = ap_series_flat
+
+            if epoch_et is not None and "rot_matrices_flat" not in result:
+                try:
+                    rot = sample_body_fixed_rotations(
+                        cb,
+                        float(epoch_et),
+                        float(time_span[0]),
+                        float(time_span[1]),
+                        n_samp,
+                    )
+                    result["rot_matrices_flat"] = np.array(
+                        rot["rotations_flat"], dtype=np.float64
+                    )
+                    result["rot_sample_times"] = np.array(
+                        rot["sample_times"], dtype=np.float64
+                    ) - float(epoch_et)
+                except Exception:
+                    pass
         pert_list.append(drag_dict)
 
     if srp_enabled:

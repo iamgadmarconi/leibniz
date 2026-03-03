@@ -611,6 +611,20 @@ fn extract_usize_default(dict: &Bound<'_, PyDict>, key: &str, default: usize) ->
     }
 }
 
+fn extract_bool_default(dict: &Bound<'_, PyDict>, key: &str, default: bool) -> PyResult<bool> {
+    match dict.get_item(key)? {
+        Some(v) => v.extract::<bool>(),
+        None => Ok(default),
+    }
+}
+
+fn extract_opt_f64_list(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<Vec<f64>>> {
+    match dict.get_item(key)? {
+        Some(v) => v.extract::<Vec<f64>>().map(Some),
+        None => Ok(None),
+    }
+}
+
 fn build_perturbations(
     pert_list: &Bound<'_, PyList>,
     sun_provider: Option<Arc<EphemerisProvider>>,
@@ -694,6 +708,24 @@ fn build_perturbations(
                     let f107 = extract_f64_default(&dict, "f107", 150.0)?;
                     let f107a = extract_f64_default(&dict, "f107a", f107)?;
                     let ap = extract_f64_default(&dict, "ap", 4.0)?;
+                    let epoch_day = extract_f64_default(&dict, "epoch_day", 1.0)?;
+                    let epoch_utsec = extract_f64_default(&dict, "epoch_utsec", 0.0)?;
+                    let allow_fallback = extract_bool_default(&dict, "allow_fallback", false)?;
+                    let ap_history_vec = extract_opt_f64_list(&dict, "ap_history")?;
+                    let ap_history = if let Some(v) = ap_history_vec {
+                        if v.len() != 7 {
+                            return Err(PyValueError::new_err(
+                                "drag 'ap_history' must have 7 elements when provided",
+                            ));
+                        }
+                        Some([v[0], v[1], v[2], v[3], v[4], v[5], v[6]])
+                    } else {
+                        None
+                    };
+                    let weather_sample_times = extract_opt_f64_list(&dict, "weather_sample_times")?;
+                    let f107_series = extract_opt_f64_list(&dict, "f107_series")?;
+                    let f107a_series = extract_opt_f64_list(&dict, "f107a_series")?;
+                    let ap_series_flat = extract_opt_f64_list(&dict, "ap_series_flat")?;
                     result.push(Box::new(drag::DragWithAtmosphereModel::new_nrlmsis21(
                         cd,
                         area_m2,
@@ -704,9 +736,18 @@ fn build_perturbations(
                         f107,
                         f107a,
                         ap,
+                        ap_history,
+                        epoch_day,
+                        epoch_utsec,
+                        weather_sample_times,
+                        f107_series,
+                        f107a_series,
+                        ap_series_flat,
+                        allow_fallback,
                         rho0,
                         h0,
                         scale_height,
+                        rotation_provider.clone(),
                     )));
                 } else {
                     result.push(Box::new(drag::DragWithAtmosphereModel::new_exponential(
@@ -719,6 +760,7 @@ fn build_perturbations(
                         scale_height,
                         omega_vec,
                         cb_provider.clone(),
+                        rotation_provider.clone(),
                     )));
                 }
             }
