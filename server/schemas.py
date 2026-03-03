@@ -66,6 +66,9 @@ class SRPConfig(BaseModel):
     cr: float = 1.2
     area_m2: float = 10.0
     mass_kg: float = 1000.0
+    eclipse_model: Literal["cylindrical", "conical"] = "conical"
+    sun_radius_km: float | None = None
+    occulting_body_radius_km: float | None = None
 
 
 class PerturbationConfig(BaseModel):

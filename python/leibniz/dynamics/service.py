@@ -476,12 +476,30 @@ def _build_perturbation_args(
         pert_list.append(drag_dict)
 
     if srp_enabled:
+        sun_entry = BODY_CATALOG.get("sun")
+        sun_radius_default = float(sun_entry.radius_km) if sun_entry is not None else 695700.0
+        occulting_radius_default = float(body.radius_km)
+        sun_radius_value = _field(srp, "sun_radius_km", sun_radius_default)
+        occulting_radius_value = _field(
+            srp, "occulting_body_radius_km", occulting_radius_default
+        )
         pert_list.append(
             {
                 "type": "srp",
                 "cr": float(_field(srp, "cr", 1.2)),
                 "area_m2": float(_field(srp, "area_m2", 10.0)),
                 "mass_kg": float(_field(srp, "mass_kg", 1000.0)),
+                "eclipse_model": str(_field(srp, "eclipse_model", "conical")).lower(),
+                "sun_radius_km": (
+                    sun_radius_default
+                    if sun_radius_value is None
+                    else float(sun_radius_value)
+                ),
+                "occulting_body_radius_km": (
+                    occulting_radius_default
+                    if occulting_radius_value is None
+                    else float(occulting_radius_value)
+                ),
                 "shadow_body_radius": body.radius_km,
             }
         )
