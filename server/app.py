@@ -166,16 +166,19 @@ def reframe(req: ReframeRequest):
             req.reference_body,
             sample_times_et=_last_result.get("sample_times_et"),
             trajectory_times_et=_last_result.get("trajectory_times_et"),
+            frame_params=req.frame_params,
         )
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
-    terminator = compute_ground_track_terminator(
-        result["body_ephemeris"],
-        req.reference_body,
-        req.frame_type,
-        len(_last_result["trajectory_times"]) if _last_result["trajectory_times"] else 0,
-    )
+    terminator = result.get("ground_track_terminator")
+    if terminator is None:
+        terminator = compute_ground_track_terminator(
+            result["body_ephemeris"],
+            req.reference_body,
+            req.frame_type,
+            len(_last_result["trajectory_times"]) if _last_result["trajectory_times"] else 0,
+        )
 
     return {
         "body_ephemeris": result["body_ephemeris"],

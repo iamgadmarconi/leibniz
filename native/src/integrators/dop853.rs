@@ -1,10 +1,10 @@
-use pyo3::exceptions::PyRuntimeError;
 use pyo3::PyResult;
+use pyo3::exceptions::PyRuntimeError;
 
 use crate::coefficients::dop853 as dop853_coeff;
 use crate::utils::{
-    adjust_step_to_endpoint, bisection_update, bracket_converged, clamp_step, crossed_direction,
-    compute_initial_step, ensure_finite_scalar, ensure_finite_vec, ensure_forward_progress,
+    adjust_step_to_endpoint, bisection_update, bracket_converged, clamp_step, compute_initial_step,
+    crossed_direction, ensure_finite_scalar, ensure_finite_vec, ensure_forward_progress,
     ensure_positive_finite_step, error_scale, event_crossed, event_satisfied, pi_accept_factor,
     pi_reject_factor,
 };
@@ -21,7 +21,14 @@ fn dop853_step(
     c: &[f64; dop853_coeff::N_STAGES],
     e5: &[f64; dop853_coeff::N_STAGES + 1],
     e3: &[f64; dop853_coeff::N_STAGES + 1],
-) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<Vec<f64>>)> {
+) -> PyResult<(
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<Vec<f64>>,
+)> {
     let s = dop853_coeff::N_STAGES;
     let dim = y.len();
     let mut k = vec![vec![0.0; dim]; s + 1];
@@ -309,7 +316,9 @@ pub fn integrate_dop853(
 
         while t < tf {
             if accepted + rejected >= max_steps {
-                return Err(PyRuntimeError::new_err("DOP853 reached max_steps before endpoint"));
+                return Err(PyRuntimeError::new_err(
+                    "DOP853 reached max_steps before endpoint",
+                ));
             }
 
             h = clamp_step(h, max_step, min_step);
@@ -318,9 +327,18 @@ pub fn integrate_dop853(
 
             let (y_high, _y_low, _err_vec, err5, err3, k) =
                 dop853_step(rhs, t, &y, h, &a, &b_high, &c, &e5, &e3)?;
-            ensure_finite_vec(&y_high, "DOP853 produced a non-finite trial state or error estimate")?;
-            ensure_finite_vec(&err5, "DOP853 produced a non-finite trial state or error estimate")?;
-            ensure_finite_vec(&err3, "DOP853 produced a non-finite trial state or error estimate")?;
+            ensure_finite_vec(
+                &y_high,
+                "DOP853 produced a non-finite trial state or error estimate",
+            )?;
+            ensure_finite_vec(
+                &err5,
+                "DOP853 produced a non-finite trial state or error estimate",
+            )?;
+            ensure_finite_vec(
+                &err3,
+                "DOP853 produced a non-finite trial state or error estimate",
+            )?;
             let scale = error_scale(&y, &y_high, rtol, atol);
             let err_norm = dop853_error_norm(h, &err5, &err3, &scale);
             ensure_finite_scalar(err_norm, "DOP853 produced a non-finite error norm")?;
@@ -421,7 +439,9 @@ pub fn integrate_dop853(
 
     while t < tf {
         if accepted + rejected >= max_steps {
-            return Err(PyRuntimeError::new_err("DOP853 reached max_steps before endpoint"));
+            return Err(PyRuntimeError::new_err(
+                "DOP853 reached max_steps before endpoint",
+            ));
         }
 
         h = clamp_step(h, max_step, min_step);
@@ -430,9 +450,18 @@ pub fn integrate_dop853(
 
         let (y_high, _y_low, _err_vec, err5, err3, k) =
             dop853_step(rhs, t, &y, h, &a, &b_high, &c, &e5, &e3)?;
-        ensure_finite_vec(&y_high, "DOP853 produced a non-finite trial state or error estimate")?;
-        ensure_finite_vec(&err5, "DOP853 produced a non-finite trial state or error estimate")?;
-        ensure_finite_vec(&err3, "DOP853 produced a non-finite trial state or error estimate")?;
+        ensure_finite_vec(
+            &y_high,
+            "DOP853 produced a non-finite trial state or error estimate",
+        )?;
+        ensure_finite_vec(
+            &err5,
+            "DOP853 produced a non-finite trial state or error estimate",
+        )?;
+        ensure_finite_vec(
+            &err3,
+            "DOP853 produced a non-finite trial state or error estimate",
+        )?;
         let scale = error_scale(&y, &y_high, rtol, atol);
         let err_norm = dop853_error_norm(h, &err5, &err3, &scale);
         ensure_finite_scalar(err_norm, "DOP853 produced a non-finite error norm")?;
@@ -495,14 +524,26 @@ pub fn integrate_dop853(
 
         if last_j != Some(j) {
             f_cache = dop853_build_dense_cache(
-                rhs, t_left, &ys[j], &dys[j], &ys[j + 1], &dys[j + 1], hseg, &ks[j], &a_full,
-                &c_full, &d_coeff,
+                rhs,
+                t_left,
+                &ys[j],
+                &dys[j],
+                &ys[j + 1],
+                &dys[j + 1],
+                hseg,
+                &ks[j],
+                &a_full,
+                &c_full,
+                &d_coeff,
             )?;
             last_j = Some(j);
         }
 
         y_out[idx] = dop853_eval_dense(&ys[j], &f_cache, x);
-        ensure_finite_vec(&y_out[idx], "DOP853 dense output produced a non-finite state")?;
+        ensure_finite_vec(
+            &y_out[idx],
+            "DOP853 dense output produced a non-finite state",
+        )?;
         derivs_out[idx] = rhs(t_q, &y_out[idx])?;
         ensure_finite_vec(
             &derivs_out[idx],

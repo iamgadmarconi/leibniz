@@ -1,5 +1,5 @@
-use pyo3::exceptions::PyValueError;
 use pyo3::PyResult;
+use pyo3::exceptions::PyValueError;
 
 use crate::coefficients::{rk4, rk6, rk8};
 use crate::utils::{
@@ -58,7 +58,9 @@ fn advance_fixed_step(
         4 => rk_step::<4>(rhs, t, y, h, &rk4::A, &rk4::B, &rk4::C),
         6 => rk_step::<7>(rhs, t, y, h, &rk6::A, &rk6::B, &rk6::C),
         8 => rk_step::<13>(rhs, t, y, h, &rk8::A, &rk8::B, &rk8::C),
-        _ => Err(PyValueError::new_err("order must be 4, 6, or 8 for fixed RK")),
+        _ => Err(PyValueError::new_err(
+            "order must be 4, 6, or 8 for fixed RK",
+        )),
     }
 }
 
@@ -165,7 +167,10 @@ pub fn integrate_fixed(
         for idx in 0..(t_vals.len() - 1) {
             let t_n = t_vals[idx];
             let h = t_vals[idx + 1] - t_n;
-            ensure_positive_finite_step(h, "Fixed RK produced a non-positive step size from t_vals")?;
+            ensure_positive_finite_step(
+                h,
+                "Fixed RK produced a non-positive step size from t_vals",
+            )?;
 
             let y_next = advance_fixed_step(rhs, t_n, &y_curr, h, order)?;
             ensure_finite_vec(&y_next, "Fixed RK produced a non-finite state")?;

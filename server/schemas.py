@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Any
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -120,8 +121,12 @@ class ReframeRequest(BaseModel):
         "body_orbital_rotating",
         "body_fixed_rotating",
         "body_rotating",  # backward-compatible alias -> body_orbital_rotating
+        "cr3bp_center",
+        "cr3bp_modal",
+        "cr3bp_center_modal",
     ] = "sun_inertial"
     reference_body: str = "sun"
+    frame_params: dict[str, Any] = Field(default_factory=dict)
 
 
 class ValidateRequest(BaseModel):

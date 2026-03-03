@@ -47,18 +47,14 @@ pub fn create_model(
 ) -> Result<Box<dyn DynamicsModel>, String> {
     match model_id {
         "two_body" => {
-            let mu = *params
-                .get("mu")
-                .ok_or("missing required parameter 'mu'")?;
+            let mu = *params.get("mu").ok_or("missing required parameter 'mu'")?;
             if !mu.is_finite() || mu <= 0.0 {
                 return Err("mu must be finite and positive".into());
             }
             Ok(Box::new(two_body::TwoBody::new(mu)))
         }
         "cr3bp" => {
-            let mu = *params
-                .get("mu")
-                .ok_or("missing required parameter 'mu'")?;
+            let mu = *params.get("mu").ok_or("missing required parameter 'mu'")?;
             if !mu.is_finite() || mu <= 0.0 || mu >= 1.0 {
                 return Err("mu must be in the open interval (0, 1)".into());
             }

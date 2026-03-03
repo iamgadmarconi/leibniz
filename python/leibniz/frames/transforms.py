@@ -1,19 +1,46 @@
 from __future__ import annotations
 
+import os
+from typing import Any
+
 import numpy as np
 import spiceypy
 
 from leibniz.astro import load_kernels, validate_body_fixed_frame
 
+try:
+    from leibniz import _native_integrators as _native
+except Exception as _exc:  # pragma: no cover - import error path
+    try:
+        import _native_integrators as _native  # type: ignore
+    except Exception as _exc2:  # pragma: no cover - import error path
+        _native = None
+        _NATIVE_IMPORT_ERROR = _exc2
+    else:
+        _NATIVE_IMPORT_ERROR = None
+else:
+    _NATIVE_IMPORT_ERROR = None
+
 FRAME_SUN_INERTIAL = "sun_inertial"
 FRAME_BODY_INERTIAL = "body_inertial"
 FRAME_BODY_ORBITAL_ROTATING = "body_orbital_rotating"
 FRAME_BODY_FIXED_ROTATING = "body_fixed_rotating"
+FRAME_CR3BP_CENTER = "cr3bp_center"
+FRAME_CR3BP_MODAL = "cr3bp_modal"
+FRAME_CR3BP_CENTER_MODAL = "cr3bp_center_modal"
 
 # Backward compatibility for older clients/UI.
 _FRAME_ALIASES = {
     "body_rotating": FRAME_BODY_ORBITAL_ROTATING,
 }
+
+
+def _native_frame_backend_available() -> bool:
+    return _native is not None and hasattr(_native, "transform_frame_bundle")
+
+
+def _use_python_frame_fallback() -> bool:
+    return os.getenv("LEIBNIZ_FRAME_PY_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
 
 
 def normalize_frame_type(frame_type: str) -> str:
@@ -232,14 +259,74 @@ def apply_frame(
     transform_frame_fn=None,
     sample_times_et: list[float] | None = None,
     trajectory_times_et: list[float] | None = None,
+    frame_params: dict[str, Any] | None = None,
+) -> dict:
+    normalized_frame = normalize_frame_type(frame_type)
+    ref_body = reference_body.lower()
+    native_enabled = (
+        transform_frame_fn is None
+        and not _use_python_frame_fallback()
+        and _native_frame_backend_available()
+    )
+    if native_enabled:
+        sample_times_arr = (
+            np.asarray(sample_times_et, dtype=np.float64)
+            if sample_times_et is not None
+            else None
+        )
+        trajectory_times_arr = (
+            np.asarray(trajectory_times_et, dtype=np.float64)
+            if trajectory_times_et is not None
+            else None
+        )
+        try:
+            out = _native.transform_frame_bundle(
+                body_ephemeris,
+                trajectory_states,
+                normalized_frame,
+                ref_body,
+                sample_times_arr,
+                trajectory_times_arr,
+                dict(frame_params or {}),
+                181,
+            )
+        except Exception as exc:  # pragma: no cover - native exception passthrough
+            raise ValueError(str(exc)) from exc
+        return {
+            "body_ephemeris": out["body_ephemeris"],
+            "trajectory_states": out["trajectory_states"],
+            "ground_track_terminator": out.get("ground_track_terminator"),
+        }
+
+    return _apply_frame_python_legacy(
+        body_ephemeris,
+        trajectory_states,
+        normalized_frame,
+        ref_body,
+        transform_frame_fn,
+        sample_times_et,
+        trajectory_times_et,
+    )
+
+
+def _apply_frame_python_legacy(
+    body_ephemeris: dict[str, list[list[float]]],
+    trajectory_states: list[list[float]] | None,
+    normalized_frame: str,
+    ref_body: str,
+    transform_frame_fn,
+    sample_times_et: list[float] | None,
+    trajectory_times_et: list[float] | None,
 ) -> dict:
     if transform_frame_fn is None:
-        import leibniz._native_integrators as _native
+        if _native is None:
+            raise ImportError(
+                "Failed to import `leibniz._native_integrators`. "
+                "Build/install the extension with maturin first."
+            ) from _NATIVE_IMPORT_ERROR
 
         transform_frame_fn = _native.transform_frame
 
-    normalized_frame = normalize_frame_type(frame_type)
-    ref_body = reference_body.lower()
     if normalized_frame == FRAME_SUN_INERTIAL:
         return {
             "body_ephemeris": body_ephemeris,
@@ -269,7 +356,7 @@ def apply_frame(
             trajectory_times_et,
         )
     raise ValueError(
-        f"unknown frame_type '{frame_type}', expected sun_inertial|body_inertial|body_orbital_rotating|body_fixed_rotating"
+        f"unknown frame_type '{normalized_frame}', expected sun_inertial|body_inertial|body_orbital_rotating|body_fixed_rotating"
     )
 
 
@@ -329,11 +416,42 @@ def compute_ground_track_terminator(
 ) -> dict[str, list[list[float]]] | None:
     if not body_ephemeris or n_times <= 0:
         return None
-    if "sun" not in body_ephemeris:
-        return None
-
     normalized_frame = normalize_frame_type(frame_type)
     ref_body = (reference_body or "").lower()
+    native_enabled = not _use_python_frame_fallback() and (
+        _native is not None and hasattr(_native, "compute_ground_track_terminator_native")
+    )
+    if native_enabled:
+        try:
+            return _native.compute_ground_track_terminator_native(
+                body_ephemeris,
+                ref_body,
+                normalized_frame,
+                int(n_times),
+                int(n_curve_points),
+            )
+        except Exception as exc:  # pragma: no cover - native exception passthrough
+            raise ValueError(str(exc)) from exc
+    return _compute_ground_track_terminator_python_legacy(
+        body_ephemeris,
+        ref_body,
+        normalized_frame,
+        n_times,
+        n_curve_points,
+    )
+
+
+def _compute_ground_track_terminator_python_legacy(
+    body_ephemeris: dict[str, list[list[float]]],
+    ref_body: str,
+    normalized_frame: str,
+    n_times: int,
+    n_curve_points: int,
+) -> dict[str, list[list[float]]] | None:
+    if not body_ephemeris or n_times <= 0:
+        return None
+    if "sun" not in body_ephemeris:
+        return None
 
     sun_arr = np.array(body_ephemeris["sun"], dtype=np.float64)
     if sun_arr.ndim != 2 or sun_arr.shape[1] < 3:

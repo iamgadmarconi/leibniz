@@ -2,7 +2,6 @@
 ///
 /// Direct port of hiten's `symplectic.py` -- Tao recursive operator-splitting
 /// in the extended phase space [Q, P, X, Y] with 3 DOF (hardcoded).
-
 use pyo3::PyResult;
 
 use crate::polynomial::PolynomialSystem;
@@ -158,14 +157,7 @@ fn recursive_update(
 // --------------------------------------------------------------------------
 
 /// Cubic Hermite interpolant between two states.
-fn hermite_eval_dense(
-    y0: &[f64],
-    f0: &[f64],
-    y1: &[f64],
-    f1: &[f64],
-    x: f64,
-    h: f64,
-) -> Vec<f64> {
+fn hermite_eval_dense(y0: &[f64], f0: &[f64], y1: &[f64], f1: &[f64], x: f64, h: f64) -> Vec<f64> {
     let dim = y0.len();
     let x2 = x * x;
     let x3 = x2 * x;
@@ -396,11 +388,7 @@ pub fn integrate_symplectic_until_event(
             )?;
 
             if terminal {
-                let f_hit = eval_hamiltonian_derivative(
-                    &y_hit[..N_DOF],
-                    &y_hit[N_DOF..dim],
-                    sys,
-                );
+                let f_hit = eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..dim], sys);
                 times.push(t_hit);
                 states.push(y_hit.clone());
                 deriv_store.push(f_hit);
@@ -417,11 +405,7 @@ pub fn integrate_symplectic_until_event(
                 });
             }
             // Non-terminal: record the event point and continue
-            let f_hit = eval_hamiltonian_derivative(
-                &y_hit[..N_DOF],
-                &y_hit[N_DOF..dim],
-                sys,
-            );
+            let f_hit = eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..dim], sys);
             times.push(t_hit);
             states.push(y_hit);
             deriv_store.push(f_hit);

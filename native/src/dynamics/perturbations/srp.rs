@@ -49,12 +49,7 @@ impl SolarRadiationPressure {
     }
 
     /// Cylindrical shadow test.  Returns 1.0 (sunlit) or 0.0 (eclipsed).
-    fn shadow_function(
-        &self,
-        sc: &[f64; 3],
-        sun: &[f64; 3],
-        body: &[f64; 3],
-    ) -> f64 {
+    fn shadow_function(&self, sc: &[f64; 3], sun: &[f64; 3], body: &[f64; 3]) -> f64 {
         if self.shadow_body_radius_km <= 0.0 {
             return 1.0;
         }

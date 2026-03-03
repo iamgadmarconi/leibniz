@@ -17,18 +17,15 @@ impl JitSystem {
     ///
     /// `expressions[i]` defines dy[i]/dt as a math expression that may
     /// reference `t`, `y[j]`, and named constants from `constants`.
-    pub fn compile(
-        expressions: &[&str],
-        constants: &HashMap<String, f64>,
-    ) -> Result<Self, String> {
+    pub fn compile(expressions: &[&str], constants: &HashMap<String, f64>) -> Result<Self, String> {
         if expressions.is_empty() {
             return Err("at least one equation is required".into());
         }
         let dim = expressions.len();
         let mut equations = Vec::with_capacity(dim);
         for (i, expr_str) in expressions.iter().enumerate() {
-            let ast = parser::parse(expr_str)
-                .map_err(|e| format!("equation[{i}]: parse error: {e}"))?;
+            let ast =
+                parser::parse(expr_str).map_err(|e| format!("equation[{i}]: parse error: {e}"))?;
             let ops = compiler::compile(&ast, constants)
                 .map_err(|e| format!("equation[{i}]: compile error: {e}"))?;
             equations.push(ops);

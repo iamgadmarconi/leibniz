@@ -81,11 +81,7 @@ fn poly_evaluate_homogeneous(
 /// Evaluate a full polynomial (list of homogeneous parts) at `point`.
 ///
 /// Direct translation of hiten `_polynomial_evaluate` (operations.py 550-584).
-pub fn polynomial_evaluate(
-    poly: &[Vec<f64>],
-    point: &[f64; N_VARS],
-    clmo: &[Vec<u32>],
-) -> f64 {
+pub fn polynomial_evaluate(poly: &[Vec<f64>], point: &[f64; N_VARS], clmo: &[Vec<u32>]) -> f64 {
     let mut total = 0.0_f64;
     for (degree, coeffs) in poly.iter().enumerate() {
         if !coeffs.is_empty() && degree < clmo.len() {
@@ -100,22 +96,14 @@ impl PolynomialSystem {
     ///
     /// `q` and `p` are each length-3 slices (N_SYMPLECTIC_DOF).
     #[inline]
-    pub fn eval_dh_dq_component(
-        &self,
-        i: usize,
-        point: &[f64; N_VARS],
-    ) -> f64 {
+    pub fn eval_dh_dq_component(&self, i: usize, point: &[f64; N_VARS]) -> f64 {
         // Q variables are indices 0,1,2 in the Jacobian
         polynomial_evaluate(&self.jac_h[i], point, &self.clmo)
     }
 
     /// Evaluate dH/dP_i for a single DOF index `i` (0-based).
     #[inline]
-    pub fn eval_dh_dp_component(
-        &self,
-        i: usize,
-        point: &[f64; N_VARS],
-    ) -> f64 {
+    pub fn eval_dh_dp_component(&self, i: usize, point: &[f64; N_VARS]) -> f64 {
         // P variables are indices 3,4,5 in the Jacobian
         polynomial_evaluate(&self.jac_h[3 + i], point, &self.clmo)
     }
