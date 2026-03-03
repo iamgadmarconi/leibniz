@@ -14,7 +14,30 @@ use super::DynamicsModel;
 /// `r` and `v` are the spacecraft position/velocity relative to the
 /// propagation origin (body-centered for two-body, heliocentric for n-body).
 pub trait Perturbation: Send {
+    fn term_id(&self) -> &'static str;
     fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]);
+}
+
+#[derive(Debug, Clone)]
+pub struct AccelTermSample {
+    pub term_id: String,
+    pub accel: [f64; 3],
+}
+
+impl AccelTermSample {
+    pub fn new(term_id: impl Into<String>, accel: [f64; 3]) -> Self {
+        Self {
+            term_id: term_id.into(),
+            accel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccelDiagnostics {
+    pub sample_times: Vec<f64>,
+    pub term_ids: Vec<String>,
+    pub values_flat: Vec<f64>,
 }
 
 /// Frame metadata for CR3BP so that perturbations (which work in inertial
@@ -87,6 +110,52 @@ impl DynamicsModel for CompositeDynamics {
             dy[3] += a_pert[0];
             dy[4] += a_pert[1];
             dy[5] += a_pert[2];
+        }
+    }
+
+    fn declare_accel_terms(&self, out: &mut Vec<String>) {
+        self.base.declare_accel_terms(out);
+        for (idx, p) in self.perturbations.iter().enumerate() {
+            out.push(format!("pert.{}.{}", p.term_id(), idx));
+        }
+    }
+
+    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
+        self.base.accel_terms(t, y, out);
+
+        if y.len() < 6 {
+            return;
+        }
+
+        if let Some(ref fi) = self.frame_info {
+            // CR3BP rotating non-dimensional -> inertial dimensional
+            let (r_in, v_in) = synodic_to_inertial(y, t, fi.l_star, fi.t_star);
+            let scale = fi.t_star * fi.t_star / fi.l_star;
+            let cos_t = t.cos();
+            let sin_t = t.sin();
+            for (idx, p) in self.perturbations.iter().enumerate() {
+                let mut a_dim = [0.0; 3];
+                p.acceleration(t * fi.t_star, &r_in, &v_in, &mut a_dim);
+                let ax = (cos_t * a_dim[0] + sin_t * a_dim[1]) * scale;
+                let ay = (-sin_t * a_dim[0] + cos_t * a_dim[1]) * scale;
+                let az = a_dim[2] * scale;
+                out.push(AccelTermSample::new(
+                    format!("pert.{}.{}", p.term_id(), idx),
+                    [ax, ay, az],
+                ));
+            }
+            return;
+        }
+
+        let r = [y[0], y[1], y[2]];
+        let v = [y[3], y[4], y[5]];
+        for (idx, p) in self.perturbations.iter().enumerate() {
+            let mut a = [0.0; 3];
+            p.acceleration(t, &r, &v, &mut a);
+            out.push(AccelTermSample::new(
+                format!("pert.{}.{}", p.term_id(), idx),
+                a,
+            ));
         }
     }
 }

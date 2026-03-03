@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
 from leibniz.dynamics import (
+    generate_cr3bp_initial_condition,
     is_cr3bp_builtin,
     list_models as list_dynamics_models,
     simulate_request,
@@ -18,6 +19,8 @@ from leibniz.frames import apply_frame, compute_ground_track_terminator
 
 from .schemas import (
     BodyInfo,
+    Cr3bpInitialConditionRequest,
+    Cr3bpInitialConditionResponse,
     Diagnostics,
     EphemerisRequest,
     ModelSchema,
@@ -116,6 +119,18 @@ def simulate(req: SimulationRequest):
         body_ephemeris=sim.body_ephemeris,
         ground_track_terminator=terminator,
     )
+
+
+@app.post("/api/cr3bp/initial-conditions", response_model=Cr3bpInitialConditionResponse)
+def cr3bp_initial_conditions(req: Cr3bpInitialConditionRequest):
+    try:
+        return generate_cr3bp_initial_condition(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
 
 
 @app.get("/api/bodies", response_model=list[BodyInfo])

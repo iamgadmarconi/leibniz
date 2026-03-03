@@ -359,6 +359,25 @@ textarea { resize: vertical; min-height: 100px; }
   cursor: pointer;
 }
 .focus-btns button:hover { border-color: var(--accent); }
+.subtle-btn {
+  width: 100%;
+  margin-top: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  font-family: var(--mono);
+}
+.subtle-btn:hover { border-color: var(--accent); }
+.subtle-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.mini-status {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
 
 button.run {
   width: 100%;
@@ -457,6 +476,42 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
     </div>
     <div id="cr3bpHint" style="display:none; margin-top:8px; font-size:11px; color:var(--muted);">
       CR3BP uses rotating-frame, non-dimensional states.
+    </div>
+    <div id="cr3bpIcSection" style="display:none; margin-top:8px;">
+      <label>Orbit Family</label>
+      <select id="cr3bpFamily">
+        <option value="halo" selected>Halo</option>
+        <option value="lyapunov">Lyapunov</option>
+        <option value="vertical">Vertical</option>
+        <option value="lissajous">Lissajous</option>
+      </select>
+      <div class="row">
+        <div>
+          <label>Libration Point</label>
+          <select id="cr3bpLibrationPoint">
+            <option value="1" selected>L1</option>
+            <option value="2">L2</option>
+          </select>
+        </div>
+        <div id="cr3bpZenithWrap">
+          <label>Zenith</label>
+          <select id="cr3bpZenith">
+            <option value="northern" selected>Northern</option>
+            <option value="southern">Southern</option>
+          </select>
+        </div>
+      </div>
+      <div class="row" id="cr3bpAmpRow">
+        <div id="cr3bpAmplitudeXWrap"><label>Amplitude X</label><input id="cr3bpAmplitudeX" type="number" value="0.01" step="any"></div>
+        <div id="cr3bpAmplitudeYWrap"><label>Amplitude Y</label><input id="cr3bpAmplitudeY" type="number" value="0.02" step="any"></div>
+        <div id="cr3bpAmplitudeZWrap"><label>Amplitude Z</label><input id="cr3bpAmplitudeZ" type="number" value="0.2" step="any"></div>
+      </div>
+      <div class="row" id="cr3bpPhaseRow">
+        <div><label>phi (rad)</label><input id="cr3bpPhi" type="number" value="0" step="any"></div>
+        <div><label>psi (rad)</label><input id="cr3bpPsi" type="number" value="0" step="any"></div>
+      </div>
+      <button id="cr3bpGenerateBtn" type="button" class="subtle-btn">Generate CR3BP Initial State</button>
+      <div id="cr3bpIcStatus" class="mini-status"></div>
     </div>
 
     <div id="cartesianInputs">

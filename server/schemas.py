@@ -152,3 +152,25 @@ class ValidateRequest(BaseModel):
 class ValidateResponse(BaseModel):
     valid: bool
     error: str | None = None
+
+
+class Cr3bpInitialConditionRequest(BaseModel):
+    system: str = "earth_moon"
+    family: Literal["halo", "lyapunov", "vertical", "lissajous"] = "halo"
+    libration_point: Literal[1, 2] = 1
+    amplitude_x: float | None = None
+    amplitude_y: float | None = None
+    amplitude_z: float | None = None
+    zenith: Literal["northern", "southern"] = "northern"
+    phi: float = 0.0
+    psi: float = 0.0
+
+
+class Cr3bpInitialConditionResponse(BaseModel):
+    system: str
+    family: str
+    libration_point: int
+    mu: float
+    initial_state: list[float]
+    period_nd: float | None = None
+    jacobi: float | None = None

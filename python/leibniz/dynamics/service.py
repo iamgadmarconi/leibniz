@@ -217,6 +217,97 @@ def cr3bp_state_geometry(system_id: str, state: np.ndarray) -> dict[str, float |
     return _cr3bp_state_geometry(system_id, state)
 
 
+def _require_hiten_system():
+    try:
+        from hiten import System as HitenSystem  # type: ignore
+    except Exception as exc:
+        raise ImportError(
+            "Failed to import `hiten`. Install it in this environment to enable CR3BP IC generation."
+        ) from exc
+    return HitenSystem
+
+
+def _finite_positive(value: Any, name: str) -> float:
+    v = float(value)
+    if not math.isfinite(v) or v <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0")
+    return v
+
+
+def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
+    system_id = str(_field(req, "system", "earth_moon")).lower()
+    info = _cr3bp_system_info(system_id)
+    mu = float(info["mu"])
+
+    family = str(_field(req, "family", "halo")).lower()
+    libration_point = int(_field(req, "libration_point", 1))
+    if libration_point not in (1, 2):
+        raise ValueError("libration_point must be 1 or 2")
+
+    HitenSystem = _require_hiten_system()
+    system = HitenSystem.from_mu(mu)
+    point = system.get_libration_point(libration_point)
+
+    orbit_kwargs: dict[str, Any] = {}
+    if family == "halo":
+        orbit_kwargs["amplitude_z"] = _finite_positive(
+            _field(req, "amplitude_z", None), "amplitude_z"
+        )
+        orbit_kwargs["zenith"] = str(_field(req, "zenith", "northern")).lower()
+    elif family == "lyapunov":
+        orbit_kwargs["amplitude_x"] = _finite_positive(
+            _field(req, "amplitude_x", None), "amplitude_x"
+        )
+    elif family == "vertical":
+        orbit_kwargs["amplitude_z"] = _finite_positive(
+            _field(req, "amplitude_z", None), "amplitude_z"
+        )
+    elif family == "lissajous":
+        orbit_kwargs["amplitude_y"] = _finite_positive(
+            _field(req, "amplitude_y", None), "amplitude_y"
+        )
+        orbit_kwargs["amplitude_z"] = _finite_positive(
+            _field(req, "amplitude_z", None), "amplitude_z"
+        )
+        orbit_kwargs["phi"] = float(_field(req, "phi", 0.0))
+        orbit_kwargs["psi"] = float(_field(req, "psi", 0.0))
+    else:
+        raise ValueError(
+            "unsupported family; expected one of: halo, lyapunov, vertical, lissajous"
+        )
+
+    orbit = point.create_orbit(family, **orbit_kwargs)
+    # Always correct before handing the seed to Leibniz propagation.
+    orbit.correct()
+
+    initial_state = np.asarray(orbit.initial_state, dtype=np.float64).reshape(-1)
+    if initial_state.size != 6:
+        raise ValueError("corrected initial state must have 6 elements")
+
+    period_raw = getattr(orbit, "period", None)
+    jacobi_raw = getattr(orbit, "jacobi", None)
+    period_nd = (
+        float(period_raw)
+        if period_raw is not None and math.isfinite(float(period_raw))
+        else None
+    )
+    jacobi = (
+        float(jacobi_raw)
+        if jacobi_raw is not None and math.isfinite(float(jacobi_raw))
+        else None
+    )
+
+    return {
+        "system": system_id,
+        "family": family,
+        "libration_point": libration_point,
+        "mu": mu,
+        "initial_state": initial_state.tolist(),
+        "period_nd": period_nd,
+        "jacobi": jacobi,
+    }
+
+
 def _prepare_initial_state(req: Any) -> np.ndarray:
     """Resolve initial state: convert COEs if needed, offset to Sun-centered for N-body."""
     raw = list(_field(req, "initial_state"))
@@ -770,5 +861,6 @@ __all__ = [
     "is_cr3bp_builtin",
     "cr3bp_mu_for_system",
     "cr3bp_state_geometry",
+    "generate_cr3bp_initial_condition",
     "simulate_request",
 ]
