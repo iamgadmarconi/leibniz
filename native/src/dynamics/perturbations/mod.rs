@@ -1,6 +1,9 @@
+pub mod atmosphere;
 pub mod drag;
 pub mod ephemeris;
 pub mod gravity;
+pub mod gravity_egm2008;
+pub mod rotation;
 pub mod srp;
 
 use super::DynamicsModel;

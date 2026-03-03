@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -38,7 +38,10 @@ class IntegratorConfig(BaseModel):
 
 class GravityConfig(BaseModel):
     enabled: bool = False
+    model: Literal["zonal", "egm2008"] = "zonal"
     degree: int = 2
+    order: int | None = None
+    coeff_file: str | None = None
 
 
 class DragConfig(BaseModel):
@@ -46,7 +49,10 @@ class DragConfig(BaseModel):
     cd: float = 2.2
     area_m2: float = 10.0
     mass_kg: float = 1000.0
-    atmosphere: Literal["exponential"] = "exponential"
+    atmosphere: Literal["exponential", "nrlmsis2.1"] = "exponential"
+    f107: float | None = None
+    f107a: float | None = None
+    ap: float | None = None
 
 
 class SRPConfig(BaseModel):

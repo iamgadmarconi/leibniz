@@ -14,6 +14,7 @@ from .ephemeris import (
     get_body_positions,
     get_body_state,
     load_kernels,
+    sample_body_fixed_rotations,
     validate_body_fixed_frame,
 )
 
@@ -30,4 +31,5 @@ __all__ = [
     "epoch_to_et",
     "get_body_state",
     "get_body_positions",
+    "sample_body_fixed_rotations",
 ]

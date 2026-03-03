@@ -1,110 +1,69 @@
 use std::sync::Arc;
 
-use super::Perturbation;
 use super::ephemeris::EphemerisProvider;
+use super::rotation::RotationProvider;
+use super::Perturbation;
 
-/// Zonal gravity harmonics (J2 through J6) for an oblate body.
-///
-/// The pole direction allows the perturbation to work in any inertial frame
-/// (e.g. ECLIPJ2000) without requiring a body-fixed rotation matrix.
-///
-/// When used with n-body propagation, `cb_provider` gives the central body's
-/// position so that the relative position can be computed.  For body-centered
-/// propagation (two-body) the provider is `None` and `r` is already relative.
-pub struct ZonalHarmonics {
-    mu: f64,
-    body_radius: f64,
-    j_coeffs: Vec<f64>,
-    pole: [f64; 3],
-    cb_provider: Option<Arc<EphemerisProvider>>,
+pub trait GravityFieldModel: Send + Sync {
+    /// Add gravitational correction acceleration in body-fixed coordinates.
+    ///
+    /// The correction must exclude the central point-mass term, so it can be
+    /// safely stacked on top of two-body or n-body base dynamics.
+    fn acceleration_correction_fixed(&self, r_fixed: &[f64; 3], a_fixed_out: &mut [f64; 3]);
 }
 
-impl ZonalHarmonics {
-    pub fn new(
-        mu: f64,
-        body_radius: f64,
-        j_coeffs: Vec<f64>,
-        pole_ra_deg: f64,
-        pole_dec_deg: f64,
-        cb_provider: Option<Arc<EphemerisProvider>>,
-    ) -> Self {
-        let ra = pole_ra_deg.to_radians();
-        let dec = pole_dec_deg.to_radians();
-        let pole = [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
+pub struct ZonalFieldModel {
+    mu: f64,
+    body_radius_km: f64,
+    j_coeffs: Vec<f64>,
+}
+
+impl ZonalFieldModel {
+    pub fn new(mu: f64, body_radius_km: f64, j_coeffs: Vec<f64>) -> Self {
         Self {
             mu,
-            body_radius,
+            body_radius_km,
             j_coeffs,
-            pole,
-            cb_provider,
         }
     }
 }
 
-impl Perturbation for ZonalHarmonics {
-    fn acceleration(&self, t: f64, r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
-        let (rx, ry, rz) = if let Some(ref prov) = self.cb_provider {
-            let cb = prov.position_at(t);
-            (r[0] - cb[0], r[1] - cb[1], r[2] - cb[2])
-        } else {
-            (r[0], r[1], r[2])
-        };
-
+impl GravityFieldModel for ZonalFieldModel {
+    fn acceleration_correction_fixed(&self, r_fixed: &[f64; 3], a_fixed_out: &mut [f64; 3]) {
+        let rx = r_fixed[0];
+        let ry = r_fixed[1];
+        let rz = r_fixed[2];
         let r2 = rx * rx + ry * ry + rz * rz;
         let r_mag = r2.sqrt();
         if r_mag < 1.0e-10 {
             return;
         }
         let r_inv = 1.0 / r_mag;
+        let sin_phi = rz * r_inv;
+        let cos_phi = (1.0 - sin_phi * sin_phi).max(0.0).sqrt();
 
-        // Component along the pole axis
-        let z_pole = rx * self.pole[0] + ry * self.pole[1] + rz * self.pole[2];
-        let sin_phi = z_pole * r_inv;
-
-        let re_r = self.body_radius * r_inv;
+        let re_r = self.body_radius_km * r_inv;
         let mu_r2 = self.mu / r2;
 
-        // Legendre polynomials and their derivatives for the acceleration.
-        // We accumulate the radial, along-pole, and cross components.
+        // Zonal perturbation in spherical components (fixed-frame z axis).
         let mut a_radial = 0.0;
-        let mut a_pole = 0.0;
+        let mut a_phi = 0.0;
+        let mut re_r_n = re_r * re_r;
 
-        let mut re_r_n = re_r * re_r; // (R_e/r)^n, starts at n=2
-
-        // P_n(sin_phi) via recursion
         let s = sin_phi;
-        let mut p_prev = 1.0_f64; // P_0
-        let mut p_curr = s; // P_1
-        let mut dp_prev = 0.0_f64; // dP_0/d(sin_phi)
-        let mut dp_curr = 1.0_f64; // dP_1/d(sin_phi)
+        let mut p_prev = 1.0_f64;
+        let mut p_curr = s;
+        let mut dp_prev = 0.0_f64;
+        let mut dp_curr = 1.0_f64;
 
         for (i, &jn) in self.j_coeffs.iter().enumerate() {
             let n = (i + 2) as f64;
-            if jn.abs() < 1.0e-30 {
-                // Advance recursion even if coefficient is zero
-                let p_next = ((2.0 * n + 1.0) * s * p_curr - n * p_prev) / (n + 1.0);
-                let dp_next = ((2.0 * n + 1.0) * (p_curr + s * dp_curr) - n * dp_prev) / (n + 1.0);
-                p_prev = p_curr;
-                p_curr = p_next;
-                dp_prev = dp_curr;
-                dp_curr = dp_next;
-                re_r_n *= re_r;
-                continue;
-            }
-
-            // P_n and dP_n/d(sin_phi) for current n
             let p_next = ((2.0 * n - 1.0) * s * p_curr - (n - 1.0) * p_prev) / n;
             let dp_next = ((2.0 * n - 1.0) * (p_curr + s * dp_curr) - (n - 1.0) * dp_prev) / n;
-
             let pn = p_next;
-            let dpn = dp_next;
-
-            // Radial: -(n+1) * (R_e/r)^n * J_n * P_n(sin_phi) * mu/r^2
+            let d_p_dphi = dp_next * cos_phi;
             a_radial += -(n + 1.0) * re_r_n * jn * pn * mu_r2;
-            // Along-pole (latitude): (R_e/r)^n * J_n * dP_n/d(sin_phi) * cos(phi) * mu/r^2
-            let cos_phi = (1.0 - sin_phi * sin_phi).max(0.0).sqrt();
-            a_pole += re_r_n * jn * dpn * cos_phi * mu_r2;
-
+            a_phi += -re_r_n * jn * d_p_dphi * mu_r2;
             p_prev = p_curr;
             p_curr = p_next;
             dp_prev = dp_curr;
@@ -112,28 +71,95 @@ impl Perturbation for ZonalHarmonics {
             re_r_n *= re_r;
         }
 
-        // Convert radial + pole-tangential to Cartesian
-        let r_hat = [rx * r_inv, ry * r_inv, rz * r_inv];
+        let lon = ry.atan2(rx);
+        let cos_lon = lon.cos();
+        let sin_lon = lon.sin();
+        let e_r = [cos_phi * cos_lon, cos_phi * sin_lon, sin_phi];
+        let e_phi = [-sin_phi * cos_lon, -sin_phi * sin_lon, cos_phi];
 
-        // Pole-tangential direction: component of pole perpendicular to r_hat
-        let pole_dot_r =
-            r_hat[0] * self.pole[0] + r_hat[1] * self.pole[1] + r_hat[2] * self.pole[2];
-        let perp = [
-            self.pole[0] - pole_dot_r * r_hat[0],
-            self.pole[1] - pole_dot_r * r_hat[1],
-            self.pole[2] - pole_dot_r * r_hat[2],
-        ];
-        let perp_mag = (perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]).sqrt();
+        a_fixed_out[0] += a_radial * e_r[0] + a_phi * e_phi[0];
+        a_fixed_out[1] += a_radial * e_r[1] + a_phi * e_phi[1];
+        a_fixed_out[2] += a_radial * e_r[2] + a_phi * e_phi[2];
+    }
+}
 
-        a_out[0] += a_radial * r_hat[0];
-        a_out[1] += a_radial * r_hat[1];
-        a_out[2] += a_radial * r_hat[2];
+pub struct GravityModelPerturbation {
+    field: Box<dyn GravityFieldModel>,
+    cb_provider: Option<Arc<EphemerisProvider>>,
+    rotation_provider: Option<Arc<RotationProvider>>,
+}
 
-        if perp_mag > 1.0e-14 {
-            let inv = 1.0 / perp_mag;
-            a_out[0] += a_pole * perp[0] * inv;
-            a_out[1] += a_pole * perp[1] * inv;
-            a_out[2] += a_pole * perp[2] * inv;
+impl GravityModelPerturbation {
+    pub fn new(
+        field: Box<dyn GravityFieldModel>,
+        cb_provider: Option<Arc<EphemerisProvider>>,
+        rotation_provider: Option<Arc<RotationProvider>>,
+    ) -> Self {
+        Self {
+            field,
+            cb_provider,
+            rotation_provider,
         }
+    }
+}
+
+impl Perturbation for GravityModelPerturbation {
+    fn acceleration(&self, t: f64, r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
+        let r_rel = if let Some(ref prov) = self.cb_provider {
+            let cb = prov.position_at(t);
+            [r[0] - cb[0], r[1] - cb[1], r[2] - cb[2]]
+        } else {
+            *r
+        };
+
+        let r_fixed = if let Some(ref rot) = self.rotation_provider {
+            rot.inertial_to_fixed(t, &r_rel)
+        } else {
+            r_rel
+        };
+
+        let mut a_fixed = [0.0; 3];
+        self.field
+            .acceleration_correction_fixed(&r_fixed, &mut a_fixed);
+
+        let a_inertial = if let Some(ref rot) = self.rotation_provider {
+            rot.fixed_to_inertial(t, &a_fixed)
+        } else {
+            a_fixed
+        };
+
+        a_out[0] += a_inertial[0];
+        a_out[1] += a_inertial[1];
+        a_out[2] += a_inertial[2];
+    }
+}
+
+/// Backward-compatible zonal perturbation wrapper.
+pub struct ZonalHarmonics {
+    inner: GravityModelPerturbation,
+}
+
+impl ZonalHarmonics {
+    pub fn new(
+        mu: f64,
+        body_radius_km: f64,
+        j_coeffs: Vec<f64>,
+        pole_ra_deg: f64,
+        pole_dec_deg: f64,
+        cb_provider: Option<Arc<EphemerisProvider>>,
+    ) -> Self {
+        let field = Box::new(ZonalFieldModel::new(mu, body_radius_km, j_coeffs));
+        let rotation = Arc::new(RotationProvider::from_pole_ra_dec(
+            pole_ra_deg,
+            pole_dec_deg,
+        ));
+        let inner = GravityModelPerturbation::new(field, cb_provider, Some(rotation));
+        Self { inner }
+    }
+}
+
+impl Perturbation for ZonalHarmonics {
+    fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]) {
+        self.inner.acceleration(t, r, v, a_out);
     }
 }
