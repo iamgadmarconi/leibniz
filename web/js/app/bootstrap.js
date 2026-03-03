@@ -54,6 +54,22 @@ function setupPanelToggle() {
   };
 }
 
+function setupSidebarTabs() {
+  const root = document;
+  const buttons = root.querySelectorAll(".sidebar-tabs button[data-tab]");
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tabId = btn.getAttribute("data-tab");
+      if (!tabId) return;
+      root.querySelectorAll(".sidebar-tabs button[data-tab]").forEach((b) => b.classList.remove("active"));
+      root.querySelectorAll(".sidebar .tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      const panel = root.getElementById(tabId);
+      if (panel) panel.classList.add("active");
+    });
+  });
+}
+
 function setupPresetGlobal(simulationController) {
   window.setPreset = (key) => simulationController.applyPreset(key);
 }
@@ -211,6 +227,7 @@ async function init() {
   simulationController.bindEvents();
   frameController.bindEvents();
   setupPanelToggle();
+  setupSidebarTabs();
   setupPresetGlobal(simulationController);
   setupGlobalHotkeys();
 

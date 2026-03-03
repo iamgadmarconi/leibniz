@@ -53,10 +53,64 @@ header span { color: var(--muted); font-size: 13px; }
   background: var(--surface);
   border-right: 1px solid var(--border);
   overflow-y: auto;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.sidebar-tabs {
+  display: flex;
+  gap: 2px;
+  background: var(--bg);
+  padding: 8px 12px 0;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-tabs button {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  padding: 10px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  border-radius: 6px 6px 0 0;
+  transition: background 0.15s, color 0.15s;
+}
+.sidebar-tabs button.active {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-bottom-color: var(--surface);
+  margin-bottom: -1px;
+}
+.sidebar-tabs button:hover:not(.active) {
+  color: var(--text);
+  background: rgba(255,255,255,0.04);
+}
+.sidebar-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+.sidebar .tab-panel {
+  display: none;
+  flex-direction: column;
+  gap: 18px;
+}
+.sidebar .tab-panel.active {
+  display: flex;
+}
+.sidebar-run {
+  flex-shrink: 0;
+  padding: 16px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
 }
 .main {
   display: grid;
@@ -336,8 +390,7 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
 .diag:empty { display: none; }
 #customSection, #nbodySection { display: none; }
 #builtinSection { display: block; }
-.pert-toggle { margin-bottom: 10px; }
-.pert-toggle + .pert-toggle { margin-top: 6px; }
+#perturbationsFieldset { display: flex; flex-direction: column; gap: 18px; }
 .pert-check { display: flex; align-items: center; gap: 6px; cursor: pointer; margin: 0; }
 .pert-check input[type="checkbox"] { width: auto; accent-color: var(--accent); }
 </style>
@@ -349,6 +402,13 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
 </header>
 
 <div class="sidebar">
+  <div class="sidebar-tabs">
+    <button type="button" class="active" data-tab="sidebarSetup">Setup</button>
+    <button type="button" data-tab="sidebarPerturbations">Perturbations</button>
+    <button type="button" data-tab="sidebarAdvanced">Advanced</button>
+  </div>
+  <div class="sidebar-content">
+    <div id="sidebarSetup" class="tab-panel active">
   <fieldset>
     <legend>Dynamics</legend>
     <label>Source</label>
@@ -439,11 +499,12 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
     <label>Points</label>
     <input id="npts" type="number" value="2000" min="10" max="100000">
   </fieldset>
-
-  <fieldset id="perturbationsFieldset">
-    <legend>Perturbations</legend>
-    <div class="pert-toggle">
-      <label class="pert-check"><input type="checkbox" id="gravityEnabled"> Gravity harmonics (Jn)</label>
+    </div>
+    <div id="sidebarPerturbations" class="tab-panel">
+  <div id="perturbationsFieldset">
+    <fieldset class="pert-fieldset">
+      <legend>Gravity harmonics (Jn)</legend>
+      <label class="pert-check"><input type="checkbox" id="gravityEnabled"> Enable</label>
       <div id="gravityParams" style="display:none">
         <label>Model</label>
         <select id="gravityModel">
@@ -457,9 +518,10 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
         <label>Coefficient File (optional override)</label>
         <input id="gravityCoeffFile" type="text" placeholder="data/gravity/.../EGM2008_to2190_TideFree">
       </div>
-    </div>
-    <div class="pert-toggle">
-      <label class="pert-check"><input type="checkbox" id="dragEnabled"> Atmospheric drag</label>
+    </fieldset>
+    <fieldset class="pert-fieldset">
+      <legend>Atmospheric drag</legend>
+      <label class="pert-check"><input type="checkbox" id="dragEnabled"> Enable</label>
       <div id="dragParams" style="display:none">
         <label>Atmosphere Model</label>
         <select id="dragAtmosphere">
@@ -492,9 +554,10 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
           <label class="pert-check"><input type="checkbox" id="dragAllowFallback"> Allow exponential fallback if NRLMSIS fails</label>
         </div>
       </div>
-    </div>
-    <div class="pert-toggle">
-      <label class="pert-check"><input type="checkbox" id="srpEnabled"> Solar radiation pressure</label>
+    </fieldset>
+    <fieldset class="pert-fieldset">
+      <legend>Solar radiation pressure</legend>
+      <label class="pert-check"><input type="checkbox" id="srpEnabled"> Enable</label>
       <div id="srpParams" style="display:none">
         <div class="row">
           <div><label>Cr</label><input id="srpCr" type="number" value="1.2" step="any"></div>
@@ -503,9 +566,10 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
         <label>Mass (kg)</label>
         <input id="srpMass" type="number" value="1000" step="any">
       </div>
+    </fieldset>
+  </div>
     </div>
-  </fieldset>
-
+    <div id="sidebarAdvanced" class="tab-panel">
   <fieldset>
     <legend>Integrator</legend>
     <label>Method</label>
@@ -521,8 +585,11 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
       <div><label>atol</label><input id="atol" value="1e-12"></div>
     </div>
   </fieldset>
-
-  <button class="run" id="runBtn">Run Simulation</button>
+    </div>
+  </div>
+  <div class="sidebar-run">
+    <button class="run" id="runBtn">Run Simulation</button>
+  </div>
 </div>
 
 <div class="main">
