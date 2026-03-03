@@ -240,6 +240,108 @@ def _prepare_initial_state(req: Any) -> np.ndarray:
     return np.array(raw, dtype=np.float64)
 
 
+def _build_perturbation_args(
+    req: Any,
+    cb: str,
+    time_span: tuple[float, float],
+) -> dict[str, Any]:
+    """Build kwargs for perturbation-related native args.
+
+    Returns a dict with keys: perturbations, sun_positions_flat,
+    sun_sample_times, cb_positions_flat, cb_sample_times (any may be None).
+    """
+    pert_cfg = _field(req, "perturbations", None)
+    if pert_cfg is None:
+        return {}
+
+    gravity = _field(pert_cfg, "gravity", None)
+    drag = _field(pert_cfg, "drag", None)
+    srp = _field(pert_cfg, "srp", None)
+
+    gravity_enabled = gravity is not None and _field(gravity, "enabled", False)
+    drag_enabled = drag is not None and _field(drag, "enabled", False)
+    srp_enabled = srp is not None and _field(srp, "enabled", False)
+
+    if not (gravity_enabled or drag_enabled or srp_enabled):
+        return {}
+
+    body = BODY_CATALOG.get(cb)
+    if body is None:
+        raise ValueError(f"unknown central body '{cb}' for perturbations")
+
+    pert_list: list[dict[str, Any]] = []
+
+    if gravity_enabled:
+        degree = int(_field(gravity, "degree", 2))
+        j_coeffs = []
+        for jn in [body.j2, body.j3, body.j4]:
+            j_coeffs.append(jn)
+            if len(j_coeffs) >= degree - 1:
+                break
+        pert_list.append({
+            "type": "zonal_harmonics",
+            "body_mu": body.mu,
+            "body_radius": body.radius_km,
+            "j_coeffs": j_coeffs,
+            "pole_ra": body.pole_ra,
+            "pole_dec": body.pole_dec,
+        })
+
+    if drag_enabled:
+        omega_mag = body.rotation_rate
+        pole_ra_rad = math.radians(body.pole_ra)
+        pole_dec_rad = math.radians(body.pole_dec)
+        omega_vec = [
+            omega_mag * math.cos(pole_dec_rad) * math.cos(pole_ra_rad),
+            omega_mag * math.cos(pole_dec_rad) * math.sin(pole_ra_rad),
+            omega_mag * math.sin(pole_dec_rad),
+        ]
+        pert_list.append({
+            "type": "drag",
+            "cd": float(_field(drag, "cd", 2.2)),
+            "area_m2": float(_field(drag, "area_m2", 10.0)),
+            "mass_kg": float(_field(drag, "mass_kg", 1000.0)),
+            "body_radius_km": body.radius_km,
+            "rho0": body.atmo_rho0 if body.atmo_rho0 > 0 else 1.225,
+            "h0": body.atmo_h0,
+            "scale_height": body.atmo_scale_h if body.atmo_scale_h > 0 else 8.5,
+            "omega": omega_vec,
+        })
+
+    if srp_enabled:
+        pert_list.append({
+            "type": "srp",
+            "cr": float(_field(srp, "cr", 1.2)),
+            "area_m2": float(_field(srp, "area_m2", 10.0)),
+            "mass_kg": float(_field(srp, "mass_kg", 1000.0)),
+            "shadow_body_radius": body.radius_km,
+        })
+
+    result: dict[str, Any] = {"perturbations": pert_list}
+
+    # SRP needs Sun ephemeris for body-centered (non-nbody) propagation
+    if srp_enabled:
+        epoch_str = _field(req, "epoch", None) or "2025-01-01T00:00:00"
+        try:
+            load_kernels()
+            epoch_et = epoch_to_et(str(epoch_str))
+            n_samp = max(500, int((time_span[1] - time_span[0]) / 600))
+            sun_ephem = get_body_positions(
+                ["sun"], epoch_et, time_span[0], time_span[1], n_samp,
+            )
+            sun_pos = sun_ephem["bodies"]["sun"]["positions"]
+            sun_flat = np.array(
+                [c for p in sun_pos for c in p], dtype=np.float64,
+            )
+            sun_times = np.array(sun_ephem["sample_times"], dtype=np.float64) - float(epoch_et)
+            result["sun_positions_flat"] = sun_flat
+            result["sun_sample_times"] = sun_times
+        except Exception:
+            pass
+
+    return result
+
+
 def simulate_request(req: Any) -> SimulationResult:
     _require_native()
     time_span = _field(req, "time_span")
@@ -254,6 +356,9 @@ def simulate_request(req: Any) -> SimulationResult:
     y0 = _prepare_initial_state(req)
     cfg = _field(req, "integrator")
     nbody_body_names: list[str] | None = None
+
+    cb = str(_field(req, "central_body")).lower()
+    pert_kwargs = _build_perturbation_args(req, cb, tuple(time_span)) if not is_cr3bp else {}
 
     if kind == "builtin":
         params = dict(_field(dynamics, "params"))
@@ -271,6 +376,7 @@ def simulate_request(req: Any) -> SimulationResult:
             min_step=_field(cfg, "min_step"),
             max_steps=_field(cfg, "max_steps"),
             order=_field(cfg, "order"),
+            **pert_kwargs,
         )
     elif kind == "custom":
         result = _native.integrate_jit(
@@ -317,6 +423,9 @@ def simulate_request(req: Any) -> SimulationResult:
         # Native N-body interpolator expects the same relative time basis as t_eval.
         sample_times_arr = np.array(sample_times_list, dtype=np.float64) - float(epoch_et)
 
+        nbody_pert_list = pert_kwargs.get("perturbations", None)
+        cb_index = body_names.index(cb) if cb in body_names else None
+
         result = _native.integrate_nbody(
             body_mus,
             body_positions_flat,
@@ -330,6 +439,8 @@ def simulate_request(req: Any) -> SimulationResult:
             max_step=_field(cfg, "max_step"),
             min_step=_field(cfg, "min_step"),
             max_steps=_field(cfg, "max_steps"),
+            perturbations=nbody_pert_list,
+            central_body_index=cb_index,
         )
     else:
         raise ValueError("invalid dynamics type")

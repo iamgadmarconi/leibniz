@@ -100,6 +100,21 @@ export function createSimulationFormController(config) {
   const bodyGridEl = getRequiredElement(root, "bodyGrid");
   const focusSelectEl = getRequiredElement(root, "focusSelect");
 
+  const pertFieldsetEl = root.getElementById("perturbationsFieldset");
+  const gravityEnabledEl = root.getElementById("gravityEnabled");
+  const gravityParamsEl = root.getElementById("gravityParams");
+  const gravityDegreeEl = root.getElementById("gravityDegree");
+  const dragEnabledEl = root.getElementById("dragEnabled");
+  const dragParamsEl = root.getElementById("dragParams");
+  const dragCdEl = root.getElementById("dragCd");
+  const dragAreaEl = root.getElementById("dragArea");
+  const dragMassEl = root.getElementById("dragMass");
+  const srpEnabledEl = root.getElementById("srpEnabled");
+  const srpParamsEl = root.getElementById("srpParams");
+  const srpCrEl = root.getElementById("srpCr");
+  const srpAreaEl = root.getElementById("srpArea");
+  const srpMassEl = root.getElementById("srpMass");
+
   let models = Array.isArray(initialModels) ? [...initialModels] : [];
   let bodyCatalog = Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [];
   let cr3bpMode = false;
@@ -216,6 +231,7 @@ export function createSimulationFormController(config) {
       cartesianInputsEl.style.display = "block";
       cr3bpHintEl.style.display = "block";
       presetBtnsEl.style.display = "none";
+      if (pertFieldsetEl) pertFieldsetEl.style.display = "none";
       y0InputEl.value = "0.994, 0, 0, 0, -2.0317326295573368, 0";
       t0InputEl.value = "0";
       tfInputEl.value = "11.124";
@@ -233,6 +249,7 @@ export function createSimulationFormController(config) {
       cartesianStateLabelEl.textContent = "x, y, z, vx, vy, vz (km, km/s)";
       cr3bpHintEl.style.display = "none";
       presetBtnsEl.style.display = "";
+      if (pertFieldsetEl) pertFieldsetEl.style.display = "";
     }
 
     toggleStateType();
@@ -468,6 +485,35 @@ export function createSimulationFormController(config) {
       epoch: epochInputEl.value,
     };
 
+    if (!cr3bpMode) {
+      const perturbations = {};
+      if (gravityEnabledEl && gravityEnabledEl.checked) {
+        perturbations.gravity = {
+          enabled: true,
+          degree: parseInt(gravityDegreeEl.value, 10) || 2,
+        };
+      }
+      if (dragEnabledEl && dragEnabledEl.checked) {
+        perturbations.drag = {
+          enabled: true,
+          cd: parseFloat(dragCdEl.value) || 2.2,
+          area_m2: parseFloat(dragAreaEl.value) || 10,
+          mass_kg: parseFloat(dragMassEl.value) || 1000,
+        };
+      }
+      if (srpEnabledEl && srpEnabledEl.checked) {
+        perturbations.srp = {
+          enabled: true,
+          cr: parseFloat(srpCrEl.value) || 1.2,
+          area_m2: parseFloat(srpAreaEl.value) || 10,
+          mass_kg: parseFloat(srpMassEl.value) || 1000,
+        };
+      }
+      if (Object.keys(perturbations).length > 0) {
+        payload.perturbations = perturbations;
+      }
+    }
+
     return {
       payload,
       context: {
@@ -540,6 +586,18 @@ export function createSimulationFormController(config) {
     }
   }
 
+  function bindPerturbationToggles() {
+    function wire(checkbox, panel) {
+      if (!checkbox || !panel) return;
+      checkbox.onchange = () => {
+        panel.style.display = checkbox.checked ? "block" : "none";
+      };
+    }
+    wire(gravityEnabledEl, gravityParamsEl);
+    wire(dragEnabledEl, dragParamsEl);
+    wire(srpEnabledEl, srpParamsEl);
+  }
+
   function bindEvents() {
     dynTypeEl.onchange = toggleDynType;
     modelSelectEl.onchange = onModelChange;
@@ -553,6 +611,7 @@ export function createSimulationFormController(config) {
     runBtnEl.onclick = () => {
       void runSim();
     };
+    bindPerturbationToggles();
   }
 
   return {

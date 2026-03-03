@@ -190,6 +190,7 @@ async function init() {
         ...prior,
         states: result.trajectory_states,
         times: result.trajectory_times,
+        ground_track_terminator: result.ground_track_terminator,
       };
       setLastResult(merged);
       plotController.renderResults(merged, {

@@ -271,3 +271,109 @@ def apply_frame(
     raise ValueError(
         f"unknown frame_type '{frame_type}', expected sun_inertial|body_inertial|body_orbital_rotating|body_fixed_rotating"
     )
+
+
+def _resample_positions(positions: np.ndarray, out_len: int) -> np.ndarray:
+    in_len = positions.shape[0]
+    if out_len <= 0:
+        return np.empty((0, 3), dtype=np.float64)
+    if in_len == out_len:
+        return positions
+    if in_len == 0:
+        return np.zeros((out_len, 3), dtype=np.float64)
+    if in_len == 1:
+        return np.repeat(positions, out_len, axis=0)
+    src_idx = np.linspace(0.0, float(in_len - 1), in_len, dtype=np.float64)
+    dst_idx = np.linspace(0.0, float(in_len - 1), out_len, dtype=np.float64)
+    return np.column_stack(
+        [
+            np.interp(dst_idx, src_idx, positions[:, 0]),
+            np.interp(dst_idx, src_idx, positions[:, 1]),
+            np.interp(dst_idx, src_idx, positions[:, 2]),
+        ]
+    )
+
+
+def _build_terminator_curve_from_sun_vector(
+    sun_vec: np.ndarray, n_curve_points: int
+) -> tuple[list[float], list[float]]:
+    norm = float(np.linalg.norm(sun_vec))
+    if norm <= 0.0 or not np.isfinite(norm):
+        return [], []
+    n = sun_vec / norm
+
+    ref = np.array([0.0, 1.0, 0.0], dtype=np.float64) if abs(n[2]) > 0.95 else np.array(
+        [0.0, 0.0, 1.0], dtype=np.float64
+    )
+    e1 = np.cross(n, ref)
+    e1_norm = float(np.linalg.norm(e1))
+    if e1_norm <= 0.0 or not np.isfinite(e1_norm):
+        return [], []
+    e1 /= e1_norm
+    e2 = np.cross(n, e1)
+
+    theta = np.linspace(0.0, 2.0 * np.pi, n_curve_points, dtype=np.float64)
+    pts = np.outer(np.cos(theta), e1) + np.outer(np.sin(theta), e2)
+    lon = np.degrees(np.arctan2(pts[:, 1], pts[:, 0]))
+    lat = np.degrees(np.arctan2(pts[:, 2], np.hypot(pts[:, 0], pts[:, 1])))
+    lon = ((lon + 180.0) % 360.0) - 180.0
+    return lon.tolist(), lat.tolist()
+
+
+def compute_ground_track_terminator(
+    body_ephemeris: dict[str, list[list[float]]] | None,
+    reference_body: str,
+    frame_type: str,
+    n_times: int,
+    n_curve_points: int = 181,
+) -> dict[str, list[list[float]]] | None:
+    if not body_ephemeris or n_times <= 0:
+        return None
+    if "sun" not in body_ephemeris:
+        return None
+
+    normalized_frame = normalize_frame_type(frame_type)
+    ref_body = (reference_body or "").lower()
+
+    sun_arr = np.array(body_ephemeris["sun"], dtype=np.float64)
+    if sun_arr.ndim != 2 or sun_arr.shape[1] < 3:
+        return None
+    sun_arr = _resample_positions(sun_arr[:, :3], n_times)
+
+    if normalized_frame == FRAME_SUN_INERTIAL:
+        if ref_body not in body_ephemeris:
+            return None
+        ref_arr = np.array(body_ephemeris[ref_body], dtype=np.float64)
+        if ref_arr.ndim != 2 or ref_arr.shape[1] < 3:
+            return None
+        ref_arr = _resample_positions(ref_arr[:, :3], n_times)
+        sun_rel = sun_arr - ref_arr
+    else:
+        # Body-centered frames are already in the requested frame; Sun should be relative.
+        sun_rel = sun_arr
+
+    lon_series: list[list[float]] = []
+    lat_series: list[list[float]] = []
+    subsolar_lon: list[float] = []
+    subsolar_lat: list[float] = []
+    for i in range(n_times):
+        vec = sun_rel[i]
+        vec_norm = float(np.linalg.norm(vec))
+        if vec_norm > 0.0 and np.isfinite(vec_norm):
+            ux, uy, uz = vec / vec_norm
+            subsolar_lon.append(float(((np.degrees(np.arctan2(uy, ux)) + 180.0) % 360.0) - 180.0))
+            subsolar_lat.append(float(np.degrees(np.arctan2(uz, np.hypot(ux, uy)))))
+        else:
+            subsolar_lon.append(0.0)
+            subsolar_lat.append(0.0)
+
+        lon, lat = _build_terminator_curve_from_sun_vector(vec, n_curve_points)
+        lon_series.append(lon)
+        lat_series.append(lat)
+
+    return {
+        "lon": lon_series,
+        "lat": lat_series,
+        "subsolar_lon": subsolar_lon,
+        "subsolar_lat": subsolar_lat,
+    }

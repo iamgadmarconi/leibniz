@@ -3,12 +3,16 @@ import * as THREE from 'three';
 export const MIN_PIXEL_SIZE = 6;
 
 export const BODY_DEFAULTS = {
-  sun:     { texture: 'textures/sun.jpg',     baseColor: [253, 184, 19],  accent: [255, 120, 0],   emissive: true,  style: 'star',      obliquity: 7.25,   rotationPeriod: 25.05 },
-  mercury: { texture: 'textures/mercury.jpg', baseColor: [140, 126, 108], accent: [90, 80, 70],    emissive: false, style: 'cratered',  obliquity: 0.034,  rotationPeriod: 58.646 },
-  venus:   { texture: 'textures/venus.jpg',   baseColor: [232, 205, 160], accent: [200, 170, 120], emissive: false, style: 'banded',    obliquity: 177.36, rotationPeriod: 243.023 },
-  earth:   { texture: 'textures/earth.jpg',   baseColor: [43, 101, 236],  accent: [34, 139, 34],   emissive: false, style: 'earthlike', obliquity: 23.44,  rotationPeriod: 0.99727 },
-  moon:    { texture: 'textures/moon.jpg',    baseColor: [180, 180, 180], accent: [120, 120, 120], emissive: false, style: 'cratered',  obliquity: 6.68,   rotationPeriod: 27.322 },
-  mars:    { texture: 'textures/mars.jpg',    baseColor: [193, 68, 14],   accent: [160, 50, 10],   emissive: false, style: 'banded',    obliquity: 25.19,  rotationPeriod: 1.02596 },
+  sun:     { texture: 'textures/8k_sun.jpg',           baseColor: [253, 184, 19],  accent: [255, 120, 0],   emissive: true,  style: 'star',      obliquity: 7.25,   rotationPeriod: 25.05 },
+  mercury: { texture: 'textures/8k_mercury.jpg',       baseColor: [140, 126, 108], accent: [90, 80, 70],    emissive: false, style: 'cratered',  obliquity: 0.034,  rotationPeriod: 58.646 },
+  venus:   { texture: 'textures/8k_venus_surface.jpg',   atmosphereTexture: 'textures/4k_venus_atmosphere.jpg', atmosphereOpacity: 0.55, baseColor: [232, 205, 160], accent: [200, 170, 120], emissive: false, style: 'banded',    obliquity: 177.36, rotationPeriod: 243.023 },
+  earth:   { texture: 'textures/8k_earth_daymap.jpg',   atmosphereTexture: 'textures/8k_earth_clouds.jpg', atmosphereOpacity: 0.35, baseColor: [43, 101, 236],  accent: [34, 139, 34],   emissive: false, style: 'earthlike', obliquity: 23.44,  rotationPeriod: 0.99727 },
+  moon:    { texture: 'textures/8k_moon.jpg',           baseColor: [180, 180, 180], accent: [120, 120, 120], emissive: false, style: 'cratered',  obliquity: 6.68,   rotationPeriod: 27.322 },
+  mars:    { texture: 'textures/8k_mars.jpg',           baseColor: [193, 68, 14],   accent: [160, 50, 10],   emissive: false, style: 'banded',    obliquity: 25.19,  rotationPeriod: 1.02596 },
+  jupiter: { texture: 'textures/8k_jupiter.jpg',        baseColor: [210, 165, 120], accent: [180, 130, 80],  emissive: false, style: 'banded',    obliquity: 3.13,   rotationPeriod: 0.41354 },
+  saturn:  { texture: 'textures/8k_saturn.jpg',         baseColor: [240, 220, 180], accent: [200, 170, 130], emissive: false, style: 'banded',    obliquity: 26.73,  rotationPeriod: 0.44401 },
+  uranus:  { texture: 'textures/2k_uranus.jpg',        baseColor: [180, 220, 230], accent: [140, 190, 210], emissive: false, style: 'banded',    obliquity: 97.77,  rotationPeriod: 0.71833 },
+  neptune: { texture: 'textures/2k_neptune.jpg',        baseColor: [65, 105, 225],  accent: [45, 85, 200],   emissive: false, style: 'banded',    obliquity: 28.32,  rotationPeriod: 0.67125 },
 };
 
 const TEX_SIZE = 512;
@@ -190,6 +194,7 @@ function clamp(v) {
 
 const textureLoader = new THREE.TextureLoader();
 const realTextureCache = {};
+const atmosphereTextureCache = {};
 
 function loadRealTexture(bodyId) {
   if (realTextureCache[bodyId] !== undefined) return realTextureCache[bodyId];
@@ -207,6 +212,30 @@ function loadRealTexture(bodyId) {
     () => { realTextureCache[bodyId] = false; },
   );
   return null;
+}
+
+function loadAtmosphereTexture(bodyId, onLoaded) {
+  const defaults = BODY_DEFAULTS[bodyId];
+  if (!defaults?.atmosphereTexture) return;
+  if (atmosphereTextureCache[bodyId] instanceof THREE.Texture) {
+    onLoaded?.(atmosphereTextureCache[bodyId]);
+    return;
+  }
+  if (atmosphereTextureCache[bodyId] === null) {
+    requestAnimationFrame(() => loadAtmosphereTexture(bodyId, onLoaded));
+    return;
+  }
+  atmosphereTextureCache[bodyId] = null;
+  textureLoader.load(
+    defaults.atmosphereTexture,
+    (tex) => {
+      tex.colorSpace = THREE.SRGBColorSpace;
+      atmosphereTextureCache[bodyId] = tex;
+      onLoaded?.(tex);
+    },
+    undefined,
+    () => { atmosphereTextureCache[bodyId] = false; },
+  );
 }
 
 export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
@@ -247,6 +276,26 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     }
   };
   requestAnimationFrame(checkTexture);
+
+  if (defaults?.atmosphereTexture) {
+    const atmosphereRadius = sceneRadius * 1.02;
+    const atmGeom = new THREE.SphereGeometry(atmosphereRadius, 48, 48);
+    const atmosphereOpacity = defaults.atmosphereOpacity ?? 0.35;
+    const atmMat = new THREE.MeshStandardMaterial({
+      transparent: true,
+      opacity: atmosphereOpacity,
+      depthWrite: false,
+      roughness: 1.0,
+      metalness: 0.0,
+      side: THREE.FrontSide,
+    });
+    const atmMesh = new THREE.Mesh(atmGeom, atmMat);
+    mesh.add(atmMesh);
+    loadAtmosphereTexture(bodyId, (tex) => {
+      atmMat.map = tex;
+      atmMat.needsUpdate = true;
+    });
+  }
 
   return mesh;
 }

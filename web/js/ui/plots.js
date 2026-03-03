@@ -10,13 +10,33 @@ const DEFAULT_PLOT_LAYOUT = {
 const DEFAULT_PLOT_CONFIG = { responsive: true, displayModeBar: false };
 const DEFAULT_BASE_STATE_NAMES = ["x", "y", "z", "vx", "vy", "vz"];
 const GROUND_TRACK_TEXTURES = {
-  sun: "textures/sun.jpg",
-  mercury: "textures/mercury.jpg",
-  venus: "textures/venus.jpg",
-  earth: "textures/earth.jpg",
-  moon: "textures/moon.jpg",
-  mars: "textures/mars.jpg",
+  sun: "textures/8k_sun.jpg",
+  mercury: "textures/8k_mercury.jpg",
+  venus: "textures/8k_venus_surface.jpg",
+  earth: "textures/8k_earth_daymap.jpg",
+  moon: "textures/8k_moon.jpg",
+  mars: "textures/8k_mars.jpg",
+  jupiter: "textures/8k_jupiter.jpg",
+  saturn: "textures/8k_saturn.jpg",
+  uranus: "textures/2k_uranus.jpg",
+  neptune: "textures/2k_neptune.jpg",
 };
+const GROUND_TRACK_NIGHT_TEXTURES = {
+  earth: "textures/8k_earth_nightmap.jpg",
+};
+const BACKDROP_BLEND_WIDTH = 512;
+const BACKDROP_BLEND_HEIGHT = 256;
+const TWILIGHT_HALF_BAND_DEG = 8;
+
+const textureImagePromiseCache = new Map();
+const blendedBackdropPromiseCache = new Map();
+const blendedBackdropSourceCache = new Map();
+const blendCanvas = typeof document !== "undefined" ? document.createElement("canvas") : null;
+const blendCtx = blendCanvas ? blendCanvas.getContext("2d") : null;
+if (blendCanvas) {
+  blendCanvas.width = BACKDROP_BLEND_WIDTH;
+  blendCanvas.height = BACKDROP_BLEND_HEIGHT;
+}
 
 function normalizeFrameType(frameType) {
   if (!frameType) return "body_inertial";
@@ -111,9 +131,93 @@ function buildGroundTrack(states) {
   return { markerLon, markerLat, lineLon, lineLat };
 }
 
-function getGroundTrackBackdropImage(referenceBody) {
+function resolveBackdropSource(source) {
+  if (!source) return "";
+  if (typeof window === "undefined") return source;
+  try {
+    return new URL(source, window.location.href).href;
+  } catch {
+    return source;
+  }
+}
+
+function clamp01(v) {
+  return Math.max(0, Math.min(1, v));
+}
+
+function smoothstep(edge0, edge1, x) {
+  if (edge1 <= edge0) return x < edge0 ? 0 : 1;
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+function angularDistanceDeg(lonA, latA, lonB, latB) {
+  const r = Math.PI / 180;
+  const p1 = latA * r;
+  const p2 = latB * r;
+  const dLon = (lonA - lonB) * r;
+  const c = Math.sin(p1) * Math.sin(p2) + Math.cos(p1) * Math.cos(p2) * Math.cos(dLon);
+  return (Math.acos(Math.max(-1, Math.min(1, c))) * 180) / Math.PI;
+}
+
+function loadTextureImage(source) {
+  if (!source) return Promise.resolve(null);
+  if (textureImagePromiseCache.has(source)) return textureImagePromiseCache.get(source);
+
+  const promise = new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = source;
+  });
+  textureImagePromiseCache.set(source, promise);
+  return promise;
+}
+
+async function buildBlendedBackdropSource(referenceBody, idx, subsolarLon, subsolarLat) {
+  if (!blendCanvas || !blendCtx) return "";
+  const daySource = resolveBackdropSource(GROUND_TRACK_TEXTURES[referenceBody]);
+  const nightSource = resolveBackdropSource(GROUND_TRACK_NIGHT_TEXTURES[referenceBody]);
+  if (!daySource || !nightSource) return daySource || "";
+
+  const dayImg = await loadTextureImage(daySource);
+  const nightImg = await loadTextureImage(nightSource);
+  if (!dayImg || !nightImg) return daySource;
+
+  const w = blendCanvas.width;
+  const h = blendCanvas.height;
+  blendCtx.clearRect(0, 0, w, h);
+  blendCtx.drawImage(dayImg, 0, 0, w, h);
+  const dayData = blendCtx.getImageData(0, 0, w, h);
+
+  blendCtx.clearRect(0, 0, w, h);
+  blendCtx.drawImage(nightImg, 0, 0, w, h);
+  const nightData = blendCtx.getImageData(0, 0, w, h);
+
+  const out = blendCtx.createImageData(w, h);
+  for (let y = 0; y < h; y += 1) {
+    const lat = 90 - (y / (h - 1)) * 180;
+    for (let x = 0; x < w; x += 1) {
+      const lon = (x / (w - 1)) * 360 - 180;
+      const gamma = angularDistanceDeg(lon, lat, subsolarLon, subsolarLat);
+      const nightMix = smoothstep(90 - TWILIGHT_HALF_BAND_DEG, 90 + TWILIGHT_HALF_BAND_DEG, gamma);
+      const i = (y * w + x) * 4;
+      out.data[i] = Math.round(dayData.data[i] * (1 - nightMix) + nightData.data[i] * nightMix);
+      out.data[i + 1] = Math.round(dayData.data[i + 1] * (1 - nightMix) + nightData.data[i + 1] * nightMix);
+      out.data[i + 2] = Math.round(dayData.data[i + 2] * (1 - nightMix) + nightData.data[i + 2] * nightMix);
+      out.data[i + 3] = 255;
+    }
+  }
+  blendCtx.putImageData(out, 0, 0);
+  const dataUrl = blendCanvas.toDataURL("image/jpeg", 0.9);
+  blendedBackdropSourceCache.set(`${referenceBody}:${idx}`, dataUrl);
+  return dataUrl;
+}
+
+function getGroundTrackBackdropImage(referenceBody, overrideSource = null) {
   const key = typeof referenceBody === "string" ? referenceBody.toLowerCase() : "";
-  const source = GROUND_TRACK_TEXTURES[key];
+  const source = overrideSource || resolveBackdropSource(GROUND_TRACK_TEXTURES[key]);
   if (!source) return [];
 
   return [
@@ -160,8 +264,78 @@ export function createPlotController(config) {
   let latestResult = null;
   let latestFrameType = "body_inertial";
   let latestReferenceBody = "earth";
-  let latestTrack = { times: [], markerLon: [], markerLat: [] };
+  let latestTrack = {
+    times: [],
+    markerLon: [],
+    markerLat: [],
+    terminatorLon: [],
+    terminatorLat: [],
+    subsolarLon: [],
+    subsolarLat: [],
+  };
   let latestCurrentTime = null;
+  let lastBackdropUpdateMs = 0;
+
+  function getSubsolarAtIndex(idx) {
+    const n = Math.min(latestTrack.subsolarLon.length, latestTrack.subsolarLat.length);
+    if (n === 0) return null;
+    const clamped = Math.max(0, Math.min(idx, n - 1));
+    const lon = latestTrack.subsolarLon[clamped];
+    const lat = latestTrack.subsolarLat[clamped];
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null;
+    return { lon, lat };
+  }
+
+  function updateGroundTrackBackdrop(referenceBody, idx, force = false) {
+    const bodyKey = typeof referenceBody === "string" ? referenceBody.toLowerCase() : "";
+    if (!GROUND_TRACK_NIGHT_TEXTURES[bodyKey]) return;
+    const subsolar = getSubsolarAtIndex(idx);
+    if (!subsolar) return;
+
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (!force && now - lastBackdropUpdateMs < 140) return;
+    lastBackdropUpdateMs = now;
+
+    const cacheKey = `${bodyKey}:${idx}`;
+    const cachedSource = blendedBackdropSourceCache.get(cacheKey);
+    if (cachedSource) {
+      plotly.relayout(groundTrackEl.id, {
+        images: getGroundTrackBackdropImage(bodyKey, cachedSource),
+      });
+      return;
+    }
+
+    if (blendedBackdropPromiseCache.has(cacheKey)) return;
+    const promise = buildBlendedBackdropSource(bodyKey, idx, subsolar.lon, subsolar.lat)
+      .then((source) => {
+        blendedBackdropPromiseCache.delete(cacheKey);
+        if (!source) return;
+        const currentTimes = latestTrack.times || [];
+        if (currentTimes.length === 0) return;
+        const activeTime = latestCurrentTime == null ? currentTimes[0] : latestCurrentTime;
+        const currentIdx = findNearestTimeIndex(currentTimes, activeTime);
+        if (currentIdx !== idx) return;
+        plotly.relayout(groundTrackEl.id, {
+          images: getGroundTrackBackdropImage(bodyKey, source),
+        });
+      })
+      .catch(() => {
+        blendedBackdropPromiseCache.delete(cacheKey);
+      });
+    blendedBackdropPromiseCache.set(cacheKey, promise);
+  }
+
+  function getTerminatorAtIndex(terminator, idx) {
+    const lonSeries = Array.isArray(terminator?.lon) ? terminator.lon : [];
+    const latSeries = Array.isArray(terminator?.lat) ? terminator.lat : [];
+    if (lonSeries.length === 0 || latSeries.length === 0) {
+      return { lon: [], lat: [] };
+    }
+    const clamped = Math.max(0, Math.min(idx, Math.min(lonSeries.length, latSeries.length) - 1));
+    const lon = Array.isArray(lonSeries[clamped]) ? lonSeries[clamped] : [];
+    const lat = Array.isArray(latSeries[clamped]) ? latSeries[clamped] : [];
+    return { lon, lat };
+  }
 
   function populatePhaseAxisSelectors(dim) {
     const labels = getStateLabels(dim, baseStateNames);
@@ -279,19 +453,27 @@ export function createPlotController(config) {
     const currentTime = context?.currentTime;
     const states = result && result.states;
     const times = Array.isArray(result?.times) ? result.times : [];
+    const terminator = result?.ground_track_terminator;
     const { markerLon, markerLat, lineLon, lineLat } = buildGroundTrack(states);
 
-    latestTrack = { times, markerLon, markerLat };
+    latestTrack = {
+      times,
+      markerLon,
+      markerLat,
+      terminatorLon: Array.isArray(terminator?.lon) ? terminator.lon : [],
+      terminatorLat: Array.isArray(terminator?.lat) ? terminator.lat : [],
+      subsolarLon: Array.isArray(terminator?.subsolar_lon) ? terminator.subsolar_lon : [],
+      subsolarLat: Array.isArray(terminator?.subsolar_lat) ? terminator.subsolar_lat : [],
+    };
     const activeTime = currentTime != null ? currentTime : latestCurrentTime;
     const idx = activeTime == null ? 0 : findNearestTimeIndex(times, activeTime);
     const hasMarker = markerLon.length > 0 && markerLat.length > 0;
     const markerX = hasMarker ? markerLon[Math.max(0, Math.min(idx, markerLon.length - 1))] : null;
     const markerY = hasMarker ? markerLat[Math.max(0, Math.min(idx, markerLat.length - 1))] : null;
+    const terminatorNow = getTerminatorAtIndex(terminator, idx);
     const frameMode = getGroundTrackFrameMode(frameType);
     const refLabel = referenceBody || "body";
-    const backdropImages = frameMode === "body_fixed"
-      ? getGroundTrackBackdropImage(referenceBody)
-      : [];
+    const backdropImages = getGroundTrackBackdropImage(referenceBody);
     const annotations = [];
     if (frameMode === "inertial") {
       annotations.push({
@@ -334,6 +516,13 @@ export function createPlotController(config) {
           marker: { color: "#ffcc66", size: 8 },
           hovertemplate: "SC<br>Lon: %{x:.3f} deg<br>Lat: %{y:.3f} deg<extra></extra>",
         },
+        {
+          x: terminatorNow.lon,
+          y: terminatorNow.lat,
+          mode: "lines",
+          line: { color: "rgba(255,255,255,0.55)", width: 1.2, dash: "dot" },
+          hoverinfo: "skip",
+        },
       ],
       {
         ...plotLayout,
@@ -355,6 +544,7 @@ export function createPlotController(config) {
       },
       plotConfig,
     );
+    updateGroundTrackBackdrop(referenceBody, idx, true);
   }
 
   function updateGroundTrackMarker(t) {
@@ -365,6 +555,19 @@ export function createPlotController(config) {
     const clamped = Math.max(0, Math.min(idx, latestTrack.markerLon.length - 1));
     const lon = latestTrack.markerLon[clamped];
     const lat = latestTrack.markerLat[clamped];
+    const termClamped = Math.max(
+      0,
+      Math.min(
+        idx,
+        Math.min(latestTrack.terminatorLon.length, latestTrack.terminatorLat.length) - 1,
+      ),
+    );
+    const termLon = Array.isArray(latestTrack.terminatorLon[termClamped])
+      ? latestTrack.terminatorLon[termClamped]
+      : [];
+    const termLat = Array.isArray(latestTrack.terminatorLat[termClamped])
+      ? latestTrack.terminatorLat[termClamped]
+      : [];
 
     plotly.restyle(
       groundTrackEl.id,
@@ -374,6 +577,15 @@ export function createPlotController(config) {
       },
       [1],
     );
+    plotly.restyle(
+      groundTrackEl.id,
+      {
+        x: [termLon],
+        y: [termLat],
+      },
+      [2],
+    );
+    updateGroundTrackBackdrop(latestReferenceBody, idx);
   }
 
   function bindPhaseAxisHandlers(getLastResult) {

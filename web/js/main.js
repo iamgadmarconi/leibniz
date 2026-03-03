@@ -337,10 +337,17 @@ export function handleSimulationResult(result, epoch, focusBodyId) {
 }
 
 function populateBodies(bodyEphemeris) {
+  function disposeMesh(m) {
+    if (m.geometry) m.geometry.dispose();
+    if (m.material) {
+      if (Array.isArray(m.material)) m.material.forEach((mat) => mat.dispose());
+      else m.material.dispose();
+    }
+    m.children.slice().forEach(disposeMesh);
+  }
   for (const mesh of Object.values(bodyMeshes)) {
     scene.remove(mesh);
-    mesh.geometry.dispose();
-    mesh.material.dispose();
+    disposeMesh(mesh);
   }
   bodyMeshes = {};
   hud.removeAllLabels();
