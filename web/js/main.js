@@ -379,9 +379,11 @@ export async function loadInitialView() {
   if (bodyNames.length === 0) return;
 
   try {
+    const epochEl = document.getElementById('epochInput');
+    const epoch = (epochEl && epochEl.value) || new Date().toISOString().slice(0, 19);
     const ephem = await fetchEphemeris({
       bodies: bodyNames,
-      epoch: '2025-01-01T00:00:00',
+      epoch,
       t0_offset: 0,
       tf_offset: 31557600,
       n_samples: 1000,
@@ -396,7 +398,7 @@ export async function loadInitialView() {
 
     bodyEphemerisData = bodyEphemeris;
     animTimes = ephem.sample_times;
-    epochStr = '2025-01-01T00:00:00';
+    epochStr = epoch;
     populateBodies(bodyEphemeris);
 
     if (bodyMeshes.earth) {

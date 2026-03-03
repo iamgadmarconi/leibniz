@@ -129,7 +129,15 @@ function setupGlobalHotkeys() {
   });
 }
 
+function setEpochInputToNow() {
+  const el = document.getElementById("epochInput");
+  if (el) {
+    el.value = new Date().toISOString().slice(0, 19);
+  }
+}
+
 async function init() {
+  setEpochInputToNow();
   const frameSelectEl = getRequiredElement("frameSelect");
   const frameBodyEl = getRequiredElement("frameBody");
   let currentFrameType = frameSelectEl.value || "body_inertial";
