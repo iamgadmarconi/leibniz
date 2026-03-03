@@ -2,6 +2,7 @@
 
 from .service import (
     SimulationResult,
+    generate_cr3bp_initial_condition,
     cr3bp_mu_for_system,
     cr3bp_state_geometry,
     is_cr3bp_builtin,
@@ -17,5 +18,6 @@ __all__ = [
     "is_cr3bp_builtin",
     "cr3bp_mu_for_system",
     "cr3bp_state_geometry",
+    "generate_cr3bp_initial_condition",
     "simulate_request",
 ]
