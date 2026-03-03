@@ -53,6 +53,12 @@ class DragConfig(BaseModel):
     f107: float | None = None
     f107a: float | None = None
     ap: float | None = None
+    ap_history: list[float] | None = None
+    weather_sample_times: list[float] | None = None
+    f107_series: list[float] | None = None
+    f107a_series: list[float] | None = None
+    ap_series_flat: list[float] | None = None
+    allow_fallback: bool = False
 
 
 class SRPConfig(BaseModel):
