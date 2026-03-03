@@ -769,6 +769,24 @@ fn build_perturbations(
                 let area_m2 = extract_f64(&dict, "area_m2")?;
                 let mass_kg = extract_f64(&dict, "mass_kg")?;
                 let shadow_body_radius = extract_f64_default(&dict, "shadow_body_radius", 0.0)?;
+                let occulting_body_radius_km = extract_f64_default(
+                    &dict,
+                    "occulting_body_radius_km",
+                    shadow_body_radius,
+                )?;
+                let sun_radius_km = extract_f64_default(&dict, "sun_radius_km", 695700.0)?;
+                let eclipse_model = match extract_string_default(&dict, "eclipse_model", "conical")?
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "conical" => srp::EclipseModel::Conical,
+                    "cylindrical" => srp::EclipseModel::Cylindrical,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "srp 'eclipse_model' must be 'conical' or 'cylindrical', got '{other}'"
+                        )));
+                    }
+                };
                 let sp = sun_provider.clone().ok_or_else(|| {
                     PyValueError::new_err("SRP requires sun ephemeris (sun_positions_flat)")
                 })?;
@@ -777,7 +795,9 @@ fn build_perturbations(
                     area_m2,
                     mass_kg,
                     sp,
-                    shadow_body_radius,
+                    eclipse_model,
+                    sun_radius_km,
+                    occulting_body_radius_km,
                     cb_provider.clone(),
                 )));
             }

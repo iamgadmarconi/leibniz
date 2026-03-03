@@ -134,6 +134,7 @@ export function createSimulationFormController(config) {
   const srpCrEl = root.getElementById("srpCr");
   const srpAreaEl = root.getElementById("srpArea");
   const srpMassEl = root.getElementById("srpMass");
+  const srpEclipseModelEl = root.getElementById("srpEclipseModel");
 
   let models = Array.isArray(initialModels) ? [...initialModels] : [];
   let bodyCatalog = Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [];
@@ -558,6 +559,7 @@ export function createSimulationFormController(config) {
           cr: parseFloat(srpCrEl.value) || 1.2,
           area_m2: parseFloat(srpAreaEl.value) || 10,
           mass_kg: parseFloat(srpMassEl.value) || 1000,
+          eclipse_model: srpEclipseModelEl?.value || "conical",
         };
       }
       if (Object.keys(perturbations).length > 0) {
