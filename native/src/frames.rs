@@ -1,8 +1,228 @@
-/// Reference frame transformations for visualization.
-///
-/// All input/output positions are in ECLIPJ2000 coordinates (km).
-/// The transform changes the origin and optionally rotates the axes,
-/// but does NOT change the coordinate convention (still ecliptic z-up).
+use std::collections::HashMap;
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+use crate::{groundtrack, spice};
+
+pub const FRAME_SUN_INERTIAL: &str = "sun_inertial";
+pub const FRAME_BODY_INERTIAL: &str = "body_inertial";
+pub const FRAME_BODY_ORBITAL_ROTATING: &str = "body_orbital_rotating";
+pub const FRAME_BODY_FIXED_ROTATING: &str = "body_fixed_rotating";
+
+pub const FRAME_CR3BP_CENTER: &str = "cr3bp_center";
+pub const FRAME_CR3BP_MODAL: &str = "cr3bp_modal";
+pub const FRAME_CR3BP_CENTER_MODAL: &str = "cr3bp_center_modal";
+
+const LEGACY_ALIAS_BODY_ROTATING: &str = "body_rotating";
+
+#[derive(Clone, Debug)]
+pub struct FrameSpec {
+    pub frame_type: String,
+    pub reference_body: String,
+    pub frame_params: HashMap<String, String>,
+}
+
+impl FrameSpec {
+    pub fn new(
+        frame_type: &str,
+        reference_body: &str,
+        frame_params: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            frame_type: normalize_frame_type(frame_type),
+            reference_body: reference_body.trim().to_ascii_lowercase(),
+            frame_params,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameContext {
+    pub body_ephemeris: HashMap<String, Vec<[f64; 3]>>,
+    pub trajectory_states: Option<Vec<Vec<f64>>>,
+    pub sample_times_et: Option<Vec<f64>>,
+    pub trajectory_times_et: Option<Vec<f64>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameResult {
+    pub body_ephemeris: HashMap<String, Vec<[f64; 3]>>,
+    pub trajectory_states: Option<Vec<Vec<f64>>>,
+    pub ground_track_terminator: Option<groundtrack::GroundTrackTerminator>,
+}
+
+pub fn normalize_frame_type(frame_type: &str) -> String {
+    let ft = frame_type.trim().to_ascii_lowercase();
+    if ft == LEGACY_ALIAS_BODY_ROTATING {
+        FRAME_BODY_ORBITAL_ROTATING.to_string()
+    } else {
+        ft
+    }
+}
+
+pub fn supported_frame_ids() -> Vec<&'static str> {
+    vec![
+        FRAME_SUN_INERTIAL,
+        FRAME_BODY_INERTIAL,
+        FRAME_BODY_ORBITAL_ROTATING,
+        FRAME_BODY_FIXED_ROTATING,
+        FRAME_CR3BP_CENTER,
+        FRAME_CR3BP_MODAL,
+        FRAME_CR3BP_CENTER_MODAL,
+    ]
+}
+
+fn resolve_body_positions<'a>(
+    body_ephemeris: &'a HashMap<String, Vec<[f64; 3]>>,
+    body_name: &str,
+) -> Option<&'a Vec<[f64; 3]>> {
+    if let Some(v) = body_ephemeris.get(body_name) {
+        return Some(v);
+    }
+    let key_lc = body_name.to_ascii_lowercase();
+    body_ephemeris
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase() == key_lc)
+        .map(|(_, v)| v)
+}
+
+fn mul_mat3_vec3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn mul_mat6_vec6(m: [[f64; 6]; 6], v: [f64; 6]) -> [f64; 6] {
+    let mut out = [0.0; 6];
+    for i in 0..6 {
+        out[i] = m[i][0] * v[0]
+            + m[i][1] * v[1]
+            + m[i][2] * v[2]
+            + m[i][3] * v[3]
+            + m[i][4] * v[4]
+            + m[i][5] * v[5];
+    }
+    out
+}
+
+fn finite_difference_velocity(positions: &[[f64; 3]], times_et: &[f64]) -> Vec<[f64; 3]> {
+    let n = positions.len();
+    let mut out = vec![[0.0, 0.0, 0.0]; n];
+    for i in 0..n {
+        let i0 = i.saturating_sub(1);
+        let i1 = (i + 1).min(n.saturating_sub(1));
+        let dt = times_et[i1] - times_et[i0];
+        if dt != 0.0 {
+            out[i][0] = (positions[i1][0] - positions[i0][0]) / dt;
+            out[i][1] = (positions[i1][1] - positions[i0][1]) / dt;
+            out[i][2] = (positions[i1][2] - positions[i0][2]) / dt;
+        }
+    }
+    out
+}
+
+fn interp_vectors(
+    values: &[[f64; 3]],
+    source_times_et: &[f64],
+    target_times_et: &[f64],
+) -> Vec<[f64; 3]> {
+    if values.is_empty() || source_times_et.is_empty() {
+        return vec![[0.0, 0.0, 0.0]; target_times_et.len()];
+    }
+    let mut out = vec![[0.0, 0.0, 0.0]; target_times_et.len()];
+    for (i, &t) in target_times_et.iter().enumerate() {
+        if t <= source_times_et[0] {
+            out[i] = values[0];
+            continue;
+        }
+        let last = source_times_et.len() - 1;
+        if t >= source_times_et[last] {
+            out[i] = values[last];
+            continue;
+        }
+
+        let mut lo = 0usize;
+        let mut hi = last;
+        while hi - lo > 1 {
+            let mid = (lo + hi) >> 1;
+            if source_times_et[mid] <= t {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let t0 = source_times_et[lo];
+        let t1 = source_times_et[hi];
+        let f = if t1 == t0 { 0.0 } else { (t - t0) / (t1 - t0) };
+        out[i][0] = values[lo][0] * (1.0 - f) + values[hi][0] * f;
+        out[i][1] = values[lo][1] * (1.0 - f) + values[hi][1] * f;
+        out[i][2] = values[lo][2] * (1.0 - f) + values[hi][2] * f;
+    }
+    out
+}
+
+pub fn interpolate_ref_positions(ref_positions: &[[f64; 3]], n_traj: usize) -> Vec<[f64; 3]> {
+    let n_ref = ref_positions.len();
+    if n_traj == 0 {
+        return Vec::new();
+    }
+    if n_ref == n_traj {
+        return ref_positions.to_vec();
+    }
+    if n_ref == 0 {
+        return vec![[0.0, 0.0, 0.0]; n_traj];
+    }
+    if n_ref == 1 {
+        return vec![ref_positions[0]; n_traj];
+    }
+    let mut out = vec![[0.0, 0.0, 0.0]; n_traj];
+    let denom = (n_traj - 1).max(1) as f64;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let frac = (i as f64) * ((n_ref - 1) as f64) / denom;
+        let lo = (frac.floor() as usize).min(n_ref - 2);
+        let f = frac - (lo as f64);
+        slot[0] = ref_positions[lo][0] * (1.0 - f) + ref_positions[lo + 1][0] * f;
+        slot[1] = ref_positions[lo][1] * (1.0 - f) + ref_positions[lo + 1][1] * f;
+        slot[2] = ref_positions[lo][2] * (1.0 - f) + ref_positions[lo + 1][2] * f;
+    }
+    out
+}
+
+fn resolve_trajectory_times_et(
+    n_points: usize,
+    n_traj: usize,
+    sample_times_et: &[f64],
+    trajectory_times_et: Option<&[f64]>,
+) -> Result<Vec<f64>, String> {
+    if let Some(times) = trajectory_times_et {
+        if times.len() != n_traj {
+            return Err(format!(
+                "trajectory_times_et length {} does not match trajectory_states length {}",
+                times.len(),
+                n_traj
+            ));
+        }
+        return Ok(times.to_vec());
+    }
+    if n_traj == n_points {
+        return Ok(sample_times_et.to_vec());
+    }
+    if n_traj <= 1 {
+        return Ok(vec![sample_times_et[0]]);
+    }
+    let start = sample_times_et[0];
+    let end = sample_times_et[sample_times_et.len() - 1];
+    let mut out = vec![0.0; n_traj];
+    let denom = (n_traj - 1) as f64;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let f = (i as f64) / denom;
+        *slot = start * (1.0 - f) + end * f;
+    }
+    Ok(out)
+}
 
 /// Body-centered inertial: subtract reference body position.
 pub fn body_inertial(positions: &[f64], ref_positions: &[f64], n_points: usize) -> Vec<f64> {
@@ -34,4 +254,384 @@ pub fn body_rotating(positions: &[f64], ref_positions: &[f64], n_points: usize) 
         out[base + 2] = dz;
     }
     out
+}
+
+trait FrameEngine {
+    fn transform(
+        &self,
+        py: Python<'_>,
+        spec: &FrameSpec,
+        ctx: &FrameContext,
+    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)>;
+}
+
+struct SunInertialEngine;
+struct BodyInertialEngine;
+struct BodyOrbitalRotatingEngine;
+struct BodyFixedRotatingEngine;
+struct PlaceholderFrameEngine {
+    id: &'static str,
+    message: &'static str,
+}
+
+impl FrameEngine for SunInertialEngine {
+    fn transform(
+        &self,
+        _py: Python<'_>,
+        _spec: &FrameSpec,
+        ctx: &FrameContext,
+    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+        Ok((ctx.body_ephemeris.clone(), ctx.trajectory_states.clone()))
+    }
+}
+
+impl FrameEngine for BodyInertialEngine {
+    fn transform(
+        &self,
+        _py: Python<'_>,
+        spec: &FrameSpec,
+        ctx: &FrameContext,
+    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+        let ref_positions = resolve_body_positions(&ctx.body_ephemeris, &spec.reference_body)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "reference body '{}' not in cached data",
+                    spec.reference_body
+                ))
+            })?;
+        let n_points = ref_positions.len();
+
+        let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
+            HashMap::with_capacity(ctx.body_ephemeris.len());
+        for (name, positions) in &ctx.body_ephemeris {
+            if positions.len() != n_points {
+                return Err(PyValueError::new_err(format!(
+                    "ephemeris body '{}' length {} does not match reference body length {}",
+                    name,
+                    positions.len(),
+                    n_points
+                )));
+            }
+            let mut out = vec![[0.0, 0.0, 0.0]; n_points];
+            for i in 0..n_points {
+                out[i][0] = positions[i][0] - ref_positions[i][0];
+                out[i][1] = positions[i][1] - ref_positions[i][1];
+                out[i][2] = positions[i][2] - ref_positions[i][2];
+            }
+            transformed_ephem.insert(name.clone(), out);
+        }
+
+        let transformed_states = if let Some(states) = &ctx.trajectory_states {
+            let n_traj = states.len();
+            let traj_ref = if n_traj == n_points {
+                ref_positions.to_vec()
+            } else {
+                interpolate_ref_positions(ref_positions, n_traj)
+            };
+            let mut out_states = Vec::with_capacity(n_traj);
+            for (i, s) in states.iter().enumerate() {
+                let mut new_s = s.clone();
+                if new_s.len() >= 3 {
+                    new_s[0] -= traj_ref[i][0];
+                    new_s[1] -= traj_ref[i][1];
+                    new_s[2] -= traj_ref[i][2];
+                }
+                out_states.push(new_s);
+            }
+            Some(out_states)
+        } else {
+            None
+        };
+
+        Ok((transformed_ephem, transformed_states))
+    }
+}
+
+impl FrameEngine for BodyOrbitalRotatingEngine {
+    fn transform(
+        &self,
+        _py: Python<'_>,
+        spec: &FrameSpec,
+        ctx: &FrameContext,
+    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+        let ref_positions = resolve_body_positions(&ctx.body_ephemeris, &spec.reference_body)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "reference body '{}' not in cached data",
+                    spec.reference_body
+                ))
+            })?;
+        let n_points = ref_positions.len();
+
+        let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
+            HashMap::with_capacity(ctx.body_ephemeris.len());
+        for (name, positions) in &ctx.body_ephemeris {
+            if positions.len() != n_points {
+                return Err(PyValueError::new_err(format!(
+                    "ephemeris body '{}' length {} does not match reference body length {}",
+                    name,
+                    positions.len(),
+                    n_points
+                )));
+            }
+            let mut out = vec![[0.0, 0.0, 0.0]; n_points];
+            for i in 0..n_points {
+                let dx = positions[i][0] - ref_positions[i][0];
+                let dy = positions[i][1] - ref_positions[i][1];
+                let dz = positions[i][2] - ref_positions[i][2];
+                let theta = -ref_positions[i][1].atan2(ref_positions[i][0]);
+                let (sin_t, cos_t) = theta.sin_cos();
+                out[i][0] = dx * cos_t - dy * sin_t;
+                out[i][1] = dx * sin_t + dy * cos_t;
+                out[i][2] = dz;
+            }
+            transformed_ephem.insert(name.clone(), out);
+        }
+
+        let transformed_states = if let Some(states) = &ctx.trajectory_states {
+            let n_traj = states.len();
+            let traj_ref = if n_traj == n_points {
+                ref_positions.to_vec()
+            } else {
+                interpolate_ref_positions(ref_positions, n_traj)
+            };
+            let mut out_states = Vec::with_capacity(n_traj);
+            for (i, s) in states.iter().enumerate() {
+                let mut new_s = s.clone();
+                if new_s.len() >= 3 {
+                    let dx = new_s[0] - traj_ref[i][0];
+                    let dy = new_s[1] - traj_ref[i][1];
+                    let dz = new_s[2] - traj_ref[i][2];
+                    let theta = -traj_ref[i][1].atan2(traj_ref[i][0]);
+                    let (sin_t, cos_t) = theta.sin_cos();
+                    new_s[0] = dx * cos_t - dy * sin_t;
+                    new_s[1] = dx * sin_t + dy * cos_t;
+                    new_s[2] = dz;
+                }
+                out_states.push(new_s);
+            }
+            Some(out_states)
+        } else {
+            None
+        };
+
+        Ok((transformed_ephem, transformed_states))
+    }
+}
+
+impl FrameEngine for BodyFixedRotatingEngine {
+    fn transform(
+        &self,
+        py: Python<'_>,
+        spec: &FrameSpec,
+        ctx: &FrameContext,
+    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+        let sample_times = ctx.sample_times_et.as_ref().ok_or_else(|| {
+            PyValueError::new_err(
+                "body_fixed_rotating requires cached sample_times_et; rerun simulation/ephemeris with time-context cache",
+            )
+        })?;
+
+        let ref_positions = resolve_body_positions(&ctx.body_ephemeris, &spec.reference_body)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "reference body '{}' not in cached data",
+                    spec.reference_body
+                ))
+            })?;
+        let n_points = ref_positions.len();
+        if sample_times.len() != n_points {
+            return Err(PyValueError::new_err(format!(
+                "sample_times_et length {} does not match ephemeris length {}",
+                sample_times.len(),
+                n_points
+            )));
+        }
+
+        spice::load_kernels(py)?;
+        let fixed_frame = spice::validate_body_fixed_frame(py, &spec.reference_body)?;
+
+        let ref_vel = finite_difference_velocity(ref_positions, sample_times);
+        let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
+            HashMap::with_capacity(ctx.body_ephemeris.len());
+        for (name, positions) in &ctx.body_ephemeris {
+            if positions.len() != n_points {
+                return Err(PyValueError::new_err(format!(
+                    "ephemeris body '{}' length {} does not match reference body length {}",
+                    name,
+                    positions.len(),
+                    n_points
+                )));
+            }
+            let mut out = vec![[0.0, 0.0, 0.0]; n_points];
+            for i in 0..n_points {
+                let rel = [
+                    positions[i][0] - ref_positions[i][0],
+                    positions[i][1] - ref_positions[i][1],
+                    positions[i][2] - ref_positions[i][2],
+                ];
+                let rot = spice::pxform(py, "ECLIPJ2000", &fixed_frame, sample_times[i])?;
+                out[i] = mul_mat3_vec3(rot, rel);
+            }
+            transformed_ephem.insert(name.clone(), out);
+        }
+
+        let transformed_states = if let Some(states) = &ctx.trajectory_states {
+            let n_traj = states.len();
+            let traj_times = resolve_trajectory_times_et(
+                n_points,
+                n_traj,
+                sample_times,
+                ctx.trajectory_times_et.as_deref(),
+            )
+            .map_err(PyValueError::new_err)?;
+            let ref_pos_traj = interp_vectors(ref_positions, sample_times, &traj_times);
+            let ref_vel_traj = interp_vectors(&ref_vel, sample_times, &traj_times);
+
+            let mut out_states = Vec::with_capacity(n_traj);
+            for (i, s) in states.iter().enumerate() {
+                let mut new_s = s.clone();
+                if new_s.len() < 3 {
+                    out_states.push(new_s);
+                    continue;
+                }
+
+                let rel_pos = [
+                    new_s[0] - ref_pos_traj[i][0],
+                    new_s[1] - ref_pos_traj[i][1],
+                    new_s[2] - ref_pos_traj[i][2],
+                ];
+                if new_s.len() >= 6 {
+                    let rel_vel = [
+                        new_s[3] - ref_vel_traj[i][0],
+                        new_s[4] - ref_vel_traj[i][1],
+                        new_s[5] - ref_vel_traj[i][2],
+                    ];
+                    let rel_state = [
+                        rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
+                    ];
+                    let xform = spice::sxform(py, "ECLIPJ2000", &fixed_frame, traj_times[i])?;
+                    let out_state = mul_mat6_vec6(xform, rel_state);
+                    new_s[0] = out_state[0];
+                    new_s[1] = out_state[1];
+                    new_s[2] = out_state[2];
+                    new_s[3] = out_state[3];
+                    new_s[4] = out_state[4];
+                    new_s[5] = out_state[5];
+                } else {
+                    let rot = spice::pxform(py, "ECLIPJ2000", &fixed_frame, traj_times[i])?;
+                    let out_pos = mul_mat3_vec3(rot, rel_pos);
+                    new_s[0] = out_pos[0];
+                    new_s[1] = out_pos[1];
+                    new_s[2] = out_pos[2];
+                }
+                out_states.push(new_s);
+            }
+            Some(out_states)
+        } else {
+            None
+        };
+
+        Ok((transformed_ephem, transformed_states))
+    }
+}
+
+impl FrameEngine for PlaceholderFrameEngine {
+    fn transform(
+        &self,
+        _py: Python<'_>,
+        _spec: &FrameSpec,
+        _ctx: &FrameContext,
+    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+        Err(PyValueError::new_err(format!(
+            "frame_type '{}' is reserved for future CR3BP support: {}",
+            self.id, self.message
+        )))
+    }
+}
+
+pub struct FrameRegistry {
+    engines: HashMap<&'static str, Box<dyn FrameEngine>>,
+}
+
+impl Default for FrameRegistry {
+    fn default() -> Self {
+        let mut engines: HashMap<&'static str, Box<dyn FrameEngine>> = HashMap::new();
+        engines.insert(FRAME_SUN_INERTIAL, Box::new(SunInertialEngine));
+        engines.insert(FRAME_BODY_INERTIAL, Box::new(BodyInertialEngine));
+        engines.insert(
+            FRAME_BODY_ORBITAL_ROTATING,
+            Box::new(BodyOrbitalRotatingEngine),
+        );
+        engines.insert(FRAME_BODY_FIXED_ROTATING, Box::new(BodyFixedRotatingEngine));
+
+        // Reserved CR3BP frame IDs for future implementation.
+        engines.insert(
+            FRAME_CR3BP_CENTER,
+            Box::new(PlaceholderFrameEngine {
+                id: FRAME_CR3BP_CENTER,
+                message: "center frame engine is not implemented yet",
+            }),
+        );
+        engines.insert(
+            FRAME_CR3BP_MODAL,
+            Box::new(PlaceholderFrameEngine {
+                id: FRAME_CR3BP_MODAL,
+                message: "modal frame engine is not implemented yet",
+            }),
+        );
+        engines.insert(
+            FRAME_CR3BP_CENTER_MODAL,
+            Box::new(PlaceholderFrameEngine {
+                id: FRAME_CR3BP_CENTER_MODAL,
+                message: "center/modal frame engine is not implemented yet",
+            }),
+        );
+        Self { engines }
+    }
+}
+
+impl FrameRegistry {
+    fn resolve(&self, frame_type: &str) -> Option<&dyn FrameEngine> {
+        self.engines.get(frame_type).map(|e| e.as_ref())
+    }
+}
+
+pub fn execute_frame(
+    py: Python<'_>,
+    spec: &FrameSpec,
+    ctx: &FrameContext,
+    n_curve_points: usize,
+) -> PyResult<FrameResult> {
+    // Frame params are part of the typed contract; most current engines do not consume them yet.
+    let _ = &spec.frame_params;
+    let registry = FrameRegistry::default();
+    let frame_type = normalize_frame_type(&spec.frame_type);
+    let engine = registry.resolve(&frame_type).ok_or_else(|| {
+        let supported = supported_frame_ids().join("|");
+        PyValueError::new_err(format!(
+            "unknown frame_type '{}', expected {}",
+            frame_type, supported
+        ))
+    })?;
+
+    let (body_ephemeris, trajectory_states) = engine.transform(py, spec, ctx)?;
+    let n_times = trajectory_states.as_ref().map_or(0, |v| v.len());
+    let ground_track_terminator = if n_times > 0 {
+        groundtrack::compute_ground_track_terminator(
+            &body_ephemeris,
+            &spec.reference_body,
+            &frame_type,
+            n_times,
+            n_curve_points,
+        )
+    } else {
+        None
+    };
+
+    Ok(FrameResult {
+        body_ephemeris,
+        trajectory_states,
+        ground_track_terminator,
+    })
 }

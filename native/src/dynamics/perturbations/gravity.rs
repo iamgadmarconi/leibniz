@@ -30,11 +30,7 @@ impl ZonalHarmonics {
     ) -> Self {
         let ra = pole_ra_deg.to_radians();
         let dec = pole_dec_deg.to_radians();
-        let pole = [
-            dec.cos() * ra.cos(),
-            dec.cos() * ra.sin(),
-            dec.sin(),
-        ];
+        let pole = [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
         Self {
             mu,
             body_radius,
@@ -78,7 +74,7 @@ impl Perturbation for ZonalHarmonics {
         // P_n(sin_phi) via recursion
         let s = sin_phi;
         let mut p_prev = 1.0_f64; // P_0
-        let mut p_curr = s;        // P_1
+        let mut p_curr = s; // P_1
         let mut dp_prev = 0.0_f64; // dP_0/d(sin_phi)
         let mut dp_curr = 1.0_f64; // dP_1/d(sin_phi)
 
@@ -120,7 +116,8 @@ impl Perturbation for ZonalHarmonics {
         let r_hat = [rx * r_inv, ry * r_inv, rz * r_inv];
 
         // Pole-tangential direction: component of pole perpendicular to r_hat
-        let pole_dot_r = r_hat[0] * self.pole[0] + r_hat[1] * self.pole[1] + r_hat[2] * self.pole[2];
+        let pole_dot_r =
+            r_hat[0] * self.pole[0] + r_hat[1] * self.pole[1] + r_hat[2] * self.pole[2];
         let perp = [
             self.pole[0] - pole_dot_r * r_hat[0],
             self.pole[1] - pole_dot_r * r_hat[1],

@@ -1,10 +1,10 @@
-use pyo3::exceptions::PyRuntimeError;
 use pyo3::PyResult;
+use pyo3::exceptions::PyRuntimeError;
 
 use crate::coefficients::rk45;
 use crate::utils::{
-    adjust_step_to_endpoint, bisection_update, bracket_converged, clamp_step, crossed_direction,
-    compute_initial_step, ensure_finite_scalar, ensure_finite_vec, ensure_forward_progress,
+    adjust_step_to_endpoint, bisection_update, bracket_converged, clamp_step, compute_initial_step,
+    crossed_direction, ensure_finite_scalar, ensure_finite_vec, ensure_forward_progress,
     ensure_positive_finite_step, error_scale, event_crossed, event_satisfied, pi_accept_factor,
     pi_reject_factor, rms_norm,
 };
@@ -193,7 +193,9 @@ pub fn integrate_rk45(
 
         while t < tf {
             if accepted + rejected >= max_steps {
-                return Err(PyRuntimeError::new_err("RK45 reached max_steps before endpoint"));
+                return Err(PyRuntimeError::new_err(
+                    "RK45 reached max_steps before endpoint",
+                ));
             }
 
             h = clamp_step(h, max_step, min_step);
@@ -201,7 +203,10 @@ pub fn integrate_rk45(
             ensure_positive_finite_step(h, "RK45 produced a non-positive step size")?;
 
             let (y_high, _y_low, err_vec, k) = rk45_step(rhs, t, &y, h)?;
-            ensure_finite_vec(&y_high, "RK45 produced a non-finite trial state or error estimate")?;
+            ensure_finite_vec(
+                &y_high,
+                "RK45 produced a non-finite trial state or error estimate",
+            )?;
             ensure_finite_vec(
                 &err_vec,
                 "RK45 produced a non-finite trial state or error estimate",
@@ -230,10 +235,7 @@ pub fn integrate_rk45(
                 if event_crossed(g_prev, g_new, direction) {
                     let (t_hit, y_hit) =
                         rk45_refine_in_step(event_cb, t, &y, h, &k, direction, xtol, gtol)?;
-                    ensure_finite_vec(
-                        &y_hit,
-                        "RK45 event refinement produced a non-finite state",
-                    )?;
+                    ensure_finite_vec(&y_hit, "RK45 event refinement produced a non-finite state")?;
                     let f_hit = rhs(t_hit, &y_hit)?;
                     ensure_finite_vec(
                         &f_hit,
@@ -307,7 +309,9 @@ pub fn integrate_rk45(
 
     while t < tf {
         if accepted + rejected >= max_steps {
-            return Err(PyRuntimeError::new_err("RK45 reached max_steps before endpoint"));
+            return Err(PyRuntimeError::new_err(
+                "RK45 reached max_steps before endpoint",
+            ));
         }
 
         h = clamp_step(h, max_step, min_step);
@@ -315,7 +319,10 @@ pub fn integrate_rk45(
         ensure_positive_finite_step(h, "RK45 produced a non-positive step size")?;
 
         let (y_high, _y_low, err_vec, k) = rk45_step(rhs, t, &y, h)?;
-        ensure_finite_vec(&y_high, "RK45 produced a non-finite trial state or error estimate")?;
+        ensure_finite_vec(
+            &y_high,
+            "RK45 produced a non-finite trial state or error estimate",
+        )?;
         ensure_finite_vec(
             &err_vec,
             "RK45 produced a non-finite trial state or error estimate",
@@ -377,7 +384,11 @@ pub fn integrate_rk45(
         let t_left = ts[j];
         let t_right = ts[j + 1];
         let hseg = t_right - t_left;
-        let x = if hseg == 0.0 { 0.0 } else { (t_q - t_left) / hseg };
+        let x = if hseg == 0.0 {
+            0.0
+        } else {
+            (t_q - t_left) / hseg
+        };
 
         if last_j != Some(j) {
             q_cache = rk45_build_q_cache(&ks[j], dim);

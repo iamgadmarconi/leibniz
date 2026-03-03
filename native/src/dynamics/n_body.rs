@@ -17,11 +17,7 @@ pub struct NBody {
 }
 
 impl NBody {
-    pub fn new(
-        mus: Vec<f64>,
-        positions: Vec<f64>,
-        times: Vec<f64>,
-    ) -> Result<Self, String> {
+    pub fn new(mus: Vec<f64>, positions: Vec<f64>, times: Vec<f64>) -> Result<Self, String> {
         let n_bodies = mus.len();
         let n_samples = times.len();
         if n_bodies == 0 {

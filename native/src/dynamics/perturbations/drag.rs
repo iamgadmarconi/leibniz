@@ -82,8 +82,7 @@ impl Perturbation for AtmosphericDrag {
         // rho_km = rho * 1e9 (kg/km^3), then a = -0.5*Cd*(A/m)*rho_km*|v|*v  in km/s^2
         // Equivalent: factor = 0.5 * Cd * (A/m) * rho * 1e9 * vrel_mag (gives 1/s)
         //             a_i = -factor * vrel_i  (km/s^2)
-        let factor =
-            0.5 * self.cd * self.area_over_mass * rho * KG_PER_M3_TO_KG_PER_KM3 * vrel_mag;
+        let factor = 0.5 * self.cd * self.area_over_mass * rho * KG_PER_M3_TO_KG_PER_KM3 * vrel_mag;
 
         a_out[0] -= factor * vrel_x;
         a_out[1] -= factor * vrel_y;

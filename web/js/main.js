@@ -485,9 +485,22 @@ export async function setReferenceFrame(frameType, referenceBody) {
       sunLight.position.set(sunPos[0], sunPos[1], sunPos[2]);
     }
 
-    const refMesh = bodyMeshes[referenceBody];
-    if (refMesh) {
-      if (cameraController.currentFocus !== referenceBody) {
+    const currentFocus = cameraController.currentFocus;
+    if (!currentFocus) {
+      const refMesh = bodyMeshes[referenceBody];
+      if (refMesh) {
+        cameraController.focusBody(referenceBody, refMesh.position, refMesh.userData.radiusKm * SCENE_SCALE);
+      }
+    } else if (currentFocus === "spacecraft") {
+      if (!trajectoryRenderer.marker) {
+        const refMesh = bodyMeshes[referenceBody];
+        if (refMesh) {
+          cameraController.focusBody(referenceBody, refMesh.position, refMesh.userData.radiusKm * SCENE_SCALE);
+        }
+      }
+    } else if (!bodyMeshes[currentFocus]) {
+      const refMesh = bodyMeshes[referenceBody];
+      if (refMesh) {
         cameraController.focusBody(referenceBody, refMesh.position, refMesh.userData.radiusKm * SCENE_SCALE);
       }
     }
