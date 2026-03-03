@@ -103,12 +103,20 @@ export function createSimulationFormController(config) {
   const pertFieldsetEl = root.getElementById("perturbationsFieldset");
   const gravityEnabledEl = root.getElementById("gravityEnabled");
   const gravityParamsEl = root.getElementById("gravityParams");
+  const gravityModelEl = root.getElementById("gravityModel");
   const gravityDegreeEl = root.getElementById("gravityDegree");
+  const gravityOrderEl = root.getElementById("gravityOrder");
+  const gravityCoeffFileEl = root.getElementById("gravityCoeffFile");
   const dragEnabledEl = root.getElementById("dragEnabled");
   const dragParamsEl = root.getElementById("dragParams");
+  const dragAtmosphereEl = root.getElementById("dragAtmosphere");
   const dragCdEl = root.getElementById("dragCd");
   const dragAreaEl = root.getElementById("dragArea");
   const dragMassEl = root.getElementById("dragMass");
+  const dragSpaceWeatherEl = root.getElementById("dragSpaceWeather");
+  const dragF107El = root.getElementById("dragF107");
+  const dragF107aEl = root.getElementById("dragF107a");
+  const dragApEl = root.getElementById("dragAp");
   const srpEnabledEl = root.getElementById("srpEnabled");
   const srpParamsEl = root.getElementById("srpParams");
   const srpCrEl = root.getElementById("srpCr");
@@ -488,17 +496,32 @@ export function createSimulationFormController(config) {
     if (!cr3bpMode) {
       const perturbations = {};
       if (gravityEnabledEl && gravityEnabledEl.checked) {
+        const gravityOrderRaw = gravityOrderEl ? gravityOrderEl.value.trim() : "";
         perturbations.gravity = {
           enabled: true,
+          model: gravityModelEl ? gravityModelEl.value : "zonal",
           degree: parseInt(gravityDegreeEl.value, 10) || 2,
+          ...(gravityOrderRaw ? { order: parseInt(gravityOrderRaw, 10) || undefined } : {}),
+          ...(gravityCoeffFileEl && gravityCoeffFileEl.value.trim()
+            ? { coeff_file: gravityCoeffFileEl.value.trim() }
+            : {}),
         };
       }
       if (dragEnabledEl && dragEnabledEl.checked) {
+        const atmosphere = dragAtmosphereEl ? dragAtmosphereEl.value : "exponential";
         perturbations.drag = {
           enabled: true,
+          atmosphere,
           cd: parseFloat(dragCdEl.value) || 2.2,
           area_m2: parseFloat(dragAreaEl.value) || 10,
           mass_kg: parseFloat(dragMassEl.value) || 1000,
+          ...(atmosphere === "nrlmsis2.1"
+            ? {
+                f107: parseFloat(dragF107El?.value ?? "150") || 150,
+                f107a: parseFloat(dragF107aEl?.value ?? "150") || 150,
+                ap: parseFloat(dragApEl?.value ?? "4") || 4,
+              }
+            : {}),
         };
       }
       if (srpEnabledEl && srpEnabledEl.checked) {
@@ -596,6 +619,15 @@ export function createSimulationFormController(config) {
     wire(gravityEnabledEl, gravityParamsEl);
     wire(dragEnabledEl, dragParamsEl);
     wire(srpEnabledEl, srpParamsEl);
+
+    if (dragAtmosphereEl && dragSpaceWeatherEl) {
+      const syncDragAtmosphere = () => {
+        dragSpaceWeatherEl.style.display =
+          dragAtmosphereEl.value === "nrlmsis2.1" ? "block" : "none";
+      };
+      dragAtmosphereEl.onchange = syncDragAtmosphere;
+      syncDragAtmosphere();
+    }
   }
 
   function bindEvents() {

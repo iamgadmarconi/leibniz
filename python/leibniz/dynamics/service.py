@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
 
-from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, get_body_state, load_kernels
+from leibniz.astro import (
+    BODY_CATALOG,
+    epoch_to_et,
+    get_body_positions,
+    get_body_state,
+    load_kernels,
+    sample_body_fixed_rotations,
+)
 from leibniz.astro.catalog import _CR3BP_DISTANCE_SCALE_KM, _CR3BP_SYSTEMS
 
 try:
@@ -240,16 +248,21 @@ def _prepare_initial_state(req: Any) -> np.ndarray:
     return np.array(raw, dtype=np.float64)
 
 
+_DEFAULT_EGM2008_COEFF_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "data"
+    / "gravity"
+    / "EGM2008_Spherical_Harmonics"
+    / "EGM2008_to2190_TideFree"
+)
+
+
 def _build_perturbation_args(
     req: Any,
     cb: str,
     time_span: tuple[float, float],
 ) -> dict[str, Any]:
-    """Build kwargs for perturbation-related native args.
-
-    Returns a dict with keys: perturbations, sun_positions_flat,
-    sun_sample_times, cb_positions_flat, cb_sample_times (any may be None).
-    """
+    """Build kwargs for perturbation-related native args."""
     pert_cfg = _field(req, "perturbations", None)
     if pert_cfg is None:
         return {}
@@ -270,22 +283,80 @@ def _build_perturbation_args(
         raise ValueError(f"unknown central body '{cb}' for perturbations")
 
     pert_list: list[dict[str, Any]] = []
+    result: dict[str, Any] = {}
+    n_samp = max(500, int((time_span[1] - time_span[0]) / 600))
+
+    epoch_str = _field(req, "epoch", None)
+    dynamics = _field(req, "dynamics", {})
+    if not epoch_str and _field(dynamics, "epoch", None):
+        epoch_str = _field(dynamics, "epoch")
+    if not epoch_str:
+        epoch_str = "2025-01-01T00:00:00"
+
+    epoch_et: float | None = None
+    if gravity_enabled or srp_enabled:
+        try:
+            load_kernels()
+            epoch_et = epoch_to_et(str(epoch_str))
+        except Exception:
+            epoch_et = None
 
     if gravity_enabled:
-        degree = int(_field(gravity, "degree", 2))
-        j_coeffs = []
-        for jn in [body.j2, body.j3, body.j4]:
-            j_coeffs.append(jn)
-            if len(j_coeffs) >= degree - 1:
-                break
-        pert_list.append({
-            "type": "zonal_harmonics",
-            "body_mu": body.mu,
-            "body_radius": body.radius_km,
-            "j_coeffs": j_coeffs,
-            "pole_ra": body.pole_ra,
-            "pole_dec": body.pole_dec,
-        })
+        gravity_model = str(_field(gravity, "model", "zonal")).lower()
+        degree = max(2, int(_field(gravity, "degree", 2)))
+        if gravity_model == "egm2008":
+            order = _field(gravity, "order", None)
+            order = degree if order is None else int(order)
+            coeff_file = _field(gravity, "coeff_file", None)
+            coeff_path = (
+                str(coeff_file)
+                if coeff_file
+                else str(_DEFAULT_EGM2008_COEFF_PATH)
+            )
+            pert_list.append(
+                {
+                    "type": "egm2008",
+                    "body_mu": body.mu,
+                    "body_radius": body.radius_km,
+                    "degree": degree,
+                    "order": order,
+                    "coeff_path": coeff_path,
+                }
+            )
+            # EGM2008 needs inertial->body-fixed rotation context.
+            if epoch_et is not None:
+                try:
+                    rot = sample_body_fixed_rotations(
+                        cb,
+                        float(epoch_et),
+                        float(time_span[0]),
+                        float(time_span[1]),
+                        n_samp,
+                    )
+                    result["rot_matrices_flat"] = np.array(
+                        rot["rotations_flat"], dtype=np.float64
+                    )
+                    result["rot_sample_times"] = np.array(
+                        rot["sample_times"], dtype=np.float64
+                    ) - float(epoch_et)
+                except Exception:
+                    pass
+        else:
+            j_coeffs: list[float] = []
+            for jn in [body.j2, body.j3, body.j4]:
+                j_coeffs.append(jn)
+                if len(j_coeffs) >= degree - 1:
+                    break
+            pert_list.append(
+                {
+                    "type": "zonal_harmonics",
+                    "body_mu": body.mu,
+                    "body_radius": body.radius_km,
+                    "j_coeffs": j_coeffs,
+                    "pole_ra": body.pole_ra,
+                    "pole_dec": body.pole_dec,
+                }
+            )
 
     if drag_enabled:
         omega_mag = body.rotation_rate
@@ -296,8 +367,10 @@ def _build_perturbation_args(
             omega_mag * math.cos(pole_dec_rad) * math.sin(pole_ra_rad),
             omega_mag * math.sin(pole_dec_rad),
         ]
-        pert_list.append({
+        atmosphere = str(_field(drag, "atmosphere", "exponential")).lower()
+        drag_dict: dict[str, Any] = {
             "type": "drag",
+            "atmosphere": atmosphere,
             "cd": float(_field(drag, "cd", 2.2)),
             "area_m2": float(_field(drag, "area_m2", 10.0)),
             "mass_kg": float(_field(drag, "mass_kg", 1000.0)),
@@ -306,36 +379,39 @@ def _build_perturbation_args(
             "h0": body.atmo_h0,
             "scale_height": body.atmo_scale_h if body.atmo_scale_h > 0 else 8.5,
             "omega": omega_vec,
-        })
+        }
+        if atmosphere == "nrlmsis2.1":
+            drag_dict["f107"] = float(_field(drag, "f107", 150.0) or 150.0)
+            drag_dict["f107a"] = float(_field(drag, "f107a", drag_dict["f107"]) or drag_dict["f107"])
+            drag_dict["ap"] = float(_field(drag, "ap", 4.0) or 4.0)
+        pert_list.append(drag_dict)
 
     if srp_enabled:
-        pert_list.append({
-            "type": "srp",
-            "cr": float(_field(srp, "cr", 1.2)),
-            "area_m2": float(_field(srp, "area_m2", 10.0)),
-            "mass_kg": float(_field(srp, "mass_kg", 1000.0)),
-            "shadow_body_radius": body.radius_km,
-        })
+        pert_list.append(
+            {
+                "type": "srp",
+                "cr": float(_field(srp, "cr", 1.2)),
+                "area_m2": float(_field(srp, "area_m2", 10.0)),
+                "mass_kg": float(_field(srp, "mass_kg", 1000.0)),
+                "shadow_body_radius": body.radius_km,
+            }
+        )
 
-    result: dict[str, Any] = {"perturbations": pert_list}
+    result["perturbations"] = pert_list
 
     # SRP needs Sun ephemeris for body-centered (non-nbody) propagation
-    if srp_enabled:
-        epoch_str = _field(req, "epoch", None) or "2025-01-01T00:00:00"
+    if srp_enabled and epoch_et is not None:
         try:
-            load_kernels()
-            epoch_et = epoch_to_et(str(epoch_str))
-            n_samp = max(500, int((time_span[1] - time_span[0]) / 600))
             sun_ephem = get_body_positions(
-                ["sun"], epoch_et, time_span[0], time_span[1], n_samp,
+                ["sun"], float(epoch_et), time_span[0], time_span[1], n_samp
             )
             sun_pos = sun_ephem["bodies"]["sun"]["positions"]
-            sun_flat = np.array(
-                [c for p in sun_pos for c in p], dtype=np.float64,
+            result["sun_positions_flat"] = np.array(
+                [c for p in sun_pos for c in p], dtype=np.float64
             )
-            sun_times = np.array(sun_ephem["sample_times"], dtype=np.float64) - float(epoch_et)
-            result["sun_positions_flat"] = sun_flat
-            result["sun_sample_times"] = sun_times
+            result["sun_sample_times"] = (
+                np.array(sun_ephem["sample_times"], dtype=np.float64) - float(epoch_et)
+            )
         except Exception:
             pass
 
@@ -424,6 +500,8 @@ def simulate_request(req: Any) -> SimulationResult:
         sample_times_arr = np.array(sample_times_list, dtype=np.float64) - float(epoch_et)
 
         nbody_pert_list = pert_kwargs.get("perturbations", None)
+        rot_mats = pert_kwargs.get("rot_matrices_flat", None)
+        rot_times = pert_kwargs.get("rot_sample_times", None)
         cb_index = body_names.index(cb) if cb in body_names else None
 
         result = _native.integrate_nbody(
@@ -441,6 +519,8 @@ def simulate_request(req: Any) -> SimulationResult:
             max_steps=_field(cfg, "max_steps"),
             perturbations=nbody_pert_list,
             central_body_index=cb_index,
+            rot_matrices_flat=rot_mats,
+            rot_sample_times=rot_times,
         )
     else:
         raise ValueError("invalid dynamics type")

@@ -96,6 +96,44 @@ def get_body_positions(
     return {"sample_times": sample_times, "bodies": bodies}
 
 
+def sample_body_fixed_rotations(
+    body_name: str,
+    epoch_et: float,
+    t0_offset: float,
+    tf_offset: float,
+    n_samples: int,
+    from_frame: str = "ECLIPJ2000",
+) -> dict:
+    """Sample inertial->body-fixed rotation matrices over a time span.
+
+    Returns {
+      "sample_times": [ET...],
+      "rotations_flat": [r00,r01,...,r22, r00,r01,...] row-major
+    }.
+    """
+    load_kernels()
+    fixed_frame = validate_body_fixed_frame(body_name)
+    dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
+    sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
+    rotations_flat: list[float] = []
+    for et in sample_times:
+        rot = spiceypy.pxform(from_frame, fixed_frame, et)
+        rotations_flat.extend(
+            [
+                float(rot[0][0]),
+                float(rot[0][1]),
+                float(rot[0][2]),
+                float(rot[1][0]),
+                float(rot[1][1]),
+                float(rot[1][2]),
+                float(rot[2][0]),
+                float(rot[2][1]),
+                float(rot[2][2]),
+            ]
+        )
+    return {"sample_times": sample_times, "rotations_flat": rotations_flat}
+
+
 __all__ = [
     "BodyEntry",
     "BODY_CATALOG",
@@ -107,4 +145,5 @@ __all__ = [
     "body_fixed_frame_name",
     "validate_body_fixed_frame",
     "get_body_positions",
+    "sample_body_fixed_rotations",
 ]

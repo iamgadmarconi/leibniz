@@ -1,28 +1,27 @@
 use std::sync::Arc;
 
-use super::Perturbation;
+use super::atmosphere::{AtmosphereModel, ExponentialAtmosphere, Nrlmsis21Atmosphere};
 use super::ephemeris::EphemerisProvider;
+use super::Perturbation;
 
-/// Atmospheric drag using an exponential density model.
+/// Atmospheric drag perturbation backed by a pluggable atmosphere model.
 ///
 /// Works in km / km/s.  Density is converted from kg/m^3 to kg/km^3
 /// internally so the resulting acceleration comes out in km/s^2.
-pub struct AtmosphericDrag {
+pub struct DragWithAtmosphereModel {
     cd: f64,
     area_over_mass: f64,
     body_radius_km: f64,
-    rho0: f64,
-    h0_km: f64,
-    scale_height_km: f64,
     omega: [f64; 3],
     cb_provider: Option<Arc<EphemerisProvider>>,
+    atmosphere: Box<dyn AtmosphereModel>,
 }
 
 const KG_PER_M3_TO_KG_PER_KM3: f64 = 1.0e9;
 
-impl AtmosphericDrag {
+impl DragWithAtmosphereModel {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub fn new_exponential(
         cd: f64,
         area_m2: f64,
         mass_kg: f64,
@@ -33,20 +32,75 @@ impl AtmosphericDrag {
         omega: [f64; 3],
         cb_provider: Option<Arc<EphemerisProvider>>,
     ) -> Self {
+        Self::new_with_atmosphere(
+            cd,
+            area_m2,
+            mass_kg,
+            body_radius_km,
+            omega,
+            cb_provider,
+            Box::new(ExponentialAtmosphere::new(
+                rho0_kg_m3,
+                h0_km,
+                scale_height_km,
+            )),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_nrlmsis21(
+        cd: f64,
+        area_m2: f64,
+        mass_kg: f64,
+        body_radius_km: f64,
+        omega: [f64; 3],
+        cb_provider: Option<Arc<EphemerisProvider>>,
+        f107: f64,
+        f107a: f64,
+        ap: f64,
+        fallback_rho0_kg_m3: f64,
+        fallback_h0_km: f64,
+        fallback_scale_height_km: f64,
+    ) -> Self {
+        Self::new_with_atmosphere(
+            cd,
+            area_m2,
+            mass_kg,
+            body_radius_km,
+            omega,
+            cb_provider,
+            Box::new(Nrlmsis21Atmosphere::new(
+                f107,
+                f107a,
+                ap,
+                fallback_rho0_kg_m3,
+                fallback_h0_km,
+                fallback_scale_height_km,
+            )),
+        )
+    }
+
+    pub fn new_with_atmosphere(
+        cd: f64,
+        area_m2: f64,
+        mass_kg: f64,
+        body_radius_km: f64,
+        omega: [f64; 3],
+        cb_provider: Option<Arc<EphemerisProvider>>,
+        atmosphere: Box<dyn AtmosphereModel>,
+    ) -> Self {
         Self {
             cd,
             area_over_mass: area_m2 / mass_kg,
             body_radius_km,
-            rho0: rho0_kg_m3,
-            h0_km,
-            scale_height_km,
             omega,
             cb_provider,
+            atmosphere,
         }
     }
 }
 
-impl Perturbation for AtmosphericDrag {
+impl Perturbation for DragWithAtmosphereModel {
     fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]) {
         let (rx, ry, rz, vx, vy, vz) = if let Some(ref prov) = self.cb_provider {
             let cb = prov.position_at(t);
@@ -60,11 +114,13 @@ impl Perturbation for AtmosphericDrag {
             return;
         }
         let h = r_mag - self.body_radius_km;
-        if h < 0.0 || self.scale_height_km <= 0.0 {
+        if h < 0.0 {
             return;
         }
 
-        let rho = self.rho0 * (-(h - self.h0_km) / self.scale_height_km).exp();
+        let lat = rz.atan2((rx * rx + ry * ry).sqrt());
+        let lon = ry.atan2(rx);
+        let rho = self.atmosphere.density_kg_m3(t, h, lat, lon);
         if !rho.is_finite() || rho < 1.0e-30 {
             return;
         }

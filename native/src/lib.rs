@@ -1,3 +1,4 @@
+mod atmosphere;
 mod coefficients;
 mod dynamics;
 mod frames;
@@ -18,6 +19,7 @@ use pyo3::types::{PyAny, PyDict, PyList, PyModule};
 
 use dynamics::DynamicsModel;
 use dynamics::perturbations::ephemeris::EphemerisProvider;
+use dynamics::perturbations::rotation::RotationProvider;
 use dynamics::perturbations::{CompositeDynamics, Perturbation};
 
 type PyIntegrateReturn<'py> = (
@@ -589,12 +591,33 @@ fn extract_f64_list(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<f64>> {
         .extract::<Vec<f64>>()
 }
 
+fn extract_string_default(dict: &Bound<'_, PyDict>, key: &str, default: &str) -> PyResult<String> {
+    match dict.get_item(key)? {
+        Some(v) => v.extract::<String>(),
+        None => Ok(default.to_string()),
+    }
+}
+
+fn extract_usize(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<usize> {
+    dict.get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("perturbation missing key '{key}'")))?
+        .extract::<usize>()
+}
+
+fn extract_usize_default(dict: &Bound<'_, PyDict>, key: &str, default: usize) -> PyResult<usize> {
+    match dict.get_item(key)? {
+        Some(v) => v.extract::<usize>(),
+        None => Ok(default),
+    }
+}
+
 fn build_perturbations(
     pert_list: &Bound<'_, PyList>,
     sun_provider: Option<Arc<EphemerisProvider>>,
     cb_provider: Option<Arc<EphemerisProvider>>,
+    rotation_provider: Option<Arc<RotationProvider>>,
 ) -> PyResult<Vec<Box<dyn Perturbation>>> {
-    use dynamics::perturbations::{drag, gravity, srp};
+    use dynamics::perturbations::{drag, gravity, gravity_egm2008, srp};
 
     let mut result: Vec<Box<dyn Perturbation>> = Vec::new();
 
@@ -613,13 +636,42 @@ fn build_perturbations(
                 let j_coeffs = extract_f64_list(&dict, "j_coeffs")?;
                 let pole_ra = extract_f64_default(&dict, "pole_ra", 0.0)?;
                 let pole_dec = extract_f64_default(&dict, "pole_dec", 90.0)?;
-                result.push(Box::new(gravity::ZonalHarmonics::new(
+                let field = Box::new(gravity::ZonalFieldModel::new(body_mu, body_radius, j_coeffs));
+                let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(pole_ra, pole_dec));
+                result.push(Box::new(gravity::GravityModelPerturbation::new(
+                    field,
+                    cb_provider.clone(),
+                    Some(pole_rotation),
+                )));
+            }
+            "egm2008" => {
+                let body_mu = extract_f64(&dict, "body_mu")?;
+                let body_radius = extract_f64(&dict, "body_radius")?;
+                let coeff_path = extract_string_default(&dict, "coeff_path", "")?;
+                if coeff_path.trim().is_empty() {
+                    return Err(PyValueError::new_err(
+                        "egm2008 perturbation requires non-empty 'coeff_path'",
+                    ));
+                }
+                let degree = extract_usize(&dict, "degree")?;
+                let order = extract_usize_default(&dict, "order", degree)?;
+                let field = gravity_egm2008::Egm2008FieldModel::from_file(
                     body_mu,
                     body_radius,
-                    j_coeffs,
-                    pole_ra,
-                    pole_dec,
+                    &coeff_path,
+                    degree,
+                    order,
+                )
+                .map_err(PyValueError::new_err)?;
+                let rot = rotation_provider.clone().ok_or_else(|| {
+                    PyValueError::new_err(
+                        "egm2008 perturbation requires sampled body-fixed rotation matrices",
+                    )
+                })?;
+                result.push(Box::new(gravity::GravityModelPerturbation::new(
+                    Box::new(field),
                     cb_provider.clone(),
+                    Some(rot),
                 )));
             }
             "drag" => {
@@ -634,17 +686,41 @@ fn build_perturbations(
                 if omega.len() != 3 {
                     return Err(PyValueError::new_err("drag 'omega' must have 3 elements"));
                 }
-                result.push(Box::new(drag::AtmosphericDrag::new(
-                    cd,
-                    area_m2,
-                    mass_kg,
-                    body_radius_km,
-                    rho0,
-                    h0,
-                    scale_height,
-                    [omega[0], omega[1], omega[2]],
-                    cb_provider.clone(),
-                )));
+                let atmosphere = extract_string_default(&dict, "atmosphere", "exponential")?;
+                let omega_vec = [omega[0], omega[1], omega[2]];
+                if atmosphere.eq_ignore_ascii_case("nrlmsis2.1")
+                    || atmosphere.eq_ignore_ascii_case("nrlmsis21")
+                {
+                    let f107 = extract_f64_default(&dict, "f107", 150.0)?;
+                    let f107a = extract_f64_default(&dict, "f107a", f107)?;
+                    let ap = extract_f64_default(&dict, "ap", 4.0)?;
+                    result.push(Box::new(drag::DragWithAtmosphereModel::new_nrlmsis21(
+                        cd,
+                        area_m2,
+                        mass_kg,
+                        body_radius_km,
+                        omega_vec,
+                        cb_provider.clone(),
+                        f107,
+                        f107a,
+                        ap,
+                        rho0,
+                        h0,
+                        scale_height,
+                    )));
+                } else {
+                    result.push(Box::new(drag::DragWithAtmosphereModel::new_exponential(
+                        cd,
+                        area_m2,
+                        mass_kg,
+                        body_radius_km,
+                        rho0,
+                        h0,
+                        scale_height,
+                        omega_vec,
+                        cb_provider.clone(),
+                    )));
+                }
             }
             "srp" => {
                 let cr = extract_f64(&dict, "cr")?;
@@ -694,6 +770,26 @@ fn make_optional_provider(
     }
 }
 
+fn make_optional_rotation_provider(
+    matrices: Option<PyReadonlyArray1<'_, f64>>,
+    times: Option<PyReadonlyArray1<'_, f64>>,
+    name: &str,
+) -> PyResult<Option<Arc<RotationProvider>>> {
+    match (matrices, times) {
+        (Some(m), Some(t)) => {
+            let mv: Vec<f64> = m.as_array().iter().copied().collect();
+            let tv: Vec<f64> = t.as_array().iter().copied().collect();
+            let provider = RotationProvider::new_sampled(mv, tv)
+                .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
+            Ok(Some(Arc::new(provider)))
+        }
+        (None, None) => Ok(None),
+        _ => Err(PyValueError::new_err(format!(
+            "{name}: matrices and times must both be provided or both omitted"
+        ))),
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     model_id,
@@ -712,6 +808,8 @@ fn make_optional_provider(
     sun_sample_times = None,
     cb_positions_flat = None,
     cb_sample_times = None,
+    rot_matrices_flat = None,
+    rot_sample_times = None,
 ))]
 fn integrate_native<'py>(
     py: Python<'py>,
@@ -731,6 +829,8 @@ fn integrate_native<'py>(
     sun_sample_times: Option<PyReadonlyArray1<'py, f64>>,
     cb_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
     cb_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
+    rot_sample_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<PyIntegrateReturn<'py>> {
     let params_map = extract_params(params)?;
     let model = dynamics::create_model(model_id, &params_map).map_err(PyValueError::new_err)?;
@@ -750,7 +850,9 @@ fn integrate_native<'py>(
         if pert_list.len() > 0 {
             let sun_prov = make_optional_provider(sun_positions_flat, sun_sample_times, "sun")?;
             let cb_prov = make_optional_provider(cb_positions_flat, cb_sample_times, "cb")?;
-            let perts = build_perturbations(pert_list, sun_prov, cb_prov)?;
+            let rot_prov =
+                make_optional_rotation_provider(rot_matrices_flat, rot_sample_times, "rotation")?;
+            let perts = build_perturbations(pert_list, sun_prov, cb_prov, rot_prov)?;
             Box::new(CompositeDynamics::new(model, perts, None))
         } else {
             model
@@ -988,6 +1090,8 @@ fn integrate_jit<'py>(
     max_steps = 1_000_000,
     perturbations = None,
     central_body_index = None,
+    rot_matrices_flat = None,
+    rot_sample_times = None,
 ))]
 fn integrate_nbody<'py>(
     py: Python<'py>,
@@ -1005,6 +1109,8 @@ fn integrate_nbody<'py>(
     max_steps: usize,
     perturbations: Option<&Bound<'py, PyList>>,
     central_body_index: Option<usize>,
+    rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
+    rot_sample_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<PyIntegrateReturn<'py>> {
     let mus: Vec<f64> = body_mus.as_array().iter().copied().collect();
     let positions: Vec<f64> = body_positions_flat.as_array().iter().copied().collect();
@@ -1059,7 +1165,9 @@ fn integrate_nbody<'py>(
 
     let final_model: Box<dyn DynamicsModel> = if let Some(pert_list) = perturbations {
         if pert_list.len() > 0 {
-            let perts = build_perturbations(pert_list, sun_prov, cb_prov)?;
+            let rot_prov =
+                make_optional_rotation_provider(rot_matrices_flat, rot_sample_times, "rotation")?;
+            let perts = build_perturbations(pert_list, sun_prov, cb_prov, rot_prov)?;
             Box::new(CompositeDynamics::new(Box::new(model), perts, None))
         } else {
             Box::new(model)

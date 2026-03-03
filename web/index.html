@@ -445,19 +445,41 @@ button.run:disabled { opacity: 0.5; cursor: not-allowed; }
     <div class="pert-toggle">
       <label class="pert-check"><input type="checkbox" id="gravityEnabled"> Gravity harmonics (Jn)</label>
       <div id="gravityParams" style="display:none">
+        <label>Model</label>
+        <select id="gravityModel">
+          <option value="zonal" selected>Zonal (Jn)</option>
+          <option value="egm2008">EGM2008 (Cnm/Snm)</option>
+        </select>
         <label>Degree (2=J2, 3=J2+J3, 4=J2..J4)</label>
         <input id="gravityDegree" type="number" value="2" min="2" max="6">
+        <label>Order (optional; default=degree)</label>
+        <input id="gravityOrder" type="number" value="" min="0" max="360" placeholder="auto">
+        <label>Coefficient File (optional override)</label>
+        <input id="gravityCoeffFile" type="text" placeholder="data/gravity/.../EGM2008_to2190_TideFree">
       </div>
     </div>
     <div class="pert-toggle">
       <label class="pert-check"><input type="checkbox" id="dragEnabled"> Atmospheric drag</label>
       <div id="dragParams" style="display:none">
+        <label>Atmosphere Model</label>
+        <select id="dragAtmosphere">
+          <option value="exponential" selected>Exponential</option>
+          <option value="nrlmsis2.1">NRLMSIS2.1</option>
+        </select>
         <div class="row">
           <div><label>Cd</label><input id="dragCd" type="number" value="2.2" step="any"></div>
           <div><label>Area (m&sup2;)</label><input id="dragArea" type="number" value="10" step="any"></div>
         </div>
         <label>Mass (kg)</label>
         <input id="dragMass" type="number" value="1000" step="any">
+        <div id="dragSpaceWeather" style="display:none">
+          <div class="row">
+            <div><label>F10.7</label><input id="dragF107" type="number" value="150" step="any"></div>
+            <div><label>F10.7a</label><input id="dragF107a" type="number" value="150" step="any"></div>
+          </div>
+          <label>Ap</label>
+          <input id="dragAp" type="number" value="4" step="any">
+        </div>
       </div>
     </div>
     <div class="pert-toggle">
