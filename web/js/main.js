@@ -8,6 +8,7 @@ import { sceneBodyColors } from './scene/colors.js';
 import { createOrbitLines, updateOrbitTrails } from './scene/orbits.js';
 import { TrajectoryRenderer } from './scene/trajectory.js';
 import { HUD } from './scene/hud.js';
+import { CR3BP_SYSTEMS } from './app/constants.js';
 
 const SCENE_SCALE = 1e-6;
 
@@ -51,7 +52,25 @@ function removeFocusOption(bodyId) {
   const focusSelect = document.getElementById("focusSelect");
   if (!focusSelect || !bodyId) return;
   const option = focusSelect.querySelector(`option[value="${bodyId}"]`);
+  if (option?.dataset?.cr3bpFocusFixed === "1") return;
   if (option) option.remove();
+}
+
+function resolveCr3bpSystemSpecFromUi() {
+  const centralBody = document.getElementById("centralBody");
+  const systemId = String(centralBody?.value || "").toLowerCase();
+  return CR3BP_SYSTEMS.find((spec) => spec.id === systemId) || null;
+}
+
+function getLibrationMarker(bodyId) {
+  if (!librationPointGroup || !bodyId) return null;
+  const normalized = String(bodyId).toUpperCase();
+  for (const child of librationPointGroup.children) {
+    if (String(child?.userData?.bodyId || "").toUpperCase() === normalized) {
+      return child;
+    }
+  }
+  return null;
 }
 
 export function setSceneBodyCatalog(bodies) {
@@ -508,14 +527,41 @@ export function setScrubberCallback(cb) {
 }
 
 export function focusOnBody(bodyName) {
-  if (bodyName === 'spacecraft') {
+  const id = String(bodyName || "");
+  if (id === "spacecraft") {
     if (!trajectoryRenderer.marker) return;
     cameraController.focusBody('spacecraft', trajectoryRenderer.marker.position, 100 * SCENE_SCALE);
     return;
   }
-  const mesh = bodyMeshes[bodyName];
+
+  if (id === "barycenter") {
+    cameraController.focusBody("barycenter", new THREE.Vector3(0, 0, 0), 200 * SCENE_SCALE);
+    return;
+  }
+
+  if (id === "primary" || id === "secondary") {
+    const spec = resolveCr3bpSystemSpecFromUi();
+    const mappedId = spec ? spec[id] : null;
+    if (mappedId && bodyMeshes[mappedId]) {
+      const mesh = bodyMeshes[mappedId];
+      cameraController.focusBody(mappedId, mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
+    }
+    return;
+  }
+
+  const lPointMarker = getLibrationMarker(id);
+  if (lPointMarker) {
+    cameraController.focusBody(
+      String(lPointMarker.userData.bodyId || id),
+      lPointMarker.position,
+      (lPointMarker.userData.radiusKm || 5000) * SCENE_SCALE,
+    );
+    return;
+  }
+
+  const mesh = bodyMeshes[id];
   if (!mesh) return;
-  cameraController.focusBody(bodyName, mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
+  cameraController.focusBody(id, mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
 }
 
 export function hasTrajectory() {

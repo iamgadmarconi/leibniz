@@ -129,7 +129,16 @@ export async function renderAppShell(root = document) {
                       <button id="workflowArtifactFamilyClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
                     <div class="workflow-param-grid">
-                      <div><label>Target parameter</label><input id="workflowFamilyTargetParameter" type="number" step="any" placeholder="auto" /></div>
+                        <div>
+                          <label>Target parameter</label>
+                          <select id="workflowFamilyTargetParameter">
+                            <option value="auto" selected>auto</option>
+                            <option value="0.02">0.02</option>
+                            <option value="0.05">0.05</option>
+                            <option value="0.1">0.1</option>
+                            <option value="0.2">0.2</option>
+                          </select>
+                        </div>
                       <div><label>Step size</label><input id="workflowFamilyStepSize" type="number" step="any" value="0.01" /></div>
                       <div><label>Max members</label><input id="workflowFamilyMaxMembers" type="number" step="1" min="2" value="25" /></div>
                       <div><label>Propagation steps</label><input id="workflowFamilyPropagationSteps" type="number" step="1" min="100" value="800" /></div>
@@ -173,9 +182,10 @@ export async function renderAppShell(root = document) {
                       <button id="workflowArtifactCenterClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
                     <div class="workflow-param-grid">
+                      <div><label>Libration point</label><select id="workflowCenterLibrationPoint"><option value="1" selected>L1</option><option value="2">L2</option></select></div>
                       <div><label>Degree</label><input id="workflowCenterDegree" type="number" step="1" min="2" value="6" /></div>
                       <div><label>Energy</label><input id="workflowCenterEnergy" type="number" step="any" value="0.7" /></div>
-                      <div><label>Section coordinate</label><input id="workflowCenterSectionCoord" type="text" value="q3" /></div>
+                      <div><label>Section coordinate</label><select id="workflowCenterSectionCoord"><option value="q3" selected>q3</option><option value="p3">p3</option><option value="q2">q2</option><option value="p2">p2</option></select></div>
                     </div>
                     <div id="workflowArtifactCenterStatus" class="mini-status"></div>
                   </div>
@@ -192,11 +202,12 @@ export async function renderAppShell(root = document) {
                       <button id="workflowArtifactPoincareClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
                     <div class="workflow-param-grid">
+                      <div><label>Libration point</label><select id="workflowPoincareLibrationPoint"><option value="1" selected>L1</option><option value="2">L2</option></select></div>
                       <div><label>Degree</label><input id="workflowPoincareDegree" type="number" step="1" min="2" value="6" /></div>
                       <div><label>Energy</label><input id="workflowPoincareEnergy" type="number" step="any" value="0.7" /></div>
-                      <div><label>Section coordinate</label><input id="workflowPoincareSectionCoord" type="text" value="q3" /></div>
-                      <div><label>X axis</label><input id="workflowPoincareAxisX" type="text" value="p2" /></div>
-                      <div><label>Y axis</label><input id="workflowPoincareAxisY" type="text" value="q3" /></div>
+                      <div><label>Section coordinate</label><select id="workflowPoincareSectionCoord"><option value="q3" selected>q3</option><option value="p3">p3</option><option value="q2">q2</option><option value="p2">p2</option></select></div>
+                      <div><label>X axis</label><select id="workflowPoincareAxisX"></select></div>
+                      <div><label>Y axis</label><select id="workflowPoincareAxisY"></select></div>
                     </div>
                     <div id="workflowArtifactPoincareStatus" class="mini-status"></div>
                   </div>
@@ -218,6 +229,13 @@ export async function renderAppShell(root = document) {
             <div id="workflowEmptyState" class="workflow-empty">
               No workflow actions available for the current model.
             </div>
+          </div>
+          <div id="workflowLogDock" class="workflow-log-dock">
+            <div class="workflow-log-header">
+              <span>Workflow Log</span>
+              <button id="workflowLogClearBtn" type="button">Clear</button>
+            </div>
+            <div id="workflowLogStream" class="workflow-log-stream"></div>
           </div>
         </aside>
       </div>

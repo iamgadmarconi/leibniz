@@ -96,12 +96,66 @@ export function populateCentralBodyAsSystems(ctx) {
   centralBodyEl.value = "earth_moon";
 }
 
+function setFocusDefault(focusSelectEl) {
+  if (!focusSelectEl) return;
+  if (focusSelectEl.querySelector('option[value="earth"]')) {
+    focusSelectEl.value = "earth";
+  } else if (focusSelectEl.options.length > 0) {
+    focusSelectEl.selectedIndex = 0;
+  }
+}
+
+function populateFocusAsBodyCatalog(ctx) {
+  const focusSelectEl = ctx.elements.required.focusSelect;
+  focusSelectEl.innerHTML = "";
+  const bodies = Array.isArray(ctx.state.bodyCatalog) ? ctx.state.bodyCatalog : [];
+  for (const body of bodies) {
+    const id = body?.id || body?.name;
+    if (!id) continue;
+    const option = ctx.root.createElement("option");
+    option.value = id;
+    option.textContent = id;
+    focusSelectEl.appendChild(option);
+  }
+  if (focusSelectEl.options.length === 0) {
+    for (const id of Object.keys(ctx.bodyColors || {})) {
+      const option = ctx.root.createElement("option");
+      option.value = id;
+      option.textContent = id;
+      focusSelectEl.appendChild(option);
+    }
+  }
+  setFocusDefault(focusSelectEl);
+}
+
+export function syncCr3bpFocusTargets(ctx) {
+  const focusSelectEl = ctx.elements.required.focusSelect;
+  const spec = getCr3bpSystemSpecForCurrent(ctx, ctx.elements.required.centralBody.value);
+  focusSelectEl.innerHTML = "";
+  const addOption = (value, label) => {
+    const option = ctx.root.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    option.dataset.cr3bpFocusFixed = "1";
+    focusSelectEl.appendChild(option);
+  };
+  addOption("primary", `primary (${spec.primary})`);
+  addOption("secondary", `secondary (${spec.secondary})`);
+  addOption("barycenter", "barycenter");
+  addOption("spacecraft", "spacecraft");
+  for (const id of ["L1", "L2", "L3", "L4", "L5"]) {
+    addOption(id, id.toLowerCase());
+  }
+  focusSelectEl.value = "primary";
+}
+
 export function setCr3bpMode(ctx, enabled) {
   const elements = ctx.elements;
   ctx.state.cr3bpMode = !!enabled;
 
   if (ctx.state.cr3bpMode) {
     populateCentralBodyAsSystems(ctx);
+    syncCr3bpFocusTargets(ctx);
     elements.required.centralBodyLabel.textContent = "System";
     elements.required.stateTypeLabel.textContent = "State Type";
     elements.required.stateType.innerHTML = '<option value="cartesian">Non-dimensional</option>';
@@ -120,6 +174,7 @@ export function setCr3bpMode(ctx, enabled) {
     setCr3bpIcStatus(ctx, "");
     syncCr3bpIcControls(ctx);
   } else {
+    populateFocusAsBodyCatalog(ctx);
     if (ctx.state.bodyCatalog.length) ctx.populateCentralBodySelect();
     else ctx.populateCentralBodyFallback();
     elements.required.centralBodyLabel.textContent = "Central Body";

@@ -280,6 +280,8 @@ export function createPlotController(config) {
   const phaseEl = getRequiredElement(root, "phase");
   const groundTrackEl = getRequiredElement(root, "groundtrack");
   const workflowPanelEl = getOptionalElement(root, "workflowpanel");
+  const workflowPanelPlotEl = getOptionalElement(root, "workflowpanelPlot") || workflowPanelEl;
+  const workflowPanelMetaEl = getOptionalElement(root, "workflowpanelMeta");
   const perturbationsPlotEl = getOptionalElement(root, "perturbationsPlot");
   const pertTermSelectEl = getOptionalElement(root, "pertTermSelect");
   const pertComponentSelectEl = getOptionalElement(root, "pertComponentSelect");
@@ -790,6 +792,8 @@ export function createPlotController(config) {
           }
           const target = tab === "perturbations" && hasPerturbationsPanel
             ? perturbationsPlotEl
+            : tab === "workflowpanel"
+              ? workflowPanelPlotEl
             : root.getElementById(tab);
           if (target) plotly.Plots.resize(target);
         }
@@ -798,11 +802,12 @@ export function createPlotController(config) {
   }
 
   function renderWorkflowPanel(payload) {
-    if (!workflowPanelEl) return;
+    if (!workflowPanelPlotEl) return;
     latestWorkflowPlot = payload || null;
     const points = Array.isArray(payload?.points) ? payload.points : [];
-    const x = points.map((p) => p[0]).filter((v) => Number.isFinite(v));
-    const y = points.map((p) => p[1]).filter((v) => Number.isFinite(v));
+    const validPoints = points.filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+    const x = validPoints.map((p) => p[0]);
+    const y = validPoints.map((p) => p[1]);
     const xLabel = String(payload?.xLabel || "x");
     const yLabel = String(payload?.yLabel || "y");
     const title = String(payload?.title || "Workflow plot");
@@ -831,18 +836,51 @@ export function createPlotController(config) {
           },
         ];
     plotly.react(
-      workflowPanelEl.id,
+      workflowPanelPlotEl.id,
       traces,
       {
         ...plotLayout,
         xaxis: { ...plotLayout.xaxis, title: xLabel },
         yaxis: { ...plotLayout.yaxis, title: yLabel },
-        title: { text: title, font: { color: "#8b8fa3", size: 12 } },
+        title: {
+          text: title,
+          font: { color: "#8b8fa3", size: 12 },
+          y: 0.98,
+          yanchor: "top",
+          x: 0.5,
+          xanchor: "center",
+        },
+        margin: {
+          ...plotLayout.margin,
+          t: Math.max(Number(plotLayout.margin?.t || 0), 40),
+          r: 20,
+          b: 38,
+        },
         annotations,
         showlegend: false,
       },
       plotConfig,
     );
+    if (workflowPanelMetaEl) {
+      const rows = Array.isArray(payload?.coefficients) ? payload.coefficients : [];
+      if (rows.length === 0) {
+        workflowPanelMetaEl.innerHTML = '<div class="workflow-meta-empty">No coefficient table available.</div>';
+      } else {
+        const tableRows = rows
+          .map(
+            (row) =>
+              `<tr><td class="workflow-coeff-term">${String(row.term || "")}</td><td class="workflow-coeff-value">${String(row.value || "")}</td></tr>`,
+          )
+          .join("");
+        workflowPanelMetaEl.innerHTML = `
+          <div class="workflow-meta-title">Center manifold coefficients</div>
+          <table class="workflow-coeff-table">
+            <thead><tr><th>Term</th><th>Value</th></tr></thead>
+            <tbody>${tableRows}</tbody>
+          </table>
+        `;
+      }
+    }
   }
 
   function activateWorkflowTab() {

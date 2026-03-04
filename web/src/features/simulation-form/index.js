@@ -29,6 +29,7 @@ import {
   syncCr3bpIcControls,
   setCr3bpIcStatus,
   populateCentralBodyAsSystems,
+  syncCr3bpFocusTargets,
   getCr3bpSystemSpecForCurrent,
   computeCr3bpMuForCurrent,
   updateCr3bpMuDisplay,
@@ -106,6 +107,7 @@ export function createSimulationFormController(config) {
     syncCr3bpIcControls: () => {},
     setCr3bpIcStatus: () => {},
     populateCentralBodyAsSystems: () => {},
+    syncCr3bpFocusTargets: () => {},
     getCr3bpSystemSpec: () => null,
     computeCr3bpMu: () => NaN,
     updateCr3bpMuDisplay: () => {},
@@ -153,6 +155,7 @@ export function createSimulationFormController(config) {
   ctx.syncCr3bpIcControls = () => syncCr3bpIcControls(ctx);
   ctx.setCr3bpIcStatus = (text, isError = false) => setCr3bpIcStatus(ctx, text, isError);
   ctx.populateCentralBodyAsSystems = () => populateCentralBodyAsSystems(ctx);
+  ctx.syncCr3bpFocusTargets = () => syncCr3bpFocusTargets(ctx);
   ctx.getCr3bpSystemSpec = (systemId) => getCr3bpSystemSpecForCurrent(ctx, systemId);
   ctx.computeCr3bpMu = (systemId) => computeCr3bpMuForCurrent(ctx, systemId);
   ctx.updateCr3bpMuDisplay = () => updateCr3bpMuDisplay(ctx);
@@ -163,6 +166,7 @@ export function createSimulationFormController(config) {
     const value = elements.required.centralBody.value;
     if (ctx.isCr3bpMode()) {
       ctx.updateCr3bpMuDisplay();
+      ctx.syncCr3bpFocusTargets();
       ctx.setCr3bpIcStatus("");
       return;
     }
