@@ -281,8 +281,9 @@ export function createPlotController(config) {
   const perturbationsPlotEl = getOptionalElement(root, "perturbationsPlot");
   const pertTermSelectEl = getOptionalElement(root, "pertTermSelect");
   const pertComponentSelectEl = getOptionalElement(root, "pertComponentSelect");
+  const perturbationAxisControlsEl = getOptionalElement(root, "perturbationAxisControls");
   const hasPerturbationsPanel = Boolean(
-    perturbationsPlotEl && pertTermSelectEl && pertComponentSelectEl,
+    perturbationsPlotEl && pertTermSelectEl && pertComponentSelectEl && perturbationAxisControlsEl,
   );
   const diagPanelEl = getRequiredElement(root, "diagPanel");
   const phaseXSelectEl = getRequiredElement(root, "phaseXSelect");
@@ -457,10 +458,7 @@ export function createPlotController(config) {
     }
 
     if (pertTermSelectEl.selectedOptions.length === 0 && pertTermSelectEl.options.length > 0) {
-      const defaultCount = Math.min(4, pertTermSelectEl.options.length);
-      for (let i = 0; i < defaultCount; i += 1) {
-        pertTermSelectEl.options[i].selected = true;
-      }
+      pertTermSelectEl.options[0].selected = true;
     }
   }
 
@@ -469,7 +467,7 @@ export function createPlotController(config) {
     const selected = Array.from(pertTermSelectEl.selectedOptions || []).map((opt) => opt.value);
     if (selected.length > 0) return selected;
     const termIds = Array.isArray(diag?.term_ids) ? diag.term_ids : [];
-    return termIds.slice(0, Math.min(4, termIds.length));
+    return termIds.slice(0, 1);
   }
 
   function renderPerturbationPlot(result) {
@@ -522,10 +520,15 @@ export function createPlotController(config) {
       traces,
       {
         ...plotLayout,
+        margin: { ...plotLayout.margin, l: 70 },
         xaxis: { ...plotLayout.xaxis, title: "Time (s)" },
         yaxis: {
           ...plotLayout.yaxis,
-          title: `${componentAxisLabel(component)} (${diag.units || "model units"})`,
+          title: {
+            text: `${componentAxisLabel(component)} (${diag.units || "model units"})`,
+            standoff: 16,
+          },
+          automargin: true,
         },
         legend: { font: { color: "#8b8fa3" } },
         showlegend: true,
@@ -766,6 +769,9 @@ export function createPlotController(config) {
           plotDiv.style.display = plotDiv.id === tab ? "" : "none";
         });
         phaseAxisControlsEl.style.display = tab === "phase" ? "flex" : "none";
+        if (hasPerturbationsPanel) {
+          perturbationAxisControlsEl.style.display = tab === "perturbations" ? "flex" : "none";
+        }
 
         const result = getLastResult();
         if (result) {

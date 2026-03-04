@@ -3,11 +3,28 @@
     <button class="active" data-tab="timeseries" type="button">Time Series</button>
     <button data-tab="phase" type="button">Phase Space</button>
     <button data-tab="groundtrack" type="button">Ground Track</button>
+    <button data-tab="perturbations" type="button">Perturbations</button>
     <div class="phase-axis-controls" id="phaseAxisControls" data-role="phaseAxisControls" style="display:none;">
       <label for="phaseXSelect">X</label>
       <select id="phaseXSelect" data-role="phaseXSelect" aria-label="Phase plot X axis"></select>
       <label for="phaseYSelect">Y</label>
       <select id="phaseYSelect" data-role="phaseYSelect" aria-label="Phase plot Y axis"></select>
+    </div>
+    <div
+      class="phase-axis-controls"
+      id="perturbationAxisControls"
+      data-role="perturbationAxisControls"
+      style="display:none;"
+    >
+      <label for="pertTermSelect">Terms</label>
+      <select id="pertTermSelect" data-role="pertTermSelect" aria-label="Perturbation term"></select>
+      <label for="pertComponentSelect">Component</label>
+      <select id="pertComponentSelect" data-role="pertComponentSelect" aria-label="Perturbation component">
+        <option value="norm" selected>|a|</option>
+        <option value="ax">ax</option>
+        <option value="ay">ay</option>
+        <option value="az">az</option>
+      </select>
     </div>
     <button class="toggle-btn" id="panelToggle" data-role="panelToggle" type="button">&#9660;</button>
   </div>
@@ -15,5 +32,8 @@
     <div id="timeseries" data-role="timeseries"></div>
     <div id="phase" data-role="phase" style="display:none"></div>
     <div id="groundtrack" data-role="groundtrack" style="display:none"></div>
+    <div id="perturbations" data-role="perturbations" style="display:none">
+      <div id="perturbationsPlot" data-role="perturbationsPlot"></div>
+    </div>
   </div>
 </div>

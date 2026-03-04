@@ -20,6 +20,15 @@ function bindPerturbationToggles(ctx) {
     optional.dragAtmosphere.onchange = syncDragAtmosphere;
     syncDragAtmosphere();
   }
+
+  if (optional.accelDiagnosticsEnabled && optional.accelDiagnosticsParams) {
+    const syncAccelDiagnostics = () => {
+      optional.accelDiagnosticsParams.style.display =
+        optional.accelDiagnosticsEnabled.checked ? "block" : "none";
+    };
+    optional.accelDiagnosticsEnabled.onchange = syncAccelDiagnostics;
+    syncAccelDiagnostics();
+  }
 }
 
 function bindPresetButtons(ctx) {

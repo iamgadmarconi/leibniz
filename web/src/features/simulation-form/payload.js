@@ -98,6 +98,16 @@ export function buildSimulationPayload(ctx) {
     epoch: elements.required.epochInput.value,
   };
 
+  if (elements.optional.accelDiagnosticsEnabled?.checked) {
+    payload.acceleration_diagnostics = {
+      enabled: true,
+      max_points: Math.max(
+        1,
+        parseInt(elements.optional.accelDiagnosticsMaxPoints?.value ?? "4000", 10) || 4000,
+      ),
+    };
+  }
+
   if (!ctx.isCr3bpMode()) {
     const perturbations = {};
     const optional = elements.optional;
