@@ -9,6 +9,7 @@ pub const FRAME_SUN_INERTIAL: &str = "sun_inertial";
 pub const FRAME_BODY_INERTIAL: &str = "body_inertial";
 pub const FRAME_BODY_ORBITAL_ROTATING: &str = "body_orbital_rotating";
 pub const FRAME_BODY_FIXED_ROTATING: &str = "body_fixed_rotating";
+pub const FRAME_CR3BP_ROTATING: &str = "cr3bp_rotating";
 
 pub const FRAME_CR3BP_CENTER: &str = "cr3bp_center";
 pub const FRAME_CR3BP_MODAL: &str = "cr3bp_modal";
@@ -67,6 +68,7 @@ pub fn supported_frame_ids() -> Vec<&'static str> {
         FRAME_BODY_INERTIAL,
         FRAME_BODY_ORBITAL_ROTATING,
         FRAME_BODY_FIXED_ROTATING,
+        FRAME_CR3BP_ROTATING,
         FRAME_CR3BP_CENTER,
         FRAME_CR3BP_MODAL,
         FRAME_CR3BP_CENTER_MODAL,
@@ -269,6 +271,7 @@ struct SunInertialEngine;
 struct BodyInertialEngine;
 struct BodyOrbitalRotatingEngine;
 struct BodyFixedRotatingEngine;
+struct Cr3bpRotatingEngine;
 struct PlaceholderFrameEngine {
     id: &'static str,
     message: &'static str,
@@ -536,6 +539,226 @@ impl FrameEngine for BodyFixedRotatingEngine {
     }
 }
 
+fn unwrap_angles(angles: &[f64]) -> Vec<f64> {
+    if angles.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(angles.len());
+    out.push(angles[0]);
+    for i in 1..angles.len() {
+        let mut a = angles[i];
+        let prev = out[i - 1];
+        let mut da = a - prev;
+        while da > std::f64::consts::PI {
+            a -= 2.0 * std::f64::consts::PI;
+            da = a - prev;
+        }
+        while da < -std::f64::consts::PI {
+            a += 2.0 * std::f64::consts::PI;
+            da = a - prev;
+        }
+        out.push(a);
+    }
+    out
+}
+
+fn finite_difference_rates(values: &[f64], times: &[f64]) -> Vec<f64> {
+    let n = values.len();
+    let mut out = vec![0.0; n];
+    if n == 0 || times.len() != n {
+        return out;
+    }
+    for i in 0..n {
+        let i0 = i.saturating_sub(1);
+        let i1 = (i + 1).min(n.saturating_sub(1));
+        let dt = times[i1] - times[i0];
+        if dt.is_finite() && dt != 0.0 {
+            out[i] = (values[i1] - values[i0]) / dt;
+        }
+    }
+    out
+}
+
+fn interp_scalars(values: &[f64], source_times: &[f64], target_times: &[f64]) -> Vec<f64> {
+    if values.is_empty() || source_times.is_empty() {
+        return vec![0.0; target_times.len()];
+    }
+    let mut out = vec![0.0; target_times.len()];
+    for (i, &t) in target_times.iter().enumerate() {
+        if t <= source_times[0] {
+            out[i] = values[0];
+            continue;
+        }
+        let last = source_times.len() - 1;
+        if t >= source_times[last] {
+            out[i] = values[last];
+            continue;
+        }
+        let mut lo = 0usize;
+        let mut hi = last;
+        while hi - lo > 1 {
+            let mid = (lo + hi) >> 1;
+            if source_times[mid] <= t {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let t0 = source_times[lo];
+        let t1 = source_times[hi];
+        let f = if t1 == t0 { 0.0 } else { (t - t0) / (t1 - t0) };
+        out[i] = values[lo] * (1.0 - f) + values[hi] * f;
+    }
+    out
+}
+
+impl FrameEngine for Cr3bpRotatingEngine {
+    fn transform(
+        &self,
+        _py: Python<'_>,
+        _spec: &FrameSpec,
+        ctx: &FrameContext,
+    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+        if ctx.body_ephemeris.len() < 2 {
+            return Err(PyValueError::new_err(
+                "cr3bp_rotating requires at least two bodies in ephemeris",
+            ));
+        }
+        let mut body_names = ctx.body_ephemeris.keys().cloned().collect::<Vec<_>>();
+        body_names.sort_unstable();
+        let primary_name = &body_names[0];
+        let secondary_name = &body_names[1];
+        let primary_positions = resolve_body_positions(&ctx.body_ephemeris, primary_name)
+            .ok_or_else(|| PyValueError::new_err("missing primary body ephemeris for cr3bp_rotating"))?;
+        let secondary_positions = resolve_body_positions(&ctx.body_ephemeris, secondary_name)
+            .ok_or_else(|| PyValueError::new_err("missing secondary body ephemeris for cr3bp_rotating"))?;
+        let n_points = primary_positions.len();
+        if secondary_positions.len() != n_points {
+            return Err(PyValueError::new_err(
+                "primary and secondary ephemeris lengths do not match",
+            ));
+        }
+        if n_points == 0 {
+            return Ok((ctx.body_ephemeris.clone(), ctx.trajectory_states.clone()));
+        }
+
+        // Direct port of hiten's inertial<->rotating math:
+        // theta from line-of-centers, then rotate positions by R(-theta).
+        let mut theta = vec![0.0; n_points];
+        for i in 0..n_points {
+            let dx = secondary_positions[i][0] - primary_positions[i][0];
+            let dy = secondary_positions[i][1] - primary_positions[i][1];
+            theta[i] = dy.atan2(dx);
+        }
+        let theta_unwrapped = unwrap_angles(&theta);
+
+        let sample_times = ctx
+            .sample_times_et
+            .clone()
+            .unwrap_or_else(|| (0..n_points).map(|i| i as f64).collect());
+        if sample_times.len() != n_points {
+            return Err(PyValueError::new_err(format!(
+                "sample_times_et length {} does not match ephemeris length {}",
+                sample_times.len(),
+                n_points
+            )));
+        }
+        let omega = finite_difference_rates(&theta_unwrapped, &sample_times);
+
+        let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
+            HashMap::with_capacity(ctx.body_ephemeris.len());
+        for (name, positions) in &ctx.body_ephemeris {
+            if positions.len() != n_points {
+                return Err(PyValueError::new_err(format!(
+                    "ephemeris body '{}' length {} does not match reference length {}",
+                    name,
+                    positions.len(),
+                    n_points
+                )));
+            }
+            let mut out = vec![[0.0, 0.0, 0.0]; n_points];
+            for i in 0..n_points {
+                let c = theta[i].cos();
+                let s = theta[i].sin();
+                out[i][0] = c * positions[i][0] + s * positions[i][1];
+                out[i][1] = -s * positions[i][0] + c * positions[i][1];
+                out[i][2] = positions[i][2];
+            }
+            transformed_ephem.insert(name.clone(), out);
+        }
+
+        let transformed_states = if let Some(states) = &ctx.trajectory_states {
+            let n_traj = states.len();
+            let traj_times = if let Some(times) = &ctx.trajectory_times_et {
+                if times.len() != n_traj {
+                    return Err(PyValueError::new_err(format!(
+                        "trajectory_times_et length {} does not match trajectory length {}",
+                        times.len(),
+                        n_traj
+                    )));
+                }
+                times.clone()
+            } else if n_traj == n_points {
+                sample_times.clone()
+            } else if n_traj > 1 {
+                let t0 = sample_times[0];
+                let tf = sample_times[n_points - 1];
+                let denom = (n_traj - 1) as f64;
+                (0..n_traj)
+                    .map(|i| t0 * (1.0 - (i as f64) / denom) + tf * ((i as f64) / denom))
+                    .collect()
+            } else {
+                vec![sample_times[0]]
+            };
+
+            let theta_traj = interp_scalars(&theta, &sample_times, &traj_times);
+            let omega_traj = interp_scalars(&omega, &sample_times, &traj_times);
+
+            let mut out_states = Vec::with_capacity(n_traj);
+            for (i, s) in states.iter().enumerate() {
+                let mut new_s = s.clone();
+                if new_s.len() >= 3 {
+                    let c = theta_traj[i].cos();
+                    let sin_t = theta_traj[i].sin();
+                    // R(-theta) * r_inertial
+                    let x = new_s[0];
+                    let y = new_s[1];
+                    let z = new_s[2];
+                    let xr = c * x + sin_t * y;
+                    let yr = -sin_t * x + c * y;
+                    new_s[0] = xr;
+                    new_s[1] = yr;
+                    new_s[2] = z;
+                }
+                if new_s.len() >= 6 {
+                    let c = theta_traj[i].cos();
+                    let sin_t = theta_traj[i].sin();
+                    let x = s[0];
+                    let y = s[1];
+                    let vx = s[3];
+                    let vy = s[4];
+                    let vz = s[5];
+                    // Port of hiten inertial->rotating velocity correction:
+                    // vel_rot = R^T * (vel_inertial - omega x r_inertial)
+                    let oxr_x = -omega_traj[i] * y;
+                    let oxr_y = omega_traj[i] * x;
+                    let u = vx - oxr_x;
+                    let v = vy - oxr_y;
+                    new_s[3] = c * u - sin_t * v;
+                    new_s[4] = sin_t * u + c * v;
+                    new_s[5] = vz;
+                }
+                out_states.push(new_s);
+            }
+            Some(out_states)
+        } else {
+            None
+        };
+
+        Ok((transformed_ephem, transformed_states))
+    }
+}
+
 impl FrameEngine for PlaceholderFrameEngine {
     fn transform(
         &self,
@@ -564,6 +787,7 @@ impl Default for FrameRegistry {
             Box::new(BodyOrbitalRotatingEngine),
         );
         engines.insert(FRAME_BODY_FIXED_ROTATING, Box::new(BodyFixedRotatingEngine));
+        engines.insert(FRAME_CR3BP_ROTATING, Box::new(Cr3bpRotatingEngine));
 
         // Reserved CR3BP frame IDs for future implementation.
         engines.insert(

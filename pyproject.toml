@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Native Runge-Kutta integrators exposed through PyO3."
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.24", "hiten>=0.5.3"]
+dependencies = ["numpy>=1.24", "hiten>=0.5.4"]
 
 [tool.maturin]
 manifest-path = "native/Cargo.toml"
