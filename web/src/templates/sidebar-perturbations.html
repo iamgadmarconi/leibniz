@@ -1,0 +1,85 @@
+<div id="perturbationsFieldset" data-role="perturbationsFieldset">
+  <fieldset class="pert-fieldset">
+    <legend>Gravity harmonics (Jn)</legend>
+    <label class="pert-check"><input type="checkbox" id="gravityEnabled" data-role="gravityEnabled" /> Enable</label>
+    <div id="gravityParams" data-role="gravityParams" style="display:none">
+      <label>Model</label>
+      <select id="gravityModel" data-role="gravityModel">
+        <option value="zonal" selected>Zonal (Jn)</option>
+        <option value="egm2008">EGM2008 (Cnm/Snm)</option>
+      </select>
+      <label>Degree (2=J2, 3=J2+J3, 4=J2..J4)</label>
+      <input id="gravityDegree" data-role="gravityDegree" type="number" value="2" min="2" max="6" />
+      <label>Order (optional; default=degree)</label>
+      <input id="gravityOrder" data-role="gravityOrder" type="number" value="" min="0" max="360" placeholder="auto" />
+      <label>Coefficient File (optional override)</label>
+      <input
+        id="gravityCoeffFile"
+        data-role="gravityCoeffFile"
+        type="text"
+        placeholder="data/gravity/.../EGM2008_to2190_TideFree"
+      />
+    </div>
+  </fieldset>
+  <fieldset class="pert-fieldset">
+    <legend>Atmospheric drag</legend>
+    <label class="pert-check"><input type="checkbox" id="dragEnabled" data-role="dragEnabled" /> Enable</label>
+    <div id="dragParams" data-role="dragParams" style="display:none">
+      <label>Atmosphere Model</label>
+      <select id="dragAtmosphere" data-role="dragAtmosphere">
+        <option value="exponential" selected>Exponential</option>
+        <option value="nrlmsis2.1">NRLMSIS2.1</option>
+      </select>
+      <div class="row">
+        <div><label>Cd</label><input id="dragCd" data-role="dragCd" type="number" value="2.2" step="any" /></div>
+        <div><label>Area (m&sup2;)</label><input id="dragArea" data-role="dragArea" type="number" value="10" step="any" /></div>
+      </div>
+      <label>Mass (kg)</label>
+      <input id="dragMass" data-role="dragMass" type="number" value="1000" step="any" />
+      <div id="dragSpaceWeather" data-role="dragSpaceWeather" style="display:none">
+        <div class="row">
+          <div><label>F10.7</label><input id="dragF107" data-role="dragF107" type="number" value="150" step="any" /></div>
+          <div><label>F10.7a</label><input id="dragF107a" data-role="dragF107a" type="number" value="150" step="any" /></div>
+        </div>
+        <label>Ap</label>
+        <input id="dragAp" data-role="dragAp" type="number" value="4" step="any" />
+        <label>Ap[1..7] (optional CSV)</label>
+        <input id="dragApHistory" data-role="dragApHistory" type="text" placeholder="4,4,4,4,4,4,4" />
+        <label>Weather sample times in seconds (optional CSV)</label>
+        <input id="dragWeatherTimes" data-role="dragWeatherTimes" type="text" placeholder="0,3600,7200" />
+        <label>F10.7 series (optional CSV)</label>
+        <input id="dragF107Series" data-role="dragF107Series" type="text" placeholder="150,152,149" />
+        <label>F10.7a series (optional CSV)</label>
+        <input id="dragF107aSeries" data-role="dragF107aSeries" type="text" placeholder="150,150,151" />
+        <label>Ap series flat (7*N optional CSV)</label>
+        <textarea
+          id="dragApSeriesFlat"
+          data-role="dragApSeriesFlat"
+          rows="2"
+          placeholder="4,4,4,4,4,4,4,5,5,5,5,5,5,5"
+        ></textarea>
+        <label class="pert-check">
+          <input type="checkbox" id="dragAllowFallback" data-role="dragAllowFallback" />
+          Allow exponential fallback if NRLMSIS fails
+        </label>
+      </div>
+    </div>
+  </fieldset>
+  <fieldset class="pert-fieldset">
+    <legend>Solar radiation pressure</legend>
+    <label class="pert-check"><input type="checkbox" id="srpEnabled" data-role="srpEnabled" /> Enable</label>
+    <div id="srpParams" data-role="srpParams" style="display:none">
+      <div class="row">
+        <div><label>Cr</label><input id="srpCr" data-role="srpCr" type="number" value="1.2" step="any" /></div>
+        <div><label>Area (m&sup2;)</label><input id="srpArea" data-role="srpArea" type="number" value="10" step="any" /></div>
+      </div>
+      <label>Mass (kg)</label>
+      <input id="srpMass" data-role="srpMass" type="number" value="1000" step="any" />
+      <label>Eclipse Model</label>
+      <select id="srpEclipseModel" data-role="srpEclipseModel">
+        <option value="conical" selected>Conical (umbra/penumbra)</option>
+        <option value="cylindrical">Cylindrical (legacy)</option>
+      </select>
+    </div>
+  </fieldset>
+</div>

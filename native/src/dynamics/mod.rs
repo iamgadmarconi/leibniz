@@ -5,10 +5,28 @@ pub mod two_body;
 
 use std::collections::HashMap;
 
+use perturbations::AccelTermSample;
+
 pub trait DynamicsModel: Send {
     fn name(&self) -> &'static str;
     fn dim(&self) -> usize;
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]);
+
+    fn declare_accel_terms(&self, out: &mut Vec<String>) {
+        out.push("base.total".to_string());
+    }
+
+    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
+        let dim = self.dim();
+        if dim < 6 || y.len() < dim {
+            return;
+        }
+        let mut dy = vec![0.0; dim];
+        self.rhs(t, y, &mut dy);
+        if dy.len() >= 6 && dy[3].is_finite() && dy[4].is_finite() && dy[5].is_finite() {
+            out.push(AccelTermSample::new("base.total", [dy[3], dy[4], dy[5]]));
+        }
+    }
 }
 
 pub struct ModelInfo {

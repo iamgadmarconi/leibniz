@@ -247,6 +247,8 @@ pub fn integrate_symplectic(
 
     if n_pts <= 1 {
         return IntegrationResult {
+            internal_times: times.clone(),
+            internal_states: states.clone(),
             times,
             states,
             derivatives,
@@ -294,6 +296,8 @@ pub fn integrate_symplectic(
     }
 
     IntegrationResult {
+        internal_times: times.clone(),
+        internal_states: states.clone(),
         times,
         states,
         derivatives,
@@ -394,6 +398,8 @@ pub fn integrate_symplectic_until_event(
                 deriv_store.push(f_hit);
 
                 return Ok(IntegrationResult {
+                    internal_times: times.clone(),
+                    internal_states: states.clone(),
                     times,
                     states,
                     derivatives: deriv_store,
@@ -422,6 +428,8 @@ pub fn integrate_symplectic_until_event(
     }
 
     Ok(IntegrationResult {
+        internal_times: times.clone(),
+        internal_states: states.clone(),
         times,
         states,
         derivatives: deriv_store,

@@ -1,0 +1,273 @@
+import {
+  focusOnBody,
+  handleSimulationResult,
+  initScene,
+  loadInitialView,
+  setAnimationPlaying,
+  setAnimationSpeed,
+  setAnimationTime,
+  setSceneBodyCatalog,
+  setReferenceFrame,
+  setScrubberCallback,
+} from "../../js/main.js";
+import {
+  fetchBodies,
+  fetchModels,
+  runSimulation,
+} from "../../js/data/api-client.js";
+import { createFrameControlsController } from "../../js/ui/frame-controls.js";
+import { setupPlayback, bindPlaybackControls } from "../../js/ui/playback.js";
+import { createPlotController } from "../../js/ui/plots.js";
+import { createSimulationFormController } from "../features/simulation-form/index.js";
+import {
+  CR3BP_SYSTEMS,
+  bodyColors,
+  bodyMuFallback,
+  presets,
+} from "../../js/app/constants.js";
+import {
+  getLastResult,
+  setBodyCatalog,
+  setLastResult,
+  setModels,
+} from "../../js/app/state.js";
+
+function getRequiredElement(id) {
+  const element = document.getElementById(id);
+  if (!element) {
+    throw new Error(`Missing required element #${id}`);
+  }
+  return element;
+}
+
+function addSpacecraftFocusButton() {
+  const focusSelect = getRequiredElement("focusSelect");
+  if (focusSelect.querySelector('option[value="spacecraft"]')) {
+    return;
+  }
+  const option = document.createElement("option");
+  option.value = "spacecraft";
+  option.textContent = "spacecraft";
+  focusSelect.appendChild(option);
+}
+
+function setupPanelToggle() {
+  const panel = getRequiredElement("secondaryPanel");
+  const panelToggle = getRequiredElement("panelToggle");
+  panelToggle.onclick = () => {
+    panel.classList.toggle("collapsed");
+    panelToggle.innerHTML = panel.classList.contains("collapsed") ? "&#9650;" : "&#9660;";
+  };
+}
+
+function setupSidebarTabs() {
+  const root = document;
+  const buttons = root.querySelectorAll(".sidebar-tabs button[data-tab]");
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tabId = btn.getAttribute("data-tab");
+      if (!tabId) return;
+      root.querySelectorAll(".sidebar-tabs button[data-tab]").forEach((b) => b.classList.remove("active"));
+      root.querySelectorAll(".sidebar .tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      const panel = root.getElementById(tabId);
+      if (panel) panel.classList.add("active");
+    });
+  });
+}
+
+function setupPlaybackUI(times, onTimeUpdate) {
+  const playbackBar = getRequiredElement("playbackBar");
+  const playPauseBtn = getRequiredElement("playPauseBtn");
+  playbackBar.style.display = "flex";
+  playPauseBtn.textContent = "\u25B6";
+  setAnimationPlaying(false);
+  setupPlayback(times, {
+    root: document,
+    setAnimationTime,
+    setScrubberCallback,
+    onTimeUpdate,
+  });
+}
+
+function isEditableTarget(target) {
+  if (!target || !(target instanceof Element)) return false;
+  if (target.isContentEditable) return true;
+  const tagName = target.tagName;
+  return tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT";
+}
+
+function cycleSelect(selectEl, step) {
+  if (!selectEl || selectEl.options.length === 0) return false;
+  const currentIndex = selectEl.selectedIndex >= 0 ? selectEl.selectedIndex : 0;
+  const nextIndex = (currentIndex + step + selectEl.options.length) % selectEl.options.length;
+  selectEl.selectedIndex = nextIndex;
+  return true;
+}
+
+function setupGlobalHotkeys() {
+  const focusSelect = getRequiredElement("focusSelect");
+  const speedSelect = getRequiredElement("speedSelect");
+
+  window.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (isEditableTarget(event.target)) return;
+
+    if (event.key === "[") {
+      event.preventDefault();
+      if (cycleSelect(focusSelect, -1) && focusSelect.value) {
+        focusOnBody(focusSelect.value);
+      }
+      return;
+    }
+
+    if (event.key === "]") {
+      event.preventDefault();
+      if (cycleSelect(focusSelect, 1) && focusSelect.value) {
+        focusOnBody(focusSelect.value);
+      }
+      return;
+    }
+
+    if (event.key === "-" || event.key === "_") {
+      event.preventDefault();
+      if (cycleSelect(speedSelect, -1)) {
+        speedSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      return;
+    }
+
+    if (event.key === "=" || event.key === "+") {
+      event.preventDefault();
+      if (cycleSelect(speedSelect, 1)) {
+        speedSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    }
+  });
+}
+
+function setEpochInputToNow() {
+  const el = document.getElementById("epochInput");
+  if (el) {
+    el.value = new Date().toISOString().slice(0, 19);
+  }
+}
+
+export async function initApp() {
+  await initScene(document);
+  setEpochInputToNow();
+  const frameSelectEl = getRequiredElement("frameSelect");
+  const frameBodyEl = getRequiredElement("frameBody");
+  let currentFrameType = frameSelectEl.value || "body_inertial";
+  let currentReferenceBody = frameBodyEl.value || "earth";
+  let frameController = null;
+  const plotController = createPlotController({
+    root: document,
+    plotly: window.Plotly,
+  });
+  plotController.bindPhaseAxisHandlers(getLastResult);
+  bindPlaybackControls({
+    root: document,
+    setAnimationPlaying,
+    setAnimationSpeed,
+  });
+
+  const simulationController = createSimulationFormController({
+    root: document,
+    focusOnBody,
+    renderResults: (result, context = {}) => {
+      const nextCentralBody = context.centralBody;
+      if (
+        typeof nextCentralBody === "string" &&
+        frameBodyEl.querySelector(`option[value="${nextCentralBody}"]`)
+      ) {
+        frameBodyEl.value = nextCentralBody;
+        currentReferenceBody = nextCentralBody;
+      }
+      setLastResult(result);
+      plotController.renderResults(result, {
+        frameType: currentFrameType,
+        referenceBody: currentReferenceBody,
+      });
+    },
+    handleSimulationResult,
+    onPlaybackReady: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
+    addSpacecraftFocusButton,
+    bodyColors,
+    bodyMuFallback,
+    cr3bpSystems: CR3BP_SYSTEMS,
+    presets,
+    simulateRequest: runSimulation,
+    onRunComplete: async () => {
+      if (frameController) {
+        await frameController.handleFrameSelectChange();
+      }
+    },
+    onSimulationError: ({ error }) => {
+      alert(`Simulation failed: ${error.message}`);
+    },
+  });
+
+  frameController = createFrameControlsController({
+    root: document,
+    setReferenceFrame,
+    bodyColors,
+    onFrameApplied: async ({ frameType, referenceBody, result }) => {
+      currentFrameType = frameType;
+      currentReferenceBody = referenceBody;
+      if (!result || !result.trajectory_states || !result.trajectory_times) return;
+      const prior = getLastResult();
+      if (!prior) return;
+      const merged = {
+        ...prior,
+        states: result.trajectory_states,
+        times: result.trajectory_times,
+        ground_track_terminator: result.ground_track_terminator,
+      };
+      setLastResult(merged);
+      plotController.renderResults(merged, {
+        frameType: currentFrameType,
+        referenceBody: currentReferenceBody,
+      });
+    },
+  });
+
+  simulationController.bindEvents();
+  frameController.bindEvents();
+  setupPanelToggle();
+  setupSidebarTabs();
+  setupGlobalHotkeys();
+
+  try {
+    const models = await fetchModels();
+    setModels(models);
+    simulationController.setModels(models);
+    simulationController.populateModelSelect();
+    simulationController.onModelChange();
+  } catch (error) {
+    console.error("Failed to load models:", error);
+  }
+
+  try {
+    const bodies = await fetchBodies();
+    setSceneBodyCatalog(bodies);
+    setBodyCatalog(bodies);
+    simulationController.setBodyCatalog(bodies);
+    frameController.setBodyCatalog(bodies);
+
+    simulationController.buildBodyGrid();
+    frameController.populateFrameBodySelect();
+    if (!simulationController.isCr3bpMode()) {
+      simulationController.populateCentralBodySelect();
+    }
+    loadInitialView();
+  } catch (error) {
+    console.warn("Could not load body catalog from backend:", error);
+    simulationController.buildBodyGridFallback();
+    frameController.populateFrameBodySelect();
+    if (!simulationController.isCr3bpMode()) {
+      simulationController.populateCentralBodyFallback();
+    }
+  }
+}

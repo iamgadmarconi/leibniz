@@ -30,10 +30,36 @@ let bodyEphemerisData = null;
 let scStates = null;
 let epochStr = '';
 let onScrubberUpdate = null;
+let sceneInitialized = false;
+let sceneInitPromise = null;
 
-document.addEventListener('DOMContentLoaded', async () => {
-  const canvas = document.getElementById('solarCanvas');
-  if (!canvas) return;
+export function setSceneBodyCatalog(bodies) {
+  const nextCatalog = {};
+
+  if (Array.isArray(bodies)) {
+    for (const body of bodies) {
+      if (!body || typeof body !== "object") continue;
+      const key = body.id || body.name;
+      if (!key) continue;
+      nextCatalog[key] = body;
+    }
+  } else if (bodies && typeof bodies === "object") {
+    for (const [key, value] of Object.entries(bodies)) {
+      if (!key) continue;
+      nextCatalog[key] = value;
+    }
+  }
+
+  if (Object.keys(nextCatalog).length > 0) {
+    bodyCatalog = nextCatalog;
+  }
+}
+
+async function initializeScene(root = document) {
+  if (sceneInitialized) return true;
+
+  const canvas = root.getElementById('solarCanvas');
+  if (!canvas) return false;
 
   const sceneData = createScene(canvas);
   renderer = sceneData.renderer;
@@ -75,17 +101,36 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   try {
     const bodies = await fetchBodies();
-    if (Array.isArray(bodies)) {
-      for (const b of bodies) {
-        bodyCatalog[b.id || b.name] = b;
-      }
-    }
+    setSceneBodyCatalog(bodies);
   } catch {
     // bodies endpoint may not be available yet
   }
 
+  sceneInitialized = true;
   requestAnimationFrame(renderLoop);
-});
+  return true;
+}
+
+export function initScene(root = document) {
+  if (sceneInitialized) {
+    return Promise.resolve(true);
+  }
+
+  if (!sceneInitPromise) {
+    sceneInitPromise = initializeScene(root).catch((error) => {
+      sceneInitPromise = null;
+      throw error;
+    });
+  }
+
+  return sceneInitPromise.then((initialized) => {
+    // Allow retry if this attempt happened before #solarCanvas existed.
+    if (!initialized) {
+      sceneInitPromise = null;
+    }
+    return initialized;
+  });
+}
 
 function getTimeFraction(t) {
   if (!animTimes || animTimes.length === 0) return 0;

@@ -1,0 +1,47 @@
+<div class="scene-container" id="sceneContainer" data-role="sceneContainer">
+  <canvas id="solarCanvas" data-role="solarCanvas"></canvas>
+  <div class="canvas-overlay" id="focusOverlay" data-role="focusOverlay">
+    <label for="focusSelect">Focus Camera</label>
+    <select id="focusSelect" data-role="focusSelect" aria-label="Focus Camera"></select>
+  </div>
+</div>
+
+<div class="frame-bar" id="frameBar" data-role="frameBar">
+  <label style="font-size:11px; color:#8b8fa3; margin-right:6px;">Frame:</label>
+  <select id="frameSelect" data-role="frameSelect">
+    <option value="sun_inertial">Sun Inertial (Heliocentric)</option>
+    <option value="body_inertial" selected>Body Inertial</option>
+    <option value="body_orbital_rotating">Orbital Rotating (Sun-locked)</option>
+    <option value="body_fixed_rotating">Body-Fixed Rotating (Surface-locked)</option>
+  </select>
+  <select id="frameBody" data-role="frameBody" style="display:none;"></select>
+  <span class="frame-help" id="frameHelp" data-role="frameHelp"></span>
+</div>
+
+<div class="playback-bar" id="playbackBar" data-role="playbackBar" style="display:none;">
+  <button id="playPauseBtn" data-role="playPauseBtn">&#9654;</button>
+  <input
+    type="range"
+    id="timeScrubber"
+    data-role="timeScrubber"
+    min="0"
+    max="1000"
+    value="0"
+    step="1"
+    title="Simulation point selector"
+  />
+  <span id="pointReadout" data-role="pointReadout">pt 0/0</span>
+  <span id="timeReadout" data-role="timeReadout">0.0 s</span>
+  <select id="speedSelect" data-role="speedSelect">
+    <option value="0.1">0.1x</option>
+    <option value="0.5">0.5x</option>
+    <option value="1" selected>1x</option>
+    <option value="2">2x</option>
+    <option value="5">5x</option>
+    <option value="10">10x</option>
+    <option value="100">100x</option>
+    <option value="1000">1000x</option>
+  </select>
+</div>
+
+<div class="diag" id="diagPanel" data-role="diagPanel"></div>

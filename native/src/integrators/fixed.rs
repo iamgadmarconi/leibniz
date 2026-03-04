@@ -152,6 +152,8 @@ pub fn integrate_fixed(
             event_state = Some(y_curr.clone());
             if terminal {
                 return Ok(IntegrationResult {
+                    internal_times: times.clone(),
+                    internal_states: states.clone(),
                     times,
                     states,
                     derivatives,
@@ -203,6 +205,8 @@ pub fn integrate_fixed(
                     states.push(y_hit);
                     derivatives.push(f_hit);
                     return Ok(IntegrationResult {
+                        internal_times: times.clone(),
+                        internal_states: states.clone(),
                         times,
                         states,
                         derivatives,
@@ -224,6 +228,8 @@ pub fn integrate_fixed(
         }
 
         return Ok(IntegrationResult {
+            internal_times: times.clone(),
+            internal_states: states.clone(),
             times,
             states,
             derivatives,
@@ -253,6 +259,8 @@ pub fn integrate_fixed(
     }
 
     Ok(IntegrationResult {
+        internal_times: t_vals.to_vec(),
+        internal_states: states.clone(),
         times: t_vals.to_vec(),
         states,
         derivatives,

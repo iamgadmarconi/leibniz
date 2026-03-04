@@ -1,0 +1,175 @@
+import { getBodyMu } from "./body-systems.js";
+import {
+  parseCsvNumbers,
+  parseOptionalCsvNumbers,
+  parseOptionalJson,
+} from "./parsers.js";
+
+export function buildSimulationPayload(ctx) {
+  const { elements, state } = ctx;
+  const dynType = elements.required.dynType.value;
+  const stateType = elements.required.stateType.value;
+  const centralBody = elements.required.centralBody.value;
+  let dynamics;
+  let selectedModel = null;
+
+  if (dynType === "builtin") {
+    const modelId = elements.required.modelSelect.value;
+    selectedModel = state.models.find((model) => model.id === modelId);
+    if (!selectedModel) {
+      throw new Error(`Unknown built-in model "${modelId}"`);
+    }
+
+    if (selectedModel.id === "cr3bp") {
+      const mu = ctx.computeCr3bpMu(centralBody);
+      ctx.updateCr3bpMuDisplay();
+      dynamics = {
+        type: "builtin",
+        model_id: modelId,
+        params: { mu },
+        system: centralBody,
+      };
+    } else {
+      const params = {};
+      for (const name of selectedModel.params || []) {
+        if (name === "mu" && selectedModel.id === "two_body") {
+          const mu = getBodyMu(centralBody, state.bodyCatalog, ctx.bodyMuFallback);
+          params.mu = Number.isFinite(mu)
+            ? mu
+            : getBodyMu("earth", state.bodyCatalog, ctx.bodyMuFallback);
+          continue;
+        }
+        const valueEl = ctx.root.getElementById(`param_${name}`);
+        params[name] = parseFloat(valueEl ? valueEl.value : "0");
+      }
+      dynamics = { type: "builtin", model_id: modelId, params };
+    }
+  } else if (dynType === "custom") {
+    const equations = elements.required.eqInput.value
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    dynamics = {
+      type: "custom",
+      equations,
+      constants: parseOptionalJson(elements.required.constInput.value),
+    };
+  } else {
+    const selectedBodies = ctx.getSelectedBodies();
+    if (centralBody && !selectedBodies.includes(centralBody) && !ctx.isCr3bpMode()) {
+      selectedBodies.push(centralBody);
+    }
+    if (!selectedBodies.includes("sun")) {
+      selectedBodies.push("sun");
+    }
+    dynamics = {
+      type: "nbody",
+      bodies: [...new Set(selectedBodies)],
+      epoch: elements.required.epochInput.value,
+    };
+  }
+
+  let initialState;
+  if (ctx.isCr3bpMode() || stateType === "cartesian") {
+    initialState = parseCsvNumbers(elements.required.y0Input.value);
+  } else {
+    initialState = [
+      parseFloat(elements.required.coe_a.value),
+      parseFloat(elements.required.coe_e.value),
+      parseFloat(elements.required.coe_i.value),
+      parseFloat(elements.required.coe_raan.value),
+      parseFloat(elements.required.coe_aop.value),
+      parseFloat(elements.required.coe_ta.value),
+    ];
+  }
+
+  const payload = {
+    dynamics,
+    initial_state: initialState,
+    time_span: [parseFloat(elements.required.t0.value), parseFloat(elements.required.tf.value)],
+    num_points: parseInt(elements.required.npts.value, 10),
+    integrator: {
+      method: elements.required.method.value,
+      rtol: parseFloat(elements.required.rtol.value),
+      atol: parseFloat(elements.required.atol.value),
+    },
+    central_body: centralBody,
+    state_type: stateType,
+    epoch: elements.required.epochInput.value,
+  };
+
+  if (!ctx.isCr3bpMode()) {
+    const perturbations = {};
+    const optional = elements.optional;
+
+    if (optional.gravityEnabled && optional.gravityEnabled.checked) {
+      const gravityOrderRaw = optional.gravityOrder ? optional.gravityOrder.value.trim() : "";
+      perturbations.gravity = {
+        enabled: true,
+        model: optional.gravityModel ? optional.gravityModel.value : "zonal",
+        degree: parseInt(optional.gravityDegree.value, 10) || 2,
+        ...(gravityOrderRaw ? { order: parseInt(gravityOrderRaw, 10) || undefined } : {}),
+        ...(optional.gravityCoeffFile && optional.gravityCoeffFile.value.trim()
+          ? { coeff_file: optional.gravityCoeffFile.value.trim() }
+          : {}),
+      };
+    }
+
+    if (optional.dragEnabled && optional.dragEnabled.checked) {
+      const atmosphere = optional.dragAtmosphere ? optional.dragAtmosphere.value : "exponential";
+      const apHistory = optional.dragApHistory ? parseOptionalCsvNumbers(optional.dragApHistory.value) : null;
+      const weatherSampleTimes = optional.dragWeatherTimes
+        ? parseOptionalCsvNumbers(optional.dragWeatherTimes.value)
+        : null;
+      const f107Series = optional.dragF107Series ? parseOptionalCsvNumbers(optional.dragF107Series.value) : null;
+      const f107aSeries = optional.dragF107aSeries ? parseOptionalCsvNumbers(optional.dragF107aSeries.value) : null;
+      const apSeriesFlat = optional.dragApSeriesFlat ? parseOptionalCsvNumbers(optional.dragApSeriesFlat.value) : null;
+
+      perturbations.drag = {
+        enabled: true,
+        atmosphere,
+        cd: parseFloat(optional.dragCd.value) || 2.2,
+        area_m2: parseFloat(optional.dragArea.value) || 10,
+        mass_kg: parseFloat(optional.dragMass.value) || 1000,
+        ...(atmosphere === "nrlmsis2.1"
+          ? {
+              f107: parseFloat(optional.dragF107?.value ?? "150") || 150,
+              f107a: parseFloat(optional.dragF107a?.value ?? "150") || 150,
+              ap: parseFloat(optional.dragAp?.value ?? "4") || 4,
+              ...(optional.dragAllowFallback ? { allow_fallback: !!optional.dragAllowFallback.checked } : {}),
+              ...(apHistory ? { ap_history: apHistory } : {}),
+              ...(weatherSampleTimes ? { weather_sample_times: weatherSampleTimes } : {}),
+              ...(f107Series ? { f107_series: f107Series } : {}),
+              ...(f107aSeries ? { f107a_series: f107aSeries } : {}),
+              ...(apSeriesFlat ? { ap_series_flat: apSeriesFlat } : {}),
+            }
+          : {}),
+      };
+    }
+
+    if (optional.srpEnabled && optional.srpEnabled.checked) {
+      perturbations.srp = {
+        enabled: true,
+        cr: parseFloat(optional.srpCr.value) || 1.2,
+        area_m2: parseFloat(optional.srpArea.value) || 10,
+        mass_kg: parseFloat(optional.srpMass.value) || 1000,
+        eclipse_model: optional.srpEclipseModel?.value || "conical",
+      };
+    }
+
+    if (Object.keys(perturbations).length > 0) {
+      payload.perturbations = perturbations;
+    }
+  }
+
+  return {
+    payload,
+    context: {
+      dynType,
+      stateType,
+      centralBody,
+      selectedModel,
+      cr3bpMode: ctx.isCr3bpMode(),
+    },
+  };
+}

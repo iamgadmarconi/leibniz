@@ -87,6 +87,7 @@ pub struct GravityModelPerturbation {
     field: Box<dyn GravityFieldModel>,
     cb_provider: Option<Arc<EphemerisProvider>>,
     rotation_provider: Option<Arc<RotationProvider>>,
+    term_label: &'static str,
 }
 
 impl GravityModelPerturbation {
@@ -94,16 +95,22 @@ impl GravityModelPerturbation {
         field: Box<dyn GravityFieldModel>,
         cb_provider: Option<Arc<EphemerisProvider>>,
         rotation_provider: Option<Arc<RotationProvider>>,
+        term_label: &'static str,
     ) -> Self {
         Self {
             field,
             cb_provider,
             rotation_provider,
+            term_label,
         }
     }
 }
 
 impl Perturbation for GravityModelPerturbation {
+    fn term_id(&self) -> &'static str {
+        self.term_label
+    }
+
     fn acceleration(&self, t: f64, r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
         let r_rel = if let Some(ref prov) = self.cb_provider {
             let cb = prov.position_at(t);
@@ -153,12 +160,16 @@ impl ZonalHarmonics {
             pole_ra_deg,
             pole_dec_deg,
         ));
-        let inner = GravityModelPerturbation::new(field, cb_provider, Some(rotation));
+        let inner = GravityModelPerturbation::new(field, cb_provider, Some(rotation), "gravity.zonal");
         Self { inner }
     }
 }
 
 impl Perturbation for ZonalHarmonics {
+    fn term_id(&self) -> &'static str {
+        self.inner.term_id()
+    }
+
     fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]) {
         self.inner.acceleration(t, r, v, a_out);
     }

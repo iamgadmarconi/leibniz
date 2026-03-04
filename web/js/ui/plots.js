@@ -57,6 +57,10 @@ function getRequiredElement(root, id) {
   return el;
 }
 
+function getOptionalElement(root, id) {
+  return root.getElementById(id);
+}
+
 function getStateLabels(dim, baseStateNames) {
   return Array.from({ length: dim }, (_, idx) => baseStateNames[idx] || `y[${idx}]`);
 }
@@ -94,6 +98,23 @@ function clampAngleDeg(angle) {
   while (wrapped > 180) wrapped -= 360;
   while (wrapped < -180) wrapped += 360;
   return wrapped;
+}
+
+function vecComponent(sample, component) {
+  const x = sample[0] ?? 0;
+  const y = sample[1] ?? 0;
+  const z = sample[2] ?? 0;
+  if (component === "ax") return x;
+  if (component === "ay") return y;
+  if (component === "az") return z;
+  return Math.hypot(x, y, z);
+}
+
+function componentAxisLabel(component) {
+  if (component === "ax") return "ax";
+  if (component === "ay") return "ay";
+  if (component === "az") return "az";
+  return "|a|";
 }
 
 function buildGroundTrack(states) {
@@ -257,6 +278,12 @@ export function createPlotController(config) {
   const timeseriesEl = getRequiredElement(root, "timeseries");
   const phaseEl = getRequiredElement(root, "phase");
   const groundTrackEl = getRequiredElement(root, "groundtrack");
+  const perturbationsPlotEl = getOptionalElement(root, "perturbationsPlot");
+  const pertTermSelectEl = getOptionalElement(root, "pertTermSelect");
+  const pertComponentSelectEl = getOptionalElement(root, "pertComponentSelect");
+  const hasPerturbationsPanel = Boolean(
+    perturbationsPlotEl && pertTermSelectEl && pertComponentSelectEl,
+  );
   const diagPanelEl = getRequiredElement(root, "diagPanel");
   const phaseXSelectEl = getRequiredElement(root, "phaseXSelect");
   const phaseYSelectEl = getRequiredElement(root, "phaseYSelect");
@@ -275,6 +302,12 @@ export function createPlotController(config) {
   };
   let latestCurrentTime = null;
   let lastBackdropUpdateMs = 0;
+
+  if (!hasPerturbationsPanel) {
+    root.querySelectorAll('.secondary-panel .tabs button[data-tab="perturbations"]').forEach((btn) => {
+      btn.style.display = "none";
+    });
+  }
 
   function getSubsolarAtIndex(idx) {
     const n = Math.min(latestTrack.subsolarLon.length, latestTrack.subsolarLat.length);
@@ -399,6 +432,108 @@ export function createPlotController(config) {
     );
   }
 
+  function parseAccelerationDiagnostics(result) {
+    const diag = result?.acceleration_diagnostics;
+    if (!diag) return null;
+    if (!Array.isArray(diag.sample_times) || !Array.isArray(diag.term_ids)) return null;
+    if (!diag.values_by_term || typeof diag.values_by_term !== "object") return null;
+    return diag;
+  }
+
+  function populatePerturbationTermSelect(diag) {
+    if (!hasPerturbationsPanel) return;
+    const nextTermIds = Array.isArray(diag?.term_ids) ? diag.term_ids : [];
+    const previous = new Set(
+      Array.from(pertTermSelectEl.selectedOptions || []).map((opt) => opt.value),
+    );
+
+    pertTermSelectEl.innerHTML = "";
+    for (const termId of nextTermIds) {
+      const option = root.createElement("option");
+      option.value = termId;
+      option.textContent = termId;
+      option.selected = previous.has(termId);
+      pertTermSelectEl.appendChild(option);
+    }
+
+    if (pertTermSelectEl.selectedOptions.length === 0 && pertTermSelectEl.options.length > 0) {
+      const defaultCount = Math.min(4, pertTermSelectEl.options.length);
+      for (let i = 0; i < defaultCount; i += 1) {
+        pertTermSelectEl.options[i].selected = true;
+      }
+    }
+  }
+
+  function selectedPerturbationTerms(diag) {
+    if (!hasPerturbationsPanel) return [];
+    const selected = Array.from(pertTermSelectEl.selectedOptions || []).map((opt) => opt.value);
+    if (selected.length > 0) return selected;
+    const termIds = Array.isArray(diag?.term_ids) ? diag.term_ids : [];
+    return termIds.slice(0, Math.min(4, termIds.length));
+  }
+
+  function renderPerturbationPlot(result) {
+    if (!hasPerturbationsPanel) return;
+    const diag = parseAccelerationDiagnostics(result);
+    if (!diag) {
+      pertTermSelectEl.innerHTML = "";
+      plotly.react(
+        perturbationsPlotEl.id,
+        [],
+        {
+          ...plotLayout,
+          xaxis: { ...plotLayout.xaxis, title: "Time (s)" },
+          yaxis: { ...plotLayout.yaxis, title: "Acceleration" },
+          annotations: [
+            {
+              xref: "paper",
+              yref: "paper",
+              x: 0.5,
+              y: 0.5,
+              showarrow: false,
+              font: { color: "#8b8fa3", size: 12 },
+              text: "Enable acceleration diagnostics to view per-term traces.",
+            },
+          ],
+        },
+        plotConfig,
+      );
+      return;
+    }
+
+    populatePerturbationTermSelect(diag);
+    const terms = selectedPerturbationTerms(diag);
+    const component = pertComponentSelectEl.value || "norm";
+    const sampleTimes = diag.sample_times;
+    const traces = [];
+
+    for (const termId of terms) {
+      const samples = Array.isArray(diag.values_by_term?.[termId]) ? diag.values_by_term[termId] : [];
+      traces.push({
+        x: sampleTimes,
+        y: samples.map((sample) => vecComponent(sample, component)),
+        name: termId,
+        mode: "lines",
+      });
+    }
+
+    plotly.react(
+      perturbationsPlotEl.id,
+      traces,
+      {
+        ...plotLayout,
+        xaxis: { ...plotLayout.xaxis, title: "Time (s)" },
+        yaxis: {
+          ...plotLayout.yaxis,
+          title: `${componentAxisLabel(component)} (${diag.units || "model units"})`,
+        },
+        legend: { font: { color: "#8b8fa3" } },
+        showlegend: true,
+      },
+      plotConfig,
+    );
+  }
+
   function renderResults(result, context = {}) {
     latestResult = result;
     latestFrameType = context.frameType || latestFrameType;
@@ -440,6 +575,9 @@ export function createPlotController(config) {
 
     populatePhaseAxisSelectors(dim);
     renderPhasePlot(result);
+    if (hasPerturbationsPanel) {
+      renderPerturbationPlot(result);
+    }
     renderGroundTrack(result, {
       frameType: latestFrameType,
       referenceBody: latestReferenceBody,
@@ -601,15 +739,29 @@ export function createPlotController(config) {
       const result = getLastResult();
       if (result) renderPhasePlot(result);
     };
+    if (hasPerturbationsPanel) {
+      pertTermSelectEl.onchange = () => {
+        const result = getLastResult();
+        if (result) renderPerturbationPlot(result);
+      };
+      pertComponentSelectEl.onchange = () => {
+        const result = getLastResult();
+        if (result) renderPerturbationPlot(result);
+      };
+    }
 
     root.querySelectorAll(".secondary-panel .tabs button[data-tab]").forEach((btn) => {
       btn.onclick = () => {
+        const tab = btn.dataset.tab;
+        if (tab === "perturbations" && !hasPerturbationsPanel) {
+          return;
+        }
+
         root.querySelectorAll(".secondary-panel .tabs button[data-tab]").forEach((peerBtn) => {
           peerBtn.classList.remove("active");
         });
         btn.classList.add("active");
 
-        const tab = btn.dataset.tab;
         root.querySelectorAll(".secondary-panel .plot-area > div").forEach((plotDiv) => {
           plotDiv.style.display = plotDiv.id === tab ? "" : "none";
         });
@@ -618,6 +770,7 @@ export function createPlotController(config) {
         const result = getLastResult();
         if (result) {
           if (tab === "phase") renderPhasePlot(result);
+          if (tab === "perturbations" && hasPerturbationsPanel) renderPerturbationPlot(result);
           if (tab === "groundtrack") {
             renderGroundTrack(result, {
               frameType: latestFrameType,
@@ -625,7 +778,9 @@ export function createPlotController(config) {
               currentTime: latestCurrentTime,
             });
           }
-          const target = root.getElementById(tab);
+          const target = tab === "perturbations" && hasPerturbationsPanel
+            ? perturbationsPlotEl
+            : root.getElementById(tab);
           if (target) plotly.Plots.resize(target);
         }
       };

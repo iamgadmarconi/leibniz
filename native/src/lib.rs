@@ -9,7 +9,7 @@ mod polynomial;
 mod spice;
 mod utils;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1};
@@ -31,6 +31,18 @@ type PyIntegrateReturn<'py> = (
     bool,
     Option<f64>,
     Option<Bound<'py, PyArray1<f64>>>,
+);
+
+type PyIntegrateReturnWithDiag<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray2<f64>>,
+    usize,
+    usize,
+    bool,
+    Option<f64>,
+    Option<Bound<'py, PyArray1<f64>>>,
+    Option<Bound<'py, PyDict>>,
 );
 
 fn validate_direction(direction: i32) -> PyResult<()> {
@@ -174,6 +186,132 @@ fn pack_result<'py>(
         result.event_time,
         event_state_obj,
     ))
+}
+
+fn accel_diagnostics_to_pydict<'py>(
+    py: Python<'py>,
+    diag: &dynamics::perturbations::AccelDiagnostics,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("frame", "propagation")?;
+    d.set_item("units", "model_acceleration_units")?;
+    d.set_item("sample_source", "internal_accepted_steps")?;
+    d.set_item("sample_times", diag.sample_times.clone())?;
+    d.set_item("term_ids", diag.term_ids.clone())?;
+    d.set_item("values_flat", diag.values_flat.clone())?;
+    Ok(d)
+}
+
+fn pack_result_with_diag<'py>(
+    py: Python<'py>,
+    result: integrators::IntegrationResult,
+    accel_diag: Option<dynamics::perturbations::AccelDiagnostics>,
+) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
+    let times_obj = PyArray1::from_vec(py, result.times);
+    let states_obj = PyArray2::from_vec2(py, &result.states)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let derivs_obj = PyArray2::from_vec2(py, &result.derivatives)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let event_state_obj = result.event_state.map(|v| PyArray1::from_vec(py, v));
+    let accel_diag_obj = accel_diag
+        .as_ref()
+        .map(|d| accel_diagnostics_to_pydict(py, d))
+        .transpose()?;
+    Ok((
+        times_obj,
+        states_obj,
+        derivs_obj,
+        result.accepted_steps,
+        result.rejected_steps,
+        result.event_hit,
+        result.event_time,
+        event_state_obj,
+        accel_diag_obj,
+    ))
+}
+
+fn decimated_indices(n: usize, max_points: usize) -> Vec<usize> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if max_points == 0 || n <= max_points {
+        return (0..n).collect();
+    }
+    if max_points == 1 {
+        return vec![0];
+    }
+    let mut out = Vec::with_capacity(max_points);
+    let den = max_points - 1;
+    for i in 0..max_points {
+        let idx = i * (n - 1) / den;
+        if out.last().copied() != Some(idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+fn collect_accel_diagnostics(
+    model: &dyn DynamicsModel,
+    sample_times: &[f64],
+    sample_states: &[Vec<f64>],
+    max_points: usize,
+) -> dynamics::perturbations::AccelDiagnostics {
+    let n = sample_times.len().min(sample_states.len());
+    if n == 0 {
+        return dynamics::perturbations::AccelDiagnostics::default();
+    }
+
+    let mut declared = Vec::new();
+    model.declare_accel_terms(&mut declared);
+    let mut term_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for id in declared {
+        if seen.insert(id.clone()) {
+            term_ids.push(id);
+        }
+    }
+    if term_ids.is_empty() {
+        return dynamics::perturbations::AccelDiagnostics::default();
+    }
+    let term_index: HashMap<String, usize> = term_ids
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i))
+        .collect();
+
+    let indices = decimated_indices(n, max_points);
+    let mut out_times = Vec::with_capacity(indices.len());
+    let mut values_flat = Vec::with_capacity(indices.len() * term_ids.len() * 3);
+
+    for &i in &indices {
+        let t = sample_times[i];
+        let y = &sample_states[i];
+        out_times.push(t);
+
+        let mut per_term = vec![[0.0_f64; 3]; term_ids.len()];
+        let mut terms = Vec::new();
+        model.accel_terms(t, y, &mut terms);
+        for term in terms {
+            if let Some(&j) = term_index.get(&term.term_id) {
+                per_term[j][0] += term.accel[0];
+                per_term[j][1] += term.accel[1];
+                per_term[j][2] += term.accel[2];
+            }
+        }
+
+        for a in &per_term {
+            values_flat.push(a[0]);
+            values_flat.push(a[1]);
+            values_flat.push(a[2]);
+        }
+    }
+
+    dynamics::perturbations::AccelDiagnostics {
+        sample_times: out_times,
+        term_ids,
+        values_flat,
+    }
 }
 
 #[pyfunction]
@@ -561,9 +699,9 @@ fn extract_params(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, f64>> {
     Ok(map)
 }
 
-fn make_native_rhs(
-    model: Box<dyn dynamics::DynamicsModel>,
-) -> impl FnMut(f64, &[f64]) -> PyResult<Vec<f64>> {
+fn make_native_rhs<'a>(
+    model: &'a dyn dynamics::DynamicsModel,
+) -> impl FnMut(f64, &[f64]) -> PyResult<Vec<f64>> + 'a {
     let dim = model.dim();
     move |t: f64, y: &[f64]| -> PyResult<Vec<f64>> {
         let mut dy = vec![0.0; dim];
@@ -656,6 +794,7 @@ fn build_perturbations(
                     field,
                     cb_provider.clone(),
                     Some(pole_rotation),
+                    "gravity.zonal",
                 )));
             }
             "egm2008" => {
@@ -686,6 +825,7 @@ fn build_perturbations(
                     Box::new(field),
                     cb_provider.clone(),
                     Some(rot),
+                    "gravity.egm2008",
                 )));
             }
             "drag" => {
@@ -872,6 +1012,8 @@ fn make_optional_rotation_provider(
     cb_sample_times = None,
     rot_matrices_flat = None,
     rot_sample_times = None,
+    return_accel_diagnostics = false,
+    diag_max_points = 4000,
 ))]
 fn integrate_native<'py>(
     py: Python<'py>,
@@ -893,7 +1035,9 @@ fn integrate_native<'py>(
     cb_sample_times: Option<PyReadonlyArray1<'py, f64>>,
     rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
     rot_sample_times: Option<PyReadonlyArray1<'py, f64>>,
-) -> PyResult<PyIntegrateReturn<'py>> {
+    return_accel_diagnostics: bool,
+    diag_max_points: usize,
+) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
     let params_map = extract_params(params)?;
     let model = dynamics::create_model(model_id, &params_map).map_err(PyValueError::new_err)?;
     let dim = model.dim();
@@ -923,7 +1067,7 @@ fn integrate_native<'py>(
         model
     };
 
-    let mut rhs_cb = make_native_rhs(final_model);
+    let mut rhs_cb = make_native_rhs(final_model.as_ref());
 
     let result = match method {
         "rk4" | "rk6" | "rk8" => {
@@ -1004,7 +1148,19 @@ fn integrate_native<'py>(
         }
     };
 
-    pack_result(py, result)
+    drop(rhs_cb);
+    let accel_diag = if return_accel_diagnostics {
+        Some(collect_accel_diagnostics(
+            final_model.as_ref(),
+            &result.internal_times,
+            &result.internal_states,
+            diag_max_points.max(1),
+        ))
+    } else {
+        None
+    };
+
+    pack_result_with_diag(py, result, accel_diag)
 }
 
 #[pyfunction]
@@ -1052,7 +1208,7 @@ fn integrate_jit<'py>(
     validate_time_array(&t_vec, "t_eval")?;
 
     let model: Box<dyn dynamics::DynamicsModel> = Box::new(system);
-    let mut rhs_cb = make_native_rhs(model);
+    let mut rhs_cb = make_native_rhs(model.as_ref());
 
     let result = match method {
         "rk4" | "rk6" | "rk8" => {
@@ -1154,6 +1310,8 @@ fn integrate_jit<'py>(
     central_body_index = None,
     rot_matrices_flat = None,
     rot_sample_times = None,
+    return_accel_diagnostics = false,
+    diag_max_points = 4000,
 ))]
 fn integrate_nbody<'py>(
     py: Python<'py>,
@@ -1173,7 +1331,9 @@ fn integrate_nbody<'py>(
     central_body_index: Option<usize>,
     rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
     rot_sample_times: Option<PyReadonlyArray1<'py, f64>>,
-) -> PyResult<PyIntegrateReturn<'py>> {
+    return_accel_diagnostics: bool,
+    diag_max_points: usize,
+) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
     let mus: Vec<f64> = body_mus.as_array().iter().copied().collect();
     let positions: Vec<f64> = body_positions_flat.as_array().iter().copied().collect();
     let stimes: Vec<f64> = sample_times.as_array().iter().copied().collect();
@@ -1238,7 +1398,7 @@ fn integrate_nbody<'py>(
         Box::new(model)
     };
 
-    let mut rhs_cb = make_native_rhs(final_model);
+    let mut rhs_cb = make_native_rhs(final_model.as_ref());
 
     let result = match method {
         "rk45" => {
@@ -1286,7 +1446,19 @@ fn integrate_nbody<'py>(
         }
     };
 
-    pack_result(py, result)
+    drop(rhs_cb);
+    let accel_diag = if return_accel_diagnostics {
+        Some(collect_accel_diagnostics(
+            final_model.as_ref(),
+            &result.internal_times,
+            &result.internal_states,
+            diag_max_points.max(1),
+        ))
+    } else {
+        None
+    };
+
+    pack_result_with_diag(py, result, accel_diag)
 }
 
 #[pyfunction]

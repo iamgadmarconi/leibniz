@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from typing import Any
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -77,6 +76,11 @@ class PerturbationConfig(BaseModel):
     srp: SRPConfig = Field(default_factory=SRPConfig)
 
 
+class AccelerationDiagnosticsRequest(BaseModel):
+    enabled: bool = False
+    max_points: int = 4000
+
+
 class SimulationRequest(BaseModel):
     dynamics: BuiltinDynamics | CustomDynamics | NBodyDynamics
     initial_state: list[float]
@@ -87,12 +91,22 @@ class SimulationRequest(BaseModel):
     state_type: Literal["cartesian", "keplerian"] = "cartesian"
     epoch: str | None = None
     perturbations: PerturbationConfig | None = None
+    acceleration_diagnostics: AccelerationDiagnosticsRequest | None = None
 
 
 class Diagnostics(BaseModel):
     accepted_steps: int
     rejected_steps: int
     wall_time_ms: float
+
+
+class AccelerationDiagnosticsResponse(BaseModel):
+    frame: str
+    units: str
+    sample_source: str
+    sample_times: list[float]
+    term_ids: list[str]
+    values_by_term: dict[str, list[list[float]]]
 
 
 class SimulationResponse(BaseModel):
@@ -102,6 +116,7 @@ class SimulationResponse(BaseModel):
     diagnostics: Diagnostics
     body_ephemeris: dict[str, list[list[float]]] | None = None
     ground_track_terminator: dict[str, list[list[float]] | list[float]] | None = None
+    acceleration_diagnostics: AccelerationDiagnosticsResponse | None = None
 
 
 class ModelSchema(BaseModel):

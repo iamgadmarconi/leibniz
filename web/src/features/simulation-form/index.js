@@ -1,0 +1,248 @@
+import {
+  CR3BP_SYSTEMS as DEFAULT_CR3BP_SYSTEMS,
+  bodyColors as DEFAULT_BODY_COLORS,
+  bodyMuFallback as DEFAULT_BODY_MU_FALLBACK,
+  presets as DEFAULT_PRESETS,
+} from "../../../js/app/constants.js";
+import { createDomMap } from "./dom-map.js";
+import { createSimulationFormApi } from "./api.js";
+import {
+  populateModelSelect,
+  populateCentralBodySelect,
+  populateCentralBodyFallback,
+  toggleStateType,
+  onModelChange,
+  toggleDynType,
+  applyPreset,
+} from "./modes.js";
+import {
+  buildBodyGrid,
+  buildBodyGridFallback,
+  getSelectedBodies,
+  ensureBodyChipSelected,
+} from "./nbody-ui.js";
+import { buildSimulationPayload } from "./payload.js";
+import { bindSimulationEvents } from "./events.js";
+import {
+  isCr3bpMode,
+  setCr3bpMode,
+  syncCr3bpIcControls,
+  setCr3bpIcStatus,
+  populateCentralBodyAsSystems,
+  getCr3bpSystemSpecForCurrent,
+  computeCr3bpMuForCurrent,
+  updateCr3bpMuDisplay,
+  generateCr3bpInitialState,
+} from "./cr3bp.js";
+
+export function createSimulationFormController(config) {
+  const {
+    root,
+    fetchImpl = typeof fetch === "function" ? fetch.bind(globalThis) : null,
+    apiBaseUrl = "/api",
+    focusOnBody = () => {},
+    renderResults = () => {},
+    handleSimulationResult = () => {},
+    onPlaybackReady = () => {},
+    addSpacecraftFocusButton = () => {},
+    onSimulationError = ({ error }) => {
+      if (typeof window !== "undefined" && typeof window.alert === "function") {
+        window.alert(`Simulation failed: ${error.message}`);
+      }
+    },
+    onRunComplete = null,
+    bodyColors = DEFAULT_BODY_COLORS,
+    bodyMuFallback = DEFAULT_BODY_MU_FALLBACK,
+    cr3bpSystems = DEFAULT_CR3BP_SYSTEMS,
+    presets = DEFAULT_PRESETS,
+    initialModels = [],
+    initialBodyCatalog = [],
+    simulateRequest = null,
+    cr3bpInitialConditionRequest = null,
+  } = config || {};
+
+  if (!root) {
+    throw new Error("createSimulationFormController requires a root document");
+  }
+  if (!fetchImpl) {
+    throw new Error("createSimulationFormController requires fetchImpl");
+  }
+
+  const api = createSimulationFormApi({ fetchImpl, apiBaseUrl });
+  const defaultSimulateRequest = simulateRequest || api.simulateRequest;
+  const defaultCr3bpInitialConditionRequest =
+    cr3bpInitialConditionRequest || api.cr3bpInitialConditionRequest;
+
+  const state = {
+    models: Array.isArray(initialModels) ? [...initialModels] : [],
+    bodyCatalog: Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [],
+    cr3bpMode: false,
+    lastResult: null,
+  };
+
+  const elements = createDomMap(root);
+  const ctx = {
+    root,
+    elements,
+    state,
+    bodyColors,
+    bodyMuFallback,
+    cr3bpSystems,
+    presets,
+    focusOnBody,
+    populateModelSelect: () => {},
+    populateCentralBodySelect: () => {},
+    populateCentralBodyFallback: () => {},
+    toggleStateType: () => {},
+    onModelChange: () => {},
+    toggleDynType: () => {},
+    applyPreset: () => {},
+    buildBodyGrid: () => {},
+    buildBodyGridFallback: () => {},
+    getSelectedBodies: () => [],
+    ensureBodyChipSelected: () => {},
+    isCr3bpMode: () => false,
+    setCr3bpMode: () => {},
+    syncCr3bpIcControls: () => {},
+    setCr3bpIcStatus: () => {},
+    populateCentralBodyAsSystems: () => {},
+    getCr3bpSystemSpec: () => null,
+    computeCr3bpMu: () => NaN,
+    updateCr3bpMuDisplay: () => {},
+    buildSimulationPayload: () => ({ payload: {}, context: {} }),
+    generateCr3bpInitialState: async () => null,
+    runSim: async () => null,
+    onCentralBodyChange: () => {},
+    bindEvents: () => {},
+    cr3bpInitialConditionRequest: defaultCr3bpInitialConditionRequest,
+  };
+
+  function setModels(nextModels) {
+    state.models = Array.isArray(nextModels) ? [...nextModels] : [];
+  }
+
+  function getModels() {
+    return [...state.models];
+  }
+
+  function setBodyCatalog(nextBodyCatalog) {
+    state.bodyCatalog = Array.isArray(nextBodyCatalog) ? [...nextBodyCatalog] : [];
+  }
+
+  function getBodyCatalog() {
+    return [...state.bodyCatalog];
+  }
+
+  function getLastResult() {
+    return state.lastResult;
+  }
+
+  ctx.populateModelSelect = () => populateModelSelect(ctx);
+  ctx.populateCentralBodySelect = () => populateCentralBodySelect(ctx);
+  ctx.populateCentralBodyFallback = () => populateCentralBodyFallback(ctx);
+  ctx.toggleStateType = () => toggleStateType(ctx);
+  ctx.applyPreset = (key) => applyPreset(ctx, key);
+  ctx.isCr3bpMode = () => isCr3bpMode(ctx);
+  ctx.setCr3bpMode = (enabled) => setCr3bpMode(ctx, enabled);
+  ctx.onModelChange = () => onModelChange(ctx);
+  ctx.toggleDynType = () => toggleDynType(ctx);
+  ctx.buildBodyGrid = () => buildBodyGrid(ctx);
+  ctx.buildBodyGridFallback = () => buildBodyGridFallback(ctx);
+  ctx.getSelectedBodies = () => getSelectedBodies(ctx);
+  ctx.ensureBodyChipSelected = (bodyId) => ensureBodyChipSelected(ctx, bodyId);
+  ctx.syncCr3bpIcControls = () => syncCr3bpIcControls(ctx);
+  ctx.setCr3bpIcStatus = (text, isError = false) => setCr3bpIcStatus(ctx, text, isError);
+  ctx.populateCentralBodyAsSystems = () => populateCentralBodyAsSystems(ctx);
+  ctx.getCr3bpSystemSpec = (systemId) => getCr3bpSystemSpecForCurrent(ctx, systemId);
+  ctx.computeCr3bpMu = (systemId) => computeCr3bpMuForCurrent(ctx, systemId);
+  ctx.updateCr3bpMuDisplay = () => updateCr3bpMuDisplay(ctx);
+  ctx.buildSimulationPayload = () => buildSimulationPayload(ctx);
+  ctx.generateCr3bpInitialState = (runOptions) => generateCr3bpInitialState(ctx, runOptions);
+
+  ctx.onCentralBodyChange = () => {
+    const value = elements.required.centralBody.value;
+    if (ctx.isCr3bpMode()) {
+      ctx.updateCr3bpMuDisplay();
+      ctx.setCr3bpIcStatus("");
+      return;
+    }
+    if (elements.required.dynType.value === "nbody") {
+      ctx.ensureBodyChipSelected(value);
+    }
+  };
+
+  ctx.runSim = async (runOptions = {}) => {
+    const options = runOptions || {};
+    const simulateRequestFn = options.simulateRequest || defaultSimulateRequest;
+    elements.required.runBtn.disabled = true;
+    elements.required.runBtn.textContent = "Running...";
+
+    try {
+      const { payload, context } = ctx.buildSimulationPayload();
+      const result = await simulateRequestFn(payload, context);
+      state.lastResult = result;
+
+      renderResults(result, context);
+
+      const focusTarget = context.selectedModel && context.selectedModel.id === "cr3bp"
+        ? ctx.getCr3bpSystemSpec(context.centralBody).primary
+        : context.centralBody;
+
+      handleSimulationResult(result, payload.epoch, focusTarget, context);
+
+      if (result.times && result.times.length > 1) {
+        onPlaybackReady(result.times, result, context);
+        addSpacecraftFocusButton();
+      }
+
+      if (typeof onRunComplete === "function") {
+        await onRunComplete({ result, payload, context });
+      }
+
+      return result;
+    } catch (error) {
+      onSimulationError({ error });
+      throw error;
+    } finally {
+      elements.required.runBtn.disabled = false;
+      elements.required.runBtn.textContent = "Run Simulation";
+    }
+  };
+
+  ctx.bindEvents = () => bindSimulationEvents(ctx);
+
+  return {
+    populateModelSelect: ctx.populateModelSelect,
+    populateCentralBodySelect: ctx.populateCentralBodySelect,
+    populateCentralBodyFallback: ctx.populateCentralBodyFallback,
+    populateCentralBodyAsSystems: ctx.populateCentralBodyAsSystems,
+    buildBodyGrid: ctx.buildBodyGrid,
+    buildBodyGridFallback: ctx.buildBodyGridFallback,
+    getSelectedBodies: ctx.getSelectedBodies,
+    ensureBodyChipSelected: ctx.ensureBodyChipSelected,
+    getCr3bpSystemSpec: ctx.getCr3bpSystemSpec,
+    computeCr3bpMu: ctx.computeCr3bpMu,
+    isCr3bpMode: ctx.isCr3bpMode,
+    setCr3bpMode: ctx.setCr3bpMode,
+    onModelChange: ctx.onModelChange,
+    toggleDynType: ctx.toggleDynType,
+    toggleStateType: ctx.toggleStateType,
+    applyPreset: ctx.applyPreset,
+    buildSimulationPayload: ctx.buildSimulationPayload,
+    generateCr3bpInitialState: ctx.generateCr3bpInitialState,
+    runSim: ctx.runSim,
+    bindEvents: ctx.bindEvents,
+    setModels,
+    getModels,
+    setBodyCatalog,
+    getBodyCatalog,
+    getLastResult,
+  };
+}
+
+export {
+  DEFAULT_BODY_COLORS,
+  DEFAULT_BODY_MU_FALLBACK,
+  DEFAULT_CR3BP_SYSTEMS,
+  DEFAULT_PRESETS,
+};

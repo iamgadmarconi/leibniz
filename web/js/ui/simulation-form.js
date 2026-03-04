@@ -102,6 +102,9 @@ export function createSimulationFormController(config) {
   const methodEl = getRequiredElement(root, "method");
   const rtolEl = getRequiredElement(root, "rtol");
   const atolEl = getRequiredElement(root, "atol");
+  const accelDiagnosticsEnabledEl = root.getElementById("accelDiagnosticsEnabled");
+  const accelDiagnosticsParamsEl = root.getElementById("accelDiagnosticsParams");
+  const accelDiagnosticsMaxPointsEl = root.getElementById("accelDiagnosticsMaxPoints");
   const runBtnEl = getRequiredElement(root, "runBtn");
   const bodyGridEl = getRequiredElement(root, "bodyGrid");
   const focusSelectEl = getRequiredElement(root, "focusSelect");
@@ -589,6 +592,13 @@ export function createSimulationFormController(config) {
       epoch: epochInputEl.value,
     };
 
+    if (accelDiagnosticsEnabledEl?.checked) {
+      payload.acceleration_diagnostics = {
+        enabled: true,
+        max_points: Math.max(1, parseInt(accelDiagnosticsMaxPointsEl?.value ?? "4000", 10) || 4000),
+      };
+    }
+
     if (!cr3bpMode) {
       const perturbations = {};
       if (gravityEnabledEl && gravityEnabledEl.checked) {
@@ -793,6 +803,14 @@ export function createSimulationFormController(config) {
       };
       dragAtmosphereEl.onchange = syncDragAtmosphere;
       syncDragAtmosphere();
+    }
+
+    if (accelDiagnosticsEnabledEl && accelDiagnosticsParamsEl) {
+      const syncAccelDiagnostics = () => {
+        accelDiagnosticsParamsEl.style.display = accelDiagnosticsEnabledEl.checked ? "block" : "none";
+      };
+      accelDiagnosticsEnabledEl.onchange = syncAccelDiagnostics;
+      syncAccelDiagnostics();
     }
   }
 

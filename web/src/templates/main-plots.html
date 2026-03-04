@@ -1,0 +1,19 @@
+<div class="secondary-panel" id="secondaryPanel" data-role="secondaryPanel">
+  <div class="tabs">
+    <button class="active" data-tab="timeseries" type="button">Time Series</button>
+    <button data-tab="phase" type="button">Phase Space</button>
+    <button data-tab="groundtrack" type="button">Ground Track</button>
+    <div class="phase-axis-controls" id="phaseAxisControls" data-role="phaseAxisControls" style="display:none;">
+      <label for="phaseXSelect">X</label>
+      <select id="phaseXSelect" data-role="phaseXSelect" aria-label="Phase plot X axis"></select>
+      <label for="phaseYSelect">Y</label>
+      <select id="phaseYSelect" data-role="phaseYSelect" aria-label="Phase plot Y axis"></select>
+    </div>
+    <button class="toggle-btn" id="panelToggle" data-role="panelToggle" type="button">&#9660;</button>
+  </div>
+  <div class="plot-area">
+    <div id="timeseries" data-role="timeseries"></div>
+    <div id="phase" data-role="phase" style="display:none"></div>
+    <div id="groundtrack" data-role="groundtrack" style="display:none"></div>
+  </div>
+</div>

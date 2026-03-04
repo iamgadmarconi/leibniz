@@ -1,0 +1,70 @@
+function bindPerturbationToggles(ctx) {
+  const optional = ctx.elements.optional;
+
+  function wire(checkbox, panel) {
+    if (!checkbox || !panel) return;
+    checkbox.onchange = () => {
+      panel.style.display = checkbox.checked ? "block" : "none";
+    };
+  }
+
+  wire(optional.gravityEnabled, optional.gravityParams);
+  wire(optional.dragEnabled, optional.dragParams);
+  wire(optional.srpEnabled, optional.srpParams);
+
+  if (optional.dragAtmosphere && optional.dragSpaceWeather) {
+    const syncDragAtmosphere = () => {
+      optional.dragSpaceWeather.style.display =
+        optional.dragAtmosphere.value === "nrlmsis2.1" ? "block" : "none";
+    };
+    optional.dragAtmosphere.onchange = syncDragAtmosphere;
+    syncDragAtmosphere();
+  }
+}
+
+function bindPresetButtons(ctx) {
+  const presetContainer = ctx.elements.required.presetBtnContainer;
+  presetContainer.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-preset]");
+    if (!button) return;
+    const preset = button.getAttribute("data-preset");
+    if (preset) {
+      ctx.applyPreset(preset);
+    }
+  });
+}
+
+export function bindSimulationEvents(ctx) {
+  const required = ctx.elements.required;
+  const optional = ctx.elements.optional;
+
+  required.dynType.onchange = () => ctx.toggleDynType();
+  required.modelSelect.onchange = () => ctx.onModelChange();
+  required.stateType.onchange = () => ctx.toggleStateType();
+  required.centralBody.onchange = () => ctx.onCentralBodyChange();
+
+  if (optional.cr3bpFamily) {
+    optional.cr3bpFamily.onchange = () => {
+      ctx.syncCr3bpIcControls();
+      ctx.setCr3bpIcStatus("");
+    };
+  }
+  if (optional.cr3bpGenerateBtn) {
+    optional.cr3bpGenerateBtn.onclick = () => {
+      void ctx.generateCr3bpInitialState();
+    };
+  }
+
+  required.focusSelect.onchange = () => {
+    if (required.focusSelect.value) {
+      ctx.focusOnBody(required.focusSelect.value);
+    }
+  };
+
+  required.runBtn.onclick = () => {
+    void ctx.runSim();
+  };
+
+  bindPresetButtons(ctx);
+  bindPerturbationToggles(ctx);
+}
