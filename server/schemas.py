@@ -219,6 +219,11 @@ class Cr3bpTrajectoryOverlay(BaseModel):
     jacobi: float | None = None
 
 
+class Cr3bpCoefficientTerm(BaseModel):
+    term: str
+    value: str
+
+
 class Cr3bpOrbitFamilyRequest(BaseModel):
     system: str = "earth_moon"
     family: Literal["halo", "lyapunov", "vertical"] = "halo"
@@ -241,6 +246,7 @@ class Cr3bpOrbitFamilyResponse(BaseModel):
     success_rate: float
     iterations: int
     trajectories: list[Cr3bpTrajectoryOverlay]
+    logs: list[str] = Field(default_factory=list)
 
 
 class Cr3bpManifoldRequest(BaseModel):
@@ -270,6 +276,7 @@ class Cr3bpManifoldResponse(BaseModel):
     direction: str
     success_rate: float
     trajectories: list[Cr3bpTrajectoryOverlay]
+    logs: list[str] = Field(default_factory=list)
 
 
 class Cr3bpCenterManifoldRequest(BaseModel):
@@ -287,6 +294,8 @@ class Cr3bpCenterManifoldResponse(BaseModel):
     energy: float
     section_coord: str
     seed_state: list[float]
+    coefficients: list[Cr3bpCoefficientTerm] = Field(default_factory=list)
+    logs: list[str] = Field(default_factory=list)
 
 
 class Cr3bpCenterManifoldMapRequest(BaseModel):
@@ -307,4 +316,7 @@ class Cr3bpCenterManifoldMapResponse(BaseModel):
     section_coord: str
     axis_x: str
     axis_y: str
+    valid_axes: list[str] = Field(default_factory=list)
     points: list[list[float]]
+    coefficients: list[Cr3bpCoefficientTerm] = Field(default_factory=list)
+    logs: list[str] = Field(default_factory=list)

@@ -174,6 +174,33 @@ def _serialize_traj_states_km(traj: Any, distance_scale_km: float) -> list[list[
     return states_km.tolist()
 
 
+def _parse_coefficients_table(raw_text: str) -> list[dict[str, str]]:
+    def _is_float_token(token: str) -> bool:
+        try:
+            float(token)
+            return True
+        except Exception:
+            return False
+
+    rows: list[dict[str, str]] = []
+    for line in (raw_text or "").splitlines():
+        txt = line.strip()
+        if not txt:
+            continue
+        if ":" in txt:
+            lhs, rhs = txt.split(":", 1)
+            rows.append({"term": lhs.strip(), "value": rhs.strip()})
+        elif "=" in txt:
+            lhs, rhs = txt.split("=", 1)
+            rows.append({"term": lhs.strip(), "value": rhs.strip()})
+        else:
+            parts = txt.split()
+            if len(parts) >= 2 and _is_float_token(parts[-1]):
+                rows.append({"term": " ".join(parts[:-1]), "value": parts[-1]})
+            # Ignore pure header/label lines that do not carry numeric values.
+    return rows
+
+
 def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
     system_id = str(_field(req, "system", "earth_moon")).lower()
     info, orbit = _create_cr3bp_orbit(req, allow_lissajous=True)
@@ -224,6 +251,7 @@ def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
     family = str(_field(req, "family", "halo")).lower()
     libration_point = int(_field(req, "libration_point", 1))
 
+    logs = ["Create seed orbit", "Run differential corrector", "Propagate seed orbit"]
     seed.correct()
     seed.propagate(steps=int(_field(req, "propagation_steps", 1000)))
 
@@ -251,8 +279,10 @@ def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
         step=(step_value,),
         max_members=max_members,
     )
+    logs.append("Run continuation")
     continuation = seed.generate(options)
     family_obj = OrbitFamily.from_result(continuation)
+    logs.append("Propagate family trajectories")
     family_obj.propagate(steps=int(_field(req, "propagation_steps", 1000)))
 
     trajectories: list[dict[str, Any]] = []
@@ -281,6 +311,7 @@ def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
         "success_rate": float(getattr(continuation, "success_rate", 0.0)),
         "iterations": int(getattr(continuation, "iterations", 0)),
         "trajectories": trajectories,
+        "logs": logs + [f"Done: {len(trajectories)} trajectories generated."],
     }
 
 
@@ -291,6 +322,7 @@ def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
     family = str(_field(req, "family", "halo")).lower()
     libration_point = int(_field(req, "libration_point", 1))
 
+    logs = ["Create seed orbit", "Run differential corrector", "Propagate seed orbit"]
     orbit.correct()
     orbit.propagate(steps=int(_field(req, "propagation_steps", 1000)))
 
@@ -299,6 +331,7 @@ def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
     if direction not in ("positive", "negative"):
         raise ValueError("direction must be 'positive' or 'negative'")
     manifold = orbit.manifold(stable=stable, direction=direction)
+    logs.append("Compute manifold trajectories")
     result = manifold.compute(
         step=float(_field(req, "step", 0.02)),
         integration_fraction=float(_field(req, "integration_fraction", 0.75)),
@@ -329,6 +362,7 @@ def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
         "direction": direction,
         "success_rate": float(getattr(result, "success_rate", 0.0)),
         "trajectories": trajectories,
+        "logs": logs + [f"Done: {len(trajectories)} manifold trajectories computed."],
     }
 
 
@@ -345,6 +379,7 @@ def generate_cr3bp_center_manifold(req: Any) -> dict[str, Any]:
     energy = float(_field(req, "energy", 0.7))
     section_coord = str(_field(req, "section_coord", "q3"))
 
+    logs = ["Build center manifold", "Compute center-manifold normal form", "Convert seed to synodic state"]
     seed = np.asarray(
         _center_manifold_seed(
             mu=mu,
@@ -357,6 +392,11 @@ def generate_cr3bp_center_manifold(req: Any) -> dict[str, Any]:
     ).reshape(-1)
     if seed.size != 6:
         raise ValueError("center manifold seed must have 6 elements")
+    coeff_rows = _center_manifold_coefficients(
+        mu=mu,
+        libration_point=libration_point,
+        degree=degree,
+    )
     return {
         "system": system_id,
         "libration_point": libration_point,
@@ -364,6 +404,8 @@ def generate_cr3bp_center_manifold(req: Any) -> dict[str, Any]:
         "energy": energy,
         "section_coord": section_coord,
         "seed_state": seed.tolist(),
+        "coefficients": [{"term": term, "value": value} for term, value in coeff_rows],
+        "logs": logs + [f"Done: center manifold degree {degree} at L{libration_point}."],
     }
 
 
@@ -379,9 +421,21 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
         raise ValueError("degree must be > 0")
     energy = float(_field(req, "energy", 0.7))
     section_coord = str(_field(req, "section_coord", "q3"))
-    axis_x = str(_field(req, "axis_x", "p2"))
-    axis_y = str(_field(req, "axis_y", "q3"))
+    valid_axes = _center_manifold_valid_axes(
+        mu=mu,
+        libration_point=libration_point,
+        degree=degree,
+        energy=energy,
+        section_coord=section_coord,
+    )
+    default_x = valid_axes[0] if valid_axes else "p2"
+    default_y = valid_axes[1] if len(valid_axes) > 1 else default_x
+    axis_x = str(_field(req, "axis_x", default_x))
+    axis_y = str(_field(req, "axis_y", default_y))
+    if axis_x not in valid_axes or axis_y not in valid_axes:
+        raise ValueError(f"Axis selection must be in {tuple(valid_axes)}")
 
+    logs = ["Build center manifold", "Compute center-manifold normal form", "Compute Poincare map section"]
     points = np.asarray(
         _center_manifold_map_points(
             mu=mu,
@@ -398,6 +452,11 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
         point_list: list[list[float]] = []
     else:
         point_list = points[:, :2].tolist()
+    coeff_rows = _center_manifold_coefficients(
+        mu=mu,
+        libration_point=libration_point,
+        degree=degree,
+    )
     return {
         "system": system_id,
         "libration_point": libration_point,
@@ -406,7 +465,10 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
         "section_coord": section_coord,
         "axis_x": axis_x,
         "axis_y": axis_y,
+        "valid_axes": list(valid_axes),
         "points": point_list,
+        "coefficients": [{"term": term, "value": value} for term, value in coeff_rows],
+        "logs": logs + [f"Done: {len(point_list)} section points generated."],
     }
 
 
@@ -460,6 +522,43 @@ def _center_manifold_map_points(
     if points.ndim != 2 or points.shape[1] < 2:
         return tuple()
     return tuple((float(row[0]), float(row[1])) for row in points[:, :2])
+
+
+@lru_cache(maxsize=64)
+def _center_manifold_valid_axes(
+    *,
+    mu: float,
+    libration_point: int,
+    degree: int,
+    energy: float,
+    section_coord: str,
+) -> tuple[str, ...]:
+    point = _hiten_libration_point(mu, libration_point)
+    cm = point.get_center_manifold(degree=degree)
+    cm.compute()
+    pm = cm.poincare_map(energy=energy)
+    pm.compute(section_coord=section_coord)
+    section = pm.get_section(section_coord)
+    labels = tuple(str(x) for x in getattr(section, "labels", ()))
+    return labels
+
+
+@lru_cache(maxsize=64)
+def _center_manifold_coefficients(
+    *,
+    mu: float,
+    libration_point: int,
+    degree: int,
+) -> tuple[tuple[str, str], ...]:
+    point = _hiten_libration_point(mu, libration_point)
+    cm = point.get_center_manifold(degree=degree)
+    cm.compute()
+    try:
+        raw = str(cm.coefficients(form="center_manifold_real", degree=degree))
+    except Exception:
+        return tuple()
+    rows = _parse_coefficients_table(raw)
+    return tuple((str(r.get("term", "")), str(r.get("value", ""))) for r in rows)
 
 
 @lru_cache(maxsize=16)
