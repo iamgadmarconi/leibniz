@@ -231,6 +231,7 @@ class Cr3bpOrbitFamilyRequest(BaseModel):
     amplitude_x: float | None = None
     amplitude_z: float | None = None
     zenith: Literal["northern", "southern"] = "northern"
+    target_axis: Literal["auto", "x", "y", "z"] = "auto"
     target_parameter: float | None = None
     step_size: float = 0.01
     max_members: int = 30

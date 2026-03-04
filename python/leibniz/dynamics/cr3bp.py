@@ -255,12 +255,31 @@ def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
     seed.correct()
     seed.propagate(steps=int(_field(req, "propagation_steps", 1000)))
 
-    if family in ("halo", "vertical"):
-        seed_param = float(seed.initial_state[2])
-    elif family == "lyapunov":
-        seed_param = float(seed.initial_state[0])
-    else:
+    target_axis = str(_field(req, "target_axis", "auto")).lower()
+    if target_axis not in ("auto", "x", "y", "z"):
+        raise ValueError("target_axis must be one of: auto, x, y, z")
+    allowed_axes = {
+        "halo": ("auto", "z"),
+        "lyapunov": ("auto", "x", "y"),
+        "vertical": ("auto", "x", "y", "z"),
+    }.get(family)
+    if not allowed_axes:
         raise ValueError("orbit-family continuation is currently supported for halo, lyapunov, and vertical")
+    if target_axis not in allowed_axes:
+        raise ValueError(f"target_axis='{target_axis}' is not valid for family '{family}' (allowed: {allowed_axes})")
+
+    if target_axis == "auto":
+        if family in ("halo", "vertical"):
+            seed_param = float(seed.initial_state[2])
+            target_axis = "z"
+        elif family == "lyapunov":
+            seed_param = float(seed.initial_state[0])
+            target_axis = "x"
+        else:
+            raise ValueError("orbit-family continuation is currently supported for halo, lyapunov, and vertical")
+    else:
+        axis_index = {"x": 0, "y": 1, "z": 2}[target_axis]
+        seed_param = float(seed.initial_state[axis_index])
 
     target_value = float(_field(req, "target_parameter", seed_param + 0.1))
     step_value = _finite_positive(_field(req, "step_size", 0.01), "step_size")
@@ -279,7 +298,7 @@ def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
         step=(step_value,),
         max_members=max_members,
     )
-    logs.append("Run continuation")
+    logs.append(f"Run continuation on axis '{target_axis}'")
     continuation = seed.generate(options)
     family_obj = OrbitFamily.from_result(continuation)
     logs.append("Propagate family trajectories")
