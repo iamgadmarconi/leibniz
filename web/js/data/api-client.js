@@ -94,3 +94,7 @@ export function fetchReframe(frameType, referenceBody) {
     reference_body: referenceBody,
   });
 }
+
+export function fetchCr3bpLibrationPoints(system) {
+  return postJson("/cr3bp/libration-points", { system });
+}

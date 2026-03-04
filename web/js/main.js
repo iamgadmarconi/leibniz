@@ -32,6 +32,25 @@ let epochStr = '';
 let onScrubberUpdate = null;
 let sceneInitialized = false;
 let sceneInitPromise = null;
+let librationPointGroup = null;
+let librationPointIds = [];
+
+function upsertFocusOption(bodyId) {
+  const focusSelect = document.getElementById("focusSelect");
+  if (!focusSelect || !bodyId) return;
+  if (focusSelect.querySelector(`option[value="${bodyId}"]`)) return;
+  const option = document.createElement("option");
+  option.value = bodyId;
+  option.textContent = bodyId;
+  focusSelect.appendChild(option);
+}
+
+function removeFocusOption(bodyId) {
+  const focusSelect = document.getElementById("focusSelect");
+  if (!focusSelect || !bodyId) return;
+  const option = focusSelect.querySelector(`option[value="${bodyId}"]`);
+  if (option) option.remove();
+}
 
 export function setSceneBodyCatalog(bodies) {
   const nextCatalog = {};
@@ -503,6 +522,50 @@ export function hasTrajectory() {
 
 export function getHUD() {
   return hud;
+}
+
+export function clearLibrationPoints() {
+  if (librationPointGroup) {
+    scene.remove(librationPointGroup);
+    librationPointGroup.children.forEach((child) => {
+      if (child.geometry) child.geometry.dispose();
+      if (child.material) child.material.dispose();
+    });
+    librationPointGroup = null;
+  }
+  for (const id of librationPointIds) {
+    removeFocusOption(id);
+  }
+  librationPointIds = [];
+}
+
+export function setLibrationPoints(points) {
+  clearLibrationPoints();
+  if (!Array.isArray(points) || points.length === 0) return;
+  if (!scene) return;
+
+  librationPointGroup = new THREE.Group();
+  librationPointGroup.name = "libration-points";
+  const markerGeometry = new THREE.SphereGeometry(0.005, 16, 12);
+
+  for (const point of points) {
+    if (!point || !Array.isArray(point.position_rot_km) || point.position_rot_km.length < 3) continue;
+    const [x, y, z] = point.position_rot_km;
+    if (![x, y, z].every((v) => Number.isFinite(v))) continue;
+    const [sx, sy, sz] = eclipticToScene(x, y, z, SCENE_SCALE);
+    const markerMaterial = new THREE.MeshBasicMaterial({ color: 0xff66aa });
+    const marker = new THREE.Mesh(markerGeometry, markerMaterial);
+    const bodyId = String(point.id || "");
+    marker.userData.bodyId = bodyId;
+    marker.userData.radiusKm = 5000;
+    marker.position.set(sx, sy, sz);
+    librationPointGroup.add(marker);
+    if (bodyId) {
+      librationPointIds.push(bodyId);
+      upsertFocusOption(bodyId);
+    }
+  }
+  scene.add(librationPointGroup);
 }
 
 export async function setReferenceFrame(frameType, referenceBody) {

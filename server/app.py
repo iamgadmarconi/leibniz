@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
 from leibniz.dynamics import (
     generate_cr3bp_initial_condition,
+    generate_cr3bp_libration_points,
     is_cr3bp_builtin,
     list_models as list_dynamics_models,
     simulate_request,
@@ -21,6 +22,8 @@ from .schemas import (
     BodyInfo,
     Cr3bpInitialConditionRequest,
     Cr3bpInitialConditionResponse,
+    Cr3bpLibrationPointsRequest,
+    Cr3bpLibrationPointsResponse,
     Diagnostics,
     EphemerisRequest,
     ModelSchema,
@@ -128,6 +131,18 @@ def simulate(req: SimulationRequest):
 def cr3bp_initial_conditions(req: Cr3bpInitialConditionRequest):
     try:
         return generate_cr3bp_initial_condition(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post("/api/cr3bp/libration-points", response_model=Cr3bpLibrationPointsResponse)
+def cr3bp_libration_points(req: Cr3bpLibrationPointsRequest):
+    try:
+        return generate_cr3bp_libration_points(req)
     except ImportError as exc:
         raise HTTPException(503, detail=str(exc)) from exc
     except ValueError as exc:

@@ -49,6 +49,15 @@ export async function renderAppShell(root = document) {
       <header>
         <h1>LEIBNIZ</h1>
         <span>Astrodynamics Toolkit</span>
+        <button
+          type="button"
+          id="workflowDrawerOpen"
+          class="workflow-drawer-open"
+          aria-controls="workflowDrawer"
+          aria-expanded="false"
+        >
+          Workflow
+        </button>
       </header>
 
       <div class="sidebar">
@@ -76,6 +85,29 @@ export async function renderAppShell(root = document) {
       <div class="main">
         ${mainSceneTemplate}
         ${mainPlotsTemplate}
+        <aside id="workflowDrawer" class="workflow-drawer" aria-hidden="true">
+          <div class="workflow-drawer-header">
+            <span>Workflow</span>
+            <button type="button" id="workflowDrawerClose" class="workflow-drawer-close" aria-label="Close workflow">
+              &times;
+            </button>
+          </div>
+          <div id="workflowContent" class="workflow-content">
+            <section id="workflowCr3bpSection" class="workflow-section" hidden>
+              <div class="workflow-section-title">CR3BP</div>
+              <button id="workflowShowLibrationBtn" type="button" class="subtle-btn">
+                Show Libration Points
+              </button>
+              <button id="workflowHideLibrationBtn" type="button" class="subtle-btn">
+                Hide Libration Points
+              </button>
+              <div id="workflowLibrationStatus" class="mini-status"></div>
+            </section>
+            <div id="workflowEmptyState" class="workflow-empty">
+              No workflow actions available for the current model.
+            </div>
+          </div>
+        </aside>
       </div>
     </div>
   `;

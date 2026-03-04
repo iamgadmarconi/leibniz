@@ -190,3 +190,23 @@ class Cr3bpInitialConditionResponse(BaseModel):
     initial_state: list[float]
     period_nd: float | None = None
     jacobi: float | None = None
+
+
+class Cr3bpLibrationPoint(BaseModel):
+    id: Literal["L1", "L2", "L3", "L4", "L5"]
+    index: int
+    position_rot_nd: list[float]
+    position_rot_km: list[float]
+    jacobi: float | None = None
+
+
+class Cr3bpLibrationPointsRequest(BaseModel):
+    system: str = "earth_moon"
+
+
+class Cr3bpLibrationPointsResponse(BaseModel):
+    system: str
+    primary: str
+    secondary: str
+    mu: float
+    points: list[Cr3bpLibrationPoint]

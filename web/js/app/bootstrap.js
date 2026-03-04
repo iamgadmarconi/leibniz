@@ -1,4 +1,6 @@
 import {
+  clearLibrationPoints,
+  setLibrationPoints,
   focusOnBody,
   handleSimulationResult,
   loadInitialView,
@@ -8,7 +10,12 @@ import {
   setReferenceFrame,
   setScrubberCallback,
 } from "../main.js";
-import { fetchBodies, fetchModels, runSimulation } from "../data/api-client.js";
+import {
+  fetchBodies,
+  fetchCr3bpLibrationPoints,
+  fetchModels,
+  runSimulation,
+} from "../data/api-client.js";
 import { createFrameControlsController } from "../ui/frame-controls.js";
 import { setupPlayback, bindPlaybackControls } from "../ui/playback.js";
 import { createPlotController } from "../ui/plots.js";
@@ -157,8 +164,48 @@ async function init() {
   const frameSelectEl = getRequiredElement("frameSelect");
   const frameBodyEl = getRequiredElement("frameBody");
   const modelSelectEl = getRequiredElement("modelSelect");
+  const centralBodyEl = getRequiredElement("centralBody");
+  const showLibrationBtn = document.getElementById("cr3bpShowLibrationBtn");
+  const clearLibrationBtn = document.getElementById("cr3bpClearLibrationBtn");
+  const librationStatusEl = document.getElementById("cr3bpLibrationStatus");
   let currentFrameType = frameSelectEl.value || "body_inertial";
   let currentReferenceBody = frameBodyEl.value || "earth";
+  let librationVisible = false;
+
+  function setLibrationStatus(text, isError = false) {
+    if (!librationStatusEl) return;
+    librationStatusEl.textContent = text || "";
+    librationStatusEl.style.color = isError ? "var(--danger)" : "var(--muted)";
+  }
+
+  function clearLibrationOverlay() {
+    clearLibrationPoints();
+    librationVisible = false;
+    setLibrationStatus("");
+  }
+
+  async function showLibrationOverlay() {
+    if (modelSelectEl.value !== "cr3bp") {
+      clearLibrationOverlay();
+      setLibrationStatus("Libration points are available only for CR3BP.", true);
+      return;
+    }
+    if (currentFrameType !== "cr3bp_rotating") {
+      setLibrationStatus("Switch frame to CR3BP Rotating to display libration points.", true);
+      return;
+    }
+    const systemId = centralBodyEl.value;
+    if (!systemId) {
+      setLibrationStatus("Select a CR3BP system first.", true);
+      return;
+    }
+    setLibrationStatus("Loading libration points...");
+    const data = await fetchCr3bpLibrationPoints(systemId);
+    const points = Array.isArray(data?.points) ? data.points : [];
+    setLibrationPoints(points);
+    librationVisible = true;
+    setLibrationStatus("L1-L5 displayed in CR3BP rotating frame.");
+  }
 
   function syncCr3bpFrameVisibility() {
     const isCr3bp = modelSelectEl.value === "cr3bp";
@@ -169,6 +216,9 @@ async function init() {
     if (!isCr3bp && frameSelectEl.value === "cr3bp_rotating") {
       frameSelectEl.value = "body_inertial";
       void frameController.handleFrameSelectChange();
+    }
+    if (!isCr3bp) {
+      clearLibrationOverlay();
     }
   }
 
@@ -220,6 +270,11 @@ async function init() {
     onFrameApplied: async ({ frameType, referenceBody, result }) => {
       currentFrameType = frameType;
       currentReferenceBody = referenceBody;
+      if (currentFrameType !== "cr3bp_rotating") {
+        clearLibrationPoints();
+      } else if (librationVisible) {
+        void showLibrationOverlay().catch(() => {});
+      }
       const prior = getLastResult();
       if (!prior) return;
       const merged = result && result.trajectory_states && result.trajectory_times
@@ -243,6 +298,18 @@ async function init() {
   simulationController.bindEvents();
   frameController.bindEvents();
   modelSelectEl.addEventListener("change", syncCr3bpFrameVisibility);
+  if (showLibrationBtn) {
+    showLibrationBtn.addEventListener("click", () => {
+      void showLibrationOverlay().catch((error) => {
+        setLibrationStatus(error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (clearLibrationBtn) {
+    clearLibrationBtn.addEventListener("click", () => {
+      clearLibrationOverlay();
+    });
+  }
   setupPanelToggle();
   setupSidebarTabs();
   setupPresetGlobal(simulationController);
@@ -270,7 +337,12 @@ async function init() {
           frameBodyEl.value = primary;
         }
       }
-      return frameController.handleFrameSelectChange();
+      return frameController.handleFrameSelectChange().then(() => {
+        if (modelSelectEl.value === "cr3bp" && librationVisible) {
+          return showLibrationOverlay();
+        }
+        return null;
+      });
     });
   };
 

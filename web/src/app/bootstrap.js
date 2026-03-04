@@ -1,4 +1,6 @@
 import {
+  clearLibrationPoints,
+  setLibrationPoints,
   focusOnBody,
   handleSimulationResult,
   initScene,
@@ -12,6 +14,7 @@ import {
 } from "../../js/main.js";
 import {
   fetchBodies,
+  fetchCr3bpLibrationPoints,
   fetchModels,
   runSimulation,
 } from "../../js/data/api-client.js";
@@ -19,6 +22,7 @@ import { createFrameControlsController } from "../../js/ui/frame-controls.js";
 import { setupPlayback, bindPlaybackControls } from "../../js/ui/playback.js";
 import { createPlotController } from "../../js/ui/plots.js";
 import { createSimulationFormController } from "../features/simulation-form/index.js";
+import { createWorkflowController } from "./workflows/controller.js";
 import {
   CR3BP_SYSTEMS,
   bodyColors,
@@ -159,10 +163,60 @@ export async function initApp() {
   setEpochInputToNow();
   const frameSelectEl = getRequiredElement("frameSelect");
   const frameBodyEl = getRequiredElement("frameBody");
+  const dynTypeEl = getRequiredElement("dynType");
   const modelSelectEl = getRequiredElement("modelSelect");
+  const centralBodyEl = getRequiredElement("centralBody");
+  const showLibrationBtn = document.getElementById("cr3bpShowLibrationBtn");
+  const clearLibrationBtn = document.getElementById("cr3bpClearLibrationBtn");
+  const librationStatusEl = document.getElementById("cr3bpLibrationStatus");
+  const workflowShowLibrationBtn = document.getElementById("workflowShowLibrationBtn");
+  const workflowHideLibrationBtn = document.getElementById("workflowHideLibrationBtn");
+  const workflowLibrationStatusEl = document.getElementById("workflowLibrationStatus");
+  const workflowCr3bpSectionEl = document.getElementById("workflowCr3bpSection");
+  const workflowEmptyStateEl = document.getElementById("workflowEmptyState");
   let currentFrameType = frameSelectEl.value || "body_inertial";
   let currentReferenceBody = frameBodyEl.value || "earth";
   let frameController = null;
+  let workflowController = null;
+  let librationVisible = false;
+
+  function setLibrationStatus(text, isError = false) {
+    const targets = [librationStatusEl, workflowLibrationStatusEl];
+    for (const target of targets) {
+      if (!target) continue;
+      target.textContent = text || "";
+      target.style.color = isError ? "var(--danger)" : "var(--muted)";
+    }
+  }
+
+  function clearLibrationOverlay() {
+    clearLibrationPoints();
+    librationVisible = false;
+    setLibrationStatus("");
+  }
+
+  async function showLibrationOverlay() {
+    if (modelSelectEl.value !== "cr3bp") {
+      clearLibrationOverlay();
+      setLibrationStatus("Libration points are available only for CR3BP.", true);
+      return;
+    }
+    if (currentFrameType !== "cr3bp_rotating") {
+      setLibrationStatus("Switch frame to CR3BP Rotating to display libration points.", true);
+      return;
+    }
+    const systemId = centralBodyEl.value;
+    if (!systemId) {
+      setLibrationStatus("Select a CR3BP system first.", true);
+      return;
+    }
+    setLibrationStatus("Loading libration points...");
+    const data = await fetchCr3bpLibrationPoints(systemId);
+    const points = Array.isArray(data?.points) ? data.points : [];
+    setLibrationPoints(points);
+    librationVisible = true;
+    setLibrationStatus("L1-L5 displayed in CR3BP rotating frame.");
+  }
 
   function syncCr3bpFrameVisibility() {
     const isCr3bp = modelSelectEl.value === "cr3bp";
@@ -175,6 +229,31 @@ export async function initApp() {
       if (frameController) {
         void frameController.handleFrameSelectChange();
       }
+    }
+    if (!isCr3bp) {
+      clearLibrationOverlay();
+    }
+  }
+
+  function syncWorkflowWithModel() {
+    if (!workflowController) return;
+    const active = workflowController.getActiveWorkflowId();
+    const isCr3bpModel = dynTypeEl.value === "builtin" && modelSelectEl.value === "cr3bp";
+    if (isCr3bpModel && active === "general") {
+      workflowController.selectWorkflow("cr3bp");
+      return;
+    }
+    if (!isCr3bpModel && active === "cr3bp") {
+      workflowController.selectWorkflow("general");
+    }
+  }
+
+  function syncWorkflowDrawerSections() {
+    const isCr3bpWorkflow = dynTypeEl.value === "builtin" && modelSelectEl.value === "cr3bp";
+    if (workflowCr3bpSectionEl) workflowCr3bpSectionEl.hidden = !isCr3bpWorkflow;
+    if (workflowEmptyStateEl) workflowEmptyStateEl.hidden = isCr3bpWorkflow;
+    if (!isCr3bpWorkflow) {
+      setLibrationStatus("");
     }
   }
   const plotController = createPlotController({
@@ -215,6 +294,9 @@ export async function initApp() {
     presets,
     simulateRequest: runSimulation,
     onRunComplete: async ({ context }) => {
+      if (workflowController) {
+        workflowController.openDrawer();
+      }
       const isCr3bpRun = context?.selectedModel?.id === "cr3bp";
       if (isCr3bpRun && frameSelectEl.value !== "cr3bp_rotating") {
         frameSelectEl.value = "cr3bp_rotating";
@@ -233,6 +315,9 @@ export async function initApp() {
       if (frameController) {
         await frameController.handleFrameSelectChange();
       }
+      if (isCr3bpRun && librationVisible) {
+        await showLibrationOverlay();
+      }
     },
     onSimulationError: ({ error }) => {
       alert(`Simulation failed: ${error.message}`);
@@ -246,6 +331,11 @@ export async function initApp() {
     onFrameApplied: async ({ frameType, referenceBody, result }) => {
       currentFrameType = frameType;
       currentReferenceBody = referenceBody;
+      if (currentFrameType !== "cr3bp_rotating") {
+        clearLibrationPoints();
+      } else if (librationVisible) {
+        void showLibrationOverlay().catch(() => {});
+      }
       const prior = getLastResult();
       if (!prior) return;
       const merged = result && result.trajectory_states && result.trajectory_times
@@ -268,7 +358,46 @@ export async function initApp() {
 
   simulationController.bindEvents();
   frameController.bindEvents();
-  modelSelectEl.addEventListener("change", syncCr3bpFrameVisibility);
+  workflowController = createWorkflowController({
+    elements: {
+      dynType: dynTypeEl,
+      modelSelect: modelSelectEl,
+    },
+  });
+  workflowController.selectWorkflow("general");
+  syncWorkflowDrawerSections();
+  dynTypeEl.addEventListener("change", syncWorkflowWithModel);
+  dynTypeEl.addEventListener("change", syncWorkflowDrawerSections);
+  modelSelectEl.addEventListener("change", () => {
+    syncCr3bpFrameVisibility();
+    syncWorkflowWithModel();
+    syncWorkflowDrawerSections();
+  });
+  if (showLibrationBtn) {
+    showLibrationBtn.addEventListener("click", () => {
+      void showLibrationOverlay().catch((error) => {
+        setLibrationStatus(error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (clearLibrationBtn) {
+    clearLibrationBtn.addEventListener("click", () => {
+      clearLibrationOverlay();
+    });
+  }
+  if (workflowShowLibrationBtn) {
+    workflowShowLibrationBtn.addEventListener("click", () => {
+      void showLibrationOverlay().catch((error) => {
+        setLibrationStatus(error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowHideLibrationBtn) {
+    workflowHideLibrationBtn.addEventListener("click", () => {
+      clearLibrationOverlay();
+      setLibrationStatus("Libration points hidden.");
+    });
+  }
   setupPanelToggle();
   setupSidebarTabs();
   setupGlobalHotkeys();
@@ -280,6 +409,8 @@ export async function initApp() {
     simulationController.populateModelSelect();
     simulationController.onModelChange();
     syncCr3bpFrameVisibility();
+    syncWorkflowWithModel();
+    syncWorkflowDrawerSections();
   } catch (error) {
     console.error("Failed to load models:", error);
   }
