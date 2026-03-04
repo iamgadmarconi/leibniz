@@ -169,11 +169,10 @@ export async function initApp() {
   const showLibrationBtn = document.getElementById("cr3bpShowLibrationBtn");
   const clearLibrationBtn = document.getElementById("cr3bpClearLibrationBtn");
   const librationStatusEl = document.getElementById("cr3bpLibrationStatus");
-  const workflowShowLibrationBtn = document.getElementById("workflowShowLibrationBtn");
-  const workflowHideLibrationBtn = document.getElementById("workflowHideLibrationBtn");
-  const workflowLibrationStatusEl = document.getElementById("workflowLibrationStatus");
   const workflowCr3bpSectionEl = document.getElementById("workflowCr3bpSection");
+  const workflowCr3bpLibrationSectionEl = document.getElementById("workflowCr3bpLibrationSection");
   const workflowEmptyStateEl = document.getElementById("workflowEmptyState");
+  const cr3bpIcSectionEl = document.getElementById("cr3bpIcSection");
   let currentFrameType = frameSelectEl.value || "body_inertial";
   let currentReferenceBody = frameBodyEl.value || "earth";
   let frameController = null;
@@ -181,12 +180,9 @@ export async function initApp() {
   let librationVisible = false;
 
   function setLibrationStatus(text, isError = false) {
-    const targets = [librationStatusEl, workflowLibrationStatusEl];
-    for (const target of targets) {
-      if (!target) continue;
-      target.textContent = text || "";
-      target.style.color = isError ? "var(--danger)" : "var(--muted)";
-    }
+    if (!librationStatusEl) return;
+    librationStatusEl.textContent = text || "";
+    librationStatusEl.style.color = isError ? "var(--danger)" : "var(--muted)";
   }
 
   function clearLibrationOverlay() {
@@ -251,9 +247,28 @@ export async function initApp() {
   function syncWorkflowDrawerSections() {
     const isCr3bpWorkflow = dynTypeEl.value === "builtin" && modelSelectEl.value === "cr3bp";
     if (workflowCr3bpSectionEl) workflowCr3bpSectionEl.hidden = !isCr3bpWorkflow;
+    if (workflowCr3bpLibrationSectionEl) workflowCr3bpLibrationSectionEl.hidden = !isCr3bpWorkflow;
     if (workflowEmptyStateEl) workflowEmptyStateEl.hidden = isCr3bpWorkflow;
     if (!isCr3bpWorkflow) {
       setLibrationStatus("");
+    }
+  }
+
+  function moveCr3bpSectionToWorkflowDrawer() {
+    if (!workflowCr3bpSectionEl || !cr3bpIcSectionEl) return;
+    if (cr3bpIcSectionEl.parentElement === workflowCr3bpSectionEl) return;
+    workflowCr3bpSectionEl.appendChild(cr3bpIcSectionEl);
+    cr3bpIcSectionEl.style.marginTop = "0";
+  }
+
+  function moveLibrationControlsToWorkflowSection() {
+    if (!workflowCr3bpLibrationSectionEl || !showLibrationBtn || !clearLibrationBtn) return;
+    const buttonRow = showLibrationBtn.closest(".row");
+    if (buttonRow && buttonRow.parentElement !== workflowCr3bpLibrationSectionEl) {
+      workflowCr3bpLibrationSectionEl.appendChild(buttonRow);
+    }
+    if (librationStatusEl && librationStatusEl.parentElement !== workflowCr3bpLibrationSectionEl) {
+      workflowCr3bpLibrationSectionEl.appendChild(librationStatusEl);
     }
   }
   const plotController = createPlotController({
@@ -365,6 +380,8 @@ export async function initApp() {
     },
   });
   workflowController.selectWorkflow("general");
+  moveCr3bpSectionToWorkflowDrawer();
+  moveLibrationControlsToWorkflowSection();
   syncWorkflowDrawerSections();
   dynTypeEl.addEventListener("change", syncWorkflowWithModel);
   dynTypeEl.addEventListener("change", syncWorkflowDrawerSections);
@@ -383,19 +400,6 @@ export async function initApp() {
   if (clearLibrationBtn) {
     clearLibrationBtn.addEventListener("click", () => {
       clearLibrationOverlay();
-    });
-  }
-  if (workflowShowLibrationBtn) {
-    workflowShowLibrationBtn.addEventListener("click", () => {
-      void showLibrationOverlay().catch((error) => {
-        setLibrationStatus(error instanceof Error ? error.message : String(error), true);
-      });
-    });
-  }
-  if (workflowHideLibrationBtn) {
-    workflowHideLibrationBtn.addEventListener("click", () => {
-      clearLibrationOverlay();
-      setLibrationStatus("Libration points hidden.");
     });
   }
   setupPanelToggle();

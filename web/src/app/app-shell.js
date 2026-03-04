@@ -93,15 +93,9 @@ export async function renderAppShell(root = document) {
             </button>
           </div>
           <div id="workflowContent" class="workflow-content">
-            <section id="workflowCr3bpSection" class="workflow-section" hidden>
-              <div class="workflow-section-title">CR3BP</div>
-              <button id="workflowShowLibrationBtn" type="button" class="subtle-btn">
-                Show Libration Points
-              </button>
-              <button id="workflowHideLibrationBtn" type="button" class="subtle-btn">
-                Hide Libration Points
-              </button>
-              <div id="workflowLibrationStatus" class="mini-status"></div>
+            <section id="workflowCr3bpSection" class="workflow-section" hidden></section>
+            <section id="workflowCr3bpLibrationSection" class="workflow-section" hidden>
+              <div class="workflow-section-title">CR3BP Libration Overlay</div>
             </section>
             <div id="workflowEmptyState" class="workflow-empty">
               No workflow actions available for the current model.
