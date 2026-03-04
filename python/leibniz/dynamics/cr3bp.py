@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import math
+import time
+from collections import OrderedDict
+from copy import deepcopy
 from functools import lru_cache
 from typing import Any
 
@@ -10,6 +13,87 @@ from leibniz.astro import BODY_CATALOG
 from leibniz.astro.catalog import _CR3BP_DISTANCE_SCALE_KM, _CR3BP_SYSTEMS
 
 from .common import _field
+
+
+_ARTIFACT_CACHE_MAX_ITEMS = 256
+_ARTIFACT_CACHE_TTL_S = 60.0 * 60.0
+_artifact_cache: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
+_CM_MAP_OBJECT_CACHE_MAX_ITEMS = 64
+_cm_map_object_cache: OrderedDict[tuple[Any, ...], tuple[float, Any]] = OrderedDict()
+
+
+def _normalize_cache_value(value: Any) -> Any:
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return round(value, 14)
+        return str(value)
+    if isinstance(value, (str, int, bool)) or value is None:
+        return value
+    if isinstance(value, (list, tuple)):
+        return tuple(_normalize_cache_value(v) for v in value)
+    if isinstance(value, dict):
+        return tuple((str(k), _normalize_cache_value(v)) for k, v in sorted(value.items(), key=lambda item: str(item[0])))
+    return str(value)
+
+
+def _session_id(req: Any) -> str:
+    sid = str(_field(req, "session_id", "default")).strip()
+    return sid if sid else "default"
+
+
+def _cache_key(req: Any, artifact: str, fields: tuple[str, ...]) -> tuple[Any, ...]:
+    key_parts: list[Any] = ["sid", _session_id(req), "artifact", artifact]
+    for field in fields:
+        key_parts.append(field)
+        key_parts.append(_normalize_cache_value(_field(req, field, None)))
+    return tuple(key_parts)
+
+
+def _cache_get(key: tuple[Any, ...]) -> dict[str, Any] | None:
+    now = time.time()
+    # purge expired entries
+    expired_keys = [k for k, (ts, _) in _artifact_cache.items() if now - ts > _ARTIFACT_CACHE_TTL_S]
+    for k in expired_keys:
+        _artifact_cache.pop(k, None)
+    cached = _artifact_cache.get(key)
+    if cached is None:
+        return None
+    ts, value = cached
+    if now - ts > _ARTIFACT_CACHE_TTL_S:
+        _artifact_cache.pop(key, None)
+        return None
+    _artifact_cache.move_to_end(key)
+    return deepcopy(value)
+
+
+def _cache_set(key: tuple[Any, ...], value: dict[str, Any]) -> None:
+    _artifact_cache[key] = (time.time(), deepcopy(value))
+    _artifact_cache.move_to_end(key)
+    while len(_artifact_cache) > _ARTIFACT_CACHE_MAX_ITEMS:
+        _artifact_cache.popitem(last=False)
+
+
+def _cm_map_object_get(key: tuple[Any, ...]) -> Any | None:
+    now = time.time()
+    expired_keys = [k for k, (ts, _) in _cm_map_object_cache.items() if now - ts > _ARTIFACT_CACHE_TTL_S]
+    for k in expired_keys:
+        _cm_map_object_cache.pop(k, None)
+    cached = _cm_map_object_cache.get(key)
+    if cached is None:
+        return None
+    ts, value = cached
+    if now - ts > _ARTIFACT_CACHE_TTL_S:
+        _cm_map_object_cache.pop(key, None)
+        return None
+    _cm_map_object_cache.move_to_end(key)
+    return value
+
+
+def _cm_map_object_set(key: tuple[Any, ...], value: Any) -> None:
+    _cm_map_object_cache[key] = (time.time(), value)
+    _cm_map_object_cache.move_to_end(key)
+    while len(_cm_map_object_cache) > _CM_MAP_OBJECT_CACHE_MAX_ITEMS:
+        _cm_map_object_cache.popitem(last=False)
 
 
 @lru_cache(maxsize=16)
@@ -202,6 +286,14 @@ def _parse_coefficients_table(raw_text: str) -> list[dict[str, str]]:
 
 
 def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
+    key = _cache_key(
+        req,
+        "initial_condition",
+        ("system", "family", "libration_point", "amplitude_x", "amplitude_y", "amplitude_z", "zenith", "phi", "psi"),
+    )
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
     system_id = str(_field(req, "system", "earth_moon")).lower()
     info, orbit = _create_cr3bp_orbit(req, allow_lissajous=True)
     mu = float(info["mu"])
@@ -233,7 +325,7 @@ def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
         else None
     )
 
-    return {
+    payload = {
         "system": system_id,
         "family": family,
         "libration_point": libration_point,
@@ -242,9 +334,31 @@ def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
         "period_nd": period_nd,
         "jacobi": jacobi,
     }
+    _cache_set(key, payload)
+    return payload
 
 
 def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
+    key = _cache_key(
+        req,
+        "orbit_family",
+        (
+            "system",
+            "family",
+            "libration_point",
+            "amplitude_x",
+            "amplitude_z",
+            "zenith",
+            "target_axis",
+            "target_parameter",
+            "step_size",
+            "max_members",
+            "propagation_steps",
+        ),
+    )
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
     system_id = str(_field(req, "system", "earth_moon")).lower()
     info, seed = _create_cr3bp_orbit(req, allow_lissajous=False)
     distance_scale_km = float(info["distance_scale_km"])
@@ -321,7 +435,7 @@ def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
             }
         )
 
-    return {
+    payload = {
         "system": system_id,
         "family": family,
         "libration_point": libration_point,
@@ -332,9 +446,36 @@ def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
         "trajectories": trajectories,
         "logs": logs + [f"Done: {len(trajectories)} trajectories generated."],
     }
+    _cache_set(key, payload)
+    return payload
 
 
 def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
+    key = _cache_key(
+        req,
+        "manifold",
+        (
+            "system",
+            "family",
+            "libration_point",
+            "amplitude_x",
+            "amplitude_z",
+            "zenith",
+            "stable",
+            "direction",
+            "step",
+            "integration_fraction",
+            "eigenvector_index",
+            "displacement",
+            "dt",
+            "method",
+            "order",
+            "propagation_steps",
+        ),
+    )
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
     system_id = str(_field(req, "system", "earth_moon")).lower()
     info, orbit = _create_cr3bp_orbit(req, allow_lissajous=False)
     distance_scale_km = float(info["distance_scale_km"])
@@ -373,7 +514,7 @@ def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
             }
         )
 
-    return {
+    payload = {
         "system": system_id,
         "family": family,
         "libration_point": libration_point,
@@ -383,9 +524,19 @@ def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
         "trajectories": trajectories,
         "logs": logs + [f"Done: {len(trajectories)} manifold trajectories computed."],
     }
+    _cache_set(key, payload)
+    return payload
 
 
 def generate_cr3bp_center_manifold(req: Any) -> dict[str, Any]:
+    key = _cache_key(
+        req,
+        "center_manifold",
+        ("system", "libration_point", "degree", "energy", "section_coord"),
+    )
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
     system_id = str(_field(req, "system", "earth_moon")).lower()
     info = _cr3bp_system_info(system_id)
     mu = float(info["mu"])
@@ -416,7 +567,7 @@ def generate_cr3bp_center_manifold(req: Any) -> dict[str, Any]:
         libration_point=libration_point,
         degree=degree,
     )
-    return {
+    payload = {
         "system": system_id,
         "libration_point": libration_point,
         "degree": degree,
@@ -426,27 +577,28 @@ def generate_cr3bp_center_manifold(req: Any) -> dict[str, Any]:
         "coefficients": [{"term": term, "value": value} for term, value in coeff_rows],
         "logs": logs + [f"Done: center manifold degree {degree} at L{libration_point}."],
     }
+    _cache_set(key, payload)
+    return payload
 
 
 def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
-    system_id = str(_field(req, "system", "earth_moon")).lower()
-    info = _cr3bp_system_info(system_id)
-    mu = float(info["mu"])
-    libration_point = int(_field(req, "libration_point", 1))
-    if libration_point not in (1, 2):
-        raise ValueError("libration_point must be 1 or 2")
-    degree = int(_field(req, "degree", 6))
-    if degree <= 0:
-        raise ValueError("degree must be > 0")
-    energy = float(_field(req, "energy", 0.7))
-    section_coord = str(_field(req, "section_coord", "q3"))
-    valid_axes = _center_manifold_valid_axes(
-        mu=mu,
-        libration_point=libration_point,
-        degree=degree,
-        energy=energy,
-        section_coord=section_coord,
+    key = _cache_key(
+        req,
+        "center_manifold_map",
+        ("system", "libration_point", "degree", "energy", "section_coord", "axis_x", "axis_y"),
     )
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+    pm, meta = _get_center_manifold_map_object(req)
+    system_id = str(meta["system_id"])
+    mu = float(meta["mu"])
+    libration_point = int(meta["libration_point"])
+    degree = int(meta["degree"])
+    energy = float(meta["energy"])
+    section_coord = str(meta["section_coord"])
+    section = pm.get_section(section_coord)
+    valid_axes = [str(x) for x in getattr(section, "labels", ())]
     default_x = valid_axes[0] if valid_axes else "p2"
     default_y = valid_axes[1] if len(valid_axes) > 1 else default_x
     axis_x = str(_field(req, "axis_x", default_x))
@@ -455,18 +607,7 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
         raise ValueError(f"Axis selection must be in {tuple(valid_axes)}")
 
     logs = ["Build center manifold", "Compute center-manifold normal form", "Compute Poincare map section"]
-    points = np.asarray(
-        _center_manifold_map_points(
-            mu=mu,
-            libration_point=libration_point,
-            degree=degree,
-            energy=energy,
-            section_coord=section_coord,
-            axis_x=axis_x,
-            axis_y=axis_y,
-        ),
-        dtype=np.float64,
-    )
+    points = np.asarray(pm.get_points(section_coord=section_coord, axes=(axis_x, axis_y)), dtype=np.float64)
     if points.ndim != 2 or points.shape[1] < 2:
         point_list: list[list[float]] = []
     else:
@@ -476,7 +617,7 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
         libration_point=libration_point,
         degree=degree,
     )
-    return {
+    payload = {
         "system": system_id,
         "libration_point": libration_point,
         "degree": degree,
@@ -489,18 +630,52 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
         "coefficients": [{"term": term, "value": value} for term, value in coeff_rows],
         "logs": logs + [f"Done: {len(point_list)} section points generated."],
     }
+    _cache_set(key, payload)
+    return payload
+
+
+def lift_cr3bp_center_manifold_map_point(req: Any) -> dict[str, Any]:
+    pm, meta = _get_center_manifold_map_object(req)
+    system_id = str(meta["system_id"])
+    libration_point = int(meta["libration_point"])
+    degree = int(meta["degree"])
+    energy = float(meta["energy"])
+    section_coord = str(meta["section_coord"])
+    point = np.asarray(_field(req, "point", []), dtype=np.float64).reshape(-1)
+    if point.size < 2 or not np.isfinite(point[:2]).all():
+        raise ValueError("point must contain two finite values [x, y]")
+    xy = point[:2]
+    seed = np.asarray(pm.to_synodic(xy, section_coord=section_coord), dtype=np.float64).reshape(-1)
+    if seed.size != 6:
+        raise ValueError("lifted synodic seed must have 6 elements")
+    return {
+        "system": system_id,
+        "libration_point": libration_point,
+        "degree": degree,
+        "energy": energy,
+        "section_coord": section_coord,
+        "point": xy.tolist(),
+        "seed_state": seed.tolist(),
+        "logs": ["Lift map point to synodic state", "Done: lifted to 6D synodic seed."],
+    }
 
 
 def generate_cr3bp_libration_points(req: Any) -> dict[str, Any]:
+    key = _cache_key(req, "libration_points", ("system",))
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
     system_id = str(_field(req, "system", "earth_moon")).lower()
     payload = _libration_points_payload(system_id)
-    return {
+    out = {
         "system": str(payload["system"]),
         "primary": str(payload["primary"]),
         "secondary": str(payload["secondary"]),
         "mu": float(payload["mu"]),
         "points": [dict(point) for point in payload["points"]],
     }
+    _cache_set(key, out)
+    return out
 
 
 @lru_cache(maxsize=64)
@@ -578,6 +753,43 @@ def _center_manifold_coefficients(
         return tuple()
     rows = _parse_coefficients_table(raw)
     return tuple((str(r.get("term", "")), str(r.get("value", ""))) for r in rows)
+
+
+def _get_center_manifold_map_object(req: Any) -> tuple[Any, dict[str, Any]]:
+    system_id = str(_field(req, "system", "earth_moon")).lower()
+    info = _cr3bp_system_info(system_id)
+    mu = float(info["mu"])
+    libration_point = int(_field(req, "libration_point", 1))
+    if libration_point not in (1, 2):
+        raise ValueError("libration_point must be 1 or 2")
+    degree = int(_field(req, "degree", 6))
+    if degree <= 0:
+        raise ValueError("degree must be > 0")
+    energy = float(_field(req, "energy", 0.7))
+    section_coord = str(_field(req, "section_coord", "q3"))
+
+    key = _cache_key(
+        req,
+        "center_manifold_map_object",
+        ("system", "libration_point", "degree", "energy", "section_coord"),
+    )
+    pm = _cm_map_object_get(key)
+    if pm is None:
+        point = _hiten_libration_point(mu, libration_point)
+        cm = point.get_center_manifold(degree=degree)
+        cm.compute()
+        pm = cm.poincare_map(energy=energy)
+        pm.compute(section_coord=section_coord)
+        _cm_map_object_set(key, pm)
+
+    return pm, {
+        "system_id": system_id,
+        "mu": mu,
+        "libration_point": libration_point,
+        "degree": degree,
+        "energy": energy,
+        "section_coord": section_coord,
+    }
 
 
 @lru_cache(maxsize=16)
