@@ -159,9 +159,24 @@ export async function initApp() {
   setEpochInputToNow();
   const frameSelectEl = getRequiredElement("frameSelect");
   const frameBodyEl = getRequiredElement("frameBody");
+  const modelSelectEl = getRequiredElement("modelSelect");
   let currentFrameType = frameSelectEl.value || "body_inertial";
   let currentReferenceBody = frameBodyEl.value || "earth";
   let frameController = null;
+
+  function syncCr3bpFrameVisibility() {
+    const isCr3bp = modelSelectEl.value === "cr3bp";
+    const cr3bpOption = frameSelectEl.querySelector('option[value="cr3bp_rotating"]');
+    if (!cr3bpOption) return;
+    cr3bpOption.hidden = !isCr3bp;
+    cr3bpOption.disabled = !isCr3bp;
+    if (!isCr3bp && frameSelectEl.value === "cr3bp_rotating") {
+      frameSelectEl.value = "body_inertial";
+      if (frameController) {
+        void frameController.handleFrameSelectChange();
+      }
+    }
+  }
   const plotController = createPlotController({
     root: document,
     plotly: window.Plotly,
@@ -204,6 +219,17 @@ export async function initApp() {
       if (isCr3bpRun && frameSelectEl.value !== "cr3bp_rotating") {
         frameSelectEl.value = "cr3bp_rotating";
       }
+      if (isCr3bpRun && context?.centralBody) {
+        const systemSpec = simulationController.getCr3bpSystemSpec(context.centralBody);
+        const primary = systemSpec?.primary;
+        if (
+          typeof primary === "string" &&
+          frameBodyEl.querySelector(`option[value="${primary}"]`)
+        ) {
+          frameBodyEl.value = primary;
+          currentReferenceBody = primary;
+        }
+      }
       if (frameController) {
         await frameController.handleFrameSelectChange();
       }
@@ -220,15 +246,18 @@ export async function initApp() {
     onFrameApplied: async ({ frameType, referenceBody, result }) => {
       currentFrameType = frameType;
       currentReferenceBody = referenceBody;
-      if (!result || !result.trajectory_states || !result.trajectory_times) return;
       const prior = getLastResult();
       if (!prior) return;
-      const merged = {
-        ...prior,
-        states: result.trajectory_states,
-        times: result.trajectory_times,
-        ground_track_terminator: result.ground_track_terminator,
-      };
+      const merged = result && result.trajectory_states && result.trajectory_times
+        ? {
+            ...prior,
+            states: result.trajectory_states,
+            times: result.trajectory_times,
+            ground_track_terminator: result.ground_track_terminator,
+          }
+        : {
+            ...prior,
+          };
       setLastResult(merged);
       plotController.renderResults(merged, {
         frameType: currentFrameType,
@@ -239,6 +268,7 @@ export async function initApp() {
 
   simulationController.bindEvents();
   frameController.bindEvents();
+  modelSelectEl.addEventListener("change", syncCr3bpFrameVisibility);
   setupPanelToggle();
   setupSidebarTabs();
   setupGlobalHotkeys();
@@ -249,6 +279,7 @@ export async function initApp() {
     simulationController.setModels(models);
     simulationController.populateModelSelect();
     simulationController.onModelChange();
+    syncCr3bpFrameVisibility();
   } catch (error) {
     console.error("Failed to load models:", error);
   }
