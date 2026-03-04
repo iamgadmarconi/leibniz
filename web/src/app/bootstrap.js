@@ -224,14 +224,9 @@ export async function initApp() {
   const workflowFamilyPropagationStepsEl = document.getElementById("workflowFamilyPropagationSteps");
   const workflowManifoldStableEl = document.getElementById("workflowManifoldStable");
   const workflowManifoldDirectionEl = document.getElementById("workflowManifoldDirection");
-  const workflowManifoldStepEl = document.getElementById("workflowManifoldStep");
-  const workflowManifoldIntegrationFractionEl = document.getElementById("workflowManifoldIntegrationFraction");
+  const workflowManifoldNumTrajectoriesEl = document.getElementById("workflowManifoldNumTrajectories");
   const workflowManifoldEigenvectorIndexEl = document.getElementById("workflowManifoldEigenvectorIndex");
   const workflowManifoldDisplacementEl = document.getElementById("workflowManifoldDisplacement");
-  const workflowManifoldDtEl = document.getElementById("workflowManifoldDt");
-  const workflowManifoldMethodEl = document.getElementById("workflowManifoldMethod");
-  const workflowManifoldOrderEl = document.getElementById("workflowManifoldOrder");
-  const workflowManifoldPropagationStepsEl = document.getElementById("workflowManifoldPropagationSteps");
   const workflowCenterDegreeEl = document.getElementById("workflowCenterDegree");
   const workflowCenterLibrationPointEl = document.getElementById("workflowCenterLibrationPoint");
   const workflowCenterEnergyEl = document.getElementById("workflowCenterEnergy");
@@ -470,6 +465,27 @@ export async function initApp() {
     }
   }
 
+  function syncOrbitFamilyTargetAxisOptions() {
+    if (!workflowFamilyTargetParameterEl) return;
+    const family = String(cr3bpFamilyEl?.value || "halo").toLowerCase();
+    const previous = String(workflowFamilyTargetParameterEl.value || "auto").toLowerCase();
+    const allowedByFamily = {
+      halo: ["auto", "z"],
+      lyapunov: ["auto", "x", "y"],
+      vertical: ["auto", "x", "y", "z"],
+      lissajous: ["auto", "z"],
+    };
+    const allowed = allowedByFamily[family] || ["auto"];
+    workflowFamilyTargetParameterEl.innerHTML = "";
+    for (const axis of allowed) {
+      const option = document.createElement("option");
+      option.value = axis;
+      option.textContent = axis;
+      workflowFamilyTargetParameterEl.appendChild(option);
+    }
+    workflowFamilyTargetParameterEl.value = allowed.includes(previous) ? previous : "auto";
+  }
+
   function buildCr3bpSeedRequest() {
     const family = String(cr3bpFamilyEl?.value || "halo");
     const librationPoint = Number(cr3bpLibrationPointEl?.value || "1");
@@ -495,10 +511,8 @@ export async function initApp() {
         throw new Error("Orbit-family workflow currently supports halo, lyapunov, and vertical.");
       }
       const familyForTarget = seedReq.family === "lyapunov" ? seedReq.amplitude_x : seedReq.amplitude_z;
-      const targetInput = Number(workflowFamilyTargetParameterEl?.value);
-      const target = Number.isFinite(targetInput)
-        ? targetInput
-        : (Number.isFinite(familyForTarget) ? Number(familyForTarget) + 0.2 : undefined);
+      const targetAxis = String(workflowFamilyTargetParameterEl?.value || "auto").toLowerCase();
+      const target = Number.isFinite(familyForTarget) ? Number(familyForTarget) + 0.2 : undefined;
       const stepSize = parsePositiveNumber(workflowFamilyStepSizeEl?.value, 0.01);
       const maxMembers = parseInteger(workflowFamilyMaxMembersEl?.value, 25);
       const propagationSteps = parseInteger(workflowFamilyPropagationStepsEl?.value, 800);
@@ -506,6 +520,7 @@ export async function initApp() {
       appendWorkflowLog("Orbit Family: generation requested");
       const data = await fetchCr3bpOrbitFamily({
         ...seedReq,
+        target_axis: targetAxis,
         target_parameter: target,
         step_size: stepSize,
         max_members: maxMembers,
@@ -529,6 +544,16 @@ export async function initApp() {
     }
   }
 
+  function mapSidebarIntegratorToManifold() {
+    const methodEl = document.getElementById("method");
+    const value = String(methodEl?.value || "dop853").toLowerCase();
+    const adaptive = ["dop853", "rk45"];
+    const method = adaptive.includes(value) ? "adaptive" : "fixed";
+    const orderMap = { dop853: 8, rk45: 5, rk4: 4, rk6: 6, rk8: 8 };
+    const order = orderMap[value] ?? 8;
+    return { method, order };
+  }
+
   async function computeManifoldArtifact() {
     manifoldComputing = true;
     updateArtifactStates();
@@ -540,14 +565,23 @@ export async function initApp() {
       setMiniStatus(workflowArtifactManifoldStatusEl, "Computing manifold...");
       const stable = String(workflowManifoldStableEl?.value || "true") !== "false";
       const direction = String(workflowManifoldDirectionEl?.value || "positive");
-      const step = parsePositiveNumber(workflowManifoldStepEl?.value, 0.02);
-      const integrationFraction = parsePositiveNumber(workflowManifoldIntegrationFractionEl?.value, 0.75);
+      const numTrajectories = parseInteger(workflowManifoldNumTrajectoriesEl?.value, 50);
+      const step = numTrajectories > 0 ? 1 / numTrajectories : 0.02;
       const eigenvectorIndex = parseInteger(workflowManifoldEigenvectorIndexEl?.value, 1);
       const displacement = parsePositiveNumber(workflowManifoldDisplacementEl?.value, 1e-6);
-      const dt = parsePositiveNumber(workflowManifoldDtEl?.value, 1e-3);
-      const method = String(workflowManifoldMethodEl?.value || "adaptive");
-      const order = parseInteger(workflowManifoldOrderEl?.value, 8);
-      const propagationSteps = parseInteger(workflowManifoldPropagationStepsEl?.value, 1000);
+
+      const t0El = document.getElementById("t0");
+      const tfEl = document.getElementById("tf");
+      const nptsEl = document.getElementById("npts");
+      const t0 = Number(t0El?.value) || 0;
+      const tf = Number(tfEl?.value) || 2 * Math.PI * 0.75;
+      const npts = parseInteger(nptsEl?.value, 2000) || 2000;
+      const integrationFraction = tf / (2 * Math.PI);
+      const propagationSteps = Math.max(10, npts);
+      const dt = tf > t0 && propagationSteps > 0 ? (tf - t0) / propagationSteps : 1e-3;
+
+      const { method, order } = mapSidebarIntegratorToManifold();
+
       appendWorkflowLog("Manifold: computation requested");
       const data = await fetchCr3bpManifold({
         ...seedReq,
@@ -1100,6 +1134,10 @@ export async function initApp() {
     workflowPoincareSectionCoordEl.addEventListener("change", syncAxes);
     syncAxes();
   }
+  if (cr3bpFamilyEl) {
+    cr3bpFamilyEl.addEventListener("change", syncOrbitFamilyTargetAxisOptions);
+  }
+  syncOrbitFamilyTargetAxisOptions();
   setupPanelToggle();
   setupSidebarTabs();
   setupWorkflowArtifactTabs();

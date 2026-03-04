@@ -133,10 +133,9 @@ export async function renderAppShell(root = document) {
                           <label>Target parameter</label>
                           <select id="workflowFamilyTargetParameter">
                             <option value="auto" selected>auto</option>
-                            <option value="0.02">0.02</option>
-                            <option value="0.05">0.05</option>
-                            <option value="0.1">0.1</option>
-                            <option value="0.2">0.2</option>
+                            <option value="x">x</option>
+                            <option value="y">y</option>
+                            <option value="z">z</option>
                           </select>
                         </div>
                       <div><label>Step size</label><input id="workflowFamilyStepSize" type="number" step="any" value="0.01" /></div>
@@ -160,14 +159,9 @@ export async function renderAppShell(root = document) {
                     <div class="workflow-param-grid">
                       <div><label>Stable</label><select id="workflowManifoldStable"><option value="true" selected>Stable</option><option value="false">Unstable</option></select></div>
                       <div><label>Direction</label><select id="workflowManifoldDirection"><option value="positive" selected>Positive</option><option value="negative">Negative</option></select></div>
-                      <div><label>Step</label><input id="workflowManifoldStep" type="number" step="any" value="0.02" /></div>
-                      <div><label>Integration fraction</label><input id="workflowManifoldIntegrationFraction" type="number" step="any" value="0.75" /></div>
+                      <div><label>Number of trajectories</label><input id="workflowManifoldNumTrajectories" type="number" step="1" min="2" value="50" title="Step = 1 / this value (e.g. 50 → step 0.02)" /></div>
                       <div><label>Eigenvector index</label><input id="workflowManifoldEigenvectorIndex" type="number" step="1" min="1" value="1" /></div>
                       <div><label>Displacement</label><input id="workflowManifoldDisplacement" type="number" step="any" value="0.000001" /></div>
-                      <div><label>dt</label><input id="workflowManifoldDt" type="number" step="any" value="0.001" /></div>
-                      <div><label>Method</label><select id="workflowManifoldMethod"><option value="adaptive" selected>adaptive</option><option value="fixed">fixed</option><option value="symplectic">symplectic</option></select></div>
-                      <div><label>Order</label><input id="workflowManifoldOrder" type="number" step="1" min="1" value="8" /></div>
-                      <div><label>Propagation steps</label><input id="workflowManifoldPropagationSteps" type="number" step="1" min="100" value="1000" /></div>
                     </div>
                     <div id="workflowArtifactManifoldStatus" class="mini-status"></div>
                   </div>
