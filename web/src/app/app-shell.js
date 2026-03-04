@@ -106,7 +106,60 @@ export async function renderAppShell(root = document) {
                     <button id="workflowArtifactIcRefreshBtn" type="button" class="subtle-btn">Refresh</button>
                     <button id="workflowArtifactIcClearBtn" type="button" class="subtle-btn">Clear</button>
                   </div>
-                  <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
+                  <div class="workflow-artifact-tabs">
+                    <button type="button" class="active" data-artifact-tab="ic">Initial Condition</button>
+                    <button type="button" data-artifact-tab="family">Orbit Family</button>
+                    <button type="button" data-artifact-tab="manifold">Manifold</button>
+                  </div>
+                  <div class="workflow-artifact-panel active" data-artifact-panel="ic">
+                    <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
+                  </div>
+                  <div class="workflow-artifact-panel" data-artifact-panel="family">
+                    <div class="workflow-artifact-meta">
+                      <div class="workflow-artifact-name">Orbit Family</div>
+                      <div id="workflowArtifactFamilyState" class="workflow-artifact-state">Not generated</div>
+                    </div>
+                    <div class="workflow-artifact-actions">
+                      <button id="workflowArtifactFamilyGenerateBtn" type="button" class="subtle-btn">Generate</button>
+                      <button id="workflowArtifactFamilyShowBtn" type="button" class="subtle-btn">Show</button>
+                      <button id="workflowArtifactFamilyHideBtn" type="button" class="subtle-btn">Hide</button>
+                      <button id="workflowArtifactFamilyRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                      <button id="workflowArtifactFamilyClearBtn" type="button" class="subtle-btn">Clear</button>
+                    </div>
+                    <div class="workflow-param-grid">
+                      <div><label>Target parameter</label><input id="workflowFamilyTargetParameter" type="number" step="any" placeholder="auto" /></div>
+                      <div><label>Step size</label><input id="workflowFamilyStepSize" type="number" step="any" value="0.01" /></div>
+                      <div><label>Max members</label><input id="workflowFamilyMaxMembers" type="number" step="1" min="2" value="25" /></div>
+                      <div><label>Propagation steps</label><input id="workflowFamilyPropagationSteps" type="number" step="1" min="100" value="800" /></div>
+                    </div>
+                    <div id="workflowArtifactFamilyStatus" class="mini-status"></div>
+                  </div>
+                  <div class="workflow-artifact-panel" data-artifact-panel="manifold">
+                    <div class="workflow-artifact-meta">
+                      <div class="workflow-artifact-name">Manifold</div>
+                      <div id="workflowArtifactManifoldState" class="workflow-artifact-state">Not computed</div>
+                    </div>
+                    <div class="workflow-artifact-actions">
+                      <button id="workflowArtifactManifoldComputeBtn" type="button" class="subtle-btn">Compute</button>
+                      <button id="workflowArtifactManifoldShowBtn" type="button" class="subtle-btn">Show</button>
+                      <button id="workflowArtifactManifoldHideBtn" type="button" class="subtle-btn">Hide</button>
+                      <button id="workflowArtifactManifoldRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                      <button id="workflowArtifactManifoldClearBtn" type="button" class="subtle-btn">Clear</button>
+                    </div>
+                    <div class="workflow-param-grid">
+                      <div><label>Stable</label><select id="workflowManifoldStable"><option value="true" selected>Stable</option><option value="false">Unstable</option></select></div>
+                      <div><label>Direction</label><select id="workflowManifoldDirection"><option value="positive" selected>Positive</option><option value="negative">Negative</option></select></div>
+                      <div><label>Step</label><input id="workflowManifoldStep" type="number" step="any" value="0.02" /></div>
+                      <div><label>Integration fraction</label><input id="workflowManifoldIntegrationFraction" type="number" step="any" value="0.75" /></div>
+                      <div><label>Eigenvector index</label><input id="workflowManifoldEigenvectorIndex" type="number" step="1" min="1" value="1" /></div>
+                      <div><label>Displacement</label><input id="workflowManifoldDisplacement" type="number" step="any" value="0.000001" /></div>
+                      <div><label>dt</label><input id="workflowManifoldDt" type="number" step="any" value="0.001" /></div>
+                      <div><label>Method</label><select id="workflowManifoldMethod"><option value="adaptive" selected>adaptive</option><option value="fixed">fixed</option><option value="symplectic">symplectic</option></select></div>
+                      <div><label>Order</label><input id="workflowManifoldOrder" type="number" step="1" min="1" value="8" /></div>
+                      <div><label>Propagation steps</label><input id="workflowManifoldPropagationSteps" type="number" step="1" min="100" value="1000" /></div>
+                    </div>
+                    <div id="workflowArtifactManifoldStatus" class="mini-status"></div>
+                  </div>
                 </div>
                 <div class="workflow-artifact-row">
                   <div class="workflow-artifact-meta">

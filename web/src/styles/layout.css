@@ -187,6 +187,47 @@ header span {
   margin-top: 4px;
 }
 
+.workflow-artifact-tabs {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.workflow-artifact-tabs button {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.workflow-artifact-tabs button.active {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.workflow-artifact-panel {
+  display: none;
+  margin-top: 8px;
+}
+
+.workflow-artifact-panel.active {
+  display: block;
+}
+
+.workflow-param-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.workflow-param-grid label {
+  margin-top: 0;
+}
+
 .sidebar-tabs {
   display: flex;
   gap: 2px;

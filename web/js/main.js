@@ -34,6 +34,8 @@ let sceneInitialized = false;
 let sceneInitPromise = null;
 let librationPointGroup = null;
 let librationPointIds = [];
+let manifoldGroup = null;
+let orbitFamilyGroup = null;
 
 function upsertFocusOption(bodyId) {
   const focusSelect = document.getElementById("focusSelect");
@@ -537,6 +539,64 @@ export function clearLibrationPoints() {
     removeFocusOption(id);
   }
   librationPointIds = [];
+}
+
+function disposeGroup(group) {
+  if (!group) return;
+  scene.remove(group);
+  group.children.forEach((child) => {
+    if (child.geometry) child.geometry.dispose();
+    if (child.material) child.material.dispose();
+  });
+}
+
+function buildTrajectoryGroup(name, trajectories, color) {
+  const group = new THREE.Group();
+  group.name = name;
+  const material = new THREE.LineBasicMaterial({ color });
+  for (const trajectory of trajectories || []) {
+    const states = Array.isArray(trajectory?.states_rot_km) ? trajectory.states_rot_km : [];
+    if (states.length < 2) continue;
+    const points = [];
+    for (const state of states) {
+      if (!Array.isArray(state) || state.length < 3) continue;
+      const [x, y, z] = state;
+      if (![x, y, z].every((v) => Number.isFinite(v))) continue;
+      const [sx, sy, sz] = eclipticToScene(x, y, z, SCENE_SCALE);
+      points.push(new THREE.Vector3(sx, sy, sz));
+    }
+    if (points.length < 2) continue;
+    const geometry = new THREE.BufferGeometry().setFromPoints(points);
+    const line = new THREE.Line(geometry, material.clone());
+    group.add(line);
+  }
+  return group;
+}
+
+export function clearCr3bpManifold() {
+  if (!manifoldGroup) return;
+  disposeGroup(manifoldGroup);
+  manifoldGroup = null;
+}
+
+export function setCr3bpManifold(trajectories) {
+  clearCr3bpManifold();
+  if (!scene || !Array.isArray(trajectories) || trajectories.length === 0) return;
+  manifoldGroup = buildTrajectoryGroup("cr3bp-manifold", trajectories, 0x5ad7ff);
+  scene.add(manifoldGroup);
+}
+
+export function clearCr3bpOrbitFamily() {
+  if (!orbitFamilyGroup) return;
+  disposeGroup(orbitFamilyGroup);
+  orbitFamilyGroup = null;
+}
+
+export function setCr3bpOrbitFamily(trajectories) {
+  clearCr3bpOrbitFamily();
+  if (!scene || !Array.isArray(trajectories) || trajectories.length === 0) return;
+  orbitFamilyGroup = buildTrajectoryGroup("cr3bp-family", trajectories, 0x9dff6a);
+  scene.add(orbitFamilyGroup);
 }
 
 export function setLibrationPoints(points) {

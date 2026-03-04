@@ -1,6 +1,10 @@
 import {
   clearLibrationPoints,
+  clearCr3bpManifold,
+  clearCr3bpOrbitFamily,
   setLibrationPoints,
+  setCr3bpManifold,
+  setCr3bpOrbitFamily,
   focusOnBody,
   handleSimulationResult,
   initScene,
@@ -15,6 +19,8 @@ import {
 import {
   fetchBodies,
   fetchCr3bpLibrationPoints,
+  fetchCr3bpManifold,
+  fetchCr3bpOrbitFamily,
   fetchModels,
   runSimulation,
 } from "../../js/data/api-client.js";
@@ -184,12 +190,67 @@ export async function initApp() {
   const workflowArtifactLibrationHideBtn = document.getElementById("workflowArtifactLibrationHideBtn");
   const workflowArtifactLibrationRefreshBtn = document.getElementById("workflowArtifactLibrationRefreshBtn");
   const workflowArtifactLibrationClearBtn = document.getElementById("workflowArtifactLibrationClearBtn");
+  const workflowArtifactFamilyStateEl = document.getElementById("workflowArtifactFamilyState");
+  const workflowArtifactFamilyGenerateBtn = document.getElementById("workflowArtifactFamilyGenerateBtn");
+  const workflowArtifactFamilyShowBtn = document.getElementById("workflowArtifactFamilyShowBtn");
+  const workflowArtifactFamilyHideBtn = document.getElementById("workflowArtifactFamilyHideBtn");
+  const workflowArtifactFamilyRefreshBtn = document.getElementById("workflowArtifactFamilyRefreshBtn");
+  const workflowArtifactFamilyClearBtn = document.getElementById("workflowArtifactFamilyClearBtn");
+  const workflowArtifactFamilyStatusEl = document.getElementById("workflowArtifactFamilyStatus");
+  const workflowArtifactManifoldStateEl = document.getElementById("workflowArtifactManifoldState");
+  const workflowArtifactManifoldComputeBtn = document.getElementById("workflowArtifactManifoldComputeBtn");
+  const workflowArtifactManifoldShowBtn = document.getElementById("workflowArtifactManifoldShowBtn");
+  const workflowArtifactManifoldHideBtn = document.getElementById("workflowArtifactManifoldHideBtn");
+  const workflowArtifactManifoldRefreshBtn = document.getElementById("workflowArtifactManifoldRefreshBtn");
+  const workflowArtifactManifoldClearBtn = document.getElementById("workflowArtifactManifoldClearBtn");
+  const workflowArtifactManifoldStatusEl = document.getElementById("workflowArtifactManifoldStatus");
+  const workflowFamilyTargetParameterEl = document.getElementById("workflowFamilyTargetParameter");
+  const workflowFamilyStepSizeEl = document.getElementById("workflowFamilyStepSize");
+  const workflowFamilyMaxMembersEl = document.getElementById("workflowFamilyMaxMembers");
+  const workflowFamilyPropagationStepsEl = document.getElementById("workflowFamilyPropagationSteps");
+  const workflowManifoldStableEl = document.getElementById("workflowManifoldStable");
+  const workflowManifoldDirectionEl = document.getElementById("workflowManifoldDirection");
+  const workflowManifoldStepEl = document.getElementById("workflowManifoldStep");
+  const workflowManifoldIntegrationFractionEl = document.getElementById("workflowManifoldIntegrationFraction");
+  const workflowManifoldEigenvectorIndexEl = document.getElementById("workflowManifoldEigenvectorIndex");
+  const workflowManifoldDisplacementEl = document.getElementById("workflowManifoldDisplacement");
+  const workflowManifoldDtEl = document.getElementById("workflowManifoldDt");
+  const workflowManifoldMethodEl = document.getElementById("workflowManifoldMethod");
+  const workflowManifoldOrderEl = document.getElementById("workflowManifoldOrder");
+  const workflowManifoldPropagationStepsEl = document.getElementById("workflowManifoldPropagationSteps");
+  const cr3bpFamilyEl = document.getElementById("cr3bpFamily");
+  const cr3bpLibrationPointEl = document.getElementById("cr3bpLibrationPoint");
+  const cr3bpZenithEl = document.getElementById("cr3bpZenith");
+  const cr3bpAmplitudeXEl = document.getElementById("cr3bpAmplitudeX");
+  const cr3bpAmplitudeZEl = document.getElementById("cr3bpAmplitudeZ");
   let currentFrameType = frameSelectEl.value || "body_inertial";
   let currentReferenceBody = frameBodyEl.value || "earth";
   let frameController = null;
   let workflowController = null;
   let librationVisible = false;
   let icGenerated = false;
+  let orbitFamilyData = null;
+  let orbitFamilyVisible = false;
+  let manifoldData = null;
+  let manifoldVisible = false;
+
+  function parsePositiveNumber(value, fallback = null) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return fallback;
+    return num;
+  }
+
+  function parseInteger(value, fallback = null) {
+    const num = Number.parseInt(String(value), 10);
+    if (!Number.isFinite(num)) return fallback;
+    return num;
+  }
+
+  function setMiniStatus(el, text, isError = false) {
+    if (!el) return;
+    el.textContent = text || "";
+    el.style.color = isError ? "var(--danger)" : "var(--muted)";
+  }
 
   function setLibrationStatus(text, isError = false) {
     if (!librationStatusEl) return;
@@ -202,6 +263,44 @@ export async function initApp() {
     librationVisible = false;
     setLibrationStatus("");
     updateArtifactStates();
+  }
+
+  function showOrbitFamilyOverlay() {
+    if (!orbitFamilyData?.trajectories?.length) return;
+    setCr3bpOrbitFamily(orbitFamilyData.trajectories);
+    orbitFamilyVisible = true;
+    updateArtifactStates();
+  }
+
+  function clearOrbitFamilyOverlay() {
+    clearCr3bpOrbitFamily();
+    orbitFamilyVisible = false;
+    updateArtifactStates();
+  }
+
+  function clearOrbitFamilyData() {
+    orbitFamilyData = null;
+    clearOrbitFamilyOverlay();
+    setMiniStatus(workflowArtifactFamilyStatusEl, "");
+  }
+
+  function showManifoldOverlay() {
+    if (!manifoldData?.trajectories?.length) return;
+    setCr3bpManifold(manifoldData.trajectories);
+    manifoldVisible = true;
+    updateArtifactStates();
+  }
+
+  function clearManifoldOverlay() {
+    clearCr3bpManifold();
+    manifoldVisible = false;
+    updateArtifactStates();
+  }
+
+  function clearManifoldData() {
+    manifoldData = null;
+    clearManifoldOverlay();
+    setMiniStatus(workflowArtifactManifoldStatusEl, "");
   }
 
   async function showLibrationOverlay() {
@@ -226,6 +325,116 @@ export async function initApp() {
     librationVisible = true;
     setLibrationStatus("L1-L5 displayed in CR3BP rotating frame.");
     updateArtifactStates();
+  }
+
+  function setupWorkflowArtifactTabs() {
+    const buttons = Array.from(document.querySelectorAll("[data-artifact-tab]"));
+    const panels = Array.from(document.querySelectorAll("[data-artifact-panel]"));
+    if (buttons.length === 0 || panels.length === 0) return;
+    const setActive = (tabId) => {
+      for (const btn of buttons) {
+        btn.classList.toggle("active", btn.getAttribute("data-artifact-tab") === tabId);
+      }
+      for (const panel of panels) {
+        panel.classList.toggle("active", panel.getAttribute("data-artifact-panel") === tabId);
+      }
+    };
+    for (const btn of buttons) {
+      btn.addEventListener("click", () => setActive(btn.getAttribute("data-artifact-tab")));
+    }
+    setActive("ic");
+  }
+
+  function buildCr3bpSeedRequest() {
+    const family = String(cr3bpFamilyEl?.value || "halo");
+    const librationPoint = Number(cr3bpLibrationPointEl?.value || "1");
+    const req = {
+      system: centralBodyEl.value,
+      family,
+      libration_point: librationPoint,
+      zenith: String(cr3bpZenithEl?.value || "northern"),
+    };
+    const amplitudeX = parsePositiveNumber(cr3bpAmplitudeXEl?.value, null);
+    const amplitudeZ = parsePositiveNumber(cr3bpAmplitudeZEl?.value, null);
+    if (amplitudeX != null) req.amplitude_x = amplitudeX;
+    if (amplitudeZ != null) req.amplitude_z = amplitudeZ;
+    return req;
+  }
+
+  async function generateOrbitFamilyArtifact() {
+    const seedReq = buildCr3bpSeedRequest();
+    if (seedReq.family === "lissajous") {
+      throw new Error("Orbit-family workflow currently supports halo, lyapunov, and vertical.");
+    }
+    const familyForTarget = seedReq.family === "lyapunov" ? seedReq.amplitude_x : seedReq.amplitude_z;
+    const targetInput = Number(workflowFamilyTargetParameterEl?.value);
+    const target = Number.isFinite(targetInput)
+      ? targetInput
+      : (Number.isFinite(familyForTarget) ? Number(familyForTarget) + 0.2 : undefined);
+    const stepSize = parsePositiveNumber(workflowFamilyStepSizeEl?.value, 0.01);
+    const maxMembers = parseInteger(workflowFamilyMaxMembersEl?.value, 25);
+    const propagationSteps = parseInteger(workflowFamilyPropagationStepsEl?.value, 800);
+    setMiniStatus(workflowArtifactFamilyStatusEl, "Generating orbit family...");
+    const data = await fetchCr3bpOrbitFamily({
+      ...seedReq,
+      target_parameter: target,
+      step_size: stepSize,
+      max_members: maxMembers,
+      propagation_steps: propagationSteps,
+    });
+    orbitFamilyData = data;
+    if (Array.isArray(data?.trajectories) && data.trajectories.length > 0) {
+      showOrbitFamilyOverlay();
+      setMiniStatus(
+        workflowArtifactFamilyStatusEl,
+        `Generated ${data.trajectories.length} members (${Math.round((data.success_rate || 0) * 100)}% success).`,
+      );
+    } else {
+      clearOrbitFamilyOverlay();
+      setMiniStatus(workflowArtifactFamilyStatusEl, "No family members returned.", true);
+    }
+  }
+
+  async function computeManifoldArtifact() {
+    const seedReq = buildCr3bpSeedRequest();
+    if (seedReq.family === "lissajous") {
+      throw new Error("Manifold workflow currently supports halo, lyapunov, and vertical seeds.");
+    }
+    setMiniStatus(workflowArtifactManifoldStatusEl, "Computing manifold...");
+    const stable = String(workflowManifoldStableEl?.value || "true") !== "false";
+    const direction = String(workflowManifoldDirectionEl?.value || "positive");
+    const step = parsePositiveNumber(workflowManifoldStepEl?.value, 0.02);
+    const integrationFraction = parsePositiveNumber(workflowManifoldIntegrationFractionEl?.value, 0.75);
+    const eigenvectorIndex = parseInteger(workflowManifoldEigenvectorIndexEl?.value, 1);
+    const displacement = parsePositiveNumber(workflowManifoldDisplacementEl?.value, 1e-6);
+    const dt = parsePositiveNumber(workflowManifoldDtEl?.value, 1e-3);
+    const method = String(workflowManifoldMethodEl?.value || "adaptive");
+    const order = parseInteger(workflowManifoldOrderEl?.value, 8);
+    const propagationSteps = parseInteger(workflowManifoldPropagationStepsEl?.value, 1000);
+    const data = await fetchCr3bpManifold({
+      ...seedReq,
+      stable,
+      direction,
+      step,
+      integration_fraction: integrationFraction,
+      eigenvector_index: eigenvectorIndex,
+      displacement,
+      dt,
+      method,
+      order,
+      propagation_steps: propagationSteps,
+    });
+    manifoldData = data;
+    if (Array.isArray(data?.trajectories) && data.trajectories.length > 0) {
+      showManifoldOverlay();
+      setMiniStatus(
+        workflowArtifactManifoldStatusEl,
+        `Computed ${data.trajectories.length} branches (${Math.round((data.success_rate || 0) * 100)}% success).`,
+      );
+    } else {
+      clearManifoldOverlay();
+      setMiniStatus(workflowArtifactManifoldStatusEl, "No manifold trajectories returned.", true);
+    }
   }
 
   function setIcStatus(text, isError = false) {
@@ -253,6 +462,26 @@ export async function initApp() {
     if (workflowArtifactLibrationHideBtn) workflowArtifactLibrationHideBtn.disabled = !librationVisible;
     if (workflowArtifactLibrationRefreshBtn) workflowArtifactLibrationRefreshBtn.disabled = !librationVisible;
     if (workflowArtifactLibrationClearBtn) workflowArtifactLibrationClearBtn.disabled = !librationVisible;
+    const hasFamily = Array.isArray(orbitFamilyData?.trajectories) && orbitFamilyData.trajectories.length > 0;
+    setArtifactState(
+      workflowArtifactFamilyStateEl,
+      hasFamily ? (orbitFamilyVisible ? "Visible" : "Generated") : "Not generated",
+      hasFamily,
+    );
+    if (workflowArtifactFamilyShowBtn) workflowArtifactFamilyShowBtn.disabled = !hasFamily || orbitFamilyVisible;
+    if (workflowArtifactFamilyHideBtn) workflowArtifactFamilyHideBtn.disabled = !orbitFamilyVisible;
+    if (workflowArtifactFamilyRefreshBtn) workflowArtifactFamilyRefreshBtn.disabled = !hasFamily;
+    if (workflowArtifactFamilyClearBtn) workflowArtifactFamilyClearBtn.disabled = !hasFamily;
+    const hasManifold = Array.isArray(manifoldData?.trajectories) && manifoldData.trajectories.length > 0;
+    setArtifactState(
+      workflowArtifactManifoldStateEl,
+      hasManifold ? (manifoldVisible ? "Visible" : "Computed") : "Not computed",
+      hasManifold,
+    );
+    if (workflowArtifactManifoldShowBtn) workflowArtifactManifoldShowBtn.disabled = !hasManifold || manifoldVisible;
+    if (workflowArtifactManifoldHideBtn) workflowArtifactManifoldHideBtn.disabled = !manifoldVisible;
+    if (workflowArtifactManifoldRefreshBtn) workflowArtifactManifoldRefreshBtn.disabled = !hasManifold;
+    if (workflowArtifactManifoldClearBtn) workflowArtifactManifoldClearBtn.disabled = !hasManifold;
   }
 
   function syncCr3bpFrameVisibility() {
@@ -269,6 +498,8 @@ export async function initApp() {
     }
     if (!isCr3bp) {
       clearLibrationOverlay();
+      clearOrbitFamilyOverlay();
+      clearManifoldOverlay();
     }
   }
 
@@ -382,8 +613,12 @@ export async function initApp() {
       currentReferenceBody = referenceBody;
       if (currentFrameType !== "cr3bp_rotating") {
         clearLibrationOverlay();
+        clearOrbitFamilyOverlay();
+        clearManifoldOverlay();
       } else if (librationVisible) {
         void showLibrationOverlay().catch(() => {});
+        if (orbitFamilyData?.trajectories?.length) showOrbitFamilyOverlay();
+        if (manifoldData?.trajectories?.length) showManifoldOverlay();
       }
       const prior = getLastResult();
       if (!prior) return;
@@ -480,8 +715,55 @@ export async function initApp() {
       clearLibrationOverlay();
     });
   }
+  if (workflowArtifactFamilyGenerateBtn) {
+    workflowArtifactFamilyGenerateBtn.addEventListener("click", () => {
+      void generateOrbitFamilyArtifact().catch((error) => {
+        setMiniStatus(workflowArtifactFamilyStatusEl, error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactFamilyShowBtn) {
+    workflowArtifactFamilyShowBtn.addEventListener("click", () => showOrbitFamilyOverlay());
+  }
+  if (workflowArtifactFamilyHideBtn) {
+    workflowArtifactFamilyHideBtn.addEventListener("click", () => clearOrbitFamilyOverlay());
+  }
+  if (workflowArtifactFamilyRefreshBtn) {
+    workflowArtifactFamilyRefreshBtn.addEventListener("click", () => {
+      void generateOrbitFamilyArtifact().catch((error) => {
+        setMiniStatus(workflowArtifactFamilyStatusEl, error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactFamilyClearBtn) {
+    workflowArtifactFamilyClearBtn.addEventListener("click", () => clearOrbitFamilyData());
+  }
+  if (workflowArtifactManifoldComputeBtn) {
+    workflowArtifactManifoldComputeBtn.addEventListener("click", () => {
+      void computeManifoldArtifact().catch((error) => {
+        setMiniStatus(workflowArtifactManifoldStatusEl, error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactManifoldShowBtn) {
+    workflowArtifactManifoldShowBtn.addEventListener("click", () => showManifoldOverlay());
+  }
+  if (workflowArtifactManifoldHideBtn) {
+    workflowArtifactManifoldHideBtn.addEventListener("click", () => clearManifoldOverlay());
+  }
+  if (workflowArtifactManifoldRefreshBtn) {
+    workflowArtifactManifoldRefreshBtn.addEventListener("click", () => {
+      void computeManifoldArtifact().catch((error) => {
+        setMiniStatus(workflowArtifactManifoldStatusEl, error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactManifoldClearBtn) {
+    workflowArtifactManifoldClearBtn.addEventListener("click", () => clearManifoldData());
+  }
   setupPanelToggle();
   setupSidebarTabs();
+  setupWorkflowArtifactTabs();
   setupGlobalHotkeys();
 
   try {

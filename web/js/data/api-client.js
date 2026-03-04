@@ -98,3 +98,11 @@ export function fetchReframe(frameType, referenceBody) {
 export function fetchCr3bpLibrationPoints(system) {
   return postJson("/cr3bp/libration-points", { system });
 }
+
+export function fetchCr3bpOrbitFamily(body) {
+  return postJson("/cr3bp/orbit-family", body);
+}
+
+export function fetchCr3bpManifold(body) {
+  return postJson("/cr3bp/manifold", body);
+}

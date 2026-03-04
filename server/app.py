@@ -11,6 +11,8 @@ from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_ke
 from leibniz.dynamics import (
     generate_cr3bp_initial_condition,
     generate_cr3bp_libration_points,
+    generate_cr3bp_manifold,
+    generate_cr3bp_orbit_family,
     is_cr3bp_builtin,
     list_models as list_dynamics_models,
     simulate_request,
@@ -24,6 +26,10 @@ from .schemas import (
     Cr3bpInitialConditionResponse,
     Cr3bpLibrationPointsRequest,
     Cr3bpLibrationPointsResponse,
+    Cr3bpManifoldRequest,
+    Cr3bpManifoldResponse,
+    Cr3bpOrbitFamilyRequest,
+    Cr3bpOrbitFamilyResponse,
     Diagnostics,
     EphemerisRequest,
     ModelSchema,
@@ -143,6 +149,30 @@ def cr3bp_initial_conditions(req: Cr3bpInitialConditionRequest):
 def cr3bp_libration_points(req: Cr3bpLibrationPointsRequest):
     try:
         return generate_cr3bp_libration_points(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post("/api/cr3bp/orbit-family", response_model=Cr3bpOrbitFamilyResponse)
+def cr3bp_orbit_family(req: Cr3bpOrbitFamilyRequest):
+    try:
+        return generate_cr3bp_orbit_family(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post("/api/cr3bp/manifold", response_model=Cr3bpManifoldResponse)
+def cr3bp_manifold(req: Cr3bpManifoldRequest):
+    try:
+        return generate_cr3bp_manifold(req)
     except ImportError as exc:
         raise HTTPException(503, detail=str(exc)) from exc
     except ValueError as exc:
