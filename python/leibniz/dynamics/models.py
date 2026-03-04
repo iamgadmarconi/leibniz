@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import numpy as np
+
+from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
+
+from .common import _field
+from .cr3bp import _cr3bp_mu_for_system
+from .native_gateway import integrate_jit, integrate_native, integrate_nbody
+
+
+@dataclass(slots=True)
+class ModelExecution:
+    kind: str
+    is_cr3bp: bool
+    cr3bp_system_id: str | None
+    nbody_body_names: list[str] | None
+    raw_result: Any
+
+
+def _simulate_builtin(
+    req: Any,
+    dynamics: Any,
+    y0: np.ndarray,
+    t_eval: np.ndarray,
+    cfg: Any,
+    pert_kwargs: dict[str, Any],
+    accel_diag_enabled: bool,
+    accel_diag_max_points: int,
+) -> ModelExecution:
+    is_cr3bp = str(_field(dynamics, "model_id", "")).lower() == "cr3bp"
+    cr3bp_system_id = _field(dynamics, "system", None) if is_cr3bp else None
+    if is_cr3bp:
+        cr3bp_system_id = cr3bp_system_id or "earth_moon"
+    params = dict(_field(dynamics, "params"))
+    if is_cr3bp:
+        params["mu"] = _cr3bp_mu_for_system(str(cr3bp_system_id))
+    raw_result = integrate_native(
+        str(_field(dynamics, "model_id")),
+        params,
+        y0,
+        t_eval,
+        method=_field(cfg, "method"),
+        rtol=_field(cfg, "rtol"),
+        atol=_field(cfg, "atol"),
+        max_step=_field(cfg, "max_step"),
+        min_step=_field(cfg, "min_step"),
+        max_steps=_field(cfg, "max_steps"),
+        order=_field(cfg, "order"),
+        return_accel_diagnostics=accel_diag_enabled,
+        diag_max_points=accel_diag_max_points,
+        **pert_kwargs,
+    )
+    return ModelExecution(
+        kind="builtin",
+        is_cr3bp=is_cr3bp,
+        cr3bp_system_id=str(cr3bp_system_id) if cr3bp_system_id is not None else None,
+        nbody_body_names=None,
+        raw_result=raw_result,
+    )
+
+
+def _simulate_custom(
+    req: Any,
+    dynamics: Any,
+    y0: np.ndarray,
+    t_eval: np.ndarray,
+    cfg: Any,
+    pert_kwargs: dict[str, Any],
+    accel_diag_enabled: bool,
+    accel_diag_max_points: int,
+) -> ModelExecution:
+    del req, pert_kwargs, accel_diag_enabled, accel_diag_max_points
+    raw_result = integrate_jit(
+        list(_field(dynamics, "equations")),
+        dict(_field(dynamics, "constants")),
+        y0,
+        t_eval,
+        method=_field(cfg, "method"),
+        rtol=_field(cfg, "rtol"),
+        atol=_field(cfg, "atol"),
+        max_step=_field(cfg, "max_step"),
+        min_step=_field(cfg, "min_step"),
+        max_steps=_field(cfg, "max_steps"),
+        order=_field(cfg, "order"),
+    )
+    return ModelExecution(
+        kind="custom",
+        is_cr3bp=False,
+        cr3bp_system_id=None,
+        nbody_body_names=None,
+        raw_result=raw_result,
+    )
+
+
+def _simulate_nbody(
+    req: Any,
+    dynamics: Any,
+    y0: np.ndarray,
+    t_eval: np.ndarray,
+    cfg: Any,
+    pert_kwargs: dict[str, Any],
+    accel_diag_enabled: bool,
+    accel_diag_max_points: int,
+) -> ModelExecution:
+    load_kernels()
+    epoch_et = epoch_to_et(str(_field(dynamics, "epoch")))
+    span_start, span_end = _field(req, "time_span")
+    n_samples = max(1000, int((span_end - span_start) / 600))
+    body_names = [str(b).lower() for b in _field(dynamics, "bodies")]
+    cb = str(_field(req, "central_body")).lower()
+    if cb in BODY_CATALOG and cb not in body_names:
+        body_names.append(cb)
+    if "sun" not in body_names:
+        body_names.insert(0, "sun")
+
+    ephem = get_body_positions(body_names, epoch_et, span_start, span_end, n_samples)
+    sample_times_list = ephem["sample_times"]
+
+    body_mus = np.array(
+        [BODY_CATALOG[b].mu for b in body_names], dtype=np.float64
+    )
+    body_positions_flat = np.array(
+        [
+            coord
+            for b in body_names
+            for pos in ephem["bodies"][b]["positions"]
+            for coord in pos
+        ],
+        dtype=np.float64,
+    )
+    sample_times_arr = np.array(sample_times_list, dtype=np.float64) - float(epoch_et)
+
+    nbody_pert_list = pert_kwargs.get("perturbations", None)
+    rot_mats = pert_kwargs.get("rot_matrices_flat", None)
+    rot_times = pert_kwargs.get("rot_sample_times", None)
+    cb_index = body_names.index(cb) if cb in body_names else None
+
+    raw_result = integrate_nbody(
+        body_mus,
+        body_positions_flat,
+        sample_times_arr,
+        len(body_names),
+        y0,
+        t_eval,
+        method=_field(cfg, "method"),
+        rtol=_field(cfg, "rtol"),
+        atol=_field(cfg, "atol"),
+        max_step=_field(cfg, "max_step"),
+        min_step=_field(cfg, "min_step"),
+        max_steps=_field(cfg, "max_steps"),
+        perturbations=nbody_pert_list,
+        central_body_index=cb_index,
+        rot_matrices_flat=rot_mats,
+        rot_sample_times=rot_times,
+        return_accel_diagnostics=accel_diag_enabled,
+        diag_max_points=accel_diag_max_points,
+    )
+
+    return ModelExecution(
+        kind="nbody",
+        is_cr3bp=False,
+        cr3bp_system_id=None,
+        nbody_body_names=body_names,
+        raw_result=raw_result,
+    )
+
+
+_HANDLERS: dict[str, Callable[..., ModelExecution]] = {
+    "builtin": _simulate_builtin,
+    "custom": _simulate_custom,
+    "nbody": _simulate_nbody,
+}
+
+
+def execute_model(
+    req: Any,
+    dynamics: Any,
+    kind: str,
+    y0: np.ndarray,
+    t_eval: np.ndarray,
+    cfg: Any,
+    pert_kwargs: dict[str, Any],
+    accel_diag_enabled: bool,
+    accel_diag_max_points: int,
+) -> ModelExecution:
+    handler = _HANDLERS.get(kind)
+    if handler is None:
+        raise ValueError("invalid dynamics type")
+    return handler(
+        req=req,
+        dynamics=dynamics,
+        y0=y0,
+        t_eval=t_eval,
+        cfg=cfg,
+        pert_kwargs=pert_kwargs,
+        accel_diag_enabled=accel_diag_enabled,
+        accel_diag_max_points=accel_diag_max_points,
+    )
