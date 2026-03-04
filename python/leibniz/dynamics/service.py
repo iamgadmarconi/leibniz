@@ -14,6 +14,7 @@ from .cr3bp import (
     generate_cr3bp_libration_points,
     generate_cr3bp_center_manifold,
     generate_cr3bp_center_manifold_map,
+    lift_cr3bp_center_manifold_map_point,
     generate_cr3bp_manifold,
     generate_cr3bp_orbit_family,
 )
@@ -73,6 +74,7 @@ __all__ = [
     "generate_cr3bp_libration_points",
     "generate_cr3bp_center_manifold",
     "generate_cr3bp_center_manifold_map",
+    "lift_cr3bp_center_manifold_map_point",
     "generate_cr3bp_orbit_family",
     "generate_cr3bp_manifold",
     "simulate_request",

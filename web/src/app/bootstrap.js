@@ -18,11 +18,13 @@ import {
 } from "../../js/main.js";
 import {
   fetchBodies,
+  fetchCr3bpInitialCondition,
   fetchCr3bpLibrationPoints,
   fetchCr3bpManifold,
   fetchCr3bpOrbitFamily,
   fetchCr3bpCenterManifold,
   fetchCr3bpCenterManifoldMap,
+  fetchCr3bpCenterManifoldMapLiftPoint,
   fetchModels,
   runSimulation,
 } from "../../js/data/api-client.js";
@@ -167,6 +169,9 @@ function setEpochInputToNow() {
 }
 
 export async function initApp() {
+  const workflowSessionId = (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function")
+    ? globalThis.crypto.randomUUID()
+    : `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   await initScene(document);
   setEpochInputToNow();
   const frameSelectEl = getRequiredElement("frameSelect");
@@ -263,6 +268,7 @@ export async function initApp() {
   let manifoldComputing = false;
   let centerComputing = false;
   let poincareComputing = false;
+  let poincareLiftInProgress = false;
 
   function parsePositiveNumber(value, fallback = null) {
     const num = Number(value);
@@ -404,7 +410,10 @@ export async function initApp() {
     try {
       setLibrationStatus("Loading libration points...");
       appendWorkflowLog(`Libration: fetching points for ${systemId}`);
-      const data = await fetchCr3bpLibrationPoints(systemId);
+      const data = await fetchCr3bpLibrationPoints({
+        system: systemId,
+        session_id: workflowSessionId,
+      });
       const points = Array.isArray(data?.points) ? data.points : [];
       setLibrationPoints(points);
       librationVisible = true;
@@ -490,6 +499,7 @@ export async function initApp() {
     const family = String(cr3bpFamilyEl?.value || "halo");
     const librationPoint = Number(cr3bpLibrationPointEl?.value || "1");
     const req = {
+      session_id: workflowSessionId,
       system: centralBodyEl.value,
       family,
       libration_point: librationPoint,
@@ -625,6 +635,7 @@ export async function initApp() {
       setMiniStatus(workflowArtifactCenterStatusEl, "Computing center manifold...");
       appendWorkflowLog(`Center Manifold: compute requested for L${librationPoint}`);
       const data = await fetchCr3bpCenterManifold({
+        session_id: workflowSessionId,
         system: centralBodyEl.value,
         libration_point: librationPoint,
         degree,
@@ -670,6 +681,7 @@ export async function initApp() {
       setMiniStatus(workflowArtifactPoincareStatusEl, "Computing Poincare map...");
       appendWorkflowLog(`Poincare Map: compute requested for L${librationPoint}`);
       const data = await fetchCr3bpCenterManifoldMap({
+        session_id: workflowSessionId,
         system: centralBodyEl.value,
         libration_point: librationPoint,
         degree,
@@ -701,9 +713,53 @@ export async function initApp() {
     icGenerating = true;
     updateArtifactStates();
     try {
-      await simulationController.generateCr3bpInitialState();
+      await simulationController.generateCr3bpInitialState({
+        cr3bpInitialConditionRequest: (payload) =>
+          fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
+      });
     } finally {
       icGenerating = false;
+      updateArtifactStates();
+    }
+  }
+
+  async function onWorkflowMapPointClick(point) {
+    if (!poincareData || poincareLiftInProgress) return;
+    const x = Number(point?.x);
+    const y = Number(point?.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    poincareLiftInProgress = true;
+    setMiniStatus(workflowArtifactPoincareStatusEl, "Lifting map point to synodic IC...");
+    appendWorkflowLog(`Poincare Map: clicked point (${x.toPrecision(6)}, ${y.toPrecision(6)})`);
+    try {
+      const lift = await fetchCr3bpCenterManifoldMapLiftPoint({
+        session_id: workflowSessionId,
+        system: poincareData.system || centralBodyEl.value,
+        libration_point: Number(poincareData.libration_point || workflowPoincareLibrationPointEl?.value || 1),
+        degree: Number(poincareData.degree || workflowPoincareDegreeEl?.value || 6),
+        energy: Number(poincareData.energy || workflowPoincareEnergyEl?.value || 0.7),
+        section_coord: String(poincareData.section_coord || workflowPoincareSectionCoordEl?.value || "q3"),
+        point: [x, y],
+      });
+      appendWorkflowLogs(lift?.logs);
+      if (Array.isArray(lift?.seed_state) && lift.seed_state.length === 6) {
+        const y0 = getRequiredElement("y0Input");
+        y0.value = lift.seed_state.map((v) => Number(v).toPrecision(16)).join(", ");
+        icGenerated = true;
+        setIcStatus("Poincare point lifted to initial state.");
+        setMiniStatus(workflowArtifactPoincareStatusEl, "Lifted point to IC. Running propagation...");
+        updateArtifactStates();
+        await simulationController.runSim();
+        appendWorkflowLog("Propagation completed from lifted Poincare point.");
+      } else {
+        throw new Error("Lift endpoint returned an invalid synodic state.");
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      appendWorkflowLog(`Poincare lift error: ${msg}`);
+      setMiniStatus(workflowArtifactPoincareStatusEl, msg, true);
+    } finally {
+      poincareLiftInProgress = false;
       updateArtifactStates();
     }
   }
@@ -776,16 +832,29 @@ export async function initApp() {
     const hasPoincare = Array.isArray(poincareData?.points) && poincareData.points.length > 0;
     setArtifactState(
       workflowArtifactPoincareStateEl,
-      poincareComputing ? "Computing..." : (hasPoincare ? (poincareVisible ? "Visible" : "Computed") : "Not computed"),
-      poincareComputing || hasPoincare,
+      poincareComputing
+        ? "Computing..."
+        : (poincareLiftInProgress
+          ? "Lifting..."
+          : (hasPoincare ? (poincareVisible ? "Visible" : "Computed") : "Not computed")),
+      poincareComputing || poincareLiftInProgress || hasPoincare,
     );
-    if (workflowArtifactPoincareComputeBtn) workflowArtifactPoincareComputeBtn.disabled = poincareComputing;
-    if (workflowArtifactPoincareShowBtn) {
-      workflowArtifactPoincareShowBtn.disabled = poincareComputing || !hasPoincare || poincareVisible;
+    if (workflowArtifactPoincareComputeBtn) {
+      workflowArtifactPoincareComputeBtn.disabled = poincareComputing || poincareLiftInProgress;
     }
-    if (workflowArtifactPoincareHideBtn) workflowArtifactPoincareHideBtn.disabled = poincareComputing || !poincareVisible;
-    if (workflowArtifactPoincareRefreshBtn) workflowArtifactPoincareRefreshBtn.disabled = poincareComputing || !hasPoincare;
-    if (workflowArtifactPoincareClearBtn) workflowArtifactPoincareClearBtn.disabled = poincareComputing || !hasPoincare;
+    if (workflowArtifactPoincareShowBtn) {
+      workflowArtifactPoincareShowBtn.disabled =
+        poincareComputing || poincareLiftInProgress || !hasPoincare || poincareVisible;
+    }
+    if (workflowArtifactPoincareHideBtn) {
+      workflowArtifactPoincareHideBtn.disabled = poincareComputing || poincareLiftInProgress || !poincareVisible;
+    }
+    if (workflowArtifactPoincareRefreshBtn) {
+      workflowArtifactPoincareRefreshBtn.disabled = poincareComputing || poincareLiftInProgress || !hasPoincare;
+    }
+    if (workflowArtifactPoincareClearBtn) {
+      workflowArtifactPoincareClearBtn.disabled = poincareComputing || poincareLiftInProgress || !hasPoincare;
+    }
   }
 
   function syncCr3bpFrameVisibility() {
@@ -878,6 +947,8 @@ export async function initApp() {
     cr3bpSystems: CR3BP_SYSTEMS,
     presets,
     simulateRequest: runSimulation,
+    cr3bpInitialConditionRequest: (payload) =>
+      fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
     onRunComplete: async ({ context }) => {
       if (workflowController) {
         workflowController.openDrawer();
@@ -1141,6 +1212,9 @@ export async function initApp() {
   setupPanelToggle();
   setupSidebarTabs();
   setupWorkflowArtifactTabs();
+  plotController.bindWorkflowPointClick((point) => {
+    void onWorkflowMapPointClick(point);
+  });
   setupGlobalHotkeys();
 
   try {

@@ -171,6 +171,7 @@ class ValidateResponse(BaseModel):
 
 
 class Cr3bpInitialConditionRequest(BaseModel):
+    session_id: str | None = None
     system: str = "earth_moon"
     family: Literal["halo", "lyapunov", "vertical", "lissajous"] = "halo"
     libration_point: Literal[1, 2] = 1
@@ -201,6 +202,7 @@ class Cr3bpLibrationPoint(BaseModel):
 
 
 class Cr3bpLibrationPointsRequest(BaseModel):
+    session_id: str | None = None
     system: str = "earth_moon"
 
 
@@ -225,6 +227,7 @@ class Cr3bpCoefficientTerm(BaseModel):
 
 
 class Cr3bpOrbitFamilyRequest(BaseModel):
+    session_id: str | None = None
     system: str = "earth_moon"
     family: Literal["halo", "lyapunov", "vertical"] = "halo"
     libration_point: Literal[1, 2] = 1
@@ -251,6 +254,7 @@ class Cr3bpOrbitFamilyResponse(BaseModel):
 
 
 class Cr3bpManifoldRequest(BaseModel):
+    session_id: str | None = None
     system: str = "earth_moon"
     family: Literal["halo", "lyapunov", "vertical"] = "halo"
     libration_point: Literal[1, 2] = 1
@@ -281,6 +285,7 @@ class Cr3bpManifoldResponse(BaseModel):
 
 
 class Cr3bpCenterManifoldRequest(BaseModel):
+    session_id: str | None = None
     system: str = "earth_moon"
     libration_point: Literal[1, 2] = 1
     degree: int = 6
@@ -300,6 +305,7 @@ class Cr3bpCenterManifoldResponse(BaseModel):
 
 
 class Cr3bpCenterManifoldMapRequest(BaseModel):
+    session_id: str | None = None
     system: str = "earth_moon"
     libration_point: Literal[1, 2] = 1
     degree: int = 6
@@ -320,4 +326,25 @@ class Cr3bpCenterManifoldMapResponse(BaseModel):
     valid_axes: list[str] = Field(default_factory=list)
     points: list[list[float]]
     coefficients: list[Cr3bpCoefficientTerm] = Field(default_factory=list)
+    logs: list[str] = Field(default_factory=list)
+
+
+class Cr3bpCenterManifoldMapLiftPointRequest(BaseModel):
+    session_id: str | None = None
+    system: str = "earth_moon"
+    libration_point: Literal[1, 2] = 1
+    degree: int = 6
+    energy: float = 0.7
+    section_coord: str = "q3"
+    point: list[float]
+
+
+class Cr3bpCenterManifoldMapLiftPointResponse(BaseModel):
+    system: str
+    libration_point: int
+    degree: int
+    energy: float
+    section_coord: str
+    point: list[float]
+    seed_state: list[float]
     logs: list[str] = Field(default_factory=list)

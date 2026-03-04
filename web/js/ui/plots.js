@@ -308,6 +308,8 @@ export function createPlotController(config) {
   let latestCurrentTime = null;
   let lastBackdropUpdateMs = 0;
   let latestWorkflowPlot = null;
+  let workflowPointClickHandler = null;
+  let workflowPointClickListener = null;
 
   if (!hasPerturbationsPanel) {
     root.querySelectorAll('.secondary-panel .tabs button[data-tab="perturbations"]').forEach((btn) => {
@@ -861,6 +863,7 @@ export function createPlotController(config) {
       },
       plotConfig,
     );
+    attachWorkflowPointClickListener();
     if (workflowPanelMetaEl) {
       const rows = Array.isArray(payload?.coefficients) ? payload.coefficients : [];
       if (rows.length === 0) {
@@ -888,6 +891,29 @@ export function createPlotController(config) {
     if (btn) btn.click();
   }
 
+  function attachWorkflowPointClickListener() {
+    if (!workflowPanelPlotEl) return;
+    if (typeof workflowPanelPlotEl.on !== "function") return;
+    if (workflowPointClickListener && typeof workflowPanelPlotEl.removeListener === "function") {
+      workflowPanelPlotEl.removeListener("plotly_click", workflowPointClickListener);
+      workflowPointClickListener = null;
+    }
+    if (!workflowPointClickHandler) return;
+    workflowPointClickListener = (eventData) => {
+      const point = eventData?.points?.[0];
+      const x = Number(point?.x);
+      const y = Number(point?.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      workflowPointClickHandler({ x, y, eventData });
+    };
+    workflowPanelPlotEl.on("plotly_click", workflowPointClickListener);
+  }
+
+  function bindWorkflowPointClick(handler) {
+    workflowPointClickHandler = typeof handler === "function" ? handler : null;
+    attachWorkflowPointClickListener();
+  }
+
   return {
     renderResults,
     renderPhasePlot,
@@ -897,6 +923,7 @@ export function createPlotController(config) {
     bindPhaseAxisHandlers,
     renderWorkflowPanel,
     activateWorkflowTab,
+    bindWorkflowPointClick,
   };
 }
 

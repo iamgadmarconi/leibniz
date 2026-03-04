@@ -96,7 +96,11 @@ export function fetchReframe(frameType, referenceBody) {
 }
 
 export function fetchCr3bpLibrationPoints(system) {
-  return postJson("/cr3bp/libration-points", { system });
+  return postJson("/cr3bp/libration-points", typeof system === "string" ? { system } : system);
+}
+
+export function fetchCr3bpInitialCondition(body) {
+  return postJson("/cr3bp/initial-conditions", body);
 }
 
 export function fetchCr3bpOrbitFamily(body) {
@@ -113,4 +117,8 @@ export function fetchCr3bpCenterManifold(body) {
 
 export function fetchCr3bpCenterManifoldMap(body) {
   return postJson("/cr3bp/center-manifold-map", body);
+}
+
+export function fetchCr3bpCenterManifoldMapLiftPoint(body) {
+  return postJson("/cr3bp/center-manifold-map/lift-point", body);
 }
