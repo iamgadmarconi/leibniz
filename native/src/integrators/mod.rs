@@ -13,6 +13,8 @@ pub struct IntegrationResult {
     pub times: Vec<f64>,
     pub states: Vec<Vec<f64>>,
     pub derivatives: Vec<Vec<f64>>,
+    pub internal_times: Vec<f64>,
+    pub internal_states: Vec<Vec<f64>>,
     pub accepted_steps: usize,
     pub rejected_steps: usize,
     pub event_hit: bool,

@@ -1,4 +1,5 @@
 use super::DynamicsModel;
+use super::perturbations::AccelTermSample;
 
 /// Keplerian two-body dynamics.
 ///
@@ -39,5 +40,29 @@ impl DynamicsModel for TwoBody {
         dy[3] = neg_mu_r3 * x;
         dy[4] = neg_mu_r3 * y_pos;
         dy[5] = neg_mu_r3 * z;
+    }
+
+    fn declare_accel_terms(&self, out: &mut Vec<String>) {
+        out.push("base.two_body_gravity".to_string());
+    }
+
+    fn accel_terms(&self, _t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
+        if y.len() < 6 {
+            return;
+        }
+        let x = y[0];
+        let y_pos = y[1];
+        let z = y[2];
+        let r2 = x * x + y_pos * y_pos + z * z;
+        if r2 <= 0.0 {
+            out.push(AccelTermSample::new("base.two_body_gravity", [0.0, 0.0, 0.0]));
+            return;
+        }
+        let r = r2.sqrt();
+        let factor = -self.mu / (r * r2);
+        out.push(AccelTermSample::new(
+            "base.two_body_gravity",
+            [factor * x, factor * y_pos, factor * z],
+        ));
     }
 }

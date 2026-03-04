@@ -1,4 +1,5 @@
 use super::DynamicsModel;
+use super::perturbations::AccelTermSample;
 
 /// Point-mass N-body dynamics with pre-sampled body ephemeris.
 ///
@@ -97,6 +98,38 @@ impl DynamicsModel for NBody {
             dy[3] += factor * dx;
             dy[4] += factor * dy_b;
             dy[5] += factor * dz;
+        }
+    }
+
+    fn declare_accel_terms(&self, out: &mut Vec<String>) {
+        for b in 0..self.n_bodies {
+            out.push(format!("base.nbody.body_{b}"));
+        }
+    }
+
+    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
+        if y.len() < 6 {
+            return;
+        }
+        for b in 0..self.n_bodies {
+            let pos = self.body_position(b, t);
+            let dx = y[0] - pos[0];
+            let dy_b = y[1] - pos[1];
+            let dz = y[2] - pos[2];
+            let r2 = dx * dx + dy_b * dy_b + dz * dz;
+            if r2 <= 0.0 {
+                out.push(AccelTermSample::new(
+                    format!("base.nbody.body_{b}"),
+                    [0.0, 0.0, 0.0],
+                ));
+                continue;
+            }
+            let r = r2.sqrt();
+            let factor = -self.mus[b] / (r * r2);
+            out.push(AccelTermSample::new(
+                format!("base.nbody.body_{b}"),
+                [factor * dx, factor * dy_b, factor * dz],
+            ));
         }
     }
 }

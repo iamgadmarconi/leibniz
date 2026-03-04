@@ -125,6 +125,10 @@ impl DragWithAtmosphereModel {
 }
 
 impl Perturbation for DragWithAtmosphereModel {
+    fn term_id(&self) -> &'static str {
+        "drag"
+    }
+
     fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]) {
         let (rx, ry, rz, vx, vy, vz) = if let Some(ref prov) = self.cb_provider {
             let cb = prov.position_at(t);

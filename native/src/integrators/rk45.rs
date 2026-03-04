@@ -182,6 +182,8 @@ pub fn integrate_rk45(
                     times: ts,
                     states: ys,
                     derivatives: dys,
+                    internal_times: vec![t],
+                    internal_states: vec![y.clone()],
                     accepted_steps: accepted,
                     rejected_steps: rejected,
                     event_hit,
@@ -251,6 +253,8 @@ pub fn integrate_rk45(
                         ys.push(y_hit);
                         dys.push(f_hit);
                         return Ok(IntegrationResult {
+                            internal_times: ts.clone(),
+                            internal_states: ys.clone(),
                             times: ts,
                             states: ys,
                             derivatives: dys,
@@ -284,6 +288,8 @@ pub fn integrate_rk45(
         }
 
         return Ok(IntegrationResult {
+            internal_times: ts.clone(),
+            internal_states: ys.clone(),
             times: ts,
             states: ys,
             derivatives: dys,
@@ -407,6 +413,8 @@ pub fn integrate_rk45(
         times: t_eval.to_vec(),
         states: y_out,
         derivatives: derivs_out,
+        internal_times: ts,
+        internal_states: ys,
         accepted_steps: accepted,
         rejected_steps: rejected,
         event_hit: false,

@@ -202,6 +202,10 @@ impl SolarRadiationPressure {
 }
 
 impl Perturbation for SolarRadiationPressure {
+    fn term_id(&self) -> &'static str {
+        "srp"
+    }
+
     fn acceleration(&self, t: f64, r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
         let sun = self.sun_provider.position_at(t);
 
