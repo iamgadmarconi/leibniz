@@ -11,6 +11,8 @@ from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_ke
 from leibniz.dynamics import (
     generate_cr3bp_initial_condition,
     generate_cr3bp_libration_points,
+    generate_cr3bp_center_manifold,
+    generate_cr3bp_center_manifold_map,
     generate_cr3bp_manifold,
     generate_cr3bp_orbit_family,
     is_cr3bp_builtin,
@@ -26,6 +28,10 @@ from .schemas import (
     Cr3bpInitialConditionResponse,
     Cr3bpLibrationPointsRequest,
     Cr3bpLibrationPointsResponse,
+    Cr3bpCenterManifoldRequest,
+    Cr3bpCenterManifoldResponse,
+    Cr3bpCenterManifoldMapRequest,
+    Cr3bpCenterManifoldMapResponse,
     Cr3bpManifoldRequest,
     Cr3bpManifoldResponse,
     Cr3bpOrbitFamilyRequest,
@@ -173,6 +179,30 @@ def cr3bp_orbit_family(req: Cr3bpOrbitFamilyRequest):
 def cr3bp_manifold(req: Cr3bpManifoldRequest):
     try:
         return generate_cr3bp_manifold(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post("/api/cr3bp/center-manifold", response_model=Cr3bpCenterManifoldResponse)
+def cr3bp_center_manifold(req: Cr3bpCenterManifoldRequest):
+    try:
+        return generate_cr3bp_center_manifold(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post("/api/cr3bp/center-manifold-map", response_model=Cr3bpCenterManifoldMapResponse)
+def cr3bp_center_manifold_map(req: Cr3bpCenterManifoldMapRequest):
+    try:
+        return generate_cr3bp_center_manifold_map(req)
     except ImportError as exc:
         raise HTTPException(503, detail=str(exc)) from exc
     except ValueError as exc:

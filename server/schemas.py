@@ -270,3 +270,41 @@ class Cr3bpManifoldResponse(BaseModel):
     direction: str
     success_rate: float
     trajectories: list[Cr3bpTrajectoryOverlay]
+
+
+class Cr3bpCenterManifoldRequest(BaseModel):
+    system: str = "earth_moon"
+    libration_point: Literal[1, 2] = 1
+    degree: int = 6
+    energy: float = 0.7
+    section_coord: str = "q3"
+
+
+class Cr3bpCenterManifoldResponse(BaseModel):
+    system: str
+    libration_point: int
+    degree: int
+    energy: float
+    section_coord: str
+    seed_state: list[float]
+
+
+class Cr3bpCenterManifoldMapRequest(BaseModel):
+    system: str = "earth_moon"
+    libration_point: Literal[1, 2] = 1
+    degree: int = 6
+    energy: float = 0.7
+    section_coord: str = "q3"
+    axis_x: str = "p2"
+    axis_y: str = "q3"
+
+
+class Cr3bpCenterManifoldMapResponse(BaseModel):
+    system: str
+    libration_point: int
+    degree: int
+    energy: float
+    section_coord: str
+    axis_x: str
+    axis_y: str
+    points: list[list[float]]
