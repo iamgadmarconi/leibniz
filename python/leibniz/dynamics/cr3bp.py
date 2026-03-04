@@ -110,16 +110,17 @@ def _finite_positive(value: Any, name: str) -> float:
     return v
 
 
-def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
+def _create_cr3bp_orbit(req: Any, *, allow_lissajous: bool = True) -> tuple[dict[str, str | float], Any]:
     system_id = str(_field(req, "system", "earth_moon")).lower()
     info = _cr3bp_system_info(system_id)
-    mu = float(info["mu"])
-
     family = str(_field(req, "family", "halo")).lower()
     libration_point = int(_field(req, "libration_point", 1))
     if libration_point not in (1, 2):
         raise ValueError("libration_point must be 1 or 2")
+    if not allow_lissajous and family == "lissajous":
+        raise ValueError("orbit-family continuation is currently supported for halo, lyapunov, and vertical")
 
+    mu = float(info["mu"])
     hiten_system = _require_hiten_system()
     system = hiten_system.from_mu(mu)
     point = system.get_libration_point(libration_point)
@@ -150,6 +151,23 @@ def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
         raise ValueError(
             "unsupported family; expected one of: halo, lyapunov, vertical, lissajous"
         )
+    return info, orbit
+
+
+def _serialize_traj_states_km(traj: Any, distance_scale_km: float) -> list[list[float]]:
+    states = np.asarray(getattr(traj, "states", []), dtype=np.float64)
+    if states.ndim != 2 or states.shape[1] < 3:
+        return []
+    states_km = states[:, :3] * float(distance_scale_km)
+    return states_km.tolist()
+
+
+def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
+    system_id = str(_field(req, "system", "earth_moon")).lower()
+    info, orbit = _create_cr3bp_orbit(req, allow_lissajous=True)
+    mu = float(info["mu"])
+    family = str(_field(req, "family", "halo")).lower()
+    libration_point = int(_field(req, "libration_point", 1))
 
     try:
         orbit.correct()
@@ -184,6 +202,121 @@ def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
         "initial_state": initial_state.tolist(),
         "period_nd": period_nd,
         "jacobi": jacobi,
+    }
+
+
+def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
+    system_id = str(_field(req, "system", "earth_moon")).lower()
+    info, seed = _create_cr3bp_orbit(req, allow_lissajous=False)
+    distance_scale_km = float(info["distance_scale_km"])
+    family = str(_field(req, "family", "halo")).lower()
+    libration_point = int(_field(req, "libration_point", 1))
+
+    seed.correct()
+    seed.propagate(steps=int(_field(req, "propagation_steps", 1000)))
+
+    if family in ("halo", "vertical"):
+        seed_param = float(seed.initial_state[2])
+    elif family == "lyapunov":
+        seed_param = float(seed.initial_state[0])
+    else:
+        raise ValueError("orbit-family continuation is currently supported for halo, lyapunov, and vertical")
+
+    target_value = float(_field(req, "target_parameter", seed_param + 0.1))
+    step_value = _finite_positive(_field(req, "step_size", 0.01), "step_size")
+    max_members = int(_field(req, "max_members", 30))
+    if max_members <= 1:
+        raise ValueError("max_members must be > 1")
+
+    try:
+        from hiten.algorithms.continuation.options import OrbitContinuationOptions  # type: ignore
+        from hiten.system.family import OrbitFamily  # type: ignore
+    except Exception as exc:
+        raise ImportError("Failed to import hiten continuation modules for orbit-family generation.") from exc
+
+    options = OrbitContinuationOptions(
+        target=([seed_param], [target_value]),
+        step=(step_value,),
+        max_members=max_members,
+    )
+    continuation = seed.generate(options)
+    family_obj = OrbitFamily.from_result(continuation)
+    family_obj.propagate(steps=int(_field(req, "propagation_steps", 1000)))
+
+    trajectories: list[dict[str, Any]] = []
+    for idx, orb in enumerate(family_obj.orbits):
+        traj = getattr(orb, "trajectory", None)
+        if traj is None:
+            continue
+        states_rot_km = _serialize_traj_states_km(traj, distance_scale_km)
+        if not states_rot_km:
+            continue
+        trajectories.append(
+            {
+                "id": f"F{idx + 1}",
+                "states_rot_km": states_rot_km,
+                "period_nd": float(orb.period) if getattr(orb, "period", None) else None,
+                "jacobi": float(orb.jacobi) if getattr(orb, "jacobi", None) else None,
+            }
+        )
+
+    return {
+        "system": system_id,
+        "family": family,
+        "libration_point": libration_point,
+        "accepted_count": int(getattr(continuation, "accepted_count", len(trajectories))),
+        "rejected_count": int(getattr(continuation, "rejected_count", 0)),
+        "success_rate": float(getattr(continuation, "success_rate", 0.0)),
+        "iterations": int(getattr(continuation, "iterations", 0)),
+        "trajectories": trajectories,
+    }
+
+
+def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
+    system_id = str(_field(req, "system", "earth_moon")).lower()
+    info, orbit = _create_cr3bp_orbit(req, allow_lissajous=False)
+    distance_scale_km = float(info["distance_scale_km"])
+    family = str(_field(req, "family", "halo")).lower()
+    libration_point = int(_field(req, "libration_point", 1))
+
+    orbit.correct()
+    orbit.propagate(steps=int(_field(req, "propagation_steps", 1000)))
+
+    stable = bool(_field(req, "stable", True))
+    direction = str(_field(req, "direction", "positive")).lower()
+    if direction not in ("positive", "negative"):
+        raise ValueError("direction must be 'positive' or 'negative'")
+    manifold = orbit.manifold(stable=stable, direction=direction)
+    result = manifold.compute(
+        step=float(_field(req, "step", 0.02)),
+        integration_fraction=float(_field(req, "integration_fraction", 0.75)),
+        NN=int(_field(req, "eigenvector_index", 1)),
+        displacement=float(_field(req, "displacement", 1e-6)),
+        dt=float(_field(req, "dt", 1e-3)),
+        method=str(_field(req, "method", "adaptive")),
+        order=int(_field(req, "order", 8)),
+    )
+
+    trajectories: list[dict[str, Any]] = []
+    for idx, traj in enumerate(getattr(manifold, "trajectories", [])):
+        states_rot_km = _serialize_traj_states_km(traj, distance_scale_km)
+        if not states_rot_km:
+            continue
+        trajectories.append(
+            {
+                "id": f"M{idx + 1}",
+                "states_rot_km": states_rot_km,
+            }
+        )
+
+    return {
+        "system": system_id,
+        "family": family,
+        "libration_point": libration_point,
+        "stable": stable,
+        "direction": direction,
+        "success_rate": float(getattr(result, "success_rate", 0.0)),
+        "trajectories": trajectories,
     }
 
 

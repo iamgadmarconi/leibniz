@@ -210,3 +210,63 @@ class Cr3bpLibrationPointsResponse(BaseModel):
     secondary: str
     mu: float
     points: list[Cr3bpLibrationPoint]
+
+
+class Cr3bpTrajectoryOverlay(BaseModel):
+    id: str
+    states_rot_km: list[list[float]]
+    period_nd: float | None = None
+    jacobi: float | None = None
+
+
+class Cr3bpOrbitFamilyRequest(BaseModel):
+    system: str = "earth_moon"
+    family: Literal["halo", "lyapunov", "vertical"] = "halo"
+    libration_point: Literal[1, 2] = 1
+    amplitude_x: float | None = None
+    amplitude_z: float | None = None
+    zenith: Literal["northern", "southern"] = "northern"
+    target_parameter: float | None = None
+    step_size: float = 0.01
+    max_members: int = 30
+    propagation_steps: int = 1000
+
+
+class Cr3bpOrbitFamilyResponse(BaseModel):
+    system: str
+    family: str
+    libration_point: int
+    accepted_count: int
+    rejected_count: int
+    success_rate: float
+    iterations: int
+    trajectories: list[Cr3bpTrajectoryOverlay]
+
+
+class Cr3bpManifoldRequest(BaseModel):
+    system: str = "earth_moon"
+    family: Literal["halo", "lyapunov", "vertical"] = "halo"
+    libration_point: Literal[1, 2] = 1
+    amplitude_x: float | None = None
+    amplitude_z: float | None = None
+    zenith: Literal["northern", "southern"] = "northern"
+    stable: bool = True
+    direction: Literal["positive", "negative"] = "positive"
+    step: float = 0.02
+    integration_fraction: float = 0.75
+    eigenvector_index: int = 1
+    displacement: float = 1e-6
+    dt: float = 1e-3
+    method: Literal["fixed", "adaptive", "symplectic"] = "adaptive"
+    order: int = 8
+    propagation_steps: int = 1000
+
+
+class Cr3bpManifoldResponse(BaseModel):
+    system: str
+    family: str
+    libration_point: int
+    stable: bool
+    direction: str
+    success_rate: float
+    trajectories: list[Cr3bpTrajectoryOverlay]
