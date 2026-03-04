@@ -233,9 +233,16 @@ async function init() {
 
   const runBtn = getRequiredElement("runBtn");
   runBtn.onclick = () => {
+    const modelSelectEl = getRequiredElement("modelSelect");
+    const frameSelectEl = getRequiredElement("frameSelect");
     void simulationController.runSim({
       simulateRequest: (payload) => runSimulation(payload),
-    }).then(() => frameController.handleFrameSelectChange());
+    }).then(() => {
+      if (modelSelectEl.value === "cr3bp" && frameSelectEl.value !== "cr3bp_rotating") {
+        frameSelectEl.value = "cr3bp_rotating";
+      }
+      return frameController.handleFrameSelectChange();
+    });
   };
 
   try {

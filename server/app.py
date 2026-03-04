@@ -91,7 +91,9 @@ def simulate(req: SimulationRequest):
             elif req.epoch:
                 epoch_et = epoch_to_et(req.epoch)
         sample_times_et = (
-            [epoch_et + t for t in sim.times] if epoch_et is not None else None
+            [epoch_et + t for t in sim.times]
+            if epoch_et is not None
+            else list(sim.times)
         )
         terminator = compute_ground_track_terminator(
             sim.body_ephemeris,

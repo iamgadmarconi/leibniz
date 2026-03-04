@@ -249,37 +249,44 @@ def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
     system = HitenSystem.from_mu(mu)
     point = system.get_libration_point(libration_point)
 
-    orbit_kwargs: dict[str, Any] = {}
     if family == "halo":
-        orbit_kwargs["amplitude_z"] = _finite_positive(
-            _field(req, "amplitude_z", None), "amplitude_z"
-        )
-        orbit_kwargs["zenith"] = str(_field(req, "zenith", "northern")).lower()
+        amplitude_z = _finite_positive(_field(req, "amplitude_z", None), "amplitude_z")
+        zenith = str(_field(req, "zenith", "northern")).lower()
+        orbit = point.create_orbit("halo", amplitude_z=amplitude_z, zenith=zenith)
     elif family == "lyapunov":
-        orbit_kwargs["amplitude_x"] = _finite_positive(
-            _field(req, "amplitude_x", None), "amplitude_x"
-        )
+        amplitude_x = _finite_positive(_field(req, "amplitude_x", None), "amplitude_x")
+        orbit = point.create_orbit("lyapunov", amplitude_x=amplitude_x)
     elif family == "vertical":
-        orbit_kwargs["amplitude_z"] = _finite_positive(
-            _field(req, "amplitude_z", None), "amplitude_z"
-        )
+        amplitude_z = _finite_positive(_field(req, "amplitude_z", None), "amplitude_z")
+        orbit = point.create_orbit("vertical", amplitude_z=amplitude_z)
     elif family == "lissajous":
-        orbit_kwargs["amplitude_y"] = _finite_positive(
-            _field(req, "amplitude_y", None), "amplitude_y"
+        amplitude_y = _finite_positive(_field(req, "amplitude_y", None), "amplitude_y")
+        amplitude_z = _finite_positive(_field(req, "amplitude_z", None), "amplitude_z")
+        phi = float(_field(req, "phi", 0.0))
+        psi = float(_field(req, "psi", 0.0))
+        orbit = point.create_orbit(
+            "lissajous",
+            amplitude_y=amplitude_y,
+            amplitude_z=amplitude_z,
+            phi=phi,
+            psi=psi,
         )
-        orbit_kwargs["amplitude_z"] = _finite_positive(
-            _field(req, "amplitude_z", None), "amplitude_z"
-        )
-        orbit_kwargs["phi"] = float(_field(req, "phi", 0.0))
-        orbit_kwargs["psi"] = float(_field(req, "psi", 0.0))
     else:
         raise ValueError(
             "unsupported family; expected one of: halo, lyapunov, vertical, lissajous"
         )
 
-    orbit = point.create_orbit(family, **orbit_kwargs)
-    # Always correct before handing the seed to Leibniz propagation.
-    orbit.correct()
+    # Always correct when supported before handing the seed to Leibniz propagation.
+    try:
+        orbit.correct()
+    except NotImplementedError as exc:
+        if family != "lissajous":
+            raise ValueError(
+                f"Hiten does not support differential correction for '{family}' orbits in this version."
+            ) from exc
+        # Lissajous may be unsupported by correction in some hiten versions.
+        # In this case, return the analytical (uncorrected) seed state.
+        pass
 
     initial_state = np.asarray(orbit.initial_state, dtype=np.float64).reshape(-1)
     if initial_state.size != 6:

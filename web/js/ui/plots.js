@@ -48,6 +48,7 @@ function getGroundTrackFrameMode(frameType) {
   const normalized = normalizeFrameType(frameType);
   if (normalized === "body_fixed_rotating") return "body_fixed";
   if (normalized === "body_orbital_rotating") return "orbital_rotating";
+  if (normalized === "cr3bp_rotating") return "orbital_rotating";
   return "inertial";
 }
 

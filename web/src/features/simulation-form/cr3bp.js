@@ -16,6 +16,13 @@ export function syncCr3bpIcControls(ctx) {
   const familyEl = ctx.elements.optional.cr3bpFamily;
   if (!familyEl) return;
   const family = familyEl.value;
+  const setLabelAndPlaceholder = (inputEl, labelText, placeholderText = "") => {
+    if (!inputEl) return;
+    const wrapper = inputEl.parentElement;
+    const label = wrapper ? wrapper.querySelector("label") : null;
+    if (label) label.textContent = labelText;
+    inputEl.placeholder = placeholderText;
+  };
 
   if (ctx.elements.optional.cr3bpZenithWrap) {
     ctx.elements.optional.cr3bpZenithWrap.style.display = family === "halo" ? "" : "none";
@@ -33,6 +40,47 @@ export function syncCr3bpIcControls(ctx) {
   }
   if (ctx.elements.optional.cr3bpPhaseRow) {
     ctx.elements.optional.cr3bpPhaseRow.style.display = family === "lissajous" ? "flex" : "none";
+  }
+
+  if (family === "halo") {
+    setLabelAndPlaceholder(
+      ctx.elements.optional.cr3bpAmplitudeZ,
+      "Amplitude Z (hiten: amplitude_z)",
+      "0.2",
+    );
+  } else if (family === "vertical") {
+    setLabelAndPlaceholder(
+      ctx.elements.optional.cr3bpAmplitudeZ,
+      "Amplitude Z (hiten: amplitude_z / amplitude)",
+      "0.05",
+    );
+  } else if (family === "lissajous") {
+    setLabelAndPlaceholder(
+      ctx.elements.optional.cr3bpAmplitudeY,
+      "Amplitude Y (hiten: amplitude_y / amplitude)",
+      "0.02",
+    );
+    setLabelAndPlaceholder(
+      ctx.elements.optional.cr3bpAmplitudeZ,
+      "Amplitude Z (hiten: amplitude_z)",
+      "0.02",
+    );
+    setLabelAndPlaceholder(
+      ctx.elements.optional.cr3bpPhi,
+      "phi (rad, optional)",
+      "0.0",
+    );
+    setLabelAndPlaceholder(
+      ctx.elements.optional.cr3bpPsi,
+      "psi (rad, optional)",
+      "0.0",
+    );
+  } else if (family === "lyapunov") {
+    setLabelAndPlaceholder(
+      ctx.elements.optional.cr3bpAmplitudeX,
+      "Amplitude X (hiten: amplitude_x)",
+      "0.01",
+    );
   }
 }
 

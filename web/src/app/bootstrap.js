@@ -199,7 +199,11 @@ export async function initApp() {
     cr3bpSystems: CR3BP_SYSTEMS,
     presets,
     simulateRequest: runSimulation,
-    onRunComplete: async () => {
+    onRunComplete: async ({ context }) => {
+      const isCr3bpRun = context?.selectedModel?.id === "cr3bp";
+      if (isCr3bpRun && frameSelectEl.value !== "cr3bp_rotating") {
+        frameSelectEl.value = "cr3bp_rotating";
+      }
       if (frameController) {
         await frameController.handleFrameSelectChange();
       }

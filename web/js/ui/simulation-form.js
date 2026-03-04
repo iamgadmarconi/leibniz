@@ -257,6 +257,13 @@ export function createSimulationFormController(config) {
   function syncCr3bpIcControls() {
     if (!cr3bpFamilyEl) return;
     const family = cr3bpFamilyEl.value;
+    const setLabelAndPlaceholder = (inputEl, labelText, placeholderText = "") => {
+      if (!inputEl) return;
+      const wrapper = inputEl.parentElement;
+      const label = wrapper ? wrapper.querySelector("label") : null;
+      if (label) label.textContent = labelText;
+      inputEl.placeholder = placeholderText;
+    };
     if (cr3bpZenithWrapEl) {
       cr3bpZenithWrapEl.style.display = family === "halo" ? "" : "none";
     }
@@ -273,6 +280,26 @@ export function createSimulationFormController(config) {
     }
     if (cr3bpPhaseRowEl) {
       cr3bpPhaseRowEl.style.display = family === "lissajous" ? "flex" : "none";
+    }
+    if (family === "halo") {
+      setLabelAndPlaceholder(cr3bpAmplitudeZEl, "Amplitude Z (hiten: amplitude_z)", "0.2");
+    } else if (family === "vertical") {
+      setLabelAndPlaceholder(
+        cr3bpAmplitudeZEl,
+        "Amplitude Z (hiten: amplitude_z / amplitude)",
+        "0.05",
+      );
+    } else if (family === "lissajous") {
+      setLabelAndPlaceholder(
+        cr3bpAmplitudeYEl,
+        "Amplitude Y (hiten: amplitude_y / amplitude)",
+        "0.02",
+      );
+      setLabelAndPlaceholder(cr3bpAmplitudeZEl, "Amplitude Z (hiten: amplitude_z)", "0.02");
+      setLabelAndPlaceholder(cr3bpPhiEl, "phi (rad, optional)", "0.0");
+      setLabelAndPlaceholder(cr3bpPsiEl, "psi (rad, optional)", "0.0");
+    } else if (family === "lyapunov") {
+      setLabelAndPlaceholder(cr3bpAmplitudeXEl, "Amplitude X (hiten: amplitude_x)", "0.01");
     }
   }
 

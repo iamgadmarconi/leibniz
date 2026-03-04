@@ -25,6 +25,12 @@ const FRAME_DEFINITIONS = {
     description: "Body-centered fixed rotating frame (surface-locked).",
     groundTrackMode: "body_fixed",
   },
+  cr3bp_rotating: {
+    apiKey: "cr3bp_rotating",
+    requiresReferenceBody: false,
+    description: "CR3BP synodic rotating frame (Hiten-port transform).",
+    groundTrackMode: "orbital_rotating",
+  },
 };
 
 const FRAME_ALIASES = {

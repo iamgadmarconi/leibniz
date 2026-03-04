@@ -150,6 +150,7 @@ class ReframeRequest(BaseModel):
         "body_inertial",
         "body_orbital_rotating",
         "body_fixed_rotating",
+        "cr3bp_rotating",
         "body_rotating",  # backward-compatible alias -> body_orbital_rotating
         "cr3bp_center",
         "cr3bp_modal",
