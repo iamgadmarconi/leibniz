@@ -166,18 +166,30 @@ export async function initApp() {
   const dynTypeEl = getRequiredElement("dynType");
   const modelSelectEl = getRequiredElement("modelSelect");
   const centralBodyEl = getRequiredElement("centralBody");
+  const cr3bpGenerateBtnEl = document.getElementById("cr3bpGenerateBtn");
   const showLibrationBtn = document.getElementById("cr3bpShowLibrationBtn");
   const clearLibrationBtn = document.getElementById("cr3bpClearLibrationBtn");
   const librationStatusEl = document.getElementById("cr3bpLibrationStatus");
+  const cr3bpIcStatusEl = document.getElementById("cr3bpIcStatus");
   const workflowCr3bpSectionEl = document.getElementById("workflowCr3bpSection");
-  const workflowCr3bpLibrationSectionEl = document.getElementById("workflowCr3bpLibrationSection");
+  const workflowArtifactIcInputsHostEl = document.getElementById("workflowArtifactIcInputsHost");
   const workflowEmptyStateEl = document.getElementById("workflowEmptyState");
   const cr3bpIcSectionEl = document.getElementById("cr3bpIcSection");
+  const workflowArtifactIcStateEl = document.getElementById("workflowArtifactIcState");
+  const workflowArtifactLibrationStateEl = document.getElementById("workflowArtifactLibrationState");
+  const workflowArtifactIcGenerateBtn = document.getElementById("workflowArtifactIcGenerateBtn");
+  const workflowArtifactIcRefreshBtn = document.getElementById("workflowArtifactIcRefreshBtn");
+  const workflowArtifactIcClearBtn = document.getElementById("workflowArtifactIcClearBtn");
+  const workflowArtifactLibrationShowBtn = document.getElementById("workflowArtifactLibrationShowBtn");
+  const workflowArtifactLibrationHideBtn = document.getElementById("workflowArtifactLibrationHideBtn");
+  const workflowArtifactLibrationRefreshBtn = document.getElementById("workflowArtifactLibrationRefreshBtn");
+  const workflowArtifactLibrationClearBtn = document.getElementById("workflowArtifactLibrationClearBtn");
   let currentFrameType = frameSelectEl.value || "body_inertial";
   let currentReferenceBody = frameBodyEl.value || "earth";
   let frameController = null;
   let workflowController = null;
   let librationVisible = false;
+  let icGenerated = false;
 
   function setLibrationStatus(text, isError = false) {
     if (!librationStatusEl) return;
@@ -189,6 +201,7 @@ export async function initApp() {
     clearLibrationPoints();
     librationVisible = false;
     setLibrationStatus("");
+    updateArtifactStates();
   }
 
   async function showLibrationOverlay() {
@@ -212,6 +225,34 @@ export async function initApp() {
     setLibrationPoints(points);
     librationVisible = true;
     setLibrationStatus("L1-L5 displayed in CR3BP rotating frame.");
+    updateArtifactStates();
+  }
+
+  function setIcStatus(text, isError = false) {
+    if (!cr3bpIcStatusEl) return;
+    cr3bpIcStatusEl.textContent = text || "";
+    cr3bpIcStatusEl.style.color = isError ? "var(--danger)" : "var(--muted)";
+  }
+
+  function setArtifactState(el, text, isActive = false) {
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle("active", isActive);
+  }
+
+  function updateArtifactStates() {
+    setArtifactState(workflowArtifactIcStateEl, icGenerated ? "Generated" : "Not generated", icGenerated);
+    setArtifactState(
+      workflowArtifactLibrationStateEl,
+      librationVisible ? "Visible" : "Hidden",
+      librationVisible,
+    );
+    if (workflowArtifactIcRefreshBtn) workflowArtifactIcRefreshBtn.disabled = !icGenerated;
+    if (workflowArtifactIcClearBtn) workflowArtifactIcClearBtn.disabled = !icGenerated;
+    if (workflowArtifactLibrationShowBtn) workflowArtifactLibrationShowBtn.disabled = librationVisible;
+    if (workflowArtifactLibrationHideBtn) workflowArtifactLibrationHideBtn.disabled = !librationVisible;
+    if (workflowArtifactLibrationRefreshBtn) workflowArtifactLibrationRefreshBtn.disabled = !librationVisible;
+    if (workflowArtifactLibrationClearBtn) workflowArtifactLibrationClearBtn.disabled = !librationVisible;
   }
 
   function syncCr3bpFrameVisibility() {
@@ -247,29 +288,22 @@ export async function initApp() {
   function syncWorkflowDrawerSections() {
     const isCr3bpWorkflow = dynTypeEl.value === "builtin" && modelSelectEl.value === "cr3bp";
     if (workflowCr3bpSectionEl) workflowCr3bpSectionEl.hidden = !isCr3bpWorkflow;
-    if (workflowCr3bpLibrationSectionEl) workflowCr3bpLibrationSectionEl.hidden = !isCr3bpWorkflow;
     if (workflowEmptyStateEl) workflowEmptyStateEl.hidden = isCr3bpWorkflow;
     if (!isCr3bpWorkflow) {
       setLibrationStatus("");
     }
+    updateArtifactStates();
   }
 
   function moveCr3bpSectionToWorkflowDrawer() {
-    if (!workflowCr3bpSectionEl || !cr3bpIcSectionEl) return;
-    if (cr3bpIcSectionEl.parentElement === workflowCr3bpSectionEl) return;
-    workflowCr3bpSectionEl.appendChild(cr3bpIcSectionEl);
+    if (!workflowArtifactIcInputsHostEl || !cr3bpIcSectionEl) return;
+    if (cr3bpIcSectionEl.parentElement === workflowArtifactIcInputsHostEl) return;
+    workflowArtifactIcInputsHostEl.appendChild(cr3bpIcSectionEl);
     cr3bpIcSectionEl.style.marginTop = "0";
-  }
-
-  function moveLibrationControlsToWorkflowSection() {
-    if (!workflowCr3bpLibrationSectionEl || !showLibrationBtn || !clearLibrationBtn) return;
-    const buttonRow = showLibrationBtn.closest(".row");
-    if (buttonRow && buttonRow.parentElement !== workflowCr3bpLibrationSectionEl) {
-      workflowCr3bpLibrationSectionEl.appendChild(buttonRow);
-    }
-    if (librationStatusEl && librationStatusEl.parentElement !== workflowCr3bpLibrationSectionEl) {
-      workflowCr3bpLibrationSectionEl.appendChild(librationStatusEl);
-    }
+    if (cr3bpGenerateBtnEl) cr3bpGenerateBtnEl.style.display = "none";
+    const librationRow = showLibrationBtn?.closest(".row");
+    if (librationRow) librationRow.style.display = "none";
+    if (librationStatusEl) librationStatusEl.style.display = "none";
   }
   const plotController = createPlotController({
     root: document,
@@ -347,7 +381,7 @@ export async function initApp() {
       currentFrameType = frameType;
       currentReferenceBody = referenceBody;
       if (currentFrameType !== "cr3bp_rotating") {
-        clearLibrationPoints();
+        clearLibrationOverlay();
       } else if (librationVisible) {
         void showLibrationOverlay().catch(() => {});
       }
@@ -381,10 +415,13 @@ export async function initApp() {
   });
   workflowController.selectWorkflow("general");
   moveCr3bpSectionToWorkflowDrawer();
-  moveLibrationControlsToWorkflowSection();
   syncWorkflowDrawerSections();
   dynTypeEl.addEventListener("change", syncWorkflowWithModel);
   dynTypeEl.addEventListener("change", syncWorkflowDrawerSections);
+  document.addEventListener("leibniz:cr3bp-ic-generated", () => {
+    icGenerated = true;
+    updateArtifactStates();
+  });
   modelSelectEl.addEventListener("change", () => {
     syncCr3bpFrameVisibility();
     syncWorkflowWithModel();
@@ -402,6 +439,47 @@ export async function initApp() {
       clearLibrationOverlay();
     });
   }
+  if (workflowArtifactIcGenerateBtn) {
+    workflowArtifactIcGenerateBtn.addEventListener("click", () => {
+      void simulationController.generateCr3bpInitialState().catch(() => {});
+    });
+  }
+  if (workflowArtifactIcRefreshBtn) {
+    workflowArtifactIcRefreshBtn.addEventListener("click", () => {
+      void simulationController.generateCr3bpInitialState().catch(() => {});
+    });
+  }
+  if (workflowArtifactIcClearBtn) {
+    workflowArtifactIcClearBtn.addEventListener("click", () => {
+      icGenerated = false;
+      setIcStatus("");
+      updateArtifactStates();
+    });
+  }
+  if (workflowArtifactLibrationShowBtn) {
+    workflowArtifactLibrationShowBtn.addEventListener("click", () => {
+      void showLibrationOverlay().catch((error) => {
+        setLibrationStatus(error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactLibrationHideBtn) {
+    workflowArtifactLibrationHideBtn.addEventListener("click", () => {
+      clearLibrationOverlay();
+    });
+  }
+  if (workflowArtifactLibrationRefreshBtn) {
+    workflowArtifactLibrationRefreshBtn.addEventListener("click", () => {
+      void showLibrationOverlay().catch((error) => {
+        setLibrationStatus(error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactLibrationClearBtn) {
+    workflowArtifactLibrationClearBtn.addEventListener("click", () => {
+      clearLibrationOverlay();
+    });
+  }
   setupPanelToggle();
   setupSidebarTabs();
   setupGlobalHotkeys();
@@ -415,6 +493,7 @@ export async function initApp() {
     syncCr3bpFrameVisibility();
     syncWorkflowWithModel();
     syncWorkflowDrawerSections();
+    updateArtifactStates();
   } catch (error) {
     console.error("Failed to load models:", error);
   }

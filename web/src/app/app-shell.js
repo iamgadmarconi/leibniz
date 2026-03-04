@@ -93,9 +93,34 @@ export async function renderAppShell(root = document) {
             </button>
           </div>
           <div id="workflowContent" class="workflow-content">
-            <section id="workflowCr3bpSection" class="workflow-section" hidden></section>
-            <section id="workflowCr3bpLibrationSection" class="workflow-section" hidden>
-              <div class="workflow-section-title">CR3BP Libration Overlay</div>
+            <section id="workflowCr3bpSection" class="workflow-section" hidden>
+              <div class="workflow-section-title">CR3BP Artifacts</div>
+              <div id="workflowArtifactList" class="workflow-artifact-list">
+                <div class="workflow-artifact-row">
+                  <div class="workflow-artifact-meta">
+                    <div class="workflow-artifact-name">Initial Condition</div>
+                    <div id="workflowArtifactIcState" class="workflow-artifact-state">Not generated</div>
+                  </div>
+                  <div class="workflow-artifact-actions">
+                    <button id="workflowArtifactIcGenerateBtn" type="button" class="subtle-btn">Generate</button>
+                    <button id="workflowArtifactIcRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                    <button id="workflowArtifactIcClearBtn" type="button" class="subtle-btn">Clear</button>
+                  </div>
+                  <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
+                </div>
+                <div class="workflow-artifact-row">
+                  <div class="workflow-artifact-meta">
+                    <div class="workflow-artifact-name">Libration Points</div>
+                    <div id="workflowArtifactLibrationState" class="workflow-artifact-state">Hidden</div>
+                  </div>
+                  <div class="workflow-artifact-actions">
+                    <button id="workflowArtifactLibrationShowBtn" type="button" class="subtle-btn">Show</button>
+                    <button id="workflowArtifactLibrationHideBtn" type="button" class="subtle-btn">Hide</button>
+                    <button id="workflowArtifactLibrationRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                    <button id="workflowArtifactLibrationClearBtn" type="button" class="subtle-btn">Clear</button>
+                  </div>
+                </div>
+              </div>
             </section>
             <div id="workflowEmptyState" class="workflow-empty">
               No workflow actions available for the current model.

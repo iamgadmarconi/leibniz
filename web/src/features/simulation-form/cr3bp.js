@@ -211,6 +211,7 @@ export async function generateCr3bpInitialState(ctx, runOptions = {}) {
     } else {
       setCr3bpIcStatus(ctx, `Generated (${result.family.toUpperCase()} L${result.libration_point})`);
     }
+    ctx.root.dispatchEvent(new CustomEvent("leibniz:cr3bp-ic-generated", { detail: result }));
     return result;
   } catch (error) {
     setCr3bpIcStatus(ctx, error.message, true);

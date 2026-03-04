@@ -36,71 +36,6 @@ header span {
   min-height: 0;
 }
 
-.workflow-selector {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.workflow-selector button {
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 4px 10px;
-  background: var(--bg);
-  color: var(--muted);
-  font-size: 11px;
-  cursor: pointer;
-  transition: border-color 0.15s, color 0.15s, background 0.15s;
-}
-
-.workflow-selector button:hover {
-  border-color: var(--accent);
-  color: var(--text);
-}
-
-.workflow-selector button.active {
-  background: rgb(108 140 255 / 14%);
-  border-color: var(--accent);
-  color: var(--text);
-}
-
-.workflow-details {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.workflow-title {
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.workflow-description {
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.workflow-capabilities {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.workflow-capability {
-  font-size: 10px;
-  padding: 2px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  color: var(--muted);
-}
-
-.workflow-notice {
-  margin-top: 8px;
-  font-size: 11px;
-  color: var(--muted);
-}
-
 .workflow-drawer-open {
   margin-left: auto;
   border: 1px solid var(--border);
@@ -194,6 +129,62 @@ header span {
 .workflow-empty {
   font-size: 12px;
   color: var(--muted);
+}
+
+.workflow-artifact-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.workflow-artifact-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.workflow-artifact-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.workflow-artifact-name {
+  font-size: 12px;
+}
+
+.workflow-artifact-state {
+  font-size: 10px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.workflow-artifact-state.active {
+  color: var(--success);
+  border-color: rgb(76 223 139 / 45%);
+  background: rgb(76 223 139 / 10%);
+}
+
+.workflow-artifact-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.workflow-artifact-actions .subtle-btn {
+  width: auto;
+  margin-top: 0;
+  padding: 6px 10px;
+}
+
+.workflow-artifact-inputs-host {
+  margin-top: 4px;
 }
 
 .sidebar-tabs {
