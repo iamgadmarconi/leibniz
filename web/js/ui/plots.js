@@ -279,6 +279,7 @@ export function createPlotController(config) {
   const timeseriesEl = getRequiredElement(root, "timeseries");
   const phaseEl = getRequiredElement(root, "phase");
   const groundTrackEl = getRequiredElement(root, "groundtrack");
+  const workflowPanelEl = getOptionalElement(root, "workflowpanel");
   const perturbationsPlotEl = getOptionalElement(root, "perturbationsPlot");
   const pertTermSelectEl = getOptionalElement(root, "pertTermSelect");
   const pertComponentSelectEl = getOptionalElement(root, "pertComponentSelect");
@@ -304,6 +305,7 @@ export function createPlotController(config) {
   };
   let latestCurrentTime = null;
   let lastBackdropUpdateMs = 0;
+  let latestWorkflowPlot = null;
 
   if (!hasPerturbationsPanel) {
     root.querySelectorAll('.secondary-panel .tabs button[data-tab="perturbations"]').forEach((btn) => {
@@ -778,6 +780,7 @@ export function createPlotController(config) {
         if (result) {
           if (tab === "phase") renderPhasePlot(result);
           if (tab === "perturbations" && hasPerturbationsPanel) renderPerturbationPlot(result);
+          if (tab === "workflowpanel" && latestWorkflowPlot) renderWorkflowPanel(latestWorkflowPlot);
           if (tab === "groundtrack") {
             renderGroundTrack(result, {
               frameType: latestFrameType,
@@ -794,6 +797,59 @@ export function createPlotController(config) {
     });
   }
 
+  function renderWorkflowPanel(payload) {
+    if (!workflowPanelEl) return;
+    latestWorkflowPlot = payload || null;
+    const points = Array.isArray(payload?.points) ? payload.points : [];
+    const x = points.map((p) => p[0]).filter((v) => Number.isFinite(v));
+    const y = points.map((p) => p[1]).filter((v) => Number.isFinite(v));
+    const xLabel = String(payload?.xLabel || "x");
+    const yLabel = String(payload?.yLabel || "y");
+    const title = String(payload?.title || "Workflow plot");
+    const traces = x.length === y.length && x.length > 0
+      ? [
+          {
+            x,
+            y,
+            mode: "markers",
+            marker: { color: "#ff9f43", size: 4, opacity: 0.85 },
+            hovertemplate: `${xLabel}: %{x}<br>${yLabel}: %{y}<extra></extra>`,
+          },
+        ]
+      : [];
+    const annotations = traces.length > 0
+      ? []
+      : [
+          {
+            xref: "paper",
+            yref: "paper",
+            x: 0.5,
+            y: 0.5,
+            showarrow: false,
+            font: { color: "#8b8fa3", size: 12 },
+            text: "No workflow data to display.",
+          },
+        ];
+    plotly.react(
+      workflowPanelEl.id,
+      traces,
+      {
+        ...plotLayout,
+        xaxis: { ...plotLayout.xaxis, title: xLabel },
+        yaxis: { ...plotLayout.yaxis, title: yLabel },
+        title: { text: title, font: { color: "#8b8fa3", size: 12 } },
+        annotations,
+        showlegend: false,
+      },
+      plotConfig,
+    );
+  }
+
+  function activateWorkflowTab() {
+    const btn = root.querySelector('.secondary-panel .tabs button[data-tab="workflowpanel"]');
+    if (btn) btn.click();
+  }
+
   return {
     renderResults,
     renderPhasePlot,
@@ -801,6 +857,8 @@ export function createPlotController(config) {
     updateGroundTrackMarker,
     populatePhaseAxisSelectors,
     bindPhaseAxisHandlers,
+    renderWorkflowPanel,
+    activateWorkflowTab,
   };
 }
 

@@ -110,6 +110,8 @@ export async function renderAppShell(root = document) {
                     <button type="button" class="active" data-artifact-tab="ic">Initial Condition</button>
                     <button type="button" data-artifact-tab="family">Orbit Family</button>
                     <button type="button" data-artifact-tab="manifold">Manifold</button>
+                    <button type="button" data-artifact-tab="center">Center Manifold</button>
+                    <button type="button" data-artifact-tab="poincare">Poincare Map</button>
                   </div>
                   <div class="workflow-artifact-panel active" data-artifact-panel="ic">
                     <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
@@ -159,6 +161,44 @@ export async function renderAppShell(root = document) {
                       <div><label>Propagation steps</label><input id="workflowManifoldPropagationSteps" type="number" step="1" min="100" value="1000" /></div>
                     </div>
                     <div id="workflowArtifactManifoldStatus" class="mini-status"></div>
+                  </div>
+                  <div class="workflow-artifact-panel" data-artifact-panel="center">
+                    <div class="workflow-artifact-meta">
+                      <div class="workflow-artifact-name">Center Manifold</div>
+                      <div id="workflowArtifactCenterState" class="workflow-artifact-state">Not computed</div>
+                    </div>
+                    <div class="workflow-artifact-actions">
+                      <button id="workflowArtifactCenterComputeBtn" type="button" class="subtle-btn">Compute</button>
+                      <button id="workflowArtifactCenterRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                      <button id="workflowArtifactCenterClearBtn" type="button" class="subtle-btn">Clear</button>
+                    </div>
+                    <div class="workflow-param-grid">
+                      <div><label>Degree</label><input id="workflowCenterDegree" type="number" step="1" min="2" value="6" /></div>
+                      <div><label>Energy</label><input id="workflowCenterEnergy" type="number" step="any" value="0.7" /></div>
+                      <div><label>Section coordinate</label><input id="workflowCenterSectionCoord" type="text" value="q3" /></div>
+                    </div>
+                    <div id="workflowArtifactCenterStatus" class="mini-status"></div>
+                  </div>
+                  <div class="workflow-artifact-panel" data-artifact-panel="poincare">
+                    <div class="workflow-artifact-meta">
+                      <div class="workflow-artifact-name">Poincare Map</div>
+                      <div id="workflowArtifactPoincareState" class="workflow-artifact-state">Not computed</div>
+                    </div>
+                    <div class="workflow-artifact-actions">
+                      <button id="workflowArtifactPoincareComputeBtn" type="button" class="subtle-btn">Compute</button>
+                      <button id="workflowArtifactPoincareShowBtn" type="button" class="subtle-btn">Show</button>
+                      <button id="workflowArtifactPoincareHideBtn" type="button" class="subtle-btn">Hide</button>
+                      <button id="workflowArtifactPoincareRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                      <button id="workflowArtifactPoincareClearBtn" type="button" class="subtle-btn">Clear</button>
+                    </div>
+                    <div class="workflow-param-grid">
+                      <div><label>Degree</label><input id="workflowPoincareDegree" type="number" step="1" min="2" value="6" /></div>
+                      <div><label>Energy</label><input id="workflowPoincareEnergy" type="number" step="any" value="0.7" /></div>
+                      <div><label>Section coordinate</label><input id="workflowPoincareSectionCoord" type="text" value="q3" /></div>
+                      <div><label>X axis</label><input id="workflowPoincareAxisX" type="text" value="p2" /></div>
+                      <div><label>Y axis</label><input id="workflowPoincareAxisY" type="text" value="q3" /></div>
+                    </div>
+                    <div id="workflowArtifactPoincareStatus" class="mini-status"></div>
                   </div>
                 </div>
                 <div class="workflow-artifact-row">

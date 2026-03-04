@@ -21,6 +21,8 @@ import {
   fetchCr3bpLibrationPoints,
   fetchCr3bpManifold,
   fetchCr3bpOrbitFamily,
+  fetchCr3bpCenterManifold,
+  fetchCr3bpCenterManifoldMap,
   fetchModels,
   runSimulation,
 } from "../../js/data/api-client.js";
@@ -204,6 +206,18 @@ export async function initApp() {
   const workflowArtifactManifoldRefreshBtn = document.getElementById("workflowArtifactManifoldRefreshBtn");
   const workflowArtifactManifoldClearBtn = document.getElementById("workflowArtifactManifoldClearBtn");
   const workflowArtifactManifoldStatusEl = document.getElementById("workflowArtifactManifoldStatus");
+  const workflowArtifactCenterStateEl = document.getElementById("workflowArtifactCenterState");
+  const workflowArtifactCenterComputeBtn = document.getElementById("workflowArtifactCenterComputeBtn");
+  const workflowArtifactCenterRefreshBtn = document.getElementById("workflowArtifactCenterRefreshBtn");
+  const workflowArtifactCenterClearBtn = document.getElementById("workflowArtifactCenterClearBtn");
+  const workflowArtifactCenterStatusEl = document.getElementById("workflowArtifactCenterStatus");
+  const workflowArtifactPoincareStateEl = document.getElementById("workflowArtifactPoincareState");
+  const workflowArtifactPoincareComputeBtn = document.getElementById("workflowArtifactPoincareComputeBtn");
+  const workflowArtifactPoincareShowBtn = document.getElementById("workflowArtifactPoincareShowBtn");
+  const workflowArtifactPoincareHideBtn = document.getElementById("workflowArtifactPoincareHideBtn");
+  const workflowArtifactPoincareRefreshBtn = document.getElementById("workflowArtifactPoincareRefreshBtn");
+  const workflowArtifactPoincareClearBtn = document.getElementById("workflowArtifactPoincareClearBtn");
+  const workflowArtifactPoincareStatusEl = document.getElementById("workflowArtifactPoincareStatus");
   const workflowFamilyTargetParameterEl = document.getElementById("workflowFamilyTargetParameter");
   const workflowFamilyStepSizeEl = document.getElementById("workflowFamilyStepSize");
   const workflowFamilyMaxMembersEl = document.getElementById("workflowFamilyMaxMembers");
@@ -218,6 +232,14 @@ export async function initApp() {
   const workflowManifoldMethodEl = document.getElementById("workflowManifoldMethod");
   const workflowManifoldOrderEl = document.getElementById("workflowManifoldOrder");
   const workflowManifoldPropagationStepsEl = document.getElementById("workflowManifoldPropagationSteps");
+  const workflowCenterDegreeEl = document.getElementById("workflowCenterDegree");
+  const workflowCenterEnergyEl = document.getElementById("workflowCenterEnergy");
+  const workflowCenterSectionCoordEl = document.getElementById("workflowCenterSectionCoord");
+  const workflowPoincareDegreeEl = document.getElementById("workflowPoincareDegree");
+  const workflowPoincareEnergyEl = document.getElementById("workflowPoincareEnergy");
+  const workflowPoincareSectionCoordEl = document.getElementById("workflowPoincareSectionCoord");
+  const workflowPoincareAxisXEl = document.getElementById("workflowPoincareAxisX");
+  const workflowPoincareAxisYEl = document.getElementById("workflowPoincareAxisY");
   const cr3bpFamilyEl = document.getElementById("cr3bpFamily");
   const cr3bpLibrationPointEl = document.getElementById("cr3bpLibrationPoint");
   const cr3bpZenithEl = document.getElementById("cr3bpZenith");
@@ -233,6 +255,9 @@ export async function initApp() {
   let orbitFamilyVisible = false;
   let manifoldData = null;
   let manifoldVisible = false;
+  let centerData = null;
+  let poincareData = null;
+  let poincareVisible = false;
 
   function parsePositiveNumber(value, fallback = null) {
     const num = Number(value);
@@ -301,6 +326,36 @@ export async function initApp() {
     manifoldData = null;
     clearManifoldOverlay();
     setMiniStatus(workflowArtifactManifoldStatusEl, "");
+  }
+
+  function showPoincareMapPanel() {
+    if (!poincareData?.points?.length) return;
+    plotController.renderWorkflowPanel({
+      title: `Poincare Map (${poincareData.section_coord})`,
+      xLabel: poincareData.axis_x,
+      yLabel: poincareData.axis_y,
+      points: poincareData.points,
+    });
+    plotController.activateWorkflowTab();
+    poincareVisible = true;
+    updateArtifactStates();
+  }
+
+  function hidePoincareMapPanel() {
+    plotController.renderWorkflowPanel({
+      title: "Workflow plot",
+      xLabel: "x",
+      yLabel: "y",
+      points: [],
+    });
+    poincareVisible = false;
+    updateArtifactStates();
+  }
+
+  function clearPoincareMapData() {
+    poincareData = null;
+    hidePoincareMapPanel();
+    setMiniStatus(workflowArtifactPoincareStatusEl, "");
   }
 
   async function showLibrationOverlay() {
@@ -437,6 +492,62 @@ export async function initApp() {
     }
   }
 
+  async function computeCenterManifoldArtifact() {
+    const degree = parseInteger(workflowCenterDegreeEl?.value, 6);
+    const energy = Number(workflowCenterEnergyEl?.value);
+    const sectionCoord = String(workflowCenterSectionCoordEl?.value || "q3");
+    setMiniStatus(workflowArtifactCenterStatusEl, "Computing center manifold...");
+    const data = await fetchCr3bpCenterManifold({
+      system: centralBodyEl.value,
+      libration_point: Number(cr3bpLibrationPointEl?.value || "1"),
+      degree,
+      energy: Number.isFinite(energy) ? energy : 0.7,
+      section_coord: sectionCoord,
+    });
+    centerData = data;
+    setMiniStatus(
+      workflowArtifactCenterStatusEl,
+      `Computed degree ${data.degree} center manifold at L${data.libration_point}.`,
+    );
+    icGenerated = true;
+    if (Array.isArray(data.seed_state) && data.seed_state.length === 6) {
+      const y0 = getRequiredElement("y0Input");
+      y0.value = data.seed_state.map((v) => Number(v).toPrecision(16)).join(", ");
+      setIcStatus("Center manifold seed pushed to initial state.");
+    }
+    updateArtifactStates();
+  }
+
+  async function computePoincareMapArtifact() {
+    const degree = parseInteger(workflowPoincareDegreeEl?.value, 6);
+    const energy = Number(workflowPoincareEnergyEl?.value);
+    const sectionCoord = String(workflowPoincareSectionCoordEl?.value || "q3");
+    const axisX = String(workflowPoincareAxisXEl?.value || "p2");
+    const axisY = String(workflowPoincareAxisYEl?.value || "q3");
+    setMiniStatus(workflowArtifactPoincareStatusEl, "Computing Poincare map...");
+    const data = await fetchCr3bpCenterManifoldMap({
+      system: centralBodyEl.value,
+      libration_point: Number(cr3bpLibrationPointEl?.value || "1"),
+      degree,
+      energy: Number.isFinite(energy) ? energy : 0.7,
+      section_coord: sectionCoord,
+      axis_x: axisX,
+      axis_y: axisY,
+    });
+    poincareData = data;
+    if (Array.isArray(data.points) && data.points.length > 0) {
+      showPoincareMapPanel();
+      setMiniStatus(
+        workflowArtifactPoincareStatusEl,
+        `Computed ${data.points.length} section points (${axisX}, ${axisY}).`,
+      );
+    } else {
+      hidePoincareMapPanel();
+      setMiniStatus(workflowArtifactPoincareStatusEl, "No Poincare points returned.", true);
+    }
+    updateArtifactStates();
+  }
+
   function setIcStatus(text, isError = false) {
     if (!cr3bpIcStatusEl) return;
     cr3bpIcStatusEl.textContent = text || "";
@@ -482,6 +593,20 @@ export async function initApp() {
     if (workflowArtifactManifoldHideBtn) workflowArtifactManifoldHideBtn.disabled = !manifoldVisible;
     if (workflowArtifactManifoldRefreshBtn) workflowArtifactManifoldRefreshBtn.disabled = !hasManifold;
     if (workflowArtifactManifoldClearBtn) workflowArtifactManifoldClearBtn.disabled = !hasManifold;
+    const hasCenter = Array.isArray(centerData?.seed_state) && centerData.seed_state.length === 6;
+    setArtifactState(workflowArtifactCenterStateEl, hasCenter ? "Computed" : "Not computed", hasCenter);
+    if (workflowArtifactCenterRefreshBtn) workflowArtifactCenterRefreshBtn.disabled = !hasCenter;
+    if (workflowArtifactCenterClearBtn) workflowArtifactCenterClearBtn.disabled = !hasCenter;
+    const hasPoincare = Array.isArray(poincareData?.points) && poincareData.points.length > 0;
+    setArtifactState(
+      workflowArtifactPoincareStateEl,
+      hasPoincare ? (poincareVisible ? "Visible" : "Computed") : "Not computed",
+      hasPoincare,
+    );
+    if (workflowArtifactPoincareShowBtn) workflowArtifactPoincareShowBtn.disabled = !hasPoincare || poincareVisible;
+    if (workflowArtifactPoincareHideBtn) workflowArtifactPoincareHideBtn.disabled = !poincareVisible;
+    if (workflowArtifactPoincareRefreshBtn) workflowArtifactPoincareRefreshBtn.disabled = !hasPoincare;
+    if (workflowArtifactPoincareClearBtn) workflowArtifactPoincareClearBtn.disabled = !hasPoincare;
   }
 
   function syncCr3bpFrameVisibility() {
@@ -500,6 +625,7 @@ export async function initApp() {
       clearLibrationOverlay();
       clearOrbitFamilyOverlay();
       clearManifoldOverlay();
+      hidePoincareMapPanel();
     }
   }
 
@@ -615,10 +741,12 @@ export async function initApp() {
         clearLibrationOverlay();
         clearOrbitFamilyOverlay();
         clearManifoldOverlay();
+        hidePoincareMapPanel();
       } else if (librationVisible) {
         void showLibrationOverlay().catch(() => {});
         if (orbitFamilyData?.trajectories?.length) showOrbitFamilyOverlay();
         if (manifoldData?.trajectories?.length) showManifoldOverlay();
+        if (poincareData?.points?.length) showPoincareMapPanel();
       }
       const prior = getLastResult();
       if (!prior) return;
@@ -760,6 +888,50 @@ export async function initApp() {
   }
   if (workflowArtifactManifoldClearBtn) {
     workflowArtifactManifoldClearBtn.addEventListener("click", () => clearManifoldData());
+  }
+  if (workflowArtifactCenterComputeBtn) {
+    workflowArtifactCenterComputeBtn.addEventListener("click", () => {
+      void computeCenterManifoldArtifact().catch((error) => {
+        setMiniStatus(workflowArtifactCenterStatusEl, error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactCenterRefreshBtn) {
+    workflowArtifactCenterRefreshBtn.addEventListener("click", () => {
+      void computeCenterManifoldArtifact().catch((error) => {
+        setMiniStatus(workflowArtifactCenterStatusEl, error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactCenterClearBtn) {
+    workflowArtifactCenterClearBtn.addEventListener("click", () => {
+      centerData = null;
+      setMiniStatus(workflowArtifactCenterStatusEl, "");
+      updateArtifactStates();
+    });
+  }
+  if (workflowArtifactPoincareComputeBtn) {
+    workflowArtifactPoincareComputeBtn.addEventListener("click", () => {
+      void computePoincareMapArtifact().catch((error) => {
+        setMiniStatus(workflowArtifactPoincareStatusEl, error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactPoincareShowBtn) {
+    workflowArtifactPoincareShowBtn.addEventListener("click", () => showPoincareMapPanel());
+  }
+  if (workflowArtifactPoincareHideBtn) {
+    workflowArtifactPoincareHideBtn.addEventListener("click", () => hidePoincareMapPanel());
+  }
+  if (workflowArtifactPoincareRefreshBtn) {
+    workflowArtifactPoincareRefreshBtn.addEventListener("click", () => {
+      void computePoincareMapArtifact().catch((error) => {
+        setMiniStatus(workflowArtifactPoincareStatusEl, error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (workflowArtifactPoincareClearBtn) {
+    workflowArtifactPoincareClearBtn.addEventListener("click", () => clearPoincareMapData());
   }
   setupPanelToggle();
   setupSidebarTabs();

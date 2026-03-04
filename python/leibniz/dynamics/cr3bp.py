@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -11,6 +12,7 @@ from leibniz.astro.catalog import _CR3BP_DISTANCE_SCALE_KM, _CR3BP_SYSTEMS
 from .common import _field
 
 
+@lru_cache(maxsize=16)
 def _cr3bp_system_info(system_id: str) -> dict[str, str | float]:
     key = system_id.lower()
     if key not in _CR3BP_SYSTEMS:
@@ -103,6 +105,18 @@ def _require_hiten_system():
     return HitenSystem
 
 
+@lru_cache(maxsize=8)
+def _hiten_system_from_mu(mu: float) -> Any:
+    hiten_system = _require_hiten_system()
+    return hiten_system.from_mu(float(mu))
+
+
+@lru_cache(maxsize=16)
+def _hiten_libration_point(mu: float, libration_point: int) -> Any:
+    system = _hiten_system_from_mu(float(mu))
+    return system.get_libration_point(int(libration_point))
+
+
 def _finite_positive(value: Any, name: str) -> float:
     v = float(value)
     if not math.isfinite(v) or v <= 0.0:
@@ -121,9 +135,7 @@ def _create_cr3bp_orbit(req: Any, *, allow_lissajous: bool = True) -> tuple[dict
         raise ValueError("orbit-family continuation is currently supported for halo, lyapunov, and vertical")
 
     mu = float(info["mu"])
-    hiten_system = _require_hiten_system()
-    system = hiten_system.from_mu(mu)
-    point = system.get_libration_point(libration_point)
+    point = _hiten_libration_point(mu, libration_point)
 
     if family == "halo":
         amplitude_z = _finite_positive(_field(req, "amplitude_z", None), "amplitude_z")
@@ -320,16 +332,144 @@ def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
     }
 
 
+def generate_cr3bp_center_manifold(req: Any) -> dict[str, Any]:
+    system_id = str(_field(req, "system", "earth_moon")).lower()
+    info = _cr3bp_system_info(system_id)
+    mu = float(info["mu"])
+    libration_point = int(_field(req, "libration_point", 1))
+    if libration_point not in (1, 2):
+        raise ValueError("libration_point must be 1 or 2")
+    degree = int(_field(req, "degree", 6))
+    if degree <= 0:
+        raise ValueError("degree must be > 0")
+    energy = float(_field(req, "energy", 0.7))
+    section_coord = str(_field(req, "section_coord", "q3"))
+
+    seed = np.asarray(
+        _center_manifold_seed(
+            mu=mu,
+            libration_point=libration_point,
+            degree=degree,
+            energy=energy,
+            section_coord=section_coord,
+        ),
+        dtype=np.float64,
+    ).reshape(-1)
+    if seed.size != 6:
+        raise ValueError("center manifold seed must have 6 elements")
+    return {
+        "system": system_id,
+        "libration_point": libration_point,
+        "degree": degree,
+        "energy": energy,
+        "section_coord": section_coord,
+        "seed_state": seed.tolist(),
+    }
+
+
+def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
+    system_id = str(_field(req, "system", "earth_moon")).lower()
+    info = _cr3bp_system_info(system_id)
+    mu = float(info["mu"])
+    libration_point = int(_field(req, "libration_point", 1))
+    if libration_point not in (1, 2):
+        raise ValueError("libration_point must be 1 or 2")
+    degree = int(_field(req, "degree", 6))
+    if degree <= 0:
+        raise ValueError("degree must be > 0")
+    energy = float(_field(req, "energy", 0.7))
+    section_coord = str(_field(req, "section_coord", "q3"))
+    axis_x = str(_field(req, "axis_x", "p2"))
+    axis_y = str(_field(req, "axis_y", "q3"))
+
+    points = np.asarray(
+        _center_manifold_map_points(
+            mu=mu,
+            libration_point=libration_point,
+            degree=degree,
+            energy=energy,
+            section_coord=section_coord,
+            axis_x=axis_x,
+            axis_y=axis_y,
+        ),
+        dtype=np.float64,
+    )
+    if points.ndim != 2 or points.shape[1] < 2:
+        point_list: list[list[float]] = []
+    else:
+        point_list = points[:, :2].tolist()
+    return {
+        "system": system_id,
+        "libration_point": libration_point,
+        "degree": degree,
+        "energy": energy,
+        "section_coord": section_coord,
+        "axis_x": axis_x,
+        "axis_y": axis_y,
+        "points": point_list,
+    }
+
+
 def generate_cr3bp_libration_points(req: Any) -> dict[str, Any]:
     system_id = str(_field(req, "system", "earth_moon")).lower()
+    payload = _libration_points_payload(system_id)
+    return {
+        "system": str(payload["system"]),
+        "primary": str(payload["primary"]),
+        "secondary": str(payload["secondary"]),
+        "mu": float(payload["mu"]),
+        "points": [dict(point) for point in payload["points"]],
+    }
+
+
+@lru_cache(maxsize=64)
+def _center_manifold_seed(
+    *,
+    mu: float,
+    libration_point: int,
+    degree: int,
+    energy: float,
+    section_coord: str,
+) -> tuple[float, float, float, float, float, float]:
+    point = _hiten_libration_point(mu, libration_point)
+    cm = point.get_center_manifold(degree=degree)
+    cm.compute()
+    seed = np.asarray(cm.to_synodic([0.0, 0.0], energy, section_coord), dtype=np.float64).reshape(-1)
+    if seed.size != 6:
+        raise ValueError("center manifold seed must have 6 elements")
+    return tuple(float(v) for v in seed.tolist())
+
+
+@lru_cache(maxsize=64)
+def _center_manifold_map_points(
+    *,
+    mu: float,
+    libration_point: int,
+    degree: int,
+    energy: float,
+    section_coord: str,
+    axis_x: str,
+    axis_y: str,
+) -> tuple[tuple[float, float], ...]:
+    point = _hiten_libration_point(mu, libration_point)
+    cm = point.get_center_manifold(degree=degree)
+    cm.compute()
+    pm = cm.poincare_map(energy=energy)
+    pm.compute(section_coord=section_coord)
+    points = np.asarray(pm.get_points(section_coord=section_coord, axes=(axis_x, axis_y)), dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] < 2:
+        return tuple()
+    return tuple((float(row[0]), float(row[1])) for row in points[:, :2])
+
+
+@lru_cache(maxsize=16)
+def _libration_points_payload(system_id: str) -> dict[str, Any]:
     info = _cr3bp_system_info(system_id)
     mu = float(info["mu"])
     distance_scale_km = float(info["distance_scale_km"])
     primary = str(info["primary"])
     secondary = str(info["secondary"])
-
-    hiten_system = _require_hiten_system()
-    system = hiten_system.from_mu(mu)
+    system = _hiten_system_from_mu(mu)
 
     points: list[dict[str, Any]] = []
     for index in (1, 2, 3, 4, 5):

@@ -106,3 +106,11 @@ export function fetchCr3bpOrbitFamily(body) {
 export function fetchCr3bpManifold(body) {
   return postJson("/cr3bp/manifold", body);
 }
+
+export function fetchCr3bpCenterManifold(body) {
+  return postJson("/cr3bp/center-manifold", body);
+}
+
+export function fetchCr3bpCenterManifoldMap(body) {
+  return postJson("/cr3bp/center-manifold-map", body);
+}
