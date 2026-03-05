@@ -328,6 +328,10 @@ export async function initApp() {
     return `${type}:${id}`;
   }
 
+  function librationArtifactId(systemId) {
+    return `libration:${String(systemId || "").toLowerCase()}`;
+  }
+
   function persistArtifactLibrary() {
     try {
       const serializable = artifactLibrary.map((item) => ({
@@ -352,21 +356,69 @@ export async function initApp() {
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return;
       artifactLibrary.splice(0, artifactLibrary.length);
+      const dedupById = new Map();
       for (const item of parsed) {
         if (!item || typeof item !== "object") continue;
         if (!item.id || !item.type || !item.label) continue;
-        artifactLibrary.push({
-          id: String(item.id),
+        let normalizedId = String(item.id);
+        const type = String(item.type);
+        const params = item.params && typeof item.params === "object" ? item.params : {};
+        if (type === "libration_points") {
+          const systemId = String(params.system || item.label || "").toLowerCase();
+          if (!systemId) continue;
+          normalizedId = librationArtifactId(systemId);
+        }
+        dedupById.set(normalizedId, {
+          id: normalizedId,
           type: String(item.type),
           label: String(item.label),
           summary: typeof item.summary === "string" ? item.summary : "",
-          params: item.params && typeof item.params === "object" ? item.params : {},
+          params,
           visible: false,
           createdAt: Number(item.createdAt) || Date.now(),
         });
       }
+      artifactLibrary.push(...dedupById.values());
     } catch {
       // ignore invalid persisted state
+    }
+  }
+
+  async function ensureLibrationArtifactsOnLoad() {
+    const systemIds = CR3BP_SYSTEMS.map((spec) => String(spec?.id || "").trim()).filter(Boolean);
+    if (systemIds.length === 0) return;
+    for (const systemId of systemIds) {
+      const artifactId = librationArtifactId(systemId);
+      registerArtifact({
+        id: artifactId,
+        type: "libration_points",
+        label: systemId,
+        params: { system: systemId },
+        summary: "Prefetched on app load",
+        visible: false,
+      });
+    }
+    for (const systemId of systemIds) {
+      const artifactId = librationArtifactId(systemId);
+      try {
+        const data = await fetchCr3bpLibrationPoints({
+          system: systemId,
+          session_id: workflowSessionId,
+        });
+        const points = Array.isArray(data?.points) ? data.points : [];
+        registerArtifact({
+          id: artifactId,
+          type: "libration_points",
+          label: systemId,
+          params: { system: systemId },
+          payload: data,
+          summary: `${points.length} points`,
+          visible: false,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        appendWorkflowLog(`Libration preload failed for ${systemId}: ${msg}`);
+      }
     }
   }
 
@@ -692,7 +744,7 @@ export async function initApp() {
       setLibrationStatus("L1-L5 displayed in CR3BP rotating frame.");
       appendWorkflowLog("Libration: displayed L1-L5 overlay");
       registerArtifact({
-        id: artifactId,
+        id: artifactId || librationArtifactId(systemId),
         type: "libration_points",
         label: systemId,
         params: { system: systemId },
@@ -1384,7 +1436,9 @@ export async function initApp() {
   });
   workflowController.selectWorkflow("general");
   loadArtifactLibrary();
+  persistArtifactLibrary();
   renderArtifactLibrary();
+  void ensureLibrationArtifactsOnLoad();
   setArtifactDrawerOpen(false);
   if (artifactDrawerOpenBtn) {
     artifactDrawerOpenBtn.addEventListener("click", () => setArtifactDrawerOpen(!artifactDrawerOpen));
