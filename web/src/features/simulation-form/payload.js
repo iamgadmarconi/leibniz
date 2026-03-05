@@ -20,7 +20,20 @@ export function buildSimulationPayload(ctx) {
       throw new Error(`Unknown built-in model "${modelId}"`);
     }
 
-    if (selectedModel.id === "cr3bp") {
+    if (selectedModel.id === "nbody") {
+      const selectedBodies = ctx.getSelectedBodies();
+      if (centralBody && !selectedBodies.includes(centralBody) && !ctx.isCr3bpMode()) {
+        selectedBodies.push(centralBody);
+      }
+      if (!selectedBodies.includes("sun")) {
+        selectedBodies.push("sun");
+      }
+      dynamics = {
+        type: "nbody",
+        bodies: [...new Set(selectedBodies)],
+        epoch: elements.required.epochInput.value,
+      };
+    } else if (selectedModel.id === "cr3bp") {
       const mu = ctx.computeCr3bpMu(centralBody);
       ctx.updateCr3bpMuDisplay();
       dynamics = {
@@ -55,18 +68,7 @@ export function buildSimulationPayload(ctx) {
       constants: parseOptionalJson(elements.required.constInput.value),
     };
   } else {
-    const selectedBodies = ctx.getSelectedBodies();
-    if (centralBody && !selectedBodies.includes(centralBody) && !ctx.isCr3bpMode()) {
-      selectedBodies.push(centralBody);
-    }
-    if (!selectedBodies.includes("sun")) {
-      selectedBodies.push("sun");
-    }
-    dynamics = {
-      type: "nbody",
-      bodies: [...new Set(selectedBodies)],
-      epoch: elements.required.epochInput.value,
-    };
+    throw new Error(`Unknown dynamics source "${dynType}"`);
   }
 
   let initialState;

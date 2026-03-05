@@ -145,6 +145,8 @@ export function createSimulationFormController(config) {
   ctx.toggleStateType = () => toggleStateType(ctx);
   ctx.applyPreset = (key) => applyPreset(ctx, key);
   ctx.isCr3bpMode = () => isCr3bpMode(ctx);
+  ctx.isNbodyMode = () =>
+    elements.required.dynType.value === "builtin" && elements.required.modelSelect.value === "nbody";
   ctx.setCr3bpMode = (enabled) => setCr3bpMode(ctx, enabled);
   ctx.onModelChange = () => onModelChange(ctx);
   ctx.toggleDynType = () => toggleDynType(ctx);
@@ -170,7 +172,7 @@ export function createSimulationFormController(config) {
       ctx.setCr3bpIcStatus("");
       return;
     }
-    if (elements.required.dynType.value === "nbody") {
+    if (ctx.isNbodyMode()) {
       ctx.ensureBodyChipSelected(value);
     }
   };

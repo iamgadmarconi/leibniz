@@ -394,12 +394,21 @@ export function createSimulationFormController(config) {
     if (!selected) return;
 
     paramInputsEl.innerHTML = "";
+    const isNbody = selected.id === "nbody";
+    nbodySectionEl.style.display = isNbody ? "block" : "none";
+    paramInputsEl.style.display = isNbody ? "none" : "block";
+
     if (selected.id === "cr3bp") {
       setCr3bpMode(true);
       return;
     }
 
     if (cr3bpMode) setCr3bpMode(false);
+
+    if (isNbody) {
+      applyPreset("leo");
+      return;
+    }
 
     for (const paramName of selected.params || []) {
       // mu for two_body is derived from central body, not user-editable
@@ -423,18 +432,18 @@ export function createSimulationFormController(config) {
 
   function toggleDynType() {
     const dynType = dynTypeEl.value;
+    const modelId = modelSelectEl.value;
     builtinSectionEl.style.display = dynType === "builtin" ? "block" : "none";
     customSectionEl.style.display = dynType === "custom" ? "block" : "none";
-    nbodySectionEl.style.display = dynType === "nbody" ? "block" : "none";
+    const showNbody = dynType === "builtin" && modelId === "nbody";
+    nbodySectionEl.style.display = showNbody ? "block" : "none";
+    paramInputsEl.style.display = dynType === "builtin" && modelId !== "nbody" ? "block" : "none";
 
     if (dynType !== "builtin" && cr3bpMode) {
       setCr3bpMode(false);
     }
     if (dynType === "builtin") {
       onModelChange();
-    }
-    if (dynType === "nbody") {
-      applyPreset("leo");
     }
   }
 
@@ -543,7 +552,20 @@ export function createSimulationFormController(config) {
         throw new Error(`Unknown built-in model "${modelId}"`);
       }
 
-      if (selectedModel.id === "cr3bp") {
+      if (selectedModel.id === "nbody") {
+        const selectedBodies = getSelectedBodies();
+        if (centralBody && !selectedBodies.includes(centralBody) && !cr3bpMode) {
+          selectedBodies.push(centralBody);
+        }
+        if (!selectedBodies.includes("sun")) {
+          selectedBodies.push("sun");
+        }
+        dynamics = {
+          type: "nbody",
+          bodies: [...new Set(selectedBodies)],
+          epoch: epochInputEl.value,
+        };
+      } else if (selectedModel.id === "cr3bp") {
         const mu = computeCr3bpMu(centralBody);
         updateCr3bpMuDisplay();
         dynamics = {
@@ -576,18 +598,7 @@ export function createSimulationFormController(config) {
         constants: parseOptionalJson(constInputEl.value),
       };
     } else {
-      const selectedBodies = getSelectedBodies();
-      if (centralBody && !selectedBodies.includes(centralBody) && !cr3bpMode) {
-        selectedBodies.push(centralBody);
-      }
-      if (!selectedBodies.includes("sun")) {
-        selectedBodies.push("sun");
-      }
-      dynamics = {
-        type: "nbody",
-        bodies: [...new Set(selectedBodies)],
-        epoch: epochInputEl.value,
-      };
+      throw new Error(`Unknown dynamics source "${dynType}"`);
     }
 
     let initialState;
@@ -807,7 +818,7 @@ export function createSimulationFormController(config) {
       setCr3bpIcStatus("");
       return;
     }
-    if (dynTypeEl.value === "nbody") {
+    if (dynTypeEl.value === "builtin" && modelSelectEl.value === "nbody") {
       ensureBodyChipSelected(value);
     }
   }

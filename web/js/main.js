@@ -35,8 +35,8 @@ let sceneInitialized = false;
 let sceneInitPromise = null;
 let librationPointGroup = null;
 let librationPointIds = [];
-let manifoldGroup = null;
-let orbitFamilyGroup = null;
+const manifoldGroups = new Map();
+const orbitFamilyGroups = new Map();
 
 function upsertFocusOption(bodyId) {
   const focusSelect = document.getElementById("focusSelect");
@@ -620,29 +620,47 @@ function buildTrajectoryGroup(name, trajectories, color) {
 }
 
 export function clearCr3bpManifold() {
-  if (!manifoldGroup) return;
-  disposeGroup(manifoldGroup);
-  manifoldGroup = null;
+  for (const group of manifoldGroups.values()) {
+    disposeGroup(group);
+  }
+  manifoldGroups.clear();
 }
 
-export function setCr3bpManifold(trajectories) {
-  clearCr3bpManifold();
+export function clearCr3bpManifoldOverlay(overlayId) {
+  const key = String(overlayId || "");
+  if (!manifoldGroups.has(key)) return;
+  disposeGroup(manifoldGroups.get(key));
+  manifoldGroups.delete(key);
+}
+
+export function setCr3bpManifold(trajectories, overlayId = "default") {
+  clearCr3bpManifoldOverlay(overlayId);
   if (!scene || !Array.isArray(trajectories) || trajectories.length === 0) return;
-  manifoldGroup = buildTrajectoryGroup("cr3bp-manifold", trajectories, 0x5ad7ff);
-  scene.add(manifoldGroup);
+  const group = buildTrajectoryGroup("cr3bp-manifold", trajectories, 0x5ad7ff);
+  scene.add(group);
+  manifoldGroups.set(String(overlayId), group);
 }
 
 export function clearCr3bpOrbitFamily() {
-  if (!orbitFamilyGroup) return;
-  disposeGroup(orbitFamilyGroup);
-  orbitFamilyGroup = null;
+  for (const group of orbitFamilyGroups.values()) {
+    disposeGroup(group);
+  }
+  orbitFamilyGroups.clear();
 }
 
-export function setCr3bpOrbitFamily(trajectories) {
-  clearCr3bpOrbitFamily();
+export function clearCr3bpOrbitFamilyOverlay(overlayId) {
+  const key = String(overlayId || "");
+  if (!orbitFamilyGroups.has(key)) return;
+  disposeGroup(orbitFamilyGroups.get(key));
+  orbitFamilyGroups.delete(key);
+}
+
+export function setCr3bpOrbitFamily(trajectories, overlayId = "default") {
+  clearCr3bpOrbitFamilyOverlay(overlayId);
   if (!scene || !Array.isArray(trajectories) || trajectories.length === 0) return;
-  orbitFamilyGroup = buildTrajectoryGroup("cr3bp-family", trajectories, 0x9dff6a);
-  scene.add(orbitFamilyGroup);
+  const group = buildTrajectoryGroup("cr3bp-family", trajectories, 0x9dff6a);
+  scene.add(group);
+  orbitFamilyGroups.set(String(overlayId), group);
 }
 
 export function setLibrationPoints(points) {

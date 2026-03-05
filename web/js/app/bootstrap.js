@@ -348,8 +348,10 @@ async function init() {
 
   try {
     const models = await fetchModels();
-    setModels(models);
-    simulationController.setModels(models);
+    const nbodyModel = { id: "nbody", name: "N-Body (Solar System)", params: [] };
+    const allModels = [...models, nbodyModel];
+    setModels(allModels);
+    simulationController.setModels(allModels);
     simulationController.populateModelSelect();
     simulationController.onModelChange();
     syncCr3bpFrameVisibility();

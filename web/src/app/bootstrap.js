@@ -1,7 +1,9 @@
 import {
   clearLibrationPoints,
   clearCr3bpManifold,
+  clearCr3bpManifoldOverlay,
   clearCr3bpOrbitFamily,
+  clearCr3bpOrbitFamilyOverlay,
   setLibrationPoints,
   setCr3bpManifold,
   setCr3bpOrbitFamily,
@@ -244,6 +246,15 @@ export async function initApp() {
   const workflowPoincareAxisYEl = document.getElementById("workflowPoincareAxisY");
   const workflowLogStreamEl = document.getElementById("workflowLogStream");
   const workflowLogClearBtn = document.getElementById("workflowLogClearBtn");
+  const workflowDrawerOpenBtn = document.getElementById("workflowDrawerOpen");
+  const workflowDrawerCloseBtn = document.getElementById("workflowDrawerClose");
+  const artifactDrawerEl = document.getElementById("artifactDrawer");
+  const artifactDrawerOpenBtn = document.getElementById("artifactDrawerOpen");
+  const artifactDrawerCloseBtn = document.getElementById("artifactDrawerClose");
+  const artifactLibraryListEl = document.getElementById("artifactLibraryList");
+  const artifactShowAllBtn = document.getElementById("artifactShowAllBtn");
+  const artifactHideAllBtn = document.getElementById("artifactHideAllBtn");
+  const artifactClearAllBtn = document.getElementById("artifactClearAllBtn");
   const cr3bpFamilyEl = document.getElementById("cr3bpFamily");
   const cr3bpLibrationPointEl = document.getElementById("cr3bpLibrationPoint");
   const cr3bpZenithEl = document.getElementById("cr3bpZenith");
@@ -269,6 +280,11 @@ export async function initApp() {
   let centerComputing = false;
   let poincareComputing = false;
   let poincareLiftInProgress = false;
+  let artifactDrawerOpen = false;
+  let visiblePoincareArtifactId = null;
+  const ARTIFACT_LIBRARY_STORAGE_KEY = "leibniz:workflow-artifacts:v1";
+  const artifactLibrary = [];
+  const artifactPayloadById = new Map();
 
   function parsePositiveNumber(value, fallback = null) {
     const num = Number(value);
@@ -308,6 +324,262 @@ export async function initApp() {
     }
   }
 
+  function artifactOverlayKey(type, id) {
+    return `${type}:${id}`;
+  }
+
+  function persistArtifactLibrary() {
+    try {
+      const serializable = artifactLibrary.map((item) => ({
+        id: item.id,
+        type: item.type,
+        label: item.label,
+        summary: item.summary || "",
+        params: item.params || {},
+        visible: Boolean(item.visible),
+        createdAt: item.createdAt || Date.now(),
+      }));
+      localStorage.setItem(ARTIFACT_LIBRARY_STORAGE_KEY, JSON.stringify(serializable));
+    } catch {
+      // localStorage may be full or unavailable
+    }
+  }
+
+  function loadArtifactLibrary() {
+    try {
+      const raw = localStorage.getItem(ARTIFACT_LIBRARY_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      artifactLibrary.splice(0, artifactLibrary.length);
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") continue;
+        if (!item.id || !item.type || !item.label) continue;
+        artifactLibrary.push({
+          id: String(item.id),
+          type: String(item.type),
+          label: String(item.label),
+          summary: typeof item.summary === "string" ? item.summary : "",
+          params: item.params && typeof item.params === "object" ? item.params : {},
+          visible: false,
+          createdAt: Number(item.createdAt) || Date.now(),
+        });
+      }
+    } catch {
+      // ignore invalid persisted state
+    }
+  }
+
+  function typeLabel(type) {
+    const map = {
+      initial_condition: "Initial Condition",
+      libration_points: "Libration Points",
+      orbit_family: "Orbit Family",
+      manifold: "Manifold",
+      center_manifold: "Center Manifold",
+      poincare_map: "Poincare Map",
+    };
+    return map[type] || type;
+  }
+
+  function typeSortOrder(type) {
+    const map = {
+      initial_condition: 1,
+      libration_points: 2,
+      orbit_family: 3,
+      manifold: 4,
+      center_manifold: 5,
+      poincare_map: 6,
+    };
+    return map[type] || 99;
+  }
+
+  function refreshOverlayFlagsFromLibrary() {
+    orbitFamilyVisible = artifactLibrary.some((a) => a.type === "orbit_family" && a.visible);
+    manifoldVisible = artifactLibrary.some((a) => a.type === "manifold" && a.visible);
+    librationVisible = artifactLibrary.some((a) => a.type === "libration_points" && a.visible);
+    poincareVisible = Boolean(visiblePoincareArtifactId);
+  }
+
+  function showArtifactById(id) {
+    const item = artifactLibrary.find((entry) => entry.id === id);
+    if (!item) return;
+    const payload = artifactPayloadById.get(id);
+    if (!payload) {
+      void refreshArtifactById(id);
+      return;
+    }
+    if (item.type === "orbit_family") {
+      setCr3bpOrbitFamily(payload.trajectories || [], artifactOverlayKey("family", id));
+      item.visible = true;
+    } else if (item.type === "manifold") {
+      setCr3bpManifold(payload.trajectories || [], artifactOverlayKey("manifold", id));
+      item.visible = true;
+    } else if (item.type === "libration_points") {
+      setLibrationPoints(payload.points || []);
+      for (const other of artifactLibrary) {
+        if (other.type === "libration_points") other.visible = false;
+      }
+      item.visible = true;
+    } else if (item.type === "poincare_map") {
+      poincareData = payload;
+      showPoincareMapPanel();
+      visiblePoincareArtifactId = id;
+      for (const other of artifactLibrary) {
+        if (other.type === "poincare_map" && other.id !== id) other.visible = false;
+      }
+      item.visible = true;
+    } else if (item.type === "center_manifold") {
+      centerData = payload;
+      plotController.renderWorkflowPanel({
+        title: `Center manifold coefficients (L${payload.libration_point})`,
+        xLabel: "x",
+        yLabel: "y",
+        points: [],
+        coefficients: payload?.coefficients || [],
+      });
+      plotController.activateWorkflowTab();
+      item.visible = true;
+    } else if (item.type === "initial_condition" && Array.isArray(payload.seed_state)) {
+      const y0 = getRequiredElement("y0Input");
+      y0.value = payload.seed_state.map((v) => Number(v).toPrecision(16)).join(", ");
+      item.visible = true;
+      icGenerated = true;
+      setIcStatus("Artifact seed state loaded into initial conditions.");
+    }
+    refreshOverlayFlagsFromLibrary();
+    persistArtifactLibrary();
+    renderArtifactLibrary();
+    updateArtifactStates();
+  }
+
+  function hideArtifactById(id) {
+    const item = artifactLibrary.find((entry) => entry.id === id);
+    if (!item) return;
+    if (item.type === "orbit_family") {
+      clearCr3bpOrbitFamilyOverlay(artifactOverlayKey("family", id));
+    } else if (item.type === "manifold") {
+      clearCr3bpManifoldOverlay(artifactOverlayKey("manifold", id));
+    } else if (item.type === "libration_points") {
+      clearLibrationPoints();
+    } else if (item.type === "poincare_map") {
+      if (visiblePoincareArtifactId === id) {
+        hidePoincareMapPanel();
+        visiblePoincareArtifactId = null;
+      }
+    } else if (item.type === "center_manifold") {
+      plotController.renderWorkflowPanel({
+        title: "Workflow plot",
+        xLabel: "x",
+        yLabel: "y",
+        points: [],
+      });
+    }
+    item.visible = false;
+    refreshOverlayFlagsFromLibrary();
+    persistArtifactLibrary();
+    renderArtifactLibrary();
+    updateArtifactStates();
+  }
+
+  function registerArtifact({ id = null, type, label, params = {}, payload = null, summary = "", visible = true }) {
+    const artifactId = id || (globalThis.crypto?.randomUUID?.() || `artifact-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    let item = artifactLibrary.find((entry) => entry.id === artifactId);
+    if (!item) {
+      item = {
+        id: artifactId,
+        type,
+        label,
+        params,
+        summary,
+        visible: false,
+        createdAt: Date.now(),
+      };
+      artifactLibrary.push(item);
+    } else {
+      item.type = type;
+      item.label = label;
+      item.params = params;
+      item.summary = summary;
+    }
+    if (payload) artifactPayloadById.set(artifactId, payload);
+    if (visible) {
+      showArtifactById(artifactId);
+    } else {
+      persistArtifactLibrary();
+      renderArtifactLibrary();
+    }
+    return artifactId;
+  }
+
+  async function refreshArtifactById(id) {
+    const item = artifactLibrary.find((entry) => entry.id === id);
+    if (!item) return;
+    try {
+      if (item.type === "orbit_family") {
+        await generateOrbitFamilyArtifact({ requestOverride: item.params, artifactId: id });
+      } else if (item.type === "manifold") {
+        await computeManifoldArtifact({ requestOverride: item.params, artifactId: id });
+      } else if (item.type === "center_manifold") {
+        await computeCenterManifoldArtifact({ requestOverride: item.params, artifactId: id });
+      } else if (item.type === "poincare_map") {
+        await computePoincareMapArtifact({ requestOverride: item.params, artifactId: id });
+      } else if (item.type === "libration_points") {
+        await showLibrationOverlay({ systemOverride: item.params.system, artifactId: id });
+      } else if (item.type === "initial_condition") {
+        await runIcGeneration();
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      appendWorkflowLog(`Artifact refresh failed (${item.label}): ${msg}`);
+    }
+  }
+
+  function deleteArtifactById(id) {
+    hideArtifactById(id);
+    const index = artifactLibrary.findIndex((entry) => entry.id === id);
+    if (index >= 0) artifactLibrary.splice(index, 1);
+    artifactPayloadById.delete(id);
+    persistArtifactLibrary();
+    renderArtifactLibrary();
+    updateArtifactStates();
+  }
+
+  function renderArtifactLibrary() {
+    if (!artifactLibraryListEl) return;
+    const sorted = [...artifactLibrary].sort((a, b) => {
+      const typeDelta = typeSortOrder(a.type) - typeSortOrder(b.type);
+      if (typeDelta !== 0) return typeDelta;
+      return (b.createdAt || 0) - (a.createdAt || 0);
+    });
+    artifactLibraryListEl.innerHTML = "";
+    if (sorted.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "workflow-empty";
+      empty.textContent = "No artifacts yet. Generate from Workflow to populate this list.";
+      artifactLibraryListEl.appendChild(empty);
+      return;
+    }
+    for (const item of sorted) {
+      const row = document.createElement("div");
+      row.className = "artifact-library-row";
+      row.innerHTML = `
+        <div class="artifact-library-meta">
+          <div class="artifact-library-name">${typeLabel(item.type)} - ${item.label}</div>
+          <div class="workflow-artifact-state ${item.visible ? "active" : ""}">${item.visible ? "Visible" : "Hidden"}</div>
+        </div>
+        <div class="artifact-library-sub">${item.summary || "No summary"}</div>
+        <div class="workflow-artifact-actions">
+          <button type="button" class="subtle-btn" data-artifact-action="show" data-artifact-id="${item.id}">Show</button>
+          <button type="button" class="subtle-btn" data-artifact-action="hide" data-artifact-id="${item.id}">Hide</button>
+          <button type="button" class="subtle-btn" data-artifact-action="refresh" data-artifact-id="${item.id}">Refresh</button>
+          <button type="button" class="subtle-btn" data-artifact-action="delete" data-artifact-id="${item.id}">Delete</button>
+        </div>
+      `;
+      artifactLibraryListEl.appendChild(row);
+    }
+  }
+
   function setLibrationStatus(text, isError = false) {
     if (!librationStatusEl) return;
     librationStatusEl.textContent = text || "";
@@ -321,16 +593,16 @@ export async function initApp() {
     updateArtifactStates();
   }
 
-  function showOrbitFamilyOverlay() {
-    if (!orbitFamilyData?.trajectories?.length) return;
-    setCr3bpOrbitFamily(orbitFamilyData.trajectories);
+  function showOrbitFamilyOverlay(data = orbitFamilyData, overlayId = "active-family") {
+    if (!data?.trajectories?.length) return;
+    setCr3bpOrbitFamily(data.trajectories, overlayId);
     orbitFamilyVisible = true;
     updateArtifactStates();
   }
 
   function clearOrbitFamilyOverlay() {
-    clearCr3bpOrbitFamily();
-    orbitFamilyVisible = false;
+    clearCr3bpOrbitFamilyOverlay("active-family");
+    orbitFamilyVisible = artifactLibrary.some((a) => a.type === "orbit_family" && a.visible);
     updateArtifactStates();
   }
 
@@ -340,16 +612,16 @@ export async function initApp() {
     setMiniStatus(workflowArtifactFamilyStatusEl, "");
   }
 
-  function showManifoldOverlay() {
-    if (!manifoldData?.trajectories?.length) return;
-    setCr3bpManifold(manifoldData.trajectories);
+  function showManifoldOverlay(data = manifoldData, overlayId = "active-manifold") {
+    if (!data?.trajectories?.length) return;
+    setCr3bpManifold(data.trajectories, overlayId);
     manifoldVisible = true;
     updateArtifactStates();
   }
 
   function clearManifoldOverlay() {
-    clearCr3bpManifold();
-    manifoldVisible = false;
+    clearCr3bpManifoldOverlay("active-manifold");
+    manifoldVisible = artifactLibrary.some((a) => a.type === "manifold" && a.visible);
     updateArtifactStates();
   }
 
@@ -390,7 +662,7 @@ export async function initApp() {
     setMiniStatus(workflowArtifactPoincareStatusEl, "");
   }
 
-  async function showLibrationOverlay() {
+  async function showLibrationOverlay({ systemOverride = null, artifactId = null } = {}) {
     if (modelSelectEl.value !== "cr3bp") {
       clearLibrationOverlay();
       setLibrationStatus("Libration points are available only for CR3BP.", true);
@@ -400,7 +672,7 @@ export async function initApp() {
       setLibrationStatus("Switch frame to CR3BP Rotating to display libration points.", true);
       return;
     }
-    const systemId = centralBodyEl.value;
+    const systemId = systemOverride || centralBodyEl.value;
     if (!systemId) {
       setLibrationStatus("Select a CR3BP system first.", true);
       return;
@@ -419,6 +691,15 @@ export async function initApp() {
       librationVisible = true;
       setLibrationStatus("L1-L5 displayed in CR3BP rotating frame.");
       appendWorkflowLog("Libration: displayed L1-L5 overlay");
+      registerArtifact({
+        id: artifactId,
+        type: "libration_points",
+        label: systemId,
+        params: { system: systemId },
+        payload: data,
+        summary: `${points.length} points`,
+        visible: true,
+      });
     } finally {
       librationLoading = false;
       updateArtifactStates();
@@ -512,7 +793,7 @@ export async function initApp() {
     return req;
   }
 
-  async function generateOrbitFamilyArtifact() {
+  async function generateOrbitFamilyArtifact({ requestOverride = null, artifactId = null } = {}) {
     familyGenerating = true;
     updateArtifactStates();
     try {
@@ -521,25 +802,36 @@ export async function initApp() {
         throw new Error("Orbit-family workflow currently supports halo, lyapunov, and vertical.");
       }
       const familyForTarget = seedReq.family === "lyapunov" ? seedReq.amplitude_x : seedReq.amplitude_z;
-      const targetAxis = String(workflowFamilyTargetParameterEl?.value || "auto").toLowerCase();
+      const targetAxis = String(requestOverride?.target_axis || workflowFamilyTargetParameterEl?.value || "auto").toLowerCase();
       const target = Number.isFinite(familyForTarget) ? Number(familyForTarget) + 0.2 : undefined;
-      const stepSize = parsePositiveNumber(workflowFamilyStepSizeEl?.value, 0.01);
-      const maxMembers = parseInteger(workflowFamilyMaxMembersEl?.value, 25);
-      const propagationSteps = parseInteger(workflowFamilyPropagationStepsEl?.value, 800);
-      setMiniStatus(workflowArtifactFamilyStatusEl, "Generating orbit family...");
-      appendWorkflowLog("Orbit Family: generation requested");
-      const data = await fetchCr3bpOrbitFamily({
+      const stepSize = parsePositiveNumber(requestOverride?.step_size ?? workflowFamilyStepSizeEl?.value, 0.01);
+      const maxMembers = parseInteger(requestOverride?.max_members ?? workflowFamilyMaxMembersEl?.value, 25);
+      const propagationSteps = parseInteger(requestOverride?.propagation_steps ?? workflowFamilyPropagationStepsEl?.value, 800);
+      const requestPayload = {
         ...seedReq,
+        ...(requestOverride && typeof requestOverride === "object" ? requestOverride : {}),
         target_axis: targetAxis,
-        target_parameter: target,
+        target_parameter: requestOverride?.target_parameter ?? target,
         step_size: stepSize,
         max_members: maxMembers,
         propagation_steps: propagationSteps,
-      });
+      };
+      setMiniStatus(workflowArtifactFamilyStatusEl, "Generating orbit family...");
+      appendWorkflowLog("Orbit Family: generation requested");
+      const data = await fetchCr3bpOrbitFamily(requestPayload);
       orbitFamilyData = data;
       appendWorkflowLogs(data?.logs);
       if (Array.isArray(data?.trajectories) && data.trajectories.length > 0) {
-        showOrbitFamilyOverlay();
+        clearCr3bpOrbitFamilyOverlay("active-family");
+        registerArtifact({
+          id: artifactId,
+          type: "orbit_family",
+          label: `${String(seedReq.family).toLowerCase()} L${seedReq.libration_point}`,
+          params: requestPayload,
+          payload: data,
+          summary: `${data.trajectories.length} members`,
+          visible: true,
+        });
         setMiniStatus(
           workflowArtifactFamilyStatusEl,
           `Generated ${data.trajectories.length} members (${Math.round((data.success_rate || 0) * 100)}% success).`,
@@ -564,7 +856,7 @@ export async function initApp() {
     return { method, order };
   }
 
-  async function computeManifoldArtifact() {
+  async function computeManifoldArtifact({ requestOverride = null, artifactId = null } = {}) {
     manifoldComputing = true;
     updateArtifactStates();
     try {
@@ -573,12 +865,12 @@ export async function initApp() {
         throw new Error("Manifold workflow currently supports halo, lyapunov, and vertical seeds.");
       }
       setMiniStatus(workflowArtifactManifoldStatusEl, "Computing manifold...");
-      const stable = String(workflowManifoldStableEl?.value || "true") !== "false";
-      const direction = String(workflowManifoldDirectionEl?.value || "positive");
-      const numTrajectories = parseInteger(workflowManifoldNumTrajectoriesEl?.value, 50);
+      const stable = String((requestOverride?.stable ?? workflowManifoldStableEl?.value) || "true") !== "false";
+      const direction = String((requestOverride?.direction ?? workflowManifoldDirectionEl?.value) || "positive");
+      const numTrajectories = parseInteger(requestOverride?.num_trajectories ?? workflowManifoldNumTrajectoriesEl?.value, 50);
       const step = numTrajectories > 0 ? 1 / numTrajectories : 0.02;
-      const eigenvectorIndex = parseInteger(workflowManifoldEigenvectorIndexEl?.value, 1);
-      const displacement = parsePositiveNumber(workflowManifoldDisplacementEl?.value, 1e-6);
+      const eigenvectorIndex = parseInteger(requestOverride?.eigenvector_index ?? workflowManifoldEigenvectorIndexEl?.value, 1);
+      const displacement = parsePositiveNumber(requestOverride?.displacement ?? workflowManifoldDisplacementEl?.value, 1e-6);
 
       const t0El = document.getElementById("t0");
       const tfEl = document.getElementById("tf");
@@ -587,14 +879,17 @@ export async function initApp() {
       const tf = Number(tfEl?.value) || 2 * Math.PI * 0.75;
       const npts = parseInteger(nptsEl?.value, 2000) || 2000;
       const integrationFraction = tf / (2 * Math.PI);
-      const propagationSteps = Math.max(10, npts);
-      const dt = tf > t0 && propagationSteps > 0 ? (tf - t0) / propagationSteps : 1e-3;
+      const propagationSteps = Math.max(10, parseInteger(requestOverride?.propagation_steps ?? npts, 2000) || 2000);
+      const dt = Number.isFinite(Number(requestOverride?.dt))
+        ? Number(requestOverride.dt)
+        : (tf > t0 && propagationSteps > 0 ? (tf - t0) / propagationSteps : 1e-3);
 
       const { method, order } = mapSidebarIntegratorToManifold();
 
       appendWorkflowLog("Manifold: computation requested");
-      const data = await fetchCr3bpManifold({
+      const requestPayload = {
         ...seedReq,
+        ...(requestOverride && typeof requestOverride === "object" ? requestOverride : {}),
         stable,
         direction,
         step,
@@ -605,11 +900,21 @@ export async function initApp() {
         method,
         order,
         propagation_steps: propagationSteps,
-      });
+      };
+      const data = await fetchCr3bpManifold(requestPayload);
       manifoldData = data;
       appendWorkflowLogs(data?.logs);
       if (Array.isArray(data?.trajectories) && data.trajectories.length > 0) {
-        showManifoldOverlay();
+        clearCr3bpManifoldOverlay("active-manifold");
+        registerArtifact({
+          id: artifactId,
+          type: "manifold",
+          label: `${String(seedReq.family).toLowerCase()} L${seedReq.libration_point} ${stable ? "stable" : "unstable"}`,
+          params: requestPayload,
+          payload: data,
+          summary: `${data.trajectories.length} branches`,
+          visible: true,
+        });
         setMiniStatus(
           workflowArtifactManifoldStatusEl,
           `Computed ${data.trajectories.length} branches (${Math.round((data.success_rate || 0) * 100)}% success).`,
@@ -624,24 +929,25 @@ export async function initApp() {
     }
   }
 
-  async function computeCenterManifoldArtifact() {
+  async function computeCenterManifoldArtifact({ requestOverride = null, artifactId = null } = {}) {
     centerComputing = true;
     updateArtifactStates();
-    const degree = parseInteger(workflowCenterDegreeEl?.value, 6);
-    const librationPoint = Number(workflowCenterLibrationPointEl?.value || "1");
-    const energy = Number(workflowCenterEnergyEl?.value);
-    const sectionCoord = String(workflowCenterSectionCoordEl?.value || "q3");
+    const degree = parseInteger(requestOverride?.degree ?? workflowCenterDegreeEl?.value, 6);
+    const librationPoint = Number((requestOverride?.libration_point ?? workflowCenterLibrationPointEl?.value) || "1");
+    const energy = Number(requestOverride?.energy ?? workflowCenterEnergyEl?.value);
+    const sectionCoord = String((requestOverride?.section_coord ?? workflowCenterSectionCoordEl?.value) || "q3");
     try {
       setMiniStatus(workflowArtifactCenterStatusEl, "Computing center manifold...");
       appendWorkflowLog(`Center Manifold: compute requested for L${librationPoint}`);
-      const data = await fetchCr3bpCenterManifold({
+      const requestPayload = {
         session_id: workflowSessionId,
-        system: centralBodyEl.value,
+        system: requestOverride?.system || centralBodyEl.value,
         libration_point: librationPoint,
         degree,
         energy: Number.isFinite(energy) ? energy : 0.7,
         section_coord: sectionCoord,
-      });
+      };
+      const data = await fetchCr3bpCenterManifold(requestPayload);
       centerData = data;
       appendWorkflowLogs(data?.logs);
       setMiniStatus(
@@ -662,39 +968,59 @@ export async function initApp() {
         coefficients: data?.coefficients || [],
       });
       plotController.activateWorkflowTab();
+      registerArtifact({
+        id: artifactId,
+        type: "center_manifold",
+        label: `L${librationPoint} d${degree}`,
+        params: requestPayload,
+        payload: data,
+        summary: `Degree ${degree}, section ${sectionCoord}`,
+        visible: true,
+      });
     } finally {
       centerComputing = false;
       updateArtifactStates();
     }
   }
 
-  async function computePoincareMapArtifact() {
+  async function computePoincareMapArtifact({ requestOverride = null, artifactId = null } = {}) {
     poincareComputing = true;
     updateArtifactStates();
-    const degree = parseInteger(workflowPoincareDegreeEl?.value, 6);
-    const librationPoint = Number(workflowPoincareLibrationPointEl?.value || "1");
-    const energy = Number(workflowPoincareEnergyEl?.value);
-    const sectionCoord = String(workflowPoincareSectionCoordEl?.value || "q3");
-    const axisX = String(workflowPoincareAxisXEl?.value || "q2");
-    const axisY = String(workflowPoincareAxisYEl?.value || "p2");
+    const degree = parseInteger(requestOverride?.degree ?? workflowPoincareDegreeEl?.value, 6);
+    const librationPoint = Number((requestOverride?.libration_point ?? workflowPoincareLibrationPointEl?.value) || "1");
+    const energy = Number(requestOverride?.energy ?? workflowPoincareEnergyEl?.value);
+    const sectionCoord = String((requestOverride?.section_coord ?? workflowPoincareSectionCoordEl?.value) || "q3");
+    const axisX = String((requestOverride?.axis_x ?? workflowPoincareAxisXEl?.value) || "q2");
+    const axisY = String((requestOverride?.axis_y ?? workflowPoincareAxisYEl?.value) || "p2");
     try {
       setMiniStatus(workflowArtifactPoincareStatusEl, "Computing Poincare map...");
       appendWorkflowLog(`Poincare Map: compute requested for L${librationPoint}`);
-      const data = await fetchCr3bpCenterManifoldMap({
+      const requestPayload = {
         session_id: workflowSessionId,
-        system: centralBodyEl.value,
+        system: requestOverride?.system || centralBodyEl.value,
         libration_point: librationPoint,
         degree,
         energy: Number.isFinite(energy) ? energy : 0.7,
         section_coord: sectionCoord,
         axis_x: axisX,
         axis_y: axisY,
-      });
+      };
+      const data = await fetchCr3bpCenterManifoldMap(requestPayload);
       poincareData = data;
       appendWorkflowLogs(data?.logs);
       setPoincareAxisOptions(data?.valid_axes, data?.axis_x, data?.axis_y);
       if (Array.isArray(data.points) && data.points.length > 0) {
         showPoincareMapPanel();
+        const artifactRef = registerArtifact({
+          id: artifactId,
+          type: "poincare_map",
+          label: `L${librationPoint} (${axisX},${axisY})`,
+          params: requestPayload,
+          payload: data,
+          summary: `${data.points.length} map points`,
+          visible: true,
+        });
+        visiblePoincareArtifactId = artifactRef;
         setMiniStatus(
           workflowArtifactPoincareStatusEl,
           `Computed ${data.points.length} section points (${axisX}, ${axisY}).`,
@@ -717,6 +1043,21 @@ export async function initApp() {
         cr3bpInitialConditionRequest: (payload) =>
           fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
       });
+      const y0 = getRequiredElement("y0Input");
+      const seedState = String(y0.value || "")
+        .split(",")
+        .map((v) => Number(v.trim()))
+        .filter((v) => Number.isFinite(v));
+      if (seedState.length === 6) {
+        registerArtifact({
+          type: "initial_condition",
+          label: `${String(cr3bpFamilyEl?.value || "halo").toLowerCase()} L${String(cr3bpLibrationPointEl?.value || "1")}`,
+          params: buildCr3bpSeedRequest(),
+          payload: { seed_state: seedState },
+          summary: `State seed: [${seedState[0].toPrecision(4)}, ...]`,
+          visible: true,
+        });
+      }
     } finally {
       icGenerating = false;
       updateArtifactStates();
@@ -900,6 +1241,20 @@ export async function initApp() {
     updateArtifactStates();
   }
 
+  function setArtifactDrawerOpen(nextOpen) {
+    artifactDrawerOpen = Boolean(nextOpen);
+    if (artifactDrawerEl) {
+      artifactDrawerEl.classList.toggle("open", artifactDrawerOpen);
+      artifactDrawerEl.setAttribute("aria-hidden", artifactDrawerOpen ? "false" : "true");
+    }
+    if (artifactDrawerOpenBtn) {
+      artifactDrawerOpenBtn.setAttribute("aria-expanded", artifactDrawerOpen ? "true" : "false");
+    }
+    if (artifactDrawerOpen && workflowController) {
+      workflowController.closeDrawer();
+    }
+  }
+
   function moveCr3bpSectionToWorkflowDrawer() {
     if (!workflowArtifactIcInputsHostEl || !cr3bpIcSectionEl) return;
     if (cr3bpIcSectionEl.parentElement === workflowArtifactIcInputsHostEl) return;
@@ -953,6 +1308,7 @@ export async function initApp() {
       if (workflowController) {
         workflowController.openDrawer();
       }
+      setArtifactDrawerOpen(false);
       const isCr3bpRun = context?.selectedModel?.id === "cr3bp";
       if (isCr3bpRun && frameSelectEl.value !== "cr3bp_rotating") {
         frameSelectEl.value = "cr3bp_rotating";
@@ -1027,6 +1383,62 @@ export async function initApp() {
     },
   });
   workflowController.selectWorkflow("general");
+  loadArtifactLibrary();
+  renderArtifactLibrary();
+  setArtifactDrawerOpen(false);
+  if (artifactDrawerOpenBtn) {
+    artifactDrawerOpenBtn.addEventListener("click", () => setArtifactDrawerOpen(!artifactDrawerOpen));
+  }
+  if (workflowDrawerOpenBtn) {
+    workflowDrawerOpenBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
+  }
+  if (workflowDrawerCloseBtn) {
+    workflowDrawerCloseBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
+  }
+  if (artifactDrawerCloseBtn) {
+    artifactDrawerCloseBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
+  }
+  if (artifactLibraryListEl) {
+    artifactLibraryListEl.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target.closest("button[data-artifact-action]") : null;
+      if (!target) return;
+      const action = target.getAttribute("data-artifact-action");
+      const artifactId = target.getAttribute("data-artifact-id");
+      if (!action || !artifactId) return;
+      if (action === "show") {
+        showArtifactById(artifactId);
+      } else if (action === "hide") {
+        hideArtifactById(artifactId);
+      } else if (action === "refresh") {
+        void refreshArtifactById(artifactId);
+      } else if (action === "delete") {
+        deleteArtifactById(artifactId);
+      }
+    });
+  }
+  if (artifactShowAllBtn) {
+    artifactShowAllBtn.addEventListener("click", () => {
+      for (const item of artifactLibrary) showArtifactById(item.id);
+    });
+  }
+  if (artifactHideAllBtn) {
+    artifactHideAllBtn.addEventListener("click", () => {
+      for (const item of artifactLibrary) hideArtifactById(item.id);
+    });
+  }
+  if (artifactClearAllBtn) {
+    artifactClearAllBtn.addEventListener("click", () => {
+      const ids = artifactLibrary.map((item) => item.id);
+      for (const id of ids) deleteArtifactById(id);
+      clearCr3bpOrbitFamily();
+      clearCr3bpManifold();
+      clearLibrationPoints();
+      visiblePoincareArtifactId = null;
+      hidePoincareMapPanel();
+      refreshOverlayFlagsFromLibrary();
+      updateArtifactStates();
+    });
+  }
   moveCr3bpSectionToWorkflowDrawer();
   syncWorkflowDrawerSections();
   dynTypeEl.addEventListener("change", syncWorkflowWithModel);
@@ -1219,8 +1631,10 @@ export async function initApp() {
 
   try {
     const models = await fetchModels();
-    setModels(models);
-    simulationController.setModels(models);
+    const nbodyModel = { id: "nbody", name: "N-Body (Solar System)", params: [] };
+    const allModels = [...models, nbodyModel];
+    setModels(allModels);
+    simulationController.setModels(allModels);
     simulationController.populateModelSelect();
     simulationController.onModelChange();
     syncCr3bpFrameVisibility();

@@ -66,7 +66,6 @@ export function createWorkflowController({ elements }) {
       drawerRoot.setAttribute("aria-hidden", drawerOpen ? "false" : "true");
     }
     if (openBtn) {
-      openBtn.classList.toggle("hidden", drawerOpen);
       openBtn.setAttribute("aria-expanded", drawerOpen ? "true" : "false");
     }
   }

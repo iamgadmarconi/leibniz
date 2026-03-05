@@ -49,6 +49,10 @@ header span {
   transition: border-color 0.15s, opacity 0.15s;
 }
 
+#artifactDrawerOpen {
+  margin-left: 0;
+}
+
 .workflow-drawer-open:hover {
   border-color: var(--accent);
 }
@@ -80,6 +84,11 @@ header span {
 
 .workflow-drawer.open {
   transform: translateX(0%);
+}
+
+.artifact-drawer {
+  width: 360px;
+  z-index: 13;
 }
 
 .workflow-drawer-header {
@@ -135,6 +144,7 @@ header span {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  margin-top: 10px;
 }
 
 .workflow-artifact-row {
@@ -182,6 +192,32 @@ header span {
   width: auto;
   margin-top: 0;
   padding: 6px 10px;
+}
+
+.artifact-library-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.artifact-library-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.artifact-library-name {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.artifact-library-sub {
+  font-size: 10px;
+  color: var(--muted);
 }
 
 .workflow-artifact-inputs-host {

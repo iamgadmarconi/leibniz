@@ -85,6 +85,10 @@ export function onModelChange(ctx) {
   if (!selected) return;
 
   elements.required.paramInputs.innerHTML = "";
+  const isNbody = selected.id === "nbody";
+  elements.required.nbodySection.style.display = isNbody ? "block" : "none";
+  elements.required.paramInputs.style.display = isNbody ? "none" : "block";
+
   if (selected.id === "cr3bp") {
     setCr3bpMode(true);
     return;
@@ -92,6 +96,11 @@ export function onModelChange(ctx) {
 
   if (isCr3bpMode()) {
     setCr3bpMode(false);
+  }
+
+  if (isNbody) {
+    ctx.applyPreset("leo");
+    return;
   }
 
   for (const paramName of selected.params || []) {
@@ -118,17 +127,17 @@ export function onModelChange(ctx) {
 export function toggleDynType(ctx) {
   const { elements, isCr3bpMode, setCr3bpMode } = ctx;
   const dynType = elements.required.dynType.value;
+  const modelId = elements.required.modelSelect.value;
   elements.required.builtinSection.style.display = dynType === "builtin" ? "block" : "none";
   elements.required.customSection.style.display = dynType === "custom" ? "block" : "none";
-  elements.required.nbodySection.style.display = dynType === "nbody" ? "block" : "none";
+  const showNbody = dynType === "builtin" && modelId === "nbody";
+  elements.required.nbodySection.style.display = showNbody ? "block" : "none";
+  elements.required.paramInputs.style.display = dynType === "builtin" && modelId !== "nbody" ? "block" : "none";
 
   if (dynType !== "builtin" && isCr3bpMode()) {
     setCr3bpMode(false);
   }
   if (dynType === "builtin") {
     onModelChange(ctx);
-  }
-  if (dynType === "nbody") {
-    applyPreset(ctx, "leo");
   }
 }
