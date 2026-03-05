@@ -103,12 +103,16 @@ export async function renderAppShell(root = document) {
           </div>
           <div id="workflowContent" class="workflow-content">
             <section id="workflowCr3bpSection" class="workflow-section" hidden>
-              <div class="workflow-section-title">CR3BP Artifacts</div>
+              <div class="workflow-section-header">
+                <span class="workflow-section-title">CR3BP Artifacts</span>
+                <button type="button" class="workflow-section-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+              </div>
               <div id="workflowArtifactList" class="workflow-artifact-list">
                 <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta">
+                  <div class="workflow-artifact-meta workflow-artifact-row-header">
                     <div class="workflow-artifact-name">Initial Condition</div>
                     <div id="workflowArtifactIcState" class="workflow-artifact-state">Not generated</div>
+                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
                   </div>
                   <div class="workflow-artifact-actions">
                     <button id="workflowArtifactIcGenerateBtn" type="button" class="subtle-btn">Generate</button>
@@ -118,8 +122,9 @@ export async function renderAppShell(root = document) {
                   <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
                 </div>
                 <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta">
+                  <div class="workflow-artifact-meta workflow-artifact-row-header">
                     <div class="workflow-artifact-name">Orbit Workflows</div>
+                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
                   </div>
                   <div class="workflow-param-grid">
                     <div id="workflowOrbitFamilyField">
@@ -236,8 +241,9 @@ export async function renderAppShell(root = document) {
                   </div>
                 </div>
                 <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta">
+                  <div class="workflow-artifact-meta workflow-artifact-row-header">
                     <div class="workflow-artifact-name">Center Manifold Workflows</div>
+                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
                   </div>
                   <div class="workflow-param-grid">
                     <div><label>Libration point</label><select id="workflowCenterLibrationPoint"><option value="1" selected>L1</option><option value="2">L2</option></select></div>
@@ -281,9 +287,10 @@ export async function renderAppShell(root = document) {
                   </div>
                 </div>
                 <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta">
+                  <div class="workflow-artifact-meta workflow-artifact-row-header">
                     <div class="workflow-artifact-name">Libration Points</div>
                     <div id="workflowArtifactLibrationState" class="workflow-artifact-state">Hidden</div>
+                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
                   </div>
                   <div class="workflow-artifact-actions">
                     <button id="workflowArtifactLibrationShowBtn" type="button" class="subtle-btn">Show</button>

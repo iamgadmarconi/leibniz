@@ -127,6 +127,7 @@ header span {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  padding-top: 12px;
   padding-bottom: 14px;
 }
 
@@ -136,12 +137,51 @@ header span {
   padding: 10px;
 }
 
+.workflow-section.collapsed .workflow-artifact-list {
+  display: none;
+}
+
+.workflow-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 8px;
+}
+
+.workflow-section.collapsed .workflow-section-header {
+  margin-bottom: 0;
+}
+
+.workflow-section-toggle {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 4px;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: transform 0.15s ease, color 0.15s;
+}
+
+.workflow-section-toggle:hover {
+  color: var(--text);
+}
+
+.workflow-section.collapsed .workflow-section-toggle {
+  transform: rotate(-90deg);
+}
+
 .workflow-section-title {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.6px;
   color: var(--muted);
-  margin-bottom: 8px;
+  margin-bottom: 0;
 }
 
 .workflow-empty {
@@ -163,6 +203,36 @@ header span {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.workflow-artifact-row.collapsed > *:not(:first-child) {
+  display: none;
+}
+
+.workflow-artifact-row-header {
+  cursor: pointer;
+  user-select: none;
+}
+
+.workflow-artifact-toggle {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 4px;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: transform 0.15s ease, color 0.15s;
+}
+
+.workflow-artifact-toggle:hover {
+  color: var(--text);
+}
+
+.workflow-artifact-row.collapsed .workflow-artifact-toggle {
+  transform: rotate(-90deg);
 }
 
 .workflow-artifact-meta {

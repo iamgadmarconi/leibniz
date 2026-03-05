@@ -772,7 +772,7 @@ export async function initApp() {
     setMiniStatus(workflowArtifactPoincareStatusEl, "");
   }
 
-  async function showLibrationOverlay({ systemOverride = null, artifactId = null } = {}) {
+  async function showLibrationOverlay({ systemOverride = null, artifactId = null, forceRefresh = false } = {}) {
     if (modelSelectEl.value !== "cr3bp") {
       clearLibrationOverlay();
       setLibrationStatus("Libration points are available only for CR3BP.", true);
@@ -787,6 +787,28 @@ export async function initApp() {
       setLibrationStatus("Select a CR3BP system first.", true);
       return;
     }
+    const preferredArtifactId = artifactId || librationArtifactId(systemId);
+    if (!forceRefresh) {
+      const cached = artifactPayloadById.get(preferredArtifactId);
+      const cachedPoints = Array.isArray(cached?.points) ? cached.points : [];
+      if (cachedPoints.length > 0) {
+        setLibrationPoints(cachedPoints);
+        librationVisible = true;
+        setLibrationStatus("L1-L5 displayed in CR3BP rotating frame.");
+        registerArtifact({
+          id: preferredArtifactId,
+          type: "libration_points",
+          label: systemId,
+          params: { system: systemId },
+          payload: cached,
+          summary: `${cachedPoints.length} points`,
+          visible: true,
+        });
+        updateArtifactStates();
+        return;
+      }
+    }
+
     librationLoading = true;
     updateArtifactStates();
     try {
@@ -802,7 +824,7 @@ export async function initApp() {
       setLibrationStatus("L1-L5 displayed in CR3BP rotating frame.");
       appendWorkflowLog("Libration: displayed L1-L5 overlay");
       registerArtifact({
-        id: artifactId || librationArtifactId(systemId),
+        id: preferredArtifactId,
         type: "libration_points",
         label: systemId,
         params: { system: systemId },
@@ -814,6 +836,16 @@ export async function initApp() {
       librationLoading = false;
       updateArtifactStates();
     }
+  }
+
+  function showCurrentSystemLibrationArtifact({ forceRefresh = false } = {}) {
+    const systemId = centralBodyEl.value;
+    if (!systemId) return Promise.resolve();
+    return showLibrationOverlay({
+      systemOverride: systemId,
+      artifactId: librationArtifactId(systemId),
+      forceRefresh,
+    });
   }
 
   function setupWorkflowSubmenus() {
@@ -1564,7 +1596,7 @@ export async function initApp() {
         await frameController.handleFrameSelectChange();
       }
       if (isCr3bpRun && librationVisible) {
-        await showLibrationOverlay();
+        await showCurrentSystemLibrationArtifact();
       }
     },
     onSimulationError: ({ error }) => {
@@ -1586,7 +1618,7 @@ export async function initApp() {
         clearManifoldOverlay();
         hidePoincareMapPanel();
       } else if (librationVisible) {
-        void showLibrationOverlay().catch(() => {});
+        void showCurrentSystemLibrationArtifact().catch(() => {});
         if (orbitData?.states?.length) showOrbitOverlay();
         if (orbitFamilyData?.trajectories?.length) showOrbitFamilyOverlay();
         if (manifoldData?.trajectories?.length) showManifoldOverlay();
@@ -1634,6 +1666,39 @@ export async function initApp() {
   }
   if (workflowDrawerCloseBtn) {
     workflowDrawerCloseBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
+  }
+  const workflowDrawerEl = document.getElementById("workflowDrawer");
+  if (workflowDrawerEl) {
+    workflowDrawerEl.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const sectionToggle = target?.closest(".workflow-section-toggle");
+      const sectionHeader = target?.closest(".workflow-section-header");
+      if (sectionToggle || sectionHeader) {
+        const section = (sectionToggle ?? sectionHeader)?.closest(".workflow-section");
+        if (section) {
+          const collapsed = section.classList.toggle("collapsed");
+          const btn = section.querySelector(".workflow-section-toggle");
+          if (btn) {
+            btn.setAttribute("aria-expanded", String(!collapsed));
+            btn.setAttribute("aria-label", collapsed ? "Expand" : "Collapse");
+            btn.setAttribute("title", collapsed ? "Expand" : "Collapse");
+          }
+          return;
+        }
+      }
+      const toggle = target?.closest(".workflow-artifact-toggle");
+      const header = target?.closest(".workflow-artifact-row-header");
+      if (!toggle && !header) return;
+      const row = (toggle ?? header)?.closest(".workflow-artifact-row");
+      if (!row) return;
+      const collapsed = row.classList.toggle("collapsed");
+      const btn = row.querySelector(".workflow-artifact-toggle");
+      if (btn) {
+        btn.setAttribute("aria-expanded", String(!collapsed));
+        btn.setAttribute("aria-label", collapsed ? "Expand" : "Collapse");
+        btn.setAttribute("title", collapsed ? "Expand" : "Collapse");
+      }
+    });
   }
   if (artifactDrawerCloseBtn) {
     artifactDrawerCloseBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
@@ -1699,7 +1764,7 @@ export async function initApp() {
   });
   if (showLibrationBtn) {
     showLibrationBtn.addEventListener("click", () => {
-      void showLibrationOverlay().catch((error) => {
+      void showCurrentSystemLibrationArtifact().catch((error) => {
         setLibrationStatus(error instanceof Error ? error.message : String(error), true);
       });
     });
@@ -1728,7 +1793,7 @@ export async function initApp() {
   }
   if (workflowArtifactLibrationShowBtn) {
     workflowArtifactLibrationShowBtn.addEventListener("click", () => {
-      void showLibrationOverlay().catch((error) => {
+      void showCurrentSystemLibrationArtifact().catch((error) => {
         setLibrationStatus(error instanceof Error ? error.message : String(error), true);
       });
     });
@@ -1740,7 +1805,7 @@ export async function initApp() {
   }
   if (workflowArtifactLibrationRefreshBtn) {
     workflowArtifactLibrationRefreshBtn.addEventListener("click", () => {
-      void showLibrationOverlay().catch((error) => {
+      void showCurrentSystemLibrationArtifact({ forceRefresh: true }).catch((error) => {
         setLibrationStatus(error instanceof Error ? error.message : String(error), true);
       });
     });
