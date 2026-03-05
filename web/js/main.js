@@ -37,6 +37,7 @@ let librationPointGroup = null;
 let librationPointIds = [];
 const manifoldGroups = new Map();
 const orbitFamilyGroups = new Map();
+const orbitGroups = new Map();
 
 function upsertFocusOption(bodyId) {
   const focusSelect = document.getElementById("focusSelect");
@@ -646,6 +647,29 @@ export function clearCr3bpOrbitFamily() {
     disposeGroup(group);
   }
   orbitFamilyGroups.clear();
+}
+
+export function clearCr3bpOrbit() {
+  for (const group of orbitGroups.values()) {
+    disposeGroup(group);
+  }
+  orbitGroups.clear();
+}
+
+export function clearCr3bpOrbitOverlay(overlayId) {
+  const key = String(overlayId || "");
+  if (!orbitGroups.has(key)) return;
+  disposeGroup(orbitGroups.get(key));
+  orbitGroups.delete(key);
+}
+
+export function setCr3bpOrbit(states, overlayId = "default") {
+  clearCr3bpOrbitOverlay(overlayId);
+  if (!scene || !Array.isArray(states) || states.length < 2) return;
+  const trajectory = { states_rot_km: states };
+  const group = buildTrajectoryGroup("cr3bp-orbit", [trajectory], 0xffb347);
+  scene.add(group);
+  orbitGroups.set(String(overlayId), group);
 }
 
 export function clearCr3bpOrbitFamilyOverlay(overlayId) {

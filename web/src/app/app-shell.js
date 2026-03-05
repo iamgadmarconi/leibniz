@@ -115,17 +115,77 @@ export async function renderAppShell(root = document) {
                     <button id="workflowArtifactIcRefreshBtn" type="button" class="subtle-btn">Refresh</button>
                     <button id="workflowArtifactIcClearBtn" type="button" class="subtle-btn">Clear</button>
                   </div>
-                  <div class="workflow-artifact-tabs">
-                    <button type="button" class="active" data-artifact-tab="ic">Initial Condition</button>
-                    <button type="button" data-artifact-tab="family">Orbit Family</button>
-                    <button type="button" data-artifact-tab="manifold">Manifold</button>
-                    <button type="button" data-artifact-tab="center">Center Manifold</button>
-                    <button type="button" data-artifact-tab="poincare">Poincare Map</button>
+                  <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
+                </div>
+                <div class="workflow-artifact-row">
+                  <div class="workflow-artifact-meta">
+                    <div class="workflow-artifact-name">Orbit Workflows</div>
                   </div>
-                  <div class="workflow-artifact-panel active" data-artifact-panel="ic">
-                    <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
+                  <div class="workflow-param-grid">
+                    <div id="workflowOrbitFamilyField">
+                      <label>Orbit family</label>
+                      <select id="workflowOrbitFamily">
+                        <option value="halo" selected>Halo</option>
+                        <option value="lyapunov">Lyapunov</option>
+                        <option value="vertical">Vertical</option>
+                        <option value="lissajous">Lissajous</option>
+                      </select>
+                    </div>
+                    <div id="workflowOrbitLibrationPointField">
+                      <label>Libration point</label>
+                      <select id="workflowOrbitLibrationPoint">
+                        <option value="1" selected>L1</option>
+                        <option value="2">L2</option>
+                      </select>
+                    </div>
+                    <div id="workflowOrbitZenithField">
+                      <label>Zenith</label>
+                      <select id="workflowOrbitZenith">
+                        <option value="northern" selected>Northern</option>
+                        <option value="southern">Southern</option>
+                      </select>
+                    </div>
+                    <div id="workflowOrbitAmplitudeXField">
+                      <label>Amplitude X</label>
+                      <input id="workflowOrbitAmplitudeX" type="number" step="any" value="0.01" />
+                    </div>
+                    <div id="workflowOrbitAmplitudeYField">
+                      <label>Amplitude Y</label>
+                      <input id="workflowOrbitAmplitudeY" type="number" step="any" value="0.01" />
+                    </div>
+                    <div id="workflowOrbitAmplitudeZField">
+                      <label>Amplitude Z</label>
+                      <input id="workflowOrbitAmplitudeZ" type="number" step="any" value="0.01" />
+                    </div>
+                    <div id="workflowOrbitPhiField">
+                      <label>phi (rad)</label>
+                      <input id="workflowOrbitPhi" type="number" step="any" value="0" />
+                    </div>
+                    <div id="workflowOrbitPsiField">
+                      <label>psi (rad)</label>
+                      <input id="workflowOrbitPsi" type="number" step="any" value="0" />
+                    </div>
                   </div>
-                  <div class="workflow-artifact-panel" data-artifact-panel="family">
+                  <div class="workflow-artifact-tabs" data-workflow-menu-group="orbit">
+                    <button type="button" class="active" data-workflow-menu-tab="orbit">Orbit</button>
+                    <button type="button" data-workflow-menu-tab="family">Orbit Family</button>
+                    <button type="button" data-workflow-menu-tab="manifold">Manifold</button>
+                  </div>
+                  <div class="workflow-submenu-panel active" data-workflow-menu-panel="orbit">
+                    <div class="workflow-artifact-meta">
+                      <div class="workflow-artifact-name">Orbit</div>
+                      <div id="workflowArtifactOrbitState" class="workflow-artifact-state">Not computed</div>
+                    </div>
+                    <div class="workflow-artifact-actions">
+                      <button id="workflowArtifactOrbitComputeBtn" type="button" class="subtle-btn">Compute</button>
+                      <button id="workflowArtifactOrbitShowBtn" type="button" class="subtle-btn">Show</button>
+                      <button id="workflowArtifactOrbitHideBtn" type="button" class="subtle-btn">Hide</button>
+                      <button id="workflowArtifactOrbitRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                      <button id="workflowArtifactOrbitClearBtn" type="button" class="subtle-btn">Clear</button>
+                    </div>
+                    <div id="workflowArtifactOrbitStatus" class="mini-status"></div>
+                  </div>
+                  <div class="workflow-submenu-panel" data-workflow-menu-panel="family">
                     <div class="workflow-artifact-meta">
                       <div class="workflow-artifact-name">Orbit Family</div>
                       <div id="workflowArtifactFamilyState" class="workflow-artifact-state">Not generated</div>
@@ -153,7 +213,7 @@ export async function renderAppShell(root = document) {
                     </div>
                     <div id="workflowArtifactFamilyStatus" class="mini-status"></div>
                   </div>
-                  <div class="workflow-artifact-panel" data-artifact-panel="manifold">
+                  <div class="workflow-submenu-panel" data-workflow-menu-panel="manifold">
                     <div class="workflow-artifact-meta">
                       <div class="workflow-artifact-name">Manifold</div>
                       <div id="workflowArtifactManifoldState" class="workflow-artifact-state">Not computed</div>
@@ -174,7 +234,22 @@ export async function renderAppShell(root = document) {
                     </div>
                     <div id="workflowArtifactManifoldStatus" class="mini-status"></div>
                   </div>
-                  <div class="workflow-artifact-panel" data-artifact-panel="center">
+                </div>
+                <div class="workflow-artifact-row">
+                  <div class="workflow-artifact-meta">
+                    <div class="workflow-artifact-name">Center Manifold Workflows</div>
+                  </div>
+                  <div class="workflow-param-grid">
+                    <div><label>Libration point</label><select id="workflowCenterLibrationPoint"><option value="1" selected>L1</option><option value="2">L2</option></select></div>
+                    <div><label>Degree</label><input id="workflowCenterDegree" type="number" step="1" min="2" value="6" /></div>
+                    <div><label>Energy</label><input id="workflowCenterEnergy" type="number" step="any" value="0.7" /></div>
+                    <div><label>Section coordinate</label><select id="workflowCenterSectionCoord"><option value="q3" selected>q3</option><option value="p3">p3</option><option value="q2">q2</option><option value="p2">p2</option></select></div>
+                  </div>
+                  <div class="workflow-artifact-tabs" data-workflow-menu-group="center">
+                    <button type="button" class="active" data-workflow-menu-tab="center">Center Manifold</button>
+                    <button type="button" data-workflow-menu-tab="poincare">Poincare Map</button>
+                  </div>
+                  <div class="workflow-submenu-panel active" data-workflow-menu-panel="center">
                     <div class="workflow-artifact-meta">
                       <div class="workflow-artifact-name">Center Manifold</div>
                       <div id="workflowArtifactCenterState" class="workflow-artifact-state">Not computed</div>
@@ -184,15 +259,9 @@ export async function renderAppShell(root = document) {
                       <button id="workflowArtifactCenterRefreshBtn" type="button" class="subtle-btn">Refresh</button>
                       <button id="workflowArtifactCenterClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
-                    <div class="workflow-param-grid">
-                      <div><label>Libration point</label><select id="workflowCenterLibrationPoint"><option value="1" selected>L1</option><option value="2">L2</option></select></div>
-                      <div><label>Degree</label><input id="workflowCenterDegree" type="number" step="1" min="2" value="6" /></div>
-                      <div><label>Energy</label><input id="workflowCenterEnergy" type="number" step="any" value="0.7" /></div>
-                      <div><label>Section coordinate</label><select id="workflowCenterSectionCoord"><option value="q3" selected>q3</option><option value="p3">p3</option><option value="q2">q2</option><option value="p2">p2</option></select></div>
-                    </div>
                     <div id="workflowArtifactCenterStatus" class="mini-status"></div>
                   </div>
-                  <div class="workflow-artifact-panel" data-artifact-panel="poincare">
+                  <div class="workflow-submenu-panel" data-workflow-menu-panel="poincare">
                     <div class="workflow-artifact-meta">
                       <div class="workflow-artifact-name">Poincare Map</div>
                       <div id="workflowArtifactPoincareState" class="workflow-artifact-state">Not computed</div>
@@ -205,10 +274,6 @@ export async function renderAppShell(root = document) {
                       <button id="workflowArtifactPoincareClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
                     <div class="workflow-param-grid">
-                      <div><label>Libration point</label><select id="workflowPoincareLibrationPoint"><option value="1" selected>L1</option><option value="2">L2</option></select></div>
-                      <div><label>Degree</label><input id="workflowPoincareDegree" type="number" step="1" min="2" value="6" /></div>
-                      <div><label>Energy</label><input id="workflowPoincareEnergy" type="number" step="any" value="0.7" /></div>
-                      <div><label>Section coordinate</label><select id="workflowPoincareSectionCoord"><option value="q3" selected>q3</option><option value="p3">p3</option><option value="q2">q2</option><option value="p2">p2</option></select></div>
                       <div><label>X axis</label><select id="workflowPoincareAxisX"></select></div>
                       <div><label>Y axis</label><select id="workflowPoincareAxisY"></select></div>
                     </div>

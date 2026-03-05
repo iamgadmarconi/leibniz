@@ -77,9 +77,10 @@ header span {
   z-index: 14;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  overflow-y: auto;
+  gap: 0;
+  padding: 14px 14px 0;
+  overflow: hidden;
+  min-height: 0;
 }
 
 .workflow-drawer.open {
@@ -92,6 +93,7 @@ header span {
 }
 
 .workflow-drawer-header {
+  flex-shrink: 0;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -119,6 +121,13 @@ header span {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.workflow-drawer > .workflow-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 14px;
 }
 
 .workflow-section {
@@ -255,6 +264,25 @@ header span {
   display: block;
 }
 
+.workflow-subsection + .workflow-subsection {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.workflow-shared-note {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.workflow-submenu-panel {
+  display: none;
+}
+
+.workflow-submenu-panel.active {
+  display: block;
+}
+
 .workflow-param-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -267,9 +295,11 @@ header span {
 }
 
 .workflow-log-dock {
-  margin-top: auto;
+  flex-shrink: 0;
+  margin: 0 -14px 0 -14px;
+  padding: 16px 14px 14px;
   border-top: 1px solid var(--border);
-  padding-top: 8px;
+  background: var(--surface);
 }
 
 .workflow-log-header {
