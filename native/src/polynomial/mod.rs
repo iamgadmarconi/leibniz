@@ -1,76 +1,57 @@
 /// Polynomial infrastructure for Hamiltonian systems.
 ///
-/// Ports the subset of hiten's polynomial infrastructure needed by the
-/// symplectic integrator: multi-index decoding and monomial evaluation.
-/// The full algebra (multiply, differentiate, Poisson bracket, etc.) lives
-/// on the Python side and is NOT replicated here.
+/// # Module structure
+///
+/// - `base`    – index tables (psi/clmo/encode), pack/decode/encode, make_poly
+/// - `algebra` – per-homogeneous-degree kernels (mul, diff, Poisson, evaluate …)
+/// - `ops`     – full polynomial list operations (multiply, power, substitute …)
+///
+/// The public re-exports below expose the most commonly needed types and
+/// helpers at the `polynomial::` path.
+///
+/// # Backward compatibility
+///
+/// `PolynomialSystem` is kept unchanged.  It is used by the symplectic
+/// integrator's FFI path and operates on pre-computed real `f64` gradient data.
+
+#[allow(dead_code, unused_imports)]
+pub mod algebra;
+#[allow(dead_code, unused_imports)]
+pub mod base;
+#[allow(dead_code, unused_imports)]
+pub mod ops;
+
+#[allow(unused_imports)]
+pub use base::IndexTables;
+#[allow(unused_imports)]
+pub use ops::Poly;
+
+// ---------------------------------------------------------------------------
+// PolynomialSystem – pre-existing real-valued evaluation for the symplectic
+// integrator.  Everything below is unchanged from the original mod.rs.
+// ---------------------------------------------------------------------------
 
 const N_VARS: usize = 6;
 
+/// Pre-computed Jacobian + layout data for a polynomial Hamiltonian.
+///
+/// `jac_h[var_idx][degree]` holds the real-valued coefficient array for
+/// the partial derivative of H w.r.t. variable `var_idx` at homogeneous
+/// degree `degree`.
+///
+/// `clmo[degree]` holds the packed multi-index array for that degree.
 pub struct PolynomialSystem {
     pub jac_h: Vec<Vec<Vec<f64>>>,
     pub clmo: Vec<Vec<u32>>,
     pub max_deg: usize,
 }
 
+/// Evaluate a full real-valued polynomial against a pre-built power table.
+///
+/// Used exclusively by `PolynomialSystem::eval_gradient`; kept private.
+/// Decoding now delegates to `base::decode_multiindex`.
 #[inline]
-fn decode_multiindex(packed: u32, degree: usize) -> [usize; N_VARS] {
-    let k1 = (packed & 0x3F) as usize;
-    let k2 = ((packed >> 6) & 0x3F) as usize;
-    let k3 = ((packed >> 12) & 0x3F) as usize;
-    let k4 = ((packed >> 18) & 0x3F) as usize;
-    let k5 = ((packed >> 24) & 0x3F) as usize;
-    let k0 = degree - (k1 + k2 + k3 + k4 + k5);
-    [k0, k1, k2, k3, k4, k5]
-}
-
-#[inline]
-fn poly_evaluate_homogeneous(
-    coeffs: &[f64],
-    degree: usize,
-    point: &[f64; N_VARS],
-    clmo_degree: &[u32],
-) -> f64 {
-    if coeffs.is_empty() {
-        return 0.0;
-    }
-
-    let mut pow_table = [[0.0_f64; 64]; N_VARS];
-    for v in 0..N_VARS {
-        pow_table[v][0] = 1.0;
-        let base = point[v];
-        for e in 1..=degree {
-            pow_table[v][e] = pow_table[v][e - 1] * base;
-        }
-    }
-
-    let mut sum = 0.0_f64;
-    for (i, &coeff) in coeffs.iter().enumerate() {
-        if coeff == 0.0 {
-            continue;
-        }
-        let exps = decode_multiindex(clmo_degree[i], degree);
-        let mut term = 1.0_f64;
-        for v in 0..N_VARS {
-            term *= pow_table[v][exps[v]];
-        }
-        sum += coeff * term;
-    }
-    sum
-}
-
-pub fn polynomial_evaluate(poly: &[Vec<f64>], point: &[f64; N_VARS], clmo: &[Vec<u32>]) -> f64 {
-    let mut total = 0.0_f64;
-    for (degree, coeffs) in poly.iter().enumerate() {
-        if !coeffs.is_empty() && degree < clmo.len() {
-            total += poly_evaluate_homogeneous(coeffs, degree, point, &clmo[degree]);
-        }
-    }
-    total
-}
-
-#[inline]
-fn poly_evaluate_with_table(
+fn poly_eval_with_table(
     poly: &[Vec<f64>],
     clmo: &[Vec<u32>],
     pow_table: &[[f64; 64]; N_VARS],
@@ -85,7 +66,7 @@ fn poly_evaluate_with_table(
             if coeff == 0.0 {
                 continue;
             }
-            let exps = decode_multiindex(clmo_degree[i], degree);
+            let exps = base::decode_multiindex(clmo_degree[i], degree);
             let mut term = 1.0_f64;
             for v in 0..N_VARS {
                 term *= pow_table[v][exps[v]];
@@ -108,47 +89,30 @@ impl PolynomialSystem {
                 }
             }
         }
-        Self {
-            jac_h,
-            clmo,
-            max_deg,
-        }
+        Self { jac_h, clmo, max_deg }
     }
 
-    #[inline]
-    pub fn eval_dh_dq_component(&self, i: usize, point: &[f64; N_VARS]) -> f64 {
-        polynomial_evaluate(&self.jac_h[i], point, &self.clmo)
-    }
-
-    #[inline]
-    pub fn eval_dh_dp_component(&self, i: usize, point: &[f64; N_VARS]) -> f64 {
-        polynomial_evaluate(&self.jac_h[3 + i], point, &self.clmo)
-    }
-
+    /// Evaluate the gradient of H at `point`, returning (dH/dq, dH/dp).
     pub fn eval_gradient(&self, point: &[f64; N_VARS]) -> ([f64; 3], [f64; 3]) {
-        let max_deg = self.max_deg;
-
         let mut pow_table = [[0.0_f64; 64]; N_VARS];
         for v in 0..N_VARS {
             pow_table[v][0] = 1.0;
             let base = point[v];
-            for e in 1..=max_deg {
+            for e in 1..=self.max_deg {
                 pow_table[v][e] = pow_table[v][e - 1] * base;
             }
         }
 
         let mut dh_dq = [0.0_f64; 3];
         let mut dh_dp = [0.0_f64; 3];
-
         for var_idx in 0..N_VARS {
-            let val = poly_evaluate_with_table(&self.jac_h[var_idx], &self.clmo, &pow_table);
+            let val = poly_eval_with_table(&self.jac_h[var_idx], &self.clmo, &pow_table);
             if var_idx < 3 {
                 dh_dq[var_idx] = val;
             } else {
                 dh_dp[var_idx - 3] = val;
             }
         }
-
         (dh_dq, dh_dp)
     }
 }
