@@ -29,35 +29,18 @@ fn construct_eval_point(q: &[f64], p: &[f64]) -> [f64; N_VARS] {
     [q[0], q[1], q[2], p[0], p[1], p[2]]
 }
 
-/// Evaluate dH/dQ (length 3) at the given (Q, P).
+/// Compute the full Hamiltonian derivative dy/dt = [dH/dP, -dH/dQ] (length 6)
+/// into a caller-provided buffer, using the batched gradient.
 #[inline]
-fn eval_dh_dq(q: &[f64], p: &[f64], sys: &PolynomialSystem) -> [f64; N_DOF] {
+fn eval_hamiltonian_derivative(q: &[f64], p: &[f64], sys: &PolynomialSystem, out: &mut [f64]) {
     let pt = construct_eval_point(q, p);
-    [
-        sys.eval_dh_dq_component(0, &pt),
-        sys.eval_dh_dq_component(1, &pt),
-        sys.eval_dh_dq_component(2, &pt),
-    ]
-}
-
-/// Evaluate dH/dP (length 3) at the given (Q, P).
-#[inline]
-fn eval_dh_dp(q: &[f64], p: &[f64], sys: &PolynomialSystem) -> [f64; N_DOF] {
-    let pt = construct_eval_point(q, p);
-    [
-        sys.eval_dh_dp_component(0, &pt),
-        sys.eval_dh_dp_component(1, &pt),
-        sys.eval_dh_dp_component(2, &pt),
-    ]
-}
-
-/// Compute the full Hamiltonian derivative dy/dt = [dH/dP, -dH/dQ] (length 6).
-fn eval_hamiltonian_derivative(q: &[f64], p: &[f64], sys: &PolynomialSystem) -> Vec<f64> {
-    let dh_dp = eval_dh_dp(q, p, sys);
-    let dh_dq = eval_dh_dq(q, p, sys);
-    vec![
-        dh_dp[0], dh_dp[1], dh_dp[2], -dh_dq[0], -dh_dq[1], -dh_dq[2],
-    ]
+    let (dh_dq, dh_dp) = sys.eval_gradient(&pt);
+    out[0] = dh_dp[0];
+    out[1] = dh_dp[1];
+    out[2] = dh_dp[2];
+    out[3] = -dh_dq[0];
+    out[4] = -dh_dq[1];
+    out[5] = -dh_dq[2];
 }
 
 // --------------------------------------------------------------------------
@@ -71,15 +54,36 @@ fn get_tao_omega(delta: f64, order: usize, c: f64) -> f64 {
 }
 
 // --------------------------------------------------------------------------
+// Gamma table for recursive composition
+// --------------------------------------------------------------------------
+
+/// Precompute gamma = 1/(2 - 2^(1/(order+1))) for all even orders from 4..=max_order.
+fn build_gamma_table(max_order: usize) -> Vec<f64> {
+    let mut table = vec![0.0_f64; max_order + 1];
+    let mut o = 4;
+    while o <= max_order {
+        table[o] = 1.0 / (2.0 - 2.0_f64.powf(1.0 / (o as f64 + 1.0)));
+        o += 2;
+    }
+    table
+}
+
+// --------------------------------------------------------------------------
 // Splitting operators (all mutate q_ext in-place)
 // --------------------------------------------------------------------------
 
 /// phi_a: P -= delta * dH/dQ(Q, Y);  X += delta * dH/dP(Q, Y)
+#[inline]
 fn phi_h_a_update(q_ext: &mut [f64; N_EXT], delta: f64, sys: &PolynomialSystem) {
-    let q = &q_ext[Q_START..Q_START + N_DOF];
-    let y = &q_ext[Y_START..Y_START + N_DOF];
-    let dh_dq = eval_dh_dq(q, y, sys);
-    let dh_dp = eval_dh_dp(q, y, sys);
+    let pt = [
+        q_ext[Q_START],
+        q_ext[Q_START + 1],
+        q_ext[Q_START + 2],
+        q_ext[Y_START],
+        q_ext[Y_START + 1],
+        q_ext[Y_START + 2],
+    ];
+    let (dh_dq, dh_dp) = sys.eval_gradient(&pt);
     for i in 0..N_DOF {
         q_ext[P_START + i] -= delta * dh_dq[i];
         q_ext[X_START + i] += delta * dh_dp[i];
@@ -87,11 +91,17 @@ fn phi_h_a_update(q_ext: &mut [f64; N_EXT], delta: f64, sys: &PolynomialSystem) 
 }
 
 /// phi_b: Q += delta * dH/dP(X, P);  Y -= delta * dH/dQ(X, P)
+#[inline]
 fn phi_h_b_update(q_ext: &mut [f64; N_EXT], delta: f64, sys: &PolynomialSystem) {
-    let x = &q_ext[X_START..X_START + N_DOF];
-    let p = &q_ext[P_START..P_START + N_DOF];
-    let dh_dp = eval_dh_dp(x, p, sys);
-    let dh_dq = eval_dh_dq(x, p, sys);
+    let pt = [
+        q_ext[X_START],
+        q_ext[X_START + 1],
+        q_ext[X_START + 2],
+        q_ext[P_START],
+        q_ext[P_START + 1],
+        q_ext[P_START + 2],
+    ];
+    let (dh_dq, dh_dp) = sys.eval_gradient(&pt);
     for i in 0..N_DOF {
         q_ext[Q_START + i] += delta * dh_dp[i];
         q_ext[Y_START + i] -= delta * dh_dq[i];
@@ -129,13 +139,14 @@ fn phi_omega_h_c_update(q_ext: &mut [f64; N_EXT], delta: f64, omega: f64) {
 /// Apply the recursive symplectic update of the given order.
 ///
 /// order=2: a(dt/2) o b(dt/2) o c(dt) o b(dt/2) o a(dt/2)
-/// order>2: triple composition with gamma = 1/(2 - 2^(1/(order+1)))
+/// order>2: triple composition with gamma looked up from the precomputed table
 fn recursive_update(
     q_ext: &mut [f64; N_EXT],
     timestep: f64,
     order: usize,
     omega: f64,
     sys: &PolynomialSystem,
+    gamma_table: &[f64],
 ) {
     if order == 2 {
         phi_h_a_update(q_ext, 0.5 * timestep, sys);
@@ -144,11 +155,18 @@ fn recursive_update(
         phi_h_b_update(q_ext, 0.5 * timestep, sys);
         phi_h_a_update(q_ext, 0.5 * timestep, sys);
     } else {
-        let gamma = 1.0 / (2.0 - 2.0_f64.powf(1.0 / (order as f64 + 1.0)));
+        let gamma = gamma_table[order];
         let lower = order - 2;
-        recursive_update(q_ext, gamma * timestep, lower, omega, sys);
-        recursive_update(q_ext, (1.0 - 2.0 * gamma) * timestep, lower, omega, sys);
-        recursive_update(q_ext, gamma * timestep, lower, omega, sys);
+        recursive_update(q_ext, gamma * timestep, lower, omega, sys, gamma_table);
+        recursive_update(
+            q_ext,
+            (1.0 - 2.0 * gamma) * timestep,
+            lower,
+            omega,
+            sys,
+            gamma_table,
+        );
+        recursive_update(q_ext, gamma * timestep, lower, omega, sys, gamma_table);
     }
 }
 
@@ -156,8 +174,17 @@ fn recursive_update(
 // Hermite interpolation for event refinement
 // --------------------------------------------------------------------------
 
-/// Cubic Hermite interpolant between two states.
-fn hermite_eval_dense(y0: &[f64], f0: &[f64], y1: &[f64], f1: &[f64], x: f64, h: f64) -> Vec<f64> {
+/// Cubic Hermite interpolant between two states, writing into `out`.
+#[inline]
+fn hermite_eval_dense(
+    y0: &[f64],
+    f0: &[f64],
+    y1: &[f64],
+    f1: &[f64],
+    x: f64,
+    h: f64,
+    out: &mut [f64],
+) {
     let dim = y0.len();
     let x2 = x * x;
     let x3 = x2 * x;
@@ -165,11 +192,9 @@ fn hermite_eval_dense(y0: &[f64], f0: &[f64], y1: &[f64], f1: &[f64], x: f64, h:
     let h10 = x3 - 2.0 * x2 + x;
     let h01 = -2.0 * x3 + 3.0 * x2;
     let h11 = x3 - x2;
-    let mut y = vec![0.0; dim];
     for d in 0..dim {
-        y[d] = h00 * y0[d] + h10 * (h * f0[d]) + h01 * y1[d] + h11 * (h * f1[d]);
+        out[d] = h00 * y0[d] + h10 * (h * f0[d]) + h01 * y1[d] + h11 * (h * f1[d]);
     }
-    y
 }
 
 /// Bisection on the Hermite interpolant to locate an event zero-crossing.
@@ -185,21 +210,21 @@ fn hermite_refine_event(
     direction: i32,
     xtol: f64,
     gtol: f64,
-) -> PyResult<(f64, Vec<f64>)> {
+) -> PyResult<(f64, [f64; N_VARS])> {
     let mut a = 0.0_f64;
     let mut b = 1.0_f64;
     let mut g_left = event_fn(t0, y0)?;
     let max_iter = 128;
+    let mut y_mid = [0.0_f64; N_VARS];
 
     for _ in 0..max_iter {
         let mid = 0.5 * (a + b);
-        let y_mid = hermite_eval_dense(y0, f0, y1, f1, mid, h);
+        hermite_eval_dense(y0, f0, y1, f1, mid, h, &mut y_mid);
         let g_mid = event_fn(t0 + mid * h, &y_mid)?;
 
         if g_mid.abs() <= gtol {
             let t_hit = t0 + mid * h;
-            let y_hit = hermite_eval_dense(y0, f0, y1, f1, mid, h);
-            return Ok((t_hit, y_hit));
+            return Ok((t_hit, y_mid));
         }
 
         let crossed = crossed_direction(g_left, g_mid, direction);
@@ -215,8 +240,8 @@ fn hermite_refine_event(
 
     let x_hit = b;
     let t_hit = t0 + x_hit * h;
-    let y_hit = hermite_eval_dense(y0, f0, y1, f1, x_hit, h);
-    Ok((t_hit, y_hit))
+    hermite_eval_dense(y0, f0, y1, f1, x_hit, h, &mut y_mid);
+    Ok((t_hit, y_mid))
 }
 
 // --------------------------------------------------------------------------
@@ -234,24 +259,24 @@ pub fn integrate_symplectic(
     let dim = 2 * N_DOF;
 
     let mut times = Vec::with_capacity(n_pts);
-    let mut states: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
-    let mut derivatives: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
+    let mut states_flat = Vec::with_capacity(n_pts * dim);
+    let mut derivatives_flat = Vec::with_capacity(n_pts * dim);
 
     times.push(t_vals[0]);
-    states.push(y0.to_vec());
-    derivatives.push(eval_hamiltonian_derivative(
-        &y0[..N_DOF],
-        &y0[N_DOF..dim],
-        sys,
-    ));
+    states_flat.extend_from_slice(&y0[..dim]);
+
+    let mut f_buf = [0.0_f64; N_VARS];
+    eval_hamiltonian_derivative(&y0[..N_DOF], &y0[N_DOF..dim], sys, &mut f_buf);
+    derivatives_flat.extend_from_slice(&f_buf);
 
     if n_pts <= 1 {
         return IntegrationResult {
+            dim,
             internal_times: times.clone(),
-            internal_states: states.clone(),
+            internal_states_flat: states_flat.clone(),
             times,
-            states,
-            derivatives,
+            states_flat,
+            derivatives_flat,
             accepted_steps: 0,
             rejected_steps: 0,
             event_hit: false,
@@ -260,7 +285,8 @@ pub fn integrate_symplectic(
         };
     }
 
-    // Initialise extended phase space: [Q, P, X, Y] = [Q0, P0, Q0, P0]
+    let gamma_table = build_gamma_table(order);
+
     let mut q_ext = [0.0_f64; N_EXT];
     for i in 0..N_DOF {
         q_ext[Q_START + i] = y0[i];
@@ -269,38 +295,45 @@ pub fn integrate_symplectic(
         q_ext[Y_START + i] = y0[N_DOF + i];
     }
 
+    let mut y_new = [0.0_f64; N_VARS];
+
     for k in 1..n_pts {
         let dt = t_vals[k] - t_vals[k - 1];
 
         if dt == 0.0 {
             times.push(t_vals[k]);
-            states.push(states.last().unwrap().clone());
-            derivatives.push(derivatives.last().unwrap().clone());
+            let mut dup = [0.0_f64; N_VARS];
+            let n = states_flat.len();
+            dup.copy_from_slice(&states_flat[n - dim..n]);
+            states_flat.extend_from_slice(&dup);
+            let n = derivatives_flat.len();
+            dup.copy_from_slice(&derivatives_flat[n - dim..n]);
+            derivatives_flat.extend_from_slice(&dup);
             continue;
         }
 
         let omega = get_tao_omega(dt, order, c_omega);
-        recursive_update(&mut q_ext, dt, order, omega, sys);
+        recursive_update(&mut q_ext, dt, order, omega, sys, &gamma_table);
 
-        let mut y_new = vec![0.0; dim];
         for i in 0..N_DOF {
             y_new[i] = q_ext[Q_START + i];
             y_new[N_DOF + i] = q_ext[P_START + i];
         }
 
-        let f_new = eval_hamiltonian_derivative(&y_new[..N_DOF], &y_new[N_DOF..dim], sys);
+        eval_hamiltonian_derivative(&y_new[..N_DOF], &y_new[N_DOF..], sys, &mut f_buf);
 
         times.push(t_vals[k]);
-        states.push(y_new);
-        derivatives.push(f_new);
+        states_flat.extend_from_slice(&y_new);
+        derivatives_flat.extend_from_slice(&f_buf);
     }
 
     IntegrationResult {
+        dim,
         internal_times: times.clone(),
-        internal_states: states.clone(),
+        internal_states_flat: states_flat.clone(),
         times,
-        states,
-        derivatives,
+        states_flat,
+        derivatives_flat,
         accepted_steps: n_pts - 1,
         rejected_steps: 0,
         event_hit: false,
@@ -329,20 +362,22 @@ pub fn integrate_symplectic_until_event(
     let dim = 2 * N_DOF;
 
     let mut times = Vec::with_capacity(n_pts);
-    let mut states: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
-    let mut deriv_store: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
+    let mut states_flat = Vec::with_capacity(n_pts * dim);
+    let mut derivatives_flat = Vec::with_capacity(n_pts * dim);
 
     times.push(t_vals[0]);
-    states.push(y0.to_vec());
+    states_flat.extend_from_slice(&y0[..dim]);
 
-    let f0 = eval_hamiltonian_derivative(&y0[..N_DOF], &y0[N_DOF..dim], sys);
-    deriv_store.push(f0.clone());
+    let mut f_old = [0.0_f64; N_VARS];
+    eval_hamiltonian_derivative(&y0[..N_DOF], &y0[N_DOF..dim], sys, &mut f_old);
+    derivatives_flat.extend_from_slice(&f_old);
 
-    let mut y_old = y0.to_vec();
-    let mut f_old = f0;
+    let mut y_old = [0.0_f64; N_VARS];
+    y_old.copy_from_slice(&y0[..dim]);
     let mut g_old = event_fn(t_vals[0], &y_old)?;
 
-    // Extended phase space
+    let gamma_table = build_gamma_table(order);
+
     let mut q_ext = [0.0_f64; N_EXT];
     for i in 0..N_DOF {
         q_ext[Q_START + i] = y0[i];
@@ -351,27 +386,35 @@ pub fn integrate_symplectic_until_event(
         q_ext[Y_START + i] = y0[N_DOF + i];
     }
 
+    let mut y_new = [0.0_f64; N_VARS];
+    let mut f_new = [0.0_f64; N_VARS];
+    let mut f_hit = [0.0_f64; N_VARS];
+
     for k in 1..n_pts {
         let dt = t_vals[k] - t_vals[k - 1];
         let t_new = t_vals[k];
 
         if dt == 0.0 {
             times.push(t_new);
-            states.push(states.last().unwrap().clone());
-            deriv_store.push(deriv_store.last().unwrap().clone());
+            let mut dup = [0.0_f64; N_VARS];
+            let n = states_flat.len();
+            dup.copy_from_slice(&states_flat[n - dim..n]);
+            states_flat.extend_from_slice(&dup);
+            let n = derivatives_flat.len();
+            dup.copy_from_slice(&derivatives_flat[n - dim..n]);
+            derivatives_flat.extend_from_slice(&dup);
             continue;
         }
 
         let omega = get_tao_omega(dt, order, c_omega);
-        recursive_update(&mut q_ext, dt, order, omega, sys);
+        recursive_update(&mut q_ext, dt, order, omega, sys, &gamma_table);
 
-        let mut y_new = vec![0.0; dim];
         for i in 0..N_DOF {
             y_new[i] = q_ext[Q_START + i];
             y_new[N_DOF + i] = q_ext[P_START + i];
         }
 
-        let f_new = eval_hamiltonian_derivative(&y_new[..N_DOF], &y_new[N_DOF..dim], sys);
+        eval_hamiltonian_derivative(&y_new[..N_DOF], &y_new[N_DOF..], sys, &mut f_new);
         let g_new = event_fn(t_new, &y_new)?;
 
         let crossed = event_crossed(g_old, g_new, direction);
@@ -392,47 +435,54 @@ pub fn integrate_symplectic_until_event(
             )?;
 
             if terminal {
-                let f_hit = eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..dim], sys);
+                eval_hamiltonian_derivative(
+                    &y_hit[..N_DOF],
+                    &y_hit[N_DOF..],
+                    sys,
+                    &mut f_hit,
+                );
                 times.push(t_hit);
-                states.push(y_hit.clone());
-                deriv_store.push(f_hit);
+                states_flat.extend_from_slice(&y_hit);
+                derivatives_flat.extend_from_slice(&f_hit);
 
                 return Ok(IntegrationResult {
+                    dim,
                     internal_times: times.clone(),
-                    internal_states: states.clone(),
+                    internal_states_flat: states_flat.clone(),
                     times,
-                    states,
-                    derivatives: deriv_store,
+                    states_flat,
+                    derivatives_flat,
                     accepted_steps: k,
                     rejected_steps: 0,
                     event_hit: true,
                     event_time: Some(t_hit),
-                    event_state: Some(y_hit),
+                    event_state: Some(y_hit.to_vec()),
                 });
             }
             // Non-terminal: record the event point and continue
-            let f_hit = eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..dim], sys);
+            eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..], sys, &mut f_hit);
             times.push(t_hit);
-            states.push(y_hit);
-            deriv_store.push(f_hit);
+            states_flat.extend_from_slice(&y_hit);
+            derivatives_flat.extend_from_slice(&f_hit);
         }
 
         // Record the end-of-step state
         times.push(t_new);
-        states.push(y_new.clone());
-        deriv_store.push(f_new.clone());
+        states_flat.extend_from_slice(&y_new);
+        derivatives_flat.extend_from_slice(&f_new);
 
-        y_old = y_new;
-        f_old = f_new;
+        y_old.copy_from_slice(&y_new);
+        f_old.copy_from_slice(&f_new);
         g_old = g_new;
     }
 
     Ok(IntegrationResult {
+        dim,
         internal_times: times.clone(),
-        internal_states: states.clone(),
+        internal_states_flat: states_flat.clone(),
         times,
-        states,
-        derivatives: deriv_store,
+        states_flat,
+        derivatives_flat,
         accepted_steps: n_pts - 1,
         rejected_steps: 0,
         event_hit: false,
