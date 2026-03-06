@@ -1,29 +1,28 @@
-use pyo3::PyResult;
+use crate::errors::LeibnizResult;
 
 mod coefficients;
 pub mod dop853;
 pub mod fixed;
 pub mod rk45;
 pub mod symplectic;
+pub(crate) mod utils;
 
-pub type RhsCallback<'a> = dyn FnMut(f64, &[f64], &mut [f64]) -> PyResult<()> + 'a;
+pub type RhsCallback<'a> = dyn FnMut(f64, &[f64], &mut [f64]) -> LeibnizResult<()> + 'a;
 
 pub enum EventFn<'a> {
-    PlaneCrossing { component: usize, value: f64 },
-    SphereCrossing { radius: f64 },
-    Custom(&'a mut dyn FnMut(f64, &[f64]) -> PyResult<f64>),
+    /// Pure-Rust surface event (plane or sphere crossing).
+    Surface(crate::events::SurfaceEvent),
+    /// Callback event function (e.g. from Python). Returns a scalar whose zero-crossings
+    /// define events.
+    Custom(&'a mut dyn FnMut(f64, &[f64]) -> LeibnizResult<f64>),
 }
 
 impl EventFn<'_> {
     #[inline]
-    pub fn eval(&mut self, _t: f64, y: &[f64]) -> PyResult<f64> {
+    pub fn eval(&mut self, t: f64, y: &[f64]) -> LeibnizResult<f64> {
         match self {
-            EventFn::PlaneCrossing { component, value } => Ok(y[*component] - *value),
-            EventFn::SphereCrossing { radius } => {
-                let r = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
-                Ok(r - *radius)
-            }
-            EventFn::Custom(f) => f(_t, y),
+            EventFn::Surface(ev) => Ok(ev.eval(t, y)),
+            EventFn::Custom(f) => f(t, y),
         }
     }
 }

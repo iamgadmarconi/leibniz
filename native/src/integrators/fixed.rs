@@ -1,10 +1,9 @@
-use pyo3::exceptions::PyValueError;
-use pyo3::PyResult;
+use crate::errors::{LeibnizError, LeibnizResult};
 
-use crate::utils::{
-    bisection_update, bracket_converged, crossed_direction, ensure_finite_vec,
-    ensure_positive_finite_step, event_crossed, event_satisfied,
+use crate::events::{
+    bisection_update, bracket_converged, crossed_direction, event_crossed, event_satisfied,
 };
+use super::utils::{ensure_finite_vec, ensure_positive_finite_step};
 
 use super::coefficients::{rk4, rk6, rk8};
 use super::{EventFn, IntegrationResult, RhsCallback};
@@ -20,7 +19,7 @@ fn rk_step<const S: usize>(
     k_flat: &mut [f64],
     y_stage: &mut [f64],
     y_out: &mut [f64],
-) -> PyResult<()> {
+) -> LeibnizResult<()> {
     let dim = y.len();
     rhs(t, y, &mut k_flat[..dim])?;
 
@@ -56,7 +55,7 @@ fn advance_fixed_step(
     k_flat: &mut [f64],
     y_stage: &mut [f64],
     y_out: &mut [f64],
-) -> PyResult<()> {
+) -> LeibnizResult<()> {
     match order {
         4 => rk_step::<4>(
             rhs,
@@ -94,8 +93,8 @@ fn advance_fixed_step(
             y_stage,
             y_out,
         ),
-        _ => Err(PyValueError::new_err(
-            "order must be 4, 6, or 8 for fixed RK",
+        _ => Err(LeibnizError::ValueError(
+            "order must be 4, 6, or 8 for fixed RK".into(),
         )),
     }
 }
@@ -133,7 +132,7 @@ fn hermite_refine_in_step(
     xtol: f64,
     gtol: f64,
     y_buf: &mut [f64],
-) -> PyResult<f64> {
+) -> LeibnizResult<f64> {
     let mut a = 0.0;
     let mut b = 1.0;
     let mut g_left = event_fn.eval(t0, y0)?;
@@ -168,7 +167,7 @@ pub fn integrate_fixed(
     terminal: bool,
     xtol: f64,
     gtol: f64,
-) -> PyResult<IntegrationResult> {
+) -> LeibnizResult<IntegrationResult> {
     let dim = y0.len();
     let n_pts = t_vals.len();
     let max_stages: usize = match order {
@@ -176,8 +175,8 @@ pub fn integrate_fixed(
         6 => 7,
         8 => 13,
         _ => {
-            return Err(PyValueError::new_err(
-                "order must be 4, 6, or 8 for fixed RK",
+            return Err(LeibnizError::ValueError(
+                "order must be 4, 6, or 8 for fixed RK".into(),
             ));
         }
     };

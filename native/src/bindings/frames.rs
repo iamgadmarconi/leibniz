@@ -10,6 +10,7 @@ use pyo3::types::{PyDict, PyList, PyModule};
 
 use crate::bindings::common::read_opt_vec1;
 use crate::frames;
+use crate::frames::spice::PySpiceBackend;
 
 #[pyclass]
 pub(crate) struct NativeFrameBundle {
@@ -379,7 +380,8 @@ impl NativeFrameBundle {
         let frame_params_map = extract_frame_params(frame_params)?;
         let spec = frames::FrameSpec::new(frame_type, reference_body, frame_params_map);
         let context = self.as_context();
-        let result = frames::execute_frame(py, &spec, &context, n_curve_points)?;
+        let spice_backend = PySpiceBackend(py);
+        let result = frames::execute_frame(Some(&spice_backend), &spec, &context, n_curve_points)?;
         pack_frame_result_arrays(py, &self.body_names, result)
     }
 }
@@ -464,7 +466,8 @@ fn transform_frame_bundle<'py>(
         trajectory_times_et: trajectory_times_vec.as_deref(),
     };
 
-    let result = frames::execute_frame(py, &spec, &context, n_curve_points)?;
+    let spice_backend = PySpiceBackend(py);
+    let result = frames::execute_frame(Some(&spice_backend), &spec, &context, n_curve_points)?;
     let out = PyDict::new(py);
     out.set_item(
         "body_ephemeris",

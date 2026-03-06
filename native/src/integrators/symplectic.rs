@@ -2,10 +2,10 @@
 ///
 /// Direct port of hiten's `symplectic.py` -- Tao recursive operator-splitting
 /// in the extended phase space [Q, P, X, Y] with 3 DOF (hardcoded).
-use pyo3::PyResult;
+use crate::errors::LeibnizResult;
 
 use crate::polynomial::PolynomialSystem;
-use crate::utils::{bisection_update, bracket_converged, crossed_direction, event_crossed};
+use crate::events::{bisection_update, bracket_converged, crossed_direction, event_crossed};
 
 use super::{EventFn, IntegrationResult};
 
@@ -171,7 +171,7 @@ fn hermite_refine_event(
     direction: i32,
     xtol: f64,
     gtol: f64,
-) -> PyResult<(f64, [f64; N_VARS])> {
+) -> LeibnizResult<(f64, [f64; N_VARS])> {
     let mut a = 0.0_f64;
     let mut b = 1.0_f64;
     let mut g_left = event_fn.eval(t0, y0)?;
@@ -310,7 +310,7 @@ pub fn integrate_symplectic_until_event(
     xtol: f64,
     gtol: f64,
     terminal: bool,
-) -> PyResult<IntegrationResult> {
+) -> LeibnizResult<IntegrationResult> {
     let n_pts = t_vals.len();
     let dim = 2 * N_DOF;
 

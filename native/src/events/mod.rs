@@ -1,0 +1,139 @@
+/// Surface event: defines a signed scalar function g(t, y) whose zero-crossings
+/// mark a Poincaré section boundary. Pure Rust — no PyO3 dependency.
+#[derive(Debug, Clone)]
+pub enum SurfaceEvent {
+    /// Hyperplane: g(y) = y[component] - value
+    Plane { component: usize, value: f64, direction: Option<i8> },
+    /// Sphere:    g(y) = ||y[0..3]|| - radius
+    Sphere { radius: f64, direction: Option<i8> },
+}
+
+impl SurfaceEvent {
+    /// Evaluate g(t, y). Sign indicates which side of the surface the state is on.
+    #[inline]
+    pub fn eval(&self, _t: f64, y: &[f64]) -> f64 {
+        match self {
+            SurfaceEvent::Plane { component, value, .. } => y[*component] - *value,
+            SurfaceEvent::Sphere { radius, .. } => {
+                let r = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
+                r - *radius
+            }
+        }
+    }
+
+    /// Return the stored crossing direction filter.
+    #[inline]
+    pub fn direction(&self) -> Option<i8> {
+        match self {
+            SurfaceEvent::Plane { direction, .. } => *direction,
+            SurfaceEvent::Sphere { direction, .. } => *direction,
+        }
+    }
+
+    /// True if the trajectory crossed the surface in the configured direction.
+    /// `g_prev` and `g_next` are consecutive evaluations of `eval`.
+    #[inline]
+    pub fn crosses(&self, g_prev: f64, g_next: f64) -> bool {
+        match self.direction() {
+            None => g_prev * g_next <= 0.0 && g_prev != g_next,
+            Some(1) => g_prev < 0.0 && g_next >= 0.0,
+            Some(-1) | Some(_) => g_prev > 0.0 && g_next <= 0.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level crossing-detection helpers (used by integrators for bisection
+// refinement of event times).
+// ---------------------------------------------------------------------------
+
+/// True if the event function value is within tolerance of zero.
+#[inline]
+pub fn event_satisfied(g: f64, gtol: f64) -> bool {
+    g.abs() <= gtol
+}
+
+/// True if g changed sign (or touched zero) in the requested direction.
+///
+/// `direction`: 0 = either, +1 = negative→positive, -1 = positive→negative.
+#[inline]
+pub fn event_crossed(g_prev: f64, g_new: f64, direction: i32) -> bool {
+    if direction == 0 {
+        (g_prev < 0.0 && g_new >= 0.0) || (g_prev > 0.0 && g_new <= 0.0)
+    } else if direction > 0 {
+        g_prev < 0.0 && g_new >= 0.0
+    } else {
+        g_prev > 0.0 && g_new <= 0.0
+    }
+}
+
+/// True if the midpoint `g_mid` is on the opposite side of zero from `g_left`,
+/// indicating the crossing is in the left sub-interval.
+#[inline]
+pub fn crossed_direction(g_left: f64, g_mid: f64, direction: i32) -> bool {
+    if direction == 0 {
+        (g_left < 0.0 && g_mid > 0.0) || (g_left > 0.0 && g_mid < 0.0)
+    } else if direction > 0 {
+        g_left < 0.0 && g_mid > 0.0
+    } else {
+        g_left > 0.0 && g_mid < 0.0
+    }
+}
+
+/// Advance one bisection step, returning the updated `(a, b, g_left)`.
+#[inline]
+pub fn bisection_update(
+    mut a: f64,
+    mut b: f64,
+    mut g_left: f64,
+    mid: f64,
+    g_mid: f64,
+    crossed: bool,
+) -> (f64, f64, f64) {
+    if crossed {
+        b = mid;
+    } else {
+        a = mid;
+        g_left = g_mid;
+    }
+    (a, b, g_left)
+}
+
+/// True if the bisection bracket `[a, b]` (in step-fraction space) is
+/// narrower than `xtol` in physical time units.
+#[inline]
+pub fn bracket_converged(a: f64, b: f64, h: f64, xtol: f64) -> bool {
+    (b - a) * h.abs() <= xtol
+}
+
+// ---------------------------------------------------------------------------
+// Poincaré section output types — shared between the future `poincare/` and
+// `connections/` modules. Defined here because they are the natural result
+// type of surface-crossing detection.
+// ---------------------------------------------------------------------------
+
+/// One trajectory/surface intersection. Mirrors hiten's `_SectionHit` NamedTuple.
+#[derive(Debug, Clone)]
+pub struct SectionHit {
+    /// Time of crossing (nondimensional).
+    pub time: f64,
+    /// Full state vector at the crossing.
+    pub state: Vec<f64>,
+    /// 2-D projection onto the Poincaré plane (coordinates chosen by the caller).
+    pub point2d: [f64; 2],
+    /// Index of the originating trajectory when multiple are integrated together.
+    pub trajectory_index: usize,
+}
+
+/// A collection of hits forming one Poincaré map section. Mirrors hiten's `_Section`.
+#[derive(Debug, Clone)]
+pub struct MapSection {
+    /// 2-D projected points, one per crossing.
+    pub points: Vec<[f64; 2]>,
+    /// Full state at each crossing.
+    pub states: Vec<Vec<f64>>,
+    /// Crossing times, if the integrator records them.
+    pub times: Option<Vec<f64>>,
+    /// Axis labels for the two projected coordinates (for display).
+    pub labels: (String, String),
+}

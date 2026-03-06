@@ -1,5 +1,4 @@
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::PyResult;
+use crate::errors::{LeibnizError, LeibnizResult};
 
 pub const SAFETY: f64 = 0.9;
 pub const MIN_FACTOR: f64 = 0.2;
@@ -9,77 +8,32 @@ pub fn has_non_finite(v: &[f64]) -> bool {
     v.iter().any(|x| !x.is_finite())
 }
 
-pub fn ensure_finite_vec(v: &[f64], message: &str) -> PyResult<()> {
+pub fn ensure_finite_vec(v: &[f64], message: &str) -> LeibnizResult<()> {
     if has_non_finite(v) {
-        return Err(PyRuntimeError::new_err(message.to_string()));
+        return Err(LeibnizError::Runtime(message.to_string()));
     }
     Ok(())
 }
 
-pub fn ensure_finite_scalar(value: f64, message: &str) -> PyResult<()> {
+pub fn ensure_finite_scalar(value: f64, message: &str) -> LeibnizResult<()> {
     if !value.is_finite() {
-        return Err(PyRuntimeError::new_err(message.to_string()));
+        return Err(LeibnizError::Runtime(message.to_string()));
     }
     Ok(())
 }
 
-pub fn ensure_positive_finite_step(h: f64, message: &str) -> PyResult<()> {
+pub fn ensure_positive_finite_step(h: f64, message: &str) -> LeibnizResult<()> {
     if !h.is_finite() || h <= 0.0 {
-        return Err(PyRuntimeError::new_err(message.to_string()));
+        return Err(LeibnizError::Runtime(message.to_string()));
     }
     Ok(())
 }
 
-pub fn ensure_forward_progress(t: f64, t_new: f64, message: &str) -> PyResult<()> {
+pub fn ensure_forward_progress(t: f64, t_new: f64, message: &str) -> LeibnizResult<()> {
     if !t_new.is_finite() || t_new <= t {
-        return Err(PyRuntimeError::new_err(message.to_string()));
+        return Err(LeibnizError::Runtime(message.to_string()));
     }
     Ok(())
-}
-
-pub fn event_satisfied(g: f64, gtol: f64) -> bool {
-    g.abs() <= gtol
-}
-
-pub fn event_crossed(g_prev: f64, g_new: f64, direction: i32) -> bool {
-    if direction == 0 {
-        (g_prev < 0.0 && g_new >= 0.0) || (g_prev > 0.0 && g_new <= 0.0)
-    } else if direction > 0 {
-        g_prev < 0.0 && g_new >= 0.0
-    } else {
-        g_prev > 0.0 && g_new <= 0.0
-    }
-}
-
-pub fn crossed_direction(g_left: f64, g_mid: f64, direction: i32) -> bool {
-    if direction == 0 {
-        (g_left < 0.0 && g_mid > 0.0) || (g_left > 0.0 && g_mid < 0.0)
-    } else if direction > 0 {
-        g_left < 0.0 && g_mid > 0.0
-    } else {
-        g_left > 0.0 && g_mid < 0.0
-    }
-}
-
-pub fn bisection_update(
-    mut a: f64,
-    mut b: f64,
-    mut g_left: f64,
-    mid: f64,
-    g_mid: f64,
-    crossed: bool,
-) -> (f64, f64, f64) {
-    if crossed {
-        b = mid;
-    } else {
-        a = mid;
-        g_left = g_mid;
-    }
-    (a, b, g_left)
-}
-
-pub fn bracket_converged(a: f64, b: f64, h: f64, xtol: f64) -> bool {
-    (b - a) * h.abs() <= xtol
 }
 
 pub fn select_initial_step(d0: f64, d1: f64, min_step: f64, max_step: f64) -> f64 {

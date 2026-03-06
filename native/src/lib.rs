@@ -1,11 +1,13 @@
 mod atmosphere;
 mod bindings;
 mod dynamics;
+pub mod errors;
+pub mod events;
 mod frames;
 mod integrators;
 mod jit;
+pub mod linalg;
 mod polynomial;
-mod utils;
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;

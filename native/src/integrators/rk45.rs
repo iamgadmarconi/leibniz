@@ -1,10 +1,11 @@
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::PyResult;
+use crate::errors::{LeibnizError, LeibnizResult};
 
-use crate::utils::{
-    adjust_step_to_endpoint, bisection_update, bracket_converged, clamp_step, compute_initial_step,
-    crossed_direction, ensure_finite_scalar, ensure_finite_vec, ensure_forward_progress,
-    ensure_positive_finite_step, event_crossed, event_satisfied, pi_accept_factor,
+use crate::events::{
+    bisection_update, bracket_converged, crossed_direction, event_crossed, event_satisfied,
+};
+use super::utils::{
+    adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
+    ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
     pi_reject_factor, rms_norm,
 };
 
@@ -22,7 +23,7 @@ fn rk45_step(
     y_stage: &mut [f64],
     y_high: &mut [f64],
     err_vec: &mut [f64],
-) -> PyResult<()> {
+) -> LeibnizResult<()> {
     let dim = y.len();
     let s = 6usize;
 
@@ -124,7 +125,7 @@ fn rk45_refine_in_step(
     gtol: f64,
     y_buf: &mut [f64],
     q_cache: &mut [f64],
-) -> PyResult<f64> {
+) -> LeibnizResult<f64> {
     rk45_build_q_cache_flat(k_flat, dim, q_cache);
     let mut a = 0.0;
     let mut b = 1.0;
@@ -164,7 +165,7 @@ pub fn integrate_rk45(
     terminal: bool,
     xtol: f64,
     gtol: f64,
-) -> PyResult<IntegrationResult> {
+) -> LeibnizResult<IntegrationResult> {
     let dim = y0.len();
     let t0 = t_eval[0];
     let tf = t_eval[t_eval.len() - 1];
@@ -225,8 +226,8 @@ pub fn integrate_rk45(
 
         while t < tf {
             if accepted + rejected >= max_steps {
-                return Err(PyRuntimeError::new_err(
-                    "RK45 reached max_steps before endpoint",
+                return Err(LeibnizError::Runtime(
+                    "RK45 reached max_steps before endpoint".into(),
                 ));
             }
 
@@ -334,8 +335,8 @@ pub fn integrate_rk45(
                 rejected += 1;
                 let h_new = clamp_step(h * pi_reject_factor(err_norm, 5.0), max_step, min_step);
                 if h_new <= min_step && err_norm > 1.0 {
-                    return Err(PyRuntimeError::new_err(
-                        "RK45 step underflow while trying to satisfy tolerances",
+                    return Err(LeibnizError::Runtime(
+                        "RK45 step underflow while trying to satisfy tolerances".into(),
                     ));
                 }
                 h = h_new;
@@ -382,8 +383,8 @@ pub fn integrate_rk45(
 
     while t < tf {
         if accepted + rejected >= max_steps {
-            return Err(PyRuntimeError::new_err(
-                "RK45 reached max_steps before endpoint",
+            return Err(LeibnizError::Runtime(
+                "RK45 reached max_steps before endpoint".into(),
             ));
         }
 
@@ -466,8 +467,8 @@ pub fn integrate_rk45(
             rejected += 1;
             let h_new = clamp_step(h * pi_reject_factor(err_norm, 5.0), max_step, min_step);
             if h_new <= min_step && err_norm > 1.0 {
-                return Err(PyRuntimeError::new_err(
-                    "RK45 step underflow while trying to satisfy tolerances",
+                return Err(LeibnizError::Runtime(
+                    "RK45 step underflow while trying to satisfy tolerances".into(),
                 ));
             }
             h = h_new;

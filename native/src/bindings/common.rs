@@ -2,12 +2,32 @@ use std::collections::{HashMap, HashSet};
 
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 
 use crate::dynamics::DynamicsModel;
+use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators;
+
+impl From<LeibnizError> for PyErr {
+    fn from(e: LeibnizError) -> Self {
+        match e {
+            LeibnizError::Runtime(msg) => PyRuntimeError::new_err(msg),
+            LeibnizError::ValueError(msg) => PyValueError::new_err(msg),
+            LeibnizError::External(err) => match err.downcast::<PyErr>() {
+                Ok(pyerr) => *pyerr,
+                Err(err) => PyRuntimeError::new_err(err.to_string()),
+            },
+        }
+    }
+}
+
+impl From<PyErr> for LeibnizError {
+    fn from(e: PyErr) -> Self {
+        LeibnizError::External(Box::new(e))
+    }
+}
 
 pub(crate) type PyIntegrateReturn<'py> = (
     Bound<'py, PyArray1<f64>>,
@@ -91,13 +111,19 @@ pub(crate) fn make_native_event(
     event_value: f64,
 ) -> PyResult<Option<integrators::EventFn<'static>>> {
     match event_type {
-        Some("plane_crossing") => Ok(Some(integrators::EventFn::PlaneCrossing {
-            component: event_component,
-            value: event_value,
-        })),
-        Some("sphere_crossing") => Ok(Some(integrators::EventFn::SphereCrossing {
-            radius: event_value,
-        })),
+        Some("plane_crossing") => Ok(Some(integrators::EventFn::Surface(
+            crate::events::SurfaceEvent::Plane {
+                component: event_component,
+                value: event_value,
+                direction: None,
+            },
+        ))),
+        Some("sphere_crossing") => Ok(Some(integrators::EventFn::Surface(
+            crate::events::SurfaceEvent::Sphere {
+                radius: event_value,
+                direction: None,
+            },
+        ))),
         Some(other) => Err(PyValueError::new_err(format!(
             "unknown event_type: '{other}'"
         ))),
@@ -151,20 +177,20 @@ pub(crate) fn call_rhs(
     t: f64,
     y: &[f64],
     out: &mut [f64],
-) -> PyResult<()> {
+) -> LeibnizResult<()> {
     let y_arr = PyArray1::from_vec(py, y.to_vec());
     let result = rhs.call1((t, y_arr))?;
     let values: Vec<f64> = result.extract()?;
     let dim = out.len();
     if values.len() != dim {
-        return Err(PyValueError::new_err(format!(
+        return Err(LeibnizError::ValueError(format!(
             "rhs output length mismatch: expected {dim}, got {}",
             values.len()
         )));
     }
     if values.iter().any(|v| !v.is_finite()) {
-        return Err(PyValueError::new_err(
-            "rhs output must contain only finite values",
+        return Err(LeibnizError::ValueError(
+            "rhs output must contain only finite values".into(),
         ));
     }
     out.copy_from_slice(&values);
@@ -176,12 +202,12 @@ pub(crate) fn call_event(
     event_fn: &Bound<'_, PyAny>,
     t: f64,
     y: &[f64],
-) -> PyResult<f64> {
+) -> LeibnizResult<f64> {
     let y_arr = PyArray1::from_vec(py, y.to_vec());
     let value: f64 = event_fn.call1((t, y_arr))?.extract()?;
     if !value.is_finite() {
-        return Err(PyValueError::new_err(
-            "event_fn must return a finite scalar",
+        return Err(LeibnizError::ValueError(
+            "event_fn must return a finite scalar".into(),
         ));
     }
     Ok(value)
@@ -361,8 +387,8 @@ pub(crate) fn extract_params(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<Strin
 
 pub(crate) fn make_native_rhs<'a>(
     model: &'a dyn DynamicsModel,
-) -> impl FnMut(f64, &[f64], &mut [f64]) -> PyResult<()> + 'a {
-    move |t: f64, y: &[f64], out: &mut [f64]| -> PyResult<()> {
+) -> impl FnMut(f64, &[f64], &mut [f64]) -> LeibnizResult<()> + 'a {
+    move |t: f64, y: &[f64], out: &mut [f64]| -> LeibnizResult<()> {
         model.rhs(t, y, out);
         Ok(())
     }
