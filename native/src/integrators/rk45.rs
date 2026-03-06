@@ -1,7 +1,6 @@
-use pyo3::PyResult;
 use pyo3::exceptions::PyRuntimeError;
+use pyo3::PyResult;
 
-use crate::coefficients::rk45;
 use crate::utils::{
     adjust_step_to_endpoint, bisection_update, bracket_converged, clamp_step, compute_initial_step,
     crossed_direction, ensure_finite_scalar, ensure_finite_vec, ensure_forward_progress,
@@ -9,6 +8,7 @@ use crate::utils::{
     pi_reject_factor, rms_norm,
 };
 
+use super::coefficients::rk45;
 use super::{EventFn, IntegrationResult, RhsCallback};
 
 const P_COLS: usize = 4;
@@ -35,7 +35,11 @@ fn rk45_step(
                 y_stage[d] += ha * k_flat[k_off + d];
             }
         }
-        rhs(t + rk45::C[i] * h, y_stage, &mut k_flat[i * dim..(i + 1) * dim])?;
+        rhs(
+            t + rk45::C[i] * h,
+            y_stage,
+            &mut k_flat[i * dim..(i + 1) * dim],
+        )?;
     }
 
     y_high.copy_from_slice(y);
@@ -231,7 +235,14 @@ pub fn integrate_rk45(
             ensure_positive_finite_step(h, "RK45 produced a non-positive step size")?;
 
             rk45_step(
-                rhs, t, &y, h, &mut k_flat, &mut y_stage, &mut y_high_buf, &mut err_vec_buf,
+                rhs,
+                t,
+                &y,
+                h,
+                &mut k_flat,
+                &mut y_stage,
+                &mut y_high_buf,
+                &mut err_vec_buf,
             )?;
             #[cfg(debug_assertions)]
             {
@@ -321,8 +332,7 @@ pub fn integrate_rk45(
                 err_prev = err_norm;
             } else {
                 rejected += 1;
-                let h_new =
-                    clamp_step(h * pi_reject_factor(err_norm, 5.0), max_step, min_step);
+                let h_new = clamp_step(h * pi_reject_factor(err_norm, 5.0), max_step, min_step);
                 if h_new <= min_step && err_norm > 1.0 {
                     return Err(PyRuntimeError::new_err(
                         "RK45 step underflow while trying to satisfy tolerances",
@@ -382,7 +392,14 @@ pub fn integrate_rk45(
         ensure_positive_finite_step(h, "RK45 produced a non-positive step size")?;
 
         rk45_step(
-            rhs, t, &y, h, &mut k_flat, &mut y_stage, &mut y_high_buf, &mut err_vec_buf,
+            rhs,
+            t,
+            &y,
+            h,
+            &mut k_flat,
+            &mut y_stage,
+            &mut y_high_buf,
+            &mut err_vec_buf,
         )?;
         #[cfg(debug_assertions)]
         {

@@ -280,6 +280,7 @@ header span {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
 }
 
 .artifact-library-meta {
@@ -297,6 +298,67 @@ header span {
 .artifact-library-sub {
   font-size: 10px;
   color: var(--muted);
+}
+
+.artifact-library-category {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface) 45%, transparent);
+}
+
+.artifact-library-category + .artifact-library-category {
+  margin-top: 10px;
+}
+
+.artifact-library-category-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.artifact-library-category-header::-webkit-details-marker {
+  display: none;
+}
+
+.artifact-library-category-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--muted);
+}
+
+.artifact-library-category-title::before {
+  content: "▼";
+  font-size: 10px;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+
+.artifact-library-category:not([open]) .artifact-library-category-title::before {
+  transform: rotate(-90deg);
+}
+
+.artifact-library-category-count {
+  font-size: 10px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.artifact-library-category-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 10px 10px;
 }
 
 .workflow-artifact-inputs-host {

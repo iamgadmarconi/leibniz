@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::{groundtrack, spice};
+pub mod groundtrack;
+mod spice;
 
 pub const FRAME_SUN_INERTIAL: &str = "sun_inertial";
 pub const FRAME_BODY_INERTIAL: &str = "body_inertial";
@@ -39,11 +40,11 @@ impl FrameSpec {
 }
 
 #[derive(Clone, Debug)]
-pub struct FrameContext {
-    pub body_ephemeris: HashMap<String, Vec<[f64; 3]>>,
-    pub trajectory_states: Option<Vec<Vec<f64>>>,
-    pub sample_times_et: Option<Vec<f64>>,
-    pub trajectory_times_et: Option<Vec<f64>>,
+pub struct FrameContext<'a> {
+    pub body_ephemeris: &'a HashMap<String, Vec<[f64; 3]>>,
+    pub trajectory_states: Option<&'a [Vec<f64>]>,
+    pub sample_times_et: Option<&'a [f64]>,
+    pub trajectory_times_et: Option<&'a [f64]>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,7 +227,6 @@ fn resolve_trajectory_times_et(
     Ok(out)
 }
 
-/// Body-centered inertial: subtract reference body position.
 pub fn body_inertial(positions: &[f64], ref_positions: &[f64], n_points: usize) -> Vec<f64> {
     let mut out = vec![0.0; n_points * 3];
     for i in 0..n_points {
@@ -238,8 +238,6 @@ pub fn body_inertial(positions: &[f64], ref_positions: &[f64], n_points: usize) 
     out
 }
 
-/// Body-centered rotating: subtract reference position, then rotate so
-/// the Sun-to-body direction aligns with the +x axis at each timestep.
 pub fn body_rotating(positions: &[f64], ref_positions: &[f64], n_points: usize) -> Vec<f64> {
     let mut out = vec![0.0; n_points * 3];
     for i in 0..n_points {
@@ -263,7 +261,7 @@ trait FrameEngine {
         &self,
         py: Python<'_>,
         spec: &FrameSpec,
-        ctx: &FrameContext,
+        ctx: &FrameContext<'_>,
     ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)>;
 }
 
@@ -282,9 +280,12 @@ impl FrameEngine for SunInertialEngine {
         &self,
         _py: Python<'_>,
         _spec: &FrameSpec,
-        ctx: &FrameContext,
+        ctx: &FrameContext<'_>,
     ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
-        Ok((ctx.body_ephemeris.clone(), ctx.trajectory_states.clone()))
+        Ok((
+            ctx.body_ephemeris.clone(),
+            ctx.trajectory_states.map(|states| states.to_vec()),
+        ))
     }
 }
 
@@ -293,9 +294,9 @@ impl FrameEngine for BodyInertialEngine {
         &self,
         _py: Python<'_>,
         spec: &FrameSpec,
-        ctx: &FrameContext,
+        ctx: &FrameContext<'_>,
     ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
-        let ref_positions = resolve_body_positions(&ctx.body_ephemeris, &spec.reference_body)
+        let ref_positions = resolve_body_positions(ctx.body_ephemeris, &spec.reference_body)
             .ok_or_else(|| {
                 PyValueError::new_err(format!(
                     "reference body '{}' not in cached data",
@@ -306,7 +307,7 @@ impl FrameEngine for BodyInertialEngine {
 
         let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
             HashMap::with_capacity(ctx.body_ephemeris.len());
-        for (name, positions) in &ctx.body_ephemeris {
+        for (name, positions) in ctx.body_ephemeris {
             if positions.len() != n_points {
                 return Err(PyValueError::new_err(format!(
                     "ephemeris body '{}' length {} does not match reference body length {}",
@@ -324,7 +325,7 @@ impl FrameEngine for BodyInertialEngine {
             transformed_ephem.insert(name.clone(), out);
         }
 
-        let transformed_states = if let Some(states) = &ctx.trajectory_states {
+        let transformed_states = if let Some(states) = ctx.trajectory_states {
             let n_traj = states.len();
             let traj_ref = if n_traj == n_points {
                 ref_positions.to_vec()
@@ -355,9 +356,9 @@ impl FrameEngine for BodyOrbitalRotatingEngine {
         &self,
         _py: Python<'_>,
         spec: &FrameSpec,
-        ctx: &FrameContext,
+        ctx: &FrameContext<'_>,
     ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
-        let ref_positions = resolve_body_positions(&ctx.body_ephemeris, &spec.reference_body)
+        let ref_positions = resolve_body_positions(ctx.body_ephemeris, &spec.reference_body)
             .ok_or_else(|| {
                 PyValueError::new_err(format!(
                     "reference body '{}' not in cached data",
@@ -368,7 +369,7 @@ impl FrameEngine for BodyOrbitalRotatingEngine {
 
         let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
             HashMap::with_capacity(ctx.body_ephemeris.len());
-        for (name, positions) in &ctx.body_ephemeris {
+        for (name, positions) in ctx.body_ephemeris {
             if positions.len() != n_points {
                 return Err(PyValueError::new_err(format!(
                     "ephemeris body '{}' length {} does not match reference body length {}",
@@ -391,7 +392,7 @@ impl FrameEngine for BodyOrbitalRotatingEngine {
             transformed_ephem.insert(name.clone(), out);
         }
 
-        let transformed_states = if let Some(states) = &ctx.trajectory_states {
+        let transformed_states = if let Some(states) = ctx.trajectory_states {
             let n_traj = states.len();
             let traj_ref = if n_traj == n_points {
                 ref_positions.to_vec()
@@ -427,15 +428,15 @@ impl FrameEngine for BodyFixedRotatingEngine {
         &self,
         py: Python<'_>,
         spec: &FrameSpec,
-        ctx: &FrameContext,
+        ctx: &FrameContext<'_>,
     ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
-        let sample_times = ctx.sample_times_et.as_ref().ok_or_else(|| {
+        let sample_times = ctx.sample_times_et.ok_or_else(|| {
             PyValueError::new_err(
                 "body_fixed_rotating requires cached sample_times_et; rerun simulation/ephemeris with time-context cache",
             )
         })?;
 
-        let ref_positions = resolve_body_positions(&ctx.body_ephemeris, &spec.reference_body)
+        let ref_positions = resolve_body_positions(ctx.body_ephemeris, &spec.reference_body)
             .ok_or_else(|| {
                 PyValueError::new_err(format!(
                     "reference body '{}' not in cached data",
@@ -457,7 +458,7 @@ impl FrameEngine for BodyFixedRotatingEngine {
         let ref_vel = finite_difference_velocity(ref_positions, sample_times);
         let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
             HashMap::with_capacity(ctx.body_ephemeris.len());
-        for (name, positions) in &ctx.body_ephemeris {
+        for (name, positions) in ctx.body_ephemeris {
             if positions.len() != n_points {
                 return Err(PyValueError::new_err(format!(
                     "ephemeris body '{}' length {} does not match reference body length {}",
@@ -479,13 +480,13 @@ impl FrameEngine for BodyFixedRotatingEngine {
             transformed_ephem.insert(name.clone(), out);
         }
 
-        let transformed_states = if let Some(states) = &ctx.trajectory_states {
+        let transformed_states = if let Some(states) = ctx.trajectory_states {
             let n_traj = states.len();
             let traj_times = resolve_trajectory_times_et(
                 n_points,
                 n_traj,
                 sample_times,
-                ctx.trajectory_times_et.as_deref(),
+                ctx.trajectory_times_et,
             )
             .map_err(PyValueError::new_err)?;
             let ref_pos_traj = interp_vectors(ref_positions, sample_times, &traj_times);
@@ -617,7 +618,7 @@ impl FrameEngine for Cr3bpRotatingEngine {
         &self,
         _py: Python<'_>,
         _spec: &FrameSpec,
-        ctx: &FrameContext,
+        ctx: &FrameContext<'_>,
     ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
         if ctx.body_ephemeris.len() < 2 {
             return Err(PyValueError::new_err(
@@ -628,10 +629,14 @@ impl FrameEngine for Cr3bpRotatingEngine {
         body_names.sort_unstable();
         let primary_name = &body_names[0];
         let secondary_name = &body_names[1];
-        let primary_positions = resolve_body_positions(&ctx.body_ephemeris, primary_name)
-            .ok_or_else(|| PyValueError::new_err("missing primary body ephemeris for cr3bp_rotating"))?;
-        let secondary_positions = resolve_body_positions(&ctx.body_ephemeris, secondary_name)
-            .ok_or_else(|| PyValueError::new_err("missing secondary body ephemeris for cr3bp_rotating"))?;
+        let primary_positions = resolve_body_positions(ctx.body_ephemeris, primary_name)
+            .ok_or_else(|| {
+                PyValueError::new_err("missing primary body ephemeris for cr3bp_rotating")
+            })?;
+        let secondary_positions = resolve_body_positions(ctx.body_ephemeris, secondary_name)
+            .ok_or_else(|| {
+                PyValueError::new_err("missing secondary body ephemeris for cr3bp_rotating")
+            })?;
         let n_points = primary_positions.len();
         if secondary_positions.len() != n_points {
             return Err(PyValueError::new_err(
@@ -639,11 +644,12 @@ impl FrameEngine for Cr3bpRotatingEngine {
             ));
         }
         if n_points == 0 {
-            return Ok((ctx.body_ephemeris.clone(), ctx.trajectory_states.clone()));
+            return Ok((
+                ctx.body_ephemeris.clone(),
+                ctx.trajectory_states.map(|states| states.to_vec()),
+            ));
         }
 
-        // Direct port of hiten's inertial<->rotating math:
-        // theta from line-of-centers, then rotate positions by R(-theta).
         let mut theta = vec![0.0; n_points];
         for i in 0..n_points {
             let dx = secondary_positions[i][0] - primary_positions[i][0];
@@ -652,10 +658,10 @@ impl FrameEngine for Cr3bpRotatingEngine {
         }
         let theta_unwrapped = unwrap_angles(&theta);
 
-        let sample_times = ctx
-            .sample_times_et
-            .clone()
-            .unwrap_or_else(|| (0..n_points).map(|i| i as f64).collect());
+        let sample_times = ctx.sample_times_et.map_or_else(
+            || (0..n_points).map(|i| i as f64).collect(),
+            |times| times.to_vec(),
+        );
         if sample_times.len() != n_points {
             return Err(PyValueError::new_err(format!(
                 "sample_times_et length {} does not match ephemeris length {}",
@@ -667,7 +673,7 @@ impl FrameEngine for Cr3bpRotatingEngine {
 
         let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
             HashMap::with_capacity(ctx.body_ephemeris.len());
-        for (name, positions) in &ctx.body_ephemeris {
+        for (name, positions) in ctx.body_ephemeris {
             if positions.len() != n_points {
                 return Err(PyValueError::new_err(format!(
                     "ephemeris body '{}' length {} does not match reference length {}",
@@ -687,9 +693,9 @@ impl FrameEngine for Cr3bpRotatingEngine {
             transformed_ephem.insert(name.clone(), out);
         }
 
-        let transformed_states = if let Some(states) = &ctx.trajectory_states {
+        let transformed_states = if let Some(states) = ctx.trajectory_states {
             let n_traj = states.len();
-            let traj_times = if let Some(times) = &ctx.trajectory_times_et {
+            let traj_times = if let Some(times) = ctx.trajectory_times_et {
                 if times.len() != n_traj {
                     return Err(PyValueError::new_err(format!(
                         "trajectory_times_et length {} does not match trajectory length {}",
@@ -697,7 +703,7 @@ impl FrameEngine for Cr3bpRotatingEngine {
                         n_traj
                     )));
                 }
-                times.clone()
+                times.to_vec()
             } else if n_traj == n_points {
                 sample_times.clone()
             } else if n_traj > 1 {
@@ -720,7 +726,6 @@ impl FrameEngine for Cr3bpRotatingEngine {
                 if new_s.len() >= 3 {
                     let c = theta_traj[i].cos();
                     let sin_t = theta_traj[i].sin();
-                    // R(-theta) * r_inertial
                     let x = new_s[0];
                     let y = new_s[1];
                     let z = new_s[2];
@@ -738,8 +743,6 @@ impl FrameEngine for Cr3bpRotatingEngine {
                     let vx = s[3];
                     let vy = s[4];
                     let vz = s[5];
-                    // Port of hiten inertial->rotating velocity correction:
-                    // vel_rot = R^T * (vel_inertial - omega x r_inertial)
                     let oxr_x = -omega_traj[i] * y;
                     let oxr_y = omega_traj[i] * x;
                     let u = vx - oxr_x;
@@ -764,7 +767,7 @@ impl FrameEngine for PlaceholderFrameEngine {
         &self,
         _py: Python<'_>,
         _spec: &FrameSpec,
-        _ctx: &FrameContext,
+        _ctx: &FrameContext<'_>,
     ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
         Err(PyValueError::new_err(format!(
             "frame_type '{}' is reserved for future CR3BP support: {}",
@@ -789,7 +792,6 @@ impl Default for FrameRegistry {
         engines.insert(FRAME_BODY_FIXED_ROTATING, Box::new(BodyFixedRotatingEngine));
         engines.insert(FRAME_CR3BP_ROTATING, Box::new(Cr3bpRotatingEngine));
 
-        // Reserved CR3BP frame IDs for future implementation.
         engines.insert(
             FRAME_CR3BP_CENTER,
             Box::new(PlaceholderFrameEngine {
@@ -824,10 +826,9 @@ impl FrameRegistry {
 pub fn execute_frame(
     py: Python<'_>,
     spec: &FrameSpec,
-    ctx: &FrameContext,
+    ctx: &FrameContext<'_>,
     n_curve_points: usize,
 ) -> PyResult<FrameResult> {
-    // Frame params are part of the typed contract; most current engines do not consume them yet.
     let _ = &spec.frame_params;
     let registry = FrameRegistry::default();
     let frame_type = normalize_frame_type(&spec.frame_type);

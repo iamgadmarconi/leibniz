@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use super::Perturbation;
 use super::ephemeris::EphemerisProvider;
+use super::Perturbation;
 
 /// Solar radiation pressure with selectable eclipse models.
 ///
@@ -158,7 +158,9 @@ impl SolarRadiationPressure {
         }
 
         let alpha_sun = (self.sun_radius_km / d_sun).clamp(0.0, 1.0).asin();
-        let alpha_body = (self.occulting_body_radius_km / d_body).clamp(0.0, 1.0).asin();
+        let alpha_body = (self.occulting_body_radius_km / d_body)
+            .clamp(0.0, 1.0)
+            .asin();
 
         if alpha_sun <= 0.0 {
             return 1.0;

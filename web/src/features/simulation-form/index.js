@@ -3,7 +3,7 @@ import {
   bodyColors as DEFAULT_BODY_COLORS,
   bodyMuFallback as DEFAULT_BODY_MU_FALLBACK,
   presets as DEFAULT_PRESETS,
-} from "../../../js/app/constants.js";
+} from "../../app/constants.js";
 import { createDomMap } from "./dom-map.js";
 import { createSimulationFormApi } from "./api.js";
 import {

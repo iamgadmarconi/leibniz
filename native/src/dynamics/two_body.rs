@@ -1,5 +1,5 @@
-use super::DynamicsModel;
 use super::perturbations::AccelTermSample;
+use super::DynamicsModel;
 
 /// Keplerian two-body dynamics.
 ///
@@ -55,7 +55,10 @@ impl DynamicsModel for TwoBody {
         let z = y[2];
         let r2 = x * x + y_pos * y_pos + z * z;
         if r2 <= 0.0 {
-            out.push(AccelTermSample::new("base.two_body_gravity", [0.0, 0.0, 0.0]));
+            out.push(AccelTermSample::new(
+                "base.two_body_gravity",
+                [0.0, 0.0, 0.0],
+            ));
             return;
         }
         let r = r2.sqrt();

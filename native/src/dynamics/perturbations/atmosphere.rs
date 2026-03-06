@@ -120,9 +120,10 @@ impl AtmosphereModel for Nrlmsis21Atmosphere {
         };
         match result {
             Ok(v) if v.is_finite() && v >= 0.0 => v,
-            Err(_) if self.allow_fallback => self
-                .fallback
-                .density_kg_m3(t, altitude_km, lat_rad, lon_rad),
+            Err(_) if self.allow_fallback => {
+                self.fallback
+                    .density_kg_m3(t, altitude_km, lat_rad, lon_rad)
+            }
             Err(e) => panic!("NRLMSIS2.1 evaluation failed: {e}"),
             _ => {
                 if self.allow_fallback {

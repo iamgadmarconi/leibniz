@@ -2,11 +2,11 @@ use crate::atmosphere::nrlmsis2_1::constants::{
     H_GAMMA, KB, LNP0, MAXNBF, MBAR_G0_DIV_KB, NL, NSPEC, RP_MISSING_DENSITY, ZETA_B, ZETA_F,
     ZETA_GAMMA,
 };
-use crate::atmosphere::nrlmsis2_1::dfn::{DnProfile, dfnparm, dfnx};
-use crate::atmosphere::nrlmsis2_1::gfn::{GfnCache, globe};
+use crate::atmosphere::nrlmsis2_1::dfn::{dfnparm, dfnx, DnProfile};
+use crate::atmosphere::nrlmsis2_1::gfn::{globe, GfnCache};
 use crate::atmosphere::nrlmsis2_1::state::{MsisInitOptions, MsisState};
-use crate::atmosphere::nrlmsis2_1::tfn::{TnProfile, tfnparm, tfnx};
-use crate::atmosphere::nrlmsis2_1::utils::{SplineTable, alt2gph, bspline, dilog, s_get};
+use crate::atmosphere::nrlmsis2_1::tfn::{tfnparm, tfnx, TnProfile};
+use crate::atmosphere::nrlmsis2_1::utils::{alt2gph, bspline, dilog, s_get, SplineTable};
 
 #[derive(Clone, Copy)]
 pub struct MsisCalcInput {
@@ -166,7 +166,8 @@ pub fn msiscalc(
         }
         wz = dotw + cache.tpro.c_vs * delz + cache.tpro.c_ws;
     } else {
-        vz = (delz + (tn / cache.tpro.tex).ln() / cache.tpro.sigma) / cache.tpro.tex + cache.tpro.c_vb;
+        vz = (delz + (tn / cache.tpro.tex).ln() / cache.tpro.sigma) / cache.tpro.tex
+            + cache.tpro.c_vb;
         wz = (0.5 * delz * delz
             + dilog(cache.tpro.b * (-(cache.tpro.sigma) * delz).exp()) / cache.tpro.sigmasq)
             / cache.tpro.tex

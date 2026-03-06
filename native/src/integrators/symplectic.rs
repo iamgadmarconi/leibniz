@@ -388,12 +388,7 @@ pub fn integrate_symplectic_until_event(
             )?;
 
             if terminal {
-                eval_hamiltonian_derivative(
-                    &y_hit[..N_DOF],
-                    &y_hit[N_DOF..],
-                    sys,
-                    &mut f_hit,
-                );
+                eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..], sys, &mut f_hit);
                 times.push(t_hit);
                 states_flat.extend_from_slice(&y_hit);
                 derivatives_flat.extend_from_slice(&f_hit);

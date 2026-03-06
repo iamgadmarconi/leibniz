@@ -51,11 +51,7 @@ impl RotationProvider {
     pub fn from_pole_ra_dec(pole_ra_deg: f64, pole_dec_deg: f64) -> Self {
         let ra = pole_ra_deg.to_radians();
         let dec = pole_dec_deg.to_radians();
-        let k = [
-            dec.cos() * ra.cos(),
-            dec.cos() * ra.sin(),
-            dec.sin(),
-        ];
+        let k = [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
         let ref_axis = if k[2].abs() > 0.9 {
             [0.0, 1.0, 0.0]
         } else {

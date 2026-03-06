@@ -1,4 +1,4 @@
-/// Minimal polynomial evaluation for Hamiltonian systems.
+/// Polynomial infrastructure for Hamiltonian systems.
 ///
 /// Ports the subset of hiten's polynomial infrastructure needed by the
 /// symplectic integrator: multi-index decoding and monomial evaluation.
@@ -7,28 +7,12 @@
 
 const N_VARS: usize = 6;
 
-/// Pre-computed Jacobian + layout data for a polynomial Hamiltonian.
-///
-/// `jac_h[var_idx][degree]` holds the real-valued coefficient array for
-/// the partial derivative of H w.r.t. variable `var_idx` at homogeneous
-/// degree `degree`.
-///
-/// `clmo[degree]` holds the packed multi-index array for that degree.
 pub struct PolynomialSystem {
     pub jac_h: Vec<Vec<Vec<f64>>>,
     pub clmo: Vec<Vec<u32>>,
     pub max_deg: usize,
 }
 
-/// Unpack a 32-bit packed multi-index into 6 exponents `[k0, k1, ..., k5]`.
-///
-/// Bit layout (matches hiten `_decode_multiindex`):
-///   k1 = bits  0..5
-///   k2 = bits  6..11
-///   k3 = bits 12..17
-///   k4 = bits 18..23
-///   k5 = bits 24..29
-///   k0 = degree - (k1+k2+k3+k4+k5)
 #[inline]
 fn decode_multiindex(packed: u32, degree: usize) -> [usize; N_VARS] {
     let k1 = (packed & 0x3F) as usize;
@@ -40,10 +24,6 @@ fn decode_multiindex(packed: u32, degree: usize) -> [usize; N_VARS] {
     [k0, k1, k2, k3, k4, k5]
 }
 
-/// Evaluate a single homogeneous polynomial of the given `degree` at `point`.
-///
-/// Direct translation of hiten `_poly_evaluate` (algebra.py lines 403-461).
-/// Uses a power table to avoid redundant exponentiation.
 #[inline]
 fn poly_evaluate_homogeneous(
     coeffs: &[f64],
@@ -79,9 +59,6 @@ fn poly_evaluate_homogeneous(
     sum
 }
 
-/// Evaluate a full polynomial (list of homogeneous parts) at `point`.
-///
-/// Direct translation of hiten `_polynomial_evaluate` (operations.py 550-584).
 pub fn polynomial_evaluate(poly: &[Vec<f64>], point: &[f64; N_VARS], clmo: &[Vec<u32>]) -> f64 {
     let mut total = 0.0_f64;
     for (degree, coeffs) in poly.iter().enumerate() {
@@ -92,7 +69,6 @@ pub fn polynomial_evaluate(poly: &[Vec<f64>], point: &[f64; N_VARS], clmo: &[Vec
     total
 }
 
-/// Evaluate a single polynomial using a pre-built power table.
 #[inline]
 fn poly_evaluate_with_table(
     poly: &[Vec<f64>],
@@ -132,7 +108,11 @@ impl PolynomialSystem {
                 }
             }
         }
-        Self { jac_h, clmo, max_deg }
+        Self {
+            jac_h,
+            clmo,
+            max_deg,
+        }
     }
 
     #[inline]

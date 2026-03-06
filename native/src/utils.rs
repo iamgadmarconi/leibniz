@@ -1,5 +1,5 @@
-use pyo3::PyResult;
 use pyo3::exceptions::PyRuntimeError;
+use pyo3::PyResult;
 
 pub const SAFETY: f64 = 0.9;
 pub const MIN_FACTOR: f64 = 0.2;
@@ -128,7 +128,11 @@ pub fn clamp_step(mut h: f64, max_step: f64, min_step: f64) -> f64 {
 }
 
 pub fn adjust_step_to_endpoint(t: f64, h: f64, t_end: f64) -> f64 {
-    if t + h > t_end { (t_end - t).abs() } else { h }
+    if t + h > t_end {
+        (t_end - t).abs()
+    } else {
+        h
+    }
 }
 
 pub fn pi_accept_factor(err_norm: f64, err_prev: f64, order: f64) -> f64 {

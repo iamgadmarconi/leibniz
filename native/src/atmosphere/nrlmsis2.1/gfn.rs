@@ -1,5 +1,5 @@
 use crate::atmosphere::nrlmsis2_1::constants::{
-    AMAXN, AMAXS, CMAG, CSPW, CSFX, CSFXMOD, CUT, DEG2RAD, DOY2RAD, LST2RAD, MAXN, MAXNBF, MBF,
+    AMAXN, AMAXS, CMAG, CSFX, CSFXMOD, CSPW, CUT, DEG2RAD, DOY2RAD, LST2RAD, MAXN, MAXNBF, MBF,
     NMAG, NSFX, NSFXMOD, NUT, PMAXM, PMAXN, PMAXS, TMAXL, TMAXN, TMAXS,
 };
 use crate::atmosphere::nrlmsis2_1::params::BasisSubset;
@@ -276,7 +276,13 @@ pub fn globe(
 }
 
 pub fn solzen(ddd: f64, lst: f64, lat: f64, lon: f64) -> f64 {
-    let p = [0.017203534, 0.034407068, 0.051610602, 0.068814136, 0.103221204];
+    let p = [
+        0.017203534,
+        0.034407068,
+        0.051610602,
+        0.068814136,
+        0.103221204,
+    ];
     let wlon = 360.0 - lon;
     let mut teqnx = ddd + (lst + wlon / 15.0) / 24.0 + 0.9369;
     teqnx = ddd + 0.9369;
@@ -289,8 +295,7 @@ pub fn solzen(ddd: f64, lst: f64, lat: f64, lon: f64) -> f64 {
     dec *= DEG2RAD;
 
     let tf = teqnx - 0.5;
-    let teqt = -7.38 * (p[0] * (tf - 4.0)).sin()
-        - 9.87 * (p[1] * (tf + 9.0)).sin()
+    let teqt = -7.38 * (p[0] * (tf - 4.0)).sin() - 9.87 * (p[1] * (tf + 9.0)).sin()
         + 0.27 * (p[2] * (tf - 53.0)).sin()
         - 0.2 * (p[3] * (tf - 17.0)).cos();
     let phi = (std::f64::consts::PI / 12.0) * (lst - 12.0) + teqt * DEG2RAD / 4.0;
@@ -302,7 +307,13 @@ pub fn solzen(ddd: f64, lst: f64, lat: f64, lon: f64) -> f64 {
     cosx.acos() / DEG2RAD
 }
 
-pub fn sfluxmod(state: &MsisState, iz: usize, gf: &[f64; MAXNBF], parmset: &BasisSubset, dffact: f64) -> f64 {
+pub fn sfluxmod(
+    state: &MsisState,
+    iz: usize,
+    gf: &[f64; MAXNBF],
+    parmset: &BasisSubset,
+    dffact: f64,
+) -> f64 {
     let f1 = if state.swg[CSFXMOD] {
         parmset.get(CSFXMOD, iz) * gf[CSFXMOD]
             + (parmset.get(CSFX + 2, iz) * gf[CSFXMOD + 2]
@@ -420,7 +431,8 @@ pub fn geomag(state: &MsisState, p0: &[f64; NMAG], bf: &[f64; 13], plg_flat: &[f
             + (g[1] * ex
                 + g[2] * ex * ex
                 + g[3] * ex.powf(3.0)
-                + (g[4] * ex.powf(4.0) + g[5] * ex.powf(12.0)) * (1.0 - ex.powf(8.0)) / (1.0 - ex)))
+                + (g[4] * ex.powf(4.0) + g[5] * ex.powf(12.0)) * (1.0 - ex.powf(8.0))
+                    / (1.0 - ex)))
             / sumex;
         (p[30] * plg01(plg_flat, 0, 0)
             + p[31] * plg01(plg_flat, 2, 0)

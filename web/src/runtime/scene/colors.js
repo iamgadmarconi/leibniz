@@ -1,4 +1,4 @@
-import { bodyColors as appBodyColors } from "../app/constants.js";
+import { bodyColors as appBodyColors } from "../../app/constants.js";
 
 function hexToColorInt(hex) {
   if (typeof hex !== "string") return 0x888888;

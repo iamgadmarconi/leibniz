@@ -32,7 +32,7 @@ const textureImagePromiseCache = new Map();
 const blendedBackdropPromiseCache = new Map();
 const blendedBackdropSourceCache = new Map();
 const blendCanvas = typeof document !== "undefined" ? document.createElement("canvas") : null;
-const blendCtx = blendCanvas ? blendCanvas.getContext("2d") : null;
+const blendCtx = blendCanvas ? blendCanvas.getContext("2d", { willReadFrequently: true }) : null;
 if (blendCanvas) {
   blendCanvas.width = BACKDROP_BLEND_WIDTH;
   blendCanvas.height = BACKDROP_BLEND_HEIGHT;
@@ -796,7 +796,7 @@ export function createPlotController(config) {
             ? perturbationsPlotEl
             : tab === "workflowpanel"
               ? workflowPanelPlotEl
-            : root.getElementById(tab);
+              : root.getElementById(tab);
           if (target) plotly.Plots.resize(target);
         }
       };

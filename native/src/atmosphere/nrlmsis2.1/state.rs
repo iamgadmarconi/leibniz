@@ -4,9 +4,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::atmosphere::nrlmsis2_1::constants::{
-    CMAG, CSFX, CSFXMOD, CSPW, CTIDE, CUT, GWHT, H_GAMMA, IZFMX, MBAR_G0_DIV_KB, MBF, MAXNBF,
-    NDO1, NDNO, NL, NODES_NO, NODES_O1, NODES_TN, NSPEC, NSFX, NSFXMOD, NUT, SPECMASS,
-    ZETA_GAMMA, ZETA_REF_NO, ZETA_REF_O1,
+    CMAG, CSFX, CSFXMOD, CSPW, CTIDE, CUT, GWHT, H_GAMMA, IZFMX, MAXNBF, MBAR_G0_DIV_KB, MBF, NDNO,
+    NDO1, NL, NODES_NO, NODES_O1, NODES_TN, NSFX, NSFXMOD, NSPEC, NUT, SPECMASS, ZETA_GAMMA,
+    ZETA_REF_NO, ZETA_REF_O1,
 };
 use crate::atmosphere::nrlmsis2_1::params::MsisParams;
 
@@ -262,9 +262,11 @@ impl MsisState {
         let mut i0 = 0usize;
         let mut i1 = self.params.tn.nl - self.params.tn.bl;
         for iz in self.params.tn.bl..=self.params.tn.nl {
-            self.params
-                .tn
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.tn.bl), iz)?;
+            self.params.tn.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.tn.bl),
+                iz,
+            )?;
         }
 
         i0 = i1 + 1;
@@ -276,73 +278,91 @@ impl MsisState {
         i0 = i1 + 1;
         i1 = i0 + self.params.n2.nl - self.params.n2.bl;
         for iz in self.params.n2.bl..=self.params.n2.nl {
-            self.params
-                .n2
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.n2.bl), iz)?;
+            self.params.n2.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.n2.bl),
+                iz,
+            )?;
         }
 
         i0 = i1 + 1;
         i1 = i0 + self.params.o2.nl - self.params.o2.bl;
         for iz in self.params.o2.bl..=self.params.o2.nl {
-            self.params
-                .o2
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.o2.bl), iz)?;
+            self.params.o2.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.o2.bl),
+                iz,
+            )?;
         }
 
         i0 = i1 + 1;
         i1 = i0 + self.params.o1.nl - self.params.o1.bl;
         for iz in self.params.o1.bl..=self.params.o1.nl {
-            self.params
-                .o1
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.o1.bl), iz)?;
+            self.params.o1.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.o1.bl),
+                iz,
+            )?;
         }
 
         i0 = i1 + 1;
         i1 = i0 + self.params.he.nl - self.params.he.bl;
         for iz in self.params.he.bl..=self.params.he.nl {
-            self.params
-                .he
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.he.bl), iz)?;
+            self.params.he.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.he.bl),
+                iz,
+            )?;
         }
 
         i0 = i1 + 1;
         i1 = i0 + self.params.h1.nl - self.params.h1.bl;
         for iz in self.params.h1.bl..=self.params.h1.nl {
-            self.params
-                .h1
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.h1.bl), iz)?;
+            self.params.h1.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.h1.bl),
+                iz,
+            )?;
         }
 
         i0 = i1 + 1;
         i1 = i0 + self.params.ar.nl - self.params.ar.bl;
         for iz in self.params.ar.bl..=self.params.ar.nl {
-            self.params
-                .ar
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.ar.bl), iz)?;
+            self.params.ar.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.ar.bl),
+                iz,
+            )?;
         }
 
         i0 = i1 + 1;
         i1 = i0 + self.params.n1.nl - self.params.n1.bl;
         for iz in self.params.n1.bl..=self.params.n1.nl {
-            self.params
-                .n1
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.n1.bl), iz)?;
+            self.params.n1.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.n1.bl),
+                iz,
+            )?;
         }
 
         i0 = i1 + 1;
         i1 = i0 + self.params.oa.nl - self.params.oa.bl;
         for iz in self.params.oa.bl..=self.params.oa.nl {
-            self.params
-                .oa
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.oa.bl), iz)?;
+            self.params.oa.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.oa.bl),
+                iz,
+            )?;
         }
 
         i0 = i1 + 1;
         i1 = i0 + self.params.no.nl - self.params.no.bl;
         for iz in self.params.no.bl..=self.params.no.nl {
-            self.params
-                .no
-                .fill_level_from_linear_colmajor(&parmin, i0 + (iz - self.params.no.bl), iz)?;
+            self.params.no.fill_level_from_linear_colmajor(
+                &parmin,
+                i0 + (iz - self.params.no.bl),
+                iz,
+            )?;
         }
 
         self.smod.fill(false);
@@ -408,12 +428,28 @@ impl MsisState {
         set_range_bool(&mut self.swg, 304, 305, self.swleg[1] == 1.0);
         set_range_bool(&mut self.swg, 311, 312, self.swleg[1] == 1.0);
         set_range_bool(&mut self.swg, 313, 314, self.swleg[1] == 1.0);
-        set_indices_bool(&mut self.swg, &[7, 8, 11, 12, 15, 16, 19, 20], self.swleg[2] == 1.0);
+        set_indices_bool(
+            &mut self.swg,
+            &[7, 8, 11, 12, 15, 16, 19, 20],
+            self.swleg[2] == 1.0,
+        );
         set_range_bool(&mut self.swg, 306, 307, self.swleg[2] == 1.0);
-        set_indices_bool(&mut self.swg, &[21, 22, 25, 26, 29, 30, 33, 34], self.swleg[3] == 1.0);
+        set_indices_bool(
+            &mut self.swg,
+            &[21, 22, 25, 26, 29, 30, 33, 34],
+            self.swleg[3] == 1.0,
+        );
         set_range_bool(&mut self.swg, 308, 309, self.swleg[3] == 1.0);
-        set_indices_bool(&mut self.swg, &[9, 10, 13, 14, 17, 18], self.swleg[4] == 1.0);
-        set_indices_bool(&mut self.swg, &[23, 24, 27, 28, 31, 32], self.swleg[5] == 1.0);
+        set_indices_bool(
+            &mut self.swg,
+            &[9, 10, 13, 14, 17, 18],
+            self.swleg[4] == 1.0,
+        );
+        set_indices_bool(
+            &mut self.swg,
+            &[23, 24, 27, 28, 31, 32],
+            self.swleg[5] == 1.0,
+        );
         set_range_bool(&mut self.swg, 35, 94, self.swleg[6] == 1.0);
         set_range_bool(&mut self.swg, 300, 303, self.swleg[6] == 1.0);
         set_range_bool(&mut self.swg, 95, 144, self.swleg[7] == 1.0);
@@ -455,7 +491,12 @@ impl MsisState {
             self.swleg[12] == 1.0 && self.swleg[9] == 1.0,
         );
 
-        set_range_bool(&mut self.swg, CSFXMOD, CSFXMOD + NSFXMOD - 1, self.swc[0] == 1.0);
+        set_range_bool(
+            &mut self.swg,
+            CSFXMOD,
+            CSFXMOD + NSFXMOD - 1,
+            self.swc[0] == 1.0,
+        );
         if self.swc[0] == 0.0 {
             set_range_bool(&mut self.swg, 302, 303, false);
             set_range_bool(&mut self.swg, 304, 305, false);

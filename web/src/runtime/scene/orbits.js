@@ -1,5 +1,5 @@
-import * as THREE from 'three';
-import { orbitColors } from './colors.js';
+import * as THREE from "three";
+import { orbitColors } from "./colors.js";
 
 export function createOrbitLines(scene, bodyEphemeris, sceneScale, existingLines, toScene) {
   if (existingLines) {
@@ -26,7 +26,7 @@ export function createOrbitLines(scene, bodyEphemeris, sceneScale, existingLines
     const geometry = new THREE.BufferGeometry();
     const attr = new THREE.BufferAttribute(vertices, 3);
     attr.setUsage(THREE.DynamicDrawUsage);
-    geometry.setAttribute('position', attr);
+    geometry.setAttribute("position", attr);
     geometry.setDrawRange(0, 0);
 
     const color = orbitColors[bodyId] || 0x666688;
@@ -53,7 +53,7 @@ export function updateOrbitTrails(orbitLines, fractionalIndex) {
     const n = line.userData.vertexCount;
     if (!src || n === 0) continue;
 
-    const attr = line.geometry.getAttribute('position');
+    const attr = line.geometry.getAttribute("position");
     const prevIdx = line.userData.lastOverwriteIdx;
 
     if (prevIdx >= 0 && prevIdx < n) {
@@ -64,7 +64,8 @@ export function updateOrbitTrails(orbitLines, fractionalIndex) {
     const iidx = Math.min(Math.floor(fractionalIndex), n - 1);
     const frac = fractionalIndex - Math.floor(fractionalIndex);
     const clampedNext = Math.min(iidx + 1, n - 1);
-    const a = src[iidx], b = src[clampedNext];
+    const a = src[iidx];
+    const b = src[clampedNext];
 
     const cx = a[0] + (b[0] - a[0]) * frac;
     const cy = a[1] + (b[1] - a[1]) * frac;

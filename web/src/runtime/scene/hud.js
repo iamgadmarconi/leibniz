@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from "three";
 
 const HUD_STYLES = {
   panel: `
@@ -31,28 +31,28 @@ export class HUD {
   constructor(container) {
     this.container = container;
     this.labels = {};
-    this._projVec = new THREE.Vector3();
+    this.projVec = new THREE.Vector3();
 
-    this.timePanel = this._createPanel('top: 10px; right: 10px;');
-    this.bodyPanel = this._createPanel('bottom: 10px; left: 10px;');
-    this.telemetryPanel = this._createPanel('bottom: 10px; right: 10px;');
+    this.timePanel = this.createPanel("top: 10px; right: 10px;");
+    this.bodyPanel = this.createPanel("bottom: 10px; left: 10px;");
+    this.telemetryPanel = this.createPanel("bottom: 10px; right: 10px;");
 
     container.appendChild(this.timePanel);
     container.appendChild(this.bodyPanel);
     container.appendChild(this.telemetryPanel);
   }
 
-  _createPanel(positionStyle) {
-    const el = document.createElement('div');
+  createPanel(positionStyle) {
+    const el = document.createElement("div");
     el.style.cssText = HUD_STYLES.panel + positionStyle;
     return el;
   }
 
   update(data) {
     const {
-      epoch = '',
+      epoch = "",
       elapsed = 0,
-      focusedBody = '—',
+      focusedBody = "—",
       scPosition = null,
       scVelocity = null,
       bodyDistances = {},
@@ -61,15 +61,15 @@ export class HUD {
     this.timePanel.innerHTML = [
       `<span style="color:#8b8fa3">EPOCH</span> ${epoch}`,
       `<span style="color:#8b8fa3">T+</span> ${elapsed.toFixed(1)} s`,
-    ].join('<br>');
+    ].join("<br>");
 
-    const sunDist = bodyDistances.sun != null ? bodyDistances.sun.toFixed(1) : '—';
-    const scDist = bodyDistances._spacecraft != null ? bodyDistances._spacecraft.toFixed(1) : '—';
+    const sunDist = bodyDistances.sun != null ? bodyDistances.sun.toFixed(1) : "—";
+    const scDist = bodyDistances._spacecraft != null ? bodyDistances._spacecraft.toFixed(1) : "—";
     this.bodyPanel.innerHTML = [
       `<span style="color:#6c8cff">${focusedBody.toUpperCase()}</span>`,
       `<span style="color:#8b8fa3">Sun dist</span> ${sunDist} km`,
       `<span style="color:#8b8fa3">SC dist</span> ${scDist} km`,
-    ].join('<br>');
+    ].join("<br>");
 
     if (scPosition && scVelocity) {
       const posMag = Math.sqrt(scPosition[0] ** 2 + scPosition[1] ** 2 + scPosition[2] ** 2);
@@ -77,14 +77,14 @@ export class HUD {
       this.telemetryPanel.innerHTML = [
         `<span style="color:#8b8fa3">|r|</span> ${posMag.toFixed(2)} km`,
         `<span style="color:#8b8fa3">|v|</span> ${velMag.toFixed(4)} km/s`,
-      ].join('<br>');
+      ].join("<br>");
     } else {
-      this.telemetryPanel.innerHTML = '';
+      this.telemetryPanel.innerHTML = "";
     }
   }
 
   createLabel(name) {
-    const el = document.createElement('div');
+    const el = document.createElement("div");
     el.style.cssText = HUD_STYLES.label;
     el.textContent = name;
     this.container.appendChild(el);
@@ -99,16 +99,16 @@ export class HUD {
       let el = this.labels[name];
       if (!el) el = this.createLabel(name);
 
-      this._projVec.set(pos.x, pos.y, pos.z).project(camera);
+      this.projVec.set(pos.x, pos.y, pos.z).project(camera);
 
-      const behindCamera = this._projVec.z > 1;
-      const sx = (this._projVec.x * 0.5 + 0.5) * width;
-      const sy = (-this._projVec.y * 0.5 + 0.5) * height;
+      const behindCamera = this.projVec.z > 1;
+      const sx = (this.projVec.x * 0.5 + 0.5) * width;
+      const sy = (-this.projVec.y * 0.5 + 0.5) * height;
 
       if (behindCamera || sx < -50 || sx > width + 50 || sy < -50 || sy > height + 50) {
-        el.style.display = 'none';
+        el.style.display = "none";
       } else {
-        el.style.display = '';
+        el.style.display = "";
         el.style.left = `${sx}px`;
         el.style.top = `${sy - 10}px`;
       }

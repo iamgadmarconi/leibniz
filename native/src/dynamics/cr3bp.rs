@@ -1,5 +1,5 @@
-use super::DynamicsModel;
 use super::perturbations::AccelTermSample;
+use super::DynamicsModel;
 
 /// Circular Restricted Three-Body Problem in the rotating frame.
 ///
@@ -84,7 +84,10 @@ impl DynamicsModel for Cr3bp {
         let r1_sq = dx1 * dx1 + y2 + z2;
         let r2_sq = dx2 * dx2 + y2 + z2;
         if r1_sq <= 0.0 || r2_sq <= 0.0 {
-            out.push(AccelTermSample::new("base.cr3bp.primary_gravity", [0.0, 0.0, 0.0]));
+            out.push(AccelTermSample::new(
+                "base.cr3bp.primary_gravity",
+                [0.0, 0.0, 0.0],
+            ));
             out.push(AccelTermSample::new(
                 "base.cr3bp.secondary_gravity",
                 [0.0, 0.0, 0.0],
@@ -119,4 +122,3 @@ impl DynamicsModel for Cr3bp {
         ));
     }
 }
-

@@ -1,5 +1,6 @@
 use pyo3::PyResult;
 
+mod coefficients;
 pub mod dop853;
 pub mod fixed;
 pub mod rk45;

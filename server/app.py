@@ -22,7 +22,11 @@ from leibniz.dynamics import (
     simulate_request,
     validate_equations as validate_dynamics_equations,
 )
-from leibniz.frames import apply_frame, compute_ground_track_terminator
+from leibniz.frames import (
+    apply_frame,
+    compute_ground_track_terminator,
+    create_native_frame_bundle,
+)
 
 from .schemas import (
     BodyInfo,
@@ -77,12 +81,24 @@ def _cache_result(
     trajectory_times_et: list[float] | None = None,
 ) -> None:
     global _last_result
+    native_frame_bundle = None
+    try:
+        native_frame_bundle = create_native_frame_bundle(
+            body_ephemeris,
+            trajectory_states,
+            sample_times_et=sample_times_et,
+            trajectory_times_et=trajectory_times_et,
+        )
+    except Exception:
+        native_frame_bundle = None
+
     _last_result = {
         "body_ephemeris": body_ephemeris,
         "trajectory_states": trajectory_states,
         "trajectory_times": trajectory_times,
         "sample_times_et": sample_times_et,
         "trajectory_times_et": trajectory_times_et,
+        "native_frame_bundle": native_frame_bundle,
     }
 
 
@@ -296,6 +312,7 @@ def reframe(req: ReframeRequest):
             sample_times_et=_last_result.get("sample_times_et"),
             trajectory_times_et=_last_result.get("trajectory_times_et"),
             frame_params=req.frame_params,
+            native_bundle=_last_result.get("native_frame_bundle"),
         )
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc
