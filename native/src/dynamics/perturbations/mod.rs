@@ -81,25 +81,22 @@ impl DynamicsModel for CompositeDynamics {
         self.base.dim()
     }
 
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) {
-        self.base.rhs(t, y, dy);
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> crate::errors::LeibnizResult<()> {
+        self.base.rhs(t, y, dy)?;
 
         if self.perturbations.is_empty() {
-            return;
+            return Ok(());
         }
 
         if let Some(ref fi) = self.frame_info {
-            // CR3BP rotating non-dimensional -> inertial dimensional
             let (r_in, v_in) = synodic_to_inertial(y, t, fi.l_star, fi.t_star);
             let mut a_pert = [0.0; 3];
             for p in &self.perturbations {
                 p.acceleration(t * fi.t_star, &r_in, &v_in, &mut a_pert);
             }
-            // Convert acceleration back: a_nd = a_dim * t_star^2 / l_star
             let scale = fi.t_star * fi.t_star / fi.l_star;
             let cos_t = t.cos();
             let sin_t = t.sin();
-            // Rotate from inertial back to synodic frame
             dy[3] += (cos_t * a_pert[0] + sin_t * a_pert[1]) * scale;
             dy[4] += (-sin_t * a_pert[0] + cos_t * a_pert[1]) * scale;
             dy[5] += a_pert[2] * scale;
@@ -114,6 +111,7 @@ impl DynamicsModel for CompositeDynamics {
             dy[4] += a_pert[1];
             dy[5] += a_pert[2];
         }
+        Ok(())
     }
 
     fn declare_accel_terms(&self, out: &mut Vec<String>) {

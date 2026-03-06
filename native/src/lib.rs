@@ -3,6 +3,7 @@ mod bindings;
 pub mod coordinates;
 mod dynamics;
 pub mod errors;
+pub mod hamiltonian;
 pub mod events;
 mod frames;
 mod integrators;

@@ -310,7 +310,7 @@ fn integrate_native<'py>(
     validate_time_array(&t_vec, "t_eval")?;
 
     let final_model: Box<dyn DynamicsModel> = if let Some(pert_list) = perturbations {
-        if pert_list.len() > 0 {
+        if !pert_list.is_empty() {
             let sun_prov = make_optional_provider(sun_positions_flat, sun_sample_times, "sun")?;
             let cb_prov = make_optional_provider(cb_positions_flat, cb_sample_times, "cb")?;
             let rot_prov =
@@ -447,6 +447,7 @@ fn integrate_jit<'py>(
     max_step = 1e300,
     min_step = 1e-12,
     max_steps = 1_000_000,
+    order = 4,
     perturbations = None,
     central_body_index = None,
     rot_matrices_flat = None,
@@ -468,6 +469,7 @@ fn integrate_nbody<'py>(
     max_step: f64,
     min_step: f64,
     max_steps: usize,
+    order: u8,
     perturbations: Option<&Bound<'py, PyList>>,
     central_body_index: Option<usize>,
     rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
@@ -485,9 +487,15 @@ fn integrate_nbody<'py>(
             mus.len()
         )));
     }
-
     let n_samp = stimes.len();
-    let (sun_prov, cb_prov) = if perturbations.as_ref().is_some_and(|l| l.len() > 0) {
+    let expected_pos_len = n_bodies * n_samp * 3;
+    if positions.len() != expected_pos_len {
+        return Err(PyValueError::new_err(format!(
+            "body_positions_flat length ({}) != n_bodies * n_samples * 3 ({expected_pos_len})",
+            positions.len()
+        )));
+    }
+    let (sun_prov, cb_prov) = if perturbations.as_ref().is_some_and(|l| !l.is_empty()) {
         let sun_pos: Vec<f64> = positions[..n_samp * 3].to_vec();
         let sp = Arc::new(
             EphemerisProvider::new(sun_pos, stimes.clone())
@@ -525,7 +533,7 @@ fn integrate_nbody<'py>(
     validate_time_array(&t_vec, "t_eval")?;
 
     let final_model: Box<dyn DynamicsModel> = if let Some(pert_list) = perturbations {
-        if pert_list.len() > 0 {
+        if !pert_list.is_empty() {
             let rot_prov =
                 make_optional_rotation_provider(rot_matrices_flat, rot_sample_times, "rotation")?;
             let perts = build_perturbations(pert_list, sun_prov, cb_prov, rot_prov)?;
@@ -541,7 +549,7 @@ fn integrate_nbody<'py>(
 
     let result = dispatch_integrator(
         method,
-        0,
+        order,
         &mut rhs_cb,
         &y0_vec,
         &t_vec,
@@ -579,6 +587,7 @@ fn integrate_nbody<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = ())]
 fn list_models<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
     let models = dynamics::list_models();
     let list = PyList::empty(py);
@@ -596,6 +605,7 @@ fn list_models<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
 }
 
 #[pyfunction]
+#[pyo3(signature = (equations, constants))]
 fn validate_equations(equations: Vec<String>, constants: &Bound<'_, PyDict>) -> PyResult<bool> {
     let const_map = extract_params(constants)?;
     let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();

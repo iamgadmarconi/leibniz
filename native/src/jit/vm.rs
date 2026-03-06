@@ -59,6 +59,11 @@ pub fn evaluate(ops: &[Op], t: f64, y: &[f64]) -> LeibnizResult<f64> {
                 push!(t);
             }
             Op::PushY(i) => {
+                if i >= y.len() {
+                    return Err(LeibnizError::Runtime(
+                        format!("JIT VM: y[{i}] out of bounds (state dim={})", y.len()),
+                    ));
+                }
                 push!(y[i]);
             }
             Op::Add => {

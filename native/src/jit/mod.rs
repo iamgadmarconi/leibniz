@@ -60,9 +60,10 @@ impl DynamicsModel for JitSystem {
         self.dim
     }
 
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) {
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> crate::errors::LeibnizResult<()> {
         for (i, ops) in self.equations.iter().enumerate() {
-            dy[i] = vm::evaluate(ops, t, y).expect("JIT VM evaluation failed");
+            dy[i] = vm::evaluate(ops, t, y)?;
         }
+        Ok(())
     }
 }
