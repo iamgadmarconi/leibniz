@@ -165,13 +165,6 @@ pub fn pi_reject_factor(err_norm: f64, order: f64) -> f64 {
     factor.clamp(MIN_FACTOR, MAX_FACTOR)
 }
 
-pub fn error_scale(y: &[f64], y_high: &[f64], rtol: f64, atol: f64) -> Vec<f64> {
-    y.iter()
-        .zip(y_high.iter())
-        .map(|(ya, yb)| atol + rtol * ya.abs().max(yb.abs()))
-        .collect()
-}
-
 pub fn rms_norm(v: &[f64]) -> f64 {
     if v.is_empty() {
         return 0.0;

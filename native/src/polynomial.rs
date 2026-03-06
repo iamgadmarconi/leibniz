@@ -91,20 +91,85 @@ pub fn polynomial_evaluate(poly: &[Vec<f64>], point: &[f64; N_VARS], clmo: &[Vec
     total
 }
 
+/// Evaluate a single polynomial using a pre-built power table.
+#[inline]
+fn poly_evaluate_with_table(
+    poly: &[Vec<f64>],
+    clmo: &[Vec<u32>],
+    pow_table: &[[f64; 64]; N_VARS],
+) -> f64 {
+    let mut total = 0.0_f64;
+    for (degree, coeffs) in poly.iter().enumerate() {
+        if coeffs.is_empty() || degree >= clmo.len() {
+            continue;
+        }
+        let clmo_degree = &clmo[degree];
+        for (i, &coeff) in coeffs.iter().enumerate() {
+            if coeff == 0.0 {
+                continue;
+            }
+            let exps = decode_multiindex(clmo_degree[i], degree);
+            let mut term = 1.0_f64;
+            for v in 0..N_VARS {
+                term *= pow_table[v][exps[v]];
+            }
+            total += coeff * term;
+        }
+    }
+    total
+}
+
 impl PolynomialSystem {
     /// Evaluate dH/dQ_i for a single DOF index `i` (0-based).
     ///
     /// `q` and `p` are each length-3 slices (N_SYMPLECTIC_DOF).
     #[inline]
     pub fn eval_dh_dq_component(&self, i: usize, point: &[f64; N_VARS]) -> f64 {
-        // Q variables are indices 0,1,2 in the Jacobian
         polynomial_evaluate(&self.jac_h[i], point, &self.clmo)
     }
 
     /// Evaluate dH/dP_i for a single DOF index `i` (0-based).
     #[inline]
     pub fn eval_dh_dp_component(&self, i: usize, point: &[f64; N_VARS]) -> f64 {
-        // P variables are indices 3,4,5 in the Jacobian
         polynomial_evaluate(&self.jac_h[3 + i], point, &self.clmo)
+    }
+
+    /// Evaluate the full Jacobian (dH/dQ, dH/dP) with a single shared power table.
+    ///
+    /// Avoids rebuilding the power table 6 times (once per component) by
+    /// determining the max degree across all Jacobian polynomials, building
+    /// the table once, then evaluating all 6 polynomials against it.
+    pub fn eval_gradient(&self, point: &[f64; N_VARS]) -> ([f64; 3], [f64; 3]) {
+        let mut max_deg = 0usize;
+        for var_idx in 0..N_VARS {
+            for (d, coeffs) in self.jac_h[var_idx].iter().enumerate() {
+                if !coeffs.is_empty() && d < self.clmo.len() && d > max_deg {
+                    max_deg = d;
+                }
+            }
+        }
+
+        let mut pow_table = [[0.0_f64; 64]; N_VARS];
+        for v in 0..N_VARS {
+            pow_table[v][0] = 1.0;
+            let base = point[v];
+            for e in 1..=max_deg {
+                pow_table[v][e] = pow_table[v][e - 1] * base;
+            }
+        }
+
+        let mut dh_dq = [0.0_f64; 3];
+        let mut dh_dp = [0.0_f64; 3];
+
+        for var_idx in 0..N_VARS {
+            let val = poly_evaluate_with_table(&self.jac_h[var_idx], &self.clmo, &pow_table);
+            if var_idx < 3 {
+                dh_dq[var_idx] = val;
+            } else {
+                dh_dp[var_idx - 3] = val;
+            }
+        }
+
+        (dh_dq, dh_dp)
     }
 }

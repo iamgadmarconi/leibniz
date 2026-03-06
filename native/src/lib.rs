@@ -12,7 +12,8 @@ mod utils;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use numpy::{PyArray1, PyArray2, PyReadonlyArray1};
+use numpy::ndarray::Array2;
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyModule};
@@ -136,11 +137,12 @@ fn call_rhs(
     rhs: &Bound<'_, PyAny>,
     t: f64,
     y: &[f64],
-    dim: usize,
-) -> PyResult<Vec<f64>> {
+    out: &mut [f64],
+) -> PyResult<()> {
     let y_arr = PyArray1::from_vec(py, y.to_vec());
-    let out = rhs.call1((t, y_arr))?;
-    let values: Vec<f64> = out.extract()?;
+    let result = rhs.call1((t, y_arr))?;
+    let values: Vec<f64> = result.extract()?;
+    let dim = out.len();
     if values.len() != dim {
         return Err(PyValueError::new_err(format!(
             "rhs output length mismatch: expected {dim}, got {}",
@@ -152,7 +154,8 @@ fn call_rhs(
             "rhs output must contain only finite values",
         ));
     }
-    Ok(values)
+    out.copy_from_slice(&values);
+    Ok(())
 }
 
 fn call_event(py: Python<'_>, event_fn: &Bound<'_, PyAny>, t: f64, y: &[f64]) -> PyResult<f64> {
@@ -166,15 +169,26 @@ fn call_event(py: Python<'_>, event_fn: &Bound<'_, PyAny>, t: f64, y: &[f64]) ->
     Ok(value)
 }
 
+fn flat_to_pyarray2<'py>(
+    py: Python<'py>,
+    flat: Vec<f64>,
+    rows: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let arr = Array2::from_shape_vec((rows, cols), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py))
+}
+
 fn pack_result<'py>(
     py: Python<'py>,
     result: integrators::IntegrationResult,
 ) -> PyResult<PyIntegrateReturn<'py>> {
+    let n_pts = result.times.len();
+    let dim = result.dim;
     let times_obj = PyArray1::from_vec(py, result.times);
-    let states_obj = PyArray2::from_vec2(py, &result.states)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let derivs_obj = PyArray2::from_vec2(py, &result.derivatives)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let states_obj = flat_to_pyarray2(py, result.states_flat, n_pts, dim)?;
+    let derivs_obj = flat_to_pyarray2(py, result.derivatives_flat, n_pts, dim)?;
     let event_state_obj = result.event_state.map(|v| PyArray1::from_vec(py, v));
     Ok((
         times_obj,
@@ -207,11 +221,11 @@ fn pack_result_with_diag<'py>(
     result: integrators::IntegrationResult,
     accel_diag: Option<dynamics::perturbations::AccelDiagnostics>,
 ) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
+    let n_pts = result.times.len();
+    let dim = result.dim;
     let times_obj = PyArray1::from_vec(py, result.times);
-    let states_obj = PyArray2::from_vec2(py, &result.states)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let derivs_obj = PyArray2::from_vec2(py, &result.derivatives)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let states_obj = flat_to_pyarray2(py, result.states_flat, n_pts, dim)?;
+    let derivs_obj = flat_to_pyarray2(py, result.derivatives_flat, n_pts, dim)?;
     let event_state_obj = result.event_state.map(|v| PyArray1::from_vec(py, v));
     let accel_diag_obj = accel_diag
         .as_ref()
@@ -254,10 +268,11 @@ fn decimated_indices(n: usize, max_points: usize) -> Vec<usize> {
 fn collect_accel_diagnostics(
     model: &dyn DynamicsModel,
     sample_times: &[f64],
-    sample_states: &[Vec<f64>],
+    sample_states_flat: &[f64],
+    dim: usize,
     max_points: usize,
 ) -> dynamics::perturbations::AccelDiagnostics {
-    let n = sample_times.len().min(sample_states.len());
+    let n = sample_times.len().min(sample_states_flat.len() / dim.max(1));
     if n == 0 {
         return dynamics::perturbations::AccelDiagnostics::default();
     }
@@ -286,7 +301,7 @@ fn collect_accel_diagnostics(
 
     for &i in &indices {
         let t = sample_times[i];
-        let y = &sample_states[i];
+        let y = &sample_states_flat[i * dim..(i + 1) * dim];
         out_times.push(t);
 
         let mut per_term = vec![[0.0_f64; 3]; term_ids.len()];
@@ -339,8 +354,7 @@ fn integrate_fixed<'py>(
     let t_vec = read_vec1("t_vals", t_vals, true)?;
     validate_time_array(&t_vec, "t_vals")?;
 
-    let dim = y0_vec.len();
-    let mut rhs_cb = |t: f64, y: &[f64]| call_rhs(py, rhs, t, y, dim);
+    let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
 
     let result = if let Some(ev) = event_fn {
         validate_callable("event_fn", ev)?;
@@ -416,8 +430,7 @@ fn integrate_rk45<'py>(
     let t_vec = read_vec1("t_eval", t_eval, true)?;
     validate_time_array(&t_vec, "t_eval")?;
 
-    let dim = y0_vec.len();
-    let mut rhs_cb = |t: f64, y: &[f64]| call_rhs(py, rhs, t, y, dim);
+    let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
 
     let result = if let Some(ev) = event_fn {
         validate_callable("event_fn", ev)?;
@@ -501,8 +514,7 @@ fn integrate_dop853<'py>(
     let t_vec = read_vec1("t_eval", t_eval, true)?;
     validate_time_array(&t_vec, "t_eval")?;
 
-    let dim = y0_vec.len();
-    let mut rhs_cb = |t: f64, y: &[f64]| call_rhs(py, rhs, t, y, dim);
+    let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
 
     let result = if let Some(ev) = event_fn {
         validate_callable("event_fn", ev)?;
@@ -701,12 +713,10 @@ fn extract_params(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, f64>> {
 
 fn make_native_rhs<'a>(
     model: &'a dyn dynamics::DynamicsModel,
-) -> impl FnMut(f64, &[f64]) -> PyResult<Vec<f64>> + 'a {
-    let dim = model.dim();
-    move |t: f64, y: &[f64]| -> PyResult<Vec<f64>> {
-        let mut dy = vec![0.0; dim];
-        model.rhs(t, y, &mut dy);
-        Ok(dy)
+) -> impl FnMut(f64, &[f64], &mut [f64]) -> PyResult<()> + 'a {
+    move |t: f64, y: &[f64], out: &mut [f64]| -> PyResult<()> {
+        model.rhs(t, y, out);
+        Ok(())
     }
 }
 
@@ -1153,7 +1163,8 @@ fn integrate_native<'py>(
         Some(collect_accel_diagnostics(
             final_model.as_ref(),
             &result.internal_times,
-            &result.internal_states,
+            &result.internal_states_flat,
+            result.dim,
             diag_max_points.max(1),
         ))
     } else {
@@ -1451,7 +1462,8 @@ fn integrate_nbody<'py>(
         Some(collect_accel_diagnostics(
             final_model.as_ref(),
             &result.internal_times,
-            &result.internal_states,
+            &result.internal_states_flat,
+            result.dim,
             diag_max_points.max(1),
         ))
     } else {
