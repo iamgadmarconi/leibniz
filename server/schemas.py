@@ -348,3 +348,83 @@ class Cr3bpCenterManifoldMapLiftPointResponse(BaseModel):
     point: list[float]
     seed_state: list[float]
     logs: list[str] = Field(default_factory=list)
+
+
+class Cr3bpConnectionSeed(BaseModel):
+    family: Literal["halo", "lyapunov", "vertical"] = "halo"
+    libration_point: Literal[1, 2] = 1
+    amplitude_x: float | None = None
+    amplitude_z: float | None = None
+    zenith: Literal["northern", "southern"] = "northern"
+
+
+class Cr3bpConnectionManifoldParams(BaseModel):
+    stable: bool = True
+    direction: Literal["positive", "negative"] = "positive"
+    step: float = 0.02
+    integration_fraction: float = 0.75
+    eigenvector_index: int = 1
+    displacement: float = 1e-6
+    dt: float = 1e-3
+    method: Literal["fixed", "adaptive", "symplectic"] = "adaptive"
+    order: int = 8
+    propagation_steps: int = 1000
+
+
+class Cr3bpConnectionSectionParams(BaseModel):
+    section_axis: Literal["x", "y", "z"] = "x"
+    section_offset: float | None = None
+    plane_coords: tuple[Literal["x", "y", "z"], Literal["x", "y", "z"]] = ("y", "z")
+    direction: Literal[1, -1] | None = None
+
+
+class Cr3bpConnectionSearchParams(BaseModel):
+    delta_v_tol: float = 1.0
+    ballistic_tol: float = 1e-8
+    eps2d: float = 1e-3
+    n_workers: int | None = 1
+
+
+class Cr3bpHeteroclinicConnectionsRequest(BaseModel):
+    session_id: str | None = None
+    system: str = "earth_moon"
+    source_seed: Cr3bpConnectionSeed = Field(default_factory=Cr3bpConnectionSeed)
+    target_seed: Cr3bpConnectionSeed = Field(default_factory=Cr3bpConnectionSeed)
+    source_manifold: Cr3bpConnectionManifoldParams = Field(
+        default_factory=lambda: Cr3bpConnectionManifoldParams(stable=False, direction="negative")
+    )
+    target_manifold: Cr3bpConnectionManifoldParams = Field(
+        default_factory=lambda: Cr3bpConnectionManifoldParams(stable=True, direction="positive")
+    )
+    section: Cr3bpConnectionSectionParams = Field(default_factory=Cr3bpConnectionSectionParams)
+    search: Cr3bpConnectionSearchParams = Field(default_factory=Cr3bpConnectionSearchParams)
+
+
+class Cr3bpHeteroclinicConnectionResult(BaseModel):
+    id: str
+    kind: Literal["impulsive", "ballistic"]
+    delta_v: float
+    point2d: list[float]
+    state_u: list[float]
+    state_s: list[float]
+    index_u: int
+    index_s: int
+    trajectory_index_u: int
+    trajectory_index_s: int
+
+
+class Cr3bpHeteroclinicConnectionsResponse(BaseModel):
+    system: str
+    section_axis: str
+    section_offset: float
+    plane_coords: list[str]
+    direction: int | None = None
+    points_src: list[list[float]] = Field(default_factory=list)
+    points_tgt: list[list[float]] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
+    connections: list[Cr3bpHeteroclinicConnectionResult] = Field(default_factory=list)
+    connection_count: int = 0
+    ballistic_count: int = 0
+    impulsive_count: int = 0
+    best_delta_v: float | None = None
+    logs: list[str] = Field(default_factory=list)

@@ -20,6 +20,8 @@ _ARTIFACT_CACHE_TTL_S = 60.0 * 60.0
 _artifact_cache: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
 _CM_MAP_OBJECT_CACHE_MAX_ITEMS = 64
 _cm_map_object_cache: OrderedDict[tuple[Any, ...], tuple[float, Any]] = OrderedDict()
+_MANIFOLD_OBJECT_CACHE_MAX_ITEMS = 64
+_manifold_object_cache: OrderedDict[tuple[Any, ...], tuple[float, Any]] = OrderedDict()
 
 
 def _normalize_cache_value(value: Any) -> Any:
@@ -47,6 +49,10 @@ def _cache_key(req: Any, artifact: str, fields: tuple[str, ...]) -> tuple[Any, .
         key_parts.append(field)
         key_parts.append(_normalize_cache_value(_field(req, field, None)))
     return tuple(key_parts)
+
+
+def _cache_key_from_payload(req: Any, artifact: str, payload: Any) -> tuple[Any, ...]:
+    return ("sid", _session_id(req), "artifact", artifact, "payload", _normalize_cache_value(payload))
 
 
 def _cache_get(key: tuple[Any, ...]) -> dict[str, Any] | None:
@@ -94,6 +100,29 @@ def _cm_map_object_set(key: tuple[Any, ...], value: Any) -> None:
     _cm_map_object_cache.move_to_end(key)
     while len(_cm_map_object_cache) > _CM_MAP_OBJECT_CACHE_MAX_ITEMS:
         _cm_map_object_cache.popitem(last=False)
+
+
+def _manifold_object_get(key: tuple[Any, ...]) -> Any | None:
+    now = time.time()
+    expired_keys = [k for k, (ts, _) in _manifold_object_cache.items() if now - ts > _ARTIFACT_CACHE_TTL_S]
+    for k in expired_keys:
+        _manifold_object_cache.pop(k, None)
+    cached = _manifold_object_cache.get(key)
+    if cached is None:
+        return None
+    ts, value = cached
+    if now - ts > _ARTIFACT_CACHE_TTL_S:
+        _manifold_object_cache.pop(key, None)
+        return None
+    _manifold_object_cache.move_to_end(key)
+    return value
+
+
+def _manifold_object_set(key: tuple[Any, ...], value: Any) -> None:
+    _manifold_object_cache[key] = (time.time(), value)
+    _manifold_object_cache.move_to_end(key)
+    while len(_manifold_object_cache) > _MANIFOLD_OBJECT_CACHE_MAX_ITEMS:
+        _manifold_object_cache.popitem(last=False)
 
 
 @lru_cache(maxsize=16)
@@ -523,6 +552,253 @@ def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
         "success_rate": float(getattr(result, "success_rate", 0.0)),
         "trajectories": trajectories,
         "logs": logs + [f"Done: {len(trajectories)} manifold trajectories computed."],
+    }
+    _cache_set(key, payload)
+    return payload
+
+
+def _serialize_points2d(points: Any) -> list[list[float]]:
+    arr = np.asarray(points, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] < 2:
+        return []
+    out: list[list[float]] = []
+    for row in arr[:, :2]:
+        x = float(row[0])
+        y = float(row[1])
+        if math.isfinite(x) and math.isfinite(y):
+            out.append([x, y])
+    return out
+
+
+def _connection_seed_payload(seed_cfg: Any) -> dict[str, Any]:
+    return {
+        "family": str(_field(seed_cfg, "family", "halo")).lower(),
+        "libration_point": int(_field(seed_cfg, "libration_point", 1)),
+        "amplitude_x": _field(seed_cfg, "amplitude_x", None),
+        "amplitude_z": _field(seed_cfg, "amplitude_z", None),
+        "zenith": str(_field(seed_cfg, "zenith", "northern")).lower(),
+    }
+
+
+def _connection_manifold_payload(manifold_cfg: Any) -> dict[str, Any]:
+    return {
+        "stable": bool(_field(manifold_cfg, "stable", True)),
+        "direction": str(_field(manifold_cfg, "direction", "positive")).lower(),
+        "step": float(_field(manifold_cfg, "step", 0.02)),
+        "integration_fraction": float(_field(manifold_cfg, "integration_fraction", 0.75)),
+        "eigenvector_index": int(_field(manifold_cfg, "eigenvector_index", 1)),
+        "displacement": float(_field(manifold_cfg, "displacement", 1e-6)),
+        "dt": float(_field(manifold_cfg, "dt", 1e-3)),
+        "method": str(_field(manifold_cfg, "method", "adaptive")).lower(),
+        "order": int(_field(manifold_cfg, "order", 8)),
+        "propagation_steps": int(_field(manifold_cfg, "propagation_steps", 1000)),
+    }
+
+
+def _get_connection_manifold_object(req: Any, side: str, system_id: str) -> tuple[Any, dict[str, Any]]:
+    seed_cfg = _field(req, f"{side}_seed", {})
+    manifold_cfg = _field(req, f"{side}_manifold", {})
+    seed_payload = _connection_seed_payload(seed_cfg)
+    manifold_payload = _connection_manifold_payload(manifold_cfg)
+    cache_payload = {
+        "system": system_id,
+        "side": side,
+        "seed": seed_payload,
+        "manifold": manifold_payload,
+    }
+    key = _cache_key_from_payload(req, f"heteroclinic_manifold_object_{side}", cache_payload)
+    manifold = _manifold_object_get(key)
+    if manifold is not None:
+        return manifold, {
+            "cached": True,
+            "family": str(seed_payload["family"]),
+            "libration_point": int(seed_payload["libration_point"]),
+            "stable": bool(manifold_payload["stable"]),
+            "direction": str(manifold_payload["direction"]),
+        }
+
+    orbit_req = {
+        "system": system_id,
+        "family": seed_payload["family"],
+        "libration_point": seed_payload["libration_point"],
+        "zenith": seed_payload["zenith"],
+    }
+    if seed_payload["amplitude_x"] is not None:
+        orbit_req["amplitude_x"] = seed_payload["amplitude_x"]
+    if seed_payload["amplitude_z"] is not None:
+        orbit_req["amplitude_z"] = seed_payload["amplitude_z"]
+
+    _info, orbit = _create_cr3bp_orbit(orbit_req, allow_lissajous=False)
+    orbit.correct()
+    orbit.propagate(steps=int(manifold_payload["propagation_steps"]))
+
+    direction = str(manifold_payload["direction"]).lower()
+    if direction not in ("positive", "negative"):
+        raise ValueError("direction must be 'positive' or 'negative'")
+    manifold = orbit.manifold(stable=bool(manifold_payload["stable"]), direction=direction)
+    manifold.compute(
+        step=_finite_positive(manifold_payload["step"], "step"),
+        integration_fraction=_finite_positive(manifold_payload["integration_fraction"], "integration_fraction"),
+        NN=int(manifold_payload["eigenvector_index"]),
+        displacement=_finite_positive(manifold_payload["displacement"], "displacement"),
+        dt=_finite_positive(manifold_payload["dt"], "dt"),
+        method=str(manifold_payload["method"]),
+        order=int(manifold_payload["order"]),
+    )
+    _manifold_object_set(key, manifold)
+    return manifold, {
+        "cached": False,
+        "family": str(seed_payload["family"]),
+        "libration_point": int(seed_payload["libration_point"]),
+        "stable": bool(manifold_payload["stable"]),
+        "direction": direction,
+    }
+
+
+def generate_cr3bp_heteroclinic_connections(req: Any) -> dict[str, Any]:
+    section_cfg = _field(req, "section", {})
+    search_cfg = _field(req, "search", {})
+    key_payload = {
+        "system": str(_field(req, "system", "earth_moon")).lower(),
+        "source_seed": _connection_seed_payload(_field(req, "source_seed", {})),
+        "target_seed": _connection_seed_payload(_field(req, "target_seed", {})),
+        "source_manifold": _connection_manifold_payload(_field(req, "source_manifold", {})),
+        "target_manifold": _connection_manifold_payload(_field(req, "target_manifold", {})),
+        "section_axis": str(_field(section_cfg, "section_axis", "x")).lower(),
+        "section_offset": _field(section_cfg, "section_offset", None),
+        "plane_coords": tuple(_field(section_cfg, "plane_coords", ("y", "z"))),
+        "direction": _field(section_cfg, "direction", None),
+        "delta_v_tol": float(_field(search_cfg, "delta_v_tol", 1.0)),
+        "ballistic_tol": float(_field(search_cfg, "ballistic_tol", 1e-8)),
+        "eps2d": float(_field(search_cfg, "eps2d", 1e-3)),
+        "n_workers": _field(search_cfg, "n_workers", 1),
+    }
+    key = _cache_key_from_payload(req, "heteroclinic_connections", key_payload)
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    system_id = str(_field(req, "system", "earth_moon")).lower()
+    info = _cr3bp_system_info(system_id)
+    mu = float(info["mu"])
+    logs: list[str] = ["Build source and target manifolds"]
+
+    source_manifold, source_meta = _get_connection_manifold_object(req, "source", system_id)
+    target_manifold, target_meta = _get_connection_manifold_object(req, "target", system_id)
+    if source_meta["cached"]:
+        logs.append("Source manifold cache hit")
+    if target_meta["cached"]:
+        logs.append("Target manifold cache hit")
+
+    section_axis = str(_field(section_cfg, "section_axis", "x")).lower()
+    if section_axis not in ("x", "y", "z"):
+        raise ValueError("section_axis must be one of: x, y, z")
+    section_offset_raw = _field(section_cfg, "section_offset", None)
+    section_offset = float(section_offset_raw) if section_offset_raw is not None else (1.0 - mu)
+    plane_coords_raw = _field(section_cfg, "plane_coords", ("y", "z"))
+    if not isinstance(plane_coords_raw, (list, tuple)) or len(plane_coords_raw) != 2:
+        raise ValueError("plane_coords must contain exactly two entries")
+    plane_coords = (str(plane_coords_raw[0]).lower(), str(plane_coords_raw[1]).lower())
+    for coord in plane_coords:
+        if coord not in ("x", "y", "z"):
+            raise ValueError("plane_coords entries must be one of: x, y, z")
+    if plane_coords[0] == plane_coords[1]:
+        raise ValueError("plane_coords must contain two distinct coordinates")
+    if section_axis in plane_coords:
+        raise ValueError("plane_coords cannot include section_axis")
+    direction_raw = _field(section_cfg, "direction", None)
+    direction = None if direction_raw is None else int(direction_raw)
+    if direction not in (None, 1, -1):
+        raise ValueError("direction must be one of: 1, -1, or null")
+
+    delta_v_tol = _finite_positive(_field(search_cfg, "delta_v_tol", 1.0), "delta_v_tol")
+    ballistic_tol = _finite_positive(_field(search_cfg, "ballistic_tol", 1e-8), "ballistic_tol")
+    eps2d = _finite_positive(_field(search_cfg, "eps2d", 1e-3), "eps2d")
+    n_workers_raw = _field(search_cfg, "n_workers", 1)
+    n_workers = None if n_workers_raw is None else int(n_workers_raw)
+    if n_workers is not None and n_workers <= 0:
+        raise ValueError("n_workers must be > 0 or null")
+
+    try:
+        from hiten.algorithms.connections import ConnectionPipeline  # type: ignore
+        from hiten.algorithms.connections.config import ConnectionConfig  # type: ignore
+        from hiten.algorithms.connections.options import ConnectionOptions  # type: ignore
+        from hiten.algorithms.poincare import SynodicMapConfig  # type: ignore
+    except Exception as exc:
+        raise ImportError("Failed to import hiten connection modules.") from exc
+
+    logs.append("Compute manifold intersections on synodic section")
+    section = SynodicMapConfig(
+        section_axis=section_axis,
+        section_offset=section_offset,
+        plane_coords=plane_coords,
+    )
+    config = ConnectionConfig(section=section, direction=direction)
+    options = ConnectionOptions(
+        delta_v_tol=float(delta_v_tol),
+        ballistic_tol=float(ballistic_tol),
+        eps2d=float(eps2d),
+        n_workers=n_workers,
+    )
+    pipeline = ConnectionPipeline.with_default_engine(config=config)
+    raw_result = pipeline.solve(source_manifold, target_manifold, options=options)
+    raw_connections = list(getattr(raw_result, "connections", []) or [])
+
+    interface = pipeline._get_interface()  # noqa: SLF001 - mirrors hiten internal plotting pipeline
+    direction_u = interface._apply_direction_correction(source_manifold, config.direction)  # noqa: SLF001
+    direction_s = interface._apply_direction_correction(target_manifold, config.direction)  # noqa: SLF001
+    sec_u = interface.to_section(manifold=source_manifold, config=config.section, direction=direction_u)
+    sec_s = interface.to_section(manifold=target_manifold, config=config.section, direction=direction_s)
+    points_src = _serialize_points2d(getattr(sec_u, "points", []))
+    points_tgt = _serialize_points2d(getattr(sec_s, "points", []))
+    labels = [str(x) for x in getattr(sec_u, "labels", plane_coords)]
+
+    connections: list[dict[str, Any]] = []
+    for idx, conn in enumerate(raw_connections):
+        point2d = np.asarray(getattr(conn, "point2d", []), dtype=np.float64).reshape(-1)
+        state_u = np.asarray(getattr(conn, "state_u", []), dtype=np.float64).reshape(-1)
+        state_s = np.asarray(getattr(conn, "state_s", []), dtype=np.float64).reshape(-1)
+        if point2d.size < 2 or state_u.size < 6 or state_s.size < 6:
+            continue
+        kind = str(getattr(conn, "kind", "impulsive")).lower()
+        if kind not in ("impulsive", "ballistic"):
+            kind = "impulsive"
+        connections.append(
+            {
+                "id": f"C{idx + 1}",
+                "kind": kind,
+                "delta_v": float(getattr(conn, "delta_v", 0.0)),
+                "point2d": [float(point2d[0]), float(point2d[1])],
+                "state_u": state_u[:6].astype(float).tolist(),
+                "state_s": state_s[:6].astype(float).tolist(),
+                "index_u": int(getattr(conn, "index_u", -1)),
+                "index_s": int(getattr(conn, "index_s", -1)),
+                "trajectory_index_u": int(getattr(conn, "trajectory_index_u", -1)),
+                "trajectory_index_s": int(getattr(conn, "trajectory_index_s", -1)),
+            }
+        )
+    connections.sort(key=lambda item: float(item.get("delta_v", math.inf)))
+
+    ballistic_count = sum(1 for item in connections if item["kind"] == "ballistic")
+    impulsive_count = max(0, len(connections) - ballistic_count)
+    best_delta_v = float(connections[0]["delta_v"]) if connections else None
+    logs.append(f"Done: {len(connections)} heteroclinic connection(s) found.")
+
+    payload = {
+        "system": system_id,
+        "section_axis": section_axis,
+        "section_offset": float(section_offset),
+        "plane_coords": [str(plane_coords[0]), str(plane_coords[1])],
+        "direction": direction,
+        "points_src": points_src,
+        "points_tgt": points_tgt,
+        "labels": labels,
+        "connections": connections,
+        "connection_count": len(connections),
+        "ballistic_count": ballistic_count,
+        "impulsive_count": impulsive_count,
+        "best_delta_v": best_delta_v,
+        "logs": logs,
     }
     _cache_set(key, payload)
     return payload

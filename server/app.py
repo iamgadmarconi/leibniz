@@ -11,6 +11,7 @@ from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_ke
 from leibniz.dynamics import (
     generate_cr3bp_initial_condition,
     generate_cr3bp_libration_points,
+    generate_cr3bp_heteroclinic_connections,
     generate_cr3bp_center_manifold,
     generate_cr3bp_center_manifold_map,
     lift_cr3bp_center_manifold_map_point,
@@ -35,6 +36,8 @@ from .schemas import (
     Cr3bpCenterManifoldMapResponse,
     Cr3bpCenterManifoldMapLiftPointRequest,
     Cr3bpCenterManifoldMapLiftPointResponse,
+    Cr3bpHeteroclinicConnectionsRequest,
+    Cr3bpHeteroclinicConnectionsResponse,
     Cr3bpManifoldRequest,
     Cr3bpManifoldResponse,
     Cr3bpOrbitFamilyRequest,
@@ -194,6 +197,21 @@ def cr3bp_manifold(req: Cr3bpManifoldRequest):
 def cr3bp_center_manifold(req: Cr3bpCenterManifoldRequest):
     try:
         return generate_cr3bp_center_manifold(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post(
+    "/api/cr3bp/heteroclinic-connections",
+    response_model=Cr3bpHeteroclinicConnectionsResponse,
+)
+def cr3bp_heteroclinic_connections(req: Cr3bpHeteroclinicConnectionsRequest):
+    try:
+        return generate_cr3bp_heteroclinic_connections(req)
     except ImportError as exc:
         raise HTTPException(503, detail=str(exc)) from exc
     except ValueError as exc:

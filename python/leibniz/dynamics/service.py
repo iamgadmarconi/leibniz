@@ -10,6 +10,7 @@ from .common import _dynamics_kind, _field, is_cr3bp_builtin
 from .cr3bp import (
     cr3bp_mu_for_system,
     cr3bp_state_geometry,
+    generate_cr3bp_heteroclinic_connections,
     generate_cr3bp_initial_condition,
     generate_cr3bp_libration_points,
     generate_cr3bp_center_manifold,
@@ -70,6 +71,7 @@ __all__ = [
     "is_cr3bp_builtin",
     "cr3bp_mu_for_system",
     "cr3bp_state_geometry",
+    "generate_cr3bp_heteroclinic_connections",
     "generate_cr3bp_initial_condition",
     "generate_cr3bp_libration_points",
     "generate_cr3bp_center_manifold",
