@@ -99,6 +99,26 @@ fn validate_callable(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<()> {
     Ok(())
 }
 
+fn make_native_event(
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
+) -> PyResult<Option<integrators::EventFn<'static>>> {
+    match event_type {
+        Some("plane_crossing") => Ok(Some(integrators::EventFn::PlaneCrossing {
+            component: event_component,
+            value: event_value,
+        })),
+        Some("sphere_crossing") => Ok(Some(integrators::EventFn::SphereCrossing {
+            radius: event_value,
+        })),
+        Some(other) => Err(PyValueError::new_err(format!(
+            "unknown event_type: '{other}'"
+        ))),
+        None => Ok(None),
+    }
+}
+
 fn read_vec1(
     name: &str,
     arr: PyReadonlyArray1<'_, f64>,
@@ -330,7 +350,7 @@ fn collect_accel_diagnostics(
 }
 
 #[pyfunction]
-#[pyo3(signature = (rhs, y0, t_vals, order=4, event_fn=None, direction=0, terminal=true, xtol=1e-12, gtol=1e-12))]
+#[pyo3(signature = (rhs, y0, t_vals, order=4, event_fn=None, event_type=None, event_component=0, event_value=0.0, direction=0, terminal=true, xtol=1e-12, gtol=1e-12))]
 fn integrate_fixed<'py>(
     py: Python<'py>,
     rhs: &Bound<'py, PyAny>,
@@ -338,6 +358,9 @@ fn integrate_fixed<'py>(
     t_vals: PyReadonlyArray1<'py, f64>,
     order: u8,
     event_fn: Option<&Bound<'py, PyAny>>,
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -356,32 +379,23 @@ fn integrate_fixed<'py>(
 
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
 
-    let result = if let Some(ev) = event_fn {
+    let result = if let Some(mut native_ev) = make_native_event(event_type, event_component, event_value)? {
+        integrators::fixed::integrate_fixed(
+            &mut rhs_cb, &y0_vec, &t_vec, order,
+            Some(&mut native_ev), direction, terminal, xtol, gtol,
+        )?
+    } else if let Some(ev) = event_fn {
         validate_callable("event_fn", ev)?;
         let mut event_cb = |t: f64, y: &[f64]| call_event(py, ev, t, y);
-        let event_obj: &mut integrators::EventCallback<'_> = &mut event_cb;
+        let mut event_obj = integrators::EventFn::Custom(&mut event_cb);
         integrators::fixed::integrate_fixed(
-            &mut rhs_cb,
-            &y0_vec,
-            &t_vec,
-            order,
-            Some(event_obj),
-            direction,
-            terminal,
-            xtol,
-            gtol,
+            &mut rhs_cb, &y0_vec, &t_vec, order,
+            Some(&mut event_obj), direction, terminal, xtol, gtol,
         )?
     } else {
         integrators::fixed::integrate_fixed(
-            &mut rhs_cb,
-            &y0_vec,
-            &t_vec,
-            order,
-            None,
-            direction,
-            terminal,
-            xtol,
-            gtol,
+            &mut rhs_cb, &y0_vec, &t_vec, order,
+            None, direction, terminal, xtol, gtol,
         )?
     };
 
@@ -399,6 +413,9 @@ fn integrate_fixed<'py>(
     min_step=1e-12,
     max_steps=1_000_000,
     event_fn=None,
+    event_type=None,
+    event_component=0,
+    event_value=0.0,
     direction=0,
     terminal=true,
     xtol=1e-12,
@@ -415,6 +432,9 @@ fn integrate_rk45<'py>(
     min_step: f64,
     max_steps: usize,
     event_fn: Option<&Bound<'py, PyAny>>,
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -432,40 +452,23 @@ fn integrate_rk45<'py>(
 
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
 
-    let result = if let Some(ev) = event_fn {
+    let result = if let Some(mut native_ev) = make_native_event(event_type, event_component, event_value)? {
+        integrators::rk45::integrate_rk45(
+            &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps,
+            Some(&mut native_ev), direction, terminal, xtol, gtol,
+        )?
+    } else if let Some(ev) = event_fn {
         validate_callable("event_fn", ev)?;
         let mut event_cb = |t: f64, y: &[f64]| call_event(py, ev, t, y);
-        let event_obj: &mut integrators::EventCallback<'_> = &mut event_cb;
+        let mut event_obj = integrators::EventFn::Custom(&mut event_cb);
         integrators::rk45::integrate_rk45(
-            &mut rhs_cb,
-            &y0_vec,
-            &t_vec,
-            rtol,
-            atol,
-            max_step,
-            min_step,
-            max_steps,
-            Some(event_obj),
-            direction,
-            terminal,
-            xtol,
-            gtol,
+            &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps,
+            Some(&mut event_obj), direction, terminal, xtol, gtol,
         )?
     } else {
         integrators::rk45::integrate_rk45(
-            &mut rhs_cb,
-            &y0_vec,
-            &t_vec,
-            rtol,
-            atol,
-            max_step,
-            min_step,
-            max_steps,
-            None,
-            direction,
-            terminal,
-            xtol,
-            gtol,
+            &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps,
+            None, direction, terminal, xtol, gtol,
         )?
     };
 
@@ -483,6 +486,9 @@ fn integrate_rk45<'py>(
     min_step=1e-12,
     max_steps=1_000_000,
     event_fn=None,
+    event_type=None,
+    event_component=0,
+    event_value=0.0,
     direction=0,
     terminal=true,
     xtol=1e-12,
@@ -499,6 +505,9 @@ fn integrate_dop853<'py>(
     min_step: f64,
     max_steps: usize,
     event_fn: Option<&Bound<'py, PyAny>>,
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -516,40 +525,23 @@ fn integrate_dop853<'py>(
 
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
 
-    let result = if let Some(ev) = event_fn {
+    let result = if let Some(mut native_ev) = make_native_event(event_type, event_component, event_value)? {
+        integrators::dop853::integrate_dop853(
+            &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps,
+            Some(&mut native_ev), direction, terminal, xtol, gtol,
+        )?
+    } else if let Some(ev) = event_fn {
         validate_callable("event_fn", ev)?;
         let mut event_cb = |t: f64, y: &[f64]| call_event(py, ev, t, y);
-        let event_obj: &mut integrators::EventCallback<'_> = &mut event_cb;
+        let mut event_obj = integrators::EventFn::Custom(&mut event_cb);
         integrators::dop853::integrate_dop853(
-            &mut rhs_cb,
-            &y0_vec,
-            &t_vec,
-            rtol,
-            atol,
-            max_step,
-            min_step,
-            max_steps,
-            Some(event_obj),
-            direction,
-            terminal,
-            xtol,
-            gtol,
+            &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps,
+            Some(&mut event_obj), direction, terminal, xtol, gtol,
         )?
     } else {
         integrators::dop853::integrate_dop853(
-            &mut rhs_cb,
-            &y0_vec,
-            &t_vec,
-            rtol,
-            atol,
-            max_step,
-            min_step,
-            max_steps,
-            None,
-            direction,
-            terminal,
-            xtol,
-            gtol,
+            &mut rhs_cb, &y0_vec, &t_vec, rtol, atol, max_step, min_step, max_steps,
+            None, direction, terminal, xtol, gtol,
         )?
     };
 
@@ -611,6 +603,9 @@ fn extract_clmo_h(obj: &Bound<'_, PyList>) -> PyResult<Vec<Vec<u32>>> {
     order,
     c_omega_heuristic,
     event_fn = None,
+    event_type = None,
+    event_component = 0,
+    event_value = 0.0,
     direction = 0,
     terminal = true,
     xtol = 1e-12,
@@ -625,6 +620,9 @@ fn integrate_symplectic<'py>(
     order: usize,
     c_omega_heuristic: f64,
     event_fn: Option<&Bound<'py, PyAny>>,
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -667,34 +665,24 @@ fn integrate_symplectic<'py>(
         ));
     }
 
-    let poly_sys = polynomial::PolynomialSystem {
-        jac_h: jac_data,
-        clmo: clmo_data,
-    };
+    let poly_sys = polynomial::PolynomialSystem::new(jac_data, clmo_data);
 
-    let result = if let Some(ev) = event_fn {
+    let result = if let Some(mut native_ev) = make_native_event(event_type, event_component, event_value)? {
+        integrators::symplectic::integrate_symplectic_until_event(
+            &y0_vec, &t_vec, &poly_sys, order, c_omega_heuristic,
+            &mut native_ev, direction, xtol, gtol, terminal,
+        )?
+    } else if let Some(ev) = event_fn {
         validate_callable("event_fn", ev)?;
         let mut event_cb = |t: f64, y: &[f64]| call_event(py, ev, t, y);
-        let event_obj: &mut integrators::EventCallback<'_> = &mut event_cb;
+        let mut event_obj = integrators::EventFn::Custom(&mut event_cb);
         integrators::symplectic::integrate_symplectic_until_event(
-            &y0_vec,
-            &t_vec,
-            &poly_sys,
-            order,
-            c_omega_heuristic,
-            event_obj,
-            direction,
-            xtol,
-            gtol,
-            terminal,
+            &y0_vec, &t_vec, &poly_sys, order, c_omega_heuristic,
+            &mut event_obj, direction, xtol, gtol, terminal,
         )?
     } else {
         integrators::symplectic::integrate_symplectic(
-            &y0_vec,
-            &t_vec,
-            &poly_sys,
-            order,
-            c_omega_heuristic,
+            &y0_vec, &t_vec, &poly_sys, order, c_omega_heuristic,
         )
     };
 
@@ -1160,10 +1148,12 @@ fn integrate_native<'py>(
 
     drop(rhs_cb);
     let accel_diag = if return_accel_diagnostics {
+        let sample_times = result.internal_times.as_ref().unwrap_or(&result.times);
+        let sample_states = result.internal_states_flat.as_ref().unwrap_or(&result.states_flat);
         Some(collect_accel_diagnostics(
             final_model.as_ref(),
-            &result.internal_times,
-            &result.internal_states_flat,
+            sample_times,
+            sample_states,
             result.dim,
             diag_max_points.max(1),
         ))
@@ -1459,10 +1449,12 @@ fn integrate_nbody<'py>(
 
     drop(rhs_cb);
     let accel_diag = if return_accel_diagnostics {
+        let sample_times = result.internal_times.as_ref().unwrap_or(&result.times);
+        let sample_states = result.internal_states_flat.as_ref().unwrap_or(&result.states_flat);
         Some(collect_accel_diagnostics(
             final_model.as_ref(),
-            &result.internal_times,
-            &result.internal_states_flat,
+            sample_times,
+            sample_states,
             result.dim,
             diag_max_points.max(1),
         ))

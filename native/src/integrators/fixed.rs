@@ -7,7 +7,7 @@ use crate::utils::{
     ensure_positive_finite_step, event_crossed, event_satisfied,
 };
 
-use super::{EventCallback, IntegrationResult, RhsCallback};
+use super::{EventFn, IntegrationResult, RhsCallback};
 
 fn rk_step<const S: usize>(
     rhs: &mut RhsCallback<'_>,
@@ -27,12 +27,10 @@ fn rk_step<const S: usize>(
     for i in 1..S {
         y_stage.copy_from_slice(y);
         for j in 0..i {
-            let a_ij = a[i][j];
-            if a_ij != 0.0 {
-                let k_off = j * dim;
-                for d in 0..dim {
-                    y_stage[d] += h * a_ij * k_flat[k_off + d];
-                }
+            let ha = h * a[i][j];
+            let k_off = j * dim;
+            for d in 0..dim {
+                y_stage[d] += ha * k_flat[k_off + d];
             }
         }
         rhs(t + c[i] * h, y_stage, &mut k_flat[i * dim..(i + 1) * dim])?;
@@ -40,12 +38,10 @@ fn rk_step<const S: usize>(
 
     y_out.copy_from_slice(y);
     for j in 0..S {
-        let b_j = b[j];
-        if b_j != 0.0 {
-            let k_off = j * dim;
-            for d in 0..dim {
-                y_out[d] += h * b_j * k_flat[k_off + d];
-            }
+        let hb = h * b[j];
+        let k_off = j * dim;
+        for d in 0..dim {
+            y_out[d] += hb * k_flat[k_off + d];
         }
     }
     Ok(())
@@ -93,7 +89,7 @@ fn hermite_eval_dense(
 }
 
 fn hermite_refine_in_step(
-    event_fn: &mut EventCallback<'_>,
+    event_fn: &mut EventFn<'_>,
     t0: f64,
     y0: &[f64],
     f0: &[f64],
@@ -107,12 +103,12 @@ fn hermite_refine_in_step(
 ) -> PyResult<f64> {
     let mut a = 0.0;
     let mut b = 1.0;
-    let mut g_left = event_fn(t0, y0)?;
+    let mut g_left = event_fn.eval(t0, y0)?;
 
     for _ in 0..128 {
         let mid = 0.5 * (a + b);
         hermite_eval_dense(y0, f0, y1, f1, mid, h, y_buf);
-        let g_mid = event_fn(t0 + mid * h, y_buf)?;
+        let g_mid = event_fn.eval(t0 + mid * h, y_buf)?;
         if g_mid.abs() <= gtol {
             return Ok(t0 + mid * h);
         }
@@ -134,7 +130,7 @@ pub fn integrate_fixed(
     y0: &[f64],
     t_vals: &[f64],
     order: u8,
-    mut event_fn: Option<&mut EventCallback<'_>>,
+    mut event_fn: Option<&mut EventFn<'_>>,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -172,7 +168,7 @@ pub fn integrate_fixed(
 
         let mut y_curr = y0.to_vec();
         let mut f_prev = f_buf.clone();
-        let mut g_prev = event_cb(t0, &y_curr)?;
+        let mut g_prev = event_cb.eval(t0, &y_curr)?;
 
         let mut event_hit = false;
         let mut event_time: Option<f64> = None;
@@ -185,8 +181,8 @@ pub fn integrate_fixed(
             if terminal {
                 return Ok(IntegrationResult {
                     dim,
-                    internal_times: times.clone(),
-                    internal_states_flat: states_flat.clone(),
+                    internal_times: None,
+                    internal_states_flat: None,
                     times,
                     states_flat,
                     derivatives_flat,
@@ -218,7 +214,7 @@ pub fn integrate_fixed(
             #[cfg(debug_assertions)]
             ensure_finite_vec(&f_buf, "Fixed RK produced a non-finite derivative")?;
 
-            let g_new = event_cb(t_n + h, &y_out)?;
+            let g_new = event_cb.eval(t_n + h, &y_out)?;
 
             if event_crossed(g_prev, g_new, direction) {
                 let t_hit = hermite_refine_in_step(
@@ -250,8 +246,8 @@ pub fn integrate_fixed(
                     derivatives_flat.extend_from_slice(&f_hit_buf);
                     return Ok(IntegrationResult {
                         dim,
-                        internal_times: times.clone(),
-                        internal_states_flat: states_flat.clone(),
+                        internal_times: None,
+                        internal_states_flat: None,
                         times,
                         states_flat,
                         derivatives_flat,
@@ -274,8 +270,8 @@ pub fn integrate_fixed(
 
         return Ok(IntegrationResult {
             dim,
-            internal_times: times.clone(),
-            internal_states_flat: states_flat.clone(),
+            internal_times: None,
+            internal_states_flat: None,
             times,
             states_flat,
             derivatives_flat,
@@ -312,8 +308,8 @@ pub fn integrate_fixed(
 
     Ok(IntegrationResult {
         dim,
-        internal_times: t_vals.to_vec(),
-        internal_states_flat: states_flat.clone(),
+        internal_times: None,
+        internal_states_flat: None,
         times: t_vals.to_vec(),
         states_flat,
         derivatives_flat,

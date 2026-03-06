@@ -9,9 +9,10 @@ use crate::utils::{
     pi_reject_factor, rms_norm,
 };
 
-use super::{EventCallback, IntegrationResult, RhsCallback};
+use super::{EventFn, IntegrationResult, RhsCallback};
 
-/// One RK45 trial step.  k_flat[0..dim] must already contain k[0].
+const P_COLS: usize = 4;
+
 fn rk45_step(
     rhs: &mut RhsCallback<'_>,
     t: f64,
@@ -28,12 +29,10 @@ fn rk45_step(
     for i in 1..s {
         y_stage.copy_from_slice(y);
         for j in 0..i {
-            let aij = rk45::A[i][j];
-            if aij != 0.0 {
-                let k_off = j * dim;
-                for d in 0..dim {
-                    y_stage[d] += h * aij * k_flat[k_off + d];
-                }
+            let ha = h * rk45::A[i][j];
+            let k_off = j * dim;
+            for d in 0..dim {
+                y_stage[d] += ha * k_flat[k_off + d];
             }
         }
         rhs(t + rk45::C[i] * h, y_stage, &mut k_flat[i * dim..(i + 1) * dim])?;
@@ -41,11 +40,10 @@ fn rk45_step(
 
     y_high.copy_from_slice(y);
     for (j, &bj) in rk45::B_HIGH.iter().enumerate().take(s) {
-        if bj != 0.0 {
-            let k_off = j * dim;
-            for d in 0..dim {
-                y_high[d] += h * bj * k_flat[k_off + d];
-            }
+        let hb = h * bj;
+        let k_off = j * dim;
+        for d in 0..dim {
+            y_high[d] += hb * k_flat[k_off + d];
         }
     }
 
@@ -55,67 +53,63 @@ fn rk45_step(
         err_vec[d] = 0.0;
     }
     for (j, &coeff) in rk45::E.iter().enumerate() {
-        if coeff != 0.0 {
-            let k_off = j * dim;
-            for d in 0..dim {
-                err_vec[d] += h * coeff * k_flat[k_off + d];
-            }
+        let hc = h * coeff;
+        let k_off = j * dim;
+        for d in 0..dim {
+            err_vec[d] += hc * k_flat[k_off + d];
         }
     }
     Ok(())
 }
 
-fn rk45_build_q_cache(k_segment: &[f64], dim: usize) -> Vec<Vec<f64>> {
-    let p_cols = rk45::P[0].len();
-    let mut q_cache = vec![vec![0.0; p_cols]; dim];
-
-    for c in 0..p_cols {
+/// Build the dense-output Q coefficients into a flat buffer of size `dim * P_COLS`.
+/// Layout: q_cache[d * P_COLS + c] for dimension d, column c.
+fn rk45_build_q_cache_flat(k_segment: &[f64], dim: usize, q_cache: &mut [f64]) {
+    for v in q_cache.iter_mut() {
+        *v = 0.0;
+    }
+    for c in 0..P_COLS {
         for (r, row) in rk45::P.iter().enumerate() {
             let coeff = row[c];
             if coeff != 0.0 {
                 let k_off = r * dim;
                 for d in 0..dim {
-                    q_cache[d][c] += coeff * k_segment[k_off + d];
+                    q_cache[d * P_COLS + c] += coeff * k_segment[k_off + d];
                 }
             }
         }
     }
-    q_cache
 }
 
-fn rk45_eval_dense(y_old: &[f64], q_cache: &[Vec<f64>], x: f64, hseg: f64, out: &mut [f64]) {
-    let p_len = rk45::P[0].len();
-    let mut p = [0.0_f64; 4];
+fn rk45_eval_dense_flat(y_old: &[f64], q_cache: &[f64], x: f64, hseg: f64, out: &mut [f64]) {
+    let mut p = [0.0_f64; P_COLS];
     let mut val = x;
-    for item in p.iter_mut().take(p_len) {
+    for item in p.iter_mut() {
         *item = val;
         val *= x;
     }
 
     for d in 0..y_old.len() {
+        let base = d * P_COLS;
         let mut acc = 0.0;
-        for (c, &pow) in p.iter().enumerate().take(p_len) {
-            acc += q_cache[d][c] * pow;
+        for c in 0..P_COLS {
+            acc += q_cache[base + c] * p[c];
         }
         out[d] = y_old[d] + hseg * acc;
     }
 }
 
-/// Analytic derivative of the dense output polynomial w.r.t. time.
-///
-/// The interpolant is y(x) = y_old + hseg * (q0*x + q1*x^2 + q2*x^3 + q3*x^4).
-/// With dx/dt = 1/hseg the time derivative simplifies to
-/// dy/dt = q0 + 2*q1*x + 3*q2*x^2 + 4*q3*x^3.
-fn rk45_eval_dense_deriv(q_cache: &[Vec<f64>], x: f64, out: &mut [f64]) {
-    for d in 0..out.len() {
-        out[d] = q_cache[d][0]
-            + x * (2.0 * q_cache[d][1]
-                + x * (3.0 * q_cache[d][2] + x * 4.0 * q_cache[d][3]));
+fn rk45_eval_dense_deriv_flat(q_cache: &[f64], x: f64, dim: usize, out: &mut [f64]) {
+    for d in 0..dim {
+        let base = d * P_COLS;
+        out[d] = q_cache[base]
+            + x * (2.0 * q_cache[base + 1]
+                + x * (3.0 * q_cache[base + 2] + x * 4.0 * q_cache[base + 3]));
     }
 }
 
 fn rk45_refine_in_step(
-    event_fn: &mut EventCallback<'_>,
+    event_fn: &mut EventFn<'_>,
     t0: f64,
     y0: &[f64],
     h: f64,
@@ -125,16 +119,17 @@ fn rk45_refine_in_step(
     xtol: f64,
     gtol: f64,
     y_buf: &mut [f64],
+    q_cache: &mut [f64],
 ) -> PyResult<f64> {
-    let q_cache = rk45_build_q_cache(k_flat, dim);
+    rk45_build_q_cache_flat(k_flat, dim, q_cache);
     let mut a = 0.0;
     let mut b = 1.0;
-    let mut g_left = event_fn(t0, y0)?;
+    let mut g_left = event_fn.eval(t0, y0)?;
 
     for _ in 0..128 {
         let mid = 0.5 * (a + b);
-        rk45_eval_dense(y0, &q_cache, mid, h, y_buf);
-        let g_mid = event_fn(t0 + mid * h, y_buf)?;
+        rk45_eval_dense_flat(y0, q_cache, mid, h, y_buf);
+        let g_mid = event_fn.eval(t0 + mid * h, y_buf)?;
         if g_mid.abs() <= gtol {
             return Ok(t0 + mid * h);
         }
@@ -147,7 +142,7 @@ fn rk45_refine_in_step(
     }
 
     let x_hit = b;
-    rk45_eval_dense(y0, &q_cache, x_hit, h, y_buf);
+    rk45_eval_dense_flat(y0, q_cache, x_hit, h, y_buf);
     Ok(t0 + x_hit * h)
 }
 
@@ -160,7 +155,7 @@ pub fn integrate_rk45(
     max_step: f64,
     min_step: f64,
     max_steps: usize,
-    mut event_fn: Option<&mut EventCallback<'_>>,
+    mut event_fn: Option<&mut EventFn<'_>>,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -190,7 +185,7 @@ pub fn integrate_rk45(
         states_flat.extend_from_slice(&y);
         derivatives_flat.extend_from_slice(&k_flat[..dim]);
 
-        let mut g_prev = event_cb(t, &y)?;
+        let mut g_prev = event_cb.eval(t, &y)?;
         let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
         let mut err_prev = -1.0;
         let mut accepted = 0usize;
@@ -206,8 +201,8 @@ pub fn integrate_rk45(
             if terminal {
                 return Ok(IntegrationResult {
                     dim,
-                    internal_times: ts.clone(),
-                    internal_states_flat: states_flat.clone(),
+                    internal_times: None,
+                    internal_states_flat: None,
                     times: ts,
                     states_flat,
                     derivatives_flat,
@@ -222,6 +217,7 @@ pub fn integrate_rk45(
 
         let mut y_hit_buf = vec![0.0; dim];
         let mut f_hit_buf = vec![0.0; dim];
+        let mut q_cache = vec![0.0; dim * P_COLS];
 
         while t < tf {
             if accepted + rejected >= max_steps {
@@ -258,7 +254,7 @@ pub fn integrate_rk45(
                     "RK45 step underflow: integrator made no forward progress",
                 )?;
 
-                let g_new = event_cb(t_new, &y_high_buf)?;
+                let g_new = event_cb.eval(t_new, &y_high_buf)?;
                 accepted += 1;
 
                 if event_crossed(g_prev, g_new, direction) {
@@ -273,6 +269,7 @@ pub fn integrate_rk45(
                         xtol,
                         gtol,
                         &mut y_hit_buf,
+                        &mut q_cache,
                     )?;
                     #[cfg(debug_assertions)]
                     ensure_finite_vec(
@@ -298,8 +295,8 @@ pub fn integrate_rk45(
                         derivatives_flat.extend_from_slice(&f_hit_buf);
                         return Ok(IntegrationResult {
                             dim,
-                            internal_times: ts.clone(),
-                            internal_states_flat: states_flat.clone(),
+                            internal_times: None,
+                            internal_states_flat: None,
                             times: ts,
                             states_flat,
                             derivatives_flat,
@@ -337,8 +334,8 @@ pub fn integrate_rk45(
 
         return Ok(IntegrationResult {
             dim,
-            internal_times: ts.clone(),
-            internal_states_flat: states_flat.clone(),
+            internal_times: None,
+            internal_states_flat: None,
             times: ts,
             states_flat,
             derivatives_flat,
@@ -350,19 +347,23 @@ pub fn integrate_rk45(
         });
     }
 
-    // ---- non-event path ----
+    // ---- non-event path (streaming dense output) ----
     let mut t = t0;
     let mut y = y0.to_vec();
 
     rhs(t, &y, &mut k_flat[..dim])?;
 
     let mut ts_internal = vec![t];
-    let mut ys_flat = Vec::with_capacity(dim * 64);
-    let mut dys_flat = Vec::with_capacity(dim * 64);
-    ys_flat.extend_from_slice(&y);
-    dys_flat.extend_from_slice(&k_flat[..dim]);
+    let mut ys_internal = Vec::with_capacity(dim * 64);
+    ys_internal.extend_from_slice(&y);
 
-    let mut k_store: Vec<f64> = Vec::with_capacity(7 * dim * 64);
+    let mut states_flat = vec![0.0; t_eval.len() * dim];
+    let mut derivatives_flat = vec![0.0; t_eval.len() * dim];
+    let mut q_cache = vec![0.0; dim * P_COLS];
+
+    states_flat[..dim].copy_from_slice(&y);
+    derivatives_flat[..dim].copy_from_slice(&k_flat[..dim]);
+    let mut eval_idx = 1usize;
 
     let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
     let mut err_prev = -1.0;
@@ -405,9 +406,38 @@ pub fn integrate_rk45(
             )?;
 
             ts_internal.push(t_new);
-            ys_flat.extend_from_slice(&y_high_buf);
-            dys_flat.extend_from_slice(&k_flat[6 * dim..7 * dim]);
-            k_store.extend_from_slice(&k_flat[..7 * dim]);
+            ys_internal.extend_from_slice(&y_high_buf);
+
+            if eval_idx < t_eval.len() && t_eval[eval_idx] <= t_new {
+                rk45_build_q_cache_flat(&k_flat[..7 * dim], dim, &mut q_cache);
+                while eval_idx < t_eval.len() && t_eval[eval_idx] <= t_new {
+                    let t_q = t_eval[eval_idx];
+                    let x = if h == 0.0 { 0.0 } else { (t_q - t) / h };
+                    let out_off = eval_idx * dim;
+                    rk45_eval_dense_flat(
+                        &y,
+                        &q_cache,
+                        x,
+                        h,
+                        &mut states_flat[out_off..out_off + dim],
+                    );
+                    ensure_finite_vec(
+                        &states_flat[out_off..out_off + dim],
+                        "RK45 dense output produced a non-finite state",
+                    )?;
+                    rk45_eval_dense_deriv_flat(
+                        &q_cache,
+                        x,
+                        dim,
+                        &mut derivatives_flat[out_off..out_off + dim],
+                    );
+                    ensure_finite_vec(
+                        &derivatives_flat[out_off..out_off + dim],
+                        "RK45 dense output produced a non-finite derivative",
+                    )?;
+                    eval_idx += 1;
+                }
+            }
 
             y.copy_from_slice(&y_high_buf);
             k_flat.copy_within(6 * dim..7 * dim, 0);
@@ -427,63 +457,13 @@ pub fn integrate_rk45(
         }
     }
 
-    // Dense output
-    let n_nodes = ts_internal.len();
-    let p_cols = rk45::P[0].len();
-    let mut states_flat = vec![0.0; t_eval.len() * dim];
-    let mut derivatives_flat = vec![0.0; t_eval.len() * dim];
-    let mut seg_idx = 0usize;
-    let mut last_j: Option<usize> = None;
-    let mut q_cache = vec![vec![0.0; p_cols]; dim];
-
-    for (idx, &t_q) in t_eval.iter().enumerate() {
-        while seg_idx + 1 < n_nodes && ts_internal[seg_idx + 1] <= t_q {
-            seg_idx += 1;
-        }
-        let j = seg_idx.min(n_nodes.saturating_sub(2));
-        let t_left = ts_internal[j];
-        let t_right = ts_internal[j + 1];
-        let hseg = t_right - t_left;
-        let x = if hseg == 0.0 {
-            0.0
-        } else {
-            (t_q - t_left) / hseg
-        };
-
-        if last_j != Some(j) {
-            let k_seg = &k_store[j * 7 * dim..(j + 1) * 7 * dim];
-            q_cache = rk45_build_q_cache(k_seg, dim);
-            last_j = Some(j);
-        }
-
-        let y_old = &ys_flat[j * dim..(j + 1) * dim];
-        let out_off = idx * dim;
-        rk45_eval_dense(
-            y_old,
-            &q_cache,
-            x,
-            hseg,
-            &mut states_flat[out_off..out_off + dim],
-        );
-        ensure_finite_vec(
-            &states_flat[out_off..out_off + dim],
-            "RK45 dense output produced a non-finite state",
-        )?;
-
-        rk45_eval_dense_deriv(&q_cache, x, &mut derivatives_flat[out_off..out_off + dim]);
-        ensure_finite_vec(
-            &derivatives_flat[out_off..out_off + dim],
-            "RK45 dense output produced a non-finite derivative",
-        )?;
-    }
-
     Ok(IntegrationResult {
         dim,
         times: t_eval.to_vec(),
         states_flat,
         derivatives_flat,
-        internal_times: ts_internal,
-        internal_states_flat: ys_flat,
+        internal_times: Some(ts_internal),
+        internal_states_flat: Some(ys_internal),
         accepted_steps: accepted,
         rejected_steps: rejected,
         event_hit: false,
