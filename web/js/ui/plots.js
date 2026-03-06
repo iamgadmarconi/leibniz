@@ -806,24 +806,50 @@ export function createPlotController(config) {
   function renderWorkflowPanel(payload) {
     if (!workflowPanelPlotEl) return;
     latestWorkflowPlot = payload || null;
-    const points = Array.isArray(payload?.points) ? payload.points : [];
-    const validPoints = points.filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
-    const x = validPoints.map((p) => p[0]);
-    const y = validPoints.map((p) => p[1]);
     const xLabel = String(payload?.xLabel || "x");
     const yLabel = String(payload?.yLabel || "y");
     const title = String(payload?.title || "Workflow plot");
-    const traces = x.length === y.length && x.length > 0
+    const payloadTraces = Array.isArray(payload?.traces) ? payload.traces : [];
+    const tracesFromPayload = payloadTraces
+      .map((trace, idx) => {
+        const points = Array.isArray(trace?.points) ? trace.points : [];
+        const validPoints = points.filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+        const x = validPoints.map((p) => p[0]);
+        const y = validPoints.map((p) => p[1]);
+        if (x.length === 0 || y.length === 0 || x.length !== y.length) return null;
+        const color = String(trace?.color || "#ff9f43");
+        const size = Number.isFinite(Number(trace?.size)) ? Number(trace.size) : 4;
+        const opacity = Number.isFinite(Number(trace?.opacity)) ? Number(trace.opacity) : 0.85;
+        const mode = typeof trace?.mode === "string" ? trace.mode : "markers";
+        const symbol = typeof trace?.symbol === "string" ? trace.symbol : "circle";
+        const name = String(trace?.name || `Trace ${idx + 1}`);
+        return {
+          x,
+          y,
+          mode,
+          name,
+          marker: { color, size, opacity, symbol },
+          line: { color, width: 1.2 },
+          hovertemplate: `${name}<br>${xLabel}: %{x}<br>${yLabel}: %{y}<extra></extra>`,
+        };
+      })
+      .filter(Boolean);
+    const points = Array.isArray(payload?.points) ? payload.points : [];
+    const validPoints = points.filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+    const fallbackX = validPoints.map((p) => p[0]);
+    const fallbackY = validPoints.map((p) => p[1]);
+    const fallbackTraces = fallbackX.length === fallbackY.length && fallbackX.length > 0
       ? [
           {
-            x,
-            y,
+            x: fallbackX,
+            y: fallbackY,
             mode: "markers",
             marker: { color: "#ff9f43", size: 4, opacity: 0.85 },
             hovertemplate: `${xLabel}: %{x}<br>${yLabel}: %{y}<extra></extra>`,
           },
         ]
       : [];
+    const traces = tracesFromPayload.length > 0 ? tracesFromPayload : fallbackTraces;
     const annotations = traces.length > 0
       ? []
       : [
@@ -859,12 +885,16 @@ export function createPlotController(config) {
           b: 38,
         },
         annotations,
-        showlegend: false,
+        showlegend: tracesFromPayload.length > 1,
       },
       plotConfig,
     );
     attachWorkflowPointClickListener();
     if (workflowPanelMetaEl) {
+      if (typeof payload?.metaHtml === "string" && payload.metaHtml.trim()) {
+        workflowPanelMetaEl.innerHTML = payload.metaHtml;
+        return;
+      }
       const rows = Array.isArray(payload?.coefficients) ? payload.coefficients : [];
       if (rows.length === 0) {
         workflowPanelMetaEl.innerHTML = '<div class="workflow-meta-empty">No coefficient table available.</div>';

@@ -288,6 +288,49 @@ export async function renderAppShell(root = document) {
                 </div>
                 <div class="workflow-artifact-row">
                   <div class="workflow-artifact-meta workflow-artifact-row-header">
+                    <div class="workflow-artifact-name">Heteroclinic Connections</div>
+                    <div id="workflowArtifactHeteroclinicState" class="workflow-artifact-state">Not computed</div>
+                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                  </div>
+                  <div class="workflow-artifact-actions">
+                    <button id="workflowArtifactHeteroclinicComputeBtn" type="button" class="subtle-btn">Compute</button>
+                    <button id="workflowArtifactHeteroclinicShowBtn" type="button" class="subtle-btn">Show map</button>
+                    <button id="workflowArtifactHeteroclinicHideBtn" type="button" class="subtle-btn">Hide map</button>
+                    <button id="workflowArtifactHeteroclinicRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                    <button id="workflowArtifactHeteroclinicClearBtn" type="button" class="subtle-btn">Clear</button>
+                  </div>
+                  <div class="workflow-subsection">
+                    <div class="workflow-artifact-name">Select manifold artifacts</div>
+                    <div class="workflow-param-grid">
+                      <div>
+                        <label>Source manifold artifact</label>
+                        <select id="workflowHeteroclinicSourceArtifact"></select>
+                      </div>
+                      <div>
+                        <label>Target manifold artifact</label>
+                        <select id="workflowHeteroclinicTargetArtifact"></select>
+                      </div>
+                    </div>
+                    <div class="workflow-shared-note">Uses existing Manifold artifacts from the library.</div>
+                  </div>
+                  <div class="workflow-subsection">
+                    <div class="workflow-artifact-name">Shared section + search</div>
+                    <div class="workflow-param-grid">
+                      <div><label>Section axis</label><select id="workflowHeteroclinicSectionAxis"><option value="x" selected>x</option><option value="y">y</option><option value="z">z</option></select></div>
+                      <div><label>Section offset</label><input id="workflowHeteroclinicSectionOffset" type="number" step="any" placeholder="auto (1-mu)" /></div>
+                      <div><label>Plane coord 1</label><select id="workflowHeteroclinicPlaneCoordX"><option value="x">x</option><option value="y" selected>y</option><option value="z">z</option></select></div>
+                      <div><label>Plane coord 2</label><select id="workflowHeteroclinicPlaneCoordY"><option value="x">x</option><option value="y">y</option><option value="z" selected>z</option></select></div>
+                      <div><label>Crossing direction</label><select id="workflowHeteroclinicDirection"><option value="both" selected>Both</option><option value="1">+1</option><option value="-1">-1</option></select></div>
+                      <div><label>Delta-v tol</label><input id="workflowHeteroclinicDeltaVTol" type="number" step="any" value="1.0" /></div>
+                      <div><label>Ballistic tol</label><input id="workflowHeteroclinicBallisticTol" type="number" step="any" value="1e-8" /></div>
+                      <div><label>eps2d</label><input id="workflowHeteroclinicEps2d" type="number" step="any" value="0.001" /></div>
+                      <div><label>Workers</label><input id="workflowHeteroclinicWorkers" type="number" step="1" min="1" value="1" /></div>
+                    </div>
+                  </div>
+                  <div id="workflowArtifactHeteroclinicStatus" class="mini-status"></div>
+                </div>
+                <div class="workflow-artifact-row">
+                  <div class="workflow-artifact-meta workflow-artifact-row-header">
                     <div class="workflow-artifact-name">Libration Points</div>
                     <div id="workflowArtifactLibrationState" class="workflow-artifact-state">Hidden</div>
                     <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>

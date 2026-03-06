@@ -122,3 +122,7 @@ export function fetchCr3bpCenterManifoldMap(body) {
 export function fetchCr3bpCenterManifoldMapLiftPoint(body) {
   return postJson("/cr3bp/center-manifold-map/lift-point", body);
 }
+
+export function fetchCr3bpHeteroclinicConnections(body) {
+  return postJson("/cr3bp/heteroclinic-connections", body);
+}

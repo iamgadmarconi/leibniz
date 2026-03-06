@@ -31,6 +31,7 @@ import {
   fetchCr3bpCenterManifold,
   fetchCr3bpCenterManifoldMap,
   fetchCr3bpCenterManifoldMapLiftPoint,
+  fetchCr3bpHeteroclinicConnections,
   fetchModels,
   runSimulation,
 } from "../../js/data/api-client.js";
@@ -236,6 +237,24 @@ export async function initApp() {
   const workflowArtifactPoincareRefreshBtn = document.getElementById("workflowArtifactPoincareRefreshBtn");
   const workflowArtifactPoincareClearBtn = document.getElementById("workflowArtifactPoincareClearBtn");
   const workflowArtifactPoincareStatusEl = document.getElementById("workflowArtifactPoincareStatus");
+  const workflowArtifactHeteroclinicStateEl = document.getElementById("workflowArtifactHeteroclinicState");
+  const workflowArtifactHeteroclinicComputeBtn = document.getElementById("workflowArtifactHeteroclinicComputeBtn");
+  const workflowArtifactHeteroclinicShowBtn = document.getElementById("workflowArtifactHeteroclinicShowBtn");
+  const workflowArtifactHeteroclinicHideBtn = document.getElementById("workflowArtifactHeteroclinicHideBtn");
+  const workflowArtifactHeteroclinicRefreshBtn = document.getElementById("workflowArtifactHeteroclinicRefreshBtn");
+  const workflowArtifactHeteroclinicClearBtn = document.getElementById("workflowArtifactHeteroclinicClearBtn");
+  const workflowArtifactHeteroclinicStatusEl = document.getElementById("workflowArtifactHeteroclinicStatus");
+  const workflowHeteroclinicSourceArtifactEl = document.getElementById("workflowHeteroclinicSourceArtifact");
+  const workflowHeteroclinicTargetArtifactEl = document.getElementById("workflowHeteroclinicTargetArtifact");
+  const workflowHeteroclinicSectionAxisEl = document.getElementById("workflowHeteroclinicSectionAxis");
+  const workflowHeteroclinicSectionOffsetEl = document.getElementById("workflowHeteroclinicSectionOffset");
+  const workflowHeteroclinicPlaneCoordXEl = document.getElementById("workflowHeteroclinicPlaneCoordX");
+  const workflowHeteroclinicPlaneCoordYEl = document.getElementById("workflowHeteroclinicPlaneCoordY");
+  const workflowHeteroclinicDirectionEl = document.getElementById("workflowHeteroclinicDirection");
+  const workflowHeteroclinicDeltaVTolEl = document.getElementById("workflowHeteroclinicDeltaVTol");
+  const workflowHeteroclinicBallisticTolEl = document.getElementById("workflowHeteroclinicBallisticTol");
+  const workflowHeteroclinicEps2dEl = document.getElementById("workflowHeteroclinicEps2d");
+  const workflowHeteroclinicWorkersEl = document.getElementById("workflowHeteroclinicWorkers");
   const workflowFamilyTargetParameterEl = document.getElementById("workflowFamilyTargetParameter");
   const workflowFamilyStepSizeEl = document.getElementById("workflowFamilyStepSize");
   const workflowFamilyMaxMembersEl = document.getElementById("workflowFamilyMaxMembers");
@@ -300,6 +319,8 @@ export async function initApp() {
   let centerData = null;
   let poincareData = null;
   let poincareVisible = false;
+  let heteroclinicData = null;
+  let heteroclinicVisible = false;
   let latestIcPeriodNd = null;
   let icGenerating = false;
   let librationLoading = false;
@@ -308,7 +329,9 @@ export async function initApp() {
   let manifoldComputing = false;
   let centerComputing = false;
   let poincareComputing = false;
+  let heteroclinicComputing = false;
   let poincareLiftInProgress = false;
+  let workflowPanelMode = null;
   let artifactDrawerOpen = false;
   let visiblePoincareArtifactId = null;
   const ARTIFACT_LIBRARY_STORAGE_KEY = "leibniz:workflow-artifacts:v1";
@@ -477,6 +500,65 @@ export async function initApp() {
     return map[type] || 99;
   }
 
+  function manifoldArtifactOptions() {
+    return artifactLibrary
+      .filter((item) => item.type === "manifold")
+      .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+  }
+
+  function syncHeteroclinicArtifactSelectors() {
+    if (!workflowHeteroclinicSourceArtifactEl || !workflowHeteroclinicTargetArtifactEl) return;
+    const options = manifoldArtifactOptions();
+    const prevSource = workflowHeteroclinicSourceArtifactEl.value;
+    const prevTarget = workflowHeteroclinicTargetArtifactEl.value;
+
+    const fill = (selectEl, fallbackLabel) => {
+      selectEl.innerHTML = "";
+      if (options.length === 0) {
+        const option = document.createElement("option");
+        option.value = "";
+        option.textContent = fallbackLabel;
+        selectEl.appendChild(option);
+        selectEl.disabled = true;
+        return;
+      }
+      for (const item of options) {
+        const option = document.createElement("option");
+        option.value = item.id;
+        option.textContent = `${item.label} (${item.summary || "manifold"})`;
+        selectEl.appendChild(option);
+      }
+      selectEl.disabled = false;
+    };
+    fill(workflowHeteroclinicSourceArtifactEl, "No manifold artifacts available");
+    fill(workflowHeteroclinicTargetArtifactEl, "No manifold artifacts available");
+    if (options.length === 0) return;
+
+    workflowHeteroclinicSourceArtifactEl.value = options.some((item) => item.id === prevSource)
+      ? prevSource
+      : options[0].id;
+    const preferredTarget = options.some((item) => item.id === prevTarget) ? prevTarget : (options[1]?.id || options[0].id);
+    workflowHeteroclinicTargetArtifactEl.value = preferredTarget;
+    if (workflowHeteroclinicTargetArtifactEl.value === workflowHeteroclinicSourceArtifactEl.value && options.length > 1) {
+      const alt = options.find((item) => item.id !== workflowHeteroclinicSourceArtifactEl.value);
+      workflowHeteroclinicTargetArtifactEl.value = alt ? alt.id : workflowHeteroclinicTargetArtifactEl.value;
+    }
+  }
+
+  function ensureDistinctHeteroclinicArtifacts(changed = "source") {
+    if (!workflowHeteroclinicSourceArtifactEl || !workflowHeteroclinicTargetArtifactEl) return;
+    if (workflowHeteroclinicSourceArtifactEl.value !== workflowHeteroclinicTargetArtifactEl.value) return;
+    const options = manifoldArtifactOptions();
+    if (options.length < 2) return;
+    if (changed === "source") {
+      const altTarget = options.find((item) => item.id !== workflowHeteroclinicSourceArtifactEl.value);
+      if (altTarget) workflowHeteroclinicTargetArtifactEl.value = altTarget.id;
+      return;
+    }
+    const altSource = options.find((item) => item.id !== workflowHeteroclinicTargetArtifactEl.value);
+    if (altSource) workflowHeteroclinicSourceArtifactEl.value = altSource.id;
+  }
+
   function refreshOverlayFlagsFromLibrary() {
     orbitVisible = artifactLibrary.some((a) => a.type === "orbit" && a.visible);
     orbitFamilyVisible = artifactLibrary.some((a) => a.type === "orbit_family" && a.visible);
@@ -637,7 +719,10 @@ export async function initApp() {
   }
 
   function renderArtifactLibrary() {
-    if (!artifactLibraryListEl) return;
+    if (!artifactLibraryListEl) {
+      syncHeteroclinicArtifactSelectors();
+      return;
+    }
     const sorted = [...artifactLibrary].sort((a, b) => {
       const typeDelta = typeSortOrder(a.type) - typeSortOrder(b.type);
       if (typeDelta !== 0) return typeDelta;
@@ -649,6 +734,7 @@ export async function initApp() {
       empty.className = "workflow-empty";
       empty.textContent = "No artifacts yet. Generate from Workflow to populate this list.";
       artifactLibraryListEl.appendChild(empty);
+      syncHeteroclinicArtifactSelectors();
       return;
     }
     for (const item of sorted) {
@@ -669,6 +755,7 @@ export async function initApp() {
       `;
       artifactLibraryListEl.appendChild(row);
     }
+    syncHeteroclinicArtifactSelectors();
   }
 
   function setLibrationStatus(text, isError = false) {
@@ -751,17 +838,21 @@ export async function initApp() {
       coefficients: poincareData.coefficients || [],
     });
     plotController.activateWorkflowTab();
+    workflowPanelMode = "poincare";
     poincareVisible = true;
     updateArtifactStates();
   }
 
   function hidePoincareMapPanel() {
-    plotController.renderWorkflowPanel({
-      title: "Workflow plot",
-      xLabel: "x",
-      yLabel: "y",
-      points: [],
-    });
+    if (workflowPanelMode === "poincare") {
+      plotController.renderWorkflowPanel({
+        title: "Workflow plot",
+        xLabel: "x",
+        yLabel: "y",
+        points: [],
+      });
+      workflowPanelMode = null;
+    }
     poincareVisible = false;
     updateArtifactStates();
   }
@@ -770,6 +861,63 @@ export async function initApp() {
     poincareData = null;
     hidePoincareMapPanel();
     setMiniStatus(workflowArtifactPoincareStatusEl, "");
+  }
+
+  function showHeteroclinicMapPanel(data = heteroclinicData) {
+    if (!data) return;
+    const sourcePoints = Array.isArray(data.points_src) ? data.points_src : [];
+    const targetPoints = Array.isArray(data.points_tgt) ? data.points_tgt : [];
+    const connectionPoints = Array.isArray(data.connections)
+      ? data.connections.map((item) => item?.point2d).filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+      : [];
+    const labels = Array.isArray(data.labels) ? data.labels : [];
+    const xLabel = String(labels[0] || data?.plane_coords?.[0] || "x");
+    const yLabel = String(labels[1] || data?.plane_coords?.[1] || "y");
+    const bestDeltaV = Number(data?.best_delta_v);
+    const summaryHtml = `
+      <div class="workflow-meta-title">Heteroclinic search</div>
+      <div class="workflow-meta-empty">
+        Candidates: ${Number(data?.connection_count || 0)}<br />
+        Ballistic: ${Number(data?.ballistic_count || 0)}<br />
+        Impulsive: ${Number(data?.impulsive_count || 0)}<br />
+        Best &Delta;v: ${Number.isFinite(bestDeltaV) ? bestDeltaV.toExponential(3) : "n/a"}
+      </div>
+    `;
+    plotController.renderWorkflowPanel({
+      title: "Heteroclinic Intersection Map",
+      xLabel,
+      yLabel,
+      traces: [
+        { name: "Source manifold section", points: sourcePoints, color: "#58d5ff", size: 3, opacity: 0.35 },
+        { name: "Target manifold section", points: targetPoints, color: "#b083ff", size: 3, opacity: 0.35 },
+        { name: "Connections", points: connectionPoints, color: "#ff9f43", size: 5, opacity: 0.95 },
+      ],
+      metaHtml: summaryHtml,
+    });
+    plotController.activateWorkflowTab();
+    workflowPanelMode = "heteroclinic";
+    heteroclinicVisible = true;
+    updateArtifactStates();
+  }
+
+  function hideHeteroclinicMapPanel() {
+    if (workflowPanelMode === "heteroclinic") {
+      plotController.renderWorkflowPanel({
+        title: "Workflow plot",
+        xLabel: "x",
+        yLabel: "y",
+        points: [],
+      });
+      workflowPanelMode = null;
+    }
+    heteroclinicVisible = false;
+    updateArtifactStates();
+  }
+
+  function clearHeteroclinicData() {
+    heteroclinicData = null;
+    hideHeteroclinicMapPanel();
+    setMiniStatus(workflowArtifactHeteroclinicStatusEl, "");
   }
 
   async function showLibrationOverlay({ systemOverride = null, artifactId = null, forceRefresh = false } = {}) {
@@ -941,6 +1089,31 @@ export async function initApp() {
     setVisible(workflowOrbitPsiFieldEl, isLissajous);
   }
 
+  function syncHeteroclinicPlaneCoordOptions() {
+    if (!workflowHeteroclinicSectionAxisEl || !workflowHeteroclinicPlaneCoordXEl || !workflowHeteroclinicPlaneCoordYEl) return;
+    const axis = String(workflowHeteroclinicSectionAxisEl.value || "x").toLowerCase();
+    const candidates = ["x", "y", "z"].filter((item) => item !== axis);
+    const prevX = workflowHeteroclinicPlaneCoordXEl.value;
+    const prevY = workflowHeteroclinicPlaneCoordYEl.value;
+    workflowHeteroclinicPlaneCoordXEl.innerHTML = "";
+    workflowHeteroclinicPlaneCoordYEl.innerHTML = "";
+    for (const item of candidates) {
+      const optionX = document.createElement("option");
+      optionX.value = item;
+      optionX.textContent = item;
+      workflowHeteroclinicPlaneCoordXEl.appendChild(optionX);
+      const optionY = document.createElement("option");
+      optionY.value = item;
+      optionY.textContent = item;
+      workflowHeteroclinicPlaneCoordYEl.appendChild(optionY);
+    }
+    workflowHeteroclinicPlaneCoordXEl.value = candidates.includes(prevX) ? prevX : candidates[0];
+    workflowHeteroclinicPlaneCoordYEl.value = candidates.includes(prevY) ? prevY : (candidates[1] || candidates[0]);
+    if (workflowHeteroclinicPlaneCoordXEl.value === workflowHeteroclinicPlaneCoordYEl.value && candidates.length > 1) {
+      workflowHeteroclinicPlaneCoordYEl.value = candidates.find((item) => item !== workflowHeteroclinicPlaneCoordXEl.value) || candidates[0];
+    }
+  }
+
   function buildOrbitSeedRequest() {
     const family = String(workflowOrbitFamilyEl?.value || "halo");
     const librationPoint = Number(workflowOrbitLibrationPointEl?.value || "1");
@@ -964,6 +1137,77 @@ export async function initApp() {
       if (Number.isFinite(psi)) req.psi = psi;
     }
     return req;
+  }
+
+  function buildHeteroclinicRequest() {
+    const sourceId = String(workflowHeteroclinicSourceArtifactEl?.value || "");
+    const targetId = String(workflowHeteroclinicTargetArtifactEl?.value || "");
+    if (!sourceId || !targetId) {
+      throw new Error("Select source and target manifold artifacts first.");
+    }
+    if (sourceId === targetId) {
+      throw new Error("Select two distinct manifold artifacts (source and target).");
+    }
+    const source = artifactLibrary.find((item) => item.id === sourceId && item.type === "manifold");
+    const target = artifactLibrary.find((item) => item.id === targetId && item.type === "manifold");
+    if (!source || !target) {
+      throw new Error("Selected manifold artifacts are no longer available. Recreate them and retry.");
+    }
+    const sourceParams = source.params && typeof source.params === "object" ? source.params : {};
+    const targetParams = target.params && typeof target.params === "object" ? target.params : {};
+    const sourceSystem = String(sourceParams.system || centralBodyEl.value);
+    const targetSystem = String(targetParams.system || centralBodyEl.value);
+    if (sourceSystem !== targetSystem) {
+      throw new Error("Source and target manifolds must belong to the same CR3BP system.");
+    }
+    const directionRaw = String(workflowHeteroclinicDirectionEl?.value || "both").trim();
+    const direction = directionRaw === "1" ? 1 : (directionRaw === "-1" ? -1 : null);
+    const sectionOffsetValue = Number(workflowHeteroclinicSectionOffsetEl?.value);
+    const workersValue = parseInteger(workflowHeteroclinicWorkersEl?.value, null);
+    const buildSeed = (params) => ({
+      family: String(params.family || "halo").toLowerCase(),
+      libration_point: Number(params.libration_point || 1),
+      amplitude_x: Number.isFinite(Number(params.amplitude_x)) ? Number(params.amplitude_x) : null,
+      amplitude_z: Number.isFinite(Number(params.amplitude_z)) ? Number(params.amplitude_z) : null,
+      zenith: String(params.zenith || "northern").toLowerCase(),
+    });
+    const buildManifold = (params) => ({
+      stable: Boolean(params.stable),
+      direction: String(params.direction || "positive"),
+      step: parsePositiveNumber(params.step, 0.02),
+      integration_fraction: parsePositiveNumber(params.integration_fraction, 0.75),
+      eigenvector_index: parseInteger(params.eigenvector_index, 1),
+      displacement: parsePositiveNumber(params.displacement, 1e-6),
+      dt: parsePositiveNumber(params.dt, 1e-3),
+      method: String(params.method || "adaptive"),
+      order: parseInteger(params.order, 8),
+      propagation_steps: parseInteger(params.propagation_steps, 1000),
+    });
+    return {
+      session_id: workflowSessionId,
+      system: sourceSystem,
+      source_seed: buildSeed(sourceParams),
+      target_seed: buildSeed(targetParams),
+      source_manifold: buildManifold(sourceParams),
+      target_manifold: buildManifold(targetParams),
+      section: {
+        section_axis: String(workflowHeteroclinicSectionAxisEl?.value || "x"),
+        section_offset: Number.isFinite(sectionOffsetValue) ? sectionOffsetValue : null,
+        plane_coords: [
+          String(workflowHeteroclinicPlaneCoordXEl?.value || "y"),
+          String(workflowHeteroclinicPlaneCoordYEl?.value || "z"),
+        ],
+        direction,
+      },
+      search: {
+        delta_v_tol: parsePositiveNumber(workflowHeteroclinicDeltaVTolEl?.value, 1.0),
+        ballistic_tol: parsePositiveNumber(workflowHeteroclinicBallisticTolEl?.value, 1e-8),
+        eps2d: parsePositiveNumber(workflowHeteroclinicEps2dEl?.value, 1e-3),
+        n_workers: workersValue,
+      },
+      source_artifact_id: sourceId,
+      target_artifact_id: targetId,
+    };
   }
 
   function buildCr3bpSeedRequest() {
@@ -1221,6 +1465,7 @@ export async function initApp() {
         coefficients: data?.coefficients || [],
       });
       plotController.activateWorkflowTab();
+      workflowPanelMode = "center";
       registerArtifact({
         id: artifactId,
         type: "center_manifold",
@@ -1288,6 +1533,31 @@ export async function initApp() {
     }
   }
 
+  async function computeHeteroclinicWorkflow({ requestOverride = null } = {}) {
+    heteroclinicComputing = true;
+    updateArtifactStates();
+    try {
+      setMiniStatus(workflowArtifactHeteroclinicStatusEl, "Computing heteroclinic connections...");
+      appendWorkflowLog("Heteroclinic: compute requested");
+      const requestPayload = {
+        ...buildHeteroclinicRequest(),
+        ...(requestOverride && typeof requestOverride === "object" ? requestOverride : {}),
+      };
+      const data = await fetchCr3bpHeteroclinicConnections(requestPayload);
+      heteroclinicData = data;
+      appendWorkflowLogs(data?.logs);
+      showHeteroclinicMapPanel(data);
+      const bestDeltaV = Number(data?.best_delta_v);
+      setMiniStatus(
+        workflowArtifactHeteroclinicStatusEl,
+        `Found ${Number(data?.connection_count || 0)} connections (best delta-v ${Number.isFinite(bestDeltaV) ? bestDeltaV.toExponential(3) : "n/a"}).`,
+      );
+    } finally {
+      heteroclinicComputing = false;
+      updateArtifactStates();
+    }
+  }
+
   async function runIcGeneration() {
     icGenerating = true;
     updateArtifactStates();
@@ -1319,7 +1589,7 @@ export async function initApp() {
   }
 
   async function onWorkflowMapPointClick(point) {
-    if (!poincareData || poincareLiftInProgress) return;
+    if (!poincareData || poincareLiftInProgress || workflowPanelMode !== "poincare") return;
     const x = Number(point?.x);
     const y = Number(point?.y);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
@@ -1463,6 +1733,40 @@ export async function initApp() {
     if (workflowArtifactPoincareClearBtn) {
       workflowArtifactPoincareClearBtn.disabled = poincareComputing || poincareLiftInProgress || !hasPoincare;
     }
+    const hasHeteroclinic =
+      (Array.isArray(heteroclinicData?.points_src) && heteroclinicData.points_src.length > 0) ||
+      (Array.isArray(heteroclinicData?.points_tgt) && heteroclinicData.points_tgt.length > 0) ||
+      (Array.isArray(heteroclinicData?.connections) && heteroclinicData.connections.length > 0);
+    const manifoldCount = manifoldArtifactOptions().length;
+    const canComputeHeteroclinic = manifoldCount >= 2;
+    setArtifactState(
+      workflowArtifactHeteroclinicStateEl,
+      heteroclinicComputing
+        ? "Computing..."
+        : (hasHeteroclinic ? (heteroclinicVisible ? "Visible" : "Computed") : "Not computed"),
+      heteroclinicComputing || hasHeteroclinic,
+    );
+    if (workflowArtifactHeteroclinicComputeBtn) {
+      workflowArtifactHeteroclinicComputeBtn.disabled = heteroclinicComputing || !canComputeHeteroclinic;
+    }
+    if (workflowArtifactHeteroclinicShowBtn) {
+      workflowArtifactHeteroclinicShowBtn.disabled = heteroclinicComputing || !hasHeteroclinic || heteroclinicVisible;
+    }
+    if (workflowArtifactHeteroclinicHideBtn) {
+      workflowArtifactHeteroclinicHideBtn.disabled = heteroclinicComputing || !heteroclinicVisible;
+    }
+    if (workflowArtifactHeteroclinicRefreshBtn) {
+      workflowArtifactHeteroclinicRefreshBtn.disabled = heteroclinicComputing || !hasHeteroclinic;
+    }
+    if (workflowArtifactHeteroclinicClearBtn) {
+      workflowArtifactHeteroclinicClearBtn.disabled = heteroclinicComputing || !hasHeteroclinic;
+    }
+    const heteroStatusText = String(workflowArtifactHeteroclinicStatusEl?.textContent || "");
+    if (!heteroclinicComputing && !hasHeteroclinic && !canComputeHeteroclinic) {
+      setMiniStatus(workflowArtifactHeteroclinicStatusEl, "Create at least two manifold artifacts first.");
+    } else if (!heteroclinicComputing && canComputeHeteroclinic && heteroStatusText.startsWith("Create at least two manifold artifacts")) {
+      setMiniStatus(workflowArtifactHeteroclinicStatusEl, "");
+    }
   }
 
   function syncCr3bpFrameVisibility() {
@@ -1483,6 +1787,7 @@ export async function initApp() {
       clearOrbitFamilyOverlay();
       clearManifoldOverlay();
       hidePoincareMapPanel();
+      hideHeteroclinicMapPanel();
     }
   }
 
@@ -1505,6 +1810,7 @@ export async function initApp() {
     if (workflowEmptyStateEl) workflowEmptyStateEl.hidden = isCr3bpWorkflow;
     if (!isCr3bpWorkflow) {
       setLibrationStatus("");
+      hideHeteroclinicMapPanel();
     }
     updateArtifactStates();
   }
@@ -1741,6 +2047,7 @@ export async function initApp() {
       clearLibrationPoints();
       visiblePoincareArtifactId = null;
       hidePoincareMapPanel();
+      clearHeteroclinicData();
       refreshOverlayFlagsFromLibrary();
       updateArtifactStates();
     });
@@ -1932,6 +2239,39 @@ export async function initApp() {
   if (workflowArtifactPoincareClearBtn) {
     workflowArtifactPoincareClearBtn.addEventListener("click", () => clearPoincareMapData());
   }
+  if (workflowArtifactHeteroclinicComputeBtn) {
+    workflowArtifactHeteroclinicComputeBtn.addEventListener("click", () => {
+      void computeHeteroclinicWorkflow().catch((error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        appendWorkflowLog(`Heteroclinic error: ${msg}`);
+        setMiniStatus(workflowArtifactHeteroclinicStatusEl, msg, true);
+      });
+    });
+  }
+  if (workflowArtifactHeteroclinicShowBtn) {
+    workflowArtifactHeteroclinicShowBtn.addEventListener("click", () => showHeteroclinicMapPanel());
+  }
+  if (workflowArtifactHeteroclinicHideBtn) {
+    workflowArtifactHeteroclinicHideBtn.addEventListener("click", () => hideHeteroclinicMapPanel());
+  }
+  if (workflowArtifactHeteroclinicRefreshBtn) {
+    workflowArtifactHeteroclinicRefreshBtn.addEventListener("click", () => {
+      void computeHeteroclinicWorkflow().catch((error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        appendWorkflowLog(`Heteroclinic error: ${msg}`);
+        setMiniStatus(workflowArtifactHeteroclinicStatusEl, msg, true);
+      });
+    });
+  }
+  if (workflowArtifactHeteroclinicClearBtn) {
+    workflowArtifactHeteroclinicClearBtn.addEventListener("click", () => clearHeteroclinicData());
+  }
+  if (workflowHeteroclinicSourceArtifactEl) {
+    workflowHeteroclinicSourceArtifactEl.addEventListener("change", () => ensureDistinctHeteroclinicArtifacts("source"));
+  }
+  if (workflowHeteroclinicTargetArtifactEl) {
+    workflowHeteroclinicTargetArtifactEl.addEventListener("change", () => ensureDistinctHeteroclinicArtifacts("target"));
+  }
   if (workflowLogClearBtn) {
     workflowLogClearBtn.addEventListener("click", () => {
       if (workflowLogStreamEl) workflowLogStreamEl.innerHTML = "";
@@ -1949,6 +2289,13 @@ export async function initApp() {
     const syncAxes = () => setPoincareAxisOptions(inferValidAxes(workflowCenterSectionCoordEl.value));
     workflowCenterSectionCoordEl.addEventListener("change", syncAxes);
     syncAxes();
+  }
+  if (workflowHeteroclinicSectionAxisEl || workflowHeteroclinicPlaneCoordXEl || workflowHeteroclinicPlaneCoordYEl) {
+    const syncSectionPlane = () => syncHeteroclinicPlaneCoordOptions();
+    workflowHeteroclinicSectionAxisEl?.addEventListener("change", syncSectionPlane);
+    workflowHeteroclinicPlaneCoordXEl?.addEventListener("change", syncSectionPlane);
+    workflowHeteroclinicPlaneCoordYEl?.addEventListener("change", syncSectionPlane);
+    syncSectionPlane();
   }
   if (workflowOrbitFamilyEl) {
     workflowOrbitFamilyEl.addEventListener("change", () => {
