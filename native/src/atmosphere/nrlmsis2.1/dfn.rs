@@ -1,7 +1,7 @@
 use crate::atmosphere::nrlmsis2_1::constants::{
-    C1NO, C1NO_ADJ, C1O1, C1O1_ADJ, CMAG, CUT, G0_DIV_KB, H_OA, MAXNBF, MBAR, MBF, NDO1, NDNO,
-    NL, NMAG, NODES_NO, NODES_O1, NODES_TN, NSPEC, NSPLNO, NSPLO1, NUT, SPECMASS,
-    TANH1, ZETA_A, ZETA_B, ZETA_F, ZETA_REF_NO, ZETA_REF_O1, ZETA_REF_OA, lnvmr,
+    lnvmr, C1NO, C1NO_ADJ, C1O1, C1O1_ADJ, CMAG, CUT, G0_DIV_KB, H_OA, MAXNBF, MBAR, MBF, NDNO,
+    NDO1, NL, NMAG, NODES_NO, NODES_O1, NODES_TN, NSPEC, NSPLNO, NSPLO1, NUT, SPECMASS, TANH1,
+    ZETA_A, ZETA_B, ZETA_F, ZETA_REF_NO, ZETA_REF_O1, ZETA_REF_OA,
 };
 use crate::atmosphere::nrlmsis2_1::gfn::{geomag, sfluxmod, utdep};
 use crate::atmosphere::nrlmsis2_1::state::MsisState;
@@ -347,14 +347,21 @@ pub fn dfnparm(
     for i in 0..5 {
         let delz = dpro.zeta_mi[i] - ZETA_B;
         if dpro.zeta_mi[i] < ZETA_B {
-            let (si, iz) = bspline(dpro.zeta_mi[i], &NODES_TN, crate::atmosphere::nrlmsis2_1::constants::ND + 2, 6, &state.eta_tn);
+            let (si, iz) = bspline(
+                dpro.zeta_mi[i],
+                &NODES_TN,
+                crate::atmosphere::nrlmsis2_1::constants::ND + 2,
+                6,
+                &state.eta_tn,
+            );
             let mut dotv = 0.0;
             for l in -5..=0 {
                 dotv += tpro.gamma[(iz + l) as usize] * s_get(&si, l, 6);
             }
             dpro.w_mi[i] = dotv + tpro.c_vs * delz + tpro.c_ws;
         } else {
-            dpro.w_mi[i] = (0.5 * delz * delz + dilog(tpro.b * (-(tpro.sigma) * delz).exp()) / tpro.sigmasq)
+            dpro.w_mi[i] = (0.5 * delz * delz
+                + dilog(tpro.b * (-(tpro.sigma) * delz).exp()) / tpro.sigmasq)
                 / tpro.tex
                 + tpro.c_vb * delz
                 + tpro.c_wb;
@@ -412,8 +419,7 @@ pub fn dfnparm(
         let rterm0 = ((dpro.zref - dpro.zeta_r) / (state.hrfact_o1_ref * dpro.hr)).tanh();
         let rterm = dpro.r * (1.0 + rterm0);
         let bc0 = dpro.lndref - cterm + rterm - dpro.cf[7] * C1O1_ADJ[0];
-        let bc1 = -mzref * G0_DIV_KB / tpro.tzeta_a
-            - tpro.dln_tdz_a
+        let bc1 = -mzref * G0_DIV_KB / tpro.tzeta_a - tpro.dln_tdz_a
             + cterm / dpro.hc
             + rterm * (1.0 - rterm0) / dpro.hr * state.dhrfact_o1_ref
             - dpro.cf[7] * C1O1_ADJ[1];
@@ -426,8 +432,7 @@ pub fn dfnparm(
         let rterm0 = ((dpro.zref - dpro.zeta_r) / (state.hrfact_no_ref * dpro.hr)).tanh();
         let rterm = dpro.r * (1.0 + rterm0);
         let bc0 = dpro.lndref - cterm + rterm - dpro.cf[7] * C1NO_ADJ[0];
-        let bc1 = -mzref * G0_DIV_KB / tpro.tb0
-            - tpro.tgb0 / tpro.tb0
+        let bc1 = -mzref * G0_DIV_KB / tpro.tb0 - tpro.tgb0 / tpro.tb0
             + cterm / dpro.hc
             + rterm * (1.0 - rterm0) / dpro.hr * state.dhrfact_no_ref
             - dpro.cf[7] * C1NO_ADJ[1];
@@ -454,7 +459,8 @@ pub fn dfnx(
     }
 
     if dpro.ispec == 9 {
-        let ln = dpro.lndref - (z - dpro.zref) / H_OA - dpro.c * (-(z - dpro.zeta_c) / dpro.hc).exp();
+        let ln =
+            dpro.lndref - (z - dpro.zref) / H_OA - dpro.c * (-(z - dpro.zeta_c) / dpro.hc).exp();
         return Ok(ln.exp());
     }
 

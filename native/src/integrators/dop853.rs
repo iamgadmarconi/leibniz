@@ -1,7 +1,6 @@
-use pyo3::PyResult;
 use pyo3::exceptions::PyRuntimeError;
+use pyo3::PyResult;
 
-use crate::coefficients::dop853 as dop853_coeff;
 use crate::utils::{
     adjust_step_to_endpoint, bisection_update, bracket_converged, clamp_step, compute_initial_step,
     crossed_direction, ensure_finite_scalar, ensure_finite_vec, ensure_forward_progress,
@@ -9,6 +8,7 @@ use crate::utils::{
     pi_reject_factor,
 };
 
+use super::coefficients::dop853 as dop853_coeff;
 use super::{EventFn, IntegrationResult, RhsCallback};
 
 const S: usize = dop853_coeff::N_STAGES; // 12
@@ -48,7 +48,11 @@ fn dop853_step(
                 y_stage[d] += ha * k_flat[k_off + d];
             }
         }
-        rhs(t + C_MAIN[i] * h, y_stage, &mut k_flat[i * dim..(i + 1) * dim])?;
+        rhs(
+            t + C_MAIN[i] * h,
+            y_stage,
+            &mut k_flat[i * dim..(i + 1) * dim],
+        )?;
     }
 
     y_high.copy_from_slice(y);
@@ -118,7 +122,11 @@ fn dop853_build_dense_cache(
             y_stage[d] = y_old[d] + hseg * acc;
         }
         let t_stage = t_old + C_FULL[srow] * hseg;
-        rhs(t_stage, y_stage, &mut kext_flat[srow * dim..(srow + 1) * dim])?;
+        rhs(
+            t_stage,
+            y_stage,
+            &mut kext_flat[srow * dim..(srow + 1) * dim],
+        )?;
     }
 
     for d in 0..dim {
@@ -392,8 +400,8 @@ pub fn integrate_dop853(
                 accepted += 1;
 
                 if event_crossed(g_prev, g_new, direction) {
-                    let f_curr_slice = &derivatives_flat
-                        [derivatives_flat.len() - dim..derivatives_flat.len()];
+                    let f_curr_slice =
+                        &derivatives_flat[derivatives_flat.len() - dim..derivatives_flat.len()];
                     let t_hit = dop853_refine_in_step(
                         rhs,
                         event_cb,
@@ -463,8 +471,7 @@ pub fn integrate_dop853(
                 err_prev = err_norm;
             } else {
                 rejected += 1;
-                let h_new =
-                    clamp_step(h * pi_reject_factor(err_norm, 8.0), max_step, min_step);
+                let h_new = clamp_step(h * pi_reject_factor(err_norm, 8.0), max_step, min_step);
                 if h_new <= min_step && err_norm > 1.0 {
                     return Err(PyRuntimeError::new_err(
                         "DOP853 step underflow while trying to satisfy tolerances",

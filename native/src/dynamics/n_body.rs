@@ -1,5 +1,5 @@
-use super::DynamicsModel;
 use super::perturbations::AccelTermSample;
+use super::DynamicsModel;
 
 /// Point-mass N-body dynamics with pre-sampled body ephemeris.
 ///

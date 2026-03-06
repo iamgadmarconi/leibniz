@@ -1,7 +1,7 @@
 use crate::atmosphere::nrlmsis2_1::constants::{
-    C2TN, CMAG, CUT, ITB0, ITEX, ITGB0, IZAX, IZFX, KB, LNP0, MBAR_G0_DIV_KB, MAXNBF, MBF, NL,
-    NMAG, NUT, S4_ZETA_A, S4_ZETA_F, S5_ZETA_0, S5_ZETA_A, S5_ZETA_B, S5_ZETA_F, S6_ZETA_A,
-    S6_ZETA_B, WGHT_AX_DZ, ZETA_A, ZETA_B, wbeta, wgamma,
+    wbeta, wgamma, C2TN, CMAG, CUT, ITB0, ITEX, ITGB0, IZAX, IZFX, KB, LNP0, MAXNBF,
+    MBAR_G0_DIV_KB, MBF, NL, NMAG, NUT, S4_ZETA_A, S4_ZETA_F, S5_ZETA_0, S5_ZETA_A, S5_ZETA_B,
+    S5_ZETA_F, S6_ZETA_A, S6_ZETA_B, WGHT_AX_DZ, ZETA_A, ZETA_B,
 };
 use crate::atmosphere::nrlmsis2_1::gfn::{geomag, sfluxmod, utdep};
 use crate::atmosphere::nrlmsis2_1::state::MsisState;
@@ -92,7 +92,13 @@ pub fn tfnparm(state: &MsisState, gf: &[f64; MAXNBF]) -> TnProfile {
     }
     for ix in 0..ITB0 {
         if state.smod[ix] {
-            tpro.cf[ix] += sfluxmod(state, ix, gf, &state.params.tn, 1.0 / state.params.tn.get(0, ix));
+            tpro.cf[ix] += sfluxmod(
+                state,
+                ix,
+                gf,
+                &state.params.tn,
+                1.0 / state.params.tn.get(0, ix),
+            );
         }
     }
 
@@ -184,9 +190,18 @@ pub fn tfnparm(state: &MsisState, gf: &[f64; MAXNBF]) -> TnProfile {
         tpro.cf[ITB0 + col] = bc[0] * C2TN[0][col] + bc[1] * C2TN[1][col] + bc[2] * C2TN[2][col];
     }
 
-    tpro.tzeta_f = 1.0 / (tpro.cf[IZFX] * S4_ZETA_F[0] + tpro.cf[IZFX + 1] * S4_ZETA_F[1] + tpro.cf[IZFX + 2] * S4_ZETA_F[2]);
-    tpro.tzeta_a = 1.0 / (tpro.cf[IZAX] * S4_ZETA_A[0] + tpro.cf[IZAX + 1] * S4_ZETA_A[1] + tpro.cf[IZAX + 2] * S4_ZETA_A[2]);
-    tpro.dln_tdz_a = -(tpro.cf[IZAX] * WGHT_AX_DZ[0] + tpro.cf[IZAX + 1] * WGHT_AX_DZ[1] + tpro.cf[IZAX + 2] * WGHT_AX_DZ[2]) * tpro.tzeta_a;
+    tpro.tzeta_f = 1.0
+        / (tpro.cf[IZFX] * S4_ZETA_F[0]
+            + tpro.cf[IZFX + 1] * S4_ZETA_F[1]
+            + tpro.cf[IZFX + 2] * S4_ZETA_F[2]);
+    tpro.tzeta_a = 1.0
+        / (tpro.cf[IZAX] * S4_ZETA_A[0]
+            + tpro.cf[IZAX + 1] * S4_ZETA_A[1]
+            + tpro.cf[IZAX + 2] * S4_ZETA_A[2]);
+    tpro.dln_tdz_a = -(tpro.cf[IZAX] * WGHT_AX_DZ[0]
+        + tpro.cf[IZAX + 1] * WGHT_AX_DZ[1]
+        + tpro.cf[IZAX + 2] * WGHT_AX_DZ[2])
+        * tpro.tzeta_a;
 
     let wbeta = wbeta();
     let wgamma = wgamma();
@@ -229,9 +244,13 @@ pub fn tfnparm(state: &MsisState, gf: &[f64; MAXNBF]) -> TnProfile {
         + tpro.gamma[IZAX + 2] * S6_ZETA_A[4]
         + tpro.c_vs * (ZETA_A - ZETA_B)
         + tpro.c_ws;
-    tpro.vzeta_0 = tpro.beta[0] * S5_ZETA_0[0] + tpro.beta[1] * S5_ZETA_0[1] + tpro.beta[2] * S5_ZETA_0[2] + tpro.c_vs;
+    tpro.vzeta_0 = tpro.beta[0] * S5_ZETA_0[0]
+        + tpro.beta[1] * S5_ZETA_0[1]
+        + tpro.beta[2] * S5_ZETA_0[2]
+        + tpro.c_vs;
 
-    tpro.lndtot_f = LNP0 - MBAR_G0_DIV_KB * (tpro.vzeta_f - tpro.vzeta_0) - (KB * tpro.tzeta_f).ln();
+    tpro.lndtot_f =
+        LNP0 - MBAR_G0_DIV_KB * (tpro.vzeta_f - tpro.vzeta_0) - (KB * tpro.tzeta_f).ln();
     tpro
 }
 

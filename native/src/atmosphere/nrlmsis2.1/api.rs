@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::atmosphere::nrlmsis2_1::calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc};
+use crate::atmosphere::nrlmsis2_1::calc::{msiscalc, MsisCalcCache, MsisCalcInput, MsisCalcOutput};
 use crate::atmosphere::nrlmsis2_1::gfn::GfnCache;
 use crate::atmosphere::nrlmsis2_1::state::{MsisInitOptions, MsisState};
 
@@ -176,7 +176,8 @@ impl MsisModel {
     }
 
     pub fn evaluate(&mut self, input: MsisInput) -> Result<MsisOutput, String> {
-        let (day, utsec) = normalize_day_ut(self.epoch_day, self.epoch_utsec + input.seconds_from_epoch);
+        let (day, utsec) =
+            normalize_day_ut(self.epoch_day, self.epoch_utsec + input.seconds_from_epoch);
         let (f107, f107a, ap) = self.weather.sample(input.seconds_from_epoch);
         let out = self.msiscalc(
             day,

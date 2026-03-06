@@ -90,7 +90,9 @@ fn load_coefficients(path: &str, n_max: usize, m_max: usize) -> Result<EgmCoeffi
     }
 
     if !saw_data {
-        return Err(format!("no spherical harmonic data lines found in '{path}'"));
+        return Err(format!(
+            "no spherical harmonic data lines found in '{path}'"
+        ));
     }
 
     Ok(EgmCoefficients { n_max, m_max, c, s })
@@ -106,7 +108,11 @@ fn cache_key(path: &str, n_max: usize, m_max: usize) -> String {
 
 static EGM_CACHE: OnceLock<Mutex<HashMap<String, Arc<EgmCoefficients>>>> = OnceLock::new();
 
-fn get_cached_coefficients(path: &str, n_max: usize, m_max: usize) -> Result<Arc<EgmCoefficients>, String> {
+fn get_cached_coefficients(
+    path: &str,
+    n_max: usize,
+    m_max: usize,
+) -> Result<Arc<EgmCoefficients>, String> {
     let key = cache_key(path, n_max, m_max);
     let cache = EGM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {

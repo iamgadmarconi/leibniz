@@ -153,7 +153,6 @@ pub fn compute_ground_track_terminator(
             .map(|(s, r)| [s[0] - r[0], s[1] - r[1], s[2] - r[2]])
             .collect::<Vec<_>>()
     } else {
-        // Body-centered frames are already in-frame; Sun is expected relative.
         sun_arr
     };
 

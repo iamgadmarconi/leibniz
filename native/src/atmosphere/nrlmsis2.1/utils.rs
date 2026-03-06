@@ -54,7 +54,8 @@ pub fn alt2gph(lat_deg: f64, alt_km: f64) -> f64 {
     let xsq = (v + altm).powi(2) * (1.0 - sinsqlat);
     let zsq = (v * (1.0 - esq) + altm).powi(2) * sinsqlat;
     let rsq_minus_elinsq = xsq + zsq - elinsq;
-    let usq = rsq_minus_elinsq / 2.0 + ((rsq_minus_elinsq * rsq_minus_elinsq) / 4.0 + elinsq * zsq).sqrt();
+    let usq = rsq_minus_elinsq / 2.0
+        + ((rsq_minus_elinsq * rsq_minus_elinsq) / 4.0 + elinsq * zsq).sqrt();
     let cossqdelta = zsq / usq;
 
     let epru = elin / usq.sqrt();

@@ -47,7 +47,6 @@ fn extract_mat6(obj: &Bound<'_, PyAny>) -> PyResult<[[f64; 6]; 6]> {
 }
 
 pub fn load_kernels(py: Python<'_>) -> PyResult<()> {
-    // Keep behavior aligned with Python-side kernel lifecycle.
     let astro = PyModule::import(py, "leibniz.astro")?;
     astro.getattr("load_kernels")?.call0()?;
     Ok(())

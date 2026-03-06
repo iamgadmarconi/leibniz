@@ -27,12 +27,7 @@ pub fn density_kg_m3(
         .lock()
         .map_err(|_| "NRLMSIS2.1 model mutex poisoned".to_string())?;
     model.weather = SpaceWeather::constant_from_daily_ap(f107, f107a, ap);
-    let value = model.density_kg_m3(
-        seconds_from_epoch,
-        altitude_km,
-        lat_deg,
-        lon_deg,
-    )?;
+    let value = model.density_kg_m3(seconds_from_epoch, altitude_km, lat_deg, lon_deg)?;
     if value.is_finite() && value >= 0.0 {
         Ok(value)
     } else {
@@ -63,12 +58,7 @@ pub fn density_kg_m3_with_context(
         f107a,
         ap: ap7,
     };
-    let value = model.density_kg_m3(
-        seconds_from_epoch,
-        altitude_km,
-        lat_deg,
-        lon_deg,
-    )?;
+    let value = model.density_kg_m3(seconds_from_epoch, altitude_km, lat_deg, lon_deg)?;
     if value.is_finite() && value >= 0.0 {
         Ok(value)
     } else {
@@ -101,16 +91,10 @@ pub fn density_kg_m3_series(
         f107a: f107a_series.to_vec(),
         ap_flat: ap_flat.to_vec(),
     };
-    let value = model.density_kg_m3(
-        seconds_from_epoch,
-        altitude_km,
-        lat_deg,
-        lon_deg,
-    )?;
+    let value = model.density_kg_m3(seconds_from_epoch, altitude_km, lat_deg, lon_deg)?;
     if value.is_finite() && value >= 0.0 {
         Ok(value)
     } else {
         Err("NRLMSIS2.1 backend returned non-finite density".into())
     }
 }
-

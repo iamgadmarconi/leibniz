@@ -160,7 +160,8 @@ impl ZonalHarmonics {
             pole_ra_deg,
             pole_dec_deg,
         ));
-        let inner = GravityModelPerturbation::new(field, cb_provider, Some(rotation), "gravity.zonal");
+        let inner =
+            GravityModelPerturbation::new(field, cb_provider, Some(rotation), "gravity.zonal");
         Self { inner }
     }
 }

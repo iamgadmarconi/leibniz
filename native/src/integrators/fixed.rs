@@ -1,12 +1,12 @@
-use pyo3::PyResult;
 use pyo3::exceptions::PyValueError;
+use pyo3::PyResult;
 
-use crate::coefficients::{rk4, rk6, rk8};
 use crate::utils::{
     bisection_update, bracket_converged, crossed_direction, ensure_finite_vec,
     ensure_positive_finite_step, event_crossed, event_satisfied,
 };
 
+use super::coefficients::{rk4, rk6, rk8};
 use super::{EventFn, IntegrationResult, RhsCallback};
 
 fn rk_step<const S: usize>(
@@ -58,9 +58,42 @@ fn advance_fixed_step(
     y_out: &mut [f64],
 ) -> PyResult<()> {
     match order {
-        4 => rk_step::<4>(rhs, t, y, h, &rk4::A, &rk4::B, &rk4::C, k_flat, y_stage, y_out),
-        6 => rk_step::<7>(rhs, t, y, h, &rk6::A, &rk6::B, &rk6::C, k_flat, y_stage, y_out),
-        8 => rk_step::<13>(rhs, t, y, h, &rk8::A, &rk8::B, &rk8::C, k_flat, y_stage, y_out),
+        4 => rk_step::<4>(
+            rhs,
+            t,
+            y,
+            h,
+            &rk4::A,
+            &rk4::B,
+            &rk4::C,
+            k_flat,
+            y_stage,
+            y_out,
+        ),
+        6 => rk_step::<7>(
+            rhs,
+            t,
+            y,
+            h,
+            &rk6::A,
+            &rk6::B,
+            &rk6::C,
+            k_flat,
+            y_stage,
+            y_out,
+        ),
+        8 => rk_step::<13>(
+            rhs,
+            t,
+            y,
+            h,
+            &rk8::A,
+            &rk8::B,
+            &rk8::C,
+            k_flat,
+            y_stage,
+            y_out,
+        ),
         _ => Err(PyValueError::new_err(
             "order must be 4, 6, or 8 for fixed RK",
         )),
@@ -145,7 +178,7 @@ pub fn integrate_fixed(
         _ => {
             return Err(PyValueError::new_err(
                 "order must be 4, 6, or 8 for fixed RK",
-            ))
+            ));
         }
     };
 
@@ -206,7 +239,16 @@ pub fn integrate_fixed(
                 "Fixed RK produced a non-positive step size from t_vals",
             )?;
 
-            advance_fixed_step(rhs, t_n, &y_curr, h, order, &mut k_flat, &mut y_stage, &mut y_out)?;
+            advance_fixed_step(
+                rhs,
+                t_n,
+                &y_curr,
+                h,
+                order,
+                &mut k_flat,
+                &mut y_stage,
+                &mut y_out,
+            )?;
             #[cfg(debug_assertions)]
             ensure_finite_vec(&y_out, "Fixed RK produced a non-finite state")?;
 
@@ -218,8 +260,17 @@ pub fn integrate_fixed(
 
             if event_crossed(g_prev, g_new, direction) {
                 let t_hit = hermite_refine_in_step(
-                    event_cb, t_n, &y_curr, &f_prev, &y_out, &f_buf,
-                    h, direction, xtol, gtol, &mut y_hit_buf,
+                    event_cb,
+                    t_n,
+                    &y_curr,
+                    &f_prev,
+                    &y_out,
+                    &f_buf,
+                    h,
+                    direction,
+                    xtol,
+                    gtol,
+                    &mut y_hit_buf,
                 )?;
                 #[cfg(debug_assertions)]
                 ensure_finite_vec(
@@ -295,7 +346,16 @@ pub fn integrate_fixed(
         let h = t_vals[idx + 1] - t_n;
         ensure_positive_finite_step(h, "Fixed RK produced a non-positive step size from t_vals")?;
 
-        advance_fixed_step(rhs, t_n, &y_curr, h, order, &mut k_flat, &mut y_stage, &mut y_out)?;
+        advance_fixed_step(
+            rhs,
+            t_n,
+            &y_curr,
+            h,
+            order,
+            &mut k_flat,
+            &mut y_stage,
+            &mut y_out,
+        )?;
         ensure_finite_vec(&y_out, "Fixed RK produced a non-finite state")?;
 
         rhs(t_vals[idx + 1], &y_out, &mut f_buf)?;
