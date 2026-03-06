@@ -61,23 +61,53 @@ export function setupPlayback(times, deps) {
   scrubberEl.value = 0;
   updateReadouts(0, times[0]);
 
+  const SCRUB_PLOT_THROTTLE_MS = 50;
+  let lastPlotUpdateMs = 0;
+  let pendingPlotT = null;
+  let plotThrottleId = null;
+
+  const flushPendingPlotUpdate = () => {
+    if (pendingPlotT == null || typeof onTimeUpdate !== "function") return;
+    const t = pendingPlotT;
+    pendingPlotT = null;
+    onTimeUpdate(t);
+  };
+
+  const maybeSchedulePlotUpdate = (t) => {
+    if (typeof onTimeUpdate !== "function") return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (now - lastPlotUpdateMs >= SCRUB_PLOT_THROTTLE_MS) {
+      lastPlotUpdateMs = now;
+      if (plotThrottleId != null) {
+        clearTimeout(plotThrottleId);
+        plotThrottleId = null;
+      }
+      onTimeUpdate(t);
+    } else {
+      pendingPlotT = t;
+      if (plotThrottleId == null) {
+        plotThrottleId = setTimeout(() => {
+          plotThrottleId = null;
+          lastPlotUpdateMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+          flushPendingPlotUpdate();
+        }, SCRUB_PLOT_THROTTLE_MS);
+      }
+    }
+  };
+
   scrubberEl.oninput = () => {
     const idx = clampIndex(scrubberEl.value, times.length - 1);
     const t = times[idx];
     updateReadouts(idx, t);
     setAnimationTime(t);
-    if (typeof onTimeUpdate === "function") {
-      onTimeUpdate(t);
-    }
+    maybeSchedulePlotUpdate(t);
   };
 
   setScrubberCallback((t) => {
     const bestIdx = findNearestTimeIndex(times, t);
     scrubberEl.value = bestIdx;
     updateReadouts(bestIdx, t);
-    if (typeof onTimeUpdate === "function") {
-      onTimeUpdate(t);
-    }
+    maybeSchedulePlotUpdate(t);
   });
 }
 
