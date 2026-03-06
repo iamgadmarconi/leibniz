@@ -1,10 +1,16 @@
 use std::collections::HashMap;
 
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
+use crate::errors::{LeibnizError, LeibnizResult};
 
 pub mod groundtrack;
-mod spice;
+pub(crate) mod spice;
+
+pub trait SpiceBackend {
+    fn load_kernels(&self) -> LeibnizResult<()>;
+    fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String>;
+    fn pxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]>;
+    fn sxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]>;
+}
 
 pub const FRAME_SUN_INERTIAL: &str = "sun_inertial";
 pub const FRAME_BODY_INERTIAL: &str = "body_inertial";
@@ -259,10 +265,10 @@ pub fn body_rotating(positions: &[f64], ref_positions: &[f64], n_points: usize) 
 trait FrameEngine {
     fn transform(
         &self,
-        py: Python<'_>,
+        spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)>;
+    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)>;
 }
 
 struct SunInertialEngine;
@@ -278,10 +284,10 @@ struct PlaceholderFrameEngine {
 impl FrameEngine for SunInertialEngine {
     fn transform(
         &self,
-        _py: Python<'_>,
+        _spice: Option<&dyn SpiceBackend>,
         _spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
         Ok((
             ctx.body_ephemeris.clone(),
             ctx.trajectory_states.map(|states| states.to_vec()),
@@ -292,13 +298,13 @@ impl FrameEngine for SunInertialEngine {
 impl FrameEngine for BodyInertialEngine {
     fn transform(
         &self,
-        _py: Python<'_>,
+        _spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
         let ref_positions = resolve_body_positions(ctx.body_ephemeris, &spec.reference_body)
             .ok_or_else(|| {
-                PyValueError::new_err(format!(
+                LeibnizError::ValueError(format!(
                     "reference body '{}' not in cached data",
                     spec.reference_body
                 ))
@@ -309,7 +315,7 @@ impl FrameEngine for BodyInertialEngine {
             HashMap::with_capacity(ctx.body_ephemeris.len());
         for (name, positions) in ctx.body_ephemeris {
             if positions.len() != n_points {
-                return Err(PyValueError::new_err(format!(
+                return Err(LeibnizError::ValueError(format!(
                     "ephemeris body '{}' length {} does not match reference body length {}",
                     name,
                     positions.len(),
@@ -354,13 +360,13 @@ impl FrameEngine for BodyInertialEngine {
 impl FrameEngine for BodyOrbitalRotatingEngine {
     fn transform(
         &self,
-        _py: Python<'_>,
+        _spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
         let ref_positions = resolve_body_positions(ctx.body_ephemeris, &spec.reference_body)
             .ok_or_else(|| {
-                PyValueError::new_err(format!(
+                LeibnizError::ValueError(format!(
                     "reference body '{}' not in cached data",
                     spec.reference_body
                 ))
@@ -371,7 +377,7 @@ impl FrameEngine for BodyOrbitalRotatingEngine {
             HashMap::with_capacity(ctx.body_ephemeris.len());
         for (name, positions) in ctx.body_ephemeris {
             if positions.len() != n_points {
-                return Err(PyValueError::new_err(format!(
+                return Err(LeibnizError::ValueError(format!(
                     "ephemeris body '{}' length {} does not match reference body length {}",
                     name,
                     positions.len(),
@@ -426,41 +432,42 @@ impl FrameEngine for BodyOrbitalRotatingEngine {
 impl FrameEngine for BodyFixedRotatingEngine {
     fn transform(
         &self,
-        py: Python<'_>,
+        spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
         let sample_times = ctx.sample_times_et.ok_or_else(|| {
-            PyValueError::new_err(
-                "body_fixed_rotating requires cached sample_times_et; rerun simulation/ephemeris with time-context cache",
+            LeibnizError::ValueError(
+                "body_fixed_rotating requires cached sample_times_et; rerun simulation/ephemeris with time-context cache".into(),
             )
         })?;
 
         let ref_positions = resolve_body_positions(ctx.body_ephemeris, &spec.reference_body)
             .ok_or_else(|| {
-                PyValueError::new_err(format!(
+                LeibnizError::ValueError(format!(
                     "reference body '{}' not in cached data",
                     spec.reference_body
                 ))
             })?;
         let n_points = ref_positions.len();
         if sample_times.len() != n_points {
-            return Err(PyValueError::new_err(format!(
+            return Err(LeibnizError::ValueError(format!(
                 "sample_times_et length {} does not match ephemeris length {}",
                 sample_times.len(),
                 n_points
             )));
         }
 
-        spice::load_kernels(py)?;
-        let fixed_frame = spice::validate_body_fixed_frame(py, &spec.reference_body)?;
+        let spice = spice.ok_or_else(|| LeibnizError::Runtime("body_fixed_rotating requires a SPICE backend".into()))?;
+        spice.load_kernels()?;
+        let fixed_frame = spice.validate_body_fixed_frame(&spec.reference_body)?;
 
         let ref_vel = finite_difference_velocity(ref_positions, sample_times);
         let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
             HashMap::with_capacity(ctx.body_ephemeris.len());
         for (name, positions) in ctx.body_ephemeris {
             if positions.len() != n_points {
-                return Err(PyValueError::new_err(format!(
+                return Err(LeibnizError::ValueError(format!(
                     "ephemeris body '{}' length {} does not match reference body length {}",
                     name,
                     positions.len(),
@@ -474,7 +481,7 @@ impl FrameEngine for BodyFixedRotatingEngine {
                     positions[i][1] - ref_positions[i][1],
                     positions[i][2] - ref_positions[i][2],
                 ];
-                let rot = spice::pxform(py, "ECLIPJ2000", &fixed_frame, sample_times[i])?;
+                let rot = spice.pxform("ECLIPJ2000", &fixed_frame, sample_times[i])?;
                 out[i] = mul_mat3_vec3(rot, rel);
             }
             transformed_ephem.insert(name.clone(), out);
@@ -488,7 +495,7 @@ impl FrameEngine for BodyFixedRotatingEngine {
                 sample_times,
                 ctx.trajectory_times_et,
             )
-            .map_err(PyValueError::new_err)?;
+            .map_err(LeibnizError::ValueError)?;
             let ref_pos_traj = interp_vectors(ref_positions, sample_times, &traj_times);
             let ref_vel_traj = interp_vectors(&ref_vel, sample_times, &traj_times);
 
@@ -514,7 +521,7 @@ impl FrameEngine for BodyFixedRotatingEngine {
                     let rel_state = [
                         rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
                     ];
-                    let xform = spice::sxform(py, "ECLIPJ2000", &fixed_frame, traj_times[i])?;
+                    let xform = spice.sxform("ECLIPJ2000", &fixed_frame, traj_times[i])?;
                     let out_state = mul_mat6_vec6(xform, rel_state);
                     new_s[0] = out_state[0];
                     new_s[1] = out_state[1];
@@ -523,7 +530,7 @@ impl FrameEngine for BodyFixedRotatingEngine {
                     new_s[4] = out_state[4];
                     new_s[5] = out_state[5];
                 } else {
-                    let rot = spice::pxform(py, "ECLIPJ2000", &fixed_frame, traj_times[i])?;
+                    let rot = spice.pxform("ECLIPJ2000", &fixed_frame, traj_times[i])?;
                     let out_pos = mul_mat3_vec3(rot, rel_pos);
                     new_s[0] = out_pos[0];
                     new_s[1] = out_pos[1];
@@ -616,13 +623,13 @@ fn interp_scalars(values: &[f64], source_times: &[f64], target_times: &[f64]) ->
 impl FrameEngine for Cr3bpRotatingEngine {
     fn transform(
         &self,
-        _py: Python<'_>,
+        _spice: Option<&dyn SpiceBackend>,
         _spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
         if ctx.body_ephemeris.len() < 2 {
-            return Err(PyValueError::new_err(
-                "cr3bp_rotating requires at least two bodies in ephemeris",
+            return Err(LeibnizError::ValueError(
+                "cr3bp_rotating requires at least two bodies in ephemeris".into(),
             ));
         }
         let mut body_names = ctx.body_ephemeris.keys().cloned().collect::<Vec<_>>();
@@ -631,16 +638,16 @@ impl FrameEngine for Cr3bpRotatingEngine {
         let secondary_name = &body_names[1];
         let primary_positions = resolve_body_positions(ctx.body_ephemeris, primary_name)
             .ok_or_else(|| {
-                PyValueError::new_err("missing primary body ephemeris for cr3bp_rotating")
+                LeibnizError::ValueError("missing primary body ephemeris for cr3bp_rotating".into())
             })?;
         let secondary_positions = resolve_body_positions(ctx.body_ephemeris, secondary_name)
             .ok_or_else(|| {
-                PyValueError::new_err("missing secondary body ephemeris for cr3bp_rotating")
+                LeibnizError::ValueError("missing secondary body ephemeris for cr3bp_rotating".into())
             })?;
         let n_points = primary_positions.len();
         if secondary_positions.len() != n_points {
-            return Err(PyValueError::new_err(
-                "primary and secondary ephemeris lengths do not match",
+            return Err(LeibnizError::ValueError(
+                "primary and secondary ephemeris lengths do not match".into(),
             ));
         }
         if n_points == 0 {
@@ -663,7 +670,7 @@ impl FrameEngine for Cr3bpRotatingEngine {
             |times| times.to_vec(),
         );
         if sample_times.len() != n_points {
-            return Err(PyValueError::new_err(format!(
+            return Err(LeibnizError::ValueError(format!(
                 "sample_times_et length {} does not match ephemeris length {}",
                 sample_times.len(),
                 n_points
@@ -675,7 +682,7 @@ impl FrameEngine for Cr3bpRotatingEngine {
             HashMap::with_capacity(ctx.body_ephemeris.len());
         for (name, positions) in ctx.body_ephemeris {
             if positions.len() != n_points {
-                return Err(PyValueError::new_err(format!(
+                return Err(LeibnizError::ValueError(format!(
                     "ephemeris body '{}' length {} does not match reference length {}",
                     name,
                     positions.len(),
@@ -697,7 +704,7 @@ impl FrameEngine for Cr3bpRotatingEngine {
             let n_traj = states.len();
             let traj_times = if let Some(times) = ctx.trajectory_times_et {
                 if times.len() != n_traj {
-                    return Err(PyValueError::new_err(format!(
+                    return Err(LeibnizError::ValueError(format!(
                         "trajectory_times_et length {} does not match trajectory length {}",
                         times.len(),
                         n_traj
@@ -765,11 +772,11 @@ impl FrameEngine for Cr3bpRotatingEngine {
 impl FrameEngine for PlaceholderFrameEngine {
     fn transform(
         &self,
-        _py: Python<'_>,
+        _spice: Option<&dyn SpiceBackend>,
         _spec: &FrameSpec,
         _ctx: &FrameContext<'_>,
-    ) -> PyResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
-        Err(PyValueError::new_err(format!(
+    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+        Err(LeibnizError::ValueError(format!(
             "frame_type '{}' is reserved for future CR3BP support: {}",
             self.id, self.message
         )))
@@ -824,23 +831,23 @@ impl FrameRegistry {
 }
 
 pub fn execute_frame(
-    py: Python<'_>,
+    spice: Option<&dyn SpiceBackend>,
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
     n_curve_points: usize,
-) -> PyResult<FrameResult> {
+) -> LeibnizResult<FrameResult> {
     let _ = &spec.frame_params;
     let registry = FrameRegistry::default();
     let frame_type = normalize_frame_type(&spec.frame_type);
     let engine = registry.resolve(&frame_type).ok_or_else(|| {
         let supported = supported_frame_ids().join("|");
-        PyValueError::new_err(format!(
+        LeibnizError::ValueError(format!(
             "unknown frame_type '{}', expected {}",
             frame_type, supported
         ))
     })?;
 
-    let (body_ephemeris, trajectory_states) = engine.transform(py, spec, ctx)?;
+    let (body_ephemeris, trajectory_states) = engine.transform(spice, spec, ctx)?;
     let n_times = trajectory_states.as_ref().map_or(0, |v| v.len());
     let ground_track_terminator = if n_times > 0 {
         groundtrack::compute_ground_track_terminator(

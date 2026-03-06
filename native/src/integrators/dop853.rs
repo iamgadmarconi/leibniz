@@ -1,10 +1,11 @@
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::PyResult;
+use crate::errors::{LeibnizError, LeibnizResult};
 
-use crate::utils::{
-    adjust_step_to_endpoint, bisection_update, bracket_converged, clamp_step, compute_initial_step,
-    crossed_direction, ensure_finite_scalar, ensure_finite_vec, ensure_forward_progress,
-    ensure_positive_finite_step, event_crossed, event_satisfied, pi_accept_factor,
+use crate::events::{
+    bisection_update, bracket_converged, crossed_direction, event_crossed, event_satisfied,
+};
+use super::utils::{
+    adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
+    ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
     pi_reject_factor,
 };
 
@@ -36,7 +37,7 @@ fn dop853_step(
     err5: &mut [f64],
     err3: &mut [f64],
     err_vec: &mut [f64],
-) -> PyResult<()> {
+) -> LeibnizResult<()> {
     let dim = y.len();
 
     for i in 1..S {
@@ -110,7 +111,7 @@ fn dop853_build_dense_cache(
     kext_flat: &mut [f64],
     y_stage: &mut [f64],
     f_cache: &mut [f64],
-) -> PyResult<()> {
+) -> LeibnizResult<()> {
     kext_flat[..S1 * dim].copy_from_slice(&k_segment[..S1 * dim]);
 
     for srow in S1..N_EXT {
@@ -230,7 +231,7 @@ fn dop853_refine_in_step(
     y_stage: &mut [f64],
     y_buf: &mut [f64],
     f_cache: &mut [f64],
-) -> PyResult<f64> {
+) -> LeibnizResult<f64> {
     dop853_build_dense_cache(
         rhs, t0, y0, f0, y1, f1, h, k_segment, dim, kext_flat, y_stage, f_cache,
     )?;
@@ -290,7 +291,7 @@ pub fn integrate_dop853(
     terminal: bool,
     xtol: f64,
     gtol: f64,
-) -> PyResult<IntegrationResult> {
+) -> LeibnizResult<IntegrationResult> {
     let dim = y0.len();
     let t0 = t_eval[0];
     let tf = t_eval[t_eval.len() - 1];
@@ -354,8 +355,8 @@ pub fn integrate_dop853(
 
         while t < tf {
             if accepted + rejected >= max_steps {
-                return Err(PyRuntimeError::new_err(
-                    "DOP853 reached max_steps before endpoint",
+                return Err(LeibnizError::Runtime(
+                    "DOP853 reached max_steps before endpoint".into(),
                 ));
             }
 
@@ -473,8 +474,8 @@ pub fn integrate_dop853(
                 rejected += 1;
                 let h_new = clamp_step(h * pi_reject_factor(err_norm, 8.0), max_step, min_step);
                 if h_new <= min_step && err_norm > 1.0 {
-                    return Err(PyRuntimeError::new_err(
-                        "DOP853 step underflow while trying to satisfy tolerances",
+                    return Err(LeibnizError::Runtime(
+                        "DOP853 step underflow while trying to satisfy tolerances".into(),
                     ));
                 }
                 h = h_new;
@@ -523,8 +524,8 @@ pub fn integrate_dop853(
 
     while t < tf {
         if accepted + rejected >= max_steps {
-            return Err(PyRuntimeError::new_err(
-                "DOP853 reached max_steps before endpoint",
+            return Err(LeibnizError::Runtime(
+                "DOP853 reached max_steps before endpoint".into(),
             ));
         }
 
@@ -625,8 +626,8 @@ pub fn integrate_dop853(
             rejected += 1;
             let h_new = clamp_step(h * pi_reject_factor(err_norm, 8.0), max_step, min_step);
             if h_new <= min_step && err_norm > 1.0 {
-                return Err(PyRuntimeError::new_err(
-                    "DOP853 step underflow while trying to satisfy tolerances",
+                return Err(LeibnizError::Runtime(
+                    "DOP853 step underflow while trying to satisfy tolerances".into(),
                 ));
             }
             h = h_new;

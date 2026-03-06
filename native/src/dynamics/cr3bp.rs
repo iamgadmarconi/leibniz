@@ -1,6 +1,227 @@
 use super::perturbations::AccelTermSample;
 use super::DynamicsModel;
 
+// ---------------------------------------------------------------------------
+// Analytical Jacobian  (translation of _jacobian_crtbp)
+// ---------------------------------------------------------------------------
+
+/// Compute the 6×6 Jacobian F = df/dy of the CR3BP vector field at position
+/// (x, y, z) with mass parameter mu. Returns a row-major flat array.
+///
+/// Upper-right 3×3 block: identity (velocity → position coupling).
+/// Lower-left 3×3 block: second derivatives of the effective potential.
+/// Coriolis off-diagonals: F[3,4] = +2, F[4,3] = -2.
+pub fn jacobian(x: f64, y: f64, z: f64, mu: f64) -> [f64; 36] {
+    let mu2 = 1.0 - mu;
+
+    let r2  = (x + mu) * (x + mu) + y * y + z * z;
+    let big_r2 = (x - mu2) * (x - mu2) + y * y + z * z;
+    let r3  = r2.powf(1.5);
+    let r5  = r2.powf(2.5);
+    let big_r3 = big_r2.powf(1.5);
+    let big_r5 = big_r2.powf(2.5);
+
+    let omgxx = 1.0
+        + mu2 / r5 * 3.0 * (x + mu) * (x + mu)
+        + mu   / big_r5 * 3.0 * (x - mu2) * (x - mu2)
+        - (mu2 / r3 + mu / big_r3);
+
+    let omgyy = 1.0
+        + mu2 / r5 * 3.0 * y * y
+        + mu   / big_r5 * 3.0 * y * y
+        - (mu2 / r3 + mu / big_r3);
+
+    let omgzz =
+          mu2 / r5 * 3.0 * z * z
+        + mu   / big_r5 * 3.0 * z * z
+        - (mu2 / r3 + mu / big_r3);
+
+    let omgxy = 3.0 * y * (mu2 * (x + mu) / r5 + mu * (x - mu2) / big_r5);
+    let omgxz = 3.0 * z * (mu2 * (x + mu) / r5 + mu * (x - mu2) / big_r5);
+    let omgyz = 3.0 * y * z * (mu2 / r5 + mu / big_r5);
+
+    // Row-major 6×6, initialised to zero.
+    // Index macro: row r, col c → r*6 + c
+    let mut f = [0.0_f64; 36];
+
+    // Upper-right identity block: d(pos)/d(vel)
+    f[0 * 6 + 3] = 1.0; // F[0,3]
+    f[1 * 6 + 4] = 1.0; // F[1,4]
+    f[2 * 6 + 5] = 1.0; // F[2,5]
+
+    // Lower-left: second-derivative-of-potential block
+    f[3 * 6 + 0] = omgxx;
+    f[3 * 6 + 1] = omgxy;
+    f[3 * 6 + 2] = omgxz;
+    f[4 * 6 + 0] = omgxy;
+    f[4 * 6 + 1] = omgyy;
+    f[4 * 6 + 2] = omgyz;
+    f[5 * 6 + 0] = omgxz;
+    f[5 * 6 + 1] = omgyz;
+    f[5 * 6 + 2] = omgzz;
+
+    // Coriolis
+    f[3 * 6 + 4] =  2.0; // F[3,4]
+    f[4 * 6 + 3] = -2.0; // F[4,3]
+
+    f
+}
+
+// ---------------------------------------------------------------------------
+// Variational equations  (translation of _var_equations)
+// ---------------------------------------------------------------------------
+
+/// Evaluate the 42-dimensional variational RHS in-place.
+///
+/// Layout of `phi_vec` (and `out`):
+///   - `[0..36]`  flattened 6×6 STM Φ (row-major)
+///   - `[36..42]` physical state [x, y, z, vx, vy, vz]
+///
+/// The STM evolves as dΦ/dt = F(x) · Φ where F is the Jacobian.
+pub fn variational_rhs(_t: f64, phi_vec: &[f64], mu: f64, out: &mut [f64]) {
+    // Extract state
+    let (x, y, z, vx, vy, vz) = (
+        phi_vec[36], phi_vec[37], phi_vec[38],
+        phi_vec[39], phi_vec[40], phi_vec[41],
+    );
+
+    // Compute Jacobian F at current position
+    let f = jacobian(x, y, z, mu);
+
+    // Φ_dot = F · Φ  (explicit 6×6 × 6×6 matmul, row-major)
+    for i in 0..6 {
+        for j in 0..6 {
+            let mut s = 0.0;
+            for k in 0..6 {
+                s += f[i * 6 + k] * phi_vec[k * 6 + j];
+            }
+            out[i * 6 + j] = s;
+        }
+    }
+
+    // CR3BP equations of motion for the physical state
+    let mu2 = 1.0 - mu;
+    let r1_sq = (x + mu) * (x + mu) + y * y + z * z;
+    let r2_sq = (x - mu2) * (x - mu2) + y * y + z * z;
+    let r1    = r1_sq.sqrt();
+    let r2    = r2_sq.sqrt();
+    let r1_3  = r1 * r1_sq;
+    let r2_3  = r2 * r2_sq;
+
+    out[36] = vx;
+    out[37] = vy;
+    out[38] = vz;
+    out[39] = x - mu2 * (x + mu) / r1_3 - mu * (x - mu2) / r2_3 + 2.0 * vy;
+    out[40] = y - mu2 * y          / r1_3 - mu * y          / r2_3 - 2.0 * vx;
+    out[41] =   - mu2 * z          / r1_3 - mu * z          / r2_3;
+}
+
+// ---------------------------------------------------------------------------
+// DynamicsModel wrapper for the 42-dim variational system
+// ---------------------------------------------------------------------------
+
+/// CR3BP variational system (dim = 42).
+///
+/// State layout: first 36 components = flattened 6×6 STM (row-major),
+/// last 6 components = [x, y, z, vx, vy, vz].
+///
+/// Initialise the STM as the 6×6 identity matrix for fundamental-solution
+/// propagation.
+pub struct Cr3bpVariational {
+    pub mu: f64,
+}
+
+impl Cr3bpVariational {
+    pub fn new(mu: f64) -> Self {
+        Self { mu }
+    }
+
+    /// Build the 42-dimensional initial state with Φ(0) = I₆ and the
+    /// given physical initial condition.
+    pub fn initial_state(y0: &[f64; 6]) -> [f64; 42] {
+        let mut phi0 = [0.0_f64; 42];
+        // Identity STM
+        for i in 0..6 {
+            phi0[i * 6 + i] = 1.0;
+        }
+        phi0[36..42].copy_from_slice(y0);
+        phi0
+    }
+}
+
+impl DynamicsModel for Cr3bpVariational {
+    fn name(&self) -> &'static str {
+        "cr3bp_variational"
+    }
+
+    fn dim(&self) -> usize {
+        42
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) {
+        variational_rhs(t, y, self.mu, dy);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// STM propagation via fixed-step RK4  (translation of _compute_stm)
+// ---------------------------------------------------------------------------
+
+/// Result of a state-transition-matrix propagation.
+pub struct StmResult {
+    /// Physical state at `tf`.
+    pub y_f: [f64; 6],
+    /// State transition matrix Φ(tf), row-major 6×6.
+    pub phi: [f64; 36],
+}
+
+/// Propagate the 42-dimensional variational system with a fixed-step RK4
+/// integrator from t = 0 to t = `tf`, returning Φ(tf) and the final state.
+///
+/// `steps` controls accuracy; 2 000 is a reasonable default for most CR3BP
+/// periodic orbits in nondimensional units.
+pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> StmResult {
+    let h = tf / steps as f64;
+    let mut state = Cr3bpVariational::initial_state(y0);
+    let mut k1 = [0.0_f64; 42];
+    let mut k2 = [0.0_f64; 42];
+    let mut k3 = [0.0_f64; 42];
+    let mut k4 = [0.0_f64; 42];
+    let mut tmp = [0.0_f64; 42];
+
+    for _ in 0..steps {
+        // k1
+        variational_rhs(0.0, &state, mu, &mut k1);
+        // k2
+        for i in 0..42 { tmp[i] = state[i] + 0.5 * h * k1[i]; }
+        variational_rhs(0.0, &tmp, mu, &mut k2);
+        // k3
+        for i in 0..42 { tmp[i] = state[i] + 0.5 * h * k2[i]; }
+        variational_rhs(0.0, &tmp, mu, &mut k3);
+        // k4
+        for i in 0..42 { tmp[i] = state[i] + h * k3[i]; }
+        variational_rhs(0.0, &tmp, mu, &mut k4);
+        // update
+        for i in 0..42 {
+            state[i] += h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+    }
+
+    let mut y_f = [0.0_f64; 6];
+    y_f.copy_from_slice(&state[36..42]);
+
+    let mut phi = [0.0_f64; 36];
+    phi.copy_from_slice(&state[0..36]);
+
+    StmResult { y_f, phi }
+}
+
+/// Compute the monodromy matrix M = Φ(T) for a periodic orbit with the given
+/// initial state and period T. Uses 2 000 RK4 steps by default.
+pub fn compute_monodromy(y0: &[f64; 6], period: f64, mu: f64) -> [f64; 36] {
+    compute_stm(y0, period, mu, 2000).phi
+}
+
 /// Circular Restricted Three-Body Problem in the rotating frame.
 ///
 /// State vector: [x, y, z, vx, vy, vz]
