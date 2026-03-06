@@ -7,30 +7,22 @@ use pyo3::PyResult;
 use crate::polynomial::PolynomialSystem;
 use crate::utils::{bisection_update, bracket_converged, crossed_direction, event_crossed};
 
-use super::{EventCallback, IntegrationResult};
+use super::{EventFn, IntegrationResult};
 
 const N_DOF: usize = 3;
 const N_VARS: usize = 6;
 const N_EXT: usize = 4 * N_DOF; // 12
 
-// Q occupies indices 0..3, P occupies 3..6, X occupies 6..9, Y occupies 9..12
 const Q_START: usize = 0;
 const P_START: usize = N_DOF;
 const X_START: usize = 2 * N_DOF;
 const Y_START: usize = 3 * N_DOF;
 
-// --------------------------------------------------------------------------
-// Evaluation helpers
-// --------------------------------------------------------------------------
-
-/// Build a 6D evaluation point [q0,q1,q2,p0,p1,p2] from separate Q and P slices.
 #[inline]
 fn construct_eval_point(q: &[f64], p: &[f64]) -> [f64; N_VARS] {
     [q[0], q[1], q[2], p[0], p[1], p[2]]
 }
 
-/// Compute the full Hamiltonian derivative dy/dt = [dH/dP, -dH/dQ] (length 6)
-/// into a caller-provided buffer, using the batched gradient.
 #[inline]
 fn eval_hamiltonian_derivative(q: &[f64], p: &[f64], sys: &PolynomialSystem, out: &mut [f64]) {
     let pt = construct_eval_point(q, p);
@@ -43,21 +35,11 @@ fn eval_hamiltonian_derivative(q: &[f64], p: &[f64], sys: &PolynomialSystem, out
     out[5] = -dh_dq[2];
 }
 
-// --------------------------------------------------------------------------
-// Tao frequency parameter
-// --------------------------------------------------------------------------
-
-/// omega = (c * delta)^(-order)
 #[inline]
 fn get_tao_omega(delta: f64, order: usize, c: f64) -> f64 {
     (c * delta).powi(-(order as i32))
 }
 
-// --------------------------------------------------------------------------
-// Gamma table for recursive composition
-// --------------------------------------------------------------------------
-
-/// Precompute gamma = 1/(2 - 2^(1/(order+1))) for all even orders from 4..=max_order.
 fn build_gamma_table(max_order: usize) -> Vec<f64> {
     let mut table = vec![0.0_f64; max_order + 1];
     let mut o = 4;
@@ -68,11 +50,6 @@ fn build_gamma_table(max_order: usize) -> Vec<f64> {
     table
 }
 
-// --------------------------------------------------------------------------
-// Splitting operators (all mutate q_ext in-place)
-// --------------------------------------------------------------------------
-
-/// phi_a: P -= delta * dH/dQ(Q, Y);  X += delta * dH/dP(Q, Y)
 #[inline]
 fn phi_h_a_update(q_ext: &mut [f64; N_EXT], delta: f64, sys: &PolynomialSystem) {
     let pt = [
@@ -90,7 +67,6 @@ fn phi_h_a_update(q_ext: &mut [f64; N_EXT], delta: f64, sys: &PolynomialSystem) 
     }
 }
 
-/// phi_b: Q += delta * dH/dP(X, P);  Y -= delta * dH/dQ(X, P)
 #[inline]
 fn phi_h_b_update(q_ext: &mut [f64; N_EXT], delta: f64, sys: &PolynomialSystem) {
     let pt = [
@@ -108,7 +84,6 @@ fn phi_h_b_update(q_ext: &mut [f64; N_EXT], delta: f64, sys: &PolynomialSystem) 
     }
 }
 
-/// phi_c: rotation mixing (Q,X) and (P,Y) via cos/sin(2*omega*delta).
 fn phi_omega_h_c_update(q_ext: &mut [f64; N_EXT], delta: f64, omega: f64) {
     let angle = 2.0 * omega * delta;
     let c = angle.cos();
@@ -132,14 +107,6 @@ fn phi_omega_h_c_update(q_ext: &mut [f64; N_EXT], delta: f64, omega: f64) {
     }
 }
 
-// --------------------------------------------------------------------------
-// Recursive composition
-// --------------------------------------------------------------------------
-
-/// Apply the recursive symplectic update of the given order.
-///
-/// order=2: a(dt/2) o b(dt/2) o c(dt) o b(dt/2) o a(dt/2)
-/// order>2: triple composition with gamma looked up from the precomputed table
 fn recursive_update(
     q_ext: &mut [f64; N_EXT],
     timestep: f64,
@@ -170,11 +137,6 @@ fn recursive_update(
     }
 }
 
-// --------------------------------------------------------------------------
-// Hermite interpolation for event refinement
-// --------------------------------------------------------------------------
-
-/// Cubic Hermite interpolant between two states, writing into `out`.
 #[inline]
 fn hermite_eval_dense(
     y0: &[f64],
@@ -197,9 +159,8 @@ fn hermite_eval_dense(
     }
 }
 
-/// Bisection on the Hermite interpolant to locate an event zero-crossing.
 fn hermite_refine_event(
-    event_fn: &mut EventCallback<'_>,
+    event_fn: &mut EventFn<'_>,
     t0: f64,
     y0: &[f64],
     f0: &[f64],
@@ -213,14 +174,14 @@ fn hermite_refine_event(
 ) -> PyResult<(f64, [f64; N_VARS])> {
     let mut a = 0.0_f64;
     let mut b = 1.0_f64;
-    let mut g_left = event_fn(t0, y0)?;
+    let mut g_left = event_fn.eval(t0, y0)?;
     let max_iter = 128;
     let mut y_mid = [0.0_f64; N_VARS];
 
     for _ in 0..max_iter {
         let mid = 0.5 * (a + b);
         hermite_eval_dense(y0, f0, y1, f1, mid, h, &mut y_mid);
-        let g_mid = event_fn(t0 + mid * h, &y_mid)?;
+        let g_mid = event_fn.eval(t0 + mid * h, &y_mid)?;
 
         if g_mid.abs() <= gtol {
             let t_hit = t0 + mid * h;
@@ -243,10 +204,6 @@ fn hermite_refine_event(
     hermite_eval_dense(y0, f0, y1, f1, x_hit, h, &mut y_mid);
     Ok((t_hit, y_mid))
 }
-
-// --------------------------------------------------------------------------
-// Main integration loop (no events)
-// --------------------------------------------------------------------------
 
 pub fn integrate_symplectic(
     y0: &[f64],
@@ -272,8 +229,8 @@ pub fn integrate_symplectic(
     if n_pts <= 1 {
         return IntegrationResult {
             dim,
-            internal_times: times.clone(),
-            internal_states_flat: states_flat.clone(),
+            internal_times: None,
+            internal_states_flat: None,
             times,
             states_flat,
             derivatives_flat,
@@ -329,8 +286,8 @@ pub fn integrate_symplectic(
 
     IntegrationResult {
         dim,
-        internal_times: times.clone(),
-        internal_states_flat: states_flat.clone(),
+        internal_times: None,
+        internal_states_flat: None,
         times,
         states_flat,
         derivatives_flat,
@@ -342,17 +299,13 @@ pub fn integrate_symplectic(
     }
 }
 
-// --------------------------------------------------------------------------
-// Integration loop with event detection
-// --------------------------------------------------------------------------
-
 pub fn integrate_symplectic_until_event(
     y0: &[f64],
     t_vals: &[f64],
     sys: &PolynomialSystem,
     order: usize,
     c_omega: f64,
-    event_fn: &mut EventCallback<'_>,
+    event_fn: &mut EventFn<'_>,
     direction: i32,
     xtol: f64,
     gtol: f64,
@@ -374,7 +327,7 @@ pub fn integrate_symplectic_until_event(
 
     let mut y_old = [0.0_f64; N_VARS];
     y_old.copy_from_slice(&y0[..dim]);
-    let mut g_old = event_fn(t_vals[0], &y_old)?;
+    let mut g_old = event_fn.eval(t_vals[0], &y_old)?;
 
     let gamma_table = build_gamma_table(order);
 
@@ -415,7 +368,7 @@ pub fn integrate_symplectic_until_event(
         }
 
         eval_hamiltonian_derivative(&y_new[..N_DOF], &y_new[N_DOF..], sys, &mut f_new);
-        let g_new = event_fn(t_new, &y_new)?;
+        let g_new = event_fn.eval(t_new, &y_new)?;
 
         let crossed = event_crossed(g_old, g_new, direction);
 
@@ -447,8 +400,8 @@ pub fn integrate_symplectic_until_event(
 
                 return Ok(IntegrationResult {
                     dim,
-                    internal_times: times.clone(),
-                    internal_states_flat: states_flat.clone(),
+                    internal_times: None,
+                    internal_states_flat: None,
                     times,
                     states_flat,
                     derivatives_flat,
@@ -459,14 +412,12 @@ pub fn integrate_symplectic_until_event(
                     event_state: Some(y_hit.to_vec()),
                 });
             }
-            // Non-terminal: record the event point and continue
             eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..], sys, &mut f_hit);
             times.push(t_hit);
             states_flat.extend_from_slice(&y_hit);
             derivatives_flat.extend_from_slice(&f_hit);
         }
 
-        // Record the end-of-step state
         times.push(t_new);
         states_flat.extend_from_slice(&y_new);
         derivatives_flat.extend_from_slice(&f_new);
@@ -478,8 +429,8 @@ pub fn integrate_symplectic_until_event(
 
     Ok(IntegrationResult {
         dim,
-        internal_times: times.clone(),
-        internal_states_flat: states_flat.clone(),
+        internal_times: None,
+        internal_states_flat: None,
         times,
         states_flat,
         derivatives_flat,

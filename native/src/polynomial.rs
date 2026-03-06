@@ -17,6 +17,7 @@ const N_VARS: usize = 6;
 pub struct PolynomialSystem {
     pub jac_h: Vec<Vec<Vec<f64>>>,
     pub clmo: Vec<Vec<u32>>,
+    pub max_deg: usize,
 }
 
 /// Unpack a 32-bit packed multi-index into 6 exponents `[k0, k1, ..., k5]`.
@@ -120,34 +121,32 @@ fn poly_evaluate_with_table(
 }
 
 impl PolynomialSystem {
-    /// Evaluate dH/dQ_i for a single DOF index `i` (0-based).
-    ///
-    /// `q` and `p` are each length-3 slices (N_SYMPLECTIC_DOF).
+    pub fn new(jac_h: Vec<Vec<Vec<f64>>>, clmo: Vec<Vec<u32>>) -> Self {
+        let mut max_deg = 0usize;
+        for var_idx in 0..N_VARS {
+            if var_idx < jac_h.len() {
+                for (d, coeffs) in jac_h[var_idx].iter().enumerate() {
+                    if !coeffs.is_empty() && d < clmo.len() && d > max_deg {
+                        max_deg = d;
+                    }
+                }
+            }
+        }
+        Self { jac_h, clmo, max_deg }
+    }
+
     #[inline]
     pub fn eval_dh_dq_component(&self, i: usize, point: &[f64; N_VARS]) -> f64 {
         polynomial_evaluate(&self.jac_h[i], point, &self.clmo)
     }
 
-    /// Evaluate dH/dP_i for a single DOF index `i` (0-based).
     #[inline]
     pub fn eval_dh_dp_component(&self, i: usize, point: &[f64; N_VARS]) -> f64 {
         polynomial_evaluate(&self.jac_h[3 + i], point, &self.clmo)
     }
 
-    /// Evaluate the full Jacobian (dH/dQ, dH/dP) with a single shared power table.
-    ///
-    /// Avoids rebuilding the power table 6 times (once per component) by
-    /// determining the max degree across all Jacobian polynomials, building
-    /// the table once, then evaluating all 6 polynomials against it.
     pub fn eval_gradient(&self, point: &[f64; N_VARS]) -> ([f64; 3], [f64; 3]) {
-        let mut max_deg = 0usize;
-        for var_idx in 0..N_VARS {
-            for (d, coeffs) in self.jac_h[var_idx].iter().enumerate() {
-                if !coeffs.is_empty() && d < self.clmo.len() && d > max_deg {
-                    max_deg = d;
-                }
-            }
-        }
+        let max_deg = self.max_deg;
 
         let mut pow_table = [[0.0_f64; 64]; N_VARS];
         for v in 0..N_VARS {

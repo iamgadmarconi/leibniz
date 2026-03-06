@@ -1,5 +1,3 @@
-use std::sync::LazyLock;
-
 use pyo3::PyResult;
 use pyo3::exceptions::PyRuntimeError;
 
@@ -11,23 +9,22 @@ use crate::utils::{
     pi_reject_factor,
 };
 
-use super::{EventCallback, IntegrationResult, RhsCallback};
+use super::{EventFn, IntegrationResult, RhsCallback};
 
 const S: usize = dop853_coeff::N_STAGES; // 12
 const S1: usize = S + 1; // 13
 const N_EXT: usize = dop853_coeff::N_STAGES_EXTENDED; // 16
 const IP: usize = dop853_coeff::INTERPOLATOR_POWER; // 7
 
-static A_FULL: LazyLock<[[f64; N_EXT]; N_EXT]> = LazyLock::new(dop853_coeff::a_full);
-static A_MAIN: LazyLock<[[f64; S]; S]> = LazyLock::new(dop853_coeff::a_main);
-static C_FULL: LazyLock<[f64; N_EXT]> = LazyLock::new(dop853_coeff::c_full);
-static C_MAIN: LazyLock<[f64; S]> = LazyLock::new(dop853_coeff::c_main);
-static B_HIGH: LazyLock<[f64; S]> = LazyLock::new(dop853_coeff::b_high);
-static E5: LazyLock<[f64; S1]> = LazyLock::new(dop853_coeff::e5);
-static E3: LazyLock<[f64; S1]> = LazyLock::new(dop853_coeff::e3);
-static D_COEFF: LazyLock<[[f64; N_EXT]; IP - 3]> = LazyLock::new(dop853_coeff::d);
+static A_FULL: [[f64; N_EXT]; N_EXT] = dop853_coeff::a_full();
+static A_MAIN: [[f64; S]; S] = dop853_coeff::a_main();
+static C_FULL: [f64; N_EXT] = dop853_coeff::c_full();
+static C_MAIN: [f64; S] = dop853_coeff::c_main();
+static B_HIGH: [f64; S] = dop853_coeff::b_high();
+static E5: [f64; S1] = dop853_coeff::e5();
+static E3: [f64; S1] = dop853_coeff::e3();
+static D_COEFF: [[f64; N_EXT]; IP - 3] = dop853_coeff::d();
 
-/// One DOP853 trial step.  k_flat[0..dim] must already contain k[0].
 fn dop853_step(
     rhs: &mut RhsCallback<'_>,
     t: f64,
@@ -41,34 +38,25 @@ fn dop853_step(
     err_vec: &mut [f64],
 ) -> PyResult<()> {
     let dim = y.len();
-    let a = &*A_MAIN;
-    let c = &*C_MAIN;
-    let b_high = &*B_HIGH;
-    let e5 = &*E5;
-    let e3 = &*E3;
 
     for i in 1..S {
         y_stage.copy_from_slice(y);
         for j in 0..i {
-            let aij = a[i][j];
-            if aij != 0.0 {
-                let k_off = j * dim;
-                for d in 0..dim {
-                    y_stage[d] += h * aij * k_flat[k_off + d];
-                }
+            let ha = h * A_MAIN[i][j];
+            let k_off = j * dim;
+            for d in 0..dim {
+                y_stage[d] += ha * k_flat[k_off + d];
             }
         }
-        rhs(t + c[i] * h, y_stage, &mut k_flat[i * dim..(i + 1) * dim])?;
+        rhs(t + C_MAIN[i] * h, y_stage, &mut k_flat[i * dim..(i + 1) * dim])?;
     }
 
     y_high.copy_from_slice(y);
     for j in 0..S {
-        let bj = b_high[j];
-        if bj != 0.0 {
-            let k_off = j * dim;
-            for d in 0..dim {
-                y_high[d] += h * bj * k_flat[k_off + d];
-            }
+        let hb = h * B_HIGH[j];
+        let k_off = j * dim;
+        for d in 0..dim {
+            y_high[d] += hb * k_flat[k_off + d];
         }
     }
 
@@ -79,18 +67,12 @@ fn dop853_step(
         err3[d] = 0.0;
     }
     for j in 0..S1 {
-        let c5 = e5[j];
-        let c3 = e3[j];
+        let c5 = E5[j];
+        let c3 = E3[j];
         let k_off = j * dim;
-        if c5 != 0.0 {
-            for d in 0..dim {
-                err5[d] += c5 * k_flat[k_off + d];
-            }
-        }
-        if c3 != 0.0 {
-            for d in 0..dim {
-                err3[d] += c3 * k_flat[k_off + d];
-            }
+        for d in 0..dim {
+            err5[d] += c5 * k_flat[k_off + d];
+            err3[d] += c3 * k_flat[k_off + d];
         }
     }
     for d in 0..dim {
@@ -109,6 +91,8 @@ fn dop853_step(
     Ok(())
 }
 
+/// Build the DOP853 dense interpolation cache into a flat buffer of size `IP * dim`.
+/// Layout: f_cache[i * dim + d] for polynomial index i, dimension d.
 fn dop853_build_dense_cache(
     rhs: &mut RhsCallback<'_>,
     t_old: f64,
@@ -121,60 +105,50 @@ fn dop853_build_dense_cache(
     dim: usize,
     kext_flat: &mut [f64],
     y_stage: &mut [f64],
-) -> PyResult<Vec<Vec<f64>>> {
-    let a_full = &*A_FULL;
-    let c_full = &*C_FULL;
-    let d_coeff = &*D_COEFF;
-
+    f_cache: &mut [f64],
+) -> PyResult<()> {
     kext_flat[..S1 * dim].copy_from_slice(&k_segment[..S1 * dim]);
 
     for srow in S1..N_EXT {
         for d in 0..dim {
             let mut acc = 0.0;
             for r in 0..srow {
-                let a = a_full[srow][r];
-                if a != 0.0 {
-                    acc += a * kext_flat[r * dim + d];
-                }
+                acc += A_FULL[srow][r] * kext_flat[r * dim + d];
             }
             y_stage[d] = y_old[d] + hseg * acc;
         }
-        let t_stage = t_old + c_full[srow] * hseg;
+        let t_stage = t_old + C_FULL[srow] * hseg;
         rhs(t_stage, y_stage, &mut kext_flat[srow * dim..(srow + 1) * dim])?;
     }
 
-    let mut f_cache = vec![vec![0.0; dim]; IP];
     for d in 0..dim {
         let delta = y_new[d] - y_old[d];
-        f_cache[0][d] = delta;
-        f_cache[1][d] = hseg * f_old[d] - delta;
-        f_cache[2][d] = 2.0 * delta - hseg * (f_new[d] + f_old[d]);
+        f_cache[0 * dim + d] = delta;
+        f_cache[1 * dim + d] = hseg * f_old[d] - delta;
+        f_cache[2 * dim + d] = 2.0 * delta - hseg * (f_new[d] + f_old[d]);
     }
 
     for irem in 0..(IP - 3) {
         for d in 0..dim {
             let mut acc = 0.0;
             for r in 0..N_EXT {
-                let coeff = d_coeff[irem][r];
-                if coeff != 0.0 {
-                    acc += coeff * kext_flat[r * dim + d];
-                }
+                acc += D_COEFF[irem][r] * kext_flat[r * dim + d];
             }
-            f_cache[3 + irem][d] = hseg * acc;
+            f_cache[(3 + irem) * dim + d] = hseg * acc;
         }
     }
-    Ok(f_cache)
+    Ok(())
 }
 
-fn dop853_eval_dense(y_old: &[f64], f_cache: &[Vec<f64>], x: f64, out: &mut [f64]) {
-    let dim = y_old.len();
+fn dop853_eval_dense(y_old: &[f64], f_cache: &[f64], dim: usize, x: f64, out: &mut [f64]) {
     for d in 0..dim {
         out[d] = 0.0;
     }
 
     for i in (0..IP).rev() {
+        let base = i * dim;
         for d in 0..dim {
-            out[d] += f_cache[i][d];
+            out[d] += f_cache[base + d];
         }
         if (IP - 1 - i) % 2 == 0 {
             for v in out.iter_mut().take(dim) {
@@ -193,27 +167,23 @@ fn dop853_eval_dense(y_old: &[f64], f_cache: &[Vec<f64>], x: f64, out: &mut [f64
     }
 }
 
-/// Analytic derivative of the DOP853 dense output polynomial w.r.t. time.
-///
-/// Uses forward-mode AD (dual numbers) through the same Horner scheme as
-/// `dop853_eval_dense`, tracking both value and d(value)/dx via the
-/// product rule at each multiplication.
 fn dop853_eval_dense_deriv(
-    f_cache: &[Vec<f64>],
+    f_cache: &[f64],
+    dim: usize,
     x: f64,
     hseg: f64,
     out: &mut [f64],
     val_buf: &mut [f64],
 ) {
-    let dim = out.len();
     for d in 0..dim {
         out[d] = 0.0;
         val_buf[d] = 0.0;
     }
 
     for i in (0..IP).rev() {
+        let base = i * dim;
         for d in 0..dim {
-            val_buf[d] += f_cache[i][d];
+            val_buf[d] += f_cache[base + d];
         }
         if (IP - 1 - i) % 2 == 0 {
             for d in 0..dim {
@@ -236,7 +206,7 @@ fn dop853_eval_dense_deriv(
 
 fn dop853_refine_in_step(
     rhs: &mut RhsCallback<'_>,
-    event_fn: &mut EventCallback<'_>,
+    event_fn: &mut EventFn<'_>,
     t0: f64,
     y0: &[f64],
     f0: &[f64],
@@ -251,19 +221,20 @@ fn dop853_refine_in_step(
     kext_flat: &mut [f64],
     y_stage: &mut [f64],
     y_buf: &mut [f64],
+    f_cache: &mut [f64],
 ) -> PyResult<f64> {
-    let f_cache = dop853_build_dense_cache(
-        rhs, t0, y0, f0, y1, f1, h, k_segment, dim, kext_flat, y_stage,
+    dop853_build_dense_cache(
+        rhs, t0, y0, f0, y1, f1, h, k_segment, dim, kext_flat, y_stage, f_cache,
     )?;
 
     let mut a = 0.0;
     let mut b = 1.0;
-    let mut g_left = event_fn(t0, y0)?;
+    let mut g_left = event_fn.eval(t0, y0)?;
 
     for _ in 0..128 {
         let mid = 0.5 * (a + b);
-        dop853_eval_dense(y0, &f_cache, mid, y_buf);
-        let g_mid = event_fn(t0 + mid * h, y_buf)?;
+        dop853_eval_dense(y0, f_cache, dim, mid, y_buf);
+        let g_mid = event_fn.eval(t0 + mid * h, y_buf)?;
         if g_mid.abs() <= gtol {
             return Ok(t0 + mid * h);
         }
@@ -276,7 +247,7 @@ fn dop853_refine_in_step(
     }
 
     let x_hit = b;
-    dop853_eval_dense(y0, &f_cache, x_hit, y_buf);
+    dop853_eval_dense(y0, f_cache, dim, x_hit, y_buf);
     Ok(t0 + x_hit * h)
 }
 
@@ -306,7 +277,7 @@ pub fn integrate_dop853(
     max_step: f64,
     min_step: f64,
     max_steps: usize,
-    mut event_fn: Option<&mut EventCallback<'_>>,
+    mut event_fn: Option<&mut EventFn<'_>>,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -338,7 +309,7 @@ pub fn integrate_dop853(
         states_flat.extend_from_slice(&y);
         derivatives_flat.extend_from_slice(&k_flat[..dim]);
 
-        let mut g_prev = event_cb(t, &y)?;
+        let mut g_prev = event_cb.eval(t, &y)?;
         let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
         let mut err_prev = -1.0;
         let mut accepted = 0usize;
@@ -354,8 +325,8 @@ pub fn integrate_dop853(
             if terminal {
                 return Ok(IntegrationResult {
                     dim,
-                    internal_times: ts.clone(),
-                    internal_states_flat: states_flat.clone(),
+                    internal_times: None,
+                    internal_states_flat: None,
                     times: ts,
                     states_flat,
                     derivatives_flat,
@@ -371,6 +342,7 @@ pub fn integrate_dop853(
         let mut kext_flat = vec![0.0; N_EXT * dim];
         let mut y_hit_buf = vec![0.0; dim];
         let mut f_hit_buf = vec![0.0; dim];
+        let mut f_cache = vec![0.0; IP * dim];
 
         while t < tf {
             if accepted + rejected >= max_steps {
@@ -416,7 +388,7 @@ pub fn integrate_dop853(
                     "DOP853 step underflow: integrator made no forward progress",
                 )?;
 
-                let g_new = event_cb(t_new, &y_high_buf)?;
+                let g_new = event_cb.eval(t_new, &y_high_buf)?;
                 accepted += 1;
 
                 if event_crossed(g_prev, g_new, direction) {
@@ -439,6 +411,7 @@ pub fn integrate_dop853(
                         &mut kext_flat,
                         &mut y_stage,
                         &mut y_hit_buf,
+                        &mut f_cache,
                     )?;
                     #[cfg(debug_assertions)]
                     ensure_finite_vec(
@@ -464,8 +437,8 @@ pub fn integrate_dop853(
                         derivatives_flat.extend_from_slice(&f_hit_buf);
                         return Ok(IntegrationResult {
                             dim,
-                            internal_times: ts.clone(),
-                            internal_states_flat: states_flat.clone(),
+                            internal_times: None,
+                            internal_states_flat: None,
                             times: ts,
                             states_flat,
                             derivatives_flat,
@@ -503,8 +476,8 @@ pub fn integrate_dop853(
 
         return Ok(IntegrationResult {
             dim,
-            internal_times: ts.clone(),
-            internal_states_flat: states_flat.clone(),
+            internal_times: None,
+            internal_states_flat: None,
             times: ts,
             states_flat,
             derivatives_flat,
@@ -516,19 +489,25 @@ pub fn integrate_dop853(
         });
     }
 
-    // ---- non-event path ----
+    // ---- non-event path (streaming dense output) ----
     let mut t = t0;
     let mut y = y0.to_vec();
 
     rhs(t, &y, &mut k_flat[..dim])?;
 
     let mut ts_internal = vec![t];
-    let mut ys_flat = Vec::with_capacity(dim * 64);
-    let mut dys_flat = Vec::with_capacity(dim * 64);
-    ys_flat.extend_from_slice(&y);
-    dys_flat.extend_from_slice(&k_flat[..dim]);
+    let mut ys_internal = Vec::with_capacity(dim * 64);
+    ys_internal.extend_from_slice(&y);
 
-    let mut k_store: Vec<f64> = Vec::with_capacity(S1 * dim * 64);
+    let mut states_flat = vec![0.0; t_eval.len() * dim];
+    let mut derivatives_flat = vec![0.0; t_eval.len() * dim];
+    let mut f_cache = vec![0.0; IP * dim];
+    let mut kext_flat = vec![0.0; N_EXT * dim];
+    let mut val_buf = vec![0.0; dim];
+
+    states_flat[..dim].copy_from_slice(&y);
+    rhs(t, &y, &mut derivatives_flat[..dim])?;
+    let mut eval_idx = 1usize;
 
     let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
     let mut err_prev = -1.0;
@@ -580,9 +559,54 @@ pub fn integrate_dop853(
             )?;
 
             ts_internal.push(t_new);
-            ys_flat.extend_from_slice(&y_high_buf);
-            dys_flat.extend_from_slice(&k_flat[S * dim..S1 * dim]);
-            k_store.extend_from_slice(&k_flat[..S1 * dim]);
+            ys_internal.extend_from_slice(&y_high_buf);
+
+            if eval_idx < t_eval.len() && t_eval[eval_idx] <= t_new {
+                dop853_build_dense_cache(
+                    rhs,
+                    t,
+                    &y,
+                    &k_flat[..dim],
+                    &y_high_buf,
+                    &k_flat[S * dim..S1 * dim],
+                    h,
+                    &k_flat[..S1 * dim],
+                    dim,
+                    &mut kext_flat,
+                    &mut y_stage,
+                    &mut f_cache,
+                )?;
+
+                while eval_idx < t_eval.len() && t_eval[eval_idx] <= t_new {
+                    let t_q = t_eval[eval_idx];
+                    let x = if h == 0.0 { 0.0 } else { (t_q - t) / h };
+                    let out_off = eval_idx * dim;
+                    dop853_eval_dense(
+                        &y,
+                        &f_cache,
+                        dim,
+                        x,
+                        &mut states_flat[out_off..out_off + dim],
+                    );
+                    ensure_finite_vec(
+                        &states_flat[out_off..out_off + dim],
+                        "DOP853 dense output produced a non-finite state",
+                    )?;
+                    dop853_eval_dense_deriv(
+                        &f_cache,
+                        dim,
+                        x,
+                        h,
+                        &mut derivatives_flat[out_off..out_off + dim],
+                        &mut val_buf,
+                    );
+                    ensure_finite_vec(
+                        &derivatives_flat[out_off..out_off + dim],
+                        "DOP853 dense output produced a non-finite derivative",
+                    )?;
+                    eval_idx += 1;
+                }
+            }
 
             y.copy_from_slice(&y_high_buf);
             k_flat.copy_within(S * dim..S1 * dim, 0);
@@ -602,84 +626,13 @@ pub fn integrate_dop853(
         }
     }
 
-    // Dense output
-    let n_nodes = ts_internal.len();
-    let mut states_flat = vec![0.0; t_eval.len() * dim];
-    let mut derivatives_flat = vec![0.0; t_eval.len() * dim];
-    let mut seg_idx = 0usize;
-    let mut last_j: Option<usize> = None;
-    let mut f_cache: Vec<Vec<f64>> = vec![vec![0.0; dim]; IP];
-    let mut kext_flat = vec![0.0; N_EXT * dim];
-    let mut val_buf = vec![0.0; dim];
-
-    for (idx, &t_q) in t_eval.iter().enumerate() {
-        while seg_idx + 1 < n_nodes && ts_internal[seg_idx + 1] <= t_q {
-            seg_idx += 1;
-        }
-        let j = seg_idx.min(n_nodes.saturating_sub(2));
-        let t_left = ts_internal[j];
-        let t_right = ts_internal[j + 1];
-        let hseg = t_right - t_left;
-        if hseg == 0.0 {
-            let y_old = &ys_flat[j * dim..(j + 1) * dim];
-            let out_off = idx * dim;
-            states_flat[out_off..out_off + dim].copy_from_slice(y_old);
-            let dy_old = &dys_flat[j * dim..(j + 1) * dim];
-            derivatives_flat[out_off..out_off + dim].copy_from_slice(dy_old);
-            continue;
-        }
-        let x = (t_q - t_left) / hseg;
-
-        if last_j != Some(j) {
-            let k_seg = &k_store[j * S1 * dim..(j + 1) * S1 * dim];
-            let y_old = &ys_flat[j * dim..(j + 1) * dim];
-            let f_old = &dys_flat[j * dim..(j + 1) * dim];
-            let y_new = &ys_flat[(j + 1) * dim..(j + 2) * dim];
-            let f_new = &dys_flat[(j + 1) * dim..(j + 2) * dim];
-            f_cache = dop853_build_dense_cache(
-                rhs,
-                t_left,
-                y_old,
-                f_old,
-                y_new,
-                f_new,
-                hseg,
-                k_seg,
-                dim,
-                &mut kext_flat,
-                &mut y_stage,
-            )?;
-            last_j = Some(j);
-        }
-
-        let y_old = &ys_flat[j * dim..(j + 1) * dim];
-        let out_off = idx * dim;
-        dop853_eval_dense(y_old, &f_cache, x, &mut states_flat[out_off..out_off + dim]);
-        ensure_finite_vec(
-            &states_flat[out_off..out_off + dim],
-            "DOP853 dense output produced a non-finite state",
-        )?;
-
-        dop853_eval_dense_deriv(
-            &f_cache,
-            x,
-            hseg,
-            &mut derivatives_flat[out_off..out_off + dim],
-            &mut val_buf,
-        );
-        ensure_finite_vec(
-            &derivatives_flat[out_off..out_off + dim],
-            "DOP853 dense output produced a non-finite derivative",
-        )?;
-    }
-
     Ok(IntegrationResult {
         dim,
         times: t_eval.to_vec(),
         states_flat,
         derivatives_flat,
-        internal_times: ts_internal,
-        internal_states_flat: ys_flat,
+        internal_times: Some(ts_internal),
+        internal_states_flat: Some(ys_internal),
         accepted_steps: accepted,
         rejected_steps: rejected,
         event_hit: false,

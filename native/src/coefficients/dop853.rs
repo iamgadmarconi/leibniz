@@ -2,7 +2,7 @@ pub const N_STAGES: usize = 12;
 pub const N_STAGES_EXTENDED: usize = 16;
 pub const INTERPOLATOR_POWER: usize = 7;
 
-pub fn c_full() -> [f64; N_STAGES_EXTENDED] {
+pub const fn c_full() -> [f64; N_STAGES_EXTENDED] {
     [
         0.0,
         0.526001519587677318785587544488e-01,
@@ -23,7 +23,7 @@ pub fn c_full() -> [f64; N_STAGES_EXTENDED] {
     ]
 }
 
-pub fn a_full() -> [[f64; N_STAGES_EXTENDED]; N_STAGES_EXTENDED] {
+pub const fn a_full() -> [[f64; N_STAGES_EXTENDED]; N_STAGES_EXTENDED] {
     let mut a = [[0.0; N_STAGES_EXTENDED]; N_STAGES_EXTENDED];
 
     a[1][0] = 5.26001519587677318785587544488e-2;
@@ -126,7 +126,7 @@ pub fn a_full() -> [[f64; N_STAGES_EXTENDED]; N_STAGES_EXTENDED] {
     a
 }
 
-pub fn a_main() -> [[f64; N_STAGES]; N_STAGES] {
+pub const fn a_main() -> [[f64; N_STAGES]; N_STAGES] {
     let full = a_full();
     let mut main = [[0.0; N_STAGES]; N_STAGES];
     let mut i = 0;
@@ -141,7 +141,7 @@ pub fn a_main() -> [[f64; N_STAGES]; N_STAGES] {
     main
 }
 
-pub fn c_main() -> [f64; N_STAGES] {
+pub const fn c_main() -> [f64; N_STAGES] {
     let full = c_full();
     let mut c = [0.0; N_STAGES];
     let mut i = 0;
@@ -152,7 +152,7 @@ pub fn c_main() -> [f64; N_STAGES] {
     c
 }
 
-pub fn b_high() -> [f64; N_STAGES] {
+pub const fn b_high() -> [f64; N_STAGES] {
     let full = a_full();
     let mut b = [0.0; N_STAGES];
     let mut i = 0;
@@ -163,7 +163,7 @@ pub fn b_high() -> [f64; N_STAGES] {
     b
 }
 
-pub fn e3() -> [f64; N_STAGES + 1] {
+pub const fn e3() -> [f64; N_STAGES + 1] {
     let b = b_high();
     let mut e3 = [0.0; N_STAGES + 1];
     let mut i = 0;
@@ -177,7 +177,7 @@ pub fn e3() -> [f64; N_STAGES + 1] {
     e3
 }
 
-pub fn e5() -> [f64; N_STAGES + 1] {
+pub const fn e5() -> [f64; N_STAGES + 1] {
     let mut e5 = [0.0; N_STAGES + 1];
     e5[0] = 0.1312004499419488073250102996e-1;
     e5[5] = -0.1225156446376204440720569753e+1;
@@ -190,7 +190,7 @@ pub fn e5() -> [f64; N_STAGES + 1] {
     e5
 }
 
-pub fn d() -> [[f64; N_STAGES_EXTENDED]; INTERPOLATOR_POWER - 3] {
+pub const fn d() -> [[f64; N_STAGES_EXTENDED]; INTERPOLATOR_POWER - 3] {
     let mut d = [[0.0; N_STAGES_EXTENDED]; INTERPOLATOR_POWER - 3];
 
     d[0][0] = -0.84289382761090128651353491142e+1;
