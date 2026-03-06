@@ -1,5 +1,6 @@
 mod atmosphere;
 mod bindings;
+pub mod coordinates;
 mod dynamics;
 pub mod errors;
 pub mod events;
@@ -8,6 +9,7 @@ mod integrators;
 mod jit;
 pub mod linalg;
 mod polynomial;
+pub mod rootfinding;
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;

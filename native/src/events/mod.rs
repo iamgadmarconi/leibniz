@@ -43,8 +43,7 @@ impl SurfaceEvent {
 }
 
 // ---------------------------------------------------------------------------
-// Low-level crossing-detection helpers (used by integrators for bisection
-// refinement of event times).
+// Crossing-detection helpers used by the integration step loop.
 // ---------------------------------------------------------------------------
 
 /// True if the event function value is within tolerance of zero.
@@ -65,45 +64,6 @@ pub fn event_crossed(g_prev: f64, g_new: f64, direction: i32) -> bool {
     } else {
         g_prev > 0.0 && g_new <= 0.0
     }
-}
-
-/// True if the midpoint `g_mid` is on the opposite side of zero from `g_left`,
-/// indicating the crossing is in the left sub-interval.
-#[inline]
-pub fn crossed_direction(g_left: f64, g_mid: f64, direction: i32) -> bool {
-    if direction == 0 {
-        (g_left < 0.0 && g_mid > 0.0) || (g_left > 0.0 && g_mid < 0.0)
-    } else if direction > 0 {
-        g_left < 0.0 && g_mid > 0.0
-    } else {
-        g_left > 0.0 && g_mid < 0.0
-    }
-}
-
-/// Advance one bisection step, returning the updated `(a, b, g_left)`.
-#[inline]
-pub fn bisection_update(
-    mut a: f64,
-    mut b: f64,
-    mut g_left: f64,
-    mid: f64,
-    g_mid: f64,
-    crossed: bool,
-) -> (f64, f64, f64) {
-    if crossed {
-        b = mid;
-    } else {
-        a = mid;
-        g_left = g_mid;
-    }
-    (a, b, g_left)
-}
-
-/// True if the bisection bracket `[a, b]` (in step-fraction space) is
-/// narrower than `xtol` in physical time units.
-#[inline]
-pub fn bracket_converged(a: f64, b: f64, h: f64, xtol: f64) -> bool {
-    (b - a) * h.abs() <= xtol
 }
 
 // ---------------------------------------------------------------------------

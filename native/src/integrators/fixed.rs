@@ -1,8 +1,6 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use crate::events::{
-    bisection_update, bracket_converged, crossed_direction, event_crossed, event_satisfied,
-};
+use crate::events::{event_crossed, event_satisfied};
 use super::utils::{ensure_finite_vec, ensure_positive_finite_step};
 
 use super::coefficients::{rk4, rk6, rk8};
@@ -128,33 +126,25 @@ fn hermite_refine_in_step(
     y1: &[f64],
     f1: &[f64],
     h: f64,
-    direction: i32,
+    _direction: i32,
     xtol: f64,
-    gtol: f64,
+    _gtol: f64,
     y_buf: &mut [f64],
 ) -> LeibnizResult<f64> {
-    let mut a = 0.0;
-    let mut b = 1.0;
-    let mut g_left = event_fn.eval(t0, y0)?;
+    let alpha_tol = xtol / h.abs().max(f64::EPSILON);
+    let alpha = crate::rootfinding::brent_try(
+        &mut |x| {
+            hermite_eval_dense(y0, f0, y1, f1, x, h, y_buf);
+            event_fn.eval(t0 + x * h, y_buf)
+        },
+        0.0,
+        1.0,
+        alpha_tol,
+        128,
+    )?.unwrap_or(1.0);
 
-    for _ in 0..128 {
-        let mid = 0.5 * (a + b);
-        hermite_eval_dense(y0, f0, y1, f1, mid, h, y_buf);
-        let g_mid = event_fn.eval(t0 + mid * h, y_buf)?;
-        if g_mid.abs() <= gtol {
-            return Ok(t0 + mid * h);
-        }
-
-        let crossed = crossed_direction(g_left, g_mid, direction);
-        (a, b, g_left) = bisection_update(a, b, g_left, mid, g_mid, crossed);
-        if bracket_converged(a, b, h, xtol) {
-            break;
-        }
-    }
-
-    let x_hit = b;
-    hermite_eval_dense(y0, f0, y1, f1, x_hit, h, y_buf);
-    Ok(t0 + x_hit * h)
+    hermite_eval_dense(y0, f0, y1, f1, alpha, h, y_buf);
+    Ok(t0 + alpha * h)
 }
 
 pub fn integrate_fixed(
