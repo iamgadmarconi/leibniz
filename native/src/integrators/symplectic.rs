@@ -5,7 +5,7 @@
 use crate::errors::LeibnizResult;
 
 use crate::polynomial::PolynomialSystem;
-use crate::events::{bisection_update, bracket_converged, crossed_direction, event_crossed};
+use crate::events::event_crossed;
 
 use super::{EventFn, IntegrationResult};
 
@@ -168,41 +168,26 @@ fn hermite_refine_event(
     y1: &[f64],
     f1: &[f64],
     h: f64,
-    direction: i32,
+    _direction: i32,
     xtol: f64,
-    gtol: f64,
+    _gtol: f64,
 ) -> LeibnizResult<(f64, [f64; N_VARS])> {
-    let mut a = 0.0_f64;
-    let mut b = 1.0_f64;
-    let mut g_left = event_fn.eval(t0, y0)?;
-    let max_iter = 128;
     let mut y_mid = [0.0_f64; N_VARS];
 
-    for _ in 0..max_iter {
-        let mid = 0.5 * (a + b);
-        hermite_eval_dense(y0, f0, y1, f1, mid, h, &mut y_mid);
-        let g_mid = event_fn.eval(t0 + mid * h, &y_mid)?;
+    let alpha_tol = xtol / h.abs().max(f64::EPSILON);
+    let alpha = crate::rootfinding::brent_try(
+        &mut |x| {
+            hermite_eval_dense(y0, f0, y1, f1, x, h, &mut y_mid);
+            event_fn.eval(t0 + x * h, &y_mid)
+        },
+        0.0,
+        1.0,
+        alpha_tol,
+        128,
+    )?.unwrap_or(1.0);
 
-        if g_mid.abs() <= gtol {
-            let t_hit = t0 + mid * h;
-            return Ok((t_hit, y_mid));
-        }
-
-        let crossed = crossed_direction(g_left, g_mid, direction);
-        let (a2, b2, gl2) = bisection_update(a, b, g_left, mid, g_mid, crossed);
-        a = a2;
-        b = b2;
-        g_left = gl2;
-
-        if bracket_converged(a, b, h, xtol) {
-            break;
-        }
-    }
-
-    let x_hit = b;
-    let t_hit = t0 + x_hit * h;
-    hermite_eval_dense(y0, f0, y1, f1, x_hit, h, &mut y_mid);
-    Ok((t_hit, y_mid))
+    hermite_eval_dense(y0, f0, y1, f1, alpha, h, &mut y_mid);
+    Ok((t0 + alpha * h, y_mid))
 }
 
 pub fn integrate_symplectic(

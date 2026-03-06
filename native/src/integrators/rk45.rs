@@ -1,8 +1,6 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use crate::events::{
-    bisection_update, bracket_converged, crossed_direction, event_crossed, event_satisfied,
-};
+use crate::events::{event_crossed, event_satisfied};
 use super::utils::{
     adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
     ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
@@ -120,35 +118,28 @@ fn rk45_refine_in_step(
     h: f64,
     k_flat: &[f64],
     dim: usize,
-    direction: i32,
+    _direction: i32,
     xtol: f64,
-    gtol: f64,
+    _gtol: f64,
     y_buf: &mut [f64],
     q_cache: &mut [f64],
 ) -> LeibnizResult<f64> {
     rk45_build_q_cache_flat(k_flat, dim, q_cache);
-    let mut a = 0.0;
-    let mut b = 1.0;
-    let mut g_left = event_fn.eval(t0, y0)?;
 
-    for _ in 0..128 {
-        let mid = 0.5 * (a + b);
-        rk45_eval_dense_flat(y0, q_cache, mid, h, y_buf);
-        let g_mid = event_fn.eval(t0 + mid * h, y_buf)?;
-        if g_mid.abs() <= gtol {
-            return Ok(t0 + mid * h);
-        }
+    let alpha_tol = xtol / h.abs().max(f64::EPSILON);
+    let alpha = crate::rootfinding::brent_try(
+        &mut |x| {
+            rk45_eval_dense_flat(y0, q_cache, x, h, y_buf);
+            event_fn.eval(t0 + x * h, y_buf)
+        },
+        0.0,
+        1.0,
+        alpha_tol,
+        128,
+    )?.unwrap_or(1.0);
 
-        let crossed = crossed_direction(g_left, g_mid, direction);
-        (a, b, g_left) = bisection_update(a, b, g_left, mid, g_mid, crossed);
-        if bracket_converged(a, b, h, xtol) {
-            break;
-        }
-    }
-
-    let x_hit = b;
-    rk45_eval_dense_flat(y0, q_cache, x_hit, h, y_buf);
-    Ok(t0 + x_hit * h)
+    rk45_eval_dense_flat(y0, q_cache, alpha, h, y_buf);
+    Ok(t0 + alpha * h)
 }
 
 pub fn integrate_rk45(

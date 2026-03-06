@@ -1,8 +1,6 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use crate::events::{
-    bisection_update, bracket_converged, crossed_direction, event_crossed, event_satisfied,
-};
+use crate::events::{event_crossed, event_satisfied};
 use super::utils::{
     adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
     ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
@@ -224,9 +222,9 @@ fn dop853_refine_in_step(
     h: f64,
     k_segment: &[f64],
     dim: usize,
-    direction: i32,
+    _direction: i32,
     xtol: f64,
-    gtol: f64,
+    _gtol: f64,
     kext_flat: &mut [f64],
     y_stage: &mut [f64],
     y_buf: &mut [f64],
@@ -236,28 +234,20 @@ fn dop853_refine_in_step(
         rhs, t0, y0, f0, y1, f1, h, k_segment, dim, kext_flat, y_stage, f_cache,
     )?;
 
-    let mut a = 0.0;
-    let mut b = 1.0;
-    let mut g_left = event_fn.eval(t0, y0)?;
+    let alpha_tol = xtol / h.abs().max(f64::EPSILON);
+    let alpha = crate::rootfinding::brent_try(
+        &mut |x| {
+            dop853_eval_dense(y0, f_cache, dim, x, y_buf);
+            event_fn.eval(t0 + x * h, y_buf)
+        },
+        0.0,
+        1.0,
+        alpha_tol,
+        128,
+    )?.unwrap_or(1.0);
 
-    for _ in 0..128 {
-        let mid = 0.5 * (a + b);
-        dop853_eval_dense(y0, f_cache, dim, mid, y_buf);
-        let g_mid = event_fn.eval(t0 + mid * h, y_buf)?;
-        if g_mid.abs() <= gtol {
-            return Ok(t0 + mid * h);
-        }
-
-        let crossed = crossed_direction(g_left, g_mid, direction);
-        (a, b, g_left) = bisection_update(a, b, g_left, mid, g_mid, crossed);
-        if bracket_converged(a, b, h, xtol) {
-            break;
-        }
-    }
-
-    let x_hit = b;
-    dop853_eval_dense(y0, f_cache, dim, x_hit, y_buf);
-    Ok(t0 + x_hit * h)
+    dop853_eval_dense(y0, f_cache, dim, alpha, y_buf);
+    Ok(t0 + alpha * h)
 }
 
 fn dop853_error_norm(h: f64, err5: &[f64], err3: &[f64], scale: &[f64]) -> f64 {

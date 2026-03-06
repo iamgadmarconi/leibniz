@@ -1,0 +1,271 @@
+/// Analytical utilities for the Circular Restricted Three-Body Problem.
+///
+/// All functions are purely analytical (no SPICE, no ephemeris) and operate
+/// on the standard 6-D state vector `[x, y, z, vx, vy, vz]`.
+///
+/// Contents:
+///
+/// - **System parameters** — mass parameter μ, angular velocity.
+/// - **Frame rotations** — synodic (rotating) ↔ inertial conversions.
+/// - **Unit conversions** — SI ↔ nondimensional CR3BP units.
+/// - **Energy / potential** — gravitational potential, effective potential,
+///   Hamiltonian energy, Jacobi constant, and integration health checks.
+///
+/// For ephemeris-backed transforms (real body positions, variable θ(t))
+/// see `crate::frames::Cr3bpRotatingEngine`.
+///
+/// # References
+/// Szebehely, V. (1967). *Theory of Orbits*. Academic Press.
+
+/// SI gravitational constant (m³ kg⁻¹ s⁻²). Used only when SI-unit
+/// functions are called with physical masses and distances.
+const G_SI: f64 = 6.674e-11;
+
+// ---------------------------------------------------------------------------
+// System parameters
+// ---------------------------------------------------------------------------
+
+/// Dimensionless mass parameter μ = m₂ / (m₁ + m₂).
+#[inline]
+pub fn get_mass_parameter(m1: f64, m2: f64) -> f64 {
+    m2 / (m1 + m2)
+}
+
+/// Mean motion (angular velocity) of the binary system.
+///
+/// n = √(G (m₁+m₂) / d³)  [rad s⁻¹]
+///
+/// Pass SI masses (kg) and distance (m) to get rad/s.
+#[inline]
+pub fn get_angular_velocity(m1: f64, m2: f64, distance: f64) -> f64 {
+    (G_SI * (m1 + m2) / (distance * distance * distance)).sqrt()
+}
+
+// ---------------------------------------------------------------------------
+// Frame rotations (nondimensional)
+// ---------------------------------------------------------------------------
+
+/// Convert a state vector from the **synodic (rotating)** frame to the
+/// **inertial** frame.
+///
+/// In the nondimensional CR3BP the rotating frame turns at unit angular
+/// velocity, so at nondimensional time `t` the rotation angle is `θ = t`.
+///
+/// The forward rotation matrix is:
+/// ```text
+/// R(t) = [[cos t, -sin t, 0],
+///          [sin t,  cos t, 0],
+///          [0,      0,     1]]
+/// ```
+///
+/// - Positions: `r_i = R(t) · r_r`
+/// - Velocities: `v_i = R(t) · (v_r + Ω × r_r)`, where `Ω × [x,y,z] = [-y, x, 0]`
+pub fn rotating_to_inertial(state: &[f64; 6], t: f64) -> [f64; 6] {
+    let [x, y, z, vx, vy, vz] = *state;
+    let ct = t.cos();
+    let st = t.sin();
+
+    // Position: r_i = R · r_r
+    let px = ct * x - st * y;
+    let py = st * x + ct * y;
+    let pz = z;
+
+    // Velocity: v_i = R · (v_r + Ω × r_r),  Ω × r_r = (-y, x, 0)
+    // so v_r + Ω × r_r = [vx - y, vy + x, vz]
+    let ax = vx - y;
+    let ay = vy + x;
+    let az = vz;
+
+    let vel_x = ct * ax - st * ay;
+    let vel_y = st * ax + ct * ay;
+    let vel_z = az;
+
+    [px, py, pz, vel_x, vel_y, vel_z]
+}
+
+/// Convert a state vector from the **inertial** frame to the **synodic
+/// (rotating)** frame.
+///
+/// Inverse of [`rotating_to_inertial`].
+///
+/// - Positions: `r_r = R(t)ᵀ · r_i`
+/// - Velocities: `v_r = R(t)ᵀ · (v_i − Ω × r_i)`, where `Ω × [x,y,z] = [-y, x, 0]`
+///   (using the *inertial* coordinates x, y).
+pub fn inertial_to_rotating(state: &[f64; 6], t: f64) -> [f64; 6] {
+    let [x, y, z, vx, vy, vz] = *state;
+    let ct = t.cos();
+    let st = t.sin();
+
+    // Position: r_r = Rᵀ · r_i
+    let px =  ct * x + st * y;
+    let py = -st * x + ct * y;
+    let pz = z;
+
+    // Velocity: v_r = Rᵀ · (v_i − Ω × r_i),  Ω × r_i = (-y, x, 0)
+    // v_i - Ω × r_i = [vx - (-y), vy - x, vz] = [vx + y, vy - x, vz]
+    let ax = vx + y;
+    let ay = vy - x;
+    let az = vz;
+
+    let vel_x =  ct * ax + st * ay;
+    let vel_y = -st * ax + ct * ay;
+    let vel_z = az;
+
+    [px, py, pz, vel_x, vel_y, vel_z]
+}
+
+// ---------------------------------------------------------------------------
+// Unit conversions
+// ---------------------------------------------------------------------------
+
+/// Convert an SI state `[m, m/s]` to nondimensional CR3BP units.
+///
+/// Also returns the dimensionless mass parameter μ.
+///
+/// Nondimensionalisation:
+/// - Length unit: `d` (primary–secondary distance)
+/// - Time unit: `1/n` (mean motion period / 2π)
+/// - Velocity unit: `d · n`
+pub fn to_crtbp_units(
+    state_si: &[f64; 6],
+    m1: f64,
+    m2: f64,
+    distance: f64,
+) -> ([f64; 6], f64) {
+    let n = get_angular_velocity(m1, m2, distance);
+    let mu = get_mass_parameter(m1, m2);
+    let v_scale = distance * n;
+
+    let state = [
+        state_si[0] / distance,
+        state_si[1] / distance,
+        state_si[2] / distance,
+        state_si[3] / v_scale,
+        state_si[4] / v_scale,
+        state_si[5] / v_scale,
+    ];
+    (state, mu)
+}
+
+/// Convert a nondimensional CR3BP state to SI units `[m, m/s]`.
+pub fn to_si_units(state: &[f64; 6], m1: f64, m2: f64, distance: f64) -> [f64; 6] {
+    let n = get_angular_velocity(m1, m2, distance);
+    let v_scale = distance * n;
+
+    [
+        state[0] * distance,
+        state[1] * distance,
+        state[2] * distance,
+        state[3] * v_scale,
+        state[4] * v_scale,
+        state[5] * v_scale,
+    ]
+}
+
+/// Convert time from SI seconds to nondimensional CR3BP time units.
+///
+/// `t_dimless = t_si · n`
+#[inline]
+pub fn dimless_time(t_si: f64, m1: f64, m2: f64, distance: f64) -> f64 {
+    t_si * get_angular_velocity(m1, m2, distance)
+}
+
+/// Convert nondimensional CR3BP time to SI seconds.
+///
+/// `t_si = t_dimless / n`
+#[inline]
+pub fn si_time(t_dimless: f64, m1: f64, m2: f64, distance: f64) -> f64 {
+    t_dimless / get_angular_velocity(m1, m2, distance)
+}
+
+// ---------------------------------------------------------------------------
+// Energy and potential functions
+// ---------------------------------------------------------------------------
+
+/// Distance from the test particle to the **primary** body.
+///
+/// The primary is located at `(-μ, 0, 0)` in the rotating frame.
+/// r₁ = ‖(x + μ, y, z)‖
+#[inline]
+pub fn primary_distance(state: &[f64; 6], mu: f64) -> f64 {
+    let (x, y, z) = (state[0], state[1], state[2]);
+    ((x + mu) * (x + mu) + y * y + z * z).sqrt()
+}
+
+/// Distance from the test particle to the **secondary** body.
+///
+/// The secondary is located at `(1 − μ, 0, 0)` in the rotating frame.
+/// r₂ = ‖(x − (1−μ), y, z)‖
+#[inline]
+pub fn secondary_distance(state: &[f64; 6], mu: f64) -> f64 {
+    let (x, y, z) = (state[0], state[1], state[2]);
+    let mu1 = 1.0 - mu;
+    ((x - mu1) * (x - mu1) + y * y + z * z).sqrt()
+}
+
+/// Gravitational potential energy of the test particle.
+///
+/// U = −(1−μ)/r₁ − μ/r₂ − ½ μ(1−μ)
+#[inline]
+pub fn gravitational_potential(state: &[f64; 6], mu: f64) -> f64 {
+    let mu1 = 1.0 - mu;
+    let r1 = primary_distance(state, mu);
+    let r2 = secondary_distance(state, mu);
+    -mu1 / r1 - mu / r2 - 0.5 * mu1 * mu
+}
+
+/// Effective potential in the rotating frame (gravitational + centrifugal).
+///
+/// U_eff = −½(x² + y² + z²) + U_grav
+#[inline]
+pub fn effective_potential(state: &[f64; 6], mu: f64) -> f64 {
+    let (x, y, z) = (state[0], state[1], state[2]);
+    -0.5 * (x * x + y * y + z * z) + gravitational_potential(state, mu)
+}
+
+/// Hamiltonian energy of a CR3BP state in nondimensional rotating-frame units.
+///
+/// E = ½(vx² + vy² + vz²) + U_eff
+///
+/// The Jacobi constant is C = −2E.
+#[inline]
+pub fn crtbp_energy(state: &[f64; 6], mu: f64) -> f64 {
+    let (vx, vy, vz) = (state[3], state[4], state[5]);
+    0.5 * (vx * vx + vy * vy + vz * vz) + effective_potential(state, mu)
+}
+
+/// Convert Hamiltonian energy to Jacobi constant: C = −2E.
+#[inline]
+pub fn energy_to_jacobi(energy: f64) -> f64 {
+    -2.0 * energy
+}
+
+/// Convert Jacobi constant to Hamiltonian energy: E = −C/2.
+#[inline]
+pub fn jacobi_to_energy(c: f64) -> f64 {
+    -c / 2.0
+}
+
+/// Maximum relative deviation of the Jacobi constant along a trajectory.
+///
+/// Computes C at every row of `states` and returns
+/// `max_i |C_i − C_0| / |C_0|`.  For near-zero `|C_0| < 1e-14` the
+/// absolute error is returned instead.  Used as a numerical integration
+/// health check.
+pub fn max_rel_energy_error(states: &[[f64; 6]], mu: f64) -> f64 {
+    if states.is_empty() {
+        return 0.0;
+    }
+    let c0 = energy_to_jacobi(crtbp_energy(&states[0], mu));
+    let abs_c0 = c0.abs();
+
+    states[1..].iter().fold(0.0_f64, |max_err, s| {
+        let ci = energy_to_jacobi(crtbp_energy(s, mu));
+        let err = if abs_c0 > 1e-14 {
+            (ci - c0).abs() / abs_c0
+        } else {
+            (ci - c0).abs()
+        };
+        max_err.max(err)
+    })
+}
