@@ -1,11 +1,11 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use crate::events::{event_crossed, event_satisfied};
 use super::utils::{
     adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
     ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
     pi_reject_factor,
 };
+use crate::events::{event_crossed, event_satisfied};
 
 use super::coefficients::dop853 as dop853_coeff;
 use super::{EventFn, IntegrationResult, RhsCallback};
@@ -244,7 +244,8 @@ fn dop853_refine_in_step(
         1.0,
         alpha_tol,
         128,
-    )?.unwrap_or(1.0);
+    )?
+    .unwrap_or(1.0);
 
     dop853_eval_dense(y0, f_cache, dim, alpha, y_buf);
     Ok(t0 + alpha * h)

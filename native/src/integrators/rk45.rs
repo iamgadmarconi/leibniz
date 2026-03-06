@@ -1,11 +1,11 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use crate::events::{event_crossed, event_satisfied};
 use super::utils::{
     adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
     ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
     pi_reject_factor, rms_norm,
 };
+use crate::events::{event_crossed, event_satisfied};
 
 use super::coefficients::rk45;
 use super::{EventFn, IntegrationResult, RhsCallback};
@@ -136,7 +136,8 @@ fn rk45_refine_in_step(
         1.0,
         alpha_tol,
         128,
-    )?.unwrap_or(1.0);
+    )?
+    .unwrap_or(1.0);
 
     rk45_eval_dense_flat(y0, q_cache, alpha, h, y_buf);
     Ok(t0 + alpha * h)

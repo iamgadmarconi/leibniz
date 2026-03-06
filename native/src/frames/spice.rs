@@ -2,8 +2,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
-use crate::errors::{LeibnizError, LeibnizResult};
 use super::SpiceBackend;
+use crate::errors::{LeibnizError, LeibnizResult};
 
 fn extract_mat3(obj: &Bound<'_, PyAny>) -> PyResult<[[f64; 3]; 3]> {
     let rows: Vec<Vec<f64>> = obj.extract()?;
@@ -77,15 +77,10 @@ impl SpiceBackend for PySpiceBackend<'_> {
             .map_err(|e| LeibnizError::External(Box::new(e)))
     }
 
-    fn pxform(
-        &self,
-        from_frame: &str,
-        to_frame: &str,
-        et: f64,
-    ) -> LeibnizResult<[[f64; 3]; 3]> {
+    fn pxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
         let py = self.0;
-        let spiceypy = PyModule::import(py, "spiceypy")
-            .map_err(|e| LeibnizError::External(Box::new(e)))?;
+        let spiceypy =
+            PyModule::import(py, "spiceypy").map_err(|e| LeibnizError::External(Box::new(e)))?;
         let rot = spiceypy
             .getattr("pxform")
             .map_err(|e| LeibnizError::External(Box::new(e)))?
@@ -94,15 +89,10 @@ impl SpiceBackend for PySpiceBackend<'_> {
         extract_mat3(&rot).map_err(|e| LeibnizError::External(Box::new(e)))
     }
 
-    fn sxform(
-        &self,
-        from_frame: &str,
-        to_frame: &str,
-        et: f64,
-    ) -> LeibnizResult<[[f64; 6]; 6]> {
+    fn sxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         let py = self.0;
-        let spiceypy = PyModule::import(py, "spiceypy")
-            .map_err(|e| LeibnizError::External(Box::new(e)))?;
+        let spiceypy =
+            PyModule::import(py, "spiceypy").map_err(|e| LeibnizError::External(Box::new(e)))?;
         let xform = spiceypy
             .getattr("sxform")
             .map_err(|e| LeibnizError::External(Box::new(e)))?

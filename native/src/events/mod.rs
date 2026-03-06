@@ -3,7 +3,11 @@
 #[derive(Debug, Clone)]
 pub enum SurfaceEvent {
     /// Hyperplane: g(y) = y[component] - value
-    Plane { component: usize, value: f64, direction: Option<i8> },
+    Plane {
+        component: usize,
+        value: f64,
+        direction: Option<i8>,
+    },
     /// Sphere:    g(y) = ||y[0..3]|| - radius
     Sphere { radius: f64, direction: Option<i8> },
 }
@@ -13,7 +17,9 @@ impl SurfaceEvent {
     #[inline]
     pub fn eval(&self, _t: f64, y: &[f64]) -> f64 {
         match self {
-            SurfaceEvent::Plane { component, value, .. } => y[*component] - *value,
+            SurfaceEvent::Plane {
+                component, value, ..
+            } => y[*component] - *value,
             SurfaceEvent::Sphere { radius, .. } => {
                 let r = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
                 r - *radius

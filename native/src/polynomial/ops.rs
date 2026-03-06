@@ -5,12 +5,13 @@
 ///
 /// Ports `hiten.algorithms.polynomial.operations` entirely.
 /// All functions are pure (no mutation of inputs) unless noted otherwise.
-
 use super::algebra::{
-    poly_clean, poly_diff, poly_evaluate as alg_poly_evaluate,
-    poly_integrate, poly_mul, poly_poisson, C64,
+    C64, poly_clean, poly_diff, poly_evaluate as alg_poly_evaluate, poly_integrate, poly_mul,
+    poly_poisson,
 };
-use super::base::{decode_multiindex, encode_multiindex, zero_list as base_zero_list, IndexTables, N_VARS};
+use super::base::{
+    IndexTables, N_VARS, decode_multiindex, encode_multiindex, zero_list as base_zero_list,
+};
 
 /// A polynomial stored as a list of homogeneous coefficient arrays.
 /// `poly[d]` = coefficients for degree `d`.
@@ -45,7 +46,9 @@ pub fn poly_variable(var_idx: usize, max_deg: usize, tables: &IndexTables) -> Po
 /// List of polynomials, one per variable.
 /// Matches Python's `_polynomial_variables_list`.
 pub fn poly_variables_list(max_deg: usize, tables: &IndexTables) -> Vec<Poly> {
-    (0..N_VARS).map(|v| poly_variable(v, max_deg, tables)).collect()
+    (0..N_VARS)
+        .map(|v| poly_variable(v, max_deg, tables))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -60,18 +63,24 @@ pub fn poly_variables_list(max_deg: usize, tables: &IndexTables) -> Vec<Poly> {
 pub fn add_inplace(p: &mut Poly, q: &Poly, scale: C64, max_deg: Option<usize>) {
     let limit = match max_deg {
         Some(d) => (d + 1).min(p.len()).min(q.len()),
-        None    => p.len().min(q.len()),
+        None => p.len().min(q.len()),
     };
     for d in 0..limit {
         if q[d].is_empty() || p[d].is_empty() {
             continue;
         }
         if scale == C64::new(1.0, 0.0) {
-            for i in 0..p[d].len() { p[d][i] += q[d][i]; }
+            for i in 0..p[d].len() {
+                p[d][i] += q[d][i];
+            }
         } else if scale == C64::new(-1.0, 0.0) {
-            for i in 0..p[d].len() { p[d][i] -= q[d][i]; }
+            for i in 0..p[d].len() {
+                p[d][i] -= q[d][i];
+            }
         } else {
-            for i in 0..p[d].len() { p[d][i] += scale * q[d][i]; }
+            for i in 0..p[d].len() {
+                p[d][i] += scale * q[d][i];
+            }
         }
     }
 }
@@ -85,11 +94,19 @@ pub fn add_inplace(p: &mut Poly, q: &Poly, scale: C64, max_deg: Option<usize>) {
 pub fn multiply(p: &Poly, q: &Poly, max_deg: usize, tables: &IndexTables) -> Poly {
     let mut r = zero_list(max_deg, tables);
     for d1 in 0..=max_deg {
-        if d1 >= p.len() { continue; }
-        if p[d1].iter().all(|c| c.norm() == 0.0) { continue; }
+        if d1 >= p.len() {
+            continue;
+        }
+        if p[d1].iter().all(|c| c.norm() == 0.0) {
+            continue;
+        }
         for d2 in 0..=(max_deg - d1) {
-            if d2 >= q.len() { continue; }
-            if q[d2].iter().all(|c| c.norm() == 0.0) { continue; }
+            if d2 >= q.len() {
+                continue;
+            }
+            if q[d2].iter().all(|c| c.norm() == 0.0) {
+                continue;
+            }
             let res_deg = d1 + d2;
             let prod = poly_mul(&p[d1], d1, &q[d2], d2, tables);
             debug_assert_eq!(prod.len(), r[res_deg].len());
@@ -137,12 +154,20 @@ pub fn power(p: &Poly, k: usize, max_deg: usize, tables: &IndexTables) -> Poly {
 pub fn poisson_bracket(p: &Poly, q: &Poly, max_deg: usize, tables: &IndexTables) -> Poly {
     let mut r = zero_list(max_deg, tables);
     for d1 in 0..p.len() {
-        if p[d1].iter().all(|c| c.norm() == 0.0) { continue; }
+        if p[d1].iter().all(|c| c.norm() == 0.0) {
+            continue;
+        }
         for d2 in 0..q.len() {
-            if q[d2].iter().all(|c| c.norm() == 0.0) { continue; }
-            if d1 + d2 < 2 { continue; } // result degree d1+d2-2 < 0
+            if q[d2].iter().all(|c| c.norm() == 0.0) {
+                continue;
+            }
+            if d1 + d2 < 2 {
+                continue;
+            } // result degree d1+d2-2 < 0
             let res_deg = d1 + d2 - 2;
-            if res_deg > max_deg { continue; }
+            if res_deg > max_deg {
+                continue;
+            }
             let term = poly_poisson(&p[d1], d1, &q[d2], d2, tables);
             if term.len() == r[res_deg].len() {
                 for i in 0..r[res_deg].len() {
@@ -189,8 +214,12 @@ pub fn differentiate(p: &Poly, var_idx: usize, tables: &IndexTables) -> Poly {
     let mut dp = zero_list(deriv_max, tables);
     for d_orig in 1..=max_deg {
         let d_res = d_orig - 1;
-        if d_orig >= p.len() { continue; }
-        if p[d_orig].iter().all(|c| c.norm() == 0.0) { continue; }
+        if d_orig >= p.len() {
+            continue;
+        }
+        if p[d_orig].iter().all(|c| c.norm() == 0.0) {
+            continue;
+        }
         let term = poly_diff(&p[d_orig], var_idx, d_orig, tables);
         if d_res < dp.len() && term.len() == dp[d_res].len() {
             dp[d_res] = term;
@@ -225,7 +254,9 @@ pub fn integrate(p: &Poly, var_idx: usize, tables: &IndexTables) -> Poly {
     let int_max = max_deg + 1;
     let mut ip = zero_list(int_max, tables);
     for (d_orig, coeffs) in p.iter().enumerate() {
-        if coeffs.iter().all(|c| c.norm() == 0.0) { continue; }
+        if coeffs.iter().all(|c| c.norm() == 0.0) {
+            continue;
+        }
         let d_res = d_orig + 1;
         let term = poly_integrate(coeffs, var_idx, d_orig, tables);
         if d_res < ip.len() && term.len() == ip[d_res].len() {
@@ -249,12 +280,16 @@ pub fn linear_variable_polys(
     max_deg: usize,
     tables: &IndexTables,
 ) -> Vec<Poly> {
-    let basis: Vec<Poly> = (0..N_VARS).map(|j| poly_variable(j, max_deg, tables)).collect();
+    let basis: Vec<Poly> = (0..N_VARS)
+        .map(|j| poly_variable(j, max_deg, tables))
+        .collect();
     let mut result = Vec::with_capacity(N_VARS);
     for row in c.iter() {
         let mut li = zero_list(max_deg, tables);
         for (j, &cij) in row.iter().enumerate() {
-            if cij == C64::new(0.0, 0.0) { continue; }
+            if cij == C64::new(0.0, 0.0) {
+                continue;
+            }
             add_inplace(&mut li, &basis[j], cij, Some(max_deg));
         }
         result.push(li);
@@ -273,7 +308,9 @@ pub fn linear_affine_variable_polys(
     let mut var_polys = linear_variable_polys(c, max_deg, tables);
     for (i, poly) in var_polys.iter_mut().enumerate() {
         let delta = shifts[i];
-        if delta == C64::new(0.0, 0.0) { continue; }
+        if delta == C64::new(0.0, 0.0) {
+            continue;
+        }
         if !poly[0].is_empty() {
             poly[0][0] += delta;
         }
@@ -326,9 +363,13 @@ fn substitute_inner(
     let mut poly_new = zero_list(max_deg, tables);
 
     for (deg, coeffs) in p.iter().enumerate() {
-        if coeffs.iter().all(|c| c.norm() == 0.0) { continue; }
+        if coeffs.iter().all(|c| c.norm() == 0.0) {
+            continue;
+        }
         for (pos, &coeff) in coeffs.iter().enumerate() {
-            if coeff.norm() == 0.0 { continue; }
+            if coeff.norm() == 0.0 {
+                continue;
+            }
             let packed = tables.clmo[deg][pos];
             let k = decode_multiindex(packed, deg);
 
@@ -340,7 +381,9 @@ fn substitute_inner(
 
             // Multiply by var_polys[i]^{k[i]} for each variable
             for i in 0..N_VARS {
-                if k[i] == 0 { continue; }
+                if k[i] == 0 {
+                    continue;
+                }
                 let pwr = power(&var_polys[i], k[i], max_deg, tables);
                 term = multiply(&term, &pwr, max_deg, tables);
             }
@@ -358,10 +401,12 @@ fn substitute_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::base::IndexTables;
+    use super::*;
 
-    fn tables() -> IndexTables { IndexTables::new(8) }
+    fn tables() -> IndexTables {
+        IndexTables::new(8)
+    }
 
     fn one_poly(max_deg: usize, tables: &IndexTables) -> Poly {
         // constant polynomial = 1
@@ -411,8 +456,14 @@ mod tests {
         let p = power(&x0, 3, 6, &t);
         assert_eq!(degree(&p), Some(3));
         // Evaluate at (2, 0, 0, 0, 0, 0): should give 8
-        let pt = [C64::new(2.0,0.0), C64::new(0.0,0.0), C64::new(0.0,0.0),
-                  C64::new(0.0,0.0), C64::new(0.0,0.0), C64::new(0.0,0.0)];
+        let pt = [
+            C64::new(2.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+        ];
         let val = evaluate(&p, &pt, &t);
         assert!((val - C64::new(8.0, 0.0)).norm() < 1e-12, "got {val}");
     }
@@ -439,11 +490,20 @@ mod tests {
         let ip = integrate(&dp, 0, &t);
 
         // evaluate both at a test point
-        let pt = [C64::new(2.5, 0.0), C64::new(0.0, 0.0), C64::new(0.0, 0.0),
-                  C64::new(0.0, 0.0), C64::new(0.0, 0.0), C64::new(0.0, 0.0)];
+        let pt = [
+            C64::new(2.5, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+        ];
         let v_orig = evaluate(&x0_sq, &pt, &t);
         let v_roundtrip = evaluate(&ip, &pt, &t);
-        assert!((v_orig - v_roundtrip).norm() < 1e-12, "{v_orig} vs {v_roundtrip}");
+        assert!(
+            (v_orig - v_roundtrip).norm() < 1e-12,
+            "{v_orig} vs {v_roundtrip}"
+        );
     }
 
     #[test]
@@ -464,7 +524,7 @@ mod tests {
         let jac = jacobian(&x0, &t);
         assert_eq!(jac.len(), N_VARS);
         // ∂x0/∂x0 = 1,  ∂x0/∂xi = 0 for i≠0
-        let pt = [C64::new(1.0,0.0); N_VARS];
+        let pt = [C64::new(1.0, 0.0); N_VARS];
         let v0 = evaluate(&jac[0], &pt, &t);
         assert!((v0 - C64::new(1.0, 0.0)).norm() < 1e-14);
         for i in 1..N_VARS {
@@ -482,15 +542,23 @@ mod tests {
 
         let id = {
             let mut m = [[C64::new(0.0, 0.0); N_VARS]; N_VARS];
-            for i in 0..N_VARS { m[i][i] = C64::new(1.0, 0.0); }
+            for i in 0..N_VARS {
+                m[i][i] = C64::new(1.0, 0.0);
+            }
             m
         };
         let sub = substitute_linear(&x0_sq, &id, 4, 1e-14, &t);
 
-        let pt = [C64::new(2.0, 0.0), C64::new(1.0, 0.0), C64::new(0.5, 0.0),
-                  C64::new(0.0, 0.0), C64::new(0.0, 0.0), C64::new(0.0, 0.0)];
+        let pt = [
+            C64::new(2.0, 0.0),
+            C64::new(1.0, 0.0),
+            C64::new(0.5, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+        ];
         let v_orig = evaluate(&x0_sq, &pt, &t);
-        let v_sub  = evaluate(&sub, &pt, &t);
+        let v_sub = evaluate(&sub, &pt, &t);
         assert!((v_orig - v_sub).norm() < 1e-12, "{v_orig} vs {v_sub}");
     }
 
@@ -502,7 +570,9 @@ mod tests {
         let x0_sq = multiply(&x0, &x0, 4, &t); // x0^2
 
         let mut perm = [[C64::new(0.0, 0.0); N_VARS]; N_VARS];
-        for i in 0..N_VARS { perm[i][i] = C64::new(1.0, 0.0); }
+        for i in 0..N_VARS {
+            perm[i][i] = C64::new(1.0, 0.0);
+        }
         perm[0][0] = C64::new(0.0, 0.0);
         perm[0][1] = C64::new(1.0, 0.0); // x_old_0 = x_new_1
         perm[1][0] = C64::new(1.0, 0.0); // x_old_1 = x_new_0
@@ -510,10 +580,19 @@ mod tests {
 
         let sub = substitute_linear(&x0_sq, &perm, 4, 1e-14, &t);
         // Result should be x1^2
-        let pt = [C64::new(3.0, 0.0), C64::new(5.0, 0.0), C64::new(0.0, 0.0),
-                  C64::new(0.0, 0.0), C64::new(0.0, 0.0), C64::new(0.0, 0.0)];
+        let pt = [
+            C64::new(3.0, 0.0),
+            C64::new(5.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+        ];
         let v_sub = evaluate(&sub, &pt, &t); // should be 5^2 = 25
-        assert!((v_sub - C64::new(25.0, 0.0)).norm() < 1e-10, "expected 25, got {v_sub}");
+        assert!(
+            (v_sub - C64::new(25.0, 0.0)).norm() < 1e-10,
+            "expected 25, got {v_sub}"
+        );
     }
 
     #[test]
@@ -524,7 +603,9 @@ mod tests {
 
         let id = {
             let mut m = [[C64::new(0.0, 0.0); N_VARS]; N_VARS];
-            for i in 0..N_VARS { m[i][i] = C64::new(1.0, 0.0); }
+            for i in 0..N_VARS {
+                m[i][i] = C64::new(1.0, 0.0);
+            }
             m
         };
         let mut shifts = [C64::new(0.0, 0.0); N_VARS];
@@ -532,9 +613,18 @@ mod tests {
 
         let sub = substitute_affine(&x0, &id, &shifts, 4, 1e-14, &t);
         // evaluate at (1, 0, 0, 0, 0, 0): original x0=1, substituted should give 1+3=4
-        let pt = [C64::new(1.0, 0.0), C64::new(0.0, 0.0), C64::new(0.0, 0.0),
-                  C64::new(0.0, 0.0), C64::new(0.0, 0.0), C64::new(0.0, 0.0)];
+        let pt = [
+            C64::new(1.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+        ];
         let v = evaluate(&sub, &pt, &t);
-        assert!((v - C64::new(4.0, 0.0)).norm() < 1e-12, "expected 4, got {v}");
+        assert!(
+            (v - C64::new(4.0, 0.0)).norm() < 1e-12,
+            "expected 4, got {v}"
+        );
     }
 }

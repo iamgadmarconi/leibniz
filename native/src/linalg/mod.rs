@@ -51,7 +51,7 @@ fn schur_eigenvalues(t: &Matrix6<f64>) -> Vec<Complex<f64>> {
             let c = t[(i + 1, i)];
             let disc = b * c; // b*c < 0 for genuine complex pairs
             let im = (-disc).sqrt();
-            eigs.push(Complex::new(a,  im));
+            eigs.push(Complex::new(a, im));
             eigs.push(Complex::new(a, -im));
             i += 2;
         } else {
@@ -75,7 +75,10 @@ fn sort_by_magnitude_desc(eigs: &mut Vec<Complex<f64>>) -> Vec<usize> {
     let n = eigs.len();
     let mut perm: Vec<usize> = (0..n).collect();
     perm.sort_by(|&a, &b| {
-        eigs[b].norm().partial_cmp(&eigs[a].norm()).unwrap_or(std::cmp::Ordering::Equal)
+        eigs[b]
+            .norm()
+            .partial_cmp(&eigs[a].norm())
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
     let sorted: Vec<Complex<f64>> = perm.iter().map(|&i| eigs[i]).collect();
     *eigs = sorted;
@@ -128,8 +131,8 @@ fn null_vector(a: &Matrix6<f64>, lambda: Complex<f64>) -> [Complex<f64>; 6] {
     let n = 6usize;
     for col in 0..n {
         // Find pivot
-        let pivot_row = (col..n)
-            .max_by(|&a, &b| m[a][col].norm().partial_cmp(&m[b][col].norm()).unwrap());
+        let pivot_row =
+            (col..n).max_by(|&a, &b| m[a][col].norm().partial_cmp(&m[b][col].norm()).unwrap());
         if let Some(pr) = pivot_row {
             m.swap(col, pr);
         }
@@ -155,7 +158,11 @@ fn null_vector(a: &Matrix6<f64>, lambda: Complex<f64>) -> [Complex<f64>; 6] {
             s += m[row][c] * x[c];
         }
         let d = m[row][row];
-        x[row] = if d.norm() > 1e-30 { -s / d } else { Complex::new(0.0, 0.0) };
+        x[row] = if d.norm() > 1e-30 {
+            -s / d
+        } else {
+            Complex::new(0.0, 0.0)
+        };
     }
     x
 }
@@ -234,7 +241,13 @@ pub fn eigenvalue_decomposition(a: &[f64; 36], delta: f64, discrete: bool) -> Ei
         }
     }
 
-    EigenResult { eigenvalues, eigenvectors, stable_idx, unstable_idx, center_idx }
+    EigenResult {
+        eigenvalues,
+        eigenvectors,
+        stable_idx,
+        unstable_idx,
+        center_idx,
+    }
 }
 
 /// Compute the three Floquet stability indices νᵢ = (λᵢ + 1/λᵢ) / 2 for a
@@ -254,10 +267,7 @@ pub fn eigenvalue_decomposition(a: &[f64; 36], delta: f64, discrete: bool) -> Ei
 /// 1. Trivial pair (|λ| ≈ 1) → ν[0]
 /// 2. First non-trivial reciprocal pair → ν[1]
 /// 3. Second non-trivial reciprocal pair → ν[2]
-pub fn stability_indices(
-    m: &[f64; 36],
-    tol: f64,
-) -> ([Complex<f64>; 3], [Complex<f64>; 6]) {
+pub fn stability_indices(m: &[f64; 36], tol: f64) -> ([Complex<f64>; 3], [Complex<f64>; 6]) {
     let mat = Matrix6::from_row_slice(m);
     let (_q, t) = mat.schur().unpack();
 
@@ -276,10 +286,7 @@ pub fn stability_indices(
 
     // Step 1: trivial near-unit-magnitude pair first
     let unit_indices: Vec<usize> = (0..n)
-        .filter(|&i| {
-            !used[i]
-                && (eigs[i].norm() - 1.0).abs() <= tol
-        })
+        .filter(|&i| !used[i] && (eigs[i].norm() - 1.0).abs() <= tol)
         .collect();
 
     match unit_indices.len() {

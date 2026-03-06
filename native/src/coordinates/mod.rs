@@ -10,5 +10,4 @@
 ///
 /// - [`cr3bp`] — CR3BP frame rotations, unit conversions, energy / potential
 ///   functions, and Jacobi-constant utilities.
-
 pub mod cr3bp;

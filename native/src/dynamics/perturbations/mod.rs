@@ -1,10 +1,13 @@
-pub mod atmosphere;
+pub mod atmo_models;
 pub mod drag;
 pub mod ephemeris;
+pub mod factory;
 pub mod gravity;
 pub mod gravity_egm2008;
 pub mod rotation;
 pub mod srp;
+
+use std::collections::{HashMap, HashSet};
 
 use super::DynamicsModel;
 
@@ -183,4 +186,97 @@ fn synodic_to_inertial(y: &[f64], tau: f64, l_star: f64, t_star: f64) -> ([f64; 
     let vz_in = vz_rot * v_star;
 
     ([x_in, y_in, z_in], [vx_in, vy_in, vz_in])
+}
+
+// ---------------------------------------------------------------------------
+// Acceleration diagnostics (domain logic, used by bindings)
+// ---------------------------------------------------------------------------
+
+/// Select up to `max_points` evenly-spaced indices from `0..n`.
+pub fn decimated_indices(n: usize, max_points: usize) -> Vec<usize> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if max_points == 0 || n <= max_points {
+        return (0..n).collect();
+    }
+    if max_points == 1 {
+        return vec![0];
+    }
+    let mut out = Vec::with_capacity(max_points);
+    let den = max_points - 1;
+    for i in 0..max_points {
+        let idx = i * (n - 1) / den;
+        if out.last().copied() != Some(idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+/// Sample acceleration-term diagnostics from a dynamics model along a trajectory.
+pub fn collect_accel_diagnostics(
+    model: &dyn DynamicsModel,
+    sample_times: &[f64],
+    sample_states_flat: &[f64],
+    dim: usize,
+    max_points: usize,
+) -> AccelDiagnostics {
+    let n = sample_times
+        .len()
+        .min(sample_states_flat.len() / dim.max(1));
+    if n == 0 {
+        return AccelDiagnostics::default();
+    }
+
+    let mut declared = Vec::new();
+    model.declare_accel_terms(&mut declared);
+    let mut term_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for id in declared {
+        if seen.insert(id.clone()) {
+            term_ids.push(id);
+        }
+    }
+    if term_ids.is_empty() {
+        return AccelDiagnostics::default();
+    }
+    let term_index: HashMap<String, usize> = term_ids
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i))
+        .collect();
+
+    let indices = decimated_indices(n, max_points);
+    let mut out_times = Vec::with_capacity(indices.len());
+    let mut values_flat = Vec::with_capacity(indices.len() * term_ids.len() * 3);
+
+    for &i in &indices {
+        let t = sample_times[i];
+        let y = &sample_states_flat[i * dim..(i + 1) * dim];
+        out_times.push(t);
+
+        let mut per_term = vec![[0.0_f64; 3]; term_ids.len()];
+        let mut terms = Vec::new();
+        model.accel_terms(t, y, &mut terms);
+        for term in terms {
+            if let Some(&j) = term_index.get(&term.term_id) {
+                per_term[j][0] += term.accel[0];
+                per_term[j][1] += term.accel[1];
+                per_term[j][2] += term.accel[2];
+            }
+        }
+
+        for a in &per_term {
+            values_flat.push(a[0]);
+            values_flat.push(a[1]);
+            values_flat.push(a[2]);
+        }
+    }
+
+    AccelDiagnostics {
+        sample_times: out_times,
+        term_ids,
+        values_flat,
+    }
 }

@@ -1,12 +1,12 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use crate::events::{event_crossed, event_satisfied};
 use super::utils::{ensure_finite_vec, ensure_positive_finite_step};
+use crate::events::{event_crossed, event_satisfied};
 
 use super::coefficients::{rk4, rk6, rk8};
 use super::{EventFn, IntegrationResult, RhsCallback};
 
-fn rk_step<const S: usize>(
+pub(crate) fn rk_step<const S: usize>(
     rhs: &mut RhsCallback<'_>,
     t: f64,
     y: &[f64],
@@ -44,7 +44,7 @@ fn rk_step<const S: usize>(
     Ok(())
 }
 
-fn advance_fixed_step(
+pub(crate) fn advance_fixed_step(
     rhs: &mut RhsCallback<'_>,
     t: f64,
     y: &[f64],
@@ -97,55 +97,7 @@ fn advance_fixed_step(
     }
 }
 
-fn hermite_eval_dense(
-    y0: &[f64],
-    f0: &[f64],
-    y1: &[f64],
-    f1: &[f64],
-    x: f64,
-    h: f64,
-    out: &mut [f64],
-) {
-    let x2 = x * x;
-    let x3 = x2 * x;
-    let h00 = 2.0 * x3 - 3.0 * x2 + 1.0;
-    let h10 = x3 - 2.0 * x2 + x;
-    let h01 = -2.0 * x3 + 3.0 * x2;
-    let h11 = x3 - x2;
-
-    for d in 0..out.len() {
-        out[d] = h00 * y0[d] + h10 * (h * f0[d]) + h01 * y1[d] + h11 * (h * f1[d]);
-    }
-}
-
-fn hermite_refine_in_step(
-    event_fn: &mut EventFn<'_>,
-    t0: f64,
-    y0: &[f64],
-    f0: &[f64],
-    y1: &[f64],
-    f1: &[f64],
-    h: f64,
-    _direction: i32,
-    xtol: f64,
-    _gtol: f64,
-    y_buf: &mut [f64],
-) -> LeibnizResult<f64> {
-    let alpha_tol = xtol / h.abs().max(f64::EPSILON);
-    let alpha = crate::rootfinding::brent_try(
-        &mut |x| {
-            hermite_eval_dense(y0, f0, y1, f1, x, h, y_buf);
-            event_fn.eval(t0 + x * h, y_buf)
-        },
-        0.0,
-        1.0,
-        alpha_tol,
-        128,
-    )?.unwrap_or(1.0);
-
-    hermite_eval_dense(y0, f0, y1, f1, alpha, h, y_buf);
-    Ok(t0 + alpha * h)
-}
+use super::utils::hermite_refine_in_step;
 
 pub fn integrate_fixed(
     rhs: &mut RhsCallback<'_>,

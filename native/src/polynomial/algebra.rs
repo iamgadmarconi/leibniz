@@ -1,3 +1,4 @@
+use super::base::{IndexTables, N_VARS, decode_multiindex, encode_multiindex};
 /// Per-homogeneous-degree algebraic kernels.
 ///
 /// Each function operates on a **single** homogeneous coefficient slice
@@ -7,9 +8,7 @@
 /// Convention for the 6 canonical variables: [q0, q1, q2, p0, p1, p2].
 /// Position variables are indices 0..2, momenta are indices 3..5.
 /// The Poisson bracket sums over the 3 conjugate pairs (qi, pi).
-
 use num_complex::Complex;
-use super::base::{decode_multiindex, encode_multiindex, IndexTables, N_VARS};
 
 pub type C64 = Complex<f64>;
 
@@ -50,7 +49,13 @@ pub fn poly_clean_inplace(p: &mut Vec<C64>, tol: f64) {
 /// Matches Python's `_poly_clean`.
 pub fn poly_clean(p: &[C64], tol: f64) -> Vec<C64> {
     p.iter()
-        .map(|&c| if c.norm() <= tol { C64::new(0.0, 0.0) } else { c })
+        .map(|&c| {
+            if c.norm() <= tol {
+                C64::new(0.0, 0.0)
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -132,12 +137,7 @@ pub fn poly_mul(
 /// variable `var` (0-based). Returns coefficients for degree `degree - 1`
 /// (or degree 0 if `degree == 0`, which gives the zero polynomial).
 /// Matches Python's `_poly_diff`.
-pub fn poly_diff(
-    p: &[C64],
-    var: usize,
-    degree: usize,
-    tables: &IndexTables,
-) -> Vec<C64> {
+pub fn poly_diff(p: &[C64], var: usize, degree: usize, tables: &IndexTables) -> Vec<C64> {
     if degree == 0 {
         return vec![C64::new(0.0, 0.0); tables.monomial_count(0)];
     }
@@ -174,12 +174,7 @@ pub fn poly_diff(
 /// Antiderivative of a homogeneous degree-`degree` polynomial w.r.t. variable
 /// `var`. Returns coefficients for degree `degree + 1`.  Integration constant = 0.
 /// Matches Python's `_poly_integrate`.
-pub fn poly_integrate(
-    p: &[C64],
-    var: usize,
-    degree: usize,
-    tables: &IndexTables,
-) -> Vec<C64> {
+pub fn poly_integrate(p: &[C64], var: usize, degree: usize, tables: &IndexTables) -> Vec<C64> {
     let out_deg = degree + 1;
     let out_len = tables.monomial_count(out_deg);
     let mut ip = vec![C64::new(0.0, 0.0); out_len];
@@ -235,19 +230,23 @@ pub fn poly_poisson(
 
     for coord in 0..3usize {
         // ∂p/∂q_coord and ∂q/∂p_coord
-        let dpx = poly_diff(p, coord,     deg_p, tables); // ∂p/∂q_i
+        let dpx = poly_diff(p, coord, deg_p, tables); // ∂p/∂q_i
         let dqp = poly_diff(q, coord + 3, deg_q, tables); // ∂q/∂p_i
         let term1 = poly_mul(&dpx, deg_dp, &dqp, deg_dq, tables);
         if term1.len() == out_len {
-            for i in 0..out_len { r[i] += term1[i]; }
+            for i in 0..out_len {
+                r[i] += term1[i];
+            }
         }
 
         // ∂p/∂p_coord and ∂q/∂q_coord
         let dpp = poly_diff(p, coord + 3, deg_p, tables); // ∂p/∂p_i
-        let dqx = poly_diff(q, coord,     deg_q, tables); // ∂q/∂q_i
+        let dqx = poly_diff(q, coord, deg_q, tables); // ∂q/∂q_i
         let term2 = poly_mul(&dpp, deg_dp, &dqx, deg_dq, tables);
         if term2.len() == out_len {
-            for i in 0..out_len { r[i] -= term2[i]; }
+            for i in 0..out_len {
+                r[i] -= term2[i];
+            }
         }
     }
     r
@@ -260,12 +259,7 @@ pub fn poly_poisson(
 /// Evaluate a homogeneous degree-`degree` polynomial at a complex point.
 /// Uses a pre-computed power table to avoid redundant exponentiation.
 /// Matches Python's `_poly_evaluate`.
-pub fn poly_evaluate(
-    p: &[C64],
-    degree: usize,
-    point: &[C64; N_VARS],
-    tables: &IndexTables,
-) -> C64 {
+pub fn poly_evaluate(p: &[C64], degree: usize, point: &[C64; N_VARS], tables: &IndexTables) -> C64 {
     if p.is_empty() {
         return C64::new(0.0, 0.0);
     }
@@ -300,10 +294,12 @@ pub fn poly_evaluate(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::base::IndexTables;
+    use super::*;
 
-    fn tables() -> IndexTables { IndexTables::new(8) }
+    fn tables() -> IndexTables {
+        IndexTables::new(8)
+    }
 
     // Helper: build the coefficient vector for x_var^1 at degree 1
     fn unit_variable(var: usize, tables: &IndexTables) -> Vec<C64> {
@@ -376,7 +372,7 @@ mod tests {
         let idx = encode_multiindex(&k, 2, &t).unwrap();
         p[idx] = C64::new(1.0, 0.0);
 
-        let dp = poly_diff(&p, 0, 2, &t);   // 2*x0
+        let dp = poly_diff(&p, 0, 2, &t); // 2*x0
         let ip = poly_integrate(&dp, 0, 1, &t); // x0^2  (integration constant=0)
         assert_eq!(ip.len(), p.len());
         for i in 0..p.len() {
@@ -392,8 +388,11 @@ mod tests {
         let p0 = unit_variable(3, &t); // p0
         let bracket = poly_poisson(&q0, 1, &p0, 1, &t); // degree 0 result
         assert_eq!(bracket.len(), t.monomial_count(0));
-        assert!((bracket[0] - C64::new(1.0, 0.0)).norm() < 1e-14,
-            "{{q0,p0}} should be 1, got {:?}", bracket[0]);
+        assert!(
+            (bracket[0] - C64::new(1.0, 0.0)).norm() < 1e-14,
+            "{{q0,p0}} should be 1, got {:?}",
+            bracket[0]
+        );
     }
 
     #[test]
@@ -414,8 +413,14 @@ mod tests {
         let t = tables();
         // q0 evaluated at (3, 0, 0, 0, 0, 0) should give 3
         let q0 = unit_variable(0, &t);
-        let point = [C64::new(3.0, 0.0), C64::new(0.0, 0.0), C64::new(0.0, 0.0),
-                     C64::new(0.0, 0.0), C64::new(0.0, 0.0), C64::new(0.0, 0.0)];
+        let point = [
+            C64::new(3.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+        ];
         let val = poly_evaluate(&q0, 1, &point, &t);
         assert!((val - C64::new(3.0, 0.0)).norm() < 1e-14);
     }

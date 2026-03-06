@@ -32,20 +32,6 @@ fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     Some([v[0] / n, v[1] / n, v[2] / n])
 }
 
-fn body_positions<'a>(
-    body_ephemeris: &'a HashMap<String, Vec<[f64; 3]>>,
-    body: &str,
-) -> Option<&'a Vec<[f64; 3]>> {
-    if let Some(v) = body_ephemeris.get(body) {
-        return Some(v);
-    }
-    let body_lc = body.to_ascii_lowercase();
-    body_ephemeris
-        .iter()
-        .find(|(k, _)| k.to_ascii_lowercase() == body_lc)
-        .map(|(_, v)| v)
-}
-
 pub fn resample_positions(positions: &[[f64; 3]], out_len: usize) -> Vec<[f64; 3]> {
     let in_len = positions.len();
     if out_len == 0 {
@@ -120,15 +106,6 @@ fn build_terminator_curve_from_sun_vector(
     (lon, lat)
 }
 
-fn normalize_frame_type(frame_type: &str) -> String {
-    let ft = frame_type.trim().to_ascii_lowercase();
-    if ft == "body_rotating" {
-        "body_orbital_rotating".to_string()
-    } else {
-        ft
-    }
-}
-
 pub fn compute_ground_track_terminator(
     body_ephemeris: &HashMap<String, Vec<[f64; 3]>>,
     reference_body: &str,
@@ -139,13 +116,13 @@ pub fn compute_ground_track_terminator(
     if n_times == 0 {
         return None;
     }
-    let sun_positions = body_positions(body_ephemeris, "sun")?;
+    let sun_positions = super::resolve_body_positions(body_ephemeris, "sun")?;
     let sun_arr = resample_positions(sun_positions, n_times);
-    let normalized_frame = normalize_frame_type(frame_type);
+    let normalized_frame = super::normalize_frame_type(frame_type);
     let ref_body = reference_body.to_ascii_lowercase();
 
     let sun_rel = if normalized_frame == "sun_inertial" {
-        let ref_positions = body_positions(body_ephemeris, &ref_body)?;
+        let ref_positions = super::resolve_body_positions(body_ephemeris, &ref_body)?;
         let ref_arr = resample_positions(ref_positions, n_times);
         sun_arr
             .iter()

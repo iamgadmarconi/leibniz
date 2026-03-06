@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use super::atmosphere::{AtmosphereModel, ExponentialAtmosphere, Nrlmsis21Atmosphere};
+use super::Perturbation;
+use super::atmo_models::{AtmosphereModel, ExponentialAtmosphere, Nrlmsis21Atmosphere};
 use super::ephemeris::EphemerisProvider;
 use super::rotation::RotationProvider;
-use super::Perturbation;
 
 /// Atmospheric drag perturbation backed by a pluggable atmosphere model.
 ///

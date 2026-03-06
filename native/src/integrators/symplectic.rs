@@ -4,14 +4,17 @@
 /// in the extended phase space [Q, P, X, Y] with 3 DOF (hardcoded).
 use crate::errors::LeibnizResult;
 
-use crate::polynomial::PolynomialSystem;
 use crate::events::event_crossed;
+use crate::polynomial::PolynomialSystem;
 
 use super::{EventFn, IntegrationResult};
 
+/// Fixed to 3 degrees of freedom (position + momentum in 3D).
+/// Generalising to N-DOF would require const-generic refactoring of the
+/// recursive Tao splitting and operator update functions.
 const N_DOF: usize = 3;
-const N_VARS: usize = 6;
-const N_EXT: usize = 4 * N_DOF; // 12
+const N_VARS: usize = 2 * N_DOF;
+const N_EXT: usize = 4 * N_DOF;
 
 const Q_START: usize = 0;
 const P_START: usize = N_DOF;
@@ -137,58 +140,7 @@ fn recursive_update(
     }
 }
 
-#[inline]
-fn hermite_eval_dense(
-    y0: &[f64],
-    f0: &[f64],
-    y1: &[f64],
-    f1: &[f64],
-    x: f64,
-    h: f64,
-    out: &mut [f64],
-) {
-    let dim = y0.len();
-    let x2 = x * x;
-    let x3 = x2 * x;
-    let h00 = 2.0 * x3 - 3.0 * x2 + 1.0;
-    let h10 = x3 - 2.0 * x2 + x;
-    let h01 = -2.0 * x3 + 3.0 * x2;
-    let h11 = x3 - x2;
-    for d in 0..dim {
-        out[d] = h00 * y0[d] + h10 * (h * f0[d]) + h01 * y1[d] + h11 * (h * f1[d]);
-    }
-}
-
-fn hermite_refine_event(
-    event_fn: &mut EventFn<'_>,
-    t0: f64,
-    y0: &[f64],
-    f0: &[f64],
-    _t1: f64,
-    y1: &[f64],
-    f1: &[f64],
-    h: f64,
-    _direction: i32,
-    xtol: f64,
-    _gtol: f64,
-) -> LeibnizResult<(f64, [f64; N_VARS])> {
-    let mut y_mid = [0.0_f64; N_VARS];
-
-    let alpha_tol = xtol / h.abs().max(f64::EPSILON);
-    let alpha = crate::rootfinding::brent_try(
-        &mut |x| {
-            hermite_eval_dense(y0, f0, y1, f1, x, h, &mut y_mid);
-            event_fn.eval(t0 + x * h, &y_mid)
-        },
-        0.0,
-        1.0,
-        alpha_tol,
-        128,
-    )?.unwrap_or(1.0);
-
-    hermite_eval_dense(y0, f0, y1, f1, alpha, h, &mut y_mid);
-    Ok((t0 + alpha * h, y_mid))
-}
+use super::utils::hermite_refine_in_step;
 
 pub fn integrate_symplectic(
     y0: &[f64],
@@ -196,7 +148,7 @@ pub fn integrate_symplectic(
     sys: &PolynomialSystem,
     order: usize,
     c_omega: f64,
-) -> IntegrationResult {
+) -> LeibnizResult<IntegrationResult> {
     let n_pts = t_vals.len();
     let dim = 2 * N_DOF;
 
@@ -212,7 +164,7 @@ pub fn integrate_symplectic(
     derivatives_flat.extend_from_slice(&f_buf);
 
     if n_pts <= 1 {
-        return IntegrationResult {
+        return Ok(IntegrationResult {
             dim,
             internal_times: None,
             internal_states_flat: None,
@@ -224,7 +176,7 @@ pub fn integrate_symplectic(
             event_hit: false,
             event_time: None,
             event_state: None,
-        };
+        });
     }
 
     let gamma_table = build_gamma_table(order);
@@ -269,7 +221,7 @@ pub fn integrate_symplectic(
         derivatives_flat.extend_from_slice(&f_buf);
     }
 
-    IntegrationResult {
+    Ok(IntegrationResult {
         dim,
         internal_times: None,
         internal_states_flat: None,
@@ -281,7 +233,7 @@ pub fn integrate_symplectic(
         event_hit: false,
         event_time: None,
         event_state: None,
-    }
+    })
 }
 
 pub fn integrate_symplectic_until_event(
@@ -358,18 +310,19 @@ pub fn integrate_symplectic_until_event(
         let crossed = event_crossed(g_old, g_new, direction);
 
         if crossed {
-            let (t_hit, y_hit) = hermite_refine_event(
+            let mut y_hit = [0.0_f64; N_VARS];
+            let t_hit = hermite_refine_in_step(
                 event_fn,
                 t_vals[k - 1],
                 &y_old,
                 &f_old,
-                t_new,
                 &y_new,
                 &f_new,
                 dt,
                 direction,
                 xtol,
                 gtol,
+                &mut y_hit,
             )?;
 
             if terminal {

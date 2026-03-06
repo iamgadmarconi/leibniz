@@ -56,9 +56,24 @@ pub fn list_models() -> Vec<ModelInfo> {
             state_names: &["x", "y", "z", "vx", "vy", "vz"],
             description: "CR3BP in the rotating frame with mass ratio mu",
         },
+        ModelInfo {
+            id: "n_body",
+            display_name: "N-Body Problem",
+            dim: 6,
+            param_names: &["mu"],
+            state_names: &["x", "y", "z", "vx", "vy", "vz"],
+            description: "N-body dynamics with interpolated ephemeris. \
+                Cannot be created via create_model — requires pre-sampled \
+                body ephemeris arrays; construct via Python bindings instead.",
+        },
     ]
 }
 
+/// Create a dynamics model from its ID and scalar parameters.
+///
+/// Models that require non-scalar data (e.g. `n_body`, which needs
+/// pre-sampled body ephemeris arrays) cannot be constructed through this
+/// factory; they are built directly via the Python bindings layer.
 pub fn create_model(
     model_id: &str,
     params: &HashMap<String, f64>,

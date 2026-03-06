@@ -1,7 +1,7 @@
 use crate::atmosphere::nrlmsis2_1::constants::{
-    wbeta, wgamma, C2TN, CMAG, CUT, ITB0, ITEX, ITGB0, IZAX, IZFX, KB, LNP0, MAXNBF,
-    MBAR_G0_DIV_KB, MBF, NL, NMAG, NUT, S4_ZETA_A, S4_ZETA_F, S5_ZETA_0, S5_ZETA_A, S5_ZETA_B,
-    S5_ZETA_F, S6_ZETA_A, S6_ZETA_B, WGHT_AX_DZ, ZETA_A, ZETA_B,
+    C2TN, CMAG, CUT, ITB0, ITEX, ITGB0, IZAX, IZFX, KB, LNP0, MAXNBF, MBAR_G0_DIV_KB, MBF, NL,
+    NMAG, NUT, S4_ZETA_A, S4_ZETA_F, S5_ZETA_0, S5_ZETA_A, S5_ZETA_B, S5_ZETA_F, S6_ZETA_A,
+    S6_ZETA_B, WGHT_AX_DZ, ZETA_A, ZETA_B, wbeta, wgamma,
 };
 use crate::atmosphere::nrlmsis2_1::gfn::{geomag, sfluxmod, utdep};
 use crate::atmosphere::nrlmsis2_1::state::MsisState;

@@ -1,4 +1,4 @@
-"""Symplectic integrator wrappers backed by `leibniz._native_integrators`."""
+"""Symplectic integrator wrappers backed by `leibniz._native`."""
 
 from __future__ import annotations
 
@@ -10,10 +10,10 @@ from leibniz.integrators.base import _Integrator
 from leibniz.integrators.types import EventConfig, EventOptions, _Solution
 
 try:
-    from leibniz import _native_integrators as _native
+    from leibniz import _native
 except Exception as _exc:  # pragma: no cover - import error path
     try:
-        import _native_integrators as _native # type: ignore
+        import _native  # type: ignore
     except Exception as _exc2:  # pragma: no cover - import error path
         _native = None
         _NATIVE_IMPORT_ERROR = _exc2
@@ -26,7 +26,7 @@ else:
 def _require_native() -> None:
     if _native is None:  # pragma: no cover - environment-dependent
         raise ImportError(
-            "Failed to import `leibniz._native_integrators`. "
+            "Failed to import `leibniz._native`. "
             "Build/install the extension with maturin first."
         ) from _NATIVE_IMPORT_ERROR
 
