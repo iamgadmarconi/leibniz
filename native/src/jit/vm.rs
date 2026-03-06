@@ -1,3 +1,5 @@
+use crate::errors::{LeibnizError, LeibnizResult};
+
 /// Stack-machine bytecode operations for the expression evaluator.
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -25,27 +27,39 @@ pub enum Op {
     Max,
 }
 
+const STACK_SIZE: usize = 64;
+
 /// Evaluate a compiled bytecode sequence for given `t` and state `y`.
 ///
 /// Uses a fixed-size stack to avoid heap allocation in the hot loop.
+/// Returns an error if the expression exceeds the stack depth limit.
 #[inline]
-pub fn evaluate(ops: &[Op], t: f64, y: &[f64]) -> f64 {
-    let mut stack = [0.0_f64; 64];
+pub fn evaluate(ops: &[Op], t: f64, y: &[f64]) -> LeibnizResult<f64> {
+    let mut stack = [0.0_f64; STACK_SIZE];
     let mut sp: usize = 0;
+
+    macro_rules! push {
+        ($val:expr) => {
+            if sp >= STACK_SIZE {
+                return Err(LeibnizError::Runtime(
+                    "JIT VM stack overflow: expression too deeply nested".into(),
+                ));
+            }
+            stack[sp] = $val;
+            sp += 1;
+        };
+    }
 
     for op in ops {
         match *op {
             Op::PushConst(v) => {
-                stack[sp] = v;
-                sp += 1;
+                push!(v);
             }
             Op::PushT => {
-                stack[sp] = t;
-                sp += 1;
+                push!(t);
             }
             Op::PushY(i) => {
-                stack[sp] = y[i];
-                sp += 1;
+                push!(y[i]);
             }
             Op::Add => {
                 sp -= 1;
@@ -95,5 +109,5 @@ pub fn evaluate(ops: &[Op], t: f64, y: &[f64]) -> f64 {
         }
     }
 
-    stack[0]
+    Ok(stack[0])
 }

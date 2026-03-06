@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
@@ -288,27 +288,6 @@ pub(crate) fn pack_result_with_diag<'py>(
     ))
 }
 
-fn decimated_indices(n: usize, max_points: usize) -> Vec<usize> {
-    if n == 0 {
-        return Vec::new();
-    }
-    if max_points == 0 || n <= max_points {
-        return (0..n).collect();
-    }
-    if max_points == 1 {
-        return vec![0];
-    }
-    let mut out = Vec::with_capacity(max_points);
-    let den = max_points - 1;
-    for i in 0..max_points {
-        let idx = i * (n - 1) / den;
-        if out.last().copied() != Some(idx) {
-            out.push(idx);
-        }
-    }
-    out
-}
-
 pub(crate) fn collect_accel_diagnostics(
     model: &dyn DynamicsModel,
     sample_times: &[f64],
@@ -316,63 +295,13 @@ pub(crate) fn collect_accel_diagnostics(
     dim: usize,
     max_points: usize,
 ) -> crate::dynamics::perturbations::AccelDiagnostics {
-    let n = sample_times
-        .len()
-        .min(sample_states_flat.len() / dim.max(1));
-    if n == 0 {
-        return crate::dynamics::perturbations::AccelDiagnostics::default();
-    }
-
-    let mut declared = Vec::new();
-    model.declare_accel_terms(&mut declared);
-    let mut term_ids = Vec::new();
-    let mut seen = HashSet::new();
-    for id in declared {
-        if seen.insert(id.clone()) {
-            term_ids.push(id);
-        }
-    }
-    if term_ids.is_empty() {
-        return crate::dynamics::perturbations::AccelDiagnostics::default();
-    }
-    let term_index: HashMap<String, usize> = term_ids
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.clone(), i))
-        .collect();
-
-    let indices = decimated_indices(n, max_points);
-    let mut out_times = Vec::with_capacity(indices.len());
-    let mut values_flat = Vec::with_capacity(indices.len() * term_ids.len() * 3);
-
-    for &i in &indices {
-        let t = sample_times[i];
-        let y = &sample_states_flat[i * dim..(i + 1) * dim];
-        out_times.push(t);
-
-        let mut per_term = vec![[0.0_f64; 3]; term_ids.len()];
-        let mut terms = Vec::new();
-        model.accel_terms(t, y, &mut terms);
-        for term in terms {
-            if let Some(&j) = term_index.get(&term.term_id) {
-                per_term[j][0] += term.accel[0];
-                per_term[j][1] += term.accel[1];
-                per_term[j][2] += term.accel[2];
-            }
-        }
-
-        for a in &per_term {
-            values_flat.push(a[0]);
-            values_flat.push(a[1]);
-            values_flat.push(a[2]);
-        }
-    }
-
-    crate::dynamics::perturbations::AccelDiagnostics {
-        sample_times: out_times,
-        term_ids,
-        values_flat,
-    }
+    crate::dynamics::perturbations::collect_accel_diagnostics(
+        model,
+        sample_times,
+        sample_states_flat,
+        dim,
+        max_points,
+    )
 }
 
 pub(crate) fn extract_params(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, f64>> {
@@ -392,4 +321,68 @@ pub(crate) fn make_native_rhs<'a>(
         model.rhs(t, y, out);
         Ok(())
     }
+}
+
+/// Dispatch to the correct integrator based on the method string.
+///
+/// Handles `"rk4"`, `"rk6"`, `"rk8"`, `"fixed"` (with explicit order),
+/// `"rk45"`, and `"dop853"`.
+pub(crate) fn dispatch_integrator(
+    method: &str,
+    order: u8,
+    rhs: &mut integrators::RhsCallback<'_>,
+    y0: &[f64],
+    t_vec: &[f64],
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+    event_fn: Option<&mut integrators::EventFn<'_>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> PyResult<integrators::IntegrationResult> {
+    let result = match method {
+        "rk4" | "rk6" | "rk8" => {
+            let ord: u8 = match method {
+                "rk4" => 4,
+                "rk6" => 6,
+                "rk8" => 8,
+                _ => unreachable!(),
+            };
+            integrators::fixed::integrate_fixed(
+                rhs, y0, t_vec, ord, event_fn, direction, terminal, xtol, gtol,
+            )?
+        }
+        "rk45" => {
+            validate_tol(rtol, atol)?;
+            validate_steps(max_step, min_step, max_steps)?;
+            integrators::rk45::integrate_rk45(
+                rhs, y0, t_vec, rtol, atol, max_step, min_step, max_steps, event_fn, direction,
+                terminal, xtol, gtol,
+            )?
+        }
+        "dop853" => {
+            validate_tol(rtol, atol)?;
+            validate_steps(max_step, min_step, max_steps)?;
+            integrators::dop853::integrate_dop853(
+                rhs, y0, t_vec, rtol, atol, max_step, min_step, max_steps, event_fn, direction,
+                terminal, xtol, gtol,
+            )?
+        }
+        "fixed" => {
+            if !matches!(order, 4 | 6 | 8) {
+                return Err(PyValueError::new_err("order must be 4, 6, or 8"));
+            }
+            integrators::fixed::integrate_fixed(
+                rhs, y0, t_vec, order, event_fn, direction, terminal, xtol, gtol,
+            )?
+        }
+        _ => {
+            return Err(PyValueError::new_err(format!("unknown method: '{method}'")));
+        }
+    };
+    Ok(result)
 }

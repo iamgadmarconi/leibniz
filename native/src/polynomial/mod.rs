@@ -89,7 +89,11 @@ impl PolynomialSystem {
                 }
             }
         }
-        Self { jac_h, clmo, max_deg }
+        Self {
+            jac_h,
+            clmo,
+            max_deg,
+        }
     }
 
     /// Evaluate the gradient of H at `point`, returning (dH/dq, dH/dp).

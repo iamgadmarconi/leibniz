@@ -1,5 +1,42 @@
-use super::perturbations::AccelTermSample;
 use super::DynamicsModel;
+use super::perturbations::AccelTermSample;
+
+// ---------------------------------------------------------------------------
+// Shared CR3BP equations of motion
+// ---------------------------------------------------------------------------
+
+/// Evaluate the CR3BP right-hand side for a 6-D state in the rotating frame.
+///
+/// Returns `[vx, vy, vz, ax, ay, az]` given position, velocity, and mass
+/// parameter mu.
+#[inline]
+pub fn cr3bp_accel(x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, mu: f64) -> [f64; 6] {
+    let mu1 = 1.0 - mu;
+
+    let dx1 = x + mu;
+    let dx2 = x - mu1;
+    let y2 = y * y;
+    let z2 = z * z;
+
+    let r1_sq = dx1 * dx1 + y2 + z2;
+    let r2_sq = dx2 * dx2 + y2 + z2;
+    let r1 = r1_sq.sqrt();
+    let r2 = r2_sq.sqrt();
+    let r1_3 = r1 * r1_sq;
+    let r2_3 = r2 * r2_sq;
+
+    let mu1_r1_3 = mu1 / r1_3;
+    let mu_r2_3 = mu / r2_3;
+
+    [
+        vx,
+        vy,
+        vz,
+        2.0 * vy + x - mu1_r1_3 * dx1 - mu_r2_3 * dx2,
+        -2.0 * vx + y - mu1_r1_3 * y - mu_r2_3 * y,
+        -mu1_r1_3 * z - mu_r2_3 * z,
+    ]
+}
 
 // ---------------------------------------------------------------------------
 // Analytical Jacobian  (translation of _jacobian_crtbp)
@@ -14,27 +51,20 @@ use super::DynamicsModel;
 pub fn jacobian(x: f64, y: f64, z: f64, mu: f64) -> [f64; 36] {
     let mu2 = 1.0 - mu;
 
-    let r2  = (x + mu) * (x + mu) + y * y + z * z;
+    let r2 = (x + mu) * (x + mu) + y * y + z * z;
     let big_r2 = (x - mu2) * (x - mu2) + y * y + z * z;
-    let r3  = r2.powf(1.5);
-    let r5  = r2.powf(2.5);
+    let r3 = r2.powf(1.5);
+    let r5 = r2.powf(2.5);
     let big_r3 = big_r2.powf(1.5);
     let big_r5 = big_r2.powf(2.5);
 
-    let omgxx = 1.0
-        + mu2 / r5 * 3.0 * (x + mu) * (x + mu)
-        + mu   / big_r5 * 3.0 * (x - mu2) * (x - mu2)
-        - (mu2 / r3 + mu / big_r3);
+    let omgxx =
+        1.0 + mu2 / r5 * 3.0 * (x + mu) * (x + mu) + mu / big_r5 * 3.0 * (x - mu2) * (x - mu2)
+            - (mu2 / r3 + mu / big_r3);
 
-    let omgyy = 1.0
-        + mu2 / r5 * 3.0 * y * y
-        + mu   / big_r5 * 3.0 * y * y
-        - (mu2 / r3 + mu / big_r3);
+    let omgyy = 1.0 + mu2 / r5 * 3.0 * y * y + mu / big_r5 * 3.0 * y * y - (mu2 / r3 + mu / big_r3);
 
-    let omgzz =
-          mu2 / r5 * 3.0 * z * z
-        + mu   / big_r5 * 3.0 * z * z
-        - (mu2 / r3 + mu / big_r3);
+    let omgzz = mu2 / r5 * 3.0 * z * z + mu / big_r5 * 3.0 * z * z - (mu2 / r3 + mu / big_r3);
 
     let omgxy = 3.0 * y * (mu2 * (x + mu) / r5 + mu * (x - mu2) / big_r5);
     let omgxz = 3.0 * z * (mu2 * (x + mu) / r5 + mu * (x - mu2) / big_r5);
@@ -61,7 +91,7 @@ pub fn jacobian(x: f64, y: f64, z: f64, mu: f64) -> [f64; 36] {
     f[5 * 6 + 2] = omgzz;
 
     // Coriolis
-    f[3 * 6 + 4] =  2.0; // F[3,4]
+    f[3 * 6 + 4] = 2.0; // F[3,4]
     f[4 * 6 + 3] = -2.0; // F[4,3]
 
     f
@@ -81,8 +111,12 @@ pub fn jacobian(x: f64, y: f64, z: f64, mu: f64) -> [f64; 36] {
 pub fn variational_rhs(_t: f64, phi_vec: &[f64], mu: f64, out: &mut [f64]) {
     // Extract state
     let (x, y, z, vx, vy, vz) = (
-        phi_vec[36], phi_vec[37], phi_vec[38],
-        phi_vec[39], phi_vec[40], phi_vec[41],
+        phi_vec[36],
+        phi_vec[37],
+        phi_vec[38],
+        phi_vec[39],
+        phi_vec[40],
+        phi_vec[41],
     );
 
     // Compute Jacobian F at current position
@@ -99,21 +133,8 @@ pub fn variational_rhs(_t: f64, phi_vec: &[f64], mu: f64, out: &mut [f64]) {
         }
     }
 
-    // CR3BP equations of motion for the physical state
-    let mu2 = 1.0 - mu;
-    let r1_sq = (x + mu) * (x + mu) + y * y + z * z;
-    let r2_sq = (x - mu2) * (x - mu2) + y * y + z * z;
-    let r1    = r1_sq.sqrt();
-    let r2    = r2_sq.sqrt();
-    let r1_3  = r1 * r1_sq;
-    let r2_3  = r2 * r2_sq;
-
-    out[36] = vx;
-    out[37] = vy;
-    out[38] = vz;
-    out[39] = x - mu2 * (x + mu) / r1_3 - mu * (x - mu2) / r2_3 + 2.0 * vy;
-    out[40] = y - mu2 * y          / r1_3 - mu * y          / r2_3 - 2.0 * vx;
-    out[41] =   - mu2 * z          / r1_3 - mu * z          / r2_3;
+    let dy = cr3bp_accel(x, y, z, vx, vy, vz, mu);
+    out[36..42].copy_from_slice(&dy);
 }
 
 // ---------------------------------------------------------------------------
@@ -181,30 +202,37 @@ pub struct StmResult {
 /// `steps` controls accuracy; 2 000 is a reasonable default for most CR3BP
 /// periodic orbits in nondimensional units.
 pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> StmResult {
+    use crate::integrators::coefficients::rk4;
+    use crate::integrators::fixed::rk_step;
+
+    let dim = 42;
     let h = tf / steps as f64;
     let mut state = Cr3bpVariational::initial_state(y0);
-    let mut k1 = [0.0_f64; 42];
-    let mut k2 = [0.0_f64; 42];
-    let mut k3 = [0.0_f64; 42];
-    let mut k4 = [0.0_f64; 42];
-    let mut tmp = [0.0_f64; 42];
+    let mut k_flat = [0.0_f64; 4 * 42];
+    let mut y_stage = [0.0_f64; 42];
+    let mut y_next = [0.0_f64; 42];
 
-    for _ in 0..steps {
-        // k1
-        variational_rhs(0.0, &state, mu, &mut k1);
-        // k2
-        for i in 0..42 { tmp[i] = state[i] + 0.5 * h * k1[i]; }
-        variational_rhs(0.0, &tmp, mu, &mut k2);
-        // k3
-        for i in 0..42 { tmp[i] = state[i] + 0.5 * h * k2[i]; }
-        variational_rhs(0.0, &tmp, mu, &mut k3);
-        // k4
-        for i in 0..42 { tmp[i] = state[i] + h * k3[i]; }
-        variational_rhs(0.0, &tmp, mu, &mut k4);
-        // update
-        for i in 0..42 {
-            state[i] += h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
-        }
+    let mut rhs_cb = |t: f64, y: &[f64], dy: &mut [f64]| -> crate::errors::LeibnizResult<()> {
+        variational_rhs(t, y, mu, dy);
+        Ok(())
+    };
+
+    for i in 0..steps {
+        let t = i as f64 * h;
+        rk_step::<4>(
+            &mut rhs_cb,
+            t,
+            &state,
+            h,
+            &rk4::A,
+            &rk4::B,
+            &rk4::C,
+            &mut k_flat[..4 * dim],
+            &mut y_stage,
+            &mut y_next,
+        )
+        .expect("variational RHS should not fail");
+        state.copy_from_slice(&y_next);
     }
 
     let mut y_f = [0.0_f64; 6];
@@ -251,33 +279,8 @@ impl DynamicsModel for Cr3bp {
     }
 
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) {
-        let mu = self.mu;
-        let mu1 = 1.0 - mu;
-
-        let (x, yp, z) = (y[0], y[1], y[2]);
-        let (vx, vy, _vz) = (y[3], y[4], y[5]);
-
-        let dx1 = x + mu;
-        let dx2 = x - mu1;
-        let y2 = yp * yp;
-        let z2 = z * z;
-
-        let r1_sq = dx1 * dx1 + y2 + z2;
-        let r2_sq = dx2 * dx2 + y2 + z2;
-        let r1 = r1_sq.sqrt();
-        let r2 = r2_sq.sqrt();
-        let r1_3 = r1 * r1_sq;
-        let r2_3 = r2 * r2_sq;
-
-        let mu1_r1_3 = mu1 / r1_3;
-        let mu_r2_3 = mu / r2_3;
-
-        dy[0] = vx;
-        dy[1] = vy;
-        dy[2] = y[5];
-        dy[3] = 2.0 * vy + x - mu1_r1_3 * dx1 - mu_r2_3 * dx2;
-        dy[4] = -2.0 * vx + yp - mu1_r1_3 * yp - mu_r2_3 * yp;
-        dy[5] = -mu1_r1_3 * z - mu_r2_3 * z;
+        let a = cr3bp_accel(y[0], y[1], y[2], y[3], y[4], y[5], self.mu);
+        dy[..6].copy_from_slice(&a);
     }
 
     fn declare_accel_terms(&self, out: &mut Vec<String>) {

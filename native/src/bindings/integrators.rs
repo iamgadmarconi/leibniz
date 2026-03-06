@@ -4,9 +4,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList, PyModule};
 
 use crate::bindings::common::{
-    call_event, call_rhs, make_native_event, pack_result, read_vec1, validate_callable,
-    validate_direction, validate_event_tolerances, validate_steps, validate_time_array,
-    validate_tol, PyIntegrateReturn,
+    PyIntegrateReturn, call_event, call_rhs, make_native_event, pack_result, read_vec1,
+    validate_callable, validate_direction, validate_event_tolerances, validate_steps,
+    validate_time_array, validate_tol,
 };
 use crate::{integrators, polynomial};
 
@@ -448,7 +448,7 @@ fn integrate_symplectic<'py>(
                 &poly_sys,
                 order,
                 c_omega_heuristic,
-            )
+            )?
         };
 
     pack_result(py, result)

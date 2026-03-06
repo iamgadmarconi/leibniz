@@ -82,11 +82,7 @@ pub fn clamp_step(mut h: f64, max_step: f64, min_step: f64) -> f64 {
 }
 
 pub fn adjust_step_to_endpoint(t: f64, h: f64, t_end: f64) -> f64 {
-    if t + h > t_end {
-        (t_end - t).abs()
-    } else {
-        h
-    }
+    if t + h > t_end { (t_end - t).abs() } else { h }
 }
 
 pub fn pi_accept_factor(err_norm: f64, err_prev: f64, order: f64) -> f64 {
@@ -129,4 +125,65 @@ pub fn rms_norm(v: &[f64]) -> f64 {
     }
     let sum = v.iter().map(|x| x * x).sum::<f64>();
     (sum / v.len() as f64).sqrt()
+}
+
+// ---------------------------------------------------------------------------
+// Hermite cubic interpolation (shared by fixed-step and symplectic)
+// ---------------------------------------------------------------------------
+
+/// Evaluate a Hermite cubic interpolant at normalised parameter `x` in [0, 1].
+///
+/// Given endpoint values `y0`, `y1` and derivatives `f0`, `f1` with step
+/// size `h`, fills `out` with the interpolated state.
+pub fn hermite_eval_dense(
+    y0: &[f64],
+    f0: &[f64],
+    y1: &[f64],
+    f1: &[f64],
+    x: f64,
+    h: f64,
+    out: &mut [f64],
+) {
+    let x2 = x * x;
+    let x3 = x2 * x;
+    let h00 = 2.0 * x3 - 3.0 * x2 + 1.0;
+    let h10 = x3 - 2.0 * x2 + x;
+    let h01 = -2.0 * x3 + 3.0 * x2;
+    let h11 = x3 - x2;
+
+    for d in 0..out.len() {
+        out[d] = h00 * y0[d] + h10 * (h * f0[d]) + h01 * y1[d] + h11 * (h * f1[d]);
+    }
+}
+
+/// Refine an event crossing within a Hermite-interpolated step using Brent's
+/// method. Returns the event time and fills `y_buf` with the state at that time.
+pub fn hermite_refine_in_step(
+    event_fn: &mut super::EventFn<'_>,
+    t0: f64,
+    y0: &[f64],
+    f0: &[f64],
+    y1: &[f64],
+    f1: &[f64],
+    h: f64,
+    _direction: i32,
+    xtol: f64,
+    _gtol: f64,
+    y_buf: &mut [f64],
+) -> LeibnizResult<f64> {
+    let alpha_tol = xtol / h.abs().max(f64::EPSILON);
+    let alpha = crate::rootfinding::brent_try(
+        &mut |x| {
+            hermite_eval_dense(y0, f0, y1, f1, x, h, y_buf);
+            event_fn.eval(t0 + x * h, y_buf)
+        },
+        0.0,
+        1.0,
+        alpha_tol,
+        128,
+    )?
+    .unwrap_or(1.0);
+
+    hermite_eval_dense(y0, f0, y1, f1, alpha, h, y_buf);
+    Ok(t0 + alpha * h)
 }

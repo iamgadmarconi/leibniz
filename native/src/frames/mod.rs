@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 
@@ -82,7 +83,7 @@ pub fn supported_frame_ids() -> Vec<&'static str> {
     ]
 }
 
-fn resolve_body_positions<'a>(
+pub(crate) fn resolve_body_positions<'a>(
     body_ephemeris: &'a HashMap<String, Vec<[f64; 3]>>,
     body_name: &str,
 ) -> Option<&'a Vec<[f64; 3]>> {
@@ -262,7 +263,7 @@ pub fn body_rotating(positions: &[f64], ref_positions: &[f64], n_points: usize) 
     out
 }
 
-trait FrameEngine {
+trait FrameEngine: Send + Sync {
     fn transform(
         &self,
         spice: Option<&dyn SpiceBackend>,
@@ -458,7 +459,9 @@ impl FrameEngine for BodyFixedRotatingEngine {
             )));
         }
 
-        let spice = spice.ok_or_else(|| LeibnizError::Runtime("body_fixed_rotating requires a SPICE backend".into()))?;
+        let spice = spice.ok_or_else(|| {
+            LeibnizError::Runtime("body_fixed_rotating requires a SPICE backend".into())
+        })?;
         spice.load_kernels()?;
         let fixed_frame = spice.validate_body_fixed_frame(&spec.reference_body)?;
 
@@ -642,7 +645,9 @@ impl FrameEngine for Cr3bpRotatingEngine {
             })?;
         let secondary_positions = resolve_body_positions(ctx.body_ephemeris, secondary_name)
             .ok_or_else(|| {
-                LeibnizError::ValueError("missing secondary body ephemeris for cr3bp_rotating".into())
+                LeibnizError::ValueError(
+                    "missing secondary body ephemeris for cr3bp_rotating".into(),
+                )
             })?;
         let n_points = primary_positions.len();
         if secondary_positions.len() != n_points {
@@ -836,10 +841,11 @@ pub fn execute_frame(
     ctx: &FrameContext<'_>,
     n_curve_points: usize,
 ) -> LeibnizResult<FrameResult> {
+    static REGISTRY: LazyLock<FrameRegistry> = LazyLock::new(FrameRegistry::default);
+
     let _ = &spec.frame_params;
-    let registry = FrameRegistry::default();
     let frame_type = normalize_frame_type(&spec.frame_type);
-    let engine = registry.resolve(&frame_type).ok_or_else(|| {
+    let engine = REGISTRY.resolve(&frame_type).ok_or_else(|| {
         let supported = supported_frame_ids().join("|");
         LeibnizError::ValueError(format!(
             "unknown frame_type '{}', expected {}",

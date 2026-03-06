@@ -1,3 +1,4 @@
+use num_complex::Complex;
 /// Multi-index tables and encoding/decoding for 6-variable polynomial systems.
 ///
 /// Ports `hiten.algorithms.polynomial.base` exactly:
@@ -5,9 +6,7 @@
 ///     `_ENCODE_DICT_GLOBAL`.
 ///   - The packing scheme stores k1..k5 in 6-bit fields; k0 is implicit.
 ///   - All coefficient arrays use `Complex<f64>` to match Python's complex128.
-
 use std::collections::HashMap;
-use num_complex::Complex;
 
 pub const N_VARS: usize = 6;
 
@@ -82,8 +81,13 @@ impl IndexTables {
                         for k3 in (0..=(d - k0 - k1 - k2)).rev() {
                             for k4 in (0..=(d - k0 - k1 - k2 - k3)).rev() {
                                 // k5 is implicit, not stored; it satisfies k0+..+k5 = d
-                                let packed = pack_raw(k1 as u32, k2 as u32, k3 as u32, k4 as u32,
-                                    (d - k0 - k1 - k2 - k3 - k4) as u32);
+                                let packed = pack_raw(
+                                    k1 as u32,
+                                    k2 as u32,
+                                    k3 as u32,
+                                    k4 as u32,
+                                    (d - k0 - k1 - k2 - k3 - k4) as u32,
+                                );
                                 arr.push(packed);
                             }
                         }
@@ -104,7 +108,12 @@ impl IndexTables {
             encode.push(map);
         }
 
-        Self { psi, clmo, encode, max_deg }
+        Self {
+            psi,
+            clmo,
+            encode,
+            max_deg,
+        }
     }
 
     /// Number of monomials of `degree` in N_VARS variables.
@@ -134,7 +143,13 @@ fn pack_raw(k1: u32, k2: u32, k3: u32, k4: u32, k5: u32) -> u32 {
 /// Matches Python's `_pack_multiindex`.
 #[inline]
 pub fn pack_multiindex(k: &[usize; N_VARS]) -> u32 {
-    pack_raw(k[1] as u32, k[2] as u32, k[3] as u32, k[4] as u32, k[5] as u32)
+    pack_raw(
+        k[1] as u32,
+        k[2] as u32,
+        k[3] as u32,
+        k[4] as u32,
+        k[5] as u32,
+    )
 }
 
 /// Decode a packed multi-index into the full 6-tuple `[k0, k1, k2, k3, k4, k5]`.
@@ -157,7 +172,11 @@ pub fn decode_multiindex(packed: u32, degree: usize) -> [usize; N_VARS] {
 /// Returns `None` if the degree is out of range or the key is not found.
 /// Matches Python's `_encode_multiindex`.
 #[inline]
-pub fn encode_multiindex(k: &[usize; N_VARS], degree: usize, tables: &IndexTables) -> Option<usize> {
+pub fn encode_multiindex(
+    k: &[usize; N_VARS],
+    degree: usize,
+    tables: &IndexTables,
+) -> Option<usize> {
     if degree > tables.max_deg {
         return None;
     }
@@ -216,7 +235,11 @@ mod tests {
     fn clmo_length_matches_psi() {
         let t = IndexTables::new(5);
         for d in 0..=5 {
-            assert_eq!(t.clmo[d].len(), t.monomial_count(d), "clmo len mismatch at degree {d}");
+            assert_eq!(
+                t.clmo[d].len(),
+                t.monomial_count(d),
+                "clmo len mismatch at degree {d}"
+            );
         }
     }
 
@@ -228,7 +251,11 @@ mod tests {
                 let packed = t.clmo[d][pos];
                 let k = decode_multiindex(packed, d);
                 // Sum of exponents must equal the degree
-                assert_eq!(k.iter().sum::<usize>(), d, "degree mismatch at d={d} pos={pos}");
+                assert_eq!(
+                    k.iter().sum::<usize>(),
+                    d,
+                    "degree mismatch at d={d} pos={pos}"
+                );
                 // Re-encoding must give back the original position
                 let re_pos = encode_multiindex(&k, d, &t).expect("encode failed");
                 assert_eq!(re_pos, pos, "roundtrip failed at d={d} pos={pos}");

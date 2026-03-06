@@ -1,5 +1,5 @@
-use super::perturbations::AccelTermSample;
 use super::DynamicsModel;
+use super::perturbations::AccelTermSample;
 
 /// Keplerian two-body dynamics.
 ///

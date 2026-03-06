@@ -5,10 +5,10 @@ from typing import Any
 import numpy as np
 
 try:
-    from leibniz import _native_integrators as _native
+    from leibniz import _native
 except Exception as _exc:  # pragma: no cover - import error path
     try:
-        import _native_integrators as _native  # type: ignore
+        import _native  # type: ignore
     except Exception as _exc2:  # pragma: no cover - import error path
         _native = None
         _NATIVE_IMPORT_ERROR = _exc2
@@ -55,7 +55,7 @@ def normalize_frame_type(frame_type: str) -> str:
 def _require_native_feature(feature: str) -> None:
     if _native is None:
         raise ImportError(
-            "Failed to import `leibniz._native_integrators`. "
+            "Failed to import `leibniz._native`. "
             "Build/install the extension with maturin first."
         ) from _NATIVE_IMPORT_ERROR
     if not hasattr(_native, feature):
@@ -320,7 +320,7 @@ def apply_frame(
         else:
             if _native is None or not hasattr(_native, "transform_frame_bundle"):
                 raise ImportError(
-                    "Failed to import `leibniz._native_integrators`. "
+                    "Failed to import `leibniz._native`. "
                     "Build/install the extension with maturin first."
                 ) from _NATIVE_IMPORT_ERROR
             sample_times_arr = (
@@ -378,7 +378,7 @@ def compute_ground_track_terminator(
     ref_body = (reference_body or "").lower()
     if _native is None or not hasattr(_native, "compute_ground_track_terminator_native"):
         raise ImportError(
-            "Failed to import `leibniz._native_integrators`. "
+            "Failed to import `leibniz._native`. "
             "Build/install the extension with maturin first."
         ) from _NATIVE_IMPORT_ERROR
     try:

@@ -1,10 +1,10 @@
 [package]
-name = "native_integrators"
+name = "native"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "_native_integrators"
+name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]

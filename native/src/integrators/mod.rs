@@ -1,6 +1,6 @@
 use crate::errors::LeibnizResult;
 
-mod coefficients;
+pub(crate) mod coefficients;
 pub mod dop853;
 pub mod fixed;
 pub mod rk45;

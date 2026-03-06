@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use super::Perturbation;
 use super::ephemeris::EphemerisProvider;
 use super::rotation::RotationProvider;
-use super::Perturbation;
 
 pub trait GravityFieldModel: Send + Sync {
     /// Add gravitational correction acceleration in body-fixed coordinates.

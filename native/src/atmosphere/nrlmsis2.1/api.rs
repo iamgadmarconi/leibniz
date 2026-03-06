@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::atmosphere::nrlmsis2_1::calc::{msiscalc, MsisCalcCache, MsisCalcInput, MsisCalcOutput};
+use crate::atmosphere::nrlmsis2_1::calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc};
 use crate::atmosphere::nrlmsis2_1::gfn::GfnCache;
 use crate::atmosphere::nrlmsis2_1::state::{MsisInitOptions, MsisState};
 

@@ -28,3 +28,21 @@ impl std::error::Error for LeibnizError {
         }
     }
 }
+
+impl From<std::io::Error> for LeibnizError {
+    fn from(err: std::io::Error) -> Self {
+        LeibnizError::External(Box::new(err))
+    }
+}
+
+impl From<String> for LeibnizError {
+    fn from(msg: String) -> Self {
+        LeibnizError::Runtime(msg)
+    }
+}
+
+impl From<&str> for LeibnizError {
+    fn from(msg: &str) -> Self {
+        LeibnizError::Runtime(msg.to_string())
+    }
+}

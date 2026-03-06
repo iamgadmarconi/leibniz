@@ -6,15 +6,15 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 
 use crate::bindings::common::{
-    collect_accel_diagnostics, extract_params, make_native_rhs, pack_result, pack_result_with_diag,
-    read_vec1, validate_steps, validate_time_array, validate_tol, PyIntegrateReturn,
-    PyIntegrateReturnWithDiag,
+    PyIntegrateReturn, PyIntegrateReturnWithDiag, collect_accel_diagnostics, dispatch_integrator,
+    extract_params, make_native_rhs, pack_result, pack_result_with_diag, read_vec1,
+    validate_time_array,
 };
+use crate::dynamics::DynamicsModel;
 use crate::dynamics::perturbations::ephemeris::EphemerisProvider;
 use crate::dynamics::perturbations::rotation::RotationProvider;
 use crate::dynamics::perturbations::{CompositeDynamics, Perturbation};
-use crate::dynamics::DynamicsModel;
-use crate::{dynamics, integrators, jit};
+use crate::{dynamics, jit};
 
 fn extract_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<f64> {
     dict.get_item(key)?
@@ -115,7 +115,16 @@ fn build_perturbations(
     cb_provider: Option<Arc<EphemerisProvider>>,
     rotation_provider: Option<Arc<RotationProvider>>,
 ) -> PyResult<Vec<Box<dyn Perturbation>>> {
-    use crate::dynamics::perturbations::{drag, gravity, gravity_egm2008, srp};
+    use crate::dynamics::perturbations::factory::{
+        self, PerturbationConfig, PerturbationProviders,
+    };
+    use crate::dynamics::perturbations::srp;
+
+    let providers = PerturbationProviders {
+        sun: sun_provider,
+        central_body: cb_provider,
+        rotation: rotation_provider,
+    };
 
     let mut result: Vec<Box<dyn Perturbation>> = Vec::new();
 
@@ -127,80 +136,33 @@ fn build_perturbations(
             .ok_or_else(|| PyValueError::new_err("perturbation dict missing 'type'"))?
             .extract()?;
 
-        match pert_type.as_str() {
-            "zonal_harmonics" => {
-                let body_mu = extract_f64(&dict, "body_mu")?;
-                let body_radius = extract_f64(&dict, "body_radius")?;
-                let j_coeffs = extract_f64_list(&dict, "j_coeffs")?;
-                let pole_ra = extract_f64_default(&dict, "pole_ra", 0.0)?;
-                let pole_dec = extract_f64_default(&dict, "pole_dec", 90.0)?;
-                let field = Box::new(gravity::ZonalFieldModel::new(
-                    body_mu,
-                    body_radius,
-                    j_coeffs,
-                ));
-                let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(pole_ra, pole_dec));
-                result.push(Box::new(gravity::GravityModelPerturbation::new(
-                    field,
-                    cb_provider.clone(),
-                    Some(pole_rotation),
-                    "gravity.zonal",
-                )));
-            }
-            "egm2008" => {
-                let body_mu = extract_f64(&dict, "body_mu")?;
-                let body_radius = extract_f64(&dict, "body_radius")?;
-                let coeff_path = extract_string_default(&dict, "coeff_path", "")?;
-                if coeff_path.trim().is_empty() {
-                    return Err(PyValueError::new_err(
-                        "egm2008 perturbation requires non-empty 'coeff_path'",
-                    ));
-                }
-                let degree = extract_usize(&dict, "degree")?;
-                let order = extract_usize_default(&dict, "order", degree)?;
-                let field = gravity_egm2008::Egm2008FieldModel::from_file(
-                    body_mu,
-                    body_radius,
-                    &coeff_path,
-                    degree,
-                    order,
-                )
-                .map_err(PyValueError::new_err)?;
-                let rot = rotation_provider.clone().ok_or_else(|| {
-                    PyValueError::new_err(
-                        "egm2008 perturbation requires sampled body-fixed rotation matrices",
-                    )
-                })?;
-                result.push(Box::new(gravity::GravityModelPerturbation::new(
-                    Box::new(field),
-                    cb_provider.clone(),
-                    Some(rot),
-                    "gravity.egm2008",
-                )));
-            }
+        let config = match pert_type.as_str() {
+            "zonal_harmonics" => PerturbationConfig::ZonalHarmonics {
+                body_mu: extract_f64(&dict, "body_mu")?,
+                body_radius: extract_f64(&dict, "body_radius")?,
+                j_coeffs: extract_f64_list(&dict, "j_coeffs")?,
+                pole_ra: extract_f64_default(&dict, "pole_ra", 0.0)?,
+                pole_dec: extract_f64_default(&dict, "pole_dec", 90.0)?,
+            },
+            "egm2008" => PerturbationConfig::Egm2008 {
+                body_mu: extract_f64(&dict, "body_mu")?,
+                body_radius: extract_f64(&dict, "body_radius")?,
+                coeff_path: extract_string_default(&dict, "coeff_path", "")?,
+                degree: extract_usize(&dict, "degree")?,
+                order: extract_usize_default(&dict, "order", extract_usize(&dict, "degree")?)?,
+            },
             "drag" => {
-                let cd = extract_f64(&dict, "cd")?;
-                let area_m2 = extract_f64(&dict, "area_m2")?;
-                let mass_kg = extract_f64(&dict, "mass_kg")?;
-                let body_radius_km = extract_f64(&dict, "body_radius_km")?;
-                let rho0 = extract_f64(&dict, "rho0")?;
-                let h0 = extract_f64_default(&dict, "h0", 0.0)?;
-                let scale_height = extract_f64(&dict, "scale_height")?;
                 let omega = extract_f64_list(&dict, "omega")?;
                 if omega.len() != 3 {
                     return Err(PyValueError::new_err("drag 'omega' must have 3 elements"));
                 }
-                let atmosphere = extract_string_default(&dict, "atmosphere", "exponential")?;
                 let omega_vec = [omega[0], omega[1], omega[2]];
+                let atmosphere = extract_string_default(&dict, "atmosphere", "exponential")?;
+
                 if atmosphere.eq_ignore_ascii_case("nrlmsis2.1")
                     || atmosphere.eq_ignore_ascii_case("nrlmsis21")
                 {
                     let f107 = extract_f64_default(&dict, "f107", 150.0)?;
-                    let f107a = extract_f64_default(&dict, "f107a", f107)?;
-                    let ap = extract_f64_default(&dict, "ap", 4.0)?;
-                    let epoch_day = extract_f64_default(&dict, "epoch_day", 1.0)?;
-                    let epoch_utsec = extract_f64_default(&dict, "epoch_utsec", 0.0)?;
-                    let allow_fallback = extract_bool_default(&dict, "allow_fallback", false)?;
                     let ap_history_vec = extract_opt_f64_list(&dict, "ap_history")?;
                     let ap_history = if let Some(v) = ap_history_vec {
                         if v.len() != 7 {
@@ -212,56 +174,42 @@ fn build_perturbations(
                     } else {
                         None
                     };
-                    let weather_sample_times = extract_opt_f64_list(&dict, "weather_sample_times")?;
-                    let f107_series = extract_opt_f64_list(&dict, "f107_series")?;
-                    let f107a_series = extract_opt_f64_list(&dict, "f107a_series")?;
-                    let ap_series_flat = extract_opt_f64_list(&dict, "ap_series_flat")?;
-                    result.push(Box::new(drag::DragWithAtmosphereModel::new_nrlmsis21(
-                        cd,
-                        area_m2,
-                        mass_kg,
-                        body_radius_km,
-                        omega_vec,
-                        cb_provider.clone(),
+                    PerturbationConfig::DragNrlmsis21 {
+                        cd: extract_f64(&dict, "cd")?,
+                        area_m2: extract_f64(&dict, "area_m2")?,
+                        mass_kg: extract_f64(&dict, "mass_kg")?,
+                        body_radius_km: extract_f64(&dict, "body_radius_km")?,
+                        omega: omega_vec,
                         f107,
-                        f107a,
-                        ap,
+                        f107a: extract_f64_default(&dict, "f107a", f107)?,
+                        ap: extract_f64_default(&dict, "ap", 4.0)?,
                         ap_history,
-                        epoch_day,
-                        epoch_utsec,
-                        weather_sample_times,
-                        f107_series,
-                        f107a_series,
-                        ap_series_flat,
-                        allow_fallback,
-                        rho0,
-                        h0,
-                        scale_height,
-                        rotation_provider.clone(),
-                    )));
+                        epoch_day: extract_f64_default(&dict, "epoch_day", 1.0)?,
+                        epoch_utsec: extract_f64_default(&dict, "epoch_utsec", 0.0)?,
+                        weather_sample_times: extract_opt_f64_list(&dict, "weather_sample_times")?,
+                        f107_series: extract_opt_f64_list(&dict, "f107_series")?,
+                        f107a_series: extract_opt_f64_list(&dict, "f107a_series")?,
+                        ap_series_flat: extract_opt_f64_list(&dict, "ap_series_flat")?,
+                        allow_fallback: extract_bool_default(&dict, "allow_fallback", false)?,
+                        fallback_rho0: extract_f64(&dict, "rho0")?,
+                        fallback_h0: extract_f64_default(&dict, "h0", 0.0)?,
+                        fallback_scale_height: extract_f64(&dict, "scale_height")?,
+                    }
                 } else {
-                    result.push(Box::new(drag::DragWithAtmosphereModel::new_exponential(
-                        cd,
-                        area_m2,
-                        mass_kg,
-                        body_radius_km,
-                        rho0,
-                        h0,
-                        scale_height,
-                        omega_vec,
-                        cb_provider.clone(),
-                        rotation_provider.clone(),
-                    )));
+                    PerturbationConfig::DragExponential {
+                        cd: extract_f64(&dict, "cd")?,
+                        area_m2: extract_f64(&dict, "area_m2")?,
+                        mass_kg: extract_f64(&dict, "mass_kg")?,
+                        body_radius_km: extract_f64(&dict, "body_radius_km")?,
+                        rho0: extract_f64(&dict, "rho0")?,
+                        h0: extract_f64_default(&dict, "h0", 0.0)?,
+                        scale_height: extract_f64(&dict, "scale_height")?,
+                        omega: omega_vec,
+                    }
                 }
             }
             "srp" => {
-                let cr = extract_f64(&dict, "cr")?;
-                let area_m2 = extract_f64(&dict, "area_m2")?;
-                let mass_kg = extract_f64(&dict, "mass_kg")?;
                 let shadow_body_radius = extract_f64_default(&dict, "shadow_body_radius", 0.0)?;
-                let occulting_body_radius_km =
-                    extract_f64_default(&dict, "occulting_body_radius_km", shadow_body_radius)?;
-                let sun_radius_km = extract_f64_default(&dict, "sun_radius_km", 695700.0)?;
                 let eclipse_model = match extract_string_default(&dict, "eclipse_model", "conical")?
                     .to_ascii_lowercase()
                     .as_str()
@@ -274,26 +222,28 @@ fn build_perturbations(
                         )));
                     }
                 };
-                let sp = sun_provider.clone().ok_or_else(|| {
-                    PyValueError::new_err("SRP requires sun ephemeris (sun_positions_flat)")
-                })?;
-                result.push(Box::new(srp::SolarRadiationPressure::new(
-                    cr,
-                    area_m2,
-                    mass_kg,
-                    sp,
+                PerturbationConfig::Srp {
+                    cr: extract_f64(&dict, "cr")?,
+                    area_m2: extract_f64(&dict, "area_m2")?,
+                    mass_kg: extract_f64(&dict, "mass_kg")?,
+                    occulting_body_radius_km: extract_f64_default(
+                        &dict,
+                        "occulting_body_radius_km",
+                        shadow_body_radius,
+                    )?,
+                    sun_radius_km: extract_f64_default(&dict, "sun_radius_km", 695700.0)?,
                     eclipse_model,
-                    sun_radius_km,
-                    occulting_body_radius_km,
-                    cb_provider.clone(),
-                )));
+                }
             }
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown perturbation type: '{other}'"
                 )));
             }
-        }
+        };
+
+        let pert = factory::build(config, &providers).map_err(PyValueError::new_err)?;
+        result.push(pert);
     }
 
     Ok(result)
@@ -376,84 +326,23 @@ fn integrate_native<'py>(
 
     let mut rhs_cb = make_native_rhs(final_model.as_ref());
 
-    let result = match method {
-        "rk4" | "rk6" | "rk8" => {
-            let ord: u8 = match method {
-                "rk4" => 4,
-                "rk6" => 6,
-                "rk8" => 8,
-                _ => unreachable!(),
-            };
-            integrators::fixed::integrate_fixed(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                ord,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        "rk45" => {
-            validate_tol(rtol, atol)?;
-            validate_steps(max_step, min_step, max_steps)?;
-            integrators::rk45::integrate_rk45(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                rtol,
-                atol,
-                max_step,
-                min_step,
-                max_steps,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        "dop853" => {
-            validate_tol(rtol, atol)?;
-            validate_steps(max_step, min_step, max_steps)?;
-            integrators::dop853::integrate_dop853(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                rtol,
-                atol,
-                max_step,
-                min_step,
-                max_steps,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        "fixed" => {
-            if !matches!(order, 4 | 6 | 8) {
-                return Err(PyValueError::new_err("order must be 4, 6, or 8"));
-            }
-            integrators::fixed::integrate_fixed(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                order,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        _ => {
-            return Err(PyValueError::new_err(format!("unknown method: '{method}'")));
-        }
-    };
+    let result = dispatch_integrator(
+        method,
+        order,
+        &mut rhs_cb,
+        &y0_vec,
+        &t_vec,
+        rtol,
+        atol,
+        max_step,
+        min_step,
+        max_steps,
+        None,
+        0,
+        true,
+        1e-12,
+        1e-12,
+    )?;
 
     drop(rhs_cb);
     let accel_diag = if return_accel_diagnostics {
@@ -523,84 +412,23 @@ fn integrate_jit<'py>(
     let model: Box<dyn DynamicsModel> = Box::new(system);
     let mut rhs_cb = make_native_rhs(model.as_ref());
 
-    let result = match method {
-        "rk4" | "rk6" | "rk8" => {
-            let ord: u8 = match method {
-                "rk4" => 4,
-                "rk6" => 6,
-                "rk8" => 8,
-                _ => unreachable!(),
-            };
-            integrators::fixed::integrate_fixed(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                ord,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        "rk45" => {
-            validate_tol(rtol, atol)?;
-            validate_steps(max_step, min_step, max_steps)?;
-            integrators::rk45::integrate_rk45(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                rtol,
-                atol,
-                max_step,
-                min_step,
-                max_steps,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        "dop853" => {
-            validate_tol(rtol, atol)?;
-            validate_steps(max_step, min_step, max_steps)?;
-            integrators::dop853::integrate_dop853(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                rtol,
-                atol,
-                max_step,
-                min_step,
-                max_steps,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        "fixed" => {
-            if !matches!(order, 4 | 6 | 8) {
-                return Err(PyValueError::new_err("order must be 4, 6, or 8"));
-            }
-            integrators::fixed::integrate_fixed(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                order,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        _ => {
-            return Err(PyValueError::new_err(format!("unknown method: '{method}'")));
-        }
-    };
+    let result = dispatch_integrator(
+        method,
+        order,
+        &mut rhs_cb,
+        &y0_vec,
+        &t_vec,
+        rtol,
+        atol,
+        max_step,
+        min_step,
+        max_steps,
+        None,
+        0,
+        true,
+        1e-12,
+        1e-12,
+    )?;
 
     pack_result(py, result)
 }
@@ -711,51 +539,23 @@ fn integrate_nbody<'py>(
 
     let mut rhs_cb = make_native_rhs(final_model.as_ref());
 
-    let result = match method {
-        "rk45" => {
-            validate_tol(rtol, atol)?;
-            validate_steps(max_step, min_step, max_steps)?;
-            integrators::rk45::integrate_rk45(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                rtol,
-                atol,
-                max_step,
-                min_step,
-                max_steps,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        "dop853" => {
-            validate_tol(rtol, atol)?;
-            validate_steps(max_step, min_step, max_steps)?;
-            integrators::dop853::integrate_dop853(
-                &mut rhs_cb,
-                &y0_vec,
-                &t_vec,
-                rtol,
-                atol,
-                max_step,
-                min_step,
-                max_steps,
-                None,
-                0,
-                true,
-                1e-12,
-                1e-12,
-            )?
-        }
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "n-body only supports rk45/dop853, got '{method}'"
-            )));
-        }
-    };
+    let result = dispatch_integrator(
+        method,
+        0,
+        &mut rhs_cb,
+        &y0_vec,
+        &t_vec,
+        rtol,
+        atol,
+        max_step,
+        min_step,
+        max_steps,
+        None,
+        0,
+        true,
+        1e-12,
+        1e-12,
+    )?;
 
     drop(rhs_cb);
     let accel_diag = if return_accel_diagnostics {

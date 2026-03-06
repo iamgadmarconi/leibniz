@@ -168,7 +168,11 @@ pub fn brent_try<E>(
 
     let tol = 2.0 * eps * b.abs() + 0.5 * xtol;
     let m = 0.5 * (c - b);
-    Ok(if m.abs() <= tol || fb == 0.0 { Some(b) } else { None })
+    Ok(if m.abs() <= tol || fb == 0.0 {
+        Some(b)
+    } else {
+        None
+    })
 }
 
 /// Brent-style bracketed scalar root solver.
@@ -179,7 +183,7 @@ pub fn brent_try<E>(
 /// `f(a)` and `f(b)` have the same sign (invalid bracket) or the iteration
 /// limit is exceeded without convergence.
 ///
-/// Translation of `hiten/algorithms/utils/rootfinding.py::solve_bracketed_brent`.
+/// Thin wrapper around [`brent_try`] for infallible closures.
 pub fn brent(
     f: &mut impl FnMut(f64) -> f64,
     a: f64,
@@ -187,106 +191,12 @@ pub fn brent(
     xtol: f64,
     max_iter: usize,
 ) -> Option<f64> {
-    let mut a = a;
-    let mut b = b;
-    let mut fa = f(a);
-    let mut fb = f(b);
-
-    if fa == 0.0 {
-        return Some(a);
-    }
-    if fb == 0.0 {
-        return Some(b);
-    }
-    if fa * fb > 0.0 {
-        return None;
-    }
-
-    let mut c = a;
-    let mut fc = fa;
-    let mut d = b - a;
-    let mut e = d;
-    let eps = f64::EPSILON;
-
-    for _ in 0..max_iter {
-        if fb == 0.0 {
-            return Some(b);
-        }
-
-        if fb * fc > 0.0 {
-            c = a;
-            fc = fa;
-            d = b - a;
-            e = d;
-        }
-
-        if fc.abs() < fb.abs() {
-            a = b;
-            b = c;
-            c = a;
-            fa = fb;
-            fb = fc;
-            fc = fa;
-        }
-
-        let tol = 2.0 * eps * b.abs() + 0.5 * xtol;
-        let m = 0.5 * (c - b);
-
-        if m.abs() <= tol {
-            return Some(b);
-        }
-
-        if e.abs() >= tol && fa.abs() > fb.abs() {
-            // Attempt interpolation
-            let s = fb / fa;
-            let (mut p, mut q) = if a == c {
-                // Secant step
-                (2.0 * m * s, 1.0 - s)
-            } else {
-                // Inverse-quadratic interpolation
-                let q_ = fa / fc;
-                let r = fb / fc;
-                (
-                    s * (2.0 * m * q_ * (q_ - r) - (b - a) * (r - 1.0)),
-                    (q_ - 1.0) * (r - 1.0) * (s - 1.0),
-                )
-            };
-
-            // Ensure p is positive (mirrors Python: if p > 0: q = -q; else: p = -p)
-            if p > 0.0 {
-                q = -q;
-            } else {
-                p = -p;
-            }
-
-            if (2.0 * p) < (3.0 * m * q - (tol * q).abs()).min((e * q).abs()) {
-                e = d;
-                d = p / q;
-            } else {
-                d = m;
-                e = m;
-            }
-        } else {
-            d = m;
-            e = m;
-        }
-
-        a = b;
-        fa = fb;
-        if d.abs() > tol {
-            b += d;
-        } else {
-            b += if m > 0.0 { tol } else { -tol };
-        }
-        fb = f(b);
-    }
-
-    // One final convergence check (mirrors hiten's post-loop check)
-    let tol = 2.0 * eps * b.abs() + 0.5 * xtol;
-    let m = 0.5 * (c - b);
-    if m.abs() <= tol || fb == 0.0 {
-        Some(b)
-    } else {
-        None
-    }
+    brent_try(
+        &mut |x| Ok::<f64, std::convert::Infallible>(f(x)),
+        a,
+        b,
+        xtol,
+        max_iter,
+    )
+    .unwrap()
 }

@@ -62,7 +62,7 @@ impl DynamicsModel for JitSystem {
 
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) {
         for (i, ops) in self.equations.iter().enumerate() {
-            dy[i] = vm::evaluate(ops, t, y);
+            dy[i] = vm::evaluate(ops, t, y).expect("JIT VM evaluation failed");
         }
     }
 }
