@@ -1,3 +1,4 @@
+use crate::errors::LeibnizResult;
 use super::DynamicsModel;
 use super::perturbations::AccelTermSample;
 
@@ -8,6 +9,7 @@ use super::perturbations::AccelTermSample;
 ///
 /// Parameter:
 ///   - mu: gravitational parameter (km^3/s^2)
+#[derive(Debug, Clone)]
 pub struct TwoBody {
     mu: f64,
 }
@@ -27,7 +29,7 @@ impl DynamicsModel for TwoBody {
         6
     }
 
-    fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) {
+    fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         let (x, y_pos, z) = (y[0], y[1], y[2]);
         let r2 = x * x + y_pos * y_pos + z * z;
         let r = r2.sqrt();
@@ -40,6 +42,7 @@ impl DynamicsModel for TwoBody {
         dy[3] = neg_mu_r3 * x;
         dy[4] = neg_mu_r3 * y_pos;
         dy[5] = neg_mu_r3 * z;
+        Ok(())
     }
 
     fn declare_accel_terms(&self, out: &mut Vec<String>) {

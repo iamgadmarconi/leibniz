@@ -1,3 +1,4 @@
+use crate::errors::LeibnizResult;
 use super::DynamicsModel;
 use super::perturbations::AccelTermSample;
 
@@ -109,7 +110,10 @@ pub fn jacobian(x: f64, y: f64, z: f64, mu: f64) -> [f64; 36] {
 ///
 /// The STM evolves as dΦ/dt = F(x) · Φ where F is the Jacobian.
 pub fn variational_rhs(_t: f64, phi_vec: &[f64], mu: f64, out: &mut [f64]) {
-    // Extract state
+    debug_assert!(
+        phi_vec.len() >= 42 && out.len() >= 42,
+        "variational_rhs requires phi_vec and out of length >= 42"
+    );
     let (x, y, z, vx, vy, vz) = (
         phi_vec[36],
         phi_vec[37],
@@ -148,6 +152,7 @@ pub fn variational_rhs(_t: f64, phi_vec: &[f64], mu: f64, out: &mut [f64]) {
 ///
 /// Initialise the STM as the 6×6 identity matrix for fundamental-solution
 /// propagation.
+#[derive(Debug, Clone)]
 pub struct Cr3bpVariational {
     pub mu: f64,
 }
@@ -179,8 +184,9 @@ impl DynamicsModel for Cr3bpVariational {
         42
     }
 
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) {
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         variational_rhs(t, y, self.mu, dy);
+        Ok(())
     }
 }
 
@@ -201,7 +207,7 @@ pub struct StmResult {
 ///
 /// `steps` controls accuracy; 2 000 is a reasonable default for most CR3BP
 /// periodic orbits in nondimensional units.
-pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> StmResult {
+pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> LeibnizResult<StmResult> {
     use crate::integrators::coefficients::rk4;
     use crate::integrators::fixed::rk_step;
 
@@ -212,7 +218,7 @@ pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> StmResult {
     let mut y_stage = [0.0_f64; 42];
     let mut y_next = [0.0_f64; 42];
 
-    let mut rhs_cb = |t: f64, y: &[f64], dy: &mut [f64]| -> crate::errors::LeibnizResult<()> {
+    let mut rhs_cb = |t: f64, y: &[f64], dy: &mut [f64]| -> LeibnizResult<()> {
         variational_rhs(t, y, mu, dy);
         Ok(())
     };
@@ -220,18 +226,10 @@ pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> StmResult {
     for i in 0..steps {
         let t = i as f64 * h;
         rk_step::<4>(
-            &mut rhs_cb,
-            t,
-            &state,
-            h,
-            &rk4::A,
-            &rk4::B,
-            &rk4::C,
-            &mut k_flat[..4 * dim],
-            &mut y_stage,
-            &mut y_next,
-        )
-        .expect("variational RHS should not fail");
+            &mut rhs_cb, t, &state, h,
+            &rk4::A, &rk4::B, &rk4::C,
+            &mut k_flat[..4 * dim], &mut y_stage, &mut y_next,
+        )?;
         state.copy_from_slice(&y_next);
     }
 
@@ -241,13 +239,13 @@ pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> StmResult {
     let mut phi = [0.0_f64; 36];
     phi.copy_from_slice(&state[0..36]);
 
-    StmResult { y_f, phi }
+    Ok(StmResult { y_f, phi })
 }
 
 /// Compute the monodromy matrix M = Φ(T) for a periodic orbit with the given
 /// initial state and period T. Uses 2 000 RK4 steps by default.
-pub fn compute_monodromy(y0: &[f64; 6], period: f64, mu: f64) -> [f64; 36] {
-    compute_stm(y0, period, mu, 2000).phi
+pub fn compute_monodromy(y0: &[f64; 6], period: f64, mu: f64) -> LeibnizResult<[f64; 36]> {
+    Ok(compute_stm(y0, period, mu, 2000)?.phi)
 }
 
 /// Circular Restricted Three-Body Problem in the rotating frame.
@@ -259,6 +257,7 @@ pub fn compute_monodromy(y0: &[f64; 6], period: f64, mu: f64) -> [f64; 36] {
 /// Parameter:
 ///   - mu: mass ratio  m2 / (m1 + m2)  where m2 is the smaller body.
 ///     The larger body sits at (-mu, 0, 0) and the smaller at (1-mu, 0, 0).
+#[derive(Debug, Clone)]
 pub struct Cr3bp {
     mu: f64,
 }
@@ -278,9 +277,10 @@ impl DynamicsModel for Cr3bp {
         6
     }
 
-    fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) {
+    fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         let a = cr3bp_accel(y[0], y[1], y[2], y[3], y[4], y[5], self.mu);
         dy[..6].copy_from_slice(&a);
+        Ok(())
     }
 
     fn declare_accel_terms(&self, out: &mut Vec<String>) {

@@ -318,8 +318,7 @@ pub(crate) fn make_native_rhs<'a>(
     model: &'a dyn DynamicsModel,
 ) -> impl FnMut(f64, &[f64], &mut [f64]) -> LeibnizResult<()> + 'a {
     move |t: f64, y: &[f64], out: &mut [f64]| -> LeibnizResult<()> {
-        model.rhs(t, y, out);
-        Ok(())
+        model.rhs(t, y, out)
     }
 }
 

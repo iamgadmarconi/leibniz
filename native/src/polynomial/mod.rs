@@ -89,6 +89,7 @@ impl PolynomialSystem {
                 }
             }
         }
+        let max_deg = max_deg.min(63);
         Self {
             jac_h,
             clmo,

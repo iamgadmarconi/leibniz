@@ -5,12 +5,13 @@ pub mod two_body;
 
 use std::collections::HashMap;
 
+use crate::errors::LeibnizResult;
 use perturbations::AccelTermSample;
 
 pub trait DynamicsModel: Send {
     fn name(&self) -> &'static str;
     fn dim(&self) -> usize;
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]);
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()>;
 
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
         out.push("base.total".to_string());
@@ -22,8 +23,10 @@ pub trait DynamicsModel: Send {
             return;
         }
         let mut dy = vec![0.0; dim];
-        self.rhs(t, y, &mut dy);
-        if dy.len() >= 6 && dy[3].is_finite() && dy[4].is_finite() && dy[5].is_finite() {
+        if self.rhs(t, y, &mut dy).is_err() {
+            return;
+        }
+        if dy[3].is_finite() && dy[4].is_finite() && dy[5].is_finite() {
             out.push(AccelTermSample::new("base.total", [dy[3], dy[4], dy[5]]));
         }
     }

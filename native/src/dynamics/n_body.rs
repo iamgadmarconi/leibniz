@@ -1,3 +1,4 @@
+use crate::errors::LeibnizResult;
 use super::DynamicsModel;
 use super::perturbations::AccelTermSample;
 
@@ -8,6 +9,7 @@ use super::perturbations::AccelTermSample;
 /// time grid and linearly interpolated at arbitrary evaluation times.
 ///
 /// State vector: [x, y, z, vx, vy, vz] -- heliocentric J2000 ecliptic, km & km/s.
+#[derive(Debug, Clone)]
 pub struct NBody {
     n_bodies: usize,
     n_samples: usize,
@@ -79,7 +81,7 @@ impl DynamicsModel for NBody {
         6
     }
 
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) {
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         dy[0] = y[3];
         dy[1] = y[4];
         dy[2] = y[5];
@@ -99,6 +101,7 @@ impl DynamicsModel for NBody {
             dy[4] += factor * dy_b;
             dy[5] += factor * dz;
         }
+        Ok(())
     }
 
     fn declare_accel_terms(&self, out: &mut Vec<String>) {

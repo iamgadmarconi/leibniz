@@ -131,8 +131,12 @@ fn null_vector(a: &Matrix6<f64>, lambda: Complex<f64>) -> [Complex<f64>; 6] {
     let n = 6usize;
     for col in 0..n {
         // Find pivot
-        let pivot_row =
-            (col..n).max_by(|&a, &b| m[a][col].norm().partial_cmp(&m[b][col].norm()).unwrap());
+        let pivot_row = (col..n).max_by(|&a, &b| {
+            m[a][col]
+                .norm()
+                .partial_cmp(&m[b][col].norm())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         if let Some(pr) = pivot_row {
             m.swap(col, pr);
         }
@@ -278,7 +282,10 @@ pub fn stability_indices(m: &[f64; 36], tol: f64) -> ([Complex<f64>; 3], [Comple
     // Deterministic: sort by |λ| descending
     sort_by_magnitude_desc(&mut eigs);
 
-    let eigs6: [Complex<f64>; 6] = eigs.clone().try_into().unwrap();
+    let eigs6: [Complex<f64>; 6] = eigs
+        .clone()
+        .try_into()
+        .unwrap_or_else(|_| [Complex::new(f64::NAN, f64::NAN); 6]);
 
     let n = eigs.len();
     let mut used = [false; 6];
