@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use crate::errors::{LeibnizError, LeibnizResult};
-
 pub trait AtmosphereModel: Send + Sync {
     fn density_kg_m3(&self, t: f64, altitude_km: f64, lat_rad: f64, lon_rad: f64) -> f64;
 }
@@ -13,25 +12,6 @@ pub struct ExponentialAtmosphereConfig {
     pub rho0: f64,
     pub h0: f64,
     pub scale_height: f64,
-}
-
-pub struct ExponentialAtmosphere {
-    config: ExponentialAtmosphereConfig,
-}
-
-impl ExponentialAtmosphere {
-    pub fn new(config: ExponentialAtmosphereConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl AtmosphereModel for ExponentialAtmosphere {
-    fn density_kg_m3(&self, _t: f64, altitude_km: f64, _lat_rad: f64, _lon_rad: f64) -> f64 {
-        if self.config.scale_height <= 0.0 || altitude_km < 0.0 {
-            return 0.0;
-        }
-        self.config.rho0 * (-(altitude_km - self.config.h0) / self.config.scale_height).exp()
-    }
 }
 
 #[derive(Debug, Clone)]

@@ -1,6 +1,8 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
+use super::runtime::RuntimeProvider;
 use super::spec::ProviderSpec;
+use super::{rotation, vector};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderCapability {
@@ -14,6 +16,8 @@ pub struct ProviderDescriptor {
     pub id: &'static str,
     pub capability: ProviderCapability,
     pub component_stride: usize,
+    pub cache_id: &'static str,
+    pub build_runtime: fn(ProviderKey, &ProviderSpec) -> LeibnizResult<RuntimeProvider>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,24 +28,9 @@ pub enum ProviderKey {
 }
 
 const PROVIDER_DESCRIPTORS: [ProviderDescriptor; 3] = [
-    ProviderDescriptor {
-        key: ProviderKey::Sun,
-        id: "sun",
-        capability: ProviderCapability::VectorTrajectory,
-        component_stride: 3,
-    },
-    ProviderDescriptor {
-        key: ProviderKey::CentralBody,
-        id: "central_body",
-        capability: ProviderCapability::VectorTrajectory,
-        component_stride: 3,
-    },
-    ProviderDescriptor {
-        key: ProviderKey::Rotation,
-        id: "rotation",
-        capability: ProviderCapability::RotationMatrixSeries,
-        component_stride: 9,
-    },
+    vector::sun_descriptor(),
+    vector::central_body_descriptor(),
+    rotation::descriptor(),
 ];
 
 impl ProviderKey {

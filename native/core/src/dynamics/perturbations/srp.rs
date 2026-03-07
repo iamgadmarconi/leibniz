@@ -1,6 +1,11 @@
 use std::sync::Arc;
 
+use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
+use crate::errors::{LeibnizError, LeibnizResult};
+
+use super::config::{PerturbationConfig, PerturbationKind};
 use super::ephemeris::EphemerisProvider;
+use super::registry::PerturbationDescriptor;
 use super::{Perturbation, PerturbationStepContext};
 
 /// Solar radiation pressure with selectable eclipse models.
@@ -53,6 +58,46 @@ pub struct SolarRadiationPressure {
 const P_SR_KM: f64 = 4.56e-9;
 
 const AU_KM: f64 = 1.495978707e8;
+
+pub(crate) const fn descriptor() -> PerturbationDescriptor {
+    PerturbationDescriptor {
+        kind: PerturbationKind::Srp,
+        id: "srp",
+        required_providers: &[ProviderKey::Sun],
+        build,
+    }
+}
+
+pub(crate) fn build(
+    config: PerturbationConfig,
+    providers: &ProviderRuntimeSet,
+) -> LeibnizResult<Box<dyn Perturbation>> {
+    let PerturbationConfig::Srp {
+        cr,
+        area_m2,
+        mass_kg,
+        occulting_body_radius_km,
+        sun_radius_km,
+        eclipse_model,
+    } = config
+    else {
+        unreachable!("srp descriptor received non-srp config")
+    };
+
+    let sun_provider = providers.vector(ProviderKey::Sun).ok_or_else(|| {
+        LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())
+    })?;
+    Ok(Box::new(SolarRadiationPressure::new(
+        cr,
+        area_m2,
+        mass_kg,
+        sun_provider,
+        eclipse_model,
+        sun_radius_km,
+        occulting_body_radius_km,
+        providers.vector(ProviderKey::CentralBody),
+    )))
+}
 
 impl SolarRadiationPressure {
     #[allow(clippy::too_many_arguments)]

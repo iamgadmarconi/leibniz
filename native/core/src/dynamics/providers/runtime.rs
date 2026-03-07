@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use crate::dynamics::cache::{CachePolicy, CacheRegistry, CacheScope, CacheSnapshot, CacheStats};
+use crate::dynamics::cache::{CacheRegistry, CacheSnapshot, CacheStats};
 use crate::errors::LeibnizResult;
 
 use super::registry::{ProviderKey, supported_provider_descriptors};
-use super::spec::{ProviderBundleSpec, ProviderSpec};
+use super::spec::ProviderBundleSpec;
 use crate::dynamics::perturbations::ephemeris::EphemerisProvider;
 use crate::dynamics::perturbations::rotation::RotationProvider;
+use std::sync::Arc;
 
 /// Concrete providers shared across perturbations within a single propagation.
 #[derive(Clone)]
@@ -55,13 +55,13 @@ impl ProviderRuntimeSet {
         let registry = self.cache_registry();
         ProviderCacheStats {
             sun: registry
-                .snapshot(provider_cache_id(ProviderKey::Sun))
+                .snapshot(ProviderKey::Sun.descriptor().cache_id)
                 .map(|snapshot| snapshot.stats),
             central_body: registry
-                .snapshot(provider_cache_id(ProviderKey::CentralBody))
+                .snapshot(ProviderKey::CentralBody.descriptor().cache_id)
                 .map(|snapshot| snapshot.stats),
             rotation: registry
-                .snapshot(provider_cache_id(ProviderKey::Rotation))
+                .snapshot(ProviderKey::Rotation.descriptor().cache_id)
                 .map(|snapshot| snapshot.stats),
         }
     }
@@ -82,30 +82,13 @@ pub fn build_runtime_set(specs: &ProviderBundleSpec) -> LeibnizResult<ProviderRu
     for descriptor in supported_provider_descriptors() {
         if let Some(spec) = specs.spec(descriptor.key) {
             descriptor.validate_spec(spec)?;
-            providers.insert(descriptor.key, build_runtime(descriptor.key, spec)?);
+            providers.insert(
+                descriptor.key,
+                (descriptor.build_runtime)(descriptor.key, spec)?,
+            );
         }
     }
     Ok(providers)
-}
-
-fn build_runtime(key: ProviderKey, spec: &ProviderSpec) -> LeibnizResult<RuntimeProvider> {
-    match spec {
-        ProviderSpec::Vector(spec) => Ok(RuntimeProvider::Vector(Arc::new(
-            EphemerisProvider::from_spec(
-                spec,
-                CachePolicy::exact_time(provider_cache_id(key), CacheScope::Propagation),
-            )?,
-        ))),
-        ProviderSpec::Rotation(spec) => Ok(RuntimeProvider::Rotation(Arc::new(
-            RotationProvider::from_spec(
-                spec,
-                CachePolicy::exact_time(
-                    provider_cache_id(ProviderKey::Rotation),
-                    CacheScope::Propagation,
-                ),
-            )?,
-        ))),
-    }
 }
 
 impl RuntimeProvider {
@@ -114,13 +97,5 @@ impl RuntimeProvider {
             Self::Vector(provider) => provider.cache_snapshot(),
             Self::Rotation(provider) => provider.cache_snapshot(),
         }
-    }
-}
-
-const fn provider_cache_id(key: ProviderKey) -> &'static str {
-    match key {
-        ProviderKey::Sun => "cache.providers.sun",
-        ProviderKey::CentralBody => "cache.providers.central_body",
-        ProviderKey::Rotation => "cache.providers.rotation",
     }
 }

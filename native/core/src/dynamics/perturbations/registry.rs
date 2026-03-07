@@ -1,34 +1,22 @@
 use crate::dynamics::providers::ProviderKey;
+use crate::dynamics::providers::ProviderRuntimeSet;
+use crate::errors::LeibnizResult;
 
-use super::config::PerturbationKind;
+use super::config::{PerturbationConfig, PerturbationKind};
+use super::{Perturbation, drag, gravity, gravity_egm2008, srp};
 
 pub(crate) struct PerturbationDescriptor {
     pub kind: PerturbationKind,
     pub id: &'static str,
     pub required_providers: &'static [ProviderKey],
+    pub build: fn(PerturbationConfig, &ProviderRuntimeSet) -> LeibnizResult<Box<dyn Perturbation>>,
 }
 
 const PERTURBATION_DESCRIPTORS: [PerturbationDescriptor; 4] = [
-    PerturbationDescriptor {
-        kind: PerturbationKind::ZonalHarmonics,
-        id: "zonal_harmonics",
-        required_providers: &[],
-    },
-    PerturbationDescriptor {
-        kind: PerturbationKind::Egm2008,
-        id: "egm2008",
-        required_providers: &[ProviderKey::Rotation],
-    },
-    PerturbationDescriptor {
-        kind: PerturbationKind::Drag,
-        id: "drag",
-        required_providers: &[],
-    },
-    PerturbationDescriptor {
-        kind: PerturbationKind::Srp,
-        id: "srp",
-        required_providers: &[ProviderKey::Sun],
-    },
+    gravity::zonal_harmonics_descriptor(),
+    gravity_egm2008::descriptor(),
+    drag::descriptor(),
+    srp::descriptor(),
 ];
 
 pub(crate) fn descriptors() -> &'static [PerturbationDescriptor] {
