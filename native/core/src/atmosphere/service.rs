@@ -7,7 +7,9 @@ pub struct AtmosphereService;
 impl AtmosphereService {
     pub fn build(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String> {
         match config {
-            AtmosphereConfig::Exponential(config) => Ok(Box::new(ExponentialAtmosphere::new(config))),
+            AtmosphereConfig::Exponential(config) => {
+                Ok(Box::new(ExponentialAtmosphere::new(config)))
+            }
             AtmosphereConfig::Nrlmsis21(config) => Self::build_nrlmsis21(config),
         }
     }

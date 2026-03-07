@@ -1,19 +1,73 @@
+use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(Clone, Copy)]
-struct CachedTimeValue<T: Copy> {
-    t: f64,
-    value: T,
+use crate::observability::{
+    record_cache_entries, record_cache_eviction, record_cache_hit, record_cache_miss,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheScope {
+    Propagation,
+    Process,
+    Model,
 }
 
-pub struct TimeSampleCache<T: Copy> {
-    state: RwLock<Option<CachedTimeValue<T>>>,
-    hits: AtomicUsize,
-    misses: AtomicUsize,
+impl CacheScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Propagation => "propagation",
+            Self::Process => "process",
+            Self::Model => "model",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheEviction {
+    ReplaceExisting,
+    Fifo,
+    ModelDriven,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachePolicy {
+    pub id: &'static str,
+    pub scope: CacheScope,
+    pub eviction: CacheEviction,
+    pub max_entries: Option<usize>,
+}
+
+impl CachePolicy {
+    pub const fn exact_time(id: &'static str, scope: CacheScope) -> Self {
+        Self {
+            id,
+            scope,
+            eviction: CacheEviction::ReplaceExisting,
+            max_entries: Some(1),
+        }
+    }
+
+    pub const fn fifo(id: &'static str, scope: CacheScope, max_entries: usize) -> Self {
+        Self {
+            id,
+            scope,
+            eviction: CacheEviction::Fifo,
+            max_entries: Some(max_entries),
+        }
+    }
+
+    pub const fn model_state(id: &'static str) -> Self {
+        Self {
+            id,
+            scope: CacheScope::Model,
+            eviction: CacheEviction::ModelDriven,
+            max_entries: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
     pub hits: usize,
     pub misses: usize,
@@ -21,12 +75,137 @@ pub struct CacheStats {
     pub entries: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheSnapshot {
+    pub policy: CachePolicy,
+    pub stats: CacheStats,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CacheRegistry {
+    snapshots: Vec<CacheSnapshot>,
+}
+
+impl CacheRegistry {
+    pub fn push(&mut self, snapshot: CacheSnapshot) {
+        self.snapshots.push(snapshot);
+    }
+
+    pub fn extend(&mut self, snapshots: impl IntoIterator<Item = CacheSnapshot>) {
+        self.snapshots.extend(snapshots);
+    }
+
+    pub fn snapshots(&self) -> &[CacheSnapshot] {
+        &self.snapshots
+    }
+
+    pub fn snapshot(&self, id: &str) -> Option<CacheSnapshot> {
+        self.snapshots
+            .iter()
+            .copied()
+            .find(|snapshot| snapshot.policy.id == id)
+    }
+
+    pub fn aggregate(&self) -> CacheStats {
+        self.snapshots
+            .iter()
+            .fold(CacheStats::default(), |mut total, snapshot| {
+                total.hits += snapshot.stats.hits;
+                total.misses += snapshot.stats.misses;
+                total.evictions += snapshot.stats.evictions;
+                total.entries += snapshot.stats.entries;
+                total
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedTimeValue<T: Copy> {
+    t: f64,
+    value: T,
+}
+
+#[derive(Clone)]
+pub struct CacheHandle {
+    inner: Arc<CacheHandleInner>,
+}
+
+struct CacheHandleInner {
+    policy: CachePolicy,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+    evictions: AtomicUsize,
+    entries: AtomicUsize,
+}
+
+impl CacheHandle {
+    pub fn new(policy: CachePolicy) -> Self {
+        Self {
+            inner: Arc::new(CacheHandleInner {
+                policy,
+                hits: AtomicUsize::new(0),
+                misses: AtomicUsize::new(0),
+                evictions: AtomicUsize::new(0),
+                entries: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    pub fn policy(&self) -> CachePolicy {
+        self.inner.policy
+    }
+
+    pub fn record_hit(&self) {
+        self.inner.hits.fetch_add(1, Ordering::Relaxed);
+        record_cache_hit(self.inner.policy.id, self.inner.policy.scope.as_str());
+    }
+
+    pub fn record_miss(&self) {
+        self.inner.misses.fetch_add(1, Ordering::Relaxed);
+        record_cache_miss(self.inner.policy.id, self.inner.policy.scope.as_str());
+    }
+
+    pub fn record_eviction(&self) {
+        self.inner.evictions.fetch_add(1, Ordering::Relaxed);
+        record_cache_eviction(self.inner.policy.id, self.inner.policy.scope.as_str());
+    }
+
+    pub fn set_entries(&self, entries: usize) {
+        self.inner.entries.store(entries, Ordering::Relaxed);
+        record_cache_entries(
+            self.inner.policy.id,
+            self.inner.policy.scope.as_str(),
+            entries,
+        );
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.inner.hits.load(Ordering::Relaxed),
+            misses: self.inner.misses.load(Ordering::Relaxed),
+            evictions: self.inner.evictions.load(Ordering::Relaxed),
+            entries: self.inner.entries.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn snapshot(&self) -> CacheSnapshot {
+        CacheSnapshot {
+            policy: self.policy(),
+            stats: self.stats(),
+        }
+    }
+}
+
+pub struct TimeSampleCache<T: Copy> {
+    state: RwLock<Option<CachedTimeValue<T>>>,
+    telemetry: CacheHandle,
+}
+
 impl<T: Copy> TimeSampleCache<T> {
-    pub fn new() -> Self {
+    pub fn new(policy: CachePolicy) -> Self {
         Self {
             state: RwLock::new(None),
-            hits: AtomicUsize::new(0),
-            misses: AtomicUsize::new(0),
+            telemetry: CacheHandle::new(policy),
         }
     }
 
@@ -34,39 +213,34 @@ impl<T: Copy> TimeSampleCache<T> {
         if let Ok(state) = self.state.read() {
             if let Some(cached) = *state {
                 if cached.t == t {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    self.telemetry.record_hit();
                     return cached.value;
                 }
             }
         }
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.telemetry.record_miss();
         let value = compute();
         if let Ok(mut state) = self.state.write() {
-            *state = Some(CachedTimeValue { t, value });
+            let replaced = state.replace(CachedTimeValue { t, value }).is_some();
+            if replaced {
+                self.telemetry.record_eviction();
+            }
+            self.telemetry.set_entries(1);
         }
         value
     }
 
-    pub fn stats(&self) -> CacheStats {
-        let entries = self
-            .state
-            .read()
-            .ok()
-            .map(|state| usize::from(state.is_some()))
-            .unwrap_or(0);
-        CacheStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            evictions: 0,
-            entries,
-        }
+    pub fn policy(&self) -> CachePolicy {
+        self.telemetry.policy()
     }
-}
 
-impl<T: Copy> Default for TimeSampleCache<T> {
-    fn default() -> Self {
-        Self::new()
+    pub fn stats(&self) -> CacheStats {
+        self.telemetry.stats()
+    }
+
+    pub fn snapshot(&self) -> CacheSnapshot {
+        self.telemetry.snapshot()
     }
 }
 
@@ -74,11 +248,14 @@ impl<T: Copy> Default for TimeSampleCache<T> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::TimeSampleCache;
+    use super::{CachePolicy, CacheRegistry, CacheScope, TimeSampleCache};
 
     #[test]
     fn reuses_cached_value_for_same_timestamp() {
-        let cache = TimeSampleCache::<usize>::new();
+        let cache = TimeSampleCache::<usize>::new(CachePolicy::exact_time(
+            "cache.test.exact_time",
+            CacheScope::Propagation,
+        ));
         let calls = AtomicUsize::new(0);
 
         let first = cache.get_or_update(1.5, || {
@@ -93,5 +270,49 @@ mod tests {
         assert_eq!(first, 42);
         assert_eq!(second, 42);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 1);
+    }
+
+    #[test]
+    fn replacement_policy_counts_evictions() {
+        let cache = TimeSampleCache::<usize>::new(CachePolicy::exact_time(
+            "cache.test.replace",
+            CacheScope::Propagation,
+        ));
+
+        let _ = cache.get_or_update(0.0, || 1);
+        let _ = cache.get_or_update(1.0, || 2);
+
+        let stats = cache.stats();
+        assert_eq!(stats.misses, 2);
+        assert_eq!(stats.evictions, 1);
+        assert_eq!(stats.entries, 1);
+    }
+
+    #[test]
+    fn cache_registry_aggregates_snapshots() {
+        let mut registry = CacheRegistry::default();
+        let cache_a = TimeSampleCache::<usize>::new(CachePolicy::exact_time(
+            "cache.test.a",
+            CacheScope::Propagation,
+        ));
+        let cache_b = TimeSampleCache::<usize>::new(CachePolicy::fifo(
+            "cache.test.b",
+            CacheScope::Process,
+            4,
+        ));
+
+        let _ = cache_a.get_or_update(0.0, || 1);
+        let _ = cache_b.get_or_update(0.0, || 1);
+        let _ = cache_b.get_or_update(0.0, || 1);
+
+        registry.push(cache_a.snapshot());
+        registry.push(cache_b.snapshot());
+
+        let total = registry.aggregate();
+        assert_eq!(total.hits, 1);
+        assert_eq!(total.misses, 2);
+        assert_eq!(registry.snapshot("cache.test.b").unwrap().stats.entries, 1);
     }
 }

@@ -2,13 +2,13 @@ pub(crate) mod build;
 pub mod config;
 pub mod drag;
 pub mod egm_coefficients;
+pub(crate) mod egm_service;
 pub mod ephemeris;
 pub mod gravity;
 pub mod gravity_egm2008;
 pub mod registry;
 pub mod rotation;
 pub mod srp;
-pub(crate) mod egm_service;
 
 use std::collections::{HashMap, HashSet};
 

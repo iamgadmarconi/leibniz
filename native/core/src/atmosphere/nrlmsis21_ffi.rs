@@ -2,6 +2,7 @@ use std::sync::Mutex;
 
 use crate::atmosphere::models::Nrlmsis21Config;
 use crate::atmosphere::nrlmsis21::{MsisModel, SpaceWeather};
+use crate::dynamics::cache::{CacheSnapshot, CacheStats};
 
 pub struct Nrlmsis21Backend {
     model: Mutex<MsisModel>,
@@ -52,5 +53,21 @@ impl Nrlmsis21Backend {
         } else {
             Err("NRLMSIS2.1 backend returned non-finite density".into())
         }
+    }
+
+    pub fn cache_stats(&self) -> Result<CacheStats, String> {
+        let model = self
+            .model
+            .lock()
+            .map_err(|_| "NRLMSIS2.1 model mutex poisoned".to_string())?;
+        Ok(model.cache_stats())
+    }
+
+    pub fn cache_snapshot(&self) -> Result<CacheSnapshot, String> {
+        let model = self
+            .model
+            .lock()
+            .map_err(|_| "NRLMSIS2.1 model mutex poisoned".to_string())?;
+        Ok(model.cache_snapshot())
     }
 }

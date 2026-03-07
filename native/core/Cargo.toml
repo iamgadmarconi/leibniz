@@ -8,6 +8,8 @@ build = "build.rs"
 name = "native_core"
 
 [dependencies]
+metrics = "0.24"
 nalgebra = "0.33"
 num-complex = "0.4"
 tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

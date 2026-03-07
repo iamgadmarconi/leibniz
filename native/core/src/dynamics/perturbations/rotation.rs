@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use crate::dynamics::cache::CacheStats;
 /// Time-dependent inertial <-> body-fixed rotation provider.
 ///
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.
 use crate::dynamics::cache::TimeSampleCache;
+use crate::dynamics::cache::{CachePolicy, CacheScope, CacheSnapshot, CacheStats};
 use crate::dynamics::providers::SampledRotationProviderSpec;
 use crate::dynamics::sampled::{
     interpolate_array, interpolation_segment, validate_sampled_series_len,
@@ -45,11 +45,26 @@ impl RotationProvider {
                 inertial_to_fixed: matrix_inertial_to_fixed,
                 fixed_to_inertial,
             },
-            cache: TimeSampleCache::new(),
+            cache: TimeSampleCache::new(CachePolicy::exact_time(
+                "cache.providers.rotation",
+                CacheScope::Propagation,
+            )),
         }
     }
 
     pub fn new_sampled(matrices: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
+        Self::new_sampled_with_policy(
+            matrices,
+            times,
+            CachePolicy::exact_time("cache.providers.rotation", CacheScope::Propagation),
+        )
+    }
+
+    pub fn new_sampled_with_policy(
+        matrices: Arc<[f64]>,
+        times: Arc<[f64]>,
+        cache_policy: CachePolicy,
+    ) -> LeibnizResult<Self> {
         let n_samples = times.len();
         if n_samples == 0 {
             return Err(crate::errors::LeibnizError::ValueError(
@@ -62,12 +77,15 @@ impl RotationProvider {
         validate_sampled_series_len("rotation matrices", matrices.len(), n_samples * 9)?;
         Ok(Self {
             kind: RotationProviderKind::Sampled { matrices, times },
-            cache: TimeSampleCache::new(),
+            cache: TimeSampleCache::new(cache_policy),
         })
     }
 
-    pub fn from_spec(spec: &SampledRotationProviderSpec) -> LeibnizResult<Self> {
-        Self::new_sampled(spec.matrices().clone(), spec.times().clone())
+    pub fn from_spec(
+        spec: &SampledRotationProviderSpec,
+        cache_policy: CachePolicy,
+    ) -> LeibnizResult<Self> {
+        Self::new_sampled_with_policy(spec.matrices().clone(), spec.times().clone(), cache_policy)
     }
 
     pub fn from_pole_ra_dec(pole_ra_deg: f64, pole_dec_deg: f64) -> Self {
@@ -172,6 +190,10 @@ impl RotationProvider {
 
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
+    }
+
+    pub fn cache_snapshot(&self) -> CacheSnapshot {
+        self.cache.snapshot()
     }
 }
 
