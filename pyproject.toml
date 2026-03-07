@@ -11,6 +11,6 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "hiten>=0.5.4"]
 
 [tool.maturin]
-manifest-path = "native/Cargo.toml"
+manifest-path = "native/python/Cargo.toml"
 module-name = "leibniz._native"
 python-source = "python"

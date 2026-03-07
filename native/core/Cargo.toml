@@ -1,0 +1,13 @@
+[package]
+name = "native-core"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[lib]
+name = "native_core"
+
+[dependencies]
+nalgebra = "0.33"
+num-complex = "0.4"
+tracing = "0.1.44"
