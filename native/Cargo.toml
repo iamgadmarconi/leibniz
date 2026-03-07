@@ -1,15 +1,14 @@
-[package]
-name = "native"
+[workspace]
+members = ["core", "python"]
+resolver = "2"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[lib]
-name = "_native"
-crate-type = ["cdylib"]
-
-[dependencies]
-pyo3 = { version = "0.28.2", features = ["extension-module"] }
-numpy = "0.28.0"
-num-complex = "0.4"
+[workspace.dependencies]
 nalgebra = "0.33"
+num-complex = "0.4"
+numpy = "0.28.0"
+pyo3 = { version = "0.28.2", features = ["extension-module"] }
 tracing = "0.1.44"

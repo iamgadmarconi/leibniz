@@ -1,9 +1,13 @@
 # Native Architecture Conventions
 
-This document records the phase-1 architecture decisions for `native/`.
+This document records the architecture decisions for the Rust code under `native/`.
+
+`native/` is organized as a small workspace:
+- `core`: reusable transport-neutral Rust logic.
+- `python`: thin PyO3 adapter that exposes `leibniz._native`.
 
 ## Layering
-- `bindings`: transport adapters only. Convert Python inputs into plain Rust DTOs and marshal outputs back to Python.
+- `bindings`: transport adapters only. Convert Python inputs into plain Rust DTOs and marshal outputs back to Python. These live in the `python` crate.
 - application modules such as `propagation` and `frames`: own validated request types, orchestration, and service entry points.
 - domain modules such as `dynamics`, `atmosphere`, and frame/perturbation models: own domain behavior and transport-neutral validation.
 - infrastructure helpers: support domain/application execution, but do not define transport-facing aliases.
