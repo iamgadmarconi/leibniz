@@ -1,11 +1,17 @@
-pub mod application;
 mod engines;
 pub mod groundtrack;
 mod math;
+pub mod request;
+pub mod service;
 pub mod spec;
 mod types;
 
-pub use math::{body_inertial, body_rotating, interpolate_ref_positions};
+pub use request::{
+    FrameRequest, GroundTrackRequest, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES,
+    MAX_GROUND_TRACK_CURVE_POINTS, MAX_GROUND_TRACK_TIMES, validate_curve_points,
+    validate_len_limit,
+};
+pub use service::{FrameService, transform_positions_flat};
 pub use spec::{FrameId, FrameParamValue, FrameSpec, normalize_frame_type};
 pub use types::{FrameBody, FrameBundle, FrameContext, FrameResult};
 

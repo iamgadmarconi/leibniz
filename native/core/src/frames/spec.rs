@@ -1,9 +1,6 @@
 use std::collections::HashMap;
 
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::spice::SpiceBackend;
-
-use super::{FrameContext, body_inertial, body_rotating};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrameParamValue {
@@ -30,20 +27,12 @@ pub struct FrameCapabilities {
 }
 
 type FrameParseFn = fn(&str, HashMap<String, FrameParamValue>) -> LeibnizResult<FrameSpec>;
-type FrameTransformFn = fn(
-    Option<&dyn SpiceBackend>,
-    &FrameSpec,
-    &FrameContext<'_>,
-) -> LeibnizResult<super::engines::FrameTransformResult>;
-type FlatTransformFn = fn(&[f64], &[f64], usize) -> Vec<f64>;
 
 pub(crate) struct FrameDescriptor {
     pub id: FrameId,
     pub accepted_params: &'static [&'static str],
     pub capabilities: FrameCapabilities,
     pub parse_spec: FrameParseFn,
-    pub transform: FrameTransformFn,
-    pub flat_transform: Option<FlatTransformFn>,
 }
 
 const FRAME_DESCRIPTORS: [FrameDescriptor; 5] = [
@@ -56,8 +45,6 @@ const FRAME_DESCRIPTORS: [FrameDescriptor; 5] = [
             requires_time_context: false,
         },
         parse_spec: parse_sun_inertial,
-        transform: transform_sun_inertial,
-        flat_transform: Some(flat_transform_identity),
     },
     FrameDescriptor {
         id: FrameId::BodyInertial,
@@ -68,8 +55,6 @@ const FRAME_DESCRIPTORS: [FrameDescriptor; 5] = [
             requires_time_context: false,
         },
         parse_spec: parse_body_inertial,
-        transform: transform_body_inertial,
-        flat_transform: Some(body_inertial),
     },
     FrameDescriptor {
         id: FrameId::BodyOrbitalRotating,
@@ -80,8 +65,6 @@ const FRAME_DESCRIPTORS: [FrameDescriptor; 5] = [
             requires_time_context: false,
         },
         parse_spec: parse_body_orbital_rotating,
-        transform: transform_body_orbital_rotating,
-        flat_transform: Some(body_rotating),
     },
     FrameDescriptor {
         id: FrameId::BodyFixedRotating,
@@ -92,20 +75,16 @@ const FRAME_DESCRIPTORS: [FrameDescriptor; 5] = [
             requires_time_context: true,
         },
         parse_spec: parse_body_fixed_rotating,
-        transform: super::engines::body_fixed_rotating::transform,
-        flat_transform: None,
     },
     FrameDescriptor {
         id: FrameId::Cr3bpRotating,
         accepted_params: &["primary_body", "secondary_body"],
         capabilities: FrameCapabilities {
-            flat_transform: true,
+            flat_transform: false,
             ground_track: true,
             requires_time_context: false,
         },
         parse_spec: parse_cr3bp_rotating,
-        transform: transform_cr3bp_rotating,
-        flat_transform: None,
     },
 ];
 
@@ -140,7 +119,8 @@ impl FrameId {
     pub fn supported_flat_transform_ids() -> Vec<&'static str> {
         descriptors()
             .iter()
-            .filter_map(|descriptor| descriptor.flat_transform.map(|_| descriptor.id_name()))
+            .filter(|descriptor| descriptor.capabilities.flat_transform)
+            .map(FrameDescriptor::id_name)
             .collect()
     }
 
@@ -236,54 +216,6 @@ impl FrameSpec {
     pub fn capabilities(&self) -> FrameCapabilities {
         self.frame_id().capabilities()
     }
-
-    pub(crate) fn transform(
-        &self,
-        spice: Option<&dyn SpiceBackend>,
-        ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<super::engines::FrameTransformResult> {
-        (self.frame_id().descriptor().transform)(spice, self, ctx)
-    }
-}
-
-fn flat_transform_identity(
-    positions_flat: &[f64],
-    _ref_positions_flat: &[f64],
-    _n_points: usize,
-) -> Vec<f64> {
-    positions_flat.to_vec()
-}
-
-fn transform_sun_inertial(
-    _spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
-    ctx: &FrameContext<'_>,
-) -> LeibnizResult<super::engines::FrameTransformResult> {
-    super::engines::sun_inertial::transform(spec, ctx)
-}
-
-fn transform_body_inertial(
-    _spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
-    ctx: &FrameContext<'_>,
-) -> LeibnizResult<super::engines::FrameTransformResult> {
-    super::engines::body_inertial::transform(spec, ctx)
-}
-
-fn transform_body_orbital_rotating(
-    _spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
-    ctx: &FrameContext<'_>,
-) -> LeibnizResult<super::engines::FrameTransformResult> {
-    super::engines::body_orbital_rotating::transform(spec, ctx)
-}
-
-fn transform_cr3bp_rotating(
-    _spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
-    ctx: &FrameContext<'_>,
-) -> LeibnizResult<super::engines::FrameTransformResult> {
-    super::engines::cr3bp_rotating::transform(spec, ctx)
 }
 
 fn parse_sun_inertial(
