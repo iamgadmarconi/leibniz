@@ -7,8 +7,8 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::bindings::py_arrays::read_opt_vec1_bounded;
 use crate::frames;
-use crate::frames::commands::{
-    FrameCommandInput, GroundTrackCommand, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES,
+use crate::frames::application::{
+    FrameRequest, GroundTrackRequest, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES,
     MAX_GROUND_TRACK_TIMES,
 };
 
@@ -54,8 +54,8 @@ pub(crate) fn parse_frame_bundle_from_arrays(
     trajectory_states: Option<PyReadonlyArray2<'_, f64>>,
     sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
     trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
-) -> PyResult<FrameCommandInput> {
-    FrameCommandInput::new(
+) -> PyResult<FrameRequest> {
+    FrameRequest::new(
         array_ephemeris_to_bundle(&body_names, body_ephemeris)?,
         array_states_to_vec(trajectory_states)?,
         read_opt_vec1_bounded("sample_times_et", sample_times_et, MAX_FRAME_TIME_SAMPLES)?,
@@ -73,8 +73,8 @@ pub(crate) fn parse_frame_bundle_from_dict(
     trajectory_states: Option<&Bound<'_, PyList>>,
     sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
     trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
-) -> PyResult<FrameCommandInput> {
-    FrameCommandInput::new(
+) -> PyResult<FrameRequest> {
+    FrameRequest::new(
         py_ephemeris_to_bundle(body_ephemeris)?,
         py_states_to_vec(trajectory_states)?,
         read_opt_vec1_bounded("sample_times_et", sample_times_et, MAX_FRAME_TIME_SAMPLES)?,
@@ -87,13 +87,14 @@ pub(crate) fn parse_frame_bundle_from_dict(
     .map_err(PyErr::from)
 }
 
-pub(crate) fn parse_ground_track_command(
+pub(crate) fn parse_ground_track_request(
     body_ephemeris: &Bound<'_, PyDict>,
     reference_body: &str,
     frame_type: &str,
+    frame_params: Option<&Bound<'_, PyDict>>,
     n_times: usize,
     n_curve_points: usize,
-) -> PyResult<GroundTrackCommand> {
+) -> PyResult<GroundTrackRequest> {
     if n_times > MAX_GROUND_TRACK_TIMES {
         return Err(PyValueError::new_err(format!(
             "ground-track n_times length {} exceeds the supported limit of {}",
@@ -101,9 +102,9 @@ pub(crate) fn parse_ground_track_command(
             MAX_GROUND_TRACK_TIMES
         )));
     }
-    Ok(GroundTrackCommand {
+    Ok(GroundTrackRequest {
         body_ephemeris: py_ephemeris_to_bundle(body_ephemeris)?,
-        spec: frames::FrameSpec::parse(frame_type, reference_body, HashMap::new()).map_err(PyErr::from)?,
+        spec: parse_frame_spec(frame_type, reference_body, frame_params)?,
         n_times,
         n_curve_points,
     })

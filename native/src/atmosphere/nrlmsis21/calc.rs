@@ -1,12 +1,12 @@
-use crate::atmosphere::nrlmsis2_1::constants::{
+use crate::atmosphere::nrlmsis21::constants::{
     H_GAMMA, KB, LNP0, MAXNBF, MBAR_G0_DIV_KB, NL, NSPEC, RP_MISSING_DENSITY, ZETA_B, ZETA_F,
     ZETA_GAMMA,
 };
-use crate::atmosphere::nrlmsis2_1::dfn::{DnProfile, dfnparm, dfnx};
-use crate::atmosphere::nrlmsis2_1::gfn::{GfnCache, globe};
-use crate::atmosphere::nrlmsis2_1::state::{MsisInitOptions, MsisState};
-use crate::atmosphere::nrlmsis2_1::tfn::{TnProfile, tfnparm, tfnx};
-use crate::atmosphere::nrlmsis2_1::utils::{SplineTable, alt2gph, bspline, dilog, s_get};
+use crate::atmosphere::nrlmsis21::dfn::{DnProfile, dfnparm, dfnx};
+use crate::atmosphere::nrlmsis21::gfn::{GfnCache, globe};
+use crate::atmosphere::nrlmsis21::state::{MsisInitOptions, MsisState};
+use crate::atmosphere::nrlmsis21::tfn::{TnProfile, tfnparm, tfnx};
+use crate::atmosphere::nrlmsis21::utils::{SplineTable, alt2gph, bspline, dilog, s_get};
 
 #[derive(Clone, Copy)]
 pub struct MsisCalcInput {
@@ -84,8 +84,8 @@ pub fn msiscalc(
         let kmax = if zeta < ZETA_F { 5 } else { 6 };
         let (sz, iz) = bspline(
             zeta,
-            &crate::atmosphere::nrlmsis2_1::constants::NODES_TN,
-            crate::atmosphere::nrlmsis2_1::constants::ND + 2,
+            &crate::atmosphere::nrlmsis21::constants::NODES_TN,
+            crate::atmosphere::nrlmsis21::constants::ND + 2,
             kmax,
             &state.eta_tn,
         );

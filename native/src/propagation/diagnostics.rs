@@ -74,3 +74,48 @@ pub fn collect_requested_accel_diagnostics(
         diagnostics.max_points.max(1),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DiagnosticsOptions, MAX_ACCEL_DIAGNOSTIC_POINTS, MAX_DIAGNOSTIC_STATE_VALUES,
+        validate_history_budget,
+    };
+
+    #[test]
+    fn diagnostics_reject_zero_max_points() {
+        let err = DiagnosticsOptions {
+            return_accel_diagnostics: true,
+            max_points: 0,
+        }
+        .validate()
+        .expect_err("zero diagnostics max_points should fail");
+        assert!(err.to_string().contains("greater than zero"));
+    }
+
+    #[test]
+    fn diagnostics_reject_points_above_supported_limit() {
+        let err = DiagnosticsOptions {
+            return_accel_diagnostics: true,
+            max_points: MAX_ACCEL_DIAGNOSTIC_POINTS + 1,
+        }
+        .validate()
+        .expect_err("oversized diagnostics max_points should fail");
+        assert!(err.to_string().contains("supported limit"));
+    }
+
+    #[test]
+    fn history_budget_rejects_excessive_state_volume() {
+        let max_steps = MAX_DIAGNOSTIC_STATE_VALUES / 6 + 1;
+        let err = validate_history_budget(
+            DiagnosticsOptions {
+                return_accel_diagnostics: true,
+                max_points: 100,
+            },
+            max_steps,
+            6,
+        )
+        .expect_err("excessive diagnostic history budget should fail");
+        assert!(err.to_string().contains("diagnostic history budget exceeded"));
+    }
+}

@@ -3,12 +3,12 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::atmosphere::nrlmsis2_1::constants::{
+use crate::atmosphere::nrlmsis21::constants::{
     CMAG, CSFX, CSFXMOD, CSPW, CTIDE, CUT, GWHT, H_GAMMA, IZFMX, MAXNBF, MBAR_G0_DIV_KB, MBF, NDNO,
     NDO1, NL, NODES_NO, NODES_O1, NODES_TN, NSFX, NSFXMOD, NSPEC, NUT, SPECMASS, ZETA_GAMMA,
     ZETA_REF_NO, ZETA_REF_O1,
 };
-use crate::atmosphere::nrlmsis2_1::params::MsisParams;
+use crate::atmosphere::nrlmsis21::params::MsisParams;
 
 #[derive(Clone, Default)]
 pub struct MsisInitOptions {

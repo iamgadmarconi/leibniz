@@ -1,11 +1,8 @@
-use std::collections::HashMap;
-
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::spice::SpiceBackend;
 
 use crate::frames::{
-    FrameBody, FrameBundle, FrameContext, FrameId, FrameParamValue, FrameSpec, normalize_frame_type,
-    resolve_body_positions,
+    FrameBody, FrameBundle, FrameContext, FrameId, FrameSpec, resolve_body_positions,
 };
 
 pub(crate) mod body_fixed_rotating;
@@ -16,13 +13,6 @@ pub(crate) mod sun_inertial;
 
 pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
 
-pub(crate) struct FrameDefinition {
-    pub id: FrameId,
-    pub accepted_params: &'static [&'static str],
-    pub parse: fn(&str, HashMap<String, FrameParamValue>) -> LeibnizResult<FrameSpec>,
-    pub engine: &'static dyn FrameEngine,
-}
-
 pub(crate) trait FrameEngine: Send + Sync {
     fn transform(
         &self,
@@ -32,28 +22,14 @@ pub(crate) trait FrameEngine: Send + Sync {
     ) -> LeibnizResult<FrameTransformResult>;
 }
 
-pub(crate) fn frame_definitions() -> [&'static FrameDefinition; 5] {
-    [
-        &sun_inertial::DEFINITION,
-        &body_inertial::DEFINITION,
-        &body_orbital_rotating::DEFINITION,
-        &body_fixed_rotating::DEFINITION,
-        &cr3bp_rotating::DEFINITION,
-    ]
-}
-
-pub(crate) fn lookup_frame_definition(frame_type: &str) -> Option<&'static FrameDefinition> {
-    let normalized = normalize_frame_type(frame_type);
-    frame_definitions()
-        .into_iter()
-        .find(|definition| definition.id.as_str() == normalized)
-}
-
-pub(crate) fn frame_definition_by_id(frame_id: FrameId) -> &'static FrameDefinition {
-    frame_definitions()
-        .into_iter()
-        .find(|definition| definition.id == frame_id)
-        .expect("frame definition must exist for every frame id")
+pub(crate) fn engine_for_frame_id(frame_id: FrameId) -> &'static dyn FrameEngine {
+    match frame_id {
+        FrameId::SunInertial => &sun_inertial::SunInertialEngine,
+        FrameId::BodyInertial => &body_inertial::BodyInertialEngine,
+        FrameId::BodyOrbitalRotating => &body_orbital_rotating::BodyOrbitalRotatingEngine,
+        FrameId::BodyFixedRotating => &body_fixed_rotating::BodyFixedRotatingEngine,
+        FrameId::Cr3bpRotating => &cr3bp_rotating::Cr3bpRotatingEngine,
+    }
 }
 
 pub(crate) fn require_reference_positions<'a>(

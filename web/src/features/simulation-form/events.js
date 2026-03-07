@@ -15,7 +15,7 @@ function bindPerturbationToggles(ctx) {
   if (optional.dragAtmosphere && optional.dragSpaceWeather) {
     const syncDragAtmosphere = () => {
       optional.dragSpaceWeather.style.display =
-        optional.dragAtmosphere.value === "nrlmsis2.1" ? "block" : "none";
+        optional.dragAtmosphere.value === "nrlmsis21" ? "block" : "none";
     };
     optional.dragAtmosphere.onchange = syncDragAtmosphere;
     syncDragAtmosphere();

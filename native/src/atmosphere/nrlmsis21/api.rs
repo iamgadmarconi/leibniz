@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::atmosphere::nrlmsis2_1::calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc};
-use crate::atmosphere::nrlmsis2_1::gfn::GfnCache;
-use crate::atmosphere::nrlmsis2_1::state::{MsisInitOptions, MsisState};
+use crate::atmosphere::nrlmsis21::calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc};
+use crate::atmosphere::nrlmsis21::gfn::GfnCache;
+use crate::atmosphere::nrlmsis21::state::{MsisInitOptions, MsisState};
 use crate::dynamics::sampled::{interpolate_array, interpolate_scalar, interpolation_segment};
 
 #[derive(Clone)]

@@ -1,9 +1,10 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Time-dependent inertial <-> body-fixed rotation provider.
 ///
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.
+use crate::dynamics::cache::TimeSampleCache;
 use crate::dynamics::sampled::{
     interpolate_array, interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
 };
@@ -12,30 +13,35 @@ use crate::dynamics::providers::SampledRotationProviderSpec;
 
 pub struct RotationProvider {
     kind: RotationProviderKind,
-    cache: Mutex<Option<CachedRotation>>,
+    cache: TimeSampleCache<RotationSnapshot>,
 }
 
 enum RotationProviderKind {
-    Constant([[f64; 3]; 3]),
+    Constant {
+        inertial_to_fixed: [[f64; 3]; 3],
+        fixed_to_inertial: [[f64; 3]; 3],
+    },
     Sampled {
         matrices: Arc<[f64]>,
         times: Arc<[f64]>,
-        n_samples: usize,
     },
 }
 
 #[derive(Clone, Copy)]
-struct CachedRotation {
-    t: f64,
+struct RotationSnapshot {
     inertial_to_fixed: [[f64; 3]; 3],
     fixed_to_inertial: [[f64; 3]; 3],
 }
 
 impl RotationProvider {
     pub fn new_constant(matrix_inertial_to_fixed: [[f64; 3]; 3]) -> Self {
+        let fixed_to_inertial = transpose3(matrix_inertial_to_fixed);
         Self {
-            kind: RotationProviderKind::Constant(matrix_inertial_to_fixed),
-            cache: Mutex::new(None),
+            kind: RotationProviderKind::Constant {
+                inertial_to_fixed: matrix_inertial_to_fixed,
+                fixed_to_inertial,
+            },
+            cache: TimeSampleCache::new(),
         }
     }
 
@@ -54,9 +60,8 @@ impl RotationProvider {
             kind: RotationProviderKind::Sampled {
                 matrices,
                 times,
-                n_samples,
             },
-            cache: Mutex::new(None),
+            cache: TimeSampleCache::new(),
         })
     }
 
@@ -81,47 +86,53 @@ impl RotationProvider {
     }
 
     pub fn inertial_to_fixed(&self, t: f64, v: &[f64; 3]) -> [f64; 3] {
-        let r = self.cached_rotation(t).inertial_to_fixed;
-        mul_mat3_vec3(r, *v)
+        match &self.kind {
+            RotationProviderKind::Constant {
+                inertial_to_fixed, ..
+            } => mul_mat3_vec3(*inertial_to_fixed, *v),
+            RotationProviderKind::Sampled { .. } => {
+                let r = self.sampled_rotation(t).inertial_to_fixed;
+                mul_mat3_vec3(r, *v)
+            }
+        }
     }
 
     pub fn fixed_to_inertial(&self, t: f64, v: &[f64; 3]) -> [f64; 3] {
-        let rt = self.cached_rotation(t).fixed_to_inertial;
-        mul_mat3_vec3(rt, *v)
+        match &self.kind {
+            RotationProviderKind::Constant {
+                fixed_to_inertial, ..
+            } => mul_mat3_vec3(*fixed_to_inertial, *v),
+            RotationProviderKind::Sampled { .. } => {
+                let rt = self.sampled_rotation(t).fixed_to_inertial;
+                mul_mat3_vec3(rt, *v)
+            }
+        }
     }
 
-    fn cached_rotation(&self, t: f64) -> CachedRotation {
-        if let Ok(cache) = self.cache.lock() {
-            if let Some(cached) = *cache {
-                if cached.t == t {
-                    return cached;
-                }
-            }
-        }
-        let inertial_to_fixed = match &self.kind {
-            RotationProviderKind::Constant(m) => *m,
-            RotationProviderKind::Sampled {
-                matrices, times, ..
-            } => {
-                let flat = interpolate_array::<9>(matrices, interpolation_segment(times, t));
-                let mut m = [[0.0; 3]; 3];
-                for i in 0..3 {
-                    for j in 0..3 {
-                        m[i][j] = flat[i * 3 + j];
+    fn sampled_rotation(&self, t: f64) -> RotationSnapshot {
+        self.cache.get_or_update(t, || {
+            let inertial_to_fixed = match &self.kind {
+                RotationProviderKind::Constant { .. } => unreachable!(
+                    "constant rotation providers bypass sampled cache"
+                ),
+                RotationProviderKind::Sampled {
+                    matrices, times, ..
+                } => {
+                    let flat = interpolate_array::<9>(matrices, interpolation_segment(times, t));
+                    let mut m = [[0.0; 3]; 3];
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            m[i][j] = flat[i * 3 + j];
+                        }
                     }
+                    orthonormalize_rows(m)
                 }
-                orthonormalize_rows(m)
+            };
+            RotationSnapshot {
+                inertial_to_fixed,
+                fixed_to_inertial: transpose3(inertial_to_fixed),
             }
-        };
-        let cached = CachedRotation {
-            t,
-            inertial_to_fixed,
-            fixed_to_inertial: transpose3(inertial_to_fixed),
-        };
-        if let Ok(mut cache) = self.cache.lock() {
-            *cache = Some(cached);
-        }
-        cached
+        })
     }
 }
 

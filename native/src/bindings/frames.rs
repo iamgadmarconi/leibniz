@@ -4,15 +4,15 @@ use pyo3::types::{PyDict, PyList, PyModule};
 
 use crate::bindings::frame_input::{
     parse_frame_bundle_from_arrays, parse_frame_bundle_from_dict, parse_frame_spec,
-    parse_ground_track_command,
+    parse_ground_track_request,
 };
 use crate::bindings::frame_output::{groundtrack_to_pydict, pack_frame_result_arrays};
 use crate::bindings::spice::PySpiceBackend;
-use crate::frames::commands::{FrameCommandInput, transform_positions_flat};
+use crate::frames::application::{FrameRequest, transform_positions_flat};
 
 #[pyclass]
 pub(crate) struct NativeFrameBundle {
-    input: FrameCommandInput,
+    input: FrameRequest,
 }
 
 impl NativeFrameBundle {
@@ -164,19 +164,21 @@ fn transform_frame_bundle_arrays<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (body_ephemeris, reference_body, frame_type, n_times, n_curve_points = 181))]
+#[pyo3(signature = (body_ephemeris, reference_body, frame_type, n_times, frame_params = None, n_curve_points = 181))]
 fn compute_ground_track_terminator_native<'py>(
     py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     reference_body: &str,
     frame_type: &str,
     n_times: usize,
+    frame_params: Option<&Bound<'py, PyDict>>,
     n_curve_points: usize,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let command = parse_ground_track_command(
+    let command = parse_ground_track_request(
         body_ephemeris,
         reference_body,
         frame_type,
+        frame_params,
         n_times,
         n_curve_points,
     )?;

@@ -143,7 +143,7 @@ export function buildSimulationPayload(ctx) {
         cd: parseFloat(optional.dragCd.value) || 2.2,
         area_m2: parseFloat(optional.dragArea.value) || 10,
         mass_kg: parseFloat(optional.dragMass.value) || 1000,
-        ...(atmosphere === "nrlmsis2.1"
+        ...(atmosphere === "nrlmsis21"
           ? {
               f107: parseFloat(optional.dragF107?.value ?? "150") || 150,
               f107a: parseFloat(optional.dragF107a?.value ?? "150") || 150,

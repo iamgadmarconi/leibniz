@@ -183,7 +183,7 @@ def build_perturbation_args(
             "scale_height": body.atmo_scale_h if body.atmo_scale_h > 0 else 8.5,
             "omega": omega_vec,
         }
-        if atmosphere == "nrlmsis2.1":
+        if atmosphere == "nrlmsis21":
             drag_dict["f107"] = float(_field(drag, "f107", 150.0) or 150.0)
             drag_dict["f107a"] = float(
                 _field(drag, "f107a", drag_dict["f107"]) or drag_dict["f107"]

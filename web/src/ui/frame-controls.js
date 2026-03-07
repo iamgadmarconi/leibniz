@@ -33,10 +33,6 @@ const FRAME_DEFINITIONS = {
   },
 };
 
-const FRAME_ALIASES = {
-  body_rotating: "body_orbital_rotating",
-};
-
 function toTitleCase(name) {
   if (!name) return "";
   return name.charAt(0).toUpperCase() + name.slice(1);
@@ -97,8 +93,7 @@ export function createFrameControlsController(config) {
   }
 
   function resolveFrameDefinition(rawFrameType) {
-    const normalized = FRAME_ALIASES[rawFrameType] || rawFrameType;
-    return FRAME_DEFINITIONS[normalized] || FRAME_DEFINITIONS.sun_inertial;
+    return FRAME_DEFINITIONS[rawFrameType] || FRAME_DEFINITIONS.sun_inertial;
   }
 
   function setFrameHelpText(text) {

@@ -40,7 +40,6 @@ if (blendCanvas) {
 
 function normalizeFrameType(frameType) {
   if (!frameType) return "body_inertial";
-  if (frameType === "body_rotating") return "body_orbital_rotating";
   return frameType;
 }
 

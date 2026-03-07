@@ -4,39 +4,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::dynamics::perturbations::factory::{
+use crate::dynamics::perturbations::{
     AtmosphereConfig, DragConfig, ExponentialAtmosphereConfig, Nrlmsis21Config, PerturbationConfig,
-    PerturbationKind,
+    PerturbationKind, normalize_atmosphere_name, validate_weather_series,
 };
 use crate::propagation::MAX_PROVIDER_SAMPLE_POINTS;
-
-const WEATHER_AP_STRIDE: usize = 7;
-
-type ParsePerturbationFn = for<'py> fn(&Bound<'py, PyDict>) -> PyResult<PerturbationConfig>;
-
-struct PerturbationInputDescriptor {
-    kind: PerturbationKind,
-    parse: ParsePerturbationFn,
-}
-
-const PERTURBATION_INPUT_DESCRIPTORS: [PerturbationInputDescriptor; 4] = [
-    PerturbationInputDescriptor {
-        kind: PerturbationKind::ZonalHarmonics,
-        parse: parse_zonal_harmonics,
-    },
-    PerturbationInputDescriptor {
-        kind: PerturbationKind::Egm2008,
-        parse: parse_egm2008,
-    },
-    PerturbationInputDescriptor {
-        kind: PerturbationKind::Drag,
-        parse: parse_drag,
-    },
-    PerturbationInputDescriptor {
-        kind: PerturbationKind::Srp,
-        parse: parse_srp,
-    },
-];
 
 fn extract_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<f64> {
     dict.get_item(key)?
@@ -107,68 +79,6 @@ fn validate_finite_slice(label: &str, values: &[f64]) -> PyResult<()> {
     Ok(())
 }
 
-fn validate_weather_series(
-    sample_times: &[f64],
-    f107: &[f64],
-    f107a: &[f64],
-    ap_flat: &[f64],
-) -> PyResult<()> {
-    if sample_times.len() > MAX_PROVIDER_SAMPLE_POINTS {
-        return Err(PyValueError::new_err(format!(
-            "weather_sample_times length {} exceeds the supported limit of {}",
-            sample_times.len(),
-            MAX_PROVIDER_SAMPLE_POINTS
-        )));
-    }
-    if f107.len() != sample_times.len() {
-        return Err(PyValueError::new_err(format!(
-            "f107_series length ({}) must equal weather_sample_times length ({})",
-            f107.len(),
-            sample_times.len()
-        )));
-    }
-    if f107a.len() != sample_times.len() {
-        return Err(PyValueError::new_err(format!(
-            "f107a_series length ({}) must equal weather_sample_times length ({})",
-            f107a.len(),
-            sample_times.len()
-        )));
-    }
-    let expected_ap_len = sample_times.len() * WEATHER_AP_STRIDE;
-    if ap_flat.len() != expected_ap_len {
-        return Err(PyValueError::new_err(format!(
-            "ap_series_flat length ({}) must equal weather_sample_times length * {} ({})",
-            ap_flat.len(),
-            WEATHER_AP_STRIDE,
-            expected_ap_len
-        )));
-    }
-    if sample_times.windows(2).any(|window| window[1] <= window[0]) {
-        return Err(PyValueError::new_err(
-            "weather_sample_times must be strictly increasing",
-        ));
-    }
-    Ok(())
-}
-
-fn normalize_atmosphere_name(name: &str) -> String {
-    let normalized = name.trim().to_ascii_lowercase();
-    if normalized == "nrlmsis2.1" {
-        "nrlmsis21".to_string()
-    } else {
-        normalized
-    }
-}
-
-fn lookup_perturbation_input_descriptor(
-    kind: PerturbationKind,
-) -> &'static PerturbationInputDescriptor {
-    PERTURBATION_INPUT_DESCRIPTORS
-        .iter()
-        .find(|descriptor| descriptor.kind == kind)
-        .expect("perturbation parser must exist for every kind")
-}
-
 fn parse_zonal_harmonics(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
     Ok(PerturbationConfig::ZonalHarmonics {
         body_mu: extract_f64(dict, "body_mu")?,
@@ -221,7 +131,14 @@ fn parse_drag_atmosphere(dict: &Bound<'_, PyDict>) -> PyResult<AtmosphereConfig>
             ap_series_flat.as_deref(),
         ) {
             (Some(sample_times), Some(f107_series), Some(f107a_series), Some(ap_series_flat)) => {
-                validate_weather_series(sample_times, f107_series, f107a_series, ap_series_flat)?;
+                validate_weather_series(
+                    sample_times,
+                    f107_series,
+                    f107a_series,
+                    ap_series_flat,
+                    MAX_PROVIDER_SAMPLE_POINTS,
+                )
+                .map_err(PyErr::from)?;
             }
             (None, None, None, None) => {}
             _ => {
@@ -276,21 +193,16 @@ fn parse_drag(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
 }
 
 fn parse_srp(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
-    use crate::dynamics::perturbations::srp;
-
     let shadow_body_radius = extract_f64_default(dict, "shadow_body_radius", 0.0)?;
-    let eclipse_model = match extract_string_default(dict, "eclipse_model", "conical")?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "conical" => srp::EclipseModel::Conical,
-        "cylindrical" => srp::EclipseModel::Cylindrical,
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "srp 'eclipse_model' must be 'conical' or 'cylindrical', got '{other}'"
-            )));
-        }
-    };
+    let eclipse_model_name = extract_string_default(dict, "eclipse_model", "conical")?;
+    let eclipse_model = crate::dynamics::perturbations::srp::EclipseModel::parse(&eclipse_model_name)
+        .ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "srp 'eclipse_model' must be one of {}, got '{}'",
+                crate::dynamics::perturbations::srp::EclipseModel::supported_ids().join("|"),
+                eclipse_model_name
+            ))
+        })?;
     Ok(PerturbationConfig::Srp {
         cr: extract_f64(dict, "cr")?,
         area_m2: extract_f64(dict, "area_m2")?,
@@ -324,7 +236,12 @@ pub(crate) fn parse_perturbations(
                 PerturbationKind::supported_ids().join("|")
             ))
         })?;
-        let config = (lookup_perturbation_input_descriptor(kind).parse)(&dict)?;
+        let config = match kind {
+            PerturbationKind::ZonalHarmonics => parse_zonal_harmonics(&dict)?,
+            PerturbationKind::Egm2008 => parse_egm2008(&dict)?,
+            PerturbationKind::Drag => parse_drag(&dict)?,
+            PerturbationKind::Srp => parse_srp(&dict)?,
+        };
         result.push(config);
     }
     Ok(result)

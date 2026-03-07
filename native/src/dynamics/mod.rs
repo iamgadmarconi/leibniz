@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod catalog;
 pub mod context;
 pub mod cr3bp;

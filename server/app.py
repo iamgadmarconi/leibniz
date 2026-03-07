@@ -102,6 +102,25 @@ def _cache_result(
     }
 
 
+def _safe_compute_ground_track_terminator(
+    body_ephemeris: dict[str, list[list[float]]] | None,
+    reference_body: str,
+    frame_type: str,
+    n_times: int,
+):
+    try:
+        return compute_ground_track_terminator(
+            body_ephemeris,
+            reference_body,
+            frame_type,
+            n_times,
+        )
+    except ValueError as exc:
+        if "does not support ground-track computation" in str(exc):
+            return None
+        raise
+
+
 @app.get("/api/models", response_model=list[ModelSchema])
 def get_models():
     return list_dynamics_models()
@@ -132,7 +151,7 @@ def simulate(req: SimulationRequest):
             if epoch_et is not None
             else list(sim.times)
         )
-        terminator = compute_ground_track_terminator(
+        terminator = _safe_compute_ground_track_terminator(
             sim.body_ephemeris,
             req.central_body,
             "sun_inertial",
@@ -319,7 +338,7 @@ def reframe(req: ReframeRequest):
 
     terminator = result.get("ground_track_terminator")
     if terminator is None:
-        terminator = compute_ground_track_terminator(
+        terminator = _safe_compute_ground_track_terminator(
             result["body_ephemeris"],
             req.reference_body,
             req.frame_type,

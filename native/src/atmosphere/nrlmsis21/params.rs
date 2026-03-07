@@ -1,4 +1,4 @@
-use crate::atmosphere::nrlmsis2_1::constants::{MAXNBF, NL, NLS, NSPLNO, NSPLO1};
+use crate::atmosphere::nrlmsis21::constants::{MAXNBF, NL, NLS, NSPLNO, NSPLO1};
 
 #[derive(Clone)]
 pub struct BasisSubset {

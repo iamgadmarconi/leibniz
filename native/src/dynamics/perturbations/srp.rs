@@ -15,6 +15,27 @@ pub enum EclipseModel {
     Conical,
 }
 
+impl EclipseModel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cylindrical => "cylindrical",
+            Self::Conical => "conical",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cylindrical" => Some(Self::Cylindrical),
+            "conical" => Some(Self::Conical),
+            _ => None,
+        }
+    }
+
+    pub fn supported_ids() -> [&'static str; 2] {
+        [Self::Conical.as_str(), Self::Cylindrical.as_str()]
+    }
+}
+
 pub struct SolarRadiationPressure {
     cr: f64,
     area_over_mass_km2_per_kg: f64,

@@ -26,11 +26,6 @@ FRAME_CR3BP_CENTER = "cr3bp_center"
 FRAME_CR3BP_MODAL = "cr3bp_modal"
 FRAME_CR3BP_CENTER_MODAL = "cr3bp_center_modal"
 
-# Backward compatibility for older clients/UI.
-_FRAME_ALIASES = {
-    "body_rotating": FRAME_BODY_ORBITAL_ROTATING,
-}
-
 
 def _native_frame_backend_available() -> bool:
     return _native is not None and hasattr(_native, "transform_frame_bundle")
@@ -48,8 +43,7 @@ NativeFrameBundle = getattr(_native, "NativeFrameBundle", None) if _native is no
 
 
 def normalize_frame_type(frame_type: str) -> str:
-    ft = frame_type.strip().lower()
-    return _FRAME_ALIASES.get(ft, ft)
+    return frame_type.strip().lower()
 
 
 def _require_native_feature(feature: str) -> None:
@@ -383,11 +377,11 @@ def compute_ground_track_terminator(
         ) from _NATIVE_IMPORT_ERROR
     try:
         return _native.compute_ground_track_terminator_native(
-            body_ephemeris,
-            ref_body,
-            normalized_frame,
-            int(n_times),
-            int(n_curve_points),
+            body_ephemeris=body_ephemeris,
+            reference_body=ref_body,
+            frame_type=normalized_frame,
+            n_times=int(n_times),
+            n_curve_points=int(n_curve_points),
         )
     except Exception as exc:  # pragma: no cover - native exception passthrough
         raise ValueError(str(exc)) from exc

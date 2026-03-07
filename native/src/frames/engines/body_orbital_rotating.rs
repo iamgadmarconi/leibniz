@@ -1,33 +1,12 @@
-use std::collections::HashMap;
-
 use crate::errors::LeibnizResult;
-use crate::frames::{FrameContext, FrameId, FrameParamValue, FrameSpec};
-use crate::frames::spec::{expect_no_frame_params, normalize_body_name};
+use crate::frames::{FrameContext, FrameSpec};
 use crate::spice::SpiceBackend;
 
 use super::{
-    FrameDefinition, FrameEngine, FrameTransformResult, require_reference_positions,
-    transform_relative_frame,
+    FrameEngine, FrameTransformResult, require_reference_positions, transform_relative_frame,
 };
 
 pub(crate) struct BodyOrbitalRotatingEngine;
-
-pub(crate) const DEFINITION: FrameDefinition = FrameDefinition {
-    id: FrameId::BodyOrbitalRotating,
-    accepted_params: &[],
-    parse: parse_spec,
-    engine: &BodyOrbitalRotatingEngine,
-};
-
-fn parse_spec(
-    reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::BodyOrbitalRotating, &frame_params)?;
-    Ok(FrameSpec::BodyOrbitalRotating {
-        reference_body: normalize_body_name(reference_body, "reference_body")?,
-    })
-}
 
 impl FrameEngine for BodyOrbitalRotatingEngine {
     fn transform(
