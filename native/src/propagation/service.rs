@@ -20,8 +20,6 @@ pub struct PropagationService;
 impl PropagationService {
     pub fn run(request: PropagationRequest) -> LeibnizResult<PropagationResponse> {
         request.validate()?;
-
-        let mut event = request.event_fn();
         let super::request::PropagationRequest {
             model,
             y0,
@@ -29,12 +27,17 @@ impl PropagationService {
             integrator,
             perturbations,
             providers,
-            event: _,
+            event,
             event_options,
             diagnostics,
         } = request;
 
         let model = model.build()?;
+        let model_dim = model.dim();
+        let mut event = event
+            .as_ref()
+            .map(|locator| locator.build_event_fn(model_dim))
+            .transpose()?;
         let final_model = Self::compose_model(model, &providers, &perturbations)?;
 
         let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| final_model.rhs(t, y, out);

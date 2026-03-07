@@ -1,4 +1,3 @@
-pub mod atmo_models;
 pub mod drag;
 pub mod ephemeris;
 pub mod factory;

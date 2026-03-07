@@ -1,100 +1,54 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
+use crate::atmosphere::models::Nrlmsis21Config;
 use crate::atmosphere::nrlmsis2_1::{MsisModel, SpaceWeather};
 
-fn shared_model() -> Result<&'static Mutex<MsisModel>, String> {
-    static MODEL: OnceLock<Result<Mutex<MsisModel>, String>> = OnceLock::new();
-    MODEL
-        .get_or_init(|| {
-            MsisModel::new_constant_weather(None, 1.0, 0.0, 150.0, 150.0, 4.0).map(Mutex::new)
+pub struct Nrlmsis21Backend {
+    model: Mutex<MsisModel>,
+}
+
+impl Nrlmsis21Backend {
+    pub fn new(config: &Nrlmsis21Config) -> Result<Self, String> {
+        let weather = match (
+            config.weather_sample_times.as_ref(),
+            config.f107_series.as_ref(),
+            config.f107a_series.as_ref(),
+            config.ap_series_flat.as_ref(),
+        ) {
+            (Some(sample_times), Some(f107), Some(f107a), Some(ap_flat)) => SpaceWeather::TimeSeries {
+                sample_times: sample_times.clone(),
+                f107: f107.clone(),
+                f107a: f107a.clone(),
+                ap_flat: ap_flat.clone(),
+            },
+            _ => SpaceWeather::Constant {
+                f107: config.f107,
+                f107a: config.f107a,
+                ap: config.ap_history.unwrap_or([config.ap; 7]),
+            },
+        };
+        let model = MsisModel::new(None, config.epoch_day, config.epoch_utsec, weather)?;
+        Ok(Self {
+            model: Mutex::new(model),
         })
-        .as_ref()
-        .map_err(|e| e.clone())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn density_kg_m3(
-    seconds_from_epoch: f64,
-    altitude_km: f64,
-    lat_deg: f64,
-    lon_deg: f64,
-    f107: f64,
-    f107a: f64,
-    ap: f64,
-) -> Result<f64, String> {
-    let model_mutex = shared_model()?;
-    let mut model = model_mutex
-        .lock()
-        .map_err(|_| "NRLMSIS2.1 model mutex poisoned".to_string())?;
-    model.weather = SpaceWeather::constant_from_daily_ap(f107, f107a, ap);
-    let value = model.density_kg_m3(seconds_from_epoch, altitude_km, lat_deg, lon_deg)?;
-    if value.is_finite() && value >= 0.0 {
-        Ok(value)
-    } else {
-        Err("NRLMSIS2.1 backend returned non-finite density".into())
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-pub fn density_kg_m3_with_context(
-    seconds_from_epoch: f64,
-    altitude_km: f64,
-    lat_deg: f64,
-    lon_deg: f64,
-    epoch_day: f64,
-    epoch_utsec: f64,
-    f107: f64,
-    f107a: f64,
-    ap7: [f64; 7],
-) -> Result<f64, String> {
-    let model_mutex = shared_model()?;
-    let mut model = model_mutex
-        .lock()
-        .map_err(|_| "NRLMSIS2.1 model mutex poisoned".to_string())?;
-    model.epoch_day = epoch_day;
-    model.epoch_utsec = epoch_utsec;
-    model.weather = SpaceWeather::Constant {
-        f107,
-        f107a,
-        ap: ap7,
-    };
-    let value = model.density_kg_m3(seconds_from_epoch, altitude_km, lat_deg, lon_deg)?;
-    if value.is_finite() && value >= 0.0 {
-        Ok(value)
-    } else {
-        Err("NRLMSIS2.1 backend returned non-finite density".into())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn density_kg_m3_series(
-    seconds_from_epoch: f64,
-    altitude_km: f64,
-    lat_deg: f64,
-    lon_deg: f64,
-    epoch_day: f64,
-    epoch_utsec: f64,
-    sample_times: &[f64],
-    f107_series: &[f64],
-    f107a_series: &[f64],
-    ap_flat: &[f64],
-) -> Result<f64, String> {
-    let model_mutex = shared_model()?;
-    let mut model = model_mutex
-        .lock()
-        .map_err(|_| "NRLMSIS2.1 model mutex poisoned".to_string())?;
-    model.epoch_day = epoch_day;
-    model.epoch_utsec = epoch_utsec;
-    model.weather = SpaceWeather::TimeSeries {
-        sample_times: sample_times.to_vec(),
-        f107: f107_series.to_vec(),
-        f107a: f107a_series.to_vec(),
-        ap_flat: ap_flat.to_vec(),
-    };
-    let value = model.density_kg_m3(seconds_from_epoch, altitude_km, lat_deg, lon_deg)?;
-    if value.is_finite() && value >= 0.0 {
-        Ok(value)
-    } else {
-        Err("NRLMSIS2.1 backend returned non-finite density".into())
+    pub fn density_kg_m3(
+        &self,
+        seconds_from_epoch: f64,
+        altitude_km: f64,
+        lat_deg: f64,
+        lon_deg: f64,
+    ) -> Result<f64, String> {
+        let mut model = self
+            .model
+            .lock()
+            .map_err(|_| "NRLMSIS2.1 model mutex poisoned".to_string())?;
+        let value = model.density_kg_m3(seconds_from_epoch, altitude_km, lat_deg, lon_deg)?;
+        if value.is_finite() && value >= 0.0 {
+            Ok(value)
+        } else {
+            Err("NRLMSIS2.1 backend returned non-finite density".into())
+        }
     }
 }

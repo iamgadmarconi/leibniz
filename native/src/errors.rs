@@ -2,6 +2,11 @@ use std::fmt;
 
 #[derive(Debug)]
 pub enum LeibnizError {
+    Validation(String),
+    ModelConfig(String),
+    ProviderConfig(String),
+    EventConfig(String),
+    Integration(String),
     Runtime(String),
     ValueError(String),
     /// Wraps an error from an external callback (e.g. a Python RHS or event function).
@@ -13,7 +18,12 @@ pub type LeibnizResult<T> = Result<T, LeibnizError>;
 impl fmt::Display for LeibnizError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LeibnizError::Runtime(msg) => write!(f, "{msg}"),
+            LeibnizError::Validation(msg)
+            | LeibnizError::ModelConfig(msg)
+            | LeibnizError::ProviderConfig(msg)
+            | LeibnizError::EventConfig(msg)
+            | LeibnizError::Integration(msg)
+            | LeibnizError::Runtime(msg) => write!(f, "{msg}"),
             LeibnizError::ValueError(msg) => write!(f, "{msg}"),
             LeibnizError::External(err) => write!(f, "{err}"),
         }
@@ -44,5 +54,27 @@ impl From<String> for LeibnizError {
 impl From<&str> for LeibnizError {
     fn from(msg: &str) -> Self {
         LeibnizError::Runtime(msg.to_string())
+    }
+}
+
+impl LeibnizError {
+    pub fn validation(msg: impl Into<String>) -> Self {
+        Self::Validation(msg.into())
+    }
+
+    pub fn model_config(msg: impl Into<String>) -> Self {
+        Self::ModelConfig(msg.into())
+    }
+
+    pub fn provider_config(msg: impl Into<String>) -> Self {
+        Self::ProviderConfig(msg.into())
+    }
+
+    pub fn event_config(msg: impl Into<String>) -> Self {
+        Self::EventConfig(msg.into())
+    }
+
+    pub fn integration(msg: impl Into<String>) -> Self {
+        Self::Integration(msg.into())
     }
 }

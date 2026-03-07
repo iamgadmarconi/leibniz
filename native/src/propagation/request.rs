@@ -48,6 +48,16 @@ impl ProviderBundleSpec {
     pub fn vector(&self, role: VectorProviderRole) -> Option<&SampledVectorProviderSpec> {
         self.vectors.get(&role)
     }
+
+    pub fn validate(&self) -> LeibnizResult<()> {
+        for (role, spec) in &self.vectors {
+            validate_sampled_vector_spec(role.as_str(), spec)?;
+        }
+        if let Some(rotation) = &self.rotation {
+            validate_sampled_rotation_spec("rotation", rotation)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -70,15 +80,37 @@ impl EventLocator {
             Some("sphere_crossing") => Ok(Some(Self::SphereCrossing {
                 radius: event_value,
             })),
-            Some(other) => Err(LeibnizError::ValueError(format!(
+            Some(other) => Err(LeibnizError::event_config(format!(
                 "unknown event_type: '{other}'"
             ))),
             None => Ok(None),
         }
     }
 
-    pub fn into_event_fn(&self) -> EventFn<'static> {
+    pub fn validate_for_dim(&self, model_dim: usize) -> LeibnizResult<()> {
         match self {
+            Self::PlaneCrossing { component, .. } => {
+                if *component >= model_dim {
+                    return Err(LeibnizError::event_config(format!(
+                        "plane_crossing event_component {} is out of range for model dimension {}",
+                        component, model_dim
+                    )));
+                }
+            }
+            Self::SphereCrossing { .. } => {
+                if model_dim < 3 {
+                    return Err(LeibnizError::event_config(
+                        "sphere_crossing requires a model dimension of at least 3",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn build_event_fn(&self, model_dim: usize) -> LeibnizResult<EventFn<'static>> {
+        self.validate_for_dim(model_dim)?;
+        Ok(match self {
             Self::PlaneCrossing { component, value } => EventFn::Surface(SurfaceEvent::Plane {
                 component: *component,
                 value: *value,
@@ -88,7 +120,7 @@ impl EventLocator {
                 radius: *radius,
                 direction: None,
             }),
-        }
+        })
     }
 }
 
@@ -114,19 +146,13 @@ impl Default for EventOptions {
 impl EventOptions {
     pub fn validate(self) -> LeibnizResult<Self> {
         if !(-1..=1).contains(&self.direction) {
-            return Err(LeibnizError::ValueError(
-                "direction must be -1, 0, or 1".into(),
-            ));
+            return Err(LeibnizError::event_config("direction must be -1, 0, or 1"));
         }
         if !self.xtol.is_finite() || self.xtol <= 0.0 {
-            return Err(LeibnizError::ValueError(
-                "xtol must be finite and > 0".into(),
-            ));
+            return Err(LeibnizError::event_config("xtol must be finite and > 0"));
         }
         if !self.gtol.is_finite() || self.gtol <= 0.0 {
-            return Err(LeibnizError::ValueError(
-                "gtol must be finite and > 0".into(),
-            ));
+            return Err(LeibnizError::event_config("gtol must be finite and > 0"));
         }
         Ok(self)
     }
@@ -147,7 +173,7 @@ impl PropagationModel {
 
     pub fn expected_dim(&self) -> usize {
         match self {
-            Self::Spec(spec) => ModelFactory::descriptor(spec.id()).dim,
+            Self::Spec(spec) => spec.expected_dim(),
             Self::Custom(model) => model.dim(),
         }
     }
@@ -246,6 +272,19 @@ impl PropagationRequestBuilder {
         self
     }
 
+    pub fn with_native_event_config(
+        self,
+        event_type: Option<&str>,
+        event_component: usize,
+        event_value: f64,
+        event_options: EventOptions,
+    ) -> LeibnizResult<Self> {
+        Ok(self.with_event(
+            EventLocator::from_native(event_type, event_component, event_value)?,
+            event_options,
+        ))
+    }
+
     pub fn with_diagnostics(mut self, diagnostics: DiagnosticsOptions) -> Self {
         self.diagnostics = diagnostics;
         self
@@ -271,44 +310,111 @@ impl PropagationRequestBuilder {
 impl PropagationRequest {
     pub fn validate(&self) -> LeibnizResult<()> {
         if self.y0.is_empty() {
-            return Err(LeibnizError::ValueError("y0 must be non-empty".into()));
+            return Err(LeibnizError::validation("y0 must be non-empty"));
         }
         if self.y0.iter().any(|v| !v.is_finite()) {
-            return Err(LeibnizError::ValueError(
-                "y0 must contain only finite values".into(),
-            ));
+            return Err(LeibnizError::validation("y0 must contain only finite values"));
         }
         if self.y0.len() != self.model.expected_dim() {
-            return Err(LeibnizError::ValueError(format!(
+            return Err(LeibnizError::validation(format!(
                 "y0 length ({}) does not match model dimension ({})",
                 self.y0.len(),
                 self.model.expected_dim()
             )));
         }
         if self.t_eval.len() < 2 {
-            return Err(LeibnizError::ValueError(
-                "t_eval must have at least two entries".into(),
-            ));
+            return Err(LeibnizError::validation("t_eval must have at least two entries"));
         }
         for window in self.t_eval.windows(2) {
             if !window[0].is_finite() || !window[1].is_finite() || window[1] <= window[0] {
-                return Err(LeibnizError::ValueError(
-                    "t_eval must be strictly increasing (forward integration only)".into(),
+                return Err(LeibnizError::validation(
+                    "t_eval must be strictly increasing (forward integration only)",
                 ));
             }
         }
         if matches!(self.integrator.method, IntegratorMethod::Fixed)
             && !matches!(self.integrator.order, 4 | 6 | 8)
         {
-            return Err(LeibnizError::ValueError("order must be 4, 6, or 8".into()));
+            return Err(LeibnizError::validation("order must be 4, 6, or 8"));
         }
         self.event_options.validate()?;
+        if let Some(event) = &self.event {
+            event.validate_for_dim(self.model.expected_dim())?;
+        }
+        self.providers.validate()?;
         Ok(())
     }
 
-    pub fn event_fn(&self) -> Option<EventFn<'static>> {
-        self.event.as_ref().map(EventLocator::into_event_fn)
+    pub fn build_event_fn(&self) -> LeibnizResult<Option<EventFn<'static>>> {
+        self.event
+            .as_ref()
+            .map(|event| event.build_event_fn(self.model.expected_dim()))
+            .transpose()
     }
+}
+
+fn validate_sampled_vector_spec(
+    name: &str,
+    spec: &SampledVectorProviderSpec,
+) -> LeibnizResult<()> {
+    if spec.times.is_empty() {
+        return Err(LeibnizError::provider_config(format!(
+            "{name} provider times must be non-empty"
+        )));
+    }
+    if spec.positions.len() != spec.times.len() * 3 {
+        return Err(LeibnizError::provider_config(format!(
+            "{name} provider positions length ({}) must equal times length * 3 ({})",
+            spec.positions.len(),
+            spec.times.len() * 3
+        )));
+    }
+    if spec.positions.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::provider_config(format!(
+            "{name} provider positions must contain only finite values"
+        )));
+    }
+    validate_strictly_increasing_times(name, &spec.times)
+}
+
+fn validate_sampled_rotation_spec(
+    name: &str,
+    spec: &SampledRotationProviderSpec,
+) -> LeibnizResult<()> {
+    if spec.times.is_empty() {
+        return Err(LeibnizError::provider_config(format!(
+            "{name} provider times must be non-empty"
+        )));
+    }
+    if spec.matrices.len() != spec.times.len() * 9 {
+        return Err(LeibnizError::provider_config(format!(
+            "{name} provider matrices length ({}) must equal times length * 9 ({})",
+            spec.matrices.len(),
+            spec.times.len() * 9
+        )));
+    }
+    if spec.matrices.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::provider_config(format!(
+            "{name} provider matrices must contain only finite values"
+        )));
+    }
+    validate_strictly_increasing_times(name, &spec.times)
+}
+
+fn validate_strictly_increasing_times(name: &str, times: &[f64]) -> LeibnizResult<()> {
+    if times.iter().any(|value| !value.is_finite()) {
+        return Err(LeibnizError::provider_config(format!(
+            "{name} provider times must contain only finite values"
+        )));
+    }
+    for window in times.windows(2) {
+        if window[1] <= window[0] {
+            return Err(LeibnizError::provider_config(format!(
+                "{name} provider times must be strictly increasing"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -354,7 +460,10 @@ mod tests {
         let event = EventLocator::from_native(Some("plane_crossing"), 2, 3.5)
             .expect("event should parse")
             .expect("event should exist");
-        match event.into_event_fn() {
+        match event
+            .build_event_fn(6)
+            .expect("event should validate for six-dimensional model")
+        {
             EventFn::Surface(SurfaceEvent::Plane {
                 component, value, ..
             }) => {
@@ -363,6 +472,53 @@ mod tests {
             }
             _ => panic!("expected plane crossing surface event"),
         }
+    }
+
+    #[test]
+    fn rejects_event_component_out_of_range() {
+        let err = match PropagationRequestBuilder::from_model_spec(
+            ModelSpec::TwoBody { mu: 1.0 },
+            vec![1.0; 6],
+            vec![0.0, 1.0],
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 4,
+                rtol: 1e-9,
+                atol: 1e-9,
+                max_step: 10.0,
+                min_step: 1e-12,
+                max_steps: 100,
+            },
+        )
+        .with_native_event_config(
+            Some("plane_crossing"),
+            6,
+            0.0,
+            EventOptions::default(),
+        )
+        .expect("event config should parse")
+        .build()
+        {
+            Ok(_) => panic!("out-of-range event component should fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("out of range"));
+    }
+
+    #[test]
+    fn rejects_misaligned_provider_bundle_lengths() {
+        let mut request = base_request();
+        request.providers.insert_vector(
+            VectorProviderRole::Sun,
+            SampledVectorProviderSpec {
+                positions: Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 1.0]),
+                times: Arc::<[f64]>::from(vec![0.0]),
+            },
+        );
+        let err = request
+            .validate()
+            .expect_err("invalid provider bundle lengths should fail");
+        assert!(err.to_string().contains("positions length"));
     }
 
     #[test]
