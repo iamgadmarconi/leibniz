@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
+use crate::atmosphere::AtmosphereModel;
+
 use super::Perturbation;
-use super::atmo_models::{AtmosphereModel, ExponentialAtmosphere, Nrlmsis21Atmosphere};
 use super::ephemeris::EphemerisProvider;
 use super::rotation::RotationProvider;
 
@@ -9,6 +10,15 @@ use super::rotation::RotationProvider;
 ///
 /// Works in km / km/s.  Density is converted from kg/m^3 to kg/km^3
 /// internally so the resulting acceleration comes out in km/s^2.
+#[derive(Debug, Clone, Copy)]
+pub struct DragParameters {
+    pub cd: f64,
+    pub area_m2: f64,
+    pub mass_kg: f64,
+    pub body_radius_km: f64,
+    pub omega: [f64; 3],
+}
+
 pub struct DragWithAtmosphereModel {
     cd: f64,
     area_over_mass: f64,
@@ -22,101 +32,17 @@ pub struct DragWithAtmosphereModel {
 const KG_PER_M3_TO_KG_PER_KM3: f64 = 1.0e9;
 
 impl DragWithAtmosphereModel {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_exponential(
-        cd: f64,
-        area_m2: f64,
-        mass_kg: f64,
-        body_radius_km: f64,
-        rho0_kg_m3: f64,
-        h0_km: f64,
-        scale_height_km: f64,
-        omega: [f64; 3],
-        cb_provider: Option<Arc<EphemerisProvider>>,
-        rotation_provider: Option<Arc<RotationProvider>>,
-    ) -> Self {
-        Self::new_with_atmosphere(
-            cd,
-            area_m2,
-            mass_kg,
-            body_radius_km,
-            omega,
-            cb_provider,
-            rotation_provider,
-            Box::new(ExponentialAtmosphere::new(
-                rho0_kg_m3,
-                h0_km,
-                scale_height_km,
-            )),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_nrlmsis21(
-        cd: f64,
-        area_m2: f64,
-        mass_kg: f64,
-        body_radius_km: f64,
-        omega: [f64; 3],
-        cb_provider: Option<Arc<EphemerisProvider>>,
-        f107: f64,
-        f107a: f64,
-        ap: f64,
-        ap_history: Option<[f64; 7]>,
-        epoch_day: f64,
-        epoch_utsec: f64,
-        sample_times: Option<Vec<f64>>,
-        f107_series: Option<Vec<f64>>,
-        f107a_series: Option<Vec<f64>>,
-        ap_series_flat: Option<Vec<f64>>,
-        allow_fallback: bool,
-        fallback_rho0_kg_m3: f64,
-        fallback_h0_km: f64,
-        fallback_scale_height_km: f64,
-        rotation_provider: Option<Arc<RotationProvider>>,
-    ) -> Self {
-        Self::new_with_atmosphere(
-            cd,
-            area_m2,
-            mass_kg,
-            body_radius_km,
-            omega,
-            cb_provider,
-            rotation_provider,
-            Box::new(Nrlmsis21Atmosphere::new(
-                f107,
-                f107a,
-                ap,
-                ap_history,
-                epoch_day,
-                epoch_utsec,
-                sample_times,
-                f107_series,
-                f107a_series,
-                ap_series_flat,
-                allow_fallback,
-                fallback_rho0_kg_m3,
-                fallback_h0_km,
-                fallback_scale_height_km,
-            )),
-        )
-    }
-
-    pub fn new_with_atmosphere(
-        cd: f64,
-        area_m2: f64,
-        mass_kg: f64,
-        body_radius_km: f64,
-        omega: [f64; 3],
+    pub fn new(
+        params: DragParameters,
         cb_provider: Option<Arc<EphemerisProvider>>,
         rotation_provider: Option<Arc<RotationProvider>>,
         atmosphere: Box<dyn AtmosphereModel>,
     ) -> Self {
         Self {
-            cd,
-            area_over_mass: area_m2 / mass_kg,
-            body_radius_km,
-            omega,
+            cd: params.cd,
+            area_over_mass: params.area_m2 / params.mass_kg,
+            body_radius_km: params.body_radius_km,
+            omega: params.omega,
             cb_provider,
             rotation_provider,
             atmosphere,
@@ -178,5 +104,41 @@ impl Perturbation for DragWithAtmosphereModel {
         a_out[0] -= factor * vrel_x;
         a_out[1] -= factor * vrel_y;
         a_out[2] -= factor * vrel_z;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DragParameters, DragWithAtmosphereModel};
+    use crate::atmosphere::AtmosphereModel;
+    use crate::dynamics::perturbations::Perturbation;
+
+    struct FixedAtmosphere(f64);
+
+    impl AtmosphereModel for FixedAtmosphere {
+        fn density_kg_m3(&self, _t: f64, _altitude_km: f64, _lat_rad: f64, _lon_rad: f64) -> f64 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn drag_uses_injected_atmosphere_model() {
+        let drag = DragWithAtmosphereModel::new(
+            DragParameters {
+                cd: 2.2,
+                area_m2: 2.0,
+                mass_kg: 4.0,
+                body_radius_km: 6378.0,
+                omega: [0.0, 0.0, 0.0],
+            },
+            None,
+            None,
+            Box::new(FixedAtmosphere(1.0e-12)),
+        );
+
+        let mut accel = [0.0; 3];
+        drag.acceleration(0.0, &[6878.0, 0.0, 0.0], &[0.0, 7.5, 0.0], &mut accel);
+
+        assert!(accel[1] < 0.0);
     }
 }

@@ -58,7 +58,7 @@ pub fn list_models() -> Vec<ModelDescriptor> {
 pub fn create_model(
     model_id: &str,
     params: &HashMap<String, f64>,
-) -> Result<Box<dyn PropagationDynamics>, String> {
-    let spec = ModelFactory::from_id_and_params(model_id, params).map_err(|err| err.to_string())?;
-    ModelFactory::build(&spec).map_err(|err| err.to_string())
+) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+    let spec = ModelSpec::from_scalar_params(model_id, params)?;
+    ModelFactory::build(&spec)
 }

@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+pub use crate::atmosphere::{AtmosphereConfig, ExponentialAtmosphereConfig, Nrlmsis21Config};
+pub use super::drag::DragParameters as DragConfig;
+use crate::atmosphere::{AtmosphereModel, ExponentialAtmosphere, Nrlmsis21Atmosphere};
 use crate::errors::{LeibnizError, LeibnizResult};
 
 use super::Perturbation;
@@ -34,36 +37,9 @@ pub enum PerturbationConfig {
         degree: usize,
         order: usize,
     },
-    DragExponential {
-        cd: f64,
-        area_m2: f64,
-        mass_kg: f64,
-        body_radius_km: f64,
-        rho0: f64,
-        h0: f64,
-        scale_height: f64,
-        omega: [f64; 3],
-    },
-    DragNrlmsis21 {
-        cd: f64,
-        area_m2: f64,
-        mass_kg: f64,
-        body_radius_km: f64,
-        omega: [f64; 3],
-        f107: f64,
-        f107a: f64,
-        ap: f64,
-        ap_history: Option<[f64; 7]>,
-        epoch_day: f64,
-        epoch_utsec: f64,
-        weather_sample_times: Option<Vec<f64>>,
-        f107_series: Option<Vec<f64>>,
-        f107a_series: Option<Vec<f64>>,
-        ap_series_flat: Option<Vec<f64>>,
-        allow_fallback: bool,
-        fallback_rho0: f64,
-        fallback_h0: f64,
-        fallback_scale_height: f64,
+    Drag {
+        drag: DragConfig,
+        atmosphere: AtmosphereConfig,
     },
     Srp {
         cr: f64,
@@ -128,70 +104,22 @@ pub fn build(
                 "gravity.egm2008",
             )))
         }
-        PerturbationConfig::DragExponential {
-            cd,
-            area_m2,
-            mass_kg,
-            body_radius_km,
-            rho0,
-            h0,
-            scale_height,
-            omega,
-        } => Ok(Box::new(DragWithAtmosphereModel::new_exponential(
-            cd,
-            area_m2,
-            mass_kg,
-            body_radius_km,
-            rho0,
-            h0,
-            scale_height,
-            omega,
-            providers.central_body.clone(),
-            providers.rotation.clone(),
-        ))),
-        PerturbationConfig::DragNrlmsis21 {
-            cd,
-            area_m2,
-            mass_kg,
-            body_radius_km,
-            omega,
-            f107,
-            f107a,
-            ap,
-            ap_history,
-            epoch_day,
-            epoch_utsec,
-            weather_sample_times,
-            f107_series,
-            f107a_series,
-            ap_series_flat,
-            allow_fallback,
-            fallback_rho0,
-            fallback_h0,
-            fallback_scale_height,
-        } => Ok(Box::new(DragWithAtmosphereModel::new_nrlmsis21(
-            cd,
-            area_m2,
-            mass_kg,
-            body_radius_km,
-            omega,
-            providers.central_body.clone(),
-            f107,
-            f107a,
-            ap,
-            ap_history,
-            epoch_day,
-            epoch_utsec,
-            weather_sample_times,
-            f107_series,
-            f107a_series,
-            ap_series_flat,
-            allow_fallback,
-            fallback_rho0,
-            fallback_h0,
-            fallback_scale_height,
-            providers.rotation.clone(),
-        ))),
+        PerturbationConfig::Drag { drag, atmosphere } => {
+            let atmosphere: Box<dyn AtmosphereModel> = match atmosphere {
+                AtmosphereConfig::Exponential(config) => {
+                    Box::new(ExponentialAtmosphere::new(config))
+                }
+                AtmosphereConfig::Nrlmsis21(config) => {
+                    Box::new(Nrlmsis21Atmosphere::new(config).map_err(LeibnizError::provider_config)?)
+                }
+            };
+            Ok(Box::new(DragWithAtmosphereModel::new(
+                drag,
+                providers.central_body.clone(),
+                providers.rotation.clone(),
+                atmosphere,
+            )))
+        }
         PerturbationConfig::Srp {
             cr,
             area_m2,

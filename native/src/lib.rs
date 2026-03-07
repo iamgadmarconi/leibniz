@@ -12,6 +12,7 @@ pub mod linalg;
 mod polynomial;
 mod propagation;
 pub mod rootfinding;
+mod spice;
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
