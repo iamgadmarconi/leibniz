@@ -1,0 +1,236 @@
+use crate::errors::{LeibnizError, LeibnizResult};
+
+use super::{DynamicsModel, cr3bp, n_body, two_body};
+use crate::dynamics::context::Cr3bpScaling;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelId {
+    TwoBody,
+    Cr3bp,
+    NBody,
+}
+
+impl ModelId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TwoBody => "two_body",
+            Self::Cr3bp => "cr3bp",
+            Self::NBody => "n_body",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "two_body" => Some(Self::TwoBody),
+            "cr3bp" => Some(Self::Cr3bp),
+            "n_body" => Some(Self::NBody),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelDescriptor {
+    pub id: ModelId,
+    pub display_name: &'static str,
+    pub dim: usize,
+    pub param_names: &'static [&'static str],
+    pub state_names: &'static [&'static str],
+    pub description: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModelSpec {
+    TwoBody {
+        mu: f64,
+    },
+    Cr3bp {
+        mu: f64,
+        scaling: Option<Cr3bpScaling>,
+    },
+    NBody {
+        mus: Vec<f64>,
+        positions: Vec<f64>,
+        sample_times: Vec<f64>,
+    },
+}
+
+impl ModelSpec {
+    pub fn id(&self) -> ModelId {
+        match self {
+            Self::TwoBody { .. } => ModelId::TwoBody,
+            Self::Cr3bp { .. } => ModelId::Cr3bp,
+            Self::NBody { .. } => ModelId::NBody,
+        }
+    }
+}
+
+pub struct ModelFactory;
+
+impl ModelFactory {
+    pub fn descriptors() -> Vec<ModelDescriptor> {
+        vec![
+            ModelDescriptor {
+                id: ModelId::TwoBody,
+                display_name: "Two-Body Problem",
+                dim: 6,
+                param_names: &["mu"],
+                state_names: &["x", "y", "z", "vx", "vy", "vz"],
+                description: "Keplerian two-body dynamics with gravitational parameter mu",
+            },
+            ModelDescriptor {
+                id: ModelId::Cr3bp,
+                display_name: "Circular Restricted Three-Body Problem",
+                dim: 6,
+                param_names: &["mu"],
+                state_names: &["x", "y", "z", "vx", "vy", "vz"],
+                description: "CR3BP in the rotating frame with mass ratio mu",
+            },
+            ModelDescriptor {
+                id: ModelId::NBody,
+                display_name: "N-Body Problem",
+                dim: 6,
+                param_names: &["body_mus", "body_positions_flat", "sample_times"],
+                state_names: &["x", "y", "z", "vx", "vy", "vz"],
+                description: "N-body dynamics with interpolated ephemeris.",
+            },
+        ]
+    }
+
+    pub fn descriptor(id: ModelId) -> ModelDescriptor {
+        Self::descriptors()
+            .into_iter()
+            .find(|desc| desc.id == id)
+            .expect("descriptor must exist for known model id")
+    }
+
+    pub fn from_id_and_params(
+        model_id: &str,
+        params: &std::collections::HashMap<String, f64>,
+    ) -> LeibnizResult<ModelSpec> {
+        match ModelId::parse(model_id) {
+            Some(ModelId::TwoBody) => {
+                let mu = *params.get("mu").ok_or_else(|| {
+                    LeibnizError::ValueError("missing required parameter 'mu'".into())
+                })?;
+                Ok(ModelSpec::TwoBody { mu })
+            }
+            Some(ModelId::Cr3bp) => {
+                let mu = *params.get("mu").ok_or_else(|| {
+                    LeibnizError::ValueError("missing required parameter 'mu'".into())
+                })?;
+                let scaling = match (params.get("l_star"), params.get("t_star")) {
+                    (Some(&l_star), Some(&t_star)) => Some(Cr3bpScaling { l_star, t_star }.validate()?),
+                    (None, None) => None,
+                    _ => {
+                        return Err(LeibnizError::ValueError(
+                            "cr3bp scaling requires both 'l_star' and 't_star' when provided".into(),
+                        ));
+                    }
+                };
+                Ok(ModelSpec::Cr3bp { mu, scaling })
+            }
+            Some(ModelId::NBody) => Err(LeibnizError::ValueError(
+                "n_body requires sampled ephemeris arrays and must be constructed from a typed model spec".into(),
+            )),
+            None => Err(LeibnizError::ValueError(format!(
+                "unknown model id: '{model_id}'"
+            ))),
+        }
+    }
+
+    pub fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn DynamicsModel>> {
+        match spec {
+            ModelSpec::TwoBody { mu } => {
+                if !mu.is_finite() || *mu <= 0.0 {
+                    return Err(LeibnizError::ValueError(
+                        "mu must be finite and positive".into(),
+                    ));
+                }
+                Ok(Box::new(two_body::TwoBody::new(*mu)))
+            }
+            ModelSpec::Cr3bp { mu, .. } => {
+                if !mu.is_finite() || *mu <= 0.0 || *mu >= 1.0 {
+                    return Err(LeibnizError::ValueError(
+                        "mu must be in the open interval (0, 1)".into(),
+                    ));
+                }
+                Ok(Box::new(cr3bp::Cr3bp::new(*mu)))
+            }
+            ModelSpec::NBody {
+                mus,
+                positions,
+                sample_times,
+            } => Ok(Box::new(n_body::NBody::new(
+                mus.clone(),
+                positions.clone(),
+                sample_times.clone(),
+            )?)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelFactory, ModelId, ModelSpec};
+
+    #[test]
+    fn descriptors_cover_all_model_variants() {
+        let ids = ModelFactory::descriptors()
+            .into_iter()
+            .map(|desc| desc.id)
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&ModelId::TwoBody));
+        assert!(ids.contains(&ModelId::Cr3bp));
+        assert!(ids.contains(&ModelId::NBody));
+    }
+
+    #[test]
+    fn builds_all_constructible_model_specs() {
+        let specs = [
+            ModelSpec::TwoBody { mu: 398600.4418 },
+            ModelSpec::Cr3bp {
+                mu: 0.0121505856,
+                scaling: None,
+            },
+        ];
+        for spec in specs {
+            let model = ModelFactory::build(&spec).expect("model should build");
+            assert_eq!(model.dim(), 6);
+        }
+    }
+
+    #[test]
+    fn nbody_is_first_class_model_spec() {
+        let model = ModelFactory::build(&ModelSpec::NBody {
+            mus: vec![1.0, 0.1],
+            positions: vec![
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, //
+                1.0, 0.0, 0.0, 2.0, 0.0, 0.0,
+            ],
+            sample_times: vec![0.0, 1.0],
+        })
+        .expect("n-body spec should build");
+        assert_eq!(model.dim(), 6);
+    }
+
+    #[test]
+    fn scalar_param_factory_parses_optional_cr3bp_scaling() {
+        let params = std::collections::HashMap::from([
+            ("mu".to_string(), 0.0121505856),
+            ("l_star".to_string(), 384400.0),
+            ("t_star".to_string(), 375200.0),
+        ]);
+        let spec = ModelFactory::from_id_and_params("cr3bp", &params).expect("spec should parse");
+        match spec {
+            ModelSpec::Cr3bp {
+                scaling: Some(scale),
+                ..
+            } => {
+                assert_eq!(scale.l_star, 384400.0);
+                assert_eq!(scale.t_star, 375200.0);
+            }
+            _ => panic!("expected cr3bp scaling"),
+        }
+    }
+}

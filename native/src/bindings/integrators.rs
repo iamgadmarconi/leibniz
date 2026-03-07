@@ -4,9 +4,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList, PyModule};
 
 use crate::bindings::common::{
-    PyIntegrateReturn, call_event, call_rhs, make_native_event, pack_result, read_vec1,
-    validate_callable, validate_direction, validate_event_tolerances, validate_steps,
-    validate_time_array, validate_tol,
+    PyIntegrateReturn, call_event, call_rhs, dispatch_integrator, make_native_event, pack_result,
+    read_vec1, validate_callable, validate_direction, validate_event_tolerances,
+    validate_time_array,
 };
 use crate::{integrators, polynomial};
 
@@ -96,9 +96,6 @@ fn integrate_fixed<'py>(
     validate_callable("rhs", rhs)?;
     validate_direction(direction)?;
     validate_event_tolerances(xtol, gtol)?;
-    if !matches!(order, 4 | 6 | 8) {
-        return Err(PyValueError::new_err("order must be 4, 6, or 8"));
-    }
 
     let y0_vec = read_vec1("y0", y0, true)?;
     let t_vec = read_vec1("t_eval", t_eval, true)?;
@@ -107,10 +104,30 @@ fn integrate_fixed<'py>(
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
 
     let result = run_with_event(
-        py, event_fn, event_type, event_component, event_value,
-        |ev| Ok(integrators::fixed::integrate_fixed(
-            &mut rhs_cb, &y0_vec, &t_vec, order, ev, direction, terminal, xtol, gtol,
-        )?),
+        py,
+        event_fn,
+        event_type,
+        event_component,
+        event_value,
+        |ev| {
+            dispatch_integrator(
+                "fixed",
+                order,
+                &mut rhs_cb,
+                &y0_vec,
+                &t_vec,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1,
+                ev,
+                direction,
+                terminal,
+                xtol,
+                gtol,
+            )
+        },
     )?;
 
     pack_result(py, result)
@@ -139,8 +156,6 @@ fn integrate_adaptive_impl<'py>(
     validate_callable("rhs", rhs)?;
     validate_direction(direction)?;
     validate_event_tolerances(xtol, gtol)?;
-    validate_tol(rtol, atol)?;
-    validate_steps(max_step, min_step, max_steps)?;
 
     let y0_vec = read_vec1("y0", y0, true)?;
     let t_vec = read_vec1("t_eval", t_eval, true)?;
@@ -148,19 +163,31 @@ fn integrate_adaptive_impl<'py>(
 
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
 
-    let integrate_fn = match method {
-        "rk45" => integrators::rk45::integrate_rk45,
-        "dop853" => integrators::dop853::integrate_dop853,
-        _ => unreachable!(),
-    };
-
     let result = run_with_event(
-        py, event_fn, event_type, event_component, event_value,
-        |ev| Ok(integrate_fn(
-            &mut rhs_cb, &y0_vec, &t_vec,
-            rtol, atol, max_step, min_step, max_steps,
-            ev, direction, terminal, xtol, gtol,
-        )?),
+        py,
+        event_fn,
+        event_type,
+        event_component,
+        event_value,
+        |ev| {
+            dispatch_integrator(
+                method,
+                4,
+                &mut rhs_cb,
+                &y0_vec,
+                &t_vec,
+                rtol,
+                atol,
+                max_step,
+                min_step,
+                max_steps,
+                ev,
+                direction,
+                terminal,
+                xtol,
+                gtol,
+            )
+        },
     )?;
 
     pack_result(py, result)
@@ -205,10 +232,24 @@ fn integrate_rk45<'py>(
     gtol: f64,
 ) -> PyResult<PyIntegrateReturn<'py>> {
     integrate_adaptive_impl(
-        py, "rk45", rhs, y0, t_eval,
-        rtol, atol, max_step, min_step, max_steps,
-        event_fn, event_type, event_component, event_value,
-        direction, terminal, xtol, gtol,
+        py,
+        "rk45",
+        rhs,
+        y0,
+        t_eval,
+        rtol,
+        atol,
+        max_step,
+        min_step,
+        max_steps,
+        event_fn,
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
     )
 }
 
@@ -251,10 +292,24 @@ fn integrate_dop853<'py>(
     gtol: f64,
 ) -> PyResult<PyIntegrateReturn<'py>> {
     integrate_adaptive_impl(
-        py, "dop853", rhs, y0, t_eval,
-        rtol, atol, max_step, min_step, max_steps,
-        event_fn, event_type, event_component, event_value,
-        direction, terminal, xtol, gtol,
+        py,
+        "dop853",
+        rhs,
+        y0,
+        t_eval,
+        rtol,
+        atol,
+        max_step,
+        min_step,
+        max_steps,
+        event_fn,
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
     )
 }
 
@@ -327,16 +382,32 @@ fn integrate_symplectic<'py>(
     let poly_sys = polynomial::PolynomialSystem::new(jac_data, clmo_data);
 
     let result = run_with_event(
-        py, event_fn, event_type, event_component, event_value,
+        py,
+        event_fn,
+        event_type,
+        event_component,
+        event_value,
         |ev| {
             if let Some(ev) = ev {
                 Ok(integrators::symplectic::integrate_symplectic_until_event(
-                    &y0_vec, &t_vec, &poly_sys, order, c_omega_heuristic,
-                    ev, direction, xtol, gtol, terminal,
+                    &y0_vec,
+                    &t_vec,
+                    &poly_sys,
+                    order,
+                    c_omega_heuristic,
+                    ev,
+                    direction,
+                    xtol,
+                    gtol,
+                    terminal,
                 )?)
             } else {
                 Ok(integrators::symplectic::integrate_symplectic(
-                    &y0_vec, &t_vec, &poly_sys, order, c_omega_heuristic,
+                    &y0_vec,
+                    &t_vec,
+                    &poly_sys,
+                    order,
+                    c_omega_heuristic,
                 )?)
             }
         },

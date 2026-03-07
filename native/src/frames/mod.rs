@@ -4,7 +4,9 @@ use std::sync::LazyLock;
 use crate::errors::{LeibnizError, LeibnizResult};
 
 pub mod groundtrack;
+pub mod spec;
 pub(crate) mod spice;
+pub use spec::{FrameId, FrameParamValue, FrameSpec, normalize_frame_type};
 
 pub trait SpiceBackend {
     fn load_kernels(&self) -> LeibnizResult<()>;
@@ -23,29 +25,6 @@ pub const FRAME_CR3BP_CENTER: &str = "cr3bp_center";
 pub const FRAME_CR3BP_MODAL: &str = "cr3bp_modal";
 pub const FRAME_CR3BP_CENTER_MODAL: &str = "cr3bp_center_modal";
 
-const LEGACY_ALIAS_BODY_ROTATING: &str = "body_rotating";
-
-#[derive(Clone, Debug)]
-pub struct FrameSpec {
-    pub frame_type: String,
-    pub reference_body: String,
-    pub frame_params: HashMap<String, String>,
-}
-
-impl FrameSpec {
-    pub fn new(
-        frame_type: &str,
-        reference_body: &str,
-        frame_params: HashMap<String, String>,
-    ) -> Self {
-        Self {
-            frame_type: normalize_frame_type(frame_type),
-            reference_body: reference_body.trim().to_ascii_lowercase(),
-            frame_params,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct FrameContext<'a> {
     pub body_ephemeris: &'a HashMap<String, Vec<[f64; 3]>>,
@@ -61,26 +40,8 @@ pub struct FrameResult {
     pub ground_track_terminator: Option<groundtrack::GroundTrackTerminator>,
 }
 
-pub fn normalize_frame_type(frame_type: &str) -> String {
-    let ft = frame_type.trim().to_ascii_lowercase();
-    if ft == LEGACY_ALIAS_BODY_ROTATING {
-        FRAME_BODY_ORBITAL_ROTATING.to_string()
-    } else {
-        ft
-    }
-}
-
 pub fn supported_frame_ids() -> Vec<&'static str> {
-    vec![
-        FRAME_SUN_INERTIAL,
-        FRAME_BODY_INERTIAL,
-        FRAME_BODY_ORBITAL_ROTATING,
-        FRAME_BODY_FIXED_ROTATING,
-        FRAME_CR3BP_ROTATING,
-        FRAME_CR3BP_CENTER,
-        FRAME_CR3BP_MODAL,
-        FRAME_CR3BP_CENTER_MODAL,
-    ]
+    FrameId::supported_ids()
 }
 
 pub(crate) fn resolve_body_positions<'a>(
@@ -830,8 +791,8 @@ impl Default for FrameRegistry {
 }
 
 impl FrameRegistry {
-    fn resolve(&self, frame_type: &str) -> Option<&dyn FrameEngine> {
-        self.engines.get(frame_type).map(|e| e.as_ref())
+    fn resolve(&self, frame_id: FrameId) -> Option<&dyn FrameEngine> {
+        self.engines.get(frame_id.as_str()).map(|e| e.as_ref())
     }
 }
 
@@ -843,9 +804,8 @@ pub fn execute_frame(
 ) -> LeibnizResult<FrameResult> {
     static REGISTRY: LazyLock<FrameRegistry> = LazyLock::new(FrameRegistry::default);
 
-    let _ = &spec.frame_params;
-    let frame_type = normalize_frame_type(&spec.frame_type);
-    let engine = REGISTRY.resolve(&frame_type).ok_or_else(|| {
+    let frame_type = spec.frame_type();
+    let engine = REGISTRY.resolve(spec.frame_id).ok_or_else(|| {
         let supported = supported_frame_ids().join("|");
         LeibnizError::ValueError(format!(
             "unknown frame_type '{}', expected {}",
@@ -872,4 +832,106 @@ pub fn execute_frame(
         trajectory_states,
         ground_track_terminator,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockSpice;
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("{}_fixed", body_name))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+    }
+
+    fn sample_ephemeris() -> HashMap<String, Vec<[f64; 3]>> {
+        HashMap::from([
+            ("earth".to_string(), vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            ("sun".to_string(), vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+            ("moon".to_string(), vec![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+        ])
+    }
+
+    #[test]
+    fn execute_body_inertial_offsets_ephemeris_and_states() {
+        let body_ephemeris = sample_ephemeris();
+        let trajectory_states = vec![vec![2.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
+        let spec = FrameSpec::parse("body_inertial", "earth", HashMap::new()).unwrap();
+        let ctx = FrameContext {
+            body_ephemeris: &body_ephemeris,
+            trajectory_states: Some(&trajectory_states),
+            sample_times_et: None,
+            trajectory_times_et: None,
+        };
+
+        let result = execute_frame(None, &spec, &ctx, 16).expect("frame transform should work");
+        assert_eq!(result.body_ephemeris["moon"][0], [1.0, 0.0, 0.0]);
+        assert_eq!(
+            result.trajectory_states.as_ref().unwrap()[0][0..3],
+            [1.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn execute_body_orbital_rotating_rotates_into_reference_frame() {
+        let body_ephemeris = sample_ephemeris();
+        let spec = FrameSpec::parse("body_orbital_rotating", "earth", HashMap::new()).unwrap();
+        let ctx = FrameContext {
+            body_ephemeris: &body_ephemeris,
+            trajectory_states: None,
+            sample_times_et: None,
+            trajectory_times_et: None,
+        };
+
+        let result = execute_frame(None, &spec, &ctx, 16).expect("frame transform should work");
+        assert!((result.body_ephemeris["moon"][1][0] - 1.0).abs() < 1e-12);
+        assert!(result.body_ephemeris["moon"][1][1].abs() < 1e-12);
+    }
+
+    #[test]
+    fn body_fixed_requires_time_context() {
+        let body_ephemeris = sample_ephemeris();
+        let spec = FrameSpec::parse("body_fixed_rotating", "earth", HashMap::new()).unwrap();
+        let ctx = FrameContext {
+            body_ephemeris: &body_ephemeris,
+            trajectory_states: None,
+            sample_times_et: None,
+            trajectory_times_et: None,
+        };
+
+        let err = execute_frame(Some(&MockSpice), &spec, &ctx, 16)
+            .expect_err("missing time context should fail");
+        assert!(err.to_string().contains("sample_times_et"));
+    }
 }

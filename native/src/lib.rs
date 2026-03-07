@@ -3,13 +3,14 @@ mod bindings;
 pub mod coordinates;
 mod dynamics;
 pub mod errors;
-pub mod hamiltonian;
 pub mod events;
 mod frames;
+pub mod hamiltonian;
 mod integrators;
 mod jit;
 pub mod linalg;
 mod polynomial;
+mod propagation;
 pub mod rootfinding;
 
 use pyo3::prelude::*;

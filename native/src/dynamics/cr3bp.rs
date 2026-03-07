@@ -1,6 +1,6 @@
-use crate::errors::LeibnizResult;
-use super::DynamicsModel;
 use super::perturbations::AccelTermSample;
+use super::{DynamicsContext, DynamicsModel};
+use crate::errors::LeibnizResult;
 
 // ---------------------------------------------------------------------------
 // Shared CR3BP equations of motion
@@ -184,6 +184,10 @@ impl DynamicsModel for Cr3bpVariational {
         42
     }
 
+    fn context(&self) -> DynamicsContext {
+        DynamicsContext::variational()
+    }
+
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         variational_rhs(t, y, self.mu, dy);
         Ok(())
@@ -208,30 +212,25 @@ pub struct StmResult {
 /// `steps` controls accuracy; 2 000 is a reasonable default for most CR3BP
 /// periodic orbits in nondimensional units.
 pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> LeibnizResult<StmResult> {
-    use crate::integrators::coefficients::rk4;
-    use crate::integrators::fixed::rk_step;
+    use crate::integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed};
 
-    let dim = 42;
-    let h = tf / steps as f64;
-    let mut state = Cr3bpVariational::initial_state(y0);
-    let mut k_flat = [0.0_f64; 4 * 42];
-    let mut y_stage = [0.0_f64; 42];
-    let mut y_next = [0.0_f64; 42];
+    let state0 = Cr3bpVariational::initial_state(y0);
 
     let mut rhs_cb = |t: f64, y: &[f64], dy: &mut [f64]| -> LeibnizResult<()> {
         variational_rhs(t, y, mu, dy);
         Ok(())
     };
 
-    for i in 0..steps {
-        let t = i as f64 * h;
-        rk_step::<4>(
-            &mut rhs_cb, t, &state, h,
-            &rk4::A, &rk4::B, &rk4::C,
-            &mut k_flat[..4 * dim], &mut y_stage, &mut y_next,
-        )?;
-        state.copy_from_slice(&y_next);
-    }
+    let state = propagate_fixed(
+        &mut rhs_cb,
+        &state0,
+        0.0,
+        tf,
+        FixedStepOptions {
+            method: FixedStepMethod::Rk4,
+            steps,
+        },
+    )?;
 
     let mut y_f = [0.0_f64; 6];
     y_f.copy_from_slice(&state[36..42]);
@@ -275,6 +274,10 @@ impl DynamicsModel for Cr3bp {
 
     fn dim(&self) -> usize {
         6
+    }
+
+    fn context(&self) -> DynamicsContext {
+        DynamicsContext::cr3bp_rotating()
     }
 
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {

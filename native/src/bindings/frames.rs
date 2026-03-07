@@ -12,30 +12,23 @@ use crate::bindings::common::read_opt_vec1;
 use crate::frames;
 use crate::frames::spice::PySpiceBackend;
 
-#[pyclass]
-pub(crate) struct NativeFrameBundle {
-    body_names: Vec<String>,
-    body_ephemeris: HashMap<String, Vec<[f64; 3]>>,
-    trajectory_states: Option<Vec<Vec<f64>>>,
-    sample_times_et: Option<Vec<f64>>,
-    trajectory_times_et: Option<Vec<f64>>,
-}
-
-fn extract_frame_params(dict: Option<&Bound<'_, PyDict>>) -> PyResult<HashMap<String, String>> {
+fn extract_frame_params(
+    dict: Option<&Bound<'_, PyDict>>,
+) -> PyResult<HashMap<String, frames::FrameParamValue>> {
     let mut out = HashMap::new();
     let Some(d) = dict else {
         return Ok(out);
     };
     for (k, v) in d.iter() {
         let key: String = k.extract()?;
-        let val: String = if let Ok(b) = v.extract::<bool>() {
-            b.to_string()
+        let val = if let Ok(b) = v.extract::<bool>() {
+            frames::FrameParamValue::Bool(b)
         } else if let Ok(i) = v.extract::<i64>() {
-            i.to_string()
+            frames::FrameParamValue::Int(i)
         } else if let Ok(f) = v.extract::<f64>() {
-            f.to_string()
+            frames::FrameParamValue::Float(f)
         } else if let Ok(s) = v.extract::<String>() {
-            s
+            frames::FrameParamValue::String(s)
         } else {
             return Err(PyValueError::new_err(format!(
                 "frame_params['{key}'] must be bool|int|float|string"
@@ -44,6 +37,15 @@ fn extract_frame_params(dict: Option<&Bound<'_, PyDict>>) -> PyResult<HashMap<St
         out.insert(key, val);
     }
     Ok(out)
+}
+
+#[pyclass]
+pub(crate) struct NativeFrameBundle {
+    body_names: Vec<String>,
+    body_ephemeris: HashMap<String, Vec<[f64; 3]>>,
+    trajectory_states: Option<Vec<Vec<f64>>>,
+    sample_times_et: Option<Vec<f64>>,
+    trajectory_times_et: Option<Vec<f64>>,
 }
 
 fn validate_body_names(body_names: &[String]) -> PyResult<()> {
@@ -378,7 +380,7 @@ impl NativeFrameBundle {
         n_curve_points: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let frame_params_map = extract_frame_params(frame_params)?;
-        let spec = frames::FrameSpec::new(frame_type, reference_body, frame_params_map);
+        let spec = frames::FrameSpec::parse(frame_type, reference_body, frame_params_map)?;
         let context = self.as_context();
         let spice_backend = PySpiceBackend(py);
         let result = frames::execute_frame(Some(&spice_backend), &spec, &context, n_curve_points)?;
@@ -458,7 +460,7 @@ fn transform_frame_bundle<'py>(
     let trajectory_times_vec = read_opt_vec1("trajectory_times_et", trajectory_times_et)?;
     let frame_params_map = extract_frame_params(frame_params)?;
 
-    let spec = frames::FrameSpec::new(frame_type, reference_body, frame_params_map);
+    let spec = frames::FrameSpec::parse(frame_type, reference_body, frame_params_map)?;
     let context = frames::FrameContext {
         body_ephemeris: &body_ephemeris_map,
         trajectory_states: trajectory_states_vec.as_deref(),

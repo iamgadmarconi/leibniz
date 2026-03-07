@@ -8,7 +8,7 @@ use pyo3::types::{PyAny, PyDict};
 
 use crate::dynamics::DynamicsModel;
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators;
+use crate::integrators::{self, IntegratorConfig, IntegratorMethod};
 
 impl From<LeibnizError> for PyErr {
     fn from(e: LeibnizError) -> Self {
@@ -65,35 +65,6 @@ pub(crate) fn validate_event_tolerances(xtol: f64, gtol: f64) -> PyResult<()> {
     }
     if !gtol.is_finite() || gtol <= 0.0 {
         return Err(PyValueError::new_err("gtol must be finite and > 0"));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_tol(rtol: f64, atol: f64) -> PyResult<()> {
-    if !rtol.is_finite() || rtol <= 0.0 {
-        return Err(PyValueError::new_err("rtol must be finite and > 0"));
-    }
-    if !atol.is_finite() || atol <= 0.0 {
-        return Err(PyValueError::new_err("atol must be finite and > 0"));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_steps(max_step: f64, min_step: f64, max_steps: usize) -> PyResult<()> {
-    if !max_step.is_finite() && !max_step.is_infinite() {
-        return Err(PyValueError::new_err("max_step must be finite or +inf"));
-    }
-    if max_step <= 0.0 {
-        return Err(PyValueError::new_err("max_step must be > 0"));
-    }
-    if !min_step.is_finite() || min_step <= 0.0 {
-        return Err(PyValueError::new_err("min_step must be finite and > 0"));
-    }
-    if max_step < min_step {
-        return Err(PyValueError::new_err("max_step must be >= min_step"));
-    }
-    if max_steps == 0 {
-        return Err(PyValueError::new_err("max_steps must be > 0"));
     }
     Ok(())
 }
@@ -288,22 +259,6 @@ pub(crate) fn pack_result_with_diag<'py>(
     ))
 }
 
-pub(crate) fn collect_accel_diagnostics(
-    model: &dyn DynamicsModel,
-    sample_times: &[f64],
-    sample_states_flat: &[f64],
-    dim: usize,
-    max_points: usize,
-) -> crate::dynamics::perturbations::AccelDiagnostics {
-    crate::dynamics::perturbations::collect_accel_diagnostics(
-        model,
-        sample_times,
-        sample_states_flat,
-        dim,
-        max_points,
-    )
-}
-
 pub(crate) fn extract_params(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, f64>> {
     let mut map = HashMap::new();
     for (key, value) in dict.iter() {
@@ -317,9 +272,7 @@ pub(crate) fn extract_params(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<Strin
 pub(crate) fn make_native_rhs<'a>(
     model: &'a dyn DynamicsModel,
 ) -> impl FnMut(f64, &[f64], &mut [f64]) -> LeibnizResult<()> + 'a {
-    move |t: f64, y: &[f64], out: &mut [f64]| -> LeibnizResult<()> {
-        model.rhs(t, y, out)
-    }
+    move |t: f64, y: &[f64], out: &mut [f64]| -> LeibnizResult<()> { model.rhs(t, y, out) }
 }
 
 /// Dispatch to the correct integrator based on the method string.
@@ -343,45 +296,89 @@ pub(crate) fn dispatch_integrator(
     xtol: f64,
     gtol: f64,
 ) -> PyResult<integrators::IntegrationResult> {
-    let result = match method {
-        "rk4" | "rk6" | "rk8" => {
-            let ord: u8 = match method {
-                "rk4" => 4,
-                "rk6" => 6,
-                "rk8" => 8,
-                _ => unreachable!(),
-            };
-            integrators::fixed::integrate_fixed(
-                rhs, y0, t_vec, ord, event_fn, direction, terminal, xtol, gtol,
-            )?
-        }
-        "rk45" => {
-            validate_tol(rtol, atol)?;
-            validate_steps(max_step, min_step, max_steps)?;
-            integrators::rk45::integrate_rk45(
-                rhs, y0, t_vec, rtol, atol, max_step, min_step, max_steps, event_fn, direction,
-                terminal, xtol, gtol,
-            )?
-        }
-        "dop853" => {
-            validate_tol(rtol, atol)?;
-            validate_steps(max_step, min_step, max_steps)?;
-            integrators::dop853::integrate_dop853(
-                rhs, y0, t_vec, rtol, atol, max_step, min_step, max_steps, event_fn, direction,
-                terminal, xtol, gtol,
-            )?
-        }
-        "fixed" => {
-            if !matches!(order, 4 | 6 | 8) {
-                return Err(PyValueError::new_err("order must be 4, 6, or 8"));
-            }
-            integrators::fixed::integrate_fixed(
-                rhs, y0, t_vec, order, event_fn, direction, terminal, xtol, gtol,
-            )?
-        }
-        _ => {
-            return Err(PyValueError::new_err(format!("unknown method: '{method}'")));
-        }
+    let method = IntegratorMethod::parse(method)
+        .ok_or_else(|| PyValueError::new_err(format!("unknown method: '{method}'")))?;
+    let config = IntegratorConfig {
+        method,
+        order,
+        rtol,
+        atol,
+        max_step,
+        min_step,
+        max_steps,
     };
-    Ok(result)
+    integrators::dispatch(
+        config, rhs, y0, t_vec, event_fn, direction, terminal, xtol, gtol,
+    )
+    .map_err(PyErr::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dispatch_integrator;
+    use pyo3::Python;
+
+    fn zero_rhs(_t: f64, y: &[f64], out: &mut [f64]) -> crate::errors::LeibnizResult<()> {
+        for (dst, src) in out.iter_mut().zip(y.iter().copied()) {
+            *dst = if src.is_finite() { 0.0 } else { src };
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dispatches_fixed_aliases_to_expected_orders() {
+        let y0 = [1.0];
+        let t = [0.0, 0.5, 1.0];
+        for method in ["rk4", "rk6", "rk8"] {
+            let mut rhs = zero_rhs;
+            let result = dispatch_integrator(
+                method, 4, &mut rhs, &y0, &t, 1e-9, 1e-9, 10.0, 1e-12, 100, None, 0, true, 1e-12,
+                1e-12,
+            )
+            .expect("dispatch should succeed");
+            assert_eq!(result.accepted_steps, 2);
+            assert_eq!(result.times, t);
+        }
+    }
+
+    #[test]
+    fn fixed_requires_supported_order() {
+        Python::initialize();
+        let y0 = [1.0];
+        let t = [0.0, 1.0];
+        let mut rhs = zero_rhs;
+        let err = dispatch_integrator(
+            "fixed", 5, &mut rhs, &y0, &t, 1e-9, 1e-9, 10.0, 1e-12, 100, None, 0, true, 1e-12,
+            1e-12,
+        )
+        .expect_err("invalid order should fail");
+        assert!(err.to_string().contains("order must be 4, 6, or 8"));
+    }
+
+    #[test]
+    fn adaptive_methods_validate_tolerances() {
+        Python::initialize();
+        let y0 = [1.0];
+        let t = [0.0, 1.0];
+        let mut rhs = zero_rhs;
+        let err = dispatch_integrator(
+            "rk45", 4, &mut rhs, &y0, &t, -1.0, 1e-9, 10.0, 1e-12, 100, None, 0, true, 1e-12, 1e-12,
+        )
+        .expect_err("invalid tolerance should fail");
+        assert!(err.to_string().contains("rtol must be finite and > 0"));
+    }
+
+    #[test]
+    fn unknown_method_fails_cleanly() {
+        Python::initialize();
+        let y0 = [1.0];
+        let t = [0.0, 1.0];
+        let mut rhs = zero_rhs;
+        let err = dispatch_integrator(
+            "bogus", 4, &mut rhs, &y0, &t, 1e-9, 1e-9, 10.0, 1e-12, 100, None, 0, true, 1e-12,
+            1e-12,
+        )
+        .expect_err("unknown method should fail");
+        assert!(err.to_string().contains("unknown method"));
+    }
 }

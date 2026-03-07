@@ -3,6 +3,11 @@
 /// Stores a flat `[x, y, z, x, y, z, ...]` array and a matching time grid.
 /// Provides O(log n) lookup via binary search + lerp, identical to the
 /// scheme used in `n_body.rs`.
+use crate::dynamics::sampled::{
+    interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
+};
+use crate::errors::LeibnizResult;
+
 pub struct EphemerisProvider {
     positions: Vec<f64>,
     times: Vec<f64>,
@@ -10,18 +15,10 @@ pub struct EphemerisProvider {
 }
 
 impl EphemerisProvider {
-    pub fn new(positions: Vec<f64>, times: Vec<f64>) -> Result<Self, String> {
+    pub fn new(positions: Vec<f64>, times: Vec<f64>) -> LeibnizResult<Self> {
         let n_samples = times.len();
-        if n_samples < 2 {
-            return Err("ephemeris provider requires at least 2 samples".into());
-        }
-        if positions.len() != n_samples * 3 {
-            return Err(format!(
-                "positions length ({}) != n_samples * 3 ({})",
-                positions.len(),
-                n_samples * 3
-            ));
-        }
+        validate_strictly_increasing_times(&times, "ephemeris provider")?;
+        validate_sampled_series_len("positions", positions.len(), n_samples * 3)?;
         Ok(Self {
             positions,
             times,
@@ -31,17 +28,7 @@ impl EphemerisProvider {
 
     #[inline]
     pub fn position_at(&self, t: f64) -> [f64; 3] {
-        let n = self.n_samples;
-        let idx = self.times.partition_point(|&s| s < t).saturating_sub(1);
-        let lo = idx.min(n - 2);
-        let hi = lo + 1;
-
-        let dt = self.times[hi] - self.times[lo];
-        let frac = if dt > 0.0 {
-            ((t - self.times[lo]) / dt).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let (lo, hi, frac) = interpolation_segment(&self.times, t);
 
         let b0 = lo * 3;
         let b1 = hi * 3;
