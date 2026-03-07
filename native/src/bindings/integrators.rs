@@ -44,6 +44,7 @@ fn extract_jac_h(obj: &Bound<'_, PyList>) -> PyResult<Vec<Vec<Vec<f64>>>> {
 /// must call the appropriate integrator and return `LeibnizResult<IntegrationResult>`.
 fn run_with_event<'py, F>(
     py: Python<'py>,
+    model_dim: usize,
     event_fn: Option<&Bound<'py, PyAny>>,
     event_type: Option<&str>,
     event_component: usize,
@@ -53,7 +54,9 @@ fn run_with_event<'py, F>(
 where
     F: FnMut(Option<&mut integrators::EventFn<'_>>) -> PyResult<integrators::IntegrationResult>,
 {
-    if let Some(mut native_ev) = make_native_event(event_type, event_component, event_value)? {
+    if let Some(mut native_ev) =
+        make_native_event(event_type, event_component, event_value, model_dim)?
+    {
         run(Some(&mut native_ev))
     } else if let Some(ev) = event_fn {
         validate_callable("event_fn", ev)?;
@@ -105,6 +108,7 @@ fn integrate_fixed<'py>(
 
     let result = run_with_event(
         py,
+        y0_vec.len(),
         event_fn,
         event_type,
         event_component,
@@ -165,6 +169,7 @@ fn integrate_adaptive_impl<'py>(
 
     let result = run_with_event(
         py,
+        y0_vec.len(),
         event_fn,
         event_type,
         event_component,
@@ -383,6 +388,7 @@ fn integrate_symplectic<'py>(
 
     let result = run_with_event(
         py,
+        y0_vec.len(),
         event_fn,
         event_type,
         event_component,

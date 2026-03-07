@@ -6,10 +6,15 @@ use crate::bindings::common::{
     PyIntegrateReturn, PyIntegrateReturnWithDiag, extract_params, pack_result,
     pack_result_with_diag,
 };
-use crate::bindings::model_inputs::{build_jit_request, build_native_request, build_nbody_request};
+use crate::bindings::propagation_inputs::{
+    build_jit_request, build_native_request, build_nbody_request,
+};
 use crate::dynamics;
 use crate::jit;
 use crate::propagation::{DiagnosticsOptions, PropagationService};
+
+const DEFAULT_MAX_STEPS: usize = crate::propagation::MAX_INTEGRATOR_STEPS;
+const DEFAULT_DIAG_MAX_POINTS: usize = crate::propagation::DEFAULT_ACCEL_DIAGNOSTIC_POINTS;
 
 #[pyfunction]
 #[pyo3(signature = (
@@ -22,11 +27,13 @@ use crate::propagation::{DiagnosticsOptions, PropagationService};
     atol = 1e-9,
     max_step = 1e300,
     min_step = 1e-12,
-    max_steps = 1_000_000,
+    max_steps = DEFAULT_MAX_STEPS,
     order = 4,
     perturbations = None,
     sun_positions_flat = None,
     sun_sample_times = None,
+    central_body_positions_flat = None,
+    central_body_sample_times = None,
     cb_positions_flat = None,
     cb_sample_times = None,
     rot_matrices_flat = None,
@@ -39,7 +46,7 @@ use crate::propagation::{DiagnosticsOptions, PropagationService};
     xtol = 1e-12,
     gtol = 1e-12,
     return_accel_diagnostics = false,
-    diag_max_points = 4000,
+    diag_max_points = DEFAULT_DIAG_MAX_POINTS,
 ))]
 fn integrate_native<'py>(
     py: Python<'py>,
@@ -57,6 +64,8 @@ fn integrate_native<'py>(
     perturbations: Option<&Bound<'py, PyList>>,
     sun_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
     sun_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    central_body_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
+    central_body_sample_times: Option<PyReadonlyArray1<'py, f64>>,
     cb_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
     cb_sample_times: Option<PyReadonlyArray1<'py, f64>>,
     rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
@@ -86,6 +95,8 @@ fn integrate_native<'py>(
         perturbations,
         sun_positions_flat,
         sun_sample_times,
+        central_body_positions_flat,
+        central_body_sample_times,
         cb_positions_flat,
         cb_sample_times,
         rot_matrices_flat,
@@ -103,7 +114,6 @@ fn integrate_native<'py>(
         },
     )?;
     let result = PropagationService::run(request)?;
-
     pack_result_with_diag(py, result.result, result.accel_diagnostics)
 }
 
@@ -118,7 +128,7 @@ fn integrate_native<'py>(
     atol = 1e-9,
     max_step = 1e300,
     min_step = 1e-12,
-    max_steps = 1_000_000,
+    max_steps = DEFAULT_MAX_STEPS,
     order = 4,
     event_type = None,
     event_component = 0,
@@ -170,7 +180,6 @@ fn integrate_jit<'py>(
         gtol,
     )?;
     let result = PropagationService::run(request)?;
-
     pack_result(py, result.result)
 }
 
@@ -187,7 +196,7 @@ fn integrate_jit<'py>(
     atol = 1e-9,
     max_step = 1e300,
     min_step = 1e-12,
-    max_steps = 1_000_000,
+    max_steps = DEFAULT_MAX_STEPS,
     order = 4,
     perturbations = None,
     sun_body_index = None,
@@ -202,7 +211,7 @@ fn integrate_jit<'py>(
     xtol = 1e-12,
     gtol = 1e-12,
     return_accel_diagnostics = false,
-    diag_max_points = 4000,
+    diag_max_points = DEFAULT_DIAG_MAX_POINTS,
 ))]
 fn integrate_nbody<'py>(
     py: Python<'py>,
@@ -266,7 +275,6 @@ fn integrate_nbody<'py>(
         },
     )?;
     let result = PropagationService::run(request)?;
-
     pack_result_with_diag(py, result.result, result.accel_diagnostics)
 }
 

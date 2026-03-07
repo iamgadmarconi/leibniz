@@ -12,6 +12,30 @@ use crate::bindings::common::read_opt_vec1;
 use crate::bindings::spice::PySpiceBackend;
 use crate::frames;
 
+const MAX_FRAME_TIME_SAMPLES: usize = 250_000;
+const MAX_FRAME_TRAJECTORY_STATES: usize = 250_000;
+const MAX_GROUND_TRACK_TIMES: usize = 250_000;
+const MAX_GROUND_TRACK_CURVE_POINTS: usize = 721;
+
+fn validate_len_limit(label: &str, len: usize, max: usize) -> PyResult<()> {
+    if len > max {
+        return Err(PyValueError::new_err(format!(
+            "{label} length {} exceeds the supported limit of {}",
+            len, max
+        )));
+    }
+    Ok(())
+}
+
+fn validate_curve_points(n_curve_points: usize) -> PyResult<()> {
+    if !(2..=MAX_GROUND_TRACK_CURVE_POINTS).contains(&n_curve_points) {
+        return Err(PyValueError::new_err(format!(
+            "n_curve_points must be in 2..={MAX_GROUND_TRACK_CURVE_POINTS}"
+        )));
+    }
+    Ok(())
+}
+
 fn extract_frame_params(
     dict: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<HashMap<String, frames::FrameParamValue>> {
@@ -87,6 +111,7 @@ fn array_ephemeris_to_bundle(
     }
 
     let n_times = shape[1];
+    validate_len_limit("body_ephemeris time axis", n_times, MAX_FRAME_TIME_SAMPLES)?;
     let mut out = Vec::with_capacity(body_names.len());
     for (body_idx, name) in body_names.iter().enumerate() {
         let mut positions = Vec::with_capacity(n_times);
@@ -117,6 +142,11 @@ fn array_states_to_vec(
     };
     let arr = states.as_array();
     let shape = arr.shape();
+    validate_len_limit(
+        "trajectory_states rows",
+        shape[0],
+        MAX_FRAME_TRAJECTORY_STATES,
+    )?;
     let mut out = Vec::with_capacity(shape[0]);
     for row_idx in 0..shape[0] {
         let mut row = Vec::with_capacity(shape[1]);
@@ -312,11 +342,56 @@ fn execute_python_frame(
     context: &frames::FrameContext<'_>,
     n_curve_points: usize,
 ) -> PyResult<frames::FrameResult> {
-    let spice_backend = PySpiceBackend(py);
+    validate_curve_points(n_curve_points)?;
+    let spice_backend = PySpiceBackend::new(py).map_err(PyErr::from)?;
     frames::execute_frame(Some(&spice_backend), spec, context, n_curve_points).map_err(PyErr::from)
 }
 
 impl NativeFrameBundle {
+    fn from_parts(
+        body_ephemeris: frames::FrameBundle,
+        trajectory_states: Option<Vec<Vec<f64>>>,
+        sample_times_et: Option<Vec<f64>>,
+        trajectory_times_et: Option<Vec<f64>>,
+    ) -> PyResult<Self> {
+        let bundle_body_names = body_ephemeris.body_names();
+        let n_times = bundle_body_names
+            .first()
+            .and_then(|name| body_ephemeris.body_positions(name))
+            .map_or(0, |positions| positions.len());
+        validate_len_limit("sample_times_et", n_times, MAX_FRAME_TIME_SAMPLES)?;
+        if let Some(sample_times) = sample_times_et.as_ref() {
+            if sample_times.len() != n_times {
+                return Err(PyValueError::new_err(format!(
+                    "sample_times_et length {} does not match ephemeris length {}",
+                    sample_times.len(),
+                    n_times
+                )));
+            }
+        }
+        if let (Some(states), Some(traj_times)) = (trajectory_states.as_ref(), trajectory_times_et.as_ref()) {
+            validate_len_limit(
+                "trajectory_times_et",
+                traj_times.len(),
+                MAX_FRAME_TRAJECTORY_STATES,
+            )?;
+            if traj_times.len() != states.len() {
+                return Err(PyValueError::new_err(format!(
+                    "trajectory_times_et length {} does not match trajectory_states length {}",
+                    traj_times.len(),
+                    states.len()
+                )));
+            }
+        }
+
+        Ok(Self {
+            body_ephemeris,
+            trajectory_states,
+            sample_times_et,
+            trajectory_times_et,
+        })
+    }
+
     fn from_arrays(
         body_names: Vec<String>,
         body_ephemeris: PyReadonlyArray3<'_, f64>,
@@ -328,40 +403,12 @@ impl NativeFrameBundle {
         let trajectory_states_vec = array_states_to_vec(trajectory_states)?;
         let sample_times_vec = read_opt_vec1("sample_times_et", sample_times_et)?;
         let trajectory_times_vec = read_opt_vec1("trajectory_times_et", trajectory_times_et)?;
-
-        let bundle_body_names = body_ephemeris_bundle.body_names();
-        let n_times = bundle_body_names
-            .first()
-            .and_then(|name| body_ephemeris_bundle.body_positions(name))
-            .map_or(0, |positions| positions.len());
-        if let Some(sample_times) = sample_times_vec.as_ref() {
-            if sample_times.len() != n_times {
-                return Err(PyValueError::new_err(format!(
-                    "sample_times_et length {} does not match ephemeris length {}",
-                    sample_times.len(),
-                    n_times
-                )));
-            }
-        }
-        if let (Some(states), Some(traj_times)) = (
-            trajectory_states_vec.as_ref(),
-            trajectory_times_vec.as_ref(),
-        ) {
-            if traj_times.len() != states.len() {
-                return Err(PyValueError::new_err(format!(
-                    "trajectory_times_et length {} does not match trajectory_states length {}",
-                    traj_times.len(),
-                    states.len()
-                )));
-            }
-        }
-
-        Ok(Self {
-            body_ephemeris: body_ephemeris_bundle,
-            trajectory_states: trajectory_states_vec,
-            sample_times_et: sample_times_vec,
-            trajectory_times_et: trajectory_times_vec,
-        })
+        Self::from_parts(
+            body_ephemeris_bundle,
+            trajectory_states_vec,
+            sample_times_vec,
+            trajectory_times_vec,
+        )
     }
 
     fn as_context(&self) -> frames::FrameContext<'_> {
@@ -455,20 +502,16 @@ fn transform_frame_bundle<'py>(
     frame_params: Option<&Bound<'py, PyDict>>,
     n_curve_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let body_ephemeris_bundle = py_ephemeris_to_bundle(body_ephemeris)?;
-    let trajectory_states_vec = py_states_to_vec(trajectory_states)?;
-    let sample_times_vec = read_opt_vec1("sample_times_et", sample_times_et)?;
-    let trajectory_times_vec = read_opt_vec1("trajectory_times_et", trajectory_times_et)?;
+    let bundle = NativeFrameBundle::from_parts(
+        py_ephemeris_to_bundle(body_ephemeris)?,
+        py_states_to_vec(trajectory_states)?,
+        read_opt_vec1("sample_times_et", sample_times_et)?,
+        read_opt_vec1("trajectory_times_et", trajectory_times_et)?,
+    )?;
     let frame_params_map = extract_frame_params(frame_params)?;
 
     let spec = frames::FrameSpec::parse(frame_type, reference_body, frame_params_map)?;
-    let context = frames::FrameContext {
-        body_ephemeris: &body_ephemeris_bundle,
-        trajectory_states: trajectory_states_vec.as_deref(),
-        sample_times_et: sample_times_vec.as_deref(),
-        trajectory_times_et: trajectory_times_vec.as_deref(),
-    };
-
+    let context = bundle.as_context();
     let result = execute_python_frame(py, &spec, &context, n_curve_points)?;
     pack_frame_result_arrays(py, result)
 }
@@ -517,6 +560,8 @@ fn compute_ground_track_terminator_native<'py>(
     n_times: usize,
     n_curve_points: usize,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
+    validate_len_limit("ground-track n_times", n_times, MAX_GROUND_TRACK_TIMES)?;
+    validate_curve_points(n_curve_points)?;
     let body_ephemeris_bundle = py_ephemeris_to_bundle(body_ephemeris)?;
     let spec = frames::FrameSpec::parse(frame_type, reference_body, HashMap::new())?;
     let gt = crate::frames::groundtrack::compute_ground_track_terminator(

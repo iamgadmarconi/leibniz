@@ -9,6 +9,7 @@ use pyo3::types::{PyAny, PyDict};
 use crate::dynamics::DynamicsModel;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{self, IntegratorConfig, IntegratorMethod};
+use crate::propagation;
 
 impl From<LeibnizError> for PyErr {
     fn from(e: LeibnizError) -> Self {
@@ -58,20 +59,11 @@ pub(crate) type PyIntegrateReturnWithDiag<'py> = (
 );
 
 pub(crate) fn validate_direction(direction: i32) -> PyResult<()> {
-    if !(-1..=1).contains(&direction) {
-        return Err(PyValueError::new_err("direction must be -1, 0, or 1"));
-    }
-    Ok(())
+    propagation::validate_direction(direction).map_err(PyErr::from)
 }
 
 pub(crate) fn validate_event_tolerances(xtol: f64, gtol: f64) -> PyResult<()> {
-    if !xtol.is_finite() || xtol <= 0.0 {
-        return Err(PyValueError::new_err("xtol must be finite and > 0"));
-    }
-    if !gtol.is_finite() || gtol <= 0.0 {
-        return Err(PyValueError::new_err("gtol must be finite and > 0"));
-    }
-    Ok(())
+    propagation::validate_event_tolerances(xtol, gtol).map_err(PyErr::from)
 }
 
 pub(crate) fn validate_callable(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -85,26 +77,14 @@ pub(crate) fn make_native_event(
     event_type: Option<&str>,
     event_component: usize,
     event_value: f64,
+    model_dim: usize,
 ) -> PyResult<Option<integrators::EventFn<'static>>> {
-    match event_type {
-        Some("plane_crossing") => Ok(Some(integrators::EventFn::Surface(
-            crate::events::SurfaceEvent::Plane {
-                component: event_component,
-                value: event_value,
-                direction: None,
-            },
-        ))),
-        Some("sphere_crossing") => Ok(Some(integrators::EventFn::Surface(
-            crate::events::SurfaceEvent::Sphere {
-                radius: event_value,
-                direction: None,
-            },
-        ))),
-        Some(other) => Err(PyValueError::new_err(format!(
-            "unknown event_type: '{other}'"
-        ))),
-        None => Ok(None),
-    }
+    propagation::EventLocator::from_native(event_type, event_component, event_value)
+        .and_then(|event| {
+            event.map(|locator| locator.build_event_fn(model_dim))
+                .transpose()
+        })
+        .map_err(PyErr::from)
 }
 
 pub(crate) fn read_vec1(
@@ -132,6 +112,9 @@ pub(crate) fn read_opt_vec1(
 }
 
 pub(crate) fn validate_time_array(t: &[f64], name: &str) -> PyResult<()> {
+    if name == "t_eval" {
+        return propagation::validate_t_eval(t).map_err(PyErr::from);
+    }
     if t.len() < 2 {
         return Err(PyValueError::new_err(format!(
             "{name} must have at least two entries"

@@ -49,14 +49,24 @@ fn extract_mat6(obj: &Bound<'_, PyAny>) -> PyResult<[[f64; 6]; 6]> {
     Ok(out)
 }
 
-pub struct PySpiceBackend<'py>(pub Python<'py>);
+pub struct PySpiceBackend<'py> {
+    astro: Bound<'py, PyModule>,
+    spiceypy: Bound<'py, PyModule>,
+}
+
+impl<'py> PySpiceBackend<'py> {
+    pub fn new(py: Python<'py>) -> LeibnizResult<Self> {
+        let astro =
+            PyModule::import(py, "leibniz.astro").map_err(|e| LeibnizError::External(Box::new(e)))?;
+        let spiceypy =
+            PyModule::import(py, "spiceypy").map_err(|e| LeibnizError::External(Box::new(e)))?;
+        Ok(Self { astro, spiceypy })
+    }
+}
 
 impl SpiceBackend for PySpiceBackend<'_> {
     fn load_kernels(&self) -> LeibnizResult<()> {
-        let py = self.0;
-        let astro = PyModule::import(py, "leibniz.astro")
-            .map_err(|e| LeibnizError::External(Box::new(e)))?;
-        astro
+        self.astro
             .getattr("load_kernels")
             .map_err(|e| LeibnizError::External(Box::new(e)))?
             .call0()
@@ -65,10 +75,7 @@ impl SpiceBackend for PySpiceBackend<'_> {
     }
 
     fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
-        let py = self.0;
-        let astro = PyModule::import(py, "leibniz.astro")
-            .map_err(|e| LeibnizError::External(Box::new(e)))?;
-        astro
+        self.astro
             .getattr("validate_body_fixed_frame")
             .map_err(|e| LeibnizError::External(Box::new(e)))?
             .call1((body_name,))
@@ -78,10 +85,8 @@ impl SpiceBackend for PySpiceBackend<'_> {
     }
 
     fn pxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        let py = self.0;
-        let spiceypy =
-            PyModule::import(py, "spiceypy").map_err(|e| LeibnizError::External(Box::new(e)))?;
-        let rot = spiceypy
+        let rot = self
+            .spiceypy
             .getattr("pxform")
             .map_err(|e| LeibnizError::External(Box::new(e)))?
             .call1((from_frame, to_frame, et))
@@ -90,10 +95,8 @@ impl SpiceBackend for PySpiceBackend<'_> {
     }
 
     fn sxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
-        let py = self.0;
-        let spiceypy =
-            PyModule::import(py, "spiceypy").map_err(|e| LeibnizError::External(Box::new(e)))?;
-        let xform = spiceypy
+        let xform = self
+            .spiceypy
             .getattr("sxform")
             .map_err(|e| LeibnizError::External(Box::new(e)))?
             .call1((from_frame, to_frame, et))
