@@ -8,7 +8,10 @@ use super::utils::{
 use crate::events::{event_crossed, event_satisfied};
 
 use super::coefficients::dop853 as dop853_coeff;
-use super::{EventFn, IntegrationResult, RhsCallback};
+use super::{
+    EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
+    RhsCallback, validate_steps, validate_tol,
+};
 
 const S: usize = dop853_coeff::N_STAGES; // 12
 const S1: usize = S + 1; // 13
@@ -18,6 +21,46 @@ const IP: usize = dop853_coeff::INTERPOLATOR_POWER; // 7
 static A_FULL: [[f64; N_EXT]; N_EXT] = dop853_coeff::a_full();
 static A_MAIN: [[f64; S]; S] = dop853_coeff::a_main();
 static C_FULL: [f64; N_EXT] = dop853_coeff::c_full();
+
+pub(crate) const fn descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Dop853,
+        id: "dop853",
+        dispatch,
+    }
+}
+
+fn dispatch(
+    config: IntegratorConfig,
+    rhs: &mut RhsCallback<'_>,
+    y0: &[f64],
+    t_eval: &[f64],
+    retain_internal_history: bool,
+    event_fn: Option<&mut EventFn<'_>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> LeibnizResult<IntegrationResult> {
+    validate_tol(config.rtol, config.atol)?;
+    validate_steps(config.max_step, config.min_step, config.max_steps)?;
+    integrate_dop853(
+        rhs,
+        y0,
+        t_eval,
+        config.rtol,
+        config.atol,
+        config.max_step,
+        config.min_step,
+        config.max_steps,
+        retain_internal_history,
+        event_fn,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    )
+}
 static C_MAIN: [f64; S] = dop853_coeff::c_main();
 static B_HIGH: [f64; S] = dop853_coeff::b_high();
 static E5: [f64; S1] = dop853_coeff::e5();

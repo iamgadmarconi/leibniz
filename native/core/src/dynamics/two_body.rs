@@ -1,6 +1,42 @@
+use std::collections::HashMap;
+
+use super::catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec};
 use super::perturbations::AccelTermSample;
 use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
-use crate::errors::LeibnizResult;
+use crate::errors::{LeibnizError, LeibnizResult};
+
+pub(crate) const fn descriptor() -> ModelDescriptor {
+    ModelDescriptor {
+        id: ModelId::TwoBody,
+        display_name: "Two-Body Problem",
+        dim: 6,
+        param_names: &["mu"],
+        state_names: &["x", "y", "z", "vx", "vy", "vz"],
+        description: "Keplerian two-body dynamics with gravitational parameter mu",
+        input_kind: ModelInputKind::ScalarParams,
+        parse_scalar_params,
+        build,
+    }
+}
+
+fn parse_scalar_params(params: &HashMap<String, f64>) -> LeibnizResult<ModelSpec> {
+    let mu = *params
+        .get("mu")
+        .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
+    Ok(ModelSpec::TwoBody { mu })
+}
+
+fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+    let ModelSpec::TwoBody { mu } = spec else {
+        unreachable!("two-body descriptor received non-two-body spec")
+    };
+    if !mu.is_finite() || *mu <= 0.0 {
+        return Err(LeibnizError::ValueError(
+            "mu must be finite and positive".into(),
+        ));
+    }
+    Ok(Box::new(TwoBody::new(*mu)))
+}
 
 /// Keplerian two-body dynamics.
 ///

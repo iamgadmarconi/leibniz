@@ -2,7 +2,7 @@ use crate::errors::{LeibnizError, LeibnizResult};
 use crate::spice::SpiceBackend;
 
 use crate::frames::{
-    FrameBody, FrameBundle, FrameContext, FrameId, FrameSpec, resolve_body_positions,
+    FrameBody, FrameBundle, FrameContext, FrameSpec, resolve_body_positions,
 };
 
 pub(crate) mod body_fixed_rotating;
@@ -18,33 +18,7 @@ pub(crate) fn transform_frame_data(
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    match spec.frame_id() {
-        FrameId::SunInertial => sun_inertial::transform(spec, ctx),
-        FrameId::BodyInertial => body_inertial::transform(spec, ctx),
-        FrameId::BodyOrbitalRotating => body_orbital_rotating::transform(spec, ctx),
-        FrameId::BodyFixedRotating => body_fixed_rotating::transform(spice, spec, ctx),
-        FrameId::Cr3bpRotating => cr3bp_rotating::transform(spec, ctx),
-    }
-}
-
-pub(crate) fn transform_positions_flat(
-    frame_id: FrameId,
-    positions_flat: &[f64],
-    ref_positions_flat: &[f64],
-    n_points: usize,
-) -> Vec<f64> {
-    match frame_id {
-        FrameId::SunInertial => positions_flat.to_vec(),
-        FrameId::BodyInertial => {
-            super::math::body_inertial(positions_flat, ref_positions_flat, n_points)
-        }
-        FrameId::BodyOrbitalRotating => {
-            super::math::body_rotating(positions_flat, ref_positions_flat, n_points)
-        }
-        FrameId::BodyFixedRotating | FrameId::Cr3bpRotating => {
-            unreachable!("flat transforms are only dispatched for supported frame ids")
-        }
-    }
+    (spec.frame_id().descriptor().transform)(spice, spec, ctx)
 }
 
 pub(crate) fn require_reference_positions<'a>(

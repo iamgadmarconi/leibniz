@@ -4,7 +4,115 @@ use super::utils::{ensure_finite_vec, ensure_positive_finite_step};
 use crate::events::{event_crossed, event_satisfied};
 
 use super::coefficients::{rk4, rk6, rk8};
-use super::{EventFn, IntegrationResult, RhsCallback};
+use super::{
+    EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
+    RhsCallback,
+};
+
+pub(crate) const fn fixed_descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Fixed,
+        id: "fixed",
+        dispatch: dispatch_fixed,
+    }
+}
+
+pub(crate) const fn rk4_descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Rk4,
+        id: "rk4",
+        dispatch: dispatch_rk4,
+    }
+}
+
+pub(crate) const fn rk6_descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Rk6,
+        id: "rk6",
+        dispatch: dispatch_rk6,
+    }
+}
+
+pub(crate) const fn rk8_descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Rk8,
+        id: "rk8",
+        dispatch: dispatch_rk8,
+    }
+}
+
+fn dispatch_rk4(
+    _config: IntegratorConfig,
+    rhs: &mut RhsCallback<'_>,
+    y0: &[f64],
+    t_vec: &[f64],
+    _retain_internal_history: bool,
+    event_fn: Option<&mut EventFn<'_>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> LeibnizResult<IntegrationResult> {
+    integrate_fixed(rhs, y0, t_vec, 4, event_fn, direction, terminal, xtol, gtol)
+}
+
+fn dispatch_rk6(
+    _config: IntegratorConfig,
+    rhs: &mut RhsCallback<'_>,
+    y0: &[f64],
+    t_vec: &[f64],
+    _retain_internal_history: bool,
+    event_fn: Option<&mut EventFn<'_>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> LeibnizResult<IntegrationResult> {
+    integrate_fixed(rhs, y0, t_vec, 6, event_fn, direction, terminal, xtol, gtol)
+}
+
+fn dispatch_rk8(
+    _config: IntegratorConfig,
+    rhs: &mut RhsCallback<'_>,
+    y0: &[f64],
+    t_vec: &[f64],
+    _retain_internal_history: bool,
+    event_fn: Option<&mut EventFn<'_>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> LeibnizResult<IntegrationResult> {
+    integrate_fixed(rhs, y0, t_vec, 8, event_fn, direction, terminal, xtol, gtol)
+}
+
+fn dispatch_fixed(
+    config: IntegratorConfig,
+    rhs: &mut RhsCallback<'_>,
+    y0: &[f64],
+    t_vec: &[f64],
+    _retain_internal_history: bool,
+    event_fn: Option<&mut EventFn<'_>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> LeibnizResult<IntegrationResult> {
+    if !matches!(config.order, 4 | 6 | 8) {
+        return Err(LeibnizError::ValueError("order must be 4, 6, or 8".into()));
+    }
+    integrate_fixed(
+        rhs,
+        y0,
+        t_vec,
+        config.order,
+        event_fn,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    )
+}
 
 pub(crate) fn rk_step<const S: usize>(
     rhs: &mut RhsCallback<'_>,

@@ -1,7 +1,52 @@
-use crate::errors::LeibnizResult;
-use crate::frames::{FrameContext, FrameSpec};
+use std::collections::HashMap;
 
+use crate::errors::LeibnizResult;
+use crate::frames::{FrameContext, FrameParamValue, FrameSpec};
+use crate::spice::SpiceBackend;
+
+use super::super::math;
+use super::super::spec::{
+    FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
+};
 use super::{FrameTransformResult, require_reference_positions, transform_relative_frame};
+
+pub(crate) const fn descriptor() -> FrameDescriptor {
+    FrameDescriptor {
+        id: FrameId::BodyInertial,
+        id_name: "body_inertial",
+        accepted_params: &[],
+        capabilities: FrameCapabilities {
+            flat_transform: true,
+            ground_track: true,
+            requires_time_context: false,
+        },
+        parse_spec,
+        transform: transform_with_spice,
+        flat_transform: Some(flat_transform),
+    }
+}
+
+fn parse_spec(
+    reference_body: &str,
+    frame_params: HashMap<String, FrameParamValue>,
+) -> LeibnizResult<FrameSpec> {
+    expect_no_frame_params(FrameId::BodyInertial, &frame_params)?;
+    Ok(FrameSpec::BodyInertial {
+        reference_body: normalize_body_name(reference_body, "reference_body")?,
+    })
+}
+
+fn transform_with_spice(
+    _spice: Option<&dyn SpiceBackend>,
+    spec: &FrameSpec,
+    ctx: &FrameContext<'_>,
+) -> LeibnizResult<FrameTransformResult> {
+    transform(spec, ctx)
+}
+
+fn flat_transform(positions_flat: &[f64], ref_positions_flat: &[f64], n_points: usize) -> Vec<f64> {
+    math::body_inertial(positions_flat, ref_positions_flat, n_points)
+}
 
 pub(crate) fn transform(
     spec: &FrameSpec,

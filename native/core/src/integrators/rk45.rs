@@ -8,9 +8,52 @@ use super::utils::{
 use crate::events::{event_crossed, event_satisfied};
 
 use super::coefficients::rk45;
-use super::{EventFn, IntegrationResult, RhsCallback};
+use super::{
+    EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
+    RhsCallback, validate_steps, validate_tol,
+};
 
 const P_COLS: usize = 4;
+
+pub(crate) const fn descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Rk45,
+        id: "rk45",
+        dispatch,
+    }
+}
+
+fn dispatch(
+    config: IntegratorConfig,
+    rhs: &mut RhsCallback<'_>,
+    y0: &[f64],
+    t_eval: &[f64],
+    retain_internal_history: bool,
+    event_fn: Option<&mut EventFn<'_>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> LeibnizResult<IntegrationResult> {
+    validate_tol(config.rtol, config.atol)?;
+    validate_steps(config.max_step, config.min_step, config.max_steps)?;
+    integrate_rk45(
+        rhs,
+        y0,
+        t_eval,
+        config.rtol,
+        config.atol,
+        config.max_step,
+        config.min_step,
+        config.max_steps,
+        retain_internal_history,
+        event_fn,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    )
+}
 
 fn rk45_step(
     rhs: &mut RhsCallback<'_>,

@@ -1,10 +1,59 @@
+use std::collections::HashMap;
+
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameSpec, finite_difference_rates, interp_scalar_at,
-    resolve_body_positions, unwrap_angles,
+    FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rates,
+    interp_scalar_at, resolve_body_positions, unwrap_angles,
 };
+use crate::spice::SpiceBackend;
 
+use super::super::spec::{
+    FrameCapabilities, FrameDescriptor, FrameId, reject_unknown_params, required_string_param,
+};
 use super::{FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length};
+
+pub(crate) const fn descriptor() -> FrameDescriptor {
+    FrameDescriptor {
+        id: FrameId::Cr3bpRotating,
+        id_name: "cr3bp_rotating",
+        accepted_params: &["primary_body", "secondary_body"],
+        capabilities: FrameCapabilities {
+            flat_transform: false,
+            ground_track: true,
+            requires_time_context: false,
+        },
+        parse_spec,
+        transform: transform_with_spice,
+        flat_transform: None,
+    }
+}
+
+fn parse_spec(
+    _reference_body: &str,
+    frame_params: HashMap<String, FrameParamValue>,
+) -> LeibnizResult<FrameSpec> {
+    let primary_body = required_string_param(FrameId::Cr3bpRotating, &frame_params, "primary_body")?;
+    let secondary_body =
+        required_string_param(FrameId::Cr3bpRotating, &frame_params, "secondary_body")?;
+    reject_unknown_params(FrameId::Cr3bpRotating, &frame_params)?;
+    if primary_body == secondary_body {
+        return Err(LeibnizError::ValueError(
+            "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
+        ));
+    }
+    Ok(FrameSpec::Cr3bpRotating {
+        primary_body,
+        secondary_body,
+    })
+}
+
+fn transform_with_spice(
+    _spice: Option<&dyn SpiceBackend>,
+    spec: &FrameSpec,
+    ctx: &FrameContext<'_>,
+) -> LeibnizResult<FrameTransformResult> {
+    transform(spec, ctx)
+}
 
 pub(crate) fn transform(
     spec: &FrameSpec,

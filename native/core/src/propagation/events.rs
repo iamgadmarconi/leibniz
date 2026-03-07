@@ -2,11 +2,14 @@ use crate::errors::{LeibnizError, LeibnizResult};
 use crate::events::SurfaceEvent;
 use crate::integrators::EventFn;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct NativeEventDescriptor {
+    pub kind: NativeEventKind,
     pub id: &'static str,
     pub minimum_model_dim: usize,
     pub uses_component: bool,
+    pub build_locator: fn(usize, f64) -> EventLocator,
+    pub build_event_fn: fn(&EventLocator) -> EventFn<'static>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,47 +19,35 @@ pub enum NativeEventKind {
 }
 
 impl NativeEventKind {
-    pub fn descriptor(self) -> NativeEventDescriptor {
-        match self {
-            Self::PlaneCrossing => NativeEventDescriptor {
-                id: "plane_crossing",
-                minimum_model_dim: 1,
-                uses_component: true,
-            },
-            Self::SphereCrossing => NativeEventDescriptor {
-                id: "sphere_crossing",
-                minimum_model_dim: 3,
-                uses_component: false,
-            },
-        }
+    pub fn descriptor(self) -> &'static NativeEventDescriptor {
+        descriptors()
+            .iter()
+            .find(|descriptor| descriptor.kind == self)
+            .expect("native event descriptor must exist for every event kind")
     }
 
     pub fn supported_ids() -> Vec<&'static str> {
-        vec![
-            Self::PlaneCrossing.descriptor().id,
-            Self::SphereCrossing.descriptor().id,
-        ]
+        descriptors().iter().map(|descriptor| descriptor.id).collect()
     }
 
     pub fn parse(event_type: &str) -> Option<Self> {
-        match event_type.trim().to_ascii_lowercase().as_str() {
-            "plane_crossing" => Some(Self::PlaneCrossing),
-            "sphere_crossing" => Some(Self::SphereCrossing),
-            _ => None,
-        }
+        let normalized = event_type.trim().to_ascii_lowercase();
+        descriptors()
+            .iter()
+            .find(|descriptor| descriptor.id == normalized)
+            .map(|descriptor| descriptor.kind)
     }
 
     pub fn build_locator(self, event_component: usize, event_value: f64) -> EventLocator {
-        match self {
-            Self::PlaneCrossing => EventLocator::PlaneCrossing {
-                component: event_component,
-                value: event_value,
-            },
-            Self::SphereCrossing => EventLocator::SphereCrossing {
-                radius: event_value,
-            },
-        }
+        (self.descriptor().build_locator)(event_component, event_value)
     }
+}
+
+const NATIVE_EVENT_DESCRIPTORS: [NativeEventDescriptor; 2] =
+    [plane_crossing::descriptor(), sphere_crossing::descriptor()];
+
+fn descriptors() -> &'static [NativeEventDescriptor] {
+    &NATIVE_EVENT_DESCRIPTORS
 }
 
 pub fn supported_native_event_ids() -> Vec<&'static str> {
@@ -64,7 +55,7 @@ pub fn supported_native_event_ids() -> Vec<&'static str> {
 }
 
 pub fn event_descriptor(event_type: &str) -> Option<NativeEventDescriptor> {
-    NativeEventKind::parse(event_type).map(NativeEventKind::descriptor)
+    NativeEventKind::parse(event_type).map(|kind| *kind.descriptor())
 }
 
 pub fn validate_direction(direction: i32) -> LeibnizResult<()> {
@@ -131,17 +122,7 @@ impl EventLocator {
     }
 
     pub fn build_event_fn_unchecked(&self) -> EventFn<'static> {
-        match self {
-            Self::PlaneCrossing { component, value } => EventFn::Surface(SurfaceEvent::Plane {
-                component: *component,
-                value: *value,
-                direction: None,
-            }),
-            Self::SphereCrossing { radius } => EventFn::Surface(SurfaceEvent::Sphere {
-                radius: *radius,
-                direction: None,
-            }),
-        }
+        (self.kind().descriptor().build_event_fn)(self)
     }
 
     pub fn kind(&self) -> NativeEventKind {
@@ -149,6 +130,70 @@ impl EventLocator {
             Self::PlaneCrossing { .. } => NativeEventKind::PlaneCrossing,
             Self::SphereCrossing { .. } => NativeEventKind::SphereCrossing,
         }
+    }
+}
+
+mod plane_crossing {
+    use super::{EventLocator, EventFn, NativeEventDescriptor, NativeEventKind, SurfaceEvent};
+
+    pub(super) const fn descriptor() -> NativeEventDescriptor {
+        NativeEventDescriptor {
+            kind: NativeEventKind::PlaneCrossing,
+            id: "plane_crossing",
+            minimum_model_dim: 1,
+            uses_component: true,
+            build_locator,
+            build_event_fn,
+        }
+    }
+
+    fn build_locator(event_component: usize, event_value: f64) -> EventLocator {
+        EventLocator::PlaneCrossing {
+            component: event_component,
+            value: event_value,
+        }
+    }
+
+    fn build_event_fn(locator: &EventLocator) -> EventFn<'static> {
+        let EventLocator::PlaneCrossing { component, value } = locator else {
+            unreachable!("plane-crossing descriptor received non-plane locator")
+        };
+        EventFn::Surface(SurfaceEvent::Plane {
+            component: *component,
+            value: *value,
+            direction: None,
+        })
+    }
+}
+
+mod sphere_crossing {
+    use super::{EventLocator, EventFn, NativeEventDescriptor, NativeEventKind, SurfaceEvent};
+
+    pub(super) const fn descriptor() -> NativeEventDescriptor {
+        NativeEventDescriptor {
+            kind: NativeEventKind::SphereCrossing,
+            id: "sphere_crossing",
+            minimum_model_dim: 3,
+            uses_component: false,
+            build_locator,
+            build_event_fn,
+        }
+    }
+
+    fn build_locator(_event_component: usize, event_value: f64) -> EventLocator {
+        EventLocator::SphereCrossing {
+            radius: event_value,
+        }
+    }
+
+    fn build_event_fn(locator: &EventLocator) -> EventFn<'static> {
+        let EventLocator::SphereCrossing { radius } = locator else {
+            unreachable!("sphere-crossing descriptor received non-sphere locator")
+        };
+        EventFn::Surface(SurfaceEvent::Sphere {
+            radius: *radius,
+            direction: None,
+        })
     }
 }
 
