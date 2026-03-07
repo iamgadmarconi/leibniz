@@ -1,7 +1,7 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameSpec, finite_difference_rates,
-    interp_scalars, resolve_body_positions, unwrap_angles,
+    FrameBundle, FrameContext, FrameSpec, finite_difference_rates, interp_scalars,
+    resolve_body_positions, unwrap_angles,
 };
 use crate::spice::SpiceBackend;
 
@@ -45,7 +45,10 @@ impl FrameEngine for Cr3bpRotatingEngine {
             n_points,
         )?;
         if n_points == 0 {
-            return Ok((ctx.body_ephemeris.clone(), clone_trajectory_states(ctx.trajectory_states)));
+            return Ok((
+                ctx.body_ephemeris.clone(),
+                clone_trajectory_states(ctx.trajectory_states),
+            ));
         }
 
         let mut theta: Vec<f64> = vec![0.0; n_points];

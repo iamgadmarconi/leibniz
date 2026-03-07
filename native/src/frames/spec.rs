@@ -49,9 +49,15 @@ impl FrameId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameSpec {
     SunInertial,
-    BodyInertial { reference_body: String },
-    BodyOrbitalRotating { reference_body: String },
-    BodyFixedRotating { reference_body: String },
+    BodyInertial {
+        reference_body: String,
+    },
+    BodyOrbitalRotating {
+        reference_body: String,
+    },
+    BodyFixedRotating {
+        reference_body: String,
+    },
     Cr3bpRotating {
         primary_body: String,
         secondary_body: String,

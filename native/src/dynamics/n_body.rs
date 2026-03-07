@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use super::perturbations::AccelTermSample;
 use super::sampled::{
-    InterpolationSegment, interpolate_series_array, interpolation_segment, validate_sampled_series_len,
-    validate_strictly_increasing_times,
+    InterpolationSegment, interpolate_series_array, interpolation_segment,
+    validate_sampled_series_len, validate_strictly_increasing_times,
 };
 use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
 use crate::errors::{LeibnizError, LeibnizResult};

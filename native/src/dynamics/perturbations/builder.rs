@@ -69,8 +69,8 @@ pub(crate) fn build_egm2008(
     }
     let coeffs = load_egm_coefficients(&coeff_path, degree, order.min(degree))
         .map_err(LeibnizError::provider_config)?;
-    let field =
-        Egm2008FieldModel::new(body_mu, body_radius, coeffs).map_err(LeibnizError::provider_config)?;
+    let field = Egm2008FieldModel::new(body_mu, body_radius, coeffs)
+        .map_err(LeibnizError::provider_config)?;
     let rot = providers.rotation().ok_or_else(|| {
         LeibnizError::ValueError(
             "egm2008 perturbation requires sampled body-fixed rotation matrices".into(),
@@ -206,15 +206,13 @@ mod tests {
         let mut providers = PerturbationProviders::default();
         providers.insert(
             ProviderKey::Sun,
-            PerturbationProvider::Vector(
-                Arc::new(
-                    super::super::ephemeris::EphemerisProvider::new(
-                        Arc::<[f64]>::from(vec![1.0, 0.0, 0.0]),
-                        Arc::<[f64]>::from(vec![0.0]),
-                    )
-                    .expect("provider should build"),
-                ),
-            ),
+            PerturbationProvider::Vector(Arc::new(
+                super::super::ephemeris::EphemerisProvider::new(
+                    Arc::<[f64]>::from(vec![1.0, 0.0, 0.0]),
+                    Arc::<[f64]>::from(vec![0.0]),
+                )
+                .expect("provider should build"),
+            )),
         );
         assert!(providers.vector(ProviderKey::Sun).is_some());
         assert!(providers.vector(ProviderKey::CentralBody).is_none());

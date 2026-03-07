@@ -98,8 +98,7 @@ pub(crate) fn parse_ground_track_request(
     if n_times > MAX_GROUND_TRACK_TIMES {
         return Err(PyValueError::new_err(format!(
             "ground-track n_times length {} exceeds the supported limit of {}",
-            n_times,
-            MAX_GROUND_TRACK_TIMES
+            n_times, MAX_GROUND_TRACK_TIMES
         )));
     }
     Ok(GroundTrackRequest {
@@ -134,8 +133,7 @@ fn array_ephemeris_to_bundle(
     if n_times > MAX_FRAME_TIME_SAMPLES {
         return Err(PyValueError::new_err(format!(
             "body_ephemeris time axis length {} exceeds the supported limit of {}",
-            n_times,
-            MAX_FRAME_TIME_SAMPLES
+            n_times, MAX_FRAME_TIME_SAMPLES
         )));
     }
 
@@ -161,7 +159,9 @@ fn array_ephemeris_to_bundle(
     frames::FrameBundle::new(out).map_err(PyErr::from)
 }
 
-fn array_states_to_vec(states: Option<PyReadonlyArray2<'_, f64>>) -> PyResult<Option<Vec<Vec<f64>>>> {
+fn array_states_to_vec(
+    states: Option<PyReadonlyArray2<'_, f64>>,
+) -> PyResult<Option<Vec<Vec<f64>>>> {
     let Some(states) = states else {
         return Ok(None);
     };
@@ -170,8 +170,7 @@ fn array_states_to_vec(states: Option<PyReadonlyArray2<'_, f64>>) -> PyResult<Op
     if shape[0] > MAX_FRAME_TRAJECTORY_STATES {
         return Err(PyValueError::new_err(format!(
             "trajectory_states rows length {} exceeds the supported limit of {}",
-            shape[0],
-            MAX_FRAME_TRAJECTORY_STATES
+            shape[0], MAX_FRAME_TRAJECTORY_STATES
         )));
     }
     let mut out = Vec::with_capacity(shape[0]);

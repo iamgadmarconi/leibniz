@@ -1,13 +1,13 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameSpec, finite_difference_velocity,
-    interp_vectors, mul_mat3_vec3, mul_mat6_vec6,
-    resolve_trajectory_times_et,
+    FrameBundle, FrameContext, FrameSpec, finite_difference_velocity, interp_vectors,
+    mul_mat3_vec3, mul_mat6_vec6, resolve_trajectory_times_et,
 };
 use crate::spice::SpiceBackend;
 
 use super::{
-    FrameEngine, FrameTransformResult, frame_body, require_reference_positions, validate_body_length,
+    FrameEngine, FrameTransformResult, frame_body, require_reference_positions,
+    validate_body_length,
 };
 
 pub(crate) struct BodyFixedRotatingEngine;
@@ -66,9 +66,13 @@ impl FrameEngine for BodyFixedRotatingEngine {
 
         let transformed_states = if let Some(states) = ctx.trajectory_states {
             let n_traj = states.len();
-            let traj_times =
-                resolve_trajectory_times_et(n_points, n_traj, sample_times, ctx.trajectory_times_et)
-                    .map_err(LeibnizError::ValueError)?;
+            let traj_times = resolve_trajectory_times_et(
+                n_points,
+                n_traj,
+                sample_times,
+                ctx.trajectory_times_et,
+            )
+            .map_err(LeibnizError::ValueError)?;
             let ref_pos_traj = interp_vectors(ref_positions, sample_times, &traj_times);
             let ref_vel_traj = interp_vectors(&ref_vel, sample_times, &traj_times);
             let needs_rotation = states

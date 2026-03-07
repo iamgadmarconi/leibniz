@@ -69,9 +69,7 @@ pub fn event_descriptor(event_type: &str) -> Option<NativeEventDescriptor> {
 
 pub fn validate_direction(direction: i32) -> LeibnizResult<()> {
     if !(-1..=1).contains(&direction) {
-        return Err(LeibnizError::event_config(
-            "direction must be -1, 0, or 1",
-        ));
+        return Err(LeibnizError::event_config("direction must be -1, 0, or 1"));
     }
     Ok(())
 }
@@ -101,7 +99,9 @@ impl EventLocator {
         match event_type {
             Some(other) => NativeEventKind::parse(other)
                 .map(|kind| Some(kind.build_locator(event_component, event_value)))
-                .ok_or_else(|| LeibnizError::event_config(format!("unknown event_type: '{other}'"))),
+                .ok_or_else(|| {
+                    LeibnizError::event_config(format!("unknown event_type: '{other}'"))
+                }),
             None => Ok(None),
         }
     }

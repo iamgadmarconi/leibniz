@@ -92,15 +92,15 @@ impl ModelSpec {
     ) -> LeibnizResult<Self> {
         match ModelId::parse(model_id) {
             Some(ModelId::TwoBody) => {
-                let mu = *params.get("mu").ok_or_else(|| {
-                    LeibnizError::model_config("missing required parameter 'mu'")
-                })?;
+                let mu = *params
+                    .get("mu")
+                    .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
                 Ok(Self::TwoBody { mu })
             }
             Some(ModelId::Cr3bp) => {
-                let mu = *params.get("mu").ok_or_else(|| {
-                    LeibnizError::model_config("missing required parameter 'mu'")
-                })?;
+                let mu = *params
+                    .get("mu")
+                    .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
                 let scaling = match (params.get("l_star"), params.get("t_star")) {
                     (Some(&l_star), Some(&t_star)) => {
                         Some(Cr3bpScaling { l_star, t_star }.validate()?)

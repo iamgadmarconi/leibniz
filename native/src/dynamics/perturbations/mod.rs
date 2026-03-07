@@ -435,10 +435,7 @@ mod tests {
         )
         .err()
         .expect("composition should fail without scaling");
-        assert!(
-            err.to_string()
-                .contains("explicit dimensional scaling")
-        );
+        assert!(err.to_string().contains("explicit dimensional scaling"));
     }
 
     #[test]

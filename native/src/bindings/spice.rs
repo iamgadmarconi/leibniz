@@ -56,8 +56,8 @@ pub struct PySpiceBackend<'py> {
 
 impl<'py> PySpiceBackend<'py> {
     pub fn new(py: Python<'py>) -> LeibnizResult<Self> {
-        let astro =
-            PyModule::import(py, "leibniz.astro").map_err(|e| LeibnizError::External(Box::new(e)))?;
+        let astro = PyModule::import(py, "leibniz.astro")
+            .map_err(|e| LeibnizError::External(Box::new(e)))?;
         let spiceypy =
             PyModule::import(py, "spiceypy").map_err(|e| LeibnizError::External(Box::new(e)))?;
         Ok(Self { astro, spiceypy })

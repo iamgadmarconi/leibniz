@@ -1,12 +1,13 @@
 use crate::dynamics::providers::ProviderKey;
-use crate::errors::LeibnizResult;
 use crate::errors::LeibnizError;
+use crate::errors::LeibnizResult;
 
+use super::Perturbation;
 use super::builder::{build_drag, build_egm2008, build_srp, build_zonal_harmonics};
 use super::config::{PerturbationConfig, PerturbationKind, PerturbationProviders};
-use super::Perturbation;
 
-type BuildFn = fn(PerturbationConfig, &PerturbationProviders) -> LeibnizResult<Box<dyn Perturbation>>;
+type BuildFn =
+    fn(PerturbationConfig, &PerturbationProviders) -> LeibnizResult<Box<dyn Perturbation>>;
 
 pub(crate) struct PerturbationDescriptor {
     pub kind: PerturbationKind,
@@ -96,8 +97,8 @@ pub(crate) fn required_providers(configs: &[PerturbationConfig]) -> Vec<Provider
 #[cfg(test)]
 mod tests {
     use super::required_providers;
-    use crate::dynamics::perturbations::srp::EclipseModel;
     use crate::dynamics::perturbations::PerturbationConfig;
+    use crate::dynamics::perturbations::srp::EclipseModel;
     use crate::dynamics::providers::ProviderKey;
 
     #[test]

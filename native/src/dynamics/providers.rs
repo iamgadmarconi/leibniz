@@ -4,8 +4,8 @@ use std::sync::Arc;
 use crate::errors::LeibnizResult;
 
 use super::perturbations::ephemeris::EphemerisProvider;
-use super::perturbations::{PerturbationProvider, PerturbationProviders};
 use super::perturbations::rotation::RotationProvider;
+use super::perturbations::{PerturbationProvider, PerturbationProviders};
 use super::sampled::SampledSeries;
 
 pub const MAX_PROVIDER_SAMPLE_POINTS: usize = 250_000;
@@ -221,4 +221,3 @@ impl ProviderBundleSpec {
         Ok(providers)
     }
 }
-

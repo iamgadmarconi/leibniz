@@ -1,7 +1,9 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::spice::SpiceBackend;
 
-use super::{FrameBundle, FrameContext, FrameResult, FrameSpec, body_inertial, body_rotating, execute_frame};
+use super::{
+    FrameBundle, FrameContext, FrameResult, FrameSpec, body_inertial, body_rotating, execute_frame,
+};
 
 pub const MAX_FRAME_TIME_SAMPLES: usize = 250_000;
 pub const MAX_FRAME_TRAJECTORY_STATES: usize = 250_000;
@@ -30,7 +32,11 @@ impl FrameRequest {
 
         validate_len_limit("sample_times_et", n_times, MAX_FRAME_TIME_SAMPLES)?;
         if let Some(sample_times) = sample_times_et.as_ref() {
-            validate_len_limit("sample_times_et", sample_times.len(), MAX_FRAME_TIME_SAMPLES)?;
+            validate_len_limit(
+                "sample_times_et",
+                sample_times.len(),
+                MAX_FRAME_TIME_SAMPLES,
+            )?;
             if sample_times.len() != n_times {
                 return Err(LeibnizError::ValueError(format!(
                     "sample_times_et length {} does not match ephemeris length {}",
@@ -46,7 +52,9 @@ impl FrameRequest {
                 MAX_FRAME_TRAJECTORY_STATES,
             )?;
         }
-        if let (Some(states), Some(traj_times)) = (trajectory_states.as_ref(), trajectory_times_et.as_ref()) {
+        if let (Some(states), Some(traj_times)) =
+            (trajectory_states.as_ref(), trajectory_times_et.as_ref())
+        {
             validate_len_limit(
                 "trajectory_times_et",
                 traj_times.len(),
@@ -159,13 +167,15 @@ pub fn transform_positions_flat(
 
     match definition.id {
         super::FrameId::SunInertial => Ok(positions_flat.to_vec()),
-        super::FrameId::BodyInertial => Ok(body_inertial(positions_flat, ref_positions_flat, n_points)),
+        super::FrameId::BodyInertial => {
+            Ok(body_inertial(positions_flat, ref_positions_flat, n_points))
+        }
         super::FrameId::BodyOrbitalRotating => {
             Ok(body_rotating(positions_flat, ref_positions_flat, n_points))
         }
-        super::FrameId::BodyFixedRotating | super::FrameId::Cr3bpRotating => unreachable!(
-            "capability gate should reject unsupported flat-transform frame"
-        ),
+        super::FrameId::BodyFixedRotating | super::FrameId::Cr3bpRotating => {
+            unreachable!("capability gate should reject unsupported flat-transform frame")
+        }
     }
 }
 
@@ -197,14 +207,13 @@ mod tests {
 
     #[test]
     fn flat_transform_rejects_frames_without_flat_capability() {
-        let err = transform_positions_flat(
-            "body_fixed_rotating",
-            &[1.0, 0.0, 0.0],
-            &[0.0, 0.0, 0.0],
-            1,
-        )
-        .expect_err("body_fixed_rotating should require full frame context");
-        assert!(err.to_string().contains("does not support flat position transforms"));
+        let err =
+            transform_positions_flat("body_fixed_rotating", &[1.0, 0.0, 0.0], &[0.0, 0.0, 0.0], 1)
+                .expect_err("body_fixed_rotating should require full frame context");
+        assert!(
+            err.to_string()
+                .contains("does not support flat position transforms")
+        );
     }
 
     #[test]

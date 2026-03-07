@@ -100,11 +100,8 @@ fn parse_egm2008(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
 }
 
 fn parse_drag_atmosphere(dict: &Bound<'_, PyDict>) -> PyResult<AtmosphereConfig> {
-    let atmosphere = normalize_atmosphere_name(&extract_string_default(
-        dict,
-        "atmosphere",
-        "exponential",
-    )?);
+    let atmosphere =
+        normalize_atmosphere_name(&extract_string_default(dict, "atmosphere", "exponential")?);
     if atmosphere == "nrlmsis21" {
         let f107 = extract_f64_default(dict, "f107", 150.0)?;
         let ap_history_vec = extract_opt_f64_list(dict, "ap_history")?;
@@ -195,14 +192,16 @@ fn parse_drag(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
 fn parse_srp(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
     let shadow_body_radius = extract_f64_default(dict, "shadow_body_radius", 0.0)?;
     let eclipse_model_name = extract_string_default(dict, "eclipse_model", "conical")?;
-    let eclipse_model = crate::dynamics::perturbations::srp::EclipseModel::parse(&eclipse_model_name)
-        .ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "srp 'eclipse_model' must be one of {}, got '{}'",
-                crate::dynamics::perturbations::srp::EclipseModel::supported_ids().join("|"),
-                eclipse_model_name
-            ))
-        })?;
+    let eclipse_model = crate::dynamics::perturbations::srp::EclipseModel::parse(
+        &eclipse_model_name,
+    )
+    .ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "srp 'eclipse_model' must be one of {}, got '{}'",
+            crate::dynamics::perturbations::srp::EclipseModel::supported_ids().join("|"),
+            eclipse_model_name
+        ))
+    })?;
     Ok(PerturbationConfig::Srp {
         cr: extract_f64(dict, "cr")?,
         area_m2: extract_f64(dict, "area_m2")?,

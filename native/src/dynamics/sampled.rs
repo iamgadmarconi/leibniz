@@ -173,7 +173,12 @@ pub fn interpolation_segment(times: &[f64], t: f64) -> InterpolationSegment {
     InterpolationSegment { lo, hi, frac }
 }
 
-pub fn interpolate_stride(values: &[f64], stride: usize, segment: InterpolationSegment, out: &mut [f64]) {
+pub fn interpolate_stride(
+    values: &[f64],
+    stride: usize,
+    segment: InterpolationSegment,
+    out: &mut [f64],
+) {
     debug_assert_eq!(stride, out.len());
     let b0 = segment.lo * stride;
     let b1 = segment.hi * stride;
@@ -215,7 +220,14 @@ pub fn interpolate_series_array<const STRIDE: usize>(
     segment: InterpolationSegment,
 ) -> [f64; STRIDE] {
     let mut out = [0.0; STRIDE];
-    interpolate_series_stride(values, samples_per_series, STRIDE, series_index, segment, &mut out);
+    interpolate_series_stride(
+        values,
+        samples_per_series,
+        STRIDE,
+        series_index,
+        segment,
+        &mut out,
+    );
     out
 }
 
