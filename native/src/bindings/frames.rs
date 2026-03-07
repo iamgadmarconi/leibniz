@@ -41,8 +41,7 @@ fn extract_frame_params(
 
 #[pyclass]
 pub(crate) struct NativeFrameBundle {
-    body_names: Vec<String>,
-    body_ephemeris: HashMap<String, Vec<[f64; 3]>>,
+    body_ephemeris: frames::FrameBundle,
     trajectory_states: Option<Vec<Vec<f64>>>,
     sample_times_et: Option<Vec<f64>>,
     trajectory_times_et: Option<Vec<f64>>,
@@ -66,10 +65,10 @@ fn validate_body_names(body_names: &[String]) -> PyResult<()> {
     Ok(())
 }
 
-fn array_ephemeris_to_map(
+fn array_ephemeris_to_bundle(
     body_names: &[String],
     body_ephemeris: PyReadonlyArray3<'_, f64>,
-) -> PyResult<HashMap<String, Vec<[f64; 3]>>> {
+) -> PyResult<frames::FrameBundle> {
     validate_body_names(body_names)?;
     let arr = body_ephemeris.as_array();
     let shape = arr.shape();
@@ -88,7 +87,7 @@ fn array_ephemeris_to_map(
     }
 
     let n_times = shape[1];
-    let mut out = HashMap::with_capacity(body_names.len());
+    let mut out = Vec::with_capacity(body_names.len());
     for (body_idx, name) in body_names.iter().enumerate() {
         let mut positions = Vec::with_capacity(n_times);
         for time_idx in 0..n_times {
@@ -102,9 +101,12 @@ fn array_ephemeris_to_map(
             }
             positions.push([x, y, z]);
         }
-        out.insert(name.clone(), positions);
+        out.push(frames::FrameBody {
+            name: name.clone(),
+            positions,
+        });
     }
-    Ok(out)
+    frames::FrameBundle::new(out).map_err(PyErr::from)
 }
 
 fn array_states_to_vec(
@@ -134,12 +136,10 @@ fn array_states_to_vec(
 
 fn py_ephemeris_to_bundle(
     dict: &Bound<'_, PyDict>,
-) -> PyResult<(Vec<String>, HashMap<String, Vec<[f64; 3]>>)> {
-    let mut body_names = Vec::with_capacity(dict.len());
-    let mut out: HashMap<String, Vec<[f64; 3]>> = HashMap::new();
+) -> PyResult<frames::FrameBundle> {
+    let mut out = Vec::with_capacity(dict.len());
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
-        body_names.push(key.clone());
         let positions: Vec<Vec<f64>> = v.extract()?;
         let mut body = Vec::with_capacity(positions.len());
         for (i, p) in positions.iter().enumerate() {
@@ -158,9 +158,12 @@ fn py_ephemeris_to_bundle(
             }
             body.push([x, y, z]);
         }
-        out.insert(key, body);
+        out.push(frames::FrameBody {
+            name: key,
+            positions: body,
+        });
     }
-    Ok((body_names, out))
+    frames::FrameBundle::new(out).map_err(PyErr::from)
 }
 
 fn py_states_to_vec(states: Option<&Bound<'_, PyList>>) -> PyResult<Option<Vec<Vec<f64>>>> {
@@ -197,15 +200,15 @@ fn rows_to_pyarray2<'py>(
     Ok(arr.into_pyarray(py))
 }
 
-fn ephemeris_map_to_pyarray3<'py>(
+fn ephemeris_bundle_to_pyarray3<'py>(
     py: Python<'py>,
-    body_names: &[String],
-    body_ephemeris: &HashMap<String, Vec<[f64; 3]>>,
-) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    body_ephemeris: &frames::FrameBundle,
+) -> PyResult<(Vec<String>, Bound<'py, PyArray3<f64>>)> {
+    let body_names = body_ephemeris.body_names();
     let n_bodies = body_names.len();
     let n_times = if let Some(first_name) = body_names.first() {
         body_ephemeris
-            .get(first_name)
+            .body_positions(first_name)
             .ok_or_else(|| {
                 PyValueError::new_err(format!(
                     "transformed ephemeris is missing body '{}'",
@@ -218,8 +221,8 @@ fn ephemeris_map_to_pyarray3<'py>(
     };
 
     let mut flat = Vec::with_capacity(n_bodies * n_times * 3);
-    for name in body_names {
-        let positions = body_ephemeris.get(name).ok_or_else(|| {
+    for name in &body_names {
+        let positions = body_ephemeris.body_positions(name).ok_or_else(|| {
             PyValueError::new_err(format!("transformed ephemeris is missing body '{}'", name))
         })?;
         if positions.len() != n_times {
@@ -237,7 +240,7 @@ fn ephemeris_map_to_pyarray3<'py>(
 
     let arr = Array3::from_shape_vec((n_bodies, n_times, 3), flat)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    Ok((body_names, arr.into_pyarray(py)))
 }
 
 fn groundtrack_to_pydict<'py>(
@@ -278,15 +281,12 @@ fn groundtrack_to_pydict_arrays<'py>(
 
 fn pack_frame_result_arrays<'py>(
     py: Python<'py>,
-    body_names: &[String],
     result: frames::FrameResult,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let (body_names, body_ephemeris) = ephemeris_bundle_to_pyarray3(py, &result.body_ephemeris)?;
     let out = PyDict::new(py);
-    out.set_item("body_names", body_names.to_vec())?;
-    out.set_item(
-        "body_ephemeris",
-        ephemeris_map_to_pyarray3(py, body_names, &result.body_ephemeris)?,
-    )?;
+    out.set_item("body_names", body_names)?;
+    out.set_item("body_ephemeris", body_ephemeris)?;
 
     match result.trajectory_states.as_ref() {
         Some(states) => out.set_item(
@@ -314,15 +314,16 @@ impl NativeFrameBundle {
         sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
         trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<Self> {
-        let body_ephemeris_map = array_ephemeris_to_map(&body_names, body_ephemeris)?;
+        let body_ephemeris_bundle = array_ephemeris_to_bundle(&body_names, body_ephemeris)?;
         let trajectory_states_vec = array_states_to_vec(trajectory_states)?;
         let sample_times_vec = read_opt_vec1("sample_times_et", sample_times_et)?;
         let trajectory_times_vec = read_opt_vec1("trajectory_times_et", trajectory_times_et)?;
 
-        let n_times = body_names
+        let bundle_body_names = body_ephemeris_bundle.body_names();
+        let n_times = bundle_body_names
             .first()
-            .and_then(|name| body_ephemeris_map.get(name))
-            .map_or(0, Vec::len);
+            .and_then(|name| body_ephemeris_bundle.body_positions(name))
+            .map_or(0, |positions| positions.len());
         if let Some(sample_times) = sample_times_vec.as_ref() {
             if sample_times.len() != n_times {
                 return Err(PyValueError::new_err(format!(
@@ -346,8 +347,7 @@ impl NativeFrameBundle {
         }
 
         Ok(Self {
-            body_names,
-            body_ephemeris: body_ephemeris_map,
+            body_ephemeris: body_ephemeris_bundle,
             trajectory_states: trajectory_states_vec,
             sample_times_et: sample_times_vec,
             trajectory_times_et: trajectory_times_vec,
@@ -376,7 +376,7 @@ impl NativeFrameBundle {
         let context = self.as_context();
         let spice_backend = PySpiceBackend(py);
         let result = frames::execute_frame(Some(&spice_backend), &spec, &context, n_curve_points)?;
-        pack_frame_result_arrays(py, &self.body_names, result)
+        pack_frame_result_arrays(py, result)
     }
 }
 
@@ -408,7 +408,7 @@ impl NativeFrameBundle {
 
     #[getter]
     fn body_names(&self) -> Vec<String> {
-        self.body_names.clone()
+        self.body_ephemeris.body_names()
     }
 
     #[pyo3(signature = (frame_type, reference_body, frame_params = None, n_curve_points = 181))]
@@ -446,7 +446,7 @@ fn transform_frame_bundle<'py>(
     frame_params: Option<&Bound<'py, PyDict>>,
     n_curve_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (body_names, body_ephemeris_map) = py_ephemeris_to_bundle(body_ephemeris)?;
+    let body_ephemeris_bundle = py_ephemeris_to_bundle(body_ephemeris)?;
     let trajectory_states_vec = py_states_to_vec(trajectory_states)?;
     let sample_times_vec = read_opt_vec1("sample_times_et", sample_times_et)?;
     let trajectory_times_vec = read_opt_vec1("trajectory_times_et", trajectory_times_et)?;
@@ -454,7 +454,7 @@ fn transform_frame_bundle<'py>(
 
     let spec = frames::FrameSpec::parse(frame_type, reference_body, frame_params_map)?;
     let context = frames::FrameContext {
-        body_ephemeris: &body_ephemeris_map,
+        body_ephemeris: &body_ephemeris_bundle,
         trajectory_states: trajectory_states_vec.as_deref(),
         sample_times_et: sample_times_vec.as_deref(),
         trajectory_times_et: trajectory_times_vec.as_deref(),
@@ -462,7 +462,7 @@ fn transform_frame_bundle<'py>(
 
     let spice_backend = PySpiceBackend(py);
     let result = frames::execute_frame(Some(&spice_backend), &spec, &context, n_curve_points)?;
-    pack_frame_result_arrays(py, &body_names, result)
+    pack_frame_result_arrays(py, result)
 }
 
 #[pyfunction]
@@ -509,12 +509,11 @@ fn compute_ground_track_terminator_native<'py>(
     n_times: usize,
     n_curve_points: usize,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let (_, body_ephemeris_map) = py_ephemeris_to_bundle(body_ephemeris)?;
-    let normalized = frames::normalize_frame_type(frame_type);
+    let body_ephemeris_bundle = py_ephemeris_to_bundle(body_ephemeris)?;
+    let spec = frames::FrameSpec::parse(frame_type, reference_body, HashMap::new())?;
     let gt = crate::frames::groundtrack::compute_ground_track_terminator(
-        &body_ephemeris_map,
-        reference_body,
-        &normalized,
+        &body_ephemeris_bundle,
+        &spec,
         n_times,
         n_curve_points,
     );

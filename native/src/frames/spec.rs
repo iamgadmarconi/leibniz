@@ -52,19 +52,16 @@ impl FrameId {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EmptyFrameParams;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FrameParams {
-    None(EmptyFrameParams),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrameSpec {
-    pub frame_id: FrameId,
-    pub reference_body: String,
-    pub params: FrameParams,
+pub enum FrameSpec {
+    SunInertial,
+    BodyInertial { reference_body: String },
+    BodyOrbitalRotating { reference_body: String },
+    BodyFixedRotating { reference_body: String },
+    Cr3bpRotating {
+        primary_body: String,
+        secondary_body: String,
+    },
 }
 
 impl FrameSpec {
@@ -82,26 +79,141 @@ impl FrameSpec {
             ))
         })?;
 
-        if !frame_params.is_empty() {
-            let mut keys = frame_params.keys().cloned().collect::<Vec<_>>();
-            keys.sort();
-            return Err(LeibnizError::ValueError(format!(
-                "frame '{}' does not accept frame_params; unexpected keys: {}",
-                frame_id.as_str(),
-                keys.join(", ")
-            )));
+        match frame_id {
+            FrameId::SunInertial => {
+                expect_no_frame_params(frame_id, &frame_params)?;
+                Ok(Self::SunInertial)
+            }
+            FrameId::BodyInertial => {
+                expect_no_frame_params(frame_id, &frame_params)?;
+                Ok(Self::BodyInertial {
+                    reference_body: normalize_body_name(reference_body, "reference_body")?,
+                })
+            }
+            FrameId::BodyOrbitalRotating => {
+                expect_no_frame_params(frame_id, &frame_params)?;
+                Ok(Self::BodyOrbitalRotating {
+                    reference_body: normalize_body_name(reference_body, "reference_body")?,
+                })
+            }
+            FrameId::BodyFixedRotating => {
+                expect_no_frame_params(frame_id, &frame_params)?;
+                Ok(Self::BodyFixedRotating {
+                    reference_body: normalize_body_name(reference_body, "reference_body")?,
+                })
+            }
+            FrameId::Cr3bpRotating => {
+                let primary_body = required_string_param(&frame_params, "primary_body")?;
+                let secondary_body = required_string_param(&frame_params, "secondary_body")?;
+                reject_unknown_params(frame_id, &frame_params, &["primary_body", "secondary_body"])?;
+                if primary_body == secondary_body {
+                    return Err(LeibnizError::ValueError(
+                        "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
+                    ));
+                }
+                Ok(Self::Cr3bpRotating {
+                    primary_body,
+                    secondary_body,
+                })
+            }
         }
+    }
 
-        Ok(Self {
-            frame_id,
-            reference_body: reference_body.trim().to_ascii_lowercase(),
-            params: FrameParams::None(EmptyFrameParams),
-        })
+    pub fn frame_id(&self) -> FrameId {
+        match self {
+            Self::SunInertial => FrameId::SunInertial,
+            Self::BodyInertial { .. } => FrameId::BodyInertial,
+            Self::BodyOrbitalRotating { .. } => FrameId::BodyOrbitalRotating,
+            Self::BodyFixedRotating { .. } => FrameId::BodyFixedRotating,
+            Self::Cr3bpRotating { .. } => FrameId::Cr3bpRotating,
+        }
     }
 
     pub fn frame_type(&self) -> &'static str {
-        self.frame_id.as_str()
+        self.frame_id().as_str()
     }
+
+    pub fn reference_body(&self) -> Option<&str> {
+        match self {
+            Self::BodyInertial { reference_body }
+            | Self::BodyOrbitalRotating { reference_body }
+            | Self::BodyFixedRotating { reference_body } => Some(reference_body.as_str()),
+            Self::SunInertial | Self::Cr3bpRotating { .. } => None,
+        }
+    }
+
+    pub fn cr3bp_bodies(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Cr3bpRotating {
+                primary_body,
+                secondary_body,
+            } => Some((primary_body.as_str(), secondary_body.as_str())),
+            _ => None,
+        }
+    }
+}
+
+fn normalize_body_name(body_name: &str, label: &str) -> LeibnizResult<String> {
+    let normalized = body_name.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(LeibnizError::ValueError(format!(
+            "{label} must be a non-empty string"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn required_string_param(
+    frame_params: &HashMap<String, FrameParamValue>,
+    key: &str,
+) -> LeibnizResult<String> {
+    match frame_params.get(key) {
+        Some(FrameParamValue::String(value)) => normalize_body_name(value, key),
+        Some(_) => Err(LeibnizError::ValueError(format!(
+            "frame_params['{key}'] must be a string"
+        ))),
+        None => Err(LeibnizError::ValueError(format!(
+            "frame '{}' requires frame_params['{key}']",
+            FrameId::Cr3bpRotating.as_str()
+        ))),
+    }
+}
+
+fn expect_no_frame_params(
+    frame_id: FrameId,
+    frame_params: &HashMap<String, FrameParamValue>,
+) -> LeibnizResult<()> {
+    if frame_params.is_empty() {
+        return Ok(());
+    }
+    let mut keys = frame_params.keys().cloned().collect::<Vec<_>>();
+    keys.sort();
+    Err(LeibnizError::ValueError(format!(
+        "frame '{}' does not accept frame_params; unexpected keys: {}",
+        frame_id.as_str(),
+        keys.join(", ")
+    )))
+}
+
+fn reject_unknown_params(
+    frame_id: FrameId,
+    frame_params: &HashMap<String, FrameParamValue>,
+    expected_keys: &[&str],
+) -> LeibnizResult<()> {
+    let mut unexpected = frame_params
+        .keys()
+        .filter(|key| !expected_keys.iter().any(|expected| expected == &key.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    unexpected.sort();
+    if unexpected.is_empty() {
+        return Ok(());
+    }
+    Err(LeibnizError::ValueError(format!(
+        "frame '{}' does not accept frame_params keys: {}",
+        frame_id.as_str(),
+        unexpected.join(", ")
+    )))
 }
 
 pub fn normalize_frame_type(frame_type: &str) -> String {
@@ -135,6 +247,26 @@ mod tests {
         )
         .expect_err("unexpected params should fail");
         assert!(err.to_string().contains("does not accept frame_params"));
+    }
+
+    #[test]
+    fn cr3bp_rotating_requires_explicit_primary_and_secondary_bodies() {
+        let spec = FrameSpec::parse(
+            "cr3bp_rotating",
+            "",
+            HashMap::from([
+                (
+                    "primary_body".to_string(),
+                    FrameParamValue::String("Earth".to_string()),
+                ),
+                (
+                    "secondary_body".to_string(),
+                    FrameParamValue::String("Moon".to_string()),
+                ),
+            ]),
+        )
+        .expect("cr3bp params should parse");
+        assert_eq!(spec.cr3bp_bodies(), Some(("earth", "moon")));
     }
 
     #[test]

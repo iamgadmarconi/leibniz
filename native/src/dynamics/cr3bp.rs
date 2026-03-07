@@ -1,5 +1,5 @@
 use super::perturbations::AccelTermSample;
-use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
+use super::{AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel};
 use crate::errors::LeibnizResult;
 
 // ---------------------------------------------------------------------------
@@ -259,11 +259,12 @@ pub fn compute_monodromy(y0: &[f64; 6], period: f64, mu: f64) -> LeibnizResult<[
 #[derive(Debug, Clone)]
 pub struct Cr3bp {
     mu: f64,
+    scaling: Option<Cr3bpScaling>,
 }
 
 impl Cr3bp {
-    pub fn new(mu: f64) -> Self {
-        Self { mu }
+    pub fn new(mu: f64, scaling: Option<Cr3bpScaling>) -> Self {
+        Self { mu, scaling }
     }
 
     fn accel_term_samples(&self, y: &[f64]) -> Option<[AccelTermSample; 4]> {
@@ -323,7 +324,7 @@ impl DynamicsModel for Cr3bp {
     }
 
     fn context(&self) -> DynamicsContext {
-        DynamicsContext::cr3bp_rotating()
+        DynamicsContext::cr3bp_rotating(self.scaling)
     }
 
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
