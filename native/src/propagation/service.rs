@@ -1,5 +1,7 @@
 use crate::dynamics::PropagationDynamics;
-use crate::dynamics::perturbations::{AccelDiagnostics, PerturbationConfig, PerturbationProviders, build, compose_dynamics};
+use crate::dynamics::perturbations::{
+    AccelDiagnostics, PerturbationConfig, PerturbationProviders, build, compose_dynamics,
+};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
 use crate::observability::TimedSpan;
@@ -29,8 +31,11 @@ impl PropagationService {
         ));
         let mut prepared = Self::prepare(request)?;
         let result = Self::run_integration(&mut prepared)?;
-        let accel_diagnostics =
-            collect_requested_accel_diagnostics(prepared.diagnostics, &result, prepared.model.as_ref());
+        let accel_diagnostics = collect_requested_accel_diagnostics(
+            prepared.diagnostics,
+            &result,
+            prepared.model.as_ref(),
+        );
 
         scope.finish(|elapsed_ms| {
             debug!(

@@ -10,11 +10,7 @@ pub struct Egm2008FieldModel {
 }
 
 impl Egm2008FieldModel {
-    pub fn new(
-        mu: f64,
-        body_radius_km: f64,
-        coeffs: Arc<EgmCoefficients>,
-    ) -> Result<Self, String> {
+    pub fn new(mu: f64, body_radius_km: f64, coeffs: Arc<EgmCoefficients>) -> Result<Self, String> {
         if !mu.is_finite() || mu <= 0.0 {
             return Err("EGM model requires finite positive body_mu".into());
         }

@@ -21,7 +21,8 @@ pub(crate) fn make_native_event(
 ) -> PyResult<Option<integrators::EventFn<'static>>> {
     propagation::EventLocator::from_native(event_type, event_component, event_value)
         .and_then(|event| {
-            event.map(|locator| locator.build_event_fn(model_dim))
+            event
+                .map(|locator| locator.build_event_fn(model_dim))
                 .transpose()
         })
         .map_err(PyErr::from)

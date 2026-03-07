@@ -116,6 +116,9 @@ mod tests {
             6,
         )
         .expect_err("excessive diagnostic history budget should fail");
-        assert!(err.to_string().contains("diagnostic history budget exceeded"));
+        assert!(
+            err.to_string()
+                .contains("diagnostic history budget exceeded")
+        );
     }
 }

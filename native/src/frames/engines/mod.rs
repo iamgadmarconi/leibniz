@@ -40,12 +40,13 @@ pub(crate) fn require_reference_positions<'a>(
     let reference_body = spec.reference_body().ok_or_else(|| {
         LeibnizError::ValueError(format!("{frame_name} requires a reference body"))
     })?;
-    let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body).ok_or_else(|| {
-        LeibnizError::ValueError(format!(
-            "reference body '{}' not in cached data",
-            reference_body
-        ))
-    })?;
+    let ref_positions =
+        resolve_body_positions(ctx.body_ephemeris, reference_body).ok_or_else(|| {
+            LeibnizError::ValueError(format!(
+                "reference body '{}' not in cached data",
+                reference_body
+            ))
+        })?;
     Ok((reference_body, ref_positions))
 }
 
@@ -62,9 +63,7 @@ pub(crate) fn validate_body_length(
     Ok(())
 }
 
-pub(crate) fn clone_trajectory_states(
-    states: Option<&[Vec<f64>]>,
-) -> Option<Vec<Vec<f64>>> {
+pub(crate) fn clone_trajectory_states(states: Option<&[Vec<f64>]>) -> Option<Vec<Vec<f64>>> {
     states.map(|rows| rows.to_vec())
 }
 
@@ -114,10 +113,7 @@ where
             .map(|(i, state)| {
                 let mut new_state = state.clone();
                 if new_state.len() >= 3 {
-                    let out = transform(
-                        [new_state[0], new_state[1], new_state[2]],
-                        traj_ref[i],
-                    );
+                    let out = transform([new_state[0], new_state[1], new_state[2]], traj_ref[i]);
                     new_state[0] = out[0];
                     new_state[1] = out[1];
                     new_state[2] = out[2];

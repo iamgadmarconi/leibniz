@@ -103,18 +103,16 @@ fn native_provider_spec_for_key<'py>(
     matrix_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Option<ProviderSpec>> {
     match key.descriptor().capability {
-        ProviderCapability::VectorTrajectory => Ok(make_optional_provider_spec(
-            positions,
-            times,
-            key.as_str(),
-        )?
-        .map(ProviderSpec::Vector)),
-        ProviderCapability::RotationMatrixSeries => Ok(make_optional_rotation_provider_spec(
-            matrices,
-            matrix_times,
-            key.as_str(),
-        )?
-        .map(ProviderSpec::Rotation)),
+        ProviderCapability::VectorTrajectory => {
+            Ok(make_optional_provider_spec(positions, times, key.as_str())?
+                .map(ProviderSpec::Vector))
+        }
+        ProviderCapability::RotationMatrixSeries => {
+            Ok(
+                make_optional_rotation_provider_spec(matrices, matrix_times, key.as_str())?
+                    .map(ProviderSpec::Rotation),
+            )
+        }
     }
 }
 

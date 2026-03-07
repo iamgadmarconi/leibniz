@@ -197,8 +197,13 @@ fn transform_frame<'py>(
     n_points: usize,
     frame_type: &str,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let result = transform_positions_flat(frame_type, positions_flat.as_slice()?, ref_positions_flat.as_slice()?, n_points)
-        .map_err(PyErr::from)?;
+    let result = transform_positions_flat(
+        frame_type,
+        positions_flat.as_slice()?,
+        ref_positions_flat.as_slice()?,
+        n_points,
+    )
+    .map_err(PyErr::from)?;
     Ok(PyArray1::from_vec(py, result))
 }
 

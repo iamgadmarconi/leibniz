@@ -15,12 +15,14 @@ impl Nrlmsis21Backend {
             config.f107a_series.as_ref(),
             config.ap_series_flat.as_ref(),
         ) {
-            (Some(sample_times), Some(f107), Some(f107a), Some(ap_flat)) => SpaceWeather::TimeSeries {
-                sample_times: sample_times.clone(),
-                f107: f107.clone(),
-                f107a: f107a.clone(),
-                ap_flat: ap_flat.clone(),
-            },
+            (Some(sample_times), Some(f107), Some(f107a), Some(ap_flat)) => {
+                SpaceWeather::TimeSeries {
+                    sample_times: sample_times.clone(),
+                    f107: f107.clone(),
+                    f107a: f107a.clone(),
+                    ap_flat: ap_flat.clone(),
+                }
+            }
             _ => SpaceWeather::Constant {
                 f107: config.f107,
                 f107a: config.f107a,

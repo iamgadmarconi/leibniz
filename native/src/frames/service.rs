@@ -20,9 +20,9 @@ pub fn execute_frame(
         has_sample_times = ctx.sample_times_et.is_some(),
     ));
     let (body_ephemeris, trajectory_states) = transform_frame_data(spice, spec, ctx)?;
-    let ground_track_terminator = trajectory_states
-        .as_ref()
-        .and_then(|states| compute_ground_track(&body_ephemeris, spec, states.len(), n_curve_points));
+    let ground_track_terminator = trajectory_states.as_ref().and_then(|states| {
+        compute_ground_track(&body_ephemeris, spec, states.len(), n_curve_points)
+    });
     scope.finish(|elapsed_ms| {
         debug!(
             elapsed_ms,

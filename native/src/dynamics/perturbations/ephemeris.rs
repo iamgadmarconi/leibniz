@@ -6,11 +6,12 @@ use std::sync::Arc;
 /// Provides O(log n) lookup via binary search + lerp, identical to the
 /// scheme used in `n_body.rs`.
 use crate::dynamics::cache::TimeSampleCache;
+use crate::dynamics::providers::SampledVectorProviderSpec;
 use crate::dynamics::sampled::{
-    interpolate_array, interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
+    interpolate_array, interpolation_segment, validate_sampled_series_len,
+    validate_strictly_increasing_times,
 };
 use crate::errors::LeibnizResult;
-use crate::dynamics::providers::SampledVectorProviderSpec;
 
 pub struct EphemerisProvider {
     positions: Arc<[f64]>,
@@ -41,7 +42,11 @@ impl EphemerisProvider {
         }
         let expected_len = n_samples * 3;
         if offset.saturating_add(expected_len) > positions.len() {
-            validate_sampled_series_len("positions", positions.len().saturating_sub(offset), expected_len)?;
+            validate_sampled_series_len(
+                "positions",
+                positions.len().saturating_sub(offset),
+                expected_len,
+            )?;
         }
         Ok(Self {
             positions,
@@ -53,13 +58,18 @@ impl EphemerisProvider {
     }
 
     pub fn from_spec(spec: &SampledVectorProviderSpec) -> LeibnizResult<Self> {
-        Self::new_with_offset(spec.positions().clone(), spec.times().clone(), spec.offset())
+        Self::new_with_offset(
+            spec.positions().clone(),
+            spec.times().clone(),
+            spec.offset(),
+        )
     }
 
     #[inline]
     pub fn position_at(&self, t: f64) -> [f64; 3] {
         let values = &self.positions[self.offset..self.offset + self.n_samples * 3];
-        self.cache
-            .get_or_update(t, || interpolate_array::<3>(values, interpolation_segment(&self.times, t)))
+        self.cache.get_or_update(t, || {
+            interpolate_array::<3>(values, interpolation_segment(&self.times, t))
+        })
     }
 }

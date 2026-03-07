@@ -5,9 +5,9 @@ pub use crate::atmosphere::{AtmosphereConfig, ExponentialAtmosphereConfig, Nrlms
 use crate::dynamics::providers::ProviderKey;
 use crate::errors::LeibnizError;
 
+pub use super::drag::DragParameters as DragConfig;
 use super::ephemeris::EphemerisProvider;
 use super::rotation::RotationProvider;
-pub use super::drag::DragParameters as DragConfig;
 use super::srp::EclipseModel;
 
 pub const WEATHER_AP_STRIDE: usize = 7;
@@ -168,7 +168,9 @@ pub fn validate_weather_series(
 
 #[cfg(test)]
 mod tests {
-    use super::{PerturbationKind, WEATHER_AP_STRIDE, normalize_atmosphere_name, validate_weather_series};
+    use super::{
+        PerturbationKind, WEATHER_AP_STRIDE, normalize_atmosphere_name, validate_weather_series,
+    };
 
     #[test]
     fn supported_ids_cover_all_registry_kinds() {
@@ -183,8 +185,14 @@ mod tests {
 
     #[test]
     fn weather_series_validation_rejects_stride_mismatch() {
-        let err = validate_weather_series(&[0.0, 1.0], &[1.0, 1.0], &[1.0, 1.0], &[0.0; WEATHER_AP_STRIDE], 10)
-            .expect_err("ap stride mismatch should fail");
+        let err = validate_weather_series(
+            &[0.0, 1.0],
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            &[0.0; WEATHER_AP_STRIDE],
+            10,
+        )
+        .expect_err("ap stride mismatch should fail");
         assert!(err.to_string().contains("ap_series_flat length"));
     }
 }

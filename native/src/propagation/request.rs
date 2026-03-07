@@ -17,7 +17,9 @@ pub const MAX_NBODY_POSITION_SCALARS: usize = 12_000_000;
 
 pub fn validate_t_eval(t_eval: &[f64]) -> LeibnizResult<()> {
     if t_eval.len() < 2 {
-        return Err(LeibnizError::validation("t_eval must have at least two entries"));
+        return Err(LeibnizError::validation(
+            "t_eval must have at least two entries",
+        ));
     }
     if t_eval.len() > MAX_T_EVAL_POINTS {
         return Err(LeibnizError::validation(format!(
@@ -221,7 +223,10 @@ impl PropagationRequest {
                 MAX_NBODY_POSITION_SCALARS
             )));
         }
-        let total_scalars = mus.len().saturating_mul(sample_times.len()).saturating_mul(3);
+        let total_scalars = mus
+            .len()
+            .saturating_mul(sample_times.len())
+            .saturating_mul(3);
         if total_scalars > MAX_NBODY_POSITION_SCALARS {
             return Err(LeibnizError::validation(format!(
                 "n-body total ephemeris volume ({total_scalars} scalars) exceeds the supported limit of {}",
@@ -247,7 +252,9 @@ impl PropagationRequest {
             return Err(LeibnizError::validation("y0 must be non-empty"));
         }
         if self.y0.iter().any(|v| !v.is_finite()) {
-            return Err(LeibnizError::validation("y0 must contain only finite values"));
+            return Err(LeibnizError::validation(
+                "y0 must contain only finite values",
+            ));
         }
         if self.y0.len() != model_dim {
             return Err(LeibnizError::validation(format!(
@@ -274,7 +281,8 @@ impl PropagationRequest {
             event.validate_for_dim(model_dim)?;
         }
         self.providers.validate()?;
-        for key in crate::dynamics::perturbations::registry::required_providers(&self.perturbations) {
+        for key in crate::dynamics::perturbations::registry::required_providers(&self.perturbations)
+        {
             if !self.providers.contains(key) {
                 return Err(LeibnizError::validation(format!(
                     "perturbations require '{}' provider",
@@ -299,9 +307,11 @@ mod tests {
 
     use super::*;
     use crate::dynamics::ModelSpec;
-    use crate::integrators::{IntegratorConfig, IntegratorMethod};
-    use crate::dynamics::providers::{ProviderKey, SampledRotationProviderSpec, SampledVectorProviderSpec};
     use crate::dynamics::perturbations::PerturbationConfig;
+    use crate::dynamics::providers::{
+        ProviderKey, SampledRotationProviderSpec, SampledVectorProviderSpec,
+    };
+    use crate::integrators::{IntegratorConfig, IntegratorMethod};
 
     fn base_request() -> PropagationRequest {
         PropagationRequest {
@@ -373,8 +383,7 @@ mod tests {
             ProviderBundleSpec::default(),
             NativeEventConfig::from_parts(Some("plane_crossing"), 6, 0.0, EventOptions::default()),
             DiagnosticsOptions::default(),
-        )
-        {
+        ) {
             Ok(_) => panic!("out-of-range event component should fail"),
             Err(err) => err,
         };
@@ -428,8 +437,7 @@ mod tests {
             ProviderBundleSpec::default(),
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
             DiagnosticsOptions::default(),
-        )
-        {
+        ) {
             Ok(_) => panic!("dimension mismatch should fail"),
             Err(err) => err,
         };
@@ -440,7 +448,9 @@ mod tests {
     fn rejects_oversized_t_eval() {
         let mut request = base_request();
         request.t_eval = (0..=MAX_T_EVAL_POINTS).map(|i| i as f64).collect();
-        let err = request.validate().expect_err("oversized t_eval should fail");
+        let err = request
+            .validate()
+            .expect_err("oversized t_eval should fail");
         assert!(err.to_string().contains("supported limit"));
     }
 
@@ -481,14 +491,12 @@ mod tests {
             degree: 2,
             order: 2,
         }];
-        request.providers.insert_rotation(SampledRotationProviderSpec::new(
-            Arc::<[f64]>::from(vec![
-                1.0, 0.0, 0.0,
-                0.0, 1.0, 0.0,
-                0.0, 0.0, 1.0,
-            ]),
-            Arc::<[f64]>::from(vec![0.0]),
-        ));
+        request
+            .providers
+            .insert_rotation(SampledRotationProviderSpec::new(
+                Arc::<[f64]>::from(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                Arc::<[f64]>::from(vec![0.0]),
+            ));
         request
             .validate()
             .expect("egm2008 request with rotation provider should validate");

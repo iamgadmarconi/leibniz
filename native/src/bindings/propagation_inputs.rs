@@ -6,11 +6,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::bindings::common::extract_params;
-use crate::bindings::py_arrays::read_vec1_bounded;
 use crate::bindings::perturbation_inputs::parse_perturbations;
-use crate::bindings::provider_inputs::{
-    build_nbody_provider_bundle, build_provider_bundle,
-};
+use crate::bindings::provider_inputs::{build_nbody_provider_bundle, build_provider_bundle};
+use crate::bindings::py_arrays::read_vec1_bounded;
 use crate::dynamics;
 use crate::integrators::{IntegratorConfig, IntegratorMethod};
 use crate::jit;
@@ -195,12 +193,8 @@ pub(crate) fn parse_nbody_request<'py>(
         true,
         MAX_NBODY_POSITION_SCALARS,
     )?;
-    let sample_times_vec = read_vec1_bounded(
-        "sample_times",
-        sample_times,
-        true,
-        MAX_NBODY_SAMPLE_POINTS,
-    )?;
+    let sample_times_vec =
+        read_vec1_bounded("sample_times", sample_times, true, MAX_NBODY_SAMPLE_POINTS)?;
     if mus.len() != n_bodies {
         return Err(PyValueError::new_err(format!(
             "body_mus length ({}) != n_bodies ({n_bodies})",

@@ -522,8 +522,7 @@ mod tests {
         let t = [0.0, 1.0];
         let mut rhs = zero_rhs;
         let err = dispatch_integrator(
-            "rk45", 4, &mut rhs, &y0, &t, -1.0, 1e-9, 10.0, 1e-12, 100, None, 0, true, 1e-12,
-            1e-12,
+            "rk45", 4, &mut rhs, &y0, &t, -1.0, 1e-9, 10.0, 1e-12, 100, None, 0, true, 1e-12, 1e-12,
         )
         .expect_err("invalid tolerance should fail");
         assert!(err.to_string().contains("rtol must be finite and > 0"));

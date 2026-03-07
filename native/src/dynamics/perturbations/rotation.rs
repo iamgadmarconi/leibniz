@@ -5,11 +5,12 @@ use std::sync::Arc;
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.
 use crate::dynamics::cache::TimeSampleCache;
+use crate::dynamics::providers::SampledRotationProviderSpec;
 use crate::dynamics::sampled::{
-    interpolate_array, interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
+    interpolate_array, interpolation_segment, validate_sampled_series_len,
+    validate_strictly_increasing_times,
 };
 use crate::errors::LeibnizResult;
-use crate::dynamics::providers::SampledRotationProviderSpec;
 
 pub struct RotationProvider {
     kind: RotationProviderKind,
@@ -57,10 +58,7 @@ impl RotationProvider {
         }
         validate_sampled_series_len("rotation matrices", matrices.len(), n_samples * 9)?;
         Ok(Self {
-            kind: RotationProviderKind::Sampled {
-                matrices,
-                times,
-            },
+            kind: RotationProviderKind::Sampled { matrices, times },
             cache: TimeSampleCache::new(),
         })
     }
@@ -112,9 +110,9 @@ impl RotationProvider {
     fn sampled_rotation(&self, t: f64) -> RotationSnapshot {
         self.cache.get_or_update(t, || {
             let inertial_to_fixed = match &self.kind {
-                RotationProviderKind::Constant { .. } => unreachable!(
-                    "constant rotation providers bypass sampled cache"
-                ),
+                RotationProviderKind::Constant { .. } => {
+                    unreachable!("constant rotation providers bypass sampled cache")
+                }
                 RotationProviderKind::Sampled {
                     matrices, times, ..
                 } => {
