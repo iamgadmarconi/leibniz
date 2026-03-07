@@ -1,8 +1,13 @@
 use std::sync::Arc;
 
 use crate::atmosphere::AtmosphereModel;
+use crate::atmosphere::{AtmosphereConfig, AtmosphereService};
+use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
+use crate::errors::{LeibnizError, LeibnizResult};
 
+use super::config::{PerturbationConfig, PerturbationKind};
 use super::ephemeris::EphemerisProvider;
+use super::registry::PerturbationDescriptor;
 use super::rotation::RotationProvider;
 use super::{Perturbation, PerturbationStepContext};
 
@@ -30,6 +35,38 @@ pub struct DragWithAtmosphereModel {
 }
 
 const KG_PER_M3_TO_KG_PER_KM3: f64 = 1.0e9;
+
+pub(crate) const fn descriptor() -> PerturbationDescriptor {
+    PerturbationDescriptor {
+        kind: PerturbationKind::Drag,
+        id: "drag",
+        required_providers: &[],
+        build,
+    }
+}
+
+pub(crate) fn build(
+    config: PerturbationConfig,
+    providers: &ProviderRuntimeSet,
+) -> LeibnizResult<Box<dyn Perturbation>> {
+    let PerturbationConfig::Drag { drag, atmosphere } = config else {
+        unreachable!("drag descriptor received non-drag config")
+    };
+    build_drag(drag, atmosphere, providers)
+}
+
+fn build_drag(
+    drag: DragParameters,
+    atmosphere: AtmosphereConfig,
+    providers: &ProviderRuntimeSet,
+) -> LeibnizResult<Box<dyn Perturbation>> {
+    Ok(Box::new(DragWithAtmosphereModel::new(
+        drag,
+        providers.vector(ProviderKey::CentralBody),
+        providers.rotation(),
+        AtmosphereService::build(atmosphere).map_err(LeibnizError::provider_config)?,
+    )))
+}
 
 impl DragWithAtmosphereModel {
     pub fn new(

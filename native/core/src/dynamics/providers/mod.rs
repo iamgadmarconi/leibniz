@@ -1,6 +1,8 @@
 mod registry;
+mod rotation;
 mod runtime;
 mod spec;
+mod vector;
 
 pub use registry::{
     ProviderCapability, ProviderDescriptor, ProviderKey, supported_provider_descriptors,

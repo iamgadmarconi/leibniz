@@ -1,6 +1,11 @@
 use std::sync::Arc;
 
+use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
+use crate::errors::LeibnizResult;
+
+use super::config::{PerturbationConfig, PerturbationKind};
 use super::ephemeris::EphemerisProvider;
+use super::registry::PerturbationDescriptor;
 use super::rotation::RotationProvider;
 use super::{Perturbation, PerturbationStepContext};
 
@@ -26,6 +31,40 @@ impl ZonalFieldModel {
             j_coeffs,
         }
     }
+}
+
+pub(crate) const fn zonal_harmonics_descriptor() -> PerturbationDescriptor {
+    PerturbationDescriptor {
+        kind: PerturbationKind::ZonalHarmonics,
+        id: "zonal_harmonics",
+        required_providers: &[],
+        build: build_zonal_harmonics,
+    }
+}
+
+pub(crate) fn build_zonal_harmonics(
+    config: PerturbationConfig,
+    providers: &ProviderRuntimeSet,
+) -> LeibnizResult<Box<dyn Perturbation>> {
+    let PerturbationConfig::ZonalHarmonics {
+        body_mu,
+        body_radius,
+        j_coeffs,
+        pole_ra,
+        pole_dec,
+    } = config
+    else {
+        unreachable!("zonal harmonics descriptor received non-zonal config")
+    };
+
+    let field = Box::new(ZonalFieldModel::new(body_mu, body_radius, j_coeffs));
+    let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(pole_ra, pole_dec));
+    Ok(Box::new(GravityModelPerturbation::new(
+        field,
+        providers.vector(ProviderKey::CentralBody),
+        Some(pole_rotation),
+        "gravity.zonal",
+    )))
 }
 
 impl GravityFieldModel for ZonalFieldModel {

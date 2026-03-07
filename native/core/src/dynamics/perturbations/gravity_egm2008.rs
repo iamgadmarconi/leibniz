@@ -1,7 +1,13 @@
 use std::sync::Arc;
 
+use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
+use crate::errors::{LeibnizError, LeibnizResult};
+
+use super::config::{PerturbationConfig, PerturbationKind};
 use super::egm_coefficients::EgmCoefficients;
-use super::gravity::GravityFieldModel;
+use super::egm_service::EgmCoefficientService;
+use super::gravity::{GravityFieldModel, GravityModelPerturbation};
+use super::registry::PerturbationDescriptor;
 
 pub struct Egm2008FieldModel {
     mu: f64,
@@ -26,6 +32,52 @@ impl Egm2008FieldModel {
             coeffs,
         })
     }
+}
+
+pub(crate) const fn descriptor() -> PerturbationDescriptor {
+    PerturbationDescriptor {
+        kind: PerturbationKind::Egm2008,
+        id: "egm2008",
+        required_providers: &[ProviderKey::Rotation],
+        build,
+    }
+}
+
+pub(crate) fn build(
+    config: PerturbationConfig,
+    providers: &ProviderRuntimeSet,
+) -> LeibnizResult<Box<dyn super::Perturbation>> {
+    let PerturbationConfig::Egm2008 {
+        body_mu,
+        body_radius,
+        coeff_path,
+        degree,
+        order,
+    } = config
+    else {
+        unreachable!("egm2008 descriptor received non-egm2008 config")
+    };
+
+    if coeff_path.trim().is_empty() {
+        return Err(LeibnizError::ValueError(
+            "egm2008 perturbation requires non-empty 'coeff_path'".into(),
+        ));
+    }
+    let coeffs = EgmCoefficientService::load(&coeff_path, degree, order.min(degree))
+        .map_err(LeibnizError::provider_config)?;
+    let field = Egm2008FieldModel::new(body_mu, body_radius, coeffs)
+        .map_err(LeibnizError::provider_config)?;
+    let rot = providers.rotation().ok_or_else(|| {
+        LeibnizError::ValueError(
+            "egm2008 perturbation requires sampled body-fixed rotation matrices".into(),
+        )
+    })?;
+    Ok(Box::new(GravityModelPerturbation::new(
+        Box::new(field),
+        providers.vector(ProviderKey::CentralBody),
+        Some(rot),
+        "gravity.egm2008",
+    )))
 }
 
 impl GravityFieldModel for Egm2008FieldModel {
