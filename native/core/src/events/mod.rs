@@ -31,10 +31,14 @@ impl SurfaceEvent {
                 component, value, ..
             } => y[*component] - *value,
             SurfaceEvent::AffinePlane { normal, offset, .. } => {
-                debug_assert_eq!(
+                assert_eq!(
                     normal.len(),
                     y.len(),
                     "affine-plane normal must match state dimension"
+                );
+                assert!(
+                    normal.iter().all(|value| value.is_finite()),
+                    "affine-plane normal must contain only finite values"
                 );
                 normal.iter().zip(y.iter()).map(|(a, b)| a * b).sum::<f64>() - *offset
             }

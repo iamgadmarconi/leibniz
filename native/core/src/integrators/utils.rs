@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::interpolation::hermite_basis;
 
 pub const SAFETY: f64 = 0.9;
 pub const MIN_FACTOR: f64 = 0.2;
@@ -144,12 +145,7 @@ pub fn hermite_eval_dense(
     h: f64,
     out: &mut [f64],
 ) {
-    let x2 = x * x;
-    let x3 = x2 * x;
-    let h00 = 2.0 * x3 - 3.0 * x2 + 1.0;
-    let h10 = x3 - 2.0 * x2 + x;
-    let h01 = -2.0 * x3 + 3.0 * x2;
-    let h11 = x3 - x2;
+    let (h00, h10, h01, h11) = hermite_basis(x);
 
     for d in 0..out.len() {
         out[d] = h00 * y0[d] + h10 * (h * f0[d]) + h01 * y1[d] + h11 * (h * f1[d]);
