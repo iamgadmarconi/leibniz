@@ -31,18 +31,18 @@ impl FrameId {
     }
 
     pub fn parse(frame_type: &str) -> Option<Self> {
-        super::engines::lookup_frame_definition(frame_type).map(|definition| definition.id)
+        super::registry::lookup_frame_definition(frame_type).map(|definition| definition.id)
     }
 
     pub fn supported_ids() -> Vec<&'static str> {
-        super::engines::frame_definitions()
+        super::registry::frame_definitions()
             .into_iter()
             .map(|definition| definition.id.as_str())
             .collect()
     }
 
     pub fn accepted_params(self) -> &'static [&'static str] {
-        super::engines::frame_definition_by_id(self).accepted_params
+        super::registry::frame_definition_by_id(self).accepted_params
     }
 }
 
@@ -64,16 +64,7 @@ impl FrameSpec {
         reference_body: &str,
         frame_params: HashMap<String, FrameParamValue>,
     ) -> LeibnizResult<Self> {
-        let definition = super::engines::lookup_frame_definition(frame_type).ok_or_else(|| {
-            let supported = FrameId::supported_ids().join("|");
-            LeibnizError::ValueError(format!(
-                "unknown frame_type '{}', expected {}",
-                normalize_frame_type(frame_type),
-                supported
-            ))
-        })?;
-
-        (definition.parse)(reference_body, frame_params)
+        super::registry::parse_frame_spec(frame_type, reference_body, frame_params)
     }
 
     pub fn frame_id(&self) -> FrameId {
@@ -109,8 +100,8 @@ impl FrameSpec {
         }
     }
 
-    pub(crate) fn definition(&self) -> &'static super::engines::FrameDefinition {
-        super::engines::frame_definition_by_id(self.frame_id())
+    pub(crate) fn definition(&self) -> &'static super::registry::FrameDefinition {
+        super::registry::frame_definition_by_id(self.frame_id())
     }
 }
 
@@ -183,26 +174,13 @@ pub(crate) fn reject_unknown_params(
 }
 
 pub fn normalize_frame_type(frame_type: &str) -> String {
-    let ft = frame_type.trim().to_ascii_lowercase();
-    if ft == "body_rotating" {
-        FrameId::BodyOrbitalRotating.as_str().to_string()
-    } else {
-        ft
-    }
+    frame_type.trim().to_ascii_lowercase()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameId, FrameParamValue, FrameSpec, normalize_frame_type};
+    use super::{FrameId, FrameParamValue, FrameSpec};
     use std::collections::HashMap;
-
-    #[test]
-    fn normalizes_legacy_body_rotating_alias() {
-        assert_eq!(
-            normalize_frame_type("body_rotating"),
-            "body_orbital_rotating"
-        );
-    }
 
     #[test]
     fn rejects_unexpected_frame_params() {

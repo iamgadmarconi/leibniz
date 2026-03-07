@@ -8,14 +8,14 @@ pub const MAX_FRAME_TRAJECTORY_STATES: usize = 250_000;
 pub const MAX_GROUND_TRACK_TIMES: usize = 250_000;
 pub const MAX_GROUND_TRACK_CURVE_POINTS: usize = 721;
 
-pub struct FrameCommandInput {
+pub struct FrameRequest {
     body_ephemeris: FrameBundle,
     trajectory_states: Option<Vec<Vec<f64>>>,
     sample_times_et: Option<Vec<f64>>,
     trajectory_times_et: Option<Vec<f64>>,
 }
 
-impl FrameCommandInput {
+impl FrameRequest {
     pub fn new(
         body_ephemeris: FrameBundle,
         trajectory_states: Option<Vec<Vec<f64>>>,
@@ -69,22 +69,6 @@ impl FrameCommandInput {
         })
     }
 
-    pub fn body_ephemeris(&self) -> &FrameBundle {
-        &self.body_ephemeris
-    }
-
-    pub fn trajectory_states(&self) -> Option<&[Vec<f64>]> {
-        self.trajectory_states.as_deref()
-    }
-
-    pub fn sample_times_et(&self) -> Option<&[f64]> {
-        self.sample_times_et.as_deref()
-    }
-
-    pub fn trajectory_times_et(&self) -> Option<&[f64]> {
-        self.trajectory_times_et.as_deref()
-    }
-
     pub fn body_names(&self) -> Vec<String> {
         self.body_ephemeris.body_names()
     }
@@ -109,17 +93,23 @@ impl FrameCommandInput {
     }
 }
 
-pub struct GroundTrackCommand {
+pub struct GroundTrackRequest {
     pub body_ephemeris: FrameBundle,
     pub spec: FrameSpec,
     pub n_times: usize,
     pub n_curve_points: usize,
 }
 
-impl GroundTrackCommand {
+impl GroundTrackRequest {
     pub fn execute(self) -> LeibnizResult<Option<super::groundtrack::GroundTrackTerminator>> {
         validate_len_limit("ground-track n_times", self.n_times, MAX_GROUND_TRACK_TIMES)?;
         validate_curve_points(self.n_curve_points)?;
+        if !self.spec.definition().capabilities.ground_track {
+            return Err(LeibnizError::ValueError(format!(
+                "frame '{}' does not support ground-track computation",
+                self.spec.frame_type()
+            )));
+        }
         Ok(super::groundtrack::compute_ground_track_terminator(
             &self.body_ephemeris,
             &self.spec,
@@ -145,17 +135,37 @@ pub fn transform_positions_flat(
         )));
     }
 
-    let normalized = super::normalize_frame_type(frame_type);
-    match normalized.as_str() {
-        super::FRAME_SUN_INERTIAL => Ok(positions_flat.to_vec()),
-        super::FRAME_BODY_INERTIAL => Ok(body_inertial(positions_flat, ref_positions_flat, n_points)),
-        super::FRAME_BODY_ORBITAL_ROTATING => {
+    let definition = super::registry::lookup_frame_definition(frame_type).ok_or_else(|| {
+        let supported = super::FrameId::supported_ids().join("|");
+        LeibnizError::ValueError(format!(
+            "unknown frame_type '{}', expected {}",
+            super::normalize_frame_type(frame_type),
+            supported
+        ))
+    })?;
+    if !definition.capabilities.flat_transform {
+        let supported = super::registry::frame_definitions()
+            .into_iter()
+            .filter(|definition| definition.capabilities.flat_transform)
+            .map(|definition| definition.id.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        return Err(LeibnizError::ValueError(format!(
+            "frame_type '{}' does not support flat position transforms; expected {}",
+            definition.id.as_str(),
+            supported
+        )));
+    }
+
+    match definition.id {
+        super::FrameId::SunInertial => Ok(positions_flat.to_vec()),
+        super::FrameId::BodyInertial => Ok(body_inertial(positions_flat, ref_positions_flat, n_points)),
+        super::FrameId::BodyOrbitalRotating => {
             Ok(body_rotating(positions_flat, ref_positions_flat, n_points))
         }
-        _ => Err(LeibnizError::ValueError(format!(
-            "unknown frame_type '{}', expected sun_inertial|body_inertial|body_orbital_rotating",
-            normalized
-        ))),
+        super::FrameId::BodyFixedRotating | super::FrameId::Cr3bpRotating => unreachable!(
+            "capability gate should reject unsupported flat-transform frame"
+        ),
     }
 }
 
@@ -176,4 +186,42 @@ pub fn validate_curve_points(n_curve_points: usize) -> LeibnizResult<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{GroundTrackRequest, transform_positions_flat};
+    use crate::frames::{FrameBody, FrameBundle, FrameSpec};
+
+    #[test]
+    fn flat_transform_rejects_frames_without_flat_capability() {
+        let err = transform_positions_flat(
+            "body_fixed_rotating",
+            &[1.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            1,
+        )
+        .expect_err("body_fixed_rotating should require full frame context");
+        assert!(err.to_string().contains("does not support flat position transforms"));
+    }
+
+    #[test]
+    fn ground_track_request_rejects_frames_without_ground_track_capability() {
+        let request = GroundTrackRequest {
+            body_ephemeris: FrameBundle::new(vec![FrameBody {
+                name: "sun".to_string(),
+                positions: vec![[0.0, 0.0, 0.0]],
+            }])
+            .expect("bundle should be valid"),
+            spec: FrameSpec::parse("sun_inertial", "", HashMap::new()).expect("spec should parse"),
+            n_times: 1,
+            n_curve_points: 181,
+        };
+        let err = request
+            .execute()
+            .expect_err("sun_inertial should not expose ground-track computation");
+        assert!(err.to_string().contains("does not support ground-track"));
+    }
 }

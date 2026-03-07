@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::errors::LeibnizResult;
 
 use super::perturbations::ephemeris::EphemerisProvider;
-use super::perturbations::factory::PerturbationProviders;
+use super::perturbations::{PerturbationProvider, PerturbationProviders};
 use super::perturbations::rotation::RotationProvider;
 use super::sampled::SampledSeries;
 
@@ -21,6 +21,43 @@ pub struct ProviderDescriptor {
     pub id: &'static str,
     pub capability: ProviderCapability,
     pub component_stride: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderKey {
+    Sun,
+    CentralBody,
+    Rotation,
+}
+
+impl ProviderKey {
+    pub fn as_str(self) -> &'static str {
+        self.descriptor().id
+    }
+
+    pub fn descriptor(self) -> ProviderDescriptor {
+        match self {
+            Self::Sun => ProviderDescriptor {
+                id: "sun",
+                capability: ProviderCapability::VectorTrajectory,
+                component_stride: 3,
+            },
+            Self::CentralBody => ProviderDescriptor {
+                id: "central_body",
+                capability: ProviderCapability::VectorTrajectory,
+                component_stride: 3,
+            },
+            Self::Rotation => ProviderDescriptor {
+                id: "rotation",
+                capability: ProviderCapability::RotationMatrixSeries,
+                component_stride: 9,
+            },
+        }
+    }
+
+    pub fn supported() -> [Self; 3] {
+        [Self::Sun, Self::CentralBody, Self::Rotation]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -86,91 +123,102 @@ impl SampledRotationProviderSpec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VectorProviderRole {
-    Sun,
-    CentralBody,
-}
-
-impl VectorProviderRole {
-    pub fn as_str(self) -> &'static str {
-        self.descriptor().id
-    }
-
-    pub fn descriptor(self) -> ProviderDescriptor {
-        match self {
-            Self::Sun => ProviderDescriptor {
-                id: "sun",
-                capability: ProviderCapability::VectorTrajectory,
-                component_stride: 3,
-            },
-            Self::CentralBody => ProviderDescriptor {
-                id: "central_body",
-                capability: ProviderCapability::VectorTrajectory,
-                component_stride: 3,
-            },
-        }
-    }
-}
-
-pub const ROTATION_PROVIDER_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-    id: "rotation",
-    capability: ProviderCapability::RotationMatrixSeries,
-    component_stride: 9,
-};
-
 pub fn supported_provider_descriptors() -> [ProviderDescriptor; 3] {
     [
-        VectorProviderRole::Sun.descriptor(),
-        VectorProviderRole::CentralBody.descriptor(),
-        ROTATION_PROVIDER_DESCRIPTOR,
+        ProviderKey::Sun.descriptor(),
+        ProviderKey::CentralBody.descriptor(),
+        ProviderKey::Rotation.descriptor(),
     ]
+}
+
+#[derive(Debug, Clone)]
+pub enum ProviderSpec {
+    Vector(SampledVectorProviderSpec),
+    Rotation(SampledRotationProviderSpec),
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ProviderBundleSpec {
-    pub vectors: HashMap<VectorProviderRole, SampledVectorProviderSpec>,
-    pub rotation: Option<SampledRotationProviderSpec>,
+    specs: HashMap<ProviderKey, ProviderSpec>,
 }
 
 impl ProviderBundleSpec {
-    pub fn insert_vector(&mut self, role: VectorProviderRole, spec: SampledVectorProviderSpec) {
-        self.vectors.insert(role, spec);
+    pub fn insert(&mut self, key: ProviderKey, spec: ProviderSpec) {
+        self.specs.insert(key, spec);
     }
 
-    pub fn vector(&self, role: VectorProviderRole) -> Option<&SampledVectorProviderSpec> {
-        self.vectors.get(&role)
+    pub fn insert_vector(&mut self, key: ProviderKey, spec: SampledVectorProviderSpec) {
+        self.insert(key, ProviderSpec::Vector(spec));
+    }
+
+    pub fn insert_rotation(&mut self, spec: SampledRotationProviderSpec) {
+        self.insert(ProviderKey::Rotation, ProviderSpec::Rotation(spec));
+    }
+
+    pub fn vector(&self, key: ProviderKey) -> Option<&SampledVectorProviderSpec> {
+        match self.specs.get(&key) {
+            Some(ProviderSpec::Vector(spec)) => Some(spec),
+            _ => None,
+        }
+    }
+
+    pub fn rotation(&self) -> Option<&SampledRotationProviderSpec> {
+        match self.specs.get(&ProviderKey::Rotation) {
+            Some(ProviderSpec::Rotation(spec)) => Some(spec),
+            _ => None,
+        }
+    }
+
+    pub fn contains(&self, key: ProviderKey) -> bool {
+        self.specs.contains_key(&key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    pub fn vector_count(&self) -> usize {
+        self.specs
+            .values()
+            .filter(|spec| matches!(spec, ProviderSpec::Vector(_)))
+            .count()
+    }
+
+    pub fn has_rotation(&self) -> bool {
+        self.rotation().is_some()
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
-        for (role, spec) in &self.vectors {
-            spec.validate(role.as_str())?;
-        }
-        if let Some(rotation) = &self.rotation {
-            rotation.validate("rotation")?;
+        for (key, spec) in &self.specs {
+            match spec {
+                ProviderSpec::Vector(spec) => spec.validate(key.as_str())?,
+                ProviderSpec::Rotation(spec) => spec.validate(key.as_str())?,
+            }
         }
         Ok(())
     }
 
     pub fn materialize(&self) -> LeibnizResult<PerturbationProviders> {
-        Ok(PerturbationProviders {
-            sun: self
-                .vector(VectorProviderRole::Sun)
-                .map(EphemerisProvider::from_spec)
-                .transpose()?
-                .map(Arc::new),
-            central_body: self
-                .vector(VectorProviderRole::CentralBody)
-                .map(EphemerisProvider::from_spec)
-                .transpose()?
-                .map(Arc::new),
-            rotation: self
-                .rotation
-                .as_ref()
-                .map(RotationProvider::from_spec)
-                .transpose()?
-                .map(Arc::new),
-        })
+        let mut providers = PerturbationProviders::default();
+        if let Some(spec) = self.vector(ProviderKey::Sun) {
+            providers.insert(
+                ProviderKey::Sun,
+                PerturbationProvider::Vector(Arc::new(EphemerisProvider::from_spec(spec)?)),
+            );
+        }
+        if let Some(spec) = self.vector(ProviderKey::CentralBody) {
+            providers.insert(
+                ProviderKey::CentralBody,
+                PerturbationProvider::Vector(Arc::new(EphemerisProvider::from_spec(spec)?)),
+            );
+        }
+        if let Some(spec) = self.rotation() {
+            providers.insert(
+                ProviderKey::Rotation,
+                PerturbationProvider::Rotation(Arc::new(RotationProvider::from_spec(spec)?)),
+            );
+        }
+        Ok(providers)
     }
 }
 

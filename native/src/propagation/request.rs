@@ -1,4 +1,6 @@
-use crate::dynamics::perturbations::factory::PerturbationConfig;
+use std::sync::Arc;
+
+use crate::dynamics::perturbations::PerturbationConfig;
 use crate::dynamics::providers::ProviderBundleSpec;
 use crate::dynamics::{ModelFactory, ModelSpec, PropagationDynamics};
 use crate::errors::{LeibnizError, LeibnizResult};
@@ -9,6 +11,9 @@ use super::events::{EventLocator, EventOptions};
 
 pub const MAX_T_EVAL_POINTS: usize = 250_000;
 pub const MAX_INTEGRATOR_STEPS: usize = 1_000_000;
+pub const MAX_NBODY_SAMPLE_POINTS: usize = crate::dynamics::providers::MAX_PROVIDER_SAMPLE_POINTS;
+pub const MAX_NBODY_BODIES: usize = 256;
+pub const MAX_NBODY_POSITION_SCALARS: usize = 12_000_000;
 
 pub fn validate_t_eval(t_eval: &[f64]) -> LeibnizResult<()> {
     if t_eval.len() < 2 {
@@ -52,6 +57,30 @@ impl PropagationModel {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct NativeEventConfig {
+    pub event_type: Option<String>,
+    pub event_component: usize,
+    pub event_value: f64,
+    pub options: EventOptions,
+}
+
+impl NativeEventConfig {
+    pub fn from_parts(
+        event_type: Option<&str>,
+        event_component: usize,
+        event_value: f64,
+        options: EventOptions,
+    ) -> Self {
+        Self {
+            event_type: event_type.map(str::to_string),
+            event_component,
+            event_value,
+            options,
+        }
+    }
+}
+
 pub struct PropagationRequest {
     pub model: PropagationModel,
     pub y0: Vec<f64>,
@@ -64,36 +93,55 @@ pub struct PropagationRequest {
     pub diagnostics: DiagnosticsOptions,
 }
 
-pub struct PropagationRequestBuilder {
-    model: PropagationModel,
-    y0: Vec<f64>,
-    t_eval: Vec<f64>,
-    integrator: IntegratorConfig,
-    perturbations: Vec<PerturbationConfig>,
-    providers: ProviderBundleSpec,
-    event: Option<EventLocator>,
-    event_options: EventOptions,
-    diagnostics: DiagnosticsOptions,
-}
-
-impl PropagationRequestBuilder {
-    pub fn new(
+impl PropagationRequest {
+    fn from_parts_unvalidated(
         model: PropagationModel,
         y0: Vec<f64>,
         t_eval: Vec<f64>,
         integrator: IntegratorConfig,
-    ) -> Self {
-        Self {
+        perturbations: Vec<PerturbationConfig>,
+        providers: ProviderBundleSpec,
+        event: NativeEventConfig,
+        diagnostics: DiagnosticsOptions,
+    ) -> LeibnizResult<Self> {
+        let request = Self {
             model,
             y0,
             t_eval,
             integrator,
-            perturbations: Vec::new(),
-            providers: ProviderBundleSpec::default(),
-            event: None,
-            event_options: EventOptions::default(),
-            diagnostics: DiagnosticsOptions::default(),
-        }
+            perturbations,
+            providers,
+            event: EventLocator::from_native(
+                event.event_type.as_deref(),
+                event.event_component,
+                event.event_value,
+            )?,
+            event_options: event.options,
+            diagnostics,
+        };
+        Ok(request)
+    }
+
+    pub(crate) fn from_model_spec_unvalidated(
+        model: ModelSpec,
+        y0: Vec<f64>,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+        perturbations: Vec<PerturbationConfig>,
+        providers: ProviderBundleSpec,
+        event: NativeEventConfig,
+        diagnostics: DiagnosticsOptions,
+    ) -> LeibnizResult<Self> {
+        Self::from_parts_unvalidated(
+            PropagationModel::Spec(model),
+            y0,
+            t_eval,
+            integrator,
+            perturbations,
+            providers,
+            event,
+            diagnostics,
+        )
     }
 
     pub fn from_model_spec(
@@ -101,83 +149,111 @@ impl PropagationRequestBuilder {
         y0: Vec<f64>,
         t_eval: Vec<f64>,
         integrator: IntegratorConfig,
-    ) -> Self {
-        Self::new(PropagationModel::Spec(model), y0, t_eval, integrator)
+        perturbations: Vec<PerturbationConfig>,
+        providers: ProviderBundleSpec,
+        event: NativeEventConfig,
+        diagnostics: DiagnosticsOptions,
+    ) -> LeibnizResult<Self> {
+        let request = Self::from_model_spec_unvalidated(
+            model,
+            y0,
+            t_eval,
+            integrator,
+            perturbations,
+            providers,
+            event,
+            diagnostics,
+        )?;
+        request.validate()?;
+        Ok(request)
     }
 
-    pub fn from_custom_model(
+    pub(crate) fn from_custom_model_unvalidated(
         model: Box<dyn PropagationDynamics>,
         y0: Vec<f64>,
         t_eval: Vec<f64>,
         integrator: IntegratorConfig,
-    ) -> Self {
-        Self::new(PropagationModel::Custom(model), y0, t_eval, integrator)
-    }
-
-    pub fn with_perturbations(mut self, perturbations: Vec<PerturbationConfig>) -> Self {
-        self.perturbations = perturbations;
-        self
-    }
-
-    pub fn with_providers(mut self, providers: ProviderBundleSpec) -> Self {
-        self.providers = providers;
-        self
-    }
-
-    pub fn with_event(mut self, event: Option<EventLocator>, event_options: EventOptions) -> Self {
-        self.event = event;
-        self.event_options = event_options;
-        self
-    }
-
-    pub fn with_native_event_config(
-        self,
-        event_type: Option<&str>,
-        event_component: usize,
-        event_value: f64,
-        event_options: EventOptions,
+        event: NativeEventConfig,
     ) -> LeibnizResult<Self> {
-        Ok(self.with_event(
-            EventLocator::from_native(event_type, event_component, event_value)?,
-            event_options,
-        ))
+        Self::from_parts_unvalidated(
+            PropagationModel::Custom(model),
+            y0,
+            t_eval,
+            integrator,
+            Vec::new(),
+            ProviderBundleSpec::default(),
+            event,
+            DiagnosticsOptions::default(),
+        )
     }
 
-    pub fn with_diagnostics(mut self, diagnostics: DiagnosticsOptions) -> Self {
-        self.diagnostics = diagnostics;
-        self
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_nbody_inputs_unvalidated(
+        mus: Vec<f64>,
+        positions: Arc<[f64]>,
+        sample_times: Arc<[f64]>,
+        y0: Vec<f64>,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+        perturbations: Vec<PerturbationConfig>,
+        providers: ProviderBundleSpec,
+        event: NativeEventConfig,
+        diagnostics: DiagnosticsOptions,
+    ) -> LeibnizResult<Self> {
+        if mus.len() > MAX_NBODY_BODIES {
+            return Err(LeibnizError::validation(format!(
+                "n-body body count ({}) exceeds the supported limit of {}",
+                mus.len(),
+                MAX_NBODY_BODIES
+            )));
+        }
+        if sample_times.len() > MAX_NBODY_SAMPLE_POINTS {
+            return Err(LeibnizError::validation(format!(
+                "n-body sample_times length ({}) exceeds the supported limit of {}",
+                sample_times.len(),
+                MAX_NBODY_SAMPLE_POINTS
+            )));
+        }
+        if positions.len() > MAX_NBODY_POSITION_SCALARS {
+            return Err(LeibnizError::validation(format!(
+                "n-body positions length ({}) exceeds the supported limit of {}",
+                positions.len(),
+                MAX_NBODY_POSITION_SCALARS
+            )));
+        }
+        let total_scalars = mus.len().saturating_mul(sample_times.len()).saturating_mul(3);
+        if total_scalars > MAX_NBODY_POSITION_SCALARS {
+            return Err(LeibnizError::validation(format!(
+                "n-body total ephemeris volume ({total_scalars} scalars) exceeds the supported limit of {}",
+                MAX_NBODY_POSITION_SCALARS
+            )));
+        }
+        let model = ModelSpec::from_n_body_inputs(mus, positions, sample_times)?;
+        Self::from_model_spec_unvalidated(
+            model,
+            y0,
+            t_eval,
+            integrator,
+            perturbations,
+            providers,
+            event,
+            diagnostics,
+        )
     }
 
-    pub fn build(self) -> LeibnizResult<PropagationRequest> {
-        let request = PropagationRequest {
-            model: self.model,
-            y0: self.y0,
-            t_eval: self.t_eval,
-            integrator: self.integrator,
-            perturbations: self.perturbations,
-            providers: self.providers,
-            event: self.event,
-            event_options: self.event_options,
-            diagnostics: self.diagnostics,
-        };
-        request.validate()?;
-        Ok(request)
-    }
-}
-
-impl PropagationRequest {
     pub fn validate(&self) -> LeibnizResult<()> {
+        let model_dim = self.model.expected_dim();
         if self.y0.is_empty() {
             return Err(LeibnizError::validation("y0 must be non-empty"));
         }
         if self.y0.iter().any(|v| !v.is_finite()) {
             return Err(LeibnizError::validation("y0 must contain only finite values"));
         }
-        if self.y0.len() != self.model.expected_dim() {
+        if self.y0.len() != model_dim {
             return Err(LeibnizError::validation(format!(
                 "y0 length ({}) does not match model dimension ({})",
                 self.y0.len(),
-                self.model.expected_dim()
+                model_dim
             )));
         }
         validate_t_eval(&self.t_eval)?;
@@ -193,11 +269,19 @@ impl PropagationRequest {
         }
         self.event_options.validate()?;
         self.diagnostics.validate()?;
-        validate_history_budget(self.diagnostics, self.integrator.max_steps, self.model.expected_dim())?;
+        validate_history_budget(self.diagnostics, self.integrator.max_steps, model_dim)?;
         if let Some(event) = &self.event {
-            event.validate_for_dim(self.model.expected_dim())?;
+            event.validate_for_dim(model_dim)?;
         }
         self.providers.validate()?;
+        for key in crate::dynamics::perturbations::registry::required_providers(&self.perturbations) {
+            if !self.providers.contains(key) {
+                return Err(LeibnizError::validation(format!(
+                    "perturbations require '{}' provider",
+                    key.as_str()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -216,7 +300,8 @@ mod tests {
     use super::*;
     use crate::dynamics::ModelSpec;
     use crate::integrators::{IntegratorConfig, IntegratorMethod};
-    use crate::dynamics::providers::{SampledVectorProviderSpec, VectorProviderRole};
+    use crate::dynamics::providers::{ProviderKey, SampledRotationProviderSpec, SampledVectorProviderSpec};
+    use crate::dynamics::perturbations::PerturbationConfig;
 
     fn base_request() -> PropagationRequest {
         PropagationRequest {
@@ -271,7 +356,7 @@ mod tests {
 
     #[test]
     fn rejects_event_component_out_of_range() {
-        let err = match PropagationRequestBuilder::from_model_spec(
+        let err = match PropagationRequest::from_model_spec(
             ModelSpec::TwoBody { mu: 1.0 },
             vec![1.0; 6],
             vec![0.0, 1.0],
@@ -284,15 +369,11 @@ mod tests {
                 min_step: 1e-12,
                 max_steps: 100,
             },
+            Vec::new(),
+            ProviderBundleSpec::default(),
+            NativeEventConfig::from_parts(Some("plane_crossing"), 6, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
         )
-        .with_native_event_config(
-            Some("plane_crossing"),
-            6,
-            0.0,
-            EventOptions::default(),
-        )
-        .expect("event config should parse")
-        .build()
         {
             Ok(_) => panic!("out-of-range event component should fail"),
             Err(err) => err,
@@ -304,7 +385,7 @@ mod tests {
     fn rejects_misaligned_provider_bundle_lengths() {
         let mut request = base_request();
         request.providers.insert_vector(
-            VectorProviderRole::Sun,
+            ProviderKey::Sun,
             SampledVectorProviderSpec::new(
                 Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 1.0]),
                 Arc::<[f64]>::from(vec![0.0]),
@@ -323,14 +404,14 @@ mod tests {
             Arc::<[f64]>::from(vec![0.0]),
         );
         let mut bundle = ProviderBundleSpec::default();
-        bundle.insert_vector(VectorProviderRole::Sun, spec.clone());
-        assert!(bundle.vector(VectorProviderRole::Sun).is_some());
-        assert!(bundle.vector(VectorProviderRole::CentralBody).is_none());
+        bundle.insert_vector(ProviderKey::Sun, spec.clone());
+        assert!(bundle.vector(ProviderKey::Sun).is_some());
+        assert!(bundle.vector(ProviderKey::CentralBody).is_none());
     }
 
     #[test]
     fn builder_rejects_state_dimension_mismatch() {
-        let err = match PropagationRequestBuilder::from_model_spec(
+        let err = match PropagationRequest::from_model_spec(
             ModelSpec::TwoBody { mu: 1.0 },
             vec![1.0; 5],
             vec![0.0, 1.0],
@@ -343,8 +424,11 @@ mod tests {
                 min_step: 1e-12,
                 max_steps: 100,
             },
+            Vec::new(),
+            ProviderBundleSpec::default(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
         )
-        .build()
         {
             Ok(_) => panic!("dimension mismatch should fail"),
             Err(err) => err,
@@ -368,5 +452,45 @@ mod tests {
             .validate()
             .expect_err("oversized max_steps should fail");
         assert!(err.to_string().contains("max_steps must be"));
+    }
+
+    #[test]
+    fn rejects_missing_required_sun_provider() {
+        let mut request = base_request();
+        request.perturbations = vec![PerturbationConfig::Srp {
+            cr: 1.2,
+            area_m2: 1.0,
+            mass_kg: 1.0,
+            occulting_body_radius_km: 6378.0,
+            sun_radius_km: 695700.0,
+            eclipse_model: crate::dynamics::perturbations::srp::EclipseModel::Conical,
+        }];
+        let err = request
+            .validate()
+            .expect_err("srp without sun provider should fail");
+        assert!(err.to_string().contains("require 'sun' provider"));
+    }
+
+    #[test]
+    fn accepts_required_rotation_provider_for_egm2008() {
+        let mut request = base_request();
+        request.perturbations = vec![PerturbationConfig::Egm2008 {
+            body_mu: 398600.0,
+            body_radius: 6378.0,
+            coeff_path: "earth.egm".into(),
+            degree: 2,
+            order: 2,
+        }];
+        request.providers.insert_rotation(SampledRotationProviderSpec::new(
+            Arc::<[f64]>::from(vec![
+                1.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
+                0.0, 0.0, 1.0,
+            ]),
+            Arc::<[f64]>::from(vec![0.0]),
+        ));
+        request
+            .validate()
+            .expect("egm2008 request with rotation provider should validate");
     }
 }

@@ -48,7 +48,7 @@ class DragConfig(BaseModel):
     cd: float = 2.2
     area_m2: float = 10.0
     mass_kg: float = 1000.0
-    atmosphere: Literal["exponential", "nrlmsis2.1"] = "exponential"
+    atmosphere: Literal["exponential", "nrlmsis21"] = "exponential"
     f107: float | None = None
     f107a: float | None = None
     ap: float | None = None
@@ -151,10 +151,6 @@ class ReframeRequest(BaseModel):
         "body_orbital_rotating",
         "body_fixed_rotating",
         "cr3bp_rotating",
-        "body_rotating",  # backward-compatible alias -> body_orbital_rotating
-        "cr3bp_center",
-        "cr3bp_modal",
-        "cr3bp_center_modal",
     ] = "sun_inertial"
     reference_body: str = "sun"
     frame_params: dict[str, Any] = Field(default_factory=dict)

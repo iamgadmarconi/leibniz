@@ -1,6 +1,7 @@
-pub mod commands;
+pub mod application;
 pub mod groundtrack;
 mod math;
+mod registry;
 pub mod service;
 pub mod spec;
 mod types;

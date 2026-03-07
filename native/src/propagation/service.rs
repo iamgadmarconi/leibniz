@@ -1,10 +1,8 @@
-use std::time::Instant;
-
 use crate::dynamics::PropagationDynamics;
-use crate::dynamics::perturbations::factory::{self, PerturbationProviders};
-use crate::dynamics::perturbations::{AccelDiagnostics, compose_dynamics};
+use crate::dynamics::perturbations::{AccelDiagnostics, PerturbationConfig, PerturbationProviders, build, compose_dynamics};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
+use crate::observability::TimedSpan;
 use tracing::{debug, info_span};
 
 use super::diagnostics::collect_requested_accel_diagnostics;
@@ -19,30 +17,30 @@ pub struct PropagationService;
 
 impl PropagationService {
     pub fn run(request: PropagationRequest) -> LeibnizResult<PropagationResponse> {
-        let started = Instant::now();
         let model_dim = request.model.expected_dim();
-        let span = info_span!(
+        let scope = TimedSpan::enter(info_span!(
             "propagation.run",
             model_dim,
             t_eval_len = request.t_eval.len(),
             perturbation_count = request.perturbations.len(),
-            vector_provider_count = request.providers.vectors.len(),
-            has_rotation_provider = request.providers.rotation.is_some(),
+            vector_provider_count = request.providers.vector_count(),
+            has_rotation_provider = request.providers.has_rotation(),
             accel_diagnostics = request.diagnostics.return_accel_diagnostics,
-        );
-        let _guard = span.enter();
+        ));
         let mut prepared = Self::prepare(request)?;
         let result = Self::run_integration(&mut prepared)?;
         let accel_diagnostics =
             collect_requested_accel_diagnostics(prepared.diagnostics, &result, prepared.model.as_ref());
 
-        debug!(
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            accepted_steps = result.accepted_steps,
-            rejected_steps = result.rejected_steps,
-            event_hit = result.event_hit,
-            "propagation completed"
-        );
+        scope.finish(|elapsed_ms| {
+            debug!(
+                elapsed_ms,
+                accepted_steps = result.accepted_steps,
+                rejected_steps = result.rejected_steps,
+                event_hit = result.event_hit,
+                "propagation completed"
+            );
+        });
 
         Ok(PropagationResponse {
             result,
@@ -73,7 +71,7 @@ impl PropagationService {
     fn compose_model(
         base: Box<dyn PropagationDynamics>,
         providers: PerturbationProviders,
-        perturbations: &[factory::PerturbationConfig],
+        perturbations: &[PerturbationConfig],
     ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
         if perturbations.is_empty() {
             return Ok(base);
@@ -82,7 +80,7 @@ impl PropagationService {
         let perturbations = perturbations
             .iter()
             .cloned()
-            .map(|config| factory::build(config, &providers))
+            .map(|config| build(config, &providers))
             .collect::<LeibnizResult<Vec<_>>>()?;
         compose_dynamics(base, perturbations)
     }

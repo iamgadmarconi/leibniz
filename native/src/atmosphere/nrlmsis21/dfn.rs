@@ -1,12 +1,12 @@
-use crate::atmosphere::nrlmsis2_1::constants::{
+use crate::atmosphere::nrlmsis21::constants::{
     C1NO, C1NO_ADJ, C1O1, C1O1_ADJ, CMAG, CUT, G0_DIV_KB, H_OA, MAXNBF, MBAR, MBF, NDNO, NDO1, NL,
     NMAG, NODES_NO, NODES_O1, NODES_TN, NSPEC, NSPLNO, NSPLO1, NUT, SPECMASS, TANH1, ZETA_A,
     ZETA_B, ZETA_F, ZETA_REF_NO, ZETA_REF_O1, ZETA_REF_OA, lnvmr,
 };
-use crate::atmosphere::nrlmsis2_1::gfn::{geomag, sfluxmod, utdep};
-use crate::atmosphere::nrlmsis2_1::state::MsisState;
-use crate::atmosphere::nrlmsis2_1::tfn::TnProfile;
-use crate::atmosphere::nrlmsis2_1::utils::{bspline, dilog, s_get};
+use crate::atmosphere::nrlmsis21::gfn::{geomag, sfluxmod, utdep};
+use crate::atmosphere::nrlmsis21::state::MsisState;
+use crate::atmosphere::nrlmsis21::tfn::TnProfile;
+use crate::atmosphere::nrlmsis21::utils::{bspline, dilog, s_get};
 
 #[derive(Clone)]
 pub struct DnProfile {
@@ -76,7 +76,7 @@ fn gf_window<const N: usize>(gf: &[f64; MAXNBF], start: usize) -> [f64; N] {
 }
 
 fn subset_col_window<const N: usize>(
-    subset: &crate::atmosphere::nrlmsis2_1::params::BasisSubset,
+    subset: &crate::atmosphere::nrlmsis21::params::BasisSubset,
     level: usize,
     start: usize,
 ) -> [f64; N] {
@@ -350,7 +350,7 @@ pub fn dfnparm(
             let (si, iz) = bspline(
                 dpro.zeta_mi[i],
                 &NODES_TN,
-                crate::atmosphere::nrlmsis2_1::constants::ND + 2,
+                crate::atmosphere::nrlmsis21::constants::ND + 2,
                 6,
                 &state.eta_tn,
             );
@@ -455,7 +455,7 @@ pub fn dfnx(
     dpro: &DnProfile,
 ) -> Result<f64, String> {
     if z < dpro.zmin {
-        return Ok(crate::atmosphere::nrlmsis2_1::constants::RP_MISSING_DENSITY);
+        return Ok(crate::atmosphere::nrlmsis21::constants::RP_MISSING_DENSITY);
     }
 
     if dpro.ispec == 9 {
@@ -465,7 +465,7 @@ pub fn dfnx(
     }
 
     if dpro.ispec == 10 && dpro.lndref == 0.0 {
-        return Ok(crate::atmosphere::nrlmsis2_1::constants::RP_MISSING_DENSITY);
+        return Ok(crate::atmosphere::nrlmsis21::constants::RP_MISSING_DENSITY);
     }
 
     let ccor = match dpro.ispec {

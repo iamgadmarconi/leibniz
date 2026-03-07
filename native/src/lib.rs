@@ -9,6 +9,7 @@ pub mod hamiltonian;
 mod integrators;
 mod jit;
 pub mod linalg;
+mod observability;
 mod polynomial;
 mod propagation;
 pub mod rootfinding;

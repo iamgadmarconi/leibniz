@@ -3,15 +3,22 @@ pub mod config;
 pub mod drag;
 pub mod egm_loader;
 pub mod ephemeris;
-pub mod factory;
 pub mod gravity;
 pub mod gravity_egm2008;
+pub mod registry;
 pub mod rotation;
 pub mod srp;
 
 use std::collections::{HashMap, HashSet};
 
 use crate::errors::{LeibnizError, LeibnizResult};
+
+pub use builder::build;
+pub use config::{
+    AtmosphereConfig, DragConfig, ExponentialAtmosphereConfig, Nrlmsis21Config, PerturbationConfig,
+    PerturbationKind, PerturbationProvider, PerturbationProviders, normalize_atmosphere_name,
+    validate_weather_series,
+};
 
 use super::{
     AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, PerturbationTransform,

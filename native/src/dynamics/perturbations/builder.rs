@@ -1,57 +1,28 @@
 use std::sync::Arc;
 
 use crate::atmosphere::build_atmosphere;
+use crate::dynamics::providers::ProviderKey;
 use crate::errors::{LeibnizError, LeibnizResult};
 
 use super::Perturbation;
-use super::config::{PerturbationConfig, PerturbationKind, PerturbationProviders};
+use super::config::{PerturbationConfig, PerturbationProviders};
 use super::drag::DragWithAtmosphereModel;
 use super::egm_loader::load_egm_coefficients;
 use super::gravity::{GravityModelPerturbation, ZonalFieldModel};
 use super::gravity_egm2008::Egm2008FieldModel;
+use super::registry;
 use super::rotation::RotationProvider;
 use super::srp::SolarRadiationPressure;
-
-type BuildFn = fn(PerturbationConfig, &PerturbationProviders) -> LeibnizResult<Box<dyn Perturbation>>;
-
-struct PerturbationBuilderDescriptor {
-    kind: PerturbationKind,
-    build: BuildFn,
-}
-
-const PERTURBATION_BUILDERS: [PerturbationBuilderDescriptor; 4] = [
-    PerturbationBuilderDescriptor {
-        kind: PerturbationKind::ZonalHarmonics,
-        build: build_zonal_harmonics,
-    },
-    PerturbationBuilderDescriptor {
-        kind: PerturbationKind::Egm2008,
-        build: build_egm2008,
-    },
-    PerturbationBuilderDescriptor {
-        kind: PerturbationKind::Drag,
-        build: build_drag,
-    },
-    PerturbationBuilderDescriptor {
-        kind: PerturbationKind::Srp,
-        build: build_srp,
-    },
-];
 
 /// Build a concrete perturbation from a config and shared providers.
 pub fn build(
     config: PerturbationConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
-    let kind = config.kind();
-    let descriptor = PERTURBATION_BUILDERS
-        .iter()
-        .find(|descriptor| descriptor.kind == kind)
-        .expect("perturbation builder must exist for every config kind");
-    (descriptor.build)(config, providers)
+    registry::build(config, providers)
 }
 
-fn build_zonal_harmonics(
+pub(crate) fn build_zonal_harmonics(
     config: PerturbationConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
@@ -70,13 +41,13 @@ fn build_zonal_harmonics(
     let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(pole_ra, pole_dec));
     Ok(Box::new(GravityModelPerturbation::new(
         field,
-        providers.central_body.clone(),
+        providers.vector(ProviderKey::CentralBody),
         Some(pole_rotation),
         "gravity.zonal",
     )))
 }
 
-fn build_egm2008(
+pub(crate) fn build_egm2008(
     config: PerturbationConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
@@ -100,20 +71,20 @@ fn build_egm2008(
         .map_err(LeibnizError::provider_config)?;
     let field =
         Egm2008FieldModel::new(body_mu, body_radius, coeffs).map_err(LeibnizError::provider_config)?;
-    let rot = providers.rotation.clone().ok_or_else(|| {
+    let rot = providers.rotation().ok_or_else(|| {
         LeibnizError::ValueError(
             "egm2008 perturbation requires sampled body-fixed rotation matrices".into(),
         )
     })?;
     Ok(Box::new(GravityModelPerturbation::new(
         Box::new(field),
-        providers.central_body.clone(),
+        providers.vector(ProviderKey::CentralBody),
         Some(rot),
         "gravity.egm2008",
     )))
 }
 
-fn build_drag(
+pub(crate) fn build_drag(
     config: PerturbationConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
@@ -123,13 +94,13 @@ fn build_drag(
 
     Ok(Box::new(DragWithAtmosphereModel::new(
         drag,
-        providers.central_body.clone(),
-        providers.rotation.clone(),
+        providers.vector(ProviderKey::CentralBody),
+        providers.rotation(),
         build_atmosphere(atmosphere).map_err(LeibnizError::provider_config)?,
     )))
 }
 
-fn build_srp(
+pub(crate) fn build_srp(
     config: PerturbationConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
@@ -145,7 +116,7 @@ fn build_srp(
         unreachable!("srp builder received mismatched config")
     };
 
-    let sp = providers.sun.clone().ok_or_else(|| {
+    let sp = providers.vector(ProviderKey::Sun).ok_or_else(|| {
         LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())
     })?;
     Ok(Box::new(SolarRadiationPressure::new(
@@ -156,14 +127,17 @@ fn build_srp(
         eclipse_model,
         sun_radius_km,
         occulting_body_radius_km,
-        providers.central_body.clone(),
+        providers.vector(ProviderKey::CentralBody),
     )))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::config::{PerturbationConfig, PerturbationProviders};
+    use std::sync::Arc;
+
+    use super::super::config::{PerturbationConfig, PerturbationProvider, PerturbationProviders};
     use super::build;
+    use crate::dynamics::providers::ProviderKey;
 
     #[test]
     fn srp_requires_sun_provider() {
@@ -176,19 +150,26 @@ mod tests {
                 sun_radius_km: 695700.0,
                 eclipse_model: crate::dynamics::perturbations::srp::EclipseModel::Conical,
             },
-            &PerturbationProviders {
-                sun: None,
-                central_body: None,
-                rotation: None,
-            },
+            &PerturbationProviders::default(),
         )
         .err()
         .expect("missing sun provider should fail");
-        assert!(err.to_string().contains("SRP requires sun ephemeris"));
+        assert!(err.to_string().contains("requires 'sun' provider"));
     }
 
     #[test]
     fn egm2008_requires_non_empty_coeff_path() {
+        let mut providers = PerturbationProviders::default();
+        providers.insert(
+            ProviderKey::Rotation,
+            PerturbationProvider::Rotation(Arc::new(
+                super::super::rotation::RotationProvider::new_constant([
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                ]),
+            )),
+        );
         let err = build(
             PerturbationConfig::Egm2008 {
                 body_mu: 398600.0,
@@ -197,11 +178,7 @@ mod tests {
                 degree: 2,
                 order: 2,
             },
-            &PerturbationProviders {
-                sun: None,
-                central_body: None,
-                rotation: None,
-            },
+            &providers,
         )
         .err()
         .expect("empty coeff path should fail");
@@ -218,13 +195,28 @@ mod tests {
                 pole_ra: 0.0,
                 pole_dec: 90.0,
             },
-            &PerturbationProviders {
-                sun: None,
-                central_body: None,
-                rotation: None,
-            },
+            &PerturbationProviders::default(),
         )
         .expect("zonal harmonics should build");
         assert_eq!(perturbation.term_id(), "gravity.zonal");
+    }
+
+    #[test]
+    fn providers_are_looked_up_by_key() {
+        let mut providers = PerturbationProviders::default();
+        providers.insert(
+            ProviderKey::Sun,
+            PerturbationProvider::Vector(
+                Arc::new(
+                    super::super::ephemeris::EphemerisProvider::new(
+                        Arc::<[f64]>::from(vec![1.0, 0.0, 0.0]),
+                        Arc::<[f64]>::from(vec![0.0]),
+                    )
+                    .expect("provider should build"),
+                ),
+            ),
+        );
+        assert!(providers.vector(ProviderKey::Sun).is_some());
+        assert!(providers.vector(ProviderKey::CentralBody).is_none());
     }
 }

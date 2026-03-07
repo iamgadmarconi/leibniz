@@ -1,10 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Pre-sampled body positions with linear interpolation.
 ///
 /// Stores a flat `[x, y, z, x, y, z, ...]` array and a matching time grid.
 /// Provides O(log n) lookup via binary search + lerp, identical to the
 /// scheme used in `n_body.rs`.
+use crate::dynamics::cache::TimeSampleCache;
 use crate::dynamics::sampled::{
     interpolate_array, interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
 };
@@ -16,13 +17,7 @@ pub struct EphemerisProvider {
     times: Arc<[f64]>,
     n_samples: usize,
     offset: usize,
-    cache: Mutex<Option<CachedPosition>>,
-}
-
-#[derive(Clone, Copy)]
-struct CachedPosition {
-    t: f64,
-    value: [f64; 3],
+    cache: TimeSampleCache<[f64; 3]>,
 }
 
 impl EphemerisProvider {
@@ -53,7 +48,7 @@ impl EphemerisProvider {
             times,
             n_samples,
             offset,
-            cache: Mutex::new(None),
+            cache: TimeSampleCache::new(),
         })
     }
 
@@ -63,18 +58,8 @@ impl EphemerisProvider {
 
     #[inline]
     pub fn position_at(&self, t: f64) -> [f64; 3] {
-        if let Ok(cache) = self.cache.lock() {
-            if let Some(cached) = *cache {
-                if cached.t == t {
-                    return cached.value;
-                }
-            }
-        }
         let values = &self.positions[self.offset..self.offset + self.n_samples * 3];
-        let value = interpolate_array::<3>(values, interpolation_segment(&self.times, t));
-        if let Ok(mut cache) = self.cache.lock() {
-            *cache = Some(CachedPosition { t, value });
-        }
-        value
+        self.cache
+            .get_or_update(t, || interpolate_array::<3>(values, interpolation_segment(&self.times, t)))
     }
 }

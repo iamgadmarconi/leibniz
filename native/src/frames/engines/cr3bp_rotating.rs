@@ -1,45 +1,15 @@
-use std::collections::HashMap;
-
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameId, FrameParamValue, FrameSpec, finite_difference_rates,
+    FrameBundle, FrameContext, FrameSpec, finite_difference_rates,
     interp_scalars, resolve_body_positions, unwrap_angles,
 };
-use crate::frames::spec::{reject_unknown_params, required_string_param};
 use crate::spice::SpiceBackend;
 
 use super::{
-    FrameDefinition, FrameEngine, FrameTransformResult, clone_trajectory_states, frame_body,
-    validate_body_length,
+    FrameEngine, FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length,
 };
 
 pub(crate) struct Cr3bpRotatingEngine;
-
-pub(crate) const DEFINITION: FrameDefinition = FrameDefinition {
-    id: FrameId::Cr3bpRotating,
-    accepted_params: &["primary_body", "secondary_body"],
-    parse: parse_spec,
-    engine: &Cr3bpRotatingEngine,
-};
-
-fn parse_spec(
-    _reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    let primary_body = required_string_param(FrameId::Cr3bpRotating, &frame_params, "primary_body")?;
-    let secondary_body =
-        required_string_param(FrameId::Cr3bpRotating, &frame_params, "secondary_body")?;
-    reject_unknown_params(FrameId::Cr3bpRotating, &frame_params)?;
-    if primary_body == secondary_body {
-        return Err(LeibnizError::ValueError(
-            "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
-        ));
-    }
-    Ok(FrameSpec::Cr3bpRotating {
-        primary_body,
-        secondary_body,
-    })
-}
 
 impl FrameEngine for Cr3bpRotatingEngine {
     fn transform(

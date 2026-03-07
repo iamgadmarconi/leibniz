@@ -1,4 +1,4 @@
-use crate::atmosphere::nrlmsis2_1::constants::{DEG2RAD, PI};
+use crate::atmosphere::nrlmsis21::constants::{DEG2RAD, PI};
 
 pub type SplineTable = [[f64; 5]; 6];
 

@@ -1,9 +1,9 @@
-use crate::atmosphere::nrlmsis2_1::constants::{
+use crate::atmosphere::nrlmsis21::constants::{
     AMAXN, AMAXS, CMAG, CSFX, CSFXMOD, CSPW, CUT, DEG2RAD, DOY2RAD, LST2RAD, MAXN, MAXNBF, MBF,
     NMAG, NSFX, NSFXMOD, NUT, PMAXM, PMAXN, PMAXS, TMAXL, TMAXN, TMAXS,
 };
-use crate::atmosphere::nrlmsis2_1::params::BasisSubset;
-use crate::atmosphere::nrlmsis2_1::state::MsisState;
+use crate::atmosphere::nrlmsis21::params::BasisSubset;
+use crate::atmosphere::nrlmsis21::state::MsisState;
 
 #[derive(Clone)]
 pub struct GfnCache {
@@ -118,13 +118,13 @@ pub fn globe(
     }
 
     bf.fill(0.0);
-    let mut c = crate::atmosphere::nrlmsis2_1::constants::CTIMEIND;
+    let mut c = crate::atmosphere::nrlmsis21::constants::CTIMEIND;
     for n in 0..=AMAXN {
         bf[c] = cache.plg[n][0];
         c += 1;
     }
 
-    if c != crate::atmosphere::nrlmsis2_1::constants::CINTANN {
+    if c != crate::atmosphere::nrlmsis21::constants::CINTANN {
         panic!("problem with basis definitions");
     }
     for s in 1..=AMAXS {
@@ -138,7 +138,7 @@ pub fn globe(
         }
     }
 
-    if c != crate::atmosphere::nrlmsis2_1::constants::CTIDE {
+    if c != crate::atmosphere::nrlmsis21::constants::CTIDE {
         panic!("problem with basis definitions");
     }
     for l in 1..=TMAXL {
@@ -164,7 +164,7 @@ pub fn globe(
         }
     }
 
-    if c != crate::atmosphere::nrlmsis2_1::constants::CSPW {
+    if c != crate::atmosphere::nrlmsis21::constants::CSPW {
         panic!("problem with basis definitions");
     }
     for m in 1..=PMAXM {
@@ -190,7 +190,7 @@ pub fn globe(
         }
     }
 
-    if c != crate::atmosphere::nrlmsis2_1::constants::CSFX {
+    if c != crate::atmosphere::nrlmsis21::constants::CSFX {
         panic!("problem with basis definitions");
     }
     let dfa = sfluxavg - cache.sfluxavg_ref;
@@ -202,7 +202,7 @@ pub fn globe(
     bf[c + 4] = df * dfa;
     c += NSFX;
 
-    if c != crate::atmosphere::nrlmsis2_1::constants::CEXTRA {
+    if c != crate::atmosphere::nrlmsis21::constants::CEXTRA {
         panic!("problem with basis definitions");
     }
     let sza = solzen(doy, lst, lat, lon);
@@ -227,8 +227,8 @@ pub fn globe(
     bf[c + 13] = df * cache.plg[2][0];
     bf[c + 14] = df * cache.plg[4][0];
 
-    c = crate::atmosphere::nrlmsis2_1::constants::CNONLIN;
-    if c != crate::atmosphere::nrlmsis2_1::constants::CSFXMOD {
+    c = crate::atmosphere::nrlmsis21::constants::CNONLIN;
+    if c != crate::atmosphere::nrlmsis21::constants::CSFXMOD {
         panic!("problem with basis definitions");
     }
     bf[c] = dfa;

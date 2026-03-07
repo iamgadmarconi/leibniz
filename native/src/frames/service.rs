@@ -1,6 +1,7 @@
 use crate::errors::LeibnizResult;
+use crate::observability::TimedSpan;
 use crate::spice::SpiceBackend;
-use tracing::info_span;
+use tracing::{debug, info_span};
 
 use super::groundtrack;
 use super::{FrameBundle, FrameContext, FrameResult, FrameSpec};
@@ -11,18 +12,26 @@ pub fn execute_frame(
     ctx: &FrameContext<'_>,
     n_curve_points: usize,
 ) -> LeibnizResult<FrameResult> {
-    let span = info_span!(
+    let scope = TimedSpan::enter(info_span!(
         "frames.execute",
         frame_type = spec.frame_type(),
         body_count = ctx.body_ephemeris.len(),
         has_trajectory = ctx.trajectory_states.is_some(),
         has_sample_times = ctx.sample_times_et.is_some(),
-    );
-    let _guard = span.enter();
+    ));
     let (body_ephemeris, trajectory_states) = transform_frame_data(spice, spec, ctx)?;
     let ground_track_terminator = trajectory_states
         .as_ref()
         .and_then(|states| compute_ground_track(&body_ephemeris, spec, states.len(), n_curve_points));
+    scope.finish(|elapsed_ms| {
+        debug!(
+            elapsed_ms,
+            output_body_count = body_ephemeris.len(),
+            output_trajectory_states = trajectory_states.as_ref().map_or(0, Vec::len),
+            has_ground_track = ground_track_terminator.is_some(),
+            "frame execution completed"
+        );
+    });
 
     Ok(FrameResult {
         body_ephemeris,
@@ -36,7 +45,7 @@ pub fn transform_frame_data(
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)> {
-    spec.definition().engine.transform(spice, spec, ctx)
+    super::engines::engine_for_frame_id(spec.frame_id()).transform(spice, spec, ctx)
 }
 
 pub fn compute_ground_track(

@@ -1,38 +1,16 @@
-use std::collections::HashMap;
-
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameId, FrameParamValue, FrameSpec, finite_difference_velocity,
+    FrameBundle, FrameContext, FrameSpec, finite_difference_velocity,
     interp_vectors, mul_mat3_vec3, mul_mat6_vec6,
     resolve_trajectory_times_et,
 };
-use crate::frames::spec::{expect_no_frame_params, normalize_body_name};
 use crate::spice::SpiceBackend;
-use tracing::debug;
 
 use super::{
-    FrameDefinition, FrameEngine, FrameTransformResult, frame_body, require_reference_positions,
-    validate_body_length,
+    FrameEngine, FrameTransformResult, frame_body, require_reference_positions, validate_body_length,
 };
 
 pub(crate) struct BodyFixedRotatingEngine;
-
-pub(crate) const DEFINITION: FrameDefinition = FrameDefinition {
-    id: FrameId::BodyFixedRotating,
-    accepted_params: &[],
-    parse: parse_spec,
-    engine: &BodyFixedRotatingEngine,
-};
-
-fn parse_spec(
-    reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::BodyFixedRotating, &frame_params)?;
-    Ok(FrameSpec::BodyFixedRotating {
-        reference_body: normalize_body_name(reference_body, "reference_body")?,
-    })
-}
 
 impl FrameEngine for BodyFixedRotatingEngine {
     fn transform(
@@ -63,11 +41,6 @@ impl FrameEngine for BodyFixedRotatingEngine {
             .iter()
             .map(|&et| spice.pxform("ECLIPJ2000", &fixed_frame, et))
             .collect::<LeibnizResult<Vec<_>>>()?;
-        debug!(
-            sample_rotation_count = sample_rotations.len(),
-            reference_body = reference_body,
-            "precomputed body-fixed sample rotations"
-        );
 
         let ref_vel = finite_difference_velocity(ref_positions, sample_times);
         let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
@@ -122,11 +95,6 @@ impl FrameEngine for BodyFixedRotatingEngine {
             } else {
                 None
             };
-            debug!(
-                trajectory_rotation_count = traj_rotations.as_ref().map_or(0, Vec::len),
-                trajectory_state_xform_count = traj_xforms.as_ref().map_or(0, Vec::len),
-                "precomputed body-fixed trajectory transforms"
-            );
 
             let mut out_states = Vec::with_capacity(n_traj);
             for (i, state) in states.iter().enumerate() {
