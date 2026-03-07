@@ -10,7 +10,7 @@ use crate::bindings::py_arrays::{
 };
 use crate::bindings::py_errors::to_py_err;
 use native_core::frames;
-use native_core::frames::application::{
+use native_core::frames::{
     FrameRequest, GroundTrackRequest, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES,
     MAX_GROUND_TRACK_TIMES,
 };

@@ -9,7 +9,7 @@ use crate::bindings::frame_input::{
 use crate::bindings::frame_output::{groundtrack_to_pydict, pack_frame_result_arrays};
 use crate::bindings::py_errors::to_py_err;
 use crate::bindings::spice::PySpiceBackend;
-use native_core::frames::application::{FrameRequest, transform_positions_flat};
+use native_core::frames::{FrameRequest, transform_positions_flat};
 
 #[pyclass]
 pub(crate) struct NativeFrameBundle {
