@@ -1,52 +1,11 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
-pub use crate::atmosphere::{AtmosphereConfig, ExponentialAtmosphereConfig, Nrlmsis21Config};
-use crate::dynamics::providers::ProviderKey;
-use crate::errors::LeibnizError;
+pub use crate::atmosphere::{AtmosphereConfig, normalize_atmosphere_name, validate_weather_series};
+use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
+use crate::errors::{LeibnizError, LeibnizResult};
 
 pub use super::drag::DragParameters as DragConfig;
-use super::ephemeris::EphemerisProvider;
-use super::rotation::RotationProvider;
+use super::builder;
 use super::srp::EclipseModel;
-
-pub const WEATHER_AP_STRIDE: usize = 7;
-
-/// Providers shared across perturbations within a single propagation.
-#[derive(Clone)]
-pub enum PerturbationProvider {
-    Vector(Arc<EphemerisProvider>),
-    Rotation(Arc<RotationProvider>),
-}
-
-#[derive(Default)]
-pub struct PerturbationProviders {
-    providers: HashMap<ProviderKey, PerturbationProvider>,
-}
-
-impl PerturbationProviders {
-    pub fn insert(&mut self, key: ProviderKey, provider: PerturbationProvider) {
-        self.providers.insert(key, provider);
-    }
-
-    pub fn contains(&self, key: ProviderKey) -> bool {
-        self.providers.contains_key(&key)
-    }
-
-    pub fn vector(&self, key: ProviderKey) -> Option<Arc<EphemerisProvider>> {
-        match self.providers.get(&key) {
-            Some(PerturbationProvider::Vector(provider)) => Some(provider.clone()),
-            _ => None,
-        }
-    }
-
-    pub fn rotation(&self) -> Option<Arc<RotationProvider>> {
-        match self.providers.get(&ProviderKey::Rotation) {
-            Some(PerturbationProvider::Rotation(provider)) => Some(provider.clone()),
-            _ => None,
-        }
-    }
-}
+use super::Perturbation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PerturbationKind {
@@ -115,62 +74,84 @@ impl PerturbationConfig {
             Self::Srp { .. } => PerturbationKind::Srp,
         }
     }
-}
 
-pub fn normalize_atmosphere_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase()
-}
+    pub fn required_providers(&self) -> &'static [ProviderKey] {
+        match self {
+            Self::ZonalHarmonics { .. } | Self::Drag { .. } => &[],
+            Self::Egm2008 { .. } => &[ProviderKey::Rotation],
+            Self::Srp { .. } => &[ProviderKey::Sun],
+        }
+    }
 
-pub fn validate_weather_series(
-    sample_times: &[f64],
-    f107: &[f64],
-    f107a: &[f64],
-    ap_flat: &[f64],
-    max_points: usize,
-) -> Result<(), LeibnizError> {
-    if sample_times.len() > max_points {
-        return Err(LeibnizError::validation(format!(
-            "weather_sample_times length {} exceeds the supported limit of {}",
-            sample_times.len(),
-            max_points
-        )));
+    pub fn build(self, providers: &ProviderRuntimeSet) -> LeibnizResult<Box<dyn Perturbation>> {
+        if let Some(missing) = self
+            .required_providers()
+            .iter()
+            .copied()
+            .find(|key| !providers.contains(*key))
+        {
+            return Err(LeibnizError::ValueError(format!(
+                "{} perturbation requires '{}' provider",
+                self.kind().as_str(),
+                missing.as_str()
+            )));
+        }
+
+        match self {
+            Self::ZonalHarmonics {
+                body_mu,
+                body_radius,
+                j_coeffs,
+                pole_ra,
+                pole_dec,
+            } => builder::build_zonal_harmonics(
+                body_mu,
+                body_radius,
+                j_coeffs,
+                pole_ra,
+                pole_dec,
+                providers,
+            ),
+            Self::Egm2008 {
+                body_mu,
+                body_radius,
+                coeff_path,
+                degree,
+                order,
+            } => builder::build_egm2008(
+                body_mu,
+                body_radius,
+                coeff_path,
+                degree,
+                order,
+                providers,
+            ),
+            Self::Drag { drag, atmosphere } => builder::build_drag(drag, atmosphere, providers),
+            Self::Srp {
+                cr,
+                area_m2,
+                mass_kg,
+                occulting_body_radius_km,
+                sun_radius_km,
+                eclipse_model,
+            } => builder::build_srp(
+                cr,
+                area_m2,
+                mass_kg,
+                occulting_body_radius_km,
+                sun_radius_km,
+                eclipse_model,
+                providers,
+            ),
+        }
     }
-    if f107.len() != sample_times.len() {
-        return Err(LeibnizError::validation(format!(
-            "f107_series length ({}) must equal weather_sample_times length ({})",
-            f107.len(),
-            sample_times.len()
-        )));
-    }
-    if f107a.len() != sample_times.len() {
-        return Err(LeibnizError::validation(format!(
-            "f107a_series length ({}) must equal weather_sample_times length ({})",
-            f107a.len(),
-            sample_times.len()
-        )));
-    }
-    let expected_ap_len = sample_times.len() * WEATHER_AP_STRIDE;
-    if ap_flat.len() != expected_ap_len {
-        return Err(LeibnizError::validation(format!(
-            "ap_series_flat length ({}) must equal weather_sample_times length * {} ({})",
-            ap_flat.len(),
-            WEATHER_AP_STRIDE,
-            expected_ap_len
-        )));
-    }
-    if sample_times.windows(2).any(|window| window[1] <= window[0]) {
-        return Err(LeibnizError::validation(
-            "weather_sample_times must be strictly increasing",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PerturbationKind, WEATHER_AP_STRIDE, normalize_atmosphere_name, validate_weather_series,
-    };
+    use crate::atmosphere::WEATHER_AP_STRIDE;
+
+    use super::{PerturbationKind, normalize_atmosphere_name, validate_weather_series};
 
     #[test]
     fn supported_ids_cover_all_registry_kinds() {

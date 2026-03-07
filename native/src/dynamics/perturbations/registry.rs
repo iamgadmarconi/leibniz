@@ -1,40 +1,28 @@
 use crate::dynamics::providers::ProviderKey;
-use crate::errors::LeibnizError;
-use crate::errors::LeibnizResult;
 
-use super::Perturbation;
-use super::builder::{build_drag, build_egm2008, build_srp, build_zonal_harmonics};
-use super::config::{PerturbationConfig, PerturbationKind, PerturbationProviders};
-
-type BuildFn =
-    fn(PerturbationConfig, &PerturbationProviders) -> LeibnizResult<Box<dyn Perturbation>>;
+use super::config::{PerturbationConfig, PerturbationKind};
 
 pub(crate) struct PerturbationDescriptor {
     pub kind: PerturbationKind,
     pub required_providers: &'static [ProviderKey],
-    pub build: BuildFn,
 }
 
 const PERTURBATION_DESCRIPTORS: [PerturbationDescriptor; 4] = [
     PerturbationDescriptor {
         kind: PerturbationKind::ZonalHarmonics,
         required_providers: &[],
-        build: build_zonal_harmonics,
     },
     PerturbationDescriptor {
         kind: PerturbationKind::Egm2008,
         required_providers: &[ProviderKey::Rotation],
-        build: build_egm2008,
     },
     PerturbationDescriptor {
         kind: PerturbationKind::Drag,
         required_providers: &[],
-        build: build_drag,
     },
     PerturbationDescriptor {
         kind: PerturbationKind::Srp,
         required_providers: &[ProviderKey::Sun],
-        build: build_srp,
     },
 ];
 
@@ -47,26 +35,6 @@ pub(crate) fn descriptor(kind: PerturbationKind) -> &'static PerturbationDescrip
         .iter()
         .find(|descriptor| descriptor.kind == kind)
         .expect("perturbation descriptor must exist for every kind")
-}
-
-pub(crate) fn build(
-    config: PerturbationConfig,
-    providers: &PerturbationProviders,
-) -> LeibnizResult<Box<dyn Perturbation>> {
-    let descriptor = descriptor(config.kind());
-    if let Some(missing) = descriptor
-        .required_providers
-        .iter()
-        .copied()
-        .find(|key| !providers.contains(*key))
-    {
-        return Err(LeibnizError::ValueError(format!(
-            "{} perturbation requires '{}' provider",
-            descriptor.kind.as_str(),
-            missing.as_str()
-        )));
-    }
-    (descriptor.build)(config, providers)
 }
 
 pub(crate) fn kinds() -> impl Iterator<Item = PerturbationKind> + 'static {

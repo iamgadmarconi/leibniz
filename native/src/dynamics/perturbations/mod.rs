@@ -1,6 +1,7 @@
 pub mod builder;
 pub mod config;
 pub mod drag;
+pub mod egm_coefficients;
 pub mod egm_loader;
 pub mod ephemeris;
 pub mod gravity;
@@ -13,12 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::errors::{LeibnizError, LeibnizResult};
 
-pub use builder::build;
-pub use config::{
-    AtmosphereConfig, DragConfig, ExponentialAtmosphereConfig, Nrlmsis21Config, PerturbationConfig,
-    PerturbationKind, PerturbationProvider, PerturbationProviders, normalize_atmosphere_name,
-    validate_weather_series,
-};
+pub use config::{DragConfig, PerturbationConfig, PerturbationKind};
 
 use super::{
     AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, PerturbationTransform,
@@ -33,6 +29,43 @@ use super::{
 pub trait Perturbation: Send {
     fn term_id(&self) -> &'static str;
     fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]);
+
+    fn acceleration_with_context(
+        &self,
+        t: f64,
+        r: &[f64; 3],
+        v: &[f64; 3],
+        _step: &mut PerturbationStepContext,
+        a_out: &mut [f64; 3],
+    ) {
+        self.acceleration(t, r, v, a_out);
+    }
+}
+
+#[derive(Default)]
+pub struct PerturbationStepContext {
+    vector_samples: HashMap<usize, [f64; 3]>,
+    rotation_samples: HashMap<usize, rotation::RotationSnapshot>,
+}
+
+impl PerturbationStepContext {
+    pub fn vector_sample(
+        &mut self,
+        provider: &ephemeris::EphemerisProvider,
+        sample: impl FnOnce() -> [f64; 3],
+    ) -> [f64; 3] {
+        let key = provider as *const ephemeris::EphemerisProvider as usize;
+        *self.vector_samples.entry(key).or_insert_with(sample)
+    }
+
+    pub fn rotation_sample(
+        &mut self,
+        provider: &rotation::RotationProvider,
+        sample: impl FnOnce() -> rotation::RotationSnapshot,
+    ) -> rotation::RotationSnapshot {
+        let key = provider as *const rotation::RotationProvider as usize;
+        *self.rotation_samples.entry(key).or_insert_with(sample)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +102,14 @@ pub struct CompatibleDynamics {
     base: Box<dyn PropagationDynamics>,
     perturbations: Vec<Box<dyn Perturbation>>,
     transform: CompatibilityTransform,
+}
+
+/// Build a concrete perturbation from a config and shared runtime providers.
+pub fn build(
+    config: PerturbationConfig,
+    providers: &crate::dynamics::providers::ProviderRuntimeSet,
+) -> LeibnizResult<Box<dyn Perturbation>> {
+    config.build(providers)
 }
 
 impl CompatibleDynamics {
@@ -147,8 +188,15 @@ impl DynamicsModel for CompatibleDynamics {
         if let CompatibilityTransform::Cr3bpSynodic { scaling } = self.transform {
             let (r_in, v_in) = synodic_to_inertial(y, t, scaling.l_star, scaling.t_star);
             let mut a_pert = [0.0; 3];
+            let mut step = PerturbationStepContext::default();
             for p in &self.perturbations {
-                p.acceleration(t * scaling.t_star, &r_in, &v_in, &mut a_pert);
+                p.acceleration_with_context(
+                    t * scaling.t_star,
+                    &r_in,
+                    &v_in,
+                    &mut step,
+                    &mut a_pert,
+                );
             }
             let scale = scaling.t_star * scaling.t_star / scaling.l_star;
             let cos_t = t.cos();
@@ -160,8 +208,9 @@ impl DynamicsModel for CompatibleDynamics {
             let r = [y[0], y[1], y[2]];
             let v = [y[3], y[4], y[5]];
             let mut a_pert = [0.0; 3];
+            let mut step = PerturbationStepContext::default();
             for p in &self.perturbations {
-                p.acceleration(t, &r, &v, &mut a_pert);
+                p.acceleration_with_context(t, &r, &v, &mut step, &mut a_pert);
             }
             dy[3] += a_pert[0];
             dy[4] += a_pert[1];
@@ -192,9 +241,16 @@ impl AccelDiagnosticsProvider for CompatibleDynamics {
             let scale = scaling.t_star * scaling.t_star / scaling.l_star;
             let cos_t = t.cos();
             let sin_t = t.sin();
+            let mut step = PerturbationStepContext::default();
             for (idx, p) in self.perturbations.iter().enumerate() {
                 let mut a_dim = [0.0; 3];
-                p.acceleration(t * scaling.t_star, &r_in, &v_in, &mut a_dim);
+                p.acceleration_with_context(
+                    t * scaling.t_star,
+                    &r_in,
+                    &v_in,
+                    &mut step,
+                    &mut a_dim,
+                );
                 let ax = (cos_t * a_dim[0] + sin_t * a_dim[1]) * scale;
                 let ay = (-sin_t * a_dim[0] + cos_t * a_dim[1]) * scale;
                 let az = a_dim[2] * scale;
@@ -208,9 +264,10 @@ impl AccelDiagnosticsProvider for CompatibleDynamics {
 
         let r = [y[0], y[1], y[2]];
         let v = [y[3], y[4], y[5]];
+        let mut step = PerturbationStepContext::default();
         for (idx, p) in self.perturbations.iter().enumerate() {
             let mut a = [0.0; 3];
-            p.acceleration(t, &r, &v, &mut a);
+            p.acceleration_with_context(t, &r, &v, &mut step, &mut a);
             out.push(AccelTermSample::new(
                 format!("pert.{}.{}", p.term_id(), idx),
                 a,
@@ -297,15 +354,16 @@ pub fn collect_accel_diagnostics(
     if term_ids.is_empty() {
         return AccelDiagnostics::default();
     }
-    let term_index: HashMap<String, usize> = term_ids
+    let term_index: HashMap<&str, usize> = term_ids
         .iter()
         .enumerate()
-        .map(|(i, s)| (s.clone(), i))
+        .map(|(i, s)| (s.as_str(), i))
         .collect();
 
     let indices = decimated_indices(n, max_points);
     let mut out_times = Vec::with_capacity(indices.len());
     let mut values_flat = Vec::with_capacity(indices.len() * term_ids.len() * 3);
+    let mut terms = Vec::new();
 
     for &i in &indices {
         let t = sample_times[i];
@@ -313,10 +371,10 @@ pub fn collect_accel_diagnostics(
         out_times.push(t);
 
         let mut per_term = vec![[0.0_f64; 3]; term_ids.len()];
-        let mut terms = Vec::new();
+        terms.clear();
         model.accel_terms(t, y, &mut terms);
-        for term in terms {
-            if let Some(&j) = term_index.get(&term.term_id) {
+        for term in &terms {
+            if let Some(&j) = term_index.get(term.term_id.as_str()) {
                 per_term[j][0] += term.accel[0];
                 per_term[j][1] += term.accel[1];
                 per_term[j][2] += term.accel[2];

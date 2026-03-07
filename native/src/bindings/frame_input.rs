@@ -55,17 +55,12 @@ pub(crate) fn parse_frame_bundle_from_arrays(
     sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
     trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<FrameRequest> {
-    FrameRequest::new(
+    build_frame_request(
         array_ephemeris_to_bundle(&body_names, body_ephemeris)?,
         array_states_to_vec(trajectory_states)?,
-        read_opt_vec1_bounded("sample_times_et", sample_times_et, MAX_FRAME_TIME_SAMPLES)?,
-        read_opt_vec1_bounded(
-            "trajectory_times_et",
-            trajectory_times_et,
-            MAX_FRAME_TRAJECTORY_STATES,
-        )?,
+        sample_times_et,
+        trajectory_times_et,
     )
-    .map_err(PyErr::from)
 }
 
 pub(crate) fn parse_frame_bundle_from_dict(
@@ -74,17 +69,12 @@ pub(crate) fn parse_frame_bundle_from_dict(
     sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
     trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<FrameRequest> {
-    FrameRequest::new(
+    build_frame_request(
         py_ephemeris_to_bundle(body_ephemeris)?,
         py_states_to_vec(trajectory_states)?,
-        read_opt_vec1_bounded("sample_times_et", sample_times_et, MAX_FRAME_TIME_SAMPLES)?,
-        read_opt_vec1_bounded(
-            "trajectory_times_et",
-            trajectory_times_et,
-            MAX_FRAME_TRAJECTORY_STATES,
-        )?,
+        sample_times_et,
+        trajectory_times_et,
     )
-    .map_err(PyErr::from)
 }
 
 pub(crate) fn parse_ground_track_request(
@@ -173,7 +163,7 @@ fn array_states_to_vec(
             shape[0], MAX_FRAME_TRAJECTORY_STATES
         )));
     }
-    let mut out = Vec::with_capacity(shape[0]);
+    let mut rows = Vec::with_capacity(shape[0]);
     for row_idx in 0..shape[0] {
         let mut row = Vec::with_capacity(shape[1]);
         for col_idx in 0..shape[1] {
@@ -185,9 +175,9 @@ fn array_states_to_vec(
             }
             row.push(value);
         }
-        out.push(row);
+        rows.push(row);
     }
-    Ok(Some(out))
+    Ok(Some(rows))
 }
 
 fn py_ephemeris_to_bundle(dict: &Bound<'_, PyDict>) -> PyResult<frames::FrameBundle> {
@@ -245,4 +235,23 @@ fn py_states_to_vec(states: Option<&Bound<'_, PyList>>) -> PyResult<Option<Vec<V
         ));
     }
     Ok(Some(rows))
+}
+
+fn build_frame_request(
+    body_ephemeris: frames::FrameBundle,
+    trajectory_states: Option<Vec<Vec<f64>>>,
+    sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
+    trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
+) -> PyResult<FrameRequest> {
+    FrameRequest::new(
+        body_ephemeris,
+        trajectory_states,
+        read_opt_vec1_bounded("sample_times_et", sample_times_et, MAX_FRAME_TIME_SAMPLES)?,
+        read_opt_vec1_bounded(
+            "trajectory_times_et",
+            trajectory_times_et,
+            MAX_FRAME_TRAJECTORY_STATES,
+        )?,
+    )
+    .map_err(PyErr::from)
 }

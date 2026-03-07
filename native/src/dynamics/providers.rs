@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::dynamics::cache::CacheStats;
 use crate::errors::LeibnizResult;
 
 use super::perturbations::ephemeris::EphemerisProvider;
 use super::perturbations::rotation::RotationProvider;
-use super::perturbations::{PerturbationProvider, PerturbationProviders};
 use super::sampled::SampledSeries;
 
 pub const MAX_PROVIDER_SAMPLE_POINTS: usize = 250_000;
@@ -131,6 +131,75 @@ pub fn supported_provider_descriptors() -> [ProviderDescriptor; 3] {
     ]
 }
 
+/// Concrete providers shared across perturbations within a single propagation.
+#[derive(Clone)]
+pub enum RuntimeProvider {
+    Vector(Arc<EphemerisProvider>),
+    Rotation(Arc<RotationProvider>),
+}
+
+#[derive(Default)]
+pub struct ProviderRuntimeSet {
+    providers: HashMap<ProviderKey, RuntimeProvider>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProviderCacheStats {
+    pub sun: Option<CacheStats>,
+    pub central_body: Option<CacheStats>,
+    pub rotation: Option<CacheStats>,
+}
+
+impl ProviderRuntimeSet {
+    pub fn insert(&mut self, key: ProviderKey, provider: RuntimeProvider) {
+        self.providers.insert(key, provider);
+    }
+
+    pub fn contains(&self, key: ProviderKey) -> bool {
+        self.providers.contains_key(&key)
+    }
+
+    pub fn vector(&self, key: ProviderKey) -> Option<Arc<EphemerisProvider>> {
+        match self.providers.get(&key) {
+            Some(RuntimeProvider::Vector(provider)) => Some(provider.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn rotation(&self) -> Option<Arc<RotationProvider>> {
+        match self.providers.get(&ProviderKey::Rotation) {
+            Some(RuntimeProvider::Rotation(provider)) => Some(provider.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn cache_stats(&self) -> ProviderCacheStats {
+        ProviderCacheStats {
+            sun: self
+                .providers
+                .get(&ProviderKey::Sun)
+                .and_then(|provider| match provider {
+                    RuntimeProvider::Vector(provider) => Some(provider.cache_stats()),
+                    RuntimeProvider::Rotation(_) => None,
+                }),
+            central_body: self
+                .providers
+                .get(&ProviderKey::CentralBody)
+                .and_then(|provider| match provider {
+                    RuntimeProvider::Vector(provider) => Some(provider.cache_stats()),
+                    RuntimeProvider::Rotation(_) => None,
+                }),
+            rotation: self
+                .providers
+                .get(&ProviderKey::Rotation)
+                .and_then(|provider| match provider {
+                    RuntimeProvider::Rotation(provider) => Some(provider.cache_stats()),
+                    RuntimeProvider::Vector(_) => None,
+                }),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ProviderSpec {
     Vector(SampledVectorProviderSpec),
@@ -198,24 +267,24 @@ impl ProviderBundleSpec {
         Ok(())
     }
 
-    pub fn materialize(&self) -> LeibnizResult<PerturbationProviders> {
-        let mut providers = PerturbationProviders::default();
+    pub fn build_runtime(&self) -> LeibnizResult<ProviderRuntimeSet> {
+        let mut providers = ProviderRuntimeSet::default();
         if let Some(spec) = self.vector(ProviderKey::Sun) {
             providers.insert(
                 ProviderKey::Sun,
-                PerturbationProvider::Vector(Arc::new(EphemerisProvider::from_spec(spec)?)),
+                RuntimeProvider::Vector(Arc::new(EphemerisProvider::from_spec(spec)?)),
             );
         }
         if let Some(spec) = self.vector(ProviderKey::CentralBody) {
             providers.insert(
                 ProviderKey::CentralBody,
-                PerturbationProvider::Vector(Arc::new(EphemerisProvider::from_spec(spec)?)),
+                RuntimeProvider::Vector(Arc::new(EphemerisProvider::from_spec(spec)?)),
             );
         }
         if let Some(spec) = self.rotation() {
             providers.insert(
                 ProviderKey::Rotation,
-                PerturbationProvider::Rotation(Arc::new(RotationProvider::from_spec(spec)?)),
+                RuntimeProvider::Rotation(Arc::new(RotationProvider::from_spec(spec)?)),
             );
         }
         Ok(providers)

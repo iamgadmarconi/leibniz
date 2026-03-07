@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::Perturbation;
+use super::{Perturbation, PerturbationStepContext};
 use super::ephemeris::EphemerisProvider;
 
 /// Solar radiation pressure with selectable eclipse models.
@@ -253,6 +253,43 @@ impl Perturbation for SolarRadiationPressure {
         }
 
         // a = -nu * P_sr * Cr * (A/m) * (AU/r_sun)^2 * d_hat
+        let au2_r2 = (self.au_km * self.au_km) / r_sun2;
+        let factor = -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg * au2_r2 / r_sun;
+
+        a_out[0] += factor * dx;
+        a_out[1] += factor * dy;
+        a_out[2] += factor * dz;
+    }
+
+    fn acceleration_with_context(
+        &self,
+        t: f64,
+        r: &[f64; 3],
+        _v: &[f64; 3],
+        step: &mut PerturbationStepContext,
+        a_out: &mut [f64; 3],
+    ) {
+        let sun = self.sun_provider.position_at_in_step(t, step);
+
+        let dx = r[0] - sun[0];
+        let dy = r[1] - sun[1];
+        let dz = r[2] - sun[2];
+        let r_sun2 = dx * dx + dy * dy + dz * dz;
+        let r_sun = r_sun2.sqrt();
+        if r_sun < 1.0 {
+            return;
+        }
+
+        let body_pos = if let Some(ref prov) = self.shadow_body_provider {
+            prov.position_at_in_step(t, step)
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let nu = self.shadow_function(r, &sun, &body_pos);
+        if nu < 1.0e-10 {
+            return;
+        }
+
         let au2_r2 = (self.au_km * self.au_km) / r_sun2;
         let factor = -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg * au2_r2 / r_sun;
 

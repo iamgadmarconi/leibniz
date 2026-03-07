@@ -1,13 +1,11 @@
-use std::env;
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::atmosphere::nrlmsis21::constants::{
     CMAG, CSFX, CSFXMOD, CSPW, CTIDE, CUT, GWHT, H_GAMMA, IZFMX, MAXNBF, MBAR_G0_DIV_KB, MBF, NDNO,
     NDO1, NL, NODES_NO, NODES_O1, NODES_TN, NSFX, NSFXMOD, NSPEC, NUT, SPECMASS, ZETA_GAMMA,
     ZETA_REF_NO, ZETA_REF_O1,
 };
+use crate::atmosphere::nrlmsis21::loader::{load_parameter_values, resolve_parameter_file};
 use crate::atmosphere::nrlmsis21::params::MsisParams;
 
 #[derive(Clone, Default)]
@@ -97,7 +95,8 @@ impl MsisState {
         }
 
         let parm = resolve_parameter_file(options.parameter_file.as_deref())?;
-        self.loadparmset(&parm)?;
+        let parameter_values = load_parameter_values(&parm)?;
+        self.loadparmset(&parameter_values)?;
 
         self.swg.fill(true);
         self.swleg.fill(1.0);
@@ -226,30 +225,7 @@ impl MsisState {
         self.haveparmspace = true;
     }
 
-    fn loadparmset(&mut self, file_path: &Path) -> Result<(), String> {
-        let mut f = File::open(file_path).map_err(|e| {
-            format!(
-                "MSIS parameter set '{}' not found: {}",
-                file_path.display(),
-                e
-            )
-        })?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)
-            .map_err(|e| format!("failed reading '{}': {}", file_path.display(), e))?;
-        if buf.len() % 8 != 0 {
-            return Err(format!(
-                "invalid msis21.parm byte size {}, expected multiple of 8",
-                buf.len()
-            ));
-        }
-        let mut parmin = Vec::with_capacity(buf.len() / 8);
-        for chunk in buf.chunks_exact(8) {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(chunk);
-            parmin.push(f64::from_le_bytes(arr));
-        }
-
+    fn loadparmset(&mut self, parmin: &[f64]) -> Result<(), String> {
         let expected = MAXNBF * self.nvertparm;
         if parmin.len() < expected {
             return Err(format!(
@@ -605,40 +581,4 @@ fn set_indices_bool(arr: &mut [bool], indices: &[usize], value: bool) {
             arr[*idx] = value;
         }
     }
-}
-
-fn resolve_parameter_file(explicit: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit {
-        if path.exists() {
-            return Ok(path.to_path_buf());
-        }
-        return Err(format!("MSIS parameter set '{}' not found", path.display()));
-    }
-
-    for env_name in ["LEIBNIZ_NRLMSIS_PARAM", "LEIBNIZ_NRLMSIS_PARAM_FILE"] {
-        if let Ok(raw) = env::var(env_name) {
-            let p = PathBuf::from(raw.trim());
-            if p.exists() {
-                return Ok(p);
-            }
-        }
-    }
-
-    let rel = PathBuf::from("data/atmosphere/nrlmsis2.1/msis21.parm");
-    let candidates = [
-        rel.clone(),
-        PathBuf::from("../").join(&rel),
-        PathBuf::from("../../").join(&rel),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../")
-            .join(rel),
-    ];
-
-    for p in candidates {
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-
-    Err("could not locate msis21.parm; set LEIBNIZ_NRLMSIS_PARAM to the file path".into())
 }

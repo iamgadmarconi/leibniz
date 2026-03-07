@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::atmosphere::AtmosphereModel;
 
-use super::Perturbation;
+use super::{Perturbation, PerturbationStepContext};
 use super::ephemeris::EphemerisProvider;
 use super::rotation::RotationProvider;
 
@@ -100,6 +100,56 @@ impl Perturbation for DragWithAtmosphereModel {
         // Equivalent: factor = 0.5 * Cd * (A/m) * rho * 1e9 * vrel_mag (gives 1/s)
         //             a_i = -factor * vrel_i  (km/s^2)
         let factor = 0.5 * self.cd * self.area_over_mass * rho * KG_PER_M3_TO_KG_PER_KM3 * vrel_mag;
+
+        a_out[0] -= factor * vrel_x;
+        a_out[1] -= factor * vrel_y;
+        a_out[2] -= factor * vrel_z;
+    }
+
+    fn acceleration_with_context(
+        &self,
+        t: f64,
+        r: &[f64; 3],
+        v: &[f64; 3],
+        step: &mut PerturbationStepContext,
+        a_out: &mut [f64; 3],
+    ) {
+        let (rx, ry, rz, vx, vy, vz) = if let Some(ref prov) = self.cb_provider {
+            let cb = prov.position_at_in_step(t, step);
+            (r[0] - cb[0], r[1] - cb[1], r[2] - cb[2], v[0], v[1], v[2])
+        } else {
+            (r[0], r[1], r[2], v[0], v[1], v[2])
+        };
+
+        let r_mag = (rx * rx + ry * ry + rz * rz).sqrt();
+        if r_mag < 1.0 {
+            return;
+        }
+        let h = r_mag - self.body_radius_km;
+        if h < 0.0 {
+            return;
+        }
+
+        let (lat, lon) = if let Some(rot) = &self.rotation_provider {
+            let fixed = rot.inertial_to_fixed_in_step(t, &[rx, ry, rz], step);
+            (
+                fixed[2].atan2((fixed[0] * fixed[0] + fixed[1] * fixed[1]).sqrt()),
+                fixed[1].atan2(fixed[0]),
+            )
+        } else {
+            (rz.atan2((rx * rx + ry * ry).sqrt()), ry.atan2(rx))
+        };
+        let rho = self.atmosphere.density_kg_m3(t, h, lat, lon);
+        if !rho.is_finite() || rho < 1.0e-30 {
+            return;
+        }
+
+        let vrel_x = vx - (self.omega[1] * rz - self.omega[2] * ry);
+        let vrel_y = vy - (self.omega[2] * rx - self.omega[0] * rz);
+        let vrel_z = vz - (self.omega[0] * ry - self.omega[1] * rx);
+        let vrel_mag = (vrel_x * vrel_x + vrel_y * vrel_y + vrel_z * vrel_z).sqrt();
+        let factor =
+            0.5 * self.cd * self.area_over_mass * rho * KG_PER_M3_TO_KG_PER_KM3 * vrel_mag;
 
         a_out[0] -= factor * vrel_x;
         a_out[1] -= factor * vrel_y;

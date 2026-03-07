@@ -19,6 +19,13 @@ pub enum FrameId {
     Cr3bpRotating,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameCapabilities {
+    pub flat_transform: bool,
+    pub ground_track: bool,
+    pub requires_time_context: bool,
+}
+
 impl FrameId {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -31,18 +38,53 @@ impl FrameId {
     }
 
     pub fn parse(frame_type: &str) -> Option<Self> {
-        super::registry::lookup_frame_definition(frame_type).map(|definition| definition.id)
+        match normalize_frame_type(frame_type).as_str() {
+            "sun_inertial" => Some(Self::SunInertial),
+            "body_inertial" => Some(Self::BodyInertial),
+            "body_orbital_rotating" => Some(Self::BodyOrbitalRotating),
+            "body_fixed_rotating" => Some(Self::BodyFixedRotating),
+            "cr3bp_rotating" => Some(Self::Cr3bpRotating),
+            _ => None,
+        }
     }
 
     pub fn supported_ids() -> Vec<&'static str> {
-        super::registry::frame_definitions()
-            .into_iter()
-            .map(|definition| definition.id.as_str())
-            .collect()
+        vec![
+            Self::SunInertial.as_str(),
+            Self::BodyInertial.as_str(),
+            Self::BodyOrbitalRotating.as_str(),
+            Self::BodyFixedRotating.as_str(),
+            Self::Cr3bpRotating.as_str(),
+        ]
     }
 
     pub fn accepted_params(self) -> &'static [&'static str] {
-        super::registry::frame_definition_by_id(self).accepted_params
+        match self {
+            Self::Cr3bpRotating => &["primary_body", "secondary_body"],
+            _ => &[],
+        }
+    }
+
+    pub fn capabilities(self) -> FrameCapabilities {
+        match self {
+            Self::SunInertial => FrameCapabilities {
+                flat_transform: true,
+                ground_track: false,
+                requires_time_context: false,
+            },
+            Self::BodyFixedRotating => FrameCapabilities {
+                flat_transform: false,
+                ground_track: true,
+                requires_time_context: true,
+            },
+            Self::BodyInertial | Self::BodyOrbitalRotating | Self::Cr3bpRotating => {
+                FrameCapabilities {
+                    flat_transform: true,
+                    ground_track: true,
+                    requires_time_context: false,
+                }
+            }
+        }
     }
 }
 
@@ -70,7 +112,58 @@ impl FrameSpec {
         reference_body: &str,
         frame_params: HashMap<String, FrameParamValue>,
     ) -> LeibnizResult<Self> {
-        super::registry::parse_frame_spec(frame_type, reference_body, frame_params)
+        let frame_id = FrameId::parse(frame_type).ok_or_else(|| {
+            let supported = FrameId::supported_ids().join("|");
+            LeibnizError::ValueError(format!(
+                "unknown frame_type '{}', expected {}",
+                normalize_frame_type(frame_type),
+                supported
+            ))
+        })?;
+
+        match frame_id {
+            FrameId::SunInertial => {
+                expect_no_frame_params(frame_id, &frame_params)?;
+                Ok(Self::SunInertial)
+            }
+            FrameId::BodyInertial => {
+                expect_no_frame_params(frame_id, &frame_params)?;
+                Ok(Self::BodyInertial {
+                    reference_body: normalize_body_name(reference_body, "reference_body")?,
+                })
+            }
+            FrameId::BodyOrbitalRotating => {
+                expect_no_frame_params(frame_id, &frame_params)?;
+                Ok(Self::BodyOrbitalRotating {
+                    reference_body: normalize_body_name(reference_body, "reference_body")?,
+                })
+            }
+            FrameId::BodyFixedRotating => {
+                expect_no_frame_params(frame_id, &frame_params)?;
+                Ok(Self::BodyFixedRotating {
+                    reference_body: normalize_body_name(reference_body, "reference_body")?,
+                })
+            }
+            FrameId::Cr3bpRotating => {
+                let primary_body =
+                    required_string_param(FrameId::Cr3bpRotating, &frame_params, "primary_body")?;
+                let secondary_body = required_string_param(
+                    FrameId::Cr3bpRotating,
+                    &frame_params,
+                    "secondary_body",
+                )?;
+                reject_unknown_params(FrameId::Cr3bpRotating, &frame_params)?;
+                if primary_body == secondary_body {
+                    return Err(LeibnizError::ValueError(
+                        "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
+                    ));
+                }
+                Ok(Self::Cr3bpRotating {
+                    primary_body,
+                    secondary_body,
+                })
+            }
+        }
     }
 
     pub fn frame_id(&self) -> FrameId {
@@ -84,7 +177,7 @@ impl FrameSpec {
     }
 
     pub fn frame_type(&self) -> &'static str {
-        self.definition().id.as_str()
+        self.frame_id().as_str()
     }
 
     pub fn reference_body(&self) -> Option<&str> {
@@ -106,8 +199,8 @@ impl FrameSpec {
         }
     }
 
-    pub(crate) fn definition(&self) -> &'static super::registry::FrameDefinition {
-        super::registry::frame_definition_by_id(self.frame_id())
+    pub fn capabilities(&self) -> FrameCapabilities {
+        self.frame_id().capabilities()
     }
 }
 

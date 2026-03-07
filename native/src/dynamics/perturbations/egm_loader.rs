@@ -5,21 +5,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::dynamics::cache::CacheStats;
 use tracing::debug;
 
-#[derive(Debug)]
-pub(crate) struct EgmCoefficients {
-    pub n_max: usize,
-    pub m_max: usize,
-    pub c: Vec<f64>,
-    pub s: Vec<f64>,
-}
-
-impl EgmCoefficients {
-    pub fn idx(&self, n: usize, m: usize) -> usize {
-        n * (self.m_max + 1) + m
-    }
-}
+use super::egm_coefficients::EgmCoefficients;
 
 fn parse_fortran_float(token: &str) -> Result<f64, String> {
     token
@@ -114,25 +103,17 @@ struct EgmCacheState {
     insertion_order: VecDeque<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EgmCacheStats {
-    pub hits: usize,
-    pub misses: usize,
-    pub evictions: usize,
-    pub entries: usize,
-}
-
 static EGM_CACHE: OnceLock<Mutex<EgmCacheState>> = OnceLock::new();
 static EGM_CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
 static EGM_CACHE_MISSES: AtomicUsize = AtomicUsize::new(0);
 static EGM_CACHE_EVICTIONS: AtomicUsize = AtomicUsize::new(0);
 
-pub fn egm_cache_stats() -> EgmCacheStats {
+pub fn egm_cache_stats() -> CacheStats {
     let entries = EGM_CACHE
         .get()
         .and_then(|cache| cache.lock().ok().map(|guard| guard.entries.len()))
         .unwrap_or(0);
-    EgmCacheStats {
+    CacheStats {
         hits: EGM_CACHE_HITS.load(Ordering::Relaxed),
         misses: EGM_CACHE_MISSES.load(Ordering::Relaxed),
         evictions: EGM_CACHE_EVICTIONS.load(Ordering::Relaxed),

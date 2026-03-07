@@ -1,23 +1,15 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameSpec, finite_difference_rates, interp_scalars,
+    FrameBundle, FrameContext, FrameSpec, finite_difference_rates, interp_scalar_at,
     resolve_body_positions, unwrap_angles,
 };
-use crate::spice::SpiceBackend;
 
-use super::{
-    FrameEngine, FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length,
-};
+use super::{FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length};
 
-pub(crate) struct Cr3bpRotatingEngine;
-
-impl FrameEngine for Cr3bpRotatingEngine {
-    fn transform(
-        &self,
-        _spice: Option<&dyn SpiceBackend>,
-        spec: &FrameSpec,
-        ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<FrameTransformResult> {
+pub(crate) fn transform(
+    spec: &FrameSpec,
+    ctx: &FrameContext<'_>,
+) -> LeibnizResult<FrameTransformResult> {
         if ctx.body_ephemeris.len() < 2 {
             return Err(LeibnizError::ValueError(
                 "cr3bp_rotating requires at least two bodies in ephemeris".into(),
@@ -88,29 +80,33 @@ impl FrameEngine for Cr3bpRotatingEngine {
             let n_traj = states.len();
             let traj_times = if let Some(times) = ctx.trajectory_times_et {
                 validate_body_length("trajectory_times_et", times.len(), n_traj)?;
-                times.to_vec()
+                Some(times.to_vec())
             } else if n_traj == n_points {
-                sample_times.clone()
+                None
             } else if n_traj > 1 {
                 let t0 = sample_times[0];
                 let tf = sample_times[n_points - 1];
                 let denom = (n_traj - 1) as f64;
-                (0..n_traj)
-                    .map(|i| t0 * (1.0 - (i as f64) / denom) + tf * ((i as f64) / denom))
-                    .collect()
+                Some(
+                    (0..n_traj)
+                        .map(|i| t0 * (1.0 - (i as f64) / denom) + tf * ((i as f64) / denom))
+                        .collect(),
+                )
             } else {
-                vec![sample_times[0]]
+                Some(vec![sample_times[0]])
             };
-
-            let theta_traj = interp_scalars(&theta, &sample_times, &traj_times);
-            let omega_traj = interp_scalars(&omega, &sample_times, &traj_times);
 
             let mut out_states = Vec::with_capacity(n_traj);
             for (i, state) in states.iter().enumerate() {
                 let mut new_state = state.clone();
+                let t = traj_times
+                    .as_ref()
+                    .map(|times| times[i])
+                    .unwrap_or(sample_times[i]);
+                let theta_i = interp_scalar_at(&theta, &sample_times, t);
                 if new_state.len() >= 3 {
-                    let c = theta_traj[i].cos();
-                    let sin_t = theta_traj[i].sin();
+                    let c = theta_i.cos();
+                    let sin_t = theta_i.sin();
                     let x = new_state[0];
                     let y = new_state[1];
                     let z = new_state[2];
@@ -119,15 +115,16 @@ impl FrameEngine for Cr3bpRotatingEngine {
                     new_state[2] = z;
                 }
                 if new_state.len() >= 6 {
-                    let c = theta_traj[i].cos();
-                    let sin_t = theta_traj[i].sin();
+                    let c = theta_i.cos();
+                    let sin_t = theta_i.sin();
+                    let omega_i = interp_scalar_at(&omega, &sample_times, t);
                     let x = state[0];
                     let y = state[1];
                     let vx = state[3];
                     let vy = state[4];
                     let vz = state[5];
-                    let oxr_x = -omega_traj[i] * y;
-                    let oxr_y = omega_traj[i] * x;
+                    let oxr_x = -omega_i * y;
+                    let oxr_y = omega_i * x;
                     let u = vx - oxr_x;
                     let v = vy - oxr_y;
                     new_state[3] = c * u - sin_t * v;
@@ -142,5 +139,4 @@ impl FrameEngine for Cr3bpRotatingEngine {
         };
 
         Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
-    }
 }

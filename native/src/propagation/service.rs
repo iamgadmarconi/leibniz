@@ -1,10 +1,11 @@
 use crate::dynamics::PropagationDynamics;
-use crate::dynamics::perturbations::{
-    AccelDiagnostics, PerturbationConfig, PerturbationProviders, build, compose_dynamics,
-};
+use crate::dynamics::cache::CacheStats;
+use crate::dynamics::perturbations::{AccelDiagnostics, PerturbationConfig, build, compose_dynamics};
+use crate::dynamics::perturbations::egm_loader::egm_cache_stats;
+use crate::dynamics::providers::{ProviderCacheStats, ProviderRuntimeSet};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
-use crate::observability::TimedSpan;
+use crate::observability::run_timed;
 use tracing::{debug, info_span};
 
 use super::diagnostics::collect_requested_accel_diagnostics;
@@ -13,6 +14,8 @@ use super::request::PropagationRequest;
 pub struct PropagationResponse {
     pub result: IntegrationResult,
     pub accel_diagnostics: Option<AccelDiagnostics>,
+    pub provider_cache_stats: ProviderCacheStats,
+    pub egm_cache_stats: CacheStats,
 }
 
 pub struct PropagationService;
@@ -20,7 +23,8 @@ pub struct PropagationService;
 impl PropagationService {
     pub fn run(request: PropagationRequest) -> LeibnizResult<PropagationResponse> {
         let model_dim = request.model.expected_dim();
-        let scope = TimedSpan::enter(info_span!(
+        run_timed(
+            info_span!(
             "propagation.run",
             model_dim,
             t_eval_len = request.t_eval.len(),
@@ -28,29 +32,39 @@ impl PropagationService {
             vector_provider_count = request.providers.vector_count(),
             has_rotation_provider = request.providers.has_rotation(),
             accel_diagnostics = request.diagnostics.return_accel_diagnostics,
-        ));
-        let mut prepared = Self::prepare(request)?;
-        let result = Self::run_integration(&mut prepared)?;
-        let accel_diagnostics = collect_requested_accel_diagnostics(
-            prepared.diagnostics,
-            &result,
-            prepared.model.as_ref(),
-        );
-
-        scope.finish(|elapsed_ms| {
-            debug!(
-                elapsed_ms,
-                accepted_steps = result.accepted_steps,
-                rejected_steps = result.rejected_steps,
-                event_hit = result.event_hit,
-                "propagation completed"
-            );
-        });
-
-        Ok(PropagationResponse {
-            result,
-            accel_diagnostics,
-        })
+            ),
+            || -> LeibnizResult<PropagationResponse> {
+                let mut prepared = Self::prepare(request)?;
+                let result = Self::run_integration(&mut prepared)?;
+                let accel_diagnostics = collect_requested_accel_diagnostics(
+                    prepared.diagnostics,
+                    &result,
+                    prepared.model.as_ref(),
+                );
+                let provider_cache_stats = prepared.providers.cache_stats();
+                Ok(PropagationResponse {
+                    result,
+                    accel_diagnostics,
+                    provider_cache_stats,
+                    egm_cache_stats: egm_cache_stats(),
+                })
+            },
+            |elapsed_ms, outcome| {
+                if let Ok(response) = outcome {
+                    debug!(
+                        elapsed_ms,
+                        accepted_steps = response.result.accepted_steps,
+                        rejected_steps = response.result.rejected_steps,
+                        event_hit = response.result.event_hit,
+                        sun_cache_hits = response.provider_cache_stats.sun.map(|stats| stats.hits).unwrap_or(0),
+                        central_body_cache_hits = response.provider_cache_stats.central_body.map(|stats| stats.hits).unwrap_or(0),
+                        rotation_cache_hits = response.provider_cache_stats.rotation.map(|stats| stats.hits).unwrap_or(0),
+                        egm_cache_hits = response.egm_cache_stats.hits,
+                        "propagation completed"
+                    );
+                }
+            },
+        )
     }
 
     pub fn prepare(request: PropagationRequest) -> LeibnizResult<PreparedPropagation> {
@@ -75,7 +89,7 @@ impl PropagationService {
 
     fn compose_model(
         base: Box<dyn PropagationDynamics>,
-        providers: PerturbationProviders,
+        providers: &ProviderRuntimeSet,
         perturbations: &[PerturbationConfig],
     ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
         if perturbations.is_empty() {
@@ -99,6 +113,7 @@ pub struct PreparedPropagation {
     event_options: super::events::EventOptions,
     model: Box<dyn PropagationDynamics>,
     diagnostics: super::diagnostics::DiagnosticsOptions,
+    providers: ProviderRuntimeSet,
 }
 
 impl PreparedPropagation {
@@ -116,8 +131,8 @@ impl PreparedPropagation {
             event_options,
             diagnostics,
         } = request;
-        let providers = providers.materialize()?;
-        let model = PropagationService::compose_model(model.build()?, providers, &perturbations)?;
+        let providers = providers.build_runtime()?;
+        let model = PropagationService::compose_model(model.build()?, &providers, &perturbations)?;
         Ok(Self {
             y0,
             t_eval,
@@ -126,6 +141,7 @@ impl PreparedPropagation {
             event_options,
             model,
             diagnostics,
+            providers,
         })
     }
 }

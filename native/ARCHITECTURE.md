@@ -30,3 +30,9 @@ Avoid pass-through namespace modules that only re-export another module's API.
 - `crate::atmosphere::nrlmsis21` is the canonical Rust module name for the NRLMSIS 2.1 implementation.
 
 Compatibility aliases such as external input strings belong at parse boundaries only, not in internal module names or imports.
+
+## Cross-Cutting Responsibilities
+- `observability` owns timing helpers and service-level completion logging, not domain behavior.
+- cache implementations expose a shared `CacheStats` shape from `crate::dynamics::cache`.
+- process-wide caches such as EGM loaders may be logged by application services, but do not leak transport-facing DTOs.
+- authentication, authorization, and request metrics are out of scope for `native/`; those concerns belong to outer process boundaries.
