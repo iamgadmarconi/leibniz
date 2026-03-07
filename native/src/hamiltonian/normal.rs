@@ -7,9 +7,8 @@
 /// The key difference from center.rs is term selection: here, non-resonant
 /// terms are detected via the full frequency vector omega rather than
 /// the simple k[0]==k[3] test.
-
 use crate::polynomial::algebra::C64;
-use crate::polynomial::base::{decode_multiindex, IndexTables};
+use crate::polynomial::base::{IndexTables, decode_multiindex};
 use crate::polynomial::ops::{self, Poly};
 
 use super::lie::{apply_poly_transform, solve_homological_equation};
@@ -73,11 +72,7 @@ pub fn lie_transform_normal(
 ) -> (Poly, Poly, Poly) {
     let (lam, om1, om2) = point.linear_modes();
 
-    let eta = [
-        C64::new(lam, 0.0),
-        C64::new(0.0, om1),
-        C64::new(0.0, om2),
-    ];
+    let eta = [C64::new(lam, 0.0), C64::new(0.0, om1), C64::new(0.0, om2)];
 
     let mut poly_trans: Poly = poly_init.iter().map(|r| r.clone()).collect();
     let mut poly_g_total = ops::zero_list(degree, tables);
@@ -137,11 +132,7 @@ mod tests {
     fn nonresonant_selection_zeroes_resonant() {
         let tables = IndexTables::new(4);
         // eta = (lam, i*om1, i*om2) with all frequencies = 1
-        let eta = [
-            C64::new(1.0, 0.0),
-            C64::new(0.0, 1.0),
-            C64::new(0.0, 1.0),
-        ];
+        let eta = [C64::new(1.0, 0.0), C64::new(0.0, 1.0), C64::new(0.0, 1.0)];
         let n = 4;
 
         // k = [2,0,0,2,0,0]: k3-k0=0, k4-k1=0, k5-k2=0
@@ -161,11 +152,7 @@ mod tests {
     #[test]
     fn nonresonant_selection_keeps_nonresonant() {
         let tables = IndexTables::new(4);
-        let eta = [
-            C64::new(1.0, 0.0),
-            C64::new(0.0, 1.0),
-            C64::new(0.0, 1.0),
-        ];
+        let eta = [C64::new(1.0, 0.0), C64::new(0.0, 1.0), C64::new(0.0, 1.0)];
         let n = 4;
 
         // k = [3,0,0,1,0,0]: k3-k0 = -2

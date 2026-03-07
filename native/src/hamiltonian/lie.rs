@@ -3,9 +3,8 @@
 /// Ports `hiten.algorithms.hamiltonian.lie`:
 ///  - `_solve_homological_equation`  →  `solve_homological_equation`
 ///  - `_apply_poly_transform`        →  `apply_poly_transform`
-
 use crate::polynomial::algebra::C64;
-use crate::polynomial::base::{decode_multiindex, make_poly, IndexTables};
+use crate::polynomial::base::{IndexTables, decode_multiindex, make_poly};
 use crate::polynomial::ops::{self, Poly};
 
 // ---------------------------------------------------------------------------
@@ -48,7 +47,6 @@ pub fn solve_homological_equation(
 // ---------------------------------------------------------------------------
 // Lie series transform
 // ---------------------------------------------------------------------------
-
 
 /// Apply exp(L_G) to a polynomial Hamiltonian via iterated Poisson brackets.
 ///
@@ -98,7 +96,9 @@ pub fn apply_poly_transform(
         bracket = ops::clean(&bracket, tol);
 
         // Check if bracket is all zero — early exit
-        let all_zero = bracket.iter().all(|row| row.iter().all(|c| c.norm() == 0.0));
+        let all_zero = bracket
+            .iter()
+            .all(|row| row.iter().all(|c| c.norm() == 0.0));
         if all_zero {
             break;
         }

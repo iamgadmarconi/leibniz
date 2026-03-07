@@ -2,7 +2,7 @@ pub mod request;
 pub mod service;
 
 pub use request::{
-    DiagnosticsOptions, PropagationRequest, ProviderBundleSpec, SampledRotationProviderSpec,
-    SampledVectorProviderSpec,
+    DiagnosticsOptions, EventLocator, EventOptions, PropagationModel, PropagationRequest,
+    ProviderBundleSpec, SampledRotationProviderSpec, SampledVectorProviderSpec, VectorProviderRole,
 };
 pub use service::PropagationService;

@@ -4,7 +4,6 @@
 /// recurrences, kinetic, rotational, and potential terms assembled into
 /// the full rotating-frame Hamiltonian for collinear (L1-L3) and
 /// triangular (L4-L5) libration points.
-
 use crate::polynomial::algebra::C64;
 use crate::polynomial::base::IndexTables;
 use crate::polynomial::ops::{self, Poly};
@@ -212,7 +211,9 @@ pub fn build_hamiltonian_collinear(point: &CollinearPointData, max_deg: usize) -
     let tables = IndexTables::new(max_deg);
     let one = C64::new(1.0, 0.0);
 
-    let vars: Vec<Poly> = (0..6).map(|i| ops::poly_variable(i, max_deg, &tables)).collect();
+    let vars: Vec<Poly> = (0..6)
+        .map(|i| ops::poly_variable(i, max_deg, &tables))
+        .collect();
     let (poly_x, poly_y, poly_z) = (&vars[0], &vars[1], &vars[2]);
     let (poly_px, poly_py, poly_pz) = (&vars[3], &vars[4], &vars[5]);
 
@@ -329,7 +330,9 @@ pub fn build_hamiltonian_triangular(point: &TriangularPointData, max_deg: usize)
     let mu = point.mu;
     let sgn = point.sign;
 
-    let vars: Vec<Poly> = (0..6).map(|i| ops::poly_variable(i, max_deg, &tables)).collect();
+    let vars: Vec<Poly> = (0..6)
+        .map(|i| ops::poly_variable(i, max_deg, &tables))
+        .collect();
     let (poly_x, poly_y, poly_z) = (&vars[0], &vars[1], &vars[2]);
     let (poly_px, poly_py, poly_pz) = (&vars[3], &vars[4], &vars[5]);
 
@@ -396,7 +399,9 @@ pub fn build_lindstedt_poincare_rhs(
     let tables = IndexTables::new(max_deg);
     let one = C64::new(1.0, 0.0);
 
-    let vars: Vec<Poly> = (0..3).map(|i| ops::poly_variable(i, max_deg, &tables)).collect();
+    let vars: Vec<Poly> = (0..3)
+        .map(|i| ops::poly_variable(i, max_deg, &tables))
+        .collect();
     let (poly_x, poly_y, poly_z) = (&vars[0], &vars[1], &vars[2]);
 
     let ts = build_t_polynomials(poly_x, poly_y, poly_z, max_deg, &tables);

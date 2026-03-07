@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 /// Time-dependent inertial <-> body-fixed rotation provider.
 ///
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
@@ -14,8 +16,8 @@ pub struct RotationProvider {
 enum RotationProviderKind {
     Constant([[f64; 3]; 3]),
     Sampled {
-        matrices: Vec<f64>,
-        times: Vec<f64>,
+        matrices: Arc<[f64]>,
+        times: Arc<[f64]>,
         n_samples: usize,
     },
 }
@@ -27,7 +29,7 @@ impl RotationProvider {
         }
     }
 
-    pub fn new_sampled(matrices: Vec<f64>, times: Vec<f64>) -> LeibnizResult<Self> {
+    pub fn new_sampled(matrices: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
         let n_samples = times.len();
         validate_strictly_increasing_times(&times, "rotation provider")?;
         validate_sampled_series_len("rotation matrices", matrices.len(), n_samples * 9)?;

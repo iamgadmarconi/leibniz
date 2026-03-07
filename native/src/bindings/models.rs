@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use numpy::PyReadonlyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 
 use crate::bindings::common::{
-    PyIntegrateReturn, PyIntegrateReturnWithDiag, extract_params, make_native_rhs, pack_result,
+    PyIntegrateReturn, PyIntegrateReturnWithDiag, extract_params, pack_result,
     pack_result_with_diag, read_vec1, validate_time_array,
 };
 use crate::dynamics::perturbations::factory::PerturbationConfig;
@@ -12,8 +14,9 @@ use crate::dynamics::{self, DynamicsModel, ModelSpec};
 use crate::integrators::{IntegratorConfig, IntegratorMethod};
 use crate::jit;
 use crate::propagation::{
-    DiagnosticsOptions, PropagationRequest, PropagationService, ProviderBundleSpec,
-    SampledRotationProviderSpec, SampledVectorProviderSpec,
+    DiagnosticsOptions, EventLocator, EventOptions, PropagationModel, PropagationRequest,
+    PropagationService, ProviderBundleSpec, SampledRotationProviderSpec, SampledVectorProviderSpec,
+    VectorProviderRole,
 };
 
 fn extract_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<f64> {
@@ -79,8 +82,8 @@ fn make_optional_provider_spec(
             let pv: Vec<f64> = p.as_array().iter().copied().collect();
             let tv: Vec<f64> = t.as_array().iter().copied().collect();
             Ok(Some(SampledVectorProviderSpec {
-                positions: pv,
-                times: tv,
+                positions: Arc::<[f64]>::from(pv),
+                times: Arc::<[f64]>::from(tv),
             }))
         }
         (None, None) => Ok(None),
@@ -100,8 +103,8 @@ fn make_optional_rotation_provider_spec(
             let mv: Vec<f64> = m.as_array().iter().copied().collect();
             let tv: Vec<f64> = t.as_array().iter().copied().collect();
             Ok(Some(SampledRotationProviderSpec {
-                matrices: mv,
-                times: tv,
+                matrices: Arc::<[f64]>::from(mv),
+                times: Arc::<[f64]>::from(tv),
             }))
         }
         (None, None) => Ok(None),
@@ -235,6 +238,72 @@ fn parse_perturbations(pert_list: &Bound<'_, PyList>) -> PyResult<Vec<Perturbati
     Ok(result)
 }
 
+fn make_integrator_config(
+    method: &str,
+    order: u8,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+) -> PyResult<IntegratorConfig> {
+    Ok(IntegratorConfig {
+        method: IntegratorMethod::parse(method)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown method: '{method}'")))?,
+        order,
+        rtol,
+        atol,
+        max_step,
+        min_step,
+        max_steps,
+    })
+}
+
+fn make_event_config(
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> PyResult<(Option<EventLocator>, EventOptions)> {
+    Ok((
+        EventLocator::from_native(event_type, event_component, event_value)?,
+        EventOptions {
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        },
+    ))
+}
+
+fn make_nbody_provider_spec(
+    positions: &[f64],
+    times: &[f64],
+    n_samples: usize,
+    n_bodies: usize,
+    body_index: Option<usize>,
+    role: VectorProviderRole,
+) -> PyResult<Option<SampledVectorProviderSpec>> {
+    let Some(body_index) = body_index else {
+        return Ok(None);
+    };
+    if body_index >= n_bodies {
+        return Err(PyValueError::new_err(format!(
+            "{} index out of range",
+            role.as_str()
+        )));
+    }
+    let start = body_index * n_samples * 3;
+    let end = start + n_samples * 3;
+    Ok(Some(SampledVectorProviderSpec {
+        positions: Arc::<[f64]>::from(positions[start..end].to_vec()),
+        times: Arc::<[f64]>::from(times.to_vec()),
+    }))
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     model_id,
@@ -255,6 +324,13 @@ fn parse_perturbations(pert_list: &Bound<'_, PyList>) -> PyResult<Vec<Perturbati
     cb_sample_times = None,
     rot_matrices_flat = None,
     rot_sample_times = None,
+    event_type = None,
+    event_component = 0,
+    event_value = 0.0,
+    direction = 0,
+    terminal = true,
+    xtol = 1e-12,
+    gtol = 1e-12,
     return_accel_diagnostics = false,
     diag_max_points = 4000,
 ))]
@@ -278,6 +354,13 @@ fn integrate_native<'py>(
     cb_sample_times: Option<PyReadonlyArray1<'py, f64>>,
     rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
     rot_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
     return_accel_diagnostics: bool,
     diag_max_points: usize,
 ) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
@@ -300,30 +383,35 @@ fn integrate_native<'py>(
     } else {
         Vec::new()
     };
+    let (event, event_options) = make_event_config(
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    )?;
+    let mut providers = ProviderBundleSpec::default();
+    if let Some(spec) = make_optional_provider_spec(sun_positions_flat, sun_sample_times, "sun")? {
+        providers.insert_vector(VectorProviderRole::Sun, spec);
+    }
+    if let Some(spec) = make_optional_provider_spec(cb_positions_flat, cb_sample_times, "cb")? {
+        providers.insert_vector(VectorProviderRole::CentralBody, spec);
+    }
+    providers.rotation =
+        make_optional_rotation_provider_spec(rot_matrices_flat, rot_sample_times, "rotation")?;
     let result = PropagationService::run(PropagationRequest {
-        model: model_spec,
+        model: PropagationModel::Spec(model_spec),
         y0: y0_vec,
         t_eval: t_vec,
-        integrator: IntegratorConfig {
-            method: IntegratorMethod::parse(method)
-                .ok_or_else(|| PyValueError::new_err(format!("unknown method: '{method}'")))?,
-            order,
-            rtol,
-            atol,
-            max_step,
-            min_step,
-            max_steps,
-        },
+        integrator: make_integrator_config(
+            method, order, rtol, atol, max_step, min_step, max_steps,
+        )?,
         perturbations: perturbation_configs,
-        providers: ProviderBundleSpec {
-            sun: make_optional_provider_spec(sun_positions_flat, sun_sample_times, "sun")?,
-            central_body: make_optional_provider_spec(cb_positions_flat, cb_sample_times, "cb")?,
-            rotation: make_optional_rotation_provider_spec(
-                rot_matrices_flat,
-                rot_sample_times,
-                "rotation",
-            )?,
-        },
+        providers,
+        event,
+        event_options,
         diagnostics: DiagnosticsOptions {
             return_accel_diagnostics,
             max_points: diag_max_points,
@@ -346,6 +434,13 @@ fn integrate_native<'py>(
     min_step = 1e-12,
     max_steps = 1_000_000,
     order = 4,
+    event_type = None,
+    event_component = 0,
+    event_value = 0.0,
+    direction = 0,
+    terminal = true,
+    xtol = 1e-12,
+    gtol = 1e-12,
 ))]
 fn integrate_jit<'py>(
     py: Python<'py>,
@@ -360,11 +455,17 @@ fn integrate_jit<'py>(
     min_step: f64,
     max_steps: usize,
     order: u8,
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
 ) -> PyResult<PyIntegrateReturn<'py>> {
     let const_map = extract_params(constants)?;
     let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
     let system = jit::JitSystem::compile(&expr_refs, &const_map)?;
-    system.validate_indices()?;
 
     let dim = system.dim();
     let y0_vec = read_vec1("y0", y0, true)?;
@@ -376,32 +477,30 @@ fn integrate_jit<'py>(
     }
     let t_vec = read_vec1("t_eval", t_eval, true)?;
     validate_time_array(&t_vec, "t_eval")?;
-
-    let model: Box<dyn DynamicsModel> = Box::new(system);
-    let mut rhs_cb = make_native_rhs(model.as_ref());
-
-    let result = crate::integrators::dispatch(
-        IntegratorConfig {
-            method: IntegratorMethod::parse(method)
-                .ok_or_else(|| PyValueError::new_err(format!("unknown method: '{method}'")))?,
-            order,
-            rtol,
-            atol,
-            max_step,
-            min_step,
-            max_steps,
-        },
-        &mut rhs_cb,
-        &y0_vec,
-        &t_vec,
-        None,
-        0,
-        true,
-        1e-12,
-        1e-12,
+    let (event, event_options) = make_event_config(
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
     )?;
+    let result = PropagationService::run(PropagationRequest {
+        model: PropagationModel::Custom(Box::new(system)),
+        y0: y0_vec,
+        t_eval: t_vec,
+        integrator: make_integrator_config(
+            method, order, rtol, atol, max_step, min_step, max_steps,
+        )?,
+        perturbations: Vec::new(),
+        providers: ProviderBundleSpec::default(),
+        event,
+        event_options,
+        diagnostics: DiagnosticsOptions::default(),
+    })?;
 
-    pack_result(py, result)
+    pack_result(py, result.result)
 }
 
 #[pyfunction]
@@ -420,9 +519,17 @@ fn integrate_jit<'py>(
     max_steps = 1_000_000,
     order = 4,
     perturbations = None,
+    sun_body_index = None,
     central_body_index = None,
     rot_matrices_flat = None,
     rot_sample_times = None,
+    event_type = None,
+    event_component = 0,
+    event_value = 0.0,
+    direction = 0,
+    terminal = true,
+    xtol = 1e-12,
+    gtol = 1e-12,
     return_accel_diagnostics = false,
     diag_max_points = 4000,
 ))]
@@ -442,9 +549,17 @@ fn integrate_nbody<'py>(
     max_steps: usize,
     order: u8,
     perturbations: Option<&Bound<'py, PyList>>,
+    sun_body_index: Option<usize>,
     central_body_index: Option<usize>,
     rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
     rot_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
     return_accel_diagnostics: bool,
     diag_max_points: usize,
 ) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
@@ -478,57 +593,54 @@ fn integrate_nbody<'py>(
     } else {
         Vec::new()
     };
-    let (sun_provider, central_body_provider) = if !perturbation_configs.is_empty() {
-        let sun = Some(SampledVectorProviderSpec {
-            positions: positions[..n_samp * 3].to_vec(),
-            times: stimes.clone(),
-        });
-        let central = if let Some(cb_idx) = central_body_index {
-            if cb_idx >= n_bodies {
-                return Err(PyValueError::new_err("central_body_index out of range"));
-            }
-            let start = cb_idx * n_samp * 3;
-            let end = start + n_samp * 3;
-            Some(SampledVectorProviderSpec {
-                positions: positions[start..end].to_vec(),
-                times: stimes.clone(),
-            })
-        } else {
-            None
-        };
-        (sun, central)
-    } else {
-        (None, None)
-    };
+    let (event, event_options) = make_event_config(
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    )?;
+    let mut providers = ProviderBundleSpec::default();
+    if let Some(spec) = make_nbody_provider_spec(
+        &positions,
+        &stimes,
+        n_samp,
+        n_bodies,
+        sun_body_index,
+        VectorProviderRole::Sun,
+    )? {
+        providers.insert_vector(VectorProviderRole::Sun, spec);
+    }
+    if let Some(spec) = make_nbody_provider_spec(
+        &positions,
+        &stimes,
+        n_samp,
+        n_bodies,
+        central_body_index,
+        VectorProviderRole::CentralBody,
+    )? {
+        providers.insert_vector(VectorProviderRole::CentralBody, spec);
+    }
+    providers.rotation =
+        make_optional_rotation_provider_spec(rot_matrices_flat, rot_sample_times, "rotation")?;
 
     let result = PropagationService::run(PropagationRequest {
-        model: ModelSpec::NBody {
+        model: PropagationModel::Spec(ModelSpec::NBody {
             mus,
-            positions,
-            sample_times: stimes,
-        },
+            positions: Arc::<[f64]>::from(positions),
+            sample_times: Arc::<[f64]>::from(stimes),
+        }),
         y0: y0_vec,
         t_eval: t_vec,
-        integrator: IntegratorConfig {
-            method: IntegratorMethod::parse(method)
-                .ok_or_else(|| PyValueError::new_err(format!("unknown method: '{method}'")))?,
-            order,
-            rtol,
-            atol,
-            max_step,
-            min_step,
-            max_steps,
-        },
+        integrator: make_integrator_config(
+            method, order, rtol, atol, max_step, min_step, max_steps,
+        )?,
         perturbations: perturbation_configs,
-        providers: ProviderBundleSpec {
-            sun: sun_provider,
-            central_body: central_body_provider,
-            rotation: make_optional_rotation_provider_spec(
-                rot_matrices_flat,
-                rot_sample_times,
-                "rotation",
-            )?,
-        },
+        providers,
+        event,
+        event_options,
         diagnostics: DiagnosticsOptions {
             return_accel_diagnostics,
             max_points: diag_max_points,
@@ -561,8 +673,7 @@ fn list_models<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
 fn validate_equations(equations: Vec<String>, constants: &Bound<'_, PyDict>) -> PyResult<bool> {
     let const_map = extract_params(constants)?;
     let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
-    let system = jit::JitSystem::compile(&expr_refs, &const_map)?;
-    system.validate_indices()?;
+    jit::JitSystem::compile(&expr_refs, &const_map)?;
     Ok(true)
 }
 

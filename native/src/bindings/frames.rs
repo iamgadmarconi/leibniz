@@ -9,8 +9,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 
 use crate::bindings::common::read_opt_vec1;
+use crate::bindings::spice::PySpiceBackend;
 use crate::frames;
-use crate::frames::spice::PySpiceBackend;
 
 fn extract_frame_params(
     dict: Option<&Bound<'_, PyDict>>,
@@ -132,10 +132,14 @@ fn array_states_to_vec(
     Ok(Some(out))
 }
 
-fn py_ephemeris_to_map(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, Vec<[f64; 3]>>> {
+fn py_ephemeris_to_bundle(
+    dict: &Bound<'_, PyDict>,
+) -> PyResult<(Vec<String>, HashMap<String, Vec<[f64; 3]>>)> {
+    let mut body_names = Vec::with_capacity(dict.len());
     let mut out: HashMap<String, Vec<[f64; 3]>> = HashMap::new();
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
+        body_names.push(key.clone());
         let positions: Vec<Vec<f64>> = v.extract()?;
         let mut body = Vec::with_capacity(positions.len());
         for (i, p) in positions.iter().enumerate() {
@@ -156,7 +160,7 @@ fn py_ephemeris_to_map(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, Vec
         }
         out.insert(key, body);
     }
-    Ok(out)
+    Ok((body_names, out))
 }
 
 fn py_states_to_vec(states: Option<&Bound<'_, PyList>>) -> PyResult<Option<Vec<Vec<f64>>>> {
@@ -234,18 +238,6 @@ fn ephemeris_map_to_pyarray3<'py>(
     let arr = Array3::from_shape_vec((n_bodies, n_times, 3), flat)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
-}
-
-fn ephemeris_map_to_pydict<'py>(
-    py: Python<'py>,
-    body_ephemeris: &HashMap<String, Vec<[f64; 3]>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let out = PyDict::new(py);
-    for (name, positions) in body_ephemeris {
-        let rows: Vec<Vec<f64>> = positions.iter().map(|p| vec![p[0], p[1], p[2]]).collect();
-        out.set_item(name, rows)?;
-    }
-    Ok(out)
 }
 
 fn groundtrack_to_pydict<'py>(
@@ -454,7 +446,7 @@ fn transform_frame_bundle<'py>(
     frame_params: Option<&Bound<'py, PyDict>>,
     n_curve_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let body_ephemeris_map = py_ephemeris_to_map(body_ephemeris)?;
+    let (body_names, body_ephemeris_map) = py_ephemeris_to_bundle(body_ephemeris)?;
     let trajectory_states_vec = py_states_to_vec(trajectory_states)?;
     let sample_times_vec = read_opt_vec1("sample_times_et", sample_times_et)?;
     let trajectory_times_vec = read_opt_vec1("trajectory_times_et", trajectory_times_et)?;
@@ -470,17 +462,7 @@ fn transform_frame_bundle<'py>(
 
     let spice_backend = PySpiceBackend(py);
     let result = frames::execute_frame(Some(&spice_backend), &spec, &context, n_curve_points)?;
-    let out = PyDict::new(py);
-    out.set_item(
-        "body_ephemeris",
-        ephemeris_map_to_pydict(py, &result.body_ephemeris)?,
-    )?;
-    out.set_item("trajectory_states", result.trajectory_states)?;
-    match result.ground_track_terminator {
-        Some(gt) => out.set_item("ground_track_terminator", groundtrack_to_pydict(py, &gt)?)?,
-        None => out.set_item("ground_track_terminator", py.None())?,
-    }
-    Ok(out)
+    pack_frame_result_arrays(py, &body_names, result)
 }
 
 #[pyfunction]
@@ -527,7 +509,7 @@ fn compute_ground_track_terminator_native<'py>(
     n_times: usize,
     n_curve_points: usize,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let body_ephemeris_map = py_ephemeris_to_map(body_ephemeris)?;
+    let (_, body_ephemeris_map) = py_ephemeris_to_bundle(body_ephemeris)?;
     let normalized = frames::normalize_frame_type(frame_type);
     let gt = crate::frames::groundtrack::compute_ground_track_terminator(
         &body_ephemeris_map,

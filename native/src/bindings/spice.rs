@@ -2,8 +2,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
-use super::SpiceBackend;
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::frames::SpiceBackend;
 
 fn extract_mat3(obj: &Bound<'_, PyAny>) -> PyResult<[[f64; 3]; 3]> {
     let rows: Vec<Vec<f64>> = obj.extract()?;

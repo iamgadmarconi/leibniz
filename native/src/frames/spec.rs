@@ -17,9 +17,6 @@ pub enum FrameId {
     BodyOrbitalRotating,
     BodyFixedRotating,
     Cr3bpRotating,
-    Cr3bpCenter,
-    Cr3bpModal,
-    Cr3bpCenterModal,
 }
 
 impl FrameId {
@@ -30,9 +27,6 @@ impl FrameId {
             Self::BodyOrbitalRotating => "body_orbital_rotating",
             Self::BodyFixedRotating => "body_fixed_rotating",
             Self::Cr3bpRotating => "cr3bp_rotating",
-            Self::Cr3bpCenter => "cr3bp_center",
-            Self::Cr3bpModal => "cr3bp_modal",
-            Self::Cr3bpCenterModal => "cr3bp_center_modal",
         }
     }
 
@@ -43,9 +37,6 @@ impl FrameId {
             "body_orbital_rotating" => Some(Self::BodyOrbitalRotating),
             "body_fixed_rotating" => Some(Self::BodyFixedRotating),
             "cr3bp_rotating" => Some(Self::Cr3bpRotating),
-            "cr3bp_center" => Some(Self::Cr3bpCenter),
-            "cr3bp_modal" => Some(Self::Cr3bpModal),
-            "cr3bp_center_modal" => Some(Self::Cr3bpCenterModal),
             _ => None,
         }
     }
@@ -57,9 +48,6 @@ impl FrameId {
             Self::BodyOrbitalRotating.as_str(),
             Self::BodyFixedRotating.as_str(),
             Self::Cr3bpRotating.as_str(),
-            Self::Cr3bpCenter.as_str(),
-            Self::Cr3bpModal.as_str(),
-            Self::Cr3bpCenterModal.as_str(),
         ]
     }
 }
@@ -127,7 +115,7 @@ pub fn normalize_frame_type(frame_type: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameParamValue, FrameSpec, normalize_frame_type};
+    use super::{FrameId, FrameParamValue, FrameSpec, normalize_frame_type};
     use std::collections::HashMap;
 
     #[test]
@@ -147,5 +135,12 @@ mod tests {
         )
         .expect_err("unexpected params should fail");
         assert!(err.to_string().contains("does not accept frame_params"));
+    }
+
+    #[test]
+    fn removed_placeholder_frames_are_not_supported() {
+        assert!(FrameId::parse("cr3bp_center").is_none());
+        assert!(FrameId::parse("cr3bp_modal").is_none());
+        assert!(FrameId::parse("cr3bp_center_modal").is_none());
     }
 }

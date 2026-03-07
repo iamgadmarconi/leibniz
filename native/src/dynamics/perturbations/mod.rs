@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use crate::errors::{LeibnizError, LeibnizResult};
 
 use super::{
-    Cr3bpScaling, DynamicsContext, DynamicsModel, PerturbationTransform, StateFrame, StateLayout,
-    UnitSystem,
+    AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, PerturbationTransform,
+    PropagationDynamics, StateFrame, StateLayout, UnitSystem,
 };
 
 /// A perturbation contributes an additive acceleration in an inertial,
@@ -57,14 +57,14 @@ enum CompatibilityTransform {
 /// Wraps a perturbation-compatible `DynamicsModel` and layers additional
 /// accelerations on top after the compatibility contract has been validated.
 pub struct CompatibleDynamics {
-    base: Box<dyn DynamicsModel>,
+    base: Box<dyn PropagationDynamics>,
     perturbations: Vec<Box<dyn Perturbation>>,
     transform: CompatibilityTransform,
 }
 
 impl CompatibleDynamics {
     fn new(
-        base: Box<dyn DynamicsModel>,
+        base: Box<dyn PropagationDynamics>,
         perturbations: Vec<Box<dyn Perturbation>>,
         transform: CompatibilityTransform,
     ) -> Self {
@@ -77,10 +77,10 @@ impl CompatibleDynamics {
 }
 
 pub fn compose_dynamics(
-    base: Box<dyn DynamicsModel>,
+    base: Box<dyn PropagationDynamics>,
     perturbations: Vec<Box<dyn Perturbation>>,
     cr3bp_scaling: Option<Cr3bpScaling>,
-) -> LeibnizResult<Box<dyn DynamicsModel>> {
+) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     if perturbations.is_empty() {
         return Ok(base);
     }
@@ -177,7 +177,9 @@ impl DynamicsModel for CompatibleDynamics {
         }
         Ok(())
     }
+}
 
+impl AccelDiagnosticsProvider for CompatibleDynamics {
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
         self.base.declare_accel_terms(out);
         for (idx, p) in self.perturbations.iter().enumerate() {
@@ -236,7 +238,7 @@ pub struct RotatingFrameInfo {
 
 impl CompositeDynamics {
     pub fn new(
-        base: Box<dyn DynamicsModel>,
+        base: Box<dyn PropagationDynamics>,
         perturbations: Vec<Box<dyn Perturbation>>,
         frame_info: Option<RotatingFrameInfo>,
     ) -> Self {
@@ -269,7 +271,9 @@ impl DynamicsModel for CompositeDynamics {
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         self.0.rhs(t, y, dy)
     }
+}
 
+impl AccelDiagnosticsProvider for CompositeDynamics {
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
         self.0.declare_accel_terms(out)
     }
@@ -332,7 +336,7 @@ pub fn decimated_indices(n: usize, max_points: usize) -> Vec<usize> {
 
 /// Sample acceleration-term diagnostics from a dynamics model along a trajectory.
 pub fn collect_accel_diagnostics(
-    model: &dyn DynamicsModel,
+    model: &dyn AccelDiagnosticsProvider,
     sample_times: &[f64],
     sample_states_flat: &[f64],
     dim: usize,
@@ -400,7 +404,7 @@ pub fn collect_accel_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::{DynamicsContext, DynamicsModel};
+    use crate::dynamics::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
 
     struct DummyBase {
         context: DynamicsContext,
@@ -426,7 +430,9 @@ mod tests {
             dy[2] = y[5];
             Ok(())
         }
+    }
 
+    impl AccelDiagnosticsProvider for DummyBase {
         fn declare_accel_terms(&self, out: &mut Vec<String>) {
             out.push("base.custom".to_string());
             out.push("base.custom".to_string());
