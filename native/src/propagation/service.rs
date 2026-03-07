@@ -1,16 +1,13 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::dynamics::PropagationDynamics;
-use crate::dynamics::perturbations::ephemeris::EphemerisProvider;
 use crate::dynamics::perturbations::factory::{self, PerturbationProviders};
-use crate::dynamics::perturbations::rotation::RotationProvider;
 use crate::dynamics::perturbations::{AccelDiagnostics, compose_dynamics};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
 use tracing::{debug, info_span};
 
-use super::providers::{ProviderBundleSpec, VectorProviderRole};
+use super::diagnostics::collect_requested_accel_diagnostics;
 use super::request::PropagationRequest;
 
 pub struct PropagationResponse {
@@ -34,56 +31,10 @@ impl PropagationService {
             accel_diagnostics = request.diagnostics.return_accel_diagnostics,
         );
         let _guard = span.enter();
-        request.validate()?;
-        let super::request::PropagationRequest {
-            model,
-            y0,
-            t_eval,
-            integrator,
-            perturbations,
-            providers,
-            event,
-            event_options,
-            diagnostics,
-        } = request;
-
-        let model = model.build()?;
-        let model_dim = model.dim();
-        let mut event = event
-            .as_ref()
-            .map(|locator| locator.build_event_fn(model_dim))
-            .transpose()?;
-        let final_model = Self::compose_model(model, &providers, &perturbations)?;
-
-        let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| final_model.rhs(t, y, out);
-        let result = integrators::dispatch(
-            integrator,
-            &mut rhs_cb,
-            &y0,
-            &t_eval,
-            event.as_mut(),
-            event_options.direction,
-            event_options.terminal,
-            event_options.xtol,
-            event_options.gtol,
-        )?;
-
-        let accel_diagnostics = if diagnostics.return_accel_diagnostics {
-            let sample_times = result.internal_times.as_ref().unwrap_or(&result.times);
-            let sample_states = result
-                .internal_states_flat
-                .as_ref()
-                .unwrap_or(&result.states_flat);
-            Some(crate::dynamics::perturbations::collect_accel_diagnostics(
-                final_model.as_ref(),
-                sample_times,
-                sample_states,
-                result.dim,
-                diagnostics.max_points.max(1),
-            ))
-        } else {
-            None
-        };
+        let mut prepared = PreparedPropagation::from_request(request)?;
+        let result = Self::run_integration(&mut prepared)?;
+        let accel_diagnostics =
+            collect_requested_accel_diagnostics(prepared.diagnostics, &result, prepared.model.as_ref());
 
         debug!(
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -99,16 +50,31 @@ impl PropagationService {
         })
     }
 
+    fn run_integration(prepared: &mut PreparedPropagation) -> LeibnizResult<IntegrationResult> {
+        let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
+        integrators::dispatch(
+            prepared.integrator,
+            &mut rhs_cb,
+            &prepared.y0,
+            &prepared.t_eval,
+            prepared.diagnostics.return_accel_diagnostics,
+            prepared.event.as_mut(),
+            prepared.event_options.direction,
+            prepared.event_options.terminal,
+            prepared.event_options.xtol,
+            prepared.event_options.gtol,
+        )
+    }
+
     fn compose_model(
         base: Box<dyn PropagationDynamics>,
-        providers: &ProviderBundleSpec,
+        providers: PerturbationProviders,
         perturbations: &[factory::PerturbationConfig],
     ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
         if perturbations.is_empty() {
             return Ok(base);
         }
 
-        let providers = Self::build_providers(providers)?;
         let perturbations = perturbations
             .iter()
             .cloned()
@@ -116,29 +82,43 @@ impl PropagationService {
             .collect::<LeibnizResult<Vec<_>>>()?;
         compose_dynamics(base, perturbations)
     }
+}
 
-    fn build_providers(providers: &ProviderBundleSpec) -> LeibnizResult<PerturbationProviders> {
-        Ok(PerturbationProviders {
-            sun: providers
-                .vector(VectorProviderRole::Sun)
-                .as_ref()
-                .map(|spec| EphemerisProvider::new(spec.positions.clone(), spec.times.clone()))
-                .transpose()?
-                .map(Arc::new),
-            central_body: providers
-                .vector(VectorProviderRole::CentralBody)
-                .as_ref()
-                .map(|spec| EphemerisProvider::new(spec.positions.clone(), spec.times.clone()))
-                .transpose()?
-                .map(Arc::new),
-            rotation: providers
-                .rotation
-                .as_ref()
-                .map(|spec| {
-                    RotationProvider::new_sampled(spec.matrices.clone(), spec.times.clone())
-                })
-                .transpose()?
-                .map(Arc::new),
+struct PreparedPropagation {
+    y0: Vec<f64>,
+    t_eval: Vec<f64>,
+    integrator: crate::integrators::IntegratorConfig,
+    event: Option<crate::integrators::EventFn<'static>>,
+    event_options: super::events::EventOptions,
+    model: Box<dyn PropagationDynamics>,
+    diagnostics: super::diagnostics::DiagnosticsOptions,
+}
+
+impl PreparedPropagation {
+    fn from_request(request: PropagationRequest) -> LeibnizResult<Self> {
+        request.validate()?;
+        let event = request.build_event_fn()?;
+        let super::request::PropagationRequest {
+            model,
+            y0,
+            t_eval,
+            integrator,
+            perturbations,
+            providers,
+            event: _,
+            event_options,
+            diagnostics,
+        } = request;
+        let providers = providers.materialize()?;
+        let model = PropagationService::compose_model(model.build()?, providers, &perturbations)?;
+        Ok(Self {
+            y0,
+            t_eval,
+            integrator,
+            event,
+            event_options,
+            model,
+            diagnostics,
         })
     }
 }

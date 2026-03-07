@@ -171,6 +171,7 @@ fn py_ephemeris_to_bundle(
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
         let positions: Vec<Vec<f64>> = v.extract()?;
+        validate_len_limit("body_ephemeris time axis", positions.len(), MAX_FRAME_TIME_SAMPLES)?;
         let mut body = Vec::with_capacity(positions.len());
         for (i, p) in positions.iter().enumerate() {
             if p.len() < 3 {
@@ -201,6 +202,11 @@ fn py_states_to_vec(states: Option<&Bound<'_, PyList>>) -> PyResult<Option<Vec<V
         return Ok(None);
     };
     let rows: Vec<Vec<f64>> = list.extract()?;
+    validate_len_limit(
+        "trajectory_states rows",
+        rows.len(),
+        MAX_FRAME_TRAJECTORY_STATES,
+    )?;
     if rows.iter().flatten().any(|v| !v.is_finite()) {
         return Err(PyValueError::new_err(
             "trajectory_states must contain only finite values",

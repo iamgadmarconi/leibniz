@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::dynamics::perturbations::ephemeris::EphemerisProvider;
+use crate::dynamics::perturbations::factory::PerturbationProviders;
+use crate::dynamics::perturbations::rotation::RotationProvider;
 use crate::errors::{LeibnizError, LeibnizResult};
 
 pub const MAX_PROVIDER_SAMPLE_POINTS: usize = 250_000;
@@ -22,12 +25,47 @@ pub struct ProviderDescriptor {
 pub struct SampledVectorProviderSpec {
     pub positions: Arc<[f64]>,
     pub times: Arc<[f64]>,
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone)]
 pub struct SampledRotationProviderSpec {
     pub matrices: Arc<[f64]>,
     pub times: Arc<[f64]>,
+}
+
+impl SampledVectorProviderSpec {
+    pub fn new(positions: Arc<[f64]>, times: Arc<[f64]>) -> Self {
+        Self {
+            positions,
+            times,
+            offset: 0,
+        }
+    }
+
+    pub fn with_offset(mut self, offset: usize) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    pub fn positions_slice(&self) -> LeibnizResult<&[f64]> {
+        let len = self.times.len() * 3;
+        let end = self.offset.saturating_add(len);
+        self.positions.get(self.offset..end).ok_or_else(|| {
+            LeibnizError::provider_config(format!(
+                "vector provider positions slice [{}, {}) is out of bounds for backing array length {}",
+                self.offset,
+                end,
+                self.positions.len()
+            ))
+        })
+    }
+}
+
+impl SampledRotationProviderSpec {
+    pub fn new(matrices: Arc<[f64]>, times: Arc<[f64]>) -> Self {
+        Self { matrices, times }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,6 +133,27 @@ impl ProviderBundleSpec {
         }
         Ok(())
     }
+
+    pub fn materialize(&self) -> LeibnizResult<PerturbationProviders> {
+        Ok(PerturbationProviders {
+            sun: self
+                .vector(VectorProviderRole::Sun)
+                .map(EphemerisProvider::from_spec)
+                .transpose()?
+                .map(Arc::new),
+            central_body: self
+                .vector(VectorProviderRole::CentralBody)
+                .map(EphemerisProvider::from_spec)
+                .transpose()?
+                .map(Arc::new),
+            rotation: self
+                .rotation
+                .as_ref()
+                .map(RotationProvider::from_spec)
+                .transpose()?
+                .map(Arc::new),
+        })
+    }
 }
 
 fn validate_sampled_vector_spec(
@@ -107,15 +166,18 @@ fn validate_sampled_vector_spec(
         .find(|descriptor| descriptor.id == name)
         .map(|descriptor| descriptor.component_stride)
         .unwrap_or(3);
-    if spec.positions.len() != spec.times.len() * stride {
+    let expected_len = spec.times.len() * stride;
+    let end = spec.offset.saturating_add(expected_len);
+    if (spec.offset == 0 && spec.positions.len() != expected_len) || end > spec.positions.len() {
         return Err(LeibnizError::provider_config(format!(
-            "{name} provider positions length ({}) must equal times length * {} ({})",
+            "{name} provider positions length ({}) with offset {} must cover times length * {} ({})",
             spec.positions.len(),
+            spec.offset,
             stride,
-            spec.times.len() * stride
+            expected_len
         )));
     }
-    if spec.positions.iter().any(|value| !value.is_finite()) {
+    if spec.positions_slice()?.iter().any(|value| !value.is_finite()) {
         return Err(LeibnizError::provider_config(format!(
             "{name} provider positions must contain only finite values"
         )));

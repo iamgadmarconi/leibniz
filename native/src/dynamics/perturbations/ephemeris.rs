@@ -6,38 +6,49 @@ use std::sync::Arc;
 /// Provides O(log n) lookup via binary search + lerp, identical to the
 /// scheme used in `n_body.rs`.
 use crate::dynamics::sampled::{
-    interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
+    interpolate_array, interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
 };
 use crate::errors::LeibnizResult;
+use crate::propagation::SampledVectorProviderSpec;
 
 pub struct EphemerisProvider {
     positions: Arc<[f64]>,
     times: Arc<[f64]>,
     n_samples: usize,
+    offset: usize,
 }
 
 impl EphemerisProvider {
     pub fn new(positions: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
+        Self::new_with_offset(positions, times, 0)
+    }
+
+    pub fn new_with_offset(
+        positions: Arc<[f64]>,
+        times: Arc<[f64]>,
+        offset: usize,
+    ) -> LeibnizResult<Self> {
         let n_samples = times.len();
         validate_strictly_increasing_times(&times, "ephemeris provider")?;
-        validate_sampled_series_len("positions", positions.len(), n_samples * 3)?;
+        let expected_len = n_samples * 3;
+        if offset.saturating_add(expected_len) > positions.len() {
+            validate_sampled_series_len("positions", positions.len().saturating_sub(offset), expected_len)?;
+        }
         Ok(Self {
             positions,
             times,
             n_samples,
+            offset,
         })
+    }
+
+    pub fn from_spec(spec: &SampledVectorProviderSpec) -> LeibnizResult<Self> {
+        Self::new_with_offset(spec.positions.clone(), spec.times.clone(), spec.offset)
     }
 
     #[inline]
     pub fn position_at(&self, t: f64) -> [f64; 3] {
-        let (lo, hi, frac) = interpolation_segment(&self.times, t);
-
-        let b0 = lo * 3;
-        let b1 = hi * 3;
-        [
-            self.positions[b0] + frac * (self.positions[b1] - self.positions[b0]),
-            self.positions[b0 + 1] + frac * (self.positions[b1 + 1] - self.positions[b0 + 1]),
-            self.positions[b0 + 2] + frac * (self.positions[b1 + 2] - self.positions[b0 + 2]),
-        ]
+        let values = &self.positions[self.offset..self.offset + self.n_samples * 3];
+        interpolate_array::<3>(values, interpolation_segment(&self.times, t))
     }
 }

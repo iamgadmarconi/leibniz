@@ -1,9 +1,14 @@
+pub mod builders;
 pub mod diagnostics;
 pub mod events;
 pub mod providers;
 pub mod request;
 pub mod service;
 
+pub use builders::{
+    MAX_NBODY_SAMPLE_POINTS, NativeEventConfig, build_request_from_custom_model,
+    build_request_from_model_spec, build_request_from_nbody,
+};
 pub use diagnostics::{
     DEFAULT_ACCEL_DIAGNOSTIC_POINTS, DiagnosticsOptions, MAX_ACCEL_DIAGNOSTIC_POINTS,
 };

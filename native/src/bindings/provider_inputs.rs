@@ -18,10 +18,10 @@ pub(crate) fn make_optional_provider_spec(
         (Some(p), Some(t)) => {
             let positions = read_vec1(&format!("{name}_positions"), p, true)?;
             let times = read_vec1(&format!("{name}_sample_times"), t, true)?;
-            Ok(Some(SampledVectorProviderSpec {
-                positions: Arc::<[f64]>::from(positions),
-                times: Arc::<[f64]>::from(times),
-            }))
+            Ok(Some(SampledVectorProviderSpec::new(
+                Arc::<[f64]>::from(positions),
+                Arc::<[f64]>::from(times),
+            )))
         }
         (None, None) => Ok(None),
         _ => Err(PyValueError::new_err(format!(
@@ -39,10 +39,10 @@ pub(crate) fn make_optional_rotation_provider_spec(
         (Some(m), Some(t)) => {
             let matrices = read_vec1(&format!("{name}_matrices"), m, true)?;
             let times = read_vec1(&format!("{name}_sample_times"), t, true)?;
-            Ok(Some(SampledRotationProviderSpec {
-                matrices: Arc::<[f64]>::from(matrices),
-                times: Arc::<[f64]>::from(times),
-            }))
+            Ok(Some(SampledRotationProviderSpec::new(
+                Arc::<[f64]>::from(matrices),
+                Arc::<[f64]>::from(times),
+            )))
         }
         (None, None) => Ok(None),
         _ => Err(PyValueError::new_err(format!(
@@ -52,8 +52,8 @@ pub(crate) fn make_optional_rotation_provider_spec(
 }
 
 pub(crate) fn make_nbody_provider_spec(
-    positions: &[f64],
-    times: &[f64],
+    positions: Arc<[f64]>,
+    times: Arc<[f64]>,
     n_samples: usize,
     n_bodies: usize,
     body_index: Option<usize>,
@@ -69,11 +69,9 @@ pub(crate) fn make_nbody_provider_spec(
         )));
     }
     let start = body_index * n_samples * 3;
-    let end = start + n_samples * 3;
-    Ok(Some(SampledVectorProviderSpec {
-        positions: Arc::<[f64]>::from(positions[start..end].to_vec()),
-        times: Arc::<[f64]>::from(times.to_vec()),
-    }))
+    Ok(Some(
+        SampledVectorProviderSpec::new(positions, times).with_offset(start),
+    ))
 }
 
 pub(crate) fn build_provider_bundle(

@@ -122,13 +122,14 @@ pub fn dispatch(
     rhs: &mut RhsCallback<'_>,
     y0: &[f64],
     t_vec: &[f64],
+    retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
     direction: i32,
     terminal: bool,
     xtol: f64,
     gtol: f64,
 ) -> LeibnizResult<IntegrationResult> {
-    match config.method {
+    let mut result = match config.method {
         IntegratorMethod::Rk4 => {
             fixed::integrate_fixed(rhs, y0, t_vec, 4, event_fn, direction, terminal, xtol, gtol)
         }
@@ -192,5 +193,10 @@ pub fn dispatch(
                 gtol,
             )
         }
+    }?;
+    if !retain_internal_history {
+        result.internal_times = None;
+        result.internal_states_flat = None;
     }
+    Ok(result)
 }

@@ -1,12 +1,15 @@
-use std::collections::HashMap;
-use std::sync::LazyLock;
-
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::spice::SpiceBackend;
+use tracing::info_span;
 
+use super::engines::body_fixed_rotating::BodyFixedRotatingEngine;
+use super::engines::body_inertial::BodyInertialEngine;
+use super::engines::body_orbital_rotating::BodyOrbitalRotatingEngine;
+use super::engines::cr3bp_rotating::Cr3bpRotatingEngine;
+use super::engines::sun_inertial::SunInertialEngine;
+use super::engines::FrameEngine;
 use super::groundtrack;
-use super::registry::FrameRegistry;
-use super::{FrameBody, FrameBundle, FrameContext, FrameParamValue, FrameResult, FrameSpec, supported_frame_ids};
+use super::{FrameBundle, FrameContext, FrameResult, FrameSpec};
 
 pub fn execute_frame(
     spice: Option<&dyn SpiceBackend>,
@@ -14,6 +17,14 @@ pub fn execute_frame(
     ctx: &FrameContext<'_>,
     n_curve_points: usize,
 ) -> LeibnizResult<FrameResult> {
+    let span = info_span!(
+        "frames.execute",
+        frame_type = spec.frame_type(),
+        body_count = ctx.body_ephemeris.len(),
+        has_trajectory = ctx.trajectory_states.is_some(),
+        has_sample_times = ctx.sample_times_et.is_some(),
+    );
+    let _guard = span.enter();
     let (body_ephemeris, trajectory_states) = transform_frame_data(spice, spec, ctx)?;
     let ground_track_terminator = trajectory_states
         .as_ref()
@@ -31,18 +42,7 @@ pub fn transform_frame_data(
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)> {
-    static REGISTRY: LazyLock<FrameRegistry> = LazyLock::new(FrameRegistry::default);
-
-    let frame_type = spec.frame_type();
-    let engine = REGISTRY.resolve(spec.frame_id()).ok_or_else(|| {
-        let supported = supported_frame_ids().join("|");
-        LeibnizError::ValueError(format!(
-            "unknown frame_type '{}', expected {}",
-            frame_type, supported
-        ))
-    })?;
-
-    engine.transform(spice, spec, ctx)
+    resolve_engine(spec).transform(spice, spec, ctx)
 }
 
 pub fn compute_ground_track(
@@ -57,9 +57,22 @@ pub fn compute_ground_track(
     groundtrack::compute_ground_track_terminator(body_ephemeris, spec, n_times, n_curve_points)
 }
 
+fn resolve_engine(spec: &FrameSpec) -> &'static dyn FrameEngine {
+    match spec.frame_id() {
+        super::FrameId::SunInertial => &SunInertialEngine,
+        super::FrameId::BodyInertial => &BodyInertialEngine,
+        super::FrameId::BodyOrbitalRotating => &BodyOrbitalRotatingEngine,
+        super::FrameId::BodyFixedRotating => &BodyFixedRotatingEngine,
+        super::FrameId::Cr3bpRotating => &Cr3bpRotatingEngine,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+    use crate::frames::{FrameBody, FrameParamValue};
 
     struct MockSpice;
 
