@@ -27,7 +27,10 @@ impl NativeEventKind {
     }
 
     pub fn supported_ids() -> Vec<&'static str> {
-        descriptors().iter().map(|descriptor| descriptor.id).collect()
+        descriptors()
+            .iter()
+            .map(|descriptor| descriptor.id)
+            .collect()
     }
 
     pub fn parse(event_type: &str) -> Option<Self> {
@@ -134,7 +137,7 @@ impl EventLocator {
 }
 
 mod plane_crossing {
-    use super::{EventLocator, EventFn, NativeEventDescriptor, NativeEventKind, SurfaceEvent};
+    use super::{EventFn, EventLocator, NativeEventDescriptor, NativeEventKind, SurfaceEvent};
 
     pub(super) const fn descriptor() -> NativeEventDescriptor {
         NativeEventDescriptor {
@@ -167,7 +170,7 @@ mod plane_crossing {
 }
 
 mod sphere_crossing {
-    use super::{EventLocator, EventFn, NativeEventDescriptor, NativeEventKind, SurfaceEvent};
+    use super::{EventFn, EventLocator, NativeEventDescriptor, NativeEventKind, SurfaceEvent};
 
     pub(super) const fn descriptor() -> NativeEventDescriptor {
         NativeEventDescriptor {

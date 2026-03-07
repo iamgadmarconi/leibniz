@@ -109,16 +109,9 @@ impl FrameService {
                 supported
             )));
         }
-        Ok(
-            frame_id
-                .descriptor()
-                .flat_transform
-                .expect("flat transform capability requires a flat transform implementation")(
-                positions_flat,
-                ref_positions_flat,
-                n_points,
-            ),
-        )
+        Ok(frame_id.descriptor().flat_transform.expect(
+            "flat transform capability requires a flat transform implementation",
+        )(positions_flat, ref_positions_flat, n_points))
     }
 }
 

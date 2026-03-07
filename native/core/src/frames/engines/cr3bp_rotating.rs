@@ -32,7 +32,8 @@ fn parse_spec(
     _reference_body: &str,
     frame_params: HashMap<String, FrameParamValue>,
 ) -> LeibnizResult<FrameSpec> {
-    let primary_body = required_string_param(FrameId::Cr3bpRotating, &frame_params, "primary_body")?;
+    let primary_body =
+        required_string_param(FrameId::Cr3bpRotating, &frame_params, "primary_body")?;
     let secondary_body =
         required_string_param(FrameId::Cr3bpRotating, &frame_params, "secondary_body")?;
     reject_unknown_params(FrameId::Cr3bpRotating, &frame_params)?;

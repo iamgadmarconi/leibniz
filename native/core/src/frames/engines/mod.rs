@@ -1,9 +1,7 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::spice::SpiceBackend;
 
-use crate::frames::{
-    FrameBody, FrameBundle, FrameContext, FrameSpec, resolve_body_positions,
-};
+use crate::frames::{FrameBody, FrameBundle, FrameContext, FrameSpec, resolve_body_positions};
 
 pub(crate) mod body_fixed_rotating;
 pub(crate) mod body_inertial;

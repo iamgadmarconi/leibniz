@@ -39,7 +39,11 @@ fn transform_with_spice(
     transform(spec, ctx)
 }
 
-fn flat_transform(positions_flat: &[f64], _ref_positions_flat: &[f64], _n_points: usize) -> Vec<f64> {
+fn flat_transform(
+    positions_flat: &[f64],
+    _ref_positions_flat: &[f64],
+    _n_points: usize,
+) -> Vec<f64> {
     positions_flat.to_vec()
 }
 
