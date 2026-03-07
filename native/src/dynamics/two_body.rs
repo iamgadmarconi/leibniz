@@ -1,6 +1,6 @@
-use crate::errors::LeibnizResult;
-use super::DynamicsModel;
 use super::perturbations::AccelTermSample;
+use super::{DynamicsContext, DynamicsModel};
+use crate::errors::LeibnizResult;
 
 /// Keplerian two-body dynamics.
 ///
@@ -27,6 +27,10 @@ impl DynamicsModel for TwoBody {
 
     fn dim(&self) -> usize {
         6
+    }
+
+    fn context(&self) -> DynamicsContext {
+        DynamicsContext::inertial_translational()
     }
 
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {

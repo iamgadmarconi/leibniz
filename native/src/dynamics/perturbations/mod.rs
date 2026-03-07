@@ -9,7 +9,12 @@ pub mod srp;
 
 use std::collections::{HashMap, HashSet};
 
-use super::DynamicsModel;
+use crate::errors::{LeibnizError, LeibnizResult};
+
+use super::{
+    Cr3bpScaling, DynamicsContext, DynamicsModel, PerturbationTransform, StateFrame, StateLayout,
+    UnitSystem,
+};
 
 /// A perturbation contributes an additive acceleration in an inertial,
 /// dimensional (km, km/s) coordinate system.
@@ -43,58 +48,117 @@ pub struct AccelDiagnostics {
     pub values_flat: Vec<f64>,
 }
 
-/// Frame metadata for CR3BP so that perturbations (which work in inertial
-/// dimensional coordinates) can be applied after a round-trip transform.
-pub struct RotatingFrameInfo {
-    pub l_star: f64,
-    pub t_star: f64,
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CompatibilityTransform {
+    Identity,
+    Cr3bpSynodic { scaling: Cr3bpScaling },
 }
 
-/// Wraps any base `DynamicsModel` and layers additional perturbation
-/// accelerations on top.
-pub struct CompositeDynamics {
+/// Wraps a perturbation-compatible `DynamicsModel` and layers additional
+/// accelerations on top after the compatibility contract has been validated.
+pub struct CompatibleDynamics {
     base: Box<dyn DynamicsModel>,
     perturbations: Vec<Box<dyn Perturbation>>,
-    frame_info: Option<RotatingFrameInfo>,
+    transform: CompatibilityTransform,
 }
 
-impl CompositeDynamics {
-    pub fn new(
+impl CompatibleDynamics {
+    fn new(
         base: Box<dyn DynamicsModel>,
         perturbations: Vec<Box<dyn Perturbation>>,
-        frame_info: Option<RotatingFrameInfo>,
+        transform: CompatibilityTransform,
     ) -> Self {
         Self {
             base,
             perturbations,
-            frame_info,
+            transform,
         }
     }
 }
 
-impl DynamicsModel for CompositeDynamics {
+pub fn compose_dynamics(
+    base: Box<dyn DynamicsModel>,
+    perturbations: Vec<Box<dyn Perturbation>>,
+    cr3bp_scaling: Option<Cr3bpScaling>,
+) -> LeibnizResult<Box<dyn DynamicsModel>> {
+    if perturbations.is_empty() {
+        return Ok(base);
+    }
+
+    let ctx = base.context();
+    let transform = match compatible_transform(ctx, cr3bp_scaling)? {
+        Some(transform) => transform,
+        None => return Ok(base),
+    };
+
+    Ok(Box::new(CompatibleDynamics::new(
+        base,
+        perturbations,
+        transform,
+    )))
+}
+
+fn compatible_transform(
+    ctx: DynamicsContext,
+    cr3bp_scaling: Option<Cr3bpScaling>,
+) -> LeibnizResult<Option<CompatibilityTransform>> {
+    if ctx.state_layout != StateLayout::Translational6 {
+        return Err(LeibnizError::ValueError(
+            "perturbations require a translational 6-state model".into(),
+        ));
+    }
+
+    match ctx.perturbation_transform {
+        PerturbationTransform::Identity => Ok(Some(CompatibilityTransform::Identity)),
+        PerturbationTransform::Cr3bpSynodicToInertial { scaling } => {
+            Ok(Some(CompatibilityTransform::Cr3bpSynodic { scaling }))
+        }
+        PerturbationTransform::Unsupported { reason }
+            if ctx.frame == StateFrame::Cr3bpRotating
+                && ctx.units == UnitSystem::Nondimensional =>
+        {
+            let scaling = cr3bp_scaling.ok_or_else(|| {
+                LeibnizError::ValueError(format!(
+                    "{reason}; provide 'l_star' and 't_star' in the model parameters"
+                ))
+            })?;
+            Ok(Some(CompatibilityTransform::Cr3bpSynodic {
+                scaling: scaling.validate()?,
+            }))
+        }
+        PerturbationTransform::Unsupported { reason } => {
+            Err(LeibnizError::ValueError(reason.into()))
+        }
+    }
+}
+
+impl DynamicsModel for CompatibleDynamics {
     fn name(&self) -> &'static str {
-        "composite"
+        "compatible"
     }
 
     fn dim(&self) -> usize {
         self.base.dim()
     }
 
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> crate::errors::LeibnizResult<()> {
+    fn context(&self) -> DynamicsContext {
+        self.base.context()
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         self.base.rhs(t, y, dy)?;
 
         if self.perturbations.is_empty() {
             return Ok(());
         }
 
-        if let Some(ref fi) = self.frame_info {
-            let (r_in, v_in) = synodic_to_inertial(y, t, fi.l_star, fi.t_star);
+        if let CompatibilityTransform::Cr3bpSynodic { scaling } = self.transform {
+            let (r_in, v_in) = synodic_to_inertial(y, t, scaling.l_star, scaling.t_star);
             let mut a_pert = [0.0; 3];
             for p in &self.perturbations {
-                p.acceleration(t * fi.t_star, &r_in, &v_in, &mut a_pert);
+                p.acceleration(t * scaling.t_star, &r_in, &v_in, &mut a_pert);
             }
-            let scale = fi.t_star * fi.t_star / fi.l_star;
+            let scale = scaling.t_star * scaling.t_star / scaling.l_star;
             let cos_t = t.cos();
             let sin_t = t.sin();
             dy[3] += (cos_t * a_pert[0] + sin_t * a_pert[1]) * scale;
@@ -128,15 +192,15 @@ impl DynamicsModel for CompositeDynamics {
             return;
         }
 
-        if let Some(ref fi) = self.frame_info {
+        if let CompatibilityTransform::Cr3bpSynodic { scaling } = self.transform {
             // CR3BP rotating non-dimensional -> inertial dimensional
-            let (r_in, v_in) = synodic_to_inertial(y, t, fi.l_star, fi.t_star);
-            let scale = fi.t_star * fi.t_star / fi.l_star;
+            let (r_in, v_in) = synodic_to_inertial(y, t, scaling.l_star, scaling.t_star);
+            let scale = scaling.t_star * scaling.t_star / scaling.l_star;
             let cos_t = t.cos();
             let sin_t = t.sin();
             for (idx, p) in self.perturbations.iter().enumerate() {
                 let mut a_dim = [0.0; 3];
-                p.acceleration(t * fi.t_star, &r_in, &v_in, &mut a_dim);
+                p.acceleration(t * scaling.t_star, &r_in, &v_in, &mut a_dim);
                 let ax = (cos_t * a_dim[0] + sin_t * a_dim[1]) * scale;
                 let ay = (-sin_t * a_dim[0] + cos_t * a_dim[1]) * scale;
                 let az = a_dim[2] * scale;
@@ -158,6 +222,60 @@ impl DynamicsModel for CompositeDynamics {
                 a,
             ));
         }
+    }
+}
+
+/// Backwards-compatible wrapper retained while bindings migrate to the typed
+/// compatibility layer.
+pub struct CompositeDynamics(CompatibleDynamics);
+
+pub struct RotatingFrameInfo {
+    pub l_star: f64,
+    pub t_star: f64,
+}
+
+impl CompositeDynamics {
+    pub fn new(
+        base: Box<dyn DynamicsModel>,
+        perturbations: Vec<Box<dyn Perturbation>>,
+        frame_info: Option<RotatingFrameInfo>,
+    ) -> Self {
+        let transform = match frame_info {
+            Some(info) => CompatibilityTransform::Cr3bpSynodic {
+                scaling: Cr3bpScaling {
+                    l_star: info.l_star,
+                    t_star: info.t_star,
+                },
+            },
+            None => CompatibilityTransform::Identity,
+        };
+        Self(CompatibleDynamics::new(base, perturbations, transform))
+    }
+}
+
+impl DynamicsModel for CompositeDynamics {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+
+    fn context(&self) -> DynamicsContext {
+        self.0.context()
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        self.0.rhs(t, y, dy)
+    }
+
+    fn declare_accel_terms(&self, out: &mut Vec<String>) {
+        self.0.declare_accel_terms(out)
+    }
+
+    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
+        self.0.accel_terms(t, y, out)
     }
 }
 
@@ -276,5 +394,160 @@ pub fn collect_accel_diagnostics(
         sample_times: out_times,
         term_ids,
         values_flat,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynamics::{DynamicsContext, DynamicsModel};
+
+    struct DummyBase {
+        context: DynamicsContext,
+    }
+
+    impl DynamicsModel for DummyBase {
+        fn name(&self) -> &'static str {
+            "dummy"
+        }
+
+        fn dim(&self) -> usize {
+            6
+        }
+
+        fn context(&self) -> DynamicsContext {
+            self.context
+        }
+
+        fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+            dy.fill(0.0);
+            dy[0] = y[3];
+            dy[1] = y[4];
+            dy[2] = y[5];
+            Ok(())
+        }
+
+        fn declare_accel_terms(&self, out: &mut Vec<String>) {
+            out.push("base.custom".to_string());
+            out.push("base.custom".to_string());
+        }
+
+        fn accel_terms(&self, _t: f64, _y: &[f64], out: &mut Vec<AccelTermSample>) {
+            out.push(AccelTermSample::new("base.custom", [1.0, 0.0, 0.0]));
+            out.push(AccelTermSample::new("base.custom", [0.5, 0.0, 0.0]));
+        }
+    }
+
+    struct ConstantPerturbation {
+        id: &'static str,
+        accel: [f64; 3],
+    }
+
+    impl Perturbation for ConstantPerturbation {
+        fn term_id(&self) -> &'static str {
+            self.id
+        }
+
+        fn acceleration(&self, _t: f64, _r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
+            a_out[0] += self.accel[0];
+            a_out[1] += self.accel[1];
+            a_out[2] += self.accel[2];
+        }
+    }
+
+    #[test]
+    fn compose_inertial_model_adds_perturbation_acceleration() {
+        let model = compose_dynamics(
+            Box::new(DummyBase {
+                context: DynamicsContext::inertial_translational(),
+            }),
+            vec![Box::new(ConstantPerturbation {
+                id: "test",
+                accel: [0.1, 0.2, 0.3],
+            })],
+            None,
+        )
+        .expect("composition should succeed");
+
+        let mut dy = vec![0.0; 6];
+        model
+            .rhs(0.0, &[1.0, 0.0, 0.0, 4.0, 5.0, 6.0], &mut dy)
+            .expect("rhs should succeed");
+        assert_eq!(dy[0], 4.0);
+        assert_eq!(dy[1], 5.0);
+        assert_eq!(dy[2], 6.0);
+        assert!((dy[3] - 0.1).abs() < 1e-12);
+        assert!((dy[4] - 0.2).abs() < 1e-12);
+        assert!((dy[5] - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cr3bp_perturbations_require_explicit_scaling() {
+        let err = compose_dynamics(
+            Box::new(DummyBase {
+                context: DynamicsContext::cr3bp_rotating(),
+            }),
+            vec![Box::new(ConstantPerturbation {
+                id: "test",
+                accel: [1.0, 0.0, 0.0],
+            })],
+            None,
+        )
+        .err()
+        .expect("composition should fail without scaling");
+        assert!(
+            err.to_string()
+                .contains("provide 'l_star' and 't_star' in the model parameters")
+        );
+    }
+
+    #[test]
+    fn cr3bp_scaling_enables_perturbation_transform() {
+        let model = compose_dynamics(
+            Box::new(DummyBase {
+                context: DynamicsContext::cr3bp_rotating(),
+            }),
+            vec![Box::new(ConstantPerturbation {
+                id: "test",
+                accel: [2.0, 0.0, 0.0],
+            })],
+            Some(crate::dynamics::Cr3bpScaling {
+                l_star: 4.0,
+                t_star: 2.0,
+            }),
+        )
+        .expect("composition should succeed");
+
+        let mut dy = vec![0.0; 6];
+        model
+            .rhs(0.0, &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], &mut dy)
+            .expect("rhs should succeed");
+        assert!((dy[3] - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn diagnostics_deduplicate_term_ids_and_keep_endpoints() {
+        let model = DummyBase {
+            context: DynamicsContext::inertial_translational(),
+        };
+        let diagnostics = collect_accel_diagnostics(
+            &model,
+            &[0.0, 1.0, 2.0, 3.0],
+            &[
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            6,
+            3,
+        );
+        assert_eq!(diagnostics.sample_times, vec![0.0, 1.0, 3.0]);
+        assert_eq!(diagnostics.term_ids, vec!["base.custom".to_string()]);
+        assert_eq!(
+            diagnostics.values_flat.len(),
+            diagnostics.sample_times.len() * 3
+        );
+        assert!((diagnostics.values_flat[0] - 1.5).abs() < 1e-12);
     }
 }

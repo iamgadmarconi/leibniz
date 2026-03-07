@@ -2,6 +2,11 @@
 ///
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.
+use crate::dynamics::sampled::{
+    interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
+};
+use crate::errors::LeibnizResult;
+
 pub struct RotationProvider {
     kind: RotationProviderKind,
 }
@@ -22,23 +27,10 @@ impl RotationProvider {
         }
     }
 
-    pub fn new_sampled(matrices: Vec<f64>, times: Vec<f64>) -> Result<Self, String> {
+    pub fn new_sampled(matrices: Vec<f64>, times: Vec<f64>) -> LeibnizResult<Self> {
         let n_samples = times.len();
-        if n_samples < 2 {
-            return Err("rotation provider requires at least 2 time samples".into());
-        }
-        if matrices.len() != n_samples * 9 {
-            return Err(format!(
-                "rotation matrices length ({}) != n_samples * 9 ({})",
-                matrices.len(),
-                n_samples * 9
-            ));
-        }
-        for w in times.windows(2) {
-            if w[1] <= w[0] {
-                return Err("rotation sample times must be strictly increasing".into());
-            }
-        }
+        validate_strictly_increasing_times(&times, "rotation provider")?;
+        validate_sampled_series_len("rotation matrices", matrices.len(), n_samples * 9)?;
         Ok(Self {
             kind: RotationProviderKind::Sampled {
                 matrices,
@@ -80,20 +72,9 @@ impl RotationProvider {
         match &self.kind {
             RotationProviderKind::Constant(m) => *m,
             RotationProviderKind::Sampled {
-                matrices,
-                times,
-                n_samples,
+                matrices, times, ..
             } => {
-                let n = *n_samples;
-                let idx = times.partition_point(|&s| s < t).saturating_sub(1);
-                let lo = idx.min(n - 2);
-                let hi = lo + 1;
-                let dt = times[hi] - times[lo];
-                let frac = if dt > 0.0 {
-                    ((t - times[lo]) / dt).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let (lo, hi, frac) = interpolation_segment(times, t);
                 let b0 = lo * 9;
                 let b1 = hi * 9;
                 let mut m = [[0.0; 3]; 3];

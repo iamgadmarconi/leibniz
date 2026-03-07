@@ -1,6 +1,9 @@
-use crate::errors::LeibnizResult;
-use super::DynamicsModel;
 use super::perturbations::AccelTermSample;
+use super::sampled::{
+    interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
+};
+use super::{DynamicsContext, DynamicsModel};
+use crate::errors::{LeibnizError, LeibnizResult};
 
 /// Point-mass N-body dynamics with pre-sampled body ephemeris.
 ///
@@ -20,22 +23,17 @@ pub struct NBody {
 }
 
 impl NBody {
-    pub fn new(mus: Vec<f64>, positions: Vec<f64>, times: Vec<f64>) -> Result<Self, String> {
+    pub fn new(mus: Vec<f64>, positions: Vec<f64>, times: Vec<f64>) -> LeibnizResult<Self> {
         let n_bodies = mus.len();
         let n_samples = times.len();
         if n_bodies == 0 {
-            return Err("at least one body required".into());
-        }
-        if n_samples < 2 {
-            return Err("at least two time samples required".into());
-        }
-        let expected_len = n_bodies * n_samples * 3;
-        if positions.len() != expected_len {
-            return Err(format!(
-                "positions length ({}) != n_bodies * n_samples * 3 ({expected_len})",
-                positions.len()
+            return Err(LeibnizError::ValueError(
+                "at least one body required".into(),
             ));
         }
+        validate_strictly_increasing_times(&times, "n-body sample_times")?;
+        let expected_len = n_bodies * n_samples * 3;
+        validate_sampled_series_len("positions", positions.len(), expected_len)?;
         Ok(Self {
             n_bodies,
             n_samples,
@@ -48,17 +46,7 @@ impl NBody {
     #[inline]
     fn body_position(&self, body: usize, t: f64) -> [f64; 3] {
         let n = self.n_samples;
-
-        let idx = self.times.partition_point(|&s| s < t).saturating_sub(1);
-        let lo = idx.min(n - 2);
-        let hi = lo + 1;
-
-        let dt = self.times[hi] - self.times[lo];
-        let frac = if dt > 0.0 {
-            ((t - self.times[lo]) / dt).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let (lo, hi, frac) = interpolation_segment(&self.times, t);
 
         let base0 = body * n * 3 + lo * 3;
         let base1 = body * n * 3 + hi * 3;
@@ -79,6 +67,10 @@ impl DynamicsModel for NBody {
 
     fn dim(&self) -> usize {
         6
+    }
+
+    fn context(&self) -> DynamicsContext {
+        DynamicsContext::inertial_translational()
     }
 
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
