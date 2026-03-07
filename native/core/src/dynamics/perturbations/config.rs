@@ -74,7 +74,7 @@ impl PerturbationConfig {
     }
 
     pub fn build(self, providers: &ProviderRuntimeSet) -> LeibnizResult<Box<dyn Perturbation>> {
-        super::registry::build(self, providers)
+        super::build::build(self, providers)
     }
 }
 

@@ -2,11 +2,23 @@ use crate::atmosphere::nrlmsis21_ffi::Nrlmsis21Backend;
 
 use super::models::{AtmosphereConfig, AtmosphereModel, ExponentialAtmosphere, Nrlmsis21Config};
 
-pub fn build_atmosphere(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String> {
-    match config {
-        AtmosphereConfig::Exponential(config) => Ok(Box::new(ExponentialAtmosphere::new(config))),
-        AtmosphereConfig::Nrlmsis21(config) => build_nrlmsis21_atmosphere(config),
+pub struct AtmosphereService;
+
+impl AtmosphereService {
+    pub fn build(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String> {
+        match config {
+            AtmosphereConfig::Exponential(config) => Ok(Box::new(ExponentialAtmosphere::new(config))),
+            AtmosphereConfig::Nrlmsis21(config) => Self::build_nrlmsis21(config),
+        }
     }
+
+    fn build_nrlmsis21(config: Nrlmsis21Config) -> Result<Box<dyn AtmosphereModel>, String> {
+        Ok(Box::new(Nrlmsis21Atmosphere::from_config(config)?))
+    }
+}
+
+pub fn build_atmosphere(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String> {
+    AtmosphereService::build(config)
 }
 
 struct Nrlmsis21PrimaryAtmosphere {
@@ -33,7 +45,7 @@ pub struct Nrlmsis21Atmosphere {
 
 impl Nrlmsis21Atmosphere {
     pub fn from_config(config: Nrlmsis21Config) -> Result<Self, String> {
-        let primary = match build_nrlmsis21_primary(&config) {
+        let primary = match Self::build_primary(&config) {
             Ok(primary) => Some(primary),
             Err(_) if config.allow_fallback => None,
             Err(err) => return Err(err),
@@ -42,6 +54,12 @@ impl Nrlmsis21Atmosphere {
             primary,
             allow_fallback: config.allow_fallback,
             fallback: ExponentialAtmosphere::new(config.fallback),
+        })
+    }
+
+    fn build_primary(config: &Nrlmsis21Config) -> Result<Nrlmsis21PrimaryAtmosphere, String> {
+        Ok(Nrlmsis21PrimaryAtmosphere {
+            backend: Nrlmsis21Backend::new(config)?,
         })
     }
 }
@@ -61,16 +79,6 @@ impl AtmosphereModel for Nrlmsis21Atmosphere {
             0.0
         }
     }
-}
-
-fn build_nrlmsis21_primary(config: &Nrlmsis21Config) -> Result<Nrlmsis21PrimaryAtmosphere, String> {
-    Ok(Nrlmsis21PrimaryAtmosphere {
-        backend: Nrlmsis21Backend::new(config)?,
-    })
-}
-
-fn build_nrlmsis21_atmosphere(config: Nrlmsis21Config) -> Result<Box<dyn AtmosphereModel>, String> {
-    Ok(Box::new(Nrlmsis21Atmosphere::from_config(config)?))
 }
 
 #[cfg(test)]

@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use crate::dynamics::perturbations::PerturbationConfig;
 use crate::dynamics::providers::ProviderBundleSpec;
-use crate::dynamics::{ModelFactory, ModelSpec, PropagationDynamics};
+use crate::dynamics::{
+    DynamicsRequest, DynamicsService, ModelSpec, PropagationDynamics, build_n_body_model_spec,
+};
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
 
@@ -46,7 +48,7 @@ pub enum PropagationModel {
 impl PropagationModel {
     pub fn build(self) -> LeibnizResult<Box<dyn PropagationDynamics>> {
         match self {
-            Self::Spec(spec) => ModelFactory::build(&spec),
+            Self::Spec(spec) => DynamicsService::build_model(&spec),
             Self::Custom(model) => Ok(model),
         }
     }
@@ -233,7 +235,7 @@ impl PropagationRequest {
                 MAX_NBODY_POSITION_SCALARS
             )));
         }
-        let model = ModelSpec::from_n_body_inputs(mus, positions, sample_times)?;
+        let model = build_n_body_model_spec(mus, positions, sample_times)?;
         Self::from_model_spec_unvalidated(
             model,
             y0,
@@ -280,15 +282,13 @@ impl PropagationRequest {
         if let Some(event) = &self.event {
             event.validate_for_dim(model_dim)?;
         }
-        self.providers.validate()?;
-        for key in crate::dynamics::perturbations::registry::required_providers(&self.perturbations)
-        {
-            if !self.providers.contains(key) {
-                return Err(LeibnizError::validation(format!(
-                    "perturbations require '{}' provider",
-                    key.as_str()
-                )));
-            }
+        if let PropagationModel::Spec(model) = &self.model {
+            DynamicsRequest::new(
+                model.clone(),
+                self.providers.clone(),
+                self.perturbations.clone(),
+            )
+            .validate()?;
         }
         Ok(())
     }

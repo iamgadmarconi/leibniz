@@ -103,8 +103,7 @@ pub(crate) fn parse_native_request<'py>(
     diagnostics: DiagnosticsOptions,
 ) -> PyResult<PropagationRequest> {
     let params_map = extract_params(params)?;
-    let model_spec =
-        dynamics::ModelFactory::from_id_and_params(model_id, &params_map).map_err(to_py_err)?;
+    let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
     let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
     let perturbation_configs = parse_optional_perturbations(perturbations)?;
 
