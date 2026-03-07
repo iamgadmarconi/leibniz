@@ -1,9 +1,9 @@
 use crate::dynamics::PropagationDynamics;
 use crate::dynamics::cache::CacheStats;
-use crate::dynamics::perturbations::egm_loader::egm_cache_stats;
-use crate::dynamics::perturbations::registry;
-use crate::dynamics::perturbations::{AccelDiagnostics, PerturbationConfig, compose_dynamics};
+use crate::dynamics::perturbations::AccelDiagnostics;
+use crate::dynamics::perturbations::egm_service::egm_cache_stats;
 use crate::dynamics::providers::{ProviderCacheStats, ProviderRuntimeSet};
+use crate::dynamics::{DynamicsRequest, DynamicsService};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
 use crate::observability::run_timed;
@@ -99,23 +99,6 @@ impl PropagationService {
             prepared.event_options.gtol,
         )
     }
-
-    fn compose_model(
-        base: Box<dyn PropagationDynamics>,
-        providers: &ProviderRuntimeSet,
-        perturbations: &[PerturbationConfig],
-    ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-        if perturbations.is_empty() {
-            return Ok(base);
-        }
-
-        let perturbations = perturbations
-            .iter()
-            .cloned()
-            .map(|config| registry::build(config, providers))
-            .collect::<LeibnizResult<Vec<_>>>()?;
-        compose_dynamics(base, perturbations)
-    }
 }
 
 pub struct PreparedPropagation {
@@ -144,8 +127,19 @@ impl PreparedPropagation {
             event_options,
             diagnostics,
         } = request;
-        let providers = providers.build_runtime()?;
-        let model = PropagationService::compose_model(model.build()?, &providers, &perturbations)?;
+        let (model, providers) = match model {
+            super::request::PropagationModel::Spec(model_spec) => {
+                let prepared = DynamicsService::prepare(DynamicsRequest::new(
+                    model_spec,
+                    providers,
+                    perturbations,
+                ))?;
+                (prepared.model, prepared.providers)
+            }
+            super::request::PropagationModel::Custom(model) => {
+                (model, ProviderRuntimeSet::default())
+            }
+        };
         Ok(Self {
             y0,
             t_eval,

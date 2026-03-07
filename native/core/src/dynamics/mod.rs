@@ -5,15 +5,19 @@ pub mod cr3bp;
 pub mod n_body;
 pub mod perturbations;
 pub mod providers;
+pub mod request;
 pub mod sampled;
+pub mod service;
 pub mod two_body;
 
 use std::collections::HashMap;
 
 use crate::errors::LeibnizResult;
-pub use catalog::{ModelDescriptor, ModelFactory, ModelSpec};
+pub use catalog::{ModelDescriptor, ModelFactory, ModelId, ModelInputKind, ModelSpec};
 pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLayout};
 use perturbations::AccelTermSample;
+pub use request::{DynamicsRequest, build_n_body_model_spec, parse_model_spec};
+pub use service::{DynamicsService, PreparedDynamics};
 
 pub trait DynamicsModel: Send {
     fn name(&self) -> &'static str;
@@ -61,6 +65,6 @@ pub fn create_model(
     model_id: &str,
     params: &HashMap<String, f64>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-    let spec = ModelSpec::from_scalar_params(model_id, params)?;
-    ModelFactory::build(&spec)
+    let spec = parse_model_spec(model_id, params)?;
+    DynamicsService::build_model(&spec)
 }

@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use crate::errors::{LeibnizError, LeibnizResult};
+use crate::errors::LeibnizResult;
 
-use super::{PropagationDynamics, cr3bp, n_body, two_body};
 use crate::dynamics::context::Cr3bpScaling;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,72 +84,6 @@ impl ModelSpec {
     pub fn expected_dim(&self) -> usize {
         ModelFactory::descriptor(self.id()).dim
     }
-
-    pub fn from_scalar_params(
-        model_id: &str,
-        params: &std::collections::HashMap<String, f64>,
-    ) -> LeibnizResult<Self> {
-        match ModelId::parse(model_id) {
-            Some(ModelId::TwoBody) => {
-                let mu = *params
-                    .get("mu")
-                    .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
-                Ok(Self::TwoBody { mu })
-            }
-            Some(ModelId::Cr3bp) => {
-                let mu = *params
-                    .get("mu")
-                    .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
-                let scaling = match (params.get("l_star"), params.get("t_star")) {
-                    (Some(&l_star), Some(&t_star)) => {
-                        Some(Cr3bpScaling { l_star, t_star }.validate()?)
-                    }
-                    (None, None) => None,
-                    _ => {
-                        return Err(LeibnizError::model_config(
-                            "cr3bp scaling requires both 'l_star' and 't_star' when provided",
-                        ));
-                    }
-                };
-                Ok(Self::Cr3bp { mu, scaling })
-            }
-            Some(ModelId::NBody) => Err(LeibnizError::model_config(
-                "n_body requires sampled ephemeris arrays and must be constructed from typed inputs",
-            )),
-            None => Err(LeibnizError::model_config(format!(
-                "unknown model id: '{model_id}'"
-            ))),
-        }
-    }
-
-    pub fn from_n_body_inputs(
-        mus: Vec<f64>,
-        positions: Arc<[f64]>,
-        sample_times: Arc<[f64]>,
-    ) -> LeibnizResult<Self> {
-        if mus.is_empty() {
-            return Err(LeibnizError::model_config(
-                "n_body requires at least one body mass parameter",
-            ));
-        }
-        if sample_times.is_empty() {
-            return Err(LeibnizError::model_config(
-                "n_body sample_times must be non-empty",
-            ));
-        }
-        let expected_len = mus.len() * sample_times.len() * 3;
-        if positions.len() != expected_len {
-            return Err(LeibnizError::model_config(format!(
-                "n_body positions length ({}) != n_bodies * n_samples * 3 ({expected_len})",
-                positions.len()
-            )));
-        }
-        Ok(Self::NBody {
-            mus,
-            positions,
-            sample_times,
-        })
-    }
 }
 
 pub struct ModelFactory;
@@ -203,38 +136,11 @@ impl ModelFactory {
         model_id: &str,
         params: &std::collections::HashMap<String, f64>,
     ) -> LeibnizResult<ModelSpec> {
-        ModelSpec::from_scalar_params(model_id, params)
+        super::request::parse_model_spec(model_id, params)
     }
 
-    pub fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-        match spec {
-            ModelSpec::TwoBody { mu } => {
-                if !mu.is_finite() || *mu <= 0.0 {
-                    return Err(LeibnizError::ValueError(
-                        "mu must be finite and positive".into(),
-                    ));
-                }
-                Ok(Box::new(two_body::TwoBody::new(*mu)))
-            }
-            ModelSpec::Cr3bp { mu, scaling } => {
-                if !mu.is_finite() || *mu <= 0.0 || *mu >= 1.0 {
-                    return Err(LeibnizError::ValueError(
-                        "mu must be in the open interval (0, 1)".into(),
-                    ));
-                }
-                let scaling = scaling.map(Cr3bpScaling::validate).transpose()?;
-                Ok(Box::new(cr3bp::Cr3bp::new(*mu, scaling)))
-            }
-            ModelSpec::NBody {
-                mus,
-                positions,
-                sample_times,
-            } => Ok(Box::new(n_body::NBody::new(
-                mus.clone(),
-                positions.clone(),
-                sample_times.clone(),
-            )?)),
-        }
+    pub fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+        super::service::DynamicsService::build_model(spec)
     }
 }
 

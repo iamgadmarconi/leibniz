@@ -1,19 +1,22 @@
+pub(crate) mod build;
 pub mod config;
 pub mod drag;
 pub mod egm_coefficients;
-pub mod egm_loader;
 pub mod ephemeris;
 pub mod gravity;
 pub mod gravity_egm2008;
 pub mod registry;
 pub mod rotation;
 pub mod srp;
+pub(crate) mod egm_service;
 
 use std::collections::{HashMap, HashSet};
 
 use crate::errors::{LeibnizError, LeibnizResult};
 
+pub(crate) use build::build_many;
 pub use config::{DragConfig, PerturbationConfig, PerturbationKind};
+pub(crate) use registry::required_providers;
 
 use super::{
     AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, PerturbationTransform,
