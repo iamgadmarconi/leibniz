@@ -3,7 +3,7 @@ use crate::observability::run_timed;
 use crate::spice::SpiceBackend;
 use tracing::{debug, info_span};
 
-use super::{FrameBundle, FrameContext, FrameResult, FrameSpec, body_inertial, body_rotating};
+use super::{FrameBundle, FrameContext, FrameId, FrameResult, FrameSpec};
 
 pub const MAX_FRAME_TIME_SAMPLES: usize = 250_000;
 pub const MAX_FRAME_TRAJECTORY_STATES: usize = 250_000;
@@ -163,7 +163,8 @@ pub fn execute_frame(
                 debug!(
                     elapsed_ms,
                     output_body_count = result.body_ephemeris.len(),
-                    output_trajectory_states = result.trajectory_states.as_ref().map_or(0, Vec::len),
+                    output_trajectory_states =
+                        result.trajectory_states.as_ref().map_or(0, Vec::len),
                     has_ground_track = result.ground_track_terminator.is_some(),
                     "frame execution completed"
                 );
@@ -188,43 +189,24 @@ pub fn transform_positions_flat(
         )));
     }
 
-    let frame_id = super::FrameId::parse(frame_type).ok_or_else(|| {
-        let supported = super::FrameId::supported_ids().join("|");
+    let frame_id = FrameId::parse(frame_type).ok_or_else(|| {
+        let supported = FrameId::supported_ids().join("|");
         LeibnizError::ValueError(format!(
             "unknown frame_type '{}', expected {}",
             super::normalize_frame_type(frame_type),
             supported
         ))
     })?;
-    if !frame_id.capabilities().flat_transform {
-        let supported = super::FrameId::supported_ids()
-            .into_iter()
-            .filter(|candidate| {
-                super::FrameId::parse(candidate)
-                    .map(|id| id.capabilities().flat_transform)
-                    .unwrap_or(false)
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-        return Err(LeibnizError::ValueError(format!(
-            "frame_type '{}' does not support flat position transforms; expected {}",
-            frame_id.as_str(),
-            supported
-        )));
+    if let Some(transform) = frame_id.descriptor().flat_transform {
+        let result = transform(positions_flat, ref_positions_flat, n_points);
+        return Ok(result);
     }
-
-    match frame_id {
-        super::FrameId::SunInertial => Ok(positions_flat.to_vec()),
-        super::FrameId::BodyInertial => {
-            Ok(body_inertial(positions_flat, ref_positions_flat, n_points))
-        }
-        super::FrameId::BodyOrbitalRotating => {
-            Ok(body_rotating(positions_flat, ref_positions_flat, n_points))
-        }
-        super::FrameId::BodyFixedRotating | super::FrameId::Cr3bpRotating => {
-            unreachable!("capability gate should reject unsupported flat-transform frame")
-        }
-    }
+    let supported = FrameId::supported_flat_transform_ids().join("|");
+    Err(LeibnizError::ValueError(format!(
+        "frame_type '{}' does not support flat position transforms; expected {}",
+        frame_id.as_str(),
+        supported
+    )))
 }
 
 pub fn validate_len_limit(label: &str, len: usize, max: usize) -> LeibnizResult<()> {

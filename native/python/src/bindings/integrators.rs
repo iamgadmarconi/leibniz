@@ -48,10 +48,9 @@ fn dispatch_integrator(
     xtol: f64,
     gtol: f64,
 ) -> PyResult<integrators::IntegrationResult> {
-    let config = IntegratorConfig::from_method_str(
-        method, order, rtol, atol, max_step, min_step, max_steps,
-    )
-    .map_err(to_py_err)?;
+    let config =
+        IntegratorConfig::from_method_str(method, order, rtol, atol, max_step, min_step, max_steps)
+            .map_err(to_py_err)?;
     integrators::dispatch(
         config, rhs, y0, t_vec, false, event_fn, direction, terminal, xtol, gtol,
     )

@@ -150,7 +150,11 @@ fn array_states_to_vec(
     };
     let arr = states.as_array();
     let shape = arr.shape();
-    validate_len_limit("trajectory_states rows", shape[0], MAX_FRAME_TRAJECTORY_STATES)?;
+    validate_len_limit(
+        "trajectory_states rows",
+        shape[0],
+        MAX_FRAME_TRAJECTORY_STATES,
+    )?;
     let mut rows = Vec::with_capacity(shape[0]);
     for row_idx in 0..shape[0] {
         let mut row = Vec::with_capacity(shape[1]);
@@ -173,7 +177,11 @@ fn py_ephemeris_to_bundle(dict: &Bound<'_, PyDict>) -> PyResult<frames::FrameBun
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
         let positions: Vec<Vec<f64>> = v.extract()?;
-        validate_len_limit("body_ephemeris time axis", positions.len(), MAX_FRAME_TIME_SAMPLES)?;
+        validate_len_limit(
+            "body_ephemeris time axis",
+            positions.len(),
+            MAX_FRAME_TIME_SAMPLES,
+        )?;
         let mut body = Vec::with_capacity(positions.len());
         for (i, p) in positions.iter().enumerate() {
             if p.len() < 3 {
@@ -204,7 +212,11 @@ fn py_states_to_vec(states: Option<&Bound<'_, PyList>>) -> PyResult<Option<Vec<V
         return Ok(None);
     };
     let rows: Vec<Vec<f64>> = list.extract()?;
-    validate_len_limit("trajectory_states rows", rows.len(), MAX_FRAME_TRAJECTORY_STATES)?;
+    validate_len_limit(
+        "trajectory_states rows",
+        rows.len(),
+        MAX_FRAME_TRAJECTORY_STATES,
+    )?;
     for row in &rows {
         validate_finite_slice("trajectory_states", row)?;
     }

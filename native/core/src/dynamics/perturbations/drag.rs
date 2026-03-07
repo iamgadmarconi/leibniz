@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use crate::atmosphere::AtmosphereModel;
 
-use super::{Perturbation, PerturbationStepContext};
 use super::ephemeris::EphemerisProvider;
 use super::rotation::RotationProvider;
+use super::{Perturbation, PerturbationStepContext};
 
 /// Atmospheric drag perturbation backed by a pluggable atmosphere model.
 ///
@@ -148,8 +148,7 @@ impl Perturbation for DragWithAtmosphereModel {
         let vrel_y = vy - (self.omega[2] * rx - self.omega[0] * rz);
         let vrel_z = vz - (self.omega[0] * ry - self.omega[1] * rx);
         let vrel_mag = (vrel_x * vrel_x + vrel_y * vrel_y + vrel_z * vrel_z).sqrt();
-        let factor =
-            0.5 * self.cd * self.area_over_mass * rho * KG_PER_M3_TO_KG_PER_KM3 * vrel_mag;
+        let factor = 0.5 * self.cd * self.area_over_mass * rho * KG_PER_M3_TO_KG_PER_KM3 * vrel_mag;
 
         a_out[0] -= factor * vrel_x;
         a_out[1] -= factor * vrel_y;

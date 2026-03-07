@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use super::{Perturbation, PerturbationStepContext};
 use super::ephemeris::EphemerisProvider;
+use super::{Perturbation, PerturbationStepContext};
 
 /// Solar radiation pressure with selectable eclipse models.
 ///

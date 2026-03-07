@@ -75,7 +75,11 @@ pub fn interp_vectors(
     out
 }
 
-pub fn interp_vector_at(values: &[[f64; 3]], source_times_et: &[f64], target_time_et: f64) -> [f64; 3] {
+pub fn interp_vector_at(
+    values: &[[f64; 3]],
+    source_times_et: &[f64],
+    target_time_et: f64,
+) -> [f64; 3] {
     if values.is_empty() || source_times_et.is_empty() {
         return [0.0, 0.0, 0.0];
     }

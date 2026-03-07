@@ -4,13 +4,39 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::bindings::py_arrays::validate_finite_slice;
+use crate::bindings::py_errors::to_py_err;
 use native_core::atmosphere::{
     AtmosphereConfig, ExponentialAtmosphereConfig, WEATHER_AP_STRIDE, normalize_atmosphere_name,
 };
-use crate::bindings::py_arrays::validate_finite_slice;
-use crate::bindings::py_errors::to_py_err;
 use native_core::dynamics::perturbations::{DragConfig, PerturbationConfig, PerturbationKind};
 use native_core::dynamics::providers::MAX_PROVIDER_SAMPLE_POINTS;
+
+type PerturbationParseFn = fn(&Bound<'_, PyDict>) -> PyResult<PerturbationConfig>;
+
+struct PerturbationInputDescriptor {
+    kind: PerturbationKind,
+    parse: PerturbationParseFn,
+}
+
+const PERTURBATION_INPUT_DESCRIPTORS: [PerturbationInputDescriptor; 4] = [
+    PerturbationInputDescriptor {
+        kind: PerturbationKind::ZonalHarmonics,
+        parse: parse_zonal_harmonics,
+    },
+    PerturbationInputDescriptor {
+        kind: PerturbationKind::Egm2008,
+        parse: parse_egm2008,
+    },
+    PerturbationInputDescriptor {
+        kind: PerturbationKind::Drag,
+        parse: parse_drag,
+    },
+    PerturbationInputDescriptor {
+        kind: PerturbationKind::Srp,
+        parse: parse_srp,
+    },
+];
 
 fn extract_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<f64> {
     dict.get_item(key)?
@@ -164,16 +190,16 @@ fn parse_drag(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
 fn parse_srp(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
     let legacy_shadow_body_radius = extract_f64_default(dict, "shadow_body_radius", 0.0)?;
     let eclipse_model_name = extract_string_default(dict, "eclipse_model", "conical")?;
-    let eclipse_model = native_core::dynamics::perturbations::srp::EclipseModel::parse(
-        &eclipse_model_name,
-    )
-    .ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "srp 'eclipse_model' must be one of {}, got '{}'",
-            native_core::dynamics::perturbations::srp::EclipseModel::supported_ids().join("|"),
-            eclipse_model_name
-        ))
-    })?;
+    let eclipse_model =
+        native_core::dynamics::perturbations::srp::EclipseModel::parse(&eclipse_model_name)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "srp 'eclipse_model' must be one of {}, got '{}'",
+                    native_core::dynamics::perturbations::srp::EclipseModel::supported_ids()
+                        .join("|"),
+                    eclipse_model_name
+                ))
+            })?;
     Ok(PerturbationConfig::Srp {
         cr: extract_f64(dict, "cr")?,
         area_m2: extract_f64(dict, "area_m2")?,
@@ -186,6 +212,13 @@ fn parse_srp(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
         sun_radius_km: extract_f64_default(dict, "sun_radius_km", 695700.0)?,
         eclipse_model,
     })
+}
+
+fn descriptor(kind: PerturbationKind) -> &'static PerturbationInputDescriptor {
+    PERTURBATION_INPUT_DESCRIPTORS
+        .iter()
+        .find(|descriptor| descriptor.kind == kind)
+        .expect("python perturbation parser descriptor must exist for every kind")
 }
 
 pub(crate) fn parse_perturbations(
@@ -207,12 +240,7 @@ pub(crate) fn parse_perturbations(
                 PerturbationKind::supported_ids().join("|")
             ))
         })?;
-        let config = match kind {
-            PerturbationKind::ZonalHarmonics => parse_zonal_harmonics(&dict)?,
-            PerturbationKind::Egm2008 => parse_egm2008(&dict)?,
-            PerturbationKind::Drag => parse_drag(&dict)?,
-            PerturbationKind::Srp => parse_srp(&dict)?,
-        };
+        let config = (descriptor(kind).parse)(&dict)?;
         result.push(config);
     }
     Ok(result)

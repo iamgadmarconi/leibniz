@@ -16,11 +16,13 @@ pub enum ProviderCapability {
     RotationMatrixSeries,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct ProviderDescriptor {
+    pub key: ProviderKey,
     pub id: &'static str,
     pub capability: ProviderCapability,
     pub component_stride: usize,
+    pub build_runtime: fn(&ProviderSpec) -> LeibnizResult<RuntimeProvider>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,29 +32,40 @@ pub enum ProviderKey {
     Rotation,
 }
 
+const PROVIDER_DESCRIPTORS: [ProviderDescriptor; 3] = [
+    ProviderDescriptor {
+        key: ProviderKey::Sun,
+        id: "sun",
+        capability: ProviderCapability::VectorTrajectory,
+        component_stride: 3,
+        build_runtime: build_vector_runtime,
+    },
+    ProviderDescriptor {
+        key: ProviderKey::CentralBody,
+        id: "central_body",
+        capability: ProviderCapability::VectorTrajectory,
+        component_stride: 3,
+        build_runtime: build_vector_runtime,
+    },
+    ProviderDescriptor {
+        key: ProviderKey::Rotation,
+        id: "rotation",
+        capability: ProviderCapability::RotationMatrixSeries,
+        component_stride: 9,
+        build_runtime: build_rotation_runtime,
+    },
+];
+
 impl ProviderKey {
     pub fn as_str(self) -> &'static str {
         self.descriptor().id
     }
 
-    pub fn descriptor(self) -> ProviderDescriptor {
-        match self {
-            Self::Sun => ProviderDescriptor {
-                id: "sun",
-                capability: ProviderCapability::VectorTrajectory,
-                component_stride: 3,
-            },
-            Self::CentralBody => ProviderDescriptor {
-                id: "central_body",
-                capability: ProviderCapability::VectorTrajectory,
-                component_stride: 3,
-            },
-            Self::Rotation => ProviderDescriptor {
-                id: "rotation",
-                capability: ProviderCapability::RotationMatrixSeries,
-                component_stride: 9,
-            },
-        }
+    pub fn descriptor(self) -> &'static ProviderDescriptor {
+        supported_provider_descriptors()
+            .iter()
+            .find(|descriptor| descriptor.key == self)
+            .expect("provider descriptor must exist for every provider key")
     }
 
     pub fn supported() -> [Self; 3] {
@@ -123,12 +136,8 @@ impl SampledRotationProviderSpec {
     }
 }
 
-pub fn supported_provider_descriptors() -> [ProviderDescriptor; 3] {
-    [
-        ProviderKey::Sun.descriptor(),
-        ProviderKey::CentralBody.descriptor(),
-        ProviderKey::Rotation.descriptor(),
-    ]
+pub fn supported_provider_descriptors() -> &'static [ProviderDescriptor] {
+    &PROVIDER_DESCRIPTORS
 }
 
 /// Concrete providers shared across perturbations within a single propagation.
@@ -189,13 +198,12 @@ impl ProviderRuntimeSet {
                     RuntimeProvider::Vector(provider) => Some(provider.cache_stats()),
                     RuntimeProvider::Rotation(_) => None,
                 }),
-            rotation: self
-                .providers
-                .get(&ProviderKey::Rotation)
-                .and_then(|provider| match provider {
+            rotation: self.providers.get(&ProviderKey::Rotation).and_then(
+                |provider| match provider {
                     RuntimeProvider::Rotation(provider) => Some(provider.cache_stats()),
                     RuntimeProvider::Vector(_) => None,
-                }),
+                },
+            ),
         }
     }
 }
@@ -204,6 +212,32 @@ impl ProviderRuntimeSet {
 pub enum ProviderSpec {
     Vector(SampledVectorProviderSpec),
     Rotation(SampledRotationProviderSpec),
+}
+
+impl ProviderSpec {
+    fn capability(&self) -> ProviderCapability {
+        match self {
+            Self::Vector(_) => ProviderCapability::VectorTrajectory,
+            Self::Rotation(_) => ProviderCapability::RotationMatrixSeries,
+        }
+    }
+}
+
+impl ProviderDescriptor {
+    fn validate_spec(&self, spec: &ProviderSpec) -> LeibnizResult<()> {
+        if spec.capability() != self.capability {
+            return Err(crate::errors::LeibnizError::validation(format!(
+                "provider '{}' expects {:?}, got {:?}",
+                self.id,
+                self.capability,
+                spec.capability()
+            )));
+        }
+        match spec {
+            ProviderSpec::Vector(spec) => spec.validate(self.id),
+            ProviderSpec::Rotation(spec) => spec.validate(self.id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -224,15 +258,19 @@ impl ProviderBundleSpec {
         self.insert(ProviderKey::Rotation, ProviderSpec::Rotation(spec));
     }
 
+    pub fn spec(&self, key: ProviderKey) -> Option<&ProviderSpec> {
+        self.specs.get(&key)
+    }
+
     pub fn vector(&self, key: ProviderKey) -> Option<&SampledVectorProviderSpec> {
-        match self.specs.get(&key) {
+        match self.spec(key) {
             Some(ProviderSpec::Vector(spec)) => Some(spec),
             _ => None,
         }
     }
 
     pub fn rotation(&self) -> Option<&SampledRotationProviderSpec> {
-        match self.specs.get(&ProviderKey::Rotation) {
+        match self.spec(ProviderKey::Rotation) {
             Some(ProviderSpec::Rotation(spec)) => Some(spec),
             _ => None,
         }
@@ -259,34 +297,41 @@ impl ProviderBundleSpec {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         for (key, spec) in &self.specs {
-            match spec {
-                ProviderSpec::Vector(spec) => spec.validate(key.as_str())?,
-                ProviderSpec::Rotation(spec) => spec.validate(key.as_str())?,
-            }
+            key.descriptor().validate_spec(spec)?;
         }
         Ok(())
     }
 
     pub fn build_runtime(&self) -> LeibnizResult<ProviderRuntimeSet> {
         let mut providers = ProviderRuntimeSet::default();
-        if let Some(spec) = self.vector(ProviderKey::Sun) {
-            providers.insert(
-                ProviderKey::Sun,
-                RuntimeProvider::Vector(Arc::new(EphemerisProvider::from_spec(spec)?)),
-            );
-        }
-        if let Some(spec) = self.vector(ProviderKey::CentralBody) {
-            providers.insert(
-                ProviderKey::CentralBody,
-                RuntimeProvider::Vector(Arc::new(EphemerisProvider::from_spec(spec)?)),
-            );
-        }
-        if let Some(spec) = self.rotation() {
-            providers.insert(
-                ProviderKey::Rotation,
-                RuntimeProvider::Rotation(Arc::new(RotationProvider::from_spec(spec)?)),
-            );
+        for descriptor in supported_provider_descriptors() {
+            if let Some(spec) = self.spec(descriptor.key) {
+                descriptor.validate_spec(spec)?;
+                providers.insert(descriptor.key, (descriptor.build_runtime)(spec)?);
+            }
         }
         Ok(providers)
+    }
+}
+
+fn build_vector_runtime(spec: &ProviderSpec) -> LeibnizResult<RuntimeProvider> {
+    match spec {
+        ProviderSpec::Vector(spec) => Ok(RuntimeProvider::Vector(Arc::new(
+            EphemerisProvider::from_spec(spec)?,
+        ))),
+        ProviderSpec::Rotation(_) => {
+            unreachable!("descriptor validation should reject capability mismatch")
+        }
+    }
+}
+
+fn build_rotation_runtime(spec: &ProviderSpec) -> LeibnizResult<RuntimeProvider> {
+    match spec {
+        ProviderSpec::Rotation(spec) => Ok(RuntimeProvider::Rotation(Arc::new(
+            RotationProvider::from_spec(spec)?,
+        ))),
+        ProviderSpec::Vector(_) => {
+            unreachable!("descriptor validation should reject capability mismatch")
+        }
     }
 }
