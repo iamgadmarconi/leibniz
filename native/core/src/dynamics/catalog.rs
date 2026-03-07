@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::errors::LeibnizResult;
 
 use crate::dynamics::context::Cr3bpScaling;
+use crate::dynamics::{cr3bp, n_body, two_body};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelId {
@@ -13,24 +14,26 @@ pub enum ModelId {
 
 impl ModelId {
     pub fn as_str(self) -> &'static str {
+        ModelFactory::descriptor(self).id.as_registered_str()
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        ModelFactory::descriptors()
+            .iter()
+            .find(|descriptor| descriptor.id.as_registered_str() == value)
+            .map(|descriptor| descriptor.id)
+    }
+
+    const fn as_registered_str(self) -> &'static str {
         match self {
             Self::TwoBody => "two_body",
             Self::Cr3bp => "cr3bp",
             Self::NBody => "n_body",
         }
     }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "two_body" => Some(Self::TwoBody),
-            "cr3bp" => Some(Self::Cr3bp),
-            "n_body" => Some(Self::NBody),
-            _ => None,
-        }
-    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ModelDescriptor {
     pub id: ModelId,
     pub display_name: &'static str,
@@ -39,6 +42,9 @@ pub struct ModelDescriptor {
     pub state_names: &'static [&'static str],
     pub description: &'static str,
     pub input_kind: ModelInputKind,
+    pub parse_scalar_params:
+        fn(&std::collections::HashMap<String, f64>) -> LeibnizResult<ModelSpec>,
+    pub build: fn(&ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,45 +95,22 @@ impl ModelSpec {
 pub struct ModelFactory;
 
 impl ModelFactory {
-    fn registry() -> Vec<ModelDescriptor> {
-        vec![
-            ModelDescriptor {
-                id: ModelId::TwoBody,
-                display_name: "Two-Body Problem",
-                dim: 6,
-                param_names: &["mu"],
-                state_names: &["x", "y", "z", "vx", "vy", "vz"],
-                description: "Keplerian two-body dynamics with gravitational parameter mu",
-                input_kind: ModelInputKind::ScalarParams,
-            },
-            ModelDescriptor {
-                id: ModelId::Cr3bp,
-                display_name: "Circular Restricted Three-Body Problem",
-                dim: 6,
-                param_names: &["mu", "l_star", "t_star"],
-                state_names: &["x", "y", "z", "vx", "vy", "vz"],
-                description: "CR3BP in the rotating frame with optional dimensional scaling for perturbation compatibility",
-                input_kind: ModelInputKind::ScalarParams,
-            },
-            ModelDescriptor {
-                id: ModelId::NBody,
-                display_name: "N-Body Problem",
-                dim: 6,
-                param_names: &["body_mus", "body_positions_flat", "sample_times"],
-                state_names: &["x", "y", "z", "vx", "vy", "vz"],
-                description: "N-body dynamics with interpolated ephemeris.",
-                input_kind: ModelInputKind::SampledEphemeris,
-            },
-        ]
+    fn registry() -> &'static [ModelDescriptor] {
+        const MODEL_DESCRIPTORS: [ModelDescriptor; 3] = [
+            two_body::descriptor(),
+            cr3bp::descriptor(),
+            n_body::descriptor(),
+        ];
+        &MODEL_DESCRIPTORS
     }
 
     pub fn descriptors() -> Vec<ModelDescriptor> {
-        Self::registry()
+        Self::registry().to_vec()
     }
 
-    pub fn descriptor(id: ModelId) -> ModelDescriptor {
+    pub fn descriptor(id: ModelId) -> &'static ModelDescriptor {
         Self::registry()
-            .into_iter()
+            .iter()
             .find(|desc| desc.id == id)
             .expect("descriptor must exist for known model id")
     }
@@ -136,11 +119,13 @@ impl ModelFactory {
         model_id: &str,
         params: &std::collections::HashMap<String, f64>,
     ) -> LeibnizResult<ModelSpec> {
-        super::request::parse_model_spec(model_id, params)
+        let id = ModelId::parse(model_id)
+            .ok_or_else(|| crate::errors::LeibnizError::model_config(format!("unknown model id: '{model_id}'")))?;
+        (Self::descriptor(id).parse_scalar_params)(params)
     }
 
     pub fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
-        super::service::DynamicsService::build_model(spec)
+        (Self::descriptor(spec.id()).build)(spec)
     }
 }
 

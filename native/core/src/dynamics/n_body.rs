@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec};
 use super::perturbations::AccelTermSample;
 use super::sampled::{
     InterpolationSegment, interpolate_series_array, interpolation_segment,
@@ -7,6 +8,73 @@ use super::sampled::{
 };
 use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
 use crate::errors::{LeibnizError, LeibnizResult};
+
+pub(crate) const fn descriptor() -> ModelDescriptor {
+    ModelDescriptor {
+        id: ModelId::NBody,
+        display_name: "N-Body Problem",
+        dim: 6,
+        param_names: &["body_mus", "body_positions_flat", "sample_times"],
+        state_names: &["x", "y", "z", "vx", "vy", "vz"],
+        description: "N-body dynamics with interpolated ephemeris.",
+        input_kind: ModelInputKind::SampledEphemeris,
+        parse_scalar_params,
+        build,
+    }
+}
+
+fn parse_scalar_params(
+    _params: &std::collections::HashMap<String, f64>,
+) -> LeibnizResult<ModelSpec> {
+    Err(LeibnizError::model_config(
+        "n_body requires sampled ephemeris arrays and must be constructed from typed inputs",
+    ))
+}
+
+pub(crate) fn build_spec(
+    mus: Vec<f64>,
+    positions: Arc<[f64]>,
+    sample_times: Arc<[f64]>,
+) -> LeibnizResult<ModelSpec> {
+    if mus.is_empty() {
+        return Err(LeibnizError::model_config(
+            "n_body requires at least one body mass parameter",
+        ));
+    }
+    if sample_times.is_empty() {
+        return Err(LeibnizError::model_config(
+            "n_body sample_times must be non-empty",
+        ));
+    }
+    let expected_len = mus.len() * sample_times.len() * 3;
+    if positions.len() != expected_len {
+        return Err(LeibnizError::model_config(format!(
+            "n_body positions length ({}) != n_bodies * n_samples * 3 ({expected_len})",
+            positions.len()
+        )));
+    }
+    Ok(ModelSpec::NBody {
+        mus,
+        positions,
+        sample_times,
+    })
+}
+
+fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+    let ModelSpec::NBody {
+        mus,
+        positions,
+        sample_times,
+    } = spec
+    else {
+        unreachable!("n-body descriptor received non-n-body spec")
+    };
+    Ok(Box::new(NBody::new(
+        mus.clone(),
+        positions.clone(),
+        sample_times.clone(),
+    )?))
+}
 
 /// Point-mass N-body dynamics with pre-sampled body ephemeris.
 ///

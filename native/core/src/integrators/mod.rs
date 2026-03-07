@@ -9,6 +9,18 @@ pub mod symplectic;
 pub(crate) mod utils;
 
 pub type RhsCallback<'a> = dyn FnMut(f64, &[f64], &mut [f64]) -> LeibnizResult<()> + 'a;
+pub(crate) type IntegratorDispatchFn = for<'rhs, 'event> fn(
+    IntegratorConfig,
+    &mut RhsCallback<'rhs>,
+    &[f64],
+    &[f64],
+    bool,
+    Option<&mut EventFn<'event>>,
+    i32,
+    bool,
+    f64,
+    f64,
+) -> LeibnizResult<IntegrationResult>;
 
 pub enum EventFn<'a> {
     /// Pure-Rust surface event (plane or sphere crossing).
@@ -53,17 +65,30 @@ pub enum IntegratorMethod {
     Dop853,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct IntegratorDescriptor {
+    pub method: IntegratorMethod,
+    pub id: &'static str,
+    pub dispatch: IntegratorDispatchFn,
+}
+
 impl IntegratorMethod {
+    pub fn as_str(self) -> &'static str {
+        self.descriptor().id
+    }
+
     pub fn parse(method: &str) -> Option<Self> {
-        match method {
-            "fixed" => Some(Self::Fixed),
-            "rk4" => Some(Self::Rk4),
-            "rk6" => Some(Self::Rk6),
-            "rk8" => Some(Self::Rk8),
-            "rk45" => Some(Self::Rk45),
-            "dop853" => Some(Self::Dop853),
-            _ => None,
-        }
+        descriptors()
+            .iter()
+            .find(|descriptor| descriptor.id == method)
+            .map(|descriptor| descriptor.method)
+    }
+
+    pub fn descriptor(self) -> &'static IntegratorDescriptor {
+        descriptors()
+            .iter()
+            .find(|descriptor| descriptor.method == self)
+            .expect("integrator descriptor must exist for every integrator method")
     }
 }
 
@@ -101,7 +126,7 @@ impl IntegratorConfig {
     }
 }
 
-fn validate_tol(rtol: f64, atol: f64) -> LeibnizResult<()> {
+pub(crate) fn validate_tol(rtol: f64, atol: f64) -> LeibnizResult<()> {
     if !rtol.is_finite() || rtol <= 0.0 {
         return Err(LeibnizError::ValueError(
             "rtol must be finite and > 0".into(),
@@ -115,7 +140,7 @@ fn validate_tol(rtol: f64, atol: f64) -> LeibnizResult<()> {
     Ok(())
 }
 
-fn validate_steps(max_step: f64, min_step: f64, max_steps: usize) -> LeibnizResult<()> {
+pub(crate) fn validate_steps(max_step: f64, min_step: f64, max_steps: usize) -> LeibnizResult<()> {
     if !max_step.is_finite() && !max_step.is_infinite() {
         return Err(LeibnizError::ValueError(
             "max_step must be finite or +inf".into(),
@@ -152,72 +177,28 @@ pub fn dispatch(
     xtol: f64,
     gtol: f64,
 ) -> LeibnizResult<IntegrationResult> {
-    let result = match config.method {
-        IntegratorMethod::Rk4 => {
-            fixed::integrate_fixed(rhs, y0, t_vec, 4, event_fn, direction, terminal, xtol, gtol)
-        }
-        IntegratorMethod::Rk6 => {
-            fixed::integrate_fixed(rhs, y0, t_vec, 6, event_fn, direction, terminal, xtol, gtol)
-        }
-        IntegratorMethod::Rk8 => {
-            fixed::integrate_fixed(rhs, y0, t_vec, 8, event_fn, direction, terminal, xtol, gtol)
-        }
-        IntegratorMethod::Fixed => {
-            if !matches!(config.order, 4 | 6 | 8) {
-                return Err(LeibnizError::ValueError("order must be 4, 6, or 8".into()));
-            }
-            fixed::integrate_fixed(
-                rhs,
-                y0,
-                t_vec,
-                config.order,
-                event_fn,
-                direction,
-                terminal,
-                xtol,
-                gtol,
-            )
-        }
-        IntegratorMethod::Rk45 => {
-            validate_tol(config.rtol, config.atol)?;
-            validate_steps(config.max_step, config.min_step, config.max_steps)?;
-            rk45::integrate_rk45(
-                rhs,
-                y0,
-                t_vec,
-                config.rtol,
-                config.atol,
-                config.max_step,
-                config.min_step,
-                config.max_steps,
-                retain_internal_history,
-                event_fn,
-                direction,
-                terminal,
-                xtol,
-                gtol,
-            )
-        }
-        IntegratorMethod::Dop853 => {
-            validate_tol(config.rtol, config.atol)?;
-            validate_steps(config.max_step, config.min_step, config.max_steps)?;
-            dop853::integrate_dop853(
-                rhs,
-                y0,
-                t_vec,
-                config.rtol,
-                config.atol,
-                config.max_step,
-                config.min_step,
-                config.max_steps,
-                retain_internal_history,
-                event_fn,
-                direction,
-                terminal,
-                xtol,
-                gtol,
-            )
-        }
-    }?;
-    Ok(result)
+    (config.method.descriptor().dispatch)(
+        config,
+        rhs,
+        y0,
+        t_vec,
+        retain_internal_history,
+        event_fn,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    )
+}
+
+pub fn descriptors() -> &'static [IntegratorDescriptor] {
+    const INTEGRATOR_DESCRIPTORS: [IntegratorDescriptor; 6] = [
+        fixed::fixed_descriptor(),
+        fixed::rk4_descriptor(),
+        fixed::rk6_descriptor(),
+        fixed::rk8_descriptor(),
+        rk45::descriptor(),
+        dop853::descriptor(),
+    ];
+    &INTEGRATOR_DESCRIPTORS
 }

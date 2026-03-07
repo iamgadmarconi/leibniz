@@ -1,11 +1,42 @@
+use std::collections::HashMap;
+
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameSpec, finite_difference_velocity, interp_vector_at,
-    mul_mat3_vec3, mul_mat6_vec6, resolve_trajectory_times_et,
+    FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_velocity,
+    interp_vector_at, mul_mat3_vec3, mul_mat6_vec6, resolve_trajectory_times_et,
 };
 use crate::spice::SpiceBackend;
 
+use super::super::spec::{
+    FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
+};
 use super::{FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
+
+pub(crate) const fn descriptor() -> FrameDescriptor {
+    FrameDescriptor {
+        id: FrameId::BodyFixedRotating,
+        id_name: "body_fixed_rotating",
+        accepted_params: &[],
+        capabilities: FrameCapabilities {
+            flat_transform: false,
+            ground_track: true,
+            requires_time_context: true,
+        },
+        parse_spec,
+        transform,
+        flat_transform: None,
+    }
+}
+
+fn parse_spec(
+    reference_body: &str,
+    frame_params: HashMap<String, FrameParamValue>,
+) -> LeibnizResult<FrameSpec> {
+    expect_no_frame_params(FrameId::BodyFixedRotating, &frame_params)?;
+    Ok(FrameSpec::BodyFixedRotating {
+        reference_body: normalize_body_name(reference_body, "reference_body")?,
+    })
+}
 
 pub(crate) fn transform(
     spice: Option<&dyn SpiceBackend>,

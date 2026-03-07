@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::spice::SpiceBackend;
+
+use super::FrameContext;
+use super::engines::FrameTransformResult;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrameParamValue {
@@ -27,65 +31,29 @@ pub struct FrameCapabilities {
 }
 
 type FrameParseFn = fn(&str, HashMap<String, FrameParamValue>) -> LeibnizResult<FrameSpec>;
+type FrameTransformFn = fn(
+    Option<&dyn SpiceBackend>,
+    &FrameSpec,
+    &FrameContext<'_>,
+) -> LeibnizResult<FrameTransformResult>;
+type FlatTransformFn = fn(&[f64], &[f64], usize) -> Vec<f64>;
 
 pub(crate) struct FrameDescriptor {
     pub id: FrameId,
+    pub id_name: &'static str,
     pub accepted_params: &'static [&'static str],
     pub capabilities: FrameCapabilities,
     pub parse_spec: FrameParseFn,
+    pub transform: FrameTransformFn,
+    pub flat_transform: Option<FlatTransformFn>,
 }
 
 const FRAME_DESCRIPTORS: [FrameDescriptor; 5] = [
-    FrameDescriptor {
-        id: FrameId::SunInertial,
-        accepted_params: &[],
-        capabilities: FrameCapabilities {
-            flat_transform: true,
-            ground_track: false,
-            requires_time_context: false,
-        },
-        parse_spec: parse_sun_inertial,
-    },
-    FrameDescriptor {
-        id: FrameId::BodyInertial,
-        accepted_params: &[],
-        capabilities: FrameCapabilities {
-            flat_transform: true,
-            ground_track: true,
-            requires_time_context: false,
-        },
-        parse_spec: parse_body_inertial,
-    },
-    FrameDescriptor {
-        id: FrameId::BodyOrbitalRotating,
-        accepted_params: &[],
-        capabilities: FrameCapabilities {
-            flat_transform: true,
-            ground_track: true,
-            requires_time_context: false,
-        },
-        parse_spec: parse_body_orbital_rotating,
-    },
-    FrameDescriptor {
-        id: FrameId::BodyFixedRotating,
-        accepted_params: &[],
-        capabilities: FrameCapabilities {
-            flat_transform: false,
-            ground_track: true,
-            requires_time_context: true,
-        },
-        parse_spec: parse_body_fixed_rotating,
-    },
-    FrameDescriptor {
-        id: FrameId::Cr3bpRotating,
-        accepted_params: &["primary_body", "secondary_body"],
-        capabilities: FrameCapabilities {
-            flat_transform: false,
-            ground_track: true,
-            requires_time_context: false,
-        },
-        parse_spec: parse_cr3bp_rotating,
-    },
+    super::engines::sun_inertial::descriptor(),
+    super::engines::body_inertial::descriptor(),
+    super::engines::body_orbital_rotating::descriptor(),
+    super::engines::body_fixed_rotating::descriptor(),
+    super::engines::cr3bp_rotating::descriptor(),
 ];
 
 pub(crate) fn descriptors() -> &'static [FrameDescriptor] {
@@ -135,13 +103,7 @@ impl FrameId {
 
 impl FrameDescriptor {
     fn id_name(&self) -> &'static str {
-        match self.id {
-            FrameId::SunInertial => "sun_inertial",
-            FrameId::BodyInertial => "body_inertial",
-            FrameId::BodyOrbitalRotating => "body_orbital_rotating",
-            FrameId::BodyFixedRotating => "body_fixed_rotating",
-            FrameId::Cr3bpRotating => "cr3bp_rotating",
-        }
+        self.id_name
     }
 }
 
@@ -216,64 +178,6 @@ impl FrameSpec {
     pub fn capabilities(&self) -> FrameCapabilities {
         self.frame_id().capabilities()
     }
-}
-
-fn parse_sun_inertial(
-    _reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::SunInertial, &frame_params)?;
-    Ok(FrameSpec::SunInertial)
-}
-
-fn parse_body_inertial(
-    reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::BodyInertial, &frame_params)?;
-    Ok(FrameSpec::BodyInertial {
-        reference_body: normalize_body_name(reference_body, "reference_body")?,
-    })
-}
-
-fn parse_body_orbital_rotating(
-    reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::BodyOrbitalRotating, &frame_params)?;
-    Ok(FrameSpec::BodyOrbitalRotating {
-        reference_body: normalize_body_name(reference_body, "reference_body")?,
-    })
-}
-
-fn parse_body_fixed_rotating(
-    reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::BodyFixedRotating, &frame_params)?;
-    Ok(FrameSpec::BodyFixedRotating {
-        reference_body: normalize_body_name(reference_body, "reference_body")?,
-    })
-}
-
-fn parse_cr3bp_rotating(
-    _reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    let primary_body =
-        required_string_param(FrameId::Cr3bpRotating, &frame_params, "primary_body")?;
-    let secondary_body =
-        required_string_param(FrameId::Cr3bpRotating, &frame_params, "secondary_body")?;
-    reject_unknown_params(FrameId::Cr3bpRotating, &frame_params)?;
-    if primary_body == secondary_body {
-        return Err(LeibnizError::ValueError(
-            "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
-        ));
-    }
-    Ok(FrameSpec::Cr3bpRotating {
-        primary_body,
-        secondary_body,
-    })
 }
 
 pub(crate) fn normalize_body_name(body_name: &str, label: &str) -> LeibnizResult<String> {

@@ -1,6 +1,52 @@
+use std::collections::HashMap;
+
+use super::catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec};
 use super::perturbations::AccelTermSample;
 use super::{AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel};
-use crate::errors::LeibnizResult;
+use crate::errors::{LeibnizError, LeibnizResult};
+
+pub(crate) const fn descriptor() -> ModelDescriptor {
+    ModelDescriptor {
+        id: ModelId::Cr3bp,
+        display_name: "Circular Restricted Three-Body Problem",
+        dim: 6,
+        param_names: &["mu", "l_star", "t_star"],
+        state_names: &["x", "y", "z", "vx", "vy", "vz"],
+        description: "CR3BP in the rotating frame with optional dimensional scaling for perturbation compatibility",
+        input_kind: ModelInputKind::ScalarParams,
+        parse_scalar_params,
+        build,
+    }
+}
+
+fn parse_scalar_params(params: &HashMap<String, f64>) -> LeibnizResult<ModelSpec> {
+    let mu = *params
+        .get("mu")
+        .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
+    let scaling = match (params.get("l_star"), params.get("t_star")) {
+        (Some(&l_star), Some(&t_star)) => Some(Cr3bpScaling { l_star, t_star }.validate()?),
+        (None, None) => None,
+        _ => {
+            return Err(LeibnizError::model_config(
+                "cr3bp scaling requires both 'l_star' and 't_star' when provided",
+            ));
+        }
+    };
+    Ok(ModelSpec::Cr3bp { mu, scaling })
+}
+
+fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+    let ModelSpec::Cr3bp { mu, scaling } = spec else {
+        unreachable!("cr3bp descriptor received non-cr3bp spec")
+    };
+    if !mu.is_finite() || *mu <= 0.0 || *mu >= 1.0 {
+        return Err(LeibnizError::ValueError(
+            "mu must be in the open interval (0, 1)".into(),
+        ));
+    }
+    let scaling = scaling.map(Cr3bpScaling::validate).transpose()?;
+    Ok(Box::new(Cr3bp::new(*mu, scaling)))
+}
 
 // ---------------------------------------------------------------------------
 // Shared CR3BP equations of motion
