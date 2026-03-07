@@ -10,13 +10,12 @@ use crate::bindings::common::{
     pack_result_with_diag, read_vec1, validate_time_array,
 };
 use crate::dynamics::perturbations::factory::PerturbationConfig;
-use crate::dynamics::{self, DynamicsModel, ModelSpec};
+use crate::dynamics::{self, ModelSpec};
 use crate::integrators::{IntegratorConfig, IntegratorMethod};
 use crate::jit;
 use crate::propagation::{
-    DiagnosticsOptions, EventLocator, EventOptions, PropagationModel, PropagationRequest,
-    PropagationService, ProviderBundleSpec, SampledRotationProviderSpec, SampledVectorProviderSpec,
-    VectorProviderRole,
+    DiagnosticsOptions, EventLocator, EventOptions, PropagationRequestBuilder, PropagationService,
+    ProviderBundleSpec, SampledRotationProviderSpec, SampledVectorProviderSpec, VectorProviderRole,
 };
 
 fn extract_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<f64> {
@@ -304,6 +303,34 @@ fn make_nbody_provider_spec(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_request(
+    builder: PropagationRequestBuilder,
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+    diagnostics: DiagnosticsOptions,
+) -> PyResult<crate::propagation::PropagationRequest> {
+    let (event, event_options) = make_event_config(
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    )?;
+    builder
+        .with_event(event, event_options)
+        .with_diagnostics(diagnostics)
+        .build()
+        .map_err(PyErr::from)
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     model_id,
@@ -366,15 +393,7 @@ fn integrate_native<'py>(
 ) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
     let params_map = extract_params(params)?;
     let model_spec = dynamics::ModelFactory::from_id_and_params(model_id, &params_map)?;
-    let dim = dynamics::ModelFactory::descriptor(model_spec.id()).dim;
-
     let y0_vec = read_vec1("y0", y0, true)?;
-    if y0_vec.len() != dim {
-        return Err(PyValueError::new_err(format!(
-            "y0 length ({}) does not match model dimension ({dim})",
-            y0_vec.len()
-        )));
-    }
     let t_vec = read_vec1("t_eval", t_eval, true)?;
     validate_time_array(&t_vec, "t_eval")?;
 
@@ -383,15 +402,6 @@ fn integrate_native<'py>(
     } else {
         Vec::new()
     };
-    let (event, event_options) = make_event_config(
-        event_type,
-        event_component,
-        event_value,
-        direction,
-        terminal,
-        xtol,
-        gtol,
-    )?;
     let mut providers = ProviderBundleSpec::default();
     if let Some(spec) = make_optional_provider_spec(sun_positions_flat, sun_sample_times, "sun")? {
         providers.insert_vector(VectorProviderRole::Sun, spec);
@@ -401,22 +411,28 @@ fn integrate_native<'py>(
     }
     providers.rotation =
         make_optional_rotation_provider_spec(rot_matrices_flat, rot_sample_times, "rotation")?;
-    let result = PropagationService::run(PropagationRequest {
-        model: PropagationModel::Spec(model_spec),
-        y0: y0_vec,
-        t_eval: t_vec,
-        integrator: make_integrator_config(
-            method, order, rtol, atol, max_step, min_step, max_steps,
-        )?,
-        perturbations: perturbation_configs,
-        providers,
-        event,
-        event_options,
-        diagnostics: DiagnosticsOptions {
+    let request = finalize_request(
+        PropagationRequestBuilder::from_model_spec(
+            model_spec,
+            y0_vec,
+            t_vec,
+            make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
+        )
+        .with_perturbations(perturbation_configs)
+        .with_providers(providers),
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+        DiagnosticsOptions {
             return_accel_diagnostics,
             max_points: diag_max_points,
         },
-    })?;
+    )?;
+    let result = PropagationService::run(request)?;
 
     pack_result_with_diag(py, result.result, result.accel_diagnostics)
 }
@@ -467,17 +483,16 @@ fn integrate_jit<'py>(
     let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
     let system = jit::JitSystem::compile(&expr_refs, &const_map)?;
 
-    let dim = system.dim();
     let y0_vec = read_vec1("y0", y0, true)?;
-    if y0_vec.len() != dim {
-        return Err(PyValueError::new_err(format!(
-            "y0 length ({}) does not match number of equations ({dim})",
-            y0_vec.len()
-        )));
-    }
     let t_vec = read_vec1("t_eval", t_eval, true)?;
     validate_time_array(&t_vec, "t_eval")?;
-    let (event, event_options) = make_event_config(
+    let request = finalize_request(
+        PropagationRequestBuilder::from_custom_model(
+            Box::new(system),
+            y0_vec,
+            t_vec,
+            make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
+        ),
         event_type,
         event_component,
         event_value,
@@ -485,20 +500,9 @@ fn integrate_jit<'py>(
         terminal,
         xtol,
         gtol,
+        DiagnosticsOptions::default(),
     )?;
-    let result = PropagationService::run(PropagationRequest {
-        model: PropagationModel::Custom(Box::new(system)),
-        y0: y0_vec,
-        t_eval: t_vec,
-        integrator: make_integrator_config(
-            method, order, rtol, atol, max_step, min_step, max_steps,
-        )?,
-        perturbations: Vec::new(),
-        providers: ProviderBundleSpec::default(),
-        event,
-        event_options,
-        diagnostics: DiagnosticsOptions::default(),
-    })?;
+    let result = PropagationService::run(request)?;
 
     pack_result(py, result.result)
 }
@@ -582,9 +586,6 @@ fn integrate_nbody<'py>(
         )));
     }
     let y0_vec = read_vec1("y0", y0, true)?;
-    if y0_vec.len() != 6 {
-        return Err(PyValueError::new_err("y0 must have 6 elements for n-body"));
-    }
     let t_vec = read_vec1("t_eval", t_eval, true)?;
     validate_time_array(&t_vec, "t_eval")?;
 
@@ -593,15 +594,6 @@ fn integrate_nbody<'py>(
     } else {
         Vec::new()
     };
-    let (event, event_options) = make_event_config(
-        event_type,
-        event_component,
-        event_value,
-        direction,
-        terminal,
-        xtol,
-        gtol,
-    )?;
     let mut providers = ProviderBundleSpec::default();
     if let Some(spec) = make_nbody_provider_spec(
         &positions,
@@ -625,27 +617,32 @@ fn integrate_nbody<'py>(
     }
     providers.rotation =
         make_optional_rotation_provider_spec(rot_matrices_flat, rot_sample_times, "rotation")?;
-
-    let result = PropagationService::run(PropagationRequest {
-        model: PropagationModel::Spec(ModelSpec::NBody {
-            mus,
-            positions: Arc::<[f64]>::from(positions),
-            sample_times: Arc::<[f64]>::from(stimes),
-        }),
-        y0: y0_vec,
-        t_eval: t_vec,
-        integrator: make_integrator_config(
-            method, order, rtol, atol, max_step, min_step, max_steps,
-        )?,
-        perturbations: perturbation_configs,
-        providers,
-        event,
-        event_options,
-        diagnostics: DiagnosticsOptions {
+    let request = finalize_request(
+        PropagationRequestBuilder::from_model_spec(
+            ModelSpec::NBody {
+                mus,
+                positions: Arc::<[f64]>::from(positions),
+                sample_times: Arc::<[f64]>::from(stimes),
+            },
+            y0_vec,
+            t_vec,
+            make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
+        )
+        .with_perturbations(perturbation_configs)
+        .with_providers(providers),
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+        DiagnosticsOptions {
             return_accel_diagnostics,
             max_points: diag_max_points,
         },
-    })?;
+    )?;
+    let result = PropagationService::run(request)?;
 
     pack_result_with_diag(py, result.result, result.accel_diagnostics)
 }
@@ -663,6 +660,7 @@ fn list_models<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         dict.set_item("params", PyList::new(py, m.param_names)?)?;
         dict.set_item("states", PyList::new(py, m.state_names)?)?;
         dict.set_item("description", m.description)?;
+        dict.set_item("input_kind", m.input_kind.as_str())?;
         list.append(dict)?;
     }
     Ok(list)

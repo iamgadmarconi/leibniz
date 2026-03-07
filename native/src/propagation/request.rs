@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::dynamics::perturbations::factory::PerturbationConfig;
-use crate::dynamics::{Cr3bpScaling, ModelFactory, ModelSpec, PropagationDynamics};
+use crate::dynamics::{ModelFactory, ModelSpec, PropagationDynamics};
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::events::SurfaceEvent;
 use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
@@ -145,10 +145,10 @@ impl PropagationModel {
         }
     }
 
-    pub fn cr3bp_scaling(&self) -> Option<Cr3bpScaling> {
+    pub fn expected_dim(&self) -> usize {
         match self {
-            Self::Spec(ModelSpec::Cr3bp { scaling, .. }) => *scaling,
-            _ => None,
+            Self::Spec(spec) => ModelFactory::descriptor(spec.id()).dim,
+            Self::Custom(model) => model.dim(),
         }
     }
 }
@@ -180,6 +180,94 @@ pub struct PropagationRequest {
     pub diagnostics: DiagnosticsOptions,
 }
 
+pub struct PropagationRequestBuilder {
+    model: PropagationModel,
+    y0: Vec<f64>,
+    t_eval: Vec<f64>,
+    integrator: IntegratorConfig,
+    perturbations: Vec<PerturbationConfig>,
+    providers: ProviderBundleSpec,
+    event: Option<EventLocator>,
+    event_options: EventOptions,
+    diagnostics: DiagnosticsOptions,
+}
+
+impl PropagationRequestBuilder {
+    pub fn new(
+        model: PropagationModel,
+        y0: Vec<f64>,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+    ) -> Self {
+        Self {
+            model,
+            y0,
+            t_eval,
+            integrator,
+            perturbations: Vec::new(),
+            providers: ProviderBundleSpec::default(),
+            event: None,
+            event_options: EventOptions::default(),
+            diagnostics: DiagnosticsOptions::default(),
+        }
+    }
+
+    pub fn from_model_spec(
+        model: ModelSpec,
+        y0: Vec<f64>,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+    ) -> Self {
+        Self::new(PropagationModel::Spec(model), y0, t_eval, integrator)
+    }
+
+    pub fn from_custom_model(
+        model: Box<dyn PropagationDynamics>,
+        y0: Vec<f64>,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+    ) -> Self {
+        Self::new(PropagationModel::Custom(model), y0, t_eval, integrator)
+    }
+
+    pub fn with_perturbations(mut self, perturbations: Vec<PerturbationConfig>) -> Self {
+        self.perturbations = perturbations;
+        self
+    }
+
+    pub fn with_providers(mut self, providers: ProviderBundleSpec) -> Self {
+        self.providers = providers;
+        self
+    }
+
+    pub fn with_event(mut self, event: Option<EventLocator>, event_options: EventOptions) -> Self {
+        self.event = event;
+        self.event_options = event_options;
+        self
+    }
+
+    pub fn with_diagnostics(mut self, diagnostics: DiagnosticsOptions) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
+    pub fn build(self) -> LeibnizResult<PropagationRequest> {
+        let request = PropagationRequest {
+            model: self.model,
+            y0: self.y0,
+            t_eval: self.t_eval,
+            integrator: self.integrator,
+            perturbations: self.perturbations,
+            providers: self.providers,
+            event: self.event,
+            event_options: self.event_options,
+            diagnostics: self.diagnostics,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
 impl PropagationRequest {
     pub fn validate(&self) -> LeibnizResult<()> {
         if self.y0.is_empty() {
@@ -189,6 +277,13 @@ impl PropagationRequest {
             return Err(LeibnizError::ValueError(
                 "y0 must contain only finite values".into(),
             ));
+        }
+        if self.y0.len() != self.model.expected_dim() {
+            return Err(LeibnizError::ValueError(format!(
+                "y0 length ({}) does not match model dimension ({})",
+                self.y0.len(),
+                self.model.expected_dim()
+            )));
         }
         if self.t_eval.len() < 2 {
             return Err(LeibnizError::ValueError(
@@ -209,10 +304,6 @@ impl PropagationRequest {
         }
         self.event_options.validate()?;
         Ok(())
-    }
-
-    pub fn cr3bp_scaling(&self) -> Option<Cr3bpScaling> {
-        self.model.cr3bp_scaling()
     }
 
     pub fn event_fn(&self) -> Option<EventFn<'static>> {
@@ -284,5 +375,29 @@ mod tests {
         bundle.insert_vector(VectorProviderRole::Sun, spec.clone());
         assert!(bundle.vector(VectorProviderRole::Sun).is_some());
         assert!(bundle.vector(VectorProviderRole::CentralBody).is_none());
+    }
+
+    #[test]
+    fn builder_rejects_state_dimension_mismatch() {
+        let err = match PropagationRequestBuilder::from_model_spec(
+            ModelSpec::TwoBody { mu: 1.0 },
+            vec![1.0; 5],
+            vec![0.0, 1.0],
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 4,
+                rtol: 1e-9,
+                atol: 1e-9,
+                max_step: 10.0,
+                min_step: 1e-12,
+                max_steps: 100,
+            },
+        )
+        .build()
+        {
+            Ok(_) => panic!("dimension mismatch should fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("model dimension"));
     }
 }

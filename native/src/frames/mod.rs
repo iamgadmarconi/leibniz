@@ -20,9 +20,62 @@ pub const FRAME_BODY_ORBITAL_ROTATING: &str = "body_orbital_rotating";
 pub const FRAME_BODY_FIXED_ROTATING: &str = "body_fixed_rotating";
 pub const FRAME_CR3BP_ROTATING: &str = "cr3bp_rotating";
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameBody {
+    pub name: String,
+    pub positions: Vec<[f64; 3]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameBundle {
+    bodies: Vec<FrameBody>,
+    index_by_name: HashMap<String, usize>,
+}
+
+impl FrameBundle {
+    pub fn new(bodies: Vec<FrameBody>) -> LeibnizResult<Self> {
+        let mut index_by_name = HashMap::with_capacity(bodies.len());
+        for (idx, body) in bodies.iter().enumerate() {
+            let normalized = body.name.trim().to_ascii_lowercase();
+            if normalized.is_empty() {
+                return Err(LeibnizError::ValueError(
+                    "frame bundle body names must be non-empty".into(),
+                ));
+            }
+            if index_by_name.insert(normalized, idx).is_some() {
+                return Err(LeibnizError::ValueError(format!(
+                    "duplicate frame bundle body '{}'",
+                    body.name
+                )));
+            }
+        }
+        Ok(Self {
+            bodies,
+            index_by_name,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.bodies.len()
+    }
+
+    pub fn bodies(&self) -> &[FrameBody] {
+        &self.bodies
+    }
+
+    pub fn body_names(&self) -> Vec<String> {
+        self.bodies.iter().map(|body| body.name.clone()).collect()
+    }
+
+    pub fn body_positions(&self, body_name: &str) -> Option<&[[f64; 3]]> {
+        let idx = *self.index_by_name.get(&body_name.to_ascii_lowercase())?;
+        Some(self.bodies[idx].positions.as_slice())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FrameContext<'a> {
-    pub body_ephemeris: &'a HashMap<String, Vec<[f64; 3]>>,
+    pub body_ephemeris: &'a FrameBundle,
     pub trajectory_states: Option<&'a [Vec<f64>]>,
     pub sample_times_et: Option<&'a [f64]>,
     pub trajectory_times_et: Option<&'a [f64]>,
@@ -30,7 +83,7 @@ pub struct FrameContext<'a> {
 
 #[derive(Clone, Debug)]
 pub struct FrameResult {
-    pub body_ephemeris: HashMap<String, Vec<[f64; 3]>>,
+    pub body_ephemeris: FrameBundle,
     pub trajectory_states: Option<Vec<Vec<f64>>>,
     pub ground_track_terminator: Option<groundtrack::GroundTrackTerminator>,
 }
@@ -40,17 +93,10 @@ pub fn supported_frame_ids() -> Vec<&'static str> {
 }
 
 pub(crate) fn resolve_body_positions<'a>(
-    body_ephemeris: &'a HashMap<String, Vec<[f64; 3]>>,
+    body_ephemeris: &'a FrameBundle,
     body_name: &str,
-) -> Option<&'a Vec<[f64; 3]>> {
-    if let Some(v) = body_ephemeris.get(body_name) {
-        return Some(v);
-    }
-    let key_lc = body_name.to_ascii_lowercase();
-    body_ephemeris
-        .iter()
-        .find(|(k, _)| k.to_ascii_lowercase() == key_lc)
-        .map(|(_, v)| v)
+) -> Option<&'a [[f64; 3]]> {
+    body_ephemeris.body_positions(body_name)
 }
 
 fn mul_mat3_vec3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
@@ -225,7 +271,7 @@ trait FrameEngine: Send + Sync {
         spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)>;
+    ) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)>;
 }
 
 struct SunInertialEngine;
@@ -240,7 +286,7 @@ impl FrameEngine for SunInertialEngine {
         _spice: Option<&dyn SpiceBackend>,
         _spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+    ) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)> {
         Ok((
             ctx.body_ephemeris.clone(),
             ctx.trajectory_states.map(|states| states.to_vec()),
@@ -254,19 +300,23 @@ impl FrameEngine for BodyInertialEngine {
         _spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
-        let ref_positions = resolve_body_positions(ctx.body_ephemeris, &spec.reference_body)
+    ) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)> {
+        let reference_body = spec.reference_body().ok_or_else(|| {
+            LeibnizError::ValueError("body_inertial requires a reference body".into())
+        })?;
+        let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
             .ok_or_else(|| {
                 LeibnizError::ValueError(format!(
                     "reference body '{}' not in cached data",
-                    spec.reference_body
+                    reference_body
                 ))
             })?;
         let n_points = ref_positions.len();
 
-        let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
-            HashMap::with_capacity(ctx.body_ephemeris.len());
-        for (name, positions) in ctx.body_ephemeris {
+        let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
+        for body in ctx.body_ephemeris.bodies() {
+            let name = &body.name;
+            let positions = body.positions.as_slice();
             if positions.len() != n_points {
                 return Err(LeibnizError::ValueError(format!(
                     "ephemeris body '{}' length {} does not match reference body length {}",
@@ -281,7 +331,10 @@ impl FrameEngine for BodyInertialEngine {
                 out[i][1] = positions[i][1] - ref_positions[i][1];
                 out[i][2] = positions[i][2] - ref_positions[i][2];
             }
-            transformed_ephem.insert(name.clone(), out);
+            transformed_ephem.push(FrameBody {
+                name: name.clone(),
+                positions: out,
+            });
         }
 
         let transformed_states = if let Some(states) = ctx.trajectory_states {
@@ -306,7 +359,7 @@ impl FrameEngine for BodyInertialEngine {
             None
         };
 
-        Ok((transformed_ephem, transformed_states))
+        Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
     }
 }
 
@@ -316,19 +369,23 @@ impl FrameEngine for BodyOrbitalRotatingEngine {
         _spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
-        let ref_positions = resolve_body_positions(ctx.body_ephemeris, &spec.reference_body)
+    ) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)> {
+        let reference_body = spec.reference_body().ok_or_else(|| {
+            LeibnizError::ValueError("body_orbital_rotating requires a reference body".into())
+        })?;
+        let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
             .ok_or_else(|| {
                 LeibnizError::ValueError(format!(
                     "reference body '{}' not in cached data",
-                    spec.reference_body
+                    reference_body
                 ))
             })?;
         let n_points = ref_positions.len();
 
-        let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
-            HashMap::with_capacity(ctx.body_ephemeris.len());
-        for (name, positions) in ctx.body_ephemeris {
+        let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
+        for body in ctx.body_ephemeris.bodies() {
+            let name = &body.name;
+            let positions = body.positions.as_slice();
             if positions.len() != n_points {
                 return Err(LeibnizError::ValueError(format!(
                     "ephemeris body '{}' length {} does not match reference body length {}",
@@ -348,7 +405,10 @@ impl FrameEngine for BodyOrbitalRotatingEngine {
                 out[i][1] = dx * sin_t + dy * cos_t;
                 out[i][2] = dz;
             }
-            transformed_ephem.insert(name.clone(), out);
+            transformed_ephem.push(FrameBody {
+                name: name.clone(),
+                positions: out,
+            });
         }
 
         let transformed_states = if let Some(states) = ctx.trajectory_states {
@@ -378,7 +438,7 @@ impl FrameEngine for BodyOrbitalRotatingEngine {
             None
         };
 
-        Ok((transformed_ephem, transformed_states))
+        Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
     }
 }
 
@@ -388,18 +448,21 @@ impl FrameEngine for BodyFixedRotatingEngine {
         spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+    ) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)> {
         let sample_times = ctx.sample_times_et.ok_or_else(|| {
             LeibnizError::ValueError(
                 "body_fixed_rotating requires cached sample_times_et; rerun simulation/ephemeris with time-context cache".into(),
             )
         })?;
 
-        let ref_positions = resolve_body_positions(ctx.body_ephemeris, &spec.reference_body)
+        let reference_body = spec.reference_body().ok_or_else(|| {
+            LeibnizError::ValueError("body_fixed_rotating requires a reference body".into())
+        })?;
+        let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
             .ok_or_else(|| {
                 LeibnizError::ValueError(format!(
                     "reference body '{}' not in cached data",
-                    spec.reference_body
+                    reference_body
                 ))
             })?;
         let n_points = ref_positions.len();
@@ -415,12 +478,13 @@ impl FrameEngine for BodyFixedRotatingEngine {
             LeibnizError::Runtime("body_fixed_rotating requires a SPICE backend".into())
         })?;
         spice.load_kernels()?;
-        let fixed_frame = spice.validate_body_fixed_frame(&spec.reference_body)?;
+        let fixed_frame = spice.validate_body_fixed_frame(reference_body)?;
 
         let ref_vel = finite_difference_velocity(ref_positions, sample_times);
-        let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
-            HashMap::with_capacity(ctx.body_ephemeris.len());
-        for (name, positions) in ctx.body_ephemeris {
+        let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
+        for body in ctx.body_ephemeris.bodies() {
+            let name = &body.name;
+            let positions = body.positions.as_slice();
             if positions.len() != n_points {
                 return Err(LeibnizError::ValueError(format!(
                     "ephemeris body '{}' length {} does not match reference body length {}",
@@ -439,7 +503,10 @@ impl FrameEngine for BodyFixedRotatingEngine {
                 let rot = spice.pxform("ECLIPJ2000", &fixed_frame, sample_times[i])?;
                 out[i] = mul_mat3_vec3(rot, rel);
             }
-            transformed_ephem.insert(name.clone(), out);
+            transformed_ephem.push(FrameBody {
+                name: name.clone(),
+                positions: out,
+            });
         }
 
         let transformed_states = if let Some(states) = ctx.trajectory_states {
@@ -498,7 +565,7 @@ impl FrameEngine for BodyFixedRotatingEngine {
             None
         };
 
-        Ok((transformed_ephem, transformed_states))
+        Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
     }
 }
 
@@ -579,18 +646,19 @@ impl FrameEngine for Cr3bpRotatingEngine {
     fn transform(
         &self,
         _spice: Option<&dyn SpiceBackend>,
-        _spec: &FrameSpec,
+        spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+    ) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)> {
         if ctx.body_ephemeris.len() < 2 {
             return Err(LeibnizError::ValueError(
                 "cr3bp_rotating requires at least two bodies in ephemeris".into(),
             ));
         }
-        let mut body_names = ctx.body_ephemeris.keys().cloned().collect::<Vec<_>>();
-        body_names.sort_unstable();
-        let primary_name = &body_names[0];
-        let secondary_name = &body_names[1];
+        let (primary_name, secondary_name) = spec.cr3bp_bodies().ok_or_else(|| {
+            LeibnizError::ValueError(
+                "cr3bp_rotating requires explicit 'primary_body' and 'secondary_body'".into(),
+            )
+        })?;
         let primary_positions = resolve_body_positions(ctx.body_ephemeris, primary_name)
             .ok_or_else(|| {
                 LeibnizError::ValueError("missing primary body ephemeris for cr3bp_rotating".into())
@@ -635,9 +703,10 @@ impl FrameEngine for Cr3bpRotatingEngine {
         }
         let omega = finite_difference_rates(&theta_unwrapped, &sample_times);
 
-        let mut transformed_ephem: HashMap<String, Vec<[f64; 3]>> =
-            HashMap::with_capacity(ctx.body_ephemeris.len());
-        for (name, positions) in ctx.body_ephemeris {
+        let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
+        for body in ctx.body_ephemeris.bodies() {
+            let name = &body.name;
+            let positions = body.positions.as_slice();
             if positions.len() != n_points {
                 return Err(LeibnizError::ValueError(format!(
                     "ephemeris body '{}' length {} does not match reference length {}",
@@ -654,7 +723,10 @@ impl FrameEngine for Cr3bpRotatingEngine {
                 out[i][1] = -s * positions[i][0] + c * positions[i][1];
                 out[i][2] = positions[i][2];
             }
-            transformed_ephem.insert(name.clone(), out);
+            transformed_ephem.push(FrameBody {
+                name: name.clone(),
+                positions: out,
+            });
         }
 
         let transformed_states = if let Some(states) = ctx.trajectory_states {
@@ -722,7 +794,7 @@ impl FrameEngine for Cr3bpRotatingEngine {
             None
         };
 
-        Ok((transformed_ephem, transformed_states))
+        Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
     }
 }
 
@@ -773,11 +845,11 @@ pub fn transform_frame_data(
     spice: Option<&dyn SpiceBackend>,
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
-) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
+) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)> {
     static REGISTRY: LazyLock<FrameRegistry> = LazyLock::new(FrameRegistry::default);
 
     let frame_type = spec.frame_type();
-    let engine = REGISTRY.resolve(spec.frame_id).ok_or_else(|| {
+    let engine = REGISTRY.resolve(spec.frame_id()).ok_or_else(|| {
         let supported = supported_frame_ids().join("|");
         LeibnizError::ValueError(format!(
             "unknown frame_type '{}', expected {}",
@@ -789,7 +861,7 @@ pub fn transform_frame_data(
 }
 
 pub fn compute_ground_track(
-    body_ephemeris: &HashMap<String, Vec<[f64; 3]>>,
+    body_ephemeris: &FrameBundle,
     spec: &FrameSpec,
     n_times: usize,
     n_curve_points: usize,
@@ -799,8 +871,7 @@ pub fn compute_ground_track(
     }
     groundtrack::compute_ground_track_terminator(
         body_ephemeris,
-        &spec.reference_body,
-        spec.frame_type(),
+        spec,
         n_times,
         n_curve_points,
     )
@@ -847,12 +918,22 @@ mod tests {
         }
     }
 
-    fn sample_ephemeris() -> HashMap<String, Vec<[f64; 3]>> {
-        HashMap::from([
-            ("earth".to_string(), vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
-            ("sun".to_string(), vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
-            ("moon".to_string(), vec![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+    fn sample_ephemeris() -> FrameBundle {
+        FrameBundle::new(vec![
+            FrameBody {
+                name: "earth".to_string(),
+                positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            },
+            FrameBody {
+                name: "sun".to_string(),
+                positions: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            },
+            FrameBody {
+                name: "moon".to_string(),
+                positions: vec![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            },
         ])
+        .expect("sample ephemeris should be valid")
     }
 
     #[test]
@@ -868,7 +949,13 @@ mod tests {
         };
 
         let result = execute_frame(None, &spec, &ctx, 16).expect("frame transform should work");
-        assert_eq!(result.body_ephemeris["moon"][0], [1.0, 0.0, 0.0]);
+        assert_eq!(
+            result
+                .body_ephemeris
+                .body_positions("moon")
+                .expect("moon ephemeris should exist")[0],
+            [1.0, 0.0, 0.0]
+        );
         assert_eq!(
             result.trajectory_states.as_ref().unwrap()[0][0..3],
             [1.0, 0.0, 0.0]
@@ -887,8 +974,12 @@ mod tests {
         };
 
         let result = execute_frame(None, &spec, &ctx, 16).expect("frame transform should work");
-        assert!((result.body_ephemeris["moon"][1][0] - 1.0).abs() < 1e-12);
-        assert!(result.body_ephemeris["moon"][1][1].abs() < 1e-12);
+        let moon_positions = result
+            .body_ephemeris
+            .body_positions("moon")
+            .expect("moon ephemeris should exist");
+        assert!((moon_positions[1][0] - 1.0).abs() < 1e-12);
+        assert!(moon_positions[1][1].abs() < 1e-12);
     }
 
     #[test]
@@ -905,5 +996,53 @@ mod tests {
         let err = execute_frame(Some(&MockSpice), &spec, &ctx, 16)
             .expect_err("missing time context should fail");
         assert!(err.to_string().contains("sample_times_et"));
+    }
+
+    #[test]
+    fn cr3bp_rotating_uses_explicit_primary_and_secondary_bodies() {
+        let body_ephemeris = FrameBundle::new(vec![
+            FrameBody {
+                name: "alpha".to_string(),
+                positions: vec![[10.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            },
+            FrameBody {
+                name: "earth".to_string(),
+                positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            },
+            FrameBody {
+                name: "moon".to_string(),
+                positions: vec![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            },
+        ])
+        .expect("bundle should be valid");
+        let spec = FrameSpec::parse(
+            "cr3bp_rotating",
+            "",
+            HashMap::from([
+                (
+                    "primary_body".to_string(),
+                    FrameParamValue::String("earth".to_string()),
+                ),
+                (
+                    "secondary_body".to_string(),
+                    FrameParamValue::String("moon".to_string()),
+                ),
+            ]),
+        )
+        .expect("cr3bp frame should parse");
+        let ctx = FrameContext {
+            body_ephemeris: &body_ephemeris,
+            trajectory_states: None,
+            sample_times_et: None,
+            trajectory_times_et: None,
+        };
+
+        let result = execute_frame(None, &spec, &ctx, 16).expect("frame transform should work");
+        let moon_positions = result
+            .body_ephemeris
+            .body_positions("moon")
+            .expect("moon ephemeris should exist");
+        assert!((moon_positions[1][0] - 2.0).abs() < 1e-12);
+        assert!(moon_positions[1][1].abs() < 1e-12);
     }
 }

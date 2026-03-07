@@ -68,14 +68,18 @@ impl DynamicsContext {
         }
     }
 
-    pub const fn cr3bp_rotating() -> Self {
+    pub const fn cr3bp_rotating(scaling: Option<Cr3bpScaling>) -> Self {
+        let perturbation_transform = match scaling {
+            Some(scaling) => PerturbationTransform::Cr3bpSynodicToInertial { scaling },
+            None => PerturbationTransform::Unsupported {
+                reason: "cr3bp perturbations require explicit dimensional scaling",
+            },
+        };
         Self {
             frame: StateFrame::Cr3bpRotating,
             units: UnitSystem::Nondimensional,
             state_layout: StateLayout::Translational6,
-            perturbation_transform: PerturbationTransform::Unsupported {
-                reason: "cr3bp perturbations require explicit dimensional scaling",
-            },
+            perturbation_transform,
         }
     }
 

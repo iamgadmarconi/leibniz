@@ -21,7 +21,6 @@ impl PropagationService {
     pub fn run(request: PropagationRequest) -> LeibnizResult<PropagationResponse> {
         request.validate()?;
 
-        let cr3bp_scaling = request.cr3bp_scaling();
         let mut event = request.event_fn();
         let super::request::PropagationRequest {
             model,
@@ -36,7 +35,7 @@ impl PropagationService {
         } = request;
 
         let model = model.build()?;
-        let final_model = Self::compose_model(model, &providers, &perturbations, cr3bp_scaling)?;
+        let final_model = Self::compose_model(model, &providers, &perturbations)?;
 
         let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| final_model.rhs(t, y, out);
         let result = integrators::dispatch(
@@ -78,7 +77,6 @@ impl PropagationService {
         base: Box<dyn PropagationDynamics>,
         providers: &ProviderBundleSpec,
         perturbations: &[factory::PerturbationConfig],
-        cr3bp_scaling: Option<crate::dynamics::Cr3bpScaling>,
     ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
         if perturbations.is_empty() {
             return Ok(base);
@@ -90,7 +88,7 @@ impl PropagationService {
             .cloned()
             .map(|config| factory::build(config, &providers))
             .collect::<LeibnizResult<Vec<_>>>()?;
-        compose_dynamics(base, perturbations, cr3bp_scaling)
+        compose_dynamics(base, perturbations)
     }
 
     fn build_providers(providers: &ProviderBundleSpec) -> LeibnizResult<PerturbationProviders> {

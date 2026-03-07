@@ -9,10 +9,8 @@ pub mod two_body;
 use std::collections::HashMap;
 
 use crate::errors::LeibnizResult;
-pub use catalog::{ModelDescriptor as ModelInfo, ModelFactory, ModelSpec};
-pub use context::{
-    Cr3bpScaling, DynamicsContext, PerturbationTransform, StateFrame, StateLayout, UnitSystem,
-};
+pub use catalog::{ModelDescriptor, ModelFactory, ModelSpec};
+pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLayout};
 use perturbations::AccelTermSample;
 
 pub trait DynamicsModel: Send {
@@ -48,7 +46,7 @@ pub trait PropagationDynamics: DynamicsModel + AccelDiagnosticsProvider {}
 
 impl<T> PropagationDynamics for T where T: DynamicsModel + AccelDiagnosticsProvider {}
 
-pub fn list_models() -> Vec<ModelInfo> {
+pub fn list_models() -> Vec<ModelDescriptor> {
     ModelFactory::descriptors()
 }
 

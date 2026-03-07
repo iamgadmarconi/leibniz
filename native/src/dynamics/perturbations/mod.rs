@@ -13,7 +13,7 @@ use crate::errors::{LeibnizError, LeibnizResult};
 
 use super::{
     AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, PerturbationTransform,
-    PropagationDynamics, StateFrame, StateLayout, UnitSystem,
+    PropagationDynamics, StateLayout,
 };
 
 /// A perturbation contributes an additive acceleration in an inertial,
@@ -79,14 +79,13 @@ impl CompatibleDynamics {
 pub fn compose_dynamics(
     base: Box<dyn PropagationDynamics>,
     perturbations: Vec<Box<dyn Perturbation>>,
-    cr3bp_scaling: Option<Cr3bpScaling>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     if perturbations.is_empty() {
         return Ok(base);
     }
 
     let ctx = base.context();
-    let transform = match compatible_transform(ctx, cr3bp_scaling)? {
+    let transform = match compatible_transform(ctx)? {
         Some(transform) => transform,
         None => return Ok(base),
     };
@@ -98,10 +97,7 @@ pub fn compose_dynamics(
     )))
 }
 
-fn compatible_transform(
-    ctx: DynamicsContext,
-    cr3bp_scaling: Option<Cr3bpScaling>,
-) -> LeibnizResult<Option<CompatibilityTransform>> {
+fn compatible_transform(ctx: DynamicsContext) -> LeibnizResult<Option<CompatibilityTransform>> {
     if ctx.state_layout != StateLayout::Translational6 {
         return Err(LeibnizError::ValueError(
             "perturbations require a translational 6-state model".into(),
@@ -112,19 +108,6 @@ fn compatible_transform(
         PerturbationTransform::Identity => Ok(Some(CompatibilityTransform::Identity)),
         PerturbationTransform::Cr3bpSynodicToInertial { scaling } => {
             Ok(Some(CompatibilityTransform::Cr3bpSynodic { scaling }))
-        }
-        PerturbationTransform::Unsupported { reason }
-            if ctx.frame == StateFrame::Cr3bpRotating
-                && ctx.units == UnitSystem::Nondimensional =>
-        {
-            let scaling = cr3bp_scaling.ok_or_else(|| {
-                LeibnizError::ValueError(format!(
-                    "{reason}; provide 'l_star' and 't_star' in the model parameters"
-                ))
-            })?;
-            Ok(Some(CompatibilityTransform::Cr3bpSynodic {
-                scaling: scaling.validate()?,
-            }))
         }
         PerturbationTransform::Unsupported { reason } => {
             Err(LeibnizError::ValueError(reason.into()))
@@ -471,7 +454,6 @@ mod tests {
                 id: "test",
                 accel: [0.1, 0.2, 0.3],
             })],
-            None,
         )
         .expect("composition should succeed");
 
@@ -491,19 +473,18 @@ mod tests {
     fn cr3bp_perturbations_require_explicit_scaling() {
         let err = compose_dynamics(
             Box::new(DummyBase {
-                context: DynamicsContext::cr3bp_rotating(),
+                context: DynamicsContext::cr3bp_rotating(None),
             }),
             vec![Box::new(ConstantPerturbation {
                 id: "test",
                 accel: [1.0, 0.0, 0.0],
             })],
-            None,
         )
         .err()
         .expect("composition should fail without scaling");
         assert!(
             err.to_string()
-                .contains("provide 'l_star' and 't_star' in the model parameters")
+                .contains("explicit dimensional scaling")
         );
     }
 
@@ -511,16 +492,15 @@ mod tests {
     fn cr3bp_scaling_enables_perturbation_transform() {
         let model = compose_dynamics(
             Box::new(DummyBase {
-                context: DynamicsContext::cr3bp_rotating(),
+                context: DynamicsContext::cr3bp_rotating(Some(crate::dynamics::Cr3bpScaling {
+                    l_star: 4.0,
+                    t_star: 2.0,
+                })),
             }),
             vec![Box::new(ConstantPerturbation {
                 id: "test",
                 accel: [2.0, 0.0, 0.0],
             })],
-            Some(crate::dynamics::Cr3bpScaling {
-                l_star: 4.0,
-                t_star: 2.0,
-            }),
         )
         .expect("composition should succeed");
 

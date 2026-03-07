@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 #[derive(Clone, Debug)]
 pub struct GroundTrackTerminator {
     pub lon: Vec<Vec<f64>>,
@@ -107,9 +105,8 @@ fn build_terminator_curve_from_sun_vector(
 }
 
 pub fn compute_ground_track_terminator(
-    body_ephemeris: &HashMap<String, Vec<[f64; 3]>>,
-    reference_body: &str,
-    frame_type: &str,
+    body_ephemeris: &super::FrameBundle,
+    spec: &super::FrameSpec,
     n_times: usize,
     n_curve_points: usize,
 ) -> Option<GroundTrackTerminator> {
@@ -118,11 +115,11 @@ pub fn compute_ground_track_terminator(
     }
     let sun_positions = super::resolve_body_positions(body_ephemeris, "sun")?;
     let sun_arr = resample_positions(sun_positions, n_times);
-    let normalized_frame = super::normalize_frame_type(frame_type);
-    let ref_body = reference_body.to_ascii_lowercase();
+    let frame_type = spec.frame_type();
 
-    let sun_rel = if normalized_frame == "sun_inertial" {
-        let ref_positions = super::resolve_body_positions(body_ephemeris, &ref_body)?;
+    let sun_rel = if frame_type == super::FRAME_SUN_INERTIAL {
+        let ref_body = spec.reference_body()?;
+        let ref_positions = super::resolve_body_positions(body_ephemeris, ref_body)?;
         let ref_arr = resample_positions(ref_positions, n_times);
         sun_arr
             .iter()

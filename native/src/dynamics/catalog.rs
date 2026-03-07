@@ -39,6 +39,22 @@ pub struct ModelDescriptor {
     pub param_names: &'static [&'static str],
     pub state_names: &'static [&'static str],
     pub description: &'static str,
+    pub input_kind: ModelInputKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelInputKind {
+    ScalarParams,
+    SampledEphemeris,
+}
+
+impl ModelInputKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ScalarParams => "scalar_params",
+            Self::SampledEphemeris => "sampled_ephemeris",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -70,7 +86,7 @@ impl ModelSpec {
 pub struct ModelFactory;
 
 impl ModelFactory {
-    pub fn descriptors() -> Vec<ModelDescriptor> {
+    fn registry() -> Vec<ModelDescriptor> {
         vec![
             ModelDescriptor {
                 id: ModelId::TwoBody,
@@ -79,33 +95,38 @@ impl ModelFactory {
                 param_names: &["mu"],
                 state_names: &["x", "y", "z", "vx", "vy", "vz"],
                 description: "Keplerian two-body dynamics with gravitational parameter mu",
+                input_kind: ModelInputKind::ScalarParams,
             },
             ModelDescriptor {
                 id: ModelId::Cr3bp,
                 display_name: "Circular Restricted Three-Body Problem",
                 dim: 6,
-                param_names: &["mu"],
+                param_names: &["mu", "l_star", "t_star"],
                 state_names: &["x", "y", "z", "vx", "vy", "vz"],
-                description: "CR3BP in the rotating frame with mass ratio mu",
+                description: "CR3BP in the rotating frame with optional dimensional scaling for perturbation compatibility",
+                input_kind: ModelInputKind::ScalarParams,
             },
-        ]
-    }
-
-    pub fn descriptor(id: ModelId) -> ModelDescriptor {
-        match id {
-            ModelId::TwoBody | ModelId::Cr3bp => Self::descriptors()
-                .into_iter()
-                .find(|desc| desc.id == id)
-                .expect("descriptor must exist for known model id"),
-            ModelId::NBody => ModelDescriptor {
+            ModelDescriptor {
                 id: ModelId::NBody,
                 display_name: "N-Body Problem",
                 dim: 6,
                 param_names: &["body_mus", "body_positions_flat", "sample_times"],
                 state_names: &["x", "y", "z", "vx", "vy", "vz"],
                 description: "N-body dynamics with interpolated ephemeris.",
+                input_kind: ModelInputKind::SampledEphemeris,
             },
-        }
+        ]
+    }
+
+    pub fn descriptors() -> Vec<ModelDescriptor> {
+        Self::registry()
+    }
+
+    pub fn descriptor(id: ModelId) -> ModelDescriptor {
+        Self::registry()
+            .into_iter()
+            .find(|desc| desc.id == id)
+            .expect("descriptor must exist for known model id")
     }
 
     pub fn from_id_and_params(
@@ -153,13 +174,14 @@ impl ModelFactory {
                 }
                 Ok(Box::new(two_body::TwoBody::new(*mu)))
             }
-            ModelSpec::Cr3bp { mu, .. } => {
+            ModelSpec::Cr3bp { mu, scaling } => {
                 if !mu.is_finite() || *mu <= 0.0 || *mu >= 1.0 {
                     return Err(LeibnizError::ValueError(
                         "mu must be in the open interval (0, 1)".into(),
                     ));
                 }
-                Ok(Box::new(cr3bp::Cr3bp::new(*mu)))
+                let scaling = scaling.map(Cr3bpScaling::validate).transpose()?;
+                Ok(Box::new(cr3bp::Cr3bp::new(*mu, scaling)))
             }
             ModelSpec::NBody {
                 mus,
@@ -178,18 +200,28 @@ impl ModelFactory {
 mod tests {
     use std::sync::Arc;
 
-    use super::{ModelFactory, ModelId, ModelSpec};
+    use super::{ModelFactory, ModelId, ModelInputKind, ModelSpec};
 
     #[test]
     fn descriptors_cover_all_model_variants() {
-        let ids = ModelFactory::descriptors()
-            .into_iter()
-            .map(|desc| desc.id)
-            .collect::<Vec<_>>();
+        let descriptors = ModelFactory::descriptors();
+        let ids = descriptors.iter().map(|desc| desc.id).collect::<Vec<_>>();
         assert!(ids.contains(&ModelId::TwoBody));
         assert!(ids.contains(&ModelId::Cr3bp));
-        assert!(!ids.contains(&ModelId::NBody));
+        assert!(ids.contains(&ModelId::NBody));
         assert_eq!(ModelFactory::descriptor(ModelId::NBody).dim, 6);
+        assert_eq!(
+            ModelFactory::descriptor(ModelId::NBody).input_kind,
+            ModelInputKind::SampledEphemeris
+        );
+        assert_eq!(
+            descriptors
+                .into_iter()
+                .find(|desc| desc.id == ModelId::Cr3bp)
+                .expect("cr3bp descriptor should exist")
+                .input_kind,
+            ModelInputKind::ScalarParams
+        );
     }
 
     #[test]
