@@ -8,6 +8,16 @@ pub enum SurfaceEvent {
         value: f64,
         direction: Option<i8>,
     },
+    /// Affine hyperplane: g(y) = dot(normal, y) - offset
+    ///
+    /// Unlike `Plane`, this supports arbitrary section orientations in state
+    /// space and is the natural shared event representation for synodic
+    /// Poincare sections.
+    AffinePlane {
+        normal: Vec<f64>,
+        offset: f64,
+        direction: Option<i8>,
+    },
     /// Sphere:    g(y) = ||y[0..3]|| - radius
     Sphere { radius: f64, direction: Option<i8> },
 }
@@ -20,6 +30,14 @@ impl SurfaceEvent {
             SurfaceEvent::Plane {
                 component, value, ..
             } => y[*component] - *value,
+            SurfaceEvent::AffinePlane { normal, offset, .. } => {
+                debug_assert_eq!(
+                    normal.len(),
+                    y.len(),
+                    "affine-plane normal must match state dimension"
+                );
+                normal.iter().zip(y.iter()).map(|(a, b)| a * b).sum::<f64>() - *offset
+            }
             SurfaceEvent::Sphere { radius, .. } => {
                 let r = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
                 r - *radius
@@ -32,6 +50,7 @@ impl SurfaceEvent {
     pub fn direction(&self) -> Option<i8> {
         match self {
             SurfaceEvent::Plane { direction, .. } => *direction,
+            SurfaceEvent::AffinePlane { direction, .. } => *direction,
             SurfaceEvent::Sphere { direction, .. } => *direction,
         }
     }
@@ -102,4 +121,33 @@ pub struct MapSection {
     pub times: Option<Vec<f64>>,
     /// Axis labels for the two projected coordinates (for display).
     pub labels: (String, String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SurfaceEvent;
+
+    #[test]
+    fn affine_plane_eval_matches_dot_product() {
+        let event = SurfaceEvent::AffinePlane {
+            normal: vec![1.0, -2.0, 0.5],
+            offset: 3.0,
+            direction: None,
+        };
+        let y = [4.0, 1.0, 2.0];
+        let g = event.eval(0.0, &y);
+        assert!((g - 0.0).abs() < 1e-14, "expected zero, got {g}");
+    }
+
+    #[test]
+    fn affine_plane_direction_is_preserved() {
+        let event = SurfaceEvent::AffinePlane {
+            normal: vec![1.0, 0.0],
+            offset: 0.0,
+            direction: Some(1),
+        };
+        assert_eq!(event.direction(), Some(1));
+        assert!(event.crosses(-1.0, 0.5));
+        assert!(!event.crosses(1.0, -0.5));
+    }
 }

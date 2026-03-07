@@ -119,8 +119,9 @@ impl ModelFactory {
         model_id: &str,
         params: &std::collections::HashMap<String, f64>,
     ) -> LeibnizResult<ModelSpec> {
-        let id = ModelId::parse(model_id)
-            .ok_or_else(|| crate::errors::LeibnizError::model_config(format!("unknown model id: '{model_id}'")))?;
+        let id = ModelId::parse(model_id).ok_or_else(|| {
+            crate::errors::LeibnizError::model_config(format!("unknown model id: '{model_id}'"))
+        })?;
         (Self::descriptor(id).parse_scalar_params)(params)
     }
 

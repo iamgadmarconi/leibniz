@@ -4,9 +4,9 @@ use std::sync::Arc;
 use crate::errors::{LeibnizError, LeibnizResult};
 
 use super::catalog::{ModelFactory, ModelId, ModelSpec};
+use super::n_body;
 use super::perturbations::{PerturbationConfig, required_providers};
 use super::providers::ProviderBundleSpec;
-use super::n_body;
 
 pub struct DynamicsRequest {
     pub model: ModelSpec,
