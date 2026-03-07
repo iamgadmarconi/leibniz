@@ -1,8 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use tracing::debug;
 
 use super::gravity::GravityFieldModel;
 
@@ -106,7 +108,39 @@ fn cache_key(path: &str, n_max: usize, m_max: usize) -> String {
     format!("{canonical}|{n_max}|{m_max}")
 }
 
-static EGM_CACHE: OnceLock<Mutex<HashMap<String, Arc<EgmCoefficients>>>> = OnceLock::new();
+const MAX_EGM_CACHE_ENTRIES: usize = 8;
+
+#[derive(Default)]
+struct EgmCacheState {
+    entries: HashMap<String, Arc<EgmCoefficients>>,
+    insertion_order: VecDeque<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgmCacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub evictions: usize,
+    pub entries: usize,
+}
+
+static EGM_CACHE: OnceLock<Mutex<EgmCacheState>> = OnceLock::new();
+static EGM_CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
+static EGM_CACHE_MISSES: AtomicUsize = AtomicUsize::new(0);
+static EGM_CACHE_EVICTIONS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn egm_cache_stats() -> EgmCacheStats {
+    let entries = EGM_CACHE
+        .get()
+        .and_then(|cache| cache.lock().ok().map(|guard| guard.entries.len()))
+        .unwrap_or(0);
+    EgmCacheStats {
+        hits: EGM_CACHE_HITS.load(Ordering::Relaxed),
+        misses: EGM_CACHE_MISSES.load(Ordering::Relaxed),
+        evictions: EGM_CACHE_EVICTIONS.load(Ordering::Relaxed),
+        entries,
+    }
+}
 
 fn get_cached_coefficients(
     path: &str,
@@ -114,21 +148,40 @@ fn get_cached_coefficients(
     m_max: usize,
 ) -> Result<Arc<EgmCoefficients>, String> {
     let key = cache_key(path, n_max, m_max);
-    let cache = EGM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = EGM_CACHE.get_or_init(|| Mutex::new(EgmCacheState::default()));
     {
         let guard = cache
             .lock()
             .map_err(|_| "EGM cache mutex is poisoned".to_string())?;
-        if let Some(v) = guard.get(&key) {
+        if let Some(v) = guard.entries.get(&key) {
+            EGM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            debug!(cache_key = %key, entries = guard.entries.len(), "EGM cache hit");
             return Ok(Arc::clone(v));
         }
     }
 
+    EGM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     let coeffs = Arc::new(load_coefficients(path, n_max, m_max)?);
     let mut guard = cache
         .lock()
         .map_err(|_| "EGM cache mutex is poisoned".to_string())?;
-    guard.insert(key, Arc::clone(&coeffs));
+    if let Some(existing) = guard.entries.get(&key) {
+        EGM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(Arc::clone(existing));
+    }
+    while guard.entries.len() >= MAX_EGM_CACHE_ENTRIES {
+        if let Some(oldest_key) = guard.insertion_order.pop_front() {
+            if guard.entries.remove(&oldest_key).is_some() {
+                EGM_CACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                debug!(evicted_key = %oldest_key, remaining_entries = guard.entries.len(), "EGM cache evicted oldest entry");
+            }
+        } else {
+            break;
+        }
+    }
+    guard.insertion_order.push_back(key.clone());
+    guard.entries.insert(key.clone(), Arc::clone(&coeffs));
+    debug!(cache_key = %key, entries = guard.entries.len(), "EGM cache miss inserted coefficients");
     Ok(coeffs)
 }
 

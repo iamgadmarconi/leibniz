@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::dynamics::PropagationDynamics;
 use crate::dynamics::perturbations::ephemeris::EphemerisProvider;
@@ -7,8 +8,10 @@ use crate::dynamics::perturbations::rotation::RotationProvider;
 use crate::dynamics::perturbations::{AccelDiagnostics, compose_dynamics};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
+use tracing::{debug, info_span};
 
-use super::request::{PropagationRequest, ProviderBundleSpec, VectorProviderRole};
+use super::providers::{ProviderBundleSpec, VectorProviderRole};
+use super::request::PropagationRequest;
 
 pub struct PropagationResponse {
     pub result: IntegrationResult,
@@ -19,6 +22,18 @@ pub struct PropagationService;
 
 impl PropagationService {
     pub fn run(request: PropagationRequest) -> LeibnizResult<PropagationResponse> {
+        let started = Instant::now();
+        let model_dim = request.model.expected_dim();
+        let span = info_span!(
+            "propagation.run",
+            model_dim,
+            t_eval_len = request.t_eval.len(),
+            perturbation_count = request.perturbations.len(),
+            vector_provider_count = request.providers.vectors.len(),
+            has_rotation_provider = request.providers.rotation.is_some(),
+            accel_diagnostics = request.diagnostics.return_accel_diagnostics,
+        );
+        let _guard = span.enter();
         request.validate()?;
         let super::request::PropagationRequest {
             model,
@@ -69,6 +84,14 @@ impl PropagationService {
         } else {
             None
         };
+
+        debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            accepted_steps = result.accepted_steps,
+            rejected_steps = result.rejected_steps,
+            event_hit = result.event_hit,
+            "propagation completed"
+        );
 
         Ok(PropagationResponse {
             result,

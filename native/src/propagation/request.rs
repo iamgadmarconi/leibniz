@@ -1,161 +1,34 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use crate::dynamics::perturbations::factory::PerturbationConfig;
 use crate::dynamics::{ModelFactory, ModelSpec, PropagationDynamics};
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::events::SurfaceEvent;
 use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
 
-#[derive(Debug, Clone)]
-pub struct SampledVectorProviderSpec {
-    pub positions: Arc<[f64]>,
-    pub times: Arc<[f64]>,
-}
+use super::diagnostics::DiagnosticsOptions;
+use super::events::{EventLocator, EventOptions};
+use super::providers::{ProviderBundleSpec, SampledRotationProviderSpec, SampledVectorProviderSpec};
 
-#[derive(Debug, Clone)]
-pub struct SampledRotationProviderSpec {
-    pub matrices: Arc<[f64]>,
-    pub times: Arc<[f64]>,
-}
+pub const MAX_T_EVAL_POINTS: usize = 250_000;
+pub const MAX_INTEGRATOR_STEPS: usize = 1_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VectorProviderRole {
-    Sun,
-    CentralBody,
-}
-
-impl VectorProviderRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Sun => "sun",
-            Self::CentralBody => "central_body",
+pub fn validate_t_eval(t_eval: &[f64]) -> LeibnizResult<()> {
+    if t_eval.len() < 2 {
+        return Err(LeibnizError::validation("t_eval must have at least two entries"));
+    }
+    if t_eval.len() > MAX_T_EVAL_POINTS {
+        return Err(LeibnizError::validation(format!(
+            "t_eval length ({}) exceeds the supported limit of {}",
+            t_eval.len(),
+            MAX_T_EVAL_POINTS
+        )));
+    }
+    for window in t_eval.windows(2) {
+        if !window[0].is_finite() || !window[1].is_finite() || window[1] <= window[0] {
+            return Err(LeibnizError::validation(
+                "t_eval must be strictly increasing (forward integration only)",
+            ));
         }
     }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ProviderBundleSpec {
-    pub vectors: HashMap<VectorProviderRole, SampledVectorProviderSpec>,
-    pub rotation: Option<SampledRotationProviderSpec>,
-}
-
-impl ProviderBundleSpec {
-    pub fn insert_vector(&mut self, role: VectorProviderRole, spec: SampledVectorProviderSpec) {
-        self.vectors.insert(role, spec);
-    }
-
-    pub fn vector(&self, role: VectorProviderRole) -> Option<&SampledVectorProviderSpec> {
-        self.vectors.get(&role)
-    }
-
-    pub fn validate(&self) -> LeibnizResult<()> {
-        for (role, spec) in &self.vectors {
-            validate_sampled_vector_spec(role.as_str(), spec)?;
-        }
-        if let Some(rotation) = &self.rotation {
-            validate_sampled_rotation_spec("rotation", rotation)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum EventLocator {
-    PlaneCrossing { component: usize, value: f64 },
-    SphereCrossing { radius: f64 },
-}
-
-impl EventLocator {
-    pub fn from_native(
-        event_type: Option<&str>,
-        event_component: usize,
-        event_value: f64,
-    ) -> LeibnizResult<Option<Self>> {
-        match event_type {
-            Some("plane_crossing") => Ok(Some(Self::PlaneCrossing {
-                component: event_component,
-                value: event_value,
-            })),
-            Some("sphere_crossing") => Ok(Some(Self::SphereCrossing {
-                radius: event_value,
-            })),
-            Some(other) => Err(LeibnizError::event_config(format!(
-                "unknown event_type: '{other}'"
-            ))),
-            None => Ok(None),
-        }
-    }
-
-    pub fn validate_for_dim(&self, model_dim: usize) -> LeibnizResult<()> {
-        match self {
-            Self::PlaneCrossing { component, .. } => {
-                if *component >= model_dim {
-                    return Err(LeibnizError::event_config(format!(
-                        "plane_crossing event_component {} is out of range for model dimension {}",
-                        component, model_dim
-                    )));
-                }
-            }
-            Self::SphereCrossing { .. } => {
-                if model_dim < 3 {
-                    return Err(LeibnizError::event_config(
-                        "sphere_crossing requires a model dimension of at least 3",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn build_event_fn(&self, model_dim: usize) -> LeibnizResult<EventFn<'static>> {
-        self.validate_for_dim(model_dim)?;
-        Ok(match self {
-            Self::PlaneCrossing { component, value } => EventFn::Surface(SurfaceEvent::Plane {
-                component: *component,
-                value: *value,
-                direction: None,
-            }),
-            Self::SphereCrossing { radius } => EventFn::Surface(SurfaceEvent::Sphere {
-                radius: *radius,
-                direction: None,
-            }),
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct EventOptions {
-    pub direction: i32,
-    pub terminal: bool,
-    pub xtol: f64,
-    pub gtol: f64,
-}
-
-impl Default for EventOptions {
-    fn default() -> Self {
-        Self {
-            direction: 0,
-            terminal: true,
-            xtol: 1e-12,
-            gtol: 1e-12,
-        }
-    }
-}
-
-impl EventOptions {
-    pub fn validate(self) -> LeibnizResult<Self> {
-        if !(-1..=1).contains(&self.direction) {
-            return Err(LeibnizError::event_config("direction must be -1, 0, or 1"));
-        }
-        if !self.xtol.is_finite() || self.xtol <= 0.0 {
-            return Err(LeibnizError::event_config("xtol must be finite and > 0"));
-        }
-        if !self.gtol.is_finite() || self.gtol <= 0.0 {
-            return Err(LeibnizError::event_config("gtol must be finite and > 0"));
-        }
-        Ok(self)
-    }
+    Ok(())
 }
 
 pub enum PropagationModel {
@@ -175,21 +48,6 @@ impl PropagationModel {
         match self {
             Self::Spec(spec) => spec.expected_dim(),
             Self::Custom(model) => model.dim(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct DiagnosticsOptions {
-    pub return_accel_diagnostics: bool,
-    pub max_points: usize,
-}
-
-impl Default for DiagnosticsOptions {
-    fn default() -> Self {
-        Self {
-            return_accel_diagnostics: false,
-            max_points: 4000,
         }
     }
 }
@@ -322,22 +180,19 @@ impl PropagationRequest {
                 self.model.expected_dim()
             )));
         }
-        if self.t_eval.len() < 2 {
-            return Err(LeibnizError::validation("t_eval must have at least two entries"));
-        }
-        for window in self.t_eval.windows(2) {
-            if !window[0].is_finite() || !window[1].is_finite() || window[1] <= window[0] {
-                return Err(LeibnizError::validation(
-                    "t_eval must be strictly increasing (forward integration only)",
-                ));
-            }
-        }
+        validate_t_eval(&self.t_eval)?;
         if matches!(self.integrator.method, IntegratorMethod::Fixed)
             && !matches!(self.integrator.order, 4 | 6 | 8)
         {
             return Err(LeibnizError::validation("order must be 4, 6, or 8"));
         }
+        if self.integrator.max_steps == 0 || self.integrator.max_steps > MAX_INTEGRATOR_STEPS {
+            return Err(LeibnizError::validation(format!(
+                "max_steps must be in 1..={MAX_INTEGRATOR_STEPS}"
+            )));
+        }
         self.event_options.validate()?;
+        self.diagnostics.validate()?;
         if let Some(event) = &self.event {
             event.validate_for_dim(self.model.expected_dim())?;
         }
@@ -353,75 +208,14 @@ impl PropagationRequest {
     }
 }
 
-fn validate_sampled_vector_spec(
-    name: &str,
-    spec: &SampledVectorProviderSpec,
-) -> LeibnizResult<()> {
-    if spec.times.is_empty() {
-        return Err(LeibnizError::provider_config(format!(
-            "{name} provider times must be non-empty"
-        )));
-    }
-    if spec.positions.len() != spec.times.len() * 3 {
-        return Err(LeibnizError::provider_config(format!(
-            "{name} provider positions length ({}) must equal times length * 3 ({})",
-            spec.positions.len(),
-            spec.times.len() * 3
-        )));
-    }
-    if spec.positions.iter().any(|value| !value.is_finite()) {
-        return Err(LeibnizError::provider_config(format!(
-            "{name} provider positions must contain only finite values"
-        )));
-    }
-    validate_strictly_increasing_times(name, &spec.times)
-}
-
-fn validate_sampled_rotation_spec(
-    name: &str,
-    spec: &SampledRotationProviderSpec,
-) -> LeibnizResult<()> {
-    if spec.times.is_empty() {
-        return Err(LeibnizError::provider_config(format!(
-            "{name} provider times must be non-empty"
-        )));
-    }
-    if spec.matrices.len() != spec.times.len() * 9 {
-        return Err(LeibnizError::provider_config(format!(
-            "{name} provider matrices length ({}) must equal times length * 9 ({})",
-            spec.matrices.len(),
-            spec.times.len() * 9
-        )));
-    }
-    if spec.matrices.iter().any(|value| !value.is_finite()) {
-        return Err(LeibnizError::provider_config(format!(
-            "{name} provider matrices must contain only finite values"
-        )));
-    }
-    validate_strictly_increasing_times(name, &spec.times)
-}
-
-fn validate_strictly_increasing_times(name: &str, times: &[f64]) -> LeibnizResult<()> {
-    if times.iter().any(|value| !value.is_finite()) {
-        return Err(LeibnizError::provider_config(format!(
-            "{name} provider times must contain only finite values"
-        )));
-    }
-    for window in times.windows(2) {
-        if window[1] <= window[0] {
-            return Err(LeibnizError::provider_config(format!(
-                "{name} provider times must be strictly increasing"
-            )));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::dynamics::ModelSpec;
     use crate::integrators::{IntegratorConfig, IntegratorMethod};
+    use crate::propagation::providers::VectorProviderRole;
 
     fn base_request() -> PropagationRequest {
         PropagationRequest {
@@ -464,7 +258,7 @@ mod tests {
             .build_event_fn(6)
             .expect("event should validate for six-dimensional model")
         {
-            EventFn::Surface(SurfaceEvent::Plane {
+            EventFn::Surface(crate::events::SurfaceEvent::Plane {
                 component, value, ..
             }) => {
                 assert_eq!(component, 2);
@@ -555,5 +349,23 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("model dimension"));
+    }
+
+    #[test]
+    fn rejects_oversized_t_eval() {
+        let mut request = base_request();
+        request.t_eval = (0..=MAX_T_EVAL_POINTS).map(|i| i as f64).collect();
+        let err = request.validate().expect_err("oversized t_eval should fail");
+        assert!(err.to_string().contains("supported limit"));
+    }
+
+    #[test]
+    fn rejects_excessive_max_steps() {
+        let mut request = base_request();
+        request.integrator.max_steps = MAX_INTEGRATOR_STEPS + 1;
+        let err = request
+            .validate()
+            .expect_err("oversized max_steps should fail");
+        assert!(err.to_string().contains("max_steps must be"));
     }
 }

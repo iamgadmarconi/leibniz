@@ -10,6 +10,12 @@ pub enum FrameParamValue {
     String(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameDescriptor {
+    pub id: FrameId,
+    pub accepted_params: &'static [&'static str],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameId {
     SunInertial,
@@ -31,25 +37,44 @@ impl FrameId {
     }
 
     pub fn parse(frame_type: &str) -> Option<Self> {
-        match normalize_frame_type(frame_type).as_str() {
-            "sun_inertial" => Some(Self::SunInertial),
-            "body_inertial" => Some(Self::BodyInertial),
-            "body_orbital_rotating" => Some(Self::BodyOrbitalRotating),
-            "body_fixed_rotating" => Some(Self::BodyFixedRotating),
-            "cr3bp_rotating" => Some(Self::Cr3bpRotating),
-            _ => None,
-        }
+        let normalized = normalize_frame_type(frame_type);
+        frame_descriptors()
+            .into_iter()
+            .find(|descriptor| descriptor.id.as_str() == normalized)
+            .map(|descriptor| descriptor.id)
     }
 
     pub fn supported_ids() -> Vec<&'static str> {
-        vec![
-            Self::SunInertial.as_str(),
-            Self::BodyInertial.as_str(),
-            Self::BodyOrbitalRotating.as_str(),
-            Self::BodyFixedRotating.as_str(),
-            Self::Cr3bpRotating.as_str(),
-        ]
+        frame_descriptors()
+            .into_iter()
+            .map(|descriptor| descriptor.id.as_str())
+            .collect()
     }
+}
+
+pub fn frame_descriptors() -> [FrameDescriptor; 5] {
+    [
+        FrameDescriptor {
+            id: FrameId::SunInertial,
+            accepted_params: &[],
+        },
+        FrameDescriptor {
+            id: FrameId::BodyInertial,
+            accepted_params: &[],
+        },
+        FrameDescriptor {
+            id: FrameId::BodyOrbitalRotating,
+            accepted_params: &[],
+        },
+        FrameDescriptor {
+            id: FrameId::BodyFixedRotating,
+            accepted_params: &[],
+        },
+        FrameDescriptor {
+            id: FrameId::Cr3bpRotating,
+            accepted_params: &["primary_body", "secondary_body"],
+        },
+    ]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
