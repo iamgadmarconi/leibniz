@@ -10,6 +10,42 @@ pub(crate) fn read_vec1(
     arr: PyReadonlyArray1<'_, f64>,
     require_non_empty: bool,
 ) -> PyResult<Vec<f64>> {
+    read_vec1_impl(name, arr, require_non_empty, None)
+}
+
+pub(crate) fn read_vec1_bounded(
+    name: &str,
+    arr: PyReadonlyArray1<'_, f64>,
+    require_non_empty: bool,
+    max_len: usize,
+) -> PyResult<Vec<f64>> {
+    read_vec1_impl(name, arr, require_non_empty, Some(max_len))
+}
+
+pub(crate) fn read_opt_vec1_bounded(
+    name: &str,
+    values: Option<PyReadonlyArray1<'_, f64>>,
+    max_len: usize,
+) -> PyResult<Option<Vec<f64>>> {
+    values
+        .map(|arr| read_vec1_bounded(name, arr, false, max_len))
+        .transpose()
+}
+
+fn read_vec1_impl(
+    name: &str,
+    arr: PyReadonlyArray1<'_, f64>,
+    require_non_empty: bool,
+    max_len: Option<usize>,
+) -> PyResult<Vec<f64>> {
+    if let Some(max_len) = max_len {
+        let len = arr.len()?;
+        if len > max_len {
+            return Err(PyValueError::new_err(format!(
+                "{name} length {len} exceeds the supported limit of {max_len}"
+            )));
+        }
+    }
     let vec: Vec<f64> = arr.as_array().iter().copied().collect();
     if require_non_empty && vec.is_empty() {
         return Err(PyValueError::new_err(format!("{name} must be non-empty")));

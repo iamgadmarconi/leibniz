@@ -102,7 +102,7 @@ impl DynamicsModel for NBody {
 impl AccelDiagnosticsProvider for NBody {
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
         for b in 0..self.n_bodies {
-            out.push(format!("base.nbody.body_{b}"));
+            out.push(format!("base.n_body.body_{b}"));
         }
     }
 
@@ -113,7 +113,7 @@ impl AccelDiagnosticsProvider for NBody {
         let segment = interpolation_segment(&self.times, t);
         for b in 0..self.n_bodies {
             out.push(AccelTermSample::new(
-                format!("base.nbody.body_{b}"),
+                format!("base.n_body.body_{b}"),
                 self.body_acceleration(b, segment, y),
             ));
         }

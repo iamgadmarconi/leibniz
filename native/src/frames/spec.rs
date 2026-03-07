@@ -10,12 +10,6 @@ pub enum FrameParamValue {
     String(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FrameDescriptor {
-    pub id: FrameId,
-    pub accepted_params: &'static [&'static str],
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameId {
     SunInertial,
@@ -37,44 +31,19 @@ impl FrameId {
     }
 
     pub fn parse(frame_type: &str) -> Option<Self> {
-        let normalized = normalize_frame_type(frame_type);
-        frame_descriptors()
-            .into_iter()
-            .find(|descriptor| descriptor.id.as_str() == normalized)
-            .map(|descriptor| descriptor.id)
+        super::engines::lookup_frame_definition(frame_type).map(|definition| definition.id)
     }
 
     pub fn supported_ids() -> Vec<&'static str> {
-        frame_descriptors()
+        super::engines::frame_definitions()
             .into_iter()
-            .map(|descriptor| descriptor.id.as_str())
+            .map(|definition| definition.id.as_str())
             .collect()
     }
-}
 
-pub fn frame_descriptors() -> [FrameDescriptor; 5] {
-    [
-        FrameDescriptor {
-            id: FrameId::SunInertial,
-            accepted_params: &[],
-        },
-        FrameDescriptor {
-            id: FrameId::BodyInertial,
-            accepted_params: &[],
-        },
-        FrameDescriptor {
-            id: FrameId::BodyOrbitalRotating,
-            accepted_params: &[],
-        },
-        FrameDescriptor {
-            id: FrameId::BodyFixedRotating,
-            accepted_params: &[],
-        },
-        FrameDescriptor {
-            id: FrameId::Cr3bpRotating,
-            accepted_params: &["primary_body", "secondary_body"],
-        },
-    ]
+    pub fn accepted_params(self) -> &'static [&'static str] {
+        super::engines::frame_definition_by_id(self).accepted_params
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,7 +64,7 @@ impl FrameSpec {
         reference_body: &str,
         frame_params: HashMap<String, FrameParamValue>,
     ) -> LeibnizResult<Self> {
-        let frame_id = FrameId::parse(frame_type).ok_or_else(|| {
+        let definition = super::engines::lookup_frame_definition(frame_type).ok_or_else(|| {
             let supported = FrameId::supported_ids().join("|");
             LeibnizError::ValueError(format!(
                 "unknown frame_type '{}', expected {}",
@@ -104,44 +73,7 @@ impl FrameSpec {
             ))
         })?;
 
-        match frame_id {
-            FrameId::SunInertial => {
-                expect_no_frame_params(frame_id, &frame_params)?;
-                Ok(Self::SunInertial)
-            }
-            FrameId::BodyInertial => {
-                expect_no_frame_params(frame_id, &frame_params)?;
-                Ok(Self::BodyInertial {
-                    reference_body: normalize_body_name(reference_body, "reference_body")?,
-                })
-            }
-            FrameId::BodyOrbitalRotating => {
-                expect_no_frame_params(frame_id, &frame_params)?;
-                Ok(Self::BodyOrbitalRotating {
-                    reference_body: normalize_body_name(reference_body, "reference_body")?,
-                })
-            }
-            FrameId::BodyFixedRotating => {
-                expect_no_frame_params(frame_id, &frame_params)?;
-                Ok(Self::BodyFixedRotating {
-                    reference_body: normalize_body_name(reference_body, "reference_body")?,
-                })
-            }
-            FrameId::Cr3bpRotating => {
-                let primary_body = required_string_param(&frame_params, "primary_body")?;
-                let secondary_body = required_string_param(&frame_params, "secondary_body")?;
-                reject_unknown_params(frame_id, &frame_params, &["primary_body", "secondary_body"])?;
-                if primary_body == secondary_body {
-                    return Err(LeibnizError::ValueError(
-                        "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
-                    ));
-                }
-                Ok(Self::Cr3bpRotating {
-                    primary_body,
-                    secondary_body,
-                })
-            }
-        }
+        (definition.parse)(reference_body, frame_params)
     }
 
     pub fn frame_id(&self) -> FrameId {
@@ -155,7 +87,7 @@ impl FrameSpec {
     }
 
     pub fn frame_type(&self) -> &'static str {
-        self.frame_id().as_str()
+        self.definition().id.as_str()
     }
 
     pub fn reference_body(&self) -> Option<&str> {
@@ -176,9 +108,13 @@ impl FrameSpec {
             _ => None,
         }
     }
+
+    pub(crate) fn definition(&self) -> &'static super::engines::FrameDefinition {
+        super::engines::frame_definition_by_id(self.frame_id())
+    }
 }
 
-fn normalize_body_name(body_name: &str, label: &str) -> LeibnizResult<String> {
+pub(crate) fn normalize_body_name(body_name: &str, label: &str) -> LeibnizResult<String> {
     let normalized = body_name.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return Err(LeibnizError::ValueError(format!(
@@ -188,7 +124,8 @@ fn normalize_body_name(body_name: &str, label: &str) -> LeibnizResult<String> {
     Ok(normalized)
 }
 
-fn required_string_param(
+pub(crate) fn required_string_param(
+    frame_id: FrameId,
     frame_params: &HashMap<String, FrameParamValue>,
     key: &str,
 ) -> LeibnizResult<String> {
@@ -199,12 +136,12 @@ fn required_string_param(
         ))),
         None => Err(LeibnizError::ValueError(format!(
             "frame '{}' requires frame_params['{key}']",
-            FrameId::Cr3bpRotating.as_str()
+            frame_id.as_str()
         ))),
     }
 }
 
-fn expect_no_frame_params(
+pub(crate) fn expect_no_frame_params(
     frame_id: FrameId,
     frame_params: &HashMap<String, FrameParamValue>,
 ) -> LeibnizResult<()> {
@@ -220,14 +157,18 @@ fn expect_no_frame_params(
     )))
 }
 
-fn reject_unknown_params(
+pub(crate) fn reject_unknown_params(
     frame_id: FrameId,
     frame_params: &HashMap<String, FrameParamValue>,
-    expected_keys: &[&str],
 ) -> LeibnizResult<()> {
     let mut unexpected = frame_params
         .keys()
-        .filter(|key| !expected_keys.iter().any(|expected| expected == &key.as_str()))
+        .filter(|key| {
+            !frame_id
+                .accepted_params()
+                .iter()
+                .any(|expected| expected == &key.as_str())
+        })
         .cloned()
         .collect::<Vec<_>>();
     unexpected.sort();

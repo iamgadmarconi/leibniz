@@ -31,7 +31,7 @@ impl PropagationService {
             accel_diagnostics = request.diagnostics.return_accel_diagnostics,
         );
         let _guard = span.enter();
-        let mut prepared = PreparedPropagation::from_request(request)?;
+        let mut prepared = Self::prepare(request)?;
         let result = Self::run_integration(&mut prepared)?;
         let accel_diagnostics =
             collect_requested_accel_diagnostics(prepared.diagnostics, &result, prepared.model.as_ref());
@@ -48,6 +48,10 @@ impl PropagationService {
             result,
             accel_diagnostics,
         })
+    }
+
+    pub fn prepare(request: PropagationRequest) -> LeibnizResult<PreparedPropagation> {
+        PreparedPropagation::from_request(request)
     }
 
     fn run_integration(prepared: &mut PreparedPropagation) -> LeibnizResult<IntegrationResult> {
@@ -84,7 +88,7 @@ impl PropagationService {
     }
 }
 
-struct PreparedPropagation {
+pub struct PreparedPropagation {
     y0: Vec<f64>,
     t_eval: Vec<f64>,
     integrator: crate::integrators::IntegratorConfig,

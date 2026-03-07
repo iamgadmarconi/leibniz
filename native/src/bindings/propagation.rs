@@ -7,7 +7,7 @@ use crate::bindings::common::{
     pack_result_with_diag,
 };
 use crate::bindings::propagation_inputs::{
-    build_jit_request, build_native_request, build_nbody_request,
+    parse_jit_command, parse_native_command, parse_nbody_command,
 };
 use crate::dynamics;
 use crate::jit;
@@ -80,7 +80,7 @@ fn integrate_native<'py>(
     return_accel_diagnostics: bool,
     diag_max_points: usize,
 ) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
-    let request = build_native_request(
+    let request = parse_native_command(
         model_id,
         params,
         y0,
@@ -112,7 +112,8 @@ fn integrate_native<'py>(
             return_accel_diagnostics,
             max_points: diag_max_points,
         },
-    )?;
+    )?
+    .into_request()?;
     let result = PropagationService::run(request)?;
     pack_result_with_diag(py, result.result, result.accel_diagnostics)
 }
@@ -159,7 +160,7 @@ fn integrate_jit<'py>(
     xtol: f64,
     gtol: f64,
 ) -> PyResult<PyIntegrateReturn<'py>> {
-    let request = build_jit_request(
+    let request = parse_jit_command(
         equations,
         constants,
         y0,
@@ -178,7 +179,8 @@ fn integrate_jit<'py>(
         terminal,
         xtol,
         gtol,
-    )?;
+    )?
+    .into_request()?;
     let result = PropagationService::run(request)?;
     pack_result(py, result.result)
 }
@@ -243,7 +245,7 @@ fn integrate_nbody<'py>(
     return_accel_diagnostics: bool,
     diag_max_points: usize,
 ) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
-    let request = build_nbody_request(
+    let request = parse_nbody_command(
         body_mus,
         body_positions_flat,
         sample_times,
@@ -273,7 +275,8 @@ fn integrate_nbody<'py>(
             return_accel_diagnostics,
             max_points: diag_max_points,
         },
-    )?;
+    )?
+    .into_request()?;
     let result = PropagationService::run(request)?;
     pack_result_with_diag(py, result.result, result.accel_diagnostics)
 }

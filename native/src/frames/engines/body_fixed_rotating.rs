@@ -1,14 +1,38 @@
+use std::collections::HashMap;
+
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameSpec, finite_difference_velocity, interp_vectors, mul_mat3_vec3,
-    mul_mat6_vec6, resolve_trajectory_times_et,
+    FrameBundle, FrameContext, FrameId, FrameParamValue, FrameSpec, finite_difference_velocity,
+    interp_vectors, mul_mat3_vec3, mul_mat6_vec6,
+    resolve_trajectory_times_et,
 };
+use crate::frames::spec::{expect_no_frame_params, normalize_body_name};
 use crate::spice::SpiceBackend;
 use tracing::debug;
 
-use super::{FrameEngine, FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
+use super::{
+    FrameDefinition, FrameEngine, FrameTransformResult, frame_body, require_reference_positions,
+    validate_body_length,
+};
 
 pub(crate) struct BodyFixedRotatingEngine;
+
+pub(crate) const DEFINITION: FrameDefinition = FrameDefinition {
+    id: FrameId::BodyFixedRotating,
+    accepted_params: &[],
+    parse: parse_spec,
+    engine: &BodyFixedRotatingEngine,
+};
+
+fn parse_spec(
+    reference_body: &str,
+    frame_params: HashMap<String, FrameParamValue>,
+) -> LeibnizResult<FrameSpec> {
+    expect_no_frame_params(FrameId::BodyFixedRotating, &frame_params)?;
+    Ok(FrameSpec::BodyFixedRotating {
+        reference_body: normalize_body_name(reference_body, "reference_body")?,
+    })
+}
 
 impl FrameEngine for BodyFixedRotatingEngine {
     fn transform(

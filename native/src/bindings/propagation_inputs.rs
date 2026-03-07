@@ -5,19 +5,22 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::bindings::common::{extract_params, read_vec1};
+use crate::bindings::common::extract_params;
+use crate::bindings::py_arrays::read_vec1_bounded;
 use crate::bindings::perturbation_inputs::parse_perturbations;
 use crate::bindings::provider_inputs::{
     build_provider_bundle, make_nbody_provider_spec, make_optional_rotation_provider_spec,
 };
-use crate::dynamics::{self, ModelSpec};
+use crate::dynamics;
 use crate::integrators::{IntegratorConfig, IntegratorMethod};
 use crate::jit;
 use crate::propagation::{
-    DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationRequest, ProviderBundleSpec,
-    VectorProviderRole, build_request_from_custom_model, build_request_from_model_spec,
-    build_request_from_nbody,
+    DiagnosticsOptions, EventOptions, MAX_NBODY_BODIES, MAX_NBODY_POSITION_SCALARS,
+    MAX_NBODY_SAMPLE_POINTS, MAX_T_EVAL_POINTS, NBodyPropagationCommand, NativeEventConfig,
+    NativePropagationCommand, ProviderBundleSpec, VectorProviderRole, JitPropagationCommand,
 };
+
+const MAX_STATE_VECTOR_LEN: usize = 4096;
 
 pub(crate) fn make_integrator_config(
     method: &str,
@@ -41,30 +44,7 @@ pub(crate) fn make_integrator_config(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_request(
-    request: crate::errors::LeibnizResult<PropagationRequest>,
-    event_type: Option<&str>,
-    event_component: usize,
-    event_value: f64,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
-    diagnostics: DiagnosticsOptions,
-) -> PyResult<PropagationRequest> {
-    let _ = diagnostics;
-    let _ = event_type;
-    let _ = event_component;
-    let _ = event_value;
-    let _ = direction;
-    let _ = terminal;
-    let _ = xtol;
-    let _ = gtol;
-    request.map_err(PyErr::from)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_native_request<'py>(
+pub(crate) fn parse_native_command<'py>(
     model_id: &str,
     params: &Bound<'py, PyDict>,
     y0: PyReadonlyArray1<'py, f64>,
@@ -93,11 +73,11 @@ pub(crate) fn build_native_request<'py>(
     xtol: f64,
     gtol: f64,
     diagnostics: DiagnosticsOptions,
-) -> PyResult<PropagationRequest> {
+) -> PyResult<NativePropagationCommand> {
     let params_map = extract_params(params)?;
     let model_spec = dynamics::ModelFactory::from_id_and_params(model_id, &params_map)?;
-    let y0_vec = read_vec1("y0", y0, true)?;
-    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
+    let t_vec = read_vec1_bounded("t_eval", t_eval, true, MAX_T_EVAL_POINTS)?;
     let perturbation_configs = perturbations
         .map(parse_perturbations)
         .transpose()?
@@ -123,40 +103,30 @@ pub(crate) fn build_native_request<'py>(
         rot_sample_times,
     )?;
 
-    finalize_request(
-        build_request_from_model_spec(
-            model_spec,
-            y0_vec,
-            t_vec,
-            make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
-            perturbation_configs,
-            providers,
-            NativeEventConfig::from_parts(
-                event_type,
-                event_component,
-                event_value,
-                EventOptions {
-                    direction,
-                    terminal,
-                    xtol,
-                    gtol,
-                },
-            ),
-            diagnostics,
+    Ok(NativePropagationCommand {
+        model_spec,
+        y0: y0_vec,
+        t_eval: t_vec,
+        integrator: make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
+        perturbations: perturbation_configs,
+        providers,
+        event: NativeEventConfig::from_parts(
+            event_type,
+            event_component,
+            event_value,
+            EventOptions {
+                direction,
+                terminal,
+                xtol,
+                gtol,
+            },
         ),
-        event_type,
-        event_component,
-        event_value,
-        direction,
-        terminal,
-        xtol,
-        gtol,
         diagnostics,
-    )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_jit_request<'py>(
+pub(crate) fn parse_jit_command<'py>(
     equations: Vec<String>,
     constants: &Bound<'py, PyDict>,
     y0: PyReadonlyArray1<'py, f64>,
@@ -175,44 +145,34 @@ pub(crate) fn build_jit_request<'py>(
     terminal: bool,
     xtol: f64,
     gtol: f64,
-) -> PyResult<PropagationRequest> {
+) -> PyResult<JitPropagationCommand> {
     let const_map = extract_params(constants)?;
     let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
     let system = jit::JitSystem::compile(&expr_refs, &const_map)?;
-    let y0_vec = read_vec1("y0", y0, true)?;
-    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
+    let t_vec = read_vec1_bounded("t_eval", t_eval, true, MAX_T_EVAL_POINTS)?;
 
-    finalize_request(
-        build_request_from_custom_model(
-            Box::new(system),
-            y0_vec,
-            t_vec,
-            make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
-            NativeEventConfig::from_parts(
-                event_type,
-                event_component,
-                event_value,
-                EventOptions {
-                    direction,
-                    terminal,
-                    xtol,
-                    gtol,
-                },
-            ),
+    Ok(JitPropagationCommand {
+        model: Box::new(system),
+        y0: y0_vec,
+        t_eval: t_vec,
+        integrator: make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
+        event: NativeEventConfig::from_parts(
+            event_type,
+            event_component,
+            event_value,
+            EventOptions {
+                direction,
+                terminal,
+                xtol,
+                gtol,
+            },
         ),
-        event_type,
-        event_component,
-        event_value,
-        direction,
-        terminal,
-        xtol,
-        gtol,
-        DiagnosticsOptions::default(),
-    )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_nbody_request<'py>(
+pub(crate) fn parse_nbody_command<'py>(
     body_mus: PyReadonlyArray1<'py, f64>,
     body_positions_flat: PyReadonlyArray1<'py, f64>,
     sample_times: PyReadonlyArray1<'py, f64>,
@@ -239,18 +199,28 @@ pub(crate) fn build_nbody_request<'py>(
     xtol: f64,
     gtol: f64,
     diagnostics: DiagnosticsOptions,
-) -> PyResult<PropagationRequest> {
-    let mus = read_vec1("body_mus", body_mus, true)?;
-    let positions = read_vec1("body_positions_flat", body_positions_flat, true)?;
-    let sample_times_vec = read_vec1("sample_times", sample_times, true)?;
+) -> PyResult<NBodyPropagationCommand> {
+    let mus = read_vec1_bounded("body_mus", body_mus, true, MAX_NBODY_BODIES)?;
+    let positions = read_vec1_bounded(
+        "body_positions_flat",
+        body_positions_flat,
+        true,
+        MAX_NBODY_POSITION_SCALARS,
+    )?;
+    let sample_times_vec = read_vec1_bounded(
+        "sample_times",
+        sample_times,
+        true,
+        MAX_NBODY_SAMPLE_POINTS,
+    )?;
     if mus.len() != n_bodies {
         return Err(PyValueError::new_err(format!(
             "body_mus length ({}) != n_bodies ({n_bodies})",
             mus.len()
         )));
     }
-    let y0_vec = read_vec1("y0", y0, true)?;
-    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
+    let t_vec = read_vec1_bounded("t_eval", t_eval, true, MAX_T_EVAL_POINTS)?;
     let perturbation_configs = perturbations
         .map(parse_perturbations)
         .transpose()?
@@ -283,36 +253,26 @@ pub(crate) fn build_nbody_request<'py>(
     providers.rotation =
         make_optional_rotation_provider_spec(rot_matrices_flat, rot_sample_times, "rotation")?;
 
-    finalize_request(
-        build_request_from_nbody(
-            mus,
-            positions_arc,
-            sample_times_arc,
-            y0_vec,
-            t_vec,
-            make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
-            perturbation_configs,
-            providers,
-            NativeEventConfig::from_parts(
-                event_type,
-                event_component,
-                event_value,
-                EventOptions {
-                    direction,
-                    terminal,
-                    xtol,
-                    gtol,
-                },
-            ),
-            diagnostics,
+    Ok(NBodyPropagationCommand {
+        mus,
+        positions: positions_arc,
+        sample_times: sample_times_arc,
+        y0: y0_vec,
+        t_eval: t_vec,
+        integrator: make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
+        perturbations: perturbation_configs,
+        providers,
+        event: NativeEventConfig::from_parts(
+            event_type,
+            event_component,
+            event_value,
+            EventOptions {
+                direction,
+                terminal,
+                xtol,
+                gtol,
+            },
         ),
-        event_type,
-        event_component,
-        event_value,
-        direction,
-        terminal,
-        xtol,
-        gtol,
         diagnostics,
-    )
+    })
 }

@@ -1,13 +1,7 @@
-use crate::errors::{LeibnizError, LeibnizResult};
+use crate::errors::LeibnizResult;
 use crate::spice::SpiceBackend;
 use tracing::info_span;
 
-use super::engines::body_fixed_rotating::BodyFixedRotatingEngine;
-use super::engines::body_inertial::BodyInertialEngine;
-use super::engines::body_orbital_rotating::BodyOrbitalRotatingEngine;
-use super::engines::cr3bp_rotating::Cr3bpRotatingEngine;
-use super::engines::sun_inertial::SunInertialEngine;
-use super::engines::FrameEngine;
 use super::groundtrack;
 use super::{FrameBundle, FrameContext, FrameResult, FrameSpec};
 
@@ -42,7 +36,7 @@ pub fn transform_frame_data(
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<(FrameBundle, Option<Vec<Vec<f64>>>)> {
-    resolve_engine(spec).transform(spice, spec, ctx)
+    spec.definition().engine.transform(spice, spec, ctx)
 }
 
 pub fn compute_ground_track(
@@ -55,16 +49,6 @@ pub fn compute_ground_track(
         return None;
     }
     groundtrack::compute_ground_track_terminator(body_ephemeris, spec, n_times, n_curve_points)
-}
-
-fn resolve_engine(spec: &FrameSpec) -> &'static dyn FrameEngine {
-    match spec.frame_id() {
-        super::FrameId::SunInertial => &SunInertialEngine,
-        super::FrameId::BodyInertial => &BodyInertialEngine,
-        super::FrameId::BodyOrbitalRotating => &BodyOrbitalRotatingEngine,
-        super::FrameId::BodyFixedRotating => &BodyFixedRotatingEngine,
-        super::FrameId::Cr3bpRotating => &Cr3bpRotatingEngine,
-    }
 }
 
 #[cfg(test)]

@@ -4,9 +4,10 @@ use numpy::PyReadonlyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::bindings::common::read_vec1;
-use crate::propagation::{
-    ProviderBundleSpec, SampledRotationProviderSpec, SampledVectorProviderSpec, VectorProviderRole,
+use crate::bindings::py_arrays::read_vec1_bounded;
+use crate::dynamics::providers::{
+    MAX_PROVIDER_SAMPLE_POINTS, ProviderBundleSpec, SampledRotationProviderSpec,
+    SampledVectorProviderSpec, VectorProviderRole,
 };
 
 pub(crate) fn make_optional_provider_spec(
@@ -16,8 +17,18 @@ pub(crate) fn make_optional_provider_spec(
 ) -> PyResult<Option<SampledVectorProviderSpec>> {
     match (positions, times) {
         (Some(p), Some(t)) => {
-            let positions = read_vec1(&format!("{name}_positions"), p, true)?;
-            let times = read_vec1(&format!("{name}_sample_times"), t, true)?;
+            let positions = read_vec1_bounded(
+                &format!("{name}_positions"),
+                p,
+                true,
+                MAX_PROVIDER_SAMPLE_POINTS * 3,
+            )?;
+            let times = read_vec1_bounded(
+                &format!("{name}_sample_times"),
+                t,
+                true,
+                MAX_PROVIDER_SAMPLE_POINTS,
+            )?;
             Ok(Some(SampledVectorProviderSpec::new(
                 Arc::<[f64]>::from(positions),
                 Arc::<[f64]>::from(times),
@@ -37,8 +48,18 @@ pub(crate) fn make_optional_rotation_provider_spec(
 ) -> PyResult<Option<SampledRotationProviderSpec>> {
     match (matrices, times) {
         (Some(m), Some(t)) => {
-            let matrices = read_vec1(&format!("{name}_matrices"), m, true)?;
-            let times = read_vec1(&format!("{name}_sample_times"), t, true)?;
+            let matrices = read_vec1_bounded(
+                &format!("{name}_matrices"),
+                m,
+                true,
+                MAX_PROVIDER_SAMPLE_POINTS * 9,
+            )?;
+            let times = read_vec1_bounded(
+                &format!("{name}_sample_times"),
+                t,
+                true,
+                MAX_PROVIDER_SAMPLE_POINTS,
+            )?;
             Ok(Some(SampledRotationProviderSpec::new(
                 Arc::<[f64]>::from(matrices),
                 Arc::<[f64]>::from(times),

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Time-dependent inertial <-> body-fixed rotation provider.
 ///
@@ -8,10 +8,11 @@ use crate::dynamics::sampled::{
     interpolate_array, interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
 };
 use crate::errors::LeibnizResult;
-use crate::propagation::SampledRotationProviderSpec;
+use crate::dynamics::providers::SampledRotationProviderSpec;
 
 pub struct RotationProvider {
     kind: RotationProviderKind,
+    cache: Mutex<Option<CachedRotation>>,
 }
 
 enum RotationProviderKind {
@@ -23,16 +24,31 @@ enum RotationProviderKind {
     },
 }
 
+#[derive(Clone, Copy)]
+struct CachedRotation {
+    t: f64,
+    inertial_to_fixed: [[f64; 3]; 3],
+    fixed_to_inertial: [[f64; 3]; 3],
+}
+
 impl RotationProvider {
     pub fn new_constant(matrix_inertial_to_fixed: [[f64; 3]; 3]) -> Self {
         Self {
             kind: RotationProviderKind::Constant(matrix_inertial_to_fixed),
+            cache: Mutex::new(None),
         }
     }
 
     pub fn new_sampled(matrices: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
         let n_samples = times.len();
-        validate_strictly_increasing_times(&times, "rotation provider")?;
+        if n_samples == 0 {
+            return Err(crate::errors::LeibnizError::ValueError(
+                "rotation provider requires at least one sample".into(),
+            ));
+        }
+        if n_samples > 1 {
+            validate_strictly_increasing_times(&times, "rotation provider")?;
+        }
         validate_sampled_series_len("rotation matrices", matrices.len(), n_samples * 9)?;
         Ok(Self {
             kind: RotationProviderKind::Sampled {
@@ -40,11 +56,12 @@ impl RotationProvider {
                 times,
                 n_samples,
             },
+            cache: Mutex::new(None),
         })
     }
 
     pub fn from_spec(spec: &SampledRotationProviderSpec) -> LeibnizResult<Self> {
-        Self::new_sampled(spec.matrices.clone(), spec.times.clone())
+        Self::new_sampled(spec.matrices().clone(), spec.times().clone())
     }
 
     pub fn from_pole_ra_dec(pole_ra_deg: f64, pole_dec_deg: f64) -> Self {
@@ -64,19 +81,24 @@ impl RotationProvider {
     }
 
     pub fn inertial_to_fixed(&self, t: f64, v: &[f64; 3]) -> [f64; 3] {
-        let r = self.matrix_at(t);
+        let r = self.cached_rotation(t).inertial_to_fixed;
         mul_mat3_vec3(r, *v)
     }
 
     pub fn fixed_to_inertial(&self, t: f64, v: &[f64; 3]) -> [f64; 3] {
-        let r = self.matrix_at(t);
-        // Inverse of a rotation is transpose.
-        let rt = transpose3(r);
+        let rt = self.cached_rotation(t).fixed_to_inertial;
         mul_mat3_vec3(rt, *v)
     }
 
-    fn matrix_at(&self, t: f64) -> [[f64; 3]; 3] {
-        match &self.kind {
+    fn cached_rotation(&self, t: f64) -> CachedRotation {
+        if let Ok(cache) = self.cache.lock() {
+            if let Some(cached) = *cache {
+                if cached.t == t {
+                    return cached;
+                }
+            }
+        }
+        let inertial_to_fixed = match &self.kind {
             RotationProviderKind::Constant(m) => *m,
             RotationProviderKind::Sampled {
                 matrices, times, ..
@@ -90,7 +112,16 @@ impl RotationProvider {
                 }
                 orthonormalize_rows(m)
             }
+        };
+        let cached = CachedRotation {
+            t,
+            inertial_to_fixed,
+            fixed_to_inertial: transpose3(inertial_to_fixed),
+        };
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = Some(cached);
         }
+        cached
     }
 }
 

@@ -1,4 +1,6 @@
 pub mod common;
+pub mod frame_input;
+pub mod frame_output;
 pub mod frames;
 pub mod integrators;
 pub mod perturbation_inputs;

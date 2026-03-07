@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
 use crate::dynamics::perturbations::factory::PerturbationConfig;
+use crate::dynamics::providers::ProviderBundleSpec;
 use crate::dynamics::{ModelSpec, PropagationDynamics};
 use crate::errors::LeibnizResult;
 use crate::integrators::IntegratorConfig;
 
-use super::{
-    DiagnosticsOptions, EventOptions, PropagationRequest, PropagationRequestBuilder, ProviderBundleSpec,
-};
+use super::{DiagnosticsOptions, EventOptions, PropagationRequest, PropagationRequestBuilder};
 
 pub const MAX_NBODY_SAMPLE_POINTS: usize = super::providers::MAX_PROVIDER_SAMPLE_POINTS;
+pub const MAX_NBODY_BODIES: usize = 256;
+pub const MAX_NBODY_POSITION_SCALARS: usize = 12_000_000;
 
 #[derive(Debug, Clone)]
 pub struct NativeEventConfig {
@@ -97,11 +98,32 @@ pub fn build_request_from_nbody(
     event: NativeEventConfig,
     diagnostics: DiagnosticsOptions,
 ) -> LeibnizResult<PropagationRequest> {
+    if mus.len() > MAX_NBODY_BODIES {
+        return Err(crate::errors::LeibnizError::validation(format!(
+            "n-body body count ({}) exceeds the supported limit of {}",
+            mus.len(),
+            MAX_NBODY_BODIES
+        )));
+    }
     if sample_times.len() > MAX_NBODY_SAMPLE_POINTS {
         return Err(crate::errors::LeibnizError::validation(format!(
             "n-body sample_times length ({}) exceeds the supported limit of {}",
             sample_times.len(),
             MAX_NBODY_SAMPLE_POINTS
+        )));
+    }
+    if positions.len() > MAX_NBODY_POSITION_SCALARS {
+        return Err(crate::errors::LeibnizError::validation(format!(
+            "n-body positions length ({}) exceeds the supported limit of {}",
+            positions.len(),
+            MAX_NBODY_POSITION_SCALARS
+        )));
+    }
+    let total_scalars = mus.len().saturating_mul(sample_times.len()).saturating_mul(3);
+    if total_scalars > MAX_NBODY_POSITION_SCALARS {
+        return Err(crate::errors::LeibnizError::validation(format!(
+            "n-body total ephemeris volume ({total_scalars} scalars) exceeds the supported limit of {}",
+            MAX_NBODY_POSITION_SCALARS
         )));
     }
     let model_spec = ModelSpec::from_n_body_inputs(mus, positions, sample_times)?;
