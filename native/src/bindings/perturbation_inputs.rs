@@ -4,11 +4,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::dynamics::perturbations::{
-    AtmosphereConfig, DragConfig, ExponentialAtmosphereConfig, Nrlmsis21Config, PerturbationConfig,
-    PerturbationKind, normalize_atmosphere_name, validate_weather_series,
+use crate::atmosphere::{
+    AtmosphereConfig, ExponentialAtmosphereConfig, WEATHER_AP_STRIDE, normalize_atmosphere_name,
 };
-use crate::propagation::MAX_PROVIDER_SAMPLE_POINTS;
+use crate::dynamics::perturbations::{DragConfig, PerturbationConfig, PerturbationKind};
+use crate::dynamics::providers::MAX_PROVIDER_SAMPLE_POINTS;
 
 fn extract_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<f64> {
     dict.get_item(key)?
@@ -106,7 +106,7 @@ fn parse_drag_atmosphere(dict: &Bound<'_, PyDict>) -> PyResult<AtmosphereConfig>
         let f107 = extract_f64_default(dict, "f107", 150.0)?;
         let ap_history_vec = extract_opt_f64_list(dict, "ap_history")?;
         let ap_history = if let Some(values) = ap_history_vec {
-            if values.len() != 7 {
+            if values.len() != WEATHER_AP_STRIDE {
                 return Err(PyValueError::new_err(
                     "drag 'ap_history' must have 7 elements when provided",
                 ));
@@ -121,53 +121,32 @@ fn parse_drag_atmosphere(dict: &Bound<'_, PyDict>) -> PyResult<AtmosphereConfig>
         let f107_series = extract_opt_f64_list(dict, "f107_series")?;
         let f107a_series = extract_opt_f64_list(dict, "f107a_series")?;
         let ap_series_flat = extract_opt_f64_list(dict, "ap_series_flat")?;
-        match (
-            weather_sample_times.as_deref(),
-            f107_series.as_deref(),
-            f107a_series.as_deref(),
-            ap_series_flat.as_deref(),
-        ) {
-            (Some(sample_times), Some(f107_series), Some(f107a_series), Some(ap_series_flat)) => {
-                validate_weather_series(
-                    sample_times,
-                    f107_series,
-                    f107a_series,
-                    ap_series_flat,
-                    MAX_PROVIDER_SAMPLE_POINTS,
-                )
-                .map_err(PyErr::from)?;
-            }
-            (None, None, None, None) => {}
-            _ => {
-                return Err(PyValueError::new_err(
-                    "weather_sample_times, f107_series, f107a_series, and ap_series_flat must all be provided together",
-                ));
-            }
-        }
-        Ok(AtmosphereConfig::Nrlmsis21(Nrlmsis21Config {
+        AtmosphereConfig::nrlmsis21_from_inputs(
             f107,
-            f107a: extract_f64_default(dict, "f107a", f107)?,
-            ap: extract_f64_default(dict, "ap", 4.0)?,
+            extract_f64_default(dict, "f107a", f107)?,
+            extract_f64_default(dict, "ap", 4.0)?,
             ap_history,
-            epoch_day: extract_f64_default(dict, "epoch_day", 1.0)?,
-            epoch_utsec: extract_f64_default(dict, "epoch_utsec", 0.0)?,
-            weather_sample_times: weather_sample_times.map(Arc::<[f64]>::from),
-            f107_series: f107_series.map(Arc::<[f64]>::from),
-            f107a_series: f107a_series.map(Arc::<[f64]>::from),
-            ap_series_flat: ap_series_flat.map(Arc::<[f64]>::from),
-            allow_fallback: extract_bool_default(dict, "allow_fallback", false)?,
-            fallback: ExponentialAtmosphereConfig {
+            extract_f64_default(dict, "epoch_day", 1.0)?,
+            extract_f64_default(dict, "epoch_utsec", 0.0)?,
+            weather_sample_times.map(Arc::<[f64]>::from),
+            f107_series.map(Arc::<[f64]>::from),
+            f107a_series.map(Arc::<[f64]>::from),
+            ap_series_flat.map(Arc::<[f64]>::from),
+            extract_bool_default(dict, "allow_fallback", false)?,
+            ExponentialAtmosphereConfig {
                 rho0: extract_f64(dict, "rho0")?,
                 h0: extract_f64_default(dict, "h0", 0.0)?,
                 scale_height: extract_f64(dict, "scale_height")?,
             },
-        }))
+            MAX_PROVIDER_SAMPLE_POINTS,
+        )
+        .map_err(PyErr::from)
     } else {
-        Ok(AtmosphereConfig::Exponential(ExponentialAtmosphereConfig {
-            rho0: extract_f64(dict, "rho0")?,
-            h0: extract_f64_default(dict, "h0", 0.0)?,
-            scale_height: extract_f64(dict, "scale_height")?,
-        }))
+        Ok(AtmosphereConfig::exponential(
+            extract_f64(dict, "rho0")?,
+            extract_f64_default(dict, "h0", 0.0)?,
+            extract_f64(dict, "scale_height")?,
+        ))
     }
 }
 
@@ -190,7 +169,7 @@ fn parse_drag(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
 }
 
 fn parse_srp(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
-    let shadow_body_radius = extract_f64_default(dict, "shadow_body_radius", 0.0)?;
+    let legacy_shadow_body_radius = extract_f64_default(dict, "shadow_body_radius", 0.0)?;
     let eclipse_model_name = extract_string_default(dict, "eclipse_model", "conical")?;
     let eclipse_model = crate::dynamics::perturbations::srp::EclipseModel::parse(
         &eclipse_model_name,
@@ -209,7 +188,7 @@ fn parse_srp(dict: &Bound<'_, PyDict>) -> PyResult<PerturbationConfig> {
         occulting_body_radius_km: extract_f64_default(
             dict,
             "occulting_body_radius_km",
-            shadow_body_radius,
+            legacy_shadow_body_radius,
         )?,
         sun_radius_km: extract_f64_default(dict, "sun_radius_km", 695700.0)?,
         eclipse_model,

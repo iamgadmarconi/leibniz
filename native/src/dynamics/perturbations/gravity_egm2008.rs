@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::egm_loader::EgmCoefficients;
+use super::egm_coefficients::EgmCoefficients;
 use super::gravity::GravityFieldModel;
 
 pub struct Egm2008FieldModel {

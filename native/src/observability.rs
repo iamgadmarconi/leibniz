@@ -23,3 +23,10 @@ impl TimedSpan {
         log(self.elapsed_ms());
     }
 }
+
+pub fn run_timed<T>(span: Span, run: impl FnOnce() -> T, finish: impl FnOnce(u64, &T)) -> T {
+    let scope = TimedSpan::enter(span);
+    let result = run();
+    finish(scope.elapsed_ms(), &result);
+    result
+}

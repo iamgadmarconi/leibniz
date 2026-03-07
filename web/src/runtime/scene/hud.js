@@ -115,6 +115,15 @@ export class HUD {
     }
   }
 
+  removeLabels(names) {
+    for (const name of names || []) {
+      const el = this.labels[name];
+      if (!el) continue;
+      el.remove();
+      delete this.labels[name];
+    }
+  }
+
   removeAllLabels() {
     for (const el of Object.values(this.labels)) {
       el.remove();

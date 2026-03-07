@@ -2,11 +2,6 @@ pub mod diagnostics;
 pub mod events;
 pub mod request;
 pub mod service;
-
-pub use crate::dynamics::providers::{
-    MAX_PROVIDER_SAMPLE_POINTS, ProviderBundleSpec, ProviderKey, SampledRotationProviderSpec,
-    SampledVectorProviderSpec,
-};
 pub use diagnostics::{
     DEFAULT_ACCEL_DIAGNOSTIC_POINTS, DiagnosticsOptions, MAX_ACCEL_DIAGNOSTIC_POINTS,
 };

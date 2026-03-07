@@ -19,6 +19,45 @@ use crate::propagation::{
 
 const MAX_STATE_VECTOR_LEN: usize = 4096;
 
+fn read_state_and_times<'py>(
+    y0: PyReadonlyArray1<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+) -> PyResult<(Vec<f64>, Vec<f64>)> {
+    Ok((
+        read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?,
+        read_vec1_bounded("t_eval", t_eval, true, MAX_T_EVAL_POINTS)?,
+    ))
+}
+
+fn parse_optional_perturbations(perturbations: Option<&Bound<'_, PyList>>) -> PyResult<Vec<crate::dynamics::perturbations::PerturbationConfig>> {
+    perturbations
+        .map(parse_perturbations)
+        .transpose()
+        .map(|result| result.unwrap_or_default())
+}
+
+fn make_native_event_config(
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> NativeEventConfig {
+    NativeEventConfig::from_parts(
+        event_type,
+        event_component,
+        event_value,
+        EventOptions {
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        },
+    )
+}
+
 pub(crate) fn make_integrator_config(
     method: &str,
     order: u8,
@@ -71,12 +110,8 @@ pub(crate) fn parse_native_request<'py>(
 ) -> PyResult<PropagationRequest> {
     let params_map = extract_params(params)?;
     let model_spec = dynamics::ModelFactory::from_id_and_params(model_id, &params_map)?;
-    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
-    let t_vec = read_vec1_bounded("t_eval", t_eval, true, MAX_T_EVAL_POINTS)?;
-    let perturbation_configs = perturbations
-        .map(parse_perturbations)
-        .transpose()?
-        .unwrap_or_default();
+    let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
+    let perturbation_configs = parse_optional_perturbations(perturbations)?;
 
     let providers = build_provider_bundle(
         sun_positions_flat,
@@ -94,16 +129,14 @@ pub(crate) fn parse_native_request<'py>(
         make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
         perturbation_configs,
         providers,
-        NativeEventConfig::from_parts(
+        make_native_event_config(
             event_type,
             event_component,
             event_value,
-            EventOptions {
-                direction,
-                terminal,
-                xtol,
-                gtol,
-            },
+            direction,
+            terminal,
+            xtol,
+            gtol,
         ),
         diagnostics,
     )
@@ -134,24 +167,21 @@ pub(crate) fn parse_jit_request<'py>(
     let const_map = extract_params(constants)?;
     let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
     let system = jit::JitSystem::compile(&expr_refs, &const_map)?;
-    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
-    let t_vec = read_vec1_bounded("t_eval", t_eval, true, MAX_T_EVAL_POINTS)?;
+    let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
 
     PropagationRequest::from_custom_model_unvalidated(
         Box::new(system),
         y0_vec,
         t_vec,
         make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
-        NativeEventConfig::from_parts(
+        make_native_event_config(
             event_type,
             event_component,
             event_value,
-            EventOptions {
-                direction,
-                terminal,
-                xtol,
-                gtol,
-            },
+            direction,
+            terminal,
+            xtol,
+            gtol,
         ),
     )
     .map_err(Into::into)
@@ -201,12 +231,8 @@ pub(crate) fn parse_nbody_request<'py>(
             mus.len()
         )));
     }
-    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
-    let t_vec = read_vec1_bounded("t_eval", t_eval, true, MAX_T_EVAL_POINTS)?;
-    let perturbation_configs = perturbations
-        .map(parse_perturbations)
-        .transpose()?
-        .unwrap_or_default();
+    let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
+    let perturbation_configs = parse_optional_perturbations(perturbations)?;
     let n_samples = sample_times_vec.len();
     let positions_arc = Arc::<[f64]>::from(positions);
     let sample_times_arc = Arc::<[f64]>::from(sample_times_vec);
@@ -231,16 +257,14 @@ pub(crate) fn parse_nbody_request<'py>(
         make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
         perturbation_configs,
         providers,
-        NativeEventConfig::from_parts(
+        make_native_event_config(
             event_type,
             event_component,
             event_value,
-            EventOptions {
-                direction,
-                terminal,
-                xtol,
-                gtol,
-            },
+            direction,
+            terminal,
+            xtol,
+            gtol,
         ),
         diagnostics,
     )

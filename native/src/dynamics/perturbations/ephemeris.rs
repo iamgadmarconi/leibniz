@@ -6,12 +6,15 @@ use std::sync::Arc;
 /// Provides O(log n) lookup via binary search + lerp, identical to the
 /// scheme used in `n_body.rs`.
 use crate::dynamics::cache::TimeSampleCache;
+use crate::dynamics::cache::CacheStats;
 use crate::dynamics::providers::SampledVectorProviderSpec;
 use crate::dynamics::sampled::{
     interpolate_array, interpolation_segment, validate_sampled_series_len,
     validate_strictly_increasing_times,
 };
 use crate::errors::LeibnizResult;
+
+use super::PerturbationStepContext;
 
 pub struct EphemerisProvider {
     positions: Arc<[f64]>,
@@ -71,5 +74,14 @@ impl EphemerisProvider {
         self.cache.get_or_update(t, || {
             interpolate_array::<3>(values, interpolation_segment(&self.times, t))
         })
+    }
+
+    #[inline]
+    pub fn position_at_in_step(&self, t: f64, step: &mut PerturbationStepContext) -> [f64; 3] {
+        step.vector_sample(self, || self.position_at(t))
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
     }
 }

@@ -4,12 +4,15 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList, PyModule};
 
 use crate::bindings::common::{
-    PyIntegrateReturn, call_event, call_rhs, make_native_event, pack_result, read_vec1,
-    validate_callable, validate_time_array,
+    PyIntegrateReturn, call_event, call_rhs, make_native_event, pack_result, validate_callable,
+    validate_time_array,
 };
+use crate::bindings::py_arrays::read_vec1_bounded;
 use crate::integrators::{IntegratorConfig, IntegratorMethod};
 use crate::propagation;
 use crate::{integrators, polynomial};
+
+const MAX_STATE_VECTOR_LEN: usize = 4096;
 
 fn validate_direction(direction: i32) -> PyResult<()> {
     propagation::validate_direction(direction).map_err(PyErr::from)
@@ -17,6 +20,16 @@ fn validate_direction(direction: i32) -> PyResult<()> {
 
 fn validate_event_tolerances(xtol: f64, gtol: f64) -> PyResult<()> {
     propagation::validate_event_tolerances(xtol, gtol).map_err(PyErr::from)
+}
+
+fn validate_max_steps(max_steps: usize) -> PyResult<()> {
+    if max_steps == 0 || max_steps > propagation::MAX_INTEGRATOR_STEPS {
+        return Err(PyValueError::new_err(format!(
+            "max_steps must be in 1..={}",
+            propagation::MAX_INTEGRATOR_STEPS
+        )));
+    }
+    Ok(())
 }
 
 fn dispatch_integrator(
@@ -143,8 +156,8 @@ fn integrate_fixed<'py>(
     validate_direction(direction)?;
     validate_event_tolerances(xtol, gtol)?;
 
-    let y0_vec = read_vec1("y0", y0, true)?;
-    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
+    let t_vec = read_vec1_bounded("t_eval", t_eval, true, propagation::MAX_T_EVAL_POINTS)?;
     validate_time_array(&t_vec, "t_eval")?;
 
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
@@ -203,9 +216,10 @@ fn integrate_adaptive_impl<'py>(
     validate_callable("rhs", rhs)?;
     validate_direction(direction)?;
     validate_event_tolerances(xtol, gtol)?;
+    validate_max_steps(max_steps)?;
 
-    let y0_vec = read_vec1("y0", y0, true)?;
-    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
+    let t_vec = read_vec1_bounded("t_eval", t_eval, true, propagation::MAX_T_EVAL_POINTS)?;
     validate_time_array(&t_vec, "t_eval")?;
 
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| call_rhs(py, rhs, t, y, out);
@@ -409,8 +423,8 @@ fn integrate_symplectic<'py>(
         ));
     }
 
-    let y0_vec = read_vec1("y0", y0, true)?;
-    let t_vec = read_vec1("t_eval", t_eval, true)?;
+    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
+    let t_vec = read_vec1_bounded("t_eval", t_eval, true, propagation::MAX_T_EVAL_POINTS)?;
     validate_time_array(&t_vec, "t_eval")?;
     if y0_vec.len() != 6 {
         return Err(PyValueError::new_err(

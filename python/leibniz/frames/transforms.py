@@ -22,9 +22,6 @@ FRAME_BODY_INERTIAL = "body_inertial"
 FRAME_BODY_ORBITAL_ROTATING = "body_orbital_rotating"
 FRAME_BODY_FIXED_ROTATING = "body_fixed_rotating"
 FRAME_CR3BP_ROTATING = "cr3bp_rotating"
-FRAME_CR3BP_CENTER = "cr3bp_center"
-FRAME_CR3BP_MODAL = "cr3bp_modal"
-FRAME_CR3BP_CENTER_MODAL = "cr3bp_center_modal"
 
 
 def _native_frame_backend_available() -> bool:
@@ -370,13 +367,21 @@ def compute_ground_track_terminator(
         return None
     normalized_frame = normalize_frame_type(frame_type)
     ref_body = (reference_body or "").lower()
-    if _native is None or not hasattr(_native, "compute_ground_track_terminator_native"):
+    if _native is None or not (
+        hasattr(_native, "compute_ground_track_terminator")
+        or hasattr(_native, "compute_ground_track_terminator_native")
+    ):
         raise ImportError(
             "Failed to import `leibniz._native`. "
             "Build/install the extension with maturin first."
         ) from _NATIVE_IMPORT_ERROR
     try:
-        return _native.compute_ground_track_terminator_native(
+        compute_ground_track = getattr(
+            _native,
+            "compute_ground_track_terminator",
+            getattr(_native, "compute_ground_track_terminator_native"),
+        )
+        return compute_ground_track(
             body_ephemeris=body_ephemeris,
             reference_body=ref_body,
             frame_type=normalized_frame,

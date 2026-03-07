@@ -5,12 +5,15 @@ use std::sync::Arc;
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.
 use crate::dynamics::cache::TimeSampleCache;
+use crate::dynamics::cache::CacheStats;
 use crate::dynamics::providers::SampledRotationProviderSpec;
 use crate::dynamics::sampled::{
     interpolate_array, interpolation_segment, validate_sampled_series_len,
     validate_strictly_increasing_times,
 };
 use crate::errors::LeibnizResult;
+
+use super::PerturbationStepContext;
 
 pub struct RotationProvider {
     kind: RotationProviderKind,
@@ -29,7 +32,7 @@ enum RotationProviderKind {
 }
 
 #[derive(Clone, Copy)]
-struct RotationSnapshot {
+pub(crate) struct RotationSnapshot {
     inertial_to_fixed: [[f64; 3]; 3],
     fixed_to_inertial: [[f64; 3]; 3],
 }
@@ -131,6 +134,44 @@ impl RotationProvider {
                 fixed_to_inertial: transpose3(inertial_to_fixed),
             }
         })
+    }
+
+    pub fn inertial_to_fixed_in_step(
+        &self,
+        t: f64,
+        v: &[f64; 3],
+        step: &mut PerturbationStepContext,
+    ) -> [f64; 3] {
+        match &self.kind {
+            RotationProviderKind::Constant {
+                inertial_to_fixed, ..
+            } => mul_mat3_vec3(*inertial_to_fixed, *v),
+            RotationProviderKind::Sampled { .. } => {
+                let snapshot = step.rotation_sample(self, || self.sampled_rotation(t));
+                mul_mat3_vec3(snapshot.inertial_to_fixed, *v)
+            }
+        }
+    }
+
+    pub fn fixed_to_inertial_in_step(
+        &self,
+        t: f64,
+        v: &[f64; 3],
+        step: &mut PerturbationStepContext,
+    ) -> [f64; 3] {
+        match &self.kind {
+            RotationProviderKind::Constant {
+                fixed_to_inertial, ..
+            } => mul_mat3_vec3(*fixed_to_inertial, *v),
+            RotationProviderKind::Sampled { .. } => {
+                let snapshot = step.rotation_sample(self, || self.sampled_rotation(t));
+                mul_mat3_vec3(snapshot.fixed_to_inertial, *v)
+            }
+        }
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
     }
 }
 

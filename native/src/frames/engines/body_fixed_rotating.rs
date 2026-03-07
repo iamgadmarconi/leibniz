@@ -1,24 +1,17 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameSpec, finite_difference_velocity, interp_vectors,
+    FrameBundle, FrameContext, FrameSpec, finite_difference_velocity, interp_vector_at,
     mul_mat3_vec3, mul_mat6_vec6, resolve_trajectory_times_et,
 };
 use crate::spice::SpiceBackend;
 
-use super::{
-    FrameEngine, FrameTransformResult, frame_body, require_reference_positions,
-    validate_body_length,
-};
+use super::{FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
 
-pub(crate) struct BodyFixedRotatingEngine;
-
-impl FrameEngine for BodyFixedRotatingEngine {
-    fn transform(
-        &self,
-        spice: Option<&dyn SpiceBackend>,
-        spec: &FrameSpec,
-        ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<FrameTransformResult> {
+pub(crate) fn transform(
+    spice: Option<&dyn SpiceBackend>,
+    spec: &FrameSpec,
+    ctx: &FrameContext<'_>,
+) -> LeibnizResult<FrameTransformResult> {
         let sample_times = ctx.sample_times_et.ok_or_else(|| {
             LeibnizError::ValueError(
                 "body_fixed_rotating requires cached sample_times_et; rerun simulation/ephemeris with time-context cache"
@@ -73,32 +66,9 @@ impl FrameEngine for BodyFixedRotatingEngine {
                 ctx.trajectory_times_et,
             )
             .map_err(LeibnizError::ValueError)?;
-            let ref_pos_traj = interp_vectors(ref_positions, sample_times, &traj_times);
-            let ref_vel_traj = interp_vectors(&ref_vel, sample_times, &traj_times);
             let needs_rotation = states
                 .iter()
                 .any(|state: &Vec<f64>| state.len() < 6 && state.len() >= 3);
-            let needs_state_xform = states.iter().any(|state: &Vec<f64>| state.len() >= 6);
-            let traj_rotations = if needs_rotation {
-                Some(
-                    traj_times
-                        .iter()
-                        .map(|&et| spice.pxform("ECLIPJ2000", &fixed_frame, et))
-                        .collect::<LeibnizResult<Vec<_>>>()?,
-                )
-            } else {
-                None
-            };
-            let traj_xforms = if needs_state_xform {
-                Some(
-                    traj_times
-                        .iter()
-                        .map(|&et| spice.sxform("ECLIPJ2000", &fixed_frame, et))
-                        .collect::<LeibnizResult<Vec<_>>>()?,
-                )
-            } else {
-                None
-            };
 
             let mut out_states = Vec::with_capacity(n_traj);
             for (i, state) in states.iter().enumerate() {
@@ -108,26 +78,25 @@ impl FrameEngine for BodyFixedRotatingEngine {
                     continue;
                 }
 
+                let et = traj_times[i];
+                let ref_pos = interp_vector_at(ref_positions, sample_times, et);
                 let rel_pos = [
-                    new_state[0] - ref_pos_traj[i][0],
-                    new_state[1] - ref_pos_traj[i][1],
-                    new_state[2] - ref_pos_traj[i][2],
+                    new_state[0] - ref_pos[0],
+                    new_state[1] - ref_pos[1],
+                    new_state[2] - ref_pos[2],
                 ];
                 if new_state.len() >= 6 {
+                    let ref_vel_i = interp_vector_at(&ref_vel, sample_times, et);
                     let rel_vel = [
-                        new_state[3] - ref_vel_traj[i][0],
-                        new_state[4] - ref_vel_traj[i][1],
-                        new_state[5] - ref_vel_traj[i][2],
+                        new_state[3] - ref_vel_i[0],
+                        new_state[4] - ref_vel_i[1],
+                        new_state[5] - ref_vel_i[2],
                     ];
                     let rel_state = [
                         rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
                     ];
-                    let out_state = mul_mat6_vec6(
-                        traj_xforms
-                            .as_ref()
-                            .expect("trajectory state transforms requested")[i],
-                        rel_state,
-                    );
+                    let out_state =
+                        mul_mat6_vec6(spice.sxform("ECLIPJ2000", &fixed_frame, et)?, rel_state);
                     new_state[0] = out_state[0];
                     new_state[1] = out_state[1];
                     new_state[2] = out_state[2];
@@ -135,12 +104,9 @@ impl FrameEngine for BodyFixedRotatingEngine {
                     new_state[4] = out_state[4];
                     new_state[5] = out_state[5];
                 } else {
-                    let out_pos = mul_mat3_vec3(
-                        traj_rotations
-                            .as_ref()
-                            .expect("trajectory rotations requested")[i],
-                        rel_pos,
-                    );
+                    debug_assert!(needs_rotation);
+                    let out_pos =
+                        mul_mat3_vec3(spice.pxform("ECLIPJ2000", &fixed_frame, et)?, rel_pos);
                     new_state[0] = out_pos[0];
                     new_state[1] = out_pos[1];
                     new_state[2] = out_pos[2];
@@ -153,5 +119,4 @@ impl FrameEngine for BodyFixedRotatingEngine {
         };
 
         Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
-    }
 }

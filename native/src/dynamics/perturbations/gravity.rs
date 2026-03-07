@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::Perturbation;
+use super::{Perturbation, PerturbationStepContext};
 use super::ephemeris::EphemerisProvider;
 use super::rotation::RotationProvider;
 
@@ -131,6 +131,42 @@ impl Perturbation for GravityModelPerturbation {
 
         let a_inertial = if let Some(ref rot) = self.rotation_provider {
             rot.fixed_to_inertial(t, &a_fixed)
+        } else {
+            a_fixed
+        };
+
+        a_out[0] += a_inertial[0];
+        a_out[1] += a_inertial[1];
+        a_out[2] += a_inertial[2];
+    }
+
+    fn acceleration_with_context(
+        &self,
+        t: f64,
+        r: &[f64; 3],
+        _v: &[f64; 3],
+        step: &mut PerturbationStepContext,
+        a_out: &mut [f64; 3],
+    ) {
+        let r_rel = if let Some(ref prov) = self.cb_provider {
+            let cb = prov.position_at_in_step(t, step);
+            [r[0] - cb[0], r[1] - cb[1], r[2] - cb[2]]
+        } else {
+            *r
+        };
+
+        let r_fixed = if let Some(ref rot) = self.rotation_provider {
+            rot.inertial_to_fixed_in_step(t, &r_rel, step)
+        } else {
+            r_rel
+        };
+
+        let mut a_fixed = [0.0; 3];
+        self.field
+            .acceleration_correction_fixed(&r_fixed, &mut a_fixed);
+
+        let a_inertial = if let Some(ref rot) = self.rotation_provider {
+            rot.fixed_to_inertial_in_step(t, &a_fixed, step)
         } else {
             a_fixed
         };

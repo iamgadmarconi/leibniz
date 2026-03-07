@@ -75,6 +75,42 @@ pub fn interp_vectors(
     out
 }
 
+pub fn interp_vector_at(values: &[[f64; 3]], source_times_et: &[f64], target_time_et: f64) -> [f64; 3] {
+    if values.is_empty() || source_times_et.is_empty() {
+        return [0.0, 0.0, 0.0];
+    }
+    if target_time_et <= source_times_et[0] {
+        return values[0];
+    }
+    let last = source_times_et.len() - 1;
+    if target_time_et >= source_times_et[last] {
+        return values[last];
+    }
+
+    let mut lo = 0usize;
+    let mut hi = last;
+    while hi - lo > 1 {
+        let mid = (lo + hi) >> 1;
+        if source_times_et[mid] <= target_time_et {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t0 = source_times_et[lo];
+    let t1 = source_times_et[hi];
+    let f = if t1 == t0 {
+        0.0
+    } else {
+        (target_time_et - t0) / (t1 - t0)
+    };
+    [
+        values[lo][0] * (1.0 - f) + values[hi][0] * f,
+        values[lo][1] * (1.0 - f) + values[hi][1] * f,
+        values[lo][2] * (1.0 - f) + values[hi][2] * f,
+    ]
+}
+
 pub fn interpolate_ref_positions(ref_positions: &[[f64; 3]], n_traj: usize) -> Vec<[f64; 3]> {
     let n_ref = ref_positions.len();
     if n_traj == 0 {
@@ -235,4 +271,35 @@ pub fn interp_scalars(values: &[f64], source_times: &[f64], target_times: &[f64]
         out[i] = values[lo] * (1.0 - f) + values[hi] * f;
     }
     out
+}
+
+pub fn interp_scalar_at(values: &[f64], source_times: &[f64], target_time: f64) -> f64 {
+    if values.is_empty() || source_times.is_empty() {
+        return 0.0;
+    }
+    if target_time <= source_times[0] {
+        return values[0];
+    }
+    let last = source_times.len() - 1;
+    if target_time >= source_times[last] {
+        return values[last];
+    }
+    let mut lo = 0usize;
+    let mut hi = last;
+    while hi - lo > 1 {
+        let mid = (lo + hi) >> 1;
+        if source_times[mid] <= target_time {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t0 = source_times[lo];
+    let t1 = source_times[hi];
+    let f = if t1 == t0 {
+        0.0
+    } else {
+        (target_time - t0) / (t1 - t0)
+    };
+    values[lo] * (1.0 - f) + values[hi] * f
 }

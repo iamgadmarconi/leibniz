@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy)]
 struct CachedTimeValue<T: Copy> {
@@ -7,30 +8,59 @@ struct CachedTimeValue<T: Copy> {
 }
 
 pub struct TimeSampleCache<T: Copy> {
-    state: Mutex<Option<CachedTimeValue<T>>>,
+    state: RwLock<Option<CachedTimeValue<T>>>,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub evictions: usize,
+    pub entries: usize,
 }
 
 impl<T: Copy> TimeSampleCache<T> {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(None),
+            state: RwLock::new(None),
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
         }
     }
 
     pub fn get_or_update(&self, t: f64, compute: impl FnOnce() -> T) -> T {
-        if let Ok(state) = self.state.lock() {
+        if let Ok(state) = self.state.read() {
             if let Some(cached) = *state {
                 if cached.t == t {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
                     return cached.value;
                 }
             }
         }
 
+        self.misses.fetch_add(1, Ordering::Relaxed);
         let value = compute();
-        if let Ok(mut state) = self.state.lock() {
+        if let Ok(mut state) = self.state.write() {
             *state = Some(CachedTimeValue { t, value });
         }
         value
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let entries = self
+            .state
+            .read()
+            .ok()
+            .map(|state| usize::from(state.is_some()))
+            .unwrap_or(0);
+        CacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: 0,
+            entries,
+        }
     }
 }
 

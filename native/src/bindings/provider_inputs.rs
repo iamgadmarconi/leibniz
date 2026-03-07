@@ -10,6 +10,23 @@ use crate::dynamics::providers::{
     SampledRotationProviderSpec, SampledVectorProviderSpec,
 };
 
+fn read_provider_series(
+    value_label: &str,
+    values: PyReadonlyArray1<'_, f64>,
+    time_label: &str,
+    times: PyReadonlyArray1<'_, f64>,
+    component_stride: usize,
+) -> PyResult<(Arc<[f64]>, Arc<[f64]>)> {
+    let values = read_vec1_bounded(
+        value_label,
+        values,
+        true,
+        MAX_PROVIDER_SAMPLE_POINTS * component_stride,
+    )?;
+    let times = read_vec1_bounded(time_label, times, true, MAX_PROVIDER_SAMPLE_POINTS)?;
+    Ok((Arc::<[f64]>::from(values), Arc::<[f64]>::from(times)))
+}
+
 pub(crate) fn make_optional_provider_spec(
     positions: Option<PyReadonlyArray1<'_, f64>>,
     times: Option<PyReadonlyArray1<'_, f64>>,
@@ -17,22 +34,14 @@ pub(crate) fn make_optional_provider_spec(
 ) -> PyResult<Option<SampledVectorProviderSpec>> {
     match (positions, times) {
         (Some(p), Some(t)) => {
-            let positions = read_vec1_bounded(
+            let (positions, times) = read_provider_series(
                 &format!("{name}_positions"),
                 p,
-                true,
-                MAX_PROVIDER_SAMPLE_POINTS * 3,
-            )?;
-            let times = read_vec1_bounded(
                 &format!("{name}_sample_times"),
                 t,
-                true,
-                MAX_PROVIDER_SAMPLE_POINTS,
+                3,
             )?;
-            Ok(Some(SampledVectorProviderSpec::new(
-                Arc::<[f64]>::from(positions),
-                Arc::<[f64]>::from(times),
-            )))
+            Ok(Some(SampledVectorProviderSpec::new(positions, times)))
         }
         (None, None) => Ok(None),
         _ => Err(PyValueError::new_err(format!(
@@ -48,22 +57,14 @@ pub(crate) fn make_optional_rotation_provider_spec(
 ) -> PyResult<Option<SampledRotationProviderSpec>> {
     match (matrices, times) {
         (Some(m), Some(t)) => {
-            let matrices = read_vec1_bounded(
+            let (matrices, times) = read_provider_series(
                 &format!("{name}_matrices"),
                 m,
-                true,
-                MAX_PROVIDER_SAMPLE_POINTS * 9,
-            )?;
-            let times = read_vec1_bounded(
                 &format!("{name}_sample_times"),
                 t,
-                true,
-                MAX_PROVIDER_SAMPLE_POINTS,
+                9,
             )?;
-            Ok(Some(SampledRotationProviderSpec::new(
-                Arc::<[f64]>::from(matrices),
-                Arc::<[f64]>::from(times),
-            )))
+            Ok(Some(SampledRotationProviderSpec::new(matrices, times)))
         }
         (None, None) => Ok(None),
         _ => Err(PyValueError::new_err(format!(

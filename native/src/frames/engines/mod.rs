@@ -13,22 +13,17 @@ pub(crate) mod sun_inertial;
 
 pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
 
-pub(crate) trait FrameEngine: Send + Sync {
-    fn transform(
-        &self,
-        spice: Option<&dyn SpiceBackend>,
-        spec: &FrameSpec,
-        ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<FrameTransformResult>;
-}
-
-pub(crate) fn engine_for_frame_id(frame_id: FrameId) -> &'static dyn FrameEngine {
-    match frame_id {
-        FrameId::SunInertial => &sun_inertial::SunInertialEngine,
-        FrameId::BodyInertial => &body_inertial::BodyInertialEngine,
-        FrameId::BodyOrbitalRotating => &body_orbital_rotating::BodyOrbitalRotatingEngine,
-        FrameId::BodyFixedRotating => &body_fixed_rotating::BodyFixedRotatingEngine,
-        FrameId::Cr3bpRotating => &cr3bp_rotating::Cr3bpRotatingEngine,
+pub(crate) fn transform_frame_data(
+    spice: Option<&dyn SpiceBackend>,
+    spec: &FrameSpec,
+    ctx: &FrameContext<'_>,
+) -> LeibnizResult<FrameTransformResult> {
+    match spec.frame_id() {
+        FrameId::SunInertial => sun_inertial::transform(spec, ctx),
+        FrameId::BodyInertial => body_inertial::transform(spec, ctx),
+        FrameId::BodyOrbitalRotating => body_orbital_rotating::transform(spec, ctx),
+        FrameId::BodyFixedRotating => body_fixed_rotating::transform(spice, spec, ctx),
+        FrameId::Cr3bpRotating => cr3bp_rotating::transform(spec, ctx),
     }
 }
 
@@ -102,18 +97,15 @@ where
 
     let transformed_states = ctx.trajectory_states.map(|states: &[Vec<f64>]| {
         let n_traj = states.len();
-        let traj_ref = if n_traj == n_points {
-            ref_positions.to_vec()
-        } else {
-            crate::frames::interpolate_ref_positions(ref_positions, n_traj)
-        };
+        let traj_ref = (n_traj != n_points).then(|| crate::frames::interpolate_ref_positions(ref_positions, n_traj));
         states
             .iter()
             .enumerate()
             .map(|(i, state)| {
                 let mut new_state = state.clone();
                 if new_state.len() >= 3 {
-                    let out = transform([new_state[0], new_state[1], new_state[2]], traj_ref[i]);
+                    let reference = traj_ref.as_ref().map(|values| values[i]).unwrap_or(ref_positions[i]);
+                    let out = transform([new_state[0], new_state[1], new_state[2]], reference);
                     new_state[0] = out[0];
                     new_state[1] = out[1];
                     new_state[2] = out[2];

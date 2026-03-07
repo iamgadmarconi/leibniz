@@ -165,7 +165,7 @@ fn transform_frame_bundle_arrays<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (body_ephemeris, reference_body, frame_type, n_times, frame_params = None, n_curve_points = 181))]
-fn compute_ground_track_terminator_native<'py>(
+fn compute_ground_track_terminator<'py>(
     py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     reference_body: &str,
@@ -190,7 +190,7 @@ fn compute_ground_track_terminator_native<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (positions_flat, ref_positions_flat, n_points, frame_type))]
-fn transform_frame<'py>(
+fn transform_frame_positions_flat<'py>(
     py: Python<'py>,
     positions_flat: PyReadonlyArray1<'py, f64>,
     ref_positions_flat: PyReadonlyArray1<'py, f64>,
@@ -207,10 +207,46 @@ fn transform_frame<'py>(
     Ok(PyArray1::from_vec(py, result))
 }
 
+#[pyfunction]
+#[pyo3(signature = (positions_flat, ref_positions_flat, n_points, frame_type))]
+fn transform_frame<'py>(
+    py: Python<'py>,
+    positions_flat: PyReadonlyArray1<'py, f64>,
+    ref_positions_flat: PyReadonlyArray1<'py, f64>,
+    n_points: usize,
+    frame_type: &str,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    transform_frame_positions_flat(py, positions_flat, ref_positions_flat, n_points, frame_type)
+}
+
+#[pyfunction]
+#[pyo3(signature = (body_ephemeris, reference_body, frame_type, n_times, frame_params = None, n_curve_points = 181))]
+fn compute_ground_track_terminator_native<'py>(
+    py: Python<'py>,
+    body_ephemeris: &Bound<'py, PyDict>,
+    reference_body: &str,
+    frame_type: &str,
+    n_times: usize,
+    frame_params: Option<&Bound<'py, PyDict>>,
+    n_curve_points: usize,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    compute_ground_track_terminator(
+        py,
+        body_ephemeris,
+        reference_body,
+        frame_type,
+        n_times,
+        frame_params,
+        n_curve_points,
+    )
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transform_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(transform_frame_positions_flat, m)?)?;
     m.add_function(wrap_pyfunction!(transform_frame_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(transform_frame_bundle_arrays, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_ground_track_terminator, m)?)?;
     m.add_function(wrap_pyfunction!(compute_ground_track_terminator_native, m)?)?;
     m.add_class::<NativeFrameBundle>()?;
     Ok(())
