@@ -6,8 +6,9 @@ use pyo3::prelude::*;
 
 use crate::bindings::py_arrays::read_vec1_bounded;
 use native_core::dynamics::providers::{
-    MAX_PROVIDER_SAMPLE_POINTS, ProviderBundleSpec, ProviderCapability, ProviderKey, ProviderSpec,
-    SampledRotationProviderSpec, SampledVectorProviderSpec,
+    MAX_PROVIDER_SAMPLE_POINTS, ProviderBundleSpec, ProviderCapability, ProviderDescriptor,
+    ProviderKey, ProviderSpec, SampledRotationProviderSpec, SampledVectorProviderSpec,
+    supported_provider_descriptors,
 };
 
 fn read_provider_series(
@@ -96,24 +97,94 @@ pub(crate) fn make_nbody_provider_spec(
     ))
 }
 
-fn native_provider_spec_for_key<'py>(
-    key: ProviderKey,
+fn native_provider_spec_for_descriptor<'py>(
+    descriptor: &ProviderDescriptor,
     positions: Option<PyReadonlyArray1<'py, f64>>,
     times: Option<PyReadonlyArray1<'py, f64>>,
     matrices: Option<PyReadonlyArray1<'py, f64>>,
     matrix_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Option<ProviderSpec>> {
-    match key.descriptor().capability {
+    match descriptor.capability {
         ProviderCapability::VectorTrajectory => {
-            Ok(make_optional_provider_spec(positions, times, key.as_str())?
-                .map(ProviderSpec::Vector))
+            Ok(
+                make_optional_provider_spec(positions, times, descriptor.id)?
+                    .map(ProviderSpec::Vector),
+            )
         }
         ProviderCapability::RotationMatrixSeries => {
             Ok(
-                make_optional_rotation_provider_spec(matrices, matrix_times, key.as_str())?
+                make_optional_rotation_provider_spec(matrices, matrix_times, descriptor.id)?
                     .map(ProviderSpec::Rotation),
             )
         }
+    }
+}
+
+struct NativeProviderInputs<'py> {
+    sun_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
+    sun_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    central_body_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
+    central_body_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
+    rot_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+}
+
+impl<'py> NativeProviderInputs<'py> {
+    fn take_arrays(
+        &mut self,
+        descriptor: &ProviderDescriptor,
+    ) -> (
+        Option<PyReadonlyArray1<'py, f64>>,
+        Option<PyReadonlyArray1<'py, f64>>,
+        Option<PyReadonlyArray1<'py, f64>>,
+        Option<PyReadonlyArray1<'py, f64>>,
+    ) {
+        match descriptor.key {
+            ProviderKey::Sun => (
+                self.sun_positions_flat.take(),
+                self.sun_sample_times.take(),
+                None,
+                None,
+            ),
+            ProviderKey::CentralBody => (
+                self.central_body_positions_flat.take(),
+                self.central_body_sample_times.take(),
+                None,
+                None,
+            ),
+            ProviderKey::Rotation => (
+                None,
+                None,
+                self.rot_matrices_flat.take(),
+                self.rot_sample_times.take(),
+            ),
+        }
+    }
+}
+
+struct NbodyProviderInputs<'py> {
+    sun_body_index: Option<usize>,
+    central_body_index: Option<usize>,
+    rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
+    rot_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+}
+
+impl<'py> NbodyProviderInputs<'py> {
+    fn body_index(&self, key: ProviderKey) -> Option<usize> {
+        match key {
+            ProviderKey::Sun => self.sun_body_index,
+            ProviderKey::CentralBody => self.central_body_index,
+            ProviderKey::Rotation => None,
+        }
+    }
+
+    fn take_rotation_arrays(
+        &mut self,
+    ) -> (
+        Option<PyReadonlyArray1<'py, f64>>,
+        Option<PyReadonlyArray1<'py, f64>>,
+    ) {
+        (self.rot_matrices_flat.take(), self.rot_sample_times.take())
     }
 }
 
@@ -129,36 +200,33 @@ pub(crate) fn build_nbody_provider_bundle(
     rot_sample_times: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<ProviderBundleSpec> {
     let mut providers = ProviderBundleSpec::default();
-    let mut rot_matrices_flat = rot_matrices_flat;
-    let mut rot_sample_times = rot_sample_times;
-    for key in ProviderKey::supported() {
-        let spec = match key.descriptor().capability {
+    let mut inputs = NbodyProviderInputs {
+        sun_body_index,
+        central_body_index,
+        rot_matrices_flat,
+        rot_sample_times,
+    };
+    for descriptor in supported_provider_descriptors() {
+        let spec = match descriptor.capability {
             ProviderCapability::VectorTrajectory => {
-                let body_index = match key {
-                    ProviderKey::Sun => sun_body_index,
-                    ProviderKey::CentralBody => central_body_index,
-                    ProviderKey::Rotation => None,
-                };
+                let body_index = inputs.body_index(descriptor.key);
                 make_nbody_provider_spec(
                     positions.clone(),
                     times.clone(),
                     n_samples,
                     n_bodies,
                     body_index,
-                    key,
+                    descriptor.key,
                 )?
                 .map(ProviderSpec::Vector)
             }
-            ProviderCapability::RotationMatrixSeries => native_provider_spec_for_key(
-                key,
-                None,
-                None,
-                rot_matrices_flat.take(),
-                rot_sample_times.take(),
-            )?,
+            ProviderCapability::RotationMatrixSeries => {
+                let (matrices, matrix_times) = inputs.take_rotation_arrays();
+                native_provider_spec_for_descriptor(descriptor, None, None, matrices, matrix_times)?
+            }
         };
         if let Some(spec) = spec {
-            providers.insert(key, spec);
+            providers.insert(descriptor.key, spec);
         }
     }
     Ok(providers)
@@ -174,39 +242,26 @@ pub(crate) fn build_provider_bundle(
     rot_sample_times: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<ProviderBundleSpec> {
     let mut providers = ProviderBundleSpec::default();
-    let mut sun_positions_flat = sun_positions_flat;
-    let mut sun_sample_times = sun_sample_times;
-    let mut central_body_positions_flat = central_body_positions_flat;
-    let mut central_body_sample_times = central_body_sample_times;
-    let mut rot_matrices_flat = rot_matrices_flat;
-    let mut rot_sample_times = rot_sample_times;
+    let mut inputs = NativeProviderInputs {
+        sun_positions_flat,
+        sun_sample_times,
+        central_body_positions_flat,
+        central_body_sample_times,
+        rot_matrices_flat,
+        rot_sample_times,
+    };
 
-    for key in ProviderKey::supported() {
-        let spec = match key {
-            ProviderKey::Sun => native_provider_spec_for_key(
-                key,
-                sun_positions_flat.take(),
-                sun_sample_times.take(),
-                None,
-                None,
-            )?,
-            ProviderKey::CentralBody => native_provider_spec_for_key(
-                key,
-                central_body_positions_flat.take(),
-                central_body_sample_times.take(),
-                None,
-                None,
-            )?,
-            ProviderKey::Rotation => native_provider_spec_for_key(
-                key,
-                None,
-                None,
-                rot_matrices_flat.take(),
-                rot_sample_times.take(),
-            )?,
-        };
+    for descriptor in supported_provider_descriptors() {
+        let (positions, times, matrices, matrix_times) = inputs.take_arrays(descriptor);
+        let spec = native_provider_spec_for_descriptor(
+            descriptor,
+            positions,
+            times,
+            matrices,
+            matrix_times,
+        )?;
         if let Some(spec) = spec {
-            providers.insert(key, spec);
+            providers.insert(descriptor.key, spec);
         }
     }
     Ok(providers)

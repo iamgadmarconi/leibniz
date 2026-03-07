@@ -1,7 +1,8 @@
 use crate::dynamics::PropagationDynamics;
 use crate::dynamics::cache::CacheStats;
-use crate::dynamics::perturbations::{AccelDiagnostics, PerturbationConfig, compose_dynamics};
 use crate::dynamics::perturbations::egm_loader::egm_cache_stats;
+use crate::dynamics::perturbations::registry;
+use crate::dynamics::perturbations::{AccelDiagnostics, PerturbationConfig, compose_dynamics};
 use crate::dynamics::providers::{ProviderCacheStats, ProviderRuntimeSet};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
@@ -25,13 +26,13 @@ impl PropagationService {
         let model_dim = request.model.expected_dim();
         run_timed(
             info_span!(
-            "propagation.run",
-            model_dim,
-            t_eval_len = request.t_eval.len(),
-            perturbation_count = request.perturbations.len(),
-            vector_provider_count = request.providers.vector_count(),
-            has_rotation_provider = request.providers.has_rotation(),
-            accel_diagnostics = request.diagnostics.return_accel_diagnostics,
+                "propagation.run",
+                model_dim,
+                t_eval_len = request.t_eval.len(),
+                perturbation_count = request.perturbations.len(),
+                vector_provider_count = request.providers.vector_count(),
+                has_rotation_provider = request.providers.has_rotation(),
+                accel_diagnostics = request.diagnostics.return_accel_diagnostics,
             ),
             || -> LeibnizResult<PropagationResponse> {
                 let mut prepared = Self::prepare(request)?;
@@ -56,9 +57,21 @@ impl PropagationService {
                         accepted_steps = response.result.accepted_steps,
                         rejected_steps = response.result.rejected_steps,
                         event_hit = response.result.event_hit,
-                        sun_cache_hits = response.provider_cache_stats.sun.map(|stats| stats.hits).unwrap_or(0),
-                        central_body_cache_hits = response.provider_cache_stats.central_body.map(|stats| stats.hits).unwrap_or(0),
-                        rotation_cache_hits = response.provider_cache_stats.rotation.map(|stats| stats.hits).unwrap_or(0),
+                        sun_cache_hits = response
+                            .provider_cache_stats
+                            .sun
+                            .map(|stats| stats.hits)
+                            .unwrap_or(0),
+                        central_body_cache_hits = response
+                            .provider_cache_stats
+                            .central_body
+                            .map(|stats| stats.hits)
+                            .unwrap_or(0),
+                        rotation_cache_hits = response
+                            .provider_cache_stats
+                            .rotation
+                            .map(|stats| stats.hits)
+                            .unwrap_or(0),
                         egm_cache_hits = response.egm_cache_stats.hits,
                         "propagation completed"
                     );
@@ -99,7 +112,7 @@ impl PropagationService {
         let perturbations = perturbations
             .iter()
             .cloned()
-            .map(|config| config.build(providers))
+            .map(|config| registry::build(config, providers))
             .collect::<LeibnizResult<Vec<_>>>()?;
         compose_dynamics(base, perturbations)
     }

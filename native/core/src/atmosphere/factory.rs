@@ -1,8 +1,6 @@
 use crate::atmosphere::nrlmsis21_ffi::Nrlmsis21Backend;
 
-use super::models::{
-    AtmosphereConfig, AtmosphereModel, ExponentialAtmosphere, Nrlmsis21Config,
-};
+use super::models::{AtmosphereConfig, AtmosphereModel, ExponentialAtmosphere, Nrlmsis21Config};
 
 pub fn build_atmosphere(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String> {
     match config {

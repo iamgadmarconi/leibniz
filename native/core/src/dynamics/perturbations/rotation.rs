@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
+use crate::dynamics::cache::CacheStats;
 /// Time-dependent inertial <-> body-fixed rotation provider.
 ///
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.
 use crate::dynamics::cache::TimeSampleCache;
-use crate::dynamics::cache::CacheStats;
 use crate::dynamics::providers::SampledRotationProviderSpec;
 use crate::dynamics::sampled::{
     interpolate_array, interpolation_segment, validate_sampled_series_len,

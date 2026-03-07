@@ -1,9 +1,7 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::spice::SpiceBackend;
 
-use crate::frames::{
-    FrameBody, FrameBundle, FrameContext, FrameId, FrameSpec, resolve_body_positions,
-};
+use crate::frames::{FrameBody, FrameBundle, FrameContext, FrameSpec, resolve_body_positions};
 
 pub(crate) mod body_fixed_rotating;
 pub(crate) mod body_inertial;
@@ -18,13 +16,7 @@ pub(crate) fn transform_frame_data(
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    match spec.frame_id() {
-        FrameId::SunInertial => sun_inertial::transform(spec, ctx),
-        FrameId::BodyInertial => body_inertial::transform(spec, ctx),
-        FrameId::BodyOrbitalRotating => body_orbital_rotating::transform(spec, ctx),
-        FrameId::BodyFixedRotating => body_fixed_rotating::transform(spice, spec, ctx),
-        FrameId::Cr3bpRotating => cr3bp_rotating::transform(spec, ctx),
-    }
+    spec.transform(spice, ctx)
 }
 
 pub(crate) fn require_reference_positions<'a>(
@@ -97,14 +89,18 @@ where
 
     let transformed_states = ctx.trajectory_states.map(|states: &[Vec<f64>]| {
         let n_traj = states.len();
-        let traj_ref = (n_traj != n_points).then(|| crate::frames::interpolate_ref_positions(ref_positions, n_traj));
+        let traj_ref = (n_traj != n_points)
+            .then(|| crate::frames::interpolate_ref_positions(ref_positions, n_traj));
         states
             .iter()
             .enumerate()
             .map(|(i, state)| {
                 let mut new_state = state.clone();
                 if new_state.len() >= 3 {
-                    let reference = traj_ref.as_ref().map(|values| values[i]).unwrap_or(ref_positions[i]);
+                    let reference = traj_ref
+                        .as_ref()
+                        .map(|values| values[i])
+                        .unwrap_or(ref_positions[i]);
                     let out = transform([new_state[0], new_state[1], new_state[2]], reference);
                     new_state[0] = out[0];
                     new_state[1] = out[1];

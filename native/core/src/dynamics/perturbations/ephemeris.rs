@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
+use crate::dynamics::cache::CacheStats;
 /// Pre-sampled body positions with linear interpolation.
 ///
 /// Stores a flat `[x, y, z, x, y, z, ...]` array and a matching time grid.
 /// Provides O(log n) lookup via binary search + lerp, identical to the
 /// scheme used in `n_body.rs`.
 use crate::dynamics::cache::TimeSampleCache;
-use crate::dynamics::cache::CacheStats;
 use crate::dynamics::providers::SampledVectorProviderSpec;
 use crate::dynamics::sampled::{
     interpolate_array, interpolation_segment, validate_sampled_series_len,

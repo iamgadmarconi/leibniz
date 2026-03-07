@@ -281,7 +281,8 @@ impl PropagationRequest {
             event.validate_for_dim(model_dim)?;
         }
         self.providers.validate()?;
-        for key in crate::dynamics::perturbations::registry::required_providers(&self.perturbations) {
+        for key in crate::dynamics::perturbations::registry::required_providers(&self.perturbations)
+        {
             if !self.providers.contains(key) {
                 return Err(LeibnizError::validation(format!(
                     "perturbations require '{}' provider",
