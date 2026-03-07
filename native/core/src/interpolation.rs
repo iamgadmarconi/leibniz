@@ -1,0 +1,73 @@
+/// Shared interpolation primitives used across numerical algorithms.
+///
+/// This module intentionally contains transport-neutral, algorithm-agnostic
+/// interpolation helpers that can be reused by integrators, Poincare-map
+/// algorithms, and any future sampled-trajectory utilities.
+
+/// Hermite basis functions `(h00, h10, h01, h11)` at normalized parameter `s`.
+#[inline]
+pub(crate) fn hermite_basis(s: f64) -> (f64, f64, f64, f64) {
+    let one_minus_s = 1.0 - s;
+    let s2 = s * s;
+    let om2 = one_minus_s * one_minus_s;
+    let h00 = (1.0 + 2.0 * s) * om2;
+    let h10 = s * om2;
+    let h01 = s2 * (3.0 - 2.0 * s);
+    let h11 = s2 * (s - 1.0);
+    (h00, h10, h01, h11)
+}
+
+/// Derivatives of the Hermite basis functions with respect to `s`.
+#[inline]
+pub(crate) fn hermite_basis_derivative(s: f64) -> (f64, f64, f64, f64) {
+    let one_minus_s = 1.0 - s;
+    let dh00 =
+        6.0 * s * (s - 1.0) + 2.0 * one_minus_s * one_minus_s - 2.0 * one_minus_s * (1.0 + 2.0 * s);
+    let dh10 = one_minus_s * one_minus_s + s * (2.0 * (s - 1.0));
+    let dh01 = 6.0 * s * (1.0 - s) - 2.0 * s * (3.0 - 2.0 * s);
+    let dh11 = 2.0 * s * (s - 1.0) + s * s;
+    (dh00, dh10, dh01, dh11)
+}
+
+/// Cubic Hermite interpolation for a scalar quantity.
+///
+/// `dy0` and `dy1` are derivatives with respect to time, and `dt` is the
+/// duration of the segment, so this evaluates the same interpolant used in the
+/// integrator dense-output helpers.
+#[inline]
+pub fn hermite_scalar(s: f64, y0: f64, y1: f64, dy0: f64, dy1: f64, dt: f64) -> f64 {
+    let (h00, h10, h01, h11) = hermite_basis(s);
+    h00 * y0 + h10 * dy0 * dt + h01 * y1 + h11 * dy1 * dt
+}
+
+/// Derivative with respect to the normalized segment coordinate `s` of the
+/// scalar Hermite interpolant returned by [`hermite_scalar`].
+#[inline]
+pub fn hermite_derivative_scalar(s: f64, y0: f64, y1: f64, dy0: f64, dy1: f64, dt: f64) -> f64 {
+    let (dh00, dh10, dh01, dh11) = hermite_basis_derivative(s);
+    dh00 * y0 + dh10 * dy0 * dt + dh01 * y1 + dh11 * dy1 * dt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hermite_scalar_matches_endpoints() {
+        let y0 = 2.0;
+        let y1 = 5.0;
+        let dy0 = -1.0;
+        let dy1 = 3.0;
+        let dt = 0.25;
+
+        assert!((hermite_scalar(0.0, y0, y1, dy0, dy1, dt) - y0).abs() < 1e-14);
+        assert!((hermite_scalar(1.0, y0, y1, dy0, dy1, dt) - y1).abs() < 1e-14);
+    }
+
+    #[test]
+    fn hermite_derivative_matches_linear_case() {
+        // For y(t) = 2 + 3 t on a unit segment, dH/ds = 3 exactly.
+        let d = hermite_derivative_scalar(0.37, 2.0, 5.0, 3.0, 3.0, 1.0);
+        assert!((d - 3.0).abs() < 1e-12, "expected 3, got {d}");
+    }
+}
