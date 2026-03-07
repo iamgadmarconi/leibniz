@@ -1,11 +1,11 @@
 use crate::dynamics::perturbations::factory::PerturbationConfig;
+use crate::dynamics::providers::ProviderBundleSpec;
 use crate::dynamics::{ModelFactory, ModelSpec, PropagationDynamics};
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
 
 use super::diagnostics::{DiagnosticsOptions, validate_history_budget};
 use super::events::{EventLocator, EventOptions};
-use super::providers::{ProviderBundleSpec, SampledRotationProviderSpec, SampledVectorProviderSpec};
 
 pub const MAX_T_EVAL_POINTS: usize = 250_000;
 pub const MAX_INTEGRATOR_STEPS: usize = 1_000_000;
@@ -216,7 +216,7 @@ mod tests {
     use super::*;
     use crate::dynamics::ModelSpec;
     use crate::integrators::{IntegratorConfig, IntegratorMethod};
-    use crate::propagation::providers::VectorProviderRole;
+    use crate::dynamics::providers::{SampledVectorProviderSpec, VectorProviderRole};
 
     fn base_request() -> PropagationRequest {
         PropagationRequest {
@@ -305,25 +305,23 @@ mod tests {
         let mut request = base_request();
         request.providers.insert_vector(
             VectorProviderRole::Sun,
-            SampledVectorProviderSpec {
-                positions: Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 1.0]),
-                times: Arc::<[f64]>::from(vec![0.0]),
-                offset: 0,
-            },
+            SampledVectorProviderSpec::new(
+                Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 1.0]),
+                Arc::<[f64]>::from(vec![0.0]),
+            ),
         );
         let err = request
             .validate()
             .expect_err("invalid provider bundle lengths should fail");
-        assert!(err.to_string().contains("positions length"));
+        assert!(err.to_string().contains("values length"));
     }
 
     #[test]
     fn provider_bundle_uses_explicit_roles() {
-        let spec = SampledVectorProviderSpec {
-            positions: Arc::<[f64]>::from(vec![0.0, 0.0, 0.0]),
-            times: Arc::<[f64]>::from(vec![0.0]),
-            offset: 0,
-        };
+        let spec = SampledVectorProviderSpec::new(
+            Arc::<[f64]>::from(vec![0.0, 0.0, 0.0]),
+            Arc::<[f64]>::from(vec![0.0]),
+        );
         let mut bundle = ProviderBundleSpec::default();
         bundle.insert_vector(VectorProviderRole::Sun, spec.clone());
         assert!(bundle.vector(VectorProviderRole::Sun).is_some());

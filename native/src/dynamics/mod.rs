@@ -3,6 +3,7 @@ pub mod context;
 pub mod cr3bp;
 pub mod n_body;
 pub mod perturbations;
+pub mod providers;
 pub mod sampled;
 pub mod two_body;
 

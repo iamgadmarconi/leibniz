@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::atmosphere::nrlmsis2_1::calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc};
 use crate::atmosphere::nrlmsis2_1::gfn::GfnCache;
 use crate::atmosphere::nrlmsis2_1::state::{MsisInitOptions, MsisState};
+use crate::dynamics::sampled::{interpolate_array, interpolate_scalar, interpolation_segment};
 
 #[derive(Clone)]
 pub enum SpaceWeather {
@@ -12,10 +14,10 @@ pub enum SpaceWeather {
         ap: [f64; 7],
     },
     TimeSeries {
-        sample_times: Vec<f64>, // seconds from model epoch
-        f107: Vec<f64>,
-        f107a: Vec<f64>,
-        ap_flat: Vec<f64>, // flattened N*7
+        sample_times: Arc<[f64]>, // seconds from model epoch
+        f107: Arc<[f64]>,
+        f107a: Arc<[f64]>,
+        ap_flat: Arc<[f64]>, // flattened N*7
     },
 }
 
@@ -60,28 +62,11 @@ impl SpaceWeather {
                     return (f107[n - 1], f107a[n - 1], ap);
                 }
 
-                let mut hi = 1usize;
-                while hi < n && sample_times[hi] < t_seconds {
-                    hi += 1;
-                }
-                let lo = hi - 1;
-                let t0 = sample_times[lo];
-                let t1 = sample_times[hi];
-                let alpha = if t1 > t0 {
-                    (t_seconds - t0) / (t1 - t0)
-                } else {
-                    0.0
-                };
-                let mut ap = [0.0; 7];
-                for i in 0..7 {
-                    let a0 = ap_flat[lo * 7 + i];
-                    let a1 = ap_flat[hi * 7 + i];
-                    ap[i] = a0 + alpha * (a1 - a0);
-                }
+                let segment = interpolation_segment(sample_times, t_seconds);
                 (
-                    f107[lo] + alpha * (f107[hi] - f107[lo]),
-                    f107a[lo] + alpha * (f107a[hi] - f107a[lo]),
-                    ap,
+                    interpolate_scalar(f107, segment),
+                    interpolate_scalar(f107a, segment),
+                    interpolate_array::<7>(ap_flat, segment),
                 )
             }
         }

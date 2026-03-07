@@ -9,28 +9,62 @@ pub struct NativeEventDescriptor {
     pub uses_component: bool,
 }
 
-const EVENT_DESCRIPTORS: [NativeEventDescriptor; 2] = [
-    NativeEventDescriptor {
-        id: "plane_crossing",
-        minimum_model_dim: 1,
-        uses_component: true,
-    },
-    NativeEventDescriptor {
-        id: "sphere_crossing",
-        minimum_model_dim: 3,
-        uses_component: false,
-    },
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeEventKind {
+    PlaneCrossing,
+    SphereCrossing,
+}
+
+impl NativeEventKind {
+    pub fn descriptor(self) -> NativeEventDescriptor {
+        match self {
+            Self::PlaneCrossing => NativeEventDescriptor {
+                id: "plane_crossing",
+                minimum_model_dim: 1,
+                uses_component: true,
+            },
+            Self::SphereCrossing => NativeEventDescriptor {
+                id: "sphere_crossing",
+                minimum_model_dim: 3,
+                uses_component: false,
+            },
+        }
+    }
+
+    pub fn supported_ids() -> Vec<&'static str> {
+        vec![
+            Self::PlaneCrossing.descriptor().id,
+            Self::SphereCrossing.descriptor().id,
+        ]
+    }
+
+    pub fn parse(event_type: &str) -> Option<Self> {
+        match event_type.trim().to_ascii_lowercase().as_str() {
+            "plane_crossing" => Some(Self::PlaneCrossing),
+            "sphere_crossing" => Some(Self::SphereCrossing),
+            _ => None,
+        }
+    }
+
+    pub fn build_locator(self, event_component: usize, event_value: f64) -> EventLocator {
+        match self {
+            Self::PlaneCrossing => EventLocator::PlaneCrossing {
+                component: event_component,
+                value: event_value,
+            },
+            Self::SphereCrossing => EventLocator::SphereCrossing {
+                radius: event_value,
+            },
+        }
+    }
+}
 
 pub fn supported_native_event_ids() -> Vec<&'static str> {
-    EVENT_DESCRIPTORS.iter().map(|descriptor| descriptor.id).collect()
+    NativeEventKind::supported_ids()
 }
 
 pub fn event_descriptor(event_type: &str) -> Option<NativeEventDescriptor> {
-    EVENT_DESCRIPTORS
-        .iter()
-        .copied()
-        .find(|descriptor| descriptor.id == event_type)
+    NativeEventKind::parse(event_type).map(NativeEventKind::descriptor)
 }
 
 pub fn validate_direction(direction: i32) -> LeibnizResult<()> {
@@ -65,44 +99,28 @@ impl EventLocator {
         event_value: f64,
     ) -> LeibnizResult<Option<Self>> {
         match event_type {
-            Some(other) => match event_descriptor(other) {
-                Some(NativeEventDescriptor { id: "plane_crossing", .. }) => {
-                    Ok(Some(Self::PlaneCrossing {
-                        component: event_component,
-                        value: event_value,
-                    }))
-                }
-                Some(NativeEventDescriptor { id: "sphere_crossing", .. }) => {
-                    Ok(Some(Self::SphereCrossing { radius: event_value }))
-                }
-                Some(_) => Err(LeibnizError::event_config(format!(
-                    "unsupported event_type: '{other}'"
-                ))),
-                None => Err(LeibnizError::event_config(format!(
-                    "unknown event_type: '{other}'"
-                ))),
-            },
+            Some(other) => NativeEventKind::parse(other)
+                .map(|kind| Some(kind.build_locator(event_component, event_value)))
+                .ok_or_else(|| LeibnizError::event_config(format!("unknown event_type: '{other}'"))),
             None => Ok(None),
         }
     }
 
     pub fn validate_for_dim(&self, model_dim: usize) -> LeibnizResult<()> {
-        match self {
-            Self::PlaneCrossing { component, .. } => {
-                if *component >= model_dim {
-                    return Err(LeibnizError::event_config(format!(
-                        "plane_crossing event_component {} is out of range for model dimension {}",
-                        component, model_dim
-                    )));
-                }
-            }
-            Self::SphereCrossing { .. } => {
-                if model_dim < 3 {
-                    return Err(LeibnizError::event_config(
-                        "sphere_crossing requires a model dimension of at least 3",
-                    ));
-                }
-            }
+        let descriptor = self.kind().descriptor();
+        if model_dim < descriptor.minimum_model_dim {
+            return Err(LeibnizError::event_config(format!(
+                "{} requires a model dimension of at least {}",
+                descriptor.id, descriptor.minimum_model_dim
+            )));
+        }
+        if let Self::PlaneCrossing { component, .. } = self
+            && *component >= model_dim
+        {
+            return Err(LeibnizError::event_config(format!(
+                "plane_crossing event_component {} is out of range for model dimension {}",
+                component, model_dim
+            )));
         }
         Ok(())
     }
@@ -123,6 +141,13 @@ impl EventLocator {
                 radius: *radius,
                 direction: None,
             }),
+        }
+    }
+
+    pub fn kind(&self) -> NativeEventKind {
+        match self {
+            Self::PlaneCrossing { .. } => NativeEventKind::PlaneCrossing,
+            Self::SphereCrossing { .. } => NativeEventKind::SphereCrossing,
         }
     }
 }

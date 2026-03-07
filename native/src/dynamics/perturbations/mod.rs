@@ -1,4 +1,7 @@
+pub mod builder;
+pub mod config;
 pub mod drag;
+pub mod egm_loader;
 pub mod ephemeris;
 pub mod factory;
 pub mod gravity;
@@ -206,62 +209,6 @@ impl AccelDiagnosticsProvider for CompatibleDynamics {
                 a,
             ));
         }
-    }
-}
-
-/// Backwards-compatible wrapper retained while bindings migrate to the typed
-/// compatibility layer.
-pub struct CompositeDynamics(CompatibleDynamics);
-
-pub struct RotatingFrameInfo {
-    pub l_star: f64,
-    pub t_star: f64,
-}
-
-impl CompositeDynamics {
-    pub fn new(
-        base: Box<dyn PropagationDynamics>,
-        perturbations: Vec<Box<dyn Perturbation>>,
-        frame_info: Option<RotatingFrameInfo>,
-    ) -> Self {
-        let transform = match frame_info {
-            Some(info) => CompatibilityTransform::Cr3bpSynodic {
-                scaling: Cr3bpScaling {
-                    l_star: info.l_star,
-                    t_star: info.t_star,
-                },
-            },
-            None => CompatibilityTransform::Identity,
-        };
-        Self(CompatibleDynamics::new(base, perturbations, transform))
-    }
-}
-
-impl DynamicsModel for CompositeDynamics {
-    fn name(&self) -> &'static str {
-        self.0.name()
-    }
-
-    fn dim(&self) -> usize {
-        self.0.dim()
-    }
-
-    fn context(&self) -> DynamicsContext {
-        self.0.context()
-    }
-
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        self.0.rhs(t, y, dy)
-    }
-}
-
-impl AccelDiagnosticsProvider for CompositeDynamics {
-    fn declare_accel_terms(&self, out: &mut Vec<String>) {
-        self.0.declare_accel_terms(out)
-    }
-
-    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<AccelTermSample>) {
-        self.0.accel_terms(t, y, out)
     }
 }
 
