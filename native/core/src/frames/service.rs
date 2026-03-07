@@ -1,5 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::observability::run_timed;
+use crate::observability::run_observed;
 use crate::spice::SpiceBackend;
 use tracing::{debug, info_span};
 
@@ -15,7 +15,7 @@ impl FrameService {
         ctx: &FrameContext<'_>,
         n_curve_points: usize,
     ) -> LeibnizResult<FrameResult> {
-        run_timed(
+        run_observed(
             info_span!(
                 "frames.execute",
                 frame_type = spec.frame_type(),
@@ -23,6 +23,7 @@ impl FrameService {
                 has_trajectory = ctx.trajectory_states.is_some(),
                 has_sample_times = ctx.sample_times_et.is_some(),
             ),
+            "frames.execute",
             || -> LeibnizResult<FrameResult> {
                 let (body_ephemeris, trajectory_states) =
                     super::engines::transform_frame_data(spice, spec, ctx)?;
@@ -40,17 +41,15 @@ impl FrameService {
                     ground_track_terminator,
                 })
             },
-            |elapsed_ms, outcome| {
-                if let Ok(result) = outcome {
-                    debug!(
-                        elapsed_ms,
-                        output_body_count = result.body_ephemeris.len(),
-                        output_trajectory_states =
-                            result.trajectory_states.as_ref().map_or(0, Vec::len),
-                        has_ground_track = result.ground_track_terminator.is_some(),
-                        "frame execution completed"
-                    );
-                }
+            |elapsed_ms, result| {
+                debug!(
+                    elapsed_ms,
+                    output_body_count = result.body_ephemeris.len(),
+                    output_trajectory_states =
+                        result.trajectory_states.as_ref().map_or(0, Vec::len),
+                    has_ground_track = result.ground_track_terminator.is_some(),
+                    "frame execution completed"
+                );
             },
         )
     }

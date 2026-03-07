@@ -1,10 +1,12 @@
 mod bindings;
 
+use native_core::observability::{ObservabilityRuntimeOptions, init_runtime};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
 #[pymodule]
 fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let _ = init_runtime(ObservabilityRuntimeOptions::default());
     bindings::integrators::register(m)?;
     bindings::propagation::register(m)?;
     bindings::frames::register(m)?;

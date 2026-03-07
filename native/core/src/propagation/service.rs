@@ -1,12 +1,12 @@
 use crate::dynamics::PropagationDynamics;
 use crate::dynamics::cache::CacheStats;
 use crate::dynamics::perturbations::AccelDiagnostics;
-use crate::dynamics::perturbations::egm_service::egm_cache_stats;
+use crate::dynamics::perturbations::egm_service::egm_cache_snapshot;
 use crate::dynamics::providers::{ProviderCacheStats, ProviderRuntimeSet};
 use crate::dynamics::{DynamicsRequest, DynamicsService};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
-use crate::observability::run_timed;
+use crate::observability::run_observed;
 use tracing::{debug, info_span};
 
 use super::diagnostics::collect_requested_accel_diagnostics;
@@ -24,7 +24,7 @@ pub struct PropagationService;
 impl PropagationService {
     pub fn run(request: PropagationRequest) -> LeibnizResult<PropagationResponse> {
         let model_dim = request.model.expected_dim();
-        run_timed(
+        run_observed(
             info_span!(
                 "propagation.run",
                 model_dim,
@@ -34,6 +34,7 @@ impl PropagationService {
                 has_rotation_provider = request.providers.has_rotation(),
                 accel_diagnostics = request.diagnostics.return_accel_diagnostics,
             ),
+            "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
                 let mut prepared = Self::prepare(request)?;
                 let result = Self::run_integration(&mut prepared)?;
@@ -43,39 +44,33 @@ impl PropagationService {
                     prepared.model.as_ref(),
                 );
                 let provider_cache_stats = prepared.providers.cache_stats();
+                let egm_cache_stats = egm_cache_snapshot().stats;
                 Ok(PropagationResponse {
                     result,
                     accel_diagnostics,
                     provider_cache_stats,
-                    egm_cache_stats: egm_cache_stats(),
+                    egm_cache_stats,
                 })
             },
-            |elapsed_ms, outcome| {
-                if let Ok(response) = outcome {
-                    debug!(
-                        elapsed_ms,
-                        accepted_steps = response.result.accepted_steps,
-                        rejected_steps = response.result.rejected_steps,
-                        event_hit = response.result.event_hit,
-                        sun_cache_hits = response
-                            .provider_cache_stats
-                            .sun
-                            .map(|stats| stats.hits)
-                            .unwrap_or(0),
-                        central_body_cache_hits = response
-                            .provider_cache_stats
-                            .central_body
-                            .map(|stats| stats.hits)
-                            .unwrap_or(0),
-                        rotation_cache_hits = response
-                            .provider_cache_stats
-                            .rotation
-                            .map(|stats| stats.hits)
-                            .unwrap_or(0),
-                        egm_cache_hits = response.egm_cache_stats.hits,
-                        "propagation completed"
-                    );
-                }
+            |elapsed_ms, response| {
+                let provider_cache_hits = [
+                    response.provider_cache_stats.sun,
+                    response.provider_cache_stats.central_body,
+                    response.provider_cache_stats.rotation,
+                ]
+                .into_iter()
+                .flatten()
+                .map(|stats| stats.hits)
+                .sum::<usize>();
+                debug!(
+                    elapsed_ms,
+                    accepted_steps = response.result.accepted_steps,
+                    rejected_steps = response.result.rejected_steps,
+                    event_hit = response.result.event_hit,
+                    provider_cache_hits,
+                    egm_cache_hits = response.egm_cache_stats.hits,
+                    "propagation completed"
+                );
             },
         )
     }

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::atmosphere::nrlmsis21::calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc};
 use crate::atmosphere::nrlmsis21::gfn::GfnCache;
 use crate::atmosphere::nrlmsis21::state::{MsisInitOptions, MsisState};
+use crate::dynamics::cache::{CacheSnapshot, CacheStats};
 use crate::dynamics::sampled::{interpolate_array, interpolate_scalar, interpolation_segment};
 
 #[derive(Clone)]
@@ -195,6 +196,14 @@ impl MsisModel {
             lon_deg,
         })?;
         Ok(out.density_kg_m3)
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    pub fn cache_snapshot(&self) -> CacheSnapshot {
+        self.cache.snapshot()
     }
 }
 

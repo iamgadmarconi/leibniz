@@ -2,11 +2,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::dynamics::cache::CacheStats;
-use tracing::debug;
+use crate::dynamics::cache::{CacheHandle, CachePolicy, CacheScope, CacheSnapshot};
 
 use super::egm_coefficients::EgmCoefficients;
 
@@ -19,24 +17,25 @@ struct EgmCacheState {
 }
 
 static EGM_CACHE: OnceLock<Mutex<EgmCacheState>> = OnceLock::new();
-static EGM_CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
-static EGM_CACHE_MISSES: AtomicUsize = AtomicUsize::new(0);
-static EGM_CACHE_EVICTIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn egm_cache_handle() -> &'static CacheHandle {
+    static EGM_CACHE_HANDLE: OnceLock<CacheHandle> = OnceLock::new();
+    EGM_CACHE_HANDLE.get_or_init(|| {
+        let handle = CacheHandle::new(CachePolicy::fifo(
+            "cache.egm.coefficients",
+            CacheScope::Process,
+            MAX_EGM_CACHE_ENTRIES,
+        ));
+        handle.set_entries(0);
+        handle
+    })
+}
 
 pub(crate) struct EgmCoefficientService;
 
 impl EgmCoefficientService {
-    pub fn cache_stats() -> CacheStats {
-        let entries = EGM_CACHE
-            .get()
-            .and_then(|cache| cache.lock().ok().map(|guard| guard.entries.len()))
-            .unwrap_or(0);
-        CacheStats {
-            hits: EGM_CACHE_HITS.load(Ordering::Relaxed),
-            misses: EGM_CACHE_MISSES.load(Ordering::Relaxed),
-            evictions: EGM_CACHE_EVICTIONS.load(Ordering::Relaxed),
-            entries,
-        }
+    pub fn cache_snapshot() -> CacheSnapshot {
+        egm_cache_handle().snapshot()
     }
 
     pub fn load(path: &str, n_max: usize, m_max: usize) -> Result<Arc<EgmCoefficients>, String> {
@@ -47,30 +46,24 @@ impl EgmCoefficientService {
                 .lock()
                 .map_err(|_| "EGM cache mutex is poisoned".to_string())?;
             if let Some(v) = guard.entries.get(&key) {
-                EGM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-                debug!(cache_key = %key, entries = guard.entries.len(), "EGM cache hit");
+                egm_cache_handle().record_hit();
                 return Ok(Arc::clone(v));
             }
         }
 
-        EGM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        egm_cache_handle().record_miss();
         let coeffs = Arc::new(load_coefficients(path, n_max, m_max)?);
         let mut guard = cache
             .lock()
             .map_err(|_| "EGM cache mutex is poisoned".to_string())?;
         if let Some(existing) = guard.entries.get(&key) {
-            EGM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            egm_cache_handle().record_hit();
             return Ok(Arc::clone(existing));
         }
         while guard.entries.len() >= MAX_EGM_CACHE_ENTRIES {
             if let Some(oldest_key) = guard.insertion_order.pop_front() {
                 if guard.entries.remove(&oldest_key).is_some() {
-                    EGM_CACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
-                    debug!(
-                        evicted_key = %oldest_key,
-                        remaining_entries = guard.entries.len(),
-                        "EGM cache evicted oldest entry"
-                    );
+                    egm_cache_handle().record_eviction();
                 }
             } else {
                 break;
@@ -78,13 +71,13 @@ impl EgmCoefficientService {
         }
         guard.insertion_order.push_back(key.clone());
         guard.entries.insert(key.clone(), Arc::clone(&coeffs));
-        debug!(cache_key = %key, entries = guard.entries.len(), "EGM cache miss inserted coefficients");
+        egm_cache_handle().set_entries(guard.entries.len());
         Ok(coeffs)
     }
 }
 
-pub(crate) fn egm_cache_stats() -> CacheStats {
-    EgmCoefficientService::cache_stats()
+pub(crate) fn egm_cache_snapshot() -> CacheSnapshot {
+    EgmCoefficientService::cache_snapshot()
 }
 
 fn parse_fortran_float(token: &str) -> Result<f64, String> {

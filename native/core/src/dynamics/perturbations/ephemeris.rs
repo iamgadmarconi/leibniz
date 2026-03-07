@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use crate::dynamics::cache::CacheStats;
 /// Pre-sampled body positions with linear interpolation.
 ///
 /// Stores a flat `[x, y, z, x, y, z, ...]` array and a matching time grid.
 /// Provides O(log n) lookup via binary search + lerp, identical to the
 /// scheme used in `n_body.rs`.
 use crate::dynamics::cache::TimeSampleCache;
+use crate::dynamics::cache::{CachePolicy, CacheSnapshot, CacheStats};
 use crate::dynamics::providers::SampledVectorProviderSpec;
 use crate::dynamics::sampled::{
     interpolate_array, interpolation_segment, validate_sampled_series_len,
@@ -26,13 +26,38 @@ pub struct EphemerisProvider {
 
 impl EphemerisProvider {
     pub fn new(positions: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
-        Self::new_with_offset(positions, times, 0)
+        Self::new_with_offset_and_policy(
+            positions,
+            times,
+            0,
+            CachePolicy::exact_time(
+                "cache.providers.vector",
+                crate::dynamics::cache::CacheScope::Propagation,
+            ),
+        )
     }
 
     pub fn new_with_offset(
         positions: Arc<[f64]>,
         times: Arc<[f64]>,
         offset: usize,
+    ) -> LeibnizResult<Self> {
+        Self::new_with_offset_and_policy(
+            positions,
+            times,
+            offset,
+            CachePolicy::exact_time(
+                "cache.providers.vector",
+                crate::dynamics::cache::CacheScope::Propagation,
+            ),
+        )
+    }
+
+    pub fn new_with_offset_and_policy(
+        positions: Arc<[f64]>,
+        times: Arc<[f64]>,
+        offset: usize,
+        cache_policy: CachePolicy,
     ) -> LeibnizResult<Self> {
         let n_samples = times.len();
         if n_samples == 0 {
@@ -56,15 +81,19 @@ impl EphemerisProvider {
             times,
             n_samples,
             offset,
-            cache: TimeSampleCache::new(),
+            cache: TimeSampleCache::new(cache_policy),
         })
     }
 
-    pub fn from_spec(spec: &SampledVectorProviderSpec) -> LeibnizResult<Self> {
-        Self::new_with_offset(
+    pub fn from_spec(
+        spec: &SampledVectorProviderSpec,
+        cache_policy: CachePolicy,
+    ) -> LeibnizResult<Self> {
+        Self::new_with_offset_and_policy(
             spec.positions().clone(),
             spec.times().clone(),
             spec.offset(),
+            cache_policy,
         )
     }
 
@@ -83,5 +112,9 @@ impl EphemerisProvider {
 
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
+    }
+
+    pub fn cache_snapshot(&self) -> CacheSnapshot {
+        self.cache.snapshot()
     }
 }

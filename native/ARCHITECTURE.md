@@ -36,7 +36,10 @@ Avoid pass-through namespace modules that only re-export another module's API.
 Compatibility aliases such as external input strings belong at parse boundaries only, not in internal module names or imports.
 
 ## Cross-Cutting Responsibilities
-- `observability` owns timing helpers and service-level completion logging, not domain behavior.
-- cache implementations expose a shared `CacheStats` shape from `crate::dynamics::cache`.
-- process-wide caches such as EGM loaders may be logged by application services, but do not leak transport-facing DTOs.
+- `observability` is the canonical facade for timing helpers, service-level completion logging, runtime tracing init, and metrics emission.
+- the Python crate owns when runtime observability is initialized; the shared implementation lives in `core`.
+- cache implementations expose shared `CachePolicy`, `CacheStats`, `CacheSnapshot`, and `CacheRegistry` types from `crate::dynamics::cache`.
+- cache implementations emit hits, misses, evictions, and entry-count metrics through `observability`, rather than ad hoc logging at cache call sites.
+- process-wide caches such as EGM loaders may be summarized by application services, but do not leak new transport-facing DTOs.
+- model-specific caches such as NRLMSIS invalidation logic keep their domain-specific semantics while reporting through the shared cache policy/stats surface.
 - authentication, authorization, and request metrics are out of scope for `native/`; those concerns belong to outer process boundaries.

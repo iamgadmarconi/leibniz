@@ -7,6 +7,7 @@ use crate::atmosphere::nrlmsis21::gfn::{GfnCache, globe};
 use crate::atmosphere::nrlmsis21::state::{MsisInitOptions, MsisState};
 use crate::atmosphere::nrlmsis21::tfn::{TnProfile, tfnparm, tfnx};
 use crate::atmosphere::nrlmsis21::utils::{SplineTable, alt2gph, bspline, dilog, s_get};
+use crate::dynamics::cache::{CacheHandle, CachePolicy, CacheSnapshot, CacheStats};
 
 #[derive(Clone, Copy)]
 pub struct MsisCalcInput {
@@ -29,6 +30,7 @@ pub struct MsisCalcOutput {
 
 #[derive(Clone)]
 pub struct MsisCalcCache {
+    telemetry: CacheHandle,
     pub last_day: f64,
     pub last_utsec: f64,
     pub last_lat: f64,
@@ -46,7 +48,11 @@ pub struct MsisCalcCache {
 
 impl MsisCalcCache {
     pub fn new() -> Self {
+        let telemetry =
+            CacheHandle::new(CachePolicy::model_state("cache.atmosphere.nrlmsis21.calc"));
+        telemetry.set_entries(1);
         Self {
+            telemetry,
             last_day: -9999.0,
             last_utsec: -9999.0,
             last_lat: -9999.0,
@@ -61,6 +67,14 @@ impl MsisCalcCache {
             tpro: TnProfile::default(),
             dpro: vec![DnProfile::default(); NSPEC],
         }
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        self.telemetry.stats()
+    }
+
+    pub fn snapshot(&self) -> CacheSnapshot {
+        self.telemetry.snapshot()
     }
 }
 
@@ -94,14 +108,16 @@ pub fn msiscalc(
         cache.last_z = zeta;
     }
 
-    if input.day != cache.last_day
+    let cache_needs_refresh = input.day != cache.last_day
         || input.utsec != cache.last_utsec
         || input.lat != cache.last_lat
         || input.lon != cache.last_lon
         || input.sflux != cache.last_sflux
         || input.sfluxavg != cache.last_sfluxavg
-        || input.ap != cache.last_ap
-    {
+        || input.ap != cache.last_ap;
+
+    if cache_needs_refresh {
+        cache.telemetry.record_miss();
         globe(
             state,
             gcache,
@@ -127,6 +143,8 @@ pub fn msiscalc(
         cache.last_sflux = input.sflux;
         cache.last_sfluxavg = input.sfluxavg;
         cache.last_ap = input.ap;
+    } else {
+        cache.telemetry.record_hit();
     }
 
     let w4 = [
