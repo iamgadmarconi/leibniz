@@ -22,7 +22,9 @@ pub trait DynamicsModel: Send {
     fn context(&self) -> DynamicsContext {
         DynamicsContext::arbitrary()
     }
+}
 
+pub trait AccelDiagnosticsProvider: DynamicsModel + Send {
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
         out.push("base.total".to_string());
     }
@@ -32,7 +34,7 @@ pub trait DynamicsModel: Send {
         if dim < 6 || y.len() < dim {
             return;
         }
-        let mut dy = vec![0.0; dim];
+        let mut dy = vec![0.0_f64; dim];
         if self.rhs(t, y, &mut dy).is_err() {
             return;
         }
@@ -41,6 +43,10 @@ pub trait DynamicsModel: Send {
         }
     }
 }
+
+pub trait PropagationDynamics: DynamicsModel + AccelDiagnosticsProvider {}
+
+impl<T> PropagationDynamics for T where T: DynamicsModel + AccelDiagnosticsProvider {}
 
 pub fn list_models() -> Vec<ModelInfo> {
     ModelFactory::descriptors()
@@ -54,7 +60,7 @@ pub fn list_models() -> Vec<ModelInfo> {
 pub fn create_model(
     model_id: &str,
     params: &HashMap<String, f64>,
-) -> Result<Box<dyn DynamicsModel>, String> {
+) -> Result<Box<dyn PropagationDynamics>, String> {
     let spec = ModelFactory::from_id_and_params(model_id, params).map_err(|err| err.to_string())?;
     ModelFactory::build(&spec).map_err(|err| err.to_string())
 }

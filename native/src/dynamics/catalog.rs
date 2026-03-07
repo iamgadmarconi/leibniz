@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use super::{DynamicsModel, cr3bp, n_body, two_body};
+use super::{PropagationDynamics, cr3bp, n_body, two_body};
 use crate::dynamics::context::Cr3bpScaling;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +52,8 @@ pub enum ModelSpec {
     },
     NBody {
         mus: Vec<f64>,
-        positions: Vec<f64>,
-        sample_times: Vec<f64>,
+        positions: Arc<[f64]>,
+        sample_times: Arc<[f64]>,
     },
 }
 
@@ -86,7 +88,16 @@ impl ModelFactory {
                 state_names: &["x", "y", "z", "vx", "vy", "vz"],
                 description: "CR3BP in the rotating frame with mass ratio mu",
             },
-            ModelDescriptor {
+        ]
+    }
+
+    pub fn descriptor(id: ModelId) -> ModelDescriptor {
+        match id {
+            ModelId::TwoBody | ModelId::Cr3bp => Self::descriptors()
+                .into_iter()
+                .find(|desc| desc.id == id)
+                .expect("descriptor must exist for known model id"),
+            ModelId::NBody => ModelDescriptor {
                 id: ModelId::NBody,
                 display_name: "N-Body Problem",
                 dim: 6,
@@ -94,14 +105,7 @@ impl ModelFactory {
                 state_names: &["x", "y", "z", "vx", "vy", "vz"],
                 description: "N-body dynamics with interpolated ephemeris.",
             },
-        ]
-    }
-
-    pub fn descriptor(id: ModelId) -> ModelDescriptor {
-        Self::descriptors()
-            .into_iter()
-            .find(|desc| desc.id == id)
-            .expect("descriptor must exist for known model id")
+        }
     }
 
     pub fn from_id_and_params(
@@ -139,7 +143,7 @@ impl ModelFactory {
         }
     }
 
-    pub fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn DynamicsModel>> {
+    pub fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
         match spec {
             ModelSpec::TwoBody { mu } => {
                 if !mu.is_finite() || *mu <= 0.0 {
@@ -172,6 +176,8 @@ impl ModelFactory {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{ModelFactory, ModelId, ModelSpec};
 
     #[test]
@@ -182,7 +188,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(ids.contains(&ModelId::TwoBody));
         assert!(ids.contains(&ModelId::Cr3bp));
-        assert!(ids.contains(&ModelId::NBody));
+        assert!(!ids.contains(&ModelId::NBody));
+        assert_eq!(ModelFactory::descriptor(ModelId::NBody).dim, 6);
     }
 
     #[test]
@@ -204,11 +211,11 @@ mod tests {
     fn nbody_is_first_class_model_spec() {
         let model = ModelFactory::build(&ModelSpec::NBody {
             mus: vec![1.0, 0.1],
-            positions: vec![
+            positions: Arc::<[f64]>::from(vec![
                 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, //
                 1.0, 0.0, 0.0, 2.0, 0.0, 0.0,
-            ],
-            sample_times: vec![0.0, 1.0],
+            ]),
+            sample_times: Arc::<[f64]>::from(vec![0.0, 1.0]),
         })
         .expect("n-body spec should build");
         assert_eq!(model.dim(), 6);

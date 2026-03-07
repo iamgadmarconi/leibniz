@@ -4,7 +4,7 @@ pub mod vm;
 
 use std::collections::HashMap;
 
-use crate::dynamics::{DynamicsContext, DynamicsModel};
+use crate::dynamics::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
 use crate::errors::{LeibnizError, LeibnizResult};
 
 /// A system of ODEs compiled from user-provided string expressions.
@@ -35,7 +35,9 @@ impl JitSystem {
             })?;
             equations.push(ops);
         }
-        Ok(JitSystem { equations, dim })
+        let system = JitSystem { equations, dim };
+        system.validate_indices()?;
+        Ok(system)
     }
 
     /// Validate that every y[i] reference is within `[0, dim)`.
@@ -74,5 +76,22 @@ impl DynamicsModel for JitSystem {
             dy[i] = vm::evaluate(ops, t, y)?;
         }
         Ok(())
+    }
+}
+
+impl AccelDiagnosticsProvider for JitSystem {}
+
+#[cfg(test)]
+mod tests {
+    use super::JitSystem;
+    use std::collections::HashMap;
+
+    #[test]
+    fn compile_rejects_out_of_bounds_state_indices() {
+        let err = match JitSystem::compile(&["y[1]"], &HashMap::new()) {
+            Ok(_) => panic!("invalid state index should fail at compile time"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("out of bounds"));
     }
 }

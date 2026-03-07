@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 /// Pre-sampled body positions with linear interpolation.
 ///
 /// Stores a flat `[x, y, z, x, y, z, ...]` array and a matching time grid.
@@ -9,13 +11,13 @@ use crate::dynamics::sampled::{
 use crate::errors::LeibnizResult;
 
 pub struct EphemerisProvider {
-    positions: Vec<f64>,
-    times: Vec<f64>,
+    positions: Arc<[f64]>,
+    times: Arc<[f64]>,
     n_samples: usize,
 }
 
 impl EphemerisProvider {
-    pub fn new(positions: Vec<f64>, times: Vec<f64>) -> LeibnizResult<Self> {
+    pub fn new(positions: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
         let n_samples = times.len();
         validate_strictly_increasing_times(&times, "ephemeris provider")?;
         validate_sampled_series_len("positions", positions.len(), n_samples * 3)?;

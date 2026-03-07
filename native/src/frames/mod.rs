@@ -5,7 +5,6 @@ use crate::errors::{LeibnizError, LeibnizResult};
 
 pub mod groundtrack;
 pub mod spec;
-pub(crate) mod spice;
 pub use spec::{FrameId, FrameParamValue, FrameSpec, normalize_frame_type};
 
 pub trait SpiceBackend {
@@ -20,10 +19,6 @@ pub const FRAME_BODY_INERTIAL: &str = "body_inertial";
 pub const FRAME_BODY_ORBITAL_ROTATING: &str = "body_orbital_rotating";
 pub const FRAME_BODY_FIXED_ROTATING: &str = "body_fixed_rotating";
 pub const FRAME_CR3BP_ROTATING: &str = "cr3bp_rotating";
-
-pub const FRAME_CR3BP_CENTER: &str = "cr3bp_center";
-pub const FRAME_CR3BP_MODAL: &str = "cr3bp_modal";
-pub const FRAME_CR3BP_CENTER_MODAL: &str = "cr3bp_center_modal";
 
 #[derive(Clone, Debug)]
 pub struct FrameContext<'a> {
@@ -238,10 +233,6 @@ struct BodyInertialEngine;
 struct BodyOrbitalRotatingEngine;
 struct BodyFixedRotatingEngine;
 struct Cr3bpRotatingEngine;
-struct PlaceholderFrameEngine {
-    id: &'static str,
-    message: &'static str,
-}
 
 impl FrameEngine for SunInertialEngine {
     fn transform(
@@ -735,20 +726,6 @@ impl FrameEngine for Cr3bpRotatingEngine {
     }
 }
 
-impl FrameEngine for PlaceholderFrameEngine {
-    fn transform(
-        &self,
-        _spice: Option<&dyn SpiceBackend>,
-        _spec: &FrameSpec,
-        _ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
-        Err(LeibnizError::ValueError(format!(
-            "frame_type '{}' is reserved for future CR3BP support: {}",
-            self.id, self.message
-        )))
-    }
-}
-
 pub struct FrameRegistry {
     engines: HashMap<&'static str, Box<dyn FrameEngine>>,
 }
@@ -764,28 +741,6 @@ impl Default for FrameRegistry {
         );
         engines.insert(FRAME_BODY_FIXED_ROTATING, Box::new(BodyFixedRotatingEngine));
         engines.insert(FRAME_CR3BP_ROTATING, Box::new(Cr3bpRotatingEngine));
-
-        engines.insert(
-            FRAME_CR3BP_CENTER,
-            Box::new(PlaceholderFrameEngine {
-                id: FRAME_CR3BP_CENTER,
-                message: "center frame engine is not implemented yet",
-            }),
-        );
-        engines.insert(
-            FRAME_CR3BP_MODAL,
-            Box::new(PlaceholderFrameEngine {
-                id: FRAME_CR3BP_MODAL,
-                message: "modal frame engine is not implemented yet",
-            }),
-        );
-        engines.insert(
-            FRAME_CR3BP_CENTER_MODAL,
-            Box::new(PlaceholderFrameEngine {
-                id: FRAME_CR3BP_CENTER_MODAL,
-                message: "center/modal frame engine is not implemented yet",
-            }),
-        );
         Self { engines }
     }
 }
@@ -802,6 +757,23 @@ pub fn execute_frame(
     ctx: &FrameContext<'_>,
     n_curve_points: usize,
 ) -> LeibnizResult<FrameResult> {
+    let (body_ephemeris, trajectory_states) = transform_frame_data(spice, spec, ctx)?;
+    let ground_track_terminator = trajectory_states.as_ref().and_then(|states| {
+        compute_ground_track(&body_ephemeris, spec, states.len(), n_curve_points)
+    });
+
+    Ok(FrameResult {
+        body_ephemeris,
+        trajectory_states,
+        ground_track_terminator,
+    })
+}
+
+pub fn transform_frame_data(
+    spice: Option<&dyn SpiceBackend>,
+    spec: &FrameSpec,
+    ctx: &FrameContext<'_>,
+) -> LeibnizResult<(HashMap<String, Vec<[f64; 3]>>, Option<Vec<Vec<f64>>>)> {
     static REGISTRY: LazyLock<FrameRegistry> = LazyLock::new(FrameRegistry::default);
 
     let frame_type = spec.frame_type();
@@ -813,25 +785,25 @@ pub fn execute_frame(
         ))
     })?;
 
-    let (body_ephemeris, trajectory_states) = engine.transform(spice, spec, ctx)?;
-    let n_times = trajectory_states.as_ref().map_or(0, |v| v.len());
-    let ground_track_terminator = if n_times > 0 {
-        groundtrack::compute_ground_track_terminator(
-            &body_ephemeris,
-            &spec.reference_body,
-            &frame_type,
-            n_times,
-            n_curve_points,
-        )
-    } else {
-        None
-    };
+    engine.transform(spice, spec, ctx)
+}
 
-    Ok(FrameResult {
+pub fn compute_ground_track(
+    body_ephemeris: &HashMap<String, Vec<[f64; 3]>>,
+    spec: &FrameSpec,
+    n_times: usize,
+    n_curve_points: usize,
+) -> Option<groundtrack::GroundTrackTerminator> {
+    if n_times == 0 {
+        return None;
+    }
+    groundtrack::compute_ground_track_terminator(
         body_ephemeris,
-        trajectory_states,
-        ground_track_terminator,
-    })
+        &spec.reference_body,
+        spec.frame_type(),
+        n_times,
+        n_curve_points,
+    )
 }
 
 #[cfg(test)]

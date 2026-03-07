@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use super::perturbations::AccelTermSample;
 use super::sampled::{
     interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
 };
-use super::{DynamicsContext, DynamicsModel};
+use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
 use crate::errors::{LeibnizError, LeibnizResult};
 
 /// Point-mass N-body dynamics with pre-sampled body ephemeris.
@@ -18,12 +20,12 @@ pub struct NBody {
     n_samples: usize,
     mus: Vec<f64>,
     /// Flat array of body positions: `positions[body * n_samples * 3 + sample * 3 + axis]`
-    positions: Vec<f64>,
-    times: Vec<f64>,
+    positions: Arc<[f64]>,
+    times: Arc<[f64]>,
 }
 
 impl NBody {
-    pub fn new(mus: Vec<f64>, positions: Vec<f64>, times: Vec<f64>) -> LeibnizResult<Self> {
+    pub fn new(mus: Vec<f64>, positions: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
         let n_bodies = mus.len();
         let n_samples = times.len();
         if n_bodies == 0 {
@@ -58,6 +60,21 @@ impl NBody {
                 + frac * (self.positions[base1 + 2] - self.positions[base0 + 2]),
         ]
     }
+
+    #[inline]
+    fn body_acceleration(&self, body: usize, t: f64, y: &[f64]) -> [f64; 3] {
+        let pos = self.body_position(body, t);
+        let dx = y[0] - pos[0];
+        let dy = y[1] - pos[1];
+        let dz = y[2] - pos[2];
+        let r2 = dx * dx + dy * dy + dz * dz;
+        if r2 <= 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
+        let r = r2.sqrt();
+        let factor = -self.mus[body] / (r * r2);
+        [factor * dx, factor * dy, factor * dz]
+    }
 }
 
 impl DynamicsModel for NBody {
@@ -82,20 +99,16 @@ impl DynamicsModel for NBody {
         dy[5] = 0.0;
 
         for b in 0..self.n_bodies {
-            let pos = self.body_position(b, t);
-            let dx = y[0] - pos[0];
-            let dy_b = y[1] - pos[1];
-            let dz = y[2] - pos[2];
-            let r2 = dx * dx + dy_b * dy_b + dz * dz;
-            let r = r2.sqrt();
-            let factor = -self.mus[b] / (r * r2);
-            dy[3] += factor * dx;
-            dy[4] += factor * dy_b;
-            dy[5] += factor * dz;
+            let accel = self.body_acceleration(b, t, y);
+            dy[3] += accel[0];
+            dy[4] += accel[1];
+            dy[5] += accel[2];
         }
         Ok(())
     }
+}
 
+impl AccelDiagnosticsProvider for NBody {
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
         for b in 0..self.n_bodies {
             out.push(format!("base.nbody.body_{b}"));
@@ -107,23 +120,9 @@ impl DynamicsModel for NBody {
             return;
         }
         for b in 0..self.n_bodies {
-            let pos = self.body_position(b, t);
-            let dx = y[0] - pos[0];
-            let dy_b = y[1] - pos[1];
-            let dz = y[2] - pos[2];
-            let r2 = dx * dx + dy_b * dy_b + dz * dz;
-            if r2 <= 0.0 {
-                out.push(AccelTermSample::new(
-                    format!("base.nbody.body_{b}"),
-                    [0.0, 0.0, 0.0],
-                ));
-                continue;
-            }
-            let r = r2.sqrt();
-            let factor = -self.mus[b] / (r * r2);
             out.push(AccelTermSample::new(
                 format!("base.nbody.body_{b}"),
-                [factor * dx, factor * dy_b, factor * dz],
+                self.body_acceleration(b, t, y),
             ));
         }
     }

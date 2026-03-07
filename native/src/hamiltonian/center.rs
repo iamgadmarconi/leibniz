@@ -8,9 +8,8 @@
 ///  - `_lie_expansion`                 →  `lie_expansion`
 ///  - `_evaluate_transform`            →  `evaluate_transform`
 ///  - `_zero_q1p1`                     →  `zero_q1p1`
-
 use crate::polynomial::algebra::C64;
-use crate::polynomial::base::{decode_multiindex, make_poly, IndexTables, N_VARS};
+use crate::polynomial::base::{IndexTables, N_VARS, decode_multiindex, make_poly};
 use crate::polynomial::ops::{self, Poly};
 
 use super::lie::{apply_poly_transform, solve_homological_equation};
@@ -24,11 +23,7 @@ use super::point::LibrationPoint;
 ///
 /// A term is resonant (kept) if k[0] == k[3]; non-resonant terms have
 /// k[0] != k[3] and can be eliminated via Lie transforms.
-pub fn select_terms_for_elimination(
-    p_n: &[C64],
-    n: usize,
-    tables: &IndexTables,
-) -> Vec<C64> {
+pub fn select_terms_for_elimination(p_n: &[C64], n: usize, tables: &IndexTables) -> Vec<C64> {
     let mut elim = p_n.to_vec();
     for (i, c) in elim.iter_mut().enumerate() {
         if c.norm() == 0.0 {
@@ -67,11 +62,7 @@ pub fn lie_transform_center(
     tables: &IndexTables,
 ) -> (Poly, Poly, Poly) {
     let (lam, om1, om2) = point.linear_modes();
-    let eta = [
-        C64::new(lam, 0.0),
-        C64::new(0.0, om1),
-        C64::new(0.0, om2),
-    ];
+    let eta = [C64::new(lam, 0.0), C64::new(0.0, om1), C64::new(0.0, om2)];
 
     let mut poly_trans: Poly = poly_init.iter().map(|r| r.clone()).collect();
     let mut poly_g_total = ops::zero_list(degree, tables);
@@ -123,7 +114,6 @@ pub fn lie_transform_center(
 // Coordinate transformation via Lie expansion
 // ---------------------------------------------------------------------------
 
-
 /// Apply exp(L_G) to a single coordinate polynomial X.
 ///
 /// X' = X + {X,G} + (1/2!){{X,G},G} + ...
@@ -157,7 +147,9 @@ pub fn apply_coord_transform(
         bracket = ops::poisson_bracket(&bracket, poly_g, n_max, tables);
         bracket = ops::clean(&bracket, tol);
 
-        let all_zero = bracket.iter().all(|row| row.iter().all(|c| c.norm() == 0.0));
+        let all_zero = bracket
+            .iter()
+            .all(|row| row.iter().all(|c| c.norm() == 0.0));
         if all_zero {
             break;
         }

@@ -3,9 +3,8 @@
 /// Ports `hiten.algorithms.hamiltonian.transforms` — complexification
 /// matrices, real/complex polynomial substitution, local/modal/synodic
 /// coordinate transforms, and center-manifold polynomial restriction.
-
 use crate::polynomial::algebra::C64;
-use crate::polynomial::base::{decode_multiindex, IndexTables, N_VARS};
+use crate::polynomial::base::{IndexTables, N_VARS, decode_multiindex};
 use crate::polynomial::ops::{self, Poly};
 
 use super::point::{CollinearPointData, LibrationPoint, TriangularPointData};
@@ -145,11 +144,7 @@ fn mat_vec_mul(m: &[[C64; 6]; 6], v: &[C64; 6]) -> [C64; 6] {
 }
 
 /// Real coordinates -> complex coordinates via M^{-1}.
-pub fn coords_to_complex(
-    real_coords: &[C64; 6],
-    tol: f64,
-    mix_pairs: &[usize],
-) -> [C64; 6] {
+pub fn coords_to_complex(real_coords: &[C64; 6], tol: f64, mix_pairs: &[usize]) -> [C64; 6] {
     let m_inv = m_inv_matrix(mix_pairs);
     let mut result = mat_vec_mul(&m_inv, real_coords);
     clean_coords(&mut result, tol);
@@ -157,11 +152,7 @@ pub fn coords_to_complex(
 }
 
 /// Complex coordinates -> real coordinates via M.
-pub fn coords_to_real(
-    complex_coords: &[C64; 6],
-    tol: f64,
-    mix_pairs: &[usize],
-) -> [C64; 6] {
+pub fn coords_to_real(complex_coords: &[C64; 6], tol: f64, mix_pairs: &[usize]) -> [C64; 6] {
     let m = m_matrix(mix_pairs);
     let mut result = mat_vec_mul(&m, complex_coords);
     clean_coords(&mut result, tol);
