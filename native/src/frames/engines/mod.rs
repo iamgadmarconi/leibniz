@@ -62,3 +62,58 @@ pub(crate) fn frame_body(name: &str, positions: Vec<[f64; 3]>) -> FrameBody {
         positions,
     }
 }
+
+pub(crate) fn transform_relative_frame<F>(
+    ctx: &FrameContext<'_>,
+    ref_positions: &[[f64; 3]],
+    mut transform: F,
+) -> LeibnizResult<FrameTransformResult>
+where
+    F: FnMut([f64; 3], [f64; 3]) -> [f64; 3],
+{
+    let n_points = ref_positions.len();
+    let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
+    for body in ctx.body_ephemeris.bodies() {
+        let positions = body.positions.as_slice();
+        validate_body_length(
+            &format!("ephemeris body '{}'", body.name),
+            positions.len(),
+            n_points,
+        )?;
+
+        let out = positions
+            .iter()
+            .zip(ref_positions.iter().copied())
+            .map(|(position, reference)| transform(*position, reference))
+            .collect();
+        transformed_ephem.push(frame_body(&body.name, out));
+    }
+
+    let transformed_states = ctx.trajectory_states.map(|states: &[Vec<f64>]| {
+        let n_traj = states.len();
+        let traj_ref = if n_traj == n_points {
+            ref_positions.to_vec()
+        } else {
+            crate::frames::interpolate_ref_positions(ref_positions, n_traj)
+        };
+        states
+            .iter()
+            .enumerate()
+            .map(|(i, state)| {
+                let mut new_state = state.clone();
+                if new_state.len() >= 3 {
+                    let out = transform(
+                        [new_state[0], new_state[1], new_state[2]],
+                        traj_ref[i],
+                    );
+                    new_state[0] = out[0];
+                    new_state[1] = out[1];
+                    new_state[2] = out[2];
+                }
+                new_state
+            })
+            .collect()
+    });
+
+    Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
+}

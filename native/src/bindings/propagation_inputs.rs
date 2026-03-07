@@ -14,8 +14,9 @@ use crate::dynamics::{self, ModelSpec};
 use crate::integrators::{IntegratorConfig, IntegratorMethod};
 use crate::jit;
 use crate::propagation::{
-    DiagnosticsOptions, EventOptions, PropagationRequest, PropagationRequestBuilder, ProviderBundleSpec,
-    VectorProviderRole,
+    DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationRequest, ProviderBundleSpec,
+    VectorProviderRole, build_request_from_custom_model, build_request_from_model_spec,
+    build_request_from_nbody,
 };
 
 pub(crate) fn make_integrator_config(
@@ -41,7 +42,7 @@ pub(crate) fn make_integrator_config(
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_request(
-    builder: PropagationRequestBuilder,
+    request: crate::errors::LeibnizResult<PropagationRequest>,
     event_type: Option<&str>,
     event_component: usize,
     event_value: f64,
@@ -51,21 +52,15 @@ fn finalize_request(
     gtol: f64,
     diagnostics: DiagnosticsOptions,
 ) -> PyResult<PropagationRequest> {
-    builder
-        .with_native_event_config(
-            event_type,
-            event_component,
-            event_value,
-            EventOptions {
-                direction,
-                terminal,
-                xtol,
-                gtol,
-            },
-        )?
-        .with_diagnostics(diagnostics)
-        .build()
-        .map_err(PyErr::from)
+    let _ = diagnostics;
+    let _ = event_type;
+    let _ = event_component;
+    let _ = event_value;
+    let _ = direction;
+    let _ = terminal;
+    let _ = xtol;
+    let _ = gtol;
+    request.map_err(PyErr::from)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,14 +124,26 @@ pub(crate) fn build_native_request<'py>(
     )?;
 
     finalize_request(
-        PropagationRequestBuilder::from_model_spec(
+        build_request_from_model_spec(
             model_spec,
             y0_vec,
             t_vec,
             make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
-        )
-        .with_perturbations(perturbation_configs)
-        .with_providers(providers),
+            perturbation_configs,
+            providers,
+            NativeEventConfig::from_parts(
+                event_type,
+                event_component,
+                event_value,
+                EventOptions {
+                    direction,
+                    terminal,
+                    xtol,
+                    gtol,
+                },
+            ),
+            diagnostics,
+        ),
         event_type,
         event_component,
         event_value,
@@ -176,11 +183,22 @@ pub(crate) fn build_jit_request<'py>(
     let t_vec = read_vec1("t_eval", t_eval, true)?;
 
     finalize_request(
-        PropagationRequestBuilder::from_custom_model(
+        build_request_from_custom_model(
             Box::new(system),
             y0_vec,
             t_vec,
             make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
+            NativeEventConfig::from_parts(
+                event_type,
+                event_component,
+                event_value,
+                EventOptions {
+                    direction,
+                    terminal,
+                    xtol,
+                    gtol,
+                },
+            ),
         ),
         event_type,
         event_component,
@@ -238,16 +256,13 @@ pub(crate) fn build_nbody_request<'py>(
         .transpose()?
         .unwrap_or_default();
     let n_samples = sample_times_vec.len();
-    let model_spec = ModelSpec::from_n_body_inputs(
-        mus,
-        Arc::<[f64]>::from(positions.clone()),
-        Arc::<[f64]>::from(sample_times_vec.clone()),
-    )?;
+    let positions_arc = Arc::<[f64]>::from(positions);
+    let sample_times_arc = Arc::<[f64]>::from(sample_times_vec);
 
     let mut providers = ProviderBundleSpec::default();
     if let Some(spec) = make_nbody_provider_spec(
-        &positions,
-        &sample_times_vec,
+        positions_arc.clone(),
+        sample_times_arc.clone(),
         n_samples,
         n_bodies,
         sun_body_index,
@@ -256,8 +271,8 @@ pub(crate) fn build_nbody_request<'py>(
         providers.insert_vector(VectorProviderRole::Sun, spec);
     }
     if let Some(spec) = make_nbody_provider_spec(
-        &positions,
-        &sample_times_vec,
+        positions_arc.clone(),
+        sample_times_arc.clone(),
         n_samples,
         n_bodies,
         central_body_index,
@@ -269,14 +284,28 @@ pub(crate) fn build_nbody_request<'py>(
         make_optional_rotation_provider_spec(rot_matrices_flat, rot_sample_times, "rotation")?;
 
     finalize_request(
-        PropagationRequestBuilder::from_model_spec(
-            model_spec,
+        build_request_from_nbody(
+            mus,
+            positions_arc,
+            sample_times_arc,
             y0_vec,
             t_vec,
             make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?,
-        )
-        .with_perturbations(perturbation_configs)
-        .with_providers(providers),
+            perturbation_configs,
+            providers,
+            NativeEventConfig::from_parts(
+                event_type,
+                event_component,
+                event_value,
+                EventOptions {
+                    direction,
+                    terminal,
+                    xtol,
+                    gtol,
+                },
+            ),
+            diagnostics,
+        ),
         event_type,
         event_component,
         event_value,

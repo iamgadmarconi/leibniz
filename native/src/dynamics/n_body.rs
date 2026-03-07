@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use super::perturbations::AccelTermSample;
 use super::sampled::{
-    interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
+    InterpolationSegment, interpolate_series_array, interpolation_segment, validate_sampled_series_len,
+    validate_strictly_increasing_times,
 };
 use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
 use crate::errors::{LeibnizError, LeibnizResult};
@@ -46,24 +47,13 @@ impl NBody {
     }
 
     #[inline]
-    fn body_position(&self, body: usize, t: f64) -> [f64; 3] {
-        let n = self.n_samples;
-        let (lo, hi, frac) = interpolation_segment(&self.times, t);
-
-        let base0 = body * n * 3 + lo * 3;
-        let base1 = body * n * 3 + hi * 3;
-        [
-            self.positions[base0] + frac * (self.positions[base1] - self.positions[base0]),
-            self.positions[base0 + 1]
-                + frac * (self.positions[base1 + 1] - self.positions[base0 + 1]),
-            self.positions[base0 + 2]
-                + frac * (self.positions[base1 + 2] - self.positions[base0 + 2]),
-        ]
+    fn body_position(&self, body: usize, segment: InterpolationSegment) -> [f64; 3] {
+        interpolate_series_array::<3>(&self.positions, self.n_samples, body, segment)
     }
 
     #[inline]
-    fn body_acceleration(&self, body: usize, t: f64, y: &[f64]) -> [f64; 3] {
-        let pos = self.body_position(body, t);
+    fn body_acceleration(&self, body: usize, segment: InterpolationSegment, y: &[f64]) -> [f64; 3] {
+        let pos = self.body_position(body, segment);
         let dx = y[0] - pos[0];
         let dy = y[1] - pos[1];
         let dz = y[2] - pos[2];
@@ -98,8 +88,9 @@ impl DynamicsModel for NBody {
         dy[4] = 0.0;
         dy[5] = 0.0;
 
+        let segment = interpolation_segment(&self.times, t);
         for b in 0..self.n_bodies {
-            let accel = self.body_acceleration(b, t, y);
+            let accel = self.body_acceleration(b, segment, y);
             dy[3] += accel[0];
             dy[4] += accel[1];
             dy[5] += accel[2];
@@ -119,10 +110,11 @@ impl AccelDiagnosticsProvider for NBody {
         if y.len() < 6 {
             return;
         }
+        let segment = interpolation_segment(&self.times, t);
         for b in 0..self.n_bodies {
             out.push(AccelTermSample::new(
                 format!("base.nbody.body_{b}"),
-                self.body_acceleration(b, t, y),
+                self.body_acceleration(b, segment, y),
             ));
         }
     }

@@ -3,7 +3,7 @@ use crate::dynamics::{ModelFactory, ModelSpec, PropagationDynamics};
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
 
-use super::diagnostics::DiagnosticsOptions;
+use super::diagnostics::{DiagnosticsOptions, validate_history_budget};
 use super::events::{EventLocator, EventOptions};
 use super::providers::{ProviderBundleSpec, SampledRotationProviderSpec, SampledVectorProviderSpec};
 
@@ -193,6 +193,7 @@ impl PropagationRequest {
         }
         self.event_options.validate()?;
         self.diagnostics.validate()?;
+        validate_history_budget(self.diagnostics, self.integrator.max_steps, self.model.expected_dim())?;
         if let Some(event) = &self.event {
             event.validate_for_dim(self.model.expected_dim())?;
         }
@@ -307,6 +308,7 @@ mod tests {
             SampledVectorProviderSpec {
                 positions: Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 1.0]),
                 times: Arc::<[f64]>::from(vec![0.0]),
+                offset: 0,
             },
         );
         let err = request
@@ -320,6 +322,7 @@ mod tests {
         let spec = SampledVectorProviderSpec {
             positions: Arc::<[f64]>::from(vec![0.0, 0.0, 0.0]),
             times: Arc::<[f64]>::from(vec![0.0]),
+            offset: 0,
         };
         let mut bundle = ProviderBundleSpec::default();
         bundle.insert_vector(VectorProviderRole::Sun, spec.clone());

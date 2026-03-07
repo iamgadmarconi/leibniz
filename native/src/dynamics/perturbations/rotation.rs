@@ -5,9 +5,10 @@ use std::sync::Arc;
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.
 use crate::dynamics::sampled::{
-    interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
+    interpolate_array, interpolation_segment, validate_sampled_series_len, validate_strictly_increasing_times,
 };
 use crate::errors::LeibnizResult;
+use crate::propagation::SampledRotationProviderSpec;
 
 pub struct RotationProvider {
     kind: RotationProviderKind,
@@ -40,6 +41,10 @@ impl RotationProvider {
                 n_samples,
             },
         })
+    }
+
+    pub fn from_spec(spec: &SampledRotationProviderSpec) -> LeibnizResult<Self> {
+        Self::new_sampled(spec.matrices.clone(), spec.times.clone())
     }
 
     pub fn from_pole_ra_dec(pole_ra_deg: f64, pole_dec_deg: f64) -> Self {
@@ -76,14 +81,11 @@ impl RotationProvider {
             RotationProviderKind::Sampled {
                 matrices, times, ..
             } => {
-                let (lo, hi, frac) = interpolation_segment(times, t);
-                let b0 = lo * 9;
-                let b1 = hi * 9;
+                let flat = interpolate_array::<9>(matrices, interpolation_segment(times, t));
                 let mut m = [[0.0; 3]; 3];
                 for i in 0..3 {
                     for j in 0..3 {
-                        let k = i * 3 + j;
-                        m[i][j] = matrices[b0 + k] + frac * (matrices[b1 + k] - matrices[b0 + k]);
+                        m[i][j] = flat[i * 3 + j];
                     }
                 }
                 orthonormalize_rows(m)
