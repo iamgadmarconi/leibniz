@@ -20,12 +20,11 @@ pub(crate) fn hermite_basis(s: f64) -> (f64, f64, f64, f64) {
 /// Derivatives of the Hermite basis functions with respect to `s`.
 #[inline]
 pub(crate) fn hermite_basis_derivative(s: f64) -> (f64, f64, f64, f64) {
-    let one_minus_s = 1.0 - s;
-    let dh00 =
-        6.0 * s * (s - 1.0) + 2.0 * one_minus_s * one_minus_s - 2.0 * one_minus_s * (1.0 + 2.0 * s);
-    let dh10 = one_minus_s * one_minus_s + s * (2.0 * (s - 1.0));
-    let dh01 = 6.0 * s * (1.0 - s) - 2.0 * s * (3.0 - 2.0 * s);
-    let dh11 = 2.0 * s * (s - 1.0) + s * s;
+    let s2 = s * s;
+    let dh00 = 6.0 * s2 - 6.0 * s;
+    let dh10 = 3.0 * s2 - 4.0 * s + 1.0;
+    let dh01 = -6.0 * s2 + 6.0 * s;
+    let dh11 = 3.0 * s2 - 2.0 * s;
     (dh00, dh10, dh01, dh11)
 }
 

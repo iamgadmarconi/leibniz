@@ -5,9 +5,10 @@
 /// Jacobian computations.
 ///
 /// All matrices are supplied as row-major flat `[f64; 36]` arrays.
+use crate::errors::{LeibnizError, LeibnizResult};
 use num_complex::Complex;
 
-use nalgebra::Matrix6;
+use nalgebra::{DMatrix, DVector, Matrix6};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -30,6 +31,21 @@ pub struct EigenResult {
     pub unstable_idx: Vec<usize>,
     /// Indices classified as center (neutral).
     pub center_idx: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DenseSolveOptions {
+    pub condition_threshold: f64,
+    pub regularization: f64,
+}
+
+impl Default for DenseSolveOptions {
+    fn default() -> Self {
+        Self {
+            condition_threshold: 1.0e8,
+            regularization: 1.0e-12,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -347,4 +363,180 @@ pub fn stability_indices(m: &[f64; 36], tol: f64) -> ([Complex<f64>; 3], [Comple
 #[inline]
 fn stability_index(lambda: Complex<f64>) -> Complex<f64> {
     (lambda + Complex::new(1.0, 0.0) / lambda) / Complex::new(2.0, 0.0)
+}
+
+fn dense_matrix_from_row_slice(
+    values: &[f64],
+    rows: usize,
+    cols: usize,
+) -> LeibnizResult<DMatrix<f64>> {
+    if rows == 0 || cols == 0 {
+        return Err(LeibnizError::validation(
+            "dense matrix dimensions must be greater than zero",
+        ));
+    }
+    if values.len() != rows * cols {
+        return Err(LeibnizError::validation(format!(
+            "dense matrix expected {} values for shape ({rows}, {cols}), got {}",
+            rows * cols,
+            values.len()
+        )));
+    }
+    Ok(DMatrix::from_row_slice(rows, cols, values))
+}
+
+fn dense_vector_from_slice(values: &[f64], expected_len: usize) -> LeibnizResult<DVector<f64>> {
+    if values.len() != expected_len {
+        return Err(LeibnizError::validation(format!(
+            "dense vector expected length {expected_len}, got {}",
+            values.len()
+        )));
+    }
+    Ok(DVector::from_column_slice(values))
+}
+
+pub fn estimate_condition_number(values: &[f64], rows: usize, cols: usize) -> LeibnizResult<f64> {
+    let a = dense_matrix_from_row_slice(values, rows, cols)?;
+    let svd = a.svd(false, false);
+    let mut sigma_max = 0.0_f64;
+    let mut sigma_min = f64::INFINITY;
+    for sigma in svd.singular_values.iter().copied() {
+        sigma_max = sigma_max.max(sigma);
+        if sigma > 1.0e-15 {
+            sigma_min = sigma_min.min(sigma);
+        }
+    }
+    if sigma_max == 0.0 || !sigma_min.is_finite() {
+        return Ok(f64::INFINITY);
+    }
+    Ok(sigma_max / sigma_min)
+}
+
+pub fn solve_square_system(values: &[f64], dim: usize, rhs: &[f64]) -> LeibnizResult<Vec<f64>> {
+    let a = dense_matrix_from_row_slice(values, dim, dim)?;
+    let b = dense_vector_from_slice(rhs, dim)?;
+
+    if let Some(x) = a.clone().lu().solve(&b) {
+        return Ok(x.as_slice().to_vec());
+    }
+    if let Some(x) = a.clone().qr().solve(&b) {
+        return Ok(x.as_slice().to_vec());
+    }
+    let x = a
+        .svd(true, true)
+        .solve(&b, 1.0e-12)
+        .map_err(|err| LeibnizError::Runtime(format!("dense square solve failed: {err}")))?;
+    Ok(x.as_slice().to_vec())
+}
+
+pub fn solve_square_regularized(
+    values: &[f64],
+    dim: usize,
+    rhs: &[f64],
+    lambda_reg: f64,
+) -> LeibnizResult<Vec<f64>> {
+    let mut a = dense_matrix_from_row_slice(values, dim, dim)?;
+    let b = dense_vector_from_slice(rhs, dim)?;
+    for i in 0..dim {
+        a[(i, i)] += lambda_reg;
+    }
+
+    if let Some(x) = a.clone().lu().solve(&b) {
+        return Ok(x.as_slice().to_vec());
+    }
+    if let Some(x) = a.clone().qr().solve(&b) {
+        return Ok(x.as_slice().to_vec());
+    }
+    let x = a
+        .svd(true, true)
+        .solve(&b, 1.0e-12)
+        .map_err(|err| LeibnizError::Runtime(format!("regularized dense solve failed: {err}")))?;
+    Ok(x.as_slice().to_vec())
+}
+
+pub fn solve_least_squares(
+    values: &[f64],
+    rows: usize,
+    cols: usize,
+    rhs: &[f64],
+    lambda_reg: f64,
+) -> LeibnizResult<Vec<f64>> {
+    let a = dense_matrix_from_row_slice(values, rows, cols)?;
+    let b = dense_vector_from_slice(rhs, rows)?;
+    let at = a.transpose();
+    let mut normal = &at * &a;
+    if lambda_reg > 0.0 {
+        for i in 0..cols {
+            normal[(i, i)] += lambda_reg;
+        }
+    }
+    let rhs_normal = -(&at * &b);
+
+    if let Some(x) = normal.clone().lu().solve(&rhs_normal) {
+        return Ok(x.as_slice().to_vec());
+    }
+    if let Some(x) = normal.clone().qr().solve(&rhs_normal) {
+        return Ok(x.as_slice().to_vec());
+    }
+    let x = a
+        .svd(true, true)
+        .solve(&(-b), 1.0e-12)
+        .map_err(|err| LeibnizError::Runtime(format!("least-squares solve failed: {err}")))?;
+    Ok(x.as_slice().to_vec())
+}
+
+pub fn solve_dense_update(
+    jacobian: &[f64],
+    rows: usize,
+    cols: usize,
+    residual: &[f64],
+    options: DenseSolveOptions,
+) -> LeibnizResult<Vec<f64>> {
+    let cond = estimate_condition_number(jacobian, rows, cols)?;
+    let lambda_reg = if !cond.is_finite() || cond > options.condition_threshold {
+        options.regularization
+    } else {
+        0.0
+    };
+
+    if rows == cols {
+        let neg_residual: Vec<f64> = residual.iter().map(|value| -*value).collect();
+        if lambda_reg > 0.0 {
+            solve_square_regularized(jacobian, rows, &neg_residual, lambda_reg)
+        } else {
+            solve_square_system(jacobian, rows, &neg_residual)
+        }
+    } else {
+        solve_least_squares(jacobian, rows, cols, residual, lambda_reg)
+    }
+}
+
+#[cfg(test)]
+mod dense_solve_tests {
+    use super::*;
+
+    #[test]
+    fn solves_square_system() {
+        let a = [
+            3.0, 1.0, //
+            1.0, 2.0,
+        ];
+        let b = [9.0, 8.0];
+        let x = solve_square_system(&a, 2, &b).unwrap();
+        assert!((x[0] - 2.0).abs() < 1.0e-12);
+        assert!((x[1] - 3.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn solves_rectangular_least_squares_update() {
+        let j = [
+            1.0, 0.0, //
+            0.0, 1.0, //
+            1.0, 1.0,
+        ];
+        let r = [1.0, -2.0, 0.5];
+        let delta = solve_dense_update(&j, 3, 2, &r, DenseSolveOptions::default()).unwrap();
+        assert_eq!(delta.len(), 2);
+        assert!(delta.iter().all(|value| value.is_finite()));
+    }
 }

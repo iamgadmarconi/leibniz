@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use super::catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec};
 use super::perturbations::AccelTermSample;
-use super::{AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel};
+use super::{
+    AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, StmPropagationOptions,
+    VariationalDynamics, propagate_stm,
+};
 use crate::errors::{LeibnizError, LeibnizResult};
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
@@ -221,6 +224,49 @@ impl Cr3bpVariational {
     }
 }
 
+impl VariationalDynamics for Cr3bpVariational {
+    fn name(&self) -> &'static str {
+        "cr3bp_variational"
+    }
+
+    fn state_dim(&self) -> usize {
+        6
+    }
+
+    fn augmented_dim(&self) -> usize {
+        42
+    }
+
+    fn initialize_augmented_state(&self, state: &[f64]) -> LeibnizResult<Vec<f64>> {
+        let y0: &[f64; 6] = state.try_into().map_err(|_| {
+            LeibnizError::validation("cr3bp variational dynamics require a 6D initial state")
+        })?;
+        Ok(Self::initial_state(y0).to_vec())
+    }
+
+    fn augmented_rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        variational_rhs(t, y, self.mu, dy);
+        Ok(())
+    }
+
+    fn split_augmented_state(
+        &self,
+        augmented_state: &[f64],
+    ) -> LeibnizResult<super::StmPropagationResult> {
+        if augmented_state.len() != 42 {
+            return Err(LeibnizError::validation(format!(
+                "cr3bp variational state must have length 42, got {}",
+                augmented_state.len()
+            )));
+        }
+        Ok(super::StmPropagationResult {
+            state_dim: 6,
+            state: augmented_state[36..42].to_vec(),
+            stm: augmented_state[0..36].to_vec(),
+        })
+    }
+}
+
 impl DynamicsModel for Cr3bpVariational {
     fn name(&self) -> &'static str {
         "cr3bp_variational"
@@ -258,31 +304,21 @@ pub struct StmResult {
 /// `steps` controls accuracy; 2 000 is a reasonable default for most CR3BP
 /// periodic orbits in nondimensional units.
 pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> LeibnizResult<StmResult> {
-    use crate::integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed};
-
-    let state0 = Cr3bpVariational::initial_state(y0);
-
-    let mut rhs_cb = |t: f64, y: &[f64], dy: &mut [f64]| -> LeibnizResult<()> {
-        variational_rhs(t, y, mu, dy);
-        Ok(())
-    };
-
-    let state = propagate_fixed(
-        &mut rhs_cb,
-        &state0,
-        0.0,
+    let variational = Cr3bpVariational::new(mu);
+    let state = propagate_stm(
+        &variational,
+        y0,
         tf,
-        FixedStepOptions {
-            method: FixedStepMethod::Rk4,
+        StmPropagationOptions {
+            method: crate::integrators::fixed_step::FixedStepMethod::Rk4,
             steps,
         },
     )?;
-
     let mut y_f = [0.0_f64; 6];
-    y_f.copy_from_slice(&state[36..42]);
+    y_f.copy_from_slice(&state.state);
 
     let mut phi = [0.0_f64; 36];
-    phi.copy_from_slice(&state[0..36]);
+    phi.copy_from_slice(&state.stm);
 
     Ok(StmResult { y_f, phi })
 }

@@ -1,5 +1,7 @@
 pub mod atmosphere;
+pub mod continuation;
 pub mod coordinates;
+pub mod correctors;
 pub mod dynamics;
 pub mod errors;
 pub mod events;
