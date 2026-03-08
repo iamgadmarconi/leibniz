@@ -9,6 +9,7 @@ pub mod request;
 pub mod sampled;
 pub mod service;
 pub mod two_body;
+pub mod variational;
 
 use std::collections::HashMap;
 
@@ -18,6 +19,9 @@ pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLay
 use perturbations::AccelTermSample;
 pub use request::{DynamicsRequest, build_n_body_model_spec, parse_model_spec};
 pub use service::{DynamicsService, PreparedDynamics};
+pub use variational::{
+    StmPropagationOptions, StmPropagationResult, VariationalDynamics, propagate_stm,
+};
 
 pub trait DynamicsModel: Send {
     fn name(&self) -> &'static str;
