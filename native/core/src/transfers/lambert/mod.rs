@@ -5,6 +5,9 @@ pub mod request;
 pub mod service;
 pub mod types;
 
-pub use request::LambertRequest;
+pub use request::{LambertPorkchopRequest, LambertRequest};
 pub use service::LambertService;
-pub use types::{LambertSolution, LambertSolverKind, LambertSpec, MultiRevBranch, TransferPath};
+pub use types::{
+    LambertPorkchopSolution, LambertSolution, LambertSolverKind, LambertSpec, MultiRevBranch,
+    TransferPath,
+};

@@ -6,8 +6,8 @@ pub mod service;
 pub mod types;
 
 pub use lambert::{
-    LambertRequest, LambertService, LambertSolution, LambertSolverKind, LambertSpec,
-    MultiRevBranch, TransferPath,
+    LambertPorkchopRequest, LambertPorkchopSolution, LambertRequest, LambertService,
+    LambertSolution, LambertSolverKind, LambertSpec, MultiRevBranch, TransferPath,
 };
 pub use manifold_connections::{
     ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
