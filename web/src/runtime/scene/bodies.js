@@ -259,6 +259,104 @@ const textureLoader = new THREE.TextureLoader();
 const realTextureCache = {};
 const atmosphereTextureCache = {};
 
+function createBodySurfaceMaterial(bodyId, texture) {
+  const defaults = BODY_DEFAULTS[bodyId];
+  if (defaults?.emissive) {
+    return new THREE.MeshBasicMaterial({ map: texture });
+  }
+  return new THREE.MeshStandardMaterial({
+    map: texture,
+    roughness: 0.85,
+    metalness: 0.05,
+  });
+}
+
+function createTriplanarBodyMaterial(bodyId, texture, projectionScale = 1) {
+  const defaults = BODY_DEFAULTS[bodyId];
+  const material = defaults?.emissive
+    ? new THREE.MeshBasicMaterial()
+    : new THREE.MeshStandardMaterial({
+      roughness: 0.85,
+      metalness: 0.05,
+    });
+
+  material.userData.triplanar = {
+    texture,
+    projectionScale,
+    shader: null,
+  };
+
+  material.customProgramCacheKey = () => `triplanar:${bodyId}:${defaults?.emissive ? "basic" : "standard"}`;
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.triplanarMap = { value: material.userData.triplanar.texture };
+    shader.uniforms.triplanarScale = { value: material.userData.triplanar.projectionScale };
+    material.userData.triplanar.shader = shader;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+varying vec3 vTriplanarPosition;
+varying vec3 vTriplanarNormal;
+uniform float triplanarScale;`,
+      )
+      .replace(
+        "#include <begin_vertex>",
+        `#include <begin_vertex>
+vTriplanarPosition = position / max(triplanarScale, 0.0001);
+vTriplanarNormal = normalize(position);`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+uniform sampler2D triplanarMap;
+varying vec3 vTriplanarPosition;
+varying vec3 vTriplanarNormal;
+
+vec4 sampleTriplanarMap(sampler2D tex, vec3 position, vec3 normal) {
+  vec3 blend = pow(abs(normalize(normal)), vec3(4.0));
+  blend = max(blend, vec3(0.00001));
+  blend /= (blend.x + blend.y + blend.z);
+
+  vec2 uvX = clamp(position.yz * 0.5 + 0.5, 0.0, 1.0);
+  vec2 uvY = clamp(position.xz * 0.5 + 0.5, 0.0, 1.0);
+  vec2 uvZ = clamp(position.xy * 0.5 + 0.5, 0.0, 1.0);
+
+  vec4 sampleX = texture2D(tex, vec2(1.0 - uvX.x, uvX.y));
+  vec4 sampleY = texture2D(tex, vec2(uvY.x, 1.0 - uvY.y));
+  vec4 sampleZ = texture2D(tex, vec2(uvZ.x, uvZ.y));
+  return sampleX * blend.x + sampleY * blend.y + sampleZ * blend.z;
+}`,
+      )
+      .replace(
+        "#include <map_fragment>",
+        "diffuseColor *= sampleTriplanarMap(triplanarMap, vTriplanarPosition, vTriplanarNormal);",
+      );
+  };
+
+  return material;
+}
+
+function setTriplanarTexture(material, texture) {
+  const triplanar = material?.userData?.triplanar;
+  if (!triplanar) return;
+  triplanar.texture = texture;
+  if (triplanar.shader) {
+    triplanar.shader.uniforms.triplanarMap.value = texture;
+  }
+}
+
+function setTriplanarProjectionScale(material, projectionScale) {
+  const triplanar = material?.userData?.triplanar;
+  if (!triplanar) return;
+  triplanar.projectionScale = Math.max(projectionScale, 0.0001);
+  if (triplanar.shader) {
+    triplanar.shader.uniforms.triplanarScale.value = triplanar.projectionScale;
+  }
+}
+
 function loadRealTexture(bodyId) {
   if (realTextureCache[bodyId] !== undefined) return realTextureCache[bodyId];
   const defaults = BODY_DEFAULTS[bodyId];
@@ -313,9 +411,10 @@ function loadBodyModel(bodyId, modelPath, sceneRadius, material, onLoaded) {
   const cached = modelCache.get(modelPath);
   if (cached) {
     const clone = cached.object.clone();
+    setTriplanarProjectionScale(material, cached.maxDim * 0.5);
     clone.traverse((child) => {
       if (child.isMesh) {
-        child.material = material.clone();
+        child.material = material;
       }
     });
     const scale = sceneRadius / cached.maxDim;
@@ -331,15 +430,20 @@ function loadBodyModel(bodyId, modelPath, sceneRadius, material, onLoaded) {
       const size = box.getSize(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z) || 1;
       const scale = sceneRadius / maxDim;
+      setTriplanarProjectionScale(material, maxDim * 0.5);
+
+      obj.traverse((child) => {
+        if (child.isMesh) {
+          if (!child.geometry.getAttribute("normal")) {
+            child.geometry.computeVertexNormals();
+          }
+          child.material = material;
+        }
+      });
 
       const unscaled = obj.clone();
       modelCache.set(modelPath, { object: unscaled, maxDim });
 
-      obj.traverse((child) => {
-        if (child.isMesh) {
-          child.material = material;
-        }
-      });
       obj.scale.setScalar(scale);
       onLoaded(obj);
     },
@@ -356,17 +460,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
 
   const defaults = BODY_DEFAULTS[bodyId];
   const fallbackTex = generateProceduralTexture(bodyId);
-  let material;
-
-  if (defaults?.emissive) {
-    material = new THREE.MeshBasicMaterial({ map: fallbackTex });
-  } else {
-    material = new THREE.MeshStandardMaterial({
-      map: fallbackTex,
-      roughness: 0.85,
-      metalness: 0.05,
-    });
-  }
+  const surfaceMaterial = createBodySurfaceMaterial(bodyId, fallbackTex);
 
   loadRealTexture(bodyId);
 
@@ -379,25 +473,36 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   }
 
   const modelPath = BODY_MODELS[bodyId];
+  let placeholderMaterial = null;
+  let modelMaterial = null;
   if (modelPath) {
-    const spherePlaceholder = new THREE.Mesh(geometry, material.clone());
+    placeholderMaterial = surfaceMaterial.clone();
+    modelMaterial = createTriplanarBodyMaterial(bodyId, fallbackTex);
+    const spherePlaceholder = new THREE.Mesh(geometry, placeholderMaterial);
     mesh.add(spherePlaceholder);
 
-    loadBodyModel(bodyId, modelPath, sceneRadius, material, (modelMesh) => {
+    loadBodyModel(bodyId, modelPath, sceneRadius, modelMaterial, (modelMesh) => {
       if (modelMesh) {
         spherePlaceholder.visible = false;
         mesh.add(modelMesh);
       }
     });
   } else {
-    mesh.add(new THREE.Mesh(geometry, material));
+    mesh.add(new THREE.Mesh(geometry, surfaceMaterial));
   }
 
   const checkTexture = () => {
     const real = realTextureCache[bodyId];
     if (real instanceof THREE.Texture) {
-      material.map = real;
-      material.needsUpdate = true;
+      surfaceMaterial.map = real;
+      surfaceMaterial.needsUpdate = true;
+      if (placeholderMaterial) {
+        placeholderMaterial.map = real;
+        placeholderMaterial.needsUpdate = true;
+      }
+      if (modelMaterial) {
+        setTriplanarTexture(modelMaterial, real);
+      }
     } else if (real === null) {
       requestAnimationFrame(checkTexture);
     }
