@@ -63,8 +63,28 @@ pub struct Cr3bpSystemDescriptor {
     pub id: Cr3bpSystemId,
     pub primary: &'static str,
     pub secondary: &'static str,
+    pub mu_primary: f64,
+    pub mu_secondary: f64,
     pub mu: f64,
     pub distance_scale_km: f64,
+}
+
+impl Cr3bpSystemDescriptor {
+    pub fn mu_total(self) -> f64 {
+        self.mu_primary + self.mu_secondary
+    }
+
+    pub fn mean_motion(self) -> f64 {
+        (self.mu_total() / self.distance_scale_km.powi(3)).sqrt()
+    }
+
+    pub fn time_scale_s(self) -> f64 {
+        1.0 / self.mean_motion()
+    }
+
+    pub fn velocity_scale_km_s(self) -> f64 {
+        self.distance_scale_km * self.mean_motion()
+    }
 }
 
 const fn mu(primary_mu: f64, secondary_mu: f64) -> f64 {
@@ -79,6 +99,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::EarthMoon,
             primary: "earth",
             secondary: "moon",
+            mu_primary: 398600.435507,
+            mu_secondary: 4902.800066,
             mu: 0.012150585609624,
             distance_scale_km: 384400.0,
         },
@@ -86,6 +108,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::SunEarth,
             primary: "sun",
             secondary: "earth",
+            mu_primary: 132712440041.94,
+            mu_secondary: 398600.435507,
             mu: mu(132712440041.94, 398600.435507),
             distance_scale_km: 149597870.7,
         },
@@ -93,6 +117,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::SunMars,
             primary: "sun",
             secondary: "mars",
+            mu_primary: 132712440041.94,
+            mu_secondary: 42828.375816,
             mu: mu(132712440041.94, 42828.375816),
             distance_scale_km: 227939200.0,
         },
@@ -100,6 +126,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::SunVenus,
             primary: "sun",
             secondary: "venus",
+            mu_primary: 132712440041.94,
+            mu_secondary: 324858.592,
             mu: mu(132712440041.94, 324858.592),
             distance_scale_km: 108208000.0,
         },
@@ -107,6 +135,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::SunMercury,
             primary: "sun",
             secondary: "mercury",
+            mu_primary: 132712440041.94,
+            mu_secondary: 22031.868551,
             mu: mu(132712440041.94, 22031.868551),
             distance_scale_km: 57909050.0,
         },
@@ -114,6 +144,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::SunJupiter,
             primary: "sun",
             secondary: "jupiter",
+            mu_primary: 132712440041.94,
+            mu_secondary: 126686531.9003704,
             mu: mu(132712440041.94, 126686531.9003704),
             distance_scale_km: 778479000.0,
         },
@@ -121,6 +153,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::SunSaturn,
             primary: "sun",
             secondary: "saturn",
+            mu_primary: 132712440041.94,
+            mu_secondary: 37931206.23436167,
             mu: mu(132712440041.94, 37931206.23436167),
             distance_scale_km: 1432090000.0,
         },
@@ -128,6 +162,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::JupiterIo,
             primary: "jupiter",
             secondary: "io",
+            mu_primary: 126686531.9003704,
+            mu_secondary: 5959.915466180539,
             mu: mu(126686531.9003704, 5959.915466180539),
             distance_scale_km: 421700.0,
         },
@@ -135,6 +171,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::JupiterEuropa,
             primary: "jupiter",
             secondary: "europa",
+            mu_primary: 126686531.9003704,
+            mu_secondary: 3202.712099607295,
             mu: mu(126686531.9003704, 3202.712099607295),
             distance_scale_km: 671100.0,
         },
@@ -142,6 +180,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::JupiterGanymede,
             primary: "jupiter",
             secondary: "ganymede",
+            mu_primary: 126686531.9003704,
+            mu_secondary: 9887.832752719638,
             mu: mu(126686531.9003704, 9887.832752719638),
             distance_scale_km: 1070400.0,
         },
@@ -149,6 +189,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::JupiterCallisto,
             primary: "jupiter",
             secondary: "callisto",
+            mu_primary: 126686531.9003704,
+            mu_secondary: 7179.283402579837,
             mu: mu(126686531.9003704, 7179.283402579837),
             distance_scale_km: 1882700.0,
         },
@@ -156,6 +198,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::SaturnTitan,
             primary: "saturn",
             secondary: "titan",
+            mu_primary: 37931206.23436167,
+            mu_secondary: 8978.137095521046,
             mu: mu(37931206.23436167, 8978.137095521046),
             distance_scale_km: 1221870.0,
         },
@@ -163,6 +207,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::SaturnEnceladus,
             primary: "saturn",
             secondary: "enceladus",
+            mu_primary: 37931206.23436167,
+            mu_secondary: 7.210366688598896,
             mu: mu(37931206.23436167, 7.210366688598896),
             distance_scale_km: 237948.0,
         },
@@ -170,6 +216,8 @@ impl Cr3bpSystemRegistry {
             id: Cr3bpSystemId::SunPluto,
             primary: "sun",
             secondary: "pluto",
+            mu_primary: 132712440041.94,
+            mu_secondary: 869.6138177608748,
             mu: mu(132712440041.94, 869.6138177608748),
             distance_scale_km: 5906380000.0,
         },
@@ -220,6 +268,7 @@ mod tests {
         assert!((system.mu - 0.012150585609624).abs() < 1.0e-12);
         assert_eq!(system.primary, "earth");
         assert_eq!(system.secondary, "moon");
+        assert!((system.time_scale_s() - 375190.261951722).abs() < 1.0e-6);
     }
 
     #[test]

@@ -16,7 +16,7 @@ KERNEL_FILES = [
     "gm_de440.tpc",
     "de440s.bsp",
     "mar099.bsp",
-    "jup365.bsp",
+    "jup347.bsp",
     "sat441.bsp",
     "ura117.bsp",
     "nep095.bsp",

@@ -4,18 +4,16 @@ import math
 import time
 from collections import OrderedDict
 from copy import deepcopy
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
-from leibniz.astro import BODY_CATALOG
-from leibniz.astro.catalog import _CR3BP_DISTANCE_SCALE_KM, _CR3BP_SYSTEMS
-
 from .common import _field
 from .native_gateway import (
     cr3bp_mu_for_system as _native_cr3bp_mu_for_system,
+    cr3bp_system_info as _native_cr3bp_system_info,
     cr3bp_state_geometry as _native_cr3bp_state_geometry,
+    convert_cr3bp_output as _native_convert_cr3bp_output,
     generate_cr3bp_center_manifold as _native_generate_cr3bp_center_manifold,
     generate_cr3bp_center_manifold_map as _native_generate_cr3bp_center_manifold_map,
     generate_cr3bp_heteroclinic_connections as _native_generate_cr3bp_heteroclinic_connections,
@@ -87,38 +85,8 @@ def _cache_set(key: tuple[Any, ...], value: dict[str, Any]) -> None:
         _artifact_cache.popitem(last=False)
 
 
-@lru_cache(maxsize=16)
 def _cr3bp_system_info(system_id: str) -> dict[str, str | float]:
-    key = system_id.lower()
-    if key not in _CR3BP_SYSTEMS:
-        raise ValueError(
-            f"unknown CR3BP system '{system_id}', expected one of: {', '.join(_CR3BP_SYSTEMS.keys())}"
-        )
-    if key not in _CR3BP_DISTANCE_SCALE_KM:
-        raise ValueError(f"missing CR3BP distance scale for system '{system_id}'")
-
-    primary, secondary = _CR3BP_SYSTEMS[key]
-    mu_primary = BODY_CATALOG[primary].mu
-    mu_secondary = BODY_CATALOG[secondary].mu
-    mu_total = mu_primary + mu_secondary
-
-    distance_scale_km = _CR3BP_DISTANCE_SCALE_KM[key]
-    mean_motion = math.sqrt(mu_total / (distance_scale_km**3))
-    time_scale_s = 1.0 / mean_motion
-    velocity_scale_km_s = distance_scale_km * mean_motion
-
-    return {
-        "key": key,
-        "primary": primary,
-        "secondary": secondary,
-        "mu_primary": float(mu_primary),
-        "mu_secondary": float(mu_secondary),
-        "mu_total": float(mu_total),
-        "mu": float(mu_secondary / mu_total),
-        "distance_scale_km": float(distance_scale_km),
-        "time_scale_s": float(time_scale_s),
-        "velocity_scale_km_s": float(velocity_scale_km_s),
-    }
+    return dict(_native_cr3bp_system_info(str(system_id)))
 
 
 def _cr3bp_mu_for_system(system_id: str) -> float:
@@ -444,58 +412,15 @@ def convert_cr3bp_output(
     output_times: list[float],
     output_states: list[list[float]],
 ) -> tuple[list[float], list[list[float]], dict[str, list[list[float]]]]:
-    system_info = _cr3bp_system_info(system_id)
-    distance_scale_km = float(system_info["distance_scale_km"])
-    time_scale_s = float(system_info["time_scale_s"])
-    velocity_scale_km_s = float(system_info["velocity_scale_km_s"])
-    mu = float(system_info["mu"])
-    primary = str(system_info["primary"])
-    secondary = str(system_info["secondary"])
-
-    raw_times_nd = list(output_times)
-    for i, state in enumerate(output_states):
-        tau = float(raw_times_nd[i])
-        c = math.cos(tau)
-        s_t = math.sin(tau)
-
-        x_rot = float(state[0])
-        y_rot = float(state[1])
-        z_rot = float(state[2])
-
-        x_in = c * x_rot - s_t * y_rot
-        y_in = s_t * x_rot + c * y_rot
-        z_in = z_rot
-
-        state[0] = x_in * distance_scale_km
-        state[1] = y_in * distance_scale_km
-        state[2] = z_in * distance_scale_km
-
-        if len(state) >= 6:
-            vx_rot = float(state[3])
-            vy_rot = float(state[4])
-            vz_rot = float(state[5])
-            vx_in = c * vx_rot - s_t * vy_rot - y_in
-            vy_in = s_t * vx_rot + c * vy_rot + x_in
-            state[3] = vx_in * velocity_scale_km_s
-            state[4] = vy_in * velocity_scale_km_s
-            state[5] = vz_rot * velocity_scale_km_s
-
-    primary_positions: list[list[float]] = []
-    secondary_positions: list[list[float]] = []
-    for tau in raw_times_nd:
-        tau_f = float(tau)
-        c = math.cos(tau_f)
-        s_t = math.sin(tau_f)
-        primary_positions.append(
-            [-mu * c * distance_scale_km, -mu * s_t * distance_scale_km, 0.0]
+    converted = dict(
+        _native_convert_cr3bp_output(
+            str(system_id),
+            list(output_times),
+            [list(state) for state in output_states],
         )
-        secondary_positions.append(
-            [(1.0 - mu) * c * distance_scale_km, (1.0 - mu) * s_t * distance_scale_km, 0.0]
-        )
-
-    body_ephem = {
-        primary: primary_positions,
-        secondary: secondary_positions,
-    }
-    output_times_s = [float(t_nd) * time_scale_s for t_nd in raw_times_nd]
-    return output_times_s, output_states, body_ephem
+    )
+    return (
+        list(converted["times"]),
+        list(converted["states"]),
+        dict(converted["body_ephem"]),
+    )

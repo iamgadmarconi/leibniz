@@ -54,9 +54,19 @@ def cr3bp_mu_for_system(*args: Any, **kwargs: Any) -> Any:
     return _native.cr3bp_mu_for_system(*args, **kwargs)
 
 
+def cr3bp_system_info(*args: Any, **kwargs: Any) -> Any:
+    require_native()
+    return _native.cr3bp_system_info(*args, **kwargs)
+
+
 def cr3bp_state_geometry(*args: Any, **kwargs: Any) -> Any:
     require_native()
     return _native.cr3bp_state_geometry(*args, **kwargs)
+
+
+def convert_cr3bp_output(*args: Any, **kwargs: Any) -> Any:
+    require_native()
+    return _native.convert_cr3bp_output(*args, **kwargs)
 
 
 def generate_cr3bp_libration_points(*args: Any, **kwargs: Any) -> Any:
