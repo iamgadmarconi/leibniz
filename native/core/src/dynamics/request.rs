@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::errors::{LeibnizError, LeibnizResult};
 
 use super::catalog::{ModelFactory, ModelId, ModelSpec};
+use super::hamiltonian;
 use super::n_body;
 use super::perturbations::{PerturbationConfig, required_providers};
 use super::providers::ProviderBundleSpec;
@@ -54,6 +55,19 @@ impl DynamicsRequest {
         ))
     }
 
+    pub fn from_hamiltonian_inputs(
+        jac_h: Vec<Vec<Vec<f64>>>,
+        clmo: Vec<Vec<u32>>,
+        providers: ProviderBundleSpec,
+        perturbations: Vec<PerturbationConfig>,
+    ) -> LeibnizResult<Self> {
+        Ok(Self::new(
+            build_hamiltonian_model_spec(jac_h, clmo)?,
+            providers,
+            perturbations,
+        ))
+    }
+
     pub fn validate(&self) -> LeibnizResult<()> {
         self.providers.validate()?;
         for key in required_providers(&self.perturbations) {
@@ -80,4 +94,11 @@ pub fn build_n_body_model_spec(
     sample_times: Arc<[f64]>,
 ) -> LeibnizResult<ModelSpec> {
     n_body::build_spec(mus, positions, sample_times)
+}
+
+pub fn build_hamiltonian_model_spec(
+    jac_h: Vec<Vec<Vec<f64>>>,
+    clmo: Vec<Vec<u32>>,
+) -> LeibnizResult<ModelSpec> {
+    hamiltonian::build_spec(jac_h, clmo)
 }

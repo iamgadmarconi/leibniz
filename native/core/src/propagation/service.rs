@@ -147,3 +147,117 @@ impl PreparedPropagation {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PropagationService;
+    use crate::dynamics::HamiltonianModel;
+    use crate::integrators::{IntegratorConfig, IntegratorMethod};
+    use crate::polynomial::algebra::C64;
+    use crate::polynomial::{IndexTables, PolynomialSystem, ops};
+    use crate::propagation::diagnostics::DiagnosticsOptions;
+    use crate::propagation::events::EventOptions;
+    use crate::propagation::request::{PropagationModel, PropagationRequest};
+
+    fn harmonic_oscillator_model() -> HamiltonianModel {
+        HamiltonianModel::from_polynomial_system(harmonic_oscillator_system())
+    }
+
+    fn harmonic_oscillator_system() -> PolynomialSystem {
+        let tables = IndexTables::new(2);
+        let q0 = ops::poly_variable(0, 2, &tables);
+        let p0 = ops::poly_variable(3, 2, &tables);
+        let q0_sq = ops::power(&q0, 2, 2, &tables);
+        let p0_sq = ops::power(&p0, 2, 2, &tables);
+
+        let mut h = ops::zero_list(2, &tables);
+        ops::add_inplace(&mut h, &q0_sq, C64::new(0.5, 0.0), Some(2));
+        ops::add_inplace(&mut h, &p0_sq, C64::new(0.5, 0.0), Some(2));
+
+        PolynomialSystem::from_poly(&h, &tables, 1e-12).expect("model should build")
+    }
+
+    fn integrator_config() -> IntegratorConfig {
+        IntegratorConfig {
+            method: IntegratorMethod::Rk45,
+            order: 4,
+            rtol: 1e-10,
+            atol: 1e-10,
+            max_step: 0.1,
+            min_step: 1e-12,
+            max_steps: 1000,
+        }
+    }
+
+    fn final_q0_p0(response: &super::PropagationResponse) -> (f64, f64) {
+        let tail = &response.result.states_flat[response.result.states_flat.len() - 6..];
+        (tail[0], tail[3])
+    }
+
+    #[test]
+    fn runs_custom_hamiltonian_model_through_propagation_service() {
+        let request = PropagationRequest {
+            model: PropagationModel::Custom(Box::new(harmonic_oscillator_model())),
+            y0: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            t_eval: vec![0.0, 0.1],
+            integrator: integrator_config(),
+            perturbations: Vec::new(),
+            providers: crate::dynamics::providers::ProviderBundleSpec::default(),
+            event: None,
+            event_options: EventOptions::default(),
+            diagnostics: DiagnosticsOptions::default(),
+        };
+
+        let response = PropagationService::run(request)
+            .expect("custom Hamiltonian propagation should succeed");
+        let (q0, p0) = final_q0_p0(&response);
+
+        assert!((q0 - 0.9950041652780258).abs() < 1e-6);
+        assert!((p0 + 0.09983341664682815).abs() < 1e-6);
+        assert_eq!(response.result.dim, 6);
+    }
+
+    #[test]
+    fn spec_hamiltonian_path_matches_custom_path() {
+        let system = harmonic_oscillator_system();
+        let custom_response = PropagationService::run(PropagationRequest {
+            model: PropagationModel::Custom(Box::new(HamiltonianModel::from_polynomial_system(
+                system.clone(),
+            ))),
+            y0: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            t_eval: vec![0.0, 0.1],
+            integrator: integrator_config(),
+            perturbations: Vec::new(),
+            providers: crate::dynamics::providers::ProviderBundleSpec::default(),
+            event: None,
+            event_options: EventOptions::default(),
+            diagnostics: DiagnosticsOptions::default(),
+        })
+        .expect("custom Hamiltonian propagation should succeed");
+
+        let spec_request = PropagationRequest::from_hamiltonian_inputs(
+            system.jac_h,
+            system.clmo,
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.1],
+            integrator_config(),
+            Vec::new(),
+            crate::dynamics::providers::ProviderBundleSpec::default(),
+            crate::propagation::request::NativeEventConfig::from_parts(
+                None,
+                0,
+                0.0,
+                EventOptions::default(),
+            ),
+            DiagnosticsOptions::default(),
+        )
+        .expect("descriptor-backed Hamiltonian request should build");
+        let spec_response = PropagationService::run(spec_request)
+            .expect("spec Hamiltonian propagation should succeed");
+
+        let (custom_q0, custom_p0) = final_q0_p0(&custom_response);
+        let (spec_q0, spec_p0) = final_q0_p0(&spec_response);
+        assert!((custom_q0 - spec_q0).abs() < 1e-12);
+        assert!((custom_p0 - spec_p0).abs() < 1e-12);
+    }
+}

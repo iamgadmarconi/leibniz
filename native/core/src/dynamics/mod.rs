@@ -2,6 +2,7 @@ pub mod cache;
 pub mod catalog;
 pub mod context;
 pub mod cr3bp;
+pub mod hamiltonian;
 pub mod n_body;
 pub mod perturbations;
 pub mod providers;
@@ -16,8 +17,11 @@ use std::collections::HashMap;
 use crate::errors::LeibnizResult;
 pub use catalog::{ModelDescriptor, ModelFactory, ModelId, ModelInputKind, ModelSpec};
 pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLayout};
+pub use hamiltonian::HamiltonianModel;
 use perturbations::AccelTermSample;
-pub use request::{DynamicsRequest, build_n_body_model_spec, parse_model_spec};
+pub use request::{
+    DynamicsRequest, build_hamiltonian_model_spec, build_n_body_model_spec, parse_model_spec,
+};
 pub use service::{DynamicsService, PreparedDynamics};
 pub use variational::{
     StmPropagationOptions, StmPropagationResult, VariationalDynamics, propagate_stm,
