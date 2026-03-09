@@ -41,6 +41,7 @@ fn combinations(n: usize, k: usize) -> i64 {
 /// - `psi[n_vars_count][degree]` = number of monomials C(d + n - 1, n - 1).
 /// - `clmo[degree]` = packed multi-indices for all monomials of that degree.
 /// - `encode[degree]` = inverse map from packed value to position in `clmo[degree]`.
+#[derive(Debug)]
 pub struct IndexTables {
     /// `psi[i][d]` = C(d + i - 1, i - 1), number of degree-d monomials in i vars.
     pub psi: Vec<Vec<i64>>,
