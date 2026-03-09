@@ -11,9 +11,16 @@ from .catalog import BODY_CATALOG, BodyEntry
 KERNELS_DIR = Path(__file__).resolve().parents[3] / "data" / "kernels"
 
 KERNEL_FILES = [
-    "de440s.bsp",
     "naif0012.tls",
     "pck00011.tpc",
+    "gm_de440.tpc",
+    "de440s.bsp",
+    "mar099.bsp",
+    "jup365.bsp",
+    "sat441.bsp",
+    "ura117.bsp",
+    "nep095.bsp",
+    "codes_300ast_20100725.bsp",
 ]
 
 _kernels_loaded = False
@@ -29,7 +36,7 @@ def load_kernels() -> None:
     if missing:
         raise FileNotFoundError(
             f"Missing SPICE kernels in {KERNELS_DIR}: {missing}. "
-            "Run `python scripts/download_kernels.py` first."
+            "Run `python _scripts/download_kernels.py` first."
         )
 
     for f in KERNEL_FILES:

@@ -25,7 +25,9 @@ class BodyEntry:
 
 
 BODY_CATALOG: dict[str, BodyEntry] = {
+    # --- Sun ---
     "sun": BodyEntry(spice_id=10, mu=132712440041.94, radius_km=695700.0, color="#FDB813"),
+    # --- Inner planets ---
     "mercury": BodyEntry(spice_id=1, mu=22031.868551, radius_km=2439.7, color="#8C7E6C"),
     "venus": BodyEntry(spice_id=2, mu=324858.592, radius_km=6051.8, color="#E8CDA0"),
     "earth": BodyEntry(
@@ -67,6 +69,57 @@ BODY_CATALOG: dict[str, BodyEntry] = {
         atmo_h0=0.0,
         atmo_scale_h=11.1,
     ),
+    # --- Mars moons ---
+    "phobos": BodyEntry(spice_id=401, mu=7.087546066894452e-4, radius_km=11.2, color="#B87333"),
+    "deimos": BodyEntry(spice_id=402, mu=9.615569648120313e-5, radius_km=6.3, color="#8B7355"),
+    # --- Jupiter ---
+    "jupiter": BodyEntry(spice_id=599, mu=126686531.9003704, radius_km=69911, color="#C88B3A"),
+    "io": BodyEntry(spice_id=501, mu=5959.915466180539, radius_km=1821.5, color="#F4D03F"),
+    "europa": BodyEntry(spice_id=502, mu=3202.712099607295, radius_km=1560.8, color="#F5F5DC"),
+    "ganymede": BodyEntry(spice_id=503, mu=9887.832752719638, radius_km=2631.2, color="#C0C0C0"),
+    "callisto": BodyEntry(spice_id=504, mu=7179.283402579837, radius_km=2410.3, color="#4A4A4A"),
+    "amalthea": BodyEntry(spice_id=505, mu=0.1645634534798259, radius_km=87.3, color="#CD853F"),
+    "himalia": BodyEntry(spice_id=506, mu=0.1515524299611265, radius_km=85, color="#8B7355"),
+    "thebe": BodyEntry(spice_id=514, mu=0.030148, radius_km=49.7, color="#A0522D"),
+    "adrastea": BodyEntry(spice_id=515, mu=0.000139, radius_km=8.3, color="#8B4513"),
+    "metis": BodyEntry(spice_id=516, mu=0.002501, radius_km=22.3, color="#D2691E"),
+    # --- Saturn ---
+    "saturn": BodyEntry(spice_id=699, mu=37931206.23436167, radius_km=58232, color="#F4D03F"),
+    "mimas": BodyEntry(spice_id=601, mu=2.503488768152587, radius_km=198.2, color="#D3D3D3"),
+    "enceladus": BodyEntry(spice_id=602, mu=7.210366688598896, radius_km=252.1, color="#FFFAF0"),
+    "tethys": BodyEntry(spice_id=603, mu=41.21352885489587, radius_km=531.0, color="#F5F5F5"),
+    "dione": BodyEntry(spice_id=604, mu=73.11607172482067, radius_km=561.4, color="#E8E8E8"),
+    "rhea": BodyEntry(spice_id=605, mu=153.9417519146563, radius_km=763.5, color="#C0C0C0"),
+    "titan": BodyEntry(spice_id=606, mu=8978.137095521046, radius_km=2574.8, color="#FFA500"),
+    "hyperion": BodyEntry(spice_id=607, mu=0.3704913747932265, radius_km=138.6, color="#8B7355"),
+    "iapetus": BodyEntry(spice_id=608, mu=120.5151060137642, radius_km=734.5, color="#2F4F4F"),
+    "phoebe": BodyEntry(spice_id=609, mu=0.5547860052791678, radius_km=106.6, color="#4A4A4A"),
+    "janus": BodyEntry(spice_id=610, mu=0.1265765099012197, radius_km=90.3, color="#A9A9A9"),
+    "epimetheus": BodyEntry(spice_id=611, mu=0.03512333288208074, radius_km=58.1, color="#808080"),
+    "helene": BodyEntry(spice_id=612, mu=0.0004757419551776972, radius_km=18.5, color="#D3D3D3"),
+    "atlas": BodyEntry(spice_id=615, mu=0.0003718871247516475, radius_km=15.9, color="#DEB887"),
+    "prometheus": BodyEntry(spice_id=616, mu=0.01075208001007610, radius_km=43.1, color="#CD853F"),
+    "pandora": BodyEntry(spice_id=617, mu=0.009290325122028795, radius_km=40.7, color="#D2691E"),
+    # --- Uranus ---
+    "uranus": BodyEntry(spice_id=799, mu=5793951.256527211, radius_km=25362, color="#4FD0E6"),
+    "ariel": BodyEntry(spice_id=701, mu=83.46344431770477, radius_km=578.9, color="#B0E0E6"),
+    "umbriel": BodyEntry(spice_id=702, mu=85.09338094489388, radius_km=584.7, color="#4A4A4A"),
+    "titania": BodyEntry(spice_id=703, mu=226.9437003741248, radius_km=788.9, color="#C0C0C0"),
+    "oberon": BodyEntry(spice_id=704, mu=205.3234302535623, radius_km=761.4, color="#808080"),
+    "miranda": BodyEntry(spice_id=705, mu=4.319516899232100, radius_km=235.8, color="#D3D3D3"),
+    "puck": BodyEntry(spice_id=715, mu=0.001, radius_km=77, color="#A9A9A9"),
+    # --- Neptune ---
+    "neptune": BodyEntry(spice_id=899, mu=6835103.145462294, radius_km=24622, color="#4169E1"),
+    "triton": BodyEntry(spice_id=801, mu=1428.495462910464, radius_km=1352.6, color="#E0FFFF"),
+    "nereid": BodyEntry(spice_id=802, mu=0.001, radius_km=170, color="#B0C4DE"),
+    "naiad": BodyEntry(spice_id=803, mu=0.008530281246540886, radius_km=29, color="#778899"),
+    "thalassa": BodyEntry(spice_id=804, mu=0.02358873197992170, radius_km=40, color="#708090"),
+    "despina": BodyEntry(spice_id=805, mu=0.1167318403814998, radius_km=74, color="#C0C0C0"),
+    "galatea": BodyEntry(spice_id=806, mu=0.1898985039060690, radius_km=79, color="#A9A9A9"),
+    "larissa": BodyEntry(spice_id=807, mu=0.2548437405693583, radius_km=96, color="#808080"),
+    "proteus": BodyEntry(spice_id=808, mu=2.583422379120727, radius_km=209, color="#696969"),
+    # --- Pluto ---
+    "pluto": BodyEntry(spice_id=999, mu=869.6138177608748, radius_km=1188.3, color="#DEB887"),
 }
 
 
@@ -76,6 +129,15 @@ _CR3BP_SYSTEMS: dict[str, tuple[str, str]] = {
     "sun_mars": ("sun", "mars"),
     "sun_venus": ("sun", "venus"),
     "sun_mercury": ("sun", "mercury"),
+    "sun_jupiter": ("sun", "jupiter"),
+    "sun_saturn": ("sun", "saturn"),
+    "jupiter_io": ("jupiter", "io"),
+    "jupiter_europa": ("jupiter", "europa"),
+    "jupiter_ganymede": ("jupiter", "ganymede"),
+    "jupiter_callisto": ("jupiter", "callisto"),
+    "saturn_titan": ("saturn", "titan"),
+    "saturn_enceladus": ("saturn", "enceladus"),
+    "sun_pluto": ("sun", "pluto"),
 }
 
 _CR3BP_DISTANCE_SCALE_KM: dict[str, float] = {
@@ -84,6 +146,15 @@ _CR3BP_DISTANCE_SCALE_KM: dict[str, float] = {
     "sun_mars": 227939200.0,
     "sun_venus": 108208000.0,
     "sun_mercury": 57909050.0,
+    "sun_jupiter": 778479000.0,
+    "sun_saturn": 1432090000.0,
+    "jupiter_io": 421700.0,
+    "jupiter_europa": 671100.0,
+    "jupiter_ganymede": 1070400.0,
+    "jupiter_callisto": 1882700.0,
+    "saturn_titan": 1221870.0,
+    "saturn_enceladus": 237948.0,
+    "sun_pluto": 5906380000.0,
 }
 
 

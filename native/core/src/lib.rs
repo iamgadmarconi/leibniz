@@ -1,4 +1,5 @@
 pub mod atmosphere;
+pub mod center_manifold;
 pub mod continuation;
 pub mod coordinates;
 pub mod correctors;
@@ -17,3 +18,4 @@ pub mod polynomial;
 pub mod propagation;
 pub mod rootfinding;
 pub mod spice;
+pub mod transfers;

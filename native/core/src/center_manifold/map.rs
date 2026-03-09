@@ -7,78 +7,7 @@ use crate::polynomial::ops::{self, Poly};
 use crate::polynomial::{IndexTables, PolynomialSystem};
 use crate::rootfinding::{brent, expand_bracket};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SectionCoord {
-    Q2,
-    P2,
-    Q3,
-    P3,
-}
-
-impl SectionCoord {
-    fn section_index(self) -> usize {
-        match self {
-            Self::Q2 => 1,
-            Self::P2 => 4,
-            Self::Q3 => 2,
-            Self::P3 => 5,
-        }
-    }
-
-    fn orientation_index(self) -> usize {
-        match self {
-            Self::Q2 => 4, // p2
-            Self::P2 => 1, // dq2/dt
-            Self::Q3 => 5, // p3
-            Self::P3 => 2, // dq3/dt
-        }
-    }
-
-    fn plane_coords(self) -> (usize, usize) {
-        match self {
-            Self::Q3 | Self::P3 => (0, 1), // (q2, p2)
-            Self::Q2 | Self::P2 => (2, 3), // (q3, p3)
-        }
-    }
-
-    fn missing_reduced_index(self) -> usize {
-        match self {
-            Self::Q3 => 3, // solve p3
-            Self::P3 => 2, // solve q3
-            Self::Q2 => 1, // solve p2
-            Self::P2 => 0, // solve q2
-        }
-    }
-
-    fn full_index_from_reduced(reduced_index: usize) -> usize {
-        match reduced_index {
-            0 => 1, // q2
-            1 => 4, // p2
-            2 => 2, // q3
-            3 => 5, // p3
-            _ => unreachable!("reduced CM index must be in 0..4"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CenterStepMethod {
-    Rk4,
-    Rk6,
-    Rk8,
-    Symplectic { order: usize, c_omega: f64 },
-}
-
-impl CenterStepMethod {
-    fn fixed_order(self) -> Option<u8> {
-        match self {
-            Self::Rk4 => Some(4),
-            Self::Rk6 => Some(6),
-            Self::Rk8 => Some(8),
-            Self::Symplectic { .. } => None,
-        }
-    }
-}
+use super::types::{CenterSectionCoord, CenterStepMethod};
 
 #[inline]
 pub fn hamiltonian_rhs(state: &[f64; 6], sys: &PolynomialSystem) -> [f64; 6] {
@@ -89,8 +18,8 @@ pub fn hamiltonian_rhs(state: &[f64; 6], sys: &PolynomialSystem) -> [f64; 6] {
 }
 
 #[inline]
-pub fn detect_cm_crossing(
-    section_coord: SectionCoord,
+pub fn detect_crossing(
+    section_coord: CenterSectionCoord,
     state_old: &[f64; 6],
     state_new: &[f64; 6],
     rhs_new: &[f64; 6],
@@ -163,7 +92,7 @@ pub fn poincare_step(
     sys: &PolynomialSystem,
     method: CenterStepMethod,
     max_steps: usize,
-    section_coord: SectionCoord,
+    section_coord: CenterSectionCoord,
 ) -> LeibnizResult<Option<([f64; 4], f64)>> {
     let mut state_old = reduced_to_full_state(seed);
     let mut rhs_old = hamiltonian_rhs(&state_old, sys);
@@ -192,7 +121,7 @@ pub fn poincare_step(
         };
 
         let rhs_new = hamiltonian_rhs(&state_new, sys);
-        if let Some(alpha) = detect_cm_crossing(section_coord, &state_old, &state_new, &rhs_new) {
+        if let Some(alpha) = detect_crossing(section_coord, &state_old, &state_new, &rhs_new) {
             let q2 = hermite_scalar(
                 alpha,
                 state_old[1],
@@ -242,7 +171,7 @@ pub fn poincare_map(
     sys: &PolynomialSystem,
     method: CenterStepMethod,
     max_steps: usize,
-    section_coord: SectionCoord,
+    section_coord: CenterSectionCoord,
 ) -> LeibnizResult<Vec<Option<([f64; 4], f64)>>> {
     seeds
         .iter()
@@ -322,7 +251,7 @@ pub fn solve_energy_constraint(
 }
 
 pub fn find_turning_point(
-    coord: SectionCoord,
+    coord: CenterSectionCoord,
     h0: f64,
     poly_h: &Poly,
     tables: &IndexTables,
@@ -333,18 +262,18 @@ pub fn find_turning_point(
     xtol: f64,
 ) -> Option<f64> {
     let reduced_idx = match coord {
-        SectionCoord::Q2 => 0,
-        SectionCoord::P2 => 1,
-        SectionCoord::Q3 => 2,
-        SectionCoord::P3 => 3,
+        CenterSectionCoord::Q2 => 0,
+        CenterSectionCoord::P2 => 1,
+        CenterSectionCoord::Q3 => 2,
+        CenterSectionCoord::P3 => 3,
     };
-    let full_index = SectionCoord::full_index_from_reduced(reduced_idx);
+    let full_index = CenterSectionCoord::full_index_from_reduced(reduced_idx);
     let mut fixed = [None; 6];
     fixed[0] = Some(0.0);
     fixed[3] = Some(0.0);
     for reduced in 0..4 {
         if reduced != reduced_idx {
-            fixed[SectionCoord::full_index_from_reduced(reduced)] = Some(0.0);
+            fixed[CenterSectionCoord::full_index_from_reduced(reduced)] = Some(0.0);
         }
     }
 
@@ -364,7 +293,7 @@ pub fn find_turning_point(
 
 pub fn lift_plane_to_center_manifold(
     plane: [f64; 2],
-    section_coord: SectionCoord,
+    section_coord: CenterSectionCoord,
     h0: f64,
     poly_h: &Poly,
     tables: &IndexTables,
@@ -380,13 +309,12 @@ pub fn lift_plane_to_center_manifold(
     let mut reduced = [0.0; 4];
     reduced[i0] = plane[0];
     reduced[i1] = plane[1];
-    // section coordinate is fixed to zero by construction
 
     let mut fixed = [None; 6];
     fixed[0] = Some(0.0);
     fixed[3] = Some(0.0);
     for reduced_idx in 0..4 {
-        let full_idx = SectionCoord::full_index_from_reduced(reduced_idx);
+        let full_idx = CenterSectionCoord::full_index_from_reduced(reduced_idx);
         if reduced_idx == missing_reduced {
             fixed[full_idx] = None;
         } else {
@@ -395,7 +323,7 @@ pub fn lift_plane_to_center_manifold(
     }
 
     let missing_value = solve_energy_constraint(
-        SectionCoord::full_index_from_reduced(missing_reduced),
+        CenterSectionCoord::full_index_from_reduced(missing_reduced),
         &fixed,
         h0,
         poly_h,
@@ -410,7 +338,10 @@ pub fn lift_plane_to_center_manifold(
     Some(reduced)
 }
 
-pub fn plane_points_from_states(states: &[[f64; 4]], section_coord: SectionCoord) -> Vec<[f64; 2]> {
+pub fn plane_points_from_states(
+    states: &[[f64; 4]],
+    section_coord: CenterSectionCoord,
+) -> Vec<[f64; 2]> {
     let (i0, i1) = section_coord.plane_coords();
     states.iter().map(|state| [state[i0], state[i1]]).collect()
 }
@@ -443,7 +374,7 @@ mod tests {
         let old = [0.0, 0.1, 0.0, 0.0, -1.0, 0.0];
         let new = [0.0, -0.1, 0.0, 0.0, 1.0, 0.0];
         let rhs = [0.0, -2.0, 0.0, 0.0, 0.0, 0.0];
-        assert!(detect_cm_crossing(SectionCoord::P2, &old, &new, &rhs).is_none());
+        assert!(detect_crossing(CenterSectionCoord::P2, &old, &new, &rhs).is_none());
     }
 
     #[test]
@@ -451,7 +382,7 @@ mod tests {
         let tables = IndexTables::new(4);
         let h = harmonic_hamiltonian(4, &tables);
         let mut fixed = [Some(0.0); 6];
-        fixed[1] = None; // solve q2
+        fixed[1] = None;
         let root =
             solve_energy_constraint(1, &fixed, 0.5, &h, &tables, 1.0e-3, 2.0, 40, false, 1.0e-12)
                 .unwrap();
