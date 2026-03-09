@@ -3,7 +3,8 @@ use std::sync::Arc;
 use crate::dynamics::perturbations::PerturbationConfig;
 use crate::dynamics::providers::ProviderBundleSpec;
 use crate::dynamics::{
-    DynamicsRequest, DynamicsService, ModelSpec, PropagationDynamics, build_n_body_model_spec,
+    DynamicsRequest, DynamicsService, ModelSpec, PropagationDynamics, build_hamiltonian_model_spec,
+    build_n_body_model_spec,
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
@@ -248,6 +249,58 @@ impl PropagationRequest {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hamiltonian_inputs_unvalidated(
+        jac_h: Vec<Vec<Vec<f64>>>,
+        clmo: Vec<Vec<u32>>,
+        y0: Vec<f64>,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+        perturbations: Vec<PerturbationConfig>,
+        providers: ProviderBundleSpec,
+        event: NativeEventConfig,
+        diagnostics: DiagnosticsOptions,
+    ) -> LeibnizResult<Self> {
+        let model = build_hamiltonian_model_spec(jac_h, clmo)?;
+        Self::from_model_spec_unvalidated(
+            model,
+            y0,
+            t_eval,
+            integrator,
+            perturbations,
+            providers,
+            event,
+            diagnostics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hamiltonian_inputs(
+        jac_h: Vec<Vec<Vec<f64>>>,
+        clmo: Vec<Vec<u32>>,
+        y0: Vec<f64>,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+        perturbations: Vec<PerturbationConfig>,
+        providers: ProviderBundleSpec,
+        event: NativeEventConfig,
+        diagnostics: DiagnosticsOptions,
+    ) -> LeibnizResult<Self> {
+        let request = Self::from_hamiltonian_inputs_unvalidated(
+            jac_h,
+            clmo,
+            y0,
+            t_eval,
+            integrator,
+            perturbations,
+            providers,
+            event,
+            diagnostics,
+        )?;
+        request.validate()?;
+        Ok(request)
+    }
+
     pub fn validate(&self) -> LeibnizResult<()> {
         let model_dim = self.model.expected_dim();
         if self.y0.is_empty() {
@@ -312,6 +365,8 @@ mod tests {
         ProviderKey, SampledRotationProviderSpec, SampledVectorProviderSpec,
     };
     use crate::integrators::{IntegratorConfig, IntegratorMethod};
+    use crate::polynomial::algebra::C64;
+    use crate::polynomial::{IndexTables, ops};
 
     fn base_request() -> PropagationRequest {
         PropagationRequest {
@@ -333,6 +388,22 @@ mod tests {
             event_options: EventOptions::default(),
             diagnostics: DiagnosticsOptions::default(),
         }
+    }
+
+    fn harmonic_oscillator_payload() -> (Vec<Vec<Vec<f64>>>, Vec<Vec<u32>>) {
+        let tables = IndexTables::new(2);
+        let q0 = ops::poly_variable(0, 2, &tables);
+        let p0 = ops::poly_variable(3, 2, &tables);
+        let q0_sq = ops::power(&q0, 2, 2, &tables);
+        let p0_sq = ops::power(&p0, 2, 2, &tables);
+
+        let mut h = ops::zero_list(2, &tables);
+        ops::add_inplace(&mut h, &q0_sq, C64::new(0.5, 0.0), Some(2));
+        ops::add_inplace(&mut h, &p0_sq, C64::new(0.5, 0.0), Some(2));
+
+        let system = crate::polynomial::PolynomialSystem::from_poly(&h, &tables, 1e-12)
+            .expect("harmonic oscillator polynomial should convert");
+        (system.jac_h, system.clmo)
     }
 
     #[test]
@@ -442,6 +513,61 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("model dimension"));
+    }
+
+    #[test]
+    fn hamiltonian_typed_request_validates() {
+        let (jac_h, clmo) = harmonic_oscillator_payload();
+        let request = PropagationRequest::from_hamiltonian_inputs_unvalidated(
+            jac_h,
+            clmo,
+            vec![1.0; 6],
+            vec![0.0, 0.1],
+            IntegratorConfig {
+                method: IntegratorMethod::Rk45,
+                order: 4,
+                rtol: 1e-9,
+                atol: 1e-9,
+                max_step: 1.0,
+                min_step: 1e-12,
+                max_steps: 100,
+            },
+            Vec::new(),
+            ProviderBundleSpec::default(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("hamiltonian request should build");
+        request
+            .validate()
+            .expect("hamiltonian request should validate");
+    }
+
+    #[test]
+    fn hamiltonian_typed_request_rejects_malformed_payload() {
+        let err = match PropagationRequest::from_hamiltonian_inputs_unvalidated(
+            vec![vec![vec![0.0]]; 5],
+            vec![vec![0_u32]],
+            vec![1.0; 6],
+            vec![0.0, 0.1],
+            IntegratorConfig {
+                method: IntegratorMethod::Rk45,
+                order: 4,
+                rtol: 1e-9,
+                atol: 1e-9,
+                max_step: 1.0,
+                min_step: 1e-12,
+                max_steps: 100,
+            },
+            Vec::new(),
+            ProviderBundleSpec::default(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        ) {
+            Ok(_) => panic!("malformed Hamiltonian payload should fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("must contain 6 variables"));
     }
 
     #[test]
