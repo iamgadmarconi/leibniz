@@ -113,6 +113,7 @@ def _safe_compute_ground_track_terminator(
     reference_body: str,
     frame_type: str,
     n_times: int,
+    frame_params: dict | None = None,
 ):
     try:
         return compute_ground_track_terminator(
@@ -120,6 +121,7 @@ def _safe_compute_ground_track_terminator(
             reference_body,
             frame_type,
             n_times,
+            frame_params=frame_params,
         )
     except ValueError as exc:
         if "does not support ground-track computation" in str(exc):
@@ -352,6 +354,7 @@ def reframe(req: ReframeRequest):
             req.reference_body,
             req.frame_type,
             len(_last_result["trajectory_times"]) if _last_result["trajectory_times"] else 0,
+            frame_params=req.frame_params,
         )
 
     return {

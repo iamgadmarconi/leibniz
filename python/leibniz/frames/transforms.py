@@ -361,6 +361,7 @@ def compute_ground_track_terminator(
     reference_body: str,
     frame_type: str,
     n_times: int,
+    frame_params: dict[str, Any] | None = None,
     n_curve_points: int = 181,
 ) -> dict[str, list[list[float]]] | None:
     if not body_ephemeris or n_times <= 0:
@@ -386,6 +387,7 @@ def compute_ground_track_terminator(
             reference_body=ref_body,
             frame_type=normalized_frame,
             n_times=int(n_times),
+            frame_params=dict(frame_params or {}),
             n_curve_points=int(n_curve_points),
         )
     except Exception as exc:  # pragma: no cover - native exception passthrough

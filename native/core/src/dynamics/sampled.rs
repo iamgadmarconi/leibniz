@@ -139,7 +139,7 @@ impl SampledSeries {
         validate_non_empty_sample_times(&self.times, &format!("{label} times"), max_points)?;
         let expected_len = self.sample_count().saturating_mul(self.stride);
         let end = self.offset.saturating_add(expected_len);
-        if (self.offset == 0 && self.values.len() != expected_len) || end > self.values.len() {
+        if end > self.values.len() {
             return Err(LeibnizError::ValueError(format!(
                 "{label} values length ({}) with offset {} must cover sample_count * stride ({})",
                 self.values.len(),

@@ -137,6 +137,7 @@ def _simulate_nbody(
     nbody_pert_list = pert_kwargs.get("perturbations", None)
     rot_mats = pert_kwargs.get("rot_matrices_flat", None)
     rot_times = pert_kwargs.get("rot_sample_times", None)
+    sun_index = body_names.index("sun") if "sun" in body_names else None
     cb_index = body_names.index(cb) if cb in body_names else None
 
     raw_result = integrate_nbody(
@@ -153,6 +154,7 @@ def _simulate_nbody(
         min_step=_field(cfg, "min_step"),
         max_steps=_field(cfg, "max_steps"),
         perturbations=nbody_pert_list,
+        sun_body_index=sun_index,
         central_body_index=cb_index,
         rot_matrices_flat=rot_mats,
         rot_sample_times=rot_times,
