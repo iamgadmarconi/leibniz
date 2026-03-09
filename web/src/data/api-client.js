@@ -88,6 +88,10 @@ export function fetchEphemeris(body) {
   return postJson("/ephemeris", body);
 }
 
+export function fetchLambertTransfer(body) {
+  return postJson("/transfers/lambert", body);
+}
+
 export function fetchReframe(frameType, referenceBody, frameParams = {}) {
   return postJson("/reframe", {
     frame_type: frameType,

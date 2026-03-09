@@ -344,6 +344,67 @@ export async function renderAppShell(root = document) {
                 </div>
               </div>
             </section>
+            <section id="workflowInterplanetarySection" class="workflow-section" hidden>
+              <div class="workflow-section-header">
+                <span class="workflow-section-title">Interplanetary Transfers</span>
+                <button type="button" class="workflow-section-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+              </div>
+              <div class="workflow-artifact-list">
+                <div class="workflow-artifact-row">
+                  <div class="workflow-artifact-meta workflow-artifact-row-header">
+                    <div class="workflow-artifact-name">Lambert Transfer</div>
+                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                  </div>
+                  <div class="workflow-param-grid">
+                    <div>
+                      <label>Departure body</label>
+                      <select id="workflowTransferDepartureBody"></select>
+                    </div>
+                    <div>
+                      <label>Arrival body</label>
+                      <select id="workflowTransferArrivalBody"></select>
+                    </div>
+                    <div>
+                      <label>Departure epoch (UTC)</label>
+                      <input id="workflowTransferDepartureEpoch" type="text" placeholder="2026-01-01T00:00:00" />
+                    </div>
+                    <div>
+                      <label>Arrival epoch (UTC)</label>
+                      <input id="workflowTransferArrivalEpoch" type="text" placeholder="2026-08-01T00:00:00" />
+                    </div>
+                    <div>
+                      <label>Path</label>
+                      <select id="workflowTransferPath">
+                        <option value="short" selected>Short way</option>
+                        <option value="long">Long way</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Branch</label>
+                      <select id="workflowTransferBranch">
+                        <option value="right" selected>Right branch</option>
+                        <option value="left">Left branch</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Revolutions</label>
+                      <input id="workflowTransferRevolutions" type="number" min="0" step="1" value="0" />
+                    </div>
+                    <div>
+                      <label>Samples</label>
+                      <input id="workflowTransferSamples" type="number" min="50" step="1" value="400" />
+                    </div>
+                  </div>
+                  <div class="workflow-artifact-actions">
+                    <button id="workflowTransferComputeBtn" type="button" class="subtle-btn">Solve Lambert</button>
+                    <button id="workflowTransferSeedBtn" type="button" class="subtle-btn">Seed Simulation</button>
+                    <button id="workflowTransferRunBtn" type="button" class="subtle-btn">Seed + Run</button>
+                  </div>
+                  <div id="workflowTransferStatus" class="mini-status"></div>
+                  <div id="workflowTransferSummary" class="workflow-shared-note"></div>
+                </div>
+              </div>
+            </section>
             <div id="workflowEmptyState" class="workflow-empty">
               No workflow actions available for the current model.
             </div>

@@ -160,8 +160,14 @@ export function createSimulationFormController(config) {
   }
 
   ctx.populateModelSelect = () => populateModelSelect(ctx);
-  ctx.populateCentralBodySelect = () => populateCentralBodySelect(ctx);
-  ctx.populateCentralBodyFallback = () => populateCentralBodyFallback(ctx);
+  ctx.populateCentralBodySelect = () => {
+    populateCentralBodySelect(ctx);
+    ctx.syncFrameBodyOptions();
+  };
+  ctx.populateCentralBodyFallback = () => {
+    populateCentralBodyFallback(ctx);
+    ctx.syncFrameBodyOptions();
+  };
   ctx.toggleStateType = () => toggleStateType(ctx);
   ctx.applyPreset = (key) => {
     applyPreset(ctx, key);
@@ -191,7 +197,10 @@ export function createSimulationFormController(config) {
   ctx.ensureBodyChipSelected = (bodyId) => ensureBodyChipSelected(ctx, bodyId);
   ctx.syncCr3bpIcControls = () => syncCr3bpIcControls(ctx);
   ctx.setCr3bpIcStatus = (text, isError = false) => setCr3bpIcStatus(ctx, text, isError);
-  ctx.populateCentralBodyAsSystems = () => populateCentralBodyAsSystems(ctx);
+  ctx.populateCentralBodyAsSystems = () => {
+    populateCentralBodyAsSystems(ctx);
+    ctx.syncFrameBodyOptions();
+  };
   ctx.syncCr3bpFocusTargets = () => syncCr3bpFocusTargets(ctx);
   ctx.getCr3bpSystemSpec = (systemId) => getCr3bpSystemSpecForCurrent(ctx, systemId);
   ctx.computeCr3bpMu = (systemId) => computeCr3bpMuForCurrent(ctx, systemId);

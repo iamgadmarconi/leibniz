@@ -29,13 +29,16 @@ export function createWorkflowController({ elements }) {
       }
     },
     ensureBuiltinCr3bpModel() {
+      ctx.ensureBuiltinModel("cr3bp");
+    },
+    ensureBuiltinModel(modelId) {
       if (!elements?.dynType || !elements?.modelSelect) return;
       if (elements.dynType.value !== "builtin") {
         elements.dynType.value = "builtin";
         elements.dynType.dispatchEvent(new Event("change"));
       }
-      if (elements.modelSelect.value !== "cr3bp") {
-        elements.modelSelect.value = "cr3bp";
+      if (elements.modelSelect.value !== modelId) {
+        elements.modelSelect.value = modelId;
         elements.modelSelect.dispatchEvent(new Event("change"));
       }
     },

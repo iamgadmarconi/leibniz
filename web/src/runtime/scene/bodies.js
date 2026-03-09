@@ -29,7 +29,20 @@ export const BODY_DEFAULTS = {
   sun: { texture: "textures/sun.jpg", baseColor: [253, 184, 19], accent: [255, 120, 0], emissive: true, style: "star", obliquity: 7.25, rotationPeriod: 25.05 },
   mercury: { texture: "textures/mercury.jpg", baseColor: [140, 126, 108], accent: [90, 80, 70], emissive: false, style: "cratered", obliquity: 0.034, rotationPeriod: 58.646 },
   venus: { texture: "textures/venus_surface.jpg", atmosphereTexture: "textures/venus_atmosphere.jpg", atmosphereOpacity: 0.55, baseColor: [232, 205, 160], accent: [200, 170, 120], emissive: false, style: "banded", obliquity: 177.36, rotationPeriod: 243.023 },
-  earth: { texture: "textures/earth_daymap.jpg", atmosphereTexture: "textures/earth_clouds.jpg", atmosphereOpacity: 0.35, baseColor: [43, 101, 236], accent: [34, 139, 34], emissive: false, style: "earthlike", obliquity: 23.44, rotationPeriod: 0.99727 },
+  earth: {
+    texture: "textures/earth_daymap.jpg",
+    bumpTexture: "textures/earth_bump.jpg",
+    specularTexture: "textures/earth_spec.jpg",
+    atmosphereTexture: ["textures/earth_clouds.jp2", "textures/earth_clouds.jpg"],
+    atmosphereMode: "clouds",
+    atmosphereOpacity: 0.55,
+    baseColor: [43, 101, 236],
+    accent: [34, 139, 34],
+    emissive: false,
+    style: "earthlike",
+    obliquity: 23.44,
+    rotationPeriod: 0.99727,
+  },
   moon: { texture: "textures/moon.jpg", baseColor: [180, 180, 180], accent: [120, 120, 120], emissive: false, style: "cratered", obliquity: 6.68, rotationPeriod: 27.322 },
   mars: { texture: "textures/mars.jpg", baseColor: [193, 68, 14], accent: [160, 50, 10], emissive: false, style: "banded", obliquity: 25.19, rotationPeriod: 1.02596 },
   phobos: { texture: "textures/phobos.jpg", baseColor: [184, 115, 51], accent: [139, 90, 43], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.31891 },
@@ -276,6 +289,7 @@ function clamp(v) {
 
 const textureLoader = new THREE.TextureLoader();
 const realTextureCache = {};
+const surfaceDetailTextureCache = {};
 const atmosphereTextureCache = {};
 const ringTextureCache = {};
 const ringProfileTextureCache = {};
@@ -336,6 +350,13 @@ function createBodySurfaceMaterial(bodyId, texture) {
   const defaults = BODY_DEFAULTS[bodyId];
   if (defaults?.emissive) {
     return new THREE.MeshBasicMaterial({ map: texture });
+  }
+  if (bodyId === "earth") {
+    return new THREE.MeshPhongMaterial({
+      map: texture,
+      shininess: 18,
+      specular: new THREE.Color(0x5a6672),
+    });
   }
   return new THREE.MeshStandardMaterial({
     map: texture,
@@ -435,71 +456,76 @@ function loadRealTexture(bodyId) {
   const defaults = BODY_DEFAULTS[bodyId];
   if (!defaults?.texture) return null;
 
-  realTextureCache[bodyId] = null;
-  textureLoader.load(
-    defaults.texture,
-    (tex) => {
-      tex.colorSpace = THREE.SRGBColorSpace;
-      realTextureCache[bodyId] = tex;
-    },
-    undefined,
-    () => {
-      realTextureCache[bodyId] = false;
-    },
-  );
+  loadTextureWithFallback(defaults.texture, realTextureCache, bodyId, { colorSpace: THREE.SRGBColorSpace });
   return null;
 }
 
 function loadAtmosphereTexture(bodyId, onLoaded) {
   const defaults = BODY_DEFAULTS[bodyId];
   if (!defaults?.atmosphereTexture) return;
-  if (atmosphereTextureCache[bodyId] instanceof THREE.Texture) {
-    onLoaded?.(atmosphereTextureCache[bodyId]);
-    return;
-  }
-  if (atmosphereTextureCache[bodyId] === null) {
-    requestAnimationFrame(() => loadAtmosphereTexture(bodyId, onLoaded));
-    return;
-  }
-  atmosphereTextureCache[bodyId] = null;
-  textureLoader.load(
-    defaults.atmosphereTexture,
-    (tex) => {
-      tex.colorSpace = THREE.SRGBColorSpace;
-      atmosphereTextureCache[bodyId] = tex;
-      onLoaded?.(tex);
-    },
-    undefined,
-    () => {
-      atmosphereTextureCache[bodyId] = false;
-    },
-  );
+  const colorSpace = defaults.atmosphereMode === "clouds" ? undefined : THREE.SRGBColorSpace;
+  loadTextureWithFallback(defaults.atmosphereTexture, atmosphereTextureCache, bodyId, {
+    colorSpace,
+    onLoaded,
+  });
 }
 
 function loadRingTexture(bodyId, onLoaded) {
   const defaults = BODY_DEFAULTS[bodyId];
   if (!defaults?.ringTexture) return;
-  if (ringTextureCache[bodyId] instanceof THREE.Texture) {
-    onLoaded?.(ringTextureCache[bodyId]);
-    return;
+  loadTextureWithFallback(defaults.ringTexture, ringTextureCache, bodyId, {
+    colorSpace: THREE.SRGBColorSpace,
+    onLoaded,
+  });
+}
+
+function loadSurfaceDetailTexture(bodyId, key, onLoaded) {
+  const defaults = BODY_DEFAULTS[bodyId];
+  const texturePath = defaults?.[key];
+  if (!texturePath) return;
+  loadTextureWithFallback(texturePath, surfaceDetailTextureCache, `${bodyId}:${key}`, { onLoaded });
+}
+
+function loadTextureWithFallback(paths, cache, cacheKey, options = {}) {
+  const { colorSpace, onLoaded } = options;
+  const cached = cache[cacheKey];
+  if (cached instanceof THREE.Texture) {
+    onLoaded?.(cached);
+    return cached;
   }
-  if (ringTextureCache[bodyId] === null) {
-    requestAnimationFrame(() => loadRingTexture(bodyId, onLoaded));
-    return;
+  if (cached === null) {
+    requestAnimationFrame(() => loadTextureWithFallback(paths, cache, cacheKey, options));
+    return null;
   }
-  ringTextureCache[bodyId] = null;
-  textureLoader.load(
-    defaults.ringTexture,
-    (tex) => {
-      tex.colorSpace = THREE.SRGBColorSpace;
-      ringTextureCache[bodyId] = tex;
-      onLoaded?.(tex);
-    },
-    undefined,
-    () => {
-      ringTextureCache[bodyId] = false;
-    },
-  );
+  if (cached === false) {
+    return false;
+  }
+
+  const candidates = Array.isArray(paths) ? paths : [paths];
+  cache[cacheKey] = null;
+
+  const tryLoad = (index) => {
+    if (index >= candidates.length) {
+      cache[cacheKey] = false;
+      return;
+    }
+
+    textureLoader.load(
+      candidates[index],
+      (tex) => {
+        if (colorSpace) {
+          tex.colorSpace = colorSpace;
+        }
+        cache[cacheKey] = tex;
+        onLoaded?.(tex);
+      },
+      undefined,
+      () => tryLoad(index + 1),
+    );
+  };
+
+  tryLoad(0);
+  return null;
 }
 
 const objLoader = new OBJLoader();
@@ -608,11 +634,35 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   };
   requestAnimationFrame(checkTexture);
 
+  if (bodyId === "earth" && surfaceMaterial.isMeshPhongMaterial) {
+    loadSurfaceDetailTexture(bodyId, "bumpTexture", (tex) => {
+      surfaceMaterial.bumpMap = tex;
+      surfaceMaterial.bumpScale = 0.03;
+      surfaceMaterial.needsUpdate = true;
+      if (placeholderMaterial?.isMeshPhongMaterial) {
+        placeholderMaterial.bumpMap = tex;
+        placeholderMaterial.bumpScale = 0.03;
+        placeholderMaterial.needsUpdate = true;
+      }
+    });
+
+    loadSurfaceDetailTexture(bodyId, "specularTexture", (tex) => {
+      surfaceMaterial.specularMap = tex;
+      surfaceMaterial.needsUpdate = true;
+      if (placeholderMaterial?.isMeshPhongMaterial) {
+        placeholderMaterial.specularMap = tex;
+        placeholderMaterial.needsUpdate = true;
+      }
+    });
+  }
+
   if (defaults?.atmosphereTexture) {
     const atmosphereRadius = sceneRadius * 1.02;
     const atmGeom = new THREE.SphereGeometry(atmosphereRadius, 48, 48);
     const atmosphereOpacity = defaults.atmosphereOpacity ?? 0.35;
+    const isCloudLayer = defaults.atmosphereMode === "clouds";
     const atmMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
       transparent: true,
       opacity: atmosphereOpacity,
       depthWrite: false,
@@ -623,7 +673,11 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     const atmMesh = new THREE.Mesh(atmGeom, atmMat);
     mesh.add(atmMesh);
     loadAtmosphereTexture(bodyId, (tex) => {
-      atmMat.map = tex;
+      if (isCloudLayer) {
+        atmMat.alphaMap = tex;
+      } else {
+        atmMat.map = tex;
+      }
       atmMat.needsUpdate = true;
     });
   }

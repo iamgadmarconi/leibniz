@@ -6,6 +6,7 @@ import { createArtifactLibraryController } from "./artifact-library-controller.j
 import { createOrbitActions } from "./workflows/orbit-actions.js";
 import { createManifoldActions } from "./workflows/manifold-actions.js";
 import { createAnalysisActions } from "./workflows/analysis-actions.js";
+import { createTransferActions } from "./workflows/transfer-actions.js";
 import { createOverlayManager } from "./overlay-manager.js";
 import { bindArtifactButtons } from "./workflows/artifact-bindings.js";
 import {
@@ -27,19 +28,24 @@ import {
   clearCr3bpManifoldOverlay,
   clearCr3bpOrbitOverlay,
   clearCr3bpOrbitFamilyOverlay,
+  clearTransferArcOverlay,
+  clearTransferArcs,
   setLibrationPoints,
   setCr3bpManifold,
   setCr3bpOrbit,
   setCr3bpOrbitFamily,
+  setTransferArc,
   focusOnBody,
   handleSimulationResult,
   initScene,
   loadInitialView,
+  previewBodyEphemeris,
   setSceneBodyCatalog,
   setReferenceFrame,
 } from "../runtime/main.js";
 import {
   fetchBodies,
+  fetchLambertTransfer,
   fetchReframe,
   fetchCr3bpInitialCondition,
   fetchCr3bpLibrationPoints,
@@ -176,6 +182,9 @@ export async function initApp() {
       setCr3bpOrbitFamily, setCr3bpOrbit, setCr3bpManifold,
       clearCr3bpOrbitFamilyOverlay, clearCr3bpOrbitOverlay, clearCr3bpManifoldOverlay,
       setLibrationPoints,
+      setTransferArc,
+      clearTransferArcOverlay,
+      previewBodyEphemeris,
     },
   });
 
@@ -361,10 +370,39 @@ export async function initApp() {
     fetchCr3bpHeteroclinicConnections,
   });
 
+  const transferActions = createTransferActions({
+    workflowTransferDepartureBodyEl: els.workflowTransferDepartureBodyEl,
+    workflowTransferArrivalBodyEl: els.workflowTransferArrivalBodyEl,
+    workflowTransferDepartureEpochEl: els.workflowTransferDepartureEpochEl,
+    workflowTransferArrivalEpochEl: els.workflowTransferArrivalEpochEl,
+    workflowTransferPathEl: els.workflowTransferPathEl,
+    workflowTransferBranchEl: els.workflowTransferBranchEl,
+    workflowTransferRevolutionsEl: els.workflowTransferRevolutionsEl,
+    workflowTransferSamplesEl: els.workflowTransferSamplesEl,
+    workflowTransferStatusEl: els.workflowTransferStatusEl,
+    workflowTransferSummaryEl: els.workflowTransferSummaryEl,
+    workflowTransferComputeBtn: els.workflowTransferComputeBtn,
+    workflowTransferSeedBtn: els.workflowTransferSeedBtn,
+    workflowTransferRunBtn: els.workflowTransferRunBtn,
+    appendWorkflowLog: logger.append,
+    setMiniStatus,
+    artifactLibraryController,
+    fetchLambertTransfer,
+    getSimulationController: () => simulationController,
+  });
+
   const { generateOrbitFamilyArtifact, computeOrbitArtifact } = orbitActions;
   const { computeManifoldArtifact } = manifoldActions;
   const { computeCenterManifoldArtifact, computePoincareMapArtifact, computeHeteroclinicWorkflow } = analysisActions;
-  actions = { generateOrbitFamilyArtifact, computeOrbitArtifact, computeManifoldArtifact, computeCenterManifoldArtifact, computePoincareMapArtifact };
+  const { computeLambertTransferArtifact, seedLambertTransferToSimulation } = transferActions;
+  actions = {
+    generateOrbitFamilyArtifact,
+    computeOrbitArtifact,
+    computeLambertTransferArtifact,
+    computeManifoldArtifact,
+    computeCenterManifoldArtifact,
+    computePoincareMapArtifact,
+  };
 
   // ── IC generation & Poincare lift ─────────────────────────────────
   const icWorkflow = createIcWorkflow({
@@ -578,6 +616,7 @@ export async function initApp() {
       clearCr3bpOrbit();
       clearCr3bpOrbitFamily();
       clearCr3bpManifold();
+      clearTransferArcs();
       clearLibrationPoints();
       overlays.setVisiblePoincareArtifactId(null);
       overlays.hidePoincareMapPanel();
@@ -680,6 +719,40 @@ export async function initApp() {
     clearIcState: () => { state.icGenerated = false; },
   });
 
+  if (els.workflowTransferComputeBtn) {
+    els.workflowTransferComputeBtn.addEventListener("click", () => {
+      void computeLambertTransferArtifact().catch((error) => {
+        setMiniStatus(
+          els.workflowTransferStatusEl,
+          error instanceof Error ? error.message : String(error),
+          true,
+        );
+      });
+    });
+  }
+  if (els.workflowTransferSeedBtn) {
+    els.workflowTransferSeedBtn.addEventListener("click", () => {
+      void seedLambertTransferToSimulation({ runAfterSeed: false }).catch((error) => {
+        setMiniStatus(
+          els.workflowTransferStatusEl,
+          error instanceof Error ? error.message : String(error),
+          true,
+        );
+      });
+    });
+  }
+  if (els.workflowTransferRunBtn) {
+    els.workflowTransferRunBtn.addEventListener("click", () => {
+      void seedLambertTransferToSimulation({ runAfterSeed: true }).catch((error) => {
+        setMiniStatus(
+          els.workflowTransferStatusEl,
+          error instanceof Error ? error.message : String(error),
+          true,
+        );
+      });
+    });
+  }
+
   if (els.cr3bpLibrationPointEl && els.workflowCenterLibrationPointEl && els.workflowOrbitLibrationPointEl) {
     const syncLibrationPoint = () => {
       els.workflowCenterLibrationPointEl.value = els.cr3bpLibrationPointEl.value;
@@ -743,6 +816,29 @@ export async function initApp() {
     frameController.populateFrameBodySelect();
     if (!simulationController.isCr3bpMode()) {
       simulationController.populateCentralBodySelect();
+    }
+    const transferBodySelects = [els.workflowTransferDepartureBodyEl, els.workflowTransferArrivalBodyEl];
+    for (const selectEl of transferBodySelects) {
+      if (!selectEl) continue;
+      selectEl.innerHTML = "";
+      for (const body of bodies) {
+        if (!body?.id) continue;
+        const option = document.createElement("option");
+        option.value = body.id;
+        option.textContent = body.id;
+        selectEl.appendChild(option);
+      }
+    }
+    if (els.workflowTransferDepartureBodyEl) els.workflowTransferDepartureBodyEl.value = "earth";
+    if (els.workflowTransferArrivalBodyEl) els.workflowTransferArrivalBodyEl.value = "mars";
+    const epochValue = String(document.getElementById("epochInput")?.value || "");
+    if (els.workflowTransferDepartureEpochEl && !els.workflowTransferDepartureEpochEl.value) {
+      els.workflowTransferDepartureEpochEl.value = epochValue;
+    }
+    if (els.workflowTransferArrivalEpochEl && !els.workflowTransferArrivalEpochEl.value) {
+      const baseDate = epochValue ? new Date(`${epochValue}Z`) : new Date();
+      const arrivalDate = new Date(baseDate.getTime() + 240 * 86400 * 1000);
+      els.workflowTransferArrivalEpochEl.value = arrivalDate.toISOString().slice(0, 19);
     }
     loadInitialView();
   } catch (error) {

@@ -1,11 +1,12 @@
 export const interplanetaryWorkflowPlugin = {
   id: "interplanetary",
   label: "Interplanetary Transfers",
-  description: "Reserved workflow for patched-conic and transfer-design workflows.",
-  capabilities: ["Transfer recipes", "Maneuver templates", "Future expansion"],
+  description: "Lambert and patched-conic style transfer-design workflows.",
+  capabilities: ["Lambert arcs", "Transfer artifacts", "Simulation seeding"],
   activate(ctx) {
-    ctx.setVisibleTabs(["sidebarSetup", "sidebarAdvanced"], "sidebarSetup");
-    ctx.setWorkflowNotice("Interplanetary workflow is a scaffold. Use setup + advanced for now.");
+    ctx.setVisibleTabs(["sidebarSetup", "sidebarPerturbations", "sidebarAdvanced"], "sidebarSetup");
+    ctx.ensureBuiltinModel("nbody");
+    ctx.setWorkflowNotice("Interplanetary workflow active: Lambert solutions can seed n-body propagation.");
   },
   deactivate(ctx) {
     ctx.clearWorkflowNotice();

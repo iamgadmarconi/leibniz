@@ -679,12 +679,16 @@ export function createPlotController(config) {
           title: "Longitude (deg)",
           range: [-180, 180],
           dtick: 30,
+          fixedrange: true,
+          autorange: false,
         },
         yaxis: {
           ...plotLayout.yaxis,
           title: "Latitude (deg)",
           range: [-90, 90],
           dtick: 30,
+          fixedrange: true,
+          autorange: false,
         },
         showlegend: false,
         images: backdropImages,
@@ -703,6 +707,7 @@ export function createPlotController(config) {
     const clamped = Math.max(0, Math.min(idx, latestTrack.markerLon.length - 1));
     const lon = latestTrack.markerLon[clamped];
     const lat = latestTrack.markerLat[clamped];
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
     const termClamped = Math.max(
       0,
       Math.min(

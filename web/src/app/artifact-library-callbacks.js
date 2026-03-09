@@ -33,7 +33,7 @@ export function buildArtifactLibraryCallbacks(config) {
   const {
     setCr3bpOrbitFamily, setCr3bpOrbit, setCr3bpManifold,
     clearCr3bpOrbitFamilyOverlay, clearCr3bpOrbitOverlay, clearCr3bpManifoldOverlay,
-    setLibrationPoints,
+    setLibrationPoints, setTransferArc, clearTransferArcOverlay, previewBodyEphemeris,
   } = scene;
 
   function syncLibrationArtifactContext(systemId) {
@@ -73,6 +73,13 @@ export function buildArtifactLibraryCallbacks(config) {
       }
       if (item.type === "manifold") {
         setCr3bpManifold(payload.trajectories || [], artifactOverlayKey("manifold", item.id));
+        return null;
+      }
+      if (item.type === "transfer_arc") {
+        if (payload?.body_ephemeris && Array.isArray(payload?.times)) {
+          previewBodyEphemeris(payload.body_ephemeris, payload.times, payload.departure_epoch || "");
+        }
+        setTransferArc(payload?.states || [], artifactOverlayKey("transfer", item.id));
         return null;
       }
       if (item.type === "libration_points") {
@@ -133,6 +140,8 @@ export function buildArtifactLibraryCallbacks(config) {
         clearCr3bpOrbitOverlay(artifactOverlayKey("orbit", item.id));
       } else if (item.type === "manifold") {
         clearCr3bpManifoldOverlay(artifactOverlayKey("manifold", item.id));
+      } else if (item.type === "transfer_arc") {
+        clearTransferArcOverlay(artifactOverlayKey("transfer", item.id));
       } else if (item.type === "libration_points") {
         librationController.clearOverlay();
       } else if (item.type === "poincare_map") {
@@ -156,6 +165,8 @@ export function buildArtifactLibraryCallbacks(config) {
         await actions.generateOrbitFamilyArtifact({ requestOverride: item.params, artifactId: item.id });
       } else if (item.type === "orbit") {
         await actions.computeOrbitArtifact({ requestOverride: item.params, artifactId: item.id });
+      } else if (item.type === "transfer_arc") {
+        await actions.computeLambertTransferArtifact({ requestOverride: item.params, artifactId: item.id });
       } else if (item.type === "manifold") {
         await actions.computeManifoldArtifact({ requestOverride: item.params, artifactId: item.id });
       } else if (item.type === "center_manifold") {

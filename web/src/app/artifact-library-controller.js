@@ -2,6 +2,7 @@ function typeLabel(type) {
   const map = {
     initial_condition: "Initial Condition",
     orbit: "Orbit",
+    transfer_arc: "Transfer Arc",
     libration_points: "Libration Points",
     orbit_family: "Orbit Family",
     manifold: "Manifold",
@@ -15,11 +16,12 @@ function typeSortOrder(type) {
   const map = {
     initial_condition: 1,
     orbit: 2,
-    libration_points: 3,
-    orbit_family: 4,
-    manifold: 5,
-    center_manifold: 6,
-    poincare_map: 7,
+    transfer_arc: 3,
+    libration_points: 4,
+    orbit_family: 5,
+    manifold: 6,
+    center_manifold: 7,
+    poincare_map: 8,
   };
   return map[type] || 99;
 }
@@ -29,6 +31,7 @@ function categoryMeta(type) {
     initial_condition: { id: "seeds", label: "Seeds", order: 1 },
     libration_points: { id: "geometry", label: "Geometry", order: 2 },
     orbit: { id: "trajectories", label: "Trajectories", order: 3 },
+    transfer_arc: { id: "trajectories", label: "Trajectories", order: 3 },
     orbit_family: { id: "families", label: "Families", order: 4 },
     manifold: { id: "manifolds", label: "Manifolds", order: 5 },
     center_manifold: { id: "analysis", label: "Analysis", order: 6 },

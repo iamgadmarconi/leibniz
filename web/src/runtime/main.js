@@ -41,6 +41,7 @@ let librationPointIds = [];
 const manifoldGroups = new Map();
 const orbitFamilyGroups = new Map();
 const orbitGroups = new Map();
+const transferArcGroups = new Map();
 
 function upsertFocusOption(bodyId) {
   const focusSelect = document.getElementById("focusSelect");
@@ -574,6 +575,19 @@ export function handleSimulationResult(result, epoch, focusBodyId) {
   }
 }
 
+export function previewBodyEphemeris(bodyEphemeris, times, epoch = "") {
+  if (epoch) epochStr = epoch;
+  if (bodyEphemeris) {
+    applyBodyEphemeris(bodyEphemeris);
+  }
+  if (Array.isArray(times) && times.length > 0) {
+    animTimes = times;
+    animTime = times[0];
+    animPlaying = false;
+  }
+  refreshSceneForCurrentTime();
+}
+
 export async function loadInitialView() {
   const bodyNames = Object.keys(bodyCatalog);
   if (bodyNames.length === 0) return;
@@ -756,6 +770,24 @@ function buildTrajectoryGroup(name, trajectories, color) {
   return group;
 }
 
+function buildStateLineGroup(name, states, color) {
+  const points = [];
+  for (const state of states || []) {
+    if (!Array.isArray(state) || state.length < 3) continue;
+    const [x, y, z] = state;
+    if (![x, y, z].every((v) => Number.isFinite(v))) continue;
+    const [sx, sy, sz] = eclipticToScene(x, y, z, SCENE_SCALE);
+    points.push(new THREE.Vector3(sx, sy, sz));
+  }
+  if (points.length < 2) return null;
+  const geometry = new THREE.BufferGeometry().setFromPoints(points);
+  const material = new THREE.LineBasicMaterial({ color });
+  const group = new THREE.Group();
+  group.name = name;
+  group.add(new THREE.Line(geometry, material));
+  return group;
+}
+
 export function clearCr3bpManifold() {
   for (const group of manifoldGroups.values()) {
     disposeGroup(group);
@@ -792,11 +824,25 @@ export function clearCr3bpOrbit() {
   orbitGroups.clear();
 }
 
+export function clearTransferArcs() {
+  for (const group of transferArcGroups.values()) {
+    disposeGroup(group);
+  }
+  transferArcGroups.clear();
+}
+
 export function clearCr3bpOrbitOverlay(overlayId) {
   const key = String(overlayId || "");
   if (!orbitGroups.has(key)) return;
   disposeGroup(orbitGroups.get(key));
   orbitGroups.delete(key);
+}
+
+export function clearTransferArcOverlay(overlayId) {
+  const key = String(overlayId || "");
+  if (!transferArcGroups.has(key)) return;
+  disposeGroup(transferArcGroups.get(key));
+  transferArcGroups.delete(key);
 }
 
 export function setCr3bpOrbit(states, overlayId = "default") {
@@ -806,6 +852,15 @@ export function setCr3bpOrbit(states, overlayId = "default") {
   const group = buildTrajectoryGroup("cr3bp-orbit", [trajectory], 0xffb347);
   scene.add(group);
   orbitGroups.set(String(overlayId), group);
+}
+
+export function setTransferArc(states, overlayId = "default") {
+  clearTransferArcOverlay(overlayId);
+  if (!scene || !Array.isArray(states) || states.length < 2) return;
+  const group = buildStateLineGroup("transfer-arc", states, 0xff9f43);
+  if (!group) return;
+  scene.add(group);
+  transferArcGroups.set(String(overlayId), group);
 }
 
 export function clearCr3bpOrbitFamilyOverlay(overlayId) {

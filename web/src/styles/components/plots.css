@@ -1,6 +1,6 @@
 .secondary-panel {
   border-top: 1px solid var(--border);
-  max-height: 260px;
+  max-height: 420px;
   overflow: hidden;
 }
 
@@ -67,7 +67,7 @@
 }
 
 .secondary-panel .plot-area {
-  height: 220px;
+  height: 360px;
   background: var(--surface);
 }
 
