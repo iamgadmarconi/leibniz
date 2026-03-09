@@ -33,6 +33,7 @@ from leibniz.frames import (
     compute_ground_track_terminator,
     create_native_frame_bundle,
 )
+from leibniz.transfers import solve_lambert_transfer
 
 from .schemas import (
     BodyInfo,
@@ -54,6 +55,8 @@ from .schemas import (
     Cr3bpOrbitFamilyResponse,
     Diagnostics,
     EphemerisRequest,
+    LambertTransferRequest,
+    LambertTransferResponse,
     ModelSchema,
     NBodyDynamics,
     ReframeRequest,
@@ -326,6 +329,32 @@ def get_ephemeris(req: EphemerisRequest):
     )
 
     return raw
+
+
+@app.post("/api/transfers/lambert", response_model=LambertTransferResponse)
+def lambert_transfer(req: LambertTransferRequest):
+    try:
+        result = solve_lambert_transfer(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+    departure_et = epoch_to_et(req.departure_epoch)
+    trajectory_times = list(result.get("times", []))
+    trajectory_times_et = [departure_et + t for t in trajectory_times]
+    _cache_result(
+        result["body_ephemeris"],
+        result.get("states"),
+        trajectory_times,
+        sample_times_et=trajectory_times_et,
+        trajectory_times_et=trajectory_times_et,
+    )
+    return result
 
 
 @app.post("/api/reframe")

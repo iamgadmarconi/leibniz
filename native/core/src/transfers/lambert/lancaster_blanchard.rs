@@ -1,0 +1,322 @@
+use std::f64::consts::PI;
+
+use super::helpers::{add3, lambert_geometry, lancaster_transfer_angle, minmax_distances, scale3};
+use super::request::LambertRequest;
+use super::types::{LambertSolution, LambertSolveError, LambertSolverKind, MultiRevBranch};
+
+const SIGMA_FACTORS: [f64; 25] = [
+    4.000000000000000e-001,
+    2.142857142857143e-001,
+    4.629629629629630e-002,
+    6.628787878787879e-003,
+    7.211538461538461e-004,
+    6.365740740740740e-005,
+    4.741479925303455e-006,
+    3.059406328320802e-007,
+    1.742836409255060e-008,
+    8.892477331109578e-010,
+    4.110111531986532e-011,
+    1.736709384841458e-012,
+    6.759767240041426e-014,
+    2.439123386614026e-015,
+    8.203411614538007e-017,
+    2.583771576869575e-018,
+    7.652331327976716e-020,
+    2.138860629743989e-021,
+    5.659959451165552e-023,
+    1.422104833817366e-024,
+    3.401398483272306e-026,
+    7.762544304774155e-028,
+    1.693916882090479e-029,
+    3.541295006766860e-031,
+    7.105336187804402e-033,
+];
+
+pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, LambertSolveError> {
+    let tol = 1.0e-12;
+    let geometry = lambert_geometry(request.r1, request.r2)?;
+    let dtheta = lancaster_transfer_angle(request.path, geometry.base_angle);
+    let c = geometry.chord;
+    let s = geometry.semiperimeter;
+    let revolutions = request.revolutions as f64;
+    let longway = matches!(request.path, super::types::TransferPath::LongWay);
+    let leftbranch = matches!(request.branch, MultiRevBranch::Left);
+
+    let t = (8.0 * request.mu / s.powi(3)).sqrt() * request.tof_seconds;
+    let q = (geometry.r1 * geometry.r2).sqrt() / s * (0.5 * dtheta).cos();
+    let t0 = lancaster_blanchard(0.0, q, revolutions).0;
+    let td = t0 - t;
+    let phr = (2.0 * (1.0 - q * q).atan2(2.0 * q)).rem_euclid(2.0 * PI);
+
+    let x0 = if request.revolutions == 0 {
+        let x01 = t0 * td / (4.0 * t);
+        let x0 = if td > 0.0 {
+            x01
+        } else {
+            let x01 = td / (4.0 - td);
+            let x02 = -(-td / (t + t0 / 2.0)).sqrt();
+            let w = x01 + 1.7 * (2.0 - phr / PI).sqrt();
+            let x03 = if w >= 0.0 {
+                x01
+            } else {
+                x01 + (-w).powf(1.0 / 16.0) * (x02 - x01)
+            };
+            let lambda = 1.0 + x03 * (1.0 + x01) / 2.0 - 0.03 * x03 * x03 * (1.0 + x01).sqrt();
+            lambda * x03
+        };
+        if x0 < -1.0 {
+            return Err(LambertSolveError::no_solution(
+                "Lambert problem has no single-revolution solution for the requested time of flight",
+            ));
+        }
+        x0
+    } else {
+        let x_mpi = 4.0 / (3.0 * PI * (2.0 * revolutions + 1.0));
+        let x_m0 = if phr < PI {
+            x_mpi * (phr / PI).powf(1.0 / 8.0)
+        } else if phr > PI {
+            x_mpi * (2.0 - (2.0 - phr / PI).powf(1.0 / 8.0))
+        } else {
+            0.0
+        };
+
+        let mut x_m = x_m0;
+        let mut tp = f64::INFINITY;
+        let mut iterations = 0_usize;
+        while tp.abs() > tol {
+            iterations += 1;
+            let (_, tp_cur, tpp_cur, tppp_cur) = lancaster_blanchard(x_m, q, revolutions);
+            let previous = x_m;
+            x_m -= 2.0 * tp_cur * tpp_cur / (2.0 * tpp_cur * tpp_cur - tp_cur * tppp_cur);
+            if iterations % 7 != 0 {
+                x_m = 0.5 * (previous + x_m);
+            }
+            tp = tp_cur;
+            if iterations > 25 {
+                return Err(LambertSolveError::numerical_failure(
+                    "Lancaster-Blanchard minimization failed to converge",
+                ));
+            }
+        }
+
+        if !(-1.0..=1.0).contains(&x_m) {
+            return Err(LambertSolveError::no_solution(
+                "Lambert multi-revolution minimum lies outside the elliptic domain",
+            ));
+        }
+
+        let tm = lancaster_blanchard(x_m, q, revolutions).0;
+        if tm > t {
+            return Err(LambertSolveError::no_solution(
+                "Lambert problem has no solution above the multi-revolution minimum time",
+            ));
+        }
+
+        let t_mtm = t - tm;
+        let t0_mtm = t0 - tm;
+        let (_, _, tpp, _) = lancaster_blanchard(x_m, q, revolutions);
+
+        let x0 = if !leftbranch {
+            let x = (t_mtm / (tpp / 2.0 + t_mtm / (1.0 - x_m).powi(2))).sqrt();
+            let mut w = x_m + x;
+            w = 4.0 * w / (4.0 + t_mtm) + (1.0 - w).powi(2);
+            let x0 = x
+                * (1.0
+                    - (1.0 + revolutions + (dtheta - 0.5)) / (1.0 + 0.15 * revolutions)
+                        * x
+                        * (w / 2.0 + 0.03 * x * w.sqrt()))
+                + x_m;
+            if x0 > 1.0 {
+                return Err(LambertSolveError::no_solution(
+                    "Lambert right-branch estimate lies outside the elliptic domain",
+                ));
+            }
+            x0
+        } else if td > 0.0 {
+            x_m - (tm / (tpp / 2.0 - t_mtm * (tpp / 2.0 / t0_mtm - 1.0 / x_m.powi(2)))).sqrt()
+        } else {
+            let x00 = td / (4.0 - td);
+            let w = x00 + 1.7 * (2.0 * (1.0 - phr)).sqrt();
+            let x03 = if w >= 0.0 {
+                x00
+            } else {
+                x00 - (-w).powf(1.0 / 16.0) * (x00 + (-td / (1.5 * t0 - td)).sqrt())
+            };
+            let w = 4.0 / (4.0 - td);
+            let lambda = 1.0
+                + (1.0 + revolutions + 0.24 * (dtheta - 0.5)) / (1.0 + 0.15 * revolutions)
+                    * x03
+                    * (w / 2.0 - 0.03 * x03 * w.sqrt());
+            let x0 = x03 * lambda;
+            if x0 < -1.0 {
+                return Err(LambertSolveError::no_solution(
+                    "Lambert left-branch estimate lies outside the elliptic domain",
+                ));
+            }
+            x0
+        };
+        x0
+    };
+
+    let mut x = x0;
+    let mut tx = f64::INFINITY;
+    let mut iterations = 0_usize;
+    while tx.abs() > tol {
+        iterations += 1;
+        let (mut value, tp, tpp, _) = lancaster_blanchard(x, q, revolutions);
+        value -= t;
+        let previous = x;
+        x -= 2.0 * value * tp / (2.0 * tp * tp - value * tpp);
+        if iterations % 7 != 0 {
+            x = 0.5 * (previous + x);
+        }
+        tx = value;
+        if iterations > 25 {
+            return Err(LambertSolveError::numerical_failure(
+                "Lancaster-Blanchard Halley iteration did not converge",
+            ));
+        }
+    }
+
+    let gamma = (request.mu * s / 2.0).sqrt();
+    let (sigma, rho, z) = if c == 0.0 {
+        (1.0, 0.0, x.abs())
+    } else {
+        (
+            2.0 * (geometry.r1 * geometry.r2 / (c * c)).sqrt() * (0.5 * dtheta).sin(),
+            (geometry.r1 - geometry.r2) / c,
+            (1.0 + q * q * (x * x - 1.0)).sqrt(),
+        )
+    };
+
+    let vr1 = gamma * ((q * z - x) - rho * (q * z + x)) / geometry.r1;
+    let vr2 = -gamma * ((q * z - x) + rho * (q * z + x)) / geometry.r2;
+    let vtan1 = sigma * gamma * (z + q * x) / geometry.r1;
+    let vtan2 = sigma * gamma * (z + q * x) / geometry.r2;
+
+    let v1 = add3(
+        scale3(geometry.r1_unit, vr1),
+        scale3(geometry.tangential1, vtan1),
+    );
+    let v2 = add3(
+        scale3(geometry.r2_unit, vr2),
+        scale3(geometry.tangential2, vtan2),
+    );
+    let a = s / (2.0 * (1.0 - x * x));
+    let turn_angle = if longway {
+        2.0 * PI - geometry.base_angle
+    } else {
+        geometry.base_angle
+    };
+
+    Ok(LambertSolution {
+        v1,
+        v2,
+        extremal_distances: minmax_distances(
+            geometry.r1_vec,
+            geometry.r1,
+            geometry.r2_vec,
+            geometry.r2,
+            turn_angle,
+            a,
+            v1,
+            v2,
+            request.revolutions,
+            request.mu,
+        ),
+        solver: LambertSolverKind::LancasterBlanchard,
+    })
+}
+
+fn lancaster_blanchard(x: f64, q: f64, revolutions: f64) -> (f64, f64, f64, f64) {
+    let mut x = x;
+    if x < -1.0 {
+        x = x.abs() - 2.0;
+    } else if x == -1.0 {
+        x += f64::EPSILON;
+    }
+
+    let e = x * x - 1.0;
+    if x == 1.0 {
+        let t = 4.0 / 3.0 * (1.0 - q.powi(3));
+        let tp = 4.0 / 5.0 * (q.powi(5) - 1.0);
+        let tpp = tp + 120.0 / 70.0 * (1.0 - q.powi(7));
+        let tppp = 3.0 * (tpp - tp) + 2400.0 / 1080.0 * (q.powi(9) - 1.0);
+        return (t, tp, tpp, tppp);
+    }
+
+    if (x - 1.0).abs() < 1.0e-2 {
+        let (sig1, dsig1, d2sig1, d3sig1) = sigmax(-e);
+        let (sig2, dsig2, d2sig2, d3sig2) = sigmax(-e * q * q);
+        let t = sig1 - q.powi(3) * sig2;
+        let tp = 2.0 * x * (q.powi(5) * dsig2 - dsig1);
+        let tpp = tp / x + 4.0 * x * x * (d2sig1 - q.powi(7) * d2sig2);
+        let tppp = 3.0 * (tpp - tp / x) / x + 8.0 * x * x * (q.powi(9) * d3sig2 - d3sig1);
+        return (t, tp, tpp, tppp);
+    }
+
+    let y = e.abs().sqrt();
+    let z = (1.0 + q * q * e).sqrt();
+    let f = y * (z - q * x);
+    let g = x * z - q * e;
+    let d = if e < 0.0 {
+        f.atan2(g) + PI * revolutions
+    } else if e == 0.0 {
+        0.0
+    } else {
+        (f + g).max(0.0).ln()
+    };
+
+    let t = 2.0 * (x - q * z - d / y) / e;
+    let tp = (4.0 - 4.0 * q.powi(3) * x / z - 3.0 * x * t) / e;
+    let tpp =
+        (-4.0 * q.powi(3) / z * (1.0 - q * q * x * x / z.powi(2)) - 3.0 * t - 3.0 * x * tp) / e;
+    let tppp = (4.0 * q.powi(3) / z.powi(2)
+        * ((1.0 - q * q * x * x / z.powi(2)) + 2.0 * q * q * x / z.powi(2) * (z - x))
+        - 8.0 * tp
+        - 7.0 * x * tpp)
+        / e;
+    (t, tp, tpp, tppp)
+}
+
+fn sigmax(y: f64) -> (f64, f64, f64, f64) {
+    let mut powers = [0.0_f64; 25];
+    let mut cur = y;
+    for power in &mut powers {
+        *power = cur;
+        cur *= y;
+    }
+
+    let mut sig = 4.0 / 3.0;
+    let mut dsigdx = 0.0;
+    let mut d2sigdx2 = 0.0;
+    let mut d3sigdx3 = 0.0;
+    for (idx, coeff) in SIGMA_FACTORS.iter().enumerate() {
+        let n = (idx + 1) as f64;
+        sig += powers[idx] * coeff;
+
+        let first_power = if idx == 0 { 1.0 } else { powers[idx - 1] };
+        dsigdx += n * first_power * coeff;
+
+        let second_factor = if idx == 0 {
+            1.0 / y
+        } else if idx == 1 {
+            1.0
+        } else {
+            powers[idx - 2]
+        };
+        d2sigdx2 += n * (n - 1.0) * second_factor * coeff;
+
+        let third_factor = if idx == 0 {
+            1.0 / (y * y)
+        } else if idx == 1 {
+            1.0 / y
+        } else if idx == 2 {
+            1.0
+        } else {
+            powers[idx - 3]
+        };
+        d3sigdx3 += n * (n - 1.0) * (n - 2.0) * third_factor * coeff;
+    }
+    (sig, dsigdx, d2sigdx2, d3sigdx3)
+}

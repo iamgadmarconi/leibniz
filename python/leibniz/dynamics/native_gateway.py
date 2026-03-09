@@ -1,19 +1,18 @@
 from __future__ import annotations
 
+from importlib import import_module
 from typing import Any, Mapping
 
-try:
-    from leibniz import _native
-except Exception as _exc:  # pragma: no cover - import error path
+_native = None
+_NATIVE_IMPORT_ERROR: Exception | None = None
+for _module_name in ("leibniz._native_dev", "leibniz._native", "_native_dev", "_native"):
     try:
-        import _native  # type: ignore
-    except Exception as _exc2:  # pragma: no cover - import error path
-        _native = None
-        _NATIVE_IMPORT_ERROR = _exc2
+        _native = import_module(_module_name)
+    except Exception as _exc:  # pragma: no cover - import error path
+        _NATIVE_IMPORT_ERROR = _exc
     else:
         _NATIVE_IMPORT_ERROR = None
-else:
-    _NATIVE_IMPORT_ERROR = None
+        break
 
 
 def require_native() -> None:
@@ -107,3 +106,8 @@ def lift_cr3bp_center_manifold_map_point(*args: Any, **kwargs: Any) -> Any:
 def generate_cr3bp_heteroclinic_connections(*args: Any, **kwargs: Any) -> Any:
     require_native()
     return _native.generate_cr3bp_heteroclinic_connections(*args, **kwargs)
+
+
+def solve_lambert(*args: Any, **kwargs: Any) -> Any:
+    require_native()
+    return _native.solve_lambert(*args, **kwargs)

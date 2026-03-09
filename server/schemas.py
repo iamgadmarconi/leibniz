@@ -136,6 +136,46 @@ class BodyInfo(BaseModel):
     color: str
 
 
+class LambertTransferRequest(BaseModel):
+    departure_body: str
+    arrival_body: str
+    departure_epoch: str
+    arrival_epoch: str
+    central_body: str = "sun"
+    path: Literal["short", "long"] = "short"
+    branch: Literal["right", "left"] = "right"
+    revolutions: int = 0
+    n_samples: int = 400
+
+
+class LambertTransferResponse(BaseModel):
+    departure_body: str
+    arrival_body: str
+    central_body: str
+    departure_epoch: str
+    arrival_epoch: str
+    tof_seconds: float
+    revolutions: int
+    path: str
+    branch: str
+    solver: str
+    accepted_steps: int
+    rejected_steps: int
+    times: list[float]
+    states: list[list[float]]
+    body_ephemeris: dict[str, list[list[float]]]
+    departure_body_state: list[float]
+    arrival_body_state: list[float]
+    v1_transfer: list[float]
+    v2_transfer: list[float]
+    v_inf_departure: list[float]
+    v_inf_arrival: list[float]
+    v_inf_departure_mag: float
+    v_inf_arrival_mag: float
+    c3_departure: float | None = None
+    extremal_distances: list[float]
+
+
 class EphemerisRequest(BaseModel):
     bodies: list[str]
     epoch: str
