@@ -7,7 +7,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
+from leibniz.astro import (
+    BODY_CATALOG,
+    EphemerisUnavailableError,
+    epoch_to_et,
+    get_body_positions,
+    load_kernels,
+)
 from leibniz.dynamics import (
     generate_cr3bp_initial_condition,
     generate_cr3bp_libration_points,
@@ -303,7 +309,10 @@ def get_ephemeris(req: EphemerisRequest):
     except FileNotFoundError as exc:
         raise HTTPException(503, detail=str(exc)) from exc
     epoch_et = epoch_to_et(req.epoch)
-    raw = get_body_positions(req.bodies, epoch_et, req.t0_offset, req.tf_offset, req.n_samples)
+    try:
+        raw = get_body_positions(req.bodies, epoch_et, req.t0_offset, req.tf_offset, req.n_samples)
+    except EphemerisUnavailableError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
 
     body_ephem = {
         name: data["positions"]

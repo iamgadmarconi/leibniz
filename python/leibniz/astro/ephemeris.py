@@ -8,6 +8,16 @@ import spiceypy
 
 from .catalog import BODY_CATALOG, BodyEntry
 
+
+class EphemerisUnavailableError(Exception):
+    """Raised when SPICE has no ephemeris data for a body at the requested time."""
+
+    def __init__(self, body_name: str, detail: str) -> None:
+        self.body_name = body_name
+        self.detail = detail
+        super().__init__(f"Ephemeris unavailable for {body_name}: {detail}")
+
+
 KERNELS_DIR = Path(__file__).resolve().parents[3] / "data" / "kernels"
 
 KERNEL_FILES = [
@@ -16,10 +26,12 @@ KERNEL_FILES = [
     "gm_de440.tpc",
     "de440s.bsp",
     "mar099.bsp",
-    "jup347.bsp",
-    "sat441.bsp",
-    "ura117.bsp",
+    "jup365.bsp",   # Regular satellites (Io, Europa, Ganymede, Callisto)
+    "jup347.bsp",   # Irregular satellites (Himalia, Leda, ...)
+    "sat441.bsp",   # Mimas, Enceladus, Tethys, Dione, Rhea, Titan, Hyperion, Iapetus, Phoebe, Helene
+    "ura182.bsp",   # Uranus, Ariel, Umbriel, Titania, Oberon, Miranda, Puck
     "nep095.bsp",
+    "plu060.bsp",   # Pluto
     "codes_300ast_20100725.bsp",
 ]
 
@@ -93,11 +105,18 @@ def get_body_positions(
             bodies[name] = {"positions": [[0.0, 0.0, 0.0]] * n_samples}
             continue
         positions = []
-        for et in sample_times:
-            pos, _ = spiceypy.spkpos(
-                str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10"
-            )
-            positions.append([pos[0], pos[1], pos[2]])
+        try:
+            for et in sample_times:
+                pos, _ = spiceypy.spkpos(
+                    str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10"
+                )
+                positions.append([pos[0], pos[1], pos[2]])
+        except spiceypy.utils.exceptions.SpiceSPKINSUFFDATA as exc:
+            raise EphemerisUnavailableError(
+                name,
+                "Insufficient ephemeris data for this body at the requested time. "
+                "Requested body or time may be outside loaded kernel coverage.",
+            ) from exc
         bodies[name] = {"positions": positions}
 
     return {"sample_times": sample_times, "bodies": bodies}
@@ -144,6 +163,7 @@ def sample_body_fixed_rotations(
 __all__ = [
     "BodyEntry",
     "BODY_CATALOG",
+    "EphemerisUnavailableError",
     "KERNELS_DIR",
     "KERNEL_FILES",
     "load_kernels",
