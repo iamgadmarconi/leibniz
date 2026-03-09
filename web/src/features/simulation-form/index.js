@@ -60,6 +60,7 @@ export function createSimulationFormController(config) {
     initialBodyCatalog = [],
     simulateRequest = null,
     cr3bpInitialConditionRequest = null,
+    onFrameBodyOptionsChange = () => {},
   } = config || {};
 
   if (!root) {
@@ -111,6 +112,8 @@ export function createSimulationFormController(config) {
     getCr3bpSystemSpec: () => null,
     computeCr3bpMu: () => NaN,
     updateCr3bpMuDisplay: () => {},
+    onSelectedBodiesChange: () => {},
+    syncFrameBodyOptions: () => {},
     buildSimulationPayload: () => ({ payload: {}, context: {} }),
     generateCr3bpInitialState: async () => null,
     runSim: async () => null,
@@ -129,7 +132,24 @@ export function createSimulationFormController(config) {
 
   function setBodyCatalog(nextBodyCatalog) {
     state.bodyCatalog = Array.isArray(nextBodyCatalog) ? [...nextBodyCatalog] : [];
+    ctx.syncFrameBodyOptions();
   }
+  function getDerivedFrameBodyOptions() {
+    const dynType = elements.required.dynType.value;
+    const modelId = elements.required.modelSelect.value;
+    const centralBody = String(elements.required.centralBody.value || "").trim();
+    if (dynType !== "builtin") return null;
+    if (modelId === "two_body") {
+      const names = ["sun", centralBody].filter(Boolean);
+      return names.length > 0 ? [...new Set(names)] : null;
+    }
+    if (modelId === "nbody") {
+      const names = [...ctx.getSelectedBodies(), centralBody, "sun"].filter(Boolean);
+      return names.length > 0 ? [...new Set(names)] : null;
+    }
+    return null;
+  }
+
 
   function getBodyCatalog() {
     return [...state.bodyCatalog];
@@ -143,15 +163,30 @@ export function createSimulationFormController(config) {
   ctx.populateCentralBodySelect = () => populateCentralBodySelect(ctx);
   ctx.populateCentralBodyFallback = () => populateCentralBodyFallback(ctx);
   ctx.toggleStateType = () => toggleStateType(ctx);
-  ctx.applyPreset = (key) => applyPreset(ctx, key);
+  ctx.applyPreset = (key) => {
+    applyPreset(ctx, key);
+    ctx.syncFrameBodyOptions();
+  };
   ctx.isCr3bpMode = () => isCr3bpMode(ctx);
   ctx.isNbodyMode = () =>
     elements.required.dynType.value === "builtin" && elements.required.modelSelect.value === "nbody";
   ctx.setCr3bpMode = (enabled) => setCr3bpMode(ctx, enabled);
-  ctx.onModelChange = () => onModelChange(ctx);
-  ctx.toggleDynType = () => toggleDynType(ctx);
-  ctx.buildBodyGrid = () => buildBodyGrid(ctx);
-  ctx.buildBodyGridFallback = () => buildBodyGridFallback(ctx);
+  ctx.onModelChange = () => {
+    onModelChange(ctx);
+    ctx.syncFrameBodyOptions();
+  };
+  ctx.toggleDynType = () => {
+    toggleDynType(ctx);
+    ctx.syncFrameBodyOptions();
+  };
+  ctx.buildBodyGrid = () => {
+    buildBodyGrid(ctx);
+    ctx.syncFrameBodyOptions();
+  };
+  ctx.buildBodyGridFallback = () => {
+    buildBodyGridFallback(ctx);
+    ctx.syncFrameBodyOptions();
+  };
   ctx.getSelectedBodies = () => getSelectedBodies(ctx);
   ctx.ensureBodyChipSelected = (bodyId) => ensureBodyChipSelected(ctx, bodyId);
   ctx.syncCr3bpIcControls = () => syncCr3bpIcControls(ctx);
@@ -161,6 +196,8 @@ export function createSimulationFormController(config) {
   ctx.getCr3bpSystemSpec = (systemId) => getCr3bpSystemSpecForCurrent(ctx, systemId);
   ctx.computeCr3bpMu = (systemId) => computeCr3bpMuForCurrent(ctx, systemId);
   ctx.updateCr3bpMuDisplay = () => updateCr3bpMuDisplay(ctx);
+  ctx.onSelectedBodiesChange = () => ctx.syncFrameBodyOptions();
+  ctx.syncFrameBodyOptions = () => onFrameBodyOptionsChange(getDerivedFrameBodyOptions());
   ctx.buildSimulationPayload = () => buildSimulationPayload(ctx);
   ctx.generateCr3bpInitialState = (runOptions) => generateCr3bpInitialState(ctx, runOptions);
 
@@ -170,11 +207,13 @@ export function createSimulationFormController(config) {
       ctx.updateCr3bpMuDisplay();
       ctx.syncCr3bpFocusTargets();
       ctx.setCr3bpIcStatus("");
+      ctx.syncFrameBodyOptions();
       return;
     }
     if (ctx.isNbodyMode()) {
       ctx.ensureBodyChipSelected(value);
     }
+    ctx.syncFrameBodyOptions();
   };
 
   ctx.runSim = async (runOptions = {}) => {

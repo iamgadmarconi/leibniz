@@ -69,6 +69,7 @@ export function createFrameControlsController(config) {
   const frameBodyEl = getRequiredElement(root, "frameBody");
   const frameHelpEl = getRequiredElement(root, "frameHelp");
   let bodyCatalog = Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [];
+  let availableBodyNames = null;
 
   function setBodyCatalog(nextBodyCatalog) {
     bodyCatalog = Array.isArray(nextBodyCatalog) ? [...nextBodyCatalog] : [];
@@ -79,12 +80,17 @@ export function createFrameControlsController(config) {
   }
 
   function getFrameBodyNames() {
-    if (bodyCatalog.length > 0) {
-      return bodyCatalog
+    const baseNames = bodyCatalog.length > 0
+      ? bodyCatalog
         .map(getBodyName)
-        .filter(Boolean);
+        .filter(Boolean)
+      : Object.keys(bodyColors);
+    if (!Array.isArray(availableBodyNames) || availableBodyNames.length === 0) {
+      return baseNames;
     }
-    return Object.keys(bodyColors);
+    const allowed = new Set(baseNames);
+    const filtered = availableBodyNames.filter((name) => allowed.has(name));
+    return filtered.length > 0 ? filtered : baseNames;
   }
 
   function firstNonSunReference() {
@@ -102,6 +108,7 @@ export function createFrameControlsController(config) {
   }
 
   function populateFrameBodySelect() {
+    const previousValue = frameBodyEl.value;
     frameBodyEl.innerHTML = "";
     for (const name of getFrameBodyNames()) {
       const option = root.createElement("option");
@@ -109,11 +116,25 @@ export function createFrameControlsController(config) {
       option.textContent = toTitleCase(name);
       frameBodyEl.appendChild(option);
     }
-    if (frameBodyEl.querySelector('option[value="earth"]')) {
+    if (previousValue && frameBodyEl.querySelector(`option[value="${previousValue}"]`)) {
+      frameBodyEl.value = previousValue;
+    } else if (frameBodyEl.querySelector('option[value="earth"]')) {
       frameBodyEl.value = "earth";
     } else if (frameBodyEl.querySelector('option[value="sun"]')) {
       frameBodyEl.value = firstNonSunReference();
     }
+  }
+
+  function setAvailableBodyNames(nextBodyNames) {
+    if (!Array.isArray(nextBodyNames) || nextBodyNames.length === 0) {
+      availableBodyNames = null;
+      return;
+    }
+    availableBodyNames = [...new Set(
+      nextBodyNames
+        .map((name) => String(name || "").trim())
+        .filter(Boolean),
+    )];
   }
 
   function applyFrameUiState(frameDef) {
@@ -181,6 +202,7 @@ export function createFrameControlsController(config) {
 
   return {
     setBodyCatalog,
+    setAvailableBodyNames,
     getBodyCatalog,
     populateFrameBodySelect,
     handleFrameSelectChange,

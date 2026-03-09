@@ -44,7 +44,26 @@ export const BODY_DEFAULTS = {
   thebe: { texture: "textures/thebe.jpg", baseColor: [160, 82, 45], accent: [120, 60, 30], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.6745 },
   adrastea: { texture: "textures/adrastea.jpg", baseColor: [139, 90, 43], accent: [100, 65, 30], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.29826 },
   metis: { texture: "textures/metis.jpg", baseColor: [210, 105, 30], accent: [160, 80, 25], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.29478 },
-  saturn: { texture: "textures/saturn.jpg", baseColor: [240, 220, 180], accent: [200, 170, 130], emissive: false, style: "banded", obliquity: 26.73, rotationPeriod: 0.44401 },
+  saturn: {
+    texture: "textures/saturn.jpg",
+    ringTexture: "textures/saturn_ring_alpha.png",
+    ringInnerRadiusKm: 66900,
+    ringOuterRadiusKm: 140220,
+    ringOpacity: 0.95,
+    ringZones: [
+      { innerRadiusKm: 66900, outerRadiusKm: 74510, opacity: 0.08 },
+      { innerRadiusKm: 74658, outerRadiusKm: 91975, opacity: 0.22 },
+      { innerRadiusKm: 92000, outerRadiusKm: 117580, opacity: 0.95 },
+      { innerRadiusKm: 122170, outerRadiusKm: 136775, opacity: 0.62 },
+      { innerRadiusKm: 140180, outerRadiusKm: 140220, opacity: 0.35 },
+    ],
+    baseColor: [240, 220, 180],
+    accent: [200, 170, 130],
+    emissive: false,
+    style: "banded",
+    obliquity: 26.73,
+    rotationPeriod: 0.44401,
+  },
   mimas: { texture: "textures/mimas.jpg", baseColor: [211, 211, 211], accent: [180, 180, 180], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.94242 },
   enceladus: { texture: "textures/enceladus.jpg", baseColor: [255, 250, 240], accent: [240, 235, 220], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.37022 },
   tethys: { texture: "textures/tethys.jpg", baseColor: [245, 245, 245], accent: [220, 220, 220], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.88780 },
@@ -258,6 +277,60 @@ function clamp(v) {
 const textureLoader = new THREE.TextureLoader();
 const realTextureCache = {};
 const atmosphereTextureCache = {};
+const ringTextureCache = {};
+const ringProfileTextureCache = {};
+
+function generateRingProfileTexture(bodyId) {
+  if (ringProfileTextureCache[bodyId]) return ringProfileTextureCache[bodyId];
+
+  const defaults = BODY_DEFAULTS[bodyId];
+  const ringZones = defaults?.ringZones;
+  if (!ringZones?.length) return null;
+
+  const outerRadiusKm = defaults.ringOuterRadiusKm ?? Math.max(...ringZones.map((zone) => zone.outerRadiusKm));
+  const innerRadiusKm = defaults.ringInnerRadiusKm ?? Math.min(...ringZones.map((zone) => zone.innerRadiusKm));
+  const featherKm = Math.max(80, (outerRadiusKm - innerRadiusKm) * 0.002);
+  const size = 1024;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  const image = ctx.createImageData(size, size);
+  const data = image.data;
+  const half = size * 0.5;
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = (x + 0.5 - half) / half;
+      const dy = (y + 0.5 - half) / half;
+      const radiusKm = Math.hypot(dx, dy) * outerRadiusKm;
+
+      let alpha = 0;
+      for (const zone of ringZones) {
+        if (radiusKm < zone.innerRadiusKm || radiusKm > zone.outerRadiusKm) continue;
+        const edgeFade = Math.min(
+          1,
+          (radiusKm - zone.innerRadiusKm) / featherKm,
+          (zone.outerRadiusKm - radiusKm) / featherKm,
+        );
+        alpha = Math.max(alpha, (zone.opacity ?? 1) * edgeFade);
+      }
+
+      const shade = Math.round(255 * alpha);
+      const idx = (y * size + x) * 4;
+      data[idx] = shade;
+      data[idx + 1] = shade;
+      data[idx + 2] = shade;
+      data[idx + 3] = 255;
+    }
+  }
+
+  ctx.putImageData(image, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  ringProfileTextureCache[bodyId] = tex;
+  return tex;
+}
 
 function createBodySurfaceMaterial(bodyId, texture) {
   const defaults = BODY_DEFAULTS[bodyId];
@@ -403,6 +476,32 @@ function loadAtmosphereTexture(bodyId, onLoaded) {
   );
 }
 
+function loadRingTexture(bodyId, onLoaded) {
+  const defaults = BODY_DEFAULTS[bodyId];
+  if (!defaults?.ringTexture) return;
+  if (ringTextureCache[bodyId] instanceof THREE.Texture) {
+    onLoaded?.(ringTextureCache[bodyId]);
+    return;
+  }
+  if (ringTextureCache[bodyId] === null) {
+    requestAnimationFrame(() => loadRingTexture(bodyId, onLoaded));
+    return;
+  }
+  ringTextureCache[bodyId] = null;
+  textureLoader.load(
+    defaults.ringTexture,
+    (tex) => {
+      tex.colorSpace = THREE.SRGBColorSpace;
+      ringTextureCache[bodyId] = tex;
+      onLoaded?.(tex);
+    },
+    undefined,
+    () => {
+      ringTextureCache[bodyId] = false;
+    },
+  );
+}
+
 const objLoader = new OBJLoader();
 /** Cache: modelPath -> { object, maxDim } (unscaled) */
 const modelCache = new Map();
@@ -526,6 +625,31 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     loadAtmosphereTexture(bodyId, (tex) => {
       atmMat.map = tex;
       atmMat.needsUpdate = true;
+    });
+  }
+
+  if (defaults?.ringTexture) {
+    const innerRadius = (defaults.ringInnerRadiusKm ?? radiusKm * (defaults.ringInnerRadius ?? 1.2)) * sceneScale;
+    const outerRadius = (defaults.ringOuterRadiusKm ?? radiusKm * (defaults.ringOuterRadius ?? 2.3)) * sceneScale;
+    const ringProfile = generateRingProfileTexture(bodyId);
+    const ringGeom = new THREE.RingGeometry(innerRadius, outerRadius, 128);
+    const ringMat = new THREE.MeshStandardMaterial({
+      color: 0xf0dfc2,
+      transparent: true,
+      opacity: defaults.ringOpacity ?? 0.9,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      roughness: 1.0,
+      metalness: 0.0,
+      alphaTest: 0.05,
+      alphaMap: ringProfile,
+    });
+    const ringMesh = new THREE.Mesh(ringGeom, ringMat);
+    ringMesh.rotation.x = Math.PI / 2;
+    mesh.add(ringMesh);
+    loadRingTexture(bodyId, (tex) => {
+      ringMat.map = tex;
+      ringMat.needsUpdate = true;
     });
   }
 

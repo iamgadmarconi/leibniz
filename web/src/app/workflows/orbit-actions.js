@@ -119,8 +119,14 @@ export function createOrbitActions(config) {
       const sim = getSimulationController();
       await sim.runSim();
       const systemSpec = sim.getCr3bpSystemSpec(orbitSeedReq.system || centralBodyEl.value);
+      if (!systemSpec?.primary || !systemSpec?.secondary) {
+        throw new Error("Orbit artifact reframe requires a valid CR3BP primary/secondary system.");
+      }
       const rotatingReferenceBody = String(systemSpec?.primary || getCurrentReferenceBody() || "earth");
-      const reframed = await fetchReframe("cr3bp_rotating", rotatingReferenceBody);
+      const reframed = await fetchReframe("cr3bp_rotating", rotatingReferenceBody, {
+        primary_body: String(systemSpec.primary),
+        secondary_body: String(systemSpec.secondary),
+      });
       const states = Array.isArray(reframed?.trajectory_states)
         ? reframed.trajectory_states
           .map((state) => (Array.isArray(state) ? state.slice(0, 3).map((v) => Number(v)) : null))

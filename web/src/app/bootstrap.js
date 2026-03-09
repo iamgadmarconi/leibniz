@@ -75,6 +75,14 @@ import { createModelFrameSync } from "./model-frame-sync.js";
 
 const ARTIFACT_LIBRARY_STORAGE_KEY = "leibniz:workflow-artifacts:v1";
 
+function buildVisibleBuiltinModels(models) {
+  const hiddenModelIds = new Set(["n_body", "hamiltonian", "polynomial_hamiltonian"]);
+  const visibleModels = (Array.isArray(models) ? models : [])
+    .filter((model) => model && !hiddenModelIds.has(String(model.id || "").toLowerCase()));
+  const nbodyModel = { id: "nbody", name: "N-Body (Solar System)", params: [] };
+  return [...visibleModels, nbodyModel];
+}
+
 export async function initApp() {
   const workflowSessionId = (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function")
     ? globalThis.crypto.randomUUID()
@@ -441,6 +449,11 @@ export async function initApp() {
     simulateRequest: runSimulation,
     cr3bpInitialConditionRequest: (payload) =>
       fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
+    onFrameBodyOptionsChange: (bodyNames) => {
+      if (!frameController) return;
+      frameController.setAvailableBodyNames(bodyNames);
+      frameController.populateFrameBodySelect();
+    },
     onRunComplete: async ({ context }) => {
       if (workflowController) workflowController.openDrawer();
       setArtifactDrawerOpen(false);
@@ -707,8 +720,7 @@ export async function initApp() {
   // ── Load remote data ──────────────────────────────────────────────
   try {
     const models = await fetchModels();
-    const nbodyModel = { id: "nbody", name: "N-Body (Solar System)", params: [] };
-    const allModels = [...models, nbodyModel];
+    const allModels = buildVisibleBuiltinModels(models);
     setModels(allModels);
     simulationController.setModels(allModels);
     simulationController.populateModelSelect();

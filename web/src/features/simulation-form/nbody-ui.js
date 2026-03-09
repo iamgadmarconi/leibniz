@@ -25,7 +25,10 @@ export function buildBodyGrid(ctx) {
     chip.dataset.body = id;
     const color = body.color || bodyColors[id] || "#808080";
     chip.innerHTML = `<span class="dot" style="background:${color}"></span>${id}`;
-    chip.onclick = () => chip.classList.toggle("selected");
+    chip.onclick = () => {
+      chip.classList.toggle("selected");
+      ctx.onSelectedBodiesChange?.();
+    };
     bodyGridEl.appendChild(chip);
 
     const option = root.createElement("option");
@@ -50,7 +53,10 @@ export function buildBodyGridFallback(ctx) {
     chip.className = "body-chip selected";
     chip.dataset.body = id;
     chip.innerHTML = `<span class="dot" style="background:${color}"></span>${id}`;
-    chip.onclick = () => chip.classList.toggle("selected");
+    chip.onclick = () => {
+      chip.classList.toggle("selected");
+      ctx.onSelectedBodiesChange?.();
+    };
     bodyGridEl.appendChild(chip);
 
     const option = root.createElement("option");
@@ -72,5 +78,8 @@ export function getSelectedBodies(ctx) {
 export function ensureBodyChipSelected(ctx, bodyId) {
   const bodyGridEl = ctx.elements.required.bodyGrid;
   const chip = bodyGridEl.querySelector(`.body-chip[data-body="${bodyId}"]`);
-  if (chip) chip.classList.add("selected");
+  if (chip) {
+    chip.classList.add("selected");
+    ctx.onSelectedBodiesChange?.();
+  }
 }

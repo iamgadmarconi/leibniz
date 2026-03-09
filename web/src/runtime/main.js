@@ -854,7 +854,18 @@ export function setLibrationPoints(points) {
 
 export async function setReferenceFrame(frameType, referenceBody) {
   try {
-    const data = await fetchReframe(frameType, referenceBody);
+    let frameParams = {};
+    if (frameType === "cr3bp_rotating") {
+      const systemSpec = resolveCr3bpSystemSpecFromUi();
+      if (!systemSpec?.primary || !systemSpec?.secondary) {
+        throw new Error("CR3BP rotating frame requires a valid primary/secondary system selection.");
+      }
+      frameParams = {
+        primary_body: systemSpec.primary,
+        secondary_body: systemSpec.secondary,
+      };
+    }
+    const data = await fetchReframe(frameType, referenceBody, frameParams);
     if (!data || !data.body_ephemeris) return null;
 
     applyBodyEphemeris(data.body_ephemeris);
