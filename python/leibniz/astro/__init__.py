@@ -7,6 +7,7 @@ from .catalog import (
     _CR3BP_SYSTEMS,
 )
 from .ephemeris import (
+    EphemerisUnavailableError,
     KERNELS_DIR,
     KERNEL_FILES,
     body_fixed_frame_name,
@@ -19,6 +20,7 @@ from .ephemeris import (
 )
 
 __all__ = [
+    "EphemerisUnavailableError",
     "BodyEntry",
     "BODY_CATALOG",
     "_CR3BP_SYSTEMS",

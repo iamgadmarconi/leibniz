@@ -94,12 +94,7 @@ BODY_CATALOG: dict[str, BodyEntry] = {
     "hyperion": BodyEntry(spice_id=607, mu=0.3704913747932265, radius_km=138.6, color="#8B7355"),
     "iapetus": BodyEntry(spice_id=608, mu=120.5151060137642, radius_km=734.5, color="#2F4F4F"),
     "phoebe": BodyEntry(spice_id=609, mu=0.5547860052791678, radius_km=106.6, color="#4A4A4A"),
-    "janus": BodyEntry(spice_id=610, mu=0.1265765099012197, radius_km=90.3, color="#A9A9A9"),
-    "epimetheus": BodyEntry(spice_id=611, mu=0.03512333288208074, radius_km=58.1, color="#808080"),
     "helene": BodyEntry(spice_id=612, mu=0.0004757419551776972, radius_km=18.5, color="#D3D3D3"),
-    "atlas": BodyEntry(spice_id=615, mu=0.0003718871247516475, radius_km=15.9, color="#DEB887"),
-    "prometheus": BodyEntry(spice_id=616, mu=0.01075208001007610, radius_km=43.1, color="#CD853F"),
-    "pandora": BodyEntry(spice_id=617, mu=0.009290325122028795, radius_km=40.7, color="#D2691E"),
     # --- Uranus ---
     "uranus": BodyEntry(spice_id=799, mu=5793951.256527211, radius_km=25362, color="#4FD0E6"),
     "ariel": BodyEntry(spice_id=701, mu=83.46344431770477, radius_km=578.9, color="#B0E0E6"),
