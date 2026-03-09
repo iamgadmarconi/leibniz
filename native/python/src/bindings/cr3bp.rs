@@ -12,7 +12,7 @@ use native_core::continuation::{
     Cr3bpPeriodicOrbitContinuationSpec,
 };
 use native_core::coordinates::cr3bp::{
-    crtbp_energy, energy_to_jacobi, primary_distance, secondary_distance,
+    crtbp_energy, energy_to_jacobi, primary_distance, rotating_to_inertial, secondary_distance,
 };
 use native_core::cr3bp::{
     Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpManifoldRequest, Cr3bpPeriodicOrbitFamily,
@@ -36,6 +36,23 @@ use crate::bindings::common::to_py_err;
 #[pyfunction]
 fn cr3bp_mu_for_system(system_id: &str) -> PyResult<f64> {
     Ok(named_system(system_id).map_err(to_py_err)?.mu)
+}
+
+#[pyfunction]
+fn cr3bp_system_info<'py>(py: Python<'py>, system_id: &str) -> PyResult<Bound<'py, PyDict>> {
+    let system = named_system(system_id).map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("key", system.id.as_str())?;
+    out.set_item("primary", system.primary)?;
+    out.set_item("secondary", system.secondary)?;
+    out.set_item("mu_primary", system.mu_primary)?;
+    out.set_item("mu_secondary", system.mu_secondary)?;
+    out.set_item("mu_total", system.mu_total())?;
+    out.set_item("mu", system.mu)?;
+    out.set_item("distance_scale_km", system.distance_scale_km)?;
+    out.set_item("time_scale_s", system.time_scale_s())?;
+    out.set_item("velocity_scale_km_s", system.velocity_scale_km_s())?;
+    Ok(out)
 }
 
 #[pyfunction]
@@ -79,6 +96,83 @@ fn cr3bp_state_geometry<'py>(
             secondary_distance(&full, system.mu) <= secondary_surface,
         )?;
     }
+    Ok(out)
+}
+
+#[pyfunction]
+fn convert_cr3bp_output<'py>(
+    py: Python<'py>,
+    system_id: &str,
+    output_times: Vec<f64>,
+    output_states: Vec<Vec<f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let system = named_system(system_id).map_err(to_py_err)?;
+    let mut converted_states = Vec::with_capacity(output_states.len());
+    for (idx, state) in output_states.iter().enumerate() {
+        let tau = *output_times
+            .get(idx)
+            .ok_or_else(|| PyValueError::new_err("output_times must match output_states length"))?;
+        if state.len() < 3 {
+            return Err(PyValueError::new_err(
+                "each CR3BP output state must have at least 3 components",
+            ));
+        }
+        let mut full = [0.0; 6];
+        for (state_idx, value) in state.iter().take(6).enumerate() {
+            full[state_idx] = *value;
+        }
+        let inertial = rotating_to_inertial(&full, tau);
+        let mut row = vec![
+            inertial[0] * system.distance_scale_km,
+            inertial[1] * system.distance_scale_km,
+            inertial[2] * system.distance_scale_km,
+        ];
+        if state.len() >= 6 {
+            row.extend_from_slice(&[
+                inertial[3] * system.velocity_scale_km_s(),
+                inertial[4] * system.velocity_scale_km_s(),
+                inertial[5] * system.velocity_scale_km_s(),
+            ]);
+        }
+        converted_states.push(row);
+    }
+
+    let output_times_s: Vec<f64> = output_times
+        .iter()
+        .map(|time| time * system.time_scale_s())
+        .collect();
+    let primary_positions: Vec<Vec<f64>> = output_times
+        .iter()
+        .map(|tau| {
+            let ct = tau.cos();
+            let st = tau.sin();
+            vec![
+                -system.mu * ct * system.distance_scale_km,
+                -system.mu * st * system.distance_scale_km,
+                0.0,
+            ]
+        })
+        .collect();
+    let secondary_positions: Vec<Vec<f64>> = output_times
+        .iter()
+        .map(|tau| {
+            let ct = tau.cos();
+            let st = tau.sin();
+            vec![
+                (1.0 - system.mu) * ct * system.distance_scale_km,
+                (1.0 - system.mu) * st * system.distance_scale_km,
+                0.0,
+            ]
+        })
+        .collect();
+    let body_ephem = PyDict::new(py);
+    body_ephem.set_item(system.primary, primary_positions)?;
+    body_ephem.set_item(system.secondary, secondary_positions)?;
+
+    let out = PyDict::new(py);
+    out.set_item("times", output_times_s)?;
+    out.set_item("states", converted_states)?;
+    out.set_item("body_ephem", body_ephem)?;
     Ok(out)
 }
 
@@ -941,7 +1035,9 @@ fn coord_component(axis: &str) -> PyResult<usize> {
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = list_named_systems();
     m.add_function(wrap_pyfunction!(cr3bp_mu_for_system, m)?)?;
+    m.add_function(wrap_pyfunction!(cr3bp_system_info, m)?)?;
     m.add_function(wrap_pyfunction!(cr3bp_state_geometry, m)?)?;
+    m.add_function(wrap_pyfunction!(convert_cr3bp_output, m)?)?;
     m.add_function(wrap_pyfunction!(generate_cr3bp_libration_points, m)?)?;
     m.add_function(wrap_pyfunction!(generate_cr3bp_initial_condition, m)?)?;
     m.add_function(wrap_pyfunction!(generate_cr3bp_orbit_family, m)?)?;

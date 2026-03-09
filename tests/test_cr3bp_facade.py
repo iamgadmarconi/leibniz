@@ -3,8 +3,10 @@ import pytest
 from hiten import System as HitenSystem
 
 from leibniz.dynamics.cr3bp import (
+    _cr3bp_system_info,
     cr3bp_mu_for_system,
     cr3bp_state_geometry,
+    convert_cr3bp_output,
     generate_cr3bp_center_manifold,
     generate_cr3bp_initial_condition,
     generate_cr3bp_libration_points,
@@ -52,6 +54,34 @@ def test_libration_points_include_all_five_points():
         ref = hiten.get_libration_point(idx)
         np.testing.assert_allclose(point["position_rot_nd"], ref.position, rtol=0.0, atol=1e-10)
         assert point["jacobi"] == pytest.approx(float(ref.jacobi), abs=1e-10)
+
+
+def test_native_system_info_matches_expected_scaling():
+    info = _cr3bp_system_info("earth_moon")
+    assert info["key"] == "earth_moon"
+    assert info["primary"] == "earth"
+    assert info["secondary"] == "moon"
+    assert info["mu"] == pytest.approx(cr3bp_mu_for_system("earth_moon"), abs=1e-15)
+    assert info["distance_scale_km"] == pytest.approx(384400.0, abs=1e-12)
+    assert info["time_scale_s"] == pytest.approx(375190.2619188345, abs=1e-9)
+    assert info["velocity_scale_km_s"] == pytest.approx(1.0245468473357071, abs=1e-12)
+
+
+def test_native_output_conversion_matches_expected_inertial_scaling():
+    times_s, states_km, body_ephem = convert_cr3bp_output(
+        "earth_moon",
+        [0.0, np.pi / 2.0],
+        [[0.1, 0.2, 0.3, 0.01, -0.02, 0.03], [0.1, 0.2, 0.3, 0.01, -0.02, 0.03]],
+    )
+    info = _cr3bp_system_info("earth_moon")
+    scale_r = info["distance_scale_km"]
+    scale_v = info["velocity_scale_km_s"]
+    np.testing.assert_allclose(times_s, [0.0, (np.pi / 2.0) * info["time_scale_s"]], rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(states_km[0], [0.1 * scale_r, 0.2 * scale_r, 0.3 * scale_r, -0.19 * scale_v, 0.08 * scale_v, 0.03 * scale_v], rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(states_km[1], [-0.2 * scale_r, 0.1 * scale_r, 0.3 * scale_r, -0.08 * scale_v, -0.19 * scale_v, 0.03 * scale_v], rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(body_ephem["earth"][0], [-info["mu"] * scale_r, 0.0, 0.0], rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(body_ephem["moon"][1], [0.0, (1.0 - info["mu"]) * scale_r, 0.0], rtol=0.0, atol=1e-9)
+
 
 @pytest.mark.parametrize(
     "case",
