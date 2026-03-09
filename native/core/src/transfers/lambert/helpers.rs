@@ -2,8 +2,6 @@ use std::f64::consts::PI;
 
 use super::types::{LambertSolveError, MultiRevBranch, TransferPath};
 
-pub(crate) const GEOMETRY_TOL: f64 = 1.0e-12;
-
 #[derive(Debug, Clone)]
 pub(crate) struct LambertGeometry {
     pub r1_vec: [f64; 3],
@@ -95,7 +93,8 @@ pub(crate) fn lambert_geometry(
     let base_angle = cos_dtheta.acos();
     let cross = cross3(r1_vec, r2_vec);
     let cross_mag = norm3(cross);
-    if !cross_mag.is_finite() || cross_mag <= GEOMETRY_TOL * r1 * r2 {
+    let singular_cross_tol = f64::EPSILON * r1 * r2;
+    if !cross_mag.is_finite() || cross_mag <= singular_cross_tol {
         return Err(LambertSolveError::degenerate_geometry(
             "Lambert geometry is singular or nearly singular; transfer plane is undefined",
         ));
@@ -176,10 +175,12 @@ pub(crate) fn minmax_distances(
         return [pericenter, apocenter];
     }
     if e <= 1.0e-14 {
-        return [
-            minimum_distance,
-            maximum_distance.max(apocenter.min(maximum_distance)),
-        ];
+        let circular_radius = if a.is_finite() && a > 0.0 {
+            a
+        } else {
+            minimum_distance
+        };
+        return [circular_radius, circular_radius];
     }
 
     let ehat = scale3(evec, 1.0 / e);
@@ -207,4 +208,26 @@ pub(crate) fn minmax_distances(
     }
 
     [minimum_distance, maximum_distance]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lambert_geometry;
+
+    #[test]
+    fn accepts_near_antipodal_geometry_with_defined_plane() {
+        let geometry = lambert_geometry([7000.0, 0.0, 0.0], [-7000.0, 1.0e-9, 0.0])
+            .expect("geometry should remain solvable");
+        assert!(geometry.base_angle.is_finite());
+    }
+
+    #[test]
+    fn rejects_exactly_antipodal_geometry_without_plane() {
+        let error = lambert_geometry([7000.0, 0.0, 0.0], [-7000.0, 0.0, 0.0])
+            .expect_err("exactly antipodal endpoints should remain singular");
+        assert!(
+            error.to_string().contains("transfer plane is undefined"),
+            "unexpected error: {error}"
+        );
+    }
 }

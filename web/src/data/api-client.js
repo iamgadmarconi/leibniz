@@ -92,6 +92,10 @@ export function fetchLambertTransfer(body) {
   return postJson("/transfers/lambert", body);
 }
 
+export function fetchLambertPorkchop(body) {
+  return postJson("/transfers/lambert/porkchop", body);
+}
+
 export function fetchReframe(frameType, referenceBody, frameParams = {}) {
   return postJson("/reframe", {
     frame_type: frameType,

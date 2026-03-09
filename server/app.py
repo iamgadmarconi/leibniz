@@ -33,7 +33,7 @@ from leibniz.frames import (
     compute_ground_track_terminator,
     create_native_frame_bundle,
 )
-from leibniz.transfers import solve_lambert_transfer
+from leibniz.transfers import solve_lambert_porkchop, solve_lambert_transfer
 
 from .schemas import (
     BodyInfo,
@@ -55,6 +55,8 @@ from .schemas import (
     Cr3bpOrbitFamilyResponse,
     Diagnostics,
     EphemerisRequest,
+    LambertPorkchopRequest,
+    LambertPorkchopResponse,
     LambertTransferRequest,
     LambertTransferResponse,
     ModelSchema,
@@ -355,6 +357,20 @@ def lambert_transfer(req: LambertTransferRequest):
         trajectory_times_et=trajectory_times_et,
     )
     return result
+
+
+@app.post("/api/transfers/lambert/porkchop", response_model=LambertPorkchopResponse)
+def lambert_porkchop(req: LambertPorkchopRequest):
+    try:
+        return solve_lambert_porkchop(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
 
 
 @app.post("/api/reframe")

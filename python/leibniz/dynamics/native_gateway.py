@@ -111,3 +111,8 @@ def generate_cr3bp_heteroclinic_connections(*args: Any, **kwargs: Any) -> Any:
 def solve_lambert(*args: Any, **kwargs: Any) -> Any:
     require_native()
     return _native.solve_lambert(*args, **kwargs)
+
+
+def solve_lambert_porkchop(*args: Any, **kwargs: Any) -> Any:
+    require_native()
+    return _native.solve_lambert_porkchop(*args, **kwargs)

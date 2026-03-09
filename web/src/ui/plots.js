@@ -814,9 +814,23 @@ export function createPlotController(config) {
     const xLabel = String(payload?.xLabel || "x");
     const yLabel = String(payload?.yLabel || "y");
     const title = String(payload?.title || "Workflow plot");
+    const extraLayout = { ...(payload?.layout || {}) };
+    delete extraLayout.xaxis;
+    delete extraLayout.yaxis;
     const payloadTraces = Array.isArray(payload?.traces) ? payload.traces : [];
     const tracesFromPayload = payloadTraces
       .map((trace, idx) => {
+        if (Array.isArray(trace?.x) && Array.isArray(trace?.y)) {
+          const normalized = {
+            ...trace,
+            name: String(trace?.name || `Trace ${idx + 1}`),
+          };
+          if (!normalized.type) normalized.type = "scatter";
+          if (normalized.type === "scatter" && !normalized.hovertemplate) {
+            normalized.hovertemplate = `${normalized.name}<br>${xLabel}: %{x}<br>${yLabel}: %{y}<extra></extra>`;
+          }
+          return normalized;
+        }
         const points = Array.isArray(trace?.points) ? trace.points : [];
         const validPoints = points.filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
         const x = validPoints.map((p) => p[0]);
@@ -873,8 +887,8 @@ export function createPlotController(config) {
       traces,
       {
         ...plotLayout,
-        xaxis: { ...plotLayout.xaxis, title: xLabel },
-        yaxis: { ...plotLayout.yaxis, title: yLabel },
+        xaxis: { ...plotLayout.xaxis, title: xLabel, ...(payload?.layout?.xaxis || {}) },
+        yaxis: { ...plotLayout.yaxis, title: yLabel, ...(payload?.layout?.yaxis || {}) },
         title: {
           text: title,
           font: { color: "#8b8fa3", size: 12 },
@@ -890,9 +904,10 @@ export function createPlotController(config) {
           b: 38,
         },
         annotations,
-        showlegend: tracesFromPayload.length > 1,
+        showlegend: typeof payload?.showLegend === "boolean" ? payload.showLegend : tracesFromPayload.length > 1,
+        ...extraLayout,
       },
-      plotConfig,
+      { ...plotConfig, ...(payload?.config || {}) },
     );
     attachWorkflowPointClickListener();
     if (workflowPanelMetaEl) {

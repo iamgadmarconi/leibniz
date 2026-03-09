@@ -176,6 +176,45 @@ class LambertTransferResponse(BaseModel):
     extremal_distances: list[float]
 
 
+class LambertPorkchopRequest(BaseModel):
+    departure_body: str
+    arrival_body: str
+    departure_epoch: str
+    arrival_epoch: str
+    central_body: str = "sun"
+    path: Literal["short", "long"] = "short"
+    branch: Literal["right", "left"] = "right"
+    revolutions: int = 0
+    departure_window_days: float = 120.0
+    arrival_window_days: float = 120.0
+    grid_size: int = 31
+
+
+class LambertPorkchopResponse(BaseModel):
+    departure_body: str
+    arrival_body: str
+    central_body: str
+    departure_epoch: str
+    arrival_epoch: str
+    path: str
+    branch: str
+    revolutions: int
+    departure_window_days: float
+    arrival_window_days: float
+    grid_size: int
+    departure_epochs: list[str]
+    arrival_epochs: list[str]
+    c3_departure_grid: list[list[float | None]]
+    v_inf_arrival_grid: list[list[float | None]]
+    tof_days_grid: list[list[float | None]]
+    feasible_count: int
+    best_departure_epoch: str | None = None
+    best_arrival_epoch: str | None = None
+    best_c3_departure: float | None = None
+    best_v_inf_arrival: float | None = None
+    best_tof_days: float | None = None
+
+
 class EphemerisRequest(BaseModel):
     bodies: list[str]
     epoch: str

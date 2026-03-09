@@ -45,6 +45,7 @@ import {
 } from "../runtime/main.js";
 import {
   fetchBodies,
+  fetchLambertPorkchop,
   fetchLambertTransfer,
   fetchReframe,
   fetchCr3bpInitialCondition,
@@ -387,8 +388,10 @@ export async function initApp() {
     appendWorkflowLog: logger.append,
     setMiniStatus,
     artifactLibraryController,
+    fetchLambertPorkchop,
     fetchLambertTransfer,
     getSimulationController: () => simulationController,
+    plotController,
   });
 
   const { generateOrbitFamilyArtifact, computeOrbitArtifact } = orbitActions;
