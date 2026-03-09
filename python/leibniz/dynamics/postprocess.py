@@ -11,6 +11,15 @@ from .models import ModelExecution
 from .types import SimulationResult
 
 
+def _offset_render_body_names(central_body: str) -> list[str]:
+    names: list[str] = []
+    for name in ("sun", central_body):
+        key = str(name).lower()
+        if key in BODY_CATALOG and key not in names:
+            names.append(key)
+    return names
+
+
 def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> SimulationResult:
     times_arr, states_arr, derivs_arr, accepted, rejected, *tail = execution.raw_result
     accel_diag_raw = tail[3] if len(tail) > 3 else None
@@ -54,7 +63,7 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         try:
             load_kernels()
             epoch_et = epoch_to_et(str(epoch_str))
-            body_names = list(BODY_CATALOG.keys())
+            body_names = _offset_render_body_names(cb)
             render_ephem = get_body_positions(
                 body_names,
                 epoch_et,
