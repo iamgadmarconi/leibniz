@@ -70,6 +70,21 @@ export function bindSimulationEvents(ctx) {
     }
   };
 
+  if (optional.nbodySelectAllBtn) {
+    optional.nbodySelectAllBtn.onclick = () => {
+      const bodyGridEl = required.bodyGrid;
+      bodyGridEl.querySelectorAll(".body-chip").forEach((chip) => chip.classList.add("selected"));
+      ctx.onSelectedBodiesChange?.();
+    };
+  }
+  if (optional.nbodyDeselectAllBtn) {
+    optional.nbodyDeselectAllBtn.onclick = () => {
+      const bodyGridEl = required.bodyGrid;
+      bodyGridEl.querySelectorAll(".body-chip").forEach((chip) => chip.classList.remove("selected"));
+      ctx.onSelectedBodiesChange?.();
+    };
+  }
+
   required.runBtn.onclick = () => {
     void ctx.runSim();
   };

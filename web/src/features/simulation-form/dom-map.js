@@ -88,6 +88,8 @@ const OPTIONAL_IDS = [
   "cr3bpAmplitudeYWrap",
   "cr3bpAmplitudeZWrap",
   "cr3bpPhaseRow",
+  "nbodySelectAllBtn",
+  "nbodyDeselectAllBtn",
 ];
 
 function queryByIdOrRole(root, id) {
