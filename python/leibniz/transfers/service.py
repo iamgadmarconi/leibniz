@@ -6,7 +6,11 @@ from typing import Any
 import numpy as np
 
 from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, get_body_state, load_kernels
-from leibniz.dynamics.native_gateway import integrate_native, solve_lambert, solve_lambert_porkchop
+from leibniz.dynamics.native_gateway import (
+    integrate_native,
+    solve_lambert,
+    solve_lambert_porkchop as solve_native_lambert_porkchop,
+)
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
@@ -210,15 +214,15 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
         np.asarray(get_body_state(arrival_body, float(sample_et)), dtype=np.float64)
         for sample_et in arr_ets
     ]
-    native = solve_lambert_porkchop(
+    native = solve_native_lambert_porkchop(
         np.asarray(departure_states, dtype=np.float64),
         np.asarray(arrival_states, dtype=np.float64),
         np.asarray(dep_ets, dtype=np.float64),
         np.asarray(arr_ets, dtype=np.float64),
         float(BODY_CATALOG[central_body].mu),
-        revolutions=revolutions,
-        path=path,
-        branch=branch,
+        revolutions,
+        path,
+        branch,
     )
 
     best_departure_index = native.get("best_departure_index")
