@@ -1,18 +1,81 @@
 import * as THREE from "three";
+import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 
 export const MIN_PIXEL_SIZE = 6;
 
+/** Bodies with custom OBJ models (path relative to project root). */
+export const BODY_MODELS = {
+  moon: "models/moon.obj",
+  phobos: "models/phobos.obj",
+  deimos: "models/deimos.obj",
+  io: "models/io.obj",
+  amalthea: "models/amalthea.obj",
+  thebe: "models/thebe.obj",
+  mimas: "models/mimas.obj",
+  enceladus: "models/enceladus.obj",
+  tethys: "models/tethys.obj",
+  dione: "models/dione.obj",
+  rhea: "models/rhea.obj",
+  hyperion: "models/hyperion.obj",
+  iapetus: "models/iapetus.obj",
+  phoebe: "models/phoebe.obj",
+  janus: "models/janus.obj",
+  epimetheus: "models/epimetheus.obj",
+  atlas: "models/atlas.obj",
+  prometheus: "models/prometheus.obj",
+  pandora: "models/pandora.obj",
+  pan: "models/pan.obj",
+  helene: "models/helene.obj",
+  larissa: "models/larissa.obj",
+  proteus: "models/proteus.obj",
+};
+
 export const BODY_DEFAULTS = {
-  sun: { texture: "textures/8k_sun.jpg", baseColor: [253, 184, 19], accent: [255, 120, 0], emissive: true, style: "star", obliquity: 7.25, rotationPeriod: 25.05 },
-  mercury: { texture: "textures/8k_mercury.jpg", baseColor: [140, 126, 108], accent: [90, 80, 70], emissive: false, style: "cratered", obliquity: 0.034, rotationPeriod: 58.646 },
-  venus: { texture: "textures/8k_venus_surface.jpg", atmosphereTexture: "textures/4k_venus_atmosphere.jpg", atmosphereOpacity: 0.55, baseColor: [232, 205, 160], accent: [200, 170, 120], emissive: false, style: "banded", obliquity: 177.36, rotationPeriod: 243.023 },
-  earth: { texture: "textures/8k_earth_daymap.jpg", atmosphereTexture: "textures/8k_earth_clouds.jpg", atmosphereOpacity: 0.35, baseColor: [43, 101, 236], accent: [34, 139, 34], emissive: false, style: "earthlike", obliquity: 23.44, rotationPeriod: 0.99727 },
-  moon: { texture: "textures/8k_moon.jpg", baseColor: [180, 180, 180], accent: [120, 120, 120], emissive: false, style: "cratered", obliquity: 6.68, rotationPeriod: 27.322 },
-  mars: { texture: "textures/8k_mars.jpg", baseColor: [193, 68, 14], accent: [160, 50, 10], emissive: false, style: "banded", obliquity: 25.19, rotationPeriod: 1.02596 },
-  jupiter: { texture: "textures/8k_jupiter.jpg", baseColor: [210, 165, 120], accent: [180, 130, 80], emissive: false, style: "banded", obliquity: 3.13, rotationPeriod: 0.41354 },
-  saturn: { texture: "textures/8k_saturn.jpg", baseColor: [240, 220, 180], accent: [200, 170, 130], emissive: false, style: "banded", obliquity: 26.73, rotationPeriod: 0.44401 },
-  uranus: { texture: "textures/2k_uranus.jpg", baseColor: [180, 220, 230], accent: [140, 190, 210], emissive: false, style: "banded", obliquity: 97.77, rotationPeriod: 0.71833 },
-  neptune: { texture: "textures/2k_neptune.jpg", baseColor: [65, 105, 225], accent: [45, 85, 200], emissive: false, style: "banded", obliquity: 28.32, rotationPeriod: 0.67125 },
+  sun: { texture: "textures/sun.jpg", baseColor: [253, 184, 19], accent: [255, 120, 0], emissive: true, style: "star", obliquity: 7.25, rotationPeriod: 25.05 },
+  mercury: { texture: "textures/mercury.jpg", baseColor: [140, 126, 108], accent: [90, 80, 70], emissive: false, style: "cratered", obliquity: 0.034, rotationPeriod: 58.646 },
+  venus: { texture: "textures/venus_surface.jpg", atmosphereTexture: "textures/venus_atmosphere.jpg", atmosphereOpacity: 0.55, baseColor: [232, 205, 160], accent: [200, 170, 120], emissive: false, style: "banded", obliquity: 177.36, rotationPeriod: 243.023 },
+  earth: { texture: "textures/earth_daymap.jpg", atmosphereTexture: "textures/earth_clouds.jpg", atmosphereOpacity: 0.35, baseColor: [43, 101, 236], accent: [34, 139, 34], emissive: false, style: "earthlike", obliquity: 23.44, rotationPeriod: 0.99727 },
+  moon: { texture: "textures/moon.jpg", baseColor: [180, 180, 180], accent: [120, 120, 120], emissive: false, style: "cratered", obliquity: 6.68, rotationPeriod: 27.322 },
+  mars: { texture: "textures/mars.jpg", baseColor: [193, 68, 14], accent: [160, 50, 10], emissive: false, style: "banded", obliquity: 25.19, rotationPeriod: 1.02596 },
+  phobos: { texture: "textures/phobos.jpg", baseColor: [184, 115, 51], accent: [139, 90, 43], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.31891 },
+  deimos: { texture: "textures/deimos.jpg", baseColor: [139, 115, 85], accent: [100, 85, 65], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.26244 },
+  jupiter: { texture: "textures/jupiter.jpg", baseColor: [210, 165, 120], accent: [180, 130, 80], emissive: false, style: "banded", obliquity: 3.13, rotationPeriod: 0.41354 },
+  io: { texture: "textures/io.jpg", baseColor: [244, 208, 63], accent: [200, 160, 40], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.76914 },
+  europa: { texture: "textures/europa.jpg", baseColor: [245, 245, 220], accent: [220, 220, 180], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 3.55118 },
+  ganymede: { texture: "textures/ganymede.jpg", baseColor: [192, 192, 192], accent: [140, 140, 140], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 7.15455 },
+  callisto: { texture: "textures/callisto.jpg", baseColor: [74, 74, 74], accent: [50, 50, 50], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 16.68902 },
+  amalthea: { texture: "textures/amalthea.jpg", baseColor: [205, 133, 63], accent: [160, 100, 50], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.49818 },
+  himalia: { texture: "textures/himalia.jpg", baseColor: [139, 115, 85], accent: [100, 85, 65], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.324 },
+  thebe: { texture: "textures/thebe.jpg", baseColor: [160, 82, 45], accent: [120, 60, 30], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.6745 },
+  adrastea: { texture: "textures/adrastea.jpg", baseColor: [139, 90, 43], accent: [100, 65, 30], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.29826 },
+  metis: { texture: "textures/metis.jpg", baseColor: [210, 105, 30], accent: [160, 80, 25], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.29478 },
+  saturn: { texture: "textures/saturn.jpg", baseColor: [240, 220, 180], accent: [200, 170, 130], emissive: false, style: "banded", obliquity: 26.73, rotationPeriod: 0.44401 },
+  mimas: { texture: "textures/mimas.jpg", baseColor: [211, 211, 211], accent: [180, 180, 180], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.94242 },
+  enceladus: { texture: "textures/enceladus.jpg", baseColor: [255, 250, 240], accent: [240, 235, 220], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.37022 },
+  tethys: { texture: "textures/tethys.jpg", baseColor: [245, 245, 245], accent: [220, 220, 220], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.88780 },
+  dione: { texture: "textures/dione.jpg", baseColor: [232, 232, 232], accent: [200, 200, 200], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 2.73692 },
+  rhea: { texture: "textures/rhea.jpg", baseColor: [192, 192, 192], accent: [160, 160, 160], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 4.51750 },
+  titan: { texture: "textures/titan.jpg", atmosphereTexture: "textures/titan_atmosphere.jpg", atmosphereOpacity: 0.4, baseColor: [255, 165, 0], accent: [200, 130, 0], emissive: false, style: "banded", obliquity: 0, rotationPeriod: 15.94542 },
+  hyperion: { texture: "textures/hyperion.jpg", baseColor: [139, 115, 85], accent: [100, 85, 65], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 21.27661 },
+  iapetus: { texture: "textures/iapetus.jpg", baseColor: [47, 79, 79], accent: [35, 60, 60], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 79.32154 },
+  phoebe: { texture: "textures/phoebe.jpg", baseColor: [74, 74, 74], accent: [50, 50, 50], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.386 },
+  janus: { texture: "textures/janus.jpg", baseColor: [169, 169, 169], accent: [140, 140, 140], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.69466 },
+  epimetheus: { texture: "textures/epimetheus.jpg", baseColor: [128, 128, 128], accent: [100, 100, 100], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.69433 },
+  atlas: { texture: "textures/atlas.jpg", baseColor: [222, 184, 135], accent: [180, 150, 100], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.60169 },
+  prometheus: { texture: "textures/prometheus.jpg", baseColor: [205, 133, 63], accent: [160, 100, 50], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.61299 },
+  pandora: { texture: "textures/pandora.jpg", baseColor: [210, 105, 30], accent: [160, 80, 25], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.62850 },
+  uranus: { texture: "textures/uranus.jpg", baseColor: [180, 220, 230], accent: [140, 190, 210], emissive: false, style: "banded", obliquity: 97.77, rotationPeriod: 0.71833 },
+  ariel: { texture: "textures/ariel.jpg", baseColor: [176, 224, 230], accent: [140, 190, 200], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 2.52038 },
+  umbriel: { texture: "textures/umbirel.jpg", baseColor: [74, 74, 74], accent: [50, 50, 50], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 4.14418 },
+  titania: { texture: "textures/titania.jpg", baseColor: [192, 192, 192], accent: [160, 160, 160], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 8.70587 },
+  oberon: { texture: "textures/oberon.jpg", baseColor: [128, 128, 128], accent: [100, 100, 100], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 13.46323 },
+  miranda: { texture: "textures/miranda.jpg", baseColor: [211, 211, 211], accent: [180, 180, 180], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.41348 },
+  puck: { texture: "textures/puck.jpg", baseColor: [169, 169, 169], accent: [140, 140, 140], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.76183 },
+  neptune: { texture: "textures/neptune.jpg", baseColor: [65, 105, 225], accent: [45, 85, 200], emissive: false, style: "banded", obliquity: 28.32, rotationPeriod: 0.67125 },
+  triton: { texture: "textures/triton.jpg", baseColor: [224, 255, 255], accent: [200, 235, 235], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 5.87685 },
+  nereid: { texture: "textures/nereid.jpg", baseColor: [176, 196, 222], accent: [140, 160, 190], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 360.14 },
+  proteus: { texture: "textures/proteus.jpg", baseColor: [105, 105, 105], accent: [80, 80, 80], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.12231 },
+  pluto: { texture: "textures/pluto.jpg", baseColor: [222, 184, 135], accent: [180, 150, 100], emissive: false, style: "cratered", obliquity: 122.53, rotationPeriod: 6.38723 },
 };
 
 const TEX_SIZE = 512;
@@ -252,6 +315,51 @@ function loadAtmosphereTexture(bodyId, onLoaded) {
   );
 }
 
+const objLoader = new OBJLoader();
+/** Cache: modelPath -> { object, maxDim } (unscaled) */
+const modelCache = new Map();
+
+function loadBodyModel(bodyId, modelPath, sceneRadius, material, onLoaded) {
+  const cached = modelCache.get(modelPath);
+  if (cached) {
+    const clone = cached.object.clone();
+    clone.traverse((child) => {
+      if (child.isMesh) {
+        child.material = material.clone();
+      }
+    });
+    const scale = sceneRadius / cached.maxDim;
+    clone.scale.setScalar(scale);
+    onLoaded(clone);
+    return;
+  }
+
+  objLoader.load(
+    modelPath,
+    (obj) => {
+      const box = new THREE.Box3().setFromObject(obj);
+      const size = box.getSize(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z) || 1;
+      const scale = sceneRadius / maxDim;
+
+      const unscaled = obj.clone();
+      modelCache.set(modelPath, { object: unscaled, maxDim });
+
+      obj.traverse((child) => {
+        if (child.isMesh) {
+          child.material = material;
+        }
+      });
+      obj.scale.setScalar(scale);
+      onLoaded(obj);
+    },
+    undefined,
+    () => {
+      onLoaded(null);
+    },
+  );
+}
+
 export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   const sceneRadius = radiusKm * sceneScale;
   const geometry = new THREE.SphereGeometry(sceneRadius, 48, 48);
@@ -272,12 +380,27 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
 
   loadRealTexture(bodyId);
 
-  const mesh = new THREE.Mesh(geometry, material);
+  const mesh = new THREE.Group();
   const rotPeriodSec = (defaults?.rotationPeriod ?? 1) * 86400;
   mesh.userData = { bodyId, radiusKm, baseScale: 1, rotationPeriodSec: rotPeriodSec };
 
   if (defaults?.obliquity != null) {
     mesh.rotation.x = THREE.MathUtils.degToRad(defaults.obliquity);
+  }
+
+  const modelPath = BODY_MODELS[bodyId];
+  if (modelPath) {
+    const spherePlaceholder = new THREE.Mesh(geometry, material.clone());
+    mesh.add(spherePlaceholder);
+
+    loadBodyModel(bodyId, modelPath, sceneRadius, material, (modelMesh) => {
+      if (modelMesh) {
+        spherePlaceholder.visible = false;
+        mesh.add(modelMesh);
+      }
+    });
+  } else {
+    mesh.add(new THREE.Mesh(geometry, material));
   }
 
   const checkTexture = () => {

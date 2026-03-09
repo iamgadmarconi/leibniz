@@ -1,8 +1,8 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
-// Optional: place satellite.glb in public/textures/ for a custom spacecraft mesh; otherwise the octahedron placeholder is used.
-const SATELLITE_PATH = "/textures/satellite.glb";
+// Optional: place satellite.glb in models/ for a custom spacecraft mesh; otherwise the octahedron placeholder is used.
+const SATELLITE_PATH = "/models/satellite.glb";
 const MODEL_SIZE = 0.6;
 const SC_BASE_RADIUS = 0.001;
 const SC_TARGET_PX = 12;
@@ -47,7 +47,7 @@ export class TrajectoryRenderer {
       () => {
         // Model optional: fallback octahedron is already added in setData()
         if (import.meta.env?.DEV) {
-          console.debug("Satellite model not loaded (using placeholder). Add public/textures/satellite.glb for a custom mesh.");
+          console.debug("Satellite model not loaded (using placeholder). Add models/satellite.glb for a custom mesh.");
         }
       },
     );

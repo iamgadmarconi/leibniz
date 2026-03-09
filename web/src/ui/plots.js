@@ -10,19 +10,20 @@ const DEFAULT_PLOT_LAYOUT = {
 const DEFAULT_PLOT_CONFIG = { responsive: true, displayModeBar: false };
 const DEFAULT_BASE_STATE_NAMES = ["x", "y", "z", "vx", "vy", "vz"];
 const GROUND_TRACK_TEXTURES = {
-  sun: "textures/8k_sun.jpg",
-  mercury: "textures/8k_mercury.jpg",
-  venus: "textures/8k_venus_surface.jpg",
-  earth: "textures/8k_earth_daymap.jpg",
-  moon: "textures/8k_moon.jpg",
-  mars: "textures/8k_mars.jpg",
-  jupiter: "textures/8k_jupiter.jpg",
-  saturn: "textures/8k_saturn.jpg",
-  uranus: "textures/2k_uranus.jpg",
-  neptune: "textures/2k_neptune.jpg",
+  sun: "textures/sun.jpg",
+  mercury: "textures/mercury.jpg",
+  venus: "textures/venus_surface.jpg",
+  earth: "textures/earth_daymap.jpg",
+  moon: "textures/moon.jpg",
+  mars: "textures/mars.jpg",
+  jupiter: "textures/jupiter.jpg",
+  saturn: "textures/saturn.jpg",
+  uranus: "textures/uranus.jpg",
+  neptune: "textures/neptune.jpg",
+  pluto: "textures/pluto.jpg",
 };
 const GROUND_TRACK_NIGHT_TEXTURES = {
-  earth: "textures/8k_earth_nightmap.jpg",
+  earth: "textures/earth_nightmap.jpg",
 };
 const BACKDROP_BLEND_WIDTH = 512;
 const BACKDROP_BLEND_HEIGHT = 256;

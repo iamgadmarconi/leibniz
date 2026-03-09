@@ -7,7 +7,7 @@ export function createScene(canvas) {
 
   const scene = new THREE.Scene();
   const textureLoader = new THREE.TextureLoader();
-  const skyTexture = textureLoader.load("/textures/8k_stars_milky_way.jpg");
+  const skyTexture = textureLoader.load("/textures/stars_milky_way.jpg");
   skyTexture.colorSpace = THREE.SRGBColorSpace;
   skyTexture.mapping = THREE.EquirectangularReflectionMapping;
   scene.background = skyTexture;

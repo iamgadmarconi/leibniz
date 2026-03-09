@@ -1,12 +1,6 @@
+pub use crate::cr3bp::families::Cr3bpPeriodicOrbitFamily;
 use crate::dynamics::StmPropagationOptions;
 use crate::poincare::singlehit::SingleHitSearchSpec;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cr3bpPeriodicOrbitFamily {
-    Halo,
-    Lyapunov,
-    Vertical,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConvergenceOptions {
