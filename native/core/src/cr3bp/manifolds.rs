@@ -48,6 +48,7 @@ pub struct Cr3bpManifoldRequest {
     pub amplitude_x: Option<f64>,
     pub amplitude_z: Option<f64>,
     pub zenith: Cr3bpZenith,
+    pub target_jacobi: Option<f64>,
     pub stable: bool,
     pub direction: Cr3bpManifoldDirection,
     pub step: f64,
@@ -83,6 +84,7 @@ pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpMa
         amplitude_x: request.amplitude_x,
         amplitude_z: request.amplitude_z,
         zenith: request.zenith,
+        target_jacobi: request.target_jacobi,
     })?;
     let fractions = sample_fractions(request.step);
     let orbit_times: Vec<f64> = fractions
@@ -422,6 +424,7 @@ mod tests {
             amplitude_x: Some(0.01),
             amplitude_z: None,
             zenith: Cr3bpZenith::Northern,
+            target_jacobi: None,
             stable: false,
             direction: Cr3bpManifoldDirection::Positive,
             step: 0.5,

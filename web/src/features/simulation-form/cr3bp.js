@@ -41,6 +41,9 @@ export function syncCr3bpIcControls(ctx) {
   if (ctx.elements.optional.cr3bpPhaseRow) {
     ctx.elements.optional.cr3bpPhaseRow.style.display = family === "lissajous" ? "flex" : "none";
   }
+  if (ctx.elements.optional.cr3bpTargetJacobiWrap) {
+    ctx.elements.optional.cr3bpTargetJacobiWrap.style.display = family === "lissajous" ? "none" : "";
+  }
 
   if (family === "halo") {
     setLabelAndPlaceholder(
@@ -236,6 +239,10 @@ export function buildCr3bpInitialConditionRequest(ctx) {
     body.amplitude_z = parsePositiveFloat(ctx.elements.optional.cr3bpAmplitudeZ?.value, "Amplitude Z");
     body.phi = parseFloat(ctx.elements.optional.cr3bpPhi?.value || "0");
     body.psi = parseFloat(ctx.elements.optional.cr3bpPsi?.value || "0");
+  }
+  const targetJacobi = Number(ctx.elements.optional.cr3bpTargetJacobi?.value);
+  if (family !== "lissajous" && Number.isFinite(targetJacobi)) {
+    body.target_jacobi = targetJacobi;
   }
   return body;
 }

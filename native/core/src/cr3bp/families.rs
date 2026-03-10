@@ -67,6 +67,7 @@ pub struct OrbitFamilySeedRequest {
     pub amplitude_x: Option<f64>,
     pub amplitude_z: Option<f64>,
     pub zenith: Cr3bpZenith,
+    pub target_jacobi: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -413,6 +414,7 @@ pub fn correction_spec(
             Cr3bpPeriodicOrbitCorrectionSpec::vertical(request.mu, initial_state)
         }
     };
+    spec.target_jacobi = request.target_jacobi;
     if let Some(guess) = estimate_half_period(request.mu, request.family, initial_state)? {
         spec.half_period_guess = Some(guess);
         spec.half_period_window = Some((0.5 * guess).clamp(0.5, 2.0));

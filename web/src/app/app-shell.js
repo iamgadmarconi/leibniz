@@ -196,6 +196,14 @@ export async function renderAppShell(root = document) {
                         <option value="southern">Southern</option>
                       </select>
                     </div>
+                    <div id="workflowFamilyTargetParameterField">
+                      <label>Target continuation</label>
+                      <select id="workflowFamilyTargetParameter">
+                        <option value="amplitude" selected>Amplitude</option>
+                        <option value="jacobi">Jacobi</option>
+                        <option value="advanced">Advanced</option>
+                      </select>
+                    </div>
                     <div id="workflowOrbitAmplitudeXField">
                       <label>Amplitude X</label>
                       <input id="workflowOrbitAmplitudeX" type="number" step="any" value="0.01" />
@@ -207,6 +215,10 @@ export async function renderAppShell(root = document) {
                     <div id="workflowOrbitAmplitudeZField">
                       <label>Amplitude Z</label>
                       <input id="workflowOrbitAmplitudeZ" type="number" step="any" value="0.01" />
+                    </div>
+                    <div id="workflowOrbitTargetJacobiField">
+                      <label>Target Jacobi</label>
+                      <input id="workflowOrbitTargetJacobi" type="number" step="any" placeholder="Target Jacobi" />
                     </div>
                     <div id="workflowOrbitPhiField">
                       <label>phi (rad)</label>
@@ -249,15 +261,6 @@ export async function renderAppShell(root = document) {
                       <button id="workflowArtifactFamilyClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
                     <div class="workflow-param-grid">
-                        <div>
-                          <label>Target parameter</label>
-                          <select id="workflowFamilyTargetParameter">
-                            <option value="auto" selected>auto</option>
-                            <option value="x">x</option>
-                            <option value="y">y</option>
-                            <option value="z">z</option>
-                          </select>
-                        </div>
                       <div><label>Step size</label><input id="workflowFamilyStepSize" type="number" step="any" value="0.01" /></div>
                       <div><label>Max members</label><input id="workflowFamilyMaxMembers" type="number" step="1" min="2" value="25" /></div>
                       <div><label>Propagation steps</label><input id="workflowFamilyPropagationSteps" type="number" step="1" min="100" value="800" /></div>

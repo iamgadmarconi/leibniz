@@ -210,7 +210,7 @@ fn generate_cr3bp_libration_points<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", phi=0.0, psi=0.0))]
+#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", target_jacobi=None, phi=0.0, psi=0.0))]
 fn generate_cr3bp_initial_condition<'py>(
     py: Python<'py>,
     system_id: &str,
@@ -220,6 +220,7 @@ fn generate_cr3bp_initial_condition<'py>(
     amplitude_y: Option<f64>,
     amplitude_z: Option<f64>,
     zenith: &str,
+    target_jacobi: Option<f64>,
     phi: f64,
     psi: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -227,6 +228,11 @@ fn generate_cr3bp_initial_condition<'py>(
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let out = PyDict::new(py);
     if family.trim().eq_ignore_ascii_case("lissajous") {
+        if target_jacobi.is_some() {
+            return Err(PyValueError::new_err(
+                "target_jacobi is not supported for lissajous seeds",
+            ));
+        }
         let state = native_core::cr3bp::families::lissajous_seed(
             system.mu,
             libration_point,
@@ -257,6 +263,7 @@ fn generate_cr3bp_initial_condition<'py>(
         amplitude_x,
         amplitude_z,
         zenith,
+        target_jacobi,
     })
     .map_err(to_py_err)?;
     out.set_item("system", system.id.as_str())?;
@@ -270,7 +277,7 @@ fn generate_cr3bp_initial_condition<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_z=None, zenith="northern", target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
+#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_z=None, zenith="northern", target_jacobi=None, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
 fn generate_cr3bp_orbit_family<'py>(
     py: Python<'py>,
     system_id: &str,
@@ -279,6 +286,7 @@ fn generate_cr3bp_orbit_family<'py>(
     amplitude_x: Option<f64>,
     amplitude_z: Option<f64>,
     zenith: &str,
+    target_jacobi: Option<f64>,
     target_axis: &str,
     target_parameter: Option<f64>,
     step_size: f64,
@@ -296,11 +304,32 @@ fn generate_cr3bp_orbit_family<'py>(
         amplitude_x,
         amplitude_z,
         zenith,
+        target_jacobi,
     })
     .map_err(to_py_err)?;
-    let axis = continuation_axis(family, target_axis)?;
-    let selector = ContinuationParameterSelector::state_index(axis);
-    let default_target = seed.initial_state[axis] + 0.1;
+    let use_jacobi_continuation = target_axis.trim().eq_ignore_ascii_case("jacobi");
+    let (selector, target_bounds) = if use_jacobi_continuation {
+        let step_sign = if step_size == 0.0 {
+            1.0
+        } else {
+            step_size.signum()
+        };
+        let default_target = seed.jacobi + 0.05 * step_sign;
+        (
+            ContinuationParameterSelector::TargetJacobi,
+            [seed.jacobi, target_parameter.unwrap_or(default_target)],
+        )
+    } else {
+        let axis = continuation_axis(family, target_axis)?;
+        let default_target = seed.initial_state[axis] + 0.1;
+        (
+            ContinuationParameterSelector::state_index(axis),
+            [
+                seed.initial_state[axis],
+                target_parameter.unwrap_or(default_target),
+            ],
+        )
+    };
     let mut spec = Cr3bpPeriodicOrbitContinuationSpec::natural(
         native_core::cr3bp::families::correction_spec(
             OrbitFamilySeedRequest {
@@ -310,6 +339,7 @@ fn generate_cr3bp_orbit_family<'py>(
                 amplitude_x,
                 amplitude_z,
                 zenith,
+                target_jacobi,
             },
             native_core::cr3bp::families::initial_seed(OrbitFamilySeedRequest {
                 mu: system.mu,
@@ -318,15 +348,13 @@ fn generate_cr3bp_orbit_family<'py>(
                 amplitude_x,
                 amplitude_z,
                 zenith,
+                target_jacobi,
             })
             .map_err(to_py_err)?,
         )
         .map_err(to_py_err)?,
         selector,
-        [
-            seed.initial_state[axis],
-            target_parameter.unwrap_or(default_target),
-        ],
+        target_bounds,
         step_size,
     );
     spec.max_members = max_members;
@@ -370,7 +398,7 @@ fn generate_cr3bp_orbit_family<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_z=None, zenith="northern", stable=true, direction="positive", step=0.02, integration_fraction=0.75, eigenvector_index=1, displacement=1e-6, dt=1e-3, method="adaptive", order=8, propagation_steps=1000))]
+#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_z=None, zenith="northern", target_jacobi=None, stable=true, direction="positive", step=0.02, integration_fraction=0.75, eigenvector_index=1, displacement=1e-6, dt=1e-3, method="adaptive", order=8, propagation_steps=1000))]
 fn generate_cr3bp_manifold<'py>(
     py: Python<'py>,
     system_id: &str,
@@ -379,6 +407,7 @@ fn generate_cr3bp_manifold<'py>(
     amplitude_x: Option<f64>,
     amplitude_z: Option<f64>,
     zenith: &str,
+    target_jacobi: Option<f64>,
     stable: bool,
     direction: &str,
     step: f64,
@@ -402,6 +431,7 @@ fn generate_cr3bp_manifold<'py>(
         amplitude_x,
         amplitude_z,
         zenith,
+        target_jacobi,
         stable,
         direction,
         step,
@@ -426,7 +456,7 @@ fn generate_cr3bp_manifold<'py>(
             traj.samples.states.clone(),
             system.distance_scale_km,
             None,
-            None,
+            Some(result.corrected_orbit.jacobi),
         )?)?;
     }
     let out = PyDict::new(py);
@@ -618,11 +648,13 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
     source_amplitude_x: Option<f64>,
     source_amplitude_z: Option<f64>,
     source_zenith: &str,
+    source_target_jacobi: Option<f64>,
     target_family: &str,
     target_libration_point: usize,
     target_amplitude_x: Option<f64>,
     target_amplitude_z: Option<f64>,
     target_zenith: &str,
+    target_target_jacobi: Option<f64>,
     source_stable: bool,
     source_direction: &str,
     target_stable: bool,
@@ -652,6 +684,7 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
         amplitude_x: source_amplitude_x,
         amplitude_z: source_amplitude_z,
         zenith: parse_zenith(source_zenith)?,
+        target_jacobi: source_target_jacobi,
         stable: source_stable,
         direction: parse_manifold_direction(source_direction)?,
         step,
@@ -675,6 +708,7 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
         amplitude_x: target_amplitude_x,
         amplitude_z: target_amplitude_z,
         zenith: parse_zenith(target_zenith)?,
+        target_jacobi: target_target_jacobi,
         stable: target_stable,
         direction: parse_manifold_direction(target_direction)?,
         step,

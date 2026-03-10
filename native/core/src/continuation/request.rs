@@ -1,14 +1,17 @@
+use crate::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi};
+use crate::correctors::cr3bp_operator::{TARGET_JACOBI_INDEX, family_definition};
 use crate::correctors::request::CorrectionRequest;
 use crate::correctors::types::CorrectionSpec;
 use crate::errors::{LeibnizError, LeibnizResult};
 
 use super::types::{
-    ContinuationDiagnosticsOptions, ContinuationParameterSelector, ContinuationSpec,
-    Cr3bpPeriodicOrbitContinuationSpec,
+    ContinuationDiagnosticsOptions, ContinuationParameterSelector, ContinuationPredictor,
+    ContinuationSpec, Cr3bpPeriodicOrbitContinuationSpec, PseudoArclengthOptions,
 };
 
 const MAX_CONTINUATION_MEMBERS: usize = 10_000;
 const MAX_RETRIES_PER_STEP: usize = 1_000;
+const MAX_PALC_ATTEMPTS: usize = 128;
 
 #[derive(Debug, Clone)]
 pub enum ContinuationRequest {
@@ -19,10 +22,12 @@ pub enum ContinuationRequest {
 pub struct Cr3bpPeriodicOrbitContinuationRequest {
     pub spec: Cr3bpPeriodicOrbitContinuationSpec,
     pub seed_request: crate::correctors::request::Cr3bpPeriodicOrbitCorrectionRequest,
+    pub representation_dim: usize,
     pub parameter_indices: Option<Vec<usize>>,
     pub target_min: Vec<f64>,
     pub target_max: Vec<f64>,
     pub step: Vec<f64>,
+    pub pseudo_arclength: Option<PseudoArclengthOptions>,
 }
 
 impl ContinuationRequest {
@@ -45,8 +50,8 @@ impl ContinuationRequest {
 
 impl Cr3bpPeriodicOrbitContinuationRequest {
     pub fn from_spec(spec: Cr3bpPeriodicOrbitContinuationSpec) -> LeibnizResult<Self> {
-        let parameter_indices = normalize_parameter_indices(&spec.parameter)?;
-        let parameter_dim = parameter_indices.as_ref().map_or(6, Vec::len);
+        let (representation_dim, parameter_indices, parameter_dim) =
+            continuation_dimensions(&spec.parameter)?;
         let (target_min, target_max) = normalize_target(&spec.target, parameter_dim)?;
         let step = normalize_step(&spec.step, parameter_dim)?;
         let seed_request = match CorrectionRequest::from_spec(CorrectionSpec::Cr3bpPeriodicOrbit(
@@ -54,20 +59,23 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
         ))? {
             CorrectionRequest::Cr3bpPeriodicOrbit(request) => request,
         };
+        let pseudo_arclength = spec.pseudo_arclength;
         let request = Self {
             spec,
             seed_request,
+            representation_dim,
             parameter_indices,
             target_min,
             target_max,
             step,
+            pseudo_arclength,
         };
         request.validate()?;
         Ok(request)
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
-        let parameter_dim = self.parameter_indices.as_ref().map_or(6, Vec::len);
+        let (_, _, parameter_dim) = continuation_dimensions(&self.spec.parameter)?;
         if parameter_dim == 0 {
             return Err(LeibnizError::validation(
                 "continuation parameter selection must contain at least one index",
@@ -130,6 +138,7 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
                 ));
             }
         }
+        validate_pseudo_arclength(self)?;
         Ok(())
     }
 
@@ -139,20 +148,48 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
                 "CR3BP continuation expects a 6D state representation",
             ));
         }
-        Ok(match &self.parameter_indices {
-            Some(indices) => indices.iter().map(|&index| state[index]).collect(),
-            None => state.to_vec(),
+        Ok(match &self.spec.parameter {
+            ContinuationParameterSelector::AllState => state.to_vec(),
+            ContinuationParameterSelector::StateIndices(indices) => {
+                indices.iter().map(|&index| state[index]).collect()
+            }
+            ContinuationParameterSelector::TargetJacobi => {
+                let mut full = [0.0_f64; 6];
+                full.copy_from_slice(state);
+                vec![energy_to_jacobi(crtbp_energy(&full, self.spec.seed.mu))]
+            }
         })
     }
 
-    pub fn state_from_prediction(&self, prediction: &[f64]) -> LeibnizResult<[f64; 6]> {
-        if prediction.len() != 6 {
+    pub fn representation_from_state(&self, state: &[f64]) -> LeibnizResult<Vec<f64>> {
+        if state.len() != 6 {
             return Err(LeibnizError::validation(
-                "CR3BP continuation predictions must remain 6D states",
+                "CR3BP continuation expects a 6D state representation",
+            ));
+        }
+        let mut representation = state.to_vec();
+        if matches!(
+            self.spec.parameter,
+            ContinuationParameterSelector::TargetJacobi
+        ) {
+            representation.extend(self.parameter_values(state)?);
+        }
+        Ok(representation)
+    }
+
+    pub fn state_from_prediction(&self, prediction: &[f64]) -> LeibnizResult<[f64; 6]> {
+        if prediction.len() != self.representation_dim {
+            return Err(LeibnizError::validation(
+                "CR3BP continuation prediction dimension does not match the selected parameterization",
+            ));
+        }
+        if prediction.len() < 6 {
+            return Err(LeibnizError::validation(
+                "CR3BP continuation predictions must include a 6D state",
             ));
         }
         let mut state = [0.0_f64; 6];
-        state.copy_from_slice(prediction);
+        state.copy_from_slice(&prediction[..6]);
         if state.iter().any(|value| !value.is_finite()) {
             return Err(LeibnizError::validation(
                 "CR3BP continuation predictions must contain only finite values",
@@ -161,20 +198,70 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
         Ok(state)
     }
 
-    pub fn correction_request_for_state(&self, state: [f64; 6]) -> CorrectionRequest {
+    pub fn correction_request_for_prediction(
+        &self,
+        prediction: &[f64],
+    ) -> LeibnizResult<CorrectionRequest> {
+        let state = self.state_from_prediction(prediction)?;
         let mut spec = self.spec.seed.clone();
         spec.initial_state = state;
-        CorrectionRequest::Cr3bpPeriodicOrbit(
+        if matches!(
+            self.spec.parameter,
+            ContinuationParameterSelector::TargetJacobi
+        ) {
+            spec.target_jacobi = Some(*prediction.get(6).ok_or_else(|| {
+                LeibnizError::validation(
+                    "Jacobi continuation predictions must append target_jacobi",
+                )
+            })?);
+        }
+        Ok(CorrectionRequest::Cr3bpPeriodicOrbit(
             crate::correctors::request::Cr3bpPeriodicOrbitCorrectionRequest { spec },
-        )
+        ))
+    }
+
+    pub fn palc_options(&self) -> LeibnizResult<PseudoArclengthOptions> {
+        self.pseudo_arclength.ok_or_else(|| {
+            LeibnizError::validation(
+                "pseudo-arclength continuation requires pseudo_arclength options",
+            )
+        })
+    }
+
+    pub fn palc_active_indices(&self) -> LeibnizResult<Vec<usize>> {
+        let family = family_definition(self.spec.seed.family, None);
+        let mut indices = family.control_indices.clone();
+        match &self.spec.parameter {
+            ContinuationParameterSelector::StateIndices(parameter_indices) => {
+                let index = *parameter_indices.first().ok_or_else(|| {
+                    LeibnizError::validation(
+                        "pseudo-arclength continuation requires exactly one state index",
+                    )
+                })?;
+                if !indices.contains(&index) {
+                    indices.push(index);
+                }
+            }
+            ContinuationParameterSelector::TargetJacobi => {
+                let jacobi_family = family_definition(self.spec.seed.family, Some(0.0));
+                indices = jacobi_family.control_indices;
+                indices.push(TARGET_JACOBI_INDEX);
+            }
+            ContinuationParameterSelector::AllState => {
+                return Err(LeibnizError::validation(
+                    "pseudo-arclength continuation does not support AllState for CR3BP",
+                ));
+            }
+        }
+        Ok(indices)
     }
 }
 
-fn normalize_parameter_indices(
+fn continuation_dimensions(
     selector: &ContinuationParameterSelector,
-) -> LeibnizResult<Option<Vec<usize>>> {
+) -> LeibnizResult<(usize, Option<Vec<usize>>, usize)> {
     match selector {
-        ContinuationParameterSelector::AllState => Ok(None),
+        ContinuationParameterSelector::AllState => Ok((6, None, 6)),
         ContinuationParameterSelector::StateIndices(indices) => {
             if indices.is_empty() {
                 return Err(LeibnizError::validation(
@@ -195,8 +282,10 @@ fn normalize_parameter_indices(
                 }
                 unique.push(index);
             }
-            Ok(Some(unique))
+            let parameter_dim = unique.len();
+            Ok((6, Some(unique), parameter_dim))
         }
+        ContinuationParameterSelector::TargetJacobi => Ok((7, Some(vec![6]), 1)),
     }
 }
 
@@ -257,6 +346,68 @@ fn validate_diagnostics(options: ContinuationDiagnosticsOptions) -> LeibnizResul
     Ok(())
 }
 
+fn validate_pseudo_arclength(request: &Cr3bpPeriodicOrbitContinuationRequest) -> LeibnizResult<()> {
+    match request.spec.predictor {
+        ContinuationPredictor::PseudoArclength => {
+            let options = request.palc_options()?;
+            if !options.ds.is_finite() || options.ds <= 0.0 {
+                return Err(LeibnizError::validation(
+                    "pseudo_arclength.ds must be finite and > 0",
+                ));
+            }
+            if !options.tol.is_finite() || options.tol <= 0.0 {
+                return Err(LeibnizError::validation(
+                    "pseudo_arclength.tol must be finite and > 0",
+                ));
+            }
+            if !options.fd_step.is_finite() || options.fd_step <= 0.0 {
+                return Err(LeibnizError::validation(
+                    "pseudo_arclength.fd_step must be finite and > 0",
+                ));
+            }
+            if options.max_attempts == 0 || options.max_attempts > MAX_PALC_ATTEMPTS {
+                return Err(LeibnizError::validation(format!(
+                    "pseudo_arclength.max_attempts must be in 1..={MAX_PALC_ATTEMPTS}"
+                )));
+            }
+            match &request.spec.parameter {
+                ContinuationParameterSelector::StateIndices(indices) => {
+                    if indices.len() != 1 {
+                        return Err(LeibnizError::validation(
+                            "pseudo-arclength continuation currently requires exactly one monitored state index",
+                        ));
+                    }
+                    let family = family_definition(request.spec.seed.family, None);
+                    if family.control_indices.contains(&indices[0]) {
+                        return Err(LeibnizError::validation(
+                            "pseudo-arclength continuation requires a monitored state index outside the CR3BP control set",
+                        ));
+                    }
+                }
+                ContinuationParameterSelector::TargetJacobi => {}
+                ContinuationParameterSelector::AllState => {
+                    return Err(LeibnizError::validation(
+                        "pseudo-arclength continuation does not support AllState for CR3BP",
+                    ));
+                }
+            }
+            if request.palc_active_indices()?.len() < 3 {
+                return Err(LeibnizError::validation(
+                    "pseudo-arclength continuation requires at least three active CR3BP coordinates",
+                ));
+            }
+        }
+        _ => {
+            if request.pseudo_arclength.is_some() {
+                return Err(LeibnizError::validation(
+                    "pseudo_arclength options may only be set when predictor is PseudoArclength",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +431,7 @@ mod tests {
             step_min: 1.0e-4,
             step_max: 1.0e-1,
             shrink_factor: 0.5,
+            pseudo_arclength: None,
             diagnostics: ContinuationDiagnosticsOptions::default(),
         }
     }
@@ -304,5 +456,65 @@ mod tests {
         let err = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
             .expect_err("duplicate indices should fail");
         assert!(err.to_string().contains("unique"));
+    }
+
+    #[test]
+    fn supports_target_jacobi_parameterization() {
+        let mut spec = sample_spec();
+        spec.parameter = ContinuationParameterSelector::TargetJacobi;
+        spec.target = [vec![3.11], vec![3.09]];
+        spec.step = vec![-1.0e-3];
+        let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
+            .expect("jacobi continuation request should validate");
+
+        let ContinuationRequest::Cr3bpPeriodicOrbit(request) = request;
+        assert_eq!(request.representation_dim, 7);
+        assert_eq!(request.parameter_indices, Some(vec![6]));
+        assert_eq!(request.target_min, vec![3.09]);
+        assert_eq!(request.target_max, vec![3.11]);
+        assert_eq!(request.step, vec![-1.0e-3]);
+
+        let representation = request
+            .representation_from_state(&[0.84, 0.0, 0.01, 0.0, 0.0, 0.0])
+            .expect("representation should append jacobi");
+        assert_eq!(representation.len(), 7);
+
+        let correction = request
+            .correction_request_for_prediction(&representation)
+            .expect("prediction should convert into a correction request");
+        let CorrectionRequest::Cr3bpPeriodicOrbit(correction) = correction;
+        assert_eq!(
+            correction.spec.target_jacobi,
+            representation.get(6).copied()
+        );
+    }
+
+    #[test]
+    fn pseudo_arclength_derives_cr3bp_active_indices() {
+        let mut spec = Cr3bpPeriodicOrbitContinuationSpec::pseudo_arclength(
+            Cr3bpPeriodicOrbitCorrectionSpec::lyapunov(MU, [0.85, 0.0, 0.0, 0.0, -0.12, 0.0]),
+            ContinuationParameterSelector::state_index(0),
+            [0.84, 0.87],
+            1.0e-3,
+        );
+        spec.step = vec![1.0e-3];
+        let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
+            .expect("PALC request should validate");
+
+        let ContinuationRequest::Cr3bpPeriodicOrbit(request) = request;
+        assert_eq!(request.palc_active_indices().unwrap(), vec![4, 5, 0]);
+    }
+
+    #[test]
+    fn pseudo_arclength_rejects_control_state_monitor() {
+        let spec = Cr3bpPeriodicOrbitContinuationSpec::pseudo_arclength(
+            Cr3bpPeriodicOrbitCorrectionSpec::halo(MU, [0.84, 0.0, 0.01, 0.0, 0.0, 0.0]),
+            ContinuationParameterSelector::state_index(0),
+            [0.83, 0.86],
+            1.0e-3,
+        );
+        let err = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
+            .expect_err("halo PALC should reject monitored control indices");
+        assert!(err.to_string().contains("outside the CR3BP control set"));
     }
 }

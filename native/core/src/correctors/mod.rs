@@ -1,4 +1,5 @@
 pub(crate) mod cr3bp;
+pub(crate) mod cr3bp_operator;
 pub(crate) mod newton;
 pub(crate) mod operators;
 pub mod request;

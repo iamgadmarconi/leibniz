@@ -266,6 +266,8 @@ export async function initApp(options = {}) {
       amplitudeX: els.workflowOrbitAmplitudeXFieldEl,
       amplitudeY: els.workflowOrbitAmplitudeYFieldEl,
       amplitudeZ: els.workflowOrbitAmplitudeZFieldEl,
+      targetJacobi: els.workflowOrbitTargetJacobiFieldEl,
+      targetParameterEl: els.workflowFamilyTargetParameterEl,
       phi: els.workflowOrbitPhiFieldEl,
       psi: els.workflowOrbitPsiFieldEl,
     });
@@ -282,6 +284,8 @@ export async function initApp(options = {}) {
       workflowOrbitAmplitudeXEl: els.workflowOrbitAmplitudeXEl,
       workflowOrbitAmplitudeYEl: els.workflowOrbitAmplitudeYEl,
       workflowOrbitAmplitudeZEl: els.workflowOrbitAmplitudeZEl,
+      workflowOrbitTargetJacobiEl: els.workflowOrbitTargetJacobiEl,
+      workflowFamilyTargetParameterEl: els.workflowFamilyTargetParameterEl,
       workflowOrbitPhiEl: els.workflowOrbitPhiEl,
       workflowOrbitPsiEl: els.workflowOrbitPsiEl,
     });
@@ -309,6 +313,7 @@ export async function initApp(options = {}) {
       cr3bpZenithEl: els.cr3bpZenithEl,
       cr3bpAmplitudeXEl: els.cr3bpAmplitudeXEl,
       cr3bpAmplitudeZEl: els.cr3bpAmplitudeZEl,
+      cr3bpTargetJacobiEl: els.cr3bpTargetJacobiEl,
     });
 
   // ── Workflow actions ──────────────────────────────────────────────
@@ -317,6 +322,7 @@ export async function initApp(options = {}) {
     centralBodyEl: els.centralBodyEl,
     workflowOrbitFamilyEl: els.workflowOrbitFamilyEl,
     workflowFamilyTargetParameterEl: els.workflowFamilyTargetParameterEl,
+    workflowOrbitTargetJacobiEl: els.workflowOrbitTargetJacobiEl,
     workflowFamilyStepSizeEl: els.workflowFamilyStepSizeEl,
     workflowFamilyMaxMembersEl: els.workflowFamilyMaxMembersEl,
     workflowFamilyPropagationStepsEl: els.workflowFamilyPropagationStepsEl,
@@ -829,6 +835,9 @@ export async function initApp(options = {}) {
       syncOrbitSeedParamVisibility();
     });
   }
+  els.workflowFamilyTargetParameterEl?.addEventListener("change", () => {
+    syncOrbitSeedParamVisibility();
+  });
   syncOrbitFamilyTargetAxisOptions();
   syncOrbitSeedParamVisibility();
 

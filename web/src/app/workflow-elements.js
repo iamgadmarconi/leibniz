@@ -127,12 +127,14 @@ export function resolveWorkflowElements() {
     workflowOrbitAmplitudeXEl: document.getElementById("workflowOrbitAmplitudeX"),
     workflowOrbitAmplitudeYEl: document.getElementById("workflowOrbitAmplitudeY"),
     workflowOrbitAmplitudeZEl: document.getElementById("workflowOrbitAmplitudeZ"),
+    workflowOrbitTargetJacobiEl: document.getElementById("workflowOrbitTargetJacobi"),
     workflowOrbitPhiEl: document.getElementById("workflowOrbitPhi"),
     workflowOrbitPsiEl: document.getElementById("workflowOrbitPsi"),
     workflowOrbitZenithFieldEl: document.getElementById("workflowOrbitZenithField"),
     workflowOrbitAmplitudeXFieldEl: document.getElementById("workflowOrbitAmplitudeXField"),
     workflowOrbitAmplitudeYFieldEl: document.getElementById("workflowOrbitAmplitudeYField"),
     workflowOrbitAmplitudeZFieldEl: document.getElementById("workflowOrbitAmplitudeZField"),
+    workflowOrbitTargetJacobiFieldEl: document.getElementById("workflowOrbitTargetJacobiField"),
     workflowOrbitPhiFieldEl: document.getElementById("workflowOrbitPhiField"),
     workflowOrbitPsiFieldEl: document.getElementById("workflowOrbitPsiField"),
 
@@ -168,5 +170,6 @@ export function resolveWorkflowElements() {
     cr3bpZenithEl: document.getElementById("cr3bpZenith"),
     cr3bpAmplitudeXEl: document.getElementById("cr3bpAmplitudeX"),
     cr3bpAmplitudeZEl: document.getElementById("cr3bpAmplitudeZ"),
+    cr3bpTargetJacobiEl: document.getElementById("cr3bpTargetJacobi"),
   };
 }

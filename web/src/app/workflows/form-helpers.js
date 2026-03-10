@@ -60,22 +60,22 @@ export function setPoincareAxisOptions(axisXEl, axisYEl, validAxes, preferredX =
 export function syncOrbitFamilyTargetAxisOptions(familyEl, targetParameterEl) {
   if (!targetParameterEl) return;
   const family = String(familyEl?.value || "halo").toLowerCase();
-  const previous = String(targetParameterEl.value || "auto").toLowerCase();
+  const previous = String(targetParameterEl.value || "amplitude").toLowerCase();
   const allowedByFamily = {
-    halo: ["auto", "z"],
-    lyapunov: ["auto", "x", "y"],
-    vertical: ["auto", "x", "y", "z"],
-    lissajous: ["auto", "z"],
+    halo: ["amplitude", "jacobi", "advanced"],
+    lyapunov: ["amplitude", "jacobi", "advanced"],
+    vertical: ["amplitude", "jacobi", "advanced"],
+    lissajous: ["amplitude"],
   };
   const allowed = allowedByFamily[family] || ["auto"];
   targetParameterEl.innerHTML = "";
   for (const axis of allowed) {
     const option = document.createElement("option");
     option.value = axis;
-    option.textContent = axis;
+    option.textContent = axis.charAt(0).toUpperCase() + axis.slice(1);
     targetParameterEl.appendChild(option);
   }
-  targetParameterEl.value = allowed.includes(previous) ? previous : "auto";
+  targetParameterEl.value = allowed.includes(previous) ? previous : allowed[0];
 }
 
 export function syncOrbitSeedParamVisibility(familyEl, fieldEls) {
@@ -84,14 +84,27 @@ export function syncOrbitSeedParamVisibility(familyEl, fieldEls) {
     if (!el) return;
     el.style.display = visible ? "" : "none";
   };
+  const setLabel = (el, labelText) => {
+    if (!el) return;
+    const label = el.querySelector("label");
+    if (label) label.textContent = labelText;
+  };
+  const continuation = String(fieldEls.targetParameterEl?.value || "amplitude").toLowerCase();
   const isHalo = family === "halo";
   const isLyapunov = family === "lyapunov";
   const isVertical = family === "vertical";
   const isLissajous = family === "lissajous";
+  const showTargetJacobi = !isLissajous && (continuation === "jacobi" || continuation === "advanced");
+  const showAmplitudeFields = continuation !== "jacobi";
+  setLabel(fieldEls.amplitudeX, "Amplitude X");
+  setLabel(fieldEls.amplitudeY, "Amplitude Y");
+  setLabel(fieldEls.amplitudeZ, "Amplitude Z");
+  setLabel(fieldEls.targetJacobi, "Target Jacobi");
   setVisible(fieldEls.zenith, isHalo);
-  setVisible(fieldEls.amplitudeX, isLyapunov);
+  setVisible(fieldEls.amplitudeX, isLyapunov && showAmplitudeFields);
   setVisible(fieldEls.amplitudeY, isLissajous);
-  setVisible(fieldEls.amplitudeZ, isHalo || isVertical || isLissajous);
+  setVisible(fieldEls.amplitudeZ, (isHalo || isVertical || isLissajous) && showAmplitudeFields);
+  setVisible(fieldEls.targetJacobi, showTargetJacobi);
   setVisible(fieldEls.phi, isLissajous);
   setVisible(fieldEls.psi, isLissajous);
 }
@@ -134,6 +147,8 @@ export function buildOrbitSeedRequest(config) {
     workflowOrbitAmplitudeXEl,
     workflowOrbitAmplitudeYEl,
     workflowOrbitAmplitudeZEl,
+    workflowOrbitTargetJacobiEl,
+    workflowFamilyTargetParameterEl,
     workflowOrbitPhiEl,
     workflowOrbitPsiEl,
     parsePositiveNumber,
@@ -151,9 +166,16 @@ export function buildOrbitSeedRequest(config) {
   const amplitudeX = parsePositiveNumber(workflowOrbitAmplitudeXEl?.value, null);
   const amplitudeY = parsePositiveNumber(workflowOrbitAmplitudeYEl?.value, null);
   const amplitudeZ = parsePositiveNumber(workflowOrbitAmplitudeZEl?.value, null);
+  const targetJacobi = Number(workflowOrbitTargetJacobiEl?.value);
+  const targetParameter = String(workflowFamilyTargetParameterEl?.value || "amplitude").toLowerCase();
   if (amplitudeX != null) req.amplitude_x = amplitudeX;
   if (amplitudeY != null) req.amplitude_y = amplitudeY;
   if (amplitudeZ != null) req.amplitude_z = amplitudeZ;
+  if (
+    family.toLowerCase() !== "lissajous"
+    && (targetParameter === "jacobi" || targetParameter === "advanced")
+    && Number.isFinite(targetJacobi)
+  ) req.target_jacobi = targetJacobi;
   if (family.toLowerCase() === "lissajous") {
     const phi = Number(workflowOrbitPhiEl?.value ?? 0);
     const psi = Number(workflowOrbitPsiEl?.value ?? 0);
@@ -216,6 +238,7 @@ export function buildHeteroclinicRequest(config) {
     amplitude_x: Number.isFinite(Number(params.amplitude_x)) ? Number(params.amplitude_x) : null,
     amplitude_z: Number.isFinite(Number(params.amplitude_z)) ? Number(params.amplitude_z) : null,
     zenith: String(params.zenith || "northern").toLowerCase(),
+    target_jacobi: Number.isFinite(Number(params.target_jacobi)) ? Number(params.target_jacobi) : null,
   });
   const buildManifold = (params) => ({
     stable: Boolean(params.stable),
@@ -268,6 +291,7 @@ export function buildCr3bpSeedRequest(config) {
     cr3bpZenithEl,
     cr3bpAmplitudeXEl,
     cr3bpAmplitudeZEl,
+    cr3bpTargetJacobiEl,
     parsePositiveNumber,
   } = config;
 
@@ -282,7 +306,9 @@ export function buildCr3bpSeedRequest(config) {
   };
   const amplitudeX = parsePositiveNumber(cr3bpAmplitudeXEl?.value, null);
   const amplitudeZ = parsePositiveNumber(cr3bpAmplitudeZEl?.value, null);
+  const targetJacobi = Number(cr3bpTargetJacobiEl?.value);
   if (amplitudeX != null) req.amplitude_x = amplitudeX;
   if (amplitudeZ != null) req.amplitude_z = amplitudeZ;
+  if (Number.isFinite(targetJacobi)) req.target_jacobi = targetJacobi;
   return req;
 }

@@ -1,9 +1,11 @@
+use crate::correctors::cr3bp_operator::Cr3bpPeriodicOrbitOperator;
 use crate::correctors::request::CorrectionRequest;
 use crate::correctors::service::CorrectionService;
 use crate::correctors::types::CorrectionResult;
 use crate::errors::LeibnizResult;
 
 use super::diagnostics::compute_cr3bp_diagnostics;
+use super::palc::{PalcProblem, run_palc};
 use super::predictor::{
     SecantSupport, accept_step, natural_predict, reject_step, secant_predict, seed_secant_tangent,
 };
@@ -13,19 +15,25 @@ use super::types::{ContinuationPoint, ContinuationPredictor, ContinuationResult}
 pub(crate) fn trace_periodic_orbit_family(
     request: &Cr3bpPeriodicOrbitContinuationRequest,
 ) -> LeibnizResult<ContinuationResult> {
-    let seed_result = CorrectionService::run(CorrectionRequest::Cr3bpPeriodicOrbit(
-        request.seed_request.clone(),
-    ))?;
-
-    run_backend_loop(
-        request,
-        seed_result,
-        |prediction| {
-            let state = request.state_from_prediction(prediction)?;
-            CorrectionService::run(request.correction_request_for_state(state))
-        },
-        |result, correction_delta_norm| build_point(request, result, correction_delta_norm),
-    )
+    match request.spec.predictor {
+        ContinuationPredictor::PseudoArclength => {
+            let problem = Cr3bpPalcProblem::new(request)?;
+            run_palc(&problem, &request.step)
+        }
+        ContinuationPredictor::Natural | ContinuationPredictor::Secant => {
+            let seed_result = CorrectionService::run(CorrectionRequest::Cr3bpPeriodicOrbit(
+                request.seed_request.clone(),
+            ))?;
+            run_backend_loop(
+                request,
+                seed_result,
+                |prediction| {
+                    CorrectionService::run(request.correction_request_for_prediction(prediction)?)
+                },
+                |result, correction_delta_norm| build_point(request, result, correction_delta_norm),
+            )
+        }
+    }
 }
 
 fn run_backend_loop<Corrector, Builder>(
@@ -39,7 +47,7 @@ where
     Builder: FnMut(&CorrectionResult, f64) -> LeibnizResult<ContinuationPoint>,
 {
     let mut points = vec![build_point(&seed_result, 0.0)?];
-    let mut family = vec![seed_result.corrected_state.clone()];
+    let mut family = vec![request.representation_from_state(&seed_result.corrected_state)?];
     let mut step = request.step.clone();
     let mut rejected_count = 0usize;
     let mut iterations = 0usize;
@@ -55,7 +63,7 @@ where
             )?);
             Some(support)
         }
-        ContinuationPredictor::Natural => None,
+        ContinuationPredictor::Natural | ContinuationPredictor::PseudoArclength => None,
     };
 
     while points.len() < request.spec.max_members && !terminated_by_failure && !target_reached {
@@ -75,18 +83,23 @@ where
                     &step,
                     secant_support.as_ref().and_then(SecantSupport::tangent),
                 ),
+                ContinuationPredictor::PseudoArclength => {
+                    unreachable!("pseudo-arclength continuation bypasses the legacy predictor loop")
+                }
             };
 
             iterations += 1;
 
             match corrector(&proposal.prediction) {
                 Ok(corrected) => {
+                    let corrected_representation =
+                        request.representation_from_state(&corrected.corrected_state)?;
                     let correction_delta_norm =
-                        l2_norm_difference(&corrected.corrected_state, &proposal.prediction);
+                        l2_norm_difference(&corrected_representation, &proposal.prediction);
                     let point = build_point(&corrected, correction_delta_norm)?;
                     let corrected_state = corrected.corrected_state.clone();
 
-                    family.push(corrected_state.clone());
+                    family.push(corrected_representation);
                     points.push(point);
 
                     if let Some(support) = secant_support.as_mut() {
@@ -146,7 +159,8 @@ fn build_point(
     correction: &CorrectionResult,
     correction_delta_norm: f64,
 ) -> LeibnizResult<ContinuationPoint> {
-    let state = request.state_from_prediction(&correction.corrected_state)?;
+    let mut state = [0.0_f64; 6];
+    state.copy_from_slice(&correction.corrected_state);
     let parameter_values = request.parameter_values(&correction.corrected_state)?;
     let full_period = 2.0 * correction.half_period;
     let diagnostics = compute_cr3bp_diagnostics(
@@ -188,6 +202,135 @@ fn l2_norm_difference(lhs: &[f64], rhs: &[f64]) -> f64 {
         .sqrt()
 }
 
+struct Cr3bpPalcProblem<'a> {
+    request: &'a Cr3bpPeriodicOrbitContinuationRequest,
+    shared: Cr3bpPeriodicOrbitOperator,
+    active_indices: Vec<usize>,
+}
+
+impl<'a> Cr3bpPalcProblem<'a> {
+    fn new(request: &'a Cr3bpPeriodicOrbitContinuationRequest) -> LeibnizResult<Self> {
+        Ok(Self {
+            request,
+            shared: Cr3bpPeriodicOrbitOperator::new(&request.seed_request),
+            active_indices: request.palc_active_indices()?,
+        })
+    }
+}
+
+impl PalcProblem for Cr3bpPalcProblem<'_> {
+    type Correction = CorrectionResult;
+
+    fn correct_seed(&self) -> LeibnizResult<Self::Correction> {
+        CorrectionService::run(CorrectionRequest::Cr3bpPeriodicOrbit(
+            self.request.seed_request.clone(),
+        ))
+    }
+
+    fn correct_bootstrap(&self, prediction: &[f64]) -> LeibnizResult<Self::Correction> {
+        CorrectionService::run(self.request.correction_request_for_prediction(prediction)?)
+    }
+
+    fn correction_from_representation(
+        &self,
+        representation: &[f64],
+        iterations: usize,
+        residual: Vec<f64>,
+        residual_norm: f64,
+    ) -> LeibnizResult<Self::Correction> {
+        let state = self.request.state_from_prediction(representation)?;
+        self.shared
+            .build_result_for_state(&state, iterations, residual, residual_norm)
+    }
+
+    fn representation_from_correction(
+        &self,
+        correction: &Self::Correction,
+    ) -> LeibnizResult<Vec<f64>> {
+        self.request
+            .representation_from_state(&correction.corrected_state)
+    }
+
+    fn build_point(
+        &self,
+        correction: &Self::Correction,
+        correction_delta_norm: f64,
+    ) -> LeibnizResult<ContinuationPoint> {
+        build_point(self.request, correction, correction_delta_norm)
+    }
+
+    fn bootstrap_prediction(
+        &self,
+        last_representation: &[f64],
+        step: f64,
+    ) -> LeibnizResult<Vec<f64>> {
+        Ok(natural_predict(
+            last_representation,
+            &[step],
+            self.request.parameter_indices.as_deref(),
+        )?
+        .prediction)
+    }
+
+    fn active_indices(&self) -> &[usize] {
+        &self.active_indices
+    }
+
+    fn residual(&self, representation: &[f64]) -> LeibnizResult<Vec<f64>> {
+        self.shared.residual_for_representation(representation)
+    }
+
+    fn jacobian(
+        &self,
+        representation: &[f64],
+    ) -> LeibnizResult<crate::correctors::operators::DenseJacobian> {
+        self.shared.finite_difference_jacobian_for_representation(
+            representation,
+            &self.active_indices,
+            self.request.palc_options()?.fd_step,
+        )
+    }
+
+    fn parameter_values(&self, representation: &[f64]) -> LeibnizResult<Vec<f64>> {
+        let state = self.request.state_from_prediction(representation)?;
+        self.request.parameter_values(&state)
+    }
+
+    fn target_bounds(&self) -> (&[f64], &[f64]) {
+        (&self.request.target_min, &self.request.target_max)
+    }
+
+    fn max_members(&self) -> usize {
+        self.request.spec.max_members
+    }
+
+    fn max_retries_per_step(&self) -> usize {
+        self.request.spec.max_retries_per_step
+    }
+
+    fn step_min(&self) -> f64 {
+        self.request.spec.step_min
+    }
+
+    fn step_max(&self) -> f64 {
+        self.request.spec.step_max
+    }
+
+    fn shrink_factor(&self) -> f64 {
+        self.request.spec.shrink_factor
+    }
+
+    fn palc_options(&self) -> super::types::PseudoArclengthOptions {
+        self.request
+            .palc_options()
+            .expect("validated CR3BP PALC requests always carry pseudo-arclength options")
+    }
+
+    fn max_delta(&self) -> Option<f64> {
+        self.request.spec.seed.convergence.max_delta
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +341,10 @@ mod tests {
         ContinuationSpec, Cr3bpPeriodicOrbitContinuationSpec,
     };
     use crate::correctors::types::{CorrectionResult, Cr3bpPeriodicOrbitCorrectionSpec};
+    use crate::cr3bp::{
+        Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
+        corrected_initial_condition,
+    };
     use crate::errors::LeibnizError;
 
     const MU: f64 = 0.012150585609624;
@@ -362,6 +509,130 @@ mod tests {
         let result = ContinuationService::run(request).expect("halo continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
+        assert!(!result.terminated_by_failure);
+    }
+
+    #[test]
+    fn halo_jacobi_continuation_traces_multiple_members() {
+        let baseline = corrected_initial_condition(OrbitFamilySeedRequest {
+            mu: MU,
+            family: Cr3bpPeriodicOrbitFamily::Halo,
+            libration_point: Cr3bpLibrationPointId::L1,
+            amplitude_x: None,
+            amplitude_z: Some(0.01),
+            zenith: Cr3bpZenith::Northern,
+            target_jacobi: None,
+        })
+        .expect("baseline corrected halo orbit should converge");
+
+        let mut seed = Cr3bpPeriodicOrbitCorrectionSpec::halo(MU, baseline.initial_state);
+        seed.target_jacobi = Some(baseline.jacobi);
+        seed.half_period_guess = Some(baseline.half_period);
+        seed.half_period_window = Some((0.5 * baseline.half_period).max(0.2));
+
+        let mut spec = Cr3bpPeriodicOrbitContinuationSpec::natural(
+            seed,
+            ContinuationParameterSelector::TargetJacobi,
+            [baseline.jacobi - 2.0e-4, baseline.jacobi],
+            -1.0e-4,
+        );
+        spec.max_members = 3;
+        spec.max_retries_per_step = 4;
+        let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
+            .expect("jacobi continuation request should validate");
+
+        let result =
+            ContinuationService::run(request).expect("halo jacobi continuation should run");
+        assert!(result.accepted_count >= 3);
+        assert!(result.points[1].parameter_values[0] < result.points[0].parameter_values[0]);
+        assert!(!result.terminated_by_failure);
+    }
+
+    #[test]
+    fn halo_pseudo_arclength_traces_multiple_members() {
+        let seed = Cr3bpPeriodicOrbitCorrectionSpec::halo(
+            MU,
+            [EARTH_MOON_L1_X + 0.01, 0.0, 0.01, 0.0, 0.0, 0.0],
+        );
+        let mut spec = Cr3bpPeriodicOrbitContinuationSpec::pseudo_arclength(
+            seed,
+            ContinuationParameterSelector::state_index(2),
+            [0.009, 0.02],
+            1.0e-3,
+        );
+        spec.max_members = 3;
+        spec.max_retries_per_step = 4;
+        let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
+            .expect("halo PALC request should validate");
+
+        let result = ContinuationService::run(request).expect("halo PALC continuation should run");
+        assert!(result.accepted_count >= 3);
+        assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
+        assert!(!result.terminated_by_failure);
+    }
+
+    #[test]
+    fn lyapunov_pseudo_arclength_traces_multiple_members() {
+        let mut seed = Cr3bpPeriodicOrbitCorrectionSpec::lyapunov(
+            MU,
+            [EARTH_MOON_L1_X + 0.01, 0.0, 0.0, 0.0, -0.12, 0.0],
+        );
+        seed.half_period_guess = Some(1.5);
+        seed.half_period_window = Some(0.6);
+        seed.line_search.enabled = false;
+
+        let mut spec = Cr3bpPeriodicOrbitContinuationSpec::pseudo_arclength(
+            seed,
+            ContinuationParameterSelector::state_index(0),
+            [EARTH_MOON_L1_X + 0.005, EARTH_MOON_L1_X + 0.018],
+            2.0e-3,
+        );
+        spec.max_members = 3;
+        spec.max_retries_per_step = 4;
+        let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
+            .expect("lyapunov PALC request should validate");
+
+        let result =
+            ContinuationService::run(request).expect("lyapunov PALC continuation should run");
+        assert!(result.accepted_count >= 3);
+        assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
+        assert!(!result.terminated_by_failure);
+    }
+
+    #[test]
+    fn jacobi_pseudo_arclength_traces_multiple_members() {
+        let baseline = corrected_initial_condition(OrbitFamilySeedRequest {
+            mu: MU,
+            family: Cr3bpPeriodicOrbitFamily::Halo,
+            libration_point: Cr3bpLibrationPointId::L1,
+            amplitude_x: None,
+            amplitude_z: Some(0.01),
+            zenith: Cr3bpZenith::Northern,
+            target_jacobi: None,
+        })
+        .expect("baseline corrected halo orbit should converge");
+
+        let mut seed = Cr3bpPeriodicOrbitCorrectionSpec::halo(MU, baseline.initial_state);
+        seed.target_jacobi = Some(baseline.jacobi);
+        seed.half_period_guess = Some(baseline.half_period);
+        seed.half_period_window = Some((0.5 * baseline.half_period).max(0.2));
+
+        let mut spec = Cr3bpPeriodicOrbitContinuationSpec::pseudo_arclength(
+            seed,
+            ContinuationParameterSelector::TargetJacobi,
+            [baseline.jacobi - 2.0e-4, baseline.jacobi],
+            1.0e-4,
+        );
+        spec.step = vec![-1.0e-4];
+        spec.max_members = 3;
+        spec.max_retries_per_step = 4;
+        let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
+            .expect("jacobi PALC request should validate");
+
+        let result =
+            ContinuationService::run(request).expect("jacobi PALC continuation should run");
+        assert!(result.accepted_count >= 3);
+        assert!(result.points[1].parameter_values[0] < result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);
     }
 }

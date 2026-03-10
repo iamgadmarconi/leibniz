@@ -4,6 +4,7 @@ export function createOrbitActions(config) {
     centralBodyEl,
     workflowOrbitFamilyEl,
     workflowFamilyTargetParameterEl,
+    workflowOrbitTargetJacobiEl,
     workflowFamilyStepSizeEl,
     workflowFamilyMaxMembersEl,
     workflowFamilyPropagationStepsEl,
@@ -46,8 +47,16 @@ export function createOrbitActions(config) {
         throw new Error("Orbit-family workflow currently supports halo, lyapunov, and vertical.");
       }
       const familyForTarget = seedReq.family === "lyapunov" ? seedReq.amplitude_x : seedReq.amplitude_z;
-      const targetAxis = String(requestOverride?.target_axis || workflowFamilyTargetParameterEl?.value || "auto").toLowerCase();
-      const target = Number.isFinite(familyForTarget) ? Number(familyForTarget) + 0.2 : undefined;
+      const continuationMode = String(
+        requestOverride?.target_axis
+        || workflowFamilyTargetParameterEl?.value
+        || "amplitude",
+      ).toLowerCase();
+      const targetAxis = continuationMode === "amplitude" ? "auto" : "jacobi";
+      const explicitTarget = Number(requestOverride?.target_parameter ?? workflowOrbitTargetJacobiEl?.value);
+      const target = targetAxis === "jacobi"
+        ? (Number.isFinite(explicitTarget) ? explicitTarget : undefined)
+        : (Number.isFinite(familyForTarget) ? Number(familyForTarget) + 0.2 : undefined);
       const stepSize = parsePositiveNumber(requestOverride?.step_size ?? workflowFamilyStepSizeEl?.value, 0.01);
       const maxMembers = parseInteger(requestOverride?.max_members ?? workflowFamilyMaxMembersEl?.value, 25);
       const propagationSteps = parseInteger(requestOverride?.propagation_steps ?? workflowFamilyPropagationStepsEl?.value, 800);

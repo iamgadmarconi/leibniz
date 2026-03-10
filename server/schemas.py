@@ -259,6 +259,7 @@ class Cr3bpInitialConditionRequest(BaseModel):
     amplitude_y: float | None = None
     amplitude_z: float | None = None
     zenith: Literal["northern", "southern"] = "northern"
+    target_jacobi: float | None = None
     phi: float = 0.0
     psi: float = 0.0
 
@@ -314,7 +315,8 @@ class Cr3bpOrbitFamilyRequest(BaseModel):
     amplitude_x: float | None = None
     amplitude_z: float | None = None
     zenith: Literal["northern", "southern"] = "northern"
-    target_axis: Literal["auto", "x", "y", "z"] = "auto"
+    target_jacobi: float | None = None
+    target_axis: Literal["auto", "x", "y", "z", "jacobi"] = "auto"
     target_parameter: float | None = None
     step_size: float = 0.01
     max_members: int = 30
@@ -341,6 +343,7 @@ class Cr3bpManifoldRequest(BaseModel):
     amplitude_x: float | None = None
     amplitude_z: float | None = None
     zenith: Literal["northern", "southern"] = "northern"
+    target_jacobi: float | None = None
     stable: bool = True
     direction: Literal["positive", "negative"] = "positive"
     step: float = 0.02
@@ -436,6 +439,7 @@ class Cr3bpConnectionSeed(BaseModel):
     amplitude_x: float | None = None
     amplitude_z: float | None = None
     zenith: Literal["northern", "southern"] = "northern"
+    target_jacobi: float | None = None
 
 
 class Cr3bpConnectionManifoldParams(BaseModel):

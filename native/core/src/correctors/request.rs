@@ -137,6 +137,13 @@ impl Cr3bpPeriodicOrbitCorrectionRequest {
                 "half_period_window must be finite and > 0 when provided",
             ));
         }
+        if let Some(target_jacobi) = spec.target_jacobi
+            && !target_jacobi.is_finite()
+        {
+            return Err(LeibnizError::validation(
+                "target_jacobi must be finite when provided",
+            ));
+        }
 
         Ok(())
     }
