@@ -28,6 +28,12 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
     output_times = times_arr.tolist()
     output_states = states_arr.tolist()
     cb = str(_field(req, "central_body")).lower()
+    render_bodies_raw = _field(req, "render_bodies", None)
+    render_bodies = [
+        str(name).lower()
+        for name in (render_bodies_raw or [])
+        if isinstance(name, str) and str(name).strip()
+    ]
     body_ephem = None
 
     if execution.is_cr3bp:
@@ -51,6 +57,25 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
             name: data["positions"]
             for name, data in render_ephem["bodies"].items()
         }
+    elif render_bodies:
+        epoch_str = _field(req, "epoch", None) or "2025-01-01T00:00:00"
+        render_names = list(dict.fromkeys(render_bodies))
+        try:
+            load_kernels()
+            epoch_et = epoch_to_et(str(epoch_str))
+            render_ephem = get_body_positions(
+                render_names,
+                epoch_et,
+                output_times[0],
+                output_times[-1],
+                len(output_times),
+            )
+            body_ephem = {
+                name: data["positions"]
+                for name, data in render_ephem["bodies"].items()
+            }
+        except Exception:
+            pass
     elif cb != "sun" and cb in BODY_CATALOG and not (
         execution.kind == "builtin"
         and str(_field(dynamics, "model_id", "")).lower() in _NO_OFFSET_MODELS

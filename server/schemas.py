@@ -90,6 +90,7 @@ class SimulationRequest(BaseModel):
     central_body: str = "sun"
     state_type: Literal["cartesian", "keplerian"] = "cartesian"
     epoch: str | None = None
+    render_bodies: list[str] | None = None
     perturbations: PerturbationConfig | None = None
     acceleration_diagnostics: AccelerationDiagnosticsRequest | None = None
 
