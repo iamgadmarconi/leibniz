@@ -358,6 +358,8 @@ export async function initApp(options = {}) {
     workflowManifoldStableEl: els.workflowManifoldStableEl,
     workflowManifoldDirectionEl: els.workflowManifoldDirectionEl,
     workflowManifoldNumTrajectoriesEl: els.workflowManifoldNumTrajectoriesEl,
+    workflowManifoldIntegrationFractionEl: els.workflowManifoldIntegrationFractionEl,
+    workflowManifoldPropagationStepsEl: els.workflowManifoldPropagationStepsEl,
     workflowManifoldEigenvectorIndexEl: els.workflowManifoldEigenvectorIndexEl,
     workflowManifoldDisplacementEl: els.workflowManifoldDisplacementEl,
     parsePositiveNumber,

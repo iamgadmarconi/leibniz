@@ -141,6 +141,8 @@ export function resolveWorkflowElements() {
     workflowManifoldStableEl: document.getElementById("workflowManifoldStable"),
     workflowManifoldDirectionEl: document.getElementById("workflowManifoldDirection"),
     workflowManifoldNumTrajectoriesEl: document.getElementById("workflowManifoldNumTrajectories"),
+    workflowManifoldIntegrationFractionEl: document.getElementById("workflowManifoldIntegrationFraction"),
+    workflowManifoldPropagationStepsEl: document.getElementById("workflowManifoldPropagationSteps"),
     workflowManifoldEigenvectorIndexEl: document.getElementById("workflowManifoldEigenvectorIndex"),
     workflowManifoldDisplacementEl: document.getElementById("workflowManifoldDisplacement"),
 

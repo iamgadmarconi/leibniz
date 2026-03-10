@@ -283,6 +283,8 @@ export async function renderAppShell(root = document) {
                       <div><label>Stable</label><select id="workflowManifoldStable"><option value="true" selected>Stable</option><option value="false">Unstable</option></select></div>
                       <div><label>Direction</label><select id="workflowManifoldDirection"><option value="positive" selected>Positive</option><option value="negative">Negative</option></select></div>
                       <div><label>Number of trajectories</label><input id="workflowManifoldNumTrajectories" type="number" step="1" min="2" value="50" title="Step = 1 / this value (e.g. 50 → step 0.02)" /></div>
+                      <div><label>Integration fraction</label><input id="workflowManifoldIntegrationFraction" type="number" step="any" min="0.01" max="10" value="0.75" title="Fraction of orbit period per branch (0.75 = 3/4 period)" /></div>
+                      <div><label>Propagation steps</label><input id="workflowManifoldPropagationSteps" type="number" step="1" min="100" value="2000" /></div>
                       <div><label>Eigenvector index</label><input id="workflowManifoldEigenvectorIndex" type="number" step="1" min="1" value="1" /></div>
                       <div><label>Displacement</label><input id="workflowManifoldDisplacement" type="number" step="any" value="0.000001" /></div>
                     </div>
