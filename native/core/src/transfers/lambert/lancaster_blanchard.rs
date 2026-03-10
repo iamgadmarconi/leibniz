@@ -1,6 +1,8 @@
 use std::f64::consts::PI;
 
-use super::helpers::{add3, lambert_geometry, lancaster_transfer_angle, minmax_distances, scale3};
+use super::helpers::{
+    add3, cross3, lambert_geometry, lancaster_transfer_angle, minmax_distances, scale3,
+};
 use super::request::LambertRequest;
 use super::types::{LambertSolution, LambertSolveError, LambertSolverKind, MultiRevBranch};
 
@@ -36,6 +38,19 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
     let tol = 1.0e-12;
     let geometry = lambert_geometry(request.r1, request.r2)?;
     let dtheta = lancaster_transfer_angle(request.path, geometry.base_angle);
+    let mut tangential1;
+    let mut tangential2;
+    if geometry.normal_unit[2] < 0.0 {
+        tangential1 = cross3(geometry.r1_unit, geometry.normal_unit);
+        tangential2 = cross3(geometry.r2_unit, geometry.normal_unit);
+    } else {
+        tangential1 = cross3(geometry.normal_unit, geometry.r1_unit);
+        tangential2 = cross3(geometry.normal_unit, geometry.r2_unit);
+    }
+    if !request.prograde {
+        tangential1 = scale3(tangential1, -1.0);
+        tangential2 = scale3(tangential2, -1.0);
+    }
     let c = geometry.chord;
     let s = geometry.semiperimeter;
     let revolutions = request.revolutions as f64;
@@ -196,11 +211,11 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
 
     let v1 = add3(
         scale3(geometry.r1_unit, vr1),
-        scale3(geometry.tangential1, vtan1),
+        scale3(tangential1, vtan1),
     );
     let v2 = add3(
         scale3(geometry.r2_unit, vr2),
-        scale3(geometry.tangential2, vtan2),
+        scale3(tangential2, vtan2),
     );
     let a = s / (2.0 * (1.0 - x * x));
     let turn_angle = if longway {
@@ -226,6 +241,76 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
         ),
         solver: LambertSolverKind::LancasterBlanchard,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solve;
+    use crate::transfers::lambert::helpers::{cross3, dot3};
+    use crate::transfers::lambert::request::LambertRequest;
+    use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
+
+    #[test]
+    fn matches_reference_short_way_prograde_solution() {
+        let request = LambertRequest {
+            r1: [5000.0, 10000.0, 2100.0],
+            r2: [-14600.0, 2500.0, 7000.0],
+            tof_seconds: 3600.0,
+            revolutions: 0,
+            mu: 398600.4418,
+            prograde: true,
+            path: TransferPath::ShortWay,
+            branch: MultiRevBranch::Right,
+        };
+
+        let solution = solve(&request).expect("Lancaster-Blanchard solution should converge");
+        let expected_v1 = [-5.992495020058077, 1.9253667141904018, 3.245638050488973];
+        let expected_v2 = [-3.3124585029940894, -4.196619007811476, -0.3852890598361779];
+        for (actual, expected) in solution.v1.into_iter().zip(expected_v1) {
+            assert!(
+                (actual - expected).abs() < 1.0e-8,
+                "departure velocity drifted: got {actual}, expected {expected}"
+            );
+        }
+        for (actual, expected) in solution.v2.into_iter().zip(expected_v2) {
+            assert!(
+                (actual - expected).abs() < 1.0e-8,
+                "arrival velocity drifted: got {actual}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn flips_angular_momentum_direction_for_retrograde_requests() {
+        let base_request = LambertRequest {
+            r1: [5000.0, 10000.0, 2100.0],
+            r2: [-14600.0, 2500.0, 7000.0],
+            tof_seconds: 3600.0,
+            revolutions: 0,
+            mu: 398600.4418,
+            prograde: true,
+            path: TransferPath::ShortWay,
+            branch: MultiRevBranch::Right,
+        };
+        let prograde_solution = solve(&base_request).expect("prograde solution should converge");
+        let retrograde_solution = solve(&LambertRequest {
+            prograde: false,
+            ..base_request.clone()
+        })
+        .expect("retrograde solution should converge");
+        let plane_normal = cross3(base_request.r1, base_request.r2);
+        let prograde_h = cross3(base_request.r1, prograde_solution.v1);
+        let retrograde_h = cross3(base_request.r1, retrograde_solution.v1);
+
+        assert!(
+            dot3(prograde_h, plane_normal) > 0.0,
+            "prograde solution should preserve the transfer plane orientation"
+        );
+        assert!(
+            dot3(retrograde_h, plane_normal) < 0.0,
+            "retrograde solution should flip the transfer plane orientation"
+        );
+    }
 }
 
 fn lancaster_blanchard(x: f64, q: f64, revolutions: f64) -> (f64, f64, f64, f64) {
