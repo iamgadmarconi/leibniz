@@ -1,6 +1,6 @@
 use crate::errors::LeibnizResult;
 
-use super::manifold_connections::run_manifold_connections;
+use super::manifold::run_manifold_connections;
 use super::request::{PreparedTransferRequest, TransferRequest};
 use super::types::TransferResult;
 

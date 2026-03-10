@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::manifold_connections::ManifoldConnectionsSpec;
+use super::manifold::ManifoldConnectionsSpec;
 use super::registry::TransferStrategyId;
 
 #[derive(Debug, Clone)]

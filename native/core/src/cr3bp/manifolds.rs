@@ -9,7 +9,7 @@ use crate::integrators::{IntegratorConfig, IntegratorMethod};
 use crate::propagation::events::EventOptions;
 use crate::propagation::request::{NativeEventConfig, PropagationRequest};
 use crate::propagation::service::PropagationService;
-use crate::transfers::manifold_connections::{TrajectoryStateSamples, TrajectoryTimeDirection};
+use crate::transfers::manifold::{TrajectoryStateSamples, TrajectoryTimeDirection};
 use crate::{linalg, propagation};
 
 use super::equilibria::Cr3bpLibrationPointId;
