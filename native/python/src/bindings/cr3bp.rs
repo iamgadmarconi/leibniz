@@ -738,6 +738,8 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
     };
     let mut detection = native_core::poincare::synodic::SynodicDetectionSpec::default();
     detection.projection = projection;
+    detection.interpolation = native_core::poincare::synodic::SampleInterpolation::Cubic;
+    detection.segment_refine = 4;
     let spec = ManifoldConnectionsSpec {
         source: ManifoldConnectionsBranchSpec {
             trajectories: source

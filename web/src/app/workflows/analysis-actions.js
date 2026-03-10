@@ -184,10 +184,15 @@ export function createAnalysisActions(config) {
         summary: `${Number(data?.points_src?.length || 0)} / ${Number(data?.points_tgt?.length || 0)} section hits on ${sectionSummary}`,
         visible: true,
       });
+      const connectionCount = Number(data?.connection_count || 0);
+      const sourceHitCount = Number(data?.points_src?.length || 0);
+      const targetHitCount = Number(data?.points_tgt?.length || 0);
       const bestDeltaV = Number(data?.best_delta_v);
       setMiniStatus(
         workflowArtifactHeteroclinicStatusEl,
-        `Found ${Number(data?.connection_count || 0)} connections (best delta-v ${Number.isFinite(bestDeltaV) ? bestDeltaV.toExponential(3) : "n/a"}).`,
+        connectionCount > 0
+          ? `Found ${connectionCount} connections (best delta-v ${Number.isFinite(bestDeltaV) ? bestDeltaV.toExponential(3) : "n/a"}).`
+          : `No connections found; plotted ${sourceHitCount} source and ${targetHitCount} target section hits for inspection.`,
       );
       return data;
     } finally {

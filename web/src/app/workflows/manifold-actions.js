@@ -38,10 +38,12 @@ export function createManifoldActions(config) {
     updateArtifactStates();
     try {
       const seedReq = buildOrbitSeedRequest();
-      if (!requestOverride && !getOrbitData()?.seed_request) {
+      const hasOverride = requestOverride && typeof requestOverride === "object" && Object.keys(requestOverride).length > 0;
+      if (!hasOverride && !getOrbitData()?.seed_request) {
         throw new Error("Compute Orbit first; Manifold is based on the current Orbit seed.");
       }
-      if (seedReq.family === "lissajous") {
+      const baseSeed = hasOverride ? requestOverride : seedReq;
+      if (String(baseSeed.family || "halo").toLowerCase() === "lissajous") {
         throw new Error("Manifold workflow currently supports halo, lyapunov, and vertical seeds.");
       }
       setMiniStatus(workflowArtifactManifoldStatusEl, "Computing manifold...");
@@ -66,12 +68,13 @@ export function createManifoldActions(config) {
           ? Number(requestOverride.dt)
           : (propagationSteps > 0 ? branchDurationNd / propagationSteps : 1e-3);
 
-      const { method, order } = mapSidebarIntegratorToManifold();
+      const sidebarIntegrator = mapSidebarIntegratorToManifold();
+      const method = hasOverride && requestOverride.method != null ? requestOverride.method : sidebarIntegrator.method;
+      const order = hasOverride && requestOverride.order != null ? requestOverride.order : sidebarIntegrator.order;
 
       appendWorkflowLog("Manifold: computation requested");
       const requestPayload = {
-        ...seedReq,
-        ...(requestOverride && typeof requestOverride === "object" ? requestOverride : {}),
+        ...(hasOverride ? requestOverride : seedReq),
         stable,
         direction,
         step,
@@ -91,7 +94,7 @@ export function createManifoldActions(config) {
         artifactLibraryController.registerArtifact({
           id: artifactId,
           type: "manifold",
-          label: `${String(seedReq.family).toLowerCase()} L${seedReq.libration_point} ${stable ? "stable" : "unstable"}`,
+          label: `${String(baseSeed.family || "halo").toLowerCase()} L${baseSeed.libration_point ?? 1} ${stable ? "stable" : "unstable"}`,
           params: requestPayload,
           payload: data,
           summary: `${data.trajectories.length} branches`,

@@ -118,15 +118,20 @@ export function createArtifactLibraryController(config) {
 
   function persistArtifactLibrary() {
     try {
-      const serializable = artifactLibrary.map((item) => ({
-        id: item.id,
-        type: item.type,
-        label: item.label,
-        summary: item.summary || "",
-        params: item.params || {},
-        visible: Boolean(item.visible),
-        createdAt: item.createdAt || Date.now(),
-      }));
+      const serializable = artifactLibrary.map((item) => {
+        const payload = artifactPayloadById.get(item.id);
+        const entry = {
+          id: item.id,
+          type: item.type,
+          label: item.label,
+          summary: item.summary || "",
+          params: item.params || {},
+          visible: Boolean(item.visible),
+          createdAt: item.createdAt || Date.now(),
+        };
+        if (payload != null) entry.payload = payload;
+        return entry;
+      });
       localStorage.setItem(storageKey, JSON.stringify(serializable));
     } catch {
       // localStorage may be full or unavailable
@@ -140,6 +145,7 @@ export function createArtifactLibraryController(config) {
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return;
       artifactLibrary.splice(0, artifactLibrary.length);
+      artifactPayloadById.clear();
       const dedupById = new Map();
       for (const item of parsed) {
         if (!item || typeof item !== "object") continue;
@@ -161,6 +167,9 @@ export function createArtifactLibraryController(config) {
           visible: false,
           createdAt: Number(item.createdAt) || Date.now(),
         });
+        if (item.payload != null && typeof item.payload === "object") {
+          artifactPayloadById.set(normalizedId, item.payload);
+        }
       }
       artifactLibrary.push(...dedupById.values());
     } catch {
