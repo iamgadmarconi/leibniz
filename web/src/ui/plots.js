@@ -1,3 +1,7 @@
+import { TIFFLoader } from "three/addons/loaders/TIFFLoader.js";
+
+const tiffLoader = new TIFFLoader();
+
 const DEFAULT_PLOT_LAYOUT = {
   paper_bgcolor: "#1a1d27",
   plot_bgcolor: "#1a1d27",
@@ -13,7 +17,7 @@ const GROUND_TRACK_TEXTURES = {
   sun: "textures/sun.jpg",
   mercury: "textures/mercury.jpg",
   venus: "textures/venus_surface.jpg",
-  earth: "textures/earth_daymap.jpg",
+  earth: ["textures/earth_day.tif", "textures/earth_daymap.jpg"],
   moon: "textures/moon.jpg",
   mars: "textures/mars.jpg",
   jupiter: "textures/jupiter.jpg",
@@ -23,7 +27,7 @@ const GROUND_TRACK_TEXTURES = {
   pluto: "textures/pluto.jpg",
 };
 const GROUND_TRACK_NIGHT_TEXTURES = {
-  earth: "textures/earth_nightmap.jpg",
+  earth: ["textures/earth_night.tif", "textures/earth_nightmap.jpg"],
 };
 const BACKDROP_BLEND_WIDTH = 512;
 const BACKDROP_BLEND_HEIGHT = 256;
@@ -155,12 +159,26 @@ function buildGroundTrack(states) {
 
 function resolveBackdropSource(source) {
   if (!source) return "";
-  if (typeof window === "undefined") return source;
+  const raw = Array.isArray(source) ? source[0] : source;
+  if (!raw) return "";
+  if (typeof window === "undefined") return raw;
   try {
-    return new URL(source, window.location.href).href;
+    return new URL(raw, window.location.href).href;
   } catch {
-    return source;
+    return raw;
   }
+}
+
+function getBackdropSourceCandidates(source) {
+  const arr = Array.isArray(source) ? source : [source];
+  return arr.filter(Boolean).map((s) => {
+    if (typeof window === "undefined") return s;
+    try {
+      return new URL(s, window.location.href).href;
+    } catch {
+      return s;
+    }
+  });
 }
 
 function clamp01(v) {
@@ -186,13 +204,27 @@ function loadTextureImage(source) {
   if (!source) return Promise.resolve(null);
   if (textureImagePromiseCache.has(source)) return textureImagePromiseCache.get(source);
 
-  const promise = new Promise((resolve) => {
-    const img = new Image();
-    img.decoding = "async";
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
-    img.src = source;
-  });
+  const isTif = /\.tif(f)?$/i.test(source);
+  const promise = isTif
+    ? tiffLoader.loadAsync(source).then((tex) => {
+        const { data, width, height } = tex.image;
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        const imageData = ctx.createImageData(width, height);
+        imageData.data.set(data);
+        ctx.putImageData(imageData, 0, 0);
+        return canvas;
+      }).catch(() => null)
+    : new Promise((resolve) => {
+        const img = new Image();
+        img.decoding = "async";
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = source;
+      });
+
   textureImagePromiseCache.set(source, promise);
   return promise;
 }
@@ -209,7 +241,7 @@ export async function preloadPlotAssets({ onProgress } = {}) {
     ...Object.values(GROUND_TRACK_TEXTURES),
     ...Object.values(GROUND_TRACK_NIGHT_TEXTURES),
   ]
-    .map((source) => resolveBackdropSource(source))
+    .flatMap((source) => getBackdropSourceCandidates(source))
     .filter(Boolean);
   const uniqueSources = [...new Set(sources)];
   const total = uniqueSources.length;
@@ -228,15 +260,25 @@ export async function preloadPlotAssets({ onProgress } = {}) {
   }));
 }
 
+async function loadTextureImageWithFallback(sources) {
+  const candidates = Array.isArray(sources) ? sources : [sources];
+  const resolved = candidates.flatMap((s) => getBackdropSourceCandidates(s));
+  for (const src of resolved) {
+    const img = await loadTextureImage(src);
+    if (img) return img;
+  }
+  return null;
+}
+
 async function buildBlendedBackdropSource(referenceBody, idx, subsolarLon, subsolarLat) {
   if (!blendCanvas || !blendCtx) return "";
-  const daySource = resolveBackdropSource(GROUND_TRACK_TEXTURES[referenceBody]);
-  const nightSource = resolveBackdropSource(GROUND_TRACK_NIGHT_TEXTURES[referenceBody]);
-  if (!daySource || !nightSource) return daySource || "";
+  const dayCandidates = getBackdropSourceCandidates(GROUND_TRACK_TEXTURES[referenceBody]);
+  const nightCandidates = getBackdropSourceCandidates(GROUND_TRACK_NIGHT_TEXTURES[referenceBody]);
+  if (!dayCandidates.length || !nightCandidates.length) return dayCandidates[0] || "";
 
-  const dayImg = await loadTextureImage(daySource);
-  const nightImg = await loadTextureImage(nightSource);
-  if (!dayImg || !nightImg) return daySource;
+  const dayImg = await loadTextureImageWithFallback(dayCandidates);
+  const nightImg = await loadTextureImageWithFallback(nightCandidates);
+  if (!dayImg || !nightImg) return dayCandidates[0] || "";
 
   const w = blendCanvas.width;
   const h = blendCanvas.height;

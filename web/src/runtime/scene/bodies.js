@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import { TIFFLoader } from "three/addons/loaders/TIFFLoader.js";
 
 export const MIN_PIXEL_SIZE = 6;
 
@@ -30,10 +31,10 @@ export const BODY_DEFAULTS = {
   mercury: { texture: "textures/mercury.jpg", baseColor: [140, 126, 108], accent: [90, 80, 70], emissive: false, style: "cratered", obliquity: 0.034, rotationPeriod: 58.646 },
   venus: { texture: "textures/venus_surface.jpg", atmosphereTexture: "textures/venus_atmosphere.jpg", atmosphereOpacity: 0.55, baseColor: [232, 205, 160], accent: [200, 170, 120], emissive: false, style: "banded", obliquity: 177.36, rotationPeriod: 243.023 },
   earth: {
-    texture: "textures/earth_daymap.jpg",
-    bumpTexture: "textures/earth_bump.jpg",
+    texture: ["textures/earth_day.tif", "textures/earth_daymap.jpg"],
+    bumpTexture: ["textures/earth_bump.tif", "textures/earth_bump.jpg"],
     specularTexture: "textures/earth_spec.jpg",
-    atmosphereTexture: ["textures/earth_clouds.jp2", "textures/earth_clouds.jpg"],
+    atmosphereTexture: ["textures/earth_clouds.tif", "textures/earth_clouds.jp2", "textures/earth_clouds.jpg"],
     atmosphereMode: "clouds",
     atmosphereOpacity: 0.55,
     baseColor: [43, 101, 236],
@@ -291,6 +292,7 @@ function clamp(v) {
 }
 
 const textureLoader = new THREE.TextureLoader();
+const tiffLoader = new TIFFLoader();
 const realTextureCache = {};
 const surfaceDetailTextureCache = {};
 const atmosphereTextureCache = {};
@@ -506,6 +508,14 @@ function loadSurfaceDetailTexture(bodyId, key, onLoaded) {
 }
 
 function loadTextureCandidate(path) {
+  const isTif = /\.tif(f)?$/i.test(path);
+  if (isTif) {
+    return tiffLoader.loadAsync(path).then((tex) => {
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.needsUpdate = true;
+      return tex;
+    });
+  }
   return new Promise((resolve, reject) => {
     textureLoader.load(path, resolve, undefined, reject);
   });
