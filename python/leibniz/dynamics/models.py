@@ -96,6 +96,35 @@ def _simulate_custom(
     )
 
 
+def _simulate_nbody_bodies_only(
+    req: Any,
+    dynamics: Any,
+    t_eval: np.ndarray,
+) -> ModelExecution:
+    """Solar-system-only: no satellite propagation, just body ephemeris."""
+    load_kernels()
+    epoch_et = epoch_to_et(str(_field(dynamics, "epoch")))
+    span_start, span_end = _field(req, "time_span")
+    body_names = [str(b).lower() for b in _field(dynamics, "bodies")]
+    if "sun" not in body_names:
+        body_names.insert(0, "sun")
+    n_samples = len(t_eval)
+    ephem = get_body_positions(body_names, epoch_et, span_start, span_end, n_samples)
+
+    times_arr = np.array(ephem["sample_times"], dtype=np.float64) - float(epoch_et)
+    states_arr = np.array([], dtype=np.float64).reshape(0, 6)
+    derivs_arr = np.array([], dtype=np.float64).reshape(0, 6)
+
+    raw_result = (times_arr, states_arr, derivs_arr, 0, 0)
+    return ModelExecution(
+        kind="nbody",
+        is_cr3bp=False,
+        cr3bp_system_id=None,
+        nbody_body_names=body_names,
+        raw_result=raw_result,
+    )
+
+
 def _simulate_nbody(
     req: Any,
     dynamics: Any,
@@ -182,13 +211,15 @@ def execute_model(
     req: Any,
     dynamics: Any,
     kind: str,
-    y0: np.ndarray,
+    y0: np.ndarray | None,
     t_eval: np.ndarray,
     cfg: Any,
     pert_kwargs: dict[str, Any],
     accel_diag_enabled: bool,
     accel_diag_max_points: int,
 ) -> ModelExecution:
+    if kind == "nbody" and y0 is None:
+        return _simulate_nbody_bodies_only(req=req, dynamics=dynamics, t_eval=t_eval)
     handler = _HANDLERS.get(kind)
     if handler is None:
         raise ValueError("invalid dynamics type")

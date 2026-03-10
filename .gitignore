@@ -345,3 +345,6 @@ _scripts/
 data/
 web/node_modules/
 web/dist/
+
+# Large texture files (use .jpg fallbacks; .tif exceeds GitHub 100MB limit)
+web/textures/*.tif
