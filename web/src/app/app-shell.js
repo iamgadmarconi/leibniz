@@ -372,7 +372,7 @@ export async function renderAppShell(root = document) {
                       <div><label>Crossing direction</label><select id="workflowHeteroclinicDirection"><option value="both" selected>Both</option><option value="1">+1</option><option value="-1">-1</option></select></div>
                       <div><label>Delta-v tol</label><input id="workflowHeteroclinicDeltaVTol" type="number" step="any" value="1.0" /></div>
                       <div><label>Ballistic tol</label><input id="workflowHeteroclinicBallisticTol" type="number" step="any" value="1e-8" /></div>
-                      <div><label>eps2d</label><input id="workflowHeteroclinicEps2d" type="number" step="any" value="0.001" /></div>
+                      <div><label>eps2d</label><input id="workflowHeteroclinicEps2d" type="number" step="any" value="0.1" /></div>
                       <div><label>Workers</label><input id="workflowHeteroclinicWorkers" type="number" step="1" min="1" value="1" /></div>
                     </div>
                   </div>

@@ -112,6 +112,11 @@ export function buildArtifactLibraryCallbacks(config) {
         overlays.setVisiblePoincareArtifactId(item.id);
         return { exclusiveType: "poincare_map" };
       }
+      if (item.type === "heteroclinic_map") {
+        overlays.setHeteroclinicData(payload);
+        overlays.showHeteroclinicMapPanel();
+        return { exclusiveType: "heteroclinic_map" };
+      }
       if (item.type === "center_manifold") {
         overlays.setCenterData(payload);
         plotController.renderWorkflowPanel({
@@ -149,6 +154,8 @@ export function buildArtifactLibraryCallbacks(config) {
           overlays.hidePoincareMapPanel();
           overlays.setVisiblePoincareArtifactId(null);
         }
+      } else if (item.type === "heteroclinic_map") {
+        overlays.hideHeteroclinicMapPanel();
       } else if (item.type === "center_manifold") {
         plotController.renderWorkflowPanel({
           title: "Workflow plot",
@@ -173,6 +180,8 @@ export function buildArtifactLibraryCallbacks(config) {
         await actions.computeCenterManifoldArtifact({ requestOverride: item.params, artifactId: item.id });
       } else if (item.type === "poincare_map") {
         await actions.computePoincareMapArtifact({ requestOverride: item.params, artifactId: item.id });
+      } else if (item.type === "heteroclinic_map") {
+        await actions.computeHeteroclinicWorkflow({ requestOverride: item.params, artifactId: item.id });
       } else if (item.type === "libration_points") {
         await librationController.showOverlay({ systemOverride: item.params.system, artifactId: item.id });
       } else if (item.type === "initial_condition") {

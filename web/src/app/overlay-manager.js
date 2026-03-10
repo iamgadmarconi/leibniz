@@ -44,6 +44,15 @@ export function createOverlayManager(config) {
   let workflowPanelMode = null;
   let visiblePoincareArtifactId = null;
 
+  function formatSectionDescriptor(data) {
+    const axis = String(data?.section_axis || "x");
+    const offset = Number(data?.section_offset);
+    const planeCoords = Array.isArray(data?.plane_coords) ? data.plane_coords : [];
+    const planeLabel = planeCoords.length === 2 ? `${planeCoords[0]}-${planeCoords[1]}` : "section";
+    const axisLabel = Number.isFinite(offset) ? `${axis} = ${offset}` : axis;
+    return `${axisLabel} (${planeLabel})`;
+  }
+
   let onStateChange = () => {};
 
   // --- Orbit ---
@@ -154,9 +163,15 @@ export function createOverlayManager(config) {
     const xLabel = String(labels[0] || data?.plane_coords?.[0] || "x");
     const yLabel = String(labels[1] || data?.plane_coords?.[1] || "y");
     const bestDeltaV = Number(data?.best_delta_v);
+    const sectionDescriptor = formatSectionDescriptor(data);
+    const direction = Number(data?.direction);
     const summaryHtml = `
-      <div class="workflow-meta-title">Heteroclinic search</div>
+      <div class="workflow-meta-title">Synodic section map</div>
       <div class="workflow-meta-empty">
+        Section: ${sectionDescriptor}<br />
+        Crossing direction: ${direction === 1 || direction === -1 ? direction : "both"}<br />
+        Source section hits: ${sourcePoints.length}<br />
+        Target section hits: ${targetPoints.length}<br />
         Candidates: ${Number(data?.connection_count || 0)}<br />
         Ballistic: ${Number(data?.ballistic_count || 0)}<br />
         Impulsive: ${Number(data?.impulsive_count || 0)}<br />
@@ -164,15 +179,16 @@ export function createOverlayManager(config) {
       </div>
     `;
     plotController.renderWorkflowPanel({
-      title: "Heteroclinic Intersection Map",
+      title: `Synodic Section Map (${sectionDescriptor})`,
       xLabel,
       yLabel,
       traces: [
-        { name: "Source manifold section", points: sourcePoints, color: "#58d5ff", size: 3, opacity: 0.35 },
-        { name: "Target manifold section", points: targetPoints, color: "#b083ff", size: 3, opacity: 0.35 },
-        { name: "Connections", points: connectionPoints, color: "#ff9f43", size: 5, opacity: 0.95 },
+        { name: "Source manifold Poincare hits", points: sourcePoints, color: "#58d5ff", size: 3, opacity: 0.45, symbol: "circle" },
+        { name: "Target manifold Poincare hits", points: targetPoints, color: "#b083ff", size: 3, opacity: 0.45, symbol: "diamond" },
+        { name: "Accepted connections", points: connectionPoints, color: "#ff9f43", size: 5, opacity: 0.95, symbol: "x" },
       ],
       metaHtml: summaryHtml,
+      showLegend: true,
     });
     plotController.activateWorkflowTab();
     workflowPanelMode = "heteroclinic";

@@ -8,6 +8,7 @@ function typeLabel(type) {
     manifold: "Manifold",
     center_manifold: "Center Manifold",
     poincare_map: "Poincare Map",
+    heteroclinic_map: "Heteroclinic Map",
   };
   return map[type] || type;
 }
@@ -22,6 +23,7 @@ function typeSortOrder(type) {
     manifold: 6,
     center_manifold: 7,
     poincare_map: 8,
+    heteroclinic_map: 9,
   };
   return map[type] || 99;
 }
@@ -36,6 +38,7 @@ function categoryMeta(type) {
     manifold: { id: "manifolds", label: "Manifolds", order: 5 },
     center_manifold: { id: "analysis", label: "Analysis", order: 6 },
     poincare_map: { id: "maps", label: "Maps", order: 7 },
+    heteroclinic_map: { id: "maps", label: "Maps", order: 7 },
   };
   return map[type] || { id: "other", label: "Other", order: 99 };
 }

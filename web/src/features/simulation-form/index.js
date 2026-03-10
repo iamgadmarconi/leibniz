@@ -279,7 +279,7 @@ export function createSimulationFormController(config) {
       renderResults(result, context);
 
       const focusTarget = context.selectedModel && context.selectedModel.id === "cr3bp"
-        ? ctx.getCr3bpSystemSpec(context.centralBody).primary
+        ? (result.states && result.states.length >= 2 ? "spacecraft" : ctx.getCr3bpSystemSpec(context.centralBody).primary)
         : context.centralBody;
 
       await handleSimulationResult(result, payload.epoch, focusTarget, context);

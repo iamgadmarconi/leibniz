@@ -97,7 +97,7 @@ impl Default for ManifoldConnectionsOptions {
         Self {
             delta_v_tol: 1.0e-3,
             ballistic_tol: 1.0e-8,
-            eps2d: 1.0e-4,
+            eps2d: 0.1,
             n_workers: Some(1),
         }
     }

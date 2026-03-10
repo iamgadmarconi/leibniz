@@ -1,7 +1,3 @@
-import { TIFFLoader } from "three/addons/loaders/TIFFLoader.js";
-
-const tiffLoader = new TIFFLoader();
-
 const DEFAULT_PLOT_LAYOUT = {
   paper_bgcolor: "#1a1d27",
   plot_bgcolor: "#1a1d27",
@@ -17,7 +13,7 @@ const GROUND_TRACK_TEXTURES = {
   sun: "textures/sun.jpg",
   mercury: "textures/mercury.jpg",
   venus: "textures/venus_surface.jpg",
-  earth: ["textures/earth_day.tif", "textures/earth_daymap.jpg"],
+  earth: "textures/earth_daymap.jpg",
   moon: "textures/moon.jpg",
   mars: "textures/mars.jpg",
   jupiter: "textures/jupiter.jpg",
@@ -27,7 +23,7 @@ const GROUND_TRACK_TEXTURES = {
   pluto: "textures/pluto.jpg",
 };
 const GROUND_TRACK_NIGHT_TEXTURES = {
-  earth: ["textures/earth_night.tif", "textures/earth_nightmap.jpg"],
+  earth: "textures/earth_nightmap.jpg",
 };
 const BACKDROP_BLEND_WIDTH = 512;
 const BACKDROP_BLEND_HEIGHT = 256;
@@ -204,26 +200,13 @@ function loadTextureImage(source) {
   if (!source) return Promise.resolve(null);
   if (textureImagePromiseCache.has(source)) return textureImagePromiseCache.get(source);
 
-  const isTif = /\.tif(f)?$/i.test(source);
-  const promise = isTif
-    ? tiffLoader.loadAsync(source).then((tex) => {
-        const { data, width, height } = tex.image;
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        const imageData = ctx.createImageData(width, height);
-        imageData.data.set(data);
-        ctx.putImageData(imageData, 0, 0);
-        return canvas;
-      }).catch(() => null)
-    : new Promise((resolve) => {
-        const img = new Image();
-        img.decoding = "async";
-        img.onload = () => resolve(img);
-        img.onerror = () => resolve(null);
-        img.src = source;
-      });
+  const promise = new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = source;
+  });
 
   textureImagePromiseCache.set(source, promise);
   return promise;

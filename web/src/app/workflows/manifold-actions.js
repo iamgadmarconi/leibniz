@@ -4,6 +4,8 @@ export function createManifoldActions(config) {
     workflowManifoldStableEl,
     workflowManifoldDirectionEl,
     workflowManifoldNumTrajectoriesEl,
+    workflowManifoldIntegrationFractionEl,
+    workflowManifoldPropagationStepsEl,
     workflowManifoldEigenvectorIndexEl,
     workflowManifoldDisplacementEl,
     parsePositiveNumber,
@@ -50,23 +52,25 @@ export function createManifoldActions(config) {
       const eigenvectorIndex = parseInteger(requestOverride?.eigenvector_index ?? workflowManifoldEigenvectorIndexEl?.value, 1);
       const displacement = parsePositiveNumber(requestOverride?.displacement ?? workflowManifoldDisplacementEl?.value, 1e-6);
 
-      const t0El = document.getElementById("t0");
-      const tfEl = document.getElementById("tf");
-      const nptsEl = document.getElementById("npts");
-      const t0 = Number(t0El?.value) || 0;
-      const tf = Number(tfEl?.value) || 2 * Math.PI * 0.75;
-      const npts = parseInteger(nptsEl?.value, 2000) || 2000;
-      const integrationFraction = tf / (2 * Math.PI);
-      const propagationSteps = Math.max(10, parseInteger(requestOverride?.propagation_steps ?? npts, 2000) || 2000);
-      const dt = Number.isFinite(Number(requestOverride?.dt))
-        ? Number(requestOverride.dt)
-        : (tf > t0 && propagationSteps > 0 ? (tf - t0) / propagationSteps : 1e-3);
+      const integrationFraction =
+        Number(requestOverride?.integration_fraction) ||
+        Number(workflowManifoldIntegrationFractionEl?.value) ||
+        0.75;
+      const propagationSteps = Math.max(
+        10,
+        parseInteger(requestOverride?.propagation_steps ?? workflowManifoldPropagationStepsEl?.value, 2000) || 2000,
+      );
+      const branchDurationNd = integrationFraction * 2 * Math.PI;
+      const dt =
+        Number.isFinite(Number(requestOverride?.dt))
+          ? Number(requestOverride.dt)
+          : (propagationSteps > 0 ? branchDurationNd / propagationSteps : 1e-3);
 
       const { method, order } = mapSidebarIntegratorToManifold();
 
       appendWorkflowLog("Manifold: computation requested");
       const requestPayload = {
-        ...(getOrbitData()?.seed_request || seedReq),
+        ...seedReq,
         ...(requestOverride && typeof requestOverride === "object" ? requestOverride : {}),
         stable,
         direction,

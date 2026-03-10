@@ -586,12 +586,14 @@ export async function initApp(options = {}) {
         overlays.clearOrbitFamilyOverlay();
         overlays.clearManifoldOverlay();
         overlays.hidePoincareMapPanel();
+        overlays.hideHeteroclinicMapPanel();
       } else if (librationController.isVisible()) {
         void librationController.showCurrentSystem({ artifactIdForSystem: artifactLibraryController.librationArtifactId }).catch(() => {});
         if (overlays.getOrbitData()?.states?.length) overlays.showOrbitOverlay();
         if (overlays.getOrbitFamilyData()?.trajectories?.length) overlays.showOrbitFamilyOverlay();
         if (overlays.getManifoldData()?.trajectories?.length) overlays.showManifoldOverlay();
         if (overlays.getPoincareData()?.points?.length) overlays.showPoincareMapPanel();
+        if (overlays.getHeteroclinicData()) overlays.showHeteroclinicMapPanel();
       }
       const prior = getLastResult();
       if (!prior) return;

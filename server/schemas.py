@@ -465,7 +465,7 @@ class Cr3bpConnectionSectionParams(BaseModel):
 class Cr3bpConnectionSearchParams(BaseModel):
     delta_v_tol: float = 1.0
     ballistic_tol: float = 1e-8
-    eps2d: float = 1e-3
+    eps2d: float = 0.1
     n_workers: int | None = 1
 
 

@@ -577,6 +577,12 @@ export async function handleSimulationResult(result, epoch, focusBodyId) {
   refreshSceneForCurrentTime();
 
   const target = focusBodyId || "earth";
+  if (target === "spacecraft" && trajectoryRenderer.marker) {
+    if (cameraController.currentFocus !== "spacecraft") {
+      cameraController.focusBody("spacecraft", trajectoryRenderer.marker.position, 100 * SCENE_SCALE);
+    }
+    return;
+  }
   const mesh = bodyMeshes[target];
   if (mesh) {
     if (cameraController.currentFocus !== target) {

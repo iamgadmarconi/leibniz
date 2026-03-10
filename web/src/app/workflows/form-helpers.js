@@ -271,7 +271,7 @@ export function buildHeteroclinicRequest(config) {
     search: {
       delta_v_tol: parsePositiveNumber(workflowHeteroclinicDeltaVTolEl?.value, 1.0),
       ballistic_tol: parsePositiveNumber(workflowHeteroclinicBallisticTolEl?.value, 1e-8),
-      eps2d: parsePositiveNumber(workflowHeteroclinicEps2dEl?.value, 1e-3),
+      eps2d: parsePositiveNumber(workflowHeteroclinicEps2dEl?.value, 0.1),
       n_workers: workersValue,
     },
     source_artifact_id: sourceId,
