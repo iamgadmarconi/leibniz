@@ -52,6 +52,8 @@ pub struct TransferDiagnostics {
 pub struct TransferResult {
     pub strategy: TransferStrategyId,
     pub candidates: Vec<TransferCandidate>,
+    pub source_points2d: Vec<[f64; 2]>,
+    pub target_points2d: Vec<[f64; 2]>,
     pub projection_labels: Option<(String, String)>,
     pub diagnostics: TransferDiagnostics,
 }

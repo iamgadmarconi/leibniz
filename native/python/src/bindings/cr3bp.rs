@@ -801,8 +801,22 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
         vec![plane_coord0.to_string(), plane_coord1.to_string()],
     )?;
     out.set_item("direction", section_direction)?;
-    out.set_item("points_src", Vec::<Vec<f64>>::new())?;
-    out.set_item("points_tgt", Vec::<Vec<f64>>::new())?;
+    out.set_item(
+        "points_src",
+        result
+            .source_points2d
+            .iter()
+            .map(|point| point.to_vec())
+            .collect::<Vec<_>>(),
+    )?;
+    out.set_item(
+        "points_tgt",
+        result
+            .target_points2d
+            .iter()
+            .map(|point| point.to_vec())
+            .collect::<Vec<_>>(),
+    )?;
     out.set_item(
         "labels",
         vec![plane_coord0.to_string(), plane_coord1.to_string()],

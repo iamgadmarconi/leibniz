@@ -288,7 +288,7 @@ def generate_cr3bp_heteroclinic_connections(req: Any) -> dict[str, Any]:
         "direction": _field(section_cfg, "direction", None),
         "delta_v_tol": float(_field(search_cfg, "delta_v_tol", 1.0)),
         "ballistic_tol": float(_field(search_cfg, "ballistic_tol", 1e-8)),
-        "eps2d": float(_field(search_cfg, "eps2d", 1e-3)),
+        "eps2d": float(_field(search_cfg, "eps2d", 0.1)),
         "n_workers": _field(search_cfg, "n_workers", 1),
     }
     key = _cache_key_from_payload(req, "heteroclinic_connections", key_payload)
@@ -338,7 +338,7 @@ def generate_cr3bp_heteroclinic_connections(req: Any) -> dict[str, Any]:
             int(_field(source_manifold, "propagation_steps", 1000)),
             float(_field(search_cfg, "delta_v_tol", 1.0)),
             float(_field(search_cfg, "ballistic_tol", 1e-8)),
-            float(_field(search_cfg, "eps2d", 1e-3)),
+            float(_field(search_cfg, "eps2d", 0.1)),
         )
     )
     _cache_set(key, payload)
