@@ -17,26 +17,44 @@ export function createIcWorkflow(config) {
     fetchCr3bpCenterManifoldMapLiftPoint,
   } = config;
 
-  async function runIcGeneration() {
+  async function runIcGeneration({ requestOverride = null, artifactId = null } = {}) {
     state.icGenerating = true;
     updateArtifactStates();
     try {
-      const simulationController = getSimulationController();
-      const icResult = await simulationController.generateCr3bpInitialState({
-        cr3bpInitialConditionRequest: (payload) =>
-          fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
-      });
-      state.latestIcPeriodNd = Number.isFinite(Number(icResult?.period_nd)) ? Number(icResult.period_nd) : state.latestIcPeriodNd;
-      const y0 = getRequiredElement("y0Input");
-      const seedState = String(y0.value || "")
-        .split(",")
-        .map((v) => Number(v.trim()))
-        .filter((v) => Number.isFinite(v));
+      const hasOverride = requestOverride && typeof requestOverride === "object" && Object.keys(requestOverride).length > 0;
+      const requestPayload = hasOverride
+        ? { ...buildCr3bpSeedRequest(), ...requestOverride, session_id: workflowSessionId }
+        : buildCr3bpSeedRequest();
+      let seedState = [];
+      if (hasOverride) {
+        const icResult = await fetchCr3bpInitialCondition(requestPayload);
+        state.latestIcPeriodNd = Number.isFinite(Number(icResult?.period_nd)) ? Number(icResult.period_nd) : state.latestIcPeriodNd;
+        seedState = Array.isArray(icResult?.initial_state)
+          ? icResult.initial_state.map((v) => Number(v)).filter((v) => Number.isFinite(v))
+          : [];
+        if (seedState.length === 6) {
+          const y0 = getRequiredElement("y0Input");
+          y0.value = seedState.map((v) => Number(v).toPrecision(16)).join(", ");
+        }
+      } else {
+        const simulationController = getSimulationController();
+        const icResult = await simulationController.generateCr3bpInitialState({
+          cr3bpInitialConditionRequest: (payload) =>
+            fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
+        });
+        state.latestIcPeriodNd = Number.isFinite(Number(icResult?.period_nd)) ? Number(icResult.period_nd) : state.latestIcPeriodNd;
+        const y0 = getRequiredElement("y0Input");
+        seedState = String(y0.value || "")
+          .split(",")
+          .map((v) => Number(v.trim()))
+          .filter((v) => Number.isFinite(v));
+      }
       if (seedState.length === 6) {
         artifactLibraryController.registerArtifact({
+          id: artifactId,
           type: "initial_condition",
-          label: `${String(els.cr3bpFamilyEl?.value || "halo").toLowerCase()} L${String(els.cr3bpLibrationPointEl?.value || "1")}`,
-          params: buildCr3bpSeedRequest(),
+          label: `${String(requestPayload.family || els.cr3bpFamilyEl?.value || "halo").toLowerCase()} L${String(requestPayload.libration_point || els.cr3bpLibrationPointEl?.value || "1")}`,
+          params: requestPayload,
           payload: { seed_state: seedState },
           summary: `State seed: [${seedState[0].toPrecision(4)}, ...]`,
           visible: true,

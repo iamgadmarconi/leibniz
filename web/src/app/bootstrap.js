@@ -82,7 +82,8 @@ import { buildArtifactLibraryCallbacks } from "./artifact-library-callbacks.js";
 import { createIcWorkflow } from "./ic-generation.js";
 import { createModelFrameSync } from "./model-frame-sync.js";
 
-const ARTIFACT_LIBRARY_STORAGE_KEY = "leibniz:workflow-artifacts:v1";
+const LEGACY_ARTIFACT_LIBRARY_STORAGE_KEY = "leibniz:workflow-artifacts:v1";
+const ARTIFACT_LIBRARY_STORAGE_KEY = "leibniz:workflow-artifacts:v2";
 
 function createStartupProgressReporter(loading) {
   let status = "Preparing mission control";
@@ -240,6 +241,7 @@ export async function initApp(options = {}) {
   // ── Artifact library controller ───────────────────────────────────
   artifactLibraryController = createArtifactLibraryController({
     storageKey: ARTIFACT_LIBRARY_STORAGE_KEY,
+    legacyStorageKeys: [LEGACY_ARTIFACT_LIBRARY_STORAGE_KEY],
     systemSpecs: CR3BP_SYSTEMS,
     sessionId: workflowSessionId,
     elements: {
@@ -654,7 +656,7 @@ export async function initApp(options = {}) {
   });
   workflowController.selectWorkflow("general");
 
-  artifactLibraryController.loadArtifactLibrary();
+  await artifactLibraryController.loadArtifactLibrary();
   artifactLibraryController.renderArtifactLibrary();
   void artifactLibraryController.ensureLibrationArtifactsOnLoad();
 

@@ -40,19 +40,23 @@ export function createOrbitActions(config) {
     updateArtifactStates();
     try {
       const seedReq = buildOrbitSeedRequest();
-      if (!requestOverride && !getOrbitData()?.seed_request) {
+      const hasOverride = requestOverride && typeof requestOverride === "object" && Object.keys(requestOverride).length > 0;
+      if (!hasOverride && !getOrbitData()?.seed_request) {
         throw new Error("Compute Orbit first; Orbit Family is based on the current Orbit seed.");
       }
-      if (seedReq.family === "lissajous") {
+      const baseSeed = hasOverride ? requestOverride : (getOrbitData()?.seed_request || seedReq);
+      if (String(baseSeed.family || "halo").toLowerCase() === "lissajous") {
         throw new Error("Orbit-family workflow currently supports halo, lyapunov, and vertical.");
       }
-      const familyForTarget = seedReq.family === "lyapunov" ? seedReq.amplitude_x : seedReq.amplitude_z;
+      const familyForTarget = baseSeed.family === "lyapunov" ? baseSeed.amplitude_x : baseSeed.amplitude_z;
       const continuationMode = String(
         requestOverride?.target_axis
         || workflowFamilyTargetParameterEl?.value
         || "amplitude",
       ).toLowerCase();
-      const targetAxis = continuationMode === "amplitude" ? "auto" : "jacobi";
+      const targetAxis = hasOverride && requestOverride?.target_axis != null
+        ? String(requestOverride.target_axis)
+        : (continuationMode === "amplitude" ? "auto" : "jacobi");
       const explicitTarget = Number(requestOverride?.target_parameter ?? workflowOrbitTargetJacobiEl?.value);
       const target = targetAxis === "jacobi"
         ? (Number.isFinite(explicitTarget) ? explicitTarget : undefined)
@@ -61,7 +65,7 @@ export function createOrbitActions(config) {
       const maxMembers = parseInteger(requestOverride?.max_members ?? workflowFamilyMaxMembersEl?.value, 25);
       const propagationSteps = parseInteger(requestOverride?.propagation_steps ?? workflowFamilyPropagationStepsEl?.value, 800);
       const requestPayload = {
-        ...(getOrbitData()?.seed_request || seedReq),
+        ...baseSeed,
         ...(requestOverride && typeof requestOverride === "object" ? requestOverride : {}),
         target_axis: targetAxis,
         target_parameter: requestOverride?.target_parameter ?? target,
@@ -78,7 +82,7 @@ export function createOrbitActions(config) {
         artifactLibraryController.registerArtifact({
           id: artifactId,
           type: "orbit_family",
-          label: `${String(seedReq.family).toLowerCase()} L${seedReq.libration_point}`,
+          label: `${String(baseSeed.family || "halo").toLowerCase()} L${baseSeed.libration_point ?? 1}`,
           params: requestPayload,
           payload: data,
           summary: `${data.trajectories.length} members`,

@@ -218,7 +218,7 @@ export function buildArtifactLibraryCallbacks(config) {
       } else if (item.type === "libration_points") {
         await librationController.showOverlay({ systemOverride: item.params.system, artifactId: item.id });
       } else if (item.type === "initial_condition") {
-        await getRunIcGeneration()();
+        await getRunIcGeneration()({ requestOverride: item.params, artifactId: item.id });
       }
     },
 

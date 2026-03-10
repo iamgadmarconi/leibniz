@@ -1,3 +1,5 @@
+import { createArtifactStore } from "./artifact-store.js";
+
 function typeLabel(type) {
   const map = {
     initial_condition: "Initial Condition",
@@ -46,6 +48,7 @@ function categoryMeta(type) {
 export function createArtifactLibraryController(config) {
   const {
     storageKey,
+    legacyStorageKeys = [],
     systemSpecs = [],
     sessionId,
     elements = {},
@@ -87,6 +90,8 @@ export function createArtifactLibraryController(config) {
   const artifactLibrary = [];
   const artifactPayloadById = new Map();
   const artifactCategoryOpenState = new Map();
+  const artifactStore = createArtifactStore({ storageKey, legacyStorageKeys });
+  let persistChain = Promise.resolve();
 
   function librationArtifactId(systemId) {
     return `libration:${String(systemId || "").toLowerCase()}`;
@@ -102,6 +107,15 @@ export function createArtifactLibraryController(config) {
 
   function getPayloadById(id) {
     return artifactPayloadById.get(id);
+  }
+
+  function queuePersist(task) {
+    persistChain = persistChain
+      .catch(() => {})
+      .then(async () => {
+        await task();
+      });
+    return persistChain;
   }
 
   function isAnyVisible(type) {
@@ -132,36 +146,36 @@ export function createArtifactLibraryController(config) {
   }
 
   function persistArtifactLibrary() {
-    try {
-      const serializable = artifactLibrary.map((item) => {
-        const payload = artifactPayloadById.get(item.id);
-        const entry = {
-          id: item.id,
-          type: item.type,
-          label: item.label,
-          summary: item.summary || "",
-          params: item.params || {},
-          visible: Boolean(item.visible),
-          createdAt: item.createdAt || Date.now(),
-        };
-        if (payload != null) entry.payload = payload;
-        return entry;
-      });
-      localStorage.setItem(storageKey, JSON.stringify(serializable));
-    } catch {
-      // localStorage may be full or unavailable
-    }
+    const records = artifactLibrary
+      .map((item) => artifactStore.metadataFromArtifact(item, item.hasPayload || artifactPayloadById.has(item.id)))
+      .filter(Boolean);
+    return queuePersist(() => artifactStore.saveArtifactIndex(records));
   }
 
-  function loadArtifactLibrary() {
+  async function ensurePayloadLoaded(id) {
+    if (artifactPayloadById.has(id)) return artifactPayloadById.get(id);
+    const item = getArtifactById(id);
+    if (!item?.hasPayload) return null;
     try {
-      const raw = localStorage.getItem(storageKey);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
+      const payload = await artifactStore.loadArtifactPayload(id);
+      if (payload != null && typeof payload === "object") {
+        artifactPayloadById.set(id, payload);
+        return payload;
+      }
+    } catch {
+      // ignore payload hydration failures and fall back to refresh paths
+    }
+    return null;
+  }
+
+  async function loadArtifactLibrary() {
+    try {
+      const parsed = await artifactStore.loadArtifactRecords();
       if (!Array.isArray(parsed)) return;
       artifactLibrary.splice(0, artifactLibrary.length);
       artifactPayloadById.clear();
       const dedupById = new Map();
+      const visibleArtifactIds = [];
       for (const item of parsed) {
         if (!item || typeof item !== "object") continue;
         if (!item.id || !item.type || !item.label) continue;
@@ -181,12 +195,17 @@ export function createArtifactLibraryController(config) {
           params,
           visible: false,
           createdAt: Number(item.createdAt) || Date.now(),
+          hasPayload: Boolean(item.hasPayload),
         });
-        if (item.payload != null && typeof item.payload === "object") {
-          artifactPayloadById.set(normalizedId, item.payload);
-        }
+        if (item.visible) visibleArtifactIds.push(normalizedId);
       }
       artifactLibrary.push(...dedupById.values());
+      renderArtifactLibrary();
+      for (const artifactId of visibleArtifactIds) {
+        await showArtifactById(artifactId, { allowRefreshFallback: false, persist: false });
+      }
+      renderArtifactLibrary();
+      notifyChange();
     } catch {
       // ignore invalid persisted state
     }
@@ -285,12 +304,17 @@ export function createArtifactLibraryController(config) {
     if (altSource) workflowHeteroclinicSourceArtifactEl.value = altSource.id;
   }
 
-  async function showArtifactById(id) {
+  async function showArtifactById(id, { allowRefreshFallback = true, persist = true } = {}) {
     const item = getArtifactById(id);
     if (!item) return;
-    const payload = getPayloadById(id);
+    let payload = getPayloadById(id);
     if (!payload) {
-      await refreshArtifactById(id);
+      payload = await ensurePayloadLoaded(id);
+    }
+    if (!payload) {
+      if (allowRefreshFallback) {
+        await refreshArtifactById(id);
+      }
       return;
     }
 
@@ -303,7 +327,7 @@ export function createArtifactLibraryController(config) {
       }
     }
     item.visible = true;
-    persistArtifactLibrary();
+    if (persist) persistArtifactLibrary();
     renderArtifactLibrary();
     notifyChange();
   }
@@ -334,6 +358,7 @@ export function createArtifactLibraryController(config) {
     const index = artifactLibrary.findIndex((entry) => entry.id === id);
     if (index >= 0) artifactLibrary.splice(index, 1);
     artifactPayloadById.delete(id);
+    queuePersist(() => artifactStore.deleteArtifactPayload(id));
     persistArtifactLibrary();
     renderArtifactLibrary();
     notifyChange();
@@ -351,6 +376,7 @@ export function createArtifactLibraryController(config) {
         summary,
         visible: false,
         createdAt: Date.now(),
+        hasPayload: false,
       };
       artifactLibrary.push(item);
     } else {
@@ -359,7 +385,11 @@ export function createArtifactLibraryController(config) {
       item.params = params;
       item.summary = summary;
     }
-    if (payload) artifactPayloadById.set(artifactId, payload);
+    if (payload) {
+      item.hasPayload = true;
+      artifactPayloadById.set(artifactId, payload);
+      queuePersist(() => artifactStore.saveArtifactPayload(artifactId, payload));
+    }
     if (visible) {
       void showArtifactById(artifactId);
     } else {
