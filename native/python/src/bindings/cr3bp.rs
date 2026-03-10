@@ -526,7 +526,7 @@ fn generate_cr3bp_center_manifold<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3", axis_x="p2", axis_y="q3", seeding_strategy=None, n_seeds=None))]
+#[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3", axis_x="p2", axis_y="q3", seeding_strategy=None, n_seeds=None, iterations=None))]
 fn generate_cr3bp_center_manifold_map<'py>(
     py: Python<'py>,
     system_id: &str,
@@ -538,6 +538,7 @@ fn generate_cr3bp_center_manifold_map<'py>(
     axis_y: &str,
     seeding_strategy: Option<&str>,
     n_seeds: Option<usize>,
+    iterations: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
@@ -550,6 +551,9 @@ fn generate_cr3bp_center_manifold_map<'py>(
     }
     if let Some(n) = n_seeds {
         spec.seeding.n_seeds = n;
+    }
+    if let Some(it) = iterations {
+        spec.iterations = it;
     }
     let result =
         CenterManifoldService::run(CenterManifoldMapRequest::from_spec(spec).map_err(to_py_err)?)

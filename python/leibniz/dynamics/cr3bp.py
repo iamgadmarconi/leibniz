@@ -371,7 +371,7 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
     key = _cache_key(
         req,
         "center_manifold_map",
-        ("system", "libration_point", "degree", "energy", "section_coord", "axis_x", "axis_y", "seeding_strategy", "n_seeds"),
+        ("system", "libration_point", "degree", "energy", "section_coord", "axis_x", "axis_y", "seeding_strategy", "n_seeds", "iterations"),
     )
     cached = _cache_get(key)
     if cached is not None:
@@ -403,6 +403,9 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
     n_seeds = _field(req, "n_seeds", None)
     if n_seeds is not None:
         kwargs["n_seeds"] = int(n_seeds)
+    iterations = _field(req, "iterations", None)
+    if iterations is not None:
+        kwargs["iterations"] = int(iterations)
     payload = dict(_native_generate_cr3bp_center_manifold_map(**kwargs))
     _cache_set(key, payload)
     return payload
