@@ -43,6 +43,10 @@ const orbitFamilyGroups = new Map();
 const orbitGroups = new Map();
 const transferArcGroups = new Map();
 
+function isAsteroidBodyId(bodyId) {
+  return /^ast_\d+$/i.test(String(bodyId || ""));
+}
+
 function upsertFocusOption(bodyId) {
   const focusSelect = document.getElementById("focusSelect");
   if (!focusSelect || !bodyId) return;
@@ -398,7 +402,9 @@ function getBodyRadiusKm(bodyId) {
 }
 
 function getBodyColor(bodyId) {
-  return sceneBodyColors[bodyId] || 0x888888;
+  if (sceneBodyColors[bodyId]) return sceneBodyColors[bodyId];
+  if (isAsteroidBodyId(bodyId)) return 0x9a9a9a;
+  return 0x888888;
 }
 
 function syncBodyMesh(bodyId, positions) {
@@ -646,6 +652,7 @@ export async function loadInitialView() {
 }
 
 function estimateRadius(bodyId) {
+  if (isAsteroidBodyId(bodyId)) return 50;
   const radii = {
     sun: 696340,
     mercury: 2439.7,

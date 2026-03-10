@@ -11,20 +11,20 @@ const DEFAULT_PLOT_LAYOUT = {
 const DEFAULT_PLOT_CONFIG = { responsive: true, displayModeBar: false, scrollZoom: true };
 const DEFAULT_BASE_STATE_NAMES = ["x", "y", "z", "vx", "vy", "vz"];
 const GROUND_TRACK_TEXTURES = {
-  sun: "textures/sun.jpg",
-  mercury: "textures/mercury.jpg",
-  venus: "textures/venus_surface.jpg",
-  earth: "textures/earth_daymap.jpg",
-  moon: "textures/moon.jpg",
-  mars: "textures/mars.jpg",
-  jupiter: "textures/jupiter.jpg",
-  saturn: "textures/saturn.jpg",
-  uranus: "textures/uranus.jpg",
-  neptune: "textures/neptune.jpg",
-  pluto: "textures/pluto.jpg",
+  sun: "assets/sun/sun.jpg",
+  mercury: "assets/mercury/mercury.jpg",
+  venus: "assets/venus/venus_surface.jpg",
+  earth: "assets/earth/earth_daymap.jpg",
+  moon: "assets/earth/satellites/moon.jpg",
+  mars: "assets/mars/mars.jpg",
+  jupiter: "assets/jupiter/jupiter.jpg",
+  saturn: "assets/saturn/saturn.jpg",
+  uranus: "assets/uranus/uranus.jpg",
+  neptune: "assets/neptune/neptune.jpg",
+  pluto: "assets/pluto/pluto.jpg",
 };
 const GROUND_TRACK_NIGHT_TEXTURES = {
-  earth: "textures/earth_nightmap.jpg",
+  earth: "assets/earth/earth_nightmap.jpg",
 };
 const BACKDROP_BLEND_WIDTH = 512;
 const BACKDROP_BLEND_HEIGHT = 256;
@@ -1168,3 +1168,4 @@ export {
   DEFAULT_PLOT_CONFIG,
   DEFAULT_PLOT_LAYOUT,
 };
+

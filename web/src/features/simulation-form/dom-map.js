@@ -69,6 +69,8 @@ const OPTIONAL_IDS = [
   "accelDiagnosticsEnabled",
   "accelDiagnosticsParams",
   "accelDiagnosticsMaxPoints",
+  "renderAsteroids",
+  "includeAsteroidPhysics",
   "cr3bpIcSection",
   "cr3bpFamily",
   "cr3bpLibrationPoint",

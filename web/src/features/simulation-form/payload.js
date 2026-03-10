@@ -101,6 +101,8 @@ export function buildSimulationPayload(ctx) {
     central_body: isNbodyNoObject ? "sun" : centralBody,
     state_type: stateType,
     epoch: elements.required.epochInput.value,
+    render_asteroids: !!elements.optional.renderAsteroids?.checked,
+    include_asteroid_physics: !!elements.optional.includeAsteroidPhysics?.checked,
   };
 
   if (

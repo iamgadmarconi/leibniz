@@ -1,6 +1,6 @@
 import * as THREE from "three";
 
-const SKY_TEXTURE_PATH = "/textures/stars_milky_way.jpg";
+const SKY_TEXTURE_PATH = "/assets/sun/stars_milky_way.jpg";
 const textureLoader = new THREE.TextureLoader();
 let skyTexture = null;
 let skyTexturePromise = null;
@@ -72,3 +72,4 @@ export function resizeRenderer(renderer, camera, container) {
     camera.updateProjectionMatrix();
   }
 }
+
