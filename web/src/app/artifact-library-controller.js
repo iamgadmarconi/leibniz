@@ -48,7 +48,6 @@ function categoryMeta(type) {
 export function createArtifactLibraryController(config) {
   const {
     storageKey,
-    legacyStorageKeys = [],
     systemSpecs = [],
     sessionId,
     elements = {},
@@ -90,7 +89,7 @@ export function createArtifactLibraryController(config) {
   const artifactLibrary = [];
   const artifactPayloadById = new Map();
   const artifactCategoryOpenState = new Map();
-  const artifactStore = createArtifactStore({ storageKey, legacyStorageKeys });
+  const artifactStore = createArtifactStore({ storageKey });
   let persistChain = Promise.resolve();
 
   function librationArtifactId(systemId) {

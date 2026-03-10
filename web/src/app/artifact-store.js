@@ -31,8 +31,6 @@ function normalizeArtifactMetadata(record) {
     visible: Boolean(record.visible),
     createdAt: Number(record.createdAt) || Date.now(),
     hasPayload: Boolean(record.hasPayload),
-    payloadVersion: Number(record.payloadVersion) || 1,
-    persistMode: record.persistMode === "indexeddb" ? "indexeddb" : "metadata",
   };
 }
 
@@ -46,8 +44,6 @@ function metadataFromArtifact(item, hasPayload) {
     visible: Boolean(item.visible),
     createdAt: item.createdAt || Date.now(),
     hasPayload: Boolean(hasPayload),
-    payloadVersion: 1,
-    persistMode: hasPayload ? "indexeddb" : "metadata",
   });
 }
 
@@ -87,7 +83,7 @@ function withStore(db, mode, fn) {
   });
 }
 
-export function createArtifactStore({ storageKey, legacyStorageKeys = [] } = {}) {
+export function createArtifactStore({ storageKey } = {}) {
   if (!storageKey) {
     throw new Error("createArtifactStore requires storageKey");
   }
@@ -147,49 +143,16 @@ export function createArtifactStore({ storageKey, legacyStorageKeys = [] } = {})
   }
 
   async function loadArtifactRecords() {
-    let records = readJsonArray(storageKey);
-    let didMigrate = false;
-
-    if (!records) {
-      for (const legacyKey of legacyStorageKeys) {
-        const legacyRecords = readJsonArray(legacyKey);
-        if (legacyRecords) {
-          records = legacyRecords;
-          didMigrate = true;
-          break;
-        }
-      }
-    }
-
+    const records = readJsonArray(storageKey);
     if (!records) return [];
 
     const normalized = [];
-    const payloadWrites = [];
-    let shouldRewriteIndex = didMigrate;
 
     for (const record of records) {
       if (!record || typeof record !== "object") continue;
-      const hasInlinePayload = record.payload != null && typeof record.payload === "object";
-      const metadata = normalizeArtifactMetadata({
-        ...record,
-        hasPayload: Boolean(record.hasPayload || hasInlinePayload),
-        persistMode: (record.hasPayload || hasInlinePayload) ? "indexeddb" : record.persistMode,
-      });
+      const metadata = normalizeArtifactMetadata(record);
       if (!metadata) continue;
       normalized.push(metadata);
-      if (hasInlinePayload) {
-        payloadWrites.push(saveArtifactPayload(metadata.id, record.payload));
-        shouldRewriteIndex = true;
-      } else if (record.hasPayload == null || record.persistMode == null) {
-        shouldRewriteIndex = true;
-      }
-    }
-
-    if (payloadWrites.length > 0) {
-      await Promise.allSettled(payloadWrites);
-    }
-    if (shouldRewriteIndex) {
-      await saveArtifactIndex(normalized);
     }
     return normalized;
   }

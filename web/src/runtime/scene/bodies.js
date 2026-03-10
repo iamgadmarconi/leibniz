@@ -101,7 +101,7 @@ export const BODY_DEFAULTS = {
 };
 
 const TEX_SIZE = 128;
-const BODY_SPHERE_SEGMENTS = 24;
+const BODY_SPHERE_SEGMENTS = 256;
 const textureCache = {};
 const sharedSphereGeometry = new THREE.SphereGeometry(1, BODY_SPHERE_SEGMENTS, BODY_SPHERE_SEGMENTS);
 sharedSphereGeometry.userData.shared = true;
