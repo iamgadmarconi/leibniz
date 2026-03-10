@@ -9,6 +9,7 @@ pub struct LambertRequest {
     pub tof_seconds: f64,
     pub revolutions: usize,
     pub mu: f64,
+    pub prograde: bool,
     pub path: TransferPath,
     pub branch: MultiRevBranch,
 }
@@ -21,6 +22,7 @@ impl LambertRequest {
             tof_seconds: spec.tof_seconds,
             revolutions: spec.revolutions,
             mu: spec.mu,
+            prograde: spec.prograde,
             path: spec.path,
             branch: spec.branch,
         };
@@ -70,6 +72,7 @@ pub struct LambertPorkchopRequest {
     pub arrival_ets: Vec<f64>,
     pub mu: f64,
     pub revolutions: usize,
+    pub prograde: bool,
     pub path: TransferPath,
     pub branch: MultiRevBranch,
 }

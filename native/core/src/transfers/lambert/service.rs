@@ -68,6 +68,7 @@ impl LambertService {
                     tof_seconds,
                     revolutions: request.revolutions,
                     mu: request.mu,
+                    prograde: request.prograde,
                     path: request.path,
                     branch: request.branch,
                 };
@@ -138,6 +139,7 @@ mod tests {
             tof_seconds: 3600.0,
             revolutions: 0,
             mu: 398600.4418,
+            prograde: true,
             path: TransferPath::ShortWay,
             branch: MultiRevBranch::Right,
         };
@@ -170,6 +172,7 @@ mod tests {
             tof_seconds,
             revolutions: 0,
             mu,
+            prograde: true,
             path: TransferPath::ShortWay,
             branch: MultiRevBranch::Right,
         };
@@ -195,6 +198,7 @@ mod tests {
             arrival_ets: vec![3600.0],
             mu: 398600.4418,
             revolutions: 0,
+            prograde: true,
             path: TransferPath::ShortWay,
             branch: MultiRevBranch::Right,
         };
