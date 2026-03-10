@@ -6,6 +6,7 @@ from typing import Any, Callable
 import numpy as np
 
 from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
+from leibniz.astro.asteroids import ASTEROID_BODY_CATALOG, ASTEROID_PHYSICS_BODIES, ASTEROID_RENDER_BODIES
 
 from .common import _field
 from .cr3bp import _cr3bp_mu_for_system
@@ -17,8 +18,44 @@ class ModelExecution:
     kind: str
     is_cr3bp: bool
     cr3bp_system_id: str | None
-    nbody_body_names: list[str] | None
+    nbody_physics_body_names: list[str] | None
+    nbody_render_body_names: list[str] | None
     raw_result: Any
+
+
+def _dedupe_body_names(body_names: list[str]) -> list[str]:
+    return list(dict.fromkeys(str(name).strip().lower() for name in body_names if str(name).strip()))
+
+
+def _resolve_body_mu(body_name: str) -> float:
+    entry = BODY_CATALOG.get(body_name) or ASTEROID_BODY_CATALOG.get(body_name)
+    if entry is None:
+        raise ValueError(f"unknown body '{body_name}' in n-body model")
+    return float(entry.mu)
+
+
+def _base_nbody_body_names(req: Any, dynamics: Any) -> list[str]:
+    body_names = [str(b).lower() for b in _field(dynamics, "bodies")]
+    cb = str(_field(req, "central_body")).lower()
+    if cb in BODY_CATALOG and cb not in body_names:
+        body_names.append(cb)
+    if "sun" not in body_names:
+        body_names.insert(0, "sun")
+    return _dedupe_body_names(body_names)
+
+
+def _nbody_physics_body_names(req: Any, dynamics: Any) -> list[str]:
+    body_names = _base_nbody_body_names(req, dynamics)
+    if _field(req, "include_asteroid_physics", False):
+        body_names.extend(ASTEROID_PHYSICS_BODIES)
+    return _dedupe_body_names(body_names)
+
+
+def _nbody_render_body_names(req: Any, dynamics: Any) -> list[str]:
+    body_names = _base_nbody_body_names(req, dynamics)
+    if _field(req, "render_asteroids", False):
+        body_names.extend(ASTEROID_RENDER_BODIES)
+    return _dedupe_body_names(body_names)
 
 
 def _simulate_builtin(
@@ -58,7 +95,8 @@ def _simulate_builtin(
         kind="builtin",
         is_cr3bp=is_cr3bp,
         cr3bp_system_id=str(cr3bp_system_id) if cr3bp_system_id is not None else None,
-        nbody_body_names=None,
+        nbody_physics_body_names=None,
+        nbody_render_body_names=None,
         raw_result=raw_result,
     )
 
@@ -91,7 +129,8 @@ def _simulate_custom(
         kind="custom",
         is_cr3bp=False,
         cr3bp_system_id=None,
-        nbody_body_names=None,
+        nbody_physics_body_names=None,
+        nbody_render_body_names=None,
         raw_result=raw_result,
     )
 
@@ -102,16 +141,8 @@ def _simulate_nbody_bodies_only(
     t_eval: np.ndarray,
 ) -> ModelExecution:
     """Solar-system-only: no satellite propagation, just body ephemeris."""
-    load_kernels()
-    epoch_et = epoch_to_et(str(_field(dynamics, "epoch")))
-    span_start, span_end = _field(req, "time_span")
-    body_names = [str(b).lower() for b in _field(dynamics, "bodies")]
-    if "sun" not in body_names:
-        body_names.insert(0, "sun")
-    n_samples = len(t_eval)
-    ephem = get_body_positions(body_names, epoch_et, span_start, span_end, n_samples)
-
-    times_arr = np.array(ephem["sample_times"], dtype=np.float64) - float(epoch_et)
+    render_body_names = _nbody_render_body_names(req, dynamics)
+    times_arr = np.array(t_eval, dtype=np.float64)
     states_arr = np.array([], dtype=np.float64).reshape(0, 6)
     derivs_arr = np.array([], dtype=np.float64).reshape(0, 6)
 
@@ -120,7 +151,8 @@ def _simulate_nbody_bodies_only(
         kind="nbody",
         is_cr3bp=False,
         cr3bp_system_id=None,
-        nbody_body_names=body_names,
+        nbody_physics_body_names=None,
+        nbody_render_body_names=render_body_names,
         raw_result=raw_result,
     )
 
@@ -139,18 +171,15 @@ def _simulate_nbody(
     epoch_et = epoch_to_et(str(_field(dynamics, "epoch")))
     span_start, span_end = _field(req, "time_span")
     n_samples = max(1000, int((span_end - span_start) / 600))
-    body_names = [str(b).lower() for b in _field(dynamics, "bodies")]
+    body_names = _nbody_physics_body_names(req, dynamics)
+    render_body_names = _nbody_render_body_names(req, dynamics)
     cb = str(_field(req, "central_body")).lower()
-    if cb in BODY_CATALOG and cb not in body_names:
-        body_names.append(cb)
-    if "sun" not in body_names:
-        body_names.insert(0, "sun")
 
     ephem = get_body_positions(body_names, epoch_et, span_start, span_end, n_samples)
     sample_times_list = ephem["sample_times"]
 
     body_mus = np.array(
-        [BODY_CATALOG[b].mu for b in body_names], dtype=np.float64
+        [_resolve_body_mu(b) for b in body_names], dtype=np.float64
     )
     body_positions_flat = np.array(
         [
@@ -195,7 +224,8 @@ def _simulate_nbody(
         kind="nbody",
         is_cr3bp=False,
         cr3bp_system_id=None,
-        nbody_body_names=body_names,
+        nbody_physics_body_names=body_names,
+        nbody_render_body_names=render_body_names,
         raw_result=raw_result,
     )
 

@@ -8,6 +8,7 @@ from typing import Any, Callable, Iterable, TypeVar
 
 import spiceypy
 
+from .asteroids import ASTEROID_BODY_CATALOG, is_asteroid_body_name
 from .catalog import BODY_CATALOG, BodyEntry
 
 T = TypeVar("T")
@@ -24,7 +25,7 @@ class EphemerisUnavailableError(Exception):
 
 KERNELS_DIR = Path(__file__).resolve().parents[3] / "data" / "kernels"
 
-KERNEL_FILES = [
+CORE_KERNEL_FILES = [
     "naif0012.tls",
     "pck00011.tpc",
     "gm_de440.tpc",
@@ -36,13 +37,35 @@ KERNEL_FILES = [
     "ura182.bsp",   # Uranus, Ariel, Umbriel, Titania, Oberon, Miranda, Puck
     "nep095.bsp",
     "plu060.bsp",   # Pluto
+]
+ASTEROID_KERNEL_FILES = [
+    "codes_300ast_20100725.tf",
     "codes_300ast_20100725.bsp",
 ]
-SPK_KERNEL_FILES = tuple(name for name in KERNEL_FILES if name.lower().endswith(".bsp"))
+KERNEL_FILES = [*CORE_KERNEL_FILES, *ASTEROID_KERNEL_FILES]
 
-_kernels_loaded = False
+_loaded_kernel_files: set[str] = set()
 _spk_coverage_cache: dict[int, tuple[tuple[float, float], ...]] = {}
 _spice_lock = RLock()
+
+
+def _loaded_spk_kernel_files() -> tuple[str, ...]:
+    return tuple(name for name in KERNEL_FILES if name in _loaded_kernel_files and name.lower().endswith(".bsp"))
+
+
+def _resolve_body_entry(body_name: str) -> BodyEntry:
+    key = str(body_name).strip().lower()
+    entry = BODY_CATALOG.get(key)
+    if entry is not None:
+        return entry
+    entry = ASTEROID_BODY_CATALOG.get(key)
+    if entry is not None:
+        return entry
+    raise KeyError(key)
+
+
+def _requires_asteroid_kernels(body_names: Iterable[str]) -> bool:
+    return any(is_asteroid_body_name(name) for name in body_names)
 
 
 def _with_spice_lock(fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
@@ -57,7 +80,7 @@ def _get_spk_coverage_intervals(spice_id: int) -> tuple[tuple[float, float], ...
             return cached
 
         cover = spiceypy.cell_double(200000)
-        for kernel_name in SPK_KERNEL_FILES:
+        for kernel_name in _loaded_spk_kernel_files():
             kernel_path = KERNELS_DIR / kernel_name
             try:
                 _with_spice_lock(spiceypy.spkcov, str(kernel_path), spice_id, cover)
@@ -119,25 +142,30 @@ def _raise_spice_lookup_error(body_name: str, entry: BodyEntry, epoch_et: float,
     ) from exc
 
 
-def load_kernels() -> None:
-    """Load SPICE kernel files. No-op if already loaded."""
-    global _kernels_loaded
+def load_kernels(*, include_asteroids: bool = False) -> None:
+    """Load SPICE kernel files needed for the current request."""
     with _spice_lock:
-        if _kernels_loaded:
-            return
+        required_files = [*CORE_KERNEL_FILES]
+        if include_asteroids:
+            required_files.extend(ASTEROID_KERNEL_FILES)
 
-        missing = [f for f in KERNEL_FILES if not (KERNELS_DIR / f).exists()]
+        missing = [f for f in required_files if not (KERNELS_DIR / f).exists()]
         if missing:
             raise FileNotFoundError(
                 f"Missing SPICE kernels in {KERNELS_DIR}: {missing}. "
                 "Run `python _scripts/download_kernels.py` first."
             )
 
-        for f in KERNEL_FILES:
+        loaded_new_file = False
+        for f in required_files:
+            if f in _loaded_kernel_files:
+                continue
             spiceypy.furnsh(str(KERNELS_DIR / f))
+            _loaded_kernel_files.add(f)
+            loaded_new_file = True
 
-        _spk_coverage_cache.clear()
-        _kernels_loaded = True
+        if loaded_new_file:
+            _spk_coverage_cache.clear()
 
 
 def epoch_to_et(iso_str: str) -> float:
@@ -147,7 +175,8 @@ def epoch_to_et(iso_str: str) -> float:
 
 def get_body_state(body_name: str, epoch_et: float) -> list[float]:
     """Return [x, y, z, vx, vy, vz] (km, km/s) in ECLIPJ2000 relative to Sun."""
-    entry = BODY_CATALOG[body_name.lower()]
+    load_kernels(include_asteroids=is_asteroid_body_name(body_name))
+    entry = _resolve_body_entry(body_name)
     if entry.spice_id == 10:
         return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     _assert_has_spk_coverage(body_name, entry, epoch_et)
@@ -184,12 +213,13 @@ def get_body_positions(
 
     Returns {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
     """
+    load_kernels(include_asteroids=_requires_asteroid_kernels(body_names))
     dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
     sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
 
     bodies: dict[str, dict] = {}
     for name in body_names:
-        entry = BODY_CATALOG[name.lower()]
+        entry = _resolve_body_entry(name)
         if entry.spice_id == 10:
             bodies[name] = {"positions": [[0.0, 0.0, 0.0]] * n_samples}
             continue

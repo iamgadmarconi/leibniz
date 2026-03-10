@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
+from leibniz.astro.asteroids import ASTEROID_RENDER_BODIES
 
 from .common import _NO_OFFSET_MODELS, _field
 from .cr3bp import convert_cr3bp_output
@@ -20,6 +21,16 @@ def _offset_render_body_names(central_body: str) -> list[str]:
     return names
 
 
+def _dedupe_body_names(body_names: list[str]) -> list[str]:
+    return list(dict.fromkeys(str(name).strip().lower() for name in body_names if str(name).strip()))
+
+
+def _requested_asteroid_render_names(req: Any) -> list[str]:
+    if not _field(req, "render_asteroids", False):
+        return []
+    return list(ASTEROID_RENDER_BODIES)
+
+
 def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> SimulationResult:
     times_arr, states_arr, derivs_arr, accepted, rejected, *tail = execution.raw_result
     accel_diag_raw = tail[3] if len(tail) > 3 else None
@@ -35,6 +46,7 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         if isinstance(name, str) and str(name).strip()
     ]
     body_ephem = None
+    asteroid_render_names = _requested_asteroid_render_names(req)
 
     if execution.is_cr3bp:
         if execution.cr3bp_system_id is None:
@@ -45,7 +57,7 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
             output_states,
         )
     elif execution.kind == "nbody":
-        render_names = execution.nbody_body_names or [str(b).lower() for b in _field(dynamics, "bodies")]
+        render_names = execution.nbody_render_body_names or [str(b).lower() for b in _field(dynamics, "bodies")]
         render_ephem = get_body_positions(
             render_names,
             epoch_to_et(str(_field(dynamics, "epoch"))),
@@ -59,7 +71,7 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         }
     elif render_bodies:
         epoch_str = _field(req, "epoch", None) or "2025-01-01T00:00:00"
-        render_names = list(dict.fromkeys(render_bodies))
+        render_names = _dedupe_body_names(render_bodies + asteroid_render_names)
         try:
             load_kernels()
             epoch_et = epoch_to_et(str(epoch_str))
@@ -88,7 +100,7 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         try:
             load_kernels()
             epoch_et = epoch_to_et(str(epoch_str))
-            body_names = _offset_render_body_names(cb)
+            body_names = _dedupe_body_names(_offset_render_body_names(cb) + asteroid_render_names)
             render_ephem = get_body_positions(
                 body_names,
                 epoch_et,
@@ -117,6 +129,27 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
                         state[3] += (p1[0] - p0[0]) / dt
                         state[4] += (p1[1] - p0[1]) / dt
                         state[5] += (p1[2] - p0[2]) / dt
+        except Exception:
+            pass
+    elif asteroid_render_names:
+        epoch_str = _field(req, "epoch", None) or (
+            _field(dynamics, "epoch")
+            if execution.kind == "nbody"
+            else "2025-01-01T00:00:00"
+        )
+        try:
+            epoch_et = epoch_to_et(str(epoch_str))
+            render_ephem = get_body_positions(
+                asteroid_render_names,
+                epoch_et,
+                output_times[0],
+                output_times[-1],
+                len(output_times),
+            )
+            body_ephem = {
+                name: data["positions"]
+                for name, data in render_ephem["bodies"].items()
+            }
         except Exception:
             pass
 
