@@ -3,6 +3,9 @@ import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 
 export const MIN_PIXEL_SIZE = 6;
 
+/** Base path for asteroid OBJ and spin.txt assets (per-asteroid folders: {base}/{number}/{number}.obj, {base}/{number}/spin.txt). */
+export const ASTEROID_ASSETS_BASE = "assets/asteroids";
+
 /** Bodies with custom OBJ models (path relative to project root). */
 export const BODY_MODELS = {
   moon: "assets/earth/satellites/moon.obj",
@@ -100,6 +103,60 @@ export const BODY_DEFAULTS = {
   pluto: { texture: "assets/pluto/pluto.jpg", baseColor: [222, 184, 135], accent: [180, 150, 100], emissive: false, style: "cratered", obliquity: 122.53, rotationPeriod: 6.38723 },
 };
 
+/** Parse spin.txt: line 1 = λ (deg), β (deg), P (hours); line 2 = t0 (JD), φ0 (deg). Returns obliquity (deg) and rotationPeriod (days). */
+function parseSpinTxt(text) {
+  const lines = String(text).trim().split(/\r?\n/).filter((l) => l.trim());
+  if (lines.length < 2) return null;
+  const line1 = lines[0].trim().split(/\s+/);
+  if (line1.length < 3) return null;
+  const lambdaDeg = parseFloat(line1[0]);
+  const betaDeg = parseFloat(line1[1]);
+  const pHours = parseFloat(line1[2]);
+  if (!Number.isFinite(betaDeg) || !Number.isFinite(pHours)) return null;
+  const obliquityDeg = 90 - betaDeg;
+  const rotationPeriodDays = pHours / 24;
+  return { obliquityDeg, rotationPeriodDays };
+}
+
+function getAsteroidNumber(bodyId) {
+  const m = /^ast_(\d+)$/i.exec(String(bodyId || ""));
+  return m ? parseInt(m[1], 10) : null;
+}
+
+export function getAsteroidModelPath(bodyId) {
+  const n = getAsteroidNumber(bodyId);
+  return n != null ? `${ASTEROID_ASSETS_BASE}/${n}/${n}.obj` : null;
+}
+
+export function getAsteroidSpinPath(bodyId) {
+  const n = getAsteroidNumber(bodyId);
+  return n != null ? `${ASTEROID_ASSETS_BASE}/${n}/spin.txt` : null;
+}
+
+function getAsteroidDefaults(bodyId) {
+  if (getAsteroidNumber(bodyId) == null) return null;
+  return {
+    baseColor: [138, 138, 138],
+    accent: [120, 120, 120],
+    emissive: false,
+    style: "cratered",
+    obliquity: 0,
+    rotationPeriod: 1,
+  };
+}
+
+function loadAsteroidSpinAndApply(spinPath, mesh) {
+  fetch(spinPath)
+    .then((r) => (r.ok ? r.text() : Promise.reject(new Error("spin.txt not found"))))
+    .then(parseSpinTxt)
+    .then((parsed) => {
+      if (!parsed || !mesh.userData) return;
+      mesh.userData.rotationPeriodSec = parsed.rotationPeriodDays * 86400;
+      mesh.rotation.x = THREE.MathUtils.degToRad(parsed.obliquityDeg);
+    })
+    .catch(() => {});
+}
+
 const TEX_SIZE = 128;
 const BODY_SPHERE_SEGMENTS = 256;
 const textureCache = {};
@@ -121,7 +178,7 @@ function generateProceduralTexture(bodyId) {
   canvas.width = TEX_SIZE;
   canvas.height = TEX_SIZE;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  const defaults = BODY_DEFAULTS[bodyId];
+  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId);
   if (!defaults) {
     ctx.fillStyle = "#888888";
     ctx.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
@@ -359,7 +416,7 @@ function generateRingProfileTexture(bodyId) {
 }
 
 function createBodySurfaceMaterial(bodyId, texture) {
-  const defaults = BODY_DEFAULTS[bodyId];
+  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId);
   if (defaults?.emissive) {
     return new THREE.MeshBasicMaterial({ map: texture });
   }
@@ -378,7 +435,7 @@ function createBodySurfaceMaterial(bodyId, texture) {
 }
 
 function createTriplanarBodyMaterial(bodyId, texture, projectionScale = 1) {
-  const defaults = BODY_DEFAULTS[bodyId];
+  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId);
   const material = defaults?.emissive
     ? new THREE.MeshBasicMaterial()
     : new THREE.MeshStandardMaterial({
@@ -701,6 +758,16 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
         () => ensureModelTemplate(BODY_MODELS[bodyId]),
       );
     }
+    const asteroidModelPath = getAsteroidModelPath(bodyId);
+    if (asteroidModelPath) {
+      enqueueAssetTask(
+        tasks,
+        seenKeys,
+        `model:${asteroidModelPath}`,
+        `${bodyId} asteroid mesh`,
+        () => ensureModelTemplate(asteroidModelPath),
+      );
+    }
   }
 
   const total = tasks.length;
@@ -722,7 +789,7 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
 export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   const sceneRadius = radiusKm * sceneScale;
 
-  const defaults = BODY_DEFAULTS[bodyId];
+  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId);
   const realTexture = loadRealTexture(bodyId);
   const baseTexture = realTexture instanceof THREE.Texture ? realTexture : generateProceduralTexture(bodyId);
   const surfaceMaterial = createBodySurfaceMaterial(bodyId, baseTexture);
@@ -735,7 +802,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     mesh.rotation.x = THREE.MathUtils.degToRad(defaults.obliquity);
   }
 
-  const modelPath = BODY_MODELS[bodyId];
+  const modelPath = BODY_MODELS[bodyId] ?? getAsteroidModelPath(bodyId);
   let placeholderMaterial = null;
   let modelMaterial = null;
   if (modelPath) {
@@ -756,6 +823,9 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     bodySurfaceMesh.scale.setScalar(sceneRadius);
     mesh.add(bodySurfaceMesh);
   }
+
+  const spinPath = getAsteroidSpinPath(bodyId);
+  if (spinPath) loadAsteroidSpinAndApply(spinPath, mesh);
 
   const checkTexture = () => {
     const real = getLoadedTexture(realTextureCache, bodyId);
