@@ -13,6 +13,8 @@ export function createAnalysisActions(config) {
     workflowPoincareAxisXEl,
     workflowPoincareAxisYEl,
     workflowPoincareSeedingEl,
+    workflowPoincareNSeedsEl,
+    workflowPoincareIterationsEl,
     workflowArtifactCenterStatusEl,
     workflowArtifactPoincareStatusEl,
     workflowArtifactHeteroclinicStatusEl,
@@ -110,6 +112,8 @@ export function createAnalysisActions(config) {
     const axisX = String((requestOverride?.axis_x ?? workflowPoincareAxisXEl?.value) || "q2");
     const axisY = String((requestOverride?.axis_y ?? workflowPoincareAxisYEl?.value) || "p2");
     const seedingStrategy = String((requestOverride?.seeding_strategy ?? workflowPoincareSeedingEl?.value) || "axis_aligned");
+    const nSeeds = parseInteger(requestOverride?.n_seeds ?? workflowPoincareNSeedsEl?.value, 20);
+    const iterations = parseInteger(requestOverride?.iterations ?? workflowPoincareIterationsEl?.value, 10);
     try {
       setMiniStatus(workflowArtifactPoincareStatusEl, "Computing Poincare map...");
       appendWorkflowLog(`Poincare Map: compute requested for L${librationPoint}`);
@@ -123,6 +127,8 @@ export function createAnalysisActions(config) {
         axis_x: axisX,
         axis_y: axisY,
         seeding_strategy: seedingStrategy,
+        n_seeds: nSeeds,
+        iterations,
       };
       const data = await fetchCr3bpCenterManifoldMap(requestPayload);
       setPoincareData(data);

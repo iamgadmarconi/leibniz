@@ -30,6 +30,7 @@ let animTime = 0;
 let animTimes = null;
 let animPlaying = false;
 let animSpeed = 1;
+let lastFrameTimestampMs = null;
 let bodyEphemerisData = null;
 let scStates = null;
 let epochStr = "";
@@ -287,17 +288,26 @@ function interpolateSpacecraftState(t) {
   return a.map((v, i) => v + (b[i] - v) * frac);
 }
 
-function renderLoop() {
+function renderLoop(frameTimestampMs = 0) {
   requestAnimationFrame(renderLoop);
 
   const container = renderer.domElement.parentElement;
   resizeRenderer(renderer, camera, container);
 
+  const frameDeltaSec = lastFrameTimestampMs == null
+    ? 0
+    : Math.min(Math.max((frameTimestampMs - lastFrameTimestampMs) / 1000, 0), MAX_FRAME_DELTA_SEC);
+  lastFrameTimestampMs = frameTimestampMs;
+
   if (animPlaying && animTimes && animTimes.length > 1) {
-    const span = animTimes[animTimes.length - 1] - animTimes[0];
-    animTime += span / animTimes.length * animSpeed * 0.016;
-    if (animTime > animTimes[animTimes.length - 1]) {
-      animTime = animTimes[0];
+    const startTime = animTimes[0];
+    const endTime = animTimes[animTimes.length - 1];
+    const span = endTime - startTime;
+    if (span > 0 && frameDeltaSec > 0) {
+      animTime += frameDeltaSec * animSpeed;
+      if (animTime > endTime) {
+        animTime = startTime + ((animTime - startTime) % span);
+      }
     }
 
     trajectoryRenderer.setTime(animTime);
@@ -377,6 +387,7 @@ function renderLoop() {
 
 const TWO_PI = Math.PI * 2;
 const IDLE_ROTATION_PERIOD = 120;
+const MAX_FRAME_DELTA_SEC = 0.25;
 
 function disposeMesh(mesh) {
   if (mesh.geometry && !mesh.geometry.userData?.shared) mesh.geometry.dispose();
@@ -695,6 +706,7 @@ export function setAnimationTime(t) {
 
 export function setAnimationPlaying(playing) {
   animPlaying = playing;
+  lastFrameTimestampMs = null;
 }
 
 export function setAnimationSpeed(speed) {

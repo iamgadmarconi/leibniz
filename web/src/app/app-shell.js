@@ -332,6 +332,8 @@ export async function renderAppShell(root = document) {
                     </div>
                     <div class="workflow-param-grid">
                       <div><label>Seeding</label><select id="workflowPoincareSeeding"><option value="axis_aligned" selected>Axis aligned</option><option value="single_axis">Single axis</option><option value="level_sets">Level sets</option><option value="radial">Radial</option><option value="random">Random</option></select></div>
+                      <div><label>Seeds</label><input id="workflowPoincareNSeeds" type="number" min="1" max="10000" step="1" value="20" /></div>
+                      <div><label>Iterations</label><input id="workflowPoincareIterations" type="number" min="1" max="10000" step="1" value="10" /></div>
                       <div><label>X axis</label><select id="workflowPoincareAxisX"></select></div>
                       <div><label>Y axis</label><select id="workflowPoincareAxisY"></select></div>
                     </div>
