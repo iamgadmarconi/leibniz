@@ -14,6 +14,7 @@ from leibniz.astro import (
     get_body_positions,
     load_kernels,
 )
+from leibniz.astro.asteroids import ASTEROID_RENDER_BODIES
 from leibniz.dynamics import (
     generate_cr3bp_initial_condition,
     generate_cr3bp_libration_points,
@@ -316,8 +317,12 @@ def get_ephemeris(req: EphemerisRequest):
     except FileNotFoundError as exc:
         raise HTTPException(503, detail=str(exc)) from exc
     epoch_et = epoch_to_et(req.epoch)
+    body_names = list(dict.fromkeys(str(name).strip().lower() for name in req.bodies if str(name).strip()))
+    if req.render_asteroids:
+        body_names.extend(ASTEROID_RENDER_BODIES)
+        body_names = list(dict.fromkeys(body_names))
     try:
-        raw = get_body_positions(req.bodies, epoch_et, req.t0_offset, req.tf_offset, req.n_samples)
+        raw = get_body_positions(body_names, epoch_et, req.t0_offset, req.tf_offset, req.n_samples)
     except EphemerisUnavailableError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
 

@@ -44,6 +44,7 @@ export function createSimulationFormController(config) {
     focusOnBody = () => {},
     renderResults = () => {},
     handleSimulationResult = () => {},
+    previewBodyEphemeris = async () => {},
     onPlaybackReady = () => {},
     addSpacecraftFocusButton = () => {},
     onSimulationError = ({ error }) => {
@@ -72,6 +73,7 @@ export function createSimulationFormController(config) {
 
   const api = createSimulationFormApi({ fetchImpl, apiBaseUrl });
   const defaultSimulateRequest = simulateRequest || api.simulateRequest;
+  const defaultEphemerisRequest = api.ephemerisRequest;
   const defaultCr3bpInitialConditionRequest =
     cr3bpInitialConditionRequest || api.cr3bpInitialConditionRequest;
 
@@ -117,11 +119,39 @@ export function createSimulationFormController(config) {
     syncFrameBodyOptions: () => {},
     buildSimulationPayload: () => ({ payload: {}, context: {} }),
     generateCr3bpInitialState: async () => null,
+    refreshEphemerisPreview: async () => null,
     runSim: async () => null,
     onCentralBodyChange: () => {},
     bindEvents: () => {},
     cr3bpInitialConditionRequest: defaultCr3bpInitialConditionRequest,
   };
+
+  function getPreviewBaseBodies() {
+    const lastBodyEphemeris = state.lastResult?.body_ephemeris;
+    if (lastBodyEphemeris && typeof lastBodyEphemeris === "object") {
+      return Object.keys(lastBodyEphemeris)
+        .filter((name) => !/^ast_\d+$/i.test(String(name || "")));
+    }
+    return state.bodyCatalog
+      .map((body) => body?.id || body?.name || "")
+      .filter(Boolean);
+  }
+
+  function getPreviewRange() {
+    const times = state.lastResult?.times;
+    if (Array.isArray(times) && times.length > 0) {
+      return {
+        t0_offset: Number(times[0]) || 0,
+        tf_offset: Number(times[times.length - 1]) || 0,
+        n_samples: times.length,
+      };
+    }
+    return {
+      t0_offset: 0,
+      tf_offset: 31557600,
+      n_samples: 1000,
+    };
+  }
 
   function setModels(nextModels) {
     state.models = Array.isArray(nextModels) ? [...nextModels] : [];
@@ -212,6 +242,25 @@ export function createSimulationFormController(config) {
   ctx.syncFrameBodyOptions = () => onFrameBodyOptionsChange(getDerivedFrameBodyOptions());
   ctx.buildSimulationPayload = () => buildSimulationPayload(ctx);
   ctx.generateCr3bpInitialState = (runOptions) => generateCr3bpInitialState(ctx, runOptions);
+  ctx.refreshEphemerisPreview = async () => {
+    if (ctx.isCr3bpMode()) return null;
+    const baseBodies = getPreviewBaseBodies();
+    if (baseBodies.length === 0) return null;
+    const epoch = elements.required.epochInput.value || new Date().toISOString().slice(0, 19);
+    const payload = {
+      bodies: baseBodies,
+      epoch,
+      ...getPreviewRange(),
+      render_asteroids: !!elements.optional.renderAsteroids?.checked,
+    };
+    const ephem = await defaultEphemerisRequest(payload);
+    if (!ephem || !ephem.bodies) return ephem;
+    const bodyEphemeris = Object.fromEntries(
+      Object.entries(ephem.bodies).map(([name, data]) => [name, data.positions]),
+    );
+    await previewBodyEphemeris(bodyEphemeris, ephem.sample_times, epoch);
+    return ephem;
+  };
 
   ctx.syncInitialStateVisibility = () => {
     const addSection = elements.optional.addObjectSection;
@@ -322,6 +371,7 @@ export function createSimulationFormController(config) {
     toggleDynType: ctx.toggleDynType,
     toggleStateType: ctx.toggleStateType,
     applyPreset: ctx.applyPreset,
+    refreshEphemerisPreview: ctx.refreshEphemerisPreview,
     buildSimulationPayload: ctx.buildSimulationPayload,
     generateCr3bpInitialState: ctx.generateCr3bpInitialState,
     runSim: ctx.runSim,

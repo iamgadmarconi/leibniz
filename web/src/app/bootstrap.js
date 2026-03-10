@@ -572,6 +572,7 @@ export async function initApp(options = {}) {
       });
     },
     handleSimulationResult,
+    previewBodyEphemeris,
     onPlaybackReady: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
     addSpacecraftFocusButton,
     bodyColors,

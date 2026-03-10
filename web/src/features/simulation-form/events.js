@@ -29,6 +29,12 @@ function bindPerturbationToggles(ctx) {
     optional.accelDiagnosticsEnabled.onchange = syncAccelDiagnostics;
     syncAccelDiagnostics();
   }
+
+  if (optional.renderAsteroids) {
+    optional.renderAsteroids.onchange = () => {
+      void ctx.refreshEphemerisPreview?.();
+    };
+  }
 }
 
 function bindPresetButtons(ctx) {

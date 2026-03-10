@@ -40,6 +40,9 @@ export function createSimulationFormApi({ fetchImpl, apiBaseUrl }) {
     simulateRequest(payload) {
       return request("/simulate", payload);
     },
+    ephemerisRequest(payload) {
+      return request("/ephemeris", payload);
+    },
     cr3bpInitialConditionRequest(payload) {
       return request("/cr3bp/initial-conditions", payload);
     },

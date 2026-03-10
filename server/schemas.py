@@ -228,6 +228,7 @@ class EphemerisRequest(BaseModel):
     t0_offset: float = 0.0
     tf_offset: float = 86400.0
     n_samples: int = 1000
+    render_asteroids: bool = False
 
 
 class ReframeRequest(BaseModel):
