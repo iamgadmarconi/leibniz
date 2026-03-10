@@ -96,8 +96,8 @@
 }
 
 #workflowAxisControls #workflowTransferPlotView {
-  width: 120px;
-  min-width: 120px;
+  width: 180px;
+  min-width: 180px;
   padding: 2px 6px;
   font-size: 10px;
 }

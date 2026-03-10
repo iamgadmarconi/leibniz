@@ -375,7 +375,7 @@ const TWO_PI = Math.PI * 2;
 const IDLE_ROTATION_PERIOD = 120;
 
 function disposeMesh(mesh) {
-  if (mesh.geometry) mesh.geometry.dispose();
+  if (mesh.geometry && !mesh.geometry.userData?.shared) mesh.geometry.dispose();
   if (mesh.material) {
     if (Array.isArray(mesh.material)) mesh.material.forEach((mat) => mat.dispose());
     else mesh.material.dispose();
@@ -500,7 +500,7 @@ async function applyBodyEphemeris(bodyEphemeris) {
   if (removedBodyIds.length > 0) hud.removeLabels(removedBodyIds);
 
   const entries = Object.entries(bodyEphemeris);
-  const BODY_BATCH = 2;
+  const BODY_BATCH = 1;
   for (let i = 0; i < entries.length; i += BODY_BATCH) {
     const batch = entries.slice(i, i + BODY_BATCH);
     for (const [bodyId, positions] of batch) {
@@ -511,7 +511,7 @@ async function applyBodyEphemeris(bodyEphemeris) {
 
   clearOrbitLines(scene, orbitLines);
   orbitLines = {};
-  const ORBIT_BATCH = 3;
+  const ORBIT_BATCH = 1;
   for (let i = 0; i < entries.length; i += ORBIT_BATCH) {
     const batch = entries.slice(i, i + ORBIT_BATCH);
     for (const [bodyId, positions] of batch) {

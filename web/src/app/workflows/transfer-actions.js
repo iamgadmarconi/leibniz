@@ -4,8 +4,9 @@ const DEFAULT_PORKCHOP_GRID_SIZE = 31;
 const MILLIS_PER_DAY = 86400 * 1000;
 const RANGE_DELIMITER = " to ";
 const TRANSFER_PLOT_VIEWS = {
-  C3_HEATMAP: "c3_heatmap",
-  TOF_CONTOUR: "tof_contour",
+  C3_HEATMAP_TOF: "c3_heatmap_tof_contours",
+  C3_CONTOURS_TOF: "c3_contours_tof_contours",
+  C3_CONTOURS_VINF: "c3_contours_vinf_contours",
 };
 
 function summarizeTransfer(data) {
@@ -93,15 +94,19 @@ function formatRangeLabel(start, end) {
   return `${start}${RANGE_DELIMITER}${end}`;
 }
 
-function createRangePicker(inputEl) {
+function createRangePicker(inputEl, defaultStart, defaultEnd) {
   if (!inputEl) return null;
-  return flatpickr(inputEl, {
+  const opts = {
     mode: "range",
     dateFormat: "Y-m-d",
     allowInput: false,
     clickOpens: true,
     disableMobile: true,
-  });
+  };
+  if (defaultStart && defaultEnd) {
+    opts.defaultDate = [defaultStart, defaultEnd];
+  }
+  return flatpickr(inputEl, opts);
 }
 
 function readRangeFromPicker(picker, inputEl) {
@@ -123,6 +128,18 @@ function setPickerRange(picker, inputEl, start, end) {
     inputEl.value = formatRangeLabel(start, end);
   }
 }
+
+function getDefaultSearchRanges() {
+  const year = new Date().getUTCFullYear();
+  return {
+    departure_start: `${year}-01-01`,
+    departure_end: `${year}-12-31`,
+    arrival_start: `${year}-06-30`,
+    arrival_end: `${year + 1}-12-31`,
+  };
+}
+
+export { getDefaultSearchRanges };
 
 function buildPorkchopRequest(requestPayload, searchRanges) {
   const depStartMs = parseUtcMillis(searchRanges.departure_start);
@@ -171,9 +188,159 @@ function buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges) {
 }
 
 function normalizeTransferPlotView(value) {
-  return value === TRANSFER_PLOT_VIEWS.TOF_CONTOUR
-    ? TRANSFER_PLOT_VIEWS.TOF_CONTOUR
-    : TRANSFER_PLOT_VIEWS.C3_HEATMAP;
+  if (value === TRANSFER_PLOT_VIEWS.C3_CONTOURS_TOF) {
+    return TRANSFER_PLOT_VIEWS.C3_CONTOURS_TOF;
+  }
+  if (value === TRANSFER_PLOT_VIEWS.C3_CONTOURS_VINF) {
+    return TRANSFER_PLOT_VIEWS.C3_CONTOURS_VINF;
+  }
+  return TRANSFER_PLOT_VIEWS.C3_HEATMAP_TOF;
+}
+
+function buildTransferPlotViewLabel(value) {
+  switch (normalizeTransferPlotView(value)) {
+    case TRANSFER_PLOT_VIEWS.C3_CONTOURS_TOF:
+      return "C3 contours + TOF contours";
+    case TRANSFER_PLOT_VIEWS.C3_CONTOURS_VINF:
+      return "C3 contours + arrival v_inf contours";
+    case TRANSFER_PLOT_VIEWS.C3_HEATMAP_TOF:
+    default:
+      return "C3 heatmap + TOF contours";
+  }
+}
+
+function createC3HeatmapTrace(departureEpochs, arrivalEpochs, c3Grid, customdata) {
+  return {
+    type: "heatmap",
+    name: "Departure C3",
+    x: departureEpochs,
+    y: arrivalEpochs,
+    z: c3Grid,
+    customdata,
+    colorscale: "Viridis",
+    colorbar: {
+      title: { text: "C3 (km²/s²)", side: "right" },
+      tickfont: { color: "#8b8fa3", size: 10 },
+      titlefont: { color: "#8b8fa3", size: 10 },
+    },
+    hovertemplate: [
+      "Departure: %{x}",
+      "Arrival: %{y}",
+      "C3: %{z:.3f} km²/s²",
+      "TOF: %{customdata[0]:.1f} d",
+      "v_inf,arr: %{customdata[1]:.3f} km/s<extra></extra>",
+    ].join("<br>"),
+  };
+}
+
+function createC3ContourTrace(departureEpochs, arrivalEpochs, c3Grid, customdata, options = {}) {
+  const line = { width: options.lineWidth || 1.25 };
+  if (options.lineColor) line.color = options.lineColor;
+  return {
+    type: "contour",
+    name: "Departure C3",
+    x: departureEpochs,
+    y: arrivalEpochs,
+    z: c3Grid,
+    customdata,
+    connectgaps: false,
+    colorscale: options.colorscale || "Viridis",
+    line,
+    contours: {
+      coloring: options.coloring || "lines",
+      showlabels: true,
+      labelfont: { color: "#e0e0e6", size: 10 },
+    },
+    showscale: Boolean(options.showscale),
+    colorbar: options.showscale
+      ? {
+          title: { text: "C3 (km²/s²)", side: "right" },
+          tickfont: { color: "#8b8fa3", size: 10 },
+          titlefont: { color: "#8b8fa3", size: 10 },
+        }
+      : undefined,
+    hovertemplate: [
+      "Departure: %{x}",
+      "Arrival: %{y}",
+      "C3: %{z:.3f} km²/s²",
+      "TOF: %{customdata[0]:.1f} d",
+      "v_inf,arr: %{customdata[1]:.3f} km/s<extra></extra>",
+    ].join("<br>"),
+  };
+}
+
+function createTofContourTrace(departureEpochs, arrivalEpochs, tofGrid, customdata, options = {}) {
+  const line = { width: options.lineWidth || 1.15 };
+  if (options.lineColor) line.color = options.lineColor;
+  if (options.lineDash) line.dash = options.lineDash;
+  return {
+    type: "contour",
+    name: "TOF contours",
+    x: departureEpochs,
+    y: arrivalEpochs,
+    z: tofGrid,
+    customdata,
+    connectgaps: false,
+    colorscale: options.colorscale || "Turbo",
+    line,
+    contours: {
+      coloring: options.coloring || "lines",
+      showlabels: true,
+      labelfont: { color: "#e0e0e6", size: 10 },
+    },
+    showscale: Boolean(options.showscale),
+    colorbar: options.showscale
+      ? {
+          title: { text: "TOF (days)", side: "right" },
+          tickfont: { color: "#8b8fa3", size: 10 },
+          titlefont: { color: "#8b8fa3", size: 10 },
+        }
+      : undefined,
+    hovertemplate: [
+      "Departure: %{x}",
+      "Arrival: %{y}",
+      "TOF: %{z:.1f} d",
+      "C3: %{customdata[4]:.3f} km²/s²",
+      "v_inf,arr: %{customdata[1]:.3f} km/s<extra></extra>",
+    ].join("<br>"),
+  };
+}
+
+function createArrivalVinfContourTrace(departureEpochs, arrivalEpochs, arrivalVinfGrid, customdata, options = {}) {
+  const line = { width: options.lineWidth || 1.15 };
+  if (options.lineColor) line.color = options.lineColor;
+  if (options.lineDash) line.dash = options.lineDash;
+  return {
+    type: "contour",
+    name: "Arrival v_inf contours",
+    x: departureEpochs,
+    y: arrivalEpochs,
+    z: arrivalVinfGrid,
+    customdata,
+    connectgaps: false,
+    colorscale: options.colorscale || "Portland",
+    line,
+    contours: {
+      coloring: options.coloring || "lines",
+      showlabels: true,
+      labelfont: { color: "#e0e0e6", size: 10 },
+    },
+    showscale: Boolean(options.showscale),
+    colorbar: options.showscale
+      ? {
+          title: { text: "v_inf,arr (km/s)", side: "right" },
+          tickfont: { color: "#8b8fa3", size: 10 },
+          titlefont: { color: "#8b8fa3", size: 10 },
+        }
+      : undefined,
+    hovertemplate: [
+      "Departure: %{x}",
+      "Arrival: %{y}",
+      "v_inf,arr: %{z:.3f} km/s",
+      "TOF: %{customdata[0]:.1f} d",
+      "C3: %{customdata[4]:.3f} km²/s²<extra></extra>",
+    ].join("<br>"),
+  };
 }
 
 function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotView) {
@@ -189,59 +356,36 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
       arrivalVinfGrid?.[rowIdx]?.[colIdx] ?? null,
       departureEpochs[colIdx] ?? null,
       arrivalEpochs[rowIdx] ?? null,
-      "lambert-porkchop-cell",
+      c3Grid?.[rowIdx]?.[colIdx] ?? null,
     ]));
   const traces = [];
-  if (resolvedView === TRANSFER_PLOT_VIEWS.TOF_CONTOUR) {
-    traces.push({
-      type: "contour",
-      name: "TOF contours",
-      x: departureEpochs,
-      y: arrivalEpochs,
-      z: tofGrid,
-      customdata,
-      colorscale: "Turbo",
-      connectgaps: false,
-      line: { width: 1.2 },
-      contours: {
-        coloring: "lines",
-        showlabels: true,
-        labelfont: { color: "#e0e0e6", size: 10 },
-      },
-      colorbar: {
-        title: { text: "TOF (days)", side: "right" },
-        tickfont: { color: "#8b8fa3", size: 10 },
-        titlefont: { color: "#8b8fa3", size: 10 },
-      },
-      hovertemplate: [
-        "Departure: %{x}",
-        "Arrival: %{y}",
-        "TOF: %{z:.1f} d",
-        "v_inf,arr: %{customdata[1]:.3f} km/s<extra></extra>",
-      ].join("<br>"),
-    });
+  if (resolvedView === TRANSFER_PLOT_VIEWS.C3_CONTOURS_TOF) {
+    traces.push(
+      createC3ContourTrace(departureEpochs, arrivalEpochs, c3Grid, customdata, { showscale: true }),
+      createTofContourTrace(departureEpochs, arrivalEpochs, tofGrid, customdata, {
+        showscale: false,
+        lineColor: "#ffcc66",
+        lineDash: "dash",
+      }),
+    );
+  } else if (resolvedView === TRANSFER_PLOT_VIEWS.C3_CONTOURS_VINF) {
+    traces.push(
+      createC3ContourTrace(departureEpochs, arrivalEpochs, c3Grid, customdata, { showscale: true }),
+      createArrivalVinfContourTrace(departureEpochs, arrivalEpochs, arrivalVinfGrid, customdata, {
+        showscale: false,
+        lineColor: "#44ffff",
+        lineDash: "dot",
+      }),
+    );
   } else {
-    traces.push({
-      type: "heatmap",
-      name: "Departure C3",
-      x: departureEpochs,
-      y: arrivalEpochs,
-      z: c3Grid,
-      customdata,
-      colorscale: "Viridis",
-      colorbar: {
-        title: { text: "C3 (km²/s²)", side: "right" },
-        tickfont: { color: "#8b8fa3", size: 10 },
-        titlefont: { color: "#8b8fa3", size: 10 },
-      },
-      hovertemplate: [
-        "Departure: %{x}",
-        "Arrival: %{y}",
-        "C3: %{z:.3f} km²/s²",
-        "TOF: %{customdata[0]:.1f} d",
-        "v_inf,arr: %{customdata[1]:.3f} km/s<extra></extra>",
-      ].join("<br>"),
-    });
+    traces.push(
+      createC3HeatmapTrace(departureEpochs, arrivalEpochs, c3Grid, customdata),
+      createTofContourTrace(departureEpochs, arrivalEpochs, tofGrid, customdata, {
+        showscale: false,
+        lineColor: "#ffffff",
+        lineDash: "dash",
+      }),
+    );
   }
   traces.push(
     {
@@ -292,9 +436,7 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
   }
 
   return {
-    title: resolvedView === TRANSFER_PLOT_VIEWS.TOF_CONTOUR
-      ? `Lambert TOF Contours (${lambertData?.departure_body || "dep"} -> ${lambertData?.arrival_body || "arr"})`
-      : `Lambert Porkchop (${lambertData?.departure_body || "dep"} -> ${lambertData?.arrival_body || "arr"})`,
+    title: `${buildTransferPlotViewLabel(resolvedView)} (${lambertData?.departure_body || "dep"} -> ${lambertData?.arrival_body || "arr"})`,
     xLabel: "Departure epoch (UTC)",
     yLabel: "Arrival epoch (UTC)",
     traces,
@@ -304,8 +446,9 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
       type: "transfer-plot-view",
       value: resolvedView,
       options: [
-        { value: TRANSFER_PLOT_VIEWS.C3_HEATMAP, label: "C3 heatmap" },
-        { value: TRANSFER_PLOT_VIEWS.TOF_CONTOUR, label: "TOF contours" },
+        { value: TRANSFER_PLOT_VIEWS.C3_HEATMAP_TOF, label: "C3 heatmap + TOF" },
+        { value: TRANSFER_PLOT_VIEWS.C3_CONTOURS_TOF, label: "C3 contours + TOF" },
+        { value: TRANSFER_PLOT_VIEWS.C3_CONTOURS_VINF, label: "C3 contours + v_inf,arr" },
       ],
     },
     layout: {
@@ -342,8 +485,29 @@ export function createTransferActions(config) {
     plotController,
   } = config || {};
 
-  const departureRangePicker = createRangePicker(workflowTransferDepartureRangeEl);
-  const arrivalRangePicker = createRangePicker(workflowTransferArrivalRangeEl);
+  const defaults = getDefaultSearchRanges();
+  const departureRangePicker = createRangePicker(
+    workflowTransferDepartureRangeEl,
+    defaults.departure_start,
+    defaults.departure_end,
+  );
+  const arrivalRangePicker = createRangePicker(
+    workflowTransferArrivalRangeEl,
+    defaults.arrival_start,
+    defaults.arrival_end,
+  );
+  setPickerRange(
+    departureRangePicker,
+    workflowTransferDepartureRangeEl,
+    defaults.departure_start,
+    defaults.departure_end,
+  );
+  setPickerRange(
+    arrivalRangePicker,
+    workflowTransferArrivalRangeEl,
+    defaults.arrival_start,
+    defaults.arrival_end,
+  );
   let transferComputing = false;
   let latestTransferArtifactId = null;
   let latestPorkchopData = null;
@@ -596,9 +760,7 @@ export function createTransferActions(config) {
     if (transferComputing) return false;
     if (!latestPorkchopData) return false;
     const traceType = String(point?.traceType || "");
-    const traceName = String(point?.traceName || "");
     if (traceType !== "heatmap" && traceType !== "contour") return false;
-    if (traceName !== "Departure C3" && traceName !== "TOF contours") return false;
     const departureEpoch = toIsoUtc(point?.customdata?.[2] ?? point?.x);
     const arrivalEpoch = toIsoUtc(point?.customdata?.[3] ?? point?.y);
     if (!departureEpoch || !arrivalEpoch) return false;

@@ -6,7 +6,7 @@ import { createArtifactLibraryController } from "./artifact-library-controller.j
 import { createOrbitActions } from "./workflows/orbit-actions.js";
 import { createManifoldActions } from "./workflows/manifold-actions.js";
 import { createAnalysisActions } from "./workflows/analysis-actions.js";
-import { createTransferActions } from "./workflows/transfer-actions.js";
+import { createTransferActions, getDefaultSearchRanges } from "./workflows/transfer-actions.js";
 import { createOverlayManager } from "./overlay-manager.js";
 import { bindArtifactButtons } from "./workflows/artifact-bindings.js";
 import {
@@ -893,18 +893,7 @@ export async function initApp(options = {}) {
     }
     if (els.workflowTransferDepartureBodyEl) els.workflowTransferDepartureBodyEl.value = "earth";
     if (els.workflowTransferArrivalBodyEl) els.workflowTransferArrivalBodyEl.value = "mars";
-    const epochValue = String(document.getElementById("epochInput")?.value || "");
-    const baseDate = epochValue ? new Date(`${epochValue}Z`) : new Date();
-    const offsetDate = (days) => {
-      const next = new Date(baseDate.getTime() + days * 86400 * 1000);
-      return next.toISOString().slice(0, 10);
-    };
-    transferActions.setSearchRanges({
-      departure_start: offsetDate(0),
-      departure_end: offsetDate(120),
-      arrival_start: offsetDate(120),
-      arrival_end: offsetDate(360),
-    });
+    transferActions.setSearchRanges(getDefaultSearchRanges());
     startup.complete("bodies", "Caching 3D textures", "Body catalog ready. Warming mesh and texture caches.");
     await Promise.all([
       backgroundPreloadPromise,

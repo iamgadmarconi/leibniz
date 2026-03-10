@@ -76,6 +76,12 @@ export async function renderAppShell(root = document) {
               d="M 50,0 A 50,50 0 0,0 -50,0Z"
               transform="matrix(0.866, -0.5, 0.5, 0.866, 80, 80)"
             />
+            <circle class="app-loading-body" cx="80" cy="80" r="50" />
+            <path
+              class="app-loading-front-arc"
+              d="M 50,0 A 50,50 0 0,0 -50,0"
+              transform="matrix(0.866, -0.5, 0.5, 0.866, 80, 80)"
+            />
           </svg>
         </div>
         <div class="app-loading-kicker">LEIBNIZ</div>

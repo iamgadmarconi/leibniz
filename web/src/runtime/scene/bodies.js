@@ -101,7 +101,10 @@ export const BODY_DEFAULTS = {
 };
 
 const TEX_SIZE = 128;
+const BODY_SPHERE_SEGMENTS = 24;
 const textureCache = {};
+const sharedSphereGeometry = new THREE.SphereGeometry(1, BODY_SPHERE_SEGMENTS, BODY_SPHERE_SEGMENTS);
+sharedSphereGeometry.userData.shared = true;
 
 function seededRandom(seed) {
   let s = seed;
@@ -718,7 +721,6 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
 
 export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   const sceneRadius = radiusKm * sceneScale;
-  const geometry = new THREE.SphereGeometry(sceneRadius, 48, 48);
 
   const defaults = BODY_DEFAULTS[bodyId];
   const realTexture = loadRealTexture(bodyId);
@@ -739,7 +741,8 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   if (modelPath) {
     placeholderMaterial = surfaceMaterial.clone();
     modelMaterial = createTriplanarBodyMaterial(bodyId, baseTexture);
-    const spherePlaceholder = new THREE.Mesh(geometry, placeholderMaterial);
+    const spherePlaceholder = new THREE.Mesh(sharedSphereGeometry, placeholderMaterial);
+    spherePlaceholder.scale.setScalar(sceneRadius);
     mesh.add(spherePlaceholder);
 
     loadBodyModel(bodyId, modelPath, sceneRadius, modelMaterial, (modelMesh) => {
@@ -749,7 +752,9 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
       }
     });
   } else {
-    mesh.add(new THREE.Mesh(geometry, surfaceMaterial));
+    const bodySurfaceMesh = new THREE.Mesh(sharedSphereGeometry, surfaceMaterial);
+    bodySurfaceMesh.scale.setScalar(sceneRadius);
+    mesh.add(bodySurfaceMesh);
   }
 
   const checkTexture = () => {
@@ -796,7 +801,6 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
 
   if (defaults?.atmosphereTexture) {
     const atmosphereRadius = sceneRadius * 1.02;
-    const atmGeom = new THREE.SphereGeometry(atmosphereRadius, 48, 48);
     const atmosphereOpacity = defaults.atmosphereOpacity ?? 0.35;
     const isCloudLayer = defaults.atmosphereMode === "clouds";
     const atmMat = new THREE.MeshStandardMaterial({
@@ -808,7 +812,8 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
       metalness: 0.0,
       side: THREE.FrontSide,
     });
-    const atmMesh = new THREE.Mesh(atmGeom, atmMat);
+    const atmMesh = new THREE.Mesh(sharedSphereGeometry, atmMat);
+    atmMesh.scale.setScalar(atmosphereRadius);
     mesh.add(atmMesh);
     loadAtmosphereTexture(bodyId, (tex) => {
       if (isCloudLayer) {
