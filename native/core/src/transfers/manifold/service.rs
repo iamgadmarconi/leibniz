@@ -10,9 +10,6 @@ pub(crate) fn run_manifold_connections(
     request: &ManifoldConnectionsRequest,
 ) -> LeibnizResult<TransferResult> {
     let (source_section, target_section) = extract_sections(request)?;
-    let source_hits = source_section.points.len();
-    let target_hits = target_section.points.len();
-    let min_distance = min_section_distance(&source_section.points, &target_section.points);
     let source_points2d = source_section.points.clone();
     let target_points2d = target_section.points.clone();
     let mut response = run_backend(&ManifoldConnectionsBackendRequest {
@@ -27,15 +24,6 @@ pub(crate) fn run_manifold_connections(
         ballistic_tol: request.spec.options.ballistic_tol,
     });
 
-    response
-        .diagnostics
-        .metadata
-        .insert("source_hits".to_string(), source_hits);
-    response
-        .diagnostics
-        .metadata
-        .insert("target_hits".to_string(), target_hits);
-
     Ok(TransferResult {
         strategy: TransferStrategyId::ManifoldConnections,
         candidates: response.candidates,
@@ -44,21 +32,6 @@ pub(crate) fn run_manifold_connections(
         projection_labels: Some(request.spec.section.labels.clone()),
         diagnostics: response.diagnostics,
     })
-}
-
-fn min_section_distance(source_points: &[[f64; 2]], target_points: &[[f64; 2]]) -> Option<f64> {
-    let mut best = f64::INFINITY;
-    for source in source_points {
-        for target in target_points {
-            let dx = source[0] - target[0];
-            let dy = source[1] - target[1];
-            let distance = (dx * dx + dy * dy).sqrt();
-            if distance < best {
-                best = distance;
-            }
-        }
-    }
-    best.is_finite().then_some(best)
 }
 
 #[cfg(test)]
