@@ -197,6 +197,37 @@ function loadTextureImage(source) {
   return promise;
 }
 
+function getAssetLabel(source) {
+  if (!source) return "texture";
+  const normalized = String(source).replace(/\\/g, "/");
+  const parts = normalized.split("/");
+  return parts[parts.length - 1] || normalized;
+}
+
+export async function preloadPlotAssets({ onProgress } = {}) {
+  const sources = [
+    ...Object.values(GROUND_TRACK_TEXTURES),
+    ...Object.values(GROUND_TRACK_NIGHT_TEXTURES),
+  ]
+    .map((source) => resolveBackdropSource(source))
+    .filter(Boolean);
+  const uniqueSources = [...new Set(sources)];
+  const total = uniqueSources.length;
+  let completed = 0;
+
+  if (total === 0) {
+    onProgress?.({ completed: 0, total: 0, label: "textures" });
+    return [];
+  }
+
+  return Promise.all(uniqueSources.map(async (source) => {
+    const image = await loadTextureImage(source);
+    completed += 1;
+    onProgress?.({ completed, total, label: getAssetLabel(source) });
+    return image;
+  }));
+}
+
 async function buildBlendedBackdropSource(referenceBody, idx, subsolarLon, subsolarLat) {
   if (!blendCanvas || !blendCtx) return "";
   const daySource = resolveBackdropSource(GROUND_TRACK_TEXTURES[referenceBody]);
@@ -282,6 +313,8 @@ export function createPlotController(config) {
   const workflowPanelEl = getOptionalElement(root, "workflowpanel");
   const workflowPanelPlotEl = getOptionalElement(root, "workflowpanelPlot") || workflowPanelEl;
   const workflowPanelMetaEl = getOptionalElement(root, "workflowpanelMeta");
+  const workflowAxisControlsEl = getOptionalElement(root, "workflowAxisControls");
+  const workflowTransferPlotViewEl = getOptionalElement(root, "workflowTransferPlotView");
   const perturbationsPlotEl = getOptionalElement(root, "perturbationsPlot");
   const pertTermSelectEl = getOptionalElement(root, "pertTermSelect");
   const pertComponentSelectEl = getOptionalElement(root, "pertComponentSelect");
@@ -310,11 +343,30 @@ export function createPlotController(config) {
   let latestWorkflowPlot = null;
   let workflowPointClickHandler = null;
   let workflowPointClickListener = null;
+  let activeSecondaryTab = "timeseries";
 
   if (!hasPerturbationsPanel) {
     root.querySelectorAll('.secondary-panel .tabs button[data-tab="perturbations"]').forEach((btn) => {
       btn.style.display = "none";
     });
+  }
+
+  function syncWorkflowAxisControls(payload = latestWorkflowPlot) {
+    if (!workflowAxisControlsEl || !workflowTransferPlotViewEl) return;
+    const controls = payload?.workflowControls;
+    const shouldShow = activeSecondaryTab === "workflowpanel" && controls?.type === "transfer-plot-view";
+    workflowAxisControlsEl.style.display = shouldShow ? "flex" : "none";
+    if (shouldShow && Array.isArray(controls?.options)) {
+      workflowTransferPlotViewEl.innerHTML = "";
+      for (const option of controls.options) {
+        const opt = root.createElement("option");
+        opt.value = String(option?.value || "");
+        opt.textContent = String(option?.label || option?.value || "");
+        opt.selected = String(option?.value || "") === String(controls?.value || "");
+        workflowTransferPlotViewEl.appendChild(opt);
+      }
+      workflowTransferPlotViewEl.value = String(controls?.value || workflowTransferPlotViewEl.value || "");
+    }
   }
 
   function getSubsolarAtIndex(idx) {
@@ -768,6 +820,7 @@ export function createPlotController(config) {
     root.querySelectorAll(".secondary-panel .tabs button[data-tab]").forEach((btn) => {
       btn.onclick = () => {
         const tab = btn.dataset.tab;
+        activeSecondaryTab = tab;
         if (tab === "perturbations" && !hasPerturbationsPanel) {
           return;
         }
@@ -781,6 +834,7 @@ export function createPlotController(config) {
           plotDiv.style.display = plotDiv.id === tab ? "" : "none";
         });
         phaseAxisControlsEl.style.display = tab === "phase" ? "flex" : "none";
+        syncWorkflowAxisControls();
         if (hasPerturbationsPanel) {
           perturbationAxisControlsEl.style.display = tab === "perturbations" ? "flex" : "none";
         }
@@ -802,7 +856,11 @@ export function createPlotController(config) {
             : tab === "workflowpanel"
               ? workflowPanelPlotEl
               : root.getElementById(tab);
-          if (target) plotly.Plots.resize(target);
+          if (target) {
+            requestAnimationFrame(() => {
+              plotly.Plots.resize(target);
+            });
+          }
         }
       };
     });
@@ -811,6 +869,7 @@ export function createPlotController(config) {
   function renderWorkflowPanel(payload) {
     if (!workflowPanelPlotEl) return;
     latestWorkflowPlot = payload || null;
+    syncWorkflowAxisControls(payload);
     const xLabel = String(payload?.xLabel || "x");
     const yLabel = String(payload?.yLabel || "y");
     const title = String(payload?.title || "Workflow plot");
@@ -887,8 +946,19 @@ export function createPlotController(config) {
       traces,
       {
         ...plotLayout,
-        xaxis: { ...plotLayout.xaxis, title: xLabel, ...(payload?.layout?.xaxis || {}) },
-        yaxis: { ...plotLayout.yaxis, title: yLabel, ...(payload?.layout?.yaxis || {}) },
+        autosize: true,
+        xaxis: {
+          ...plotLayout.xaxis,
+          title: { text: xLabel, standoff: 14 },
+          automargin: true,
+          ...(payload?.layout?.xaxis || {}),
+        },
+        yaxis: {
+          ...plotLayout.yaxis,
+          title: { text: yLabel, standoff: 14 },
+          automargin: true,
+          ...(payload?.layout?.yaxis || {}),
+        },
         title: {
           text: title,
           font: { color: "#8b8fa3", size: 12 },
@@ -909,6 +979,9 @@ export function createPlotController(config) {
       },
       { ...plotConfig, ...(payload?.config || {}) },
     );
+    requestAnimationFrame(() => {
+      plotly.Plots.resize(workflowPanelPlotEl);
+    });
     attachWorkflowPointClickListener();
     if (workflowPanelMetaEl) {
       if (typeof payload?.metaHtml === "string" && payload.metaHtml.trim()) {
@@ -951,10 +1024,17 @@ export function createPlotController(config) {
     if (!workflowPointClickHandler) return;
     workflowPointClickListener = (eventData) => {
       const point = eventData?.points?.[0];
-      const x = Number(point?.x);
-      const y = Number(point?.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-      workflowPointClickHandler({ x, y, eventData });
+      if (!point) return;
+      workflowPointClickHandler({
+        x: point.x,
+        y: point.y,
+        traceType: point?.data?.type,
+        traceName: point?.data?.name,
+        customdata: point?.customdata,
+        curveNumber: point?.curveNumber,
+        pointNumber: point?.pointNumber,
+        eventData,
+      });
     };
     workflowPanelPlotEl.on("plotly_click", workflowPointClickListener);
   }

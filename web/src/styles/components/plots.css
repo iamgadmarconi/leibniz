@@ -95,6 +95,13 @@
   font-size: 10px;
 }
 
+#workflowAxisControls #workflowTransferPlotView {
+  width: 120px;
+  min-width: 120px;
+  padding: 2px 6px;
+  font-size: 10px;
+}
+
 #perturbationsPlot {
   width: 100%;
   height: 100%;
@@ -105,11 +112,16 @@
   grid-template-columns: 1fr 380px;
   gap: 0;
   position: relative;
+  min-height: 0;
+  min-width: 0;
 }
 
 #workflowpanelPlot {
   width: 100%;
   height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 #workflowpanelMeta {

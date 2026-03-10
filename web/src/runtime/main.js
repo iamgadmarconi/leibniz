@@ -5,7 +5,7 @@ import { createBodyMesh, MIN_PIXEL_SIZE } from "./scene/bodies.js";
 import { createScene, resizeRenderer } from "./scene/scene.js";
 import { CameraController } from "./scene/camera.js";
 import { sceneBodyColors } from "./scene/colors.js";
-import { createOrbitLines, updateOrbitTrails } from "./scene/orbits.js";
+import { createOrbitLine, clearOrbitLines, updateOrbitTrails } from "./scene/orbits.js";
 import { TrajectoryRenderer } from "./scene/trajectory.js";
 import { HUD } from "./scene/hud.js";
 import { CR3BP_SYSTEMS } from "../app/constants.js";
@@ -423,27 +423,6 @@ function syncBodyMesh(bodyId, positions) {
   return mesh;
 }
 
-function reconcileBodyMeshes(bodyEphemeris) {
-  const nextBodyIds = new Set(Object.keys(bodyEphemeris || {}));
-  const removedBodyIds = [];
-
-  for (const [bodyId, mesh] of Object.entries(bodyMeshes)) {
-    if (nextBodyIds.has(bodyId)) continue;
-    scene.remove(mesh);
-    disposeMesh(mesh);
-    delete bodyMeshes[bodyId];
-    removedBodyIds.push(bodyId);
-  }
-
-  if (removedBodyIds.length > 0) {
-    hud.removeLabels(removedBodyIds);
-  }
-
-  for (const [bodyId, positions] of Object.entries(bodyEphemeris || {})) {
-    syncBodyMesh(bodyId, positions);
-  }
-}
-
 function applyBodyPositionsAtTime(t = animTime) {
   if (!bodyEphemerisData) return;
 
@@ -500,11 +479,47 @@ function syncFrameFocus(referenceBody) {
   }
 }
 
-function applyBodyEphemeris(bodyEphemeris) {
+function nextFrame() {
+  return new Promise((resolve) => {
+    requestAnimationFrame(resolve);
+  });
+}
+
+async function applyBodyEphemeris(bodyEphemeris) {
   if (!bodyEphemeris) return;
   bodyEphemerisData = bodyEphemeris;
-  reconcileBodyMeshes(bodyEphemeris);
-  orbitLines = createOrbitLines(scene, bodyEphemeris, SCENE_SCALE, orbitLines, eclipticToScene);
+  const nextBodyIds = new Set(Object.keys(bodyEphemeris));
+  const removedBodyIds = [];
+  for (const [bodyId, mesh] of Object.entries(bodyMeshes)) {
+    if (nextBodyIds.has(bodyId)) continue;
+    scene.remove(mesh);
+    disposeMesh(mesh);
+    delete bodyMeshes[bodyId];
+    removedBodyIds.push(bodyId);
+  }
+  if (removedBodyIds.length > 0) hud.removeLabels(removedBodyIds);
+
+  const entries = Object.entries(bodyEphemeris);
+  const BODY_BATCH = 2;
+  for (let i = 0; i < entries.length; i += BODY_BATCH) {
+    const batch = entries.slice(i, i + BODY_BATCH);
+    for (const [bodyId, positions] of batch) {
+      syncBodyMesh(bodyId, positions);
+    }
+    await nextFrame();
+  }
+
+  clearOrbitLines(scene, orbitLines);
+  orbitLines = {};
+  const ORBIT_BATCH = 3;
+  for (let i = 0; i < entries.length; i += ORBIT_BATCH) {
+    const batch = entries.slice(i, i + ORBIT_BATCH);
+    for (const [bodyId, positions] of batch) {
+      const line = createOrbitLine(scene, bodyId, positions, SCENE_SCALE, eclipticToScene);
+      if (line) orbitLines[bodyId] = line;
+    }
+    await nextFrame();
+  }
 }
 
 function updateBodyRotations() {
@@ -539,7 +554,7 @@ function enforceMinPixelSize() {
   trajectoryRenderer.scaleToCamera(camera, renderer.domElement.height);
 }
 
-export function handleSimulationResult(result, epoch, focusBodyId) {
+export async function handleSimulationResult(result, epoch, focusBodyId) {
   const { body_ephemeris, times, states } = result;
 
   trajectoryRenderer.removeFromScene(scene);
@@ -548,7 +563,7 @@ export function handleSimulationResult(result, epoch, focusBodyId) {
   if (states) scStates = states;
 
   if (body_ephemeris) {
-    applyBodyEphemeris(body_ephemeris);
+    await applyBodyEphemeris(body_ephemeris);
   }
 
   if (times && states) {
@@ -575,10 +590,10 @@ export function handleSimulationResult(result, epoch, focusBodyId) {
   }
 }
 
-export function previewBodyEphemeris(bodyEphemeris, times, epoch = "") {
+export async function previewBodyEphemeris(bodyEphemeris, times, epoch = "") {
   if (epoch) epochStr = epoch;
   if (bodyEphemeris) {
-    applyBodyEphemeris(bodyEphemeris);
+    await applyBodyEphemeris(bodyEphemeris);
   }
   if (Array.isArray(times) && times.length > 0) {
     animTimes = times;
@@ -612,7 +627,7 @@ export async function loadInitialView() {
 
     animTimes = ephem.sample_times;
     epochStr = epoch;
-    applyBodyEphemeris(bodyEphemeris);
+    await applyBodyEphemeris(bodyEphemeris);
     refreshSceneForCurrentTime();
 
     if (bodyMeshes.earth) {
@@ -923,7 +938,7 @@ export async function setReferenceFrame(frameType, referenceBody) {
     const data = await fetchReframe(frameType, referenceBody, frameParams);
     if (!data || !data.body_ephemeris) return null;
 
-    applyBodyEphemeris(data.body_ephemeris);
+    await applyBodyEphemeris(data.body_ephemeris);
 
     if (data.trajectory_states && data.trajectory_times) {
       scStates = data.trajectory_states;

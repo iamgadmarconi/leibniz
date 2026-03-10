@@ -45,6 +45,46 @@ export async function renderAppShell(root = document) {
   ] = await loadTemplates();
 
   mount.innerHTML = `
+    <div
+      id="appLoadingOverlay"
+      class="app-loading-overlay"
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+    >
+      <div class="app-loading-card">
+        <div class="app-loading-animation" aria-hidden="true">
+          <svg class="app-loading-graphic" viewBox="0 0 160 160">
+            <circle class="app-loading-orbit-line" cx="80" cy="80" r="50" />
+            <g class="app-loading-comet-frame" transform="matrix(0.866, -0.5, 0.25, 0.433, 80, 80)">
+              <path
+                class="app-loading-comet"
+                d="M 0,70 A 65,70 0 0,0 65,0 5,5 0 0,1 75,0 75,70 0 0,1 0,70Z"
+              >
+                <animateTransform
+                  attributeName="transform"
+                  type="rotate"
+                  from="360 0 0"
+                  to="0 0 0"
+                  dur="1.2s"
+                  repeatCount="indefinite"
+                />
+              </path>
+            </g>
+            <path
+              class="app-loading-trail"
+              d="M 50,0 A 50,50 0 0,0 -50,0Z"
+              transform="matrix(0.866, -0.5, 0.5, 0.866, 80, 80)"
+            />
+          </svg>
+        </div>
+        <div class="app-loading-kicker">LEIBNIZ</div>
+        <h2 id="appLoadingStatus" class="app-loading-title">Initializing runtime</h2>
+        <p id="appLoadingDetail" class="app-loading-detail">
+          Loading scene assets and warming startup caches.
+        </p>
+      </div>
+    </div>
     <div class="app-shell">
       <header>
         <h1>LEIBNIZ</h1>
@@ -365,12 +405,30 @@ export async function renderAppShell(root = document) {
                       <select id="workflowTransferArrivalBody"></select>
                     </div>
                     <div>
-                      <label>Departure epoch (UTC)</label>
-                      <input id="workflowTransferDepartureEpoch" type="text" placeholder="2026-01-01T00:00:00" />
+                      <label>Departure range (UTC)</label>
+                      <input
+                        id="workflowTransferDepartureRange"
+                        type="text"
+                        readonly
+                        placeholder="Select departure date range"
+                      />
                     </div>
                     <div>
-                      <label>Arrival epoch (UTC)</label>
-                      <input id="workflowTransferArrivalEpoch" type="text" placeholder="2026-08-01T00:00:00" />
+                      <label>Arrival range (UTC)</label>
+                      <input
+                        id="workflowTransferArrivalRange"
+                        type="text"
+                        readonly
+                        placeholder="Select arrival date range"
+                      />
+                    </div>
+                    <div>
+                      <label>Selected departure epoch (UTC)</label>
+                      <input id="workflowTransferSelectedDepartureEpoch" type="text" readonly placeholder="Click a porkchop point" />
+                    </div>
+                    <div>
+                      <label>Selected arrival epoch (UTC)</label>
+                      <input id="workflowTransferSelectedArrivalEpoch" type="text" readonly placeholder="Click a porkchop point" />
                     </div>
                     <div>
                       <label>Path</label>

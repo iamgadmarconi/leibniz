@@ -36,7 +36,8 @@ export function createModelFrameSync(config) {
     if (!wc) return;
     const active = wc.getActiveWorkflowId();
     const isCr3bpModel = els.dynTypeEl.value === "builtin" && els.modelSelectEl.value === "cr3bp";
-    const isInterplanetaryModel = els.dynTypeEl.value === "builtin" && els.modelSelectEl.value === "nbody";
+    const modelId = els.modelSelectEl.value;
+    const isInterplanetaryModel = els.dynTypeEl.value === "builtin" && (modelId === "nbody" || modelId === "two_body");
     if (isCr3bpModel && active !== "cr3bp") {
       wc.selectWorkflow("cr3bp");
       return;
@@ -52,7 +53,8 @@ export function createModelFrameSync(config) {
 
   function syncWorkflowDrawerSections() {
     const isCr3bpWorkflow = els.dynTypeEl.value === "builtin" && els.modelSelectEl.value === "cr3bp";
-    const isInterplanetaryWorkflow = els.dynTypeEl.value === "builtin" && els.modelSelectEl.value === "nbody";
+    const modelId = els.modelSelectEl.value;
+    const isInterplanetaryWorkflow = els.dynTypeEl.value === "builtin" && (modelId === "nbody" || modelId === "two_body");
     if (els.workflowCr3bpSectionEl) els.workflowCr3bpSectionEl.hidden = !isCr3bpWorkflow;
     if (els.workflowInterplanetarySectionEl) els.workflowInterplanetarySectionEl.hidden = !isInterplanetaryWorkflow;
     if (els.workflowEmptyStateEl) els.workflowEmptyStateEl.hidden = isCr3bpWorkflow || isInterplanetaryWorkflow;

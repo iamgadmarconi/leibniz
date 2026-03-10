@@ -10,6 +10,7 @@ export function buildSimulationPayload(ctx) {
   const dynType = elements.required.dynType.value;
   const stateType = elements.required.stateType.value;
   const centralBody = elements.required.centralBody.value;
+  const selectedBodies = ctx.getSelectedBodies();
   let dynamics;
   let selectedModel = null;
 
@@ -21,7 +22,6 @@ export function buildSimulationPayload(ctx) {
     }
 
     if (selectedModel.id === "nbody") {
-      const selectedBodies = ctx.getSelectedBodies();
       if (centralBody && !selectedBodies.includes(centralBody) && !ctx.isCr3bpMode()) {
         selectedBodies.push(centralBody);
       }
@@ -99,6 +99,18 @@ export function buildSimulationPayload(ctx) {
     state_type: stateType,
     epoch: elements.required.epochInput.value,
   };
+
+  if (
+    dynType === "builtin"
+    && selectedModel
+    && selectedModel.id === "two_body"
+    && String(centralBody || "").trim().toLowerCase() === "sun"
+  ) {
+    const renderBodies = [...new Set([...selectedBodies, centralBody, "sun"].filter(Boolean))];
+    if (renderBodies.length > 0) {
+      payload.render_bodies = renderBodies;
+    }
+  }
 
   if (elements.optional.accelDiagnosticsEnabled?.checked) {
     payload.acceleration_diagnostics = {

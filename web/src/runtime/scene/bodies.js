@@ -100,7 +100,7 @@ export const BODY_DEFAULTS = {
   pluto: { texture: "textures/pluto.jpg", baseColor: [222, 184, 135], accent: [180, 150, 100], emissive: false, style: "cratered", obliquity: 122.53, rotationPeriod: 6.38723 },
 };
 
-const TEX_SIZE = 512;
+const TEX_SIZE = 128;
 const textureCache = {};
 
 function seededRandom(seed) {
@@ -293,6 +293,15 @@ const surfaceDetailTextureCache = {};
 const atmosphereTextureCache = {};
 const ringTextureCache = {};
 const ringProfileTextureCache = {};
+const textureLoadPromises = new Map();
+
+function getTexturePromiseKey(cache, cacheKey) {
+  if (cache === realTextureCache) return `real:${cacheKey}`;
+  if (cache === surfaceDetailTextureCache) return `detail:${cacheKey}`;
+  if (cache === atmosphereTextureCache) return `atmosphere:${cacheKey}`;
+  if (cache === ringTextureCache) return `rings:${cacheKey}`;
+  return `texture:${cacheKey}`;
+}
 
 function generateRingProfileTexture(bodyId) {
   if (ringProfileTextureCache[bodyId]) return ringProfileTextureCache[bodyId];
@@ -451,7 +460,14 @@ function setTriplanarProjectionScale(material, projectionScale) {
   }
 }
 
+function getLoadedTexture(cache, cacheKey) {
+  const cached = cache[cacheKey];
+  return cached instanceof THREE.Texture ? cached : null;
+}
+
 function loadRealTexture(bodyId) {
+  const cached = getLoadedTexture(realTextureCache, bodyId);
+  if (cached) return cached;
   if (realTextureCache[bodyId] !== undefined) return realTextureCache[bodyId];
   const defaults = BODY_DEFAULTS[bodyId];
   if (!defaults?.texture) return null;
@@ -486,55 +502,112 @@ function loadSurfaceDetailTexture(bodyId, key, onLoaded) {
   loadTextureWithFallback(texturePath, surfaceDetailTextureCache, `${bodyId}:${key}`, { onLoaded });
 }
 
+function loadTextureCandidate(path) {
+  return new Promise((resolve, reject) => {
+    textureLoader.load(path, resolve, undefined, reject);
+  });
+}
+
+function ensureTextureLoaded(paths, cache, cacheKey, options = {}) {
+  const { colorSpace } = options;
+  const cached = cache[cacheKey];
+  const pendingKey = getTexturePromiseKey(cache, cacheKey);
+  if (cached instanceof THREE.Texture) return Promise.resolve(cached);
+  if (cached === false) return Promise.resolve(false);
+  if (textureLoadPromises.has(pendingKey)) return textureLoadPromises.get(pendingKey);
+
+  const candidates = Array.isArray(paths) ? paths : [paths];
+  cache[cacheKey] = null;
+
+  const promise = (async () => {
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      try {
+        const tex = await loadTextureCandidate(candidate);
+        if (colorSpace) {
+          tex.colorSpace = colorSpace;
+        }
+        cache[cacheKey] = tex;
+        return tex;
+      } catch {
+        // Try the next fallback candidate.
+      }
+    }
+    cache[cacheKey] = false;
+    return false;
+  })().finally(() => {
+    textureLoadPromises.delete(pendingKey);
+  });
+
+  textureLoadPromises.set(pendingKey, promise);
+  return promise;
+}
+
 function loadTextureWithFallback(paths, cache, cacheKey, options = {}) {
-  const { colorSpace, onLoaded } = options;
+  const { onLoaded } = options;
   const cached = cache[cacheKey];
   if (cached instanceof THREE.Texture) {
     onLoaded?.(cached);
     return cached;
   }
-  if (cached === null) {
-    requestAnimationFrame(() => loadTextureWithFallback(paths, cache, cacheKey, options));
-    return null;
-  }
   if (cached === false) {
     return false;
   }
-
-  const candidates = Array.isArray(paths) ? paths : [paths];
-  cache[cacheKey] = null;
-
-  const tryLoad = (index) => {
-    if (index >= candidates.length) {
-      cache[cacheKey] = false;
-      return;
+  void ensureTextureLoaded(paths, cache, cacheKey, options).then((tex) => {
+    if (tex instanceof THREE.Texture) {
+      onLoaded?.(tex);
     }
-
-    textureLoader.load(
-      candidates[index],
-      (tex) => {
-        if (colorSpace) {
-          tex.colorSpace = colorSpace;
-        }
-        cache[cacheKey] = tex;
-        onLoaded?.(tex);
-      },
-      undefined,
-      () => tryLoad(index + 1),
-    );
-  };
-
-  tryLoad(0);
+  });
   return null;
 }
 
 const objLoader = new OBJLoader();
 /** Cache: modelPath -> { object, maxDim } (unscaled) */
 const modelCache = new Map();
+const modelLoadPromises = new Map();
+
+function finalizeModelTemplate(obj) {
+  const box = new THREE.Box3().setFromObject(obj);
+  const size = box.getSize(new THREE.Vector3());
+  const maxDim = Math.max(size.x, size.y, size.z) || 1;
+
+  obj.traverse((child) => {
+    if (child.isMesh && !child.geometry.getAttribute("normal")) {
+      child.geometry.computeVertexNormals();
+    }
+  });
+
+  return { object: obj, maxDim };
+}
+
+function ensureModelTemplate(modelPath) {
+  if (modelCache.has(modelPath)) return Promise.resolve(modelCache.get(modelPath));
+  if (modelLoadPromises.has(modelPath)) return modelLoadPromises.get(modelPath);
+
+  const promise = objLoader.loadAsync(modelPath)
+    .then((obj) => {
+      const template = finalizeModelTemplate(obj);
+      modelCache.set(modelPath, template);
+      return template;
+    })
+    .catch(() => {
+      modelCache.set(modelPath, null);
+      return null;
+    })
+    .finally(() => {
+      modelLoadPromises.delete(modelPath);
+    });
+
+  modelLoadPromises.set(modelPath, promise);
+  return promise;
+}
 
 function loadBodyModel(bodyId, modelPath, sceneRadius, material, onLoaded) {
-  const cached = modelCache.get(modelPath);
-  if (cached) {
+  const applyModel = (cached) => {
+    if (!cached) {
+      onLoaded(null);
+      return;
+    }
     const clone = cached.object.clone();
     setTriplanarProjectionScale(material, cached.maxDim * 0.5);
     clone.traverse((child) => {
@@ -545,38 +618,102 @@ function loadBodyModel(bodyId, modelPath, sceneRadius, material, onLoaded) {
     const scale = sceneRadius / cached.maxDim;
     clone.scale.setScalar(scale);
     onLoaded(clone);
+  };
+
+  if (modelCache.has(modelPath)) {
+    applyModel(modelCache.get(modelPath));
     return;
   }
+  void ensureModelTemplate(modelPath).then(applyModel);
+}
 
-  objLoader.load(
-    modelPath,
-    (obj) => {
-      const box = new THREE.Box3().setFromObject(obj);
-      const size = box.getSize(new THREE.Vector3());
-      const maxDim = Math.max(size.x, size.y, size.z) || 1;
-      const scale = sceneRadius / maxDim;
-      setTriplanarProjectionScale(material, maxDim * 0.5);
+function enqueueAssetTask(tasks, seenKeys, key, label, run) {
+  if (!key || seenKeys.has(key)) return;
+  seenKeys.add(key);
+  tasks.push({ label, run });
+}
 
-      obj.traverse((child) => {
-        if (child.isMesh) {
-          if (!child.geometry.getAttribute("normal")) {
-            child.geometry.computeVertexNormals();
-          }
-          child.material = material;
-        }
-      });
+export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), onProgress } = {}) {
+  const tasks = [];
+  const seenKeys = new Set();
+  const normalizedBodyIds = [...new Set((Array.isArray(bodyIds) ? bodyIds : []).map((bodyId) => String(bodyId || "").toLowerCase()).filter(Boolean))];
 
-      const unscaled = obj.clone();
-      modelCache.set(modelPath, { object: unscaled, maxDim });
+  for (const bodyId of normalizedBodyIds) {
+    const defaults = BODY_DEFAULTS[bodyId];
+    if (!defaults) continue;
 
-      obj.scale.setScalar(scale);
-      onLoaded(obj);
-    },
-    undefined,
-    () => {
-      onLoaded(null);
-    },
-  );
+    if (defaults.texture) {
+      enqueueAssetTask(
+        tasks,
+        seenKeys,
+        `surface:${bodyId}`,
+        `${bodyId} surface`,
+        () => ensureTextureLoaded(defaults.texture, realTextureCache, bodyId, { colorSpace: THREE.SRGBColorSpace }),
+      );
+    }
+    if (defaults.atmosphereTexture) {
+      enqueueAssetTask(
+        tasks,
+        seenKeys,
+        `atmosphere:${bodyId}`,
+        `${bodyId} atmosphere`,
+        () => ensureTextureLoaded(defaults.atmosphereTexture, atmosphereTextureCache, bodyId, {
+          colorSpace: defaults.atmosphereMode === "clouds" ? undefined : THREE.SRGBColorSpace,
+        }),
+      );
+    }
+    if (defaults.bumpTexture) {
+      enqueueAssetTask(
+        tasks,
+        seenKeys,
+        `detail:${bodyId}:bump`,
+        `${bodyId} bump map`,
+        () => ensureTextureLoaded(defaults.bumpTexture, surfaceDetailTextureCache, `${bodyId}:bumpTexture`),
+      );
+    }
+    if (defaults.specularTexture) {
+      enqueueAssetTask(
+        tasks,
+        seenKeys,
+        `detail:${bodyId}:specular`,
+        `${bodyId} specular map`,
+        () => ensureTextureLoaded(defaults.specularTexture, surfaceDetailTextureCache, `${bodyId}:specularTexture`),
+      );
+    }
+    if (defaults.ringTexture) {
+      enqueueAssetTask(
+        tasks,
+        seenKeys,
+        `rings:${bodyId}`,
+        `${bodyId} rings`,
+        () => ensureTextureLoaded(defaults.ringTexture, ringTextureCache, bodyId, { colorSpace: THREE.SRGBColorSpace }),
+      );
+    }
+    if (BODY_MODELS[bodyId]) {
+      enqueueAssetTask(
+        tasks,
+        seenKeys,
+        `model:${BODY_MODELS[bodyId]}`,
+        `${bodyId} mesh`,
+        () => ensureModelTemplate(BODY_MODELS[bodyId]),
+      );
+    }
+  }
+
+  const total = tasks.length;
+  let completed = 0;
+
+  if (total === 0) {
+    onProgress?.({ completed: 0, total: 0, label: "assets" });
+    return [];
+  }
+
+  return Promise.all(tasks.map(async ({ label, run }) => {
+    const result = await run();
+    completed += 1;
+    onProgress?.({ completed, total, label });
+    return result;
+  }));
 }
 
 export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
@@ -584,10 +721,9 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   const geometry = new THREE.SphereGeometry(sceneRadius, 48, 48);
 
   const defaults = BODY_DEFAULTS[bodyId];
-  const fallbackTex = generateProceduralTexture(bodyId);
-  const surfaceMaterial = createBodySurfaceMaterial(bodyId, fallbackTex);
-
-  loadRealTexture(bodyId);
+  const realTexture = loadRealTexture(bodyId);
+  const baseTexture = realTexture instanceof THREE.Texture ? realTexture : generateProceduralTexture(bodyId);
+  const surfaceMaterial = createBodySurfaceMaterial(bodyId, baseTexture);
 
   const mesh = new THREE.Group();
   const rotPeriodSec = (defaults?.rotationPeriod ?? 1) * 86400;
@@ -602,7 +738,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   let modelMaterial = null;
   if (modelPath) {
     placeholderMaterial = surfaceMaterial.clone();
-    modelMaterial = createTriplanarBodyMaterial(bodyId, fallbackTex);
+    modelMaterial = createTriplanarBodyMaterial(bodyId, baseTexture);
     const spherePlaceholder = new THREE.Mesh(geometry, placeholderMaterial);
     mesh.add(spherePlaceholder);
 
@@ -617,8 +753,8 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   }
 
   const checkTexture = () => {
-    const real = realTextureCache[bodyId];
-    if (real instanceof THREE.Texture) {
+    const real = getLoadedTexture(realTextureCache, bodyId);
+    if (real) {
       surfaceMaterial.map = real;
       surfaceMaterial.needsUpdate = true;
       if (placeholderMaterial) {
@@ -628,11 +764,13 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
       if (modelMaterial) {
         setTriplanarTexture(modelMaterial, real);
       }
-    } else if (real === null) {
+    } else if (realTextureCache[bodyId] === null) {
       requestAnimationFrame(checkTexture);
     }
   };
-  requestAnimationFrame(checkTexture);
+  if (!(realTexture instanceof THREE.Texture)) {
+    requestAnimationFrame(checkTexture);
+  }
 
   if (bodyId === "earth" && surfaceMaterial.isMeshPhongMaterial) {
     loadSurfaceDetailTexture(bodyId, "bumpTexture", (tex) => {

@@ -77,7 +77,7 @@ export function buildArtifactLibraryCallbacks(config) {
       }
       if (item.type === "transfer_arc") {
         if (payload?.body_ephemeris && Array.isArray(payload?.times)) {
-          previewBodyEphemeris(payload.body_ephemeris, payload.times, payload.departure_epoch || "");
+          await previewBodyEphemeris(payload.body_ephemeris, payload.times, payload.departure_epoch || "");
         }
         setTransferArc(payload?.states || [], artifactOverlayKey("transfer", item.id));
         return null;

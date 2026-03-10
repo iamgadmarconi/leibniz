@@ -242,7 +242,7 @@ export function createSimulationFormController(config) {
         ? ctx.getCr3bpSystemSpec(context.centralBody).primary
         : context.centralBody;
 
-      handleSimulationResult(result, payload.epoch, focusTarget, context);
+      await handleSimulationResult(result, payload.epoch, focusTarget, context);
 
       if (result.times && result.times.length > 1) {
         onPlaybackReady(result.times, result, context);

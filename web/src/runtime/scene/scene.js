@@ -1,16 +1,48 @@
 import * as THREE from "three";
 
+const SKY_TEXTURE_PATH = "/textures/stars_milky_way.jpg";
+const textureLoader = new THREE.TextureLoader();
+let skyTexture = null;
+let skyTexturePromise = null;
+
+function configureSkyTexture(texture) {
+  if (!texture) return null;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.mapping = THREE.EquirectangularReflectionMapping;
+  return texture;
+}
+
+export function preloadSceneBackground() {
+  if (skyTexture) return Promise.resolve(skyTexture);
+  if (!skyTexturePromise) {
+    skyTexturePromise = textureLoader.loadAsync(SKY_TEXTURE_PATH)
+      .then((texture) => {
+        skyTexture = configureSkyTexture(texture);
+        return skyTexture;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (!skyTexture) skyTexturePromise = null;
+      });
+  }
+  return skyTexturePromise;
+}
+
 export function createScene(canvas) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(window.devicePixelRatio);
   renderer.setSize(canvas.clientWidth, canvas.clientHeight);
 
   const scene = new THREE.Scene();
-  const textureLoader = new THREE.TextureLoader();
-  const skyTexture = textureLoader.load("/textures/stars_milky_way.jpg");
-  skyTexture.colorSpace = THREE.SRGBColorSpace;
-  skyTexture.mapping = THREE.EquirectangularReflectionMapping;
-  scene.background = skyTexture;
+  if (skyTexture) {
+    scene.background = skyTexture;
+  } else {
+    void preloadSceneBackground().then((texture) => {
+      if (texture) {
+        scene.background = texture;
+      }
+    });
+  }
 
   const hemiLight = new THREE.HemisphereLight(0x4466aa, 0x222222, 0.3);
   scene.add(hemiLight);

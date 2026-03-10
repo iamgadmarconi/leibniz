@@ -1,3 +1,13 @@
+import flatpickr from "flatpickr";
+
+const DEFAULT_PORKCHOP_GRID_SIZE = 31;
+const MILLIS_PER_DAY = 86400 * 1000;
+const RANGE_DELIMITER = " to ";
+const TRANSFER_PLOT_VIEWS = {
+  C3_HEATMAP: "c3_heatmap",
+  TOF_CONTOUR: "tof_contour",
+};
+
 function summarizeTransfer(data) {
   const tofDays = Number(data?.tof_seconds) / 86400;
   const depVinfinity = Number(data?.v_inf_departure_mag);
@@ -11,9 +21,6 @@ function summarizeTransfer(data) {
   ].filter(Boolean);
   return parts.join(" | ");
 }
-
-const DEFAULT_PORKCHOP_WINDOW_DAYS = 120;
-const DEFAULT_PORKCHOP_GRID_SIZE = 31;
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -30,23 +37,114 @@ function formatMetric(value, digits = 3, suffix = "") {
   return `${numeric.toFixed(digits)}${suffix}`;
 }
 
-function buildPorkchopRequest(requestPayload) {
+function isDateOnly(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(value || "").trim());
+}
+
+function parseUtcMillis(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return Number.NaN;
+  const normalized = isDateOnly(raw)
+    ? `${raw}T00:00:00Z`
+    : /(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)
+      ? raw
+      : `${raw}Z`;
+  return Date.parse(normalized);
+}
+
+function toIsoUtc(value) {
+  const millis = parseUtcMillis(value);
+  if (!Number.isFinite(millis)) return "";
+  return new Date(millis).toISOString().slice(0, 19);
+}
+
+function isoToDateInput(value) {
+  const iso = toIsoUtc(value);
+  return iso ? iso.slice(0, 10) : "";
+}
+
+function midpointIso(startValue, endValue) {
+  const startMs = parseUtcMillis(startValue);
+  const endMs = parseUtcMillis(endValue);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return "";
+  return new Date((startMs + endMs) * 0.5).toISOString().slice(0, 19);
+}
+
+function normalizeEpochPair(pair) {
+  return {
+    departure_epoch: toIsoUtc(pair?.departure_epoch),
+    arrival_epoch: toIsoUtc(pair?.arrival_epoch),
+  };
+}
+
+function parseRangeInputValue(rawValue) {
+  const parts = String(rawValue || "")
+    .split(RANGE_DELIMITER)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return {
+    start: parts[0] || "",
+    end: parts[1] || "",
+  };
+}
+
+function formatRangeLabel(start, end) {
+  if (!start || !end) return "";
+  return `${start}${RANGE_DELIMITER}${end}`;
+}
+
+function createRangePicker(inputEl) {
+  if (!inputEl) return null;
+  return flatpickr(inputEl, {
+    mode: "range",
+    dateFormat: "Y-m-d",
+    allowInput: false,
+    clickOpens: true,
+    disableMobile: true,
+  });
+}
+
+function readRangeFromPicker(picker, inputEl) {
+  const selectedDates = Array.isArray(picker?.selectedDates) ? picker.selectedDates : [];
+  if (selectedDates.length >= 2 && typeof picker?.formatDate === "function") {
+    return {
+      start: picker.formatDate(selectedDates[0], "Y-m-d"),
+      end: picker.formatDate(selectedDates[1], "Y-m-d"),
+    };
+  }
+  return parseRangeInputValue(inputEl?.value);
+}
+
+function setPickerRange(picker, inputEl, start, end) {
+  const nextValue = [start, end].filter(Boolean);
+  if (picker) {
+    picker.setDate(nextValue, false, "Y-m-d");
+  } else if (inputEl) {
+    inputEl.value = formatRangeLabel(start, end);
+  }
+}
+
+function buildPorkchopRequest(requestPayload, searchRanges) {
+  const depStartMs = parseUtcMillis(searchRanges.departure_start);
+  const depEndMs = parseUtcMillis(searchRanges.departure_end);
+  const arrStartMs = parseUtcMillis(searchRanges.arrival_start);
+  const arrEndMs = parseUtcMillis(searchRanges.arrival_end);
   return {
     departure_body: requestPayload.departure_body,
     arrival_body: requestPayload.arrival_body,
-    departure_epoch: requestPayload.departure_epoch,
-    arrival_epoch: requestPayload.arrival_epoch,
+    departure_epoch: midpointIso(searchRanges.departure_start, searchRanges.departure_end),
+    arrival_epoch: midpointIso(searchRanges.arrival_start, searchRanges.arrival_end),
     central_body: requestPayload.central_body,
     path: requestPayload.path,
     branch: requestPayload.branch,
     revolutions: requestPayload.revolutions,
-    departure_window_days: DEFAULT_PORKCHOP_WINDOW_DAYS,
-    arrival_window_days: DEFAULT_PORKCHOP_WINDOW_DAYS,
+    departure_window_days: Math.max(0, (depEndMs - depStartMs) / (2 * MILLIS_PER_DAY)),
+    arrival_window_days: Math.max(0, (arrEndMs - arrStartMs) / (2 * MILLIS_PER_DAY)),
     grid_size: DEFAULT_PORKCHOP_GRID_SIZE,
   };
 }
 
-function buildPorkchopMetaHtml(porkchopData, lambertData) {
+function buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges) {
   const bestDepartureEpoch = porkchopData?.best_departure_epoch
     ? escapeHtml(porkchopData.best_departure_epoch)
     : "n/a";
@@ -57,6 +155,10 @@ function buildPorkchopMetaHtml(porkchopData, lambertData) {
     <div class="workflow-meta-title">Lambert porkchop</div>
     <div class="workflow-meta-empty">
       Bodies: ${escapeHtml(lambertData?.departure_body || "")} &rarr; ${escapeHtml(lambertData?.arrival_body || "")}<br />
+      Search departure range: ${escapeHtml(formatRangeLabel(searchRanges?.departure_start, searchRanges?.departure_end) || "n/a")}<br />
+      Search arrival range: ${escapeHtml(formatRangeLabel(searchRanges?.arrival_start, searchRanges?.arrival_end) || "n/a")}<br />
+      Selected departure: ${escapeHtml(lambertData?.departure_epoch || "n/a")}<br />
+      Selected arrival: ${escapeHtml(lambertData?.arrival_epoch || "n/a")}<br />
       Selected C3: ${formatMetric(lambertData?.c3_departure, 3, " km²/s²")}<br />
       Selected v<sub>&infin;</sub>,arr: ${formatMetric(lambertData?.v_inf_arrival_mag, 3, " km/s")}<br />
       Feasible grid points: ${Number(porkchopData?.feasible_count || 0)} / ${(Number(porkchopData?.grid_size || 0) || 0) ** 2}<br />
@@ -68,19 +170,58 @@ function buildPorkchopMetaHtml(porkchopData, lambertData) {
   `;
 }
 
-function buildPorkchopPlotPayload(porkchopData, lambertData) {
+function normalizeTransferPlotView(value) {
+  return value === TRANSFER_PLOT_VIEWS.TOF_CONTOUR
+    ? TRANSFER_PLOT_VIEWS.TOF_CONTOUR
+    : TRANSFER_PLOT_VIEWS.C3_HEATMAP;
+}
+
+function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotView) {
   const departureEpochs = Array.isArray(porkchopData?.departure_epochs) ? porkchopData.departure_epochs : [];
   const arrivalEpochs = Array.isArray(porkchopData?.arrival_epochs) ? porkchopData.arrival_epochs : [];
   const c3Grid = Array.isArray(porkchopData?.c3_departure_grid) ? porkchopData.c3_departure_grid : [];
   const tofGrid = Array.isArray(porkchopData?.tof_days_grid) ? porkchopData.tof_days_grid : [];
   const arrivalVinfGrid = Array.isArray(porkchopData?.v_inf_arrival_grid) ? porkchopData.v_inf_arrival_grid : [];
+  const resolvedView = normalizeTransferPlotView(plotView);
   const customdata = c3Grid.map((row, rowIdx) =>
     (Array.isArray(row) ? row : []).map((_value, colIdx) => [
       tofGrid?.[rowIdx]?.[colIdx] ?? null,
       arrivalVinfGrid?.[rowIdx]?.[colIdx] ?? null,
+      departureEpochs[colIdx] ?? null,
+      arrivalEpochs[rowIdx] ?? null,
+      "lambert-porkchop-cell",
     ]));
-  const traces = [
-    {
+  const traces = [];
+  if (resolvedView === TRANSFER_PLOT_VIEWS.TOF_CONTOUR) {
+    traces.push({
+      type: "contour",
+      name: "TOF contours",
+      x: departureEpochs,
+      y: arrivalEpochs,
+      z: tofGrid,
+      customdata,
+      colorscale: "Turbo",
+      connectgaps: false,
+      line: { width: 1.2 },
+      contours: {
+        coloring: "lines",
+        showlabels: true,
+        labelfont: { color: "#e0e0e6", size: 10 },
+      },
+      colorbar: {
+        title: { text: "TOF (days)", side: "right" },
+        tickfont: { color: "#8b8fa3", size: 10 },
+        titlefont: { color: "#8b8fa3", size: 10 },
+      },
+      hovertemplate: [
+        "Departure: %{x}",
+        "Arrival: %{y}",
+        "TOF: %{z:.1f} d",
+        "v_inf,arr: %{customdata[1]:.3f} km/s<extra></extra>",
+      ].join("<br>"),
+    });
+  } else {
+    traces.push({
       type: "heatmap",
       name: "Departure C3",
       x: departureEpochs,
@@ -100,12 +241,15 @@ function buildPorkchopPlotPayload(porkchopData, lambertData) {
         "TOF: %{customdata[0]:.1f} d",
         "v_inf,arr: %{customdata[1]:.3f} km/s<extra></extra>",
       ].join("<br>"),
-    },
+    });
+  }
+  traces.push(
     {
       type: "scatter",
       name: "Selected transfer",
       x: [String(lambertData?.departure_epoch || "")],
       y: [String(lambertData?.arrival_epoch || "")],
+      customdata: [[lambertData?.departure_epoch || null, lambertData?.arrival_epoch || null, "lambert-selected-transfer"]],
       mode: "markers",
       marker: {
         color: "#ffcc66",
@@ -121,7 +265,7 @@ function buildPorkchopPlotPayload(porkchopData, lambertData) {
         `v_inf,arr: ${formatMetric(lambertData?.v_inf_arrival_mag, 3, " km/s")}<extra></extra>`,
       ].join("<br>"),
     },
-  ];
+  );
 
   if (porkchopData?.best_departure_epoch && porkchopData?.best_arrival_epoch) {
     traces.push({
@@ -129,6 +273,7 @@ function buildPorkchopPlotPayload(porkchopData, lambertData) {
       name: "Best C3",
       x: [porkchopData.best_departure_epoch],
       y: [porkchopData.best_arrival_epoch],
+      customdata: [[porkchopData.best_departure_epoch, porkchopData.best_arrival_epoch, "lambert-best-point"]],
       mode: "markers",
       marker: {
         color: "#ff5f6d",
@@ -147,12 +292,22 @@ function buildPorkchopPlotPayload(porkchopData, lambertData) {
   }
 
   return {
-    title: `Lambert Porkchop (${lambertData?.departure_body || "dep"} -> ${lambertData?.arrival_body || "arr"})`,
+    title: resolvedView === TRANSFER_PLOT_VIEWS.TOF_CONTOUR
+      ? `Lambert TOF Contours (${lambertData?.departure_body || "dep"} -> ${lambertData?.arrival_body || "arr"})`
+      : `Lambert Porkchop (${lambertData?.departure_body || "dep"} -> ${lambertData?.arrival_body || "arr"})`,
     xLabel: "Departure epoch (UTC)",
     yLabel: "Arrival epoch (UTC)",
     traces,
     showLegend: true,
-    metaHtml: buildPorkchopMetaHtml(porkchopData, lambertData),
+    metaHtml: buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges),
+    workflowControls: {
+      type: "transfer-plot-view",
+      value: resolvedView,
+      options: [
+        { value: TRANSFER_PLOT_VIEWS.C3_HEATMAP, label: "C3 heatmap" },
+        { value: TRANSFER_PLOT_VIEWS.TOF_CONTOUR, label: "TOF contours" },
+      ],
+    },
     layout: {
       xaxis: { type: "date", tickformat: "%Y-%m-%d" },
       yaxis: { type: "date", tickformat: "%Y-%m-%d" },
@@ -164,8 +319,11 @@ export function createTransferActions(config) {
   const {
     workflowTransferDepartureBodyEl,
     workflowTransferArrivalBodyEl,
-    workflowTransferDepartureEpochEl,
-    workflowTransferArrivalEpochEl,
+    workflowTransferDepartureRangeEl,
+    workflowTransferArrivalRangeEl,
+    workflowTransferSelectedDepartureEpochEl,
+    workflowTransferSelectedArrivalEpochEl,
+    workflowTransferPlotViewEl,
     workflowTransferPathEl,
     workflowTransferBranchEl,
     workflowTransferRevolutionsEl,
@@ -184,13 +342,56 @@ export function createTransferActions(config) {
     plotController,
   } = config || {};
 
+  const departureRangePicker = createRangePicker(workflowTransferDepartureRangeEl);
+  const arrivalRangePicker = createRangePicker(workflowTransferArrivalRangeEl);
   let transferComputing = false;
   let latestTransferArtifactId = null;
+  let latestPorkchopData = null;
+  let latestSearchRanges = null;
+  let selectedEpochPair = null;
+  let currentPlotView = normalizeTransferPlotView(workflowTransferPlotViewEl?.value);
 
   function setButtonsDisabled(disabled) {
     if (workflowTransferComputeBtn) workflowTransferComputeBtn.disabled = disabled;
     if (workflowTransferSeedBtn) workflowTransferSeedBtn.disabled = disabled;
     if (workflowTransferRunBtn) workflowTransferRunBtn.disabled = disabled;
+  }
+
+  function syncSelectedEpochDisplays() {
+    if (workflowTransferSelectedDepartureEpochEl) {
+      workflowTransferSelectedDepartureEpochEl.value = String(selectedEpochPair?.departure_epoch || "");
+    }
+    if (workflowTransferSelectedArrivalEpochEl) {
+      workflowTransferSelectedArrivalEpochEl.value = String(selectedEpochPair?.arrival_epoch || "");
+    }
+  }
+
+  function setSelectedEpochPair(nextPair) {
+    const normalized = normalizeEpochPair(nextPair || {});
+    selectedEpochPair = normalized.departure_epoch && normalized.arrival_epoch ? normalized : null;
+    syncSelectedEpochDisplays();
+    return selectedEpochPair;
+  }
+
+  function getCurrentPlotView() {
+    currentPlotView = normalizeTransferPlotView(workflowTransferPlotViewEl?.value || currentPlotView);
+    return currentPlotView;
+  }
+
+  function setSearchRanges(searchRanges) {
+    if (!searchRanges) return;
+    setPickerRange(
+      departureRangePicker,
+      workflowTransferDepartureRangeEl,
+      searchRanges.departure_start,
+      searchRanges.departure_end,
+    );
+    setPickerRange(
+      arrivalRangePicker,
+      workflowTransferArrivalRangeEl,
+      searchRanges.arrival_start,
+      searchRanges.arrival_end,
+    );
   }
 
   function renderSummary(data) {
@@ -202,12 +403,62 @@ export function createTransferActions(config) {
     workflowTransferSummaryEl.textContent = summarizeTransfer(data);
   }
 
-  function buildRequest() {
+  function renderCurrentWorkflowPlot(lambertData, porkchopData = latestPorkchopData, searchRanges = latestSearchRanges) {
+    if (!plotController || !porkchopData || !lambertData || !searchRanges) return;
+    plotController.renderWorkflowPanel(
+      buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, getCurrentPlotView()),
+    );
+    plotController.activateWorkflowTab();
+  }
+
+  function buildSearchRanges() {
+    const departureRange = readRangeFromPicker(departureRangePicker, workflowTransferDepartureRangeEl);
+    const arrivalRange = readRangeFromPicker(arrivalRangePicker, workflowTransferArrivalRangeEl);
+    const departureStart = String(departureRange.start || "").trim();
+    const departureEnd = String(departureRange.end || "").trim();
+    const arrivalStart = String(arrivalRange.start || "").trim();
+    const arrivalEnd = String(arrivalRange.end || "").trim();
+    if (!departureStart || !departureEnd || !arrivalStart || !arrivalEnd) {
+      throw new Error("Select both departure and arrival date ranges.");
+    }
+    const departureStartMs = parseUtcMillis(departureStart);
+    const departureEndMs = parseUtcMillis(departureEnd);
+    const arrivalStartMs = parseUtcMillis(arrivalStart);
+    const arrivalEndMs = parseUtcMillis(arrivalEnd);
+    if (!Number.isFinite(departureStartMs) || !Number.isFinite(departureEndMs)) {
+      throw new Error("Departure range is invalid.");
+    }
+    if (!Number.isFinite(arrivalStartMs) || !Number.isFinite(arrivalEndMs)) {
+      throw new Error("Arrival range is invalid.");
+    }
+    if (departureStartMs > departureEndMs) {
+      throw new Error("Departure range end must be on or after the start date.");
+    }
+    if (arrivalStartMs > arrivalEndMs) {
+      throw new Error("Arrival range end must be on or after the start date.");
+    }
+    return {
+      departure_start: departureStart,
+      departure_end: departureEnd,
+      arrival_start: arrivalStart,
+      arrival_end: arrivalEnd,
+    };
+  }
+
+  function defaultSelectedEpochPair(searchRanges) {
+    return normalizeEpochPair({
+      departure_epoch: midpointIso(searchRanges.departure_start, searchRanges.departure_end),
+      arrival_epoch: midpointIso(searchRanges.arrival_start, searchRanges.arrival_end),
+    });
+  }
+
+  function buildRequest(epochPairOverride = null) {
+    const epochPair = normalizeEpochPair(epochPairOverride || selectedEpochPair || defaultSelectedEpochPair(buildSearchRanges()));
     return {
       departure_body: String(workflowTransferDepartureBodyEl?.value || "").trim().toLowerCase(),
       arrival_body: String(workflowTransferArrivalBodyEl?.value || "").trim().toLowerCase(),
-      departure_epoch: String(workflowTransferDepartureEpochEl?.value || "").trim(),
-      arrival_epoch: String(workflowTransferArrivalEpochEl?.value || "").trim(),
+      departure_epoch: epochPair.departure_epoch,
+      arrival_epoch: epochPair.arrival_epoch,
       central_body: "sun",
       path: String(workflowTransferPathEl?.value || "short").trim().toLowerCase(),
       branch: String(workflowTransferBranchEl?.value || "right").trim().toLowerCase(),
@@ -230,40 +481,85 @@ export function createTransferActions(config) {
       const payload = artifactLibraryController.getPayloadById(item.id);
       if (payload) {
         latestTransferArtifactId = item.id;
+        if (payload?.porkchop) latestPorkchopData = payload.porkchop;
+        if (payload?.search_ranges) {
+          latestSearchRanges = payload.search_ranges;
+          setSearchRanges(payload.search_ranges);
+        }
+        if (payload?.departure_epoch && payload?.arrival_epoch) {
+          setSelectedEpochPair(payload);
+        }
         return payload;
       }
     }
     return null;
   }
 
-  async function computeLambertTransferArtifact({ requestOverride = null, artifactId = null } = {}) {
+  async function computeLambertTransferArtifact({
+    requestOverride = null,
+    artifactId = null,
+    porkchopDataOverride = undefined,
+    searchRangesOverride = null,
+  } = {}) {
     transferComputing = true;
     setButtonsDisabled(true);
     try {
+      const searchRanges = searchRangesOverride || buildSearchRanges();
+      latestSearchRanges = searchRanges;
+      setSearchRanges(searchRanges);
+      const normalizedOverride = requestOverride && typeof requestOverride === "object"
+        ? normalizeEpochPair(requestOverride)
+        : null;
+      const sanitizedRequestOverride = requestOverride && typeof requestOverride === "object"
+        ? {
+            ...requestOverride,
+            ...(normalizedOverride?.departure_epoch ? { departure_epoch: normalizedOverride.departure_epoch } : {}),
+            ...(normalizedOverride?.arrival_epoch ? { arrival_epoch: normalizedOverride.arrival_epoch } : {}),
+          }
+        : null;
       const requestPayload = {
-        ...buildRequest(),
-        ...(requestOverride && typeof requestOverride === "object" ? requestOverride : {}),
+        ...buildRequest(normalizedOverride),
+        ...(sanitizedRequestOverride || {}),
       };
       if (!requestPayload.departure_body || !requestPayload.arrival_body) {
         throw new Error("Select both departure and arrival bodies.");
       }
       if (!requestPayload.departure_epoch || !requestPayload.arrival_epoch) {
-        throw new Error("Enter both departure and arrival epochs.");
+        throw new Error("Choose a valid departure and arrival epoch pair.");
       }
-      setMiniStatus(workflowTransferStatusEl, "Solving Lambert transfer and generating porkchop...");
-      appendWorkflowLog(`Lambert: ${requestPayload.departure_body} -> ${requestPayload.arrival_body}`);
+      setSelectedEpochPair(requestPayload);
+      const reusingPorkchop = porkchopDataOverride !== undefined;
+      setMiniStatus(
+        workflowTransferStatusEl,
+        reusingPorkchop
+          ? "Resolving Lambert transfer for selected porkchop point..."
+          : "Searching ranges and solving Lambert transfer...",
+      );
+      appendWorkflowLog(
+        `Lambert: ${requestPayload.departure_body} -> ${requestPayload.arrival_body} @ ${requestPayload.departure_epoch} -> ${requestPayload.arrival_epoch}`,
+      );
       const [transferResult, porkchopResult] = await Promise.allSettled([
         fetchLambertTransfer(requestPayload),
-        typeof fetchLambertPorkchop === "function"
-          ? fetchLambertPorkchop(buildPorkchopRequest(requestPayload))
-          : Promise.resolve(null),
+        porkchopDataOverride !== undefined
+          ? Promise.resolve(porkchopDataOverride)
+          : typeof fetchLambertPorkchop === "function"
+            ? fetchLambertPorkchop(buildPorkchopRequest(requestPayload, searchRanges))
+            : Promise.resolve(null),
       ]);
       if (transferResult.status !== "fulfilled") {
         throw transferResult.reason;
       }
-      const data = transferResult.value;
+      const data = {
+        ...transferResult.value,
+        search_ranges: searchRanges,
+      };
+      const porkchopData = porkchopResult.status === "fulfilled" ? porkchopResult.value : null;
+      if (porkchopData) {
+        data.porkchop = porkchopData;
+        latestPorkchopData = porkchopData;
+      }
       latestTransferArtifactId = artifactLibraryController.registerArtifact({
-        id: artifactId,
+        id: artifactId || latestTransferArtifactId,
         type: "transfer_arc",
         label: `${requestPayload.departure_body} -> ${requestPayload.arrival_body}`,
         params: requestPayload,
@@ -272,10 +568,14 @@ export function createTransferActions(config) {
         visible: true,
       });
       renderSummary(data);
-      if (porkchopResult.status === "fulfilled" && porkchopResult.value && plotController) {
-        plotController.renderWorkflowPanel(buildPorkchopPlotPayload(porkchopResult.value, data));
-        plotController.activateWorkflowTab();
-        setMiniStatus(workflowTransferStatusEl, "Lambert transfer solved. Porkchop plot updated.");
+      if (porkchopData && plotController) {
+        renderCurrentWorkflowPlot(data, porkchopData, searchRanges);
+        setMiniStatus(
+          workflowTransferStatusEl,
+          reusingPorkchop
+            ? "Lambert transfer updated from clicked porkchop point."
+            : "Lambert transfer solved. Porkchop plot updated.",
+        );
       } else {
         const porkchopError = porkchopResult.status === "rejected"
           ? (porkchopResult.reason instanceof Error ? porkchopResult.reason.message : String(porkchopResult.reason))
@@ -290,6 +590,28 @@ export function createTransferActions(config) {
       transferComputing = false;
       setButtonsDisabled(false);
     }
+  }
+
+  async function onWorkflowPointClick(point) {
+    if (transferComputing) return false;
+    if (!latestPorkchopData) return false;
+    const traceType = String(point?.traceType || "");
+    const traceName = String(point?.traceName || "");
+    if (traceType !== "heatmap" && traceType !== "contour") return false;
+    if (traceName !== "Departure C3" && traceName !== "TOF contours") return false;
+    const departureEpoch = toIsoUtc(point?.customdata?.[2] ?? point?.x);
+    const arrivalEpoch = toIsoUtc(point?.customdata?.[3] ?? point?.y);
+    if (!departureEpoch || !arrivalEpoch) return false;
+    await computeLambertTransferArtifact({
+      requestOverride: {
+        departure_epoch: departureEpoch,
+        arrival_epoch: arrivalEpoch,
+      },
+      artifactId: latestTransferArtifactId,
+      porkchopDataOverride: latestPorkchopData,
+      searchRangesOverride: latestSearchRanges,
+    });
+    return true;
   }
 
   async function seedLambertTransferToSimulation({ runAfterSeed = false } = {}) {
@@ -316,8 +638,8 @@ export function createTransferActions(config) {
       dynTypeEl.value = "builtin";
       dynTypeEl.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    if (modelSelectEl && modelSelectEl.value !== "nbody") {
-      modelSelectEl.value = "nbody";
+    if (modelSelectEl && modelSelectEl.value !== "two_body") {
+      modelSelectEl.value = "two_body";
       modelSelectEl.dispatchEvent(new Event("change", { bubbles: true }));
     }
     if (stateTypeEl && stateTypeEl.value !== "cartesian") {
@@ -341,18 +663,37 @@ export function createTransferActions(config) {
     simulationController.ensureBodyChipSelected(String(payload.departure_body || ""));
     simulationController.ensureBodyChipSelected(String(payload.arrival_body || ""));
 
-    setMiniStatus(workflowTransferStatusEl, runAfterSeed ? "Lambert state seeded. Running n-body propagation..." : "Lambert state seeded into simulation.");
+    setMiniStatus(
+      workflowTransferStatusEl,
+      runAfterSeed
+        ? "Lambert state seeded. Running Sun-centered two-body propagation..."
+        : "Lambert state seeded into a Sun-centered two-body simulation.",
+    );
     if (runAfterSeed) {
       await simulationController.runSim();
     }
     return payload;
   }
 
+  syncSelectedEpochDisplays();
+  workflowTransferPlotViewEl?.addEventListener("change", () => {
+    currentPlotView = normalizeTransferPlotView(workflowTransferPlotViewEl.value);
+    const payload = getLatestTransferPayload();
+    if (payload) {
+      renderCurrentWorkflowPlot(payload, payload?.porkchop, payload?.search_ranges);
+    }
+  });
+
   return {
     buildLambertTransferRequest: buildRequest,
+    buildLambertSearchRanges: buildSearchRanges,
     computeLambertTransferArtifact,
-    seedLambertTransferToSimulation,
     getLatestTransferPayload,
+    isoToDateInput,
+    onWorkflowPointClick,
     renderTransferSummary: renderSummary,
+    seedLambertTransferToSimulation,
+    setSearchRanges,
+    setSelectedEpochPair,
   };
 }

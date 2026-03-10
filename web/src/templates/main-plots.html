@@ -27,6 +27,18 @@
         <option value="az">az</option>
       </select>
     </div>
+    <div
+      class="phase-axis-controls"
+      id="workflowAxisControls"
+      data-role="workflowAxisControls"
+      style="display:none;"
+    >
+      <label for="workflowTransferPlotView">View</label>
+      <select id="workflowTransferPlotView" data-role="workflowTransferPlotView" aria-label="Workflow transfer plot view">
+        <option value="c3_heatmap" selected>C3 heatmap</option>
+        <option value="tof_contour">TOF contours</option>
+      </select>
+    </div>
     <button class="toggle-btn" id="panelToggle" data-role="panelToggle" type="button">&#9660;</button>
   </div>
   <div class="plot-area">

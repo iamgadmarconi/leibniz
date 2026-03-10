@@ -1,5 +1,5 @@
 import { createFrameControlsController } from "../ui/frame-controls.js";
-import { createPlotController } from "../ui/plots.js";
+import { createPlotController, preloadPlotAssets } from "../ui/plots.js";
 import { createSimulationFormController } from "../features/simulation-form/index.js";
 import { createWorkflowController } from "./workflows/controller.js";
 import { createArtifactLibraryController } from "./artifact-library-controller.js";
@@ -43,6 +43,8 @@ import {
   setSceneBodyCatalog,
   setReferenceFrame,
 } from "../runtime/main.js";
+import { preloadSceneBackground } from "../runtime/scene/scene.js";
+import { preloadBodyAssets } from "../runtime/scene/bodies.js";
 import {
   fetchBodies,
   fetchLambertPorkchop,
@@ -82,6 +84,26 @@ import { createModelFrameSync } from "./model-frame-sync.js";
 
 const ARTIFACT_LIBRARY_STORAGE_KEY = "leibniz:workflow-artifacts:v1";
 
+function createStartupProgressReporter(loading) {
+  let status = "Preparing mission control";
+  let detail = "Warming textures, models, and cached startup data.";
+
+  function sync(nextStatus = status, nextDetail = detail) {
+    status = nextStatus;
+    detail = nextDetail;
+    if (loading?.setState) loading.setState({ status, detail });
+  }
+
+  return {
+    update(_stage, _value, nextStatus = status, nextDetail = detail) {
+      sync(nextStatus, nextDetail);
+    },
+    complete(_stage, nextStatus = status, nextDetail = detail) {
+      sync(nextStatus, nextDetail);
+    },
+  };
+}
+
 function buildVisibleBuiltinModels(models) {
   const hiddenModelIds = new Set(["n_body", "hamiltonian", "polynomial_hamiltonian"]);
   const visibleModels = (Array.isArray(models) ? models : [])
@@ -90,12 +112,32 @@ function buildVisibleBuiltinModels(models) {
   return [...visibleModels, nbodyModel];
 }
 
-export async function initApp() {
+export async function initApp(options = {}) {
+  const { loading = null } = options;
   const workflowSessionId = (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function")
     ? globalThis.crypto.randomUUID()
     : `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const startup = createStartupProgressReporter(loading);
+
+  startup.update("scene", 0.05, "Starting 3D renderer", "Preparing the scene canvas and renderer.");
+  const backgroundPreloadPromise = preloadSceneBackground().then(() => {
+    startup.complete("background");
+  });
+  const plotAssetPreloadPromise = preloadPlotAssets({
+    onProgress: ({ completed, total, label }) => {
+      startup.update(
+        "plots",
+        total > 0 ? completed / total : 1,
+        "Caching plot textures",
+        `Loading ${label}.`,
+      );
+    },
+  }).then(() => {
+    startup.complete("plots");
+  });
 
   await initScene(document);
+  startup.complete("scene", "Renderer ready", "Scene online. Loading startup data.");
   setEpochInputToNow();
 
   // ── DOM elements & mutable state ──────────────────────────────────
@@ -374,8 +416,11 @@ export async function initApp() {
   const transferActions = createTransferActions({
     workflowTransferDepartureBodyEl: els.workflowTransferDepartureBodyEl,
     workflowTransferArrivalBodyEl: els.workflowTransferArrivalBodyEl,
-    workflowTransferDepartureEpochEl: els.workflowTransferDepartureEpochEl,
-    workflowTransferArrivalEpochEl: els.workflowTransferArrivalEpochEl,
+    workflowTransferDepartureRangeEl: els.workflowTransferDepartureRangeEl,
+    workflowTransferArrivalRangeEl: els.workflowTransferArrivalRangeEl,
+    workflowTransferSelectedDepartureEpochEl: els.workflowTransferSelectedDepartureEpochEl,
+    workflowTransferSelectedArrivalEpochEl: els.workflowTransferSelectedArrivalEpochEl,
+    workflowTransferPlotViewEl: els.workflowTransferPlotViewEl,
     workflowTransferPathEl: els.workflowTransferPathEl,
     workflowTransferBranchEl: els.workflowTransferBranchEl,
     workflowTransferRevolutionsEl: els.workflowTransferRevolutionsEl,
@@ -789,13 +834,25 @@ export async function initApp() {
   setupSidebarTabs();
   setupWorkflowSubmenus();
   plotController.bindWorkflowPointClick((point) => {
-    void icWorkflow.onWorkflowMapPointClick(point);
+    void (async () => {
+      const handled = await transferActions.onWorkflowPointClick(point);
+      if (!handled) {
+        await icWorkflow.onWorkflowMapPointClick(point);
+      }
+    })();
   });
   setupGlobalHotkeys();
 
   // ── Load remote data ──────────────────────────────────────────────
-  try {
-    const models = await fetchModels();
+  startup.update("models", 0.1, "Loading startup data", "Fetching model catalog.");
+  startup.update("bodies", 0.1, "Loading startup data", "Fetching body catalog.");
+  const [modelsResult, bodiesResult] = await Promise.allSettled([
+    fetchModels(),
+    fetchBodies(),
+  ]);
+
+  if (modelsResult.status === "fulfilled") {
+    const models = modelsResult.value;
     const allModels = buildVisibleBuiltinModels(models);
     setModels(allModels);
     simulationController.setModels(allModels);
@@ -805,12 +862,14 @@ export async function initApp() {
     syncWorkflowWithModel();
     syncWorkflowDrawerSections();
     updateArtifactStates();
-  } catch (error) {
-    console.error("Failed to load models:", error);
+    startup.complete("models", "Loading startup data", "Model catalog ready.");
+  } else {
+    startup.complete("models", "Loading startup data", "Model catalog unavailable; continuing with existing defaults.");
+    console.error("Failed to load models:", modelsResult.reason);
   }
 
-  try {
-    const bodies = await fetchBodies();
+  if (bodiesResult.status === "fulfilled") {
+    const bodies = bodiesResult.value;
     setSceneBodyCatalog(bodies);
     setBodyCatalog(bodies);
     simulationController.setBodyCatalog(bodies);
@@ -835,21 +894,49 @@ export async function initApp() {
     if (els.workflowTransferDepartureBodyEl) els.workflowTransferDepartureBodyEl.value = "earth";
     if (els.workflowTransferArrivalBodyEl) els.workflowTransferArrivalBodyEl.value = "mars";
     const epochValue = String(document.getElementById("epochInput")?.value || "");
-    if (els.workflowTransferDepartureEpochEl && !els.workflowTransferDepartureEpochEl.value) {
-      els.workflowTransferDepartureEpochEl.value = epochValue;
-    }
-    if (els.workflowTransferArrivalEpochEl && !els.workflowTransferArrivalEpochEl.value) {
-      const baseDate = epochValue ? new Date(`${epochValue}Z`) : new Date();
-      const arrivalDate = new Date(baseDate.getTime() + 240 * 86400 * 1000);
-      els.workflowTransferArrivalEpochEl.value = arrivalDate.toISOString().slice(0, 19);
-    }
-    loadInitialView();
-  } catch (error) {
+    const baseDate = epochValue ? new Date(`${epochValue}Z`) : new Date();
+    const offsetDate = (days) => {
+      const next = new Date(baseDate.getTime() + days * 86400 * 1000);
+      return next.toISOString().slice(0, 10);
+    };
+    transferActions.setSearchRanges({
+      departure_start: offsetDate(0),
+      departure_end: offsetDate(120),
+      arrival_start: offsetDate(120),
+      arrival_end: offsetDate(360),
+    });
+    startup.complete("bodies", "Caching 3D textures", "Body catalog ready. Warming mesh and texture caches.");
+    await Promise.all([
+      backgroundPreloadPromise,
+      plotAssetPreloadPromise,
+      preloadBodyAssets({
+        bodyIds: bodies.map((body) => body?.id || body?.name),
+        onProgress: ({ completed, total, label }) => {
+          startup.update(
+            "bodyAssets",
+            total > 0 ? completed / total : 1,
+            "Caching 3D textures",
+            `Loading ${label}.`,
+          );
+        },
+      }).then(() => {
+        startup.complete("bodyAssets", "Building initial scene", "Textures and meshes cached.");
+      }),
+    ]);
+    startup.update("initialView", 0.2, "Building initial scene", "Fetching ephemeris and placing bodies.");
+    await loadInitialView();
+    startup.complete("initialView", "Startup complete", "Mission control is ready.");
+  } else {
+    const error = bodiesResult.reason;
     console.warn("Could not load body catalog from backend:", error);
     simulationController.buildBodyGridFallback();
     frameController.populateFrameBodySelect();
     if (!simulationController.isCr3bpMode()) {
       simulationController.populateCentralBodyFallback();
     }
+    startup.complete("bodies", "Startup fallback", "Body catalog unavailable; using fallback controls.");
+    startup.complete("bodyAssets", "Startup fallback", "Skipping startup cache warmup.");
+    await Promise.allSettled([backgroundPreloadPromise, plotAssetPreloadPromise]);
+    startup.complete("initialView", "Startup complete", "Fallback startup is ready.");
   }
 }

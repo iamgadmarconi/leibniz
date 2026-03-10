@@ -1,47 +1,47 @@
 import * as THREE from "three";
 import { orbitColors } from "./colors.js";
 
-export function createOrbitLines(scene, bodyEphemeris, sceneScale, existingLines, toScene) {
-  if (existingLines) {
-    for (const key of Object.keys(existingLines)) {
-      scene.remove(existingLines[key]);
-      existingLines[key].geometry.dispose();
-      existingLines[key].material.dispose();
-    }
+export function clearOrbitLines(scene, existingLines) {
+  if (!existingLines) return;
+  for (const key of Object.keys(existingLines)) {
+    scene.remove(existingLines[key]);
+    existingLines[key].geometry.dispose();
+    existingLines[key].material.dispose();
   }
+}
+
+export function createOrbitLine(scene, bodyId, positions, sceneScale, toScene) {
+  if (!positions || positions.length === 0) return null;
+  const scaled = positions.map((p) => toScene(p[0], p[1], p[2], sceneScale));
+  const n = scaled.length;
+  const vertices = new Float32Array((n + 1) * 3);
+  for (let i = 0; i < n; i++) {
+    vertices[i * 3] = scaled[i][0];
+    vertices[i * 3 + 1] = scaled[i][1];
+    vertices[i * 3 + 2] = scaled[i][2];
+  }
+  const geometry = new THREE.BufferGeometry();
+  const attr = new THREE.BufferAttribute(vertices, 3);
+  attr.setUsage(THREE.DynamicDrawUsage);
+  geometry.setAttribute("position", attr);
+  geometry.setDrawRange(0, 0);
+  const color = orbitColors[bodyId] || 0x666688;
+  const material = new THREE.LineBasicMaterial({ color, opacity: 0.6, transparent: true });
+  const line = new THREE.Line(geometry, material);
+  line.userData.vertexCount = n;
+  line.userData.srcPositions = scaled;
+  line.userData.lastOverwriteIdx = -1;
+  scene.add(line);
+  return line;
+}
+
+export function createOrbitLines(scene, bodyEphemeris, sceneScale, existingLines, toScene) {
+  clearOrbitLines(scene, existingLines);
 
   const newLines = {};
   for (const [bodyId, positions] of Object.entries(bodyEphemeris)) {
-    if (!positions || positions.length === 0) continue;
-
-    const scaled = positions.map((p) => toScene(p[0], p[1], p[2], sceneScale));
-    const n = scaled.length;
-    const vertices = new Float32Array((n + 1) * 3);
-    for (let i = 0; i < n; i++) {
-      vertices[i * 3] = scaled[i][0];
-      vertices[i * 3 + 1] = scaled[i][1];
-      vertices[i * 3 + 2] = scaled[i][2];
-    }
-
-    const geometry = new THREE.BufferGeometry();
-    const attr = new THREE.BufferAttribute(vertices, 3);
-    attr.setUsage(THREE.DynamicDrawUsage);
-    geometry.setAttribute("position", attr);
-    geometry.setDrawRange(0, 0);
-
-    const color = orbitColors[bodyId] || 0x666688;
-    const material = new THREE.LineBasicMaterial({
-      color,
-      opacity: 0.6,
-      transparent: true,
-    });
-
-    const line = new THREE.Line(geometry, material);
-    line.userData.vertexCount = n;
-    line.userData.srcPositions = scaled;
-    line.userData.lastOverwriteIdx = -1;
-    scene.add(line);
-    newLines[bodyId] = line;
+    const line = createOrbitLine(scene, bodyId, positions, sceneScale, toScene);
+    if (line) newLines[bodyId] = line;
   }
 
   return newLines;
