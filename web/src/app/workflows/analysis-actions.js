@@ -158,10 +158,10 @@ export function createAnalysisActions(config) {
     try {
       setMiniStatus(workflowArtifactHeteroclinicStatusEl, "Computing heteroclinic connections...");
       appendWorkflowLog("Heteroclinic: compute requested");
-      const requestPayload = {
-        ...buildHeteroclinicRequest(),
-        ...(requestOverride && typeof requestOverride === "object" ? requestOverride : {}),
-      };
+      const hasOverride = requestOverride && typeof requestOverride === "object" && Object.keys(requestOverride).length > 0;
+      const requestPayload = hasOverride
+        ? { ...requestOverride }
+        : buildHeteroclinicRequest();
       const data = await fetchCr3bpHeteroclinicConnections(requestPayload);
       setHeteroclinicData(data);
       appendWorkflowLogs(data?.logs);

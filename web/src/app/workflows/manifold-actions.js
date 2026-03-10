@@ -63,7 +63,9 @@ export function createManifoldActions(config) {
       const stable = String((requestOverride?.stable ?? workflowManifoldStableEl?.value) || "true") !== "false";
       const direction = String((requestOverride?.direction ?? workflowManifoldDirectionEl?.value) || "positive");
       const numTrajectories = parseInteger(requestOverride?.num_trajectories ?? workflowManifoldNumTrajectoriesEl?.value, 50);
-      const step = numTrajectories > 0 ? 1 / numTrajectories : 0.02;
+      const step = Number.isFinite(Number(requestOverride?.step))
+        ? Number(requestOverride.step)
+        : (numTrajectories > 0 ? 1 / numTrajectories : 0.02);
       const eigenvectorIndex = parseInteger(requestOverride?.eigenvector_index ?? workflowManifoldEigenvectorIndexEl?.value, 1);
       const displacement = parsePositiveNumber(requestOverride?.displacement ?? workflowManifoldDisplacementEl?.value, 1e-6);
 
