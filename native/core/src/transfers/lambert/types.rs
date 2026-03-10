@@ -68,6 +68,7 @@ pub struct LambertSpec {
     pub tof_seconds: f64,
     pub revolutions: usize,
     pub mu: f64,
+    pub prograde: bool,
     pub path: TransferPath,
     pub branch: MultiRevBranch,
 }

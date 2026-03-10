@@ -51,7 +51,7 @@ fn read_state_samples(label: &str, values: PyReadonlyArray2<'_, f64>) -> PyResul
 }
 
 #[pyfunction]
-#[pyo3(signature = (r1, r2, tof_seconds, mu, revolutions = 0, path = "short", branch = "right"))]
+#[pyo3(signature = (r1, r2, tof_seconds, mu, revolutions = 0, prograde = true, path = "short", branch = "right"))]
 fn solve_lambert<'py>(
     py: Python<'py>,
     r1: PyReadonlyArray1<'py, f64>,
@@ -59,6 +59,7 @@ fn solve_lambert<'py>(
     tof_seconds: f64,
     mu: f64,
     revolutions: usize,
+    prograde: bool,
     path: &str,
     branch: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -72,6 +73,7 @@ fn solve_lambert<'py>(
         tof_seconds,
         revolutions,
         mu,
+        prograde,
         path,
         branch,
     })
@@ -83,6 +85,7 @@ fn solve_lambert<'py>(
     out.set_item("v2", solution.v2.to_vec())?;
     out.set_item("extremal_distances", solution.extremal_distances.to_vec())?;
     out.set_item("solver", solution.solver.as_str())?;
+    out.set_item("prograde", prograde)?;
     out.set_item("path", path.as_str())?;
     out.set_item("branch", branch.as_str())?;
     out.set_item("revolutions", revolutions)?;
@@ -97,6 +100,7 @@ fn solve_lambert<'py>(
     arrival_ets,
     mu,
     revolutions = 0,
+    prograde = true,
     path = "short",
     branch = "right"
 ))]
@@ -108,6 +112,7 @@ fn solve_lambert_porkchop<'py>(
     arrival_ets: PyReadonlyArray1<'py, f64>,
     mu: f64,
     revolutions: usize,
+    prograde: bool,
     path: &str,
     branch: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -122,6 +127,7 @@ fn solve_lambert_porkchop<'py>(
         arrival_ets: arrival_ets.as_array().iter().copied().collect(),
         mu,
         revolutions,
+        prograde,
         path,
         branch,
     };

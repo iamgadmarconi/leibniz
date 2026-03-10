@@ -152,6 +152,7 @@ function buildPorkchopRequest(requestPayload, searchRanges) {
     departure_epoch: midpointIso(searchRanges.departure_start, searchRanges.departure_end),
     arrival_epoch: midpointIso(searchRanges.arrival_start, searchRanges.arrival_end),
     central_body: requestPayload.central_body,
+    prograde: requestPayload.prograde !== false,
     path: requestPayload.path,
     branch: requestPayload.branch,
     revolutions: requestPayload.revolutions,
@@ -176,6 +177,7 @@ function buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges) {
       Search arrival range: ${escapeHtml(formatRangeLabel(searchRanges?.arrival_start, searchRanges?.arrival_end) || "n/a")}<br />
       Selected departure: ${escapeHtml(lambertData?.departure_epoch || "n/a")}<br />
       Selected arrival: ${escapeHtml(lambertData?.arrival_epoch || "n/a")}<br />
+      Direction: ${lambertData?.prograde === false ? "retrograde" : "prograde"}<br />
       Selected C3: ${formatMetric(lambertData?.c3_departure, 3, " km²/s²")}<br />
       Selected v<sub>&infin;</sub>,arr: ${formatMetric(lambertData?.v_inf_arrival_mag, 3, " km/s")}<br />
       Feasible grid points: ${Number(porkchopData?.feasible_count || 0)} / ${(Number(porkchopData?.grid_size || 0) || 0) ** 2}<br />
@@ -467,6 +469,7 @@ export function createTransferActions(config) {
     workflowTransferSelectedDepartureEpochEl,
     workflowTransferSelectedArrivalEpochEl,
     workflowTransferPlotViewEl,
+    workflowTransferProgradeEl,
     workflowTransferPathEl,
     workflowTransferBranchEl,
     workflowTransferRevolutionsEl,
@@ -625,6 +628,7 @@ export function createTransferActions(config) {
       departure_epoch: epochPair.departure_epoch,
       arrival_epoch: epochPair.arrival_epoch,
       central_body: "sun",
+      prograde: String(workflowTransferProgradeEl?.value || "true").trim().toLowerCase() !== "false",
       path: String(workflowTransferPathEl?.value || "short").trim().toLowerCase(),
       branch: String(workflowTransferBranchEl?.value || "right").trim().toLowerCase(),
       revolutions: Math.max(0, Number.parseInt(String(workflowTransferRevolutionsEl?.value || "0"), 10) || 0),

@@ -421,6 +421,7 @@ export async function initApp(options = {}) {
     workflowTransferSelectedDepartureEpochEl: els.workflowTransferSelectedDepartureEpochEl,
     workflowTransferSelectedArrivalEpochEl: els.workflowTransferSelectedArrivalEpochEl,
     workflowTransferPlotViewEl: els.workflowTransferPlotViewEl,
+    workflowTransferProgradeEl: els.workflowTransferProgradeEl,
     workflowTransferPathEl: els.workflowTransferPathEl,
     workflowTransferBranchEl: els.workflowTransferBranchEl,
     workflowTransferRevolutionsEl: els.workflowTransferRevolutionsEl,

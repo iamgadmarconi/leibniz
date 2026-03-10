@@ -70,6 +70,7 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
 
     path = str(_field(req, "path", "short") or "short").strip().lower()
     branch = str(_field(req, "branch", "right") or "right").strip().lower()
+    prograde = bool(_field(req, "prograde", True))
     revolutions = int(_field(req, "revolutions", 0) or 0)
     if revolutions < 0:
         raise ValueError("revolutions must be non-negative")
@@ -88,6 +89,7 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
         float(tof_seconds),
         mu,
         revolutions=revolutions,
+        prograde=prograde,
         path=path,
         branch=branch,
     )
@@ -130,6 +132,7 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
         "arrival_epoch": arrival_epoch,
         "tof_seconds": float(tof_seconds),
         "revolutions": revolutions,
+        "prograde": prograde,
         "path": path,
         "branch": branch,
         "solver": str(lambert.get("solver", "unknown")),
@@ -178,6 +181,7 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
 
     path = str(_field(req, "path", "short") or "short").strip().lower()
     branch = str(_field(req, "branch", "right") or "right").strip().lower()
+    prograde = bool(_field(req, "prograde", True))
     revolutions = int(_field(req, "revolutions", 0) or 0)
     if revolutions < 0:
         raise ValueError("revolutions must be non-negative")
@@ -221,6 +225,7 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
         np.asarray(arr_ets, dtype=np.float64),
         float(BODY_CATALOG[central_body].mu),
         revolutions,
+        prograde,
         path,
         branch,
     )
@@ -244,6 +249,7 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
         "central_body": central_body,
         "departure_epoch": departure_epoch,
         "arrival_epoch": arrival_epoch,
+        "prograde": prograde,
         "path": path,
         "branch": branch,
         "revolutions": revolutions,

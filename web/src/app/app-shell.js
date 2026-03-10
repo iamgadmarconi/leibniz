@@ -437,6 +437,13 @@ export async function renderAppShell(root = document) {
                       <input id="workflowTransferSelectedArrivalEpoch" type="text" readonly placeholder="Click a porkchop point" />
                     </div>
                     <div>
+                      <label>Direction</label>
+                      <select id="workflowTransferPrograde">
+                        <option value="true" selected>Prograde</option>
+                        <option value="false">Retrograde</option>
+                      </select>
+                    </div>
+                    <div>
                       <label>Path</label>
                       <select id="workflowTransferPath">
                         <option value="short" selected>Short way</option>

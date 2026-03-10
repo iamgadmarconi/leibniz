@@ -36,6 +36,7 @@ export function resolveWorkflowElements() {
     workflowTransferSelectedDepartureEpochEl: document.getElementById("workflowTransferSelectedDepartureEpoch"),
     workflowTransferSelectedArrivalEpochEl: document.getElementById("workflowTransferSelectedArrivalEpoch"),
     workflowTransferPlotViewEl: document.getElementById("workflowTransferPlotView"),
+    workflowTransferProgradeEl: document.getElementById("workflowTransferPrograde"),
     workflowTransferPathEl: document.getElementById("workflowTransferPath"),
     workflowTransferBranchEl: document.getElementById("workflowTransferBranch"),
     workflowTransferRevolutionsEl: document.getElementById("workflowTransferRevolutions"),

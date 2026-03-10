@@ -143,6 +143,7 @@ class LambertTransferRequest(BaseModel):
     departure_epoch: str
     arrival_epoch: str
     central_body: str = "sun"
+    prograde: bool = True
     path: Literal["short", "long"] = "short"
     branch: Literal["right", "left"] = "right"
     revolutions: int = 0
@@ -157,6 +158,7 @@ class LambertTransferResponse(BaseModel):
     arrival_epoch: str
     tof_seconds: float
     revolutions: int
+    prograde: bool = True
     path: str
     branch: str
     solver: str
@@ -183,6 +185,7 @@ class LambertPorkchopRequest(BaseModel):
     departure_epoch: str
     arrival_epoch: str
     central_body: str = "sun"
+    prograde: bool = True
     path: Literal["short", "long"] = "short"
     branch: Literal["right", "left"] = "right"
     revolutions: int = 0
@@ -197,6 +200,7 @@ class LambertPorkchopResponse(BaseModel):
     central_body: str
     departure_epoch: str
     arrival_epoch: str
+    prograde: bool = True
     path: str
     branch: str
     revolutions: int
