@@ -291,6 +291,7 @@ export function createSimulationFormController(config) {
     setBodyCatalog,
     getBodyCatalog,
     getLastResult,
+    getEpochInputElement: () => elements.required.epochInput,
   };
 }
 

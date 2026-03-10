@@ -436,6 +436,7 @@ export async function initApp(options = {}) {
     fetchLambertPorkchop,
     fetchLambertTransfer,
     getSimulationController: () => simulationController,
+    getEpochInputElement: () => simulationController?.getEpochInputElement?.(),
     plotController,
   });
 

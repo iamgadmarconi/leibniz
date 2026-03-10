@@ -482,6 +482,7 @@ export function createTransferActions(config) {
     fetchLambertPorkchop,
     fetchLambertTransfer,
     getSimulationController,
+    getEpochInputElement,
     plotController,
   } = config || {};
 
@@ -790,11 +791,22 @@ export function createTransferActions(config) {
     const dynTypeEl = document.getElementById("dynType");
     const modelSelectEl = document.getElementById("modelSelect");
     const stateTypeEl = document.getElementById("stateType");
-    const epochInputEl = document.getElementById("epochInput");
+    const epochInputEl = getEpochInputElement?.() ?? document.getElementById("epochInput");
     const y0El = document.getElementById("y0Input");
     const t0El = document.getElementById("t0");
     const tfEl = document.getElementById("tf");
     const nptsEl = document.getElementById("npts");
+
+    const departureEpoch =
+      payload.departure_epoch ??
+      (latestTransferArtifactId && artifactLibraryController.getArtifactById(latestTransferArtifactId)?.params?.departure_epoch) ??
+      "";
+
+    if (epochInputEl) {
+      epochInputEl.value = String(departureEpoch);
+      epochInputEl.dispatchEvent(new Event("input", { bubbles: true }));
+      epochInputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
 
     if (dynTypeEl && dynTypeEl.value !== "builtin") {
       dynTypeEl.value = "builtin";
@@ -808,7 +820,6 @@ export function createTransferActions(config) {
       stateTypeEl.value = "cartesian";
       stateTypeEl.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    if (epochInputEl) epochInputEl.value = String(payload.departure_epoch || "");
     if (t0El) t0El.value = "0";
     if (tfEl && Number.isFinite(Number(payload.tof_seconds))) tfEl.value = String(payload.tof_seconds);
     if (nptsEl && Array.isArray(payload.times) && payload.times.length > 1) nptsEl.value = String(payload.times.length);
