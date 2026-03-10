@@ -144,6 +144,36 @@
   font-size: 11px;
 }
 
+.workflow-meta-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.workflow-meta-table td {
+  padding: 4px 8px 4px 0;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+
+.workflow-meta-table tr:last-child td {
+  border-bottom: none;
+}
+
+.workflow-meta-label {
+  color: var(--muted);
+  white-space: nowrap;
+  width: 1%;
+  min-width: 7em;
+}
+
+.workflow-meta-value {
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+  word-break: break-word;
+}
+
 .workflow-coeff-table {
   width: 100%;
   border-collapse: collapse;
