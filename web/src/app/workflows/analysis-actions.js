@@ -162,13 +162,7 @@ export function createAnalysisActions(config) {
         ...buildHeteroclinicRequest(),
         ...(requestOverride && typeof requestOverride === "object" ? requestOverride : {}),
       };
-      // #region agent log
-      fetch('http://127.0.0.1:7915/ingest/b5286ee8-dc6d-40c5-b0e8-3ace82e0ebaa',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'3047a5'},body:JSON.stringify({sessionId:'3047a5',runId:'initial',hypothesisId:'H1',location:'web/src/app/workflows/analysis-actions.js:165',message:'heteroclinic request payload',data:{system:requestPayload.system,sourceFamily:requestPayload.source_seed?.family,targetFamily:requestPayload.target_seed?.family,sourceLp:requestPayload.source_seed?.libration_point,targetLp:requestPayload.target_seed?.libration_point,sourceJacobi:requestPayload.source_seed?.target_jacobi ?? null,targetJacobi:requestPayload.target_seed?.target_jacobi ?? null,sourceStable:requestPayload.source_manifold?.stable ?? null,targetStable:requestPayload.target_manifold?.stable ?? null,sourceDirection:requestPayload.source_manifold?.direction ?? null,targetDirection:requestPayload.target_manifold?.direction ?? null,sectionAxis:requestPayload.section?.section_axis,sectionOffset:requestPayload.section?.section_offset ?? null,planeCoords:requestPayload.section?.plane_coords ?? null,direction:requestPayload.section?.direction ?? null,deltaVTol:requestPayload.search?.delta_v_tol ?? null,ballisticTol:requestPayload.search?.ballistic_tol ?? null,eps2d:requestPayload.search?.eps2d ?? null},timestamp:Date.now()})}).catch(()=>{});
-      // #endregion
       const data = await fetchCr3bpHeteroclinicConnections(requestPayload);
-      // #region agent log
-      fetch('http://127.0.0.1:7915/ingest/b5286ee8-dc6d-40c5-b0e8-3ace82e0ebaa',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'3047a5'},body:JSON.stringify({sessionId:'3047a5',runId:'initial',hypothesisId:'H4',location:'web/src/app/workflows/analysis-actions.js:169',message:'heteroclinic response summary',data:{connectionCount:Number(data?.connection_count||0),ballisticCount:Number(data?.ballistic_count||0),impulsiveCount:Number(data?.impulsive_count||0),bestDeltaV:Number.isFinite(Number(data?.best_delta_v))?Number(data.best_delta_v):null},timestamp:Date.now()})}).catch(()=>{});
-      // #endregion
       setHeteroclinicData(data);
       appendWorkflowLogs(data?.logs);
       showHeteroclinicMapPanel(data);
