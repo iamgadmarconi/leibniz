@@ -230,7 +230,8 @@ export function buildHeteroclinicRequest(config) {
   }
   const directionRaw = String(workflowHeteroclinicDirectionEl?.value || "both").trim();
   const direction = directionRaw === "1" ? 1 : (directionRaw === "-1" ? -1 : null);
-  const sectionOffsetValue = Number(workflowHeteroclinicSectionOffsetEl?.value);
+  const sectionOffsetRaw = String(workflowHeteroclinicSectionOffsetEl?.value ?? "").trim();
+  const sectionOffsetValue = sectionOffsetRaw === "" ? null : Number(sectionOffsetRaw);
   const workersValue = parseInteger(workflowHeteroclinicWorkersEl?.value, null);
   const buildSeed = (params) => ({
     family: String(params.family || "halo").toLowerCase(),
