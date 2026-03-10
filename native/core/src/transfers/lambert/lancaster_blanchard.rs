@@ -209,14 +209,8 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
     let vtan1 = sigma * gamma * (z + q * x) / geometry.r1;
     let vtan2 = sigma * gamma * (z + q * x) / geometry.r2;
 
-    let v1 = add3(
-        scale3(geometry.r1_unit, vr1),
-        scale3(tangential1, vtan1),
-    );
-    let v2 = add3(
-        scale3(geometry.r2_unit, vr2),
-        scale3(tangential2, vtan2),
-    );
+    let v1 = add3(scale3(geometry.r1_unit, vr1), scale3(tangential1, vtan1));
+    let v2 = add3(scale3(geometry.r2_unit, vr2), scale3(tangential2, vtan2));
     let a = s / (2.0 * (1.0 - x * x));
     let turn_angle = if longway {
         2.0 * PI - geometry.base_angle

@@ -46,7 +46,7 @@ mod tests {
     use super::run_manifold_connections;
     use crate::events::SurfaceEvent;
     use crate::poincare::synodic::SynodicDetectionSpec;
-    use crate::transfers::manifold_connections::types::{
+    use crate::transfers::manifold::types::{
         ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsRequest,
         ManifoldConnectionsSectionSpec, ManifoldConnectionsSpec, TrajectoryStateSamples,
         TrajectoryTimeDirection,

@@ -1,6 +1,6 @@
 use crate::errors::LeibnizResult;
 
-use super::manifold_connections::{ManifoldConnectionsRequest, ManifoldConnectionsSpec};
+use super::manifold::{ManifoldConnectionsRequest, ManifoldConnectionsSpec};
 use super::types::{TransferSpec, TransferStrategySpec};
 
 #[derive(Debug, Clone)]

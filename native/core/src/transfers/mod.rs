@@ -1,5 +1,5 @@
 pub mod lambert;
-pub(crate) mod manifold_connections;
+pub(crate) mod manifold;
 pub mod registry;
 pub mod request;
 pub mod service;
@@ -9,7 +9,7 @@ pub use lambert::{
     LambertPorkchopRequest, LambertPorkchopSolution, LambertRequest, LambertService,
     LambertSolution, LambertSolverKind, LambertSpec, MultiRevBranch, TransferPath,
 };
-pub use manifold_connections::{
+pub use manifold::{
     ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
     ManifoldConnectionsSpec, TrajectoryStateSamples, TrajectoryTimeDirection,
 };
