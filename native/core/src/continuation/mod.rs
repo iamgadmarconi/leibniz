@@ -1,5 +1,6 @@
 pub(crate) mod cr3bp;
 pub(crate) mod diagnostics;
+pub(crate) mod palc;
 pub(crate) mod predictor;
 pub mod request;
 pub mod service;
@@ -10,5 +11,5 @@ pub use service::ContinuationService;
 pub use types::{
     ContinuationDiagnosticsOptions, ContinuationParameterSelector, ContinuationPoint,
     ContinuationPointDiagnostics, ContinuationPredictor, ContinuationResult, ContinuationSpec,
-    Cr3bpPeriodicOrbitContinuationSpec,
+    Cr3bpPeriodicOrbitContinuationSpec, PseudoArclengthOptions,
 };

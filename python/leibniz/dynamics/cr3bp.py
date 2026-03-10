@@ -108,7 +108,18 @@ def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
     key = _cache_key(
         req,
         "initial_condition",
-        ("system", "family", "libration_point", "amplitude_x", "amplitude_y", "amplitude_z", "zenith", "phi", "psi"),
+        (
+            "system",
+            "family",
+            "libration_point",
+            "amplitude_x",
+            "amplitude_y",
+            "amplitude_z",
+            "zenith",
+            "target_jacobi",
+            "phi",
+            "psi",
+        ),
     )
     cached = _cache_get(key)
     if cached is not None:
@@ -125,6 +136,7 @@ def generate_cr3bp_initial_condition(req: Any) -> dict[str, Any]:
             _field(req, "amplitude_y", None),
             _field(req, "amplitude_z", None),
             str(_field(req, "zenith", "northern")).lower(),
+            _field(req, "target_jacobi", None),
             float(_field(req, "phi", 0.0)),
             float(_field(req, "psi", 0.0)),
         )
@@ -144,6 +156,7 @@ def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
             "amplitude_x",
             "amplitude_z",
             "zenith",
+            "target_jacobi",
             "target_axis",
             "target_parameter",
             "step_size",
@@ -165,6 +178,7 @@ def generate_cr3bp_orbit_family(req: Any) -> dict[str, Any]:
             _field(req, "amplitude_x", None),
             _field(req, "amplitude_z", None),
             str(_field(req, "zenith", "northern")).lower(),
+            _field(req, "target_jacobi", None),
             _field(req, "target_axis", "auto"),
             _field(req, "target_parameter", None),
             _field(req, "step_size", 0.01),
@@ -187,6 +201,7 @@ def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
             "amplitude_x",
             "amplitude_z",
             "zenith",
+            "target_jacobi",
             "stable",
             "direction",
             "step",
@@ -213,6 +228,7 @@ def generate_cr3bp_manifold(req: Any) -> dict[str, Any]:
             _field(req, "amplitude_x", None),
             _field(req, "amplitude_z", None),
             str(_field(req, "zenith", "northern")).lower(),
+            _field(req, "target_jacobi", None),
             bool(_field(req, "stable", True)),
             str(_field(req, "direction", "positive")).lower(),
             float(_field(req, "step", 0.02)),
@@ -236,6 +252,7 @@ def _connection_seed_payload(seed_cfg: Any) -> dict[str, Any]:
         "amplitude_x": _field(seed_cfg, "amplitude_x", None),
         "amplitude_z": _field(seed_cfg, "amplitude_z", None),
         "zenith": str(_field(seed_cfg, "zenith", "northern")).lower(),
+        "target_jacobi": _field(seed_cfg, "target_jacobi", None),
     }
 
 
@@ -295,11 +312,13 @@ def generate_cr3bp_heteroclinic_connections(req: Any) -> dict[str, Any]:
             _field(source_seed, "amplitude_x", None),
             _field(source_seed, "amplitude_z", None),
             str(_field(source_seed, "zenith", "northern")).lower(),
+            _field(source_seed, "target_jacobi", None),
             str(_field(target_seed, "family", "halo")).lower(),
             int(_field(target_seed, "libration_point", 1)),
             _field(target_seed, "amplitude_x", None),
             _field(target_seed, "amplitude_z", None),
             str(_field(target_seed, "zenith", "northern")).lower(),
+            _field(target_seed, "target_jacobi", None),
             bool(_field(source_manifold, "stable", True)),
             str(_field(source_manifold, "direction", "positive")).lower(),
             bool(_field(target_manifold, "stable", True)),

@@ -6,12 +6,14 @@ use crate::correctors::types::Cr3bpPeriodicOrbitCorrectionSpec;
 pub enum ContinuationPredictor {
     Natural,
     Secant,
+    PseudoArclength,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContinuationParameterSelector {
     AllState,
     StateIndices(Vec<usize>),
+    TargetJacobi,
 }
 
 impl ContinuationParameterSelector {
@@ -37,6 +39,25 @@ impl Default for ContinuationDiagnosticsOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PseudoArclengthOptions {
+    pub ds: f64,
+    pub max_attempts: usize,
+    pub tol: f64,
+    pub fd_step: f64,
+}
+
+impl Default for PseudoArclengthOptions {
+    fn default() -> Self {
+        Self {
+            ds: 1.0e-3,
+            max_attempts: 12,
+            tol: 1.0e-10,
+            fd_step: 1.0e-8,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ContinuationPointDiagnostics {
     pub monodromy: Option<[f64; 36]>,
@@ -56,6 +77,7 @@ pub struct Cr3bpPeriodicOrbitContinuationSpec {
     pub step_min: f64,
     pub step_max: f64,
     pub shrink_factor: f64,
+    pub pseudo_arclength: Option<PseudoArclengthOptions>,
     pub diagnostics: ContinuationDiagnosticsOptions,
 }
 
@@ -77,6 +99,7 @@ impl Cr3bpPeriodicOrbitContinuationSpec {
             step_min: 1.0e-10,
             step_max: 1.0,
             shrink_factor: 0.5,
+            pseudo_arclength: None,
             diagnostics: ContinuationDiagnosticsOptions::default(),
         }
     }
@@ -91,6 +114,21 @@ impl Cr3bpPeriodicOrbitContinuationSpec {
             predictor: ContinuationPredictor::Secant,
             ..Self::natural(seed, parameter, target, step)
         }
+    }
+
+    pub fn pseudo_arclength(
+        seed: Cr3bpPeriodicOrbitCorrectionSpec,
+        parameter: ContinuationParameterSelector,
+        target: [f64; 2],
+        ds: f64,
+    ) -> Self {
+        let mut spec = Self::natural(seed, parameter, target, ds);
+        spec.predictor = ContinuationPredictor::PseudoArclength;
+        spec.pseudo_arclength = Some(PseudoArclengthOptions {
+            ds,
+            ..PseudoArclengthOptions::default()
+        });
+        spec
     }
 }
 
