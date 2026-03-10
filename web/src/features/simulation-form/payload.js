@@ -11,6 +11,7 @@ export function buildSimulationPayload(ctx) {
   const stateType = elements.required.stateType.value;
   const centralBody = elements.required.centralBody.value;
   const selectedBodies = ctx.getSelectedBodies();
+  const isNbodyNoObject = ctx.isNbodyMode?.() && !ctx.hasObjectAdded?.();
   let dynamics;
   let selectedModel = null;
 
@@ -71,23 +72,25 @@ export function buildSimulationPayload(ctx) {
     throw new Error(`Unknown dynamics source "${dynType}"`);
   }
 
-  let initialState;
-  if (ctx.isCr3bpMode() || stateType === "cartesian") {
-    initialState = parseCsvNumbers(elements.required.y0Input.value);
-  } else {
-    initialState = [
-      parseFloat(elements.required.coe_a.value),
-      parseFloat(elements.required.coe_e.value),
-      parseFloat(elements.required.coe_i.value),
-      parseFloat(elements.required.coe_raan.value),
-      parseFloat(elements.required.coe_aop.value),
-      parseFloat(elements.required.coe_ta.value),
-    ];
+  let initialState = null;
+  if (!isNbodyNoObject) {
+    if (ctx.isCr3bpMode() || stateType === "cartesian") {
+      initialState = parseCsvNumbers(elements.required.y0Input.value);
+    } else {
+      initialState = [
+        parseFloat(elements.required.coe_a.value),
+        parseFloat(elements.required.coe_e.value),
+        parseFloat(elements.required.coe_i.value),
+        parseFloat(elements.required.coe_raan.value),
+        parseFloat(elements.required.coe_aop.value),
+        parseFloat(elements.required.coe_ta.value),
+      ];
+    }
   }
 
   const payload = {
     dynamics,
-    initial_state: initialState,
+    ...(initialState != null ? { initial_state: initialState } : {}),
     time_span: [parseFloat(elements.required.t0.value), parseFloat(elements.required.tf.value)],
     num_points: parseInt(elements.required.npts.value, 10),
     integrator: {
@@ -95,7 +98,7 @@ export function buildSimulationPayload(ctx) {
       rtol: parseFloat(elements.required.rtol.value),
       atol: parseFloat(elements.required.atol.value),
     },
-    central_body: centralBody,
+    central_body: isNbodyNoObject ? "sun" : centralBody,
     state_type: stateType,
     epoch: elements.required.epochInput.value,
   };

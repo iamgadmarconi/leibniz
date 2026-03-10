@@ -32,8 +32,13 @@
   <input id="epochInput" data-role="epochInput" value="" />
 </fieldset>
 
-<fieldset>
+<fieldset id="initialStateFieldset" data-role="initialStateFieldset">
   <legend>Initial State</legend>
+  <div id="addObjectSection" data-role="addObjectSection" style="display:none;">
+    <p style="font-size:12px; margin-bottom:8px; color:var(--muted);">Add a spacecraft or other object to define its initial state and propagate.</p>
+    <button type="button" id="addObjectBtn" data-role="addObjectBtn" class="subtle-btn">Add Object</button>
+  </div>
+  <div id="initialStateForm" data-role="initialStateForm">
   <div class="row">
     <div>
       <label id="centralBodyLabel" data-role="centralBodyLabel">Central Body</label>
@@ -139,6 +144,7 @@
       <button type="button" data-preset="lunar">Lunar Transfer</button>
       <button type="button" data-preset="mars">Mars Transfer</button>
     </div>
+  </div>
   </div>
 </fieldset>
 

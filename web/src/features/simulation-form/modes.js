@@ -98,10 +98,7 @@ export function onModelChange(ctx) {
     setCr3bpMode(false);
   }
 
-  if (isNbody) {
-    ctx.applyPreset("leo");
-    return;
-  }
+  ctx.syncInitialStateVisibility?.();
 
   for (const paramName of selected.params || []) {
     if (paramName === "mu" && selected.id === "two_body") {

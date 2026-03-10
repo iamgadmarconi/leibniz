@@ -90,6 +90,10 @@ const OPTIONAL_IDS = [
   "cr3bpPhaseRow",
   "nbodySelectAllBtn",
   "nbodyDeselectAllBtn",
+  "addObjectSection",
+  "addObjectBtn",
+  "initialStateForm",
+  "initialStateFieldset",
 ];
 
 function queryByIdOrRole(root, id) {

@@ -47,9 +47,16 @@ def _coe_to_cartesian(
     return r_ijk + v_ijk
 
 
-def prepare_initial_state(req: Any) -> np.ndarray:
-    """Resolve initial state: convert COEs if needed, offset to Sun-centered for N-body."""
-    raw = list(_field(req, "initial_state"))
+def prepare_initial_state(req: Any) -> np.ndarray | None:
+    """Resolve initial state: convert COEs if needed, offset to Sun-centered for N-body.
+    Returns None for n-body when no satellite (solar-system-only mode)."""
+    raw = _field(req, "initial_state")
+    if raw is None or (isinstance(raw, (list, tuple)) and len(raw) == 0):
+        dynamics = _field(req, "dynamics")
+        if _dynamics_kind(dynamics) == "nbody":
+            return None
+        raise ValueError("initial_state is required for this dynamics type")
+    raw = list(raw)
     cb = str(_field(req, "central_body")).lower()
     dynamics = _field(req, "dynamics")
     kind = _dynamics_kind(dynamics)

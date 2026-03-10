@@ -80,6 +80,7 @@ export function createSimulationFormController(config) {
     bodyCatalog: Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [],
     cr3bpMode: false,
     lastResult: null,
+    hasObjectAdded: false,
   };
 
   const elements = createDomMap(root);
@@ -179,10 +180,12 @@ export function createSimulationFormController(config) {
   ctx.setCr3bpMode = (enabled) => setCr3bpMode(ctx, enabled);
   ctx.onModelChange = () => {
     onModelChange(ctx);
+    ctx.syncInitialStateVisibility?.();
     ctx.syncFrameBodyOptions();
   };
   ctx.toggleDynType = () => {
     toggleDynType(ctx);
+    ctx.syncInitialStateVisibility?.();
     ctx.syncFrameBodyOptions();
   };
   ctx.buildBodyGrid = () => {
@@ -209,6 +212,43 @@ export function createSimulationFormController(config) {
   ctx.syncFrameBodyOptions = () => onFrameBodyOptionsChange(getDerivedFrameBodyOptions());
   ctx.buildSimulationPayload = () => buildSimulationPayload(ctx);
   ctx.generateCr3bpInitialState = (runOptions) => generateCr3bpInitialState(ctx, runOptions);
+
+  ctx.syncInitialStateVisibility = () => {
+    const addSection = elements.optional.addObjectSection;
+    const formEl = elements.optional.initialStateForm;
+    if (!addSection || !formEl) return;
+    if (!state.hasObjectAdded) {
+      addSection.style.display = "block";
+      formEl.style.display = "none";
+    } else {
+      addSection.style.display = "none";
+      formEl.style.display = "";
+    }
+    const runBtn = elements.required.runBtn;
+    if (runBtn) {
+      runBtn.disabled = !ctx.isNbodyMode() && !state.hasObjectAdded;
+    }
+  };
+
+  ctx.onAddObjectClick = () => {
+    state.hasObjectAdded = true;
+    if (ctx.isCr3bpMode()) {
+      ctx.populateCentralBodyAsSystems();
+    } else if (state.bodyCatalog.length) {
+      ctx.populateCentralBodySelect();
+    } else {
+      ctx.populateCentralBodyFallback();
+    }
+    if (!ctx.isCr3bpMode()) ctx.applyPreset("leo");
+    ctx.syncInitialStateVisibility();
+    ctx.syncFrameBodyOptions();
+  };
+
+  ctx.hasObjectAdded = () => state.hasObjectAdded;
+  ctx.setHasObjectAdded = (v) => {
+    state.hasObjectAdded = !!v;
+    ctx.syncInitialStateVisibility();
+  };
 
   ctx.onCentralBodyChange = () => {
     const value = elements.required.centralBody.value;
@@ -258,8 +298,8 @@ export function createSimulationFormController(config) {
       onSimulationError({ error });
       throw error;
     } finally {
-      elements.required.runBtn.disabled = false;
       elements.required.runBtn.textContent = "Run Simulation";
+      ctx.syncInitialStateVisibility?.();
     }
   };
 

@@ -83,7 +83,7 @@ class AccelerationDiagnosticsRequest(BaseModel):
 
 class SimulationRequest(BaseModel):
     dynamics: BuiltinDynamics | CustomDynamics | NBodyDynamics
-    initial_state: list[float]
+    initial_state: list[float] | None = None  # Optional for n-body (solar-system-only mode)
     time_span: tuple[float, float]
     num_points: int = 1000
     integrator: IntegratorConfig = Field(default_factory=IntegratorConfig)

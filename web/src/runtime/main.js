@@ -566,7 +566,7 @@ export async function handleSimulationResult(result, epoch, focusBodyId) {
     await applyBodyEphemeris(body_ephemeris);
   }
 
-  if (times && states) {
+  if (times && states && states.length >= 2) {
     trajectoryRenderer.setData(times, states, SCENE_SCALE, eclipticToScene);
     trajectoryRenderer.addToScene(scene);
     animTimes = times;

@@ -70,6 +70,10 @@ export function bindSimulationEvents(ctx) {
     }
   };
 
+  if (optional.addObjectBtn) {
+    optional.addObjectBtn.onclick = () => ctx.onAddObjectClick?.();
+  }
+
   if (optional.nbodySelectAllBtn) {
     optional.nbodySelectAllBtn.onclick = () => {
       const bodyGridEl = required.bodyGrid;
