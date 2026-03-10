@@ -3,11 +3,12 @@ const DEFAULT_PLOT_LAYOUT = {
   plot_bgcolor: "#1a1d27",
   font: { color: "#e0e0e6", size: 11 },
   margin: { l: 50, r: 20, t: 10, b: 40 },
+  dragmode: "zoom",
   xaxis: { gridcolor: "#2a2d3a", zerolinecolor: "#2a2d3a" },
   yaxis: { gridcolor: "#2a2d3a", zerolinecolor: "#2a2d3a" },
 };
 
-const DEFAULT_PLOT_CONFIG = { responsive: true, displayModeBar: false };
+const DEFAULT_PLOT_CONFIG = { responsive: true, displayModeBar: false, scrollZoom: true };
 const DEFAULT_BASE_STATE_NAMES = ["x", "y", "z", "vx", "vy", "vz"];
 const GROUND_TRACK_TEXTURES = {
   sun: "textures/sun.jpg",
@@ -56,6 +57,86 @@ function getRequiredElement(root, id) {
   const el = root.getElementById(id);
   if (!el) throw new Error(`Missing required element #${id}`);
   return el;
+}
+
+function findGraphDiv(el) {
+  if (!el) return null;
+  let node = el;
+  while (node) {
+    if (node.classList?.contains("js-plotly-plot") && node._fullLayout) return node;
+    node = node.parentElement;
+  }
+  return null;
+}
+
+function attachMiddleMousePan(root, plotly) {
+  const plotArea = root.querySelector(".secondary-panel .plot-area");
+  if (!plotArea) return;
+
+  let panState = null;
+
+  function onMouseDown(e) {
+    if (e.button !== 1) return;
+    const gd = findGraphDiv(e.target);
+    if (!gd || !plotArea.contains(gd)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const layout = gd._fullLayout;
+    if (!layout?.xaxis?.range || !layout?.yaxis?.range) return;
+    panState = {
+      gd,
+      startX: e.clientX,
+      startY: e.clientY,
+      xRange: [layout.xaxis.range[0], layout.xaxis.range[1]],
+      yRange: [layout.yaxis.range[0], layout.yaxis.range[1]],
+    };
+    document.addEventListener("mousemove", onMouseMove, { passive: false, capture: true });
+    document.addEventListener("mouseup", onMouseUp, { capture: true });
+  }
+
+  function onMouseMove(e) {
+    if (!panState) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const { gd, startX, startY, xRange, yRange } = panState;
+    const layout = gd._fullLayout;
+    const size = layout?._size;
+    if (!size) return;
+
+    const plotW = size.w - (size.l || 0) - (size.r || 0);
+    const plotH = size.h - (size.t || 0) - (size.b || 0);
+    if (plotW <= 0 || plotH <= 0) return;
+
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+
+    const xSpan = xRange[1] - xRange[0];
+    const ySpan = yRange[1] - yRange[0];
+    const xDelta = (-dx / plotW) * xSpan;
+    const yDelta = (dy / plotH) * ySpan;
+
+    panState.startX = e.clientX;
+    panState.startY = e.clientY;
+    panState.xRange = [xRange[0] + xDelta, xRange[1] + xDelta];
+    panState.yRange = [yRange[0] + yDelta, yRange[1] + yDelta];
+
+    plotly.relayout(gd, {
+      "xaxis.range": panState.xRange,
+      "yaxis.range": panState.yRange,
+    });
+  }
+
+  function onMouseUp(e) {
+    if (panState) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    panState = null;
+    document.removeEventListener("mousemove", onMouseMove, { capture: true });
+    document.removeEventListener("mouseup", onMouseUp, { capture: true });
+  }
+
+  plotArea.addEventListener("mousedown", onMouseDown, { passive: false, capture: true });
 }
 
 function getOptionalElement(root, id) {
@@ -375,6 +456,8 @@ export function createPlotController(config) {
       btn.style.display = "none";
     });
   }
+
+  attachMiddleMousePan(root, plotly);
 
   function syncWorkflowAxisControls(payload = latestWorkflowPlot) {
     if (!workflowAxisControlsEl || !workflowTransferPlotViewEl) return;
@@ -756,7 +839,6 @@ export function createPlotController(config) {
           title: "Longitude (deg)",
           range: [-180, 180],
           dtick: 30,
-          fixedrange: true,
           autorange: false,
         },
         yaxis: {
@@ -764,7 +846,6 @@ export function createPlotController(config) {
           title: "Latitude (deg)",
           range: [-90, 90],
           dtick: 30,
-          fixedrange: true,
           autorange: false,
         },
         showlegend: false,

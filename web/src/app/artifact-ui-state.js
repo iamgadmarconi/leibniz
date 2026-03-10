@@ -41,6 +41,7 @@ export function createArtifactUISync({ els, state, overlays, librationController
 
     const hasFamily = Array.isArray(s.orbitFamilyData?.trajectories) && s.orbitFamilyData.trajectories.length > 0;
     const hasOrbit = Array.isArray(s.orbitData?.states) && s.orbitData.states.length > 1;
+    const hasOrbitSeed = s.orbitData?.seed_request && typeof s.orbitData.seed_request === "object";
 
     setArtifactState(
       els.workflowArtifactOrbitStateEl,
@@ -76,10 +77,10 @@ export function createArtifactUISync({ els, state, overlays, librationController
         : (hasManifold ? (s.manifoldVisible ? "Visible" : "Computed") : "Not computed"),
       state.manifoldComputing || hasManifold,
     );
-    if (els.workflowArtifactManifoldComputeBtn) els.workflowArtifactManifoldComputeBtn.disabled = state.manifoldComputing || !hasOrbit;
+    if (els.workflowArtifactManifoldComputeBtn) els.workflowArtifactManifoldComputeBtn.disabled = state.manifoldComputing || !hasOrbitSeed;
     if (els.workflowArtifactManifoldShowBtn) els.workflowArtifactManifoldShowBtn.disabled = state.manifoldComputing || !hasManifold || s.manifoldVisible;
     if (els.workflowArtifactManifoldHideBtn) els.workflowArtifactManifoldHideBtn.disabled = state.manifoldComputing || !s.manifoldVisible;
-    if (els.workflowArtifactManifoldRefreshBtn) els.workflowArtifactManifoldRefreshBtn.disabled = state.manifoldComputing || !hasManifold || !hasOrbit;
+    if (els.workflowArtifactManifoldRefreshBtn) els.workflowArtifactManifoldRefreshBtn.disabled = state.manifoldComputing || !hasManifold || !hasOrbitSeed;
     if (els.workflowArtifactManifoldClearBtn) els.workflowArtifactManifoldClearBtn.disabled = state.manifoldComputing || !hasManifold;
 
     const hasCenter = Array.isArray(s.centerData?.seed_state) && s.centerData.seed_state.length === 6;

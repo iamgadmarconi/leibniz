@@ -208,7 +208,12 @@ export async function initApp(options = {}) {
   let actions = null;
   let runIcGeneration = null;
 
-  const { callbacks: artLibCallbacks, refreshOverlayFlagsFromLibrary } = buildArtifactLibraryCallbacks({
+  const {
+    callbacks: artLibCallbacks,
+    refreshOverlayFlagsFromLibrary,
+    getArtifactActionSpecs,
+    onArtifactAction,
+  } = buildArtifactLibraryCallbacks({
     els,
     state,
     overlays,
@@ -221,6 +226,7 @@ export async function initApp(options = {}) {
     getArtifactLibraryController: () => artifactLibraryController,
     getActions: () => actions,
     getRunIcGeneration: () => runIcGeneration,
+    openWorkflowArtifactPanel,
     scene: {
       setCr3bpOrbitFamily, setCr3bpOrbit, setCr3bpManifold,
       clearCr3bpOrbitFamilyOverlay, clearCr3bpOrbitOverlay, clearCr3bpManifoldOverlay,
@@ -249,6 +255,8 @@ export async function initApp(options = {}) {
       system: systemId,
       session_id: workflowSessionId,
     }),
+    getArtifactActionSpecs,
+    onArtifactAction,
     ...artLibCallbacks,
   });
 
@@ -460,6 +468,7 @@ export async function initApp(options = {}) {
     computeManifoldArtifact,
     computeCenterManifoldArtifact,
     computePoincareMapArtifact,
+    computeHeteroclinicWorkflow,
   };
 
   // ── IC generation & Poincare lift ─────────────────────────────────
@@ -500,9 +509,36 @@ export async function initApp(options = {}) {
     if (els.artifactDrawerOpenBtn) {
       els.artifactDrawerOpenBtn.setAttribute("aria-expanded", state.artifactDrawerOpen ? "true" : "false");
     }
-    if (state.artifactDrawerOpen && workflowController) {
-      workflowController.closeDrawer();
+    const mainEl = document.querySelector(".main");
+    if (mainEl) mainEl.classList.toggle("artifact-drawer-open", state.artifactDrawerOpen);
+  }
+
+  function openWorkflowArtifactPanel({ menuGroup, tabId }) {
+    if (els.dynTypeEl.value !== "builtin") {
+      els.dynTypeEl.value = "builtin";
+      els.dynTypeEl.dispatchEvent(new Event("change"));
     }
+    if (els.modelSelectEl.value !== "cr3bp" && els.modelSelectEl.querySelector('option[value="cr3bp"]')) {
+      els.modelSelectEl.value = "cr3bp";
+      els.modelSelectEl.dispatchEvent(new Event("change"));
+    }
+    workflowController?.openDrawer();
+    const menuHost = document.querySelector(`[data-workflow-menu-group="${menuGroup}"]`);
+    const row = menuHost?.closest(".workflow-artifact-row");
+    if (row?.classList.contains("collapsed")) {
+      row.classList.remove("collapsed");
+    }
+    const toggleBtn = row?.querySelector(".workflow-artifact-toggle");
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", "true");
+      toggleBtn.setAttribute("aria-label", "Collapse");
+      toggleBtn.setAttribute("title", "Collapse");
+    }
+    const tabButton = menuHost?.querySelector(`[data-workflow-menu-tab="${tabId}"]`);
+    if (tabButton instanceof HTMLButtonElement) {
+      tabButton.click();
+    }
+    row?.scrollIntoView?.({ block: "nearest" });
   }
 
   function moveCr3bpSectionToWorkflowDrawer() {
@@ -552,7 +588,6 @@ export async function initApp(options = {}) {
     },
     onRunComplete: async ({ context }) => {
       if (workflowController) workflowController.openDrawer();
-      setArtifactDrawerOpen(false);
       const isCr3bpRun = context?.selectedModel?.id === "cr3bp";
       if (isCr3bpRun && els.frameSelectEl.value !== "cr3bp_rotating") {
         els.frameSelectEl.value = "cr3bp_rotating";
@@ -626,12 +661,6 @@ export async function initApp(options = {}) {
   setArtifactDrawerOpen(false);
   if (els.artifactDrawerOpenBtn) {
     els.artifactDrawerOpenBtn.addEventListener("click", () => setArtifactDrawerOpen(!state.artifactDrawerOpen));
-  }
-  if (els.workflowDrawerOpenBtn) {
-    els.workflowDrawerOpenBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
-  }
-  if (els.workflowDrawerCloseBtn) {
-    els.workflowDrawerCloseBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
   }
 
   const workflowDrawerEl = document.getElementById("workflowDrawer");

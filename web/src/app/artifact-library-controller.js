@@ -54,6 +54,8 @@ export function createArtifactLibraryController(config) {
     onShowArtifact,
     onHideArtifact,
     onRefreshArtifact,
+    getArtifactActionSpecs = () => [],
+    onArtifactAction = null,
     onLibraryChanged = () => {},
   } = config || {};
 
@@ -110,6 +112,19 @@ export function createArtifactLibraryController(config) {
     return artifactLibrary
       .filter((item) => item.type === "manifold")
       .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+  }
+
+  function getActionSpecsForArtifact(item) {
+    const payload = getPayloadById(item.id);
+    const requestedActionSpecs = getArtifactActionSpecs?.(item, payload);
+    const extraActionSpecs = Array.isArray(requestedActionSpecs) ? requestedActionSpecs : [];
+    return [
+      ...extraActionSpecs,
+      { action: "show", label: "Show", disabled: item.visible },
+      { action: "hide", label: "Hide", disabled: !item.visible },
+      { action: "refresh", label: "Refresh", disabled: false },
+      { action: "delete", label: "Delete", disabled: false },
+    ];
   }
 
   function notifyChange() {
@@ -424,12 +439,7 @@ export function createArtifactLibraryController(config) {
 
         const actions = document.createElement("div");
         actions.className = "workflow-artifact-actions";
-        const actionSpecs = [
-          { action: "show", label: "Show", disabled: item.visible },
-          { action: "hide", label: "Hide", disabled: !item.visible },
-          { action: "refresh", label: "Refresh", disabled: false },
-          { action: "delete", label: "Delete", disabled: false },
-        ];
+        const actionSpecs = getActionSpecsForArtifact(item);
         for (const spec of actionSpecs) {
           const button = document.createElement("button");
           button.type = "button";
@@ -467,6 +477,14 @@ export function createArtifactLibraryController(config) {
           void refreshArtifactById(artifactId);
         } else if (action === "delete") {
           deleteArtifactById(artifactId);
+        } else if (typeof onArtifactAction === "function") {
+          const item = getArtifactById(artifactId);
+          if (!item) return;
+          const payload = getPayloadById(artifactId);
+          void Promise.resolve(onArtifactAction({ action, item, payload })).catch((error) => {
+            const msg = error instanceof Error ? error.message : String(error);
+            appendWorkflowLog(`Artifact action failed (${item.label}): ${msg}`);
+          });
         }
       });
     }

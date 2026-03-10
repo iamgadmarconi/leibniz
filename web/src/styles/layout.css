@@ -165,7 +165,7 @@ header span {
   background: rgb(26 29 39 / 96%);
   border-left: 1px solid var(--border);
   transform: translateX(100%);
-  transition: transform 0.2s ease;
+  transition: transform 0.2s ease, right 0.2s ease;
   z-index: 14;
   display: flex;
   flex-direction: column;
@@ -182,6 +182,11 @@ header span {
 .artifact-drawer {
   width: 360px;
   z-index: 13;
+}
+
+/* When artifact drawer is open, shift workflow drawer left so both can be visible */
+.main.artifact-drawer-open #workflowDrawer.open {
+  right: 360px;
 }
 
 .workflow-drawer-header {

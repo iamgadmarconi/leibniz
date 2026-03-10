@@ -23,6 +23,16 @@ export function createManifoldActions(config) {
     clearCr3bpManifoldOverlay,
   } = config || {};
 
+  function resolveManifoldSeedRequest(requestOverride, fallbackSeed) {
+    if (requestOverride && typeof requestOverride === "object") {
+      if (requestOverride.seed_request && typeof requestOverride.seed_request === "object") {
+        return { ...requestOverride.seed_request };
+      }
+      return { ...requestOverride };
+    }
+    return { ...fallbackSeed };
+  }
+
   function mapSidebarIntegratorToManifold() {
     const methodEl = document.getElementById("method");
     const value = String(methodEl?.value || "dop853").toLowerCase();
@@ -37,12 +47,15 @@ export function createManifoldActions(config) {
     setManifoldComputing(true);
     updateArtifactStates();
     try {
-      const seedReq = buildOrbitSeedRequest();
+      const activeOrbitSeedRequest = getOrbitData()?.seed_request;
+      const seedReq = activeOrbitSeedRequest && typeof activeOrbitSeedRequest === "object"
+        ? activeOrbitSeedRequest
+        : buildOrbitSeedRequest();
       const hasOverride = requestOverride && typeof requestOverride === "object" && Object.keys(requestOverride).length > 0;
       if (!hasOverride && !getOrbitData()?.seed_request) {
         throw new Error("Compute Orbit first; Manifold is based on the current Orbit seed.");
       }
-      const baseSeed = hasOverride ? requestOverride : seedReq;
+      const baseSeed = resolveManifoldSeedRequest(requestOverride, seedReq);
       if (String(baseSeed.family || "halo").toLowerCase() === "lissajous") {
         throw new Error("Manifold workflow currently supports halo, lyapunov, and vertical seeds.");
       }
@@ -73,8 +86,14 @@ export function createManifoldActions(config) {
       const order = hasOverride && requestOverride.order != null ? requestOverride.order : sidebarIntegrator.order;
 
       appendWorkflowLog("Manifold: computation requested");
+      const requestOverrideExtras = hasOverride && requestOverride && typeof requestOverride === "object"
+        ? { ...requestOverride }
+        : {};
+      delete requestOverrideExtras.seed_request;
+      delete requestOverrideExtras.period_nd;
       const requestPayload = {
-        ...(hasOverride ? requestOverride : seedReq),
+        ...baseSeed,
+        ...requestOverrideExtras,
         stable,
         direction,
         step,

@@ -27,6 +27,7 @@ export function buildArtifactLibraryCallbacks(config) {
     getArtifactLibraryController,
     getActions,
     getRunIcGeneration,
+    openWorkflowArtifactPanel,
     scene,
   } = config;
 
@@ -56,6 +57,38 @@ export function buildArtifactLibraryCallbacks(config) {
     const artLib = getArtifactLibraryController();
     overlays.refreshFlagsFromLibrary();
     librationController.setVisible(artLib.isAnyVisible("libration_points"));
+  }
+
+  function syncOrbitSeedToWorkflow(seedRequest) {
+    if (!seedRequest || typeof seedRequest !== "object") return;
+    if (els.workflowOrbitFamilyEl && typeof seedRequest.family === "string") {
+      els.workflowOrbitFamilyEl.value = String(seedRequest.family).toLowerCase();
+    }
+    if (els.workflowOrbitLibrationPointEl && seedRequest.libration_point != null) {
+      els.workflowOrbitLibrationPointEl.value = String(seedRequest.libration_point);
+    }
+    if (els.workflowOrbitZenithEl && typeof seedRequest.zenith === "string") {
+      els.workflowOrbitZenithEl.value = String(seedRequest.zenith).toLowerCase();
+    }
+    if (els.workflowOrbitAmplitudeXEl && Number.isFinite(Number(seedRequest.amplitude_x))) {
+      els.workflowOrbitAmplitudeXEl.value = String(Number(seedRequest.amplitude_x));
+    }
+    if (els.workflowOrbitAmplitudeYEl && Number.isFinite(Number(seedRequest.amplitude_y))) {
+      els.workflowOrbitAmplitudeYEl.value = String(Number(seedRequest.amplitude_y));
+    }
+    if (els.workflowOrbitAmplitudeZEl && Number.isFinite(Number(seedRequest.amplitude_z))) {
+      els.workflowOrbitAmplitudeZEl.value = String(Number(seedRequest.amplitude_z));
+    }
+    if (els.workflowOrbitTargetJacobiEl && Number.isFinite(Number(seedRequest.target_jacobi))) {
+      els.workflowOrbitTargetJacobiEl.value = String(Number(seedRequest.target_jacobi));
+    }
+    if (els.workflowOrbitPhiEl && Number.isFinite(Number(seedRequest.phi))) {
+      els.workflowOrbitPhiEl.value = String(Number(seedRequest.phi));
+    }
+    if (els.workflowOrbitPsiEl && Number.isFinite(Number(seedRequest.psi))) {
+      els.workflowOrbitPsiEl.value = String(Number(seedRequest.psi));
+    }
+    els.workflowOrbitFamilyEl?.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   const callbacks = {
@@ -195,5 +228,39 @@ export function buildArtifactLibraryCallbacks(config) {
     },
   };
 
-  return { callbacks, refreshOverlayFlagsFromLibrary };
+  function getArtifactActionSpecs(item, payload) {
+    if (item?.type !== "orbit") return [];
+    const hasSeedRequest =
+      (item?.params?.seed_request && typeof item.params.seed_request === "object")
+      || (payload?.seed_request && typeof payload.seed_request === "object");
+    return [
+      {
+        action: "create-manifold",
+        label: "Configure manifold",
+        disabled: !hasSeedRequest,
+      },
+    ];
+  }
+
+  async function onArtifactAction({ action, item, payload }) {
+    if (action !== "create-manifold" || item?.type !== "orbit") return;
+    const seedRequest = item?.params?.seed_request && typeof item.params.seed_request === "object"
+      ? item.params.seed_request
+      : payload?.seed_request;
+    if (!seedRequest || typeof seedRequest !== "object") {
+      throw new Error("Orbit artifact is missing its seed request.");
+    }
+    syncLibrationArtifactContext(seedRequest.system);
+    syncOrbitSeedToWorkflow(seedRequest);
+    overlays.setOrbitData({
+      ...(payload && typeof payload === "object" ? payload : {}),
+      seed_request: seedRequest,
+    });
+    setMiniStatus(els.workflowArtifactOrbitStatusEl, `Loaded orbit artifact ${item.label} into workflow.`);
+    setMiniStatus(els.workflowArtifactManifoldStatusEl, "Adjust manifold options, then click Compute.");
+    updateArtifactStates();
+    openWorkflowArtifactPanel?.({ menuGroup: "orbit", tabId: "manifold" });
+  }
+
+  return { callbacks, refreshOverlayFlagsFromLibrary, getArtifactActionSpecs, onArtifactAction };
 }
