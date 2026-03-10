@@ -399,6 +399,8 @@ class Cr3bpCenterManifoldMapRequest(BaseModel):
     section_coord: str = "q3"
     axis_x: str = "p2"
     axis_y: str = "q3"
+    seeding_strategy: str = "axis_aligned"
+    n_seeds: int | None = None
 
 
 class Cr3bpCenterManifoldMapResponse(BaseModel):

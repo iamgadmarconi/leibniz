@@ -6,7 +6,9 @@ use pyo3::types::{PyDict, PyList, PyModule};
 use native_core::center_manifold::map::lift_plane_to_center_manifold;
 use native_core::center_manifold::request::CenterManifoldMapRequest;
 use native_core::center_manifold::service::CenterManifoldService;
-use native_core::center_manifold::types::{CenterManifoldMapSpec, CenterSectionCoord};
+use native_core::center_manifold::types::{
+    CenterManifoldMapSpec, CenterManifoldSeedingStrategy, CenterSectionCoord,
+};
 use native_core::continuation::{
     ContinuationParameterSelector, ContinuationRequest, ContinuationService, ContinuationSpec,
     Cr3bpPeriodicOrbitContinuationSpec,
@@ -524,7 +526,7 @@ fn generate_cr3bp_center_manifold<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3", axis_x="p2", axis_y="q3"))]
+#[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3", axis_x="p2", axis_y="q3", seeding_strategy=None, n_seeds=None))]
 fn generate_cr3bp_center_manifold_map<'py>(
     py: Python<'py>,
     system_id: &str,
@@ -534,13 +536,21 @@ fn generate_cr3bp_center_manifold_map<'py>(
     section_coord: &str,
     axis_x: &str,
     axis_y: &str,
+    seeding_strategy: Option<&str>,
+    n_seeds: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
     let prepared =
         prepare_center_manifold_runtime(system.mu, libration_point, degree).map_err(to_py_err)?;
-    let spec = CenterManifoldMapSpec::new(prepared.runtime.clone(), energy, section_coord);
+    let mut spec = CenterManifoldMapSpec::new(prepared.runtime.clone(), energy, section_coord);
+    if let Some(s) = seeding_strategy {
+        spec.seeding.strategy = parse_seeding_strategy(s, section_coord)?;
+    }
+    if let Some(n) = n_seeds {
+        spec.seeding.n_seeds = n;
+    }
     let result =
         CenterManifoldService::run(CenterManifoldMapRequest::from_spec(spec).map_err(to_py_err)?)
             .map_err(to_py_err)?;
@@ -881,6 +891,31 @@ fn parse_section_coord(value: &str) -> PyResult<CenterSectionCoord> {
         _ => Err(PyValueError::new_err(
             "section_coord must be one of q2, p2, q3, p3",
         )),
+    }
+}
+
+fn parse_seeding_strategy(
+    value: &str,
+    section_coord: CenterSectionCoord,
+) -> PyResult<CenterManifoldSeedingStrategy> {
+    match value.to_ascii_lowercase().as_str() {
+        "axis_aligned" => Ok(CenterManifoldSeedingStrategy::AxisAligned),
+        "single_axis" => Ok(CenterManifoldSeedingStrategy::SingleAxis {
+            axis: first_plane_axis(section_coord),
+        }),
+        "level_sets" => Ok(CenterManifoldSeedingStrategy::LevelSets),
+        "radial" => Ok(CenterManifoldSeedingStrategy::Radial),
+        "random" => Ok(CenterManifoldSeedingStrategy::Random { seed: None }),
+        _ => Err(PyValueError::new_err(
+            "seeding_strategy must be one of axis_aligned, single_axis, level_sets, radial, random",
+        )),
+    }
+}
+
+fn first_plane_axis(section_coord: CenterSectionCoord) -> CenterSectionCoord {
+    match section_coord {
+        CenterSectionCoord::Q3 | CenterSectionCoord::P3 => CenterSectionCoord::Q2,
+        CenterSectionCoord::Q2 | CenterSectionCoord::P2 => CenterSectionCoord::Q3,
     }
 }
 

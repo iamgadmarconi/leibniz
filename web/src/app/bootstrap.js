@@ -398,6 +398,7 @@ export async function initApp(options = {}) {
     workflowPoincareSectionCoordEl: els.workflowCenterSectionCoordEl,
     workflowPoincareAxisXEl: els.workflowPoincareAxisXEl,
     workflowPoincareAxisYEl: els.workflowPoincareAxisYEl,
+    workflowPoincareSeedingEl: els.workflowPoincareSeedingEl,
     workflowArtifactCenterStatusEl: els.workflowArtifactCenterStatusEl,
     workflowArtifactPoincareStatusEl: els.workflowArtifactPoincareStatusEl,
     workflowArtifactHeteroclinicStatusEl: els.workflowArtifactHeteroclinicStatusEl,

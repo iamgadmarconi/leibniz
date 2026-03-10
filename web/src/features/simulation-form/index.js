@@ -83,6 +83,7 @@ export function createSimulationFormController(config) {
     cr3bpMode: false,
     lastResult: null,
     hasObjectAdded: false,
+    previewRequestSeq: 0,
   };
 
   const elements = createDomMap(root);
@@ -244,6 +245,7 @@ export function createSimulationFormController(config) {
   ctx.generateCr3bpInitialState = (runOptions) => generateCr3bpInitialState(ctx, runOptions);
   ctx.refreshEphemerisPreview = async () => {
     if (ctx.isCr3bpMode()) return null;
+    const requestSeq = ++state.previewRequestSeq;
     const baseBodies = getPreviewBaseBodies();
     if (baseBodies.length === 0) return null;
     const epoch = elements.required.epochInput.value || new Date().toISOString().slice(0, 19);
@@ -254,6 +256,7 @@ export function createSimulationFormController(config) {
       render_asteroids: !!elements.optional.renderAsteroids?.checked,
     };
     const ephem = await defaultEphemerisRequest(payload);
+    if (requestSeq !== state.previewRequestSeq) return ephem;
     if (!ephem || !ephem.bodies) return ephem;
     const bodyEphemeris = Object.fromEntries(
       Object.entries(ephem.bodies).map(([name, data]) => [name, data.positions]),

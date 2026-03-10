@@ -331,6 +331,7 @@ export async function renderAppShell(root = document) {
                       <button id="workflowArtifactPoincareClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
                     <div class="workflow-param-grid">
+                      <div><label>Seeding</label><select id="workflowPoincareSeeding"><option value="axis_aligned" selected>Axis aligned</option><option value="single_axis">Single axis</option><option value="level_sets">Level sets</option><option value="radial">Radial</option><option value="random">Random</option></select></div>
                       <div><label>X axis</label><select id="workflowPoincareAxisX"></select></div>
                       <div><label>Y axis</label><select id="workflowPoincareAxisY"></select></div>
                     </div>

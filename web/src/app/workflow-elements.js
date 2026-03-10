@@ -153,6 +153,7 @@ export function resolveWorkflowElements() {
 
     workflowPoincareAxisXEl: document.getElementById("workflowPoincareAxisX"),
     workflowPoincareAxisYEl: document.getElementById("workflowPoincareAxisY"),
+    workflowPoincareSeedingEl: document.getElementById("workflowPoincareSeeding"),
 
     workflowLogStreamEl: document.getElementById("workflowLogStream"),
     workflowLogClearBtn: document.getElementById("workflowLogClearBtn"),

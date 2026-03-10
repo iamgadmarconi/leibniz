@@ -371,7 +371,7 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
     key = _cache_key(
         req,
         "center_manifold_map",
-        ("system", "libration_point", "degree", "energy", "section_coord", "axis_x", "axis_y"),
+        ("system", "libration_point", "degree", "energy", "section_coord", "axis_x", "axis_y", "seeding_strategy", "n_seeds"),
     )
     cached = _cache_get(key)
     if cached is not None:
@@ -388,17 +388,22 @@ def generate_cr3bp_center_manifold_map(req: Any) -> dict[str, Any]:
         "p3": ("q2", "p2"),
     }
     axis_default = default_axes.get(section_coord.lower(), ("q2", "p2"))
-    payload = dict(
-        _native_generate_cr3bp_center_manifold_map(
-            system_id,
-            libration_point,
-            degree,
-            energy,
-            section_coord,
-            str(_field(req, "axis_x", axis_default[0])),
-            str(_field(req, "axis_y", axis_default[1])),
-        )
-    )
+    kwargs = {
+        "system_id": system_id,
+        "libration_point": libration_point,
+        "degree": degree,
+        "energy": energy,
+        "section_coord": section_coord,
+        "axis_x": str(_field(req, "axis_x", axis_default[0])),
+        "axis_y": str(_field(req, "axis_y", axis_default[1])),
+    }
+    seeding = _field(req, "seeding_strategy", "axis_aligned")
+    if seeding is not None:
+        kwargs["seeding_strategy"] = seeding
+    n_seeds = _field(req, "n_seeds", None)
+    if n_seeds is not None:
+        kwargs["n_seeds"] = int(n_seeds)
+    payload = dict(_native_generate_cr3bp_center_manifold_map(**kwargs))
     _cache_set(key, payload)
     return payload
 
