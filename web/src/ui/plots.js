@@ -717,17 +717,20 @@ export function createPlotController(config) {
   `;
 
     const states = result.states;
-    const dim = states[0].length;
+    const hasStateRows = Array.isArray(states) && states.length > 0 && Array.isArray(states[0]);
+    const dim = hasStateRows ? states[0].length : 0;
     const cols = (idx) => states.map((row) => row[idx]);
     const stateLabels = getStateLabels(dim, baseStateNames);
     const traces = [];
-    for (let idx = 0; idx < Math.min(dim, 6); idx += 1) {
-      traces.push({
-        x: result.times,
-        y: cols(idx),
-        name: stateLabels[idx],
-        mode: "lines",
-      });
+    if (hasStateRows) {
+      for (let idx = 0; idx < Math.min(dim, 6); idx += 1) {
+        traces.push({
+          x: result.times,
+          y: cols(idx),
+          name: stateLabels[idx],
+          mode: "lines",
+        });
+      }
     }
 
     plotly.react(
