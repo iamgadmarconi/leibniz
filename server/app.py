@@ -14,7 +14,11 @@ from leibniz.astro import (
     get_body_positions,
     load_kernels,
 )
-from leibniz.astro.asteroids import ASTEROID_RENDER_BODIES
+from leibniz.astro.asteroids import (
+    ASTEROID_BODY_CATALOG,
+    ASTEROID_RENDER_BODIES,
+    asteroid_display_name,
+)
 from leibniz.dynamics import (
     generate_cr3bp_initial_condition,
     generate_cr3bp_libration_points,
@@ -298,7 +302,7 @@ def cr3bp_center_manifold_map_lift_point(req: Cr3bpCenterManifoldMapLiftPointReq
 
 @app.get("/api/bodies", response_model=list[BodyInfo])
 def get_bodies():
-    return [
+    result = [
         BodyInfo(
             id=name,
             spice_id=entry.spice_id,
@@ -308,6 +312,19 @@ def get_bodies():
         )
         for name, entry in BODY_CATALOG.items()
     ]
+    for body_id, entry in ASTEROID_BODY_CATALOG.items():
+        num = int(body_id.replace("ast_", "")) if body_id.startswith("ast_") else 0
+        result.append(
+            BodyInfo(
+                id=body_id,
+                spice_id=entry.spice_id,
+                mu=entry.mu,
+                radius_km=entry.radius_km,
+                color=entry.color,
+                name=asteroid_display_name(num),
+            )
+        )
+    return result
 
 
 @app.post("/api/ephemeris")
