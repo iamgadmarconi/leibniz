@@ -935,7 +935,7 @@ export async function initApp(options = {}) {
         if (!body?.id) continue;
         const option = document.createElement("option");
         option.value = body.id;
-        option.textContent = body.id;
+        option.textContent = body.name || body.id;
         selectEl.appendChild(option);
       }
     }
@@ -943,11 +943,12 @@ export async function initApp(options = {}) {
     if (els.workflowTransferArrivalBodyEl) els.workflowTransferArrivalBodyEl.value = "mars";
     transferActions.setSearchRanges(getDefaultSearchRanges());
     startup.complete("bodies", "Caching 3D textures", "Body catalog ready. Warming mesh and texture caches.");
+    const coreBodyIds = bodies.map((b) => b?.id || b?.name).filter((id) => id && !/^ast_\d+$/i.test(id));
     await Promise.all([
       backgroundPreloadPromise,
       plotAssetPreloadPromise,
       preloadBodyAssets({
-        bodyIds: bodies.map((body) => body?.id || body?.name),
+        bodyIds: coreBodyIds,
         onProgress: ({ completed, total, label }) => {
           startup.update(
             "bodyAssets",

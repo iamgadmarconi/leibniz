@@ -32,7 +32,13 @@ function bindPerturbationToggles(ctx) {
 
   if (optional.renderAsteroids) {
     optional.renderAsteroids.onchange = () => {
+      ctx.setAsteroidTogglePreference?.("render", optional.renderAsteroids.checked);
       void ctx.refreshEphemerisPreview?.();
+    };
+  }
+  if (optional.includeAsteroidPhysics) {
+    optional.includeAsteroidPhysics.onchange = () => {
+      ctx.setAsteroidTogglePreference?.("includePhysics", optional.includeAsteroidPhysics.checked);
     };
   }
 }

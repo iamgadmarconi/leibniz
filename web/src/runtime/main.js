@@ -48,13 +48,20 @@ function isAsteroidBodyId(bodyId) {
   return /^ast_\d+$/i.test(String(bodyId || ""));
 }
 
+function getBodyDisplayName(bodyId) {
+  if (!bodyId) return "";
+  const catalog = bodyCatalog[bodyId];
+  if (catalog?.name) return catalog.name;
+  return String(bodyId);
+}
+
 function upsertFocusOption(bodyId) {
   const focusSelect = document.getElementById("focusSelect");
   if (!focusSelect || !bodyId) return;
   if (focusSelect.querySelector(`option[value="${bodyId}"]`)) return;
   const option = document.createElement("option");
   option.value = bodyId;
-  option.textContent = bodyId;
+  option.textContent = getBodyDisplayName(bodyId);
   focusSelect.appendChild(option);
 }
 
@@ -342,12 +349,12 @@ function renderLoop(frameTimestampMs = 0) {
   for (const [id, mesh] of Object.entries(bodyMeshes)) {
     bodyPositions[id] = mesh.position;
   }
-  hud.updateLabels(bodyPositions, camera, renderer);
+  hud.updateLabels(bodyPositions, camera, renderer, { getDisplayName: getBodyDisplayName });
 
   const hudData = {
     epoch: epochStr,
     elapsed: animTimes ? animTime - animTimes[0] : 0,
-    focusedBody: cameraController.currentFocus || "—",
+    focusedBody: getBodyDisplayName(cameraController.currentFocus) || "—",
     bodyDistances: {},
   };
 
@@ -627,8 +634,9 @@ export async function previewBodyEphemeris(bodyEphemeris, times, epoch = "") {
 }
 
 export async function loadInitialView() {
-  const bodyNames = Object.keys(bodyCatalog);
-  if (bodyNames.length === 0) return;
+  const allBodyNames = Object.keys(bodyCatalog);
+  if (allBodyNames.length === 0) return;
+  const bodyNames = allBodyNames.filter((id) => !isAsteroidBodyId(id));
 
   try {
     const epochEl = document.getElementById("epochInput");

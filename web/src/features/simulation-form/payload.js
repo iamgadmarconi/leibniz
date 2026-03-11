@@ -14,6 +14,10 @@ export function buildSimulationPayload(ctx) {
   const isNbodyNoObject = ctx.isNbodyMode?.() && !ctx.hasObjectAdded?.();
   let dynamics;
   let selectedModel = null;
+  const asteroidOptionsEnabled = ctx.isNbodyMode?.();
+  const renderAsteroids = asteroidOptionsEnabled && !!elements.optional.renderAsteroids?.checked;
+  const includeAsteroidPhysics =
+    asteroidOptionsEnabled && !!elements.optional.includeAsteroidPhysics?.checked;
 
   if (dynType === "builtin") {
     const modelId = elements.required.modelSelect.value;
@@ -101,8 +105,8 @@ export function buildSimulationPayload(ctx) {
     central_body: isNbodyNoObject ? "sun" : centralBody,
     state_type: stateType,
     epoch: elements.required.epochInput.value,
-    render_asteroids: !!elements.optional.renderAsteroids?.checked,
-    include_asteroid_physics: !!elements.optional.includeAsteroidPhysics?.checked,
+    render_asteroids: renderAsteroids,
+    include_asteroid_physics: includeAsteroidPhysics,
   };
 
   if (

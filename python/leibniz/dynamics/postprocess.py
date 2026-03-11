@@ -25,7 +25,9 @@ def _dedupe_body_names(body_names: list[str]) -> list[str]:
     return list(dict.fromkeys(str(name).strip().lower() for name in body_names if str(name).strip()))
 
 
-def _requested_asteroid_render_names(req: Any) -> list[str]:
+def _requested_asteroid_render_names(req: Any, dynamics: Any) -> list[str]:
+    if str(_field(dynamics, "type", "")).lower() != "nbody":
+        return []
     if not _field(req, "render_asteroids", False):
         return []
     return list(ASTEROID_RENDER_BODIES)
@@ -46,7 +48,7 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         if isinstance(name, str) and str(name).strip()
     ]
     body_ephem = None
-    asteroid_render_names = _requested_asteroid_render_names(req)
+    asteroid_render_names = _requested_asteroid_render_names(req, dynamics)
 
     if execution.is_cr3bp:
         if execution.cr3bp_system_id is None:

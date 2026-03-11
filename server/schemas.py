@@ -137,6 +137,7 @@ class BodyInfo(BaseModel):
     mu: float
     radius_km: float
     color: str
+    name: str | None = None
 
 
 class LambertTransferRequest(BaseModel):

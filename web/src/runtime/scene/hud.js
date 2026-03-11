@@ -83,21 +83,22 @@ export class HUD {
     }
   }
 
-  createLabel(name) {
+  createLabel(key, text = key) {
     const el = document.createElement("div");
     el.style.cssText = HUD_STYLES.label;
-    el.textContent = name;
+    el.textContent = text;
     this.container.appendChild(el);
-    this.labels[name] = el;
+    this.labels[key] = el;
     return el;
   }
 
-  updateLabels(bodyPositions, camera, renderer) {
-    const { width, height } = renderer.domElement;
+  updateLabels(bodyPositions, camera, renderer, options = {}) {
+    const { getDisplayName } = options;
+    const { clientWidth: width, clientHeight: height } = renderer.domElement;
 
     for (const [name, pos] of Object.entries(bodyPositions)) {
       let el = this.labels[name];
-      if (!el) el = this.createLabel(name);
+      if (!el) el = this.createLabel(name, getDisplayName ? getDisplayName(name) : name);
 
       this.projVec.set(pos.x, pos.y, pos.z).project(camera);
 
@@ -112,6 +113,7 @@ export class HUD {
         el.style.left = `${sx}px`;
         el.style.top = `${sy - 10}px`;
       }
+      if (getDisplayName) el.textContent = getDisplayName(name);
     }
   }
 

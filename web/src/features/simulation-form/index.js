@@ -77,6 +77,7 @@ export function createSimulationFormController(config) {
   const defaultCr3bpInitialConditionRequest =
     cr3bpInitialConditionRequest || api.cr3bpInitialConditionRequest;
 
+  const elements = createDomMap(root);
   const state = {
     models: Array.isArray(initialModels) ? [...initialModels] : [],
     bodyCatalog: Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [],
@@ -84,9 +85,12 @@ export function createSimulationFormController(config) {
     lastResult: null,
     hasObjectAdded: false,
     previewRequestSeq: 0,
+    asteroidToggles: {
+      render: !!elements.optional.renderAsteroids?.checked,
+      includePhysics: !!elements.optional.includeAsteroidPhysics?.checked,
+    },
+    asteroidTogglesForcedOff: false,
   };
-
-  const elements = createDomMap(root);
   const ctx = {
     root,
     elements,
@@ -125,6 +129,44 @@ export function createSimulationFormController(config) {
     onCentralBodyChange: () => {},
     bindEvents: () => {},
     cr3bpInitialConditionRequest: defaultCr3bpInitialConditionRequest,
+  };
+  ctx.setAsteroidTogglePreference = (key, value) => {
+    if (key === "render") {
+      state.asteroidToggles.render = !!value;
+      return;
+    }
+    if (key === "includePhysics") {
+      state.asteroidToggles.includePhysics = !!value;
+    }
+  };
+  ctx.syncAsteroidOptionAvailability = () => {
+    const renderAsteroidsEl = elements.optional.renderAsteroids;
+    const includeAsteroidPhysicsEl = elements.optional.includeAsteroidPhysics;
+    const asteroidOptionsEnabled = ctx.isNbodyMode?.();
+
+    if (!asteroidOptionsEnabled && !state.asteroidTogglesForcedOff) {
+      if (renderAsteroidsEl) {
+        state.asteroidToggles.render = !!renderAsteroidsEl.checked;
+      }
+      if (includeAsteroidPhysicsEl) {
+        state.asteroidToggles.includePhysics = !!includeAsteroidPhysicsEl.checked;
+      }
+    }
+
+    if (renderAsteroidsEl) {
+      renderAsteroidsEl.disabled = !asteroidOptionsEnabled;
+      renderAsteroidsEl.checked = asteroidOptionsEnabled
+        ? !!state.asteroidToggles.render
+        : false;
+    }
+    if (includeAsteroidPhysicsEl) {
+      includeAsteroidPhysicsEl.disabled = !asteroidOptionsEnabled;
+      includeAsteroidPhysicsEl.checked = asteroidOptionsEnabled
+        ? !!state.asteroidToggles.includePhysics
+        : false;
+    }
+
+    state.asteroidTogglesForcedOff = !asteroidOptionsEnabled;
   };
 
   function getPreviewBaseBodies() {
@@ -211,11 +253,13 @@ export function createSimulationFormController(config) {
   ctx.setCr3bpMode = (enabled) => setCr3bpMode(ctx, enabled);
   ctx.onModelChange = () => {
     onModelChange(ctx);
+    ctx.syncAsteroidOptionAvailability();
     ctx.syncInitialStateVisibility?.();
     ctx.syncFrameBodyOptions();
   };
   ctx.toggleDynType = () => {
     toggleDynType(ctx);
+    ctx.syncAsteroidOptionAvailability();
     ctx.syncInitialStateVisibility?.();
     ctx.syncFrameBodyOptions();
   };
@@ -253,7 +297,7 @@ export function createSimulationFormController(config) {
       bodies: baseBodies,
       epoch,
       ...getPreviewRange(),
-      render_asteroids: !!elements.optional.renderAsteroids?.checked,
+      render_asteroids: ctx.isNbodyMode() && !!elements.optional.renderAsteroids?.checked,
     };
     const ephem = await defaultEphemerisRequest(payload);
     if (requestSeq !== state.previewRequestSeq) return ephem;
