@@ -97,6 +97,11 @@ def _cache_result(
     trajectory_times_et: list[float] | None = None,
 ) -> None:
     global _last_result
+    if not trajectory_states:
+        trajectory_states = None
+        trajectory_times = None
+        trajectory_times_et = None
+
     native_frame_bundle = None
     try:
         native_frame_bundle = create_native_frame_bundle(
