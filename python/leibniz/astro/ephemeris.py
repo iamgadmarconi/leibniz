@@ -173,6 +173,11 @@ def epoch_to_et(iso_str: str) -> float:
     return _with_spice_lock(spiceypy.utc2et, iso_str)
 
 
+def et_to_utc(epoch_et: float, fmt: str = "ISOC", prec: int = 3) -> str:
+    """Convert SPICE ephemeris time (ET) to a UTC string."""
+    return _with_spice_lock(spiceypy.et2utc, epoch_et, fmt, prec)
+
+
 def get_body_state(body_name: str, epoch_et: float) -> list[float]:
     """Return [x, y, z, vx, vy, vz] (km, km/s) in ECLIPJ2000 relative to Sun."""
     load_kernels(include_asteroids=is_asteroid_body_name(body_name))

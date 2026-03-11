@@ -22,14 +22,19 @@ class BodyEntry:
     atmo_rho0: float = 0.0     # kg/m^3 at h0
     atmo_h0: float = 0.0       # km (reference altitude)
     atmo_scale_h: float = 0.0  # km
+    semi_major_axis_km: float = 0.0  # heliocentric semi-major axis (km)
+    soi_km: float = 0.0  # sphere of influence radius (km)
+    min_flyby_altitude_km: float = 200.0  # safe minimum flyby altitude (km)
 
 
 BODY_CATALOG: dict[str, BodyEntry] = {
     # --- Sun ---
     "sun": BodyEntry(spice_id=10, mu=132712440041.94, radius_km=695700.0, color="#FDB813"),
     # --- Inner planets ---
-    "mercury": BodyEntry(spice_id=1, mu=22031.868551, radius_km=2439.7, color="#8C7E6C"),
-    "venus": BodyEntry(spice_id=2, mu=324858.592, radius_km=6051.8, color="#E8CDA0"),
+    "mercury": BodyEntry(spice_id=1, mu=22031.868551, radius_km=2439.7, color="#8C7E6C",
+                         semi_major_axis_km=57909050.0, soi_km=112000.0, min_flyby_altitude_km=200.0),
+    "venus": BodyEntry(spice_id=2, mu=324858.592, radius_km=6051.8, color="#E8CDA0",
+                       semi_major_axis_km=108208000.0, soi_km=616000.0, min_flyby_altitude_km=300.0),
     "earth": BodyEntry(
         spice_id=399,
         mu=398600.435507,
@@ -44,6 +49,9 @@ BODY_CATALOG: dict[str, BodyEntry] = {
         atmo_rho0=1.225,
         atmo_h0=0.0,
         atmo_scale_h=8.5,
+        semi_major_axis_km=149597870.7,
+        soi_km=925000.0,
+        min_flyby_altitude_km=200.0,
     ),
     "moon": BodyEntry(
         spice_id=301,
@@ -68,12 +76,16 @@ BODY_CATALOG: dict[str, BodyEntry] = {
         atmo_rho0=0.020,
         atmo_h0=0.0,
         atmo_scale_h=11.1,
+        semi_major_axis_km=227939200.0,
+        soi_km=577000.0,
+        min_flyby_altitude_km=200.0,
     ),
     # --- Mars moons ---
     "phobos": BodyEntry(spice_id=401, mu=7.087546066894452e-4, radius_km=11.2, color="#B87333"),
     "deimos": BodyEntry(spice_id=402, mu=9.615569648120313e-5, radius_km=6.3, color="#8B7355"),
     # --- Jupiter ---
-    "jupiter": BodyEntry(spice_id=599, mu=126686531.9003704, radius_km=69911, color="#C88B3A"),
+    "jupiter": BodyEntry(spice_id=599, mu=126686531.9003704, radius_km=69911, color="#C88B3A",
+                         semi_major_axis_km=778479000.0, soi_km=48200000.0, min_flyby_altitude_km=100000.0),
     "io": BodyEntry(spice_id=501, mu=5959.915466180539, radius_km=1821.5, color="#F4D03F"),
     "europa": BodyEntry(spice_id=502, mu=3202.712099607295, radius_km=1560.8, color="#F5F5DC"),
     "ganymede": BodyEntry(spice_id=503, mu=9887.832752719638, radius_km=2631.2, color="#C0C0C0"),
@@ -84,7 +96,8 @@ BODY_CATALOG: dict[str, BodyEntry] = {
     "adrastea": BodyEntry(spice_id=515, mu=0.000139, radius_km=8.3, color="#8B4513"),
     "metis": BodyEntry(spice_id=516, mu=0.002501, radius_km=22.3, color="#D2691E"),
     # --- Saturn ---
-    "saturn": BodyEntry(spice_id=699, mu=37931206.23436167, radius_km=58232, color="#F4D03F"),
+    "saturn": BodyEntry(spice_id=699, mu=37931206.23436167, radius_km=58232, color="#F4D03F",
+                        semi_major_axis_km=1432090000.0, soi_km=54800000.0, min_flyby_altitude_km=60000.0),
     "mimas": BodyEntry(spice_id=601, mu=2.503488768152587, radius_km=198.2, color="#D3D3D3"),
     "enceladus": BodyEntry(spice_id=602, mu=7.210366688598896, radius_km=252.1, color="#FFFAF0"),
     "tethys": BodyEntry(spice_id=603, mu=41.21352885489587, radius_km=531.0, color="#F5F5F5"),

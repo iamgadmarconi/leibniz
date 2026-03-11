@@ -1,8 +1,12 @@
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule};
+use pyo3::types::{PyDict, PyList, PyModule};
 
+use native_core::transfers::mga::{
+    BodyEphemerisTable, MgaBounds, MgaGlobalOptions, MgaOptimizeOptions, SequenceSpec,
+    optimize_sequence_global,
+};
 use native_core::transfers::{
     LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
     TransferPath,
@@ -170,8 +174,155 @@ fn solve_lambert_porkchop<'py>(
     Ok(out)
 }
 
+/// Parse a list of ephemeris-table dicts from Python into Rust BodyEphemerisTable.
+///
+/// Each dict must have: body_id (str), mu (float), radius_km (float),
+/// min_flyby_altitude_km (float), times_et (list[float]),
+/// positions (list[float] -- flattened x,y,z triples),
+/// velocities (list[float] -- flattened vx,vy,vz triples).
+fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphemerisTable>> {
+    let mut tables = Vec::with_capacity(py_list.len());
+    for item in py_list.iter() {
+        let d: &Bound<'_, PyDict> = item.cast()?;
+        let body_id: String = d
+            .get_item("body_id")?
+            .ok_or_else(|| PyValueError::new_err("ephemeris entry missing 'body_id'"))?
+            .extract()?;
+        let mu: f64 = d
+            .get_item("mu")?
+            .ok_or_else(|| PyValueError::new_err("ephemeris entry missing 'mu'"))?
+            .extract()?;
+        let radius_km: f64 = d
+            .get_item("radius_km")?
+            .ok_or_else(|| PyValueError::new_err("ephemeris entry missing 'radius_km'"))?
+            .extract()?;
+        let min_flyby_altitude_km: f64 = d
+            .get_item("min_flyby_altitude_km")?
+            .ok_or_else(|| {
+                PyValueError::new_err("ephemeris entry missing 'min_flyby_altitude_km'")
+            })?
+            .extract()?;
+        let times_et: Vec<f64> = d
+            .get_item("times_et")?
+            .ok_or_else(|| PyValueError::new_err("ephemeris entry missing 'times_et'"))?
+            .extract()?;
+        let positions: Vec<f64> = d
+            .get_item("positions")?
+            .ok_or_else(|| PyValueError::new_err("ephemeris entry missing 'positions'"))?
+            .extract()?;
+        let velocities: Vec<f64> = d
+            .get_item("velocities")?
+            .ok_or_else(|| PyValueError::new_err("ephemeris entry missing 'velocities'"))?
+            .extract()?;
+
+        tables.push(BodyEphemerisTable {
+            body_id,
+            mu,
+            radius_km,
+            min_flyby_altitude_km,
+            times_et,
+            positions,
+            velocities,
+        });
+    }
+    Ok(tables)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    body_indices,
+    ephemeris_tables,
+    t0_bounds,
+    tof_bounds,
+    departure_altitude_km = 200.0,
+    arrival_altitude_km = 300.0,
+    max_c3 = None,
+    max_arrival_vinf = None,
+    mu_central = 132_712_440_041.94,
+    population_size = 0,
+    generations = 500,
+    sqp_refinement_count = 5,
+    seed = 0,
+))]
+fn solve_mga_global<'py>(
+    py: Python<'py>,
+    body_indices: Vec<usize>,
+    ephemeris_tables: &Bound<'py, PyList>,
+    t0_bounds: [f64; 2],
+    tof_bounds: [f64; 2],
+    departure_altitude_km: f64,
+    arrival_altitude_km: f64,
+    max_c3: Option<f64>,
+    max_arrival_vinf: Option<f64>,
+    mu_central: f64,
+    population_size: usize,
+    generations: usize,
+    sqp_refinement_count: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyList>> {
+    let ephemeris = parse_ephemeris_tables(ephemeris_tables)?;
+    let sequence = SequenceSpec { body_indices };
+
+    let mga_options = MgaOptimizeOptions {
+        departure_altitude_km,
+        arrival_altitude_km,
+        include_departure_dv: true,
+        include_arrival_dv: true,
+        max_c3,
+        max_arrival_vinf,
+        mu_central,
+    };
+
+    let mga_bounds = MgaBounds {
+        t0_bounds,
+        tof_bounds,
+        total_tof_bounds: None,
+    };
+
+    let global_opts = MgaGlobalOptions {
+        population_size,
+        generations,
+        sqp_refinement_count,
+        seed,
+    };
+
+    let results = optimize_sequence_global(
+        &sequence,
+        &ephemeris,
+        &mga_options,
+        &mga_bounds,
+        &global_opts,
+    );
+
+    let out = PyList::empty(py);
+    for result in &results {
+        let d = PyDict::new(py);
+        d.set_item("feasible", result.feasible)?;
+        d.set_item("total_dv", result.total_dv)?;
+        d.set_item("departure_dv", result.departure_dv)?;
+        d.set_item("arrival_dv", result.arrival_dv)?;
+        d.set_item("t0", result.t0)?;
+        d.set_item("encounter_epochs", result.encounter_epochs.clone())?;
+
+        let legs_list = PyList::empty(py);
+        for leg in &result.legs {
+            let ld = PyDict::new(py);
+            ld.set_item("v_inf_dep", leg.v_inf_dep.to_vec())?;
+            ld.set_item("v_inf_arr", leg.v_inf_arr.to_vec())?;
+            ld.set_item("dsm_dv_mag", leg.dsm_dv_mag)?;
+            ld.set_item("feasible", leg.feasible)?;
+            legs_list.append(ld)?;
+        }
+        d.set_item("legs", legs_list)?;
+        d.set_item("flyby_turning_angles", result.flyby_turning_angles.clone())?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_lambert, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_porkchop, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_mga_global, m)?)?;
     Ok(())
 }

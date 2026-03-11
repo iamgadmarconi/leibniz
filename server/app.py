@@ -38,7 +38,15 @@ from leibniz.frames import (
     compute_ground_track_terminator,
     create_native_frame_bundle,
 )
-from leibniz.transfers import solve_lambert_porkchop, solve_lambert_transfer
+from leibniz.transfers import (
+    solve_lambert_porkchop,
+    solve_lambert_transfer,
+    compute_flyby,
+    compute_tisserand_graph,
+    evaluate_mga_sequence,
+    enumerate_mga_sequences,
+    optimize_mga_sequence,
+)
 
 from .schemas import (
     BodyInfo,
@@ -60,15 +68,25 @@ from .schemas import (
     Cr3bpOrbitFamilyResponse,
     Diagnostics,
     EphemerisRequest,
+    FlybyRequest,
+    FlybyResponse,
     LambertPorkchopRequest,
     LambertPorkchopResponse,
     LambertTransferRequest,
     LambertTransferResponse,
+    MGAEnumerateRequest,
+    MGAEnumerateResponse,
+    MGAOptimizeRequest,
+    MGAOptimizeResponse,
+    MGASequenceRequest,
+    MGASequenceResponse,
     ModelSchema,
     NBodyDynamics,
     ReframeRequest,
     SimulationRequest,
     SimulationResponse,
+    TisserandRequest,
+    TisserandResponse,
     ValidateRequest,
     ValidateResponse,
 )
@@ -444,6 +462,60 @@ def validate_equations(req: ValidateRequest):
         return ValidateResponse(valid=True)
     except Exception as exc:
         return ValidateResponse(valid=False, error=str(exc))
+
+
+@app.post("/api/transfers/tisserand", response_model=TisserandResponse)
+def tisserand_graph(req: TisserandRequest):
+    try:
+        return compute_tisserand_graph(req)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post("/api/transfers/flyby", response_model=FlybyResponse)
+def flyby_compute(req: FlybyRequest):
+    try:
+        return compute_flyby(req)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post("/api/transfers/mga", response_model=MGASequenceResponse)
+def mga_evaluate(req: MGASequenceRequest):
+    try:
+        return evaluate_mga_sequence(req)
+    except ImportError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post("/api/transfers/mga/enumerate", response_model=MGAEnumerateResponse)
+def mga_enumerate(req: MGAEnumerateRequest):
+    try:
+        return enumerate_mga_sequences(req)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.post("/api/transfers/mga/optimize", response_model=MGAOptimizeResponse)
+def mga_optimize(req: MGAOptimizeRequest):
+    try:
+        return optimize_mga_sequence(req)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(500, detail=str(exc)) from exc
 
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"

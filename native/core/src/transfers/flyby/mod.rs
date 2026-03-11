@@ -1,0 +1,14 @@
+/// Flyby mechanics: gravity-assist geometry, B-plane mapping, departure and
+/// arrival maneuver computations.
+pub mod arrival;
+pub mod departure;
+pub mod geometry;
+pub mod types;
+
+pub use arrival::{arrival_delta_v, arrival_delta_v_from_altitude};
+pub use departure::{departure_delta_v, departure_delta_v_from_altitude};
+pub use geometry::{
+    bplane_frame, bplane_from_rp_beta, flyby_eccentricity, flyby_semi_major_axis, impact_parameter,
+    powered_flyby, rp_beta_from_bplane, soi_radius, turning_angle, unpowered_flyby,
+};
+pub use types::{ArrivalResult, BPlane, DepartureResult, FlybyResult, PoweredFlybyResult};
