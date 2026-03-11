@@ -5,7 +5,11 @@
 
 import flatpickr from "flatpickr";
 import { createBodySelector } from "../../ui/body-selector.js";
-import { getBodyDisplayName } from "../../features/simulation-form/body-systems.js";
+import {
+  getBodyDisplayName,
+  getBodyName,
+  isAsteroidBodyId,
+} from "../../features/simulation-form/body-systems.js";
 import { bodyColors } from "../constants.js";
 
 const TISSERAND_COLORS = {
@@ -26,14 +30,72 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
-const TISSERAND_BODY_IDS = ["venus", "earth", "mars", "jupiter", "saturn"];
-const FLYBY_BODY_IDS = ["venus", "earth", "mars", "jupiter"];
+function formatMissionMode(mode) {
+  switch (String(mode || "")) {
+    case "orbit_insertion":
+      return "Onboard insertion";
+    case "total_dv_orbit_insertion":
+      return "Total insertion";
+    case "rendezvous":
+      return "Rendezvous";
+    case "total_dv_rendezvous":
+      return "Total rendezvous";
+    case "asteroid_target":
+      return "Asteroid target";
+    default:
+      return String(mode || "Unknown");
+  }
+}
+
+function formatSequenceLabel(sequence) {
+  return (Array.isArray(sequence) ? sequence : [])
+    .map((bodyId) => getBodyDisplayName(bodyId))
+    .join(" → ");
+}
+
+function formatLegFamily(leg) {
+  const revs = Number(leg?.revolutions ?? 0);
+  const path = String(leg?.path || "short");
+  const branch = String(leg?.branch || "right");
+  return `${revs} rev, ${path}, ${branch}`;
+}
+
+const MGA_BODY_FALLBACK_IDS = [
+  "mercury",
+  "venus",
+  "earth",
+  "mars",
+  "jupiter",
+  "saturn",
+  "uranus",
+  "neptune",
+];
 
 function bodyEntriesFromIds(ids, colors = bodyColors) {
   return ids.map((id) => ({
     id,
     label: getBodyDisplayName(id),
     color: colors[id] || "#808080",
+  }));
+}
+
+function getMgaSelectableBodies(bodyCatalog) {
+  const catalogBodies = (Array.isArray(bodyCatalog) ? bodyCatalog : [])
+    .map((body) => {
+      const id = String(getBodyName(body) || "").trim().toLowerCase();
+      return id ? { ...body, id } : null;
+    })
+    .filter((body) => body && body.id !== "sun" && !isAsteroidBodyId(body.id));
+
+  if (catalogBodies.length > 0) return catalogBodies;
+  return MGA_BODY_FALLBACK_IDS.map((id) => ({ id }));
+}
+
+function bodyEntriesFromCatalog(bodyCatalog) {
+  return getMgaSelectableBodies(bodyCatalog).map((body) => ({
+    id: body.id,
+    label: getBodyDisplayName(body, bodyCatalog),
+    color: body.color || bodyColors[body.id] || "#808080",
   }));
 }
 
@@ -44,6 +106,12 @@ export function createFlybyActions({
   fetchTisserandGraph,
   fetchMGAEnumerate,
   fetchMGAOptimize,
+  fetchMGAPropagate,
+  handleSimulationResult,
+  setupPlaybackUI,
+  addSpacecraftFocusButton,
+  getSimulationController,
+  getEpochInputElement,
   els,
 }) {
   let tisserandData = null;
@@ -51,14 +119,87 @@ export function createFlybyActions({
   let optimizeResult = null;
   let enumeratedSequences = [];
   let selectedSequence = null;
+  let selectedSequencePrefix = [];
+  let mgaBodyCatalog = [];
+  let isMgaEnumerating = false;
+  let hasMgaEnumerationStarted = false;
+  let mgaEnumerationError = "";
+  let mgaEnumerateTimer = null;
+  let mgaEnumerateRequestId = 0;
 
   let tisserandSelectedIds = new Set(["venus", "earth", "mars", "jupiter"]);
   let flybySelectedIds = new Set(["venus", "earth", "mars"]);
 
+  function getTisserandBodyEntries() {
+    return bodyEntriesFromCatalog(mgaBodyCatalog);
+  }
+
+  function getMgaBodyEntries() {
+    return bodyEntriesFromCatalog(mgaBodyCatalog);
+  }
+
+  function syncTisserandBodyControls() {
+    const entries = getTisserandBodyEntries();
+    const validIds = new Set(entries.map((entry) => entry.id));
+
+    tisserandSelectedIds = new Set(
+      Array.from(tisserandSelectedIds).filter((id) => validIds.has(id)),
+    );
+    tisserandBodySelector?.update({
+      bodyEntries: entries,
+      selectedIds: tisserandSelectedIds,
+    });
+  }
+
+  function syncMgaSelectOptions(selectEl, preferredValue) {
+    if (!selectEl) return;
+    const options = getMgaBodyEntries();
+    const currentValue = String(selectEl.value || "").trim().toLowerCase();
+    const nextValue = currentValue || preferredValue;
+
+    selectEl.innerHTML = "";
+    for (const optionDef of options) {
+      const option = document.createElement("option");
+      option.value = optionDef.id;
+      option.textContent = optionDef.label;
+      selectEl.appendChild(option);
+    }
+
+    if (options.some((option) => option.id === nextValue)) {
+      selectEl.value = nextValue;
+    } else if (options.some((option) => option.id === preferredValue)) {
+      selectEl.value = preferredValue;
+    } else if (options[0]) {
+      selectEl.value = options[0].id;
+    }
+  }
+
+  function syncMgaBodyControls() {
+    const entries = getMgaBodyEntries();
+    const validIds = new Set(entries.map((entry) => entry.id));
+
+    flybySelectedIds = new Set(
+      Array.from(flybySelectedIds).filter((id) => validIds.has(id)),
+    );
+    syncMgaSelectOptions(els.workflowMgaDepartureBodyEl, "earth");
+    syncMgaSelectOptions(els.workflowMgaArrivalBodyEl, "mars");
+    flybyBodySelector?.update({
+      bodyEntries: entries,
+      selectedIds: flybySelectedIds,
+    });
+  }
+
+  function setBodyCatalog(nextBodyCatalog) {
+    mgaBodyCatalog = Array.isArray(nextBodyCatalog) ? [...nextBodyCatalog] : [];
+    syncTisserandBodyControls();
+    syncMgaBodyControls();
+    scheduleMgaEnumeration();
+  }
+
   const tisserandBodySelector = els.workflowTisserandBodiesEl
     ? createBodySelector({
         container: els.workflowTisserandBodiesEl,
-        bodyEntries: bodyEntriesFromIds(TISSERAND_BODY_IDS, TISSERAND_COLORS),
+        bodyEntries: getTisserandBodyEntries(),
         selectedIds: tisserandSelectedIds,
         onSelectionChange: (next) => {
           tisserandSelectedIds = next;
@@ -71,15 +212,19 @@ export function createFlybyActions({
   const flybyBodySelector = els.workflowMgaFlybyCandidatesEl
     ? createBodySelector({
         container: els.workflowMgaFlybyCandidatesEl,
-        bodyEntries: bodyEntriesFromIds(FLYBY_BODY_IDS, TISSERAND_COLORS),
+        bodyEntries: getMgaBodyEntries(),
         selectedIds: flybySelectedIds,
         onSelectionChange: (next) => {
           flybySelectedIds = next;
           flybyBodySelector?.update({ selectedIds: next });
+          scheduleMgaEnumeration();
         },
         groupLabel: "Flyby candidates",
       })
     : null;
+
+  syncTisserandBodyControls();
+  syncMgaBodyControls();
 
   const launchRangePicker = els.workflowMgaLaunchRangeEl
     ? flatpickr(els.workflowMgaLaunchRangeEl, {
@@ -125,17 +270,29 @@ export function createFlybyActions({
     const maxTotalTofRaw = els.workflowMgaMaxTotalTofEl?.value;
     const maxC3Raw = els.workflowMgaMaxC3El?.value;
     const maxArrVinfRaw = els.workflowMgaMaxArrVinfEl?.value;
+    const minLaunchVinfRaw = els.workflowMgaLaunchVinfMinEl?.value;
+    const maxLaunchVinfRaw = els.workflowMgaLaunchVinfMaxEl?.value;
+    const missionMode = els.workflowMgaMissionModeEl?.value || "total_dv_orbit_insertion";
+    const asteroidNumberRaw = String(els.workflowMgaArrivalAsteroidNumberEl?.value || "").trim();
+    const asteroidNumber = asteroidNumberRaw ? parseInt(asteroidNumberRaw, 10) : null;
+    const arrivalBody = missionMode === "asteroid_target" && Number.isFinite(asteroidNumber) && asteroidNumber > 0
+      ? `ast_${asteroidNumber}`
+      : (els.workflowMgaArrivalBodyEl?.value || "mars");
 
     return {
       departure_body: els.workflowMgaDepartureBodyEl?.value || "earth",
-      arrival_body: els.workflowMgaArrivalBodyEl?.value || "mars",
+      arrival_body: arrivalBody,
+      target_asteroid_number: Number.isFinite(asteroidNumber) ? asteroidNumber : null,
       flyby_candidates: flybyCandidates.length > 0 ? flybyCandidates : ["venus", "earth", "mars"],
       max_flybys: parseInt(els.workflowMgaMaxFlybysEl?.value, 10) || 2,
       allow_resonant: els.workflowMgaAllowResonantEl?.checked || false,
+      mission_mode: missionMode,
       ...(function () {
         const r = readLaunchRange();
         return { launch_start: r.start, launch_end: r.end };
       })(),
+      launch_vinf_min: minLaunchVinfRaw ? parseFloat(minLaunchVinfRaw) : 0.0,
+      launch_vinf_max: maxLaunchVinfRaw ? parseFloat(maxLaunchVinfRaw) : 8.0,
       tof_min: parseFloat(els.workflowMgaTofMinEl?.value) || 60,
       tof_max: parseFloat(els.workflowMgaTofMaxEl?.value) || 500,
       max_total_tof_days: maxTotalTofRaw ? parseFloat(maxTotalTofRaw) : null,
@@ -143,6 +300,12 @@ export function createFlybyActions({
       max_arrival_vinf: maxArrVinfRaw ? parseFloat(maxArrVinfRaw) : null,
       departure_altitude_km: parseFloat(els.workflowMgaDepartureAltitudeEl?.value) || 200,
       arrival_altitude_km: parseFloat(els.workflowMgaArrivalAltitudeEl?.value) || 300,
+      arrival_eccentricity: parseFloat(els.workflowMgaArrivalEccentricityEl?.value) || 0,
+      max_revolutions: parseInt(els.workflowMgaMaxRevolutionsEl?.value, 10) || 0,
+      allow_short_way: els.workflowMgaAllowShortWayEl?.checked !== false,
+      allow_long_way: els.workflowMgaAllowLongWayEl?.checked || false,
+      allow_right_branch: els.workflowMgaAllowRightBranchEl?.checked !== false,
+      allow_left_branch: els.workflowMgaAllowLeftBranchEl?.checked !== false,
       population_size: parseInt(els.workflowMgaPopSizeEl?.value, 10) || 0,
       generations: parseInt(els.workflowMgaGenerationsEl?.value, 10) || 500,
     };
@@ -152,6 +315,305 @@ export function createFlybyActions({
     if (!el) return;
     el.textContent = text;
     el.className = "mini-status" + (type ? ` mini-status--${type}` : "");
+  }
+
+  function sameSequence(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((value, index) => value === b[index]);
+  }
+
+  function buildInitialSequencePrefix(departureBody, prefix = []) {
+    const start = String(departureBody || "").trim().toLowerCase();
+    if (!start) return [];
+
+    const normalized = Array.isArray(prefix)
+      ? prefix.map((value) => String(value || "").trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (normalized[0] !== start) return [start];
+    return normalized;
+  }
+
+  function getMatchingSequences(prefix, sequences = enumeratedSequences) {
+    const normalizedPrefix = Array.isArray(prefix) ? prefix : [];
+    return (Array.isArray(sequences) ? sequences : []).filter((sequence) =>
+      normalizedPrefix.every((bodyId, index) => sequence[index] === bodyId));
+  }
+
+  function getNextBodyOptions(prefix, sequences = enumeratedSequences) {
+    const counts = new Map();
+    for (const sequence of getMatchingSequences(prefix, sequences)) {
+      const nextBodyId = sequence[prefix.length];
+      if (!nextBodyId) continue;
+      counts.set(nextBodyId, (counts.get(nextBodyId) || 0) + 1);
+    }
+
+    return Array.from(counts.entries())
+      .map(([bodyId, count]) => ({ bodyId, count }))
+      .sort((left, right) =>
+        getBodyDisplayName(left.bodyId, mgaBodyCatalog).localeCompare(
+          getBodyDisplayName(right.bodyId, mgaBodyCatalog),
+        ));
+  }
+
+  function resolveCompletedSequence(prefix, sequences = enumeratedSequences) {
+    const matching = getMatchingSequences(prefix, sequences);
+    if (matching.length !== 1) return null;
+    return sameSequence(matching[0], prefix) ? matching[0] : null;
+  }
+
+  function normalizeSequencePrefix(prefix, sequences, departureBody) {
+    let nextPrefix = buildInitialSequencePrefix(departureBody, prefix);
+    while (nextPrefix.length > 1 && getMatchingSequences(nextPrefix, sequences).length === 0) {
+      nextPrefix = nextPrefix.slice(0, -1);
+    }
+    return nextPrefix;
+  }
+
+  function syncMgaActionState() {
+    if (els.workflowMgaOptimizeBtnEl) {
+      els.workflowMgaOptimizeBtnEl.disabled = isMgaEnumerating || !selectedSequence;
+    }
+
+    const hasSelectedSolution = Boolean(
+      !isMgaEnumerating && mgaResult && Array.isArray(optimizeResult?.sequence),
+    );
+    if (els.workflowMgaSeedBtnEl) {
+      els.workflowMgaSeedBtnEl.disabled = !hasSelectedSolution;
+    }
+    if (els.workflowMgaRunBtnEl) {
+      els.workflowMgaRunBtnEl.disabled = !hasSelectedSolution;
+    }
+  }
+
+  function renderOptimizeResults(result) {
+    if (!els.workflowMgaResultEl) return;
+    if (!result) {
+      mgaResult = null;
+      els.workflowMgaResultEl.innerHTML =
+        '<div class="workflow-meta-empty">Optimize a resolved chain to see ranked solutions.</div>';
+      syncMgaActionState();
+      return;
+    }
+
+    const solutions = result.solutions || [];
+    if (solutions.length === 0) {
+      mgaResult = null;
+      els.workflowMgaResultEl.innerHTML =
+        '<div class="workflow-meta-empty">No feasible solutions.</div>';
+      syncMgaActionState();
+      return;
+    }
+
+    const rows = solutions.slice(0, 15).map((sol, idx) => {
+      const launchStr = sol.launch_epoch_utc || sol.launch_epoch_et?.toFixed(0) || "—";
+      const tofStr = sol.total_tof_days?.toFixed(0) || "—";
+      return `<div class="workflow-sequence-card workflow-solution-card" data-sol-idx="${idx}">
+        <strong>#${idx + 1}</strong> J = ${sol.total_dv.toFixed(3)} km/s &middot;
+        ${escapeHtml(formatMissionMode(sol.mission_mode))} &middot;
+        Launch: ${escapeHtml(launchStr)} &middot; TOF: ${tofStr} d
+      </div>`;
+    });
+
+    els.workflowMgaResultEl.innerHTML =
+      `<div class="workflow-meta-title">Ranked Solutions (click to inspect)</div>` +
+      `<div class="workflow-sequence-list">${rows.join("")}</div>`;
+
+    els.workflowMgaResultEl.querySelectorAll(".workflow-solution-card").forEach((row) => {
+      row.addEventListener("click", () => {
+        const idx = parseInt(row.dataset.solIdx, 10);
+        if (Number.isFinite(idx) && solutions[idx]) {
+          renderSolutionDetail(solutions[idx]);
+          row.parentElement?.querySelectorAll(".workflow-solution-card").forEach((card) =>
+            card.classList.remove("workflow-sequence-card--selected"));
+          row.classList.add("workflow-sequence-card--selected");
+        }
+      });
+    });
+
+    renderSolutionDetail(solutions[0]);
+    els.workflowMgaResultEl.querySelector(".workflow-solution-card")?.classList.add("workflow-sequence-card--selected");
+  }
+
+  function clearMgaOptimizationState() {
+    optimizeResult = null;
+    mgaResult = null;
+    renderOptimizeResults(null);
+  }
+
+  function renderSequenceList(sequences = enumeratedSequences) {
+    if (!els.workflowMgaSequenceListEl) return;
+
+    const params = readMgaParams();
+    const departureBody = params.departure_body;
+    selectedSequencePrefix = buildInitialSequencePrefix(departureBody, selectedSequencePrefix);
+
+    const currentPathLabel = formatSequenceLabel(selectedSequencePrefix);
+    const matching = getMatchingSequences(selectedSequencePrefix, sequences);
+    const resolvedSequence = resolveCompletedSequence(selectedSequencePrefix, sequences);
+
+    let summaryText = "Adjust MGA inputs to build a candidate chain.";
+    if (mgaEnumerationError) {
+      summaryText = mgaEnumerationError;
+    } else if (isMgaEnumerating) {
+      summaryText = "Updating candidate chains...";
+    } else if (resolvedSequence) {
+      summaryText = "Resolved sequence selected. Ready to optimize.";
+    } else if (matching.length > 0) {
+      summaryText = `${matching.length} valid completion(s) remain for this prefix.`;
+    } else if (hasMgaEnumerationStarted) {
+      summaryText = "No valid sequences match the current settings.";
+    }
+
+    const parts = [
+      '<div class="workflow-meta-title">Candidate Chain</div>',
+      `<div class="workflow-chain-summary">
+        <div class="workflow-chain-path">${escapeHtml(currentPathLabel)}</div>
+        <div class="workflow-chain-caption">${escapeHtml(summaryText)}</div>
+      </div>`,
+    ];
+
+    if (mgaEnumerationError) {
+      parts.push(`<div class="workflow-meta-empty workflow-chain-empty">${escapeHtml(mgaEnumerationError)}</div>`);
+      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      return;
+    }
+
+    if (isMgaEnumerating) {
+      parts.push('<div class="workflow-meta-empty workflow-chain-empty">Enumerating candidate chains...</div>');
+      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      return;
+    }
+
+    if (!hasMgaEnumerationStarted) {
+      parts.push('<div class="workflow-meta-empty workflow-chain-empty">Waiting for MGA settings...</div>');
+      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      return;
+    }
+
+    if (!Array.isArray(sequences) || sequences.length === 0) {
+      parts.push('<div class="workflow-meta-empty workflow-chain-empty">No candidate sequences found for the current settings.</div>');
+      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      return;
+    }
+
+    const stepCards = [
+      `<div class="workflow-chain-step workflow-chain-step--fixed">
+        <div class="workflow-chain-step-header">
+          <span class="workflow-chain-step-title">Start</span>
+          <span class="workflow-chain-step-meta">fixed</span>
+        </div>
+        <div class="workflow-chain-fixed">${escapeHtml(getBodyDisplayName(departureBody, mgaBodyCatalog))}</div>
+      </div>`,
+    ];
+
+    let stepPrefix = [departureBody];
+    let stepIndex = 1;
+    while (true) {
+      const options = getNextBodyOptions(stepPrefix, sequences);
+      if (options.length === 0) break;
+
+      const selectedBodyId = options.some((option) => option.bodyId === selectedSequencePrefix[stepIndex])
+        ? selectedSequencePrefix[stepIndex]
+        : "";
+      const selectedDisplay = selectedBodyId
+        ? getBodyDisplayName(selectedBodyId, mgaBodyCatalog)
+        : "Select next body";
+
+      stepCards.push(
+        `<div class="workflow-chain-step">
+          <div class="workflow-chain-step-header">
+            <span class="workflow-chain-step-title">Body ${stepIndex}</span>
+            <span class="workflow-chain-step-meta">${escapeHtml(selectedDisplay)}</span>
+          </div>
+          <div class="workflow-chain-options">
+            ${options.map((option) => {
+              const isSelected = option.bodyId === selectedBodyId;
+              return `<button
+                type="button"
+                class="workflow-chain-option${isSelected ? " selected" : ""}"
+                data-step-idx="${stepIndex}"
+                data-body-id="${escapeHtml(option.bodyId)}"
+                aria-pressed="${isSelected ? "true" : "false"}"
+              >
+                <span class="workflow-chain-option-label">${escapeHtml(getBodyDisplayName(option.bodyId, mgaBodyCatalog))}</span>
+                <span class="workflow-chain-option-count">${option.count}</span>
+              </button>`;
+            }).join("")}
+          </div>
+        </div>`,
+      );
+
+      if (!selectedBodyId) break;
+      stepPrefix = [...stepPrefix, selectedBodyId];
+      stepIndex += 1;
+    }
+
+    if (resolvedSequence) {
+      const flybyCount = Math.max(0, resolvedSequence.length - 2);
+      stepCards.push(
+        `<div class="workflow-chain-resolution">
+          Ready to optimize · ${flybyCount} flyby${flybyCount === 1 ? "" : "s"}
+        </div>`,
+      );
+    }
+
+    parts.push(`<div class="workflow-chain-builder">${stepCards.join("")}</div>`);
+    els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+
+    els.workflowMgaSequenceListEl.querySelectorAll(".workflow-chain-option").forEach((button) => {
+      button.addEventListener("click", () => {
+        const stepIdx = parseInt(button.dataset.stepIdx, 10);
+        const bodyId = String(button.dataset.bodyId || "").trim().toLowerCase();
+        if (!Number.isFinite(stepIdx) || !bodyId) return;
+
+        const departure = readMgaParams().departure_body;
+        const nextPrefix = buildInitialSequencePrefix(departure, selectedSequencePrefix).slice(0, stepIdx);
+        nextPrefix.push(bodyId);
+        const normalizedPrefix = normalizeSequencePrefix(nextPrefix, enumeratedSequences, departure);
+        const prefixChanged = !sameSequence(selectedSequencePrefix, normalizedPrefix);
+        const nextSelectedSequence = resolveCompletedSequence(normalizedPrefix, enumeratedSequences);
+        const selectionChanged = !sameSequence(selectedSequence, nextSelectedSequence);
+        if (!prefixChanged && !selectionChanged) return;
+
+        selectedSequencePrefix = normalizedPrefix;
+        selectedSequence = nextSelectedSequence;
+        clearMgaOptimizationState();
+        renderSequenceList(enumeratedSequences);
+        syncMgaActionState();
+
+        if (nextSelectedSequence) {
+          appendWorkflowLog(`Selected sequence: ${formatSequenceLabel(nextSelectedSequence)}`);
+        }
+      });
+    });
+  }
+
+  function scheduleMgaEnumeration({ immediate = false } = {}) {
+    if (mgaEnumerateTimer) {
+      clearTimeout(mgaEnumerateTimer);
+      mgaEnumerateTimer = null;
+    }
+
+    const params = readMgaParams();
+    selectedSequence = null;
+    selectedSequencePrefix = buildInitialSequencePrefix(params.departure_body, selectedSequencePrefix);
+    mgaEnumerationError = "";
+    hasMgaEnumerationStarted = true;
+    isMgaEnumerating = true;
+    clearMgaOptimizationState();
+    renderSequenceList(enumeratedSequences);
+    syncMgaActionState();
+
+    const runEnumeration = () => {
+      mgaEnumerateTimer = null;
+      enumerateMGASequences().catch(() => {});
+    };
+
+    if (immediate) {
+      runEnumeration();
+    } else {
+      mgaEnumerateTimer = setTimeout(runEnumeration, 250);
+    }
   }
 
   // ---- Tisserand ----
@@ -234,9 +696,29 @@ export function createFlybyActions({
 
   async function enumerateMGASequences() {
     const params = readMgaParams();
+    const requestId = ++mgaEnumerateRequestId;
+    selectedSequence = null;
+    selectedSequencePrefix = buildInitialSequencePrefix(params.departure_body, selectedSequencePrefix);
+    mgaEnumerationError = "";
+    hasMgaEnumerationStarted = true;
+    isMgaEnumerating = true;
+    clearMgaOptimizationState();
+    renderSequenceList(enumeratedSequences);
+    syncMgaActionState();
+
+    if (params.mission_mode === "asteroid_target" && !(params.target_asteroid_number > 0)) {
+      isMgaEnumerating = false;
+      enumeratedSequences = [];
+      selectedSequencePrefix = buildInitialSequencePrefix(params.departure_body);
+      mgaEnumerationError = "Target asteroid number required";
+      setStatus(els.workflowMgaStatusEl, "Target asteroid number required", "error");
+      renderSequenceList(enumeratedSequences);
+      syncMgaActionState();
+      return null;
+    }
     setStatus(els.workflowMgaStatusEl, "Enumerating...");
     appendWorkflowLog(
-      `Enumerating sequences: ${params.departure_body} → ${params.arrival_body}, ` +
+      `Enumerating sequences: ${formatSequenceLabel([params.departure_body, params.arrival_body])}, ` +
       `candidates: ${params.flyby_candidates.join(", ")}, max flybys: ${params.max_flybys}...`,
     );
 
@@ -249,52 +731,37 @@ export function createFlybyActions({
         allow_resonant: params.allow_resonant,
       });
 
+      if (requestId !== mgaEnumerateRequestId) return null;
+
       enumeratedSequences = result.sequences || [];
       const count = enumeratedSequences.length;
+      isMgaEnumerating = false;
+      selectedSequencePrefix = normalizeSequencePrefix(
+        selectedSequencePrefix,
+        enumeratedSequences,
+        params.departure_body,
+      );
+      selectedSequence = resolveCompletedSequence(selectedSequencePrefix, enumeratedSequences);
 
       setStatus(els.workflowMgaStatusEl, `Found ${count} sequence(s)`, "ok");
       appendWorkflowLog(`Found ${count} candidate sequence(s).`);
       renderSequenceList(enumeratedSequences);
+      syncMgaActionState();
       return result;
     } catch (error) {
+      if (requestId !== mgaEnumerateRequestId) return null;
       const msg = error instanceof Error ? error.message : String(error);
+      isMgaEnumerating = false;
+      enumeratedSequences = [];
+      selectedSequence = null;
+      selectedSequencePrefix = buildInitialSequencePrefix(params.departure_body);
+      mgaEnumerationError = msg;
       setStatus(els.workflowMgaStatusEl, `Error: ${msg}`, "error");
       appendWorkflowLog(`Sequence enumeration failed: ${msg}`);
+      renderSequenceList(enumeratedSequences);
+      syncMgaActionState();
       throw error;
     }
-  }
-
-  function renderSequenceList(sequences) {
-    if (!els.workflowMgaSequenceListEl) return;
-    if (!sequences || sequences.length === 0) {
-      els.workflowMgaSequenceListEl.innerHTML =
-        '<div class="workflow-meta-empty">No sequences enumerated.</div>';
-      return;
-    }
-
-    const rows = sequences.slice(0, 50).map((seq, idx) => {
-      const label = escapeHtml(Array.isArray(seq) ? seq.join(" → ") : String(seq));
-      return `<div class="workflow-sequence-card" data-seq-idx="${idx}">${label}</div>`;
-    });
-
-    const suffix = sequences.length > 50 ? `<div class="workflow-meta-empty">… and ${sequences.length - 50} more</div>` : "";
-
-    els.workflowMgaSequenceListEl.innerHTML =
-      `<div class="workflow-meta-title">Candidate Sequences (click to optimize)</div>` +
-      `<div class="workflow-sequence-list">${rows.join("")}</div>` + suffix;
-
-    els.workflowMgaSequenceListEl.querySelectorAll(".workflow-sequence-card").forEach((row) => {
-      row.addEventListener("click", () => {
-        const idx = parseInt(row.dataset.seqIdx, 10);
-        if (Number.isFinite(idx) && sequences[idx]) {
-          selectedSequence = sequences[idx];
-          appendWorkflowLog(`Selected sequence: ${sequences[idx].join(" → ")}`);
-          row.parentElement?.querySelectorAll(".workflow-sequence-card").forEach((c) =>
-            c.classList.remove("workflow-sequence-card--selected"));
-          row.classList.add("workflow-sequence-card--selected");
-        }
-      });
-    });
   }
 
   // ---- Optimize ----
@@ -306,24 +773,53 @@ export function createFlybyActions({
       setStatus(els.workflowMgaStatusEl, "Launch window start/end required", "error");
       return;
     }
+    if (!selectedSequence) {
+      setStatus(els.workflowMgaStatusEl, "Resolve a candidate chain first", "error");
+      return;
+    }
+    if (!params.allow_short_way && !params.allow_long_way) {
+      setStatus(els.workflowMgaStatusEl, "Enable at least one Lambert path", "error");
+      return;
+    }
+    if (params.mission_mode === "asteroid_target" && !(params.target_asteroid_number > 0)) {
+      setStatus(els.workflowMgaStatusEl, "Target asteroid number required", "error");
+      return;
+    }
+    if (!params.allow_left_branch && !params.allow_right_branch) {
+      setStatus(els.workflowMgaStatusEl, "Enable at least one multi-rev branch", "error");
+      return;
+    }
+    if (!(params.launch_vinf_max > params.launch_vinf_min)) {
+      setStatus(els.workflowMgaStatusEl, "Launch v∞ bounds are invalid", "error");
+      return;
+    }
 
-    const sequence = selectedSequence || [params.departure_body, params.arrival_body];
+    const sequence = selectedSequence;
 
     setStatus(els.workflowMgaStatusEl, "Optimizing (this may take a while)...");
     appendWorkflowLog(
-      `Optimizing sequence: ${sequence.join(" → ")} ` +
-      `(window: ${params.launch_start} to ${params.launch_end}, ` +
-      `TOF: ${params.tof_min}–${params.tof_max} d, ` +
-      `pop=${params.population_size || "auto"}, gen=${params.generations})...`,
+      `Optimizing sequence: ${formatSequenceLabel(sequence)} ` +
+      `(${formatMissionMode(params.mission_mode)}, ` +
+      `launch v∞ ${params.launch_vinf_min}–${params.launch_vinf_max} km/s, ` +
+      `TOF ${params.tof_min}–${params.tof_max} d, ` +
+      `max rev ${params.max_revolutions})...`,
     );
 
     try {
       const body = {
         sequence,
+        mission_mode: params.mission_mode,
         launch_window: [params.launch_start, params.launch_end],
+        launch_vinf_bounds_kms: [params.launch_vinf_min, params.launch_vinf_max],
         tof_bounds_days: [params.tof_min, params.tof_max],
         departure_altitude_km: params.departure_altitude_km,
         arrival_altitude_km: params.arrival_altitude_km,
+        arrival_eccentricity: params.arrival_eccentricity,
+        max_revolutions: params.max_revolutions,
+        allow_short_way: params.allow_short_way,
+        allow_long_way: params.allow_long_way,
+        allow_right_branch: params.allow_right_branch,
+        allow_left_branch: params.allow_left_branch,
         population_size: params.population_size,
         generations: params.generations,
       };
@@ -338,17 +834,19 @@ export function createFlybyActions({
       if (nSolutions > 0) {
         setStatus(
           els.workflowMgaStatusEl,
-          `Best ΔV = ${result.best_dv.toFixed(3)} km/s (${nSolutions} solutions, ${result.f_evals} evals)`,
+          `Best objective = ${result.best_dv.toFixed(3)} km/s (${nSolutions} solutions, ${result.family_assignments_considered} families)`,
           "ok",
         );
         appendWorkflowLog(
-          `Optimization complete: best ΔV = ${result.best_dv.toFixed(3)} km/s, ` +
-          `${nSolutions} solution(s), ${result.f_evals} evaluations.`,
+          `Optimization complete: best objective = ${result.best_dv.toFixed(3)} km/s, ` +
+          `${nSolutions} solution(s), ${result.f_evals} evaluations, ` +
+          `${result.family_assignments_considered} family assignments.`,
         );
         renderOptimizeResults(result);
       } else {
         setStatus(els.workflowMgaStatusEl, "No feasible solutions found", "error");
         appendWorkflowLog("Optimization found no feasible solutions.");
+        renderOptimizeResults(result);
       }
 
       return result;
@@ -360,49 +858,10 @@ export function createFlybyActions({
     }
   }
 
-  function renderOptimizeResults(result) {
-    if (!els.workflowMgaResultEl) return;
-    const solutions = result.solutions || [];
-    if (solutions.length === 0) {
-      els.workflowMgaResultEl.innerHTML =
-        '<div class="workflow-meta-empty">No feasible solutions.</div>';
-      return;
-    }
-
-    const rows = solutions.slice(0, 15).map((sol, idx) => {
-      const launchStr = sol.launch_epoch_utc || sol.launch_epoch_et?.toFixed(0) || "—";
-      const tofStr = sol.total_tof_days?.toFixed(0) || "—";
-      return `<div class="workflow-sequence-card workflow-solution-card" data-sol-idx="${idx}">
-        <strong>#${idx + 1}</strong> ΔV = ${sol.total_dv.toFixed(3)} km/s &middot;
-        Launch: ${escapeHtml(launchStr)} &middot; TOF: ${tofStr} d
-      </div>`;
-    });
-
-    els.workflowMgaResultEl.innerHTML =
-      `<div class="workflow-meta-title">Ranked Solutions (click to inspect)</div>` +
-      `<div class="workflow-sequence-list">${rows.join("")}</div>`;
-
-    els.workflowMgaResultEl.querySelectorAll(".workflow-solution-card").forEach((row) => {
-      row.addEventListener("click", () => {
-        const idx = parseInt(row.dataset.solIdx, 10);
-        if (Number.isFinite(idx) && solutions[idx]) {
-          renderSolutionDetail(solutions[idx]);
-          row.parentElement?.querySelectorAll(".workflow-solution-card").forEach((c) =>
-            c.classList.remove("workflow-sequence-card--selected"));
-          row.classList.add("workflow-sequence-card--selected");
-        }
-      });
-    });
-
-    // Auto-select the best solution
-    if (solutions.length > 0) {
-      renderSolutionDetail(solutions[0]);
-    }
-  }
-
   function renderSolutionDetail(sol) {
     mgaResult = sol;
     renderMgaDvBarChart(sol);
+    syncMgaActionState();
   }
 
   // ---- Result rendering ----
@@ -413,36 +872,62 @@ export function createFlybyActions({
     }
 
     const legRows = (result.legs || []).map((leg, i) => {
-      const dsmCell = leg.dsm_dv > 0.001 ? leg.dsm_dv.toFixed(3) : "—";
+      const dsmCell = leg.dsm_dv > 0.001 ? `${leg.dsm_dv.toFixed(3)} km/s` : "—";
       return `<tr>
         <td>${i + 1}</td>
-        <td>${escapeHtml(leg.departure_body)} → ${escapeHtml(leg.arrival_body)}</td>
+        <td>${escapeHtml(formatSequenceLabel([leg.departure_body, leg.arrival_body]))}</td>
+        <td>${escapeHtml(formatLegFamily(leg))}</td>
         <td>${leg.tof_days?.toFixed(1) ?? "—"}</td>
+        <td>${escapeHtml(leg.dsm_epoch_utc || "—")}</td>
+        <td>${dsmCell}</td>
         <td>${leg.v_inf_dep_mag?.toFixed(3) ?? "—"}</td>
         <td>${leg.v_inf_arr_mag?.toFixed(3) ?? "—"}</td>
-        <td>${dsmCell}</td>
       </tr>`;
     }).join("");
 
+    const flybyRows = (result.flybys || []).map((flyby, i) => `<tr>
+      <td>${i + 1}</td>
+      <td>${escapeHtml(getBodyDisplayName(flyby.body))}</td>
+      <td>${escapeHtml(flyby.epoch_utc || "—")}</td>
+      <td>${flyby.periapsis_radius_km?.toFixed(0) ?? "—"}</td>
+      <td>${flyby.periapsis_altitude_km?.toFixed(0) ?? "—"}</td>
+      <td>${flyby.turning_angle_deg?.toFixed(2) ?? "—"}</td>
+      <td>${flyby.v_inf_in_mag?.toFixed(3) ?? "—"}</td>
+      <td>${flyby.v_inf_out_mag?.toFixed(3) ?? "—"}</td>
+    </tr>`).join("");
+
     const launchStr = result.launch_epoch_utc || "—";
+    const decision = result.decision || {};
 
     return `
-      <div class="workflow-meta-title">ΔV Budget</div>
+      <div class="workflow-meta-title">Mission Summary</div>
       <table class="workflow-coeff-table" style="width:100%;font-size:0.82em;">
         <tbody>
+          <tr><td>Mode</td><td>${escapeHtml(formatMissionMode(result.mission_mode))}</td></tr>
           <tr><td>Launch</td><td>${escapeHtml(launchStr)}</td></tr>
-          <tr><td>Departure ΔV</td><td>${result.departure_dv.toFixed(3)} km/s</td></tr>
+          <tr><td>Objective J</td><td><strong>${result.total_dv.toFixed(3)} km/s</strong></td></tr>
+          <tr><td>Onboard ΔV</td><td>${result.onboard_dv.toFixed(3)} km/s</td></tr>
+          <tr><td>Launch v∞</td><td>${result.launch_vinf.toFixed(3)} km/s</td></tr>
           <tr><td>C3 (departure)</td><td>${result.c3_departure.toFixed(2)} km²/s²</td></tr>
+          <tr><td>Departure ΔV eqv</td><td>${result.departure_dv.toFixed(3)} km/s</td></tr>
+          <tr><td>Total DSM ΔV</td><td>${result.total_dsm_dv.toFixed(3)} km/s</td></tr>
           <tr><td>Arrival ΔV</td><td>${result.arrival_dv.toFixed(3)} km/s</td></tr>
-          <tr><td>Total ΔV</td><td><strong>${result.total_dv.toFixed(3)} km/s</strong></td></tr>
+          <tr><td>Arrival v∞</td><td>${result.v_inf_arrival.toFixed(3)} km/s</td></tr>
           <tr><td>Total TOF</td><td>${result.total_tof_days.toFixed(1)} days</td></tr>
+          <tr><td>Launch direction</td><td>u=${Number(decision.launch_dir_u ?? 0).toFixed(3)}, v=${Number(decision.launch_dir_v ?? 0).toFixed(3)}</td></tr>
         </tbody>
       </table>
       ${legRows ? `
       <div class="workflow-meta-title" style="margin-top:6px;">Leg Details</div>
       <table class="workflow-coeff-table" style="width:100%;font-size:0.78em;">
-        <thead><tr><th>#</th><th>Leg</th><th>TOF (d)</th><th>v∞,dep</th><th>v∞,arr</th><th>DSM ΔV</th></tr></thead>
+        <thead><tr><th>#</th><th>Leg</th><th>Family</th><th>TOF (d)</th><th>DSM epoch</th><th>DSM ΔV</th><th>v∞ dep</th><th>v∞ arr</th></tr></thead>
         <tbody>${legRows}</tbody>
+      </table>` : ""}
+      ${flybyRows ? `
+      <div class="workflow-meta-title" style="margin-top:6px;">Flyby Details</div>
+      <table class="workflow-coeff-table" style="width:100%;font-size:0.78em;">
+        <thead><tr><th>#</th><th>Body</th><th>Epoch</th><th>rp (km)</th><th>Alt (km)</th><th>Turn (deg)</th><th>v∞ in</th><th>v∞ out</th></tr></thead>
+        <tbody>${flybyRows}</tbody>
       </table>` : ""}
     `;
   }
@@ -452,32 +937,38 @@ export function createFlybyActions({
 
     const labels = [];
     const values = [];
+    const colors = [];
 
-    labels.push("Departure");
-    values.push(result.departure_dv);
+    if (String(result.mission_mode || "").startsWith("total_dv_")) {
+      labels.push("Launch v∞");
+      values.push(result.launch_vinf);
+      colors.push("#2B65EC");
+    }
 
     for (let i = 0; i < (result.legs || []).length; i++) {
       const leg = result.legs[i];
       if (leg.dsm_dv > 0.001) {
         labels.push(`DSM ${i + 1}`);
         values.push(leg.dsm_dv);
+        colors.push("#C88B3A");
       }
     }
 
     labels.push("Arrival");
     values.push(result.arrival_dv);
+    colors.push("#C1440E");
 
     const traces = [{
       x: labels,
       y: values,
       type: "bar",
-      marker: { color: labels.map((_, i) => i === 0 ? "#2B65EC" : i === labels.length - 1 ? "#C1440E" : "#C88B3A") },
+      marker: { color: colors },
       hovertemplate: "%{x}: %{y:.3f} km/s<extra></extra>",
     }];
 
     plotController.renderWorkflowPanel({
       traces,
-      title: `MGA ΔV Budget — Total: ${result.total_dv.toFixed(3)} km/s`,
+      title: `MGADSM Mission Budget — J: ${result.total_dv.toFixed(3)} km/s`,
       xLabel: "Maneuver",
       yLabel: "ΔV (km/s)",
       showLegend: false,
@@ -486,26 +977,174 @@ export function createFlybyActions({
     plotController.activateWorkflowTab();
   }
 
+  // ---- Seed simulation ----
+
+  async function seedMgaSolutionToSimulation({ runAfterSeed = false } = {}) {
+    const sol = mgaResult;
+    if (!sol || !optimizeResult?.sequence) {
+      throw new Error("Optimize an MGA sequence and select a solution first.");
+    }
+    if (!Array.isArray(sol.departure_state) || sol.departure_state.length < 6) {
+      throw new Error("Selected solution has no departure state. Restart the backend and re-run the optimization.");
+    }
+
+    const simulationController = getSimulationController();
+    if (!simulationController) {
+      throw new Error("Simulation controller is unavailable.");
+    }
+
+    const sequence = optimizeResult.sequence;
+    const uniqueBodies = [...new Set(sequence.map((b) => b.trim().toLowerCase()))];
+
+    const dynTypeEl = document.getElementById("dynType");
+    const modelSelectEl = document.getElementById("modelSelect");
+    const epochInputEl = getEpochInputElement?.() ?? document.getElementById("epochInput");
+    const y0El = document.getElementById("y0Input");
+    const t0El = document.getElementById("t0");
+    const tfEl = document.getElementById("tf");
+    const nptsEl = document.getElementById("npts");
+    const stateTypeEl = document.getElementById("stateType");
+    const centralBodyEl = document.getElementById("centralBody");
+
+    if (epochInputEl) {
+      epochInputEl.value = String(sol.launch_epoch_utc || "");
+      epochInputEl.dispatchEvent(new Event("input", { bubbles: true }));
+      epochInputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    if (dynTypeEl && dynTypeEl.value !== "builtin") {
+      dynTypeEl.value = "builtin";
+      dynTypeEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (modelSelectEl && modelSelectEl.value !== "nbody") {
+      modelSelectEl.value = "nbody";
+      modelSelectEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (stateTypeEl && stateTypeEl.value !== "cartesian") {
+      stateTypeEl.value = "cartesian";
+      stateTypeEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    if (centralBodyEl && centralBodyEl.value !== "sun") {
+      centralBodyEl.value = "sun";
+      centralBodyEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    simulationController.setHasObjectAdded(true);
+    simulationController.ensureBodyChipSelected("sun");
+    for (const bodyId of uniqueBodies) {
+      simulationController.ensureBodyChipSelected(bodyId);
+    }
+
+    if (y0El) {
+      y0El.value = sol.departure_state
+        .map((v) => Number(v).toPrecision(16))
+        .join(", ");
+    }
+
+    const totalTofSeconds = (sol.total_tof_days || 0) * 86400;
+    if (t0El) t0El.value = "0";
+    if (tfEl && totalTofSeconds > 0) tfEl.value = String(totalTofSeconds);
+    if (nptsEl) nptsEl.value = "2000";
+
+    const seqLabel = formatSequenceLabel(sequence);
+    setStatus(els.workflowMgaStatusEl, `Seeded heliocentric patch state for ${seqLabel}.`);
+    appendWorkflowLog(
+      `MGADSM seed: ${seqLabel}, launch ${sol.launch_epoch_utc || ""}, ` +
+      `TOF ${sol.total_tof_days?.toFixed(0) || "?"} d, objective ${sol.total_dv?.toFixed(3)} km/s`,
+    );
+    return sol;
+  }
+
+  async function propagateAndRenderMgaSolution() {
+    const sol = mgaResult;
+    if (!sol || !optimizeResult?.sequence) {
+      throw new Error("Optimize an MGA sequence and select a solution first.");
+    }
+
+    const sequence = optimizeResult.sequence;
+    const seqLabel = formatSequenceLabel(sequence);
+    setStatus(els.workflowMgaStatusEl, `Propagating ${seqLabel}...`);
+    appendWorkflowLog(`Propagating MGA trajectory: ${seqLabel}...`);
+
+    const result = await fetchMGAPropagate({
+      sequence,
+      launch_epoch_et: sol.launch_epoch_et,
+      launch_epoch_utc: sol.launch_epoch_utc,
+      total_tof_days: sol.total_tof_days,
+      departure_state: sol.departure_state,
+      legs: sol.legs,
+      samples_per_leg: 300,
+    });
+
+    await handleSimulationResult(result, sol.launch_epoch_utc, "sun");
+
+    if (result.times && result.times.length > 1) {
+      setupPlaybackUI(result.times);
+      if (result.states && result.states.length >= 2) {
+        addSpacecraftFocusButton();
+      }
+    }
+
+    setStatus(els.workflowMgaStatusEl,
+      `Rendered ${seqLabel} — J ${sol.total_dv?.toFixed(3)} km/s, TOF ${sol.total_tof_days?.toFixed(0)} d`,
+      "ok",
+    );
+    appendWorkflowLog(`MGADSM patched-conic trajectory rendered: ${seqLabel}`);
+    return result;
+  }
+
   // ---- Bind events ----
 
   function bindEvents() {
     els.workflowTisserandComputeBtnEl?.addEventListener("click", () => {
       computeTisserandGraph().catch(() => {});
     });
-    els.workflowMgaEnumerateBtnEl?.addEventListener("click", () => {
-      enumerateMGASequences().catch(() => {});
-    });
     els.workflowMgaOptimizeBtnEl?.addEventListener("click", () => {
       optimizeMGASequence().catch(() => {});
     });
+    els.workflowMgaSeedBtnEl?.addEventListener("click", () => {
+      seedMgaSolutionToSimulation({ runAfterSeed: false }).catch((error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        setStatus(els.workflowMgaStatusEl, `Error: ${msg}`, "error");
+      });
+    });
+    els.workflowMgaRunBtnEl?.addEventListener("click", () => {
+      propagateAndRenderMgaSolution().catch((error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        setStatus(els.workflowMgaStatusEl, `Error: ${msg}`, "error");
+      });
+    });
+
+    const autoEnumerateBindings = [
+      [els.workflowMgaDepartureBodyEl, "change"],
+      [els.workflowMgaArrivalBodyEl, "change"],
+      [els.workflowMgaMissionModeEl, "change"],
+      [els.workflowMgaArrivalAsteroidNumberEl, "input"],
+      [els.workflowMgaMaxFlybysEl, "input"],
+      [els.workflowMgaAllowResonantEl, "change"],
+    ];
+
+    for (const [element, eventName] of autoEnumerateBindings) {
+      element?.addEventListener(eventName, () => {
+        scheduleMgaEnumeration();
+      });
+    }
   }
 
   bindEvents();
+  renderSequenceList(enumeratedSequences);
+  renderOptimizeResults(null);
+  syncMgaActionState();
+  scheduleMgaEnumeration({ immediate: true });
 
   return {
     computeTisserandGraph,
     optimizeMGASequence,
     enumerateMGASequences,
+    seedMgaSolutionToSimulation,
+    propagateAndRenderMgaSolution,
+    setBodyCatalog,
     getTisserandData() { return tisserandData; },
     getMgaResult() { return mgaResult; },
     getOptimizeResult() { return optimizeResult; },

@@ -510,7 +510,7 @@ export async function renderAppShell(root = document) {
 
                 <div class="workflow-artifact-row">
                   <div class="workflow-artifact-meta workflow-artifact-row-header">
-                    <div class="workflow-artifact-name">MGA Sequence</div>
+                    <div class="workflow-artifact-name">Patched-Conic MGADSM</div>
                     <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
                   </div>
                   <div class="workflow-param-grid">
@@ -533,6 +533,10 @@ export async function renderAppShell(root = document) {
                       </select>
                     </div>
                     <div>
+                      <label>Target asteroid number</label>
+                      <input id="workflowMgaArrivalAsteroidNumber" type="number" min="1" step="1" placeholder="e.g. 433" />
+                    </div>
+                    <div>
                       <label>Flyby candidates</label>
                       <div id="workflowMgaFlybyCandidates" class="workflow-body-selector-host"></div>
                     </div>
@@ -546,6 +550,16 @@ export async function renderAppShell(root = document) {
                       </label>
                     </div>
                     <div>
+                      <label>Mission mode</label>
+                      <select id="workflowMgaMissionMode">
+                        <option value="total_dv_orbit_insertion" selected>Total ΔV + launch</option>
+                        <option value="orbit_insertion">Onboard ΔV only</option>
+                        <option value="total_dv_rendezvous">Total ΔV + rendezvous</option>
+                        <option value="rendezvous">Rendezvous only</option>
+                        <option value="asteroid_target">Asteroid target</option>
+                      </select>
+                    </div>
+                    <div>
                       <label>Launch window (UTC)</label>
                       <input
                         id="workflowMgaLaunchRange"
@@ -553,6 +567,14 @@ export async function renderAppShell(root = document) {
                         readonly
                         placeholder="Select launch date range"
                       />
+                    </div>
+                    <div>
+                      <label>Min launch v∞ (km/s)</label>
+                      <input id="workflowMgaLaunchVinfMin" type="number" min="0" step="0.25" value="0.0" />
+                    </div>
+                    <div>
+                      <label>Max launch v∞ (km/s)</label>
+                      <input id="workflowMgaLaunchVinfMax" type="number" min="0.5" step="0.25" value="8.0" />
                     </div>
                     <div>
                       <label>Min TOF per leg (days)</label>
@@ -583,6 +605,34 @@ export async function renderAppShell(root = document) {
                       <input id="workflowMgaArrivalAltitude" type="number" min="100" step="10" value="300" />
                     </div>
                     <div>
+                      <label>Arrival eccentricity</label>
+                      <input id="workflowMgaArrivalEccentricity" type="number" min="0" max="0.99" step="0.05" value="0.0" />
+                    </div>
+                    <div>
+                      <label>Max revolutions / leg</label>
+                      <input id="workflowMgaMaxRevolutions" type="number" min="0" max="4" step="1" value="0" />
+                    </div>
+                    <div class="workflow-checkbox-row">
+                      <label>
+                        <input id="workflowMgaAllowShortWay" type="checkbox" checked /> Search short-way
+                      </label>
+                    </div>
+                    <div class="workflow-checkbox-row">
+                      <label>
+                        <input id="workflowMgaAllowLongWay" type="checkbox" /> Search long-way
+                      </label>
+                    </div>
+                    <div class="workflow-checkbox-row">
+                      <label>
+                        <input id="workflowMgaAllowRightBranch" type="checkbox" checked /> Right branch
+                      </label>
+                    </div>
+                    <div class="workflow-checkbox-row">
+                      <label>
+                        <input id="workflowMgaAllowLeftBranch" type="checkbox" checked /> Left branch
+                      </label>
+                    </div>
+                    <div>
                       <label>Population size (0 = auto)</label>
                       <input id="workflowMgaPopSize" type="number" min="0" step="10" value="0" />
                     </div>
@@ -592,8 +642,9 @@ export async function renderAppShell(root = document) {
                     </div>
                   </div>
                   <div class="workflow-artifact-actions">
-                    <button id="workflowMgaEnumerateBtn" type="button" class="subtle-btn">Enumerate Sequences</button>
-                    <button id="workflowMgaOptimizeBtn" type="button" class="subtle-btn">Optimize</button>
+                    <button id="workflowMgaOptimizeBtn" type="button" class="subtle-btn">Optimize MGADSM</button>
+                    <button id="workflowMgaSeedBtn" type="button" class="subtle-btn">Seed Simulation</button>
+                    <button id="workflowMgaRunBtn" type="button" class="subtle-btn">Plot 3D</button>
                   </div>
                   <div id="workflowMgaStatus" class="mini-status"></div>
                   <div id="workflowMgaSequenceList" class="workflow-shared-note"></div>

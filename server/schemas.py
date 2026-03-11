@@ -272,34 +272,56 @@ class FlybyResponse(BaseModel):
 class MGALegResult(BaseModel):
     departure_body: str
     arrival_body: str
+    departure_epoch_et: float
+    departure_epoch_utc: str
+    arrival_epoch_et: float
+    arrival_epoch_utc: str
+    dsm_epoch_et: float
+    dsm_epoch_utc: str
     tof_days: float
+    alpha: float
+    revolutions: int
+    path: str
+    branch: str
+    departure_state: list[float]
+    dsm_state_pre: list[float]
+    dsm_state_post: list[float]
+    arrival_state: list[float]
     v_inf_dep: list[float]
     v_inf_arr: list[float]
     v_inf_dep_mag: float
     v_inf_arr_mag: float
+    dsm_delta_v: list[float]
     dsm_dv: float
 
 
-class MGASequenceRequest(BaseModel):
-    sequence: list[str]
-    launch_epoch: str
+class MGAFlybyResult(BaseModel):
+    body: str
+    epoch_et: float
+    epoch_utc: str
+    body_state: list[float]
+    v_inf_in: list[float]
+    v_inf_out: list[float]
+    v_inf_in_mag: float
+    v_inf_out_mag: float
+    periapsis_radius_km: float
+    periapsis_altitude_km: float
+    gamma_rad: float
+    turning_angle_rad: float
+    turning_angle_deg: float
+    eccentricity: float
+    semi_major_axis_km: float
+    impact_parameter_km: float
+
+
+class MGADecisionVector(BaseModel):
+    launch_vinf: float
+    launch_dir_u: float
+    launch_dir_v: float
     tof_days: list[float]
-    departure_altitude_km: float = 200.0
-    arrival_altitude_km: float = 300.0
-
-
-class MGASequenceResponse(BaseModel):
-    sequence: list[str]
-    feasible: bool
-    total_dv: float
-    departure_dv: float
-    arrival_dv: float
-    c3_departure: float
-    v_inf_arrival: float
-    legs: list[MGALegResult]
-    encounter_epochs_et: list[float]
-    launch_epoch: str
-    total_tof_days: float
+    alpha: list[float]
+    periapsis_radius_km: list[float]
+    gamma_rad: list[float]
 
 
 class MGAEnumerateRequest(BaseModel):
@@ -323,35 +345,79 @@ class MGAEnumerateResponse(BaseModel):
 class MGAOptimizeRequest(BaseModel):
     sequence: list[str]
     launch_window: list[str] = Field(min_length=2, max_length=2)
+    launch_vinf_bounds_kms: list[float] = Field(min_length=2, max_length=2)
     tof_bounds_days: list[float] = Field(min_length=2, max_length=2)
     max_total_tof_days: float | None = None
+    mission_mode: Literal[
+        "orbit_insertion",
+        "total_dv_orbit_insertion",
+        "rendezvous",
+        "total_dv_rendezvous",
+        "asteroid_target",
+    ] = "total_dv_orbit_insertion"
     departure_altitude_km: float = 200.0
     arrival_altitude_km: float = 300.0
+    arrival_eccentricity: float = 0.0
     max_c3: float | None = None
     max_arrival_vinf: float | None = None
+    max_revolutions: int = 0
+    allow_short_way: bool = True
+    allow_long_way: bool = False
+    allow_right_branch: bool = True
+    allow_left_branch: bool = True
+    max_family_combinations: int = 256
     population_size: int = 0
     generations: int = 500
 
 
 class MGASolution(BaseModel):
+    mission_mode: str
     total_dv: float
+    onboard_dv: float
     departure_dv: float
     arrival_dv: float
+    total_dsm_dv: float
+    launch_vinf: float
     c3_departure: float
     v_inf_arrival: float
     launch_epoch_et: float
     launch_epoch_utc: str
     tof_days: list[float]
     total_tof_days: float
+    decision: MGADecisionVector
     legs: list[MGALegResult]
+    flybys: list[MGAFlybyResult]
+    departure_state: list[float]
+    arrival_state: list[float]
 
 
 class MGAOptimizeResponse(BaseModel):
     sequence: list[str]
+    mission_mode: str
     solutions: list[MGASolution]
     best_dv: float
     f_evals: int
+    family_assignments_considered: int
     converged: bool
+
+
+class MGAPropagateRequest(BaseModel):
+    sequence: list[str]
+    launch_epoch_et: float
+    launch_epoch_utc: str | None = None
+    total_tof_days: float
+    departure_state: list[float]
+    legs: list[MGALegResult]
+    samples_per_leg: int = 300
+
+
+class MGAPropagateResponse(BaseModel):
+    times: list[float]
+    states: list[list[float]]
+    body_ephemeris: dict[str, list[list[float]]]
+    sequence: list[str]
+    launch_epoch_utc: str
+    total_tof_days: float
 
 
 class EphemerisRequest(BaseModel):

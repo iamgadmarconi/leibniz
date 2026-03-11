@@ -547,6 +547,137 @@ header span {
   background: rgb(108 140 255 / 8%);
 }
 
+.workflow-sequence-card--selected {
+  border-color: var(--accent);
+  background: rgb(108 140 255 / 12%);
+}
+
+.workflow-chain-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.workflow-chain-path {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.workflow-chain-caption {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.workflow-chain-empty {
+  margin-top: 8px;
+}
+
+.workflow-chain-builder {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.workflow-chain-step {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  background: rgb(255 255 255 / 2%);
+}
+
+.workflow-chain-step--fixed {
+  background: rgb(108 140 255 / 6%);
+}
+
+.workflow-chain-step-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+.workflow-chain-step-title {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.workflow-chain-step-meta {
+  color: var(--muted);
+}
+
+.workflow-chain-fixed {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: rgb(108 140 255 / 10%);
+  color: var(--text);
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+.workflow-chain-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.workflow-chain-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 11px;
+  font-family: var(--mono);
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.workflow-chain-option:hover {
+  border-color: var(--accent);
+  background: rgb(108 140 255 / 8%);
+}
+
+.workflow-chain-option.selected {
+  border-color: var(--accent);
+  background: rgb(108 140 255 / 12%);
+}
+
+.workflow-chain-option-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workflow-chain-option-count {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.workflow-chain-resolution {
+  padding: 8px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: rgb(108 140 255 / 10%);
+  color: var(--text);
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
 .workflow-submenu-panel {
   display: none;
 }

@@ -3,12 +3,16 @@
 pub mod leg;
 pub mod model;
 pub mod optimize;
+pub mod propagation;
 pub mod sequence;
 pub mod types;
 
 pub use model::evaluate;
-pub use optimize::{MgaBounds, MgaGlobalOptions, optimize_sequence, optimize_sequence_global};
+pub use optimize::{
+    MgaBounds, MgaGlobalOptions, MgaOptimizationResult, optimize_sequence, optimize_sequence_global,
+};
 pub use sequence::{EnumerationConfig, enumerate_sequences};
 pub use types::{
-    BodyEphemerisTable, LegResult, MgaDsmResult, MgaDsmVariables, MgaOptimizeOptions, SequenceSpec,
+    BodyEphemerisTable, LambertFamily, LegResult, MgaDsmResult, MgaDsmVariables,
+    MgaFamilySearchOptions, MgaFlybyResult, MgaMissionMode, MgaOptimizeOptions, SequenceSpec,
 };

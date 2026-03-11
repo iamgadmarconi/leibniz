@@ -4,8 +4,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 
 use native_core::transfers::mga::{
-    BodyEphemerisTable, MgaBounds, MgaGlobalOptions, MgaOptimizeOptions, SequenceSpec,
-    optimize_sequence_global,
+    BodyEphemerisTable, MgaBounds, MgaFamilySearchOptions, MgaGlobalOptions, MgaMissionMode,
+    MgaOptimizeOptions, SequenceSpec, optimize_sequence_global,
 };
 use native_core::transfers::{
     LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
@@ -233,11 +233,21 @@ fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphem
     body_indices,
     ephemeris_tables,
     t0_bounds,
+    launch_vinf_bounds,
     tof_bounds,
+    total_tof_bounds = None,
+    mission_mode = "total_dv_orbit_insertion",
     departure_altitude_km = 200.0,
     arrival_altitude_km = 300.0,
+    arrival_eccentricity = 0.0,
     max_c3 = None,
     max_arrival_vinf = None,
+    max_revolutions = 0,
+    allow_short_way = true,
+    allow_long_way = false,
+    allow_right_branch = true,
+    allow_left_branch = true,
+    max_family_combinations = 256,
     mu_central = 132_712_440_041.94,
     population_size = 0,
     generations = 500,
@@ -249,34 +259,58 @@ fn solve_mga_global<'py>(
     body_indices: Vec<usize>,
     ephemeris_tables: &Bound<'py, PyList>,
     t0_bounds: [f64; 2],
+    launch_vinf_bounds: [f64; 2],
     tof_bounds: [f64; 2],
+    total_tof_bounds: Option<[f64; 2]>,
+    mission_mode: &str,
     departure_altitude_km: f64,
     arrival_altitude_km: f64,
+    arrival_eccentricity: f64,
     max_c3: Option<f64>,
     max_arrival_vinf: Option<f64>,
+    max_revolutions: usize,
+    allow_short_way: bool,
+    allow_long_way: bool,
+    allow_right_branch: bool,
+    allow_left_branch: bool,
+    max_family_combinations: usize,
     mu_central: f64,
     population_size: usize,
     generations: usize,
     sqp_refinement_count: usize,
     seed: u64,
-) -> PyResult<Bound<'py, PyList>> {
+) -> PyResult<Bound<'py, PyDict>> {
     let ephemeris = parse_ephemeris_tables(ephemeris_tables)?;
     let sequence = SequenceSpec { body_indices };
+    let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
+        PyValueError::new_err(
+            "mission_mode must be one of: orbit_insertion, total_dv_orbit_insertion, rendezvous, total_dv_rendezvous, asteroid_target",
+        )
+    })?;
 
     let mga_options = MgaOptimizeOptions {
+        mission_mode,
         departure_altitude_km,
         arrival_altitude_km,
-        include_departure_dv: true,
-        include_arrival_dv: true,
+        arrival_eccentricity,
         max_c3,
         max_arrival_vinf,
         mu_central,
+        family_search: MgaFamilySearchOptions {
+            max_revolutions,
+            allow_short_way,
+            allow_long_way,
+            allow_right_branch,
+            allow_left_branch,
+            max_family_combinations,
+        },
     };
 
     let mga_bounds = MgaBounds {
         t0_bounds,
+        launch_vinf_bounds,
         tof_bounds,
-        total_tof_bounds: None,
+        total_tof_bounds,
     };
 
     let global_opts = MgaGlobalOptions {
@@ -294,29 +328,88 @@ fn solve_mga_global<'py>(
         &global_opts,
     );
 
-    let out = PyList::empty(py);
-    for result in &results {
+    let solutions = PyList::empty(py);
+    for result in &results.results {
         let d = PyDict::new(py);
         d.set_item("feasible", result.feasible)?;
         d.set_item("total_dv", result.total_dv)?;
+        d.set_item("onboard_dv", result.onboard_dv)?;
         d.set_item("departure_dv", result.departure_dv)?;
         d.set_item("arrival_dv", result.arrival_dv)?;
+        d.set_item("total_dsm_dv", result.total_dsm_dv)?;
+        d.set_item("launch_vinf", result.launch_vinf)?;
+        d.set_item("c3_departure", result.c3_departure)?;
+        d.set_item("v_inf_arrival", result.v_inf_arrival)?;
+        d.set_item("mission_mode", result.mission_mode.as_str())?;
         d.set_item("t0", result.t0)?;
         d.set_item("encounter_epochs", result.encounter_epochs.clone())?;
+        d.set_item("departure_state", result.departure_state.to_vec())?;
+        d.set_item("arrival_state", result.arrival_state.to_vec())?;
+
+        let decision = PyDict::new(py);
+        decision.set_item("t0", result.decision.t0)?;
+        decision.set_item("launch_vinf", result.decision.launch_vinf)?;
+        decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
+        decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
+        decision.set_item("tof", result.decision.tof.clone())?;
+        decision.set_item("alpha", result.decision.alpha.clone())?;
+        decision.set_item("rp", result.decision.rp.clone())?;
+        decision.set_item("gamma", result.decision.gamma.clone())?;
+        d.set_item("decision", decision)?;
 
         let legs_list = PyList::empty(py);
         for leg in &result.legs {
             let ld = PyDict::new(py);
+            ld.set_item("departure_epoch", leg.departure_epoch)?;
+            ld.set_item("arrival_epoch", leg.arrival_epoch)?;
+            ld.set_item("dsm_epoch", leg.dsm_epoch)?;
+            ld.set_item("tof_seconds", leg.tof_seconds)?;
+            ld.set_item("alpha", leg.alpha)?;
+            ld.set_item("departure_state", leg.departure_state.to_vec())?;
+            ld.set_item("dsm_state_pre", leg.dsm_state_pre.to_vec())?;
+            ld.set_item("dsm_state_post", leg.dsm_state_post.to_vec())?;
+            ld.set_item("arrival_state", leg.arrival_state.to_vec())?;
             ld.set_item("v_inf_dep", leg.v_inf_dep.to_vec())?;
             ld.set_item("v_inf_arr", leg.v_inf_arr.to_vec())?;
+            ld.set_item("dsm_delta_v", leg.dsm_delta_v.to_vec())?;
             ld.set_item("dsm_dv_mag", leg.dsm_dv_mag)?;
+            ld.set_item("revolutions", leg.family.revolutions)?;
+            ld.set_item("path", leg.family.path.as_str())?;
+            ld.set_item("branch", leg.family.branch.as_str())?;
             ld.set_item("feasible", leg.feasible)?;
             legs_list.append(ld)?;
         }
         d.set_item("legs", legs_list)?;
-        d.set_item("flyby_turning_angles", result.flyby_turning_angles.clone())?;
-        out.append(d)?;
+
+        let flybys_list = PyList::empty(py);
+        for flyby in &result.flybys {
+            let fd = PyDict::new(py);
+            fd.set_item("epoch", flyby.epoch)?;
+            fd.set_item("body_index", flyby.body_index)?;
+            fd.set_item("body_state", flyby.body_state.to_vec())?;
+            fd.set_item("v_inf_in", flyby.v_inf_in.to_vec())?;
+            fd.set_item("v_inf_out", flyby.v_inf_out.to_vec())?;
+            fd.set_item("periapsis_radius", flyby.periapsis_radius)?;
+            fd.set_item("gamma", flyby.gamma)?;
+            fd.set_item("turning_angle", flyby.turning_angle)?;
+            fd.set_item("eccentricity", flyby.eccentricity)?;
+            fd.set_item("semi_major_axis", flyby.semi_major_axis)?;
+            fd.set_item("impact_parameter", flyby.impact_parameter)?;
+            fd.set_item("feasible", flyby.feasible)?;
+            flybys_list.append(fd)?;
+        }
+        d.set_item("flybys", flybys_list)?;
+        solutions.append(d)?;
     }
+
+    let out = PyDict::new(py);
+    out.set_item("solutions", solutions)?;
+    out.set_item("f_evals", results.f_evals)?;
+    out.set_item(
+        "family_assignments_considered",
+        results.family_assignments_considered,
+    )?;
+    out.set_item("converged", results.converged)?;
     Ok(out)
 }
 

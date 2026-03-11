@@ -62,6 +62,7 @@ import {
   fetchTisserandGraph,
   fetchMGAEnumerate,
   fetchMGAOptimize,
+  fetchMGAPropagate,
   fetchModels,
   runSimulation,
 } from "../data/api-client.js";
@@ -471,6 +472,12 @@ export async function initApp(options = {}) {
     fetchTisserandGraph,
     fetchMGAEnumerate,
     fetchMGAOptimize,
+    fetchMGAPropagate,
+    handleSimulationResult,
+    setupPlaybackUI: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
+    addSpacecraftFocusButton,
+    getSimulationController: () => simulationController,
+    getEpochInputElement: () => simulationController?.getEpochInputElement?.(),
     els,
   });
 
@@ -489,6 +496,7 @@ export async function initApp(options = {}) {
     computeTisserandGraph: flybyActions.computeTisserandGraph,
     optimizeMGASequence: flybyActions.optimizeMGASequence,
     enumerateMGASequences: flybyActions.enumerateMGASequences,
+    seedMgaSolutionToSimulation: flybyActions.seedMgaSolutionToSimulation,
   };
 
   // ── IC generation & Poincare lift ─────────────────────────────────
@@ -943,6 +951,7 @@ export async function initApp(options = {}) {
     setBodyCatalog(bodies);
     simulationController.setBodyCatalog(bodies);
     frameController.setBodyCatalog(bodies);
+    flybyActions.setBodyCatalog(bodies);
     simulationController.buildBodyGrid();
     frameController.populateFrameBodySelect();
     if (!simulationController.isCr3bpMode()) {

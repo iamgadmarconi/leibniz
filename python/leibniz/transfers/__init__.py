@@ -3,7 +3,7 @@
 from .service import solve_lambert_porkchop, solve_lambert_transfer
 from .flyby import compute_flyby, compute_departure_dv, compute_arrival_dv
 from .tisserand import compute_tisserand_graph
-from .mga import evaluate_mga_sequence, enumerate_mga_sequences, optimize_mga_sequence
+from .mga import enumerate_mga_sequences, optimize_mga_sequence, propagate_mga_solution
 
 __all__ = [
     "solve_lambert_transfer",
@@ -12,7 +12,7 @@ __all__ = [
     "compute_departure_dv",
     "compute_arrival_dv",
     "compute_tisserand_graph",
-    "evaluate_mga_sequence",
     "enumerate_mga_sequences",
     "optimize_mga_sequence",
+    "propagate_mga_solution",
 ]
