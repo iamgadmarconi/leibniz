@@ -40,6 +40,11 @@ export class CameraController {
     this._endPosition.copy(this._endTarget).add(dir);
   }
 
+  clearFocus() {
+    this.currentFocus = null;
+    this._transitioning = false;
+  }
+
   trackBody(position) {
     if (this._transitioning) return;
     const dx = position.x - this.controls.target.x;

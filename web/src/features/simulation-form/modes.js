@@ -1,5 +1,4 @@
-import { getBodyName } from "./body-systems.js";
-import { toTitleCase } from "./parsers.js";
+import { getBodyDisplayName, getBodyName } from "./body-systems.js";
 
 export function populateModelSelect(ctx) {
   const { root, elements, state } = ctx;
@@ -24,7 +23,7 @@ export function populateCentralBodySelect(ctx) {
     if (!id) continue;
     const option = root.createElement("option");
     option.value = id;
-    option.textContent = toTitleCase(id);
+    option.textContent = getBodyDisplayName(body, state.bodyCatalog);
     centralBodyEl.appendChild(option);
   }
   if (centralBodyEl.querySelector('option[value="earth"]')) {
@@ -40,7 +39,7 @@ export function populateCentralBodyFallback(ctx) {
   for (const id of Object.keys(bodyColors)) {
     const option = root.createElement("option");
     option.value = id;
-    option.textContent = toTitleCase(id);
+    option.textContent = getBodyDisplayName(id);
     centralBodyEl.appendChild(option);
   }
   if (centralBodyEl.querySelector('option[value="earth"]')) {

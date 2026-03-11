@@ -61,10 +61,90 @@ textarea {
 }
 
 .body-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  gap: 6px;
+  display: flex;
+  flex-direction: column;
   margin-top: 8px;
+  gap: 8px;
+  max-height: 420px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.nbody-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.nbody-toolbar input[type="search"] {
+  margin: 0;
+}
+
+.nbody-quick-actions,
+.nbody-bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nbody-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.nbody-action-btn {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+.nbody-action-btn:hover {
+  border-color: var(--accent);
+}
+
+.body-group {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 2%);
+}
+
+.body-group-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+.body-group-summary::-webkit-details-marker {
+  display: none;
+}
+
+.body-group-title {
+  font-weight: 600;
+}
+
+.body-group-count {
+  color: var(--muted);
+}
+
+.body-group-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  gap: 6px;
+  padding: 0 8px 8px;
 }
 
 .body-chip {
@@ -72,12 +152,15 @@ textarea {
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
+  width: 100%;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 6px;
   font-size: 11px;
+  color: #fff;
   cursor: pointer;
-  transition: border-color 0.15s;
+  transition: border-color 0.15s, background 0.15s;
+  text-align: left;
 }
 
 .body-chip.selected {
@@ -90,6 +173,20 @@ textarea {
   height: 10px;
   border-radius: 50%;
   flex-shrink: 0;
+}
+
+.body-chip-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.nbody-empty-state {
+  margin: 0;
+  padding: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .focus-btns {

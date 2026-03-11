@@ -87,18 +87,28 @@ export function bindSimulationEvents(ctx) {
   }
 
   if (optional.nbodySelectAllBtn) {
-    optional.nbodySelectAllBtn.onclick = () => {
-      const bodyGridEl = required.bodyGrid;
-      bodyGridEl.querySelectorAll(".body-chip").forEach((chip) => chip.classList.add("selected"));
-      ctx.onSelectedBodiesChange?.();
-    };
+    optional.nbodySelectAllBtn.onclick = () => ctx.selectAllBodies?.();
   }
   if (optional.nbodyDeselectAllBtn) {
-    optional.nbodyDeselectAllBtn.onclick = () => {
-      const bodyGridEl = required.bodyGrid;
-      bodyGridEl.querySelectorAll(".body-chip").forEach((chip) => chip.classList.remove("selected"));
-      ctx.onSelectedBodiesChange?.();
-    };
+    optional.nbodyDeselectAllBtn.onclick = () => ctx.deselectAllBodies?.();
+  }
+  if (optional.nbodySearchInput) {
+    optional.nbodySearchInput.oninput = () => ctx.setNbodyFilter?.(optional.nbodySearchInput.value);
+  }
+  if (optional.nbodyPresetMajorBtn) {
+    optional.nbodyPresetMajorBtn.onclick = () => ctx.applyNbodyPreset?.("major");
+  }
+  if (optional.nbodyPresetInnerBtn) {
+    optional.nbodyPresetInnerBtn.onclick = () => ctx.applyNbodyPreset?.("inner");
+  }
+  if (optional.nbodyPresetOuterBtn) {
+    optional.nbodyPresetOuterBtn.onclick = () => ctx.applyNbodyPreset?.("outer");
+  }
+  if (optional.nbodyPresetSolarBtn) {
+    optional.nbodyPresetSolarBtn.onclick = () => ctx.applyNbodyPreset?.("solar");
+  }
+  if (optional.nbodyAddAsteroidsBtn) {
+    optional.nbodyAddAsteroidsBtn.onclick = () => ctx.applyNbodyPreset?.("addAsteroids");
   }
 
   required.runBtn.onclick = () => {

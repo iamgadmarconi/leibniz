@@ -1,4 +1,4 @@
-import { computeCr3bpMu, getCr3bpSystemSpec } from "./body-systems.js";
+import { computeCr3bpMu, getBodyDisplayName, getCr3bpSystemSpec } from "./body-systems.js";
 import { parsePositiveFloat } from "./parsers.js";
 
 export function isCr3bpMode(ctx) {
@@ -117,14 +117,14 @@ function populateFocusAsBodyCatalog(ctx) {
     if (!id) continue;
     const option = ctx.root.createElement("option");
     option.value = id;
-    option.textContent = id;
+    option.textContent = getBodyDisplayName(body, bodies);
     focusSelectEl.appendChild(option);
   }
   if (focusSelectEl.options.length === 0) {
     for (const id of Object.keys(ctx.bodyColors || {})) {
       const option = ctx.root.createElement("option");
       option.value = id;
-      option.textContent = id;
+      option.textContent = getBodyDisplayName(id);
       focusSelectEl.appendChild(option);
     }
   }
@@ -142,8 +142,8 @@ export function syncCr3bpFocusTargets(ctx) {
     option.dataset.cr3bpFocusFixed = "1";
     focusSelectEl.appendChild(option);
   };
-  addOption("primary", `primary (${spec.primary})`);
-  addOption("secondary", `secondary (${spec.secondary})`);
+  addOption("primary", `primary (${getBodyDisplayName(spec.primary, ctx.state.bodyCatalog)})`);
+  addOption("secondary", `secondary (${getBodyDisplayName(spec.secondary, ctx.state.bodyCatalog)})`);
   addOption("barycenter", "barycenter");
   addOption("spacecraft", "spacecraft");
   for (const id of ["L1", "L2", "L3", "L4", "L5"]) {

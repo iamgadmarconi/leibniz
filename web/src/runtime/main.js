@@ -9,6 +9,7 @@ import { createOrbitLine, clearOrbitLines, updateOrbitTrails } from "./scene/orb
 import { TrajectoryRenderer } from "./scene/trajectory.js";
 import { HUD } from "./scene/hud.js";
 import { CR3BP_SYSTEMS } from "../app/constants.js";
+import { getBodyDisplayName as getSharedBodyDisplayName } from "../features/simulation-form/body-systems.js";
 
 const SCENE_SCALE = 1e-6;
 
@@ -51,8 +52,7 @@ function isAsteroidBodyId(bodyId) {
 function getBodyDisplayName(bodyId) {
   if (!bodyId) return "";
   const catalog = bodyCatalog[bodyId];
-  if (catalog?.name) return catalog.name;
-  return String(bodyId);
+  return getSharedBodyDisplayName(catalog || bodyId, Object.values(bodyCatalog));
 }
 
 function upsertFocusOption(bodyId) {
@@ -280,6 +280,8 @@ function interpolateBodyEclipticState(bodyId, t) {
 
 function interpolateSpacecraftState(t) {
   if (!scStates || !animTimes || animTimes.length === 0) return null;
+  if (!Array.isArray(scStates) || scStates.length === 0) return null;
+  if (scStates.length !== animTimes.length) return null;
   if (t <= animTimes[0]) return scStates[0];
   if (t >= animTimes[animTimes.length - 1]) return scStates[scStates.length - 1];
   let lo = 0;
@@ -582,9 +584,22 @@ export async function handleSimulationResult(result, epoch, focusBodyId) {
   const { body_ephemeris, times, states } = result;
 
   trajectoryRenderer.removeFromScene(scene);
+  trajectoryRenderer.dispose();
+  scStates = null;
+  removeFocusOption("spacecraft");
 
   if (epoch) epochStr = epoch;
-  if (states) scStates = states;
+  if (Array.isArray(times) && times.length > 0) {
+    animTimes = times;
+    animTime = times[0];
+    animPlaying = false;
+  } else {
+    animTimes = null;
+    animTime = 0;
+    animPlaying = false;
+  }
+
+  if (Array.isArray(states) && states.length > 0) scStates = states;
 
   if (body_ephemeris) {
     await applyBodyEphemeris(body_ephemeris);
@@ -593,12 +608,14 @@ export async function handleSimulationResult(result, epoch, focusBodyId) {
   if (times && states && states.length >= 2) {
     trajectoryRenderer.setData(times, states, SCENE_SCALE, eclipticToScene);
     trajectoryRenderer.addToScene(scene);
-    animTimes = times;
-    animTime = times[0];
-    animPlaying = false;
   }
 
   refreshSceneForCurrentTime();
+
+  if (focusBodyId === null) {
+    cameraController.clearFocus();
+    return;
+  }
 
   const target = focusBodyId || "earth";
   if (target === "spacecraft" && trajectoryRenderer.marker) {
@@ -973,10 +990,17 @@ export async function setReferenceFrame(frameType, referenceBody) {
 
     await applyBodyEphemeris(data.body_ephemeris);
 
-    if (data.trajectory_states && data.trajectory_times) {
+    if (
+      Array.isArray(data.trajectory_states)
+      && data.trajectory_states.length > 0
+      && Array.isArray(data.trajectory_times)
+      && data.trajectory_times.length === data.trajectory_states.length
+    ) {
       scStates = data.trajectory_states;
       animTimes = data.trajectory_times;
       trajectoryRenderer.rebuildVertices(data.trajectory_states, SCENE_SCALE, eclipticToScene);
+    } else {
+      scStates = null;
     }
 
     refreshSceneForCurrentTime();

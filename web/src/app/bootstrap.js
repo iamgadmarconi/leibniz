@@ -590,11 +590,15 @@ export async function initApp(options = {}) {
       frameController.setAvailableBodyNames(bodyNames);
       frameController.populateFrameBodySelect();
     },
-    onRunComplete: async ({ context }) => {
+    onRunComplete: async ({ result, context }) => {
       if (workflowController) workflowController.openDrawer();
       const isCr3bpRun = context?.selectedModel?.id === "cr3bp";
+      const isBodyOnlyNbodyRun = context?.selectedModel?.id === "nbody"
+        && !(Array.isArray(result?.states) && result.states.length >= 2);
       if (isCr3bpRun && els.frameSelectEl.value !== "cr3bp_rotating") {
         els.frameSelectEl.value = "cr3bp_rotating";
+      } else if (!isCr3bpRun && els.frameSelectEl.value === "cr3bp_rotating") {
+        els.frameSelectEl.value = isBodyOnlyNbodyRun ? "sun_inertial" : "body_inertial";
       }
       if (isCr3bpRun && context?.centralBody) {
         const systemSpec = simulationController.getCr3bpSystemSpec(context.centralBody);

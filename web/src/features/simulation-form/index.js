@@ -20,6 +20,10 @@ import {
   buildBodyGridFallback,
   getSelectedBodies,
   ensureBodyChipSelected,
+  setNbodyFilter,
+  selectAllBodies,
+  deselectAllBodies,
+  applyNbodyPreset,
 } from "./nbody-ui.js";
 import { buildSimulationPayload } from "./payload.js";
 import { bindSimulationEvents } from "./events.js";
@@ -85,6 +89,9 @@ export function createSimulationFormController(config) {
     lastResult: null,
     hasObjectAdded: false,
     previewRequestSeq: 0,
+    nbodyFilter: "",
+    nbodySelectionInitialized: false,
+    nbodyOpenGroups: null,
     asteroidToggles: {
       render: !!elements.optional.renderAsteroids?.checked,
       includePhysics: !!elements.optional.includeAsteroidPhysics?.checked,
@@ -111,6 +118,10 @@ export function createSimulationFormController(config) {
     buildBodyGridFallback: () => {},
     getSelectedBodies: () => [],
     ensureBodyChipSelected: () => {},
+    setNbodyFilter: () => {},
+    selectAllBodies: () => {},
+    deselectAllBodies: () => {},
+    applyNbodyPreset: () => {},
     isCr3bpMode: () => false,
     setCr3bpMode: () => {},
     syncCr3bpIcControls: () => {},
@@ -273,6 +284,10 @@ export function createSimulationFormController(config) {
   };
   ctx.getSelectedBodies = () => getSelectedBodies(ctx);
   ctx.ensureBodyChipSelected = (bodyId) => ensureBodyChipSelected(ctx, bodyId);
+  ctx.setNbodyFilter = (value) => setNbodyFilter(ctx, value);
+  ctx.selectAllBodies = () => selectAllBodies(ctx);
+  ctx.deselectAllBodies = () => deselectAllBodies(ctx);
+  ctx.applyNbodyPreset = (presetId) => applyNbodyPreset(ctx, presetId);
   ctx.syncCr3bpIcControls = () => syncCr3bpIcControls(ctx);
   ctx.setCr3bpIcStatus = (text, isError = false) => setCr3bpIcStatus(ctx, text, isError);
   ctx.populateCentralBodyAsSystems = () => {
@@ -376,13 +391,15 @@ export function createSimulationFormController(config) {
 
       const focusTarget = context.selectedModel && context.selectedModel.id === "cr3bp"
         ? (result.states && result.states.length >= 2 ? "spacecraft" : ctx.getCr3bpSystemSpec(context.centralBody).primary)
-        : context.centralBody;
+        : (context.selectedModel?.id === "nbody" && (!result.states || result.states.length < 2) ? null : context.centralBody);
 
       await handleSimulationResult(result, payload.epoch, focusTarget, context);
 
       if (result.times && result.times.length > 1) {
         onPlaybackReady(result.times, result, context);
-        addSpacecraftFocusButton();
+        if (result.states && result.states.length >= 2) {
+          addSpacecraftFocusButton();
+        }
       }
 
       if (typeof onRunComplete === "function") {
@@ -410,6 +427,10 @@ export function createSimulationFormController(config) {
     buildBodyGridFallback: ctx.buildBodyGridFallback,
     getSelectedBodies: ctx.getSelectedBodies,
     ensureBodyChipSelected: ctx.ensureBodyChipSelected,
+    setNbodyFilter: ctx.setNbodyFilter,
+    selectAllBodies: ctx.selectAllBodies,
+    deselectAllBodies: ctx.deselectAllBodies,
+    applyNbodyPreset: ctx.applyNbodyPreset,
     getCr3bpSystemSpec: ctx.getCr3bpSystemSpec,
     computeCr3bpMu: ctx.computeCr3bpMu,
     isCr3bpMode: ctx.isCr3bpMode,

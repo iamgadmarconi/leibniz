@@ -21,9 +21,28 @@
 
   <div id="nbodySection" data-role="nbodySection">
     <label>Gravitating Bodies</label>
-    <div class="row focus-btns" style="margin-bottom:6px;">
-      <button type="button" id="nbodySelectAllBtn" data-role="nbodySelectAllBtn" class="subtle-btn">Select all</button>
-      <button type="button" id="nbodyDeselectAllBtn" data-role="nbodyDeselectAllBtn" class="subtle-btn">Deselect all</button>
+    <div class="nbody-toolbar">
+      <input
+        id="nbodySearchInput"
+        data-role="nbodySearchInput"
+        type="search"
+        placeholder="Search bodies..."
+        autocomplete="off"
+      />
+      <div class="nbody-quick-actions">
+        <button type="button" id="nbodyPresetMajorBtn" data-role="nbodyPresetMajorBtn" class="nbody-action-btn">Major bodies</button>
+        <button type="button" id="nbodyPresetInnerBtn" data-role="nbodyPresetInnerBtn" class="nbody-action-btn">Inner system</button>
+        <button type="button" id="nbodyPresetOuterBtn" data-role="nbodyPresetOuterBtn" class="nbody-action-btn">Outer system</button>
+        <button type="button" id="nbodyPresetSolarBtn" data-role="nbodyPresetSolarBtn" class="nbody-action-btn">Solar system</button>
+        <button type="button" id="nbodyAddAsteroidsBtn" data-role="nbodyAddAsteroidsBtn" class="nbody-action-btn">Add asteroids</button>
+      </div>
+    </div>
+    <div class="nbody-meta">
+      <div id="nbodySelectionSummary" data-role="nbodySelectionSummary" class="mini-status"></div>
+      <div class="focus-btns nbody-bulk-actions">
+        <button type="button" id="nbodySelectAllBtn" data-role="nbodySelectAllBtn" class="nbody-action-btn">Select all</button>
+        <button type="button" id="nbodyDeselectAllBtn" data-role="nbodyDeselectAllBtn" class="nbody-action-btn">Deselect all</button>
+      </div>
     </div>
     <div class="body-grid" id="bodyGrid" data-role="bodyGrid"></div>
   </div>
