@@ -43,9 +43,9 @@ from leibniz.transfers import (
     solve_lambert_transfer,
     compute_flyby,
     compute_tisserand_graph,
-    evaluate_mga_sequence,
     enumerate_mga_sequences,
     optimize_mga_sequence,
+    propagate_mga_solution,
 )
 
 from .schemas import (
@@ -78,8 +78,8 @@ from .schemas import (
     MGAEnumerateResponse,
     MGAOptimizeRequest,
     MGAOptimizeResponse,
-    MGASequenceRequest,
-    MGASequenceResponse,
+    MGAPropagateRequest,
+    MGAPropagateResponse,
     ModelSchema,
     NBodyDynamics,
     ReframeRequest,
@@ -484,20 +484,6 @@ def flyby_compute(req: FlybyRequest):
         raise HTTPException(422, detail=str(exc)) from exc
 
 
-@app.post("/api/transfers/mga", response_model=MGASequenceResponse)
-def mga_evaluate(req: MGASequenceRequest):
-    try:
-        return evaluate_mga_sequence(req)
-    except ImportError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-
-
 @app.post("/api/transfers/mga/enumerate", response_model=MGAEnumerateResponse)
 def mga_enumerate(req: MGAEnumerateRequest):
     try:
@@ -516,6 +502,29 @@ def mga_optimize(req: MGAOptimizeRequest):
         raise HTTPException(422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(500, detail=str(exc)) from exc
+
+
+@app.post("/api/transfers/mga/propagate", response_model=MGAPropagateResponse)
+def mga_propagate(req: MGAPropagateRequest):
+    try:
+        result = propagate_mga_solution(req)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(500, detail=str(exc)) from exc
+
+    launch_et = float(req.launch_epoch_et)
+    total_tof_s = float(req.total_tof_days) * 86400.0
+    trajectory_times = result.get("times", [])
+    trajectory_times_et = [launch_et + t for t in trajectory_times]
+    _cache_result(
+        result["body_ephemeris"],
+        result.get("states"),
+        trajectory_times,
+        sample_times_et=trajectory_times_et,
+        trajectory_times_et=trajectory_times_et,
+    )
+    return result
 
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"

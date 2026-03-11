@@ -99,6 +99,44 @@ pub fn bplane_frame(v_inf_in: [f64; 3]) -> LeibnizResult<([f64; 3], [f64; 3], [f
     Ok((s, t, r))
 }
 
+fn normalize_or_error(label: &str, vec: [f64; 3]) -> LeibnizResult<[f64; 3]> {
+    let mag = norm3(vec);
+    if !mag.is_finite() || mag < 1.0e-15 {
+        return Err(LeibnizError::validation(format!(
+            "{label} must be non-zero and finite"
+        )));
+    }
+    Ok(scale3(vec, 1.0 / mag))
+}
+
+/// Build the GTOP flyby frame used by `mga_dsm.cpp`.
+///
+/// GTOP defines the outgoing turn plane from:
+/// - `ix = v_inf_in / |v_inf_in|`
+/// - `iy = normalize(ix x v_planet_hat)`
+/// - `iz = ix x iy`
+///
+/// This differs from the generic B-plane helper above because the frame is
+/// tied to the flyby body's heliocentric velocity direction instead of a fixed
+/// inertial reference axis.
+pub fn gtop_flyby_frame(
+    v_inf_in: [f64; 3],
+    body_velocity: [f64; 3],
+) -> LeibnizResult<([f64; 3], [f64; 3], [f64; 3])> {
+    let ix = normalize_or_error("incoming v-infinity vector", v_inf_in)?;
+    let v_planet_hat = normalize_or_error("flyby body velocity", body_velocity)?;
+    let iy_raw = cross3(ix, v_planet_hat);
+    let iy = match normalize_or_error("GTOP flyby transverse axis", iy_raw) {
+        Ok(axis) => axis,
+        Err(_) => {
+            let (_s, t, r) = bplane_frame(v_inf_in)?;
+            return Ok((ix, t, r));
+        }
+    };
+    let iz = cross3(ix, iy);
+    Ok((ix, iy, iz))
+}
+
 // ---------------------------------------------------------------------------
 // B-plane coordinates
 // ---------------------------------------------------------------------------
@@ -192,6 +230,48 @@ pub fn unpowered_flyby(
         v_mag * (cos_d * s[0] + sin_d * (cos_b * t[0] + sin_b * r[0])),
         v_mag * (cos_d * s[1] + sin_d * (cos_b * t[1] + sin_b * r[1])),
         v_mag * (cos_d * s[2] + sin_d * (cos_b * t[2] + sin_b * r[2])),
+    ];
+
+    let e = flyby_eccentricity(v_mag, r_p, mu);
+    let a = flyby_semi_major_axis(v_mag, mu);
+    let b = impact_parameter(v_mag, r_p, mu);
+
+    Ok(FlybyResult {
+        v_inf_out,
+        turning_angle: delta,
+        eccentricity: e,
+        semi_major_axis: a,
+        periapsis_radius: r_p,
+        impact_parameter: b,
+    })
+}
+
+/// Rotate the incoming v-infinity vector through an unpowered flyby using the
+/// same frame construction as the GTOP MGADSM reference.
+pub fn unpowered_flyby_gtop(
+    v_inf_in: [f64; 3],
+    body_velocity: [f64; 3],
+    r_p: f64,
+    gamma: f64,
+    mu: f64,
+) -> LeibnizResult<FlybyResult> {
+    let v_mag = norm3(v_inf_in);
+    if v_mag < 1.0e-15 {
+        return Err(LeibnizError::validation(
+            "incoming v-infinity must be non-zero",
+        ));
+    }
+    let delta = turning_angle(v_mag, r_p, mu)?;
+    let (ix, iy, iz) = gtop_flyby_frame(v_inf_in, body_velocity)?;
+    let cos_d = delta.cos();
+    let sin_d = delta.sin();
+    let cos_g = gamma.cos();
+    let sin_g = gamma.sin();
+
+    let v_inf_out = [
+        v_mag * (cos_d * ix[0] + sin_d * (cos_g * iy[0] + sin_g * iz[0])),
+        v_mag * (cos_d * ix[1] + sin_d * (cos_g * iy[1] + sin_g * iz[1])),
+        v_mag * (cos_d * ix[2] + sin_d * (cos_g * iy[2] + sin_g * iz[2])),
     ];
 
     let e = flyby_eccentricity(v_mag, r_p, mu);
@@ -398,5 +478,27 @@ mod tests {
                 "outgoing v_inf mismatch at component {i}"
             );
         }
+    }
+
+    #[test]
+    fn gtop_frame_uses_body_velocity_direction() {
+        let v_inf_in = [5.0, 1.0, 0.25];
+        let body_velocity = [0.0, 30.0, 4.0];
+        let (ix, iy, iz) = gtop_flyby_frame(v_inf_in, body_velocity).unwrap();
+        assert!((norm3(ix) - 1.0).abs() < 1.0e-12);
+        assert!((norm3(iy) - 1.0).abs() < 1.0e-12);
+        assert!((norm3(iz) - 1.0).abs() < 1.0e-12);
+        assert!(dot3(ix, iy).abs() < 1.0e-12);
+        assert!(dot3(ix, iz).abs() < 1.0e-12);
+        assert!(dot3(iy, iz).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn gtop_unpowered_flyby_preserves_vinf_magnitude() {
+        let v_inf_in = [4.0, -2.0, 0.5];
+        let body_velocity = [0.0, 29.0, 1.0];
+        let v_mag_in = norm3(v_inf_in);
+        let result = unpowered_flyby_gtop(v_inf_in, body_velocity, 6578.0, 0.3, MU_EARTH).unwrap();
+        assert!((norm3(result.v_inf_out) - v_mag_in).abs() < 1.0e-12);
     }
 }

@@ -1,176 +1,156 @@
 use crate::transfers::LambertService;
-/// Single-leg evaluation for the MGADSM model.
-///
-/// Each leg connects two body encounters via a Lambert arc with an optional
-/// deep-space maneuver (DSM).
-use crate::transfers::lambert::helpers::{norm3, sub3};
 use crate::transfers::lambert::request::LambertRequest;
-use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 
-use super::types::LegResult;
+use super::propagation::{
+    norm3, position_of, propagate_two_body_state, state_from_parts, sub3, velocity_of,
+};
+use super::types::{LambertFamily, LegResult};
 
-/// Evaluate a single leg without a DSM.
-///
-/// Solves the Lambert problem between `r1` and `r2` with the given TOF,
-/// then computes v-infinity vectors relative to the body velocities.
-pub fn evaluate_leg_no_dsm(
-    r1: [f64; 3],
-    v_body1: [f64; 3],
-    r2: [f64; 3],
-    v_body2: [f64; 3],
-    tof_seconds: f64,
+/// Evaluate a GTOP-style leg:
+/// 1. Propagate from the encounter patch point to the DSM point.
+/// 2. Solve Lambert from the DSM point to the next encounter.
+/// 3. Charge the DSM as the velocity discontinuity at the DSM point.
+pub fn evaluate_leg(
+    departure_state: [f64; 6],
+    departure_body_state: [f64; 6],
+    arrival_body_state: [f64; 6],
+    departure_epoch: f64,
+    arrival_epoch: f64,
+    alpha: f64,
+    family: LambertFamily,
     mu: f64,
 ) -> LegResult {
+    let tof_seconds = arrival_epoch - departure_epoch;
     if tof_seconds <= 0.0 || !tof_seconds.is_finite() {
-        return LegResult {
-            v_inf_dep: [0.0; 3],
-            v_inf_arr: [0.0; 3],
-            dsm_dv_mag: 0.0,
-            feasible: false,
-        };
+        return infeasible_leg(departure_epoch, arrival_epoch, family);
     }
 
+    let tof1 = alpha * tof_seconds;
+    let tof2 = (1.0 - alpha) * tof_seconds;
+    if tof1 <= 1.0 || tof2 <= 1.0 || !alpha.is_finite() {
+        return infeasible_leg(departure_epoch, arrival_epoch, family);
+    }
+
+    let dsm_state_pre = match propagate_two_body_state(departure_state, tof1, mu) {
+        Ok(state) => state,
+        Err(_) => return infeasible_leg(departure_epoch, arrival_epoch, family),
+    };
+    let dsm_position = position_of(dsm_state_pre);
+    let dsm_velocity_pre = velocity_of(dsm_state_pre);
+
+    let arrival_position = [
+        arrival_body_state[0],
+        arrival_body_state[1],
+        arrival_body_state[2],
+    ];
     let request = LambertRequest {
-        r1,
-        r2,
-        tof_seconds,
-        revolutions: 0,
+        r1: dsm_position,
+        r2: arrival_position,
+        tof_seconds: tof2,
+        revolutions: family.revolutions,
         mu,
         prograde: true,
-        path: TransferPath::ShortWay,
-        branch: MultiRevBranch::Right,
+        path: family.path,
+        branch: family.branch,
+    };
+    let solution = match LambertService::solve(request) {
+        Ok(solution) => solution,
+        Err(_) => return infeasible_leg(departure_epoch, arrival_epoch, family),
     };
 
-    match LambertService::solve(request) {
-        Ok(solution) => {
-            let v_inf_dep = sub3(solution.v1, v_body1);
-            let v_inf_arr = sub3(solution.v2, v_body2);
-            LegResult {
-                v_inf_dep,
-                v_inf_arr,
-                dsm_dv_mag: 0.0,
-                feasible: true,
-            }
-        }
-        Err(_) => LegResult {
-            v_inf_dep: [0.0; 3],
-            v_inf_arr: [0.0; 3],
-            dsm_dv_mag: 0.0,
-            feasible: false,
-        },
+    let dsm_state_post = state_from_parts(dsm_position, solution.v1);
+    let arrival_state = state_from_parts(arrival_position, solution.v2);
+    let departure_body_velocity = [
+        departure_body_state[3],
+        departure_body_state[4],
+        departure_body_state[5],
+    ];
+    let arrival_body_velocity = [
+        arrival_body_state[3],
+        arrival_body_state[4],
+        arrival_body_state[5],
+    ];
+    let dsm_delta_v = sub3(solution.v1, dsm_velocity_pre);
+
+    LegResult {
+        departure_epoch,
+        arrival_epoch,
+        dsm_epoch: departure_epoch + tof1,
+        tof_seconds,
+        alpha,
+        family,
+        departure_state,
+        dsm_state_pre,
+        dsm_state_post,
+        arrival_state,
+        v_inf_dep: sub3(velocity_of(departure_state), departure_body_velocity),
+        v_inf_arr: sub3(solution.v2, arrival_body_velocity),
+        dsm_delta_v,
+        dsm_dv_mag: norm3(dsm_delta_v),
+        feasible: true,
     }
 }
 
-/// Evaluate a single leg with a DSM at fractional position `eta` along the leg.
-///
-/// The leg is split into two sub-arcs:
-/// 1. From r1 to r_dsm (Lambert with TOF = eta * TOF_total)
-/// 2. From r_dsm to r2 (Lambert with TOF = (1-eta) * TOF_total)
-///
-/// The DSM delta-V is the velocity discontinuity at r_dsm plus the explicit
-/// `dsm_dv` vector.
-///
-/// `dsm_dv`: additional velocity increment applied at the DSM point (km/s).
-/// `eta`: fractional position along the leg (0-1).
-pub fn evaluate_leg_with_dsm(
-    r1: [f64; 3],
-    v_body1: [f64; 3],
-    r2: [f64; 3],
-    v_body2: [f64; 3],
-    tof_seconds: f64,
-    eta: f64,
-    dsm_dv: [f64; 3],
-    mu: f64,
-) -> LegResult {
-    let dsm_dv_mag = norm3(dsm_dv);
-
-    if dsm_dv_mag < 1.0e-12 && (eta <= 1.0e-10 || eta >= 1.0 - 1.0e-10) {
-        return evaluate_leg_no_dsm(r1, v_body1, r2, v_body2, tof_seconds, mu);
-    }
-
-    let tof1 = eta * tof_seconds;
-    let tof2 = (1.0 - eta) * tof_seconds;
-
-    if tof1 <= 1.0 || tof2 <= 1.0 {
-        return LegResult {
-            v_inf_dep: [0.0; 3],
-            v_inf_arr: [0.0; 3],
-            dsm_dv_mag,
-            feasible: false,
-        };
-    }
-
-    // First sub-arc: r1 -> r_dsm
-    // We need r_dsm. Propagate from r1 with the departure velocity from the
-    // full-leg Lambert to the DSM point. But this requires knowing the
-    // departure velocity, which is what we're solving for.
-    //
-    // Alternative approach: use the two-Lambert formulation.
-    // The DSM point position is found by propagating the first Lambert arc.
-    // Since we don't have a propagator here, we use a simplified approach:
-    // the DSM point is along the transfer orbit at time eta*TOF.
-    //
-    // For the MGADSM model, the standard approach is:
-    // 1. Solve full-leg Lambert (r1 -> r2, TOF)
-    // 2. Propagate from r1 with Lambert departure velocity for time eta*TOF
-    //    to get r_dsm
-    // 3. Apply dsm_dv at r_dsm
-    // 4. Solve Lambert from r_dsm to r2 with TOF2
-    // 5. DSM cost = |v_dsm_post - v_dsm_pre - dsm_dv|
-    //
-    // Since we don't have a standalone propagator in the transfers module,
-    // we use the simpler "direct encoding" approach where the DSM velocity
-    // is added directly to the objective as |dsm_dv|.
-
-    // Solve the full Lambert without DSM
-    let full = evaluate_leg_no_dsm(r1, v_body1, r2, v_body2, tof_seconds, mu);
-    if !full.feasible {
-        return LegResult {
-            v_inf_dep: full.v_inf_dep,
-            v_inf_arr: full.v_inf_arr,
-            dsm_dv_mag,
-            feasible: false,
-        };
-    }
-
+fn infeasible_leg(departure_epoch: f64, arrival_epoch: f64, family: LambertFamily) -> LegResult {
     LegResult {
-        v_inf_dep: full.v_inf_dep,
-        v_inf_arr: full.v_inf_arr,
-        dsm_dv_mag,
-        feasible: true,
+        departure_epoch,
+        arrival_epoch,
+        dsm_epoch: departure_epoch,
+        tof_seconds: (arrival_epoch - departure_epoch).max(0.0),
+        alpha: 0.0,
+        family,
+        departure_state: [0.0; 6],
+        dsm_state_pre: [0.0; 6],
+        dsm_state_post: [0.0; 6],
+        arrival_state: [0.0; 6],
+        v_inf_dep: [0.0; 3],
+        v_inf_arr: [0.0; 3],
+        dsm_delta_v: [0.0; 3],
+        dsm_dv_mag: 0.0,
+        feasible: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 
     const MU_SUN: f64 = 132_712_440_041.94;
 
     #[test]
-    fn leg_evaluation_produces_finite_vinf() {
-        // Earth at departure
-        let r1 = [149_597_870.7, 0.0, 0.0];
-        let v1 = [0.0, 29.78, 0.0];
-        // Mars at arrival (~45 degrees around orbit)
+    fn leg_evaluation_produces_finite_quantities() {
+        let departure_body = [149_597_870.7, 0.0, 0.0, 0.0, 29.78, 0.0];
+        let departure_state = [149_597_870.7, 0.0, 0.0, 2.5, 31.1, 0.1];
         let a_mars = 227_939_200.0_f64;
         let theta = std::f64::consts::FRAC_PI_4;
-        let r2 = [a_mars * theta.cos(), a_mars * theta.sin(), 0.0];
         let v_mars = (MU_SUN / a_mars).sqrt();
-        let v2 = [-v_mars * theta.sin(), v_mars * theta.cos(), 0.0];
-        let tof = 250.0 * 86400.0; // ~8 months
-
-        let result = evaluate_leg_no_dsm(r1, v1, r2, v2, tof, MU_SUN);
+        let arrival_body = [
+            a_mars * theta.cos(),
+            a_mars * theta.sin(),
+            0.0,
+            -v_mars * theta.sin(),
+            v_mars * theta.cos(),
+            0.0,
+        ];
+        let family = LambertFamily {
+            revolutions: 0,
+            path: TransferPath::ShortWay,
+            branch: MultiRevBranch::Right,
+        };
+        let result = evaluate_leg(
+            departure_state,
+            departure_body,
+            arrival_body,
+            0.0,
+            250.0 * 86400.0,
+            0.5,
+            family,
+            MU_SUN,
+        );
         assert!(result.feasible, "leg should be feasible");
-        let vinf_dep = norm3(result.v_inf_dep);
-        let vinf_arr = norm3(result.v_inf_arr);
-        assert!(
-            vinf_dep > 0.0 && vinf_dep.is_finite(),
-            "v_inf_dep = {vinf_dep}"
-        );
-        assert!(
-            vinf_arr > 0.0 && vinf_arr.is_finite(),
-            "v_inf_arr = {vinf_arr}"
-        );
+        assert!(result.dsm_dv_mag.is_finite());
+        assert!(norm3(result.v_inf_dep).is_finite());
+        assert!(norm3(result.v_inf_arr).is_finite());
     }
 }

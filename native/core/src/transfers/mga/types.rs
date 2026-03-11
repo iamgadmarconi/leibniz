@@ -1,11 +1,13 @@
+use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
+
 /// Types for the MGADSM (Multiple Gravity Assist with Deep Space Maneuvers)
 /// trajectory model.
 
 /// Pre-computed ephemeris for a single body over a time window.
 ///
 /// Positions and velocities are stored at evenly-spaced ET samples so that
-/// Hermite or linear interpolation can provide state at arbitrary times
-/// without calling back into Python/SPICE.
+/// interpolation can provide state at arbitrary times without calling back
+/// into Python/SPICE during optimization.
 #[derive(Debug, Clone)]
 pub struct BodyEphemerisTable {
     /// Body identifier (e.g. "earth", "jupiter").
@@ -53,7 +55,6 @@ impl BodyEphemerisTable {
             ];
         }
 
-        // Binary search for the bracketing interval
         let mut lo = 0usize;
         let mut hi = n - 1;
         while hi - lo > 1 {
@@ -134,23 +135,83 @@ impl SequenceSpec {
     }
 }
 
-/// Decision variables for an MGADSM trajectory.
+/// Mission-mode objective definitions aligned with the GTOP reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MgaMissionMode {
+    OrbitInsertion,
+    TotalDvOrbitInsertion,
+    Rendezvous,
+    TotalDvRendezvous,
+    AsteroidTarget,
+}
+
+impl MgaMissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OrbitInsertion => "orbit_insertion",
+            Self::TotalDvOrbitInsertion => "total_dv_orbit_insertion",
+            Self::Rendezvous => "rendezvous",
+            Self::TotalDvRendezvous => "total_dv_rendezvous",
+            Self::AsteroidTarget => "asteroid_target",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "orbit_insertion" | "insertion" => Some(Self::OrbitInsertion),
+            "total_dv_orbit_insertion" | "total_insertion" | "total" => {
+                Some(Self::TotalDvOrbitInsertion)
+            }
+            "rendezvous" | "rndv" => Some(Self::Rendezvous),
+            "total_dv_rendezvous" | "total_rendezvous" | "total_rndv" => {
+                Some(Self::TotalDvRendezvous)
+            }
+            "asteroid_target" | "asteroid" => Some(Self::AsteroidTarget),
+            _ => None,
+        }
+    }
+}
+
+/// Discrete Lambert-family choice for a leg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LambertFamily {
+    pub revolutions: usize,
+    pub path: TransferPath,
+    pub branch: MultiRevBranch,
+}
+
+impl LambertFamily {
+    pub fn label(self) -> String {
+        format!(
+            "{} rev, {}, {}",
+            self.revolutions,
+            self.path.as_str(),
+            self.branch.as_str(),
+        )
+    }
+}
+
+/// Continuous GTOP-style MGADSM decision vector.
 ///
-/// For a sequence with N flybys (N+1 legs):
+/// For a sequence with `L = N + 1` legs and `N` flybys:
 /// - `t0`: launch epoch (ET seconds)
-/// - `tof`: time of flight for each leg (seconds), length N+1
-/// - `rp`: periapsis radius at each flyby (km), length N
-/// - `beta`: B-plane angle at each flyby (rad), length N
-/// - `eta`: DSM position along each leg (fraction 0-1), length N+1
-/// - `dsm_dv`: DSM velocity increment for each leg (km/s, 3 components), length 3*(N+1)
+/// - `launch_vinf`: launch hyperbolic excess magnitude (km/s)
+/// - `launch_dir_u`, `launch_dir_v`: two unit-interval parameters used to
+///   place the launch asymptote on the sphere
+/// - `tof`: time of flight for each leg (seconds), length `L`
+/// - `alpha`: DSM fraction along each leg, length `L`
+/// - `rp`: periapsis radius at each flyby (km), length `N`
+/// - `gamma`: B-plane rotation angle at each flyby (rad), length `N`
 #[derive(Debug, Clone)]
 pub struct MgaDsmVariables {
     pub t0: f64,
+    pub launch_vinf: f64,
+    pub launch_dir_u: f64,
+    pub launch_dir_v: f64,
     pub tof: Vec<f64>,
+    pub alpha: Vec<f64>,
     pub rp: Vec<f64>,
-    pub beta: Vec<f64>,
-    pub eta: Vec<f64>,
-    pub dsm_dv: Vec<[f64; 3]>,
+    pub gamma: Vec<f64>,
 }
 
 impl MgaDsmVariables {
@@ -158,15 +219,15 @@ impl MgaDsmVariables {
     pub fn to_flat(&self) -> Vec<f64> {
         let n_legs = self.tof.len();
         let n_flybys = self.rp.len();
-        let mut x = Vec::with_capacity(1 + n_legs + 2 * n_flybys + n_legs + 3 * n_legs);
+        let mut x = Vec::with_capacity(4 + 2 * n_legs + 2 * n_flybys);
         x.push(self.t0);
+        x.push(self.launch_vinf);
+        x.push(self.launch_dir_u);
+        x.push(self.launch_dir_v);
         x.extend_from_slice(&self.tof);
+        x.extend_from_slice(&self.alpha);
         x.extend_from_slice(&self.rp);
-        x.extend_from_slice(&self.beta);
-        x.extend_from_slice(&self.eta);
-        for dv in &self.dsm_dv {
-            x.extend_from_slice(dv);
-        }
+        x.extend_from_slice(&self.gamma);
         x
     }
 
@@ -174,103 +235,172 @@ impl MgaDsmVariables {
     pub fn from_flat(x: &[f64], n_flybys: usize) -> Self {
         let n_legs = n_flybys + 1;
         let mut idx = 0;
-
         let t0 = x[idx];
+        idx += 1;
+        let launch_vinf = x[idx];
+        idx += 1;
+        let launch_dir_u = x[idx];
+        idx += 1;
+        let launch_dir_v = x[idx];
         idx += 1;
         let tof = x[idx..idx + n_legs].to_vec();
         idx += n_legs;
+        let alpha = x[idx..idx + n_legs].to_vec();
+        idx += n_legs;
         let rp = x[idx..idx + n_flybys].to_vec();
         idx += n_flybys;
-        let beta = x[idx..idx + n_flybys].to_vec();
-        idx += n_flybys;
-        let eta = x[idx..idx + n_legs].to_vec();
-        idx += n_legs;
-        let mut dsm_dv = Vec::with_capacity(n_legs);
-        for _ in 0..n_legs {
-            dsm_dv.push([x[idx], x[idx + 1], x[idx + 2]]);
-            idx += 3;
-        }
-
+        let gamma = x[idx..idx + n_flybys].to_vec();
         Self {
             t0,
+            launch_vinf,
+            launch_dir_u,
+            launch_dir_v,
             tof,
+            alpha,
             rp,
-            beta,
-            eta,
-            dsm_dv,
+            gamma,
         }
     }
 
     /// Number of decision variables for a given number of flybys.
     pub fn n_variables(n_flybys: usize) -> usize {
         let n_legs = n_flybys + 1;
-        1 + n_legs + 2 * n_flybys + n_legs + 3 * n_legs
+        4 + 2 * n_legs + 2 * n_flybys
     }
 }
 
-/// Result of evaluating a single leg of an MGADSM trajectory.
+/// Result of a single leg in the patched-conic event chain.
 #[derive(Debug, Clone)]
 pub struct LegResult {
-    /// Departure v-infinity vector for this leg (km/s).
+    pub departure_epoch: f64,
+    pub arrival_epoch: f64,
+    pub dsm_epoch: f64,
+    pub tof_seconds: f64,
+    pub alpha: f64,
+    pub family: LambertFamily,
+    pub departure_state: [f64; 6],
+    pub dsm_state_pre: [f64; 6],
+    pub dsm_state_post: [f64; 6],
+    pub arrival_state: [f64; 6],
     pub v_inf_dep: [f64; 3],
-    /// Arrival v-infinity vector for this leg (km/s).
     pub v_inf_arr: [f64; 3],
-    /// DSM delta-V magnitude for this leg (km/s).
+    pub dsm_delta_v: [f64; 3],
     pub dsm_dv_mag: f64,
-    /// Whether the Lambert solve succeeded.
+    pub feasible: bool,
+}
+
+/// Result of a flyby patch between adjacent legs.
+#[derive(Debug, Clone)]
+pub struct MgaFlybyResult {
+    pub epoch: f64,
+    pub body_index: usize,
+    pub body_state: [f64; 6],
+    pub v_inf_in: [f64; 3],
+    pub v_inf_out: [f64; 3],
+    pub periapsis_radius: f64,
+    pub gamma: f64,
+    pub turning_angle: f64,
+    pub eccentricity: f64,
+    pub semi_major_axis: f64,
+    pub impact_parameter: f64,
     pub feasible: bool,
 }
 
 /// Result of evaluating the full MGADSM trajectory.
 #[derive(Debug, Clone)]
 pub struct MgaDsmResult {
-    /// Total delta-V (departure + DSMs + arrival) in km/s.
+    /// Objective value for the selected mission mode.
     pub total_dv: f64,
-    /// Departure delta-V magnitude (km/s).
+    /// Onboard maneuver budget (DSM + arrival terminal maneuver).
+    pub onboard_dv: f64,
+    /// Launch delta-V equivalent from the parking orbit for reporting only.
     pub departure_dv: f64,
-    /// Arrival delta-V magnitude (km/s).
+    /// Arrival terminal maneuver magnitude (capture or rendezvous).
     pub arrival_dv: f64,
+    /// Sum of all DSM magnitudes.
+    pub total_dsm_dv: f64,
+    /// Launch hyperbolic excess magnitude (km/s).
+    pub launch_vinf: f64,
+    /// Departure C3 (km^2/s^2).
+    pub c3_departure: f64,
+    /// Arrival hyperbolic excess magnitude (km/s).
+    pub v_inf_arrival: f64,
+    /// Mission objective definition used to produce `total_dv`.
+    pub mission_mode: MgaMissionMode,
     /// Per-leg results.
     pub legs: Vec<LegResult>,
-    /// Per-flyby turning angles (rad).
-    pub flyby_turning_angles: Vec<f64>,
+    /// Per-flyby results.
+    pub flybys: Vec<MgaFlybyResult>,
     /// Whether the full trajectory is feasible.
     pub feasible: bool,
     /// Launch epoch (ET).
     pub t0: f64,
     /// Epoch of each body encounter (ET), length = n_flybys + 2.
     pub encounter_epochs: Vec<f64>,
+    /// Spacecraft heliocentric state immediately after launch patching.
+    pub departure_state: [f64; 6],
+    /// Spacecraft heliocentric state at the final encounter.
+    pub arrival_state: [f64; 6],
+    /// Continuous variables used to build this trajectory.
+    pub decision: MgaDsmVariables,
+}
+
+/// Allowed discrete Lambert families for the outer search.
+#[derive(Debug, Clone)]
+pub struct MgaFamilySearchOptions {
+    pub max_revolutions: usize,
+    pub allow_short_way: bool,
+    pub allow_long_way: bool,
+    pub allow_right_branch: bool,
+    pub allow_left_branch: bool,
+    pub max_family_combinations: usize,
+}
+
+impl Default for MgaFamilySearchOptions {
+    fn default() -> Self {
+        Self {
+            max_revolutions: 0,
+            allow_short_way: true,
+            allow_long_way: false,
+            allow_right_branch: true,
+            allow_left_branch: true,
+            max_family_combinations: 256,
+        }
+    }
 }
 
 /// Options for the MGADSM optimizer.
 #[derive(Debug, Clone)]
 pub struct MgaOptimizeOptions {
-    /// Departure parking orbit altitude (km).
+    /// Mission objective definition.
+    pub mission_mode: MgaMissionMode,
+    /// Departure parking orbit altitude (km), used for reporting.
     pub departure_altitude_km: f64,
-    /// Arrival capture orbit altitude (km).
+    /// Arrival capture orbit altitude above the surface (km).
     pub arrival_altitude_km: f64,
-    /// Whether to include departure delta-V in the objective.
-    pub include_departure_dv: bool,
-    /// Whether to include arrival delta-V in the objective.
-    pub include_arrival_dv: bool,
+    /// Arrival capture-orbit eccentricity for insertion modes.
+    pub arrival_eccentricity: f64,
     /// Maximum departure C3 constraint (km^2/s^2). None = unconstrained.
     pub max_c3: Option<f64>,
     /// Maximum arrival v-infinity constraint (km/s). None = unconstrained.
     pub max_arrival_vinf: Option<f64>,
     /// Gravitational parameter of the central body (km^3/s^2).
     pub mu_central: f64,
+    /// Allowed Lambert families for the outer search.
+    pub family_search: MgaFamilySearchOptions,
 }
 
 impl Default for MgaOptimizeOptions {
     fn default() -> Self {
         Self {
+            mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
             departure_altitude_km: 200.0,
             arrival_altitude_km: 300.0,
-            include_departure_dv: true,
-            include_arrival_dv: true,
+            arrival_eccentricity: 0.0,
             max_c3: None,
             max_arrival_vinf: None,
             mu_central: 132_712_440_041.94, // Sun
+            family_search: MgaFamilySearchOptions::default(),
         }
     }
 }
