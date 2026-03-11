@@ -56,27 +56,23 @@ export async function renderAppShell(root = document) {
         <div class="app-loading-animation" aria-hidden="true">
           <svg class="app-loading-graphic" viewBox="0 0 160 160">
             <circle class="app-loading-orbit-line" cx="80" cy="80" r="50" />
+            <circle class="app-loading-body" cx="80" cy="80" r="50" />
             <g class="app-loading-comet-frame" transform="matrix(0.866, -0.5, 0.25, 0.433, 80, 80)">
               <path
                 class="app-loading-comet"
                 d="M 0,70 A 65,70 0 0,0 65,0 5,5 0 0,1 75,0 75,70 0 0,1 0,70Z"
-              >
-                <animateTransform
-                  attributeName="transform"
-                  type="rotate"
-                  from="360 0 0"
-                  to="0 0 0"
-                  dur="1.2s"
-                  repeatCount="indefinite"
-                />
-              </path>
+              />
             </g>
+            <path
+              class="app-loading-near-hemi"
+              d="M 50,0 A 50,50 0 0,0 -50,0Z"
+              transform="matrix(0.866, -0.5, 0.5, 0.866, 80, 80)"
+            />
             <path
               class="app-loading-trail"
               d="M 50,0 A 50,50 0 0,0 -50,0Z"
               transform="matrix(0.866, -0.5, 0.5, 0.866, 80, 80)"
             />
-            <circle class="app-loading-body" cx="80" cy="80" r="50" />
             <path
               class="app-loading-front-arc"
               d="M 50,0 A 50,50 0 0,0 -50,0"

@@ -4,13 +4,12 @@ const DEFAULT_PORKCHOP_GRID_SIZE = 31;
 const MILLIS_PER_DAY = 86400 * 1000;
 const RANGE_DELIMITER = " to ";
 const TRANSFER_PLOT_VIEWS = {
-  C3_POLIASTRO: "c3_poliastro",
+  C3_GRADIENT: "c3_gradient",
   C3_HEATMAP_TOF: "c3_heatmap_tof_contours",
   C3_CONTOURS_TOF: "c3_contours_tof_contours",
   C3_CONTOURS_VINF: "c3_contours_vinf_contours",
 };
 
-/** Poliastro-style fixed contour levels (km²/s²) */
 const PORKCHOP_LEVELS = {
   c3: { start: 0, end: 45, size: 45 / 29 },
 };
@@ -227,17 +226,17 @@ function buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges) {
 }
 
 function normalizeTransferPlotView(value) {
-  if (value === TRANSFER_PLOT_VIEWS.C3_POLIASTRO) return TRANSFER_PLOT_VIEWS.C3_POLIASTRO;
+  if (value === TRANSFER_PLOT_VIEWS.C3_GRADIENT) return TRANSFER_PLOT_VIEWS.C3_GRADIENT;
   if (value === TRANSFER_PLOT_VIEWS.C3_HEATMAP_TOF) return TRANSFER_PLOT_VIEWS.C3_HEATMAP_TOF;
   if (value === TRANSFER_PLOT_VIEWS.C3_CONTOURS_TOF) return TRANSFER_PLOT_VIEWS.C3_CONTOURS_TOF;
   if (value === TRANSFER_PLOT_VIEWS.C3_CONTOURS_VINF) return TRANSFER_PLOT_VIEWS.C3_CONTOURS_VINF;
-  return TRANSFER_PLOT_VIEWS.C3_POLIASTRO;
+  return TRANSFER_PLOT_VIEWS.C3_GRADIENT;
 }
 
 function buildTransferPlotViewLabel(value) {
   switch (normalizeTransferPlotView(value)) {
-    case TRANSFER_PLOT_VIEWS.C3_POLIASTRO:
-      return "C3 + TOF + v_inf (Poliastro)";
+    case TRANSFER_PLOT_VIEWS.C3_GRADIENT:
+      return "C3 + TOF + v_inf gradient";
     case TRANSFER_PLOT_VIEWS.C3_CONTOURS_TOF:
       return "C3 contours + TOF contours";
     case TRANSFER_PLOT_VIEWS.C3_CONTOURS_VINF:
@@ -453,12 +452,12 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
   const vinfLevels = computeDataLevels(arrivalVinfGrid, N_VINF_LEVELS, VINF_MARGIN_FRAC, 0);
 
   const traces = [];
-  const poliastroOpts = { colorbarLabel: "km2 / s2" };
-  if (resolvedView === TRANSFER_PLOT_VIEWS.C3_POLIASTRO) {
+  const gradientOpts = { colorbarLabel: "km2 / s2" };
+  if (resolvedView === TRANSFER_PLOT_VIEWS.C3_GRADIENT) {
     traces.push(
       createC3FilledContourTrace(departureEpochs, arrivalEpochs, c3Grid, customdata, {
         showscale: true,
-        ...poliastroOpts,
+        ...gradientOpts,
       }),
       createTofContourTrace(departureEpochs, arrivalEpochs, tofGrid, customdata, {
         showscale: false,
@@ -548,11 +547,11 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
     });
   }
 
-  const usePoliastroLabels = resolvedView === TRANSFER_PLOT_VIEWS.C3_POLIASTRO;
+  const useGradientLabels = resolvedView === TRANSFER_PLOT_VIEWS.C3_GRADIENT;
   return {
     title: `${buildTransferPlotViewLabel(resolvedView)} (${lambertData?.departure_body || "dep"} -> ${lambertData?.arrival_body || "arr"})`,
-    xLabel: usePoliastroLabels ? "Launch date" : "Departure epoch (UTC)",
-    yLabel: usePoliastroLabels ? "Arrival date" : "Arrival epoch (UTC)",
+    xLabel: useGradientLabels ? "Launch date" : "Departure epoch (UTC)",
+    yLabel: useGradientLabels ? "Arrival date" : "Arrival epoch (UTC)",
     traces,
     showLegend: true,
     metaHtml: buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges),
@@ -560,7 +559,7 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
       type: "transfer-plot-view",
       value: resolvedView,
       options: [
-        { value: TRANSFER_PLOT_VIEWS.C3_POLIASTRO, label: "C3 + TOF + v_inf (Poliastro)" },
+        { value: TRANSFER_PLOT_VIEWS.C3_GRADIENT, label: "C3 + TOF + v_inf gradient" },
         { value: TRANSFER_PLOT_VIEWS.C3_HEATMAP_TOF, label: "C3 heatmap + TOF" },
         { value: TRANSFER_PLOT_VIEWS.C3_CONTOURS_TOF, label: "C3 contours + TOF" },
         { value: TRANSFER_PLOT_VIEWS.C3_CONTOURS_VINF, label: "C3 contours + v_inf,arr" },

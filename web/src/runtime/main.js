@@ -153,6 +153,10 @@ async function initializeScene(root = document) {
         ? trajectoryRenderer.marker.position
         : obj.position;
       cameraController.focusBody(bodyId, pos, radius);
+      const focusSelect = document.getElementById("focusSelect");
+      if (focusSelect && focusSelect.querySelector(`option[value="${bodyId}"]`)) {
+        focusSelect.value = bodyId;
+      }
     }
   });
 

@@ -36,6 +36,12 @@
   width: 112px;
   height: 112px;
   margin: 0 auto 18px;
+  will-change: transform;
+}
+
+@keyframes loading-comet-spin {
+  from { transform: rotate(360deg); }
+  to   { transform: rotate(0deg); }
 }
 
 .app-loading-graphic {
@@ -53,14 +59,21 @@
 
 .app-loading-comet {
   fill: #fff;
+  transform-origin: 0 0;
+  animation: loading-comet-spin 1.2s linear infinite;
+  will-change: transform;
+}
+
+.app-loading-near-hemi {
+  fill: rgb(55 60 72);
 }
 
 .app-loading-trail {
-  fill: rgb(255 255 255 / 0.22);
+  fill: none;
 }
 
 .app-loading-body {
-  fill: #fff;
+  fill: rgb(55 60 72);
 }
 
 .app-loading-front-arc {
