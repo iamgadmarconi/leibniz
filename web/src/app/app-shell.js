@@ -478,6 +478,127 @@ export async function renderAppShell(root = document) {
                   <div id="workflowTransferStatus" class="mini-status"></div>
                   <div id="workflowTransferSummary" class="workflow-shared-note"></div>
                 </div>
+
+                <div class="workflow-artifact-row">
+                  <div class="workflow-artifact-meta workflow-artifact-row-header">
+                    <div class="workflow-artifact-name">Tisserand Graph</div>
+                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                  </div>
+                  <div class="workflow-param-grid">
+                    <div>
+                      <label>Bodies</label>
+                      <div id="workflowTisserandBodies" class="workflow-body-selector-host"></div>
+                    </div>
+                    <div>
+                      <label>v∞ min (km/s)</label>
+                      <input id="workflowTisserandVinfMin" type="number" min="0.1" step="0.5" value="1.0" />
+                    </div>
+                    <div>
+                      <label>v∞ max (km/s)</label>
+                      <input id="workflowTisserandVinfMax" type="number" min="1" step="1" value="15.0" />
+                    </div>
+                    <div>
+                      <label>Contours</label>
+                      <input id="workflowTisserandNContours" type="number" min="2" max="30" step="1" value="10" />
+                    </div>
+                  </div>
+                  <div class="workflow-artifact-actions">
+                    <button id="workflowTisserandComputeBtn" type="button" class="subtle-btn">Compute Tisserand</button>
+                  </div>
+                  <div id="workflowTisserandStatus" class="mini-status"></div>
+                </div>
+
+                <div class="workflow-artifact-row">
+                  <div class="workflow-artifact-meta workflow-artifact-row-header">
+                    <div class="workflow-artifact-name">MGA Sequence</div>
+                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                  </div>
+                  <div class="workflow-param-grid">
+                    <div>
+                      <label>Departure body</label>
+                      <select id="workflowMgaDepartureBody">
+                        <option value="earth" selected>Earth</option>
+                        <option value="venus">Venus</option>
+                        <option value="mars">Mars</option>
+                        <option value="jupiter">Jupiter</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Arrival body</label>
+                      <select id="workflowMgaArrivalBody">
+                        <option value="jupiter">Jupiter</option>
+                        <option value="saturn">Saturn</option>
+                        <option value="mars" selected>Mars</option>
+                        <option value="venus">Venus</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Flyby candidates</label>
+                      <div id="workflowMgaFlybyCandidates" class="workflow-body-selector-host"></div>
+                    </div>
+                    <div>
+                      <label>Max flybys</label>
+                      <input id="workflowMgaMaxFlybys" type="number" min="0" max="5" step="1" value="2" />
+                    </div>
+                    <div class="workflow-checkbox-row">
+                      <label>
+                        <input id="workflowMgaAllowResonant" type="checkbox" /> Allow resonant
+                      </label>
+                    </div>
+                    <div>
+                      <label>Launch window (UTC)</label>
+                      <input
+                        id="workflowMgaLaunchRange"
+                        type="text"
+                        readonly
+                        placeholder="Select launch date range"
+                      />
+                    </div>
+                    <div>
+                      <label>Min TOF per leg (days)</label>
+                      <input id="workflowMgaTofMin" type="number" min="10" step="10" value="60" />
+                    </div>
+                    <div>
+                      <label>Max TOF per leg (days)</label>
+                      <input id="workflowMgaTofMax" type="number" min="30" step="10" value="500" />
+                    </div>
+                    <div>
+                      <label>Max total TOF (days, opt.)</label>
+                      <input id="workflowMgaMaxTotalTof" type="number" min="0" step="30" placeholder="optional" />
+                    </div>
+                    <div>
+                      <label>Max C3 (km²/s², opt.)</label>
+                      <input id="workflowMgaMaxC3" type="number" min="0" step="1" placeholder="optional" />
+                    </div>
+                    <div>
+                      <label>Max arrival v∞ (km/s, opt.)</label>
+                      <input id="workflowMgaMaxArrVinf" type="number" min="0" step="0.5" placeholder="optional" />
+                    </div>
+                    <div>
+                      <label>Departure parking alt (km)</label>
+                      <input id="workflowMgaDepartureAltitude" type="number" min="100" step="10" value="200" />
+                    </div>
+                    <div>
+                      <label>Arrival orbit alt (km)</label>
+                      <input id="workflowMgaArrivalAltitude" type="number" min="100" step="10" value="300" />
+                    </div>
+                    <div>
+                      <label>Population size (0 = auto)</label>
+                      <input id="workflowMgaPopSize" type="number" min="0" step="10" value="0" />
+                    </div>
+                    <div>
+                      <label>DE generations</label>
+                      <input id="workflowMgaGenerations" type="number" min="50" step="50" value="500" />
+                    </div>
+                  </div>
+                  <div class="workflow-artifact-actions">
+                    <button id="workflowMgaEnumerateBtn" type="button" class="subtle-btn">Enumerate Sequences</button>
+                    <button id="workflowMgaOptimizeBtn" type="button" class="subtle-btn">Optimize</button>
+                  </div>
+                  <div id="workflowMgaStatus" class="mini-status"></div>
+                  <div id="workflowMgaSequenceList" class="workflow-shared-note"></div>
+                  <div id="workflowMgaResult" class="workflow-shared-note"></div>
+                </div>
               </div>
             </section>
             <div id="workflowEmptyState" class="workflow-empty">

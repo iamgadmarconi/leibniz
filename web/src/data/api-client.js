@@ -135,3 +135,23 @@ export function fetchCr3bpCenterManifoldMapLiftPoint(body) {
 export function fetchCr3bpHeteroclinicConnections(body) {
   return postJson("/cr3bp/heteroclinic-connections", body);
 }
+
+export function fetchTisserandGraph(body) {
+  return postJson("/transfers/tisserand", body);
+}
+
+export function fetchFlyby(body) {
+  return postJson("/transfers/flyby", body);
+}
+
+export function fetchMGASequence(body) {
+  return postJson("/transfers/mga", body);
+}
+
+export function fetchMGAEnumerate(body) {
+  return postJson("/transfers/mga/enumerate", body);
+}
+
+export function fetchMGAOptimize(body) {
+  return postJson("/transfers/mga/optimize", body);
+}

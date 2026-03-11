@@ -517,6 +517,36 @@ header span {
   color: var(--muted);
 }
 
+.workflow-body-selector-host {
+  min-height: 80px;
+}
+
+.workflow-sequence-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.workflow-sequence-card {
+  display: flex;
+  align-items: center;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.workflow-sequence-card:hover {
+  border-color: var(--accent);
+  background: rgb(108 140 255 / 8%);
+}
+
 .workflow-submenu-panel {
   display: none;
 }
@@ -537,8 +567,32 @@ header span {
 }
 
 #workflowTransferDepartureRange,
-#workflowTransferArrivalRange {
+#workflowTransferArrivalRange,
+#workflowMgaLaunchRange {
   cursor: pointer;
+}
+
+.workflow-checkbox-row {
+  display: flex;
+  align-items: center;
+}
+
+.workflow-checkbox-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.workflow-checkbox-row input[type="checkbox"] {
+  margin: 0;
+  flex-shrink: 0;
+  width: auto;
+  min-width: 1em;
+  padding: 0;
 }
 
 .flatpickr-calendar {

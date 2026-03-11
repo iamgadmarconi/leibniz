@@ -223,6 +223,137 @@ class LambertPorkchopResponse(BaseModel):
     best_tof_days: float | None = None
 
 
+class TisserandRequest(BaseModel):
+    bodies: list[str] = Field(default_factory=lambda: ["venus", "earth", "mars", "jupiter"])
+    v_inf_min: float = 1.0
+    v_inf_max: float = 15.0
+    n_contours: int = 10
+    n_points: int = 100
+
+
+class TisserandContourData(BaseModel):
+    v_inf: float
+    r_p_au: list[float]
+    r_a_au: list[float]
+
+
+class TisserandBodyGrid(BaseModel):
+    body_id: str
+    color: str
+    contours: list[TisserandContourData]
+
+
+class TisserandResponse(BaseModel):
+    grids: list[TisserandBodyGrid]
+
+
+class FlybyRequest(BaseModel):
+    body: str = "earth"
+    v_inf_in: list[float] = Field(default_factory=lambda: [5.0, 0.0, 0.0])
+    periapsis_radius: float | None = None
+    beta: float = 0.0
+
+
+class FlybyResponse(BaseModel):
+    body: str
+    v_inf_in: list[float]
+    v_inf_out: list[float]
+    v_inf_mag: float
+    turning_angle_deg: float
+    turning_angle_rad: float
+    eccentricity: float
+    semi_major_axis_km: float
+    periapsis_radius_km: float
+    periapsis_altitude_km: float
+    impact_parameter_km: float
+    beta_rad: float
+
+
+class MGALegResult(BaseModel):
+    departure_body: str
+    arrival_body: str
+    tof_days: float
+    v_inf_dep: list[float]
+    v_inf_arr: list[float]
+    v_inf_dep_mag: float
+    v_inf_arr_mag: float
+    dsm_dv: float
+
+
+class MGASequenceRequest(BaseModel):
+    sequence: list[str]
+    launch_epoch: str
+    tof_days: list[float]
+    departure_altitude_km: float = 200.0
+    arrival_altitude_km: float = 300.0
+
+
+class MGASequenceResponse(BaseModel):
+    sequence: list[str]
+    feasible: bool
+    total_dv: float
+    departure_dv: float
+    arrival_dv: float
+    c3_departure: float
+    v_inf_arrival: float
+    legs: list[MGALegResult]
+    encounter_epochs_et: list[float]
+    launch_epoch: str
+    total_tof_days: float
+
+
+class MGAEnumerateRequest(BaseModel):
+    departure_body: str = "earth"
+    arrival_body: str = "jupiter"
+    flyby_candidates: list[str] = Field(default_factory=lambda: ["venus", "earth", "mars"])
+    max_flybys: int = 2
+    allow_resonant: bool = False
+
+
+class MGAEnumerateResponse(BaseModel):
+    departure_body: str
+    arrival_body: str
+    flyby_candidates: list[str]
+    max_flybys: int
+    allow_resonant: bool
+    sequences: list[list[str]]
+    count: int
+
+
+class MGAOptimizeRequest(BaseModel):
+    sequence: list[str]
+    launch_window: list[str] = Field(min_length=2, max_length=2)
+    tof_bounds_days: list[float] = Field(min_length=2, max_length=2)
+    max_total_tof_days: float | None = None
+    departure_altitude_km: float = 200.0
+    arrival_altitude_km: float = 300.0
+    max_c3: float | None = None
+    max_arrival_vinf: float | None = None
+    population_size: int = 0
+    generations: int = 500
+
+
+class MGASolution(BaseModel):
+    total_dv: float
+    departure_dv: float
+    arrival_dv: float
+    c3_departure: float
+    v_inf_arrival: float
+    launch_epoch_et: float
+    launch_epoch_utc: str
+    tof_days: list[float]
+    total_tof_days: float
+    legs: list[MGALegResult]
+
+
+class MGAOptimizeResponse(BaseModel):
+    sequence: list[str]
+    solutions: list[MGASolution]
+    best_dv: float
+    f_evals: int
+    converged: bool
+
+
 class EphemerisRequest(BaseModel):
     bodies: list[str]
     epoch: str

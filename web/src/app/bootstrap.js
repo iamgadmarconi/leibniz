@@ -7,6 +7,7 @@ import { createOrbitActions } from "./workflows/orbit-actions.js";
 import { createManifoldActions } from "./workflows/manifold-actions.js";
 import { createAnalysisActions } from "./workflows/analysis-actions.js";
 import { createTransferActions, getDefaultSearchRanges } from "./workflows/transfer-actions.js";
+import { createFlybyActions } from "./workflows/flyby-actions.js";
 import { createOverlayManager } from "./overlay-manager.js";
 import { bindArtifactButtons } from "./workflows/artifact-bindings.js";
 import {
@@ -58,6 +59,9 @@ import {
   fetchCr3bpCenterManifoldMap,
   fetchCr3bpCenterManifoldMapLiftPoint,
   fetchCr3bpHeteroclinicConnections,
+  fetchTisserandGraph,
+  fetchMGAEnumerate,
+  fetchMGAOptimize,
   fetchModels,
   runSimulation,
 } from "../data/api-client.js";
@@ -460,6 +464,16 @@ export async function initApp(options = {}) {
     plotController,
   });
 
+  const flybyActions = createFlybyActions({
+    appendWorkflowLog: logger.append,
+    setMiniStatus,
+    plotController,
+    fetchTisserandGraph,
+    fetchMGAEnumerate,
+    fetchMGAOptimize,
+    els,
+  });
+
   const { generateOrbitFamilyArtifact, computeOrbitArtifact } = orbitActions;
   const { computeManifoldArtifact } = manifoldActions;
   const { computeCenterManifoldArtifact, computePoincareMapArtifact, computeHeteroclinicWorkflow } = analysisActions;
@@ -472,6 +486,9 @@ export async function initApp(options = {}) {
     computeCenterManifoldArtifact,
     computePoincareMapArtifact,
     computeHeteroclinicWorkflow,
+    computeTisserandGraph: flybyActions.computeTisserandGraph,
+    optimizeMGASequence: flybyActions.optimizeMGASequence,
+    enumerateMGASequences: flybyActions.enumerateMGASequences,
   };
 
   // ── IC generation & Poincare lift ─────────────────────────────────

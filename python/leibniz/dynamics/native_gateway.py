@@ -116,3 +116,8 @@ def solve_lambert(*args: Any, **kwargs: Any) -> Any:
 def solve_lambert_porkchop(*args: Any, **kwargs: Any) -> Any:
     require_native()
     return _native.solve_lambert_porkchop(*args, **kwargs)
+
+
+def solve_mga_global(*args: Any, **kwargs: Any) -> Any:
+    require_native()
+    return _native.solve_mga_global(*args, **kwargs)
