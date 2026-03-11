@@ -400,6 +400,7 @@ function renderLoop(frameTimestampMs = 0) {
 
 const TWO_PI = Math.PI * 2;
 const IDLE_ROTATION_PERIOD = 120;
+const CLOUD_SPEED_FACTOR = 1.1;
 const MAX_FRAME_DELTA_SEC = 0.25;
 
 function disposeMesh(mesh) {
@@ -556,10 +557,17 @@ function updateBodyRotations() {
   for (const mesh of Object.values(bodyMeshes)) {
     const period = mesh.userData.rotationPeriodSec;
     if (!period) continue;
+    let theta;
     if (animTimes && animTimes.length > 0) {
-      mesh.rotation.y = (animTime / period) * TWO_PI;
+      theta = (animTime / period) * TWO_PI;
     } else {
-      mesh.rotation.y = (performance.now() / 1000 / IDLE_ROTATION_PERIOD) * TWO_PI;
+      theta = (performance.now() / 1000 / IDLE_ROTATION_PERIOD) * TWO_PI;
+    }
+    mesh.rotation.y = theta;
+    for (const child of mesh.children) {
+      if (child.userData?.isCloudLayer) {
+        child.rotation.y = theta * (CLOUD_SPEED_FACTOR - 1);
+      }
     }
   }
 }

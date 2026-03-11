@@ -884,6 +884,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     });
     const atmMesh = new THREE.Mesh(sharedSphereGeometry, atmMat);
     atmMesh.scale.setScalar(atmosphereRadius);
+    if (isCloudLayer) atmMesh.userData.isCloudLayer = true;
     mesh.add(atmMesh);
     loadAtmosphereTexture(bodyId, (tex) => {
       if (isCloudLayer) {
