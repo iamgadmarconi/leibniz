@@ -1,8 +1,9 @@
 use crate::transfers::LambertService;
 use crate::transfers::lambert::request::LambertRequest;
+use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 
 use super::propagation::{
-    norm3, position_of, propagate_two_body_state, state_from_parts, sub3, velocity_of,
+    cross3, norm3, position_of, propagate_two_body_state, state_from_parts, sub3, velocity_of,
 };
 use super::types::{LambertFamily, LegResult};
 
@@ -17,23 +18,37 @@ pub fn evaluate_leg(
     departure_epoch: f64,
     arrival_epoch: f64,
     alpha: f64,
-    family: LambertFamily,
+    family: Option<LambertFamily>,
     mu: f64,
 ) -> LegResult {
     let tof_seconds = arrival_epoch - departure_epoch;
     if tof_seconds <= 0.0 || !tof_seconds.is_finite() {
-        return infeasible_leg(departure_epoch, arrival_epoch, family);
+        return infeasible_leg(
+            departure_epoch,
+            arrival_epoch,
+            family.unwrap_or(default_reference_family()),
+        );
     }
 
     let tof1 = alpha * tof_seconds;
     let tof2 = (1.0 - alpha) * tof_seconds;
     if tof1 <= 1.0 || tof2 <= 1.0 || !alpha.is_finite() {
-        return infeasible_leg(departure_epoch, arrival_epoch, family);
+        return infeasible_leg(
+            departure_epoch,
+            arrival_epoch,
+            family.unwrap_or(default_reference_family()),
+        );
     }
 
     let dsm_state_pre = match propagate_two_body_state(departure_state, tof1, mu) {
         Ok(state) => state,
-        Err(_) => return infeasible_leg(departure_epoch, arrival_epoch, family),
+        Err(_) => {
+            return infeasible_leg(
+                departure_epoch,
+                arrival_epoch,
+                family.unwrap_or(default_reference_family()),
+            )
+        }
     };
     let dsm_position = position_of(dsm_state_pre);
     let dsm_velocity_pre = velocity_of(dsm_state_pre);
@@ -43,6 +58,7 @@ pub fn evaluate_leg(
         arrival_body_state[1],
         arrival_body_state[2],
     ];
+    let family = family.unwrap_or_else(|| reference_family_from_geometry(dsm_position, arrival_position));
     let request = LambertRequest {
         r1: dsm_position,
         r2: arrival_position,
@@ -88,6 +104,27 @@ pub fn evaluate_leg(
         dsm_delta_v,
         dsm_dv_mag: norm3(dsm_delta_v),
         feasible: true,
+    }
+}
+
+pub fn default_reference_family() -> LambertFamily {
+    LambertFamily {
+        revolutions: 0,
+        path: TransferPath::ShortWay,
+        branch: MultiRevBranch::Right,
+    }
+}
+
+pub fn reference_family_from_geometry(r1: [f64; 3], r2: [f64; 3]) -> LambertFamily {
+    let cross = cross3(r1, r2);
+    LambertFamily {
+        revolutions: 0,
+        path: if cross[2] > 0.0 {
+            TransferPath::ShortWay
+        } else {
+            TransferPath::LongWay
+        },
+        branch: MultiRevBranch::Right,
     }
 }
 
@@ -145,7 +182,7 @@ mod tests {
             0.0,
             250.0 * 86400.0,
             0.5,
-            family,
+            Some(family),
             MU_SUN,
         );
         assert!(result.feasible, "leg should be feasible");

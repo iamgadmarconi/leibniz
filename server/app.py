@@ -44,6 +44,7 @@ from leibniz.transfers import (
     compute_flyby,
     compute_tisserand_graph,
     enumerate_mga_sequences,
+    list_mga_problem_benchmarks,
     optimize_mga_sequence,
     propagate_mga_solution,
 )
@@ -76,6 +77,7 @@ from .schemas import (
     LambertTransferResponse,
     MGAEnumerateRequest,
     MGAEnumerateResponse,
+    MGABenchmarkInfo,
     MGAOptimizeRequest,
     MGAOptimizeResponse,
     MGAPropagateRequest,
@@ -492,6 +494,14 @@ def mga_enumerate(req: MGAEnumerateRequest):
         raise HTTPException(422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(422, detail=str(exc)) from exc
+
+
+@app.get("/api/transfers/mga/benchmarks", response_model=list[MGABenchmarkInfo])
+def mga_benchmarks():
+    try:
+        return list_mga_problem_benchmarks()
+    except Exception as exc:
+        raise HTTPException(500, detail=str(exc)) from exc
 
 
 @app.post("/api/transfers/mga/optimize", response_model=MGAOptimizeResponse)

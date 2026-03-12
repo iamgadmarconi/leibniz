@@ -143,6 +143,7 @@ pub enum MgaMissionMode {
     Rendezvous,
     TotalDvRendezvous,
     AsteroidTarget,
+    TimeToAus,
 }
 
 impl MgaMissionMode {
@@ -153,6 +154,7 @@ impl MgaMissionMode {
             Self::Rendezvous => "rendezvous",
             Self::TotalDvRendezvous => "total_dv_rendezvous",
             Self::AsteroidTarget => "asteroid_target",
+            Self::TimeToAus => "time2aus",
         }
     }
 
@@ -167,6 +169,7 @@ impl MgaMissionMode {
                 Some(Self::TotalDvRendezvous)
             }
             "asteroid_target" | "asteroid" => Some(Self::AsteroidTarget),
+            "time2aus" | "time_to_aus" | "sagas" => Some(Self::TimeToAus),
             _ => None,
         }
     }
@@ -234,6 +237,15 @@ impl MgaDsmVariables {
     /// Unpack from a flat decision vector given the number of flybys.
     pub fn from_flat(x: &[f64], n_flybys: usize) -> Self {
         let n_legs = n_flybys + 1;
+        Self::from_flat_with_layout(x, n_legs, n_flybys, n_flybys)
+    }
+
+    pub fn from_flat_with_layout(
+        x: &[f64],
+        n_legs: usize,
+        n_rp: usize,
+        n_gamma: usize,
+    ) -> Self {
         let mut idx = 0;
         let t0 = x[idx];
         idx += 1;
@@ -247,9 +259,9 @@ impl MgaDsmVariables {
         idx += n_legs;
         let alpha = x[idx..idx + n_legs].to_vec();
         idx += n_legs;
-        let rp = x[idx..idx + n_flybys].to_vec();
-        idx += n_flybys;
-        let gamma = x[idx..idx + n_flybys].to_vec();
+        let rp = x[idx..idx + n_rp].to_vec();
+        idx += n_rp;
+        let gamma = x[idx..idx + n_gamma].to_vec();
         Self {
             t0,
             launch_vinf,
@@ -265,7 +277,11 @@ impl MgaDsmVariables {
     /// Number of decision variables for a given number of flybys.
     pub fn n_variables(n_flybys: usize) -> usize {
         let n_legs = n_flybys + 1;
-        4 + 2 * n_legs + 2 * n_flybys
+        Self::n_variables_with_layout(n_legs, n_flybys, n_flybys)
+    }
+
+    pub fn n_variables_with_layout(n_legs: usize, n_rp: usize, n_gamma: usize) -> usize {
+        4 + 2 * n_legs + n_rp + n_gamma
     }
 }
 
@@ -341,32 +357,12 @@ pub struct MgaDsmResult {
     pub departure_state: [f64; 6],
     /// Spacecraft heliocentric state at the final encounter.
     pub arrival_state: [f64; 6],
+    /// Reference-style delta-V vector after launch insertion at index 0.
+    pub dv_breakdown: Vec<f64>,
+    /// Reference-style incoming relative speed squared values at each flyby.
+    pub vrelin_vec: Vec<f64>,
     /// Continuous variables used to build this trajectory.
     pub decision: MgaDsmVariables,
-}
-
-/// Allowed discrete Lambert families for the outer search.
-#[derive(Debug, Clone)]
-pub struct MgaFamilySearchOptions {
-    pub max_revolutions: usize,
-    pub allow_short_way: bool,
-    pub allow_long_way: bool,
-    pub allow_right_branch: bool,
-    pub allow_left_branch: bool,
-    pub max_family_combinations: usize,
-}
-
-impl Default for MgaFamilySearchOptions {
-    fn default() -> Self {
-        Self {
-            max_revolutions: 0,
-            allow_short_way: true,
-            allow_long_way: false,
-            allow_right_branch: true,
-            allow_left_branch: true,
-            max_family_combinations: 256,
-        }
-    }
 }
 
 /// Options for the MGADSM optimizer.
@@ -380,14 +376,8 @@ pub struct MgaOptimizeOptions {
     pub arrival_altitude_km: f64,
     /// Arrival capture-orbit eccentricity for insertion modes.
     pub arrival_eccentricity: f64,
-    /// Maximum departure C3 constraint (km^2/s^2). None = unconstrained.
-    pub max_c3: Option<f64>,
-    /// Maximum arrival v-infinity constraint (km/s). None = unconstrained.
-    pub max_arrival_vinf: Option<f64>,
     /// Gravitational parameter of the central body (km^3/s^2).
     pub mu_central: f64,
-    /// Allowed Lambert families for the outer search.
-    pub family_search: MgaFamilySearchOptions,
 }
 
 impl Default for MgaOptimizeOptions {
@@ -397,10 +387,7 @@ impl Default for MgaOptimizeOptions {
             departure_altitude_km: 200.0,
             arrival_altitude_km: 300.0,
             arrival_eccentricity: 0.0,
-            max_c3: None,
-            max_arrival_vinf: None,
             mu_central: 132_712_440_041.94, // Sun
-            family_search: MgaFamilySearchOptions::default(),
         }
     }
 }

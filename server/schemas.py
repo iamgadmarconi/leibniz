@@ -342,11 +342,66 @@ class MGAEnumerateResponse(BaseModel):
     count: int
 
 
+class MGABenchmarkInfo(BaseModel):
+    id: str
+    name: str
+    sequence: list[str]
+    mission_mode: str
+    launch_window_mjd2000: list[float]
+    launch_vinf_bounds_kms: list[float]
+    tof_bounds_days_per_leg: list[list[float]]
+    alpha_bounds_per_leg: list[list[float]]
+    periapsis_bounds: list[list[float]]
+    gamma_bounds_rad: list[list[float]]
+    arrival_altitude_km: float
+    arrival_eccentricity: float
+    encoding: str
+    custom_target: dict[str, Any] | None = None
+    time_to_aus: dict[str, Any] | None = None
+
+
+class MGADecisionBoundsRequest(BaseModel):
+    launch_vinf_bounds_kms: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    launch_dir_u_bounds: list[float] = Field(default_factory=lambda: [0.0, 1.0], min_length=2, max_length=2)
+    launch_dir_v_bounds: list[float] = Field(default_factory=lambda: [0.0, 1.0], min_length=2, max_length=2)
+    tof_bounds_days_per_leg: list[list[float]] | None = None
+    alpha_bounds_per_leg: list[list[float]] | None = None
+    periapsis_radius_bounds_km_per_flyby: list[list[float]] | None = None
+    gamma_bounds_rad_per_flyby: list[list[float]] | None = None
+
+
+class MGAConstraintRequest(BaseModel):
+    total_tof_days: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    max_c3: float | None = None
+    max_arrival_vinf: float | None = None
+
+
+class MGAAlgorithmRequest(BaseModel):
+    name: Literal["jde_sqp", "mbh_sqp", "sqp"] = "jde_sqp"
+    population_size: int = 0
+    generations: int = 500
+    sqp_refinement_count: int = 5
+    sqp_max_iterations: int = 150
+    sqp_finite_diff_step: float = 1.0e-5
+    mbh_stop: int = 5
+    mbh_perturb: float = 0.01
+    seed: int = 42
+
+
+class MGACustomTargetRequest(BaseModel):
+    body_id: str = "custom_target"
+    epoch_et: float
+    keplerian: list[float] = Field(min_length=6, max_length=6)
+    mu: float = 0.0
+    radius_km: float = 0.0
+    min_flyby_altitude_km: float = 0.0
+
+
 class MGAOptimizeRequest(BaseModel):
     sequence: list[str]
     launch_window: list[str] = Field(min_length=2, max_length=2)
-    launch_vinf_bounds_kms: list[float] = Field(min_length=2, max_length=2)
-    tof_bounds_days: list[float] = Field(min_length=2, max_length=2)
+    launch_vinf_bounds_kms: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    tof_bounds_days: list[float] | None = Field(default=None, min_length=2, max_length=2)
     max_total_tof_days: float | None = None
     mission_mode: Literal[
         "orbit_insertion",
@@ -354,6 +409,7 @@ class MGAOptimizeRequest(BaseModel):
         "rendezvous",
         "total_dv_rendezvous",
         "asteroid_target",
+        "time2aus",
     ] = "total_dv_orbit_insertion"
     departure_altitude_km: float = 200.0
     arrival_altitude_km: float = 300.0
@@ -366,6 +422,10 @@ class MGAOptimizeRequest(BaseModel):
     allow_right_branch: bool = True
     allow_left_branch: bool = True
     max_family_combinations: int = 256
+    decision_bounds: MGADecisionBoundsRequest | None = None
+    constraints: MGAConstraintRequest | None = None
+    algorithm: MGAAlgorithmRequest | None = None
+    custom_target: MGACustomTargetRequest | None = None
     population_size: int = 0
     generations: int = 500
 
@@ -394,6 +454,7 @@ class MGASolution(BaseModel):
 class MGAOptimizeResponse(BaseModel):
     sequence: list[str]
     mission_mode: str
+    algorithm_used: str
     solutions: list[MGASolution]
     best_dv: float
     f_evals: int
