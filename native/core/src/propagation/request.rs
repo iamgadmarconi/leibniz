@@ -15,8 +15,8 @@ use super::events::{EventLocator, EventOptions};
 pub const MAX_T_EVAL_POINTS: usize = 250_000;
 pub const MAX_INTEGRATOR_STEPS: usize = 1_000_000;
 pub const MAX_NBODY_SAMPLE_POINTS: usize = crate::dynamics::providers::MAX_PROVIDER_SAMPLE_POINTS;
-pub const MAX_NBODY_BODIES: usize = 256;
-pub const MAX_NBODY_POSITION_SCALARS: usize = 12_000_000;
+pub const MAX_NBODY_BODIES: usize = 512;
+pub const MAX_NBODY_POSITION_SCALARS: usize = 50_000_000;
 
 pub fn validate_t_eval(t_eval: &[f64]) -> LeibnizResult<()> {
     if t_eval.len() < 2 {
