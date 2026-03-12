@@ -31,7 +31,7 @@ class IntegratorConfig(BaseModel):
     atol: float = 1e-12
     max_step: float = 1e300
     min_step: float = 1e-15
-    max_steps: int = 1_000_000
+    max_steps: int = 10_000_000
     order: int = 4
 
 
