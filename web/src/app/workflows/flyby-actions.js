@@ -60,6 +60,31 @@ function formatLegFamily(leg) {
   return `${revs} rev, ${path}, ${branch}`;
 }
 
+function summarizeMgaSolution(result) {
+  if (!result) return "No solution";
+  const launch = String(result.launch_epoch_utc || "").trim() || "launch n/a";
+  const tof = Number.isFinite(Number(result.total_tof_days))
+    ? `${Number(result.total_tof_days).toFixed(0)} d`
+    : "TOF n/a";
+  const objective = Number.isFinite(Number(result.total_dv))
+    ? `J ${Number(result.total_dv).toFixed(3)} km/s`
+    : "J n/a";
+  return `${objective} | ${launch} | ${tof}`;
+}
+
+function buildMgaSolutionArtifactId(sequence, result) {
+  const seq = (Array.isArray(sequence) ? sequence : []).map((part) => String(part || "").toLowerCase()).join("-");
+  const launchKey = String(result?.launch_epoch_utc || "unknown")
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]+/g, "-")
+    .replaceAll(/^-+|-+$/g, "");
+  return `mga-solution:${seq || "sequence"}:${launchKey || "launch"}`;
+}
+
+function buildMgaTrajectoryArtifactId(sequence, result) {
+  return `mga-trajectory:${buildMgaSolutionArtifactId(sequence, result).replace(/^mga-solution:/, "")}`;
+}
+
 const MGA_BODY_FALLBACK_IDS = [
   "mercury",
   "venus",
@@ -103,6 +128,7 @@ export function createFlybyActions({
   appendWorkflowLog,
   setMiniStatus,
   plotController,
+  artifactLibraryController,
   fetchTisserandGraph,
   fetchMGAEnumerate,
   fetchMGAOptimize,
@@ -117,6 +143,9 @@ export function createFlybyActions({
   let tisserandData = null;
   let mgaResult = null;
   let optimizeResult = null;
+  let selectedSolutionIndex = -1;
+  let latestMgaSolutionArtifactId = null;
+  let latestMgaTrajectoryArtifactId = null;
   let enumeratedSequences = [];
   let selectedSequence = null;
   let selectedSequencePrefix = [];
@@ -385,12 +414,184 @@ export function createFlybyActions({
     }
   }
 
+  function setSelectedSolutionCard(idx) {
+    if (!els.workflowMgaResultEl) return;
+    els.workflowMgaResultEl.querySelectorAll(".workflow-solution-card").forEach((card, cardIdx) => {
+      card.classList.toggle("workflow-sequence-card--selected", cardIdx === idx);
+    });
+  }
+
+  function renderMgaTradePlot(result, selectedIdx = 0) {
+    if (!plotController) return;
+
+    const solutions = Array.isArray(result?.solutions) ? result.solutions : [];
+    const selected = Number.isInteger(selectedIdx) && selectedIdx >= 0 && selectedIdx < solutions.length
+      ? solutions[selectedIdx]
+      : null;
+
+    if (solutions.length === 0) {
+      plotController.renderWorkflowPanel({
+        traces: [],
+        title: "MGADSM Trade Space",
+        xLabel: "Total TOF (days)",
+        yLabel: "Objective J (km/s)",
+        showLegend: false,
+        metaHtml: buildMgaResultHtml(selected),
+      });
+      plotController.activateWorkflowTab();
+      return;
+    }
+
+    const baseTrace = {
+      x: solutions.map((sol) => Number(sol.total_tof_days)),
+      y: solutions.map((sol) => Number(sol.total_dv)),
+      customdata: solutions.map((sol, idx) => ([
+        idx,
+        String(sol.launch_epoch_utc || ""),
+        Number(sol.c3_departure),
+        Number(sol.launch_vinf),
+        Number(sol.v_inf_arrival),
+        String(formatMissionMode(sol.mission_mode)),
+      ])),
+      type: "scatter",
+      mode: "markers",
+      name: "Ranked solutions",
+      marker: {
+        size: solutions.map((sol) => {
+          const dsm = Number(sol.total_dsm_dv);
+          return Number.isFinite(dsm) ? Math.max(9, Math.min(18, 9 + dsm * 2.5)) : 10;
+        }),
+        color: solutions.map((sol) => Number(sol.c3_departure)),
+        colorscale: "Viridis",
+        opacity: 0.9,
+        line: { color: "rgba(12, 16, 24, 0.85)", width: 1 },
+        colorbar: {
+          title: { text: "C3 (km²/s²)", side: "right" },
+          tickfont: { color: "#8b8fa3", size: 10 },
+          titlefont: { color: "#8b8fa3", size: 10 },
+        },
+      },
+      hovertemplate: [
+        "<b>%{customdata[5]}</b>",
+        "TOF: %{x:.1f} d",
+        "Objective J: %{y:.3f} km/s",
+        "Launch: %{customdata[1]}",
+        "C3: %{customdata[2]:.2f} km²/s²",
+        "Launch v∞: %{customdata[3]:.3f} km/s",
+        "Arrival v∞: %{customdata[4]:.3f} km/s",
+        "<extra></extra>",
+      ].join("<br>"),
+    };
+
+    const traces = [baseTrace];
+
+    if (selected) {
+      traces.push({
+        x: [Number(selected.total_tof_days)],
+        y: [Number(selected.total_dv)],
+        customdata: [[
+          selectedIdx,
+          String(selected.launch_epoch_utc || ""),
+          Number(selected.c3_departure),
+          Number(selected.launch_vinf),
+          Number(selected.v_inf_arrival),
+          String(formatMissionMode(selected.mission_mode)),
+        ]],
+        type: "scatter",
+        mode: "markers",
+        name: "Selected solution",
+        marker: {
+          size: 20,
+          color: "rgba(0,0,0,0)",
+          symbol: "circle-open",
+          line: { color: "#ffffff", width: 2.5 },
+        },
+        hovertemplate: baseTrace.hovertemplate,
+        showlegend: false,
+      });
+    }
+
+    plotController.renderWorkflowPanel({
+      traces,
+      title: `MGADSM Trade Space — ${solutions.length} solution${solutions.length === 1 ? "" : "s"}`,
+      xLabel: "Total TOF (days)",
+      yLabel: "Objective J (km/s)",
+      showLegend: false,
+      metaHtml: buildMgaResultHtml(selected),
+      layout: {
+        hovermode: "closest",
+      },
+    });
+    plotController.activateWorkflowTab();
+  }
+
+  function registerSelectedMgaSolutionArtifact(solution = mgaResult, optimization = optimizeResult) {
+    if (!artifactLibraryController || !solution || !Array.isArray(optimization?.sequence)) return null;
+    const artifactId = latestMgaSolutionArtifactId || buildMgaSolutionArtifactId(optimization.sequence, solution);
+    const payload = {
+      sequence: optimization.sequence,
+      optimization_request: optimization.request || null,
+      selected_solution_index: selectedSolutionIndex,
+      solution,
+      optimization,
+    };
+    latestMgaSolutionArtifactId = artifactLibraryController.registerArtifact({
+      id: artifactId,
+      type: "mga_solution",
+      label: formatSequenceLabel(optimization.sequence),
+      params: {
+        sequence: optimization.sequence,
+        selected_solution_index: selectedSolutionIndex,
+        optimization_request: optimization.request || null,
+      },
+      payload,
+      summary: summarizeMgaSolution(solution),
+      visible: false,
+    });
+    return latestMgaSolutionArtifactId;
+  }
+
+  function restoreMgaSolutionArtifact(payload) {
+    const solution = payload?.solution;
+    const optimization = payload?.optimization;
+    const sequence = Array.isArray(payload?.sequence) ? payload.sequence : optimization?.sequence;
+    if (!solution || !Array.isArray(sequence) || sequence.length < 2) return false;
+    optimizeResult = optimization && typeof optimization === "object"
+      ? optimization
+      : { sequence, solutions: [solution] };
+    if (!Array.isArray(optimizeResult.solutions) || optimizeResult.solutions.length === 0) {
+      optimizeResult.solutions = [solution];
+    }
+    const matchedIndex = optimizeResult.solutions.findIndex((item) => item === solution
+      || (item?.launch_epoch_utc === solution?.launch_epoch_utc && item?.total_dv === solution?.total_dv));
+    selectedSolutionIndex = matchedIndex >= 0 ? matchedIndex : 0;
+    renderOptimizeResults(optimizeResult);
+    if (selectedSolutionIndex >= 0) {
+      selectMgaSolution(selectedSolutionIndex);
+    }
+    return true;
+  }
+
+  function selectMgaSolution(idx) {
+    const solutions = Array.isArray(optimizeResult?.solutions) ? optimizeResult.solutions : [];
+    if (!Number.isInteger(idx) || idx < 0 || idx >= solutions.length) return false;
+    selectedSolutionIndex = idx;
+    mgaResult = solutions[idx];
+    setSelectedSolutionCard(idx);
+    renderMgaTradePlot(optimizeResult, idx);
+    registerSelectedMgaSolutionArtifact();
+    syncMgaActionState();
+    return true;
+  }
+
   function renderOptimizeResults(result) {
     if (!els.workflowMgaResultEl) return;
     if (!result) {
       mgaResult = null;
+      selectedSolutionIndex = -1;
       els.workflowMgaResultEl.innerHTML =
         '<div class="workflow-meta-empty">Optimize a resolved chain to see ranked solutions.</div>';
+      renderMgaTradePlot(null, -1);
       syncMgaActionState();
       return;
     }
@@ -398,8 +599,10 @@ export function createFlybyActions({
     const solutions = result.solutions || [];
     if (solutions.length === 0) {
       mgaResult = null;
+      selectedSolutionIndex = -1;
       els.workflowMgaResultEl.innerHTML =
         '<div class="workflow-meta-empty">No feasible solutions.</div>';
+      renderMgaTradePlot(result, -1);
       syncMgaActionState();
       return;
     }
@@ -421,22 +624,18 @@ export function createFlybyActions({
     els.workflowMgaResultEl.querySelectorAll(".workflow-solution-card").forEach((row) => {
       row.addEventListener("click", () => {
         const idx = parseInt(row.dataset.solIdx, 10);
-        if (Number.isFinite(idx) && solutions[idx]) {
-          renderSolutionDetail(solutions[idx]);
-          row.parentElement?.querySelectorAll(".workflow-solution-card").forEach((card) =>
-            card.classList.remove("workflow-sequence-card--selected"));
-          row.classList.add("workflow-sequence-card--selected");
-        }
+        if (Number.isFinite(idx) && solutions[idx]) selectMgaSolution(idx);
       });
     });
 
-    renderSolutionDetail(solutions[0]);
-    els.workflowMgaResultEl.querySelector(".workflow-solution-card")?.classList.add("workflow-sequence-card--selected");
+    selectMgaSolution(0);
   }
 
   function clearMgaOptimizationState() {
     optimizeResult = null;
     mgaResult = null;
+    selectedSolutionIndex = -1;
+    latestMgaSolutionArtifactId = null;
     renderOptimizeResults(null);
   }
 
@@ -828,7 +1027,7 @@ export function createFlybyActions({
       if (params.max_arrival_vinf != null) body.max_arrival_vinf = params.max_arrival_vinf;
 
       const result = await fetchMGAOptimize(body);
-      optimizeResult = result;
+      optimizeResult = { ...result, request: body };
 
       const nSolutions = result.solutions?.length || 0;
       if (nSolutions > 0) {
@@ -859,8 +1058,14 @@ export function createFlybyActions({
   }
 
   function renderSolutionDetail(sol) {
+    const solutions = Array.isArray(optimizeResult?.solutions) ? optimizeResult.solutions : [];
+    const idx = solutions.indexOf(sol);
+    if (idx >= 0) {
+      selectMgaSolution(idx);
+      return;
+    }
     mgaResult = sol;
-    renderMgaDvBarChart(sol);
+    renderMgaTradePlot({ solutions: [sol] }, 0);
     syncMgaActionState();
   }
 
@@ -932,56 +1137,18 @@ export function createFlybyActions({
     `;
   }
 
-  function renderMgaDvBarChart(result) {
-    if (!plotController) return;
-
-    const labels = [];
-    const values = [];
-    const colors = [];
-
-    if (String(result.mission_mode || "").startsWith("total_dv_")) {
-      labels.push("Launch v∞");
-      values.push(result.launch_vinf);
-      colors.push("#2B65EC");
-    }
-
-    for (let i = 0; i < (result.legs || []).length; i++) {
-      const leg = result.legs[i];
-      if (leg.dsm_dv > 0.001) {
-        labels.push(`DSM ${i + 1}`);
-        values.push(leg.dsm_dv);
-        colors.push("#C88B3A");
-      }
-    }
-
-    labels.push("Arrival");
-    values.push(result.arrival_dv);
-    colors.push("#C1440E");
-
-    const traces = [{
-      x: labels,
-      y: values,
-      type: "bar",
-      marker: { color: colors },
-      hovertemplate: "%{x}: %{y:.3f} km/s<extra></extra>",
-    }];
-
-    plotController.renderWorkflowPanel({
-      traces,
-      title: `MGADSM Mission Budget — J: ${result.total_dv.toFixed(3)} km/s`,
-      xLabel: "Maneuver",
-      yLabel: "ΔV (km/s)",
-      showLegend: false,
-      metaHtml: buildMgaResultHtml(result),
-    });
-    plotController.activateWorkflowTab();
+  async function onWorkflowPointClick(point) {
+    const idx = parseInt(point?.customdata?.[0], 10);
+    if (!Number.isFinite(idx)) return false;
+    return selectMgaSolution(idx);
   }
 
   // ---- Seed simulation ----
 
-  async function seedMgaSolutionToSimulation({ runAfterSeed = false } = {}) {
-    const sol = mgaResult;
-    if (!sol || !optimizeResult?.sequence) {
+  async function seedMgaSolutionToSimulation({ runAfterSeed = false, solutionOverride = null, sequenceOverride = null } = {}) {
+    const sol = solutionOverride || mgaResult;
+    const sequence = Array.isArray(sequenceOverride) ? sequenceOverride : optimizeResult?.sequence;
+    if (!sol || !Array.isArray(sequence)) {
       throw new Error("Optimize an MGA sequence and select a solution first.");
     }
     if (!Array.isArray(sol.departure_state) || sol.departure_state.length < 6) {
@@ -993,7 +1160,6 @@ export function createFlybyActions({
       throw new Error("Simulation controller is unavailable.");
     }
 
-    const sequence = optimizeResult.sequence;
     const uniqueBodies = [...new Set(sequence.map((b) => b.trim().toLowerCase()))];
 
     const dynTypeEl = document.getElementById("dynType");
@@ -1056,18 +1222,23 @@ export function createFlybyActions({
     return sol;
   }
 
-  async function propagateAndRenderMgaSolution() {
-    const sol = mgaResult;
-    if (!sol || !optimizeResult?.sequence) {
+  async function propagateAndRenderMgaSolution({
+    requestOverride = null,
+    artifactId = null,
+    solutionOverride = null,
+    sequenceOverride = null,
+  } = {}) {
+    const sol = solutionOverride || mgaResult;
+    const sequence = Array.isArray(sequenceOverride) ? sequenceOverride : optimizeResult?.sequence;
+    if (!sol || !Array.isArray(sequence)) {
       throw new Error("Optimize an MGA sequence and select a solution first.");
     }
 
-    const sequence = optimizeResult.sequence;
     const seqLabel = formatSequenceLabel(sequence);
     setStatus(els.workflowMgaStatusEl, `Propagating ${seqLabel}...`);
     appendWorkflowLog(`Propagating MGA trajectory: ${seqLabel}...`);
 
-    const result = await fetchMGAPropagate({
+    const propagateRequest = requestOverride || {
       sequence,
       launch_epoch_et: sol.launch_epoch_et,
       launch_epoch_utc: sol.launch_epoch_utc,
@@ -1075,7 +1246,9 @@ export function createFlybyActions({
       departure_state: sol.departure_state,
       legs: sol.legs,
       samples_per_leg: 300,
-    });
+    };
+
+    const result = await fetchMGAPropagate(propagateRequest);
 
     await handleSimulationResult(result, sol.launch_epoch_utc, "sun");
 
@@ -1091,6 +1264,23 @@ export function createFlybyActions({
       "ok",
     );
     appendWorkflowLog(`MGADSM patched-conic trajectory rendered: ${seqLabel}`);
+    if (artifactLibraryController) {
+      const trajectoryArtifactId = artifactId || latestMgaTrajectoryArtifactId || buildMgaTrajectoryArtifactId(sequence, sol);
+      latestMgaTrajectoryArtifactId = artifactLibraryController.registerArtifact({
+        id: trajectoryArtifactId,
+        type: "mga_trajectory",
+        label: seqLabel,
+        params: propagateRequest,
+        payload: {
+          ...result,
+          sequence,
+          launch_epoch_utc: sol.launch_epoch_utc,
+          solution: sol,
+        },
+        summary: summarizeMgaSolution(sol),
+        visible: true,
+      });
+    }
     return result;
   }
 
@@ -1142,6 +1332,8 @@ export function createFlybyActions({
     computeTisserandGraph,
     optimizeMGASequence,
     enumerateMGASequences,
+    onWorkflowPointClick,
+    restoreMgaSolutionArtifact,
     seedMgaSolutionToSimulation,
     propagateAndRenderMgaSolution,
     setBodyCatalog,

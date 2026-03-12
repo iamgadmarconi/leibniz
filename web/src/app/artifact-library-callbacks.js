@@ -115,6 +115,18 @@ export function buildArtifactLibraryCallbacks(config) {
         setTransferArc(payload?.states || [], artifactOverlayKey("transfer", item.id));
         return null;
       }
+      if (item.type === "mga_trajectory") {
+        if (payload?.body_ephemeris && Array.isArray(payload?.times)) {
+          await previewBodyEphemeris(payload.body_ephemeris, payload.times, payload.launch_epoch_utc || "");
+        }
+        setTransferArc(payload?.states || [], artifactOverlayKey("transfer", item.id));
+        return { exclusiveType: "mga_trajectory" };
+      }
+      if (item.type === "mga_solution") {
+        const actions = getActions();
+        await actions.restoreMgaSolutionArtifact?.(payload);
+        return null;
+      }
       if (item.type === "libration_points") {
         const systemId = String(item.params?.system || item.label || "").trim();
         syncLibrationArtifactContext(systemId);
@@ -180,6 +192,8 @@ export function buildArtifactLibraryCallbacks(config) {
         clearCr3bpManifoldOverlay(artifactOverlayKey("manifold", item.id));
       } else if (item.type === "transfer_arc") {
         clearTransferArcOverlay(artifactOverlayKey("transfer", item.id));
+      } else if (item.type === "mga_trajectory") {
+        clearTransferArcOverlay(artifactOverlayKey("transfer", item.id));
       } else if (item.type === "libration_points") {
         librationController.clearOverlay();
       } else if (item.type === "poincare_map") {
@@ -207,6 +221,16 @@ export function buildArtifactLibraryCallbacks(config) {
         await actions.computeOrbitArtifact({ requestOverride: item.params, artifactId: item.id });
       } else if (item.type === "transfer_arc") {
         await actions.computeLambertTransferArtifact({ requestOverride: item.params, artifactId: item.id });
+      } else if (item.type === "mga_solution") {
+        await actions.restoreMgaSolutionArtifact?.(getArtifactLibraryController()?.getPayloadById(item.id));
+      } else if (item.type === "mga_trajectory") {
+        const payload = getArtifactLibraryController()?.getPayloadById(item.id);
+        await actions.propagateAndRenderMgaSolution?.({
+          requestOverride: item.params,
+          artifactId: item.id,
+          solutionOverride: payload?.solution,
+          sequenceOverride: item.params?.sequence,
+        });
       } else if (item.type === "manifold") {
         await actions.computeManifoldArtifact({ requestOverride: item.params, artifactId: item.id });
       } else if (item.type === "center_manifold") {
@@ -229,6 +253,20 @@ export function buildArtifactLibraryCallbacks(config) {
   };
 
   function getArtifactActionSpecs(item, payload) {
+    if (item?.type === "mga_solution") {
+      return [
+        {
+          action: "seed-mga-solution",
+          label: "Seed Simulation",
+          disabled: !(payload?.solution && Array.isArray(payload?.sequence)),
+        },
+        {
+          action: "run-mga-solution",
+          label: "Render Trajectory",
+          disabled: !(payload?.solution && Array.isArray(payload?.sequence)),
+        },
+      ];
+    }
     if (item?.type !== "orbit") return [];
     const hasSeedRequest =
       (item?.params?.seed_request && typeof item.params.seed_request === "object")
@@ -243,6 +281,23 @@ export function buildArtifactLibraryCallbacks(config) {
   }
 
   async function onArtifactAction({ action, item, payload }) {
+    const actions = getActions();
+    if (action === "seed-mga-solution" && item?.type === "mga_solution") {
+      await actions.restoreMgaSolutionArtifact?.(payload);
+      await actions.seedMgaSolutionToSimulation?.({
+        solutionOverride: payload?.solution,
+        sequenceOverride: payload?.sequence,
+      });
+      return;
+    }
+    if (action === "run-mga-solution" && item?.type === "mga_solution") {
+      await actions.restoreMgaSolutionArtifact?.(payload);
+      await actions.propagateAndRenderMgaSolution?.({
+        solutionOverride: payload?.solution,
+        sequenceOverride: payload?.sequence,
+      });
+      return;
+    }
     if (action !== "create-manifold" || item?.type !== "orbit") return;
     const seedRequest = item?.params?.seed_request && typeof item.params.seed_request === "object"
       ? item.params.seed_request

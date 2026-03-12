@@ -3,32 +3,44 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use crate::transfers::flyby;
 
 use super::leg;
+use super::problem::{
+    MgaEvaluationWorkspace, MgaKernelProblem, MgaLambertMode, MgaStateProvider,
+};
 use super::propagation::{add3, cross3, norm3, normalize3, scale3, state_from_parts};
+use super::time_to_distance::time_to_distance;
 use super::types::{
-    BodyEphemerisTable, LambertFamily, MgaDsmResult, MgaDsmVariables, MgaFlybyResult,
-    MgaMissionMode, MgaOptimizeOptions, SequenceSpec,
+    BodyEphemerisTable, MgaDsmResult, MgaDsmVariables, MgaFlybyResult, MgaMissionMode,
 };
 
 /// Evaluate the full GTOP-style MGADSM trajectory for the given continuous
-/// variables and discrete Lambert-family assignment.
+/// variables and kernel problem definition.
 pub fn evaluate(
     vars: &MgaDsmVariables,
-    sequence: &SequenceSpec,
-    ephemeris: &[BodyEphemerisTable],
-    options: &MgaOptimizeOptions,
-    families: &[LambertFamily],
+    problem: &MgaKernelProblem,
+    provider: &dyn MgaStateProvider,
+    workspace: &mut MgaEvaluationWorkspace,
 ) -> MgaDsmResult {
+    let sequence = &problem.sequence;
     let n_legs = sequence.n_legs();
     let n_flybys = sequence.n_flybys();
+    let required_turning_events = if problem.mission_mode == MgaMissionMode::TimeToAus {
+        n_flybys + 1
+    } else {
+        n_flybys
+    };
 
     if n_legs == 0
         || vars.tof.len() != n_legs
         || vars.alpha.len() != n_legs
-        || vars.rp.len() != n_flybys
-        || vars.gamma.len() != n_flybys
-        || families.len() != n_legs
+        || vars.rp.len() != required_turning_events
+        || vars.gamma.len() != required_turning_events
     {
-        return infeasible_result(vars, options.mission_mode);
+        return infeasible_result(vars, problem);
+    }
+    if let MgaLambertMode::AssignedFamilies(families) = &problem.lambert_mode {
+        if families.len() != n_legs {
+            return infeasible_result(vars, problem);
+        }
     }
 
     let mut encounter_epochs = Vec::with_capacity(n_flybys + 2);
@@ -36,18 +48,28 @@ pub fn evaluate(
     let mut t = vars.t0;
     for &tof in &vars.tof {
         if !tof.is_finite() || tof <= 0.0 {
-            return infeasible_result(vars, options.mission_mode);
+            return infeasible_result(vars, problem);
         }
         t += tof;
         encounter_epochs.push(t);
     }
 
     let dep_body_idx = sequence.body_indices[0];
-    let dep_body = &ephemeris[dep_body_idx];
-    let dep_body_state = dep_body.state_at(vars.t0);
+    let dep_body = match provider.body(dep_body_idx) {
+        Ok(body) => body,
+        Err(_) => return infeasible_result(vars, problem),
+    };
+    let dep_body_state = match provider.state_at(dep_body_idx, vars.t0) {
+        Ok(state) => state,
+        Err(_) => return infeasible_result(vars, problem),
+    };
+    if !workspace.body_states.is_empty() {
+        workspace.body_states[0] = dep_body_state;
+    }
+
     let launch_vinf_vec = match build_launch_vinf(dep_body_state, vars) {
         Some(v) => v,
-        None => return infeasible_result(vars, options.mission_mode),
+        None => return infeasible_result(vars, problem),
     };
     let launch_state = state_from_parts(
         [dep_body_state[0], dep_body_state[1], dep_body_state[2]],
@@ -63,11 +85,28 @@ pub fn evaluate(
     let mut total_dsm_dv = 0.0;
 
     for i in 0..n_legs {
-        let dep_body_state = ephemeris[sequence.body_indices[i]].state_at(encounter_epochs[i]);
+        let dep_body_idx = sequence.body_indices[i];
+        let dep_body_state = match provider.state_at(dep_body_idx, encounter_epochs[i]) {
+            Ok(state) => state,
+            Err(_) => return infeasible_result(vars, problem),
+        };
         let arr_body_idx = sequence.body_indices[i + 1];
-        let arr_body = &ephemeris[arr_body_idx];
-        let arr_body_state = arr_body.state_at(encounter_epochs[i + 1]);
+        let arr_body = match provider.body(arr_body_idx) {
+            Ok(body) => body,
+            Err(_) => return infeasible_result(vars, problem),
+        };
+        let arr_body_state = match provider.state_at(arr_body_idx, encounter_epochs[i + 1]) {
+            Ok(state) => state,
+            Err(_) => return infeasible_result(vars, problem),
+        };
+        if i + 1 < workspace.body_states.len() {
+            workspace.body_states[i + 1] = arr_body_state;
+        }
 
+        let family = match &problem.lambert_mode {
+            MgaLambertMode::Reference => None,
+            MgaLambertMode::AssignedFamilies(families) => Some(families[i]),
+        };
         let leg_result = leg::evaluate_leg(
             current_state,
             dep_body_state,
@@ -75,11 +114,11 @@ pub fn evaluate(
             encounter_epochs[i],
             encounter_epochs[i + 1],
             vars.alpha[i],
-            families[i],
-            options.mu_central,
+            family,
+            problem.mu_central,
         );
         if !leg_result.feasible {
-            return infeasible_result(vars, options.mission_mode);
+            return infeasible_result(vars, problem);
         }
 
         total_dsm_dv += leg_result.dsm_dv_mag;
@@ -87,7 +126,7 @@ pub fn evaluate(
         if i < n_flybys {
             let r_p = vars.rp[i];
             if r_p < arr_body.radius_km + arr_body.min_flyby_altitude_km {
-                return infeasible_result(vars, options.mission_mode);
+                return infeasible_result(vars, problem);
             }
 
             let flyby_body_velocity = [arr_body_state[3], arr_body_state[4], arr_body_state[5]];
@@ -99,8 +138,11 @@ pub fn evaluate(
                 arr_body.mu,
             ) {
                 Ok(result) => result,
-                Err(_) => return infeasible_result(vars, options.mission_mode),
+                Err(_) => return infeasible_result(vars, problem),
             };
+            if i < workspace.vrelin_vec.len() {
+                workspace.vrelin_vec[i] = norm3(leg_result.v_inf_arr).powi(2);
+            }
             flyby_results.push(MgaFlybyResult {
                 epoch: encounter_epochs[i + 1],
                 body_index: arr_body_idx,
@@ -129,33 +171,111 @@ pub fn evaluate(
         leg_results.push(leg_result);
     }
 
-    let departure_orbit_radius = dep_body.radius_km + options.departure_altitude_km;
+    let departure_orbit_radius = dep_body.radius_km + problem.departure_altitude_km;
     let departure_dv =
         match flyby::departure_delta_v(vars.launch_vinf, departure_orbit_radius, dep_body.mu) {
             Ok(result) => result.delta_v,
-            Err(_) => return infeasible_result(vars, options.mission_mode),
+            Err(_) => return infeasible_result(vars, problem),
         };
     let v_inf_arrival = leg_results
         .last()
         .map(|leg| norm3(leg.v_inf_arr))
         .unwrap_or(f64::INFINITY);
-    let arr_body = &ephemeris[*sequence.body_indices.last().unwrap()];
-    if options.mission_mode == MgaMissionMode::AsteroidTarget
+    let arr_body = match provider.body(*sequence.body_indices.last().unwrap()) {
+        Ok(body) => body,
+        Err(_) => return infeasible_result(vars, problem),
+    };
+    if problem.mission_mode == MgaMissionMode::AsteroidTarget
         && !is_asteroid_body_id(&arr_body.body_id)
     {
-        return infeasible_result(vars, options.mission_mode);
+        return infeasible_result(vars, problem);
     }
-    let arrival_dv = match terminal_arrival_cost(v_inf_arrival, arr_body, options) {
-        Some(cost) => cost,
-        None => return infeasible_result(vars, options.mission_mode),
+
+    let arrival_dv = match problem.mission_mode {
+        MgaMissionMode::TimeToAus => 0.0,
+        _ => match terminal_arrival_cost(v_inf_arrival, arr_body, problem) {
+            Some(cost) => cost,
+            None => return infeasible_result(vars, problem),
+        },
     };
     let onboard_dv = total_dsm_dv + arrival_dv;
-    let total_dv = match options.mission_mode {
+
+    let n_bodies = sequence.body_indices.len();
+    let mut dv_breakdown = vec![0.0; n_bodies + 1];
+    dv_breakdown[0] = vars.launch_vinf;
+    for (idx, leg) in leg_results.iter().enumerate() {
+        dv_breakdown[idx + 1] = leg.dsm_dv_mag;
+    }
+    dv_breakdown[n_bodies] = arrival_dv;
+    workspace.dv_breakdown = dv_breakdown.clone();
+
+    let total_dv = match problem.mission_mode {
         MgaMissionMode::OrbitInsertion
         | MgaMissionMode::Rendezvous
         | MgaMissionMode::AsteroidTarget => onboard_dv,
         MgaMissionMode::TotalDvOrbitInsertion | MgaMissionMode::TotalDvRendezvous => {
             onboard_dv + vars.launch_vinf
+        }
+        MgaMissionMode::TimeToAus => {
+            let Some(config) = problem.time_to_aus else {
+                return infeasible_result(vars, problem);
+            };
+            let final_body_state = workspace
+                .body_states
+                .last()
+                .copied()
+                .unwrap_or([0.0; 6]);
+            let final_body_velocity = [final_body_state[3], final_body_state[4], final_body_state[5]];
+            let terminal_rp = vars.rp[n_flybys];
+            if terminal_rp < arr_body.radius_km + arr_body.min_flyby_altitude_km {
+                return infeasible_result(vars, problem);
+            }
+            let terminal_flyby = match flyby::unpowered_flyby_gtop(
+                leg_results
+                    .last()
+                    .map(|leg| leg.v_inf_arr)
+                    .unwrap_or([0.0; 3]),
+                final_body_velocity,
+                terminal_rp,
+                vars.gamma[n_flybys],
+                arr_body.mu,
+            ) {
+                Ok(result) => result,
+                Err(_) => return infeasible_result(vars, problem),
+            };
+            let au = 149_597_870.66;
+            let v_scale = (problem.mu_central / au).sqrt();
+            let t_scale = au / v_scale;
+            let outgoing_velocity = add3(final_body_velocity, terminal_flyby.v_inf_out);
+            let r_per_au = [
+                final_body_state[0] / au,
+                final_body_state[1] / au,
+                final_body_state[2] / au,
+            ];
+            let v_per_v = [
+                outgoing_velocity[0] / v_scale,
+                outgoing_velocity[1] / v_scale,
+                outgoing_velocity[2] / v_scale,
+            ];
+            let time_nd = match time_to_distance(r_per_au, v_per_v, config.au_distance) {
+                Ok(time) => time,
+                Err(_) => return infeasible_result(vars, problem),
+            };
+            if (time_nd + 1.0).abs() < 1.0e-12 {
+                100_000.0
+            } else {
+                let mut dv_penalty = 0.0;
+                let total_dv_sum: f64 = dv_breakdown.iter().sum();
+                if total_dv_sum > config.dv_total_limit {
+                    dv_penalty += dv_penalty + (total_dv_sum - config.dv_total_limit);
+                }
+                let onboard_sum: f64 = dv_breakdown.iter().skip(1).sum();
+                if onboard_sum > config.dv_onboard_limit {
+                    dv_penalty += onboard_sum - config.dv_onboard_limit;
+                }
+                let total_tof_days = vars.tof.iter().sum::<f64>() / 86_400.0;
+                (time_nd * t_scale / 86_400.0 + total_tof_days) / 365.25 + dv_penalty * 100.0
+            }
         }
     };
 
@@ -168,7 +288,7 @@ pub fn evaluate(
         launch_vinf: vars.launch_vinf,
         c3_departure: vars.launch_vinf * vars.launch_vinf,
         v_inf_arrival,
-        mission_mode: options.mission_mode,
+        mission_mode: problem.mission_mode,
         legs: leg_results,
         flybys: flyby_results,
         feasible: true,
@@ -176,6 +296,8 @@ pub fn evaluate(
         encounter_epochs,
         departure_state: launch_state,
         arrival_state: current_state,
+        dv_breakdown,
+        vrelin_vec: workspace.vrelin_vec.clone(),
         decision: vars.clone(),
     }
 }
@@ -217,12 +339,12 @@ fn build_launch_vinf(dep_body_state: [f64; 6], vars: &MgaDsmVariables) -> Option
 fn terminal_arrival_cost(
     v_inf_arrival: f64,
     arrival_body: &BodyEphemerisTable,
-    options: &MgaOptimizeOptions,
+    problem: &MgaKernelProblem,
 ) -> Option<f64> {
-    match options.mission_mode {
+    match problem.mission_mode {
         MgaMissionMode::OrbitInsertion | MgaMissionMode::TotalDvOrbitInsertion => {
-            let rp_target = arrival_body.radius_km + options.arrival_altitude_km;
-            let e_target = options.arrival_eccentricity;
+            let rp_target = arrival_body.radius_km + problem.arrival_altitude_km;
+            let e_target = problem.arrival_eccentricity;
             if !rp_target.is_finite()
                 || rp_target <= arrival_body.radius_km
                 || !(0.0..1.0).contains(&e_target)
@@ -240,6 +362,7 @@ fn terminal_arrival_cost(
         MgaMissionMode::Rendezvous
         | MgaMissionMode::TotalDvRendezvous
         | MgaMissionMode::AsteroidTarget => Some(v_inf_arrival),
+        MgaMissionMode::TimeToAus => None,
     }
 }
 
@@ -251,7 +374,8 @@ fn is_asteroid_body_id(body_id: &str) -> bool {
     !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit())
 }
 
-fn infeasible_result(vars: &MgaDsmVariables, mission_mode: MgaMissionMode) -> MgaDsmResult {
+fn infeasible_result(vars: &MgaDsmVariables, problem: &MgaKernelProblem) -> MgaDsmResult {
+    let n_bodies = problem.sequence.body_indices.len();
     MgaDsmResult {
         total_dv: f64::INFINITY,
         onboard_dv: f64::INFINITY,
@@ -261,7 +385,7 @@ fn infeasible_result(vars: &MgaDsmVariables, mission_mode: MgaMissionMode) -> Mg
         launch_vinf: vars.launch_vinf,
         c3_departure: f64::INFINITY,
         v_inf_arrival: f64::INFINITY,
-        mission_mode,
+        mission_mode: problem.mission_mode,
         legs: vec![],
         flybys: vec![],
         feasible: false,
@@ -269,6 +393,8 @@ fn infeasible_result(vars: &MgaDsmVariables, mission_mode: MgaMissionMode) -> Mg
         encounter_epochs: vec![],
         departure_state: [0.0; 6],
         arrival_state: [0.0; 6],
+        dv_breakdown: vec![0.0; n_bodies + 1],
+        vrelin_vec: vec![0.0; problem.sequence.n_flybys()],
         decision: vars.clone(),
     }
 }
@@ -277,6 +403,7 @@ fn infeasible_result(vars: &MgaDsmVariables, mission_mode: MgaMissionMode) -> Mg
 mod tests {
     use super::*;
     use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
+    use crate::transfers::mga::{LambertFamily, MgaOptimizeOptions, SequenceSpec, TableStateProvider};
     use crate::transfers::mga::propagation::norm3;
 
     const DAY: f64 = 86_400.0;
@@ -339,6 +466,7 @@ mod tests {
     #[test]
     fn unpowered_flyby_preserves_vinf_in_full_model() {
         let ephemeris = test_ephemeris();
+        let provider = TableStateProvider::new(ephemeris.clone());
         let sequence = SequenceSpec {
             body_indices: vec![0, 1, 2],
         };
@@ -352,24 +480,30 @@ mod tests {
             rp: vec![7_500.0],
             gamma: vec![0.45],
         };
-        let options = MgaOptimizeOptions {
-            mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
-            ..Default::default()
+        let kernel = MgaKernelProblem {
+            lambert_mode: MgaLambertMode::AssignedFamilies(vec![
+                LambertFamily {
+                    revolutions: 0,
+                    path: TransferPath::ShortWay,
+                    branch: MultiRevBranch::Right,
+                },
+                LambertFamily {
+                    revolutions: 0,
+                    path: TransferPath::ShortWay,
+                    branch: MultiRevBranch::Right,
+                },
+            ]),
+            ..(
+                sequence.clone(),
+                MgaOptimizeOptions {
+                    mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
+                    ..Default::default()
+                },
+            )
+                .into()
         };
-        let families = vec![
-            LambertFamily {
-                revolutions: 0,
-                path: TransferPath::ShortWay,
-                branch: MultiRevBranch::Right,
-            },
-            LambertFamily {
-                revolutions: 0,
-                path: TransferPath::ShortWay,
-                branch: MultiRevBranch::Right,
-            },
-        ];
-
-        let result = evaluate(&vars, &sequence, &ephemeris, &options, &families);
+        let mut workspace = MgaEvaluationWorkspace::for_problem(&kernel);
+        let result = evaluate(&vars, &kernel, &provider, &mut workspace);
         assert!(result.feasible, "trajectory should be feasible");
         assert_eq!(result.flybys.len(), 1);
         let flyby = &result.flybys[0];
@@ -384,6 +518,7 @@ mod tests {
     #[test]
     fn total_mode_adds_launch_vinf_to_objective() {
         let ephemeris = test_ephemeris();
+        let provider = TableStateProvider::new(ephemeris.clone());
         let sequence = SequenceSpec {
             body_indices: vec![0, 2],
         };
@@ -397,31 +532,41 @@ mod tests {
             rp: vec![],
             gamma: vec![],
         };
-        let family = vec![LambertFamily {
-            revolutions: 0,
-            path: TransferPath::ShortWay,
-            branch: MultiRevBranch::Right,
-        }];
-        let insertion = evaluate(
-            &vars,
-            &sequence,
-            &ephemeris,
-            &MgaOptimizeOptions {
-                mission_mode: MgaMissionMode::OrbitInsertion,
-                ..Default::default()
-            },
-            &family,
-        );
-        let total = evaluate(
-            &vars,
-            &sequence,
-            &ephemeris,
-            &MgaOptimizeOptions {
-                mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
-                ..Default::default()
-            },
-            &family,
-        );
+        let insertion_problem = MgaKernelProblem {
+            lambert_mode: MgaLambertMode::AssignedFamilies(vec![LambertFamily {
+                revolutions: 0,
+                path: TransferPath::ShortWay,
+                branch: MultiRevBranch::Right,
+            }]),
+            ..(
+                sequence.clone(),
+                MgaOptimizeOptions {
+                    mission_mode: MgaMissionMode::OrbitInsertion,
+                    ..Default::default()
+                },
+            )
+                .into()
+        };
+        let total_problem = MgaKernelProblem {
+            lambert_mode: MgaLambertMode::AssignedFamilies(vec![LambertFamily {
+                revolutions: 0,
+                path: TransferPath::ShortWay,
+                branch: MultiRevBranch::Right,
+            }]),
+            ..(
+                sequence.clone(),
+                MgaOptimizeOptions {
+                    mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
+                    ..Default::default()
+                },
+            )
+                .into()
+        };
+
+        let mut insertion_workspace = MgaEvaluationWorkspace::for_problem(&insertion_problem);
+        let insertion = evaluate(&vars, &insertion_problem, &provider, &mut insertion_workspace);
+        let mut total_workspace = MgaEvaluationWorkspace::for_problem(&total_problem);
+        let total = evaluate(&vars, &total_problem, &provider, &mut total_workspace);
 
         assert!(
             insertion.feasible && total.feasible,
@@ -445,6 +590,7 @@ mod tests {
             9.0,
             5.0,
         ));
+        let provider = TableStateProvider::new(ephemeris.clone());
         let sequence = SequenceSpec {
             body_indices: vec![0, 3],
         };
@@ -458,21 +604,23 @@ mod tests {
             rp: vec![],
             gamma: vec![],
         };
-        let family = vec![LambertFamily {
-            revolutions: 0,
-            path: TransferPath::ShortWay,
-            branch: MultiRevBranch::Right,
-        }];
-        let result = evaluate(
-            &vars,
-            &sequence,
-            &ephemeris,
-            &MgaOptimizeOptions {
-                mission_mode: MgaMissionMode::AsteroidTarget,
-                ..Default::default()
-            },
-            &family,
-        );
+        let problem = MgaKernelProblem {
+            lambert_mode: MgaLambertMode::AssignedFamilies(vec![LambertFamily {
+                revolutions: 0,
+                path: TransferPath::ShortWay,
+                branch: MultiRevBranch::Right,
+            }]),
+            ..(
+                sequence.clone(),
+                MgaOptimizeOptions {
+                    mission_mode: MgaMissionMode::AsteroidTarget,
+                    ..Default::default()
+                },
+            )
+                .into()
+        };
+        let mut workspace = MgaEvaluationWorkspace::for_problem(&problem);
+        let result = evaluate(&vars, &problem, &provider, &mut workspace);
 
         assert!(
             result.feasible,
@@ -482,5 +630,155 @@ mod tests {
             (result.arrival_dv - result.v_inf_arrival).abs() < 1.0e-8,
             "asteroid target arrival cost should equal rendezvous speed",
         );
+    }
+
+    #[test]
+    fn dv_breakdown_starts_with_launch_vinf() {
+        let ephemeris = test_ephemeris();
+        let provider = TableStateProvider::new(ephemeris.clone());
+        let sequence = SequenceSpec {
+            body_indices: vec![0, 1, 2],
+        };
+        let vars = MgaDsmVariables {
+            t0: 20.0 * DAY,
+            launch_vinf: 3.1,
+            launch_dir_u: 0.2,
+            launch_dir_v: 0.6,
+            tof: vec![110.0 * DAY, 210.0 * DAY],
+            alpha: vec![0.3, 0.4],
+            rp: vec![7_500.0],
+            gamma: vec![0.25],
+        };
+        let problem = MgaKernelProblem {
+            lambert_mode: MgaLambertMode::AssignedFamilies(vec![
+                LambertFamily {
+                    revolutions: 0,
+                    path: TransferPath::ShortWay,
+                    branch: MultiRevBranch::Right,
+                },
+                LambertFamily {
+                    revolutions: 0,
+                    path: TransferPath::ShortWay,
+                    branch: MultiRevBranch::Right,
+                },
+            ]),
+            ..(
+                sequence.clone(),
+                MgaOptimizeOptions {
+                    mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
+                    ..Default::default()
+                },
+            )
+                .into()
+        };
+        let mut workspace = MgaEvaluationWorkspace::for_problem(&problem);
+        let result = evaluate(&vars, &problem, &provider, &mut workspace);
+        assert!(result.feasible);
+        assert_eq!(result.dv_breakdown.len(), sequence.body_indices.len() + 1);
+        assert!((result.dv_breakdown[0] - vars.launch_vinf).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn workspace_tracks_vrelin_per_flyby() {
+        let ephemeris = test_ephemeris();
+        let provider = TableStateProvider::new(ephemeris.clone());
+        let sequence = SequenceSpec {
+            body_indices: vec![0, 1, 2],
+        };
+        let vars = MgaDsmVariables {
+            t0: 20.0 * DAY,
+            launch_vinf: 3.4,
+            launch_dir_u: 0.22,
+            launch_dir_v: 0.62,
+            tof: vec![120.0 * DAY, 220.0 * DAY],
+            alpha: vec![0.33, 0.44],
+            rp: vec![8_000.0],
+            gamma: vec![0.3],
+        };
+        let problem = MgaKernelProblem {
+            lambert_mode: MgaLambertMode::AssignedFamilies(vec![
+                LambertFamily {
+                    revolutions: 0,
+                    path: TransferPath::ShortWay,
+                    branch: MultiRevBranch::Right,
+                },
+                LambertFamily {
+                    revolutions: 0,
+                    path: TransferPath::ShortWay,
+                    branch: MultiRevBranch::Right,
+                },
+            ]),
+            ..(
+                sequence.clone(),
+                MgaOptimizeOptions {
+                    mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
+                    ..Default::default()
+                },
+            )
+                .into()
+        };
+        let mut workspace = MgaEvaluationWorkspace::for_problem(&problem);
+        let result = evaluate(&vars, &problem, &provider, &mut workspace);
+        assert!(result.feasible);
+        assert_eq!(result.vrelin_vec.len(), 1);
+        assert!(result.vrelin_vec[0] > 0.0);
+    }
+
+    #[test]
+    fn time2aus_mode_evaluates_with_terminal_flyby_variables() {
+        let mut ephemeris = test_ephemeris();
+        ephemeris.push(circular_table(
+            "jupiter",
+            778_547_200.0,
+            2.4,
+            126_686_531.9003704,
+            71_492.0,
+            500.0,
+        ));
+        let provider = TableStateProvider::new(ephemeris.clone());
+        let sequence = SequenceSpec {
+            body_indices: vec![0, 0, 3],
+        };
+        let vars = MgaDsmVariables {
+            t0: 12.0 * DAY,
+            launch_vinf: 2.5,
+            launch_dir_u: 0.2,
+            launch_dir_v: 0.55,
+            tof: vec![160.0 * DAY, 320.0 * DAY],
+            alpha: vec![0.35, 0.45],
+            rp: vec![7_200.0, 80_000.0],
+            gamma: vec![0.2, 0.1],
+        };
+        let problem = MgaKernelProblem {
+            time_to_aus: Some(super::super::problem::MgaTimeToAusConfig {
+                au_distance: 10.0,
+                dv_total_limit: 10.0,
+                dv_onboard_limit: 5.0,
+            }),
+            lambert_mode: MgaLambertMode::AssignedFamilies(vec![
+                LambertFamily {
+                    revolutions: 0,
+                    path: TransferPath::ShortWay,
+                    branch: MultiRevBranch::Right,
+                },
+                LambertFamily {
+                    revolutions: 0,
+                    path: TransferPath::ShortWay,
+                    branch: MultiRevBranch::Right,
+                },
+            ]),
+            ..(
+                sequence.clone(),
+                MgaOptimizeOptions {
+                    mission_mode: MgaMissionMode::TimeToAus,
+                    ..Default::default()
+                },
+            )
+                .into()
+        };
+        let mut workspace = MgaEvaluationWorkspace::for_problem(&problem);
+        let result = evaluate(&vars, &problem, &provider, &mut workspace);
+        assert!(result.feasible);
+        assert!(result.total_dv.is_finite());
     }
 }

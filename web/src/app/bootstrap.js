@@ -469,6 +469,7 @@ export async function initApp(options = {}) {
     appendWorkflowLog: logger.append,
     setMiniStatus,
     plotController,
+    artifactLibraryController,
     fetchTisserandGraph,
     fetchMGAEnumerate,
     fetchMGAOptimize,
@@ -496,7 +497,9 @@ export async function initApp(options = {}) {
     computeTisserandGraph: flybyActions.computeTisserandGraph,
     optimizeMGASequence: flybyActions.optimizeMGASequence,
     enumerateMGASequences: flybyActions.enumerateMGASequences,
+    restoreMgaSolutionArtifact: flybyActions.restoreMgaSolutionArtifact,
     seedMgaSolutionToSimulation: flybyActions.seedMgaSolutionToSimulation,
+    propagateAndRenderMgaSolution: flybyActions.propagateAndRenderMgaSolution,
   };
 
   // ── IC generation & Poincare lift ─────────────────────────────────
@@ -914,7 +917,10 @@ export async function initApp(options = {}) {
     void (async () => {
       const handled = await transferActions.onWorkflowPointClick(point);
       if (!handled) {
-        await icWorkflow.onWorkflowMapPointClick(point);
+        const flybyHandled = await flybyActions.onWorkflowPointClick(point);
+        if (!flybyHandled) {
+          await icWorkflow.onWorkflowMapPointClick(point);
+        }
       }
     })();
   });

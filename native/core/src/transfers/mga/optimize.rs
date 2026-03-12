@@ -1,40 +1,35 @@
-/// MGADSM optimizer: DE global search + SQP local refinement wrapped around
-/// an outer discrete search over Lambert families.
-use std::f64::consts::PI;
-
+/// MGADSM optimizer: separate problem-definition and algorithm-selection layers,
+/// inspired by the Pagmo "problem + algorithm" split.
 use crate::optimization::de::{self, DeOptions};
-use crate::optimization::{self, Bounds, NlpProblem, SqpOptions};
+use crate::optimization::mbh::{MbhOptions, solve_mbh};
+use crate::optimization::{
+    self, NlpProblem, SqpOptions, solve_problem_de, solve_problem_mbh, solve_problem_sqp,
+};
 use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 
-use super::model;
+use super::problem::{
+    MgaConstraintDefinition, MgaLambertMode, MgaProblemDefinition, MgaVariableBounds,
+    SharedStateProvider, TableStateProvider,
+};
 use super::types::{
-    BodyEphemerisTable, LambertFamily, MgaDsmResult, MgaDsmVariables, MgaOptimizeOptions,
-    SequenceSpec,
+    BodyEphemerisTable, LambertFamily, MgaDsmResult, MgaOptimizeOptions, SequenceSpec,
 };
 
-/// Bounds specification for the MGADSM optimizer.
+/// Legacy uniform-bounds input retained as a convenience wrapper.
 #[derive(Debug, Clone)]
 pub struct MgaBounds {
-    /// Launch epoch bounds (ET seconds).
     pub t0_bounds: [f64; 2],
-    /// Launch hyperbolic excess magnitude bounds (km/s).
     pub launch_vinf_bounds: [f64; 2],
-    /// Minimum / maximum time of flight per leg (seconds).
     pub tof_bounds: [f64; 2],
-    /// Total TOF bounds (seconds). If set, enforced as a constraint.
     pub total_tof_bounds: Option<[f64; 2]>,
 }
 
-/// Options for the global MGA optimizer.
+/// Legacy global options retained as a convenience wrapper.
 #[derive(Debug, Clone)]
 pub struct MgaGlobalOptions {
-    /// DE population size. 0 = auto (15 * n_vars).
     pub population_size: usize,
-    /// DE generations.
     pub generations: usize,
-    /// Number of top DE solutions to refine with SQP.
     pub sqp_refinement_count: usize,
-    /// DE random seed.
     pub seed: u64,
 }
 
@@ -49,62 +44,104 @@ impl Default for MgaGlobalOptions {
     }
 }
 
-/// Aggregate result for the discrete-family search.
+#[derive(Debug, Clone)]
+pub struct MgaFamilySearchOptions {
+    pub max_revolutions: usize,
+    pub allow_short_way: bool,
+    pub allow_long_way: bool,
+    pub allow_right_branch: bool,
+    pub allow_left_branch: bool,
+    pub max_family_combinations: usize,
+}
+
+impl Default for MgaFamilySearchOptions {
+    fn default() -> Self {
+        Self {
+            max_revolutions: 0,
+            allow_short_way: true,
+            allow_long_way: false,
+            allow_right_branch: true,
+            allow_left_branch: true,
+            max_family_combinations: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MgaAlgorithmKind {
+    JdeSqp,
+    MbhSqp,
+    Sqp,
+}
+
+impl MgaAlgorithmKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::JdeSqp => "jde_sqp",
+            Self::MbhSqp => "mbh_sqp",
+            Self::Sqp => "sqp",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "jde_sqp" | "de_sqp" | "global" => Some(Self::JdeSqp),
+            "mbh_sqp" | "mbh" => Some(Self::MbhSqp),
+            "sqp" | "local" => Some(Self::Sqp),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MgaAlgorithmOptions {
+    pub kind: MgaAlgorithmKind,
+    pub family_search: MgaFamilySearchOptions,
+    pub de_options: DeOptions,
+    pub sqp_options: SqpOptions,
+    pub sqp_refinement_count: usize,
+    pub mbh_options: MbhOptions,
+}
+
+impl Default for MgaAlgorithmOptions {
+    fn default() -> Self {
+        let sqp_options = SqpOptions {
+            max_iterations: 150,
+            finite_diff_step: 1.0e-5,
+            ..Default::default()
+        };
+        Self {
+            kind: MgaAlgorithmKind::JdeSqp,
+            family_search: MgaFamilySearchOptions::default(),
+            de_options: DeOptions {
+                generations: 500,
+                population_size: 0,
+                seed: 0,
+                self_adaptive: true,
+                ..Default::default()
+            },
+            sqp_options: sqp_options.clone(),
+            sqp_refinement_count: 5,
+            mbh_options: MbhOptions {
+                stop: 5,
+                perturb: 0.01,
+                sqp_options,
+                seed: 0,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MgaOptimizationResult {
     pub results: Vec<MgaDsmResult>,
     pub f_evals: usize,
     pub family_assignments_considered: usize,
     pub converged: bool,
+    pub algorithm_used: String,
 }
 
-/// Build box bounds for the MGADSM decision vector.
-fn build_bounds(
-    sequence: &SequenceSpec,
-    ephemeris: &[BodyEphemerisTable],
-    mga_bounds: &MgaBounds,
-) -> Vec<Bounds> {
-    let n_flybys = sequence.n_flybys();
-    let n_legs = sequence.n_legs();
-    let n_vars = MgaDsmVariables::n_variables(n_flybys);
-
-    let mut bounds = Vec::with_capacity(n_vars);
-    bounds.push(Bounds::new(
-        mga_bounds.t0_bounds[0],
-        mga_bounds.t0_bounds[1],
-    ));
-    bounds.push(Bounds::new(
-        mga_bounds.launch_vinf_bounds[0],
-        mga_bounds.launch_vinf_bounds[1],
-    ));
-    bounds.push(Bounds::new(0.0, 1.0));
-    bounds.push(Bounds::new(0.0, 1.0));
-
-    for _ in 0..n_legs {
-        bounds.push(Bounds::new(
-            mga_bounds.tof_bounds[0],
-            mga_bounds.tof_bounds[1],
-        ));
-    }
-    for _ in 0..n_legs {
-        bounds.push(Bounds::new(0.01, 0.99));
-    }
-    for i in 0..n_flybys {
-        let flyby_body_idx = sequence.body_indices[i + 1];
-        let body = &ephemeris[flyby_body_idx];
-        let r_p_min = body.radius_km + body.min_flyby_altitude_km;
-        let r_p_max = body.radius_km * 100.0;
-        bounds.push(Bounds::new(r_p_min, r_p_max));
-    }
-    for _ in 0..n_flybys {
-        bounds.push(Bounds::new(-PI, PI));
-    }
-
-    bounds
-}
-
-fn enumerate_leg_families(options: &MgaOptimizeOptions) -> Vec<LambertFamily> {
-    let search = &options.family_search;
+fn enumerate_leg_families(search: &MgaFamilySearchOptions) -> Vec<LambertFamily> {
     let mut families = Vec::new();
 
     if search.allow_short_way {
@@ -198,246 +235,128 @@ fn enumerate_family_assignments_recursive(
     }
 }
 
-fn total_tof_seconds(result: &MgaDsmResult) -> f64 {
-    result.decision.tof.iter().sum()
-}
+fn build_nlp_problem(problem: MgaProblemDefinition) -> NlpProblem<'static> {
+    let n = problem.n_variables();
+    let bounds = problem.flat_bounds();
+    let m_ineq = problem.constraints.n_inequality_constraints();
 
-fn build_de_objective(
-    sequence: &SequenceSpec,
-    ephemeris: &[BodyEphemerisTable],
-    options: &MgaOptimizeOptions,
-    family_assignment: Vec<LambertFamily>,
-    total_tof_bounds: Option<[f64; 2]>,
-) -> impl FnMut(&[f64]) -> f64 {
-    let seq = sequence.clone();
-    let eph = ephemeris.to_vec();
-    let opts = options.clone();
-    let n_fb = sequence.n_flybys();
+    let problem_f = problem.clone();
+    let problem_ineq = problem.clone();
 
-    move |x: &[f64]| {
-        let vars = MgaDsmVariables::from_flat(x, n_fb);
-        let result = model::evaluate(&vars, &seq, &eph, &opts, &family_assignment);
-        if !result.feasible {
-            return 1.0e8;
-        }
-
-        let mut cost = result.total_dv;
-        if let Some(c3_max) = opts.max_c3 {
-            if result.c3_departure > c3_max {
-                cost += 1000.0 * (result.c3_departure - c3_max);
+    NlpProblem {
+        n,
+        f: Box::new(move |x: &[f64]| {
+            let result = problem_f.evaluate_flat(x);
+            if result.feasible {
+                result.total_dv + problem_f.constraints.penalty_cost(&result)
+            } else {
+                1.0e6
             }
-        }
-        if let Some(vinf_max) = opts.max_arrival_vinf {
-            if result.v_inf_arrival > vinf_max {
-                cost += 1000.0 * (result.v_inf_arrival - vinf_max);
+        }),
+        c_eq: Box::new(|_x: &[f64]| vec![]),
+        m_eq: 0,
+        c_ineq: Box::new(move |x: &[f64]| -> Vec<f64> {
+            if m_ineq == 0 {
+                return vec![];
             }
-        }
-        if let Some([tof_lo, tof_hi]) = total_tof_bounds {
-            let total_tof = total_tof_seconds(&result);
-            if tof_lo.is_finite() && total_tof < tof_lo {
-                cost += 1000.0 * (tof_lo - total_tof);
-            }
-            if tof_hi.is_finite() && total_tof > tof_hi {
-                cost += 1000.0 * (total_tof - tof_hi);
-            }
-        }
-        cost
+            let result = problem_ineq.evaluate_flat(x);
+            problem_ineq.constraints.values(&result)
+        }),
+        m_ineq,
+        bounds,
     }
 }
 
-fn inequality_constraint_count(
-    options: &MgaOptimizeOptions,
-    total_tof_bounds: Option<[f64; 2]>,
-) -> usize {
-    let mut m = 0;
-    if options.max_c3.is_some() {
-        m += 1;
-    }
-    if options.max_arrival_vinf.is_some() {
-        m += 1;
-    }
-    if let Some([tof_lo, tof_hi]) = total_tof_bounds {
-        if tof_lo.is_finite() {
-            m += 1;
-        }
-        if tof_hi.is_finite() {
-            m += 1;
-        }
-    }
-    m
+fn evaluate_candidate(problem: &MgaProblemDefinition, x: &[f64]) -> MgaDsmResult {
+    problem.evaluate_flat(x)
 }
 
-fn build_initial_guess(
-    sequence: &SequenceSpec,
-    bounds: &[Bounds],
-    mga_bounds: &MgaBounds,
-) -> Vec<f64> {
-    let n_flybys = sequence.n_flybys();
-    let n_legs = sequence.n_legs();
-    let n_vars = MgaDsmVariables::n_variables(n_flybys);
-    let mut x0 = vec![0.0; n_vars];
+fn optimize_family_with_jde_sqp(
+    problem: &MgaProblemDefinition,
+    options: &MgaAlgorithmOptions,
+) -> (Vec<MgaDsmResult>, usize) {
+    let mut total_f_evals = 0usize;
+    let de_result = solve_problem_de(problem, &options.de_options);
+    total_f_evals += de_result.f_evals;
 
-    let mut idx = 0;
-    x0[idx] = (mga_bounds.t0_bounds[0] + mga_bounds.t0_bounds[1]) * 0.5;
-    idx += 1;
-    x0[idx] = (mga_bounds.launch_vinf_bounds[0] + mga_bounds.launch_vinf_bounds[1]) * 0.5;
-    idx += 1;
-    x0[idx] = 0.5;
-    idx += 1;
-    x0[idx] = 0.5;
-    idx += 1;
+    let k = options.sqp_refinement_count.min(de_result.population.len());
+    let candidates: Vec<Vec<f64>> = de_result.population[..k].to_vec();
+    let mut results = Vec::with_capacity(candidates.len());
 
-    for _ in 0..n_legs {
-        x0[idx] = (mga_bounds.tof_bounds[0] + mga_bounds.tof_bounds[1]) * 0.5;
-        idx += 1;
-    }
-    for _ in 0..n_legs {
-        x0[idx] = 0.5;
-        idx += 1;
-    }
-    for i in 0..n_flybys {
-        let bi = 4 + 2 * n_legs + i;
-        x0[idx] = (bounds[bi].lower + bounds[bi].upper) * 0.5;
-        idx += 1;
-    }
-    for _ in 0..n_flybys {
-        x0[idx] = 0.0;
-        idx += 1;
+    for candidate in &candidates {
+        let opt_result = solve_problem_sqp(problem, &options.sqp_options, Some(candidate));
+        total_f_evals += opt_result.f_evals;
+        results.push(evaluate_candidate(problem, &opt_result.x));
     }
 
-    x0
+    (results, total_f_evals)
 }
 
-/// Global MGADSM optimization using discrete family search + DE + SQP refinement.
-pub fn optimize_sequence_global(
-    sequence: &SequenceSpec,
-    ephemeris: &[BodyEphemerisTable],
-    options: &MgaOptimizeOptions,
-    mga_bounds: &MgaBounds,
-    global_opts: &MgaGlobalOptions,
+fn optimize_family_with_mbh_sqp(
+    problem: &MgaProblemDefinition,
+    options: &MgaAlgorithmOptions,
+) -> (MgaDsmResult, usize) {
+    let mut mbh_options = options.mbh_options.clone();
+    mbh_options.sqp_options = options.sqp_options.clone();
+    let mbh_result = solve_problem_mbh(problem, &mbh_options, None);
+    (evaluate_candidate(problem, &mbh_result.x), mbh_result.f_evals)
+}
+
+fn optimize_family_with_sqp(
+    problem: &MgaProblemDefinition,
+    options: &MgaAlgorithmOptions,
+    x0: Option<&[f64]>,
+) -> (MgaDsmResult, usize) {
+    let opt_result = solve_problem_sqp(problem, &options.sqp_options, x0);
+    (evaluate_candidate(problem, &opt_result.x), opt_result.f_evals)
+}
+
+pub fn optimize_problem_with_provider(
+    problem: &MgaProblemDefinition,
+    algorithm: &MgaAlgorithmOptions,
 ) -> MgaOptimizationResult {
-    let n_flybys = sequence.n_flybys();
-    let leg_families = enumerate_leg_families(options);
+    let leg_families = enumerate_leg_families(&algorithm.family_search);
     if leg_families.is_empty() {
         return MgaOptimizationResult {
             results: vec![],
             f_evals: 0,
             family_assignments_considered: 0,
             converged: false,
+            algorithm_used: algorithm.kind.as_str().to_string(),
         };
     }
 
     let family_assignments = enumerate_family_assignments(
-        sequence.n_legs(),
+        problem.kernel.sequence.n_legs(),
         &leg_families,
-        options.family_search.max_family_combinations,
+        algorithm.family_search.max_family_combinations,
     );
-    let bounds = build_bounds(sequence, ephemeris, mga_bounds);
-    let sqp_opts = SqpOptions {
-        max_iterations: 150,
-        finite_diff_step: 1.0e-5,
-        ..Default::default()
-    };
 
     let mut results = Vec::new();
     let mut total_f_evals = 0usize;
 
     for family_assignment in &family_assignments {
-        let objective = build_de_objective(
-            sequence,
-            ephemeris,
-            options,
-            family_assignment.clone(),
-            mga_bounds.total_tof_bounds,
-        );
-        let de_opts = DeOptions {
-            generations: global_opts.generations,
-            population_size: global_opts.population_size,
-            seed: global_opts.seed,
-            self_adaptive: true,
-            ..Default::default()
-        };
-        let de_result = de::solve_de(objective, &bounds, &de_opts);
-        total_f_evals += de_result.f_evals;
-
-        let k = global_opts
-            .sqp_refinement_count
-            .min(de_result.population.len());
-        let candidates: Vec<Vec<f64>> = de_result.population[..k].to_vec();
-
-        for candidate in &candidates {
-            let seq = sequence.clone();
-            let eph = ephemeris.to_vec();
-            let opts = options.clone();
-            let n_fb = n_flybys;
-            let total_tof_bounds = mga_bounds.total_tof_bounds;
-            let family_assignment = family_assignment.clone();
-            let m_ineq = inequality_constraint_count(options, total_tof_bounds);
-
-            let mut problem = NlpProblem {
-                n: candidate.len(),
-                f: Box::new({
-                    let seq = seq.clone();
-                    let eph = eph.clone();
-                    let opts = opts.clone();
-                    let families = family_assignment.clone();
-                    move |x: &[f64]| {
-                        let vars = MgaDsmVariables::from_flat(x, n_fb);
-                        let result = model::evaluate(&vars, &seq, &eph, &opts, &families);
-                        if result.feasible {
-                            result.total_dv
-                        } else {
-                            1.0e6
-                        }
-                    }
-                }),
-                c_eq: Box::new(|_x: &[f64]| vec![]),
-                m_eq: 0,
-                c_ineq: {
-                    let seq2 = seq.clone();
-                    let eph2 = eph.clone();
-                    let opts2 = opts.clone();
-                    let families = family_assignment.clone();
-                    Box::new(move |x: &[f64]| -> Vec<f64> {
-                        if m_ineq == 0 {
-                            return vec![];
-                        }
-                        let vars = MgaDsmVariables::from_flat(x, n_fb);
-                        let result = model::evaluate(&vars, &seq2, &eph2, &opts2, &families);
-                        let mut constraints = Vec::with_capacity(m_ineq);
-                        if let Some(c3_max) = opts2.max_c3 {
-                            constraints.push(result.c3_departure - c3_max);
-                        }
-                        if let Some(vinf_max) = opts2.max_arrival_vinf {
-                            constraints.push(result.v_inf_arrival - vinf_max);
-                        }
-                        if let Some([tof_lo, tof_hi]) = total_tof_bounds {
-                            let total_tof = total_tof_seconds(&result);
-                            if tof_lo.is_finite() {
-                                constraints.push(tof_lo - total_tof);
-                            }
-                            if tof_hi.is_finite() {
-                                constraints.push(total_tof - tof_hi);
-                            }
-                        }
-                        constraints
-                    })
-                },
-                m_ineq,
-                bounds: bounds.clone(),
-            };
-
-            let opt_result = optimization::solve(&mut problem, candidate, &sqp_opts);
-            total_f_evals += opt_result.f_evals;
-            let final_vars = MgaDsmVariables::from_flat(&opt_result.x, n_flybys);
-            let trajectory = model::evaluate(
-                &final_vars,
-                sequence,
-                ephemeris,
-                options,
-                family_assignment.as_slice(),
-            );
-            results.push(trajectory);
+        let mut family_problem = problem.clone();
+        family_problem.kernel.lambert_mode = MgaLambertMode::AssignedFamilies(family_assignment.clone());
+        match algorithm.kind {
+            MgaAlgorithmKind::JdeSqp => {
+                let (mut family_results, f_evals) =
+                    optimize_family_with_jde_sqp(&family_problem, algorithm);
+                total_f_evals += f_evals;
+                results.append(&mut family_results);
+            }
+            MgaAlgorithmKind::MbhSqp => {
+                let (result, f_evals) =
+                    optimize_family_with_mbh_sqp(&family_problem, algorithm);
+                total_f_evals += f_evals;
+                results.push(result);
+            }
+            MgaAlgorithmKind::Sqp => {
+                let (result, f_evals) =
+                    optimize_family_with_sqp(&family_problem, algorithm, None);
+                total_f_evals += f_evals;
+                results.push(result);
+            }
         }
     }
 
@@ -455,10 +374,79 @@ pub fn optimize_sequence_global(
         results,
         f_evals: total_f_evals,
         family_assignments_considered: family_assignments.len(),
+        algorithm_used: algorithm.kind.as_str().to_string(),
     }
 }
 
-/// Local-only MGADSM optimization using SQP for the first admissible family assignment.
+pub fn optimize_problem(
+    problem: &MgaProblemDefinition,
+    ephemeris: &[BodyEphemerisTable],
+    algorithm: &MgaAlgorithmOptions,
+) -> MgaOptimizationResult {
+    let provider: SharedStateProvider = std::sync::Arc::new(TableStateProvider::new(ephemeris.to_vec()));
+    let mut owned_problem = problem.clone();
+    owned_problem.provider = provider;
+    optimize_problem_with_provider(&owned_problem, algorithm)
+}
+
+pub fn optimize_sequence_global(
+    sequence: &SequenceSpec,
+    ephemeris: &[BodyEphemerisTable],
+    options: &MgaOptimizeOptions,
+    mga_bounds: &MgaBounds,
+    global_opts: &MgaGlobalOptions,
+) -> MgaOptimizationResult {
+    let variable_bounds = MgaVariableBounds::for_sequence(
+        sequence,
+        ephemeris,
+        mga_bounds.t0_bounds,
+        mga_bounds.launch_vinf_bounds,
+        [0.0, 1.0],
+        [0.0, 1.0],
+        mga_bounds.tof_bounds,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("legacy uniform MGADSM bounds should be valid");
+    let kernel = (sequence.clone(), options.clone()).into();
+    let provider: SharedStateProvider =
+        std::sync::Arc::new(TableStateProvider::new(ephemeris.to_vec()));
+    let problem = MgaProblemDefinition::new(
+        kernel,
+        variable_bounds,
+        MgaConstraintDefinition {
+            total_tof_bounds: mga_bounds.total_tof_bounds,
+            max_c3: None,
+            max_arrival_vinf: None,
+        },
+        provider.clone(),
+    )
+    .expect("legacy MGADSM problem definition should be valid");
+    let algorithm = MgaAlgorithmOptions {
+        kind: MgaAlgorithmKind::JdeSqp,
+        family_search: MgaFamilySearchOptions {
+            max_revolutions: 0,
+            allow_short_way: true,
+            allow_long_way: false,
+            allow_right_branch: true,
+            allow_left_branch: true,
+            max_family_combinations: 1,
+        },
+        de_options: DeOptions {
+            generations: global_opts.generations,
+            population_size: global_opts.population_size,
+            seed: global_opts.seed,
+            self_adaptive: true,
+            ..Default::default()
+        },
+        sqp_refinement_count: global_opts.sqp_refinement_count,
+        ..Default::default()
+    };
+    optimize_problem_with_provider(&problem, &algorithm)
+}
+
 pub fn optimize_sequence(
     sequence: &SequenceSpec,
     ephemeris: &[BodyEphemerisTable],
@@ -466,126 +454,84 @@ pub fn optimize_sequence(
     mga_bounds: &MgaBounds,
     x0: Option<&[f64]>,
 ) -> MgaDsmResult {
-    let bounds = build_bounds(sequence, ephemeris, mga_bounds);
-    let leg_families = enumerate_leg_families(options);
-    let Some(family_assignment) = enumerate_family_assignments(sequence.n_legs(), &leg_families, 1)
-        .into_iter()
-        .next()
-    else {
-        let fallback = MgaDsmVariables {
-            t0: mga_bounds.t0_bounds[0],
-            launch_vinf: mga_bounds.launch_vinf_bounds[0],
-            launch_dir_u: 0.5,
-            launch_dir_v: 0.5,
-            tof: vec![mga_bounds.tof_bounds[0]; sequence.n_legs()],
-            alpha: vec![0.5; sequence.n_legs()],
-            rp: vec![0.0; sequence.n_flybys()],
-            gamma: vec![0.0; sequence.n_flybys()],
-        };
-        return model::evaluate(&fallback, sequence, ephemeris, options, &[]);
-    };
-
-    let initial_guess = if let Some(x0_provided) = x0 {
-        x0_provided.to_vec()
-    } else {
-        build_initial_guess(sequence, &bounds, mga_bounds)
-    };
-
-    let seq = sequence.clone();
-    let eph = ephemeris.to_vec();
-    let opts = options.clone();
-    let n_fb = sequence.n_flybys();
-    let total_tof_bounds = mga_bounds.total_tof_bounds;
-    let m_ineq = inequality_constraint_count(options, total_tof_bounds);
-    let family_assignment_f = family_assignment.clone();
-
-    let mut problem = NlpProblem {
-        n: initial_guess.len(),
-        f: Box::new({
-            let seq = seq.clone();
-            let eph = eph.clone();
-            let opts = opts.clone();
-            let families = family_assignment_f.clone();
-            move |x: &[f64]| {
-                let vars = MgaDsmVariables::from_flat(x, n_fb);
-                let result = model::evaluate(&vars, &seq, &eph, &opts, &families);
-                if result.feasible {
-                    result.total_dv
-                } else {
-                    1.0e6
-                }
-            }
-        }),
-        c_eq: Box::new(|_x: &[f64]| vec![]),
-        m_eq: 0,
-        c_ineq: {
-            let seq2 = seq.clone();
-            let eph2 = eph.clone();
-            let opts2 = opts.clone();
-            let families = family_assignment.clone();
-            Box::new(move |x: &[f64]| -> Vec<f64> {
-                if m_ineq == 0 {
-                    return vec![];
-                }
-                let vars = MgaDsmVariables::from_flat(x, n_fb);
-                let result = model::evaluate(&vars, &seq2, &eph2, &opts2, &families);
-                let mut constraints = Vec::with_capacity(m_ineq);
-                if let Some(c3_max) = opts2.max_c3 {
-                    constraints.push(result.c3_departure - c3_max);
-                }
-                if let Some(vinf_max) = opts2.max_arrival_vinf {
-                    constraints.push(result.v_inf_arrival - vinf_max);
-                }
-                if let Some([tof_lo, tof_hi]) = total_tof_bounds {
-                    let total_tof = total_tof_seconds(&result);
-                    if tof_lo.is_finite() {
-                        constraints.push(tof_lo - total_tof);
-                    }
-                    if tof_hi.is_finite() {
-                        constraints.push(total_tof - tof_hi);
-                    }
-                }
-                constraints
-            })
-        },
-        m_ineq,
-        bounds,
-    };
-
-    let sqp_opts = SqpOptions {
-        max_iterations: 150,
-        finite_diff_step: 1.0e-5,
-        ..Default::default()
-    };
-    let opt_result = optimization::solve(&mut problem, &initial_guess, &sqp_opts);
-    let final_vars = MgaDsmVariables::from_flat(&opt_result.x, sequence.n_flybys());
-    model::evaluate(
-        &final_vars,
+    let variable_bounds = MgaVariableBounds::for_sequence(
         sequence,
         ephemeris,
-        options,
-        family_assignment.as_slice(),
+        mga_bounds.t0_bounds,
+        mga_bounds.launch_vinf_bounds,
+        [0.0, 1.0],
+        [0.0, 1.0],
+        mga_bounds.tof_bounds,
+        None,
+        None,
+        None,
+        None,
     )
+    .expect("legacy uniform MGADSM bounds should be valid");
+    let kernel = (sequence.clone(), options.clone()).into();
+    let provider: SharedStateProvider =
+        std::sync::Arc::new(TableStateProvider::new(ephemeris.to_vec()));
+    let problem = MgaProblemDefinition::new(
+        kernel,
+        variable_bounds,
+        MgaConstraintDefinition {
+            total_tof_bounds: mga_bounds.total_tof_bounds,
+            max_c3: None,
+            max_arrival_vinf: None,
+        },
+        provider.clone(),
+    )
+    .expect("legacy MGADSM problem definition should be valid");
+    let leg_families = enumerate_leg_families(&MgaFamilySearchOptions {
+        max_revolutions: 0,
+        allow_short_way: true,
+        allow_long_way: false,
+        allow_right_branch: true,
+        allow_left_branch: true,
+        max_family_combinations: 1,
+    });
+    let Some(family_assignment) =
+        enumerate_family_assignments(problem.kernel.sequence.n_legs(), &leg_families, 1)
+            .into_iter()
+            .next()
+    else {
+        let fallback = problem.initial_guess();
+        return problem.evaluate_flat(&fallback);
+    };
+    let algorithm = MgaAlgorithmOptions {
+        kind: MgaAlgorithmKind::Sqp,
+        family_search: MgaFamilySearchOptions {
+            max_revolutions: 0,
+            allow_short_way: true,
+            allow_long_way: false,
+            allow_right_branch: true,
+            allow_left_branch: true,
+            max_family_combinations: 1,
+        },
+        ..Default::default()
+    };
+    let mut local_problem = problem.clone();
+    local_problem.kernel.lambert_mode = MgaLambertMode::AssignedFamilies(family_assignment);
+    let (result, _f_evals) =
+        optimize_family_with_sqp(&local_problem, &algorithm, x0);
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::optimization::Bounds;
 
     #[test]
     fn family_enumeration_respects_multi_rev_search_space() {
-        let options = MgaOptimizeOptions {
-            family_search: super::super::types::MgaFamilySearchOptions {
-                max_revolutions: 1,
-                allow_short_way: true,
-                allow_long_way: true,
-                allow_right_branch: true,
-                allow_left_branch: true,
-                max_family_combinations: 64,
-            },
-            ..Default::default()
-        };
-        let families = enumerate_leg_families(&options);
+        let families = enumerate_leg_families(&MgaFamilySearchOptions {
+            max_revolutions: 1,
+            allow_short_way: true,
+            allow_long_way: true,
+            allow_right_branch: true,
+            allow_left_branch: true,
+            max_family_combinations: 64,
+        });
         assert_eq!(
             families.len(),
             6,
