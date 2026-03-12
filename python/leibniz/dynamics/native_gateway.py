@@ -123,11 +123,6 @@ def solve_mga_global(*args: Any, **kwargs: Any) -> Any:
     return _native.solve_mga_global(*args, **kwargs)
 
 
-def list_mga_benchmarks(*args: Any, **kwargs: Any) -> Any:
-    require_native()
-    return _native.list_mga_benchmarks(*args, **kwargs)
-
-
 def enumerate_mga_sequences_native(*args: Any, **kwargs: Any) -> Any:
     require_native()
     return _native.enumerate_mga_sequences_native(*args, **kwargs)

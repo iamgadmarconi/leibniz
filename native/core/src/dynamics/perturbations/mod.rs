@@ -44,10 +44,24 @@ pub trait Perturbation: Send {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+struct StepSampleSlot<T: Copy> {
+    key: usize,
+    value: T,
+}
+
 pub struct PerturbationStepContext {
-    vector_samples: HashMap<usize, [f64; 3]>,
-    rotation_samples: HashMap<usize, rotation::RotationSnapshot>,
+    vector_samples: [Option<StepSampleSlot<[f64; 3]>>; 2],
+    rotation_samples: [Option<StepSampleSlot<rotation::RotationSnapshot>>; 2],
+}
+
+impl Default for PerturbationStepContext {
+    fn default() -> Self {
+        Self {
+            vector_samples: [None; 2],
+            rotation_samples: [None; 2],
+        }
+    }
 }
 
 impl PerturbationStepContext {
@@ -57,7 +71,24 @@ impl PerturbationStepContext {
         sample: impl FnOnce() -> [f64; 3],
     ) -> [f64; 3] {
         let key = provider as *const ephemeris::EphemerisProvider as usize;
-        *self.vector_samples.entry(key).or_insert_with(sample)
+        if let Some(slot) = self.vector_samples[0] {
+            if slot.key == key {
+                return slot.value;
+            }
+        }
+        if let Some(slot) = self.vector_samples[1] {
+            if slot.key == key {
+                return slot.value;
+            }
+        }
+
+        let value = sample();
+        if self.vector_samples[0].is_none() {
+            self.vector_samples[0] = Some(StepSampleSlot { key, value });
+        } else {
+            self.vector_samples[1] = Some(StepSampleSlot { key, value });
+        }
+        value
     }
 
     pub fn rotation_sample(
@@ -66,7 +97,24 @@ impl PerturbationStepContext {
         sample: impl FnOnce() -> rotation::RotationSnapshot,
     ) -> rotation::RotationSnapshot {
         let key = provider as *const rotation::RotationProvider as usize;
-        *self.rotation_samples.entry(key).or_insert_with(sample)
+        if let Some(slot) = self.rotation_samples[0] {
+            if slot.key == key {
+                return slot.value;
+            }
+        }
+        if let Some(slot) = self.rotation_samples[1] {
+            if slot.key == key {
+                return slot.value;
+            }
+        }
+
+        let value = sample();
+        if self.rotation_samples[0].is_none() {
+            self.rotation_samples[0] = Some(StepSampleSlot { key, value });
+        } else {
+            self.rotation_samples[1] = Some(StepSampleSlot { key, value });
+        }
+        value
     }
 }
 

@@ -38,6 +38,24 @@ pub(crate) struct RotationSnapshot {
 }
 
 impl RotationProvider {
+    fn interpolate_sampled_rotation(&self, t: f64) -> RotationSnapshot {
+        let RotationProviderKind::Sampled { matrices, times } = &self.kind else {
+            unreachable!("constant rotation providers bypass sampled interpolation")
+        };
+        let flat = interpolate_array::<9>(matrices, interpolation_segment(times, t));
+        let mut inertial_to_fixed = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                inertial_to_fixed[i][j] = flat[i * 3 + j];
+            }
+        }
+        let inertial_to_fixed = orthonormalize_rows(inertial_to_fixed);
+        RotationSnapshot {
+            inertial_to_fixed,
+            fixed_to_inertial: transpose3(inertial_to_fixed),
+        }
+    }
+
     pub fn new_constant(matrix_inertial_to_fixed: [[f64; 3]; 3]) -> Self {
         let fixed_to_inertial = transpose3(matrix_inertial_to_fixed);
         Self {
@@ -129,29 +147,7 @@ impl RotationProvider {
     }
 
     fn sampled_rotation(&self, t: f64) -> RotationSnapshot {
-        self.cache.get_or_update(t, || {
-            let inertial_to_fixed = match &self.kind {
-                RotationProviderKind::Constant { .. } => {
-                    unreachable!("constant rotation providers bypass sampled cache")
-                }
-                RotationProviderKind::Sampled {
-                    matrices, times, ..
-                } => {
-                    let flat = interpolate_array::<9>(matrices, interpolation_segment(times, t));
-                    let mut m = [[0.0; 3]; 3];
-                    for i in 0..3 {
-                        for j in 0..3 {
-                            m[i][j] = flat[i * 3 + j];
-                        }
-                    }
-                    orthonormalize_rows(m)
-                }
-            };
-            RotationSnapshot {
-                inertial_to_fixed,
-                fixed_to_inertial: transpose3(inertial_to_fixed),
-            }
-        })
+        self.cache.get_or_update(t, || self.interpolate_sampled_rotation(t))
     }
 
     pub fn inertial_to_fixed_in_step(
@@ -165,7 +161,9 @@ impl RotationProvider {
                 inertial_to_fixed, ..
             } => mul_mat3_vec3(*inertial_to_fixed, *v),
             RotationProviderKind::Sampled { .. } => {
-                let snapshot = step.rotation_sample(self, || self.sampled_rotation(t));
+                // Step-local memoization already avoids duplicate stage-time sampling,
+                // so interpolate directly here instead of going through the provider cache.
+                let snapshot = step.rotation_sample(self, || self.interpolate_sampled_rotation(t));
                 mul_mat3_vec3(snapshot.inertial_to_fixed, *v)
             }
         }
@@ -182,7 +180,7 @@ impl RotationProvider {
                 fixed_to_inertial, ..
             } => mul_mat3_vec3(*fixed_to_inertial, *v),
             RotationProviderKind::Sampled { .. } => {
-                let snapshot = step.rotation_sample(self, || self.sampled_rotation(t));
+                let snapshot = step.rotation_sample(self, || self.interpolate_sampled_rotation(t));
                 mul_mat3_vec3(snapshot.fixed_to_inertial, *v)
             }
         }
@@ -244,4 +242,36 @@ fn orthonormalize_rows(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     r1 = normalize3(r1).unwrap_or([0.0, 1.0, 0.0]);
     let r2 = normalize3(cross3(r0, r1)).unwrap_or([0.0, 0.0, 1.0]);
     [r0, r1, r2]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::RotationProvider;
+    use crate::dynamics::perturbations::PerturbationStepContext;
+
+    #[test]
+    fn in_step_rotation_sampling_bypasses_provider_cache() {
+        let provider = RotationProvider::new_sampled(
+            Arc::<[f64]>::from(vec![
+                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, //
+                0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ]),
+            Arc::<[f64]>::from(vec![0.0, 1.0]),
+        )
+        .expect("provider should build");
+
+        let mut step = PerturbationStepContext::default();
+        let vector = [1.0, 2.0, 3.0];
+        let first = provider.inertial_to_fixed_in_step(0.5, &vector, &mut step);
+        let second = provider.fixed_to_inertial_in_step(0.5, &first, &mut step);
+
+        assert!((second[0] - vector[0]).abs() < 1.0e-12);
+        assert!((second[1] - vector[1]).abs() < 1.0e-12);
+        assert!((second[2] - vector[2]).abs() < 1.0e-12);
+        assert_eq!(provider.cache_stats().hits, 0);
+        assert_eq!(provider.cache_stats().misses, 0);
+        assert_eq!(provider.cache_stats().evictions, 0);
+    }
 }

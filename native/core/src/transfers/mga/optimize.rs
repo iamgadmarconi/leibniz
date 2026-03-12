@@ -299,7 +299,10 @@ fn optimize_family_with_mbh_sqp(
     let mut mbh_options = options.mbh_options.clone();
     mbh_options.sqp_options = options.sqp_options.clone();
     let mbh_result = solve_problem_mbh(problem, &mbh_options, None);
-    (evaluate_candidate(problem, &mbh_result.x), mbh_result.f_evals)
+    (
+        evaluate_candidate(problem, &mbh_result.x),
+        mbh_result.f_evals,
+    )
 }
 
 fn optimize_family_with_sqp(
@@ -308,7 +311,10 @@ fn optimize_family_with_sqp(
     x0: Option<&[f64]>,
 ) -> (MgaDsmResult, usize) {
     let opt_result = solve_problem_sqp(problem, &options.sqp_options, x0);
-    (evaluate_candidate(problem, &opt_result.x), opt_result.f_evals)
+    (
+        evaluate_candidate(problem, &opt_result.x),
+        opt_result.f_evals,
+    )
 }
 
 pub fn optimize_problem_with_provider(
@@ -337,7 +343,8 @@ pub fn optimize_problem_with_provider(
 
     for family_assignment in &family_assignments {
         let mut family_problem = problem.clone();
-        family_problem.kernel.lambert_mode = MgaLambertMode::AssignedFamilies(family_assignment.clone());
+        family_problem.kernel.lambert_mode =
+            MgaLambertMode::AssignedFamilies(family_assignment.clone());
         match algorithm.kind {
             MgaAlgorithmKind::JdeSqp => {
                 let (mut family_results, f_evals) =
@@ -346,14 +353,12 @@ pub fn optimize_problem_with_provider(
                 results.append(&mut family_results);
             }
             MgaAlgorithmKind::MbhSqp => {
-                let (result, f_evals) =
-                    optimize_family_with_mbh_sqp(&family_problem, algorithm);
+                let (result, f_evals) = optimize_family_with_mbh_sqp(&family_problem, algorithm);
                 total_f_evals += f_evals;
                 results.push(result);
             }
             MgaAlgorithmKind::Sqp => {
-                let (result, f_evals) =
-                    optimize_family_with_sqp(&family_problem, algorithm, None);
+                let (result, f_evals) = optimize_family_with_sqp(&family_problem, algorithm, None);
                 total_f_evals += f_evals;
                 results.push(result);
             }
@@ -383,7 +388,8 @@ pub fn optimize_problem(
     ephemeris: &[BodyEphemerisTable],
     algorithm: &MgaAlgorithmOptions,
 ) -> MgaOptimizationResult {
-    let provider: SharedStateProvider = std::sync::Arc::new(TableStateProvider::new(ephemeris.to_vec()));
+    let provider: SharedStateProvider =
+        std::sync::Arc::new(TableStateProvider::new(ephemeris.to_vec()));
     let mut owned_problem = problem.clone();
     owned_problem.provider = provider;
     optimize_problem_with_provider(&owned_problem, algorithm)
@@ -512,8 +518,7 @@ pub fn optimize_sequence(
     };
     let mut local_problem = problem.clone();
     local_problem.kernel.lambert_mode = MgaLambertMode::AssignedFamilies(family_assignment);
-    let (result, _f_evals) =
-        optimize_family_with_sqp(&local_problem, &algorithm, x0);
+    let (result, _f_evals) = optimize_family_with_sqp(&local_problem, &algorithm, x0);
     result
 }
 

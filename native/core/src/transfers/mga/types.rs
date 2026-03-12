@@ -240,12 +240,7 @@ impl MgaDsmVariables {
         Self::from_flat_with_layout(x, n_legs, n_flybys, n_flybys)
     }
 
-    pub fn from_flat_with_layout(
-        x: &[f64],
-        n_legs: usize,
-        n_rp: usize,
-        n_gamma: usize,
-    ) -> Self {
+    pub fn from_flat_with_layout(x: &[f64], n_legs: usize, n_rp: usize, n_gamma: usize) -> Self {
         let mut idx = 0;
         let t0 = x[idx];
         idx += 1;

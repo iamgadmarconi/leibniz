@@ -98,9 +98,9 @@ impl TableStateProvider {
 
 impl MgaStateProvider for TableStateProvider {
     fn body(&self, idx: usize) -> LeibnizResult<&BodyEphemerisTable> {
-        self.bodies.get(idx).ok_or_else(|| {
-            LeibnizError::validation(format!("body index {idx} is out of range"))
-        })
+        self.bodies
+            .get(idx)
+            .ok_or_else(|| LeibnizError::validation(format!("body index {idx} is out of range")))
     }
 
     fn state_at(&self, idx: usize, et: f64) -> LeibnizResult<[f64; 6]> {
@@ -511,10 +511,9 @@ fn validate_constraints_for_mission(
             ));
         }
     }
-    if constraints
-        .total_tof_bounds
-        .is_some_and(|bounds| bounds[0].is_finite() && bounds[1].is_finite() && bounds[0] > bounds[1])
-    {
+    if constraints.total_tof_bounds.is_some_and(|bounds| {
+        bounds[0].is_finite() && bounds[1].is_finite() && bounds[0] > bounds[1]
+    }) {
         return Err(LeibnizError::validation(
             "total TOF lower bound exceeds upper bound",
         ));

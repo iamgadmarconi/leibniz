@@ -25,6 +25,16 @@ pub struct EphemerisProvider {
 }
 
 impl EphemerisProvider {
+    #[inline]
+    fn values_slice(&self) -> &[f64] {
+        &self.positions[self.offset..self.offset + self.n_samples * 3]
+    }
+
+    #[inline]
+    fn interpolate_position(&self, t: f64) -> [f64; 3] {
+        interpolate_array::<3>(self.values_slice(), interpolation_segment(&self.times, t))
+    }
+
     pub fn new(positions: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
         Self::new_with_offset_and_policy(
             positions,
@@ -99,15 +109,15 @@ impl EphemerisProvider {
 
     #[inline]
     pub fn position_at(&self, t: f64) -> [f64; 3] {
-        let values = &self.positions[self.offset..self.offset + self.n_samples * 3];
-        self.cache.get_or_update(t, || {
-            interpolate_array::<3>(values, interpolation_segment(&self.times, t))
-        })
+        self.cache.get_or_update(t, || self.interpolate_position(t))
     }
 
     #[inline]
     pub fn position_at_in_step(&self, t: f64, step: &mut PerturbationStepContext) -> [f64; 3] {
-        step.vector_sample(self, || self.position_at(t))
+        // Step-local memoization already deduplicates repeated stage-time lookups, so
+        // bypass the provider cache here to avoid paying lock and telemetry overhead
+        // on what are typically exact-time misses.
+        step.vector_sample(self, || self.interpolate_position(t))
     }
 
     pub fn cache_stats(&self) -> CacheStats {
@@ -116,5 +126,32 @@ impl EphemerisProvider {
 
     pub fn cache_snapshot(&self) -> CacheSnapshot {
         self.cache.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::EphemerisProvider;
+    use crate::dynamics::perturbations::PerturbationStepContext;
+
+    #[test]
+    fn in_step_sampling_reuses_step_context_without_provider_cache() {
+        let provider = EphemerisProvider::new(
+            Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+            Arc::<[f64]>::from(vec![0.0, 1.0]),
+        )
+        .expect("provider should build");
+
+        let mut step = PerturbationStepContext::default();
+        let first = provider.position_at_in_step(0.5, &mut step);
+        let second = provider.position_at_in_step(0.5, &mut step);
+
+        assert_eq!(first, [1.0, 0.0, 0.0]);
+        assert_eq!(second, first);
+        assert_eq!(provider.cache_stats().hits, 0);
+        assert_eq!(provider.cache_stats().misses, 0);
+        assert_eq!(provider.cache_stats().evictions, 0);
     }
 }

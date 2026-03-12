@@ -17,7 +17,6 @@ from leibniz.astro import (
 from leibniz.astro.asteroids import ASTEROID_BODY_CATALOG, is_asteroid_body_name
 from leibniz.dynamics.native_gateway import (
     enumerate_mga_sequences_native,
-    list_mga_benchmarks,
     propagate_mga,
     solve_mga,
 )
@@ -155,11 +154,6 @@ def enumerate_mga_sequences(req: Any) -> dict[str, Any]:
         max_flybys=int(_field(req, "max_flybys", 2)),
         allow_resonant=bool(_field(req, "allow_resonant", False)),
     )
-
-
-def list_mga_problem_benchmarks() -> list[dict[str, Any]]:
-    """Return benchmark/problem metadata translated from the Pagmo wrappers."""
-    return list_mga_benchmarks()
 
 
 def optimize_mga_sequence(req: Any) -> dict[str, Any]:

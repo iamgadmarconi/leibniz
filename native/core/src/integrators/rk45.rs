@@ -3,7 +3,7 @@ use crate::errors::{LeibnizError, LeibnizResult};
 use super::utils::{
     adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
     ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
-    pi_reject_factor, rms_norm,
+    pi_reject_factor,
 };
 use crate::events::{event_crossed, event_satisfied};
 
@@ -13,7 +13,41 @@ use super::{
     RhsCallback, validate_steps, validate_tol,
 };
 
+const S: usize = 6;
 const P_COLS: usize = 4;
+static STAGE_ROW_TERMS: [&[(usize, f64)]; S] = [
+    &[],
+    &[(0, rk45::A[1][0])],
+    &[(0, rk45::A[2][0]), (1, rk45::A[2][1])],
+    &[(0, rk45::A[3][0]), (1, rk45::A[3][1]), (2, rk45::A[3][2])],
+    &[
+        (0, rk45::A[4][0]),
+        (1, rk45::A[4][1]),
+        (2, rk45::A[4][2]),
+        (3, rk45::A[4][3]),
+    ],
+    &[
+        (0, rk45::A[5][0]),
+        (1, rk45::A[5][1]),
+        (2, rk45::A[5][2]),
+        (3, rk45::A[5][3]),
+        (4, rk45::A[5][4]),
+    ],
+];
+static OUTPUT_TERMS: &[(usize, f64, f64)] = &[
+    (0, rk45::B_HIGH[0], rk45::E[0]),
+    (2, rk45::B_HIGH[2], rk45::E[2]),
+    (3, rk45::B_HIGH[3], rk45::E[3]),
+    (4, rk45::B_HIGH[4], rk45::E[4]),
+    (5, rk45::B_HIGH[5], rk45::E[5]),
+];
+static Q_TAIL_TERMS: &[(usize, f64, f64, f64)] = &[
+    (2, rk45::P[2][1], rk45::P[2][2], rk45::P[2][3]),
+    (3, rk45::P[3][1], rk45::P[3][2], rk45::P[3][3]),
+    (4, rk45::P[4][1], rk45::P[4][2], rk45::P[4][3]),
+    (5, rk45::P[5][1], rk45::P[5][2], rk45::P[5][3]),
+    (6, rk45::P[6][1], rk45::P[6][2], rk45::P[6][3]),
+];
 
 pub(crate) const fn descriptor() -> IntegratorDescriptor {
     IntegratorDescriptor {
@@ -66,12 +100,11 @@ fn rk45_step(
     err_vec: &mut [f64],
 ) -> LeibnizResult<()> {
     let dim = y.len();
-    let s = 6usize;
 
-    for i in 1..s {
+    for i in 1..S {
         y_stage.copy_from_slice(y);
-        for j in 0..i {
-            let ha = h * rk45::A[i][j];
+        for &(j, a) in STAGE_ROW_TERMS[i] {
+            let ha = h * a;
             let k_off = j * dim;
             for d in 0..dim {
                 y_stage[d] += ha * k_flat[k_off + d];
@@ -85,25 +118,24 @@ fn rk45_step(
     }
 
     y_high.copy_from_slice(y);
-    for (j, &bj) in rk45::B_HIGH.iter().enumerate().take(s) {
+    err_vec.fill(0.0);
+    for &(j, bj, ej) in OUTPUT_TERMS {
         let hb = h * bj;
+        let he = h * ej;
         let k_off = j * dim;
         for d in 0..dim {
-            y_high[d] += hb * k_flat[k_off + d];
+            let k_val = k_flat[k_off + d];
+            y_high[d] += hb * k_val;
+            err_vec[d] += he * k_val;
         }
     }
 
-    rhs(t + h, y_high, &mut k_flat[s * dim..(s + 1) * dim])?;
+    rhs(t + h, y_high, &mut k_flat[S * dim..(S + 1) * dim])?;
 
+    let last_coeff = h * rk45::E[S];
+    let last_off = S * dim;
     for d in 0..dim {
-        err_vec[d] = 0.0;
-    }
-    for (j, &coeff) in rk45::E.iter().enumerate() {
-        let hc = h * coeff;
-        let k_off = j * dim;
-        for d in 0..dim {
-            err_vec[d] += hc * k_flat[k_off + d];
-        }
+        err_vec[d] += last_coeff * k_flat[last_off + d];
     }
     Ok(())
 }
@@ -111,40 +143,66 @@ fn rk45_step(
 /// Build the dense-output Q coefficients into a flat buffer of size `dim * P_COLS`.
 /// Layout: q_cache[d * P_COLS + c] for dimension d, column c.
 fn rk45_build_q_cache_flat(k_segment: &[f64], dim: usize, q_cache: &mut [f64]) {
-    for v in q_cache.iter_mut() {
-        *v = 0.0;
-    }
-    for c in 0..P_COLS {
-        for (r, row) in rk45::P.iter().enumerate() {
-            let coeff = row[c];
-            if coeff != 0.0 {
-                let k_off = r * dim;
-                for d in 0..dim {
-                    q_cache[d * P_COLS + c] += coeff * k_segment[k_off + d];
-                }
-            }
+    for d in 0..dim {
+        let k0 = k_segment[d];
+        let q0 = k0;
+        let mut q1 = rk45::P[0][1] * k0;
+        let mut q2 = rk45::P[0][2] * k0;
+        let mut q3 = rk45::P[0][3] * k0;
+        for &(r, p1, p2, p3) in Q_TAIL_TERMS {
+            let k_val = k_segment[r * dim + d];
+            q1 += p1 * k_val;
+            q2 += p2 * k_val;
+            q3 += p3 * k_val;
         }
+        let base = d * P_COLS;
+        q_cache[base] = q0;
+        q_cache[base + 1] = q1;
+        q_cache[base + 2] = q2;
+        q_cache[base + 3] = q3;
     }
 }
 
 fn rk45_eval_dense_flat(y_old: &[f64], q_cache: &[f64], x: f64, hseg: f64, out: &mut [f64]) {
-    let mut p = [0.0_f64; P_COLS];
-    let mut val = x;
-    for item in p.iter_mut() {
-        *item = val;
-        val *= x;
-    }
-
     for d in 0..y_old.len() {
         let base = d * P_COLS;
-        let mut acc = 0.0;
-        for c in 0..P_COLS {
-            acc += q_cache[base + c] * p[c];
-        }
-        out[d] = y_old[d] + hseg * acc;
+        let acc = q_cache[base]
+            + x * (q_cache[base + 1] + x * (q_cache[base + 2] + x * q_cache[base + 3]));
+        out[d] = y_old[d] + hseg * x * acc;
     }
 }
 
+fn rk45_eval_dense_pair(
+    y_old: &[f64],
+    q_cache: &[f64],
+    x: f64,
+    hseg: f64,
+    state_out: &mut [f64],
+    deriv_out: &mut [f64],
+) {
+    for d in 0..y_old.len() {
+        let base = d * P_COLS;
+        let q0 = q_cache[base];
+        let q1 = q_cache[base + 1];
+        let q2 = q_cache[base + 2];
+        let q3 = q_cache[base + 3];
+        let state_acc = q0 + x * (q1 + x * (q2 + x * q3));
+        state_out[d] = y_old[d] + hseg * x * state_acc;
+        deriv_out[d] = q0 + x * (2.0 * q1 + x * (3.0 * q2 + x * 4.0 * q3));
+    }
+}
+
+fn rk45_error_norm(y: &[f64], y_trial: &[f64], err_vec: &[f64], rtol: f64, atol: f64) -> f64 {
+    let mut err_norm_2 = 0.0;
+    for i in 0..y.len() {
+        let scale = atol + rtol * y[i].abs().max(y_trial[i].abs());
+        let scaled = err_vec[i] / scale;
+        err_norm_2 += scaled * scaled;
+    }
+    (err_norm_2 / y.len() as f64).sqrt()
+}
+
+#[cfg(test)]
 fn rk45_eval_dense_deriv_flat(q_cache: &[f64], x: f64, dim: usize, out: &mut [f64]) {
     for d in 0..dim {
         let base = d * P_COLS;
@@ -210,7 +268,6 @@ pub fn integrate_rk45(
     let mut y_stage = vec![0.0; dim];
     let mut y_high_buf = vec![0.0; dim];
     let mut err_vec_buf = vec![0.0; dim];
-    let mut err_scaled = vec![0.0; dim];
 
     if let Some(event_cb) = event_fn.as_deref_mut() {
         let mut t = t0;
@@ -287,11 +344,7 @@ pub fn integrate_rk45(
                 ensure_finite_vec(&err_vec_buf, "RK45 produced a non-finite error estimate")?;
             }
 
-            for i in 0..dim {
-                let sc = atol + rtol * y[i].abs().max(y_high_buf[i].abs());
-                err_scaled[i] = err_vec_buf[i] / sc;
-            }
-            let err_norm = rms_norm(&err_scaled);
+            let err_norm = rk45_error_norm(&y, &y_high_buf, &err_vec_buf, rtol, atol);
             ensure_finite_scalar(err_norm, "RK45 produced a non-finite error norm")?;
 
             if err_norm <= 1.0 {
@@ -447,11 +500,7 @@ pub fn integrate_rk45(
             ensure_finite_vec(&err_vec_buf, "RK45 produced a non-finite error estimate")?;
         }
 
-        for i in 0..dim {
-            let sc = atol + rtol * y[i].abs().max(y_high_buf[i].abs());
-            err_scaled[i] = err_vec_buf[i] / sc;
-        }
-        let err_norm = rms_norm(&err_scaled);
+        let err_norm = rk45_error_norm(&y, &y_high_buf, &err_vec_buf, rtol, atol);
         ensure_finite_scalar(err_norm, "RK45 produced a non-finite error norm")?;
 
         if err_norm <= 1.0 {
@@ -475,23 +524,18 @@ pub fn integrate_rk45(
                     let t_q = t_eval[eval_idx];
                     let x = if h == 0.0 { 0.0 } else { (t_q - t) / h };
                     let out_off = eval_idx * dim;
-                    rk45_eval_dense_flat(
+                    rk45_eval_dense_pair(
                         &y,
                         &q_cache,
                         x,
                         h,
                         &mut states_flat[out_off..out_off + dim],
+                        &mut derivatives_flat[out_off..out_off + dim],
                     );
                     ensure_finite_vec(
                         &states_flat[out_off..out_off + dim],
                         "RK45 dense output produced a non-finite state",
                     )?;
-                    rk45_eval_dense_deriv_flat(
-                        &q_cache,
-                        x,
-                        dim,
-                        &mut derivatives_flat[out_off..out_off + dim],
-                    );
                     ensure_finite_vec(
                         &derivatives_flat[out_off..out_off + dim],
                         "RK45 dense output produced a non-finite derivative",
@@ -531,4 +575,32 @@ pub fn integrate_rk45(
         event_time: None,
         event_state: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{P_COLS, rk45_eval_dense_deriv_flat, rk45_eval_dense_flat, rk45_eval_dense_pair};
+
+    #[test]
+    fn dense_pair_matches_separate_evaluators() {
+        let y_old = [1.0, -0.5, 2.0];
+        let mut q_cache = vec![0.0; y_old.len() * P_COLS];
+        for i in 0..q_cache.len() {
+            q_cache[i] = i as f64 * 0.125 - 0.75;
+        }
+
+        let mut state_only = vec![0.0; y_old.len()];
+        let mut deriv_only = vec![0.0; y_old.len()];
+        let mut state_pair = vec![0.0; y_old.len()];
+        let mut deriv_pair = vec![0.0; y_old.len()];
+
+        rk45_eval_dense_flat(&y_old, &q_cache, 0.37, 0.25, &mut state_only);
+        rk45_eval_dense_deriv_flat(&q_cache, 0.37, y_old.len(), &mut deriv_only);
+        rk45_eval_dense_pair(&y_old, &q_cache, 0.37, 0.25, &mut state_pair, &mut deriv_pair);
+
+        for i in 0..y_old.len() {
+            assert!((state_only[i] - state_pair[i]).abs() < 1.0e-12);
+            assert!((deriv_only[i] - deriv_pair[i]).abs() < 1.0e-12);
+        }
+    }
 }

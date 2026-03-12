@@ -342,24 +342,6 @@ class MGAEnumerateResponse(BaseModel):
     count: int
 
 
-class MGABenchmarkInfo(BaseModel):
-    id: str
-    name: str
-    sequence: list[str]
-    mission_mode: str
-    launch_window_mjd2000: list[float]
-    launch_vinf_bounds_kms: list[float]
-    tof_bounds_days_per_leg: list[list[float]]
-    alpha_bounds_per_leg: list[list[float]]
-    periapsis_bounds: list[list[float]]
-    gamma_bounds_rad: list[list[float]]
-    arrival_altitude_km: float
-    arrival_eccentricity: float
-    encoding: str
-    custom_target: dict[str, Any] | None = None
-    time_to_aus: dict[str, Any] | None = None
-
-
 class MGADecisionBoundsRequest(BaseModel):
     launch_vinf_bounds_kms: list[float] | None = Field(default=None, min_length=2, max_length=2)
     launch_dir_u_bounds: list[float] = Field(default_factory=lambda: [0.0, 1.0], min_length=2, max_length=2)

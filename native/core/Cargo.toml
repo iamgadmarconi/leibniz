@@ -13,3 +13,10 @@ nalgebra = "0.33"
 num-complex = "0.4"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "rk_integrators"
+harness = false
