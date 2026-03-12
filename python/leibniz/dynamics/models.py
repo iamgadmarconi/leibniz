@@ -12,6 +12,9 @@ from .common import _field
 from .cr3bp import _cr3bp_mu_for_system
 from .native_gateway import integrate_jit, integrate_native, integrate_nbody
 
+# Must match native/core MAX_NBODY_POSITION_SCALARS (body_positions_flat length limit)
+_MAX_NBODY_POSITION_SCALARS = 50_000_000
+
 
 @dataclass(slots=True)
 class ModelExecution:
@@ -170,8 +173,13 @@ def _simulate_nbody(
     load_kernels()
     epoch_et = epoch_to_et(str(_field(dynamics, "epoch")))
     span_start, span_end = _field(req, "time_span")
-    n_samples = max(1000, int((span_end - span_start) / 600))
+    span_duration = span_end - span_start
+    span_days = span_duration / 86400.0
     body_names = _nbody_physics_body_names(req, dynamics)
+    n_bodies = len(body_names)
+    interval_s = max(600.0, 600.0 * (span_days**0.5))
+    max_n_samples = max(1, _MAX_NBODY_POSITION_SCALARS // (n_bodies * 3))
+    n_samples = min(max(1000, int(span_duration / interval_s)), max_n_samples)
     render_body_names = _nbody_render_body_names(req, dynamics)
     cb = str(_field(req, "central_body")).lower()
 
