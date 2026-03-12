@@ -66,6 +66,121 @@ static B_HIGH: [f64; S] = dop853_coeff::b_high();
 static E5: [f64; S1] = dop853_coeff::e5();
 static E3: [f64; S1] = dop853_coeff::e3();
 static D_COEFF: [[f64; N_EXT]; IP - 3] = dop853_coeff::d();
+static MAIN_STAGE_ROW_TERMS: [&[(usize, f64)]; S] = [
+    &[],
+    &[(0, A_MAIN[1][0])],
+    &[(0, A_MAIN[2][0]), (1, A_MAIN[2][1])],
+    &[(0, A_MAIN[3][0]), (2, A_MAIN[3][2])],
+    &[(0, A_MAIN[4][0]), (2, A_MAIN[4][2]), (3, A_MAIN[4][3])],
+    &[(0, A_MAIN[5][0]), (3, A_MAIN[5][3]), (4, A_MAIN[5][4])],
+    &[
+        (0, A_MAIN[6][0]),
+        (3, A_MAIN[6][3]),
+        (4, A_MAIN[6][4]),
+        (5, A_MAIN[6][5]),
+    ],
+    &[
+        (0, A_MAIN[7][0]),
+        (3, A_MAIN[7][3]),
+        (4, A_MAIN[7][4]),
+        (5, A_MAIN[7][5]),
+        (6, A_MAIN[7][6]),
+    ],
+    &[
+        (0, A_MAIN[8][0]),
+        (3, A_MAIN[8][3]),
+        (4, A_MAIN[8][4]),
+        (5, A_MAIN[8][5]),
+        (6, A_MAIN[8][6]),
+        (7, A_MAIN[8][7]),
+    ],
+    &[
+        (0, A_MAIN[9][0]),
+        (3, A_MAIN[9][3]),
+        (4, A_MAIN[9][4]),
+        (5, A_MAIN[9][5]),
+        (6, A_MAIN[9][6]),
+        (7, A_MAIN[9][7]),
+        (8, A_MAIN[9][8]),
+    ],
+    &[
+        (0, A_MAIN[10][0]),
+        (3, A_MAIN[10][3]),
+        (4, A_MAIN[10][4]),
+        (5, A_MAIN[10][5]),
+        (6, A_MAIN[10][6]),
+        (7, A_MAIN[10][7]),
+        (8, A_MAIN[10][8]),
+        (9, A_MAIN[10][9]),
+    ],
+    &[
+        (0, A_MAIN[11][0]),
+        (3, A_MAIN[11][3]),
+        (4, A_MAIN[11][4]),
+        (5, A_MAIN[11][5]),
+        (6, A_MAIN[11][6]),
+        (7, A_MAIN[11][7]),
+        (8, A_MAIN[11][8]),
+        (9, A_MAIN[11][9]),
+        (10, A_MAIN[11][10]),
+    ],
+];
+static OUTPUT_TERMS: &[(usize, f64, f64, f64)] = &[
+    (0, B_HIGH[0], E5[0], E3[0]),
+    (5, B_HIGH[5], E5[5], E3[5]),
+    (6, B_HIGH[6], E5[6], E3[6]),
+    (7, B_HIGH[7], E5[7], E3[7]),
+    (8, B_HIGH[8], E5[8], E3[8]),
+    (9, B_HIGH[9], E5[9], E3[9]),
+    (10, B_HIGH[10], E5[10], E3[10]),
+    (11, B_HIGH[11], E5[11], E3[11]),
+];
+static DENSE_STAGE_ROWS: [&[(usize, f64)]; N_EXT - S1] = [
+    &[
+        (0, A_FULL[13][0]),
+        (6, A_FULL[13][6]),
+        (7, A_FULL[13][7]),
+        (8, A_FULL[13][8]),
+        (9, A_FULL[13][9]),
+        (10, A_FULL[13][10]),
+        (11, A_FULL[13][11]),
+        (12, A_FULL[13][12]),
+    ],
+    &[
+        (0, A_FULL[14][0]),
+        (5, A_FULL[14][5]),
+        (6, A_FULL[14][6]),
+        (7, A_FULL[14][7]),
+        (10, A_FULL[14][10]),
+        (11, A_FULL[14][11]),
+        (12, A_FULL[14][12]),
+        (13, A_FULL[14][13]),
+    ],
+    &[
+        (0, A_FULL[15][0]),
+        (5, A_FULL[15][5]),
+        (6, A_FULL[15][6]),
+        (7, A_FULL[15][7]),
+        (8, A_FULL[15][8]),
+        (12, A_FULL[15][12]),
+        (13, A_FULL[15][13]),
+        (14, A_FULL[15][14]),
+    ],
+];
+static DENSE_CACHE_TERMS: &[(usize, f64, f64, f64, f64)] = &[
+    (0, D_COEFF[0][0], D_COEFF[1][0], D_COEFF[2][0], D_COEFF[3][0]),
+    (5, D_COEFF[0][5], D_COEFF[1][5], D_COEFF[2][5], D_COEFF[3][5]),
+    (6, D_COEFF[0][6], D_COEFF[1][6], D_COEFF[2][6], D_COEFF[3][6]),
+    (7, D_COEFF[0][7], D_COEFF[1][7], D_COEFF[2][7], D_COEFF[3][7]),
+    (8, D_COEFF[0][8], D_COEFF[1][8], D_COEFF[2][8], D_COEFF[3][8]),
+    (9, D_COEFF[0][9], D_COEFF[1][9], D_COEFF[2][9], D_COEFF[3][9]),
+    (10, D_COEFF[0][10], D_COEFF[1][10], D_COEFF[2][10], D_COEFF[3][10]),
+    (11, D_COEFF[0][11], D_COEFF[1][11], D_COEFF[2][11], D_COEFF[3][11]),
+    (12, D_COEFF[0][12], D_COEFF[1][12], D_COEFF[2][12], D_COEFF[3][12]),
+    (13, D_COEFF[0][13], D_COEFF[1][13], D_COEFF[2][13], D_COEFF[3][13]),
+    (14, D_COEFF[0][14], D_COEFF[1][14], D_COEFF[2][14], D_COEFF[3][14]),
+    (15, D_COEFF[0][15], D_COEFF[1][15], D_COEFF[2][15], D_COEFF[3][15]),
+];
 
 fn dop853_step(
     rhs: &mut RhsCallback<'_>,
@@ -77,14 +192,13 @@ fn dop853_step(
     y_high: &mut [f64],
     err5: &mut [f64],
     err3: &mut [f64],
-    err_vec: &mut [f64],
 ) -> LeibnizResult<()> {
     let dim = y.len();
 
     for i in 1..S {
         y_stage.copy_from_slice(y);
-        for j in 0..i {
-            let ha = h * A_MAIN[i][j];
+        for &(j, a) in MAIN_STAGE_ROW_TERMS[i] {
+            let ha = h * a;
             let k_off = j * dim;
             for d in 0..dim {
                 y_stage[d] += ha * k_flat[k_off + d];
@@ -98,42 +212,22 @@ fn dop853_step(
     }
 
     y_high.copy_from_slice(y);
-    for j in 0..S {
-        let hb = h * B_HIGH[j];
+    err5.fill(0.0);
+    err3.fill(0.0);
+    for &(j, bj, e5j, e3j) in OUTPUT_TERMS {
+        let hb = h * bj;
+        let c5 = h * e5j;
+        let c3 = h * e3j;
         let k_off = j * dim;
         for d in 0..dim {
-            y_high[d] += hb * k_flat[k_off + d];
+            let k_val = k_flat[k_off + d];
+            y_high[d] += hb * k_val;
+            err5[d] += c5 * k_val;
+            err3[d] += c3 * k_val;
         }
     }
 
     rhs(t + h, y_high, &mut k_flat[S * dim..S1 * dim])?;
-
-    for d in 0..dim {
-        err5[d] = 0.0;
-        err3[d] = 0.0;
-    }
-    for j in 0..S1 {
-        let c5 = E5[j];
-        let c3 = E3[j];
-        let k_off = j * dim;
-        for d in 0..dim {
-            err5[d] += c5 * k_flat[k_off + d];
-            err3[d] += c3 * k_flat[k_off + d];
-        }
-    }
-    for d in 0..dim {
-        err5[d] *= h;
-        err3[d] *= h;
-    }
-
-    for d in 0..dim {
-        let denom = err5[d].abs().hypot(0.1 * err3[d].abs());
-        err_vec[d] = if denom > 0.0 {
-            err5[d] * (err5[d].abs() / denom)
-        } else {
-            err5[d]
-        };
-    }
     Ok(())
 }
 
@@ -155,11 +249,12 @@ fn dop853_build_dense_cache(
 ) -> LeibnizResult<()> {
     kext_flat[..S1 * dim].copy_from_slice(&k_segment[..S1 * dim]);
 
-    for srow in S1..N_EXT {
+    for (dense_row_idx, row_terms) in DENSE_STAGE_ROWS.iter().enumerate() {
+        let srow = S1 + dense_row_idx;
         for d in 0..dim {
             let mut acc = 0.0;
-            for r in 0..srow {
-                acc += A_FULL[srow][r] * kext_flat[r * dim + d];
+            for &(r, coeff) in *row_terms {
+                acc += coeff * kext_flat[r * dim + d];
             }
             y_stage[d] = y_old[d] + hseg * acc;
         }
@@ -173,19 +268,25 @@ fn dop853_build_dense_cache(
 
     for d in 0..dim {
         let delta = y_new[d] - y_old[d];
-        f_cache[0 * dim + d] = delta;
-        f_cache[1 * dim + d] = hseg * f_old[d] - delta;
+        f_cache[d] = delta;
+        f_cache[dim + d] = hseg * f_old[d] - delta;
         f_cache[2 * dim + d] = 2.0 * delta - hseg * (f_new[d] + f_old[d]);
-    }
 
-    for irem in 0..(IP - 3) {
-        for d in 0..dim {
-            let mut acc = 0.0;
-            for r in 0..N_EXT {
-                acc += D_COEFF[irem][r] * kext_flat[r * dim + d];
-            }
-            f_cache[(3 + irem) * dim + d] = hseg * acc;
+        let mut rem0 = 0.0;
+        let mut rem1 = 0.0;
+        let mut rem2 = 0.0;
+        let mut rem3 = 0.0;
+        for &(r, d0, d1, d2, d3) in DENSE_CACHE_TERMS {
+            let k_val = kext_flat[r * dim + d];
+            rem0 += d0 * k_val;
+            rem1 += d1 * k_val;
+            rem2 += d2 * k_val;
+            rem3 += d3 * k_val;
         }
+        f_cache[3 * dim + d] = hseg * rem0;
+        f_cache[4 * dim + d] = hseg * rem1;
+        f_cache[5 * dim + d] = hseg * rem2;
+        f_cache[6 * dim + d] = hseg * rem3;
     }
     Ok(())
 }
@@ -217,40 +318,41 @@ fn dop853_eval_dense(y_old: &[f64], f_cache: &[f64], dim: usize, x: f64, out: &m
     }
 }
 
-fn dop853_eval_dense_deriv(
+fn dop853_eval_dense_pair(
+    y_old: &[f64],
     f_cache: &[f64],
     dim: usize,
     x: f64,
     hseg: f64,
-    out: &mut [f64],
-    val_buf: &mut [f64],
+    state_out: &mut [f64],
+    deriv_out: &mut [f64],
 ) {
+    let one_minus_x = 1.0 - x;
     for d in 0..dim {
-        out[d] = 0.0;
-        val_buf[d] = 0.0;
+        state_out[d] = 0.0;
+        deriv_out[d] = 0.0;
     }
 
     for i in (0..IP).rev() {
         let base = i * dim;
-        for d in 0..dim {
-            val_buf[d] += f_cache[base + d];
-        }
         if (IP - 1 - i) % 2 == 0 {
             for d in 0..dim {
-                out[d] = val_buf[d] + x * out[d];
-                val_buf[d] *= x;
+                let value = state_out[d] + f_cache[base + d];
+                deriv_out[d] = value + x * deriv_out[d];
+                state_out[d] = x * value;
             }
         } else {
-            let one_minus_x = 1.0 - x;
             for d in 0..dim {
-                out[d] = -val_buf[d] + one_minus_x * out[d];
-                val_buf[d] *= one_minus_x;
+                let value = state_out[d] + f_cache[base + d];
+                deriv_out[d] = -value + one_minus_x * deriv_out[d];
+                state_out[d] = one_minus_x * value;
             }
         }
     }
 
     for d in 0..dim {
-        out[d] /= hseg;
+        state_out[d] += y_old[d];
+        deriv_out[d] /= hseg;
     }
 }
 
@@ -294,12 +396,21 @@ fn dop853_refine_in_step(
     Ok(t0 + alpha * h)
 }
 
-fn dop853_error_norm(h: f64, err5: &[f64], err3: &[f64], scale: &[f64]) -> f64 {
+fn dop853_error_norm(
+    y: &[f64],
+    y_trial: &[f64],
+    h: f64,
+    err5: &[f64],
+    err3: &[f64],
+    rtol: f64,
+    atol: f64,
+) -> f64 {
     let mut err5_norm_2 = 0.0;
     let mut err3_norm_2 = 0.0;
     for i in 0..err5.len() {
-        let e5 = err5[i] / scale[i];
-        let e3 = err3[i] / scale[i];
+        let scale = atol + rtol * y[i].abs().max(y_trial[i].abs());
+        let e5 = err5[i] / scale;
+        let e3 = err3[i] / scale;
         err5_norm_2 += e5 * e5;
         err3_norm_2 += e3 * e3;
     }
@@ -307,7 +418,7 @@ fn dop853_error_norm(h: f64, err5: &[f64], err3: &[f64], scale: &[f64]) -> f64 {
         0.0
     } else {
         let denom = err5_norm_2 + 0.01 * err3_norm_2;
-        h.abs() * err5_norm_2 / (denom * scale.len() as f64).sqrt()
+        h.abs() * err5_norm_2 / (denom * err5.len() as f64).sqrt()
     }
 }
 
@@ -336,8 +447,6 @@ pub fn integrate_dop853(
     let mut y_high_buf = vec![0.0; dim];
     let mut err5_buf = vec![0.0; dim];
     let mut err3_buf = vec![0.0; dim];
-    let mut err_vec_buf = vec![0.0; dim];
-    let mut scale_buf = vec![0.0; dim];
 
     if let Some(event_cb) = event_fn.as_deref_mut() {
         let mut t = t0;
@@ -409,7 +518,6 @@ pub fn integrate_dop853(
                 &mut y_high_buf,
                 &mut err5_buf,
                 &mut err3_buf,
-                &mut err_vec_buf,
             )?;
             #[cfg(debug_assertions)]
             {
@@ -418,10 +526,7 @@ pub fn integrate_dop853(
                 ensure_finite_vec(&err3_buf, "DOP853 produced a non-finite error estimate")?;
             }
 
-            for i in 0..dim {
-                scale_buf[i] = atol + rtol * y[i].abs().max(y_high_buf[i].abs());
-            }
-            let err_norm = dop853_error_norm(h, &err5_buf, &err3_buf, &scale_buf);
+            let err_norm = dop853_error_norm(&y, &y_high_buf, h, &err5_buf, &err3_buf, rtol, atol);
             ensure_finite_scalar(err_norm, "DOP853 produced a non-finite error norm")?;
 
             if err_norm <= 1.0 {
@@ -549,10 +654,9 @@ pub fn integrate_dop853(
     let mut derivatives_flat = vec![0.0; t_eval.len() * dim];
     let mut f_cache = vec![0.0; IP * dim];
     let mut kext_flat = vec![0.0; N_EXT * dim];
-    let mut val_buf = vec![0.0; dim];
 
     states_flat[..dim].copy_from_slice(&y);
-    rhs(t, &y, &mut derivatives_flat[..dim])?;
+    derivatives_flat[..dim].copy_from_slice(&k_flat[..dim]);
     let mut eval_idx = 1usize;
 
     let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
@@ -581,7 +685,6 @@ pub fn integrate_dop853(
             &mut y_high_buf,
             &mut err5_buf,
             &mut err3_buf,
-            &mut err_vec_buf,
         )?;
         #[cfg(debug_assertions)]
         {
@@ -590,10 +693,7 @@ pub fn integrate_dop853(
             ensure_finite_vec(&err3_buf, "DOP853 produced a non-finite error estimate")?;
         }
 
-        for i in 0..dim {
-            scale_buf[i] = atol + rtol * y[i].abs().max(y_high_buf[i].abs());
-        }
-        let err_norm = dop853_error_norm(h, &err5_buf, &err3_buf, &scale_buf);
+        let err_norm = dop853_error_norm(&y, &y_high_buf, h, &err5_buf, &err3_buf, rtol, atol);
         ensure_finite_scalar(err_norm, "DOP853 produced a non-finite error norm")?;
 
         if err_norm <= 1.0 {
@@ -631,25 +731,19 @@ pub fn integrate_dop853(
                     let t_q = t_eval[eval_idx];
                     let x = if h == 0.0 { 0.0 } else { (t_q - t) / h };
                     let out_off = eval_idx * dim;
-                    dop853_eval_dense(
+                    dop853_eval_dense_pair(
                         &y,
                         &f_cache,
                         dim,
                         x,
+                        h,
                         &mut states_flat[out_off..out_off + dim],
+                        &mut derivatives_flat[out_off..out_off + dim],
                     );
                     ensure_finite_vec(
                         &states_flat[out_off..out_off + dim],
                         "DOP853 dense output produced a non-finite state",
                     )?;
-                    dop853_eval_dense_deriv(
-                        &f_cache,
-                        dim,
-                        x,
-                        h,
-                        &mut derivatives_flat[out_off..out_off + dim],
-                        &mut val_buf,
-                    );
                     ensure_finite_vec(
                         &derivatives_flat[out_off..out_off + dim],
                         "DOP853 dense output produced a non-finite derivative",
@@ -689,4 +783,33 @@ pub fn integrate_dop853(
         event_time: None,
         event_state: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IP, dop853_eval_dense, dop853_eval_dense_pair};
+
+    #[test]
+    fn dense_pair_matches_separate_state_evaluation() {
+        let dim = 3usize;
+        let y_old = [1.0, -2.0, 0.5];
+        let mut f_cache = vec![0.0; IP * dim];
+        for i in 0..IP {
+            for d in 0..dim {
+                f_cache[i * dim + d] = (i as f64 + 1.0) * (d as f64 + 0.25);
+            }
+        }
+
+        let mut state_only = vec![0.0; dim];
+        let mut state_pair = vec![0.0; dim];
+        let mut deriv_pair = vec![0.0; dim];
+
+        dop853_eval_dense(&y_old, &f_cache, dim, 0.37, &mut state_only);
+        dop853_eval_dense_pair(&y_old, &f_cache, dim, 0.37, 0.25, &mut state_pair, &mut deriv_pair);
+
+        for i in 0..dim {
+            assert!((state_only[i] - state_pair[i]).abs() < 1.0e-12);
+            assert!(deriv_pair[i].is_finite());
+        }
+    }
 }

@@ -3,9 +3,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use crate::transfers::flyby;
 
 use super::leg;
-use super::problem::{
-    MgaEvaluationWorkspace, MgaKernelProblem, MgaLambertMode, MgaStateProvider,
-};
+use super::problem::{MgaEvaluationWorkspace, MgaKernelProblem, MgaLambertMode, MgaStateProvider};
 use super::propagation::{add3, cross3, norm3, normalize3, scale3, state_from_parts};
 use super::time_to_distance::time_to_distance;
 use super::types::{
@@ -220,12 +218,12 @@ pub fn evaluate(
             let Some(config) = problem.time_to_aus else {
                 return infeasible_result(vars, problem);
             };
-            let final_body_state = workspace
-                .body_states
-                .last()
-                .copied()
-                .unwrap_or([0.0; 6]);
-            let final_body_velocity = [final_body_state[3], final_body_state[4], final_body_state[5]];
+            let final_body_state = workspace.body_states.last().copied().unwrap_or([0.0; 6]);
+            let final_body_velocity = [
+                final_body_state[3],
+                final_body_state[4],
+                final_body_state[5],
+            ];
             let terminal_rp = vars.rp[n_flybys];
             if terminal_rp < arr_body.radius_km + arr_body.min_flyby_altitude_km {
                 return infeasible_result(vars, problem);
@@ -403,8 +401,10 @@ fn infeasible_result(vars: &MgaDsmVariables, problem: &MgaKernelProblem) -> MgaD
 mod tests {
     use super::*;
     use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
-    use crate::transfers::mga::{LambertFamily, MgaOptimizeOptions, SequenceSpec, TableStateProvider};
     use crate::transfers::mga::propagation::norm3;
+    use crate::transfers::mga::{
+        LambertFamily, MgaOptimizeOptions, SequenceSpec, TableStateProvider,
+    };
 
     const DAY: f64 = 86_400.0;
     const MU_SUN: f64 = 132_712_440_041.94;
@@ -564,7 +564,12 @@ mod tests {
         };
 
         let mut insertion_workspace = MgaEvaluationWorkspace::for_problem(&insertion_problem);
-        let insertion = evaluate(&vars, &insertion_problem, &provider, &mut insertion_workspace);
+        let insertion = evaluate(
+            &vars,
+            &insertion_problem,
+            &provider,
+            &mut insertion_workspace,
+        );
         let mut total_workspace = MgaEvaluationWorkspace::for_problem(&total_problem);
         let total = evaluate(&vars, &total_problem, &provider, &mut total_workspace);
 

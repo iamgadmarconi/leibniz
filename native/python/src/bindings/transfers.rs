@@ -7,15 +7,15 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 
+use native_core::errors::{LeibnizError, LeibnizResult};
 use native_core::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions};
 use native_core::transfers::mga::propagation::{norm3, sample_two_body_segment};
 use native_core::transfers::mga::{
     BodyEphemerisTable, EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions,
     MgaConstraintDefinition, MgaFamilySearchOptions, MgaMissionMode, MgaOptimizeOptions,
     MgaProblemDefinition, MgaStateProvider, MgaVariableBounds, SequenceSpec, SharedStateProvider,
-    enumerate_sequences, optimize_problem_with_provider, pagmo_benchmarks,
+    enumerate_sequences, optimize_problem_with_provider,
 };
-use native_core::errors::{LeibnizError, LeibnizResult};
 use native_core::transfers::{
     LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
     TransferPath,
@@ -77,56 +77,6 @@ fn read_state_vec6(label: &str, values: &[f64]) -> PyResult<[f64; 6]> {
             )));
         }
         out[idx] = value;
-    }
-    Ok(out)
-}
-
-#[pyfunction]
-fn list_mga_benchmarks<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-    let out = PyList::empty(py);
-    for benchmark in pagmo_benchmarks() {
-        let item = PyDict::new(py);
-        item.set_item("id", benchmark.id)?;
-        item.set_item("name", benchmark.name)?;
-        item.set_item("sequence", benchmark.sequence)?;
-        item.set_item("mission_mode", benchmark.mission_mode.as_str())?;
-        item.set_item("launch_window_mjd2000", benchmark.launch_window_mjd2000.to_vec())?;
-        item.set_item(
-            "launch_vinf_bounds_kms",
-            benchmark.launch_vinf_bounds_kms.to_vec(),
-        )?;
-        item.set_item("tof_bounds_days_per_leg", benchmark.tof_bounds_days_per_leg)?;
-        item.set_item("alpha_bounds_per_leg", benchmark.alpha_bounds_per_leg)?;
-        item.set_item("periapsis_bounds", benchmark.rp_bounds_per_flyby)?;
-        item.set_item("gamma_bounds_rad", benchmark.gamma_bounds_per_flyby)?;
-        item.set_item("arrival_altitude_km", benchmark.arrival_altitude_km)?;
-        item.set_item("arrival_eccentricity", benchmark.arrival_eccentricity)?;
-        item.set_item(
-            "encoding",
-            match benchmark.encoding {
-                native_core::transfers::mga::MgaBenchmarkEncoding::Direct => "direct",
-                native_core::transfers::mga::MgaBenchmarkEncoding::TandemFractionalTof => {
-                    "tandem_fractional_tof"
-                }
-            },
-        )?;
-        if let Some(custom_target) = benchmark.custom_target {
-            let target = PyDict::new(py);
-            target.set_item("body_id", custom_target.body_id)?;
-            target.set_item("keplerian", custom_target.keplerian.to_vec())?;
-            target.set_item("epoch_et", custom_target.epoch_et)?;
-            target.set_item("mu", custom_target.mu)?;
-            target.set_item("radius_km", custom_target.radius_km)?;
-            item.set_item("custom_target", target)?;
-        }
-        if let Some(time_to_aus) = benchmark.time_to_aus {
-            let target = PyDict::new(py);
-            target.set_item("au_distance", time_to_aus.au_distance)?;
-            target.set_item("dv_total_limit", time_to_aus.dv_total_limit)?;
-            target.set_item("dv_onboard_limit", time_to_aus.dv_onboard_limit)?;
-            item.set_item("time_to_aus", target)?;
-        }
-        out.append(item)?;
     }
     Ok(out)
 }
@@ -226,8 +176,8 @@ impl CustomTargetOrbit {
 fn mean_to_eccentric(mean_anomaly: f64, eccentricity: f64) -> f64 {
     let mut ecc = mean_anomaly + eccentricity * mean_anomaly.cos();
     for _ in 0..100 {
-        let next = ecc - (ecc - eccentricity * ecc.sin() - mean_anomaly)
-            / (1.0 - eccentricity * ecc.cos());
+        let next = ecc
+            - (ecc - eccentricity * ecc.sin() - mean_anomaly) / (1.0 - eccentricity * ecc.cos());
         if (next - ecc).abs() < 1.0e-13 {
             return next;
         }
@@ -299,9 +249,9 @@ impl PyExactStateProvider {
 
 impl MgaStateProvider for PyExactStateProvider {
     fn body(&self, idx: usize) -> LeibnizResult<&BodyEphemerisTable> {
-        self.bodies.get(idx).ok_or_else(|| {
-            LeibnizError::validation(format!("body index {idx} is out of range"))
-        })
+        self.bodies
+            .get(idx)
+            .ok_or_else(|| LeibnizError::validation(format!("body index {idx} is out of range")))
     }
 
     fn state_at(&self, idx: usize, et: f64) -> LeibnizResult<[f64; 6]> {
@@ -678,7 +628,10 @@ fn parse_custom_target(
             velocities: vec![],
         },
         normalized,
-        CustomTargetOrbit { epoch_et, keplerian },
+        CustomTargetOrbit {
+            epoch_et,
+            keplerian,
+        },
     ))
 }
 
@@ -762,7 +715,10 @@ fn solve_mga_global<'py>(
     let mut custom_targets = HashMap::new();
     if let Some(custom_target) = custom_target {
         let (body_def, body_id, orbit) = parse_custom_target(custom_target)?;
-        if ephemeris.iter().all(|body| normalize_body_id(&body.body_id) != body_id) {
+        if ephemeris
+            .iter()
+            .all(|body| normalize_body_id(&body.body_id) != body_id)
+        {
             ephemeris.push(body_def);
         }
         custom_targets.insert(body_id, orbit);
@@ -1082,7 +1038,10 @@ fn solve_mga<'py>(
     let mut custom_targets = HashMap::new();
     if let Some(custom_target) = custom_target {
         let (body_def, body_id, orbit) = parse_custom_target(custom_target)?;
-        if ephemeris.iter().all(|body| normalize_body_id(&body.body_id) != body_id) {
+        if ephemeris
+            .iter()
+            .all(|body| normalize_body_id(&body.body_id) != body_id)
+        {
             ephemeris.push(body_def);
         }
         custom_targets.insert(body_id, orbit);
@@ -1328,7 +1287,6 @@ fn propagate_mga<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_lambert, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_porkchop, m)?)?;
-    m.add_function(wrap_pyfunction!(list_mga_benchmarks, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga_global, m)?)?;
     m.add_function(wrap_pyfunction!(enumerate_mga_sequences_native, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga, m)?)?;

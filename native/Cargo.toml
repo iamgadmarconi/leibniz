@@ -12,3 +12,7 @@ num-complex = "0.4"
 numpy = "0.28.0"
 pyo3 = { version = "0.28.2", features = ["extension-module"] }
 tracing = "0.1.44"
+
+[profile.profiling]
+inherits = "release"
+debug = true

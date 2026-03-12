@@ -161,8 +161,24 @@ pub fn interpolation_segment(times: &[f64], t: f64) -> InterpolationSegment {
         };
     }
     let n = times.len();
-    let idx = times.partition_point(|&s| s < t).saturating_sub(1);
-    let lo = idx.min(n - 2);
+    let last = n - 1;
+    let lo = if t <= times[0] {
+        0
+    } else if t >= times[last] {
+        last - 1
+    } else {
+        let mut lo = 0usize;
+        let mut hi = last;
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if times[mid] <= t {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
     let hi = lo + 1;
     let dt = times[hi] - times[lo];
     let frac = if dt > 0.0 {

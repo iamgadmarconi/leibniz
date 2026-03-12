@@ -1,6 +1,8 @@
 use std::f64::consts::PI;
 
-use super::helpers::{add3, clamp_unit, cross3, lambert_geometry, minmax_distances, scale3};
+use super::helpers::{
+    add3, clamp_unit, cross3, izzo_transfer_angle, lambert_geometry, minmax_distances, scale3,
+};
 use super::request::LambertRequest;
 use super::types::{LambertSolution, LambertSolveError, LambertSolverKind, TransferPath};
 
@@ -65,10 +67,7 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
     let v1 = add3(scale3(geometry.r1_unit, vr1), scale3(tangential1, vt1));
     let v2 = add3(scale3(geometry.r2_unit, vr2), scale3(tangential2, vt2));
 
-    let dtheta = match request.path {
-        TransferPath::ShortWay => geometry.base_angle,
-        TransferPath::LongWay => 2.0 * PI - geometry.base_angle,
-    };
+    let dtheta = izzo_transfer_angle(request.path, geometry.base_angle);
     let a = s / (2.0 * (1.0 - x * x));
 
     Ok(LambertSolution {

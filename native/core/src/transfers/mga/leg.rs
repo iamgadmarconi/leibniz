@@ -47,7 +47,7 @@ pub fn evaluate_leg(
                 departure_epoch,
                 arrival_epoch,
                 family.unwrap_or(default_reference_family()),
-            )
+            );
         }
     };
     let dsm_position = position_of(dsm_state_pre);
@@ -58,7 +58,8 @@ pub fn evaluate_leg(
         arrival_body_state[1],
         arrival_body_state[2],
     ];
-    let family = family.unwrap_or_else(|| reference_family_from_geometry(dsm_position, arrival_position));
+    let family =
+        family.unwrap_or_else(|| reference_family_from_geometry(dsm_position, arrival_position));
     let request = LambertRequest {
         r1: dsm_position,
         r2: arrival_position,
@@ -116,14 +117,23 @@ pub fn default_reference_family() -> LambertFamily {
 }
 
 pub fn reference_family_from_geometry(r1: [f64; 3], r2: [f64; 3]) -> LambertFamily {
-    let cross = cross3(r1, r2);
+    let cross_z = cross3(r1, r2)[2];
+    // PaGMO heuristic: cross(r_dsm, r_arrival).z > 0 → lw=0, else lw=1
+    let pagmo_long_way = cross_z <= 0.0;
+    // The Izzo solver flips ll (and the tangential basis) when the orbit
+    // plane normal has negative z. Since normal_z shares the sign of cross_z,
+    // the mapping from PaGMO's lw to our TransferPath is an XOR:
+    //   lw=0, normal>=0 → ShortWay    lw=1, normal>=0 → LongWay
+    //   lw=0, normal<0  → LongWay     lw=1, normal<0  → ShortWay
+    let solver_flips = cross_z < 0.0;
+    let path = if pagmo_long_way == solver_flips {
+        TransferPath::ShortWay
+    } else {
+        TransferPath::LongWay
+    };
     LambertFamily {
         revolutions: 0,
-        path: if cross[2] > 0.0 {
-            TransferPath::ShortWay
-        } else {
-            TransferPath::LongWay
-        },
+        path,
         branch: MultiRevBranch::Right,
     }
 }

@@ -128,6 +128,7 @@ fn map_solve_error(error: LambertSolveError) -> LeibnizError {
 #[cfg(test)]
 mod tests {
     use super::LambertService;
+    use crate::transfers::lambert::{izzo, lancaster_blanchard};
     use crate::transfers::lambert::request::{LambertPorkchopRequest, LambertRequest};
     use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 
@@ -213,5 +214,61 @@ mod tests {
         assert_eq!(solution.best_departure_index, Some(0));
         assert_eq!(solution.best_arrival_index, Some(0));
         assert!(solution.best_c3_departure.is_some_and(f64::is_finite));
+    }
+
+    #[test]
+    fn izzo_and_lancaster_agree_on_short_way_reference_case() {
+        let request = LambertRequest {
+            r1: [5000.0, 10000.0, 2100.0],
+            r2: [-14600.0, 2500.0, 7000.0],
+            tof_seconds: 3600.0,
+            revolutions: 0,
+            mu: 398600.4418,
+            prograde: true,
+            path: TransferPath::ShortWay,
+            branch: MultiRevBranch::Right,
+        };
+        let izzo_solution = izzo::solve(&request).expect("Izzo should solve");
+        let lb_solution = lancaster_blanchard::solve(&request).expect("LB should solve");
+        for (idx, (lhs, rhs)) in izzo_solution.v1.into_iter().zip(lb_solution.v1).enumerate() {
+            assert!(
+                (lhs - rhs).abs() < 1.0e-7,
+                "short-way v1[{idx}] drifted: {lhs} vs {rhs}"
+            );
+        }
+        for (idx, (lhs, rhs)) in izzo_solution.v2.into_iter().zip(lb_solution.v2).enumerate() {
+            assert!(
+                (lhs - rhs).abs() < 1.0e-7,
+                "short-way v2[{idx}] drifted: {lhs} vs {rhs}"
+            );
+        }
+    }
+
+    #[test]
+    fn izzo_and_lancaster_agree_on_long_way_reference_case() {
+        let request = LambertRequest {
+            r1: [5000.0, 10000.0, 2100.0],
+            r2: [-14600.0, 2500.0, 7000.0],
+            tof_seconds: 3600.0,
+            revolutions: 0,
+            mu: 398600.4418,
+            prograde: true,
+            path: TransferPath::LongWay,
+            branch: MultiRevBranch::Right,
+        };
+        let izzo_solution = izzo::solve(&request).expect("Izzo should solve");
+        let lb_solution = lancaster_blanchard::solve(&request).expect("LB should solve");
+        for (idx, (lhs, rhs)) in izzo_solution.v1.into_iter().zip(lb_solution.v1).enumerate() {
+            assert!(
+                (lhs - rhs).abs() < 1.0e-7,
+                "long-way v1[{idx}] drifted: {lhs} vs {rhs}"
+            );
+        }
+        for (idx, (lhs, rhs)) in izzo_solution.v2.into_iter().zip(lb_solution.v2).enumerate() {
+            assert!(
+                (lhs - rhs).abs() < 1.0e-7,
+                "long-way v2[{idx}] drifted: {lhs} vs {rhs}"
+            );
+        }
     }
 }

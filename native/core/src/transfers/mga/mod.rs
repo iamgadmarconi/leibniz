@@ -1,6 +1,5 @@
 /// MGADSM (Multiple Gravity Assist with Deep Space Maneuvers) trajectory
 /// model, optimizer, and sequence enumeration.
-pub mod benchmarks;
 pub mod leg;
 pub mod model;
 pub mod optimize;
@@ -16,14 +15,10 @@ pub use optimize::{
     MgaOptimizationResult, optimize_problem, optimize_problem_with_provider, optimize_sequence,
     optimize_sequence_global,
 };
-pub use benchmarks::{
-    MgaBenchmarkEncoding, MgaBenchmarkSpec, cassini_2, messenger, messenger_full, pagmo_benchmarks,
-    rosetta, sagas, tandem,
-};
 pub use problem::{
     MgaConstraintDefinition, MgaCustomTargetSpec, MgaEvaluationWorkspace, MgaKernelProblem,
-    MgaLambertMode, MgaProblemDefinition, MgaStateProvider, MgaTimeToAusConfig,
-    MgaVariableBounds, SharedStateProvider, TableStateProvider,
+    MgaLambertMode, MgaProblemDefinition, MgaStateProvider, MgaTimeToAusConfig, MgaVariableBounds,
+    SharedStateProvider, TableStateProvider,
 };
 pub use sequence::{EnumerationConfig, enumerate_sequences};
 pub use types::{

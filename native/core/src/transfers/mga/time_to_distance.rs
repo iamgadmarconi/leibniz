@@ -77,8 +77,7 @@ pub fn time_to_distance(r0: [f64; 3], v0: [f64; 3], rtarget: f64) -> LeibnizResu
         }
         let ni = ((p / rtarget - 1.0) / e).clamp(-1.0, 1.0).acos();
         let et = 2.0 * ((((1.0 - e) / (1.0 + e)).sqrt()) * (ni / 2.0).tan()).atan();
-        let mut e0 =
-            2.0 * ((((1.0 - e) / (1.0 + e)).sqrt()) * (nu0 / 2.0).tan()).atan();
+        let mut e0 = 2.0 * ((((1.0 - e) / (1.0 + e)).sqrt()) * (nu0 / 2.0).tan()).atan();
         if radial_dot > 0.0 {
             Ok(a.powi(3).sqrt() * (et - e * et.sin() - e0 + e * e0.sin()))
         } else {
@@ -88,11 +87,11 @@ pub fn time_to_distance(r0: [f64; 3], v0: [f64; 3], rtarget: f64) -> LeibnizResu
     } else {
         let ni = ((p / rtarget - 1.0) / e).clamp(-1.0, 1.0).acos();
         let et = 2.0 * ((((e - 1.0) / (e + 1.0)).sqrt()) * (ni / 2.0).tan()).atan();
-        let mut e0 =
-            2.0 * ((((e - 1.0) / (e + 1.0)).sqrt()) * (nu0 / 2.0).tan()).atan();
+        let mut e0 = 2.0 * ((((e - 1.0) / (e + 1.0)).sqrt()) * (nu0 / 2.0).tan()).atan();
         if radial_dot > 0.0 {
             Ok(((-a).powi(3)).sqrt()
-                * (e * et.tan() - (et / 2.0 + std::f64::consts::PI / 4.0).tan().ln()
+                * (e * et.tan()
+                    - (et / 2.0 + std::f64::consts::PI / 4.0).tan().ln()
                     - e * e0.tan()
                     + (e0 / 2.0 + std::f64::consts::PI / 4.0).tan().ln()))
         } else {
