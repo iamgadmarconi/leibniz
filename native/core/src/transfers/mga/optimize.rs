@@ -29,6 +29,7 @@ pub struct MgaBounds {
 pub struct MgaGlobalOptions {
     pub population_size: usize,
     pub generations: usize,
+    pub enable_sqp_refinement: bool,
     pub sqp_refinement_count: usize,
     pub seed: u64,
 }
@@ -38,6 +39,7 @@ impl Default for MgaGlobalOptions {
         Self {
             population_size: 0,
             generations: 500,
+            enable_sqp_refinement: false,
             sqp_refinement_count: 5,
             seed: 0,
         }
@@ -99,6 +101,7 @@ pub struct MgaAlgorithmOptions {
     pub family_search: MgaFamilySearchOptions,
     pub de_options: DeOptions,
     pub sqp_options: SqpOptions,
+    pub enable_sqp_refinement: bool,
     pub sqp_refinement_count: usize,
     pub mbh_options: MbhOptions,
 }
@@ -121,6 +124,7 @@ impl Default for MgaAlgorithmOptions {
                 ..Default::default()
             },
             sqp_options: sqp_options.clone(),
+            enable_sqp_refinement: false,
             sqp_refinement_count: 5,
             mbh_options: MbhOptions {
                 stop: 5,
@@ -279,14 +283,18 @@ fn optimize_family_with_jde_sqp(
     let de_result = solve_problem_de(problem, &options.de_options);
     total_f_evals += de_result.f_evals;
 
-    let k = options.sqp_refinement_count.min(de_result.population.len());
+    let k = options.sqp_refinement_count.max(1).min(de_result.population.len());
     let candidates: Vec<Vec<f64>> = de_result.population[..k].to_vec();
     let mut results = Vec::with_capacity(candidates.len());
 
     for candidate in &candidates {
-        let opt_result = solve_problem_sqp(problem, &options.sqp_options, Some(candidate));
-        total_f_evals += opt_result.f_evals;
-        results.push(evaluate_candidate(problem, &opt_result.x));
+        if options.enable_sqp_refinement {
+            let opt_result = solve_problem_sqp(problem, &options.sqp_options, Some(candidate));
+            total_f_evals += opt_result.f_evals;
+            results.push(evaluate_candidate(problem, &opt_result.x));
+        } else {
+            results.push(evaluate_candidate(problem, candidate));
+        }
     }
 
     (results, total_f_evals)
@@ -447,6 +455,7 @@ pub fn optimize_sequence_global(
             self_adaptive: true,
             ..Default::default()
         },
+        enable_sqp_refinement: global_opts.enable_sqp_refinement,
         sqp_refinement_count: global_opts.sqp_refinement_count,
         ..Default::default()
     };

@@ -1,4 +1,5 @@
 pub mod flyby;
+pub mod kepler;
 pub mod lambert;
 pub(crate) mod manifold;
 pub mod mga;

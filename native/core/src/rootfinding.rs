@@ -1,10 +1,10 @@
 /// Scalar root-finding utilities shared across algorithms.
 ///
-/// Provides bracket expansion and Brent's method for scalar functions.
-/// These are higher-level root-finders for use by the corrector, Poincaré-map,
-/// and libration-point algorithms.  They are *not* the integrator-coupled
-/// bisection helpers that live in `events/`; those refine crossing times
-/// within a dense-output step loop.
+/// Provides bracket expansion, Amsterdam (IQI + bisection), and Brent's method
+/// for scalar functions. These are higher-level root-finders for use by the
+/// corrector, Poincaré-map, and libration-point algorithms.  They are *not*
+/// the integrator-coupled bisection helpers that live in `events/`; those
+/// refine crossing times within a dense-output step loop.
 
 // ---------------------------------------------------------------------------
 // Bracket expansion
@@ -58,6 +58,190 @@ pub fn expand_bracket(
     }
 
     None
+}
+
+// ---------------------------------------------------------------------------
+// Amsterdam method (IQI + bisection) — infallible and fallible variants
+// ---------------------------------------------------------------------------
+//
+// Inverse quadratic interpolation plus bisection, translated from PaGMO's
+// ZeroFinder.h. Returns the root in the bracket [a, b] or None if the bracket
+// is invalid (same sign at both ends) or the iteration limit is exceeded.
+
+/// Amsterdam-style bracketed scalar root solver — **fallible** closure variant.
+pub fn amsterdam_try<E>(
+    f: &mut impl FnMut(f64) -> Result<f64, E>,
+    a: f64,
+    b: f64,
+    xtol: f64,
+    max_iter: usize,
+) -> Result<Option<f64>, E> {
+    let mut a = a;
+    let mut c = b;
+    let mut fa = f(a)?;
+    let mut fc = f(c)?;
+
+    if fa == 0.0 {
+        return Ok(Some(a));
+    }
+    if fc == 0.0 {
+        return Ok(Some(c));
+    }
+    if fa * fc > 0.0 {
+        return Ok(None);
+    }
+
+    if a > c {
+        std::mem::swap(&mut a, &mut c);
+        std::mem::swap(&mut fa, &mut fc);
+    }
+
+    let mut b = 0.5 * (a + c);
+
+    if fa > 0.0 {
+        for _ in 0..max_iter {
+            if (c - a) < xtol {
+                return Ok(Some(0.5 * (a + c)));
+            }
+            let fb = f(b)?;
+            if (c - a) < xtol {
+                return Ok(Some(0.5 * (a + c)));
+            }
+            if (b - a) < xtol {
+                if fb > 0.0 {
+                    a = b;
+                    fa = fb;
+                    b = 0.5 * (a + c);
+                    continue;
+                } else {
+                    return Ok(Some(b));
+                }
+            }
+            if (c - b) < xtol {
+                if fb < 0.0 {
+                    c = b;
+                    fc = fb;
+                    b = 0.5 * (a + c);
+                    continue;
+                } else {
+                    return Ok(Some(b));
+                }
+            }
+            if (fa > fb) && (fb > fc) {
+                let denom = (fc - fb) * (fa - fb) * (fa - fc);
+                if denom != 0.0 {
+                    let dab = a - b;
+                    let dcb = c - b;
+                    let delta =
+                        fb * (dab * fc * (fc - fb) - fa * dcb * (fa - fb)) / denom;
+                    if delta > dab && delta < dcb {
+                        if fb > 0.0 {
+                            a = b;
+                            fa = fb;
+                        } else if fb < 0.0 {
+                            c = b;
+                            fc = fb;
+                        } else {
+                            return Ok(Some(b));
+                        }
+                        b += delta;
+                        continue;
+                    }
+                }
+            }
+            if fb > 0.0 {
+                a = b;
+                fa = fb;
+            } else {
+                c = b;
+                fc = fb;
+            }
+            b = 0.5 * (a + c);
+        }
+    } else {
+        for _ in 0..max_iter {
+            if (c - a) < xtol {
+                return Ok(Some(0.5 * (a + c)));
+            }
+            let fb = f(b)?;
+            if (b - a) < xtol {
+                if fb < 0.0 {
+                    a = b;
+                    fa = fb;
+                    b = 0.5 * (a + c);
+                    continue;
+                } else {
+                    return Ok(Some(b));
+                }
+            }
+            if (c - b) < xtol {
+                if fb > 0.0 {
+                    c = b;
+                    fc = fb;
+                    b = 0.5 * (a + c);
+                    continue;
+                } else {
+                    return Ok(Some(b));
+                }
+            }
+            if (fa < fb) && (fb < fc) {
+                let denom = (fc - fb) * (fa - fb) * (fa - fc);
+                if denom != 0.0 {
+                    let dab = a - b;
+                    let dcb = c - b;
+                    let delta =
+                        fb * (dab * fc * (fc - fb) - fa * dcb * (fa - fb)) / denom;
+                    if delta > dab && delta < dcb {
+                        if fb < 0.0 {
+                            a = b;
+                            fa = fb;
+                        } else if fb > 0.0 {
+                            c = b;
+                            fc = fb;
+                        } else {
+                            return Ok(Some(b));
+                        }
+                        b += delta;
+                        continue;
+                    }
+                }
+            }
+            if fb < 0.0 {
+                a = b;
+                fa = fb;
+            } else {
+                c = b;
+                fc = fb;
+            }
+            b = 0.5 * (a + c);
+        }
+    }
+
+    Ok(None)
+}
+
+/// Amsterdam-style bracketed scalar root solver (inverse quadratic interpolation + bisection).
+///
+/// Returns the root as `Some(x)` if convergence is achieved within `max_iter`
+/// iterations, or `None` if `f(a)` and `f(b)` have the same sign (invalid
+/// bracket) or the iteration limit is exceeded.
+///
+/// Thin wrapper around [`amsterdam_try`] for infallible closures.
+pub fn amsterdam(
+    f: &mut impl FnMut(f64) -> f64,
+    a: f64,
+    b: f64,
+    xtol: f64,
+    max_iter: usize,
+) -> Option<f64> {
+    amsterdam_try(
+        &mut |x| Ok::<f64, std::convert::Infallible>(f(x)),
+        a,
+        b,
+        xtol,
+        max_iter,
+    )
+    .unwrap()
 }
 
 // ---------------------------------------------------------------------------

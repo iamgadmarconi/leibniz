@@ -245,6 +245,11 @@ impl PyExactStateProvider {
             custom_targets,
         }
     }
+
+    fn has_tabulated_state(body: &BodyEphemerisTable) -> bool {
+        let n = body.times_et.len();
+        n > 0 && body.positions.len() == n * 3 && body.velocities.len() == n * 3
+    }
 }
 
 impl MgaStateProvider for PyExactStateProvider {
@@ -255,7 +260,12 @@ impl MgaStateProvider for PyExactStateProvider {
     }
 
     fn state_at(&self, idx: usize, et: f64) -> LeibnizResult<[f64; 6]> {
-        let body_id = self.body(idx)?.body_id.clone();
+        let body = self.body(idx)?;
+        if Self::has_tabulated_state(body) {
+            return Ok(body.state_at(et));
+        }
+
+        let body_id = body.body_id.clone();
         if let Some(target) = self.custom_targets.get(&body_id) {
             return Ok(target.state_at(et));
         }
@@ -666,6 +676,7 @@ fn parse_custom_target(
     mu_central = 132_712_440_041.94,
     population_size = 0,
     generations = 500,
+    enable_sqp_refinement = false,
     sqp_refinement_count = 5,
     sqp_max_iterations = 150,
     sqp_finite_diff_step = 1.0e-5,
@@ -704,6 +715,7 @@ fn solve_mga_global<'py>(
     mu_central: f64,
     population_size: usize,
     generations: usize,
+    enable_sqp_refinement: bool,
     sqp_refinement_count: usize,
     sqp_max_iterations: usize,
     sqp_finite_diff_step: f64,
@@ -793,6 +805,7 @@ fn solve_mga_global<'py>(
             ..Default::default()
         },
         sqp_options: sqp_options.clone(),
+        enable_sqp_refinement,
         sqp_refinement_count,
         mbh_options: MbhOptions {
             stop: mbh_stop,
@@ -989,6 +1002,7 @@ fn enumerate_mga_sequences_native<'py>(
     mu_central = 132_712_440_041.94,
     population_size = 0,
     generations = 500,
+    enable_sqp_refinement = false,
     sqp_refinement_count = 5,
     sqp_max_iterations = 150,
     sqp_finite_diff_step = 1.0e-5,
@@ -1027,6 +1041,7 @@ fn solve_mga<'py>(
     mu_central: f64,
     population_size: usize,
     generations: usize,
+    enable_sqp_refinement: bool,
     sqp_refinement_count: usize,
     sqp_max_iterations: usize,
     sqp_finite_diff_step: f64,
@@ -1124,6 +1139,7 @@ fn solve_mga<'py>(
             ..Default::default()
         },
         sqp_options: sqp_options.clone(),
+        enable_sqp_refinement,
         sqp_refinement_count,
         mbh_options: MbhOptions {
             stop: mbh_stop,
