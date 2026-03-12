@@ -1,7 +1,5 @@
-use crate::dynamics::DynamicsModel;
-use crate::dynamics::two_body::TwoBody;
 use crate::errors::LeibnizResult;
-use crate::integrators::{self, IntegratorConfig, IntegratorMethod};
+use crate::transfers::kepler::propagate_kep;
 
 #[inline]
 pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -69,48 +67,14 @@ pub fn state_from_parts(position: [f64; 3], velocity: [f64; 3]) -> [f64; 6] {
     ]
 }
 
-fn default_integrator() -> IntegratorConfig {
-    IntegratorConfig {
-        method: IntegratorMethod::Dop853,
-        order: 0,
-        rtol: 1.0e-11,
-        atol: 1.0e-13,
-        max_step: f64::INFINITY,
-        min_step: 1.0e-12,
-        max_steps: 100_000,
-    }
-}
-
 pub fn propagate_two_body_state(state0: [f64; 6], dt: f64, mu: f64) -> LeibnizResult<[f64; 6]> {
     if dt.abs() <= 1.0e-15 {
         return Ok(state0);
     }
-
-    let model = TwoBody::new(mu);
-    let t_eval = [0.0, dt];
-    let mut rhs_cb = |t: f64, y: &[f64], dy: &mut [f64]| model.rhs(t, y, dy);
-    let result = integrators::dispatch(
-        default_integrator(),
-        &mut rhs_cb,
-        &state0,
-        &t_eval,
-        false,
-        None,
-        0,
-        false,
-        1.0e-12,
-        1.0e-12,
-    )?;
-    let len = result.times.len();
-    let flat = result.states_flat;
-    Ok([
-        flat[(len - 1) * 6],
-        flat[(len - 1) * 6 + 1],
-        flat[(len - 1) * 6 + 2],
-        flat[(len - 1) * 6 + 3],
-        flat[(len - 1) * 6 + 4],
-        flat[(len - 1) * 6 + 5],
-    ])
+    let r0 = [state0[0], state0[1], state0[2]];
+    let v0 = [state0[3], state0[4], state0[5]];
+    let (r, v) = propagate_kep(r0, v0, dt, mu);
+    Ok([r[0], r[1], r[2], v[0], v[1], v[2]])
 }
 
 pub fn sample_two_body_segment(
@@ -121,37 +85,18 @@ pub fn sample_two_body_segment(
 ) -> LeibnizResult<(Vec<f64>, Vec<[f64; 6]>)> {
     let samples = n_samples.max(2);
     if dt.abs() <= 1.0e-15 {
-        return Ok((vec![0.0, 0.0], vec![state0, state0]));
+        return Ok((vec![0.0, dt], vec![state0, state0]));
     }
-
+    let r0 = [state0[0], state0[1], state0[2]];
+    let v0 = [state0[3], state0[4], state0[5]];
     let step = dt / (samples - 1) as f64;
-    let t_eval: Vec<f64> = (0..samples).map(|i| i as f64 * step).collect();
-    let model = TwoBody::new(mu);
-    let mut rhs_cb = |t: f64, y: &[f64], dy: &mut [f64]| model.rhs(t, y, dy);
-    let result = integrators::dispatch(
-        default_integrator(),
-        &mut rhs_cb,
-        &state0,
-        &t_eval,
-        false,
-        None,
-        0,
-        false,
-        1.0e-12,
-        1.0e-12,
-    )?;
-
-    let mut states = Vec::with_capacity(result.times.len());
-    for idx in 0..result.times.len() {
-        let base = idx * 6;
-        states.push([
-            result.states_flat[base],
-            result.states_flat[base + 1],
-            result.states_flat[base + 2],
-            result.states_flat[base + 3],
-            result.states_flat[base + 4],
-            result.states_flat[base + 5],
-        ]);
+    let mut times = Vec::with_capacity(samples);
+    let mut states = Vec::with_capacity(samples);
+    for i in 0..samples {
+        let t = i as f64 * step;
+        let (r, v) = propagate_kep(r0, v0, t, mu);
+        times.push(t);
+        states.push([r[0], r[1], r[2], v[0], v[1], v[2]]);
     }
-    Ok((result.times, states))
+    Ok((times, states))
 }

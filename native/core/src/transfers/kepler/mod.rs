@@ -1,0 +1,441 @@
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use crate::rootfinding::{amsterdam, brent};
+use crate::errors::LeibnizResult;
+
+#[inline]
+fn vett(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm2(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+// ---------------------------------------------------------------------------
+// Mean anomaly → Eccentric anomaly (elliptic) or Gudermannian (hyperbolic).
+// ---------------------------------------------------------------------------
+
+fn mean_to_eccentric(m: f64, e: f64) -> f64 {
+    const TOLERANCE: f64 = 1e-13;
+
+    if e < 1.0 {
+        let mut eccentric = m + e * m.cos();
+        let mut err = 1.0_f64;
+        let mut n_of_it = 0;
+        while err > TOLERANCE && n_of_it < 100 {
+            let ecc_new = eccentric
+                - (eccentric - e * eccentric.sin() - m) / (1.0 - e * eccentric.cos());
+            err = (eccentric - ecc_new).abs();
+            eccentric = ecc_new;
+            n_of_it += 1;
+        }
+        eccentric
+    } else {
+        let mut f = |x: f64| e * x.tan() - (0.5 * x + FRAC_PI_4).tan().ln() - m;
+        amsterdam(
+            &mut f,
+            -FRAC_PI_2 + 1e-8,
+            FRAC_PI_2 - 1e-8,
+            1e-15,
+            500,
+        )
+        .unwrap_or(0.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IC2par: state vector → Keplerian elements [a, e, i, OM, om, EA].
+//
+// The algorithm is from Bate, Mueller and White. It is singular for zero
+// inclination (the caller rotates the frame to avoid this).
+// ---------------------------------------------------------------------------
+
+fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
+    let h = vett(r0, v0);
+
+    let mut p = 0.0;
+    for i in 0..3 {
+        p += h[i] * h[i];
+    }
+    p /= mu;
+
+    let k = [0.0, 0.0, 1.0];
+    let mut n = vett(k, h);
+
+    let mut temp = 0.0;
+    for i in 0..3 {
+        temp += n[i] * n[i];
+    }
+    temp = temp.sqrt();
+    for i in 0..3 {
+        n[i] /= temp;
+    }
+
+    let r0_mag = norm2(r0);
+
+    let dum_vec = vett(v0, h);
+    let mut evett = [0.0; 3];
+    for i in 0..3 {
+        evett[i] = dum_vec[i] / mu - r0[i] / r0_mag;
+    }
+
+    let mut e_sq = 0.0;
+    for i in 0..3 {
+        e_sq += evett[i] * evett[i];
+    }
+
+    let a = p / (1.0 - e_sq);
+    let e = e_sq.sqrt();
+
+    let incl = (h[2] / norm2(h)).acos();
+
+    temp = 0.0;
+    for i in 0..3 {
+        temp += n[i] * evett[i];
+    }
+    let mut omp = (temp / e).acos();
+    if evett[2] < 0.0 {
+        omp = 2.0 * PI - omp;
+    }
+
+    let mut omg = n[0].acos();
+    if n[1] < 0.0 {
+        omg = 2.0 * PI - omg;
+    }
+
+    temp = 0.0;
+    for i in 0..3 {
+        temp += evett[i] * r0[i];
+    }
+    let mut ni = (temp / e / r0_mag).acos();
+
+    temp = 0.0;
+    for i in 0..3 {
+        temp += r0[i] * v0[i];
+    }
+    if temp < 0.0 {
+        ni = 2.0 * PI - ni;
+    }
+
+    let ea = if e < 1.0 {
+        2.0 * (((1.0 - e) / (1.0 + e)).sqrt() * (ni / 2.0).tan()).atan()
+    } else {
+        2.0 * (((e - 1.0) / (e + 1.0)).sqrt() * (ni / 2.0).tan()).atan()
+    };
+
+    [a, e, incl, omg, omp, ea]
+}
+
+// ---------------------------------------------------------------------------
+// par2IC: Keplerian elements [a, e, i, OM, om, EA] → state vector.
+//
+// Works for both elliptic (e < 1) and hyperbolic (e >= 1) orbits.
+// For hyperbolas, a is negative and EA is the Gudermannian.
+// ---------------------------------------------------------------------------
+
+fn par2ic(e: [f64; 6], mu: f64) -> ([f64; 3], [f64; 3]) {
+    let a = e[0];
+    let ecc = e[1];
+    let i = e[2];
+    let omg = e[3];
+    let omp = e[4];
+    let ea = e[5];
+
+    let (xper, yper, xdotper, ydotper);
+
+    if ecc < 1.0 {
+        let b = a * (1.0 - ecc * ecc).sqrt();
+        let n = (mu / (a * a * a)).sqrt();
+        let cos_ea = ea.cos();
+        let sin_ea = ea.sin();
+
+        xper = a * (cos_ea - ecc);
+        yper = b * sin_ea;
+
+        xdotper = -(a * n * sin_ea) / (1.0 - ecc * cos_ea);
+        ydotper = (b * n * cos_ea) / (1.0 - ecc * cos_ea);
+    } else {
+        let b = -a * (ecc * ecc - 1.0).sqrt();
+        let n = (-mu / (a * a * a)).sqrt();
+
+        let tan_ea = ea.tan();
+        let cos_ea = ea.cos();
+        let half_shift = 0.5 * ea + FRAC_PI_4;
+        let tan_half = half_shift.tan();
+
+        let dn_dzeta =
+            ecc * (1.0 + tan_ea * tan_ea) - (0.5 + 0.5 * tan_half * tan_half) / tan_half;
+
+        xper = a / cos_ea - a * ecc;
+        yper = b * tan_ea;
+
+        xdotper = a * tan_ea / cos_ea * n / dn_dzeta;
+        ydotper = b / (cos_ea * cos_ea) * n / dn_dzeta;
+    }
+
+    let cosomg = omg.cos();
+    let cosomp = omp.cos();
+    let sinomg = omg.sin();
+    let sinomp = omp.sin();
+    let cosi = i.cos();
+    let sini = i.sin();
+
+    let r = [
+        [
+            cosomg * cosomp - sinomg * sinomp * cosi,
+            -cosomg * sinomp - sinomg * cosomp * cosi,
+            sinomg * sini,
+        ],
+        [
+            sinomg * cosomp + cosomg * sinomp * cosi,
+            -sinomg * sinomp + cosomg * cosomp * cosi,
+            -cosomg * sini,
+        ],
+        [sinomp * sini, cosomp * sini, cosi],
+    ];
+
+    let perifocal_r = [xper, yper, 0.0];
+    let perifocal_v = [xdotper, ydotper, 0.0];
+
+    let mut r0 = [0.0; 3];
+    let mut v0 = [0.0; 3];
+    for j in 0..3 {
+        for k in 0..3 {
+            r0[j] += r[j][k] * perifocal_r[k];
+            v0[j] += r[j][k] * perifocal_v[k];
+        }
+    }
+
+    (r0, v0)
+}
+
+// ---------------------------------------------------------------------------
+// propagate_kep: analytical Keplerian propagation.
+//
+// Inputs:
+//   r0_in: position vector
+//   v0_in: velocity vector
+//   t:     propagation time
+//   mu:    gravitational parameter
+//
+// Units must be consistent (e.g. km, km/s, km³/s², seconds).
+// ---------------------------------------------------------------------------
+
+pub fn propagate_kep(
+    r0_in: [f64; 3],
+    v0_in: [f64; 3],
+    t: f64,
+    mu: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let mut dd = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+    let mut r0 = r0_in;
+    let mut v0 = v0_in;
+
+    let h = vett(r0, v0);
+    let normh = norm2(h);
+    let ih = [h[0] / normh, h[1] / normh, h[2] / normh];
+
+    if (ih[2].abs() - 1.0).abs() < 1e-3 {
+        dd = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0];
+
+        let mut temp1 = [0.0; 3];
+        let mut temp2 = [0.0; 3];
+        for i in 0..3 {
+            temp1[0] += dd[i] * r0[i];
+            temp1[1] += dd[i + 3] * r0[i];
+            temp1[2] += dd[i + 6] * r0[i];
+            temp2[0] += dd[i] * v0[i];
+            temp2[1] += dd[i + 3] * v0[i];
+            temp2[2] += dd[i + 6] * v0[i];
+        }
+        for i in 0..3 {
+            r0[i] = temp1[i];
+            v0[i] = temp2[i];
+        }
+
+        // Transpose for the inverse rotation at the end.
+        dd = [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0];
+    }
+
+    let mut e = ic2par(r0, v0, mu);
+
+    let m = if e[1] < 1.0 {
+        let m0 = e[5] - e[1] * e[5].sin();
+        m0 + (mu / e[0].powi(3)).sqrt() * t
+    } else {
+        let m0 = e[1] * e[5].tan() - (0.5 * e[5] + FRAC_PI_4).tan().ln();
+        m0 + (mu / (-e[0]).powi(3)).sqrt() * t
+    };
+
+    e[5] = mean_to_eccentric(m, e[1]);
+    let (r_prop, v_prop) = par2ic(e, mu);
+
+    let mut temp1 = [0.0; 3];
+    let mut temp2 = [0.0; 3];
+    for j in 0..3 {
+        temp1[0] += dd[j] * r_prop[j];
+        temp1[1] += dd[j + 3] * r_prop[j];
+        temp1[2] += dd[j + 6] * r_prop[j];
+        temp2[0] += dd[j] * v_prop[j];
+        temp2[1] += dd[j + 3] * v_prop[j];
+        temp2[2] += dd[j + 6] * v_prop[j];
+    }
+
+    (temp1, temp2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MU_SUN: f64 = 132_712_440_041.94;
+
+    #[test]
+    fn eccentric_orbit_round_trip() {
+        let a = 200_000_000.0_f64;
+        let ecc = 0.3;
+        let r_peri = a * (1.0 - ecc);
+        let v_peri = (MU_SUN * (1.0 + ecc) / (a * (1.0 - ecc))).sqrt();
+        let r0 = [r_peri, 0.0, 0.0];
+        let v0 = [0.0, v_peri, 0.0];
+        let period = 2.0 * PI * (a.powi(3) / MU_SUN).sqrt();
+
+        let (r, v) = propagate_kep(r0, v0, period, MU_SUN);
+        for i in 0..3 {
+            assert!(
+                (r[i] - r0[i]).abs() < 10.0,
+                "position[{i}] mismatch after full period",
+            );
+            assert!(
+                (v[i] - v0[i]).abs() < 1e-5,
+                "velocity[{i}] mismatch after full period",
+            );
+        }
+    }
+
+    #[test]
+    fn eccentric_orbit_half_period() {
+        let a = 200_000_000.0_f64;
+        let ecc = 0.3;
+        let r_peri = a * (1.0 - ecc);
+        let v_peri = (MU_SUN * (1.0 + ecc) / (a * (1.0 - ecc))).sqrt();
+        let r0 = [r_peri, 0.0, 0.0];
+        let v0 = [0.0, v_peri, 0.0];
+        let half_period = PI * (a.powi(3) / MU_SUN).sqrt();
+
+        let (r, _v) = propagate_kep(r0, v0, half_period, MU_SUN);
+        let r_apo = a * (1.0 + ecc);
+        assert!(
+            (r[0] + r_apo).abs() < 100.0,
+            "expected x ≈ -r_apo, got {}",
+            r[0],
+        );
+        assert!(r[1].abs() < 100.0, "expected y ≈ 0, got {}", r[1]);
+    }
+
+    #[test]
+    fn inclined_eccentric_orbit_preserves_energy() {
+        let a = 180_000_000.0_f64;
+        let ecc = 0.2;
+        let r_peri = a * (1.0 - ecc);
+        let v_peri = (MU_SUN * (1.0 + ecc) / (a * (1.0 - ecc))).sqrt();
+        let incl = 30.0_f64.to_radians();
+        let r0 = [r_peri, 0.0, 0.0];
+        let v0 = [0.0, v_peri * incl.cos(), v_peri * incl.sin()];
+
+        let energy_0 = 0.5 * (v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2])
+            - MU_SUN / norm2(r0);
+
+        let dt = 120.0 * 86400.0;
+        let (r, v) = propagate_kep(r0, v0, dt, MU_SUN);
+        let energy_f =
+            0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) - MU_SUN / norm2(r);
+
+        assert!(
+            (energy_f - energy_0).abs() / energy_0.abs() < 1e-10,
+            "energy not conserved: {energy_0} vs {energy_f}",
+        );
+    }
+
+    #[test]
+    fn near_equatorial_eccentric_orbit_uses_rotation() {
+        let a = 200_000_000.0_f64;
+        let ecc = 0.25;
+        let r_peri = a * (1.0 - ecc);
+        let v_peri = (MU_SUN * (1.0 + ecc) / (a * (1.0 - ecc))).sqrt();
+        let r0 = [r_peri, 0.0, 0.0];
+        let v0 = [0.0, v_peri, 0.0]; // equatorial → triggers frame rotation
+
+        let dt = 100.0 * 86400.0;
+        let (r, v) = propagate_kep(r0, v0, dt, MU_SUN);
+        let energy_0 = 0.5 * (v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2])
+            - MU_SUN / norm2(r0);
+        let energy_f =
+            0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) - MU_SUN / norm2(r);
+
+        assert!(
+            (energy_f - energy_0).abs() / energy_0.abs() < 1e-10,
+            "energy not conserved: {energy_0} vs {energy_f}",
+        );
+        assert!(
+            r[2].abs() < 1.0,
+            "equatorial orbit should stay in-plane, z = {}",
+            r[2],
+        );
+    }
+
+    #[test]
+    fn zero_dt_returns_initial_state() {
+        let a = 200_000_000.0_f64;
+        let ecc = 0.3;
+        let r_peri = a * (1.0 - ecc);
+        let v_peri = (MU_SUN * (1.0 + ecc) / (a * (1.0 - ecc))).sqrt();
+        let r0 = [r_peri, 0.0, 0.0];
+        let v0 = [0.0, v_peri, 0.0];
+
+        let (r, v) = propagate_kep(r0, v0, 0.0, MU_SUN);
+        for i in 0..3 {
+            assert!(
+                (r[i] - r0[i]).abs() < 1e-6,
+                "position[{i}] should be unchanged for dt=0",
+            );
+            assert!(
+                (v[i] - v0[i]).abs() < 1e-10,
+                "velocity[{i}] should be unchanged for dt=0",
+            );
+        }
+    }
+
+    #[test]
+    fn mga_like_transfer_leg() {
+        let r0 = [149_597_870.7, 0.0, 0.0];
+        let v0 = [2.5, 31.1, 0.1];
+        let dt = 120.0 * 86400.0;
+
+        let (r, v) = propagate_kep(r0, v0, dt, MU_SUN);
+        let energy_0 = 0.5 * (v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2])
+            - MU_SUN / norm2(r0);
+        let energy_f =
+            0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) - MU_SUN / norm2(r);
+
+        assert!(
+            (energy_f - energy_0).abs() / energy_0.abs() < 1e-10,
+            "energy not conserved: {energy_0} vs {energy_f}",
+        );
+
+        let h0 = vett(r0, v0);
+        let hf = vett(r, v);
+        for i in 0..3 {
+            assert!(
+                (hf[i] - h0[i]).abs() / norm2(h0) < 1e-10,
+                "angular momentum[{i}] not conserved",
+            );
+        }
+    }
+}

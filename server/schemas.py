@@ -362,6 +362,7 @@ class MGAAlgorithmRequest(BaseModel):
     name: Literal["jde_sqp", "mbh_sqp", "sqp"] = "jde_sqp"
     population_size: int = 0
     generations: int = 500
+    enable_sqp_refinement: bool = False
     sqp_refinement_count: int = 5
     sqp_max_iterations: int = 150
     sqp_finite_diff_step: float = 1.0e-5

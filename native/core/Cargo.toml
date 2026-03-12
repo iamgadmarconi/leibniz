@@ -19,4 +19,9 @@ criterion = "0.8.2"
 
 [[bench]]
 name = "rk_integrators"
+path = "../../_debug/benches/rk_integrators.rs"
 harness = false
+
+[[example]]
+name = "profile_mga"
+path = "../../_debug/mga/profile_mga.rs"

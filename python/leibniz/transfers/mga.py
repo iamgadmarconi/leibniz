@@ -93,23 +93,48 @@ def _validate_sequence(sequence: list[str], custom_target: Any = None) -> list[s
     return normalized
 
 
+def _ephemeris_sample_count(start_et: float, end_et: float) -> int:
+    duration_s = max(float(end_et) - float(start_et), 0.0)
+    samples_per_day = 1.0
+    n_samples = int(np.ceil(duration_s / 86400.0 * samples_per_day)) + 1
+    return max(256, min(n_samples, 8192))
+
+
 def _build_ephemeris_tables(
     sequence: list[str],
     t0_lo: float,
     t0_hi: float,
     mission_horizon_s: float,
 ) -> list[dict[str, Any]]:
-    _ = (t0_lo, t0_hi, mission_horizon_s)  # retained for signature compatibility
     unique_bodies = list(dict.fromkeys(sequence))
+    start_et = float(t0_lo)
+    end_et = max(float(t0_hi), start_et) + max(float(mission_horizon_s), 0.0)
+    sample_times = np.linspace(
+        start_et,
+        end_et,
+        num=_ephemeris_sample_count(start_et, end_et),
+        dtype=np.float64,
+    ).tolist()
     tables: list[dict[str, Any]] = []
     for body_id in unique_bodies:
         body = _body_entry(body_id)
-        tables.append({
+        table = {
             "body_id": body_id,
             "mu": body.mu,
             "radius_km": body.radius_km,
             "min_flyby_altitude_km": getattr(body, "min_flyby_altitude_km", 200.0),
-        })
+        }
+        if body_id != "custom_target":
+            positions: list[float] = []
+            velocities: list[float] = []
+            for epoch_et in sample_times:
+                state = get_body_state(body_id, float(epoch_et))
+                positions.extend(float(value) for value in state[:3])
+                velocities.extend(float(value) for value in state[3:])
+            table["times_et"] = sample_times
+            table["positions"] = positions
+            table["velocities"] = velocities
+        tables.append(table)
     return tables
 
 
@@ -239,6 +264,7 @@ def optimize_mga_sequence(req: Any) -> dict[str, Any]:
     algorithm_name = str(_field(algorithm, "name", "jde_sqp")).strip()
     population_size = int(_field(algorithm, "population_size", _field(req, "population_size", 0)))
     generations = int(_field(algorithm, "generations", _field(req, "generations", 500)))
+    enable_sqp_refinement = bool(_field(algorithm, "enable_sqp_refinement", False))
     sqp_refinement_count = int(_field(algorithm, "sqp_refinement_count", 5))
     sqp_max_iterations = int(_field(algorithm, "sqp_max_iterations", 150))
     sqp_finite_diff_step = float(_field(algorithm, "sqp_finite_diff_step", 1.0e-5))
@@ -282,6 +308,7 @@ def optimize_mga_sequence(req: Any) -> dict[str, Any]:
         mu_central=MU_SUN,
         population_size=population_size,
         generations=generations,
+        enable_sqp_refinement=enable_sqp_refinement,
         sqp_refinement_count=sqp_refinement_count,
         sqp_max_iterations=sqp_max_iterations,
         sqp_finite_diff_step=sqp_finite_diff_step,
