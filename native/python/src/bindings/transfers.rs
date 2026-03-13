@@ -87,6 +87,7 @@ fn normalize_body_id(value: &str) -> String {
 
 fn extract_optional_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<f64>> {
     match dict.get_item(key)? {
+        Some(value) if value.is_none() => Ok(None),
         Some(value) => Ok(Some(value.extract()?)),
         None => Ok(None),
     }
@@ -94,6 +95,7 @@ fn extract_optional_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<
 
 fn extract_optional_vec_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<Vec<f64>>> {
     match dict.get_item(key)? {
+        Some(value) if value.is_none() => Ok(None),
         Some(value) => Ok(Some(value.extract()?)),
         None => Ok(None),
     }
