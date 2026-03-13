@@ -1,11 +1,11 @@
-use crate::transfers::LambertService;
 use crate::transfers::lambert::request::LambertRequest;
 use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
+use crate::transfers::LambertService;
 
 use super::propagation::{
     cross3, norm3, position_of, propagate_two_body_state, state_from_parts, sub3, velocity_of,
 };
-use super::types::{LambertFamily, MgadsmLegResult};
+use super::types::{LambertFamily, MgaLegResult};
 
 /// Evaluate a GTOP-style leg:
 /// 1. Propagate from the encounter patch point to the DSM point.
@@ -20,10 +20,10 @@ pub fn evaluate_leg(
     alpha: f64,
     family: Option<LambertFamily>,
     mu: f64,
-) -> MgadsmLegResult {
+) -> MgaLegResult {
     let tof_seconds = arrival_epoch - departure_epoch;
     if tof_seconds <= 0.0 || !tof_seconds.is_finite() {
-        return infeasible_leg_mgadsm(
+        return infeasible_leg_result(
             departure_epoch,
             arrival_epoch,
             family.unwrap_or(default_reference_family()),
@@ -33,7 +33,7 @@ pub fn evaluate_leg(
     let tof1 = alpha * tof_seconds;
     let tof2 = (1.0 - alpha) * tof_seconds;
     if tof1 <= 1.0 || tof2 <= 1.0 || !alpha.is_finite() {
-        return infeasible_leg_mgadsm(
+        return infeasible_leg_result(
             departure_epoch,
             arrival_epoch,
             family.unwrap_or(default_reference_family()),
@@ -43,7 +43,7 @@ pub fn evaluate_leg(
     let dsm_state_pre = match propagate_two_body_state(departure_state, tof1, mu) {
         Ok(state) => state,
         Err(_) => {
-            return infeasible_leg_mgadsm(
+            return infeasible_leg_result(
                 departure_epoch,
                 arrival_epoch,
                 family.unwrap_or(default_reference_family()),
@@ -72,7 +72,7 @@ pub fn evaluate_leg(
     };
     let solution = match LambertService::solve(request) {
         Ok(solution) => solution,
-        Err(_) => return infeasible_leg_mgadsm(departure_epoch, arrival_epoch, family),
+        Err(_) => return infeasible_leg_result(departure_epoch, arrival_epoch, family),
     };
 
     let dsm_state_post = state_from_parts(dsm_position, solution.v1);
@@ -89,7 +89,7 @@ pub fn evaluate_leg(
     ];
     let dsm_delta_v = sub3(solution.v1, dsm_velocity_pre);
 
-    MgadsmLegResult {
+    MgaLegResult {
         departure_epoch,
         arrival_epoch,
         dsm_epoch: departure_epoch + tof1,
@@ -116,10 +116,10 @@ pub fn evaluate_plain_leg(
     arrival_epoch: f64,
     family: Option<LambertFamily>,
     mu: f64,
-) -> MgadsmLegResult {
+) -> MgaLegResult {
     let tof_seconds = arrival_epoch - departure_epoch;
     if tof_seconds <= 0.0 || !tof_seconds.is_finite() {
-        return infeasible_leg_mgadsm(
+        return infeasible_leg_result(
             departure_epoch,
             arrival_epoch,
             family.unwrap_or(default_reference_family()),
@@ -131,7 +131,11 @@ pub fn evaluate_plain_leg(
         departure_body_state[1],
         departure_body_state[2],
     ];
-    let arrival_position = [arrival_body_state[0], arrival_body_state[1], arrival_body_state[2]];
+    let arrival_position = [
+        arrival_body_state[0],
+        arrival_body_state[1],
+        arrival_body_state[2],
+    ];
     let family = family
         .unwrap_or_else(|| reference_family_from_geometry(departure_position, arrival_position));
     let request = LambertRequest {
@@ -146,7 +150,7 @@ pub fn evaluate_plain_leg(
     };
     let solution = match LambertService::solve(request) {
         Ok(solution) => solution,
-        Err(_) => return infeasible_leg_mgadsm(departure_epoch, arrival_epoch, family),
+        Err(_) => return infeasible_leg_result(departure_epoch, arrival_epoch, family),
     };
 
     let departure_state = state_from_parts(departure_position, solution.v1);
@@ -162,7 +166,7 @@ pub fn evaluate_plain_leg(
         arrival_body_state[5],
     ];
 
-    MgadsmLegResult {
+    MgaLegResult {
         departure_epoch,
         arrival_epoch,
         dsm_epoch: departure_epoch,
@@ -211,8 +215,12 @@ pub fn reference_family_from_geometry(r1: [f64; 3], r2: [f64; 3]) -> LambertFami
     }
 }
 
-fn infeasible_leg_mgadsm(departure_epoch: f64, arrival_epoch: f64, family: LambertFamily) -> MgadsmLegResult {
-    MgadsmLegResult {
+fn infeasible_leg_result(
+    departure_epoch: f64,
+    arrival_epoch: f64,
+    family: LambertFamily,
+) -> MgaLegResult {
+    MgaLegResult {
         departure_epoch,
         arrival_epoch,
         dsm_epoch: departure_epoch,
