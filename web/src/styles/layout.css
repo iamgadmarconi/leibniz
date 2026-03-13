@@ -626,6 +626,14 @@ header span {
 
 .workflow-chain-step--fixed {
   background: rgb(108 140 255 / 6%);
+  align-self: center;
+  padding: 6px 8px;
+  width: max-content;
+  min-width: 0;
+}
+
+.workflow-chain-step--fixed .workflow-chain-step-header {
+  margin-bottom: 4px;
 }
 
 .workflow-chain-step-header {
@@ -707,13 +715,17 @@ header span {
 }
 
 .workflow-chain-resolution {
-  padding: 8px 10px;
+  align-self: center;
+  padding: 6px 10px;
   border: 1px solid var(--accent);
   border-radius: 8px;
   background: rgb(108 140 255 / 10%);
   color: var(--text);
   font-size: 11px;
   font-family: var(--mono);
+  width: max-content;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .workflow-submenu-panel {

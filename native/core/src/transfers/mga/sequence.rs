@@ -1,5 +1,34 @@
 /// Automatic flyby sequence enumeration and pruning.
-use super::types::SequenceSpec;
+
+/// Specification of a flyby sequence.
+///
+/// `body_indices` maps into the ephemeris table array: index 0 is the
+/// departure body, index N+1 is the arrival body, and indices 1..N are
+/// the flyby bodies.
+#[derive(Debug, Clone)]
+pub struct SequenceSpec {
+    /// Indices into the ephemeris table array for each body in the sequence.
+    /// Length = N_flybys + 2 (departure, flyby_1, ..., flyby_N, arrival).
+    pub body_indices: Vec<usize>,
+}
+
+impl SequenceSpec {
+    pub fn n_flybys(&self) -> usize {
+        if self.body_indices.len() < 2 {
+            0
+        } else {
+            self.body_indices.len() - 2
+        }
+    }
+
+    pub fn n_legs(&self) -> usize {
+        if self.body_indices.len() < 2 {
+            0
+        } else {
+            self.body_indices.len() - 1
+        }
+    }
+}
 
 /// Configuration for sequence enumeration.
 #[derive(Debug, Clone)]
