@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
 use super::types::{LambertSolveError, MultiRevBranch, TransferPath};
-
+use crate::math::{cross3, dot3, norm3, scale3, sub3};
 #[derive(Debug, Clone)]
 pub(crate) struct LambertGeometry {
     pub r1_vec: [f64; 3],
@@ -21,34 +21,6 @@ pub(crate) struct LambertGeometry {
 
 pub(crate) fn clamp_unit(value: f64) -> f64 {
     value.clamp(-1.0, 1.0)
-}
-
-pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-pub(crate) fn norm3(value: [f64; 3]) -> f64 {
-    dot3(value, value).sqrt()
-}
-
-pub(crate) fn scale3(value: [f64; 3], scale: f64) -> [f64; 3] {
-    [value[0] * scale, value[1] * scale, value[2] * scale]
-}
-
-pub(crate) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-pub(crate) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 pub(crate) fn path_sign(path: TransferPath) -> f64 {

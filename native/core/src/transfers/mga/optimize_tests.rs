@@ -5,7 +5,7 @@ use crate::transfers::mga::{MgaConstraintDefinition, MgaProblemDefinition, MgaTr
 use super::super::bounds::MgaVariableBounds;
 use super::super::domain::MgaOptimizeOptions;
 use super::super::ephemeris::BodyEphemerisTable;
-use super::super::family::{enumerate_family_assignments, enumerate_leg_families, LambertFamily};
+use super::super::family::{LambertFamily, enumerate_family_assignments, enumerate_leg_families};
 use super::super::provider::{SharedStateProvider, TableStateProvider};
 use super::super::sequence::SequenceSpec;
 

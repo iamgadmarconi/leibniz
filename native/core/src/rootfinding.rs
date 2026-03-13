@@ -132,8 +132,7 @@ pub fn amsterdam_try<E>(
                 if denom != 0.0 {
                     let dab = a - b;
                     let dcb = c - b;
-                    let delta =
-                        fb * (dab * fc * (fc - fb) - fa * dcb * (fa - fb)) / denom;
+                    let delta = fb * (dab * fc * (fc - fb) - fa * dcb * (fa - fb)) / denom;
                     if delta > dab && delta < dcb {
                         if fb > 0.0 {
                             a = b;
@@ -189,8 +188,7 @@ pub fn amsterdam_try<E>(
                 if denom != 0.0 {
                     let dab = a - b;
                     let dcb = c - b;
-                    let delta =
-                        fb * (dab * fc * (fc - fb) - fa * dcb * (fa - fb)) / denom;
+                    let delta = fb * (dab * fc * (fc - fb) - fa * dcb * (fa - fb)) / denom;
                     if delta > dab && delta < dcb {
                         if fb < 0.0 {
                             a = b;

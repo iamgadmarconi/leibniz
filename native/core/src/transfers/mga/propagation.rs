@@ -1,49 +1,6 @@
 use crate::errors::LeibnizResult;
+use crate::math::{add3, cross3, norm3, normalize3, scale3};
 use crate::transfers::kepler::propagate_kep;
-
-#[inline]
-pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-pub fn norm3(v: [f64; 3]) -> f64 {
-    dot3(v, v).sqrt()
-}
-
-#[inline]
-pub fn scale3(v: [f64; 3], scale: f64) -> [f64; 3] {
-    [v[0] * scale, v[1] * scale, v[2] * scale]
-}
-
-#[inline]
-pub fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-pub fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-pub fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
-    let mag = norm3(v);
-    if mag <= 1.0e-15 || !mag.is_finite() {
-        None
-    } else {
-        Some(scale3(v, 1.0 / mag))
-    }
-}
 
 #[inline]
 pub fn position_of(state: [f64; 6]) -> [f64; 3] {

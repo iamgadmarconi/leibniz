@@ -1,10 +1,9 @@
 use std::f64::consts::PI;
 
-use super::helpers::{
-    add3, cross3, lambert_geometry, lancaster_transfer_angle, minmax_distances, scale3,
-};
+use super::helpers::{lambert_geometry, lancaster_transfer_angle, minmax_distances};
 use super::request::LambertRequest;
 use super::types::{LambertSolution, LambertSolveError, LambertSolverKind, MultiRevBranch};
+use crate::math::{add3, cross3, scale3};
 
 const SIGMA_FACTORS: [f64; 25] = [
     4.000000000000000e-001,
@@ -240,7 +239,7 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
 #[cfg(test)]
 mod tests {
     use super::solve;
-    use crate::transfers::lambert::helpers::{cross3, dot3};
+    use crate::math::{cross3, dot3};
     use crate::transfers::lambert::request::LambertRequest;
     use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 

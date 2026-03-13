@@ -4,6 +4,9 @@ from typing import Any, Mapping
 
 from .common import _field
 
+# Must match native/core propagation::diagnostics::MAX_DIAGNOSTIC_STATE_VALUES
+MAX_DIAGNOSTIC_STATE_VALUES = 12_000_000
+
 
 def acceleration_diagnostics_request(req: Any) -> tuple[bool, int]:
     cfg = _field(req, "acceleration_diagnostics", None)
@@ -15,6 +18,16 @@ def acceleration_diagnostics_request(req: Any) -> tuple[bool, int]:
     except Exception:
         max_points = 4000
     return enabled, max(1, max_points)
+
+
+def cap_max_steps_for_diagnostics(max_steps: int, model_dim: int) -> int:
+    """When acceleration diagnostics are enabled, max_steps * model_dim must not exceed
+    MAX_DIAGNOSTIC_STATE_VALUES. Returns min(max_steps, allowed_max).
+    """
+    if model_dim <= 0:
+        return max_steps
+    allowed = MAX_DIAGNOSTIC_STATE_VALUES // model_dim
+    return min(max_steps, allowed) if allowed > 0 else max_steps
 
 
 def normalize_acceleration_diagnostics(raw: Any) -> dict[str, Any] | None:

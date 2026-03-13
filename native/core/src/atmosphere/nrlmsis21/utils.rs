@@ -22,10 +22,6 @@ pub fn s_set(s: &mut SplineTable, l: isize, k: usize, v: f64) {
     s[s_index_l(l)][s_index_k(k)] = v;
 }
 
-pub fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-}
-
 pub fn alt2gph(lat_deg: f64, alt_km: f64) -> f64 {
     let a: f64 = 6378.1370 * 1.0e3;
     let finv: f64 = 298.257223563;

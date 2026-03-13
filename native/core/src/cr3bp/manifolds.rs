@@ -6,6 +6,7 @@ use crate::dynamics::{
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{IntegratorConfig, IntegratorMethod};
+use crate::math::{add_scaled6, mul_mat6_vec6, normalize6};
 use crate::propagation::events::EventOptions;
 use crate::propagation::request::{NativeEventConfig, PropagationRequest};
 use crate::propagation::service::PropagationService;
@@ -108,8 +109,8 @@ pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpMa
     for (index, sample) in variational_samples.iter().enumerate() {
         let state = physical_state(sample)?;
         let stm = sample_stm(sample)?;
-        let transported = normalize(mat_vec_mul(&stm, &eigenvector));
-        let perturbed = add_scaled(
+        let transported = normalize6(mul_mat6_vec6(&stm, &eigenvector));
+        let perturbed = add_scaled6(
             state,
             &transported,
             request.direction.sign() * request.displacement,
@@ -305,35 +306,7 @@ fn select_manifold_eigenvector(
     {
         out[row] = value.re;
     }
-    Ok(normalize(out))
-}
-
-fn mat_vec_mul(matrix: &[f64; 36], vector: &[f64; 6]) -> [f64; 6] {
-    let mut out = [0.0; 6];
-    for row in 0..6 {
-        for col in 0..6 {
-            out[row] += matrix[row * 6 + col] * vector[col];
-        }
-    }
-    out
-}
-
-fn normalize(mut vector: [f64; 6]) -> [f64; 6] {
-    let norm = vector.iter().map(|value| value * value).sum::<f64>().sqrt();
-    if norm > 0.0 {
-        for value in &mut vector {
-            *value /= norm;
-        }
-    }
-    vector
-}
-
-fn add_scaled(state: [f64; 6], direction: &[f64; 6], scale: f64) -> [f64; 6] {
-    let mut out = state;
-    for i in 0..6 {
-        out[i] += scale * direction[i];
-    }
-    out
+    Ok(normalize6(out))
 }
 
 fn unpack_states<const N: usize>(flat: &[f64]) -> LeibnizResult<Vec<[f64; N]>> {

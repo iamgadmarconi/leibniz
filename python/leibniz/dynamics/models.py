@@ -10,6 +10,7 @@ from leibniz.astro.asteroids import ASTEROID_BODY_CATALOG, ASTEROID_PHYSICS_BODI
 
 from .common import _field
 from .cr3bp import _cr3bp_mu_for_system
+from .diagnostics import cap_max_steps_for_diagnostics
 from .native_gateway import integrate_jit, integrate_native, integrate_nbody
 
 # Must match native/core MAX_NBODY_POSITION_SCALARS (body_positions_flat length limit)
@@ -78,6 +79,9 @@ def _simulate_builtin(
     params = dict(_field(dynamics, "params"))
     if is_cr3bp:
         params["mu"] = _cr3bp_mu_for_system(str(cr3bp_system_id))
+    max_steps = int(_field(cfg, "max_steps"))
+    if accel_diag_enabled:
+        max_steps = cap_max_steps_for_diagnostics(max_steps, len(y0))
     raw_result = integrate_native(
         str(_field(dynamics, "model_id")),
         params,
@@ -88,7 +92,7 @@ def _simulate_builtin(
         atol=_field(cfg, "atol"),
         max_step=_field(cfg, "max_step"),
         min_step=_field(cfg, "min_step"),
-        max_steps=_field(cfg, "max_steps"),
+        max_steps=max_steps,
         order=_field(cfg, "order"),
         return_accel_diagnostics=accel_diag_enabled,
         diag_max_points=accel_diag_max_points,
@@ -206,6 +210,10 @@ def _simulate_nbody(
     sun_index = body_names.index("sun") if "sun" in body_names else None
     cb_index = body_names.index(cb) if cb in body_names else None
 
+    max_steps = int(_field(cfg, "max_steps"))
+    if accel_diag_enabled:
+        max_steps = cap_max_steps_for_diagnostics(max_steps, len(y0))
+
     raw_result = integrate_nbody(
         body_mus,
         body_positions_flat,
@@ -218,7 +226,7 @@ def _simulate_nbody(
         atol=_field(cfg, "atol"),
         max_step=_field(cfg, "max_step"),
         min_step=_field(cfg, "min_step"),
-        max_steps=_field(cfg, "max_steps"),
+        max_steps=max_steps,
         perturbations=nbody_pert_list,
         sun_body_index=sun_index,
         central_body_index=cb_index,

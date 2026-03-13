@@ -5,6 +5,7 @@ use crate::frames::{
     FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_velocity,
     interp_vector_at, mul_mat3_vec3, mul_mat6_vec6, resolve_trajectory_times_et,
 };
+use crate::math::sub3;
 use crate::spice::SpiceBackend;
 
 use super::super::spec::{
@@ -78,11 +79,7 @@ pub(crate) fn transform(
 
         let mut out = vec![[0.0, 0.0, 0.0]; n_points];
         for i in 0..n_points {
-            let rel = [
-                positions[i][0] - ref_positions[i][0],
-                positions[i][1] - ref_positions[i][1],
-                positions[i][2] - ref_positions[i][2],
-            ];
+            let rel = sub3(positions[i], ref_positions[i]);
             out[i] = mul_mat3_vec3(sample_rotations[i], rel);
         }
         transformed_ephem.push(frame_body(&body.name, out));
@@ -107,18 +104,10 @@ pub(crate) fn transform(
 
             let et = traj_times[i];
             let ref_pos = interp_vector_at(ref_positions, sample_times, et);
-            let rel_pos = [
-                new_state[0] - ref_pos[0],
-                new_state[1] - ref_pos[1],
-                new_state[2] - ref_pos[2],
-            ];
+            let rel_pos = sub3([new_state[0], new_state[1], new_state[2]], ref_pos);
             if new_state.len() >= 6 {
                 let ref_vel_i = interp_vector_at(&ref_vel, sample_times, et);
-                let rel_vel = [
-                    new_state[3] - ref_vel_i[0],
-                    new_state[4] - ref_vel_i[1],
-                    new_state[5] - ref_vel_i[2],
-                ];
+                let rel_vel = sub3([new_state[3], new_state[4], new_state[5]], ref_vel_i);
                 let rel_state = [
                     rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
                 ];

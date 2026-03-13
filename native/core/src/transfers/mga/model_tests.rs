@@ -1,6 +1,6 @@
 use super::*;
+use crate::math::norm3;
 use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
-use crate::transfers::mga::propagation::norm3;
 use crate::transfers::mga::{
     LambertFamily, MgaOptimizeOptions, MgaTrajectoryModel, SequenceSpec, TableStateProvider,
 };

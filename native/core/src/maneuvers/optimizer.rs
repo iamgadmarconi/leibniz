@@ -7,6 +7,7 @@
 use crate::dynamics::DynamicsModel;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::IntegratorConfig;
+use crate::math::norm3;
 use crate::optimization::{self, Bounds, NlpProblem, SqpOptions};
 use crate::propagation::EventOptions;
 
@@ -98,12 +99,7 @@ pub fn optimize_maneuvers(
     // Objective: total delta-V (sum of magnitudes)
     let objective = move |x: &[f64]| -> f64 {
         (0..n_burns)
-            .map(|i| {
-                let dvx = x[4 * i + 1];
-                let dvy = x[4 * i + 2];
-                let dvz = x[4 * i + 3];
-                (dvx * dvx + dvy * dvy + dvz * dvz).sqrt()
-            })
+            .map(|i| norm3([x[4 * i + 1], x[4 * i + 2], x[4 * i + 3]]))
             .sum()
     };
 

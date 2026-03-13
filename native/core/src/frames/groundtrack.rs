@@ -1,3 +1,5 @@
+use crate::math::{cross3, norm3, normalize3, sub3};
+
 #[derive(Clone, Debug)]
 pub struct GroundTrackTerminator {
     pub lon: Vec<Vec<f64>>,
@@ -8,26 +10,6 @@ pub struct GroundTrackTerminator {
 
 fn clamp_lon_deg(angle: f64) -> f64 {
     ((angle + 180.0).rem_euclid(360.0)) - 180.0
-}
-
-fn norm3(v: [f64; 3]) -> f64 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
-    let n = norm3(v);
-    if n <= 0.0 || !n.is_finite() {
-        return None;
-    }
-    Some([v[0] / n, v[1] / n, v[2] / n])
 }
 
 pub fn resample_positions(positions: &[[f64; 3]], out_len: usize) -> Vec<[f64; 3]> {
@@ -78,13 +60,13 @@ fn build_terminator_curve_from_sun_vector(
     } else {
         [0.0, 0.0, 1.0]
     };
-    let mut e1 = cross(n, ref_axis);
+    let mut e1 = cross3(n, ref_axis);
     let e1_norm = norm3(e1);
     if e1_norm <= 0.0 || !e1_norm.is_finite() {
         return (Vec::new(), Vec::new());
     }
     e1 = [e1[0] / e1_norm, e1[1] / e1_norm, e1[2] / e1_norm];
-    let e2 = cross(n, e1);
+    let e2 = cross3(n, e1);
 
     let mut lon = Vec::with_capacity(n_curve_points);
     let mut lat = Vec::with_capacity(n_curve_points);
@@ -99,7 +81,7 @@ fn build_terminator_curve_from_sun_vector(
             c * e1[2] + s * e2[2],
         ];
         lon.push(clamp_lon_deg(p[1].atan2(p[0]).to_degrees()));
-        lat.push(p[2].atan2((p[0] * p[0] + p[1] * p[1]).sqrt()).to_degrees());
+        lat.push(p[2].atan2(norm3([p[0], p[1], 0.0])).to_degrees());
     }
     (lon, lat)
 }
@@ -124,7 +106,7 @@ pub fn compute_ground_track_terminator(
         sun_arr
             .iter()
             .zip(ref_arr.iter())
-            .map(|(s, r)| [s[0] - r[0], s[1] - r[1], s[2] - r[2]])
+            .map(|(s, r)| sub3(*s, *r))
             .collect::<Vec<_>>()
     } else {
         sun_arr
@@ -142,7 +124,7 @@ pub fn compute_ground_track_terminator(
             let uy = vec[1] / v_norm;
             let uz = vec[2] / v_norm;
             subsolar_lon.push(clamp_lon_deg(uy.atan2(ux).to_degrees()));
-            subsolar_lat.push(uz.atan2((ux * ux + uy * uy).sqrt()).to_degrees());
+            subsolar_lat.push(uz.atan2(norm3([ux, uy, 0.0])).to_degrees());
         } else {
             subsolar_lon.push(0.0);
             subsolar_lat.push(0.0);

@@ -1,10 +1,10 @@
-use crate::transfers::lambert::request::LambertRequest;
 use crate::transfers::LambertService;
+use crate::transfers::lambert::request::LambertRequest;
 
-use super::family::{default_lambert_family, geometry_derived_family, LambertFamily};
-use super::propagation::{
-    norm3, position_of, propagate_two_body_state, state_from_parts, sub3, velocity_of,
-};
+use super::family::{LambertFamily, default_lambert_family, geometry_derived_family};
+use crate::math::{norm3, sub3};
+
+use super::propagation::{position_of, propagate_two_body_state, state_from_parts, velocity_of};
 use super::results::MgaLegResult;
 
 /// Evaluate a GTOP-style leg:

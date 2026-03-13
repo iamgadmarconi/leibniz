@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::math::{norm, norm3, normalize};
 
 #[derive(Debug, Clone)]
 pub(crate) struct StepProposal {
@@ -141,19 +142,7 @@ pub(crate) fn clamp_step(step: &[f64], step_min: f64, step_max: f64) -> Vec<f64>
 }
 
 fn secant_step_scalar(step: &[f64]) -> f64 {
-    if step.len() == 1 {
-        step[0]
-    } else {
-        step.iter().map(|value| value * value).sum::<f64>().sqrt()
-    }
-}
-
-fn normalize(values: &[f64]) -> Option<Vec<f64>> {
-    let norm = values.iter().map(|value| value * value).sum::<f64>().sqrt();
-    if norm == 0.0 || !norm.is_finite() {
-        return None;
-    }
-    Some(values.iter().map(|value| value / norm).collect())
+    if step.len() == 1 { step[0] } else { norm(step) }
 }
 
 #[cfg(test)]

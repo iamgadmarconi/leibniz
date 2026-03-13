@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::math::{dot3, norm3, scale3, sub3};
 
 use super::config::{PerturbationConfig, PerturbationKind};
 use super::ephemeris::EphemerisProvider;
@@ -127,16 +128,6 @@ impl SolarRadiationPressure {
         }
     }
 
-    #[inline]
-    fn vec_norm(v: &[f64; 3]) -> f64 {
-        (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-    }
-
-    #[inline]
-    fn vec_dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-    }
-
     /// Cylindrical shadow test.  Returns 1.0 (sunlit) or 0.0 (eclipsed).
     fn cylindrical_shadow_function(&self, sc: &[f64; 3], sun: &[f64; 3], body: &[f64; 3]) -> f64 {
         if self.occulting_body_radius_km <= 0.0 {
@@ -144,18 +135,18 @@ impl SolarRadiationPressure {
         }
 
         // Vector from body to Sun
-        let bs = [sun[0] - body[0], sun[1] - body[1], sun[2] - body[2]];
-        let bs_mag = Self::vec_norm(&bs);
+        let bs = sub3(*sun, *body);
+        let bs_mag = norm3(bs);
         if bs_mag < 1.0 {
             return 1.0;
         }
-        let bs_hat = [bs[0] / bs_mag, bs[1] / bs_mag, bs[2] / bs_mag];
+        let bs_hat = scale3(bs, 1.0 / bs_mag);
 
         // Vector from body to spacecraft
-        let bp = [sc[0] - body[0], sc[1] - body[1], sc[2] - body[2]];
+        let bp = sub3(*sc, *body);
 
         // Projection of bp onto the body->Sun direction
-        let proj = bp[0] * bs_hat[0] + bp[1] * bs_hat[1] + bp[2] * bs_hat[2];
+        let proj = dot3(bp, bs_hat);
 
         // Spacecraft is on the Sun side of the body -> lit
         if proj >= 0.0 {
@@ -163,10 +154,8 @@ impl SolarRadiationPressure {
         }
 
         // Perpendicular distance from the shadow axis
-        let perp_x = bp[0] - proj * bs_hat[0];
-        let perp_y = bp[1] - proj * bs_hat[1];
-        let perp_z = bp[2] - proj * bs_hat[2];
-        let perp_dist = (perp_x * perp_x + perp_y * perp_y + perp_z * perp_z).sqrt();
+        let perp = sub3(bp, scale3(bs_hat, proj));
+        let perp_dist = norm3(perp);
 
         if perp_dist < self.occulting_body_radius_km {
             0.0
@@ -211,10 +200,10 @@ impl SolarRadiationPressure {
             return 1.0;
         }
 
-        let to_sun = [sun[0] - sc[0], sun[1] - sc[1], sun[2] - sc[2]];
-        let to_body = [body[0] - sc[0], body[1] - sc[1], body[2] - sc[2]];
-        let d_sun = Self::vec_norm(&to_sun);
-        let d_body = Self::vec_norm(&to_body);
+        let to_sun = sub3(*sun, *sc);
+        let to_body = sub3(*body, *sc);
+        let d_sun = norm3(to_sun);
+        let d_body = norm3(to_body);
 
         if d_sun <= 1.0 {
             return 1.0;
@@ -232,7 +221,7 @@ impl SolarRadiationPressure {
             return 1.0;
         }
 
-        let cos_sep = (Self::vec_dot(&to_sun, &to_body) / (d_sun * d_body)).clamp(-1.0, 1.0);
+        let cos_sep = (dot3(to_sun, to_body) / (d_sun * d_body)).clamp(-1.0, 1.0);
         let sep = cos_sep.acos();
 
         // No apparent overlap.
@@ -277,11 +266,9 @@ impl Perturbation for SolarRadiationPressure {
     fn acceleration(&self, t: f64, r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
         let sun = self.sun_provider.position_at(t);
 
-        let dx = r[0] - sun[0];
-        let dy = r[1] - sun[1];
-        let dz = r[2] - sun[2];
-        let r_sun2 = dx * dx + dy * dy + dz * dz;
-        let r_sun = r_sun2.sqrt();
+        let to_sun = sub3(*r, sun);
+        let r_sun = norm3(to_sun);
+        let r_sun2 = r_sun * r_sun;
         if r_sun < 1.0 {
             return;
         }
@@ -301,9 +288,9 @@ impl Perturbation for SolarRadiationPressure {
         let au2_r2 = (self.au_km * self.au_km) / r_sun2;
         let factor = -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg * au2_r2 / r_sun;
 
-        a_out[0] += factor * dx;
-        a_out[1] += factor * dy;
-        a_out[2] += factor * dz;
+        a_out[0] += factor * to_sun[0];
+        a_out[1] += factor * to_sun[1];
+        a_out[2] += factor * to_sun[2];
     }
 
     fn acceleration_with_context(
@@ -316,11 +303,9 @@ impl Perturbation for SolarRadiationPressure {
     ) {
         let sun = self.sun_provider.position_at_in_step(t, step);
 
-        let dx = r[0] - sun[0];
-        let dy = r[1] - sun[1];
-        let dz = r[2] - sun[2];
-        let r_sun2 = dx * dx + dy * dy + dz * dz;
-        let r_sun = r_sun2.sqrt();
+        let to_sun = sub3(*r, sun);
+        let r_sun = norm3(to_sun);
+        let r_sun2 = r_sun * r_sun;
         if r_sun < 1.0 {
             return;
         }
@@ -338,8 +323,8 @@ impl Perturbation for SolarRadiationPressure {
         let au2_r2 = (self.au_km * self.au_km) / r_sun2;
         let factor = -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg * au2_r2 / r_sun;
 
-        a_out[0] += factor * dx;
-        a_out[1] += factor * dy;
-        a_out[2] += factor * dz;
+        a_out[0] += factor * to_sun[0];
+        a_out[1] += factor * to_sun[1];
+        a_out[2] += factor * to_sun[2];
     }
 }

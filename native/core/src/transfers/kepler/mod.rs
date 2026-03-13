@@ -1,20 +1,7 @@
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-use crate::rootfinding::{amsterdam, brent};
 use crate::errors::LeibnizResult;
-
-#[inline]
-fn vett(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn norm2(v: [f64; 3]) -> f64 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
+use crate::math::{cross3, norm2, norm3, scale3};
+use crate::rootfinding::{amsterdam, brent};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 // ---------------------------------------------------------------------------
 // Mean anomaly → Eccentric anomaly (elliptic) or Gudermannian (hyperbolic).
@@ -28,8 +15,8 @@ fn mean_to_eccentric(m: f64, e: f64) -> f64 {
         let mut err = 1.0_f64;
         let mut n_of_it = 0;
         while err > TOLERANCE && n_of_it < 100 {
-            let ecc_new = eccentric
-                - (eccentric - e * eccentric.sin() - m) / (1.0 - e * eccentric.cos());
+            let ecc_new =
+                eccentric - (eccentric - e * eccentric.sin() - m) / (1.0 - e * eccentric.cos());
             err = (eccentric - ecc_new).abs();
             eccentric = ecc_new;
             n_of_it += 1;
@@ -37,14 +24,7 @@ fn mean_to_eccentric(m: f64, e: f64) -> f64 {
         eccentric
     } else {
         let mut f = |x: f64| e * x.tan() - (0.5 * x + FRAC_PI_4).tan().ln() - m;
-        amsterdam(
-            &mut f,
-            -FRAC_PI_2 + 1e-8,
-            FRAC_PI_2 - 1e-8,
-            1e-15,
-            500,
-        )
-        .unwrap_or(0.0)
+        amsterdam(&mut f, -FRAC_PI_2 + 1e-8, FRAC_PI_2 - 1e-8, 1e-15, 500).unwrap_or(0.0)
     }
 }
 
@@ -56,7 +36,7 @@ fn mean_to_eccentric(m: f64, e: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
-    let h = vett(r0, v0);
+    let h = cross3(r0, v0);
 
     let mut p = 0.0;
     for i in 0..3 {
@@ -65,7 +45,7 @@ fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
     p /= mu;
 
     let k = [0.0, 0.0, 1.0];
-    let mut n = vett(k, h);
+    let mut n = cross3(k, h);
 
     let mut temp = 0.0;
     for i in 0..3 {
@@ -78,7 +58,7 @@ fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
 
     let r0_mag = norm2(r0);
 
-    let dum_vec = vett(v0, h);
+    let dum_vec = cross3(v0, h);
     let mut evett = [0.0; 3];
     for i in 0..3 {
         evett[i] = dum_vec[i] / mu - r0[i] / r0_mag;
@@ -168,8 +148,7 @@ fn par2ic(e: [f64; 6], mu: f64) -> ([f64; 3], [f64; 3]) {
         let half_shift = 0.5 * ea + FRAC_PI_4;
         let tan_half = half_shift.tan();
 
-        let dn_dzeta =
-            ecc * (1.0 + tan_ea * tan_ea) - (0.5 + 0.5 * tan_half * tan_half) / tan_half;
+        let dn_dzeta = ecc * (1.0 + tan_ea * tan_ea) - (0.5 + 0.5 * tan_half * tan_half) / tan_half;
 
         xper = a / cos_ea - a * ecc;
         yper = b * tan_ea;
@@ -226,20 +205,15 @@ fn par2ic(e: [f64; 6], mu: f64) -> ([f64; 3], [f64; 3]) {
 // Units must be consistent (e.g. km, km/s, km³/s², seconds).
 // ---------------------------------------------------------------------------
 
-pub fn propagate_kep(
-    r0_in: [f64; 3],
-    v0_in: [f64; 3],
-    t: f64,
-    mu: f64,
-) -> ([f64; 3], [f64; 3]) {
+pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64; 3], [f64; 3]) {
     let mut dd = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
     let mut r0 = r0_in;
     let mut v0 = v0_in;
 
-    let h = vett(r0, v0);
+    let h = cross3(r0, v0);
     let normh = norm2(h);
-    let ih = [h[0] / normh, h[1] / normh, h[2] / normh];
+    let ih = scale3(h, 1.0 / normh);
 
     if (ih[2].abs() - 1.0).abs() < 1e-3 {
         dd = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0];
@@ -349,13 +323,11 @@ mod tests {
         let r0 = [r_peri, 0.0, 0.0];
         let v0 = [0.0, v_peri * incl.cos(), v_peri * incl.sin()];
 
-        let energy_0 = 0.5 * (v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2])
-            - MU_SUN / norm2(r0);
+        let energy_0 = 0.5 * norm3(v0).powi(2) - MU_SUN / norm2(r0);
 
         let dt = 120.0 * 86400.0;
         let (r, v) = propagate_kep(r0, v0, dt, MU_SUN);
-        let energy_f =
-            0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) - MU_SUN / norm2(r);
+        let energy_f = 0.5 * norm3(v).powi(2) - MU_SUN / norm2(r);
 
         assert!(
             (energy_f - energy_0).abs() / energy_0.abs() < 1e-10,
@@ -374,10 +346,8 @@ mod tests {
 
         let dt = 100.0 * 86400.0;
         let (r, v) = propagate_kep(r0, v0, dt, MU_SUN);
-        let energy_0 = 0.5 * (v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2])
-            - MU_SUN / norm2(r0);
-        let energy_f =
-            0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) - MU_SUN / norm2(r);
+        let energy_0 = 0.5 * norm3(v0).powi(2) - MU_SUN / norm2(r0);
+        let energy_f = 0.5 * norm3(v).powi(2) - MU_SUN / norm2(r);
 
         assert!(
             (energy_f - energy_0).abs() / energy_0.abs() < 1e-10,
@@ -419,18 +389,16 @@ mod tests {
         let dt = 120.0 * 86400.0;
 
         let (r, v) = propagate_kep(r0, v0, dt, MU_SUN);
-        let energy_0 = 0.5 * (v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2])
-            - MU_SUN / norm2(r0);
-        let energy_f =
-            0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) - MU_SUN / norm2(r);
+        let energy_0 = 0.5 * norm3(v0).powi(2) - MU_SUN / norm2(r0);
+        let energy_f = 0.5 * norm3(v).powi(2) - MU_SUN / norm2(r);
 
         assert!(
             (energy_f - energy_0).abs() / energy_0.abs() < 1e-10,
             "energy not conserved: {energy_0} vs {energy_f}",
         );
 
-        let h0 = vett(r0, v0);
-        let hf = vett(r, v);
+        let h0 = cross3(r0, v0);
+        let hf = cross3(r, v);
         for i in 0..3 {
             assert!(
                 (hf[i] - h0[i]).abs() / norm2(h0) < 1e-10,

@@ -2,7 +2,7 @@ use crate::errors::{LeibnizError, LeibnizResult};
 use crate::optimization::{Bounds, OptimizationProblem};
 
 use super::bounds::MgaVariableBounds;
-use super::constraints::{validate_constraints_for_mission, MgaConstraintDefinition};
+use super::constraints::{MgaConstraintDefinition, validate_constraints_for_mission};
 use super::domain::{MgaMissionMode, MgaOptimizeOptions, MgaTrajectoryModel};
 use super::family::MgaLambertMode;
 use super::model;

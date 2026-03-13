@@ -1,11 +1,11 @@
 /// Core MGA-family optimizer orchestration.
 use crate::optimization::de::DeOptions;
 use crate::optimization::mbh::MbhOptions;
-use crate::optimization::{solve_problem_de, solve_problem_mbh, solve_problem_sqp, SqpOptions};
+use crate::optimization::{SqpOptions, solve_problem_de, solve_problem_mbh, solve_problem_sqp};
 
 use super::ephemeris::BodyEphemerisTable;
 use super::family::{
-    enumerate_family_assignments, enumerate_leg_families, MgaFamilySearchOptions, MgaLambertMode,
+    MgaFamilySearchOptions, MgaLambertMode, enumerate_family_assignments, enumerate_leg_families,
 };
 use super::problem::MgaProblemDefinition;
 use super::provider::{SharedStateProvider, TableStateProvider};

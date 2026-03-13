@@ -14,6 +14,7 @@ pub mod interpolation;
 pub mod jit;
 pub mod linalg;
 pub mod maneuvers;
+pub mod math;
 pub mod observability;
 pub mod optimization;
 pub mod poincare;

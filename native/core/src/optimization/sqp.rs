@@ -7,11 +7,13 @@
 ///
 /// Uses a damped BFGS Hessian approximation, L1 exact penalty merit function,
 /// and backtracking line search.
-use super::bfgs::BfgsHessian;
-use super::finite_diff;
-use super::line_search;
-use super::qp;
-use super::types::{Bounds, OptimizationResult, SqpOptions, TerminationReason};
+use crate::math::{norm, norm3};
+
+use super::{
+    bfgs::BfgsHessian,
+    finite_diff, line_search, qp,
+    types::{Bounds, OptimizationResult, SqpOptions, TerminationReason},
+};
 
 /// Nonlinear optimization problem definition.
 pub struct NlpProblem<'a> {
@@ -107,7 +109,7 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
         );
 
         let p = &qp_sol.p;
-        let step_norm: f64 = p.iter().map(|pi| pi * pi).sum::<f64>().sqrt();
+        let step_norm: f64 = norm(p);
 
         if step_norm < options.step_tolerance {
             termination = TerminationReason::StepTooSmall;
@@ -182,7 +184,7 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
 
         // BFGS update
         let s: Vec<f64> = x.iter().zip(x_prev.iter()).map(|(a, b)| a - b).collect();
-        let s_norm: f64 = s.iter().map(|si| si * si).sum::<f64>().sqrt();
+        let s_norm: f64 = norm(&s);
 
         if s_norm > 1.0e-15 {
             // y = grad_L(x_{k+1}) - grad_L(x_k) where grad_L includes
@@ -253,7 +255,7 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
                     }
                 }
             }
-            gl.iter().map(|gi| gi * gi).sum::<f64>().sqrt()
+            norm(&gl)
         };
 
         if grad_lag_norm < options.kkt_tolerance

@@ -24,13 +24,13 @@ pub use domain::{MgaMissionMode, MgaOptimizeOptions, MgaTrajectoryModel};
 pub use ephemeris::BodyEphemerisTable;
 pub use family::{LambertFamily, MgaFamilySearchOptions};
 pub use optimize::{
-    optimize_problem, optimize_problem_with_provider, MgaAlgorithmKind, MgaAlgorithmOptions,
-    MgaOptimizationResult,
+    MgaAlgorithmKind, MgaAlgorithmOptions, MgaOptimizationResult, optimize_problem,
+    optimize_problem_with_provider,
 };
 pub use problem::{MgaCustomTargetSpec, MgaProblemDefinition, MgaTimeToAusConfig};
 pub use provider::{MgaStateProvider, SharedStateProvider, TableStateProvider};
 pub use results::{MgaFlybyResult, MgaLegResult, MgaResult};
-pub use sequence::{enumerate_sequences, EnumerationConfig, SequenceSpec};
+pub use sequence::{EnumerationConfig, SequenceSpec, enumerate_sequences};
 
 pub mod advanced {
     pub use super::family::MgaLambertMode;

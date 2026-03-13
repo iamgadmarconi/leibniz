@@ -596,7 +596,14 @@ mod tests {
 
         rk45_eval_dense_flat(&y_old, &q_cache, 0.37, 0.25, &mut state_only);
         rk45_eval_dense_deriv_flat(&q_cache, 0.37, y_old.len(), &mut deriv_only);
-        rk45_eval_dense_pair(&y_old, &q_cache, 0.37, 0.25, &mut state_pair, &mut deriv_pair);
+        rk45_eval_dense_pair(
+            &y_old,
+            &q_cache,
+            0.37,
+            0.25,
+            &mut state_pair,
+            &mut deriv_pair,
+        );
 
         for i in 0..y_old.len() {
             assert!((state_only[i] - state_pair[i]).abs() < 1.0e-12);

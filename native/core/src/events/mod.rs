@@ -1,3 +1,5 @@
+use crate::math::{dot, norm3};
+
 /// Surface event: defines a signed scalar function g(t, y) whose zero-crossings
 /// mark a Poincaré section boundary. Pure Rust — no PyO3 dependency.
 #[derive(Debug, Clone)]
@@ -40,10 +42,10 @@ impl SurfaceEvent {
                     normal.iter().all(|value| value.is_finite()),
                     "affine-plane normal must contain only finite values"
                 );
-                normal.iter().zip(y.iter()).map(|(a, b)| a * b).sum::<f64>() - *offset
+                dot(normal, y) - *offset
             }
             SurfaceEvent::Sphere { radius, .. } => {
-                let r = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
+                let r = norm3([y[0], y[1], y[2]]);
                 r - *radius
             }
         }

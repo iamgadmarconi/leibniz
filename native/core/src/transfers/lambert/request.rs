@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::math::norm3;
 
 use super::types::{LambertSpec, MultiRevBranch, TransferPath};
 
@@ -53,8 +54,8 @@ impl LambertRequest {
                 "Lambert gravitational parameter must be positive and finite",
             ));
         }
-        let r1_norm2 = self.r1.iter().map(|value| value * value).sum::<f64>();
-        let r2_norm2 = self.r2.iter().map(|value| value * value).sum::<f64>();
+        let r1_norm2 = norm3(self.r1).powi(2);
+        let r2_norm2 = norm3(self.r2).powi(2);
         if r1_norm2 <= 0.0 || r2_norm2 <= 0.0 {
             return Err(LeibnizError::validation(
                 "Lambert endpoint position vectors must be non-zero",

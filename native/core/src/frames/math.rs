@@ -1,23 +1,4 @@
-pub fn mul_mat3_vec3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
-}
-
-pub fn mul_mat6_vec6(m: [[f64; 6]; 6], v: [f64; 6]) -> [f64; 6] {
-    let mut out = [0.0; 6];
-    for i in 0..6 {
-        out[i] = m[i][0] * v[0]
-            + m[i][1] * v[1]
-            + m[i][2] * v[2]
-            + m[i][3] * v[3]
-            + m[i][4] * v[4]
-            + m[i][5] * v[5];
-    }
-    out
-}
+pub use crate::math::{mul_mat3_vec3, mul_mat6_vec6_2d as mul_mat6_vec6};
 
 pub fn finite_difference_velocity(positions: &[[f64; 3]], times_et: &[f64]) -> Vec<[f64; 3]> {
     let n = positions.len();

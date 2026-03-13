@@ -193,6 +193,7 @@ mod tests {
     use crate::dynamics::two_body::TwoBody;
     use crate::events::SurfaceEvent;
     use crate::integrators::{IntegratorConfig, IntegratorMethod};
+    use crate::math::norm3;
 
     const MU_EARTH: f64 = 398_600.4418;
 
@@ -233,7 +234,7 @@ mod tests {
         assert!(!traj.event_hit);
 
         let fs = &traj.final_state;
-        let r_final = (fs[0] * fs[0] + fs[1] * fs[1] + fs[2] * fs[2]).sqrt();
+        let r_final = norm3([fs[0], fs[1], fs[2]]);
         assert!(
             (r_final - r).abs() < 0.01,
             "radius after full period: expected {r}, got {r_final}"
@@ -264,7 +265,7 @@ mod tests {
         .unwrap();
 
         let fs = &traj.final_state;
-        let r_final = (fs[0] * fs[0] + fs[1] * fs[1] + fs[2] * fs[2]).sqrt();
+        let r_final = norm3([fs[0], fs[1], fs[2]]);
         assert!(
             (r_final - r2).abs() < 1.0,
             "final radius: expected {r2}, got {r_final}"
@@ -375,7 +376,7 @@ mod tests {
 
         assert!(traj.event_hit);
         if let Some(ref es) = traj.event_state {
-            let r_event = (es[0] * es[0] + es[1] * es[1] + es[2] * es[2]).sqrt();
+            let r_event = norm3([es[0], es[1], es[2]]);
             assert!(
                 (r_event - target_r).abs() < 0.1,
                 "event radius: expected {target_r}, got {r_event}"

@@ -1,5 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 
+use crate::math::{norm3, sub3};
+
+/// Squared distance between two 2D points (for comparison with radius_squared).
+#[inline]
+fn dist_sq_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
+    norm3([a[0] - b[0], a[1] - b[1], 0.0]).powi(2)
+}
 use crate::transfers::types::{
     TransferArcSummary, TransferCandidate, TransferDiagnostics, TransferKind,
 };
@@ -149,9 +156,7 @@ fn radius_pairs_2d(query: &[[f64; 2]], reference: &[[f64; 2]], radius: f64) -> V
     let mut pairs = Vec::new();
     for (i, query_point) in query.iter().enumerate() {
         for (j, reference_point) in reference.iter().enumerate() {
-            let dx = query_point[0] - reference_point[0];
-            let dy = query_point[1] - reference_point[1];
-            if dx * dx + dy * dy <= radius_squared {
+            if dist_sq_2d(*query_point, *reference_point) <= radius_squared {
                 pairs.push([i, j]);
             }
         }
@@ -170,9 +175,7 @@ fn mutual_best_pairs(
     for pair in pairs {
         let source_idx = pair[0];
         let target_idx = pair[1];
-        let dx = source_points[source_idx][0] - target_points[target_idx][0];
-        let dy = source_points[source_idx][1] - target_points[target_idx][1];
-        let distance_squared = dx * dx + dy * dy;
+        let distance_squared = dist_sq_2d(source_points[source_idx], target_points[target_idx]);
 
         match best_for_source.get(&source_idx) {
             Some((best_distance, _)) if *best_distance <= distance_squared => {}
@@ -209,9 +212,7 @@ fn nearest_neighbor_2d(points: &[[f64; 2]]) -> Vec<usize> {
             if i == j {
                 continue;
             }
-            let dx = point[0] - other[0];
-            let dy = point[1] - other[1];
-            let distance_squared = dx * dx + dy * dy;
+            let distance_squared = dist_sq_2d(*point, *other);
             if distance_squared < best_distance {
                 best_distance = distance_squared;
                 best_index = j;
@@ -343,10 +344,9 @@ fn lerp_state(start: &[f64; 6], end: &[f64; 6], alpha: f64) -> [f64; 6] {
 }
 
 fn velocity_delta_norm(source_state: &[f64; 6], target_state: &[f64; 6]) -> f64 {
-    let dvx = source_state[3] - target_state[3];
-    let dvy = source_state[4] - target_state[4];
-    let dvz = source_state[5] - target_state[5];
-    (dvx * dvx + dvy * dvy + dvz * dvz).sqrt()
+    let v_src = [source_state[3], source_state[4], source_state[5]];
+    let v_tgt = [target_state[3], target_state[4], target_state[5]];
+    norm3(sub3(v_src, v_tgt))
 }
 
 #[cfg(test)]
