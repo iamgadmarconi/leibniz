@@ -865,6 +865,131 @@ function buildStateLineGroup(name, states, color) {
   return group;
 }
 
+/** Distinct colors for MGA legs (hex). */
+const MGA_LEG_COLORS = [
+  0xe4b8c6, 0xdd99bb, 0xac7595, 0x7b506f, 0x4d3554, 0x1f1a38,
+];
+
+function stateToScenePoint(state) {
+  if (!Array.isArray(state) || state.length < 3) return null;
+  const [x, y, z] = state;
+  if (![x, y, z].every((v) => Number.isFinite(v))) return null;
+  const [sx, sy, sz] = eclipticToScene(x, y, z, SCENE_SCALE);
+  return new THREE.Vector3(sx, sy, sz);
+}
+
+function buildMgaTrajectoryGroup(payload, overlayId) {
+  const states = Array.isArray(payload?.states) ? payload.states : [];
+  const times = Array.isArray(payload?.times) ? payload.times : [];
+  const legs = Array.isArray(payload?.solution?.legs) ? payload.solution.legs : payload?.legs || [];
+  const launchEpochEt = Number(payload?.solution?.launch_epoch_et ?? payload?.launch_epoch_et ?? 0);
+
+  if (states.length < 2) return null;
+
+  const group = new THREE.Group();
+  group.name = "mga-trajectory";
+
+  if (legs.length === 0) {
+    const lineGroup = buildStateLineGroup("mga-trajectory", states, MGA_LEG_COLORS[0]);
+    if (lineGroup) group.add(lineGroup);
+    return group;
+  }
+
+  const launchOffset = launchEpochEt;
+  const legBoundaries = legs.map((leg) => ({
+    start: Number(leg.departure_epoch_et ?? leg.departure_epoch ?? 0) - launchOffset,
+    dsm: Number(leg.dsm_epoch_et ?? leg.dsm_epoch ?? 0) - launchOffset,
+    end: Number(leg.arrival_epoch_et ?? leg.arrival_epoch ?? 0) - launchOffset,
+  }));
+
+  let legIdx = 0;
+  let legPoints = [];
+  const tol = 1e-6;
+
+  for (let i = 0; i < times.length; i++) {
+    const t = Number(times[i]);
+    const state = states[i];
+    if (!state) continue;
+
+    while (legIdx < legBoundaries.length && t > legBoundaries[legIdx].end + tol) {
+      if (legPoints.length >= 2) {
+        const geometry = new THREE.BufferGeometry().setFromPoints(legPoints);
+        const color = MGA_LEG_COLORS[legIdx % MGA_LEG_COLORS.length];
+        group.add(new THREE.Line(geometry, new THREE.LineBasicMaterial({ color })));
+      }
+      legPoints = [];
+      legIdx++;
+    }
+
+    if (legIdx >= legBoundaries.length) break;
+
+    const pt = stateToScenePoint(state);
+    if (pt) legPoints.push(pt);
+  }
+  if (legPoints.length >= 2) {
+    const geometry = new THREE.BufferGeometry().setFromPoints(legPoints);
+    const color = MGA_LEG_COLORS[legIdx % MGA_LEG_COLORS.length];
+    group.add(new THREE.Line(geometry, new THREE.LineBasicMaterial({ color })));
+  }
+
+  const markerGeom = new THREE.SphereGeometry(0.008, 12, 10);
+
+  const departureState = states[0];
+  if (departureState) {
+    const pt = stateToScenePoint(departureState);
+    if (pt) {
+      const m = new THREE.Mesh(markerGeom.clone(), new THREE.MeshBasicMaterial({ color: 0x00ff88 }));
+      m.position.copy(pt);
+      m.userData.label = "Departure";
+      group.add(m);
+    }
+  }
+
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i];
+    const dsmState = leg.dsm_state_post || leg.dsm_state_pre;
+    if (Array.isArray(dsmState) && dsmState.length >= 3) {
+      const dsmEpoch = Number(leg.dsm_epoch_et ?? leg.dsm_epoch ?? 0) - launchOffset;
+      const depEpoch = Number(leg.departure_epoch_et ?? leg.departure_epoch ?? 0) - launchOffset;
+      if (Math.abs(dsmEpoch - depEpoch) > 1) {
+        const pt = stateToScenePoint(dsmState);
+        if (pt) {
+          const m = new THREE.Mesh(markerGeom.clone(), new THREE.MeshBasicMaterial({ color: 0xffaa00 }));
+          m.position.copy(pt);
+          m.userData.label = `DSM ${i + 1}`;
+          group.add(m);
+        }
+      }
+    }
+    if (i < legs.length - 1) {
+      const arrState = leg.arrival_state;
+      if (Array.isArray(arrState) && arrState.length >= 3) {
+        const pt = stateToScenePoint(arrState);
+        if (pt) {
+          const m = new THREE.Mesh(markerGeom.clone(), new THREE.MeshBasicMaterial({ color: 0xaa66ff }));
+          m.position.copy(pt);
+          m.userData.label = leg.arrival_body || `Flyby ${i + 1}`;
+          group.add(m);
+        }
+      }
+    }
+  }
+
+  const arrivalState = states[states.length - 1];
+  if (arrivalState) {
+    const pt = stateToScenePoint(arrivalState);
+    if (pt) {
+      const m = new THREE.Mesh(markerGeom.clone(), new THREE.MeshBasicMaterial({ color: 0xff4466 }));
+      m.position.copy(pt);
+      m.userData.label = "Arrival";
+      group.add(m);
+    }
+  }
+
+  markerGeom.dispose();
+  return group;
+}
+
 export function clearCr3bpManifold() {
   for (const group of manifoldGroups.values()) {
     disposeGroup(group);
@@ -935,6 +1060,15 @@ export function setTransferArc(states, overlayId = "default") {
   clearTransferArcOverlay(overlayId);
   if (!scene || !Array.isArray(states) || states.length < 2) return;
   const group = buildStateLineGroup("transfer-arc", states, 0xff9f43);
+  if (!group) return;
+  scene.add(group);
+  transferArcGroups.set(String(overlayId), group);
+}
+
+export function setMgaTrajectoryArc(payload, overlayId = "default") {
+  clearTransferArcOverlay(overlayId);
+  if (!scene || !payload) return;
+  const group = buildMgaTrajectoryGroup(payload, overlayId);
   if (!group) return;
   scene.add(group);
   transferArcGroups.set(String(overlayId), group);

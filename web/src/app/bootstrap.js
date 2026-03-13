@@ -11,7 +11,6 @@ import { createFlybyActions } from "./workflows/flyby-actions.js";
 import { createOverlayManager } from "./overlay-manager.js";
 import { bindArtifactButtons } from "./workflows/artifact-bindings.js";
 import {
-  setupWorkflowSubmenus,
   inferValidAxes,
   setPoincareAxisOptions as setPoincareAxisOptionsFn,
   syncOrbitFamilyTargetAxisOptions as syncFamilyAxisFn,
@@ -36,6 +35,7 @@ import {
   setCr3bpOrbit,
   setCr3bpOrbitFamily,
   setTransferArc,
+  setMgaTrajectoryArc,
   focusOnBody,
   handleSimulationResult,
   initScene,
@@ -77,6 +77,7 @@ import {
   setupPanelToggle,
   setupPlaybackUI,
   setupSidebarTabs,
+  setupWorkspaceTabs,
 } from "./ui-setup.js";
 
 import { resolveWorkflowElements } from "./workflow-elements.js";
@@ -86,6 +87,7 @@ import { setMiniStatus, createArtifactUISync } from "./artifact-ui-state.js";
 import { buildArtifactLibraryCallbacks } from "./artifact-library-callbacks.js";
 import { createIcWorkflow } from "./ic-generation.js";
 import { createModelFrameSync } from "./model-frame-sync.js";
+import { createWorkflowPanelController } from "./workflows/panel-controller.js";
 
 const ARTIFACT_LIBRARY_STORAGE_KEY = "leibniz:workflow-artifacts:v2";
 
@@ -153,6 +155,7 @@ export async function initApp(options = {}) {
   // Deferred controller references (assigned after creation below)
   let frameController = null;
   let workflowController = null;
+  let workflowPanelController = null;
   let simulationController = null;
   let artifactLibraryController = null;
 
@@ -237,6 +240,7 @@ export async function initApp(options = {}) {
       clearCr3bpOrbitFamilyOverlay, clearCr3bpOrbitOverlay, clearCr3bpManifoldOverlay,
       setLibrationPoints,
       setTransferArc,
+      setMgaTrajectoryArc,
       clearTransferArcOverlay,
       previewBodyEphemeris,
     },
@@ -477,6 +481,7 @@ export async function initApp(options = {}) {
     handleSimulationResult,
     setupPlaybackUI: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
     addSpacecraftFocusButton,
+    setMgaTrajectoryArc,
     getSimulationController: () => simulationController,
     getEpochInputElement: () => simulationController?.getEpochInputElement?.(),
     els,
@@ -554,22 +559,11 @@ export async function initApp(options = {}) {
       els.modelSelectEl.dispatchEvent(new Event("change"));
     }
     workflowController?.openDrawer();
-    const menuHost = document.querySelector(`[data-workflow-menu-group="${menuGroup}"]`);
-    const row = menuHost?.closest(".workflow-artifact-row");
-    if (row?.classList.contains("collapsed")) {
-      row.classList.remove("collapsed");
+    const cr3bpPanel = menuGroup === "orbit" ? "orbit" : menuGroup === "center" ? "center" : null;
+    if (cr3bpPanel) {
+      workflowPanelController?.selectTool("cr3bp", cr3bpPanel);
     }
-    const toggleBtn = row?.querySelector(".workflow-artifact-toggle");
-    if (toggleBtn) {
-      toggleBtn.setAttribute("aria-expanded", "true");
-      toggleBtn.setAttribute("aria-label", "Collapse");
-      toggleBtn.setAttribute("title", "Collapse");
-    }
-    const tabButton = menuHost?.querySelector(`[data-workflow-menu-tab="${tabId}"]`);
-    if (tabButton instanceof HTMLButtonElement) {
-      tabButton.click();
-    }
-    row?.scrollIntoView?.({ block: "nearest" });
+    workflowPanelController?.activateSubmenu(menuGroup, tabId, { scrollIntoView: true });
   }
 
   function moveCr3bpSectionToWorkflowDrawer() {
@@ -619,7 +613,6 @@ export async function initApp(options = {}) {
       frameController.populateFrameBodySelect();
     },
     onRunComplete: async ({ result, context }) => {
-      if (workflowController) workflowController.openDrawer();
       const isCr3bpRun = context?.selectedModel?.id === "cr3bp";
       const isBodyOnlyNbodyRun = context?.selectedModel?.id === "nbody"
         && !(Array.isArray(result?.states) && result.states.length >= 2);
@@ -685,8 +678,10 @@ export async function initApp(options = {}) {
   simulationController.bindEvents();
   frameController.bindEvents();
 
+  const workspaceController = setupWorkspaceTabs();
   workflowController = createWorkflowController({
     elements: { dynType: els.dynTypeEl, modelSelect: els.modelSelectEl },
+    getWorkspaceController: () => workspaceController,
   });
   workflowController.selectWorkflow("general");
 
@@ -699,39 +694,12 @@ export async function initApp(options = {}) {
     els.artifactDrawerOpenBtn.addEventListener("click", () => setArtifactDrawerOpen(!state.artifactDrawerOpen));
   }
 
-  const workflowDrawerEl = document.getElementById("workflowDrawer");
-  if (workflowDrawerEl) {
-    workflowDrawerEl.addEventListener("click", (event) => {
-      const target = event.target instanceof Element ? event.target : null;
-      const sectionToggle = target?.closest(".workflow-section-toggle");
-      const sectionHeader = target?.closest(".workflow-section-header");
-      if (sectionToggle || sectionHeader) {
-        const section = (sectionToggle ?? sectionHeader)?.closest(".workflow-section");
-        if (section) {
-          const collapsed = section.classList.toggle("collapsed");
-          const btn = section.querySelector(".workflow-section-toggle");
-          if (btn) {
-            btn.setAttribute("aria-expanded", String(!collapsed));
-            btn.setAttribute("aria-label", collapsed ? "Expand" : "Collapse");
-            btn.setAttribute("title", collapsed ? "Expand" : "Collapse");
-          }
-          return;
-        }
-      }
-      const toggle = target?.closest(".workflow-artifact-toggle");
-      const header = target?.closest(".workflow-artifact-row-header");
-      if (!toggle && !header) return;
-      const row = (toggle ?? header)?.closest(".workflow-artifact-row");
-      if (!row) return;
-      const collapsed = row.classList.toggle("collapsed");
-      const btn = row.querySelector(".workflow-artifact-toggle");
-      if (btn) {
-        btn.setAttribute("aria-expanded", String(!collapsed));
-        btn.setAttribute("aria-label", collapsed ? "Expand" : "Collapse");
-        btn.setAttribute("title", collapsed ? "Expand" : "Collapse");
-      }
-    });
-  }
+  workflowPanelController = createWorkflowPanelController({
+    root: els.workspaceWorkflowWrapEl,
+  });
+  workflowPanelController.syncInitialState();
+  workflowPanelController.bindEvents();
+
   if (els.artifactDrawerCloseBtn) {
     els.artifactDrawerCloseBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
   }
@@ -912,7 +880,6 @@ export async function initApp(options = {}) {
 
   setupPanelToggle();
   setupSidebarTabs();
-  setupWorkflowSubmenus();
   plotController.bindWorkflowPointClick((point) => {
     void (async () => {
       const handled = await transferActions.onWorkflowPointClick(point);

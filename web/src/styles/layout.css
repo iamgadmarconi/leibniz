@@ -155,7 +155,7 @@ header span {
 }
 
 #artifactDrawerOpen {
-  margin-left: 0;
+  margin-left: auto;
 }
 
 .workflow-drawer-open:hover {
@@ -197,10 +197,6 @@ header span {
   z-index: 13;
 }
 
-/* When artifact drawer is open, shift workflow drawer left so both can be visible */
-.main.artifact-drawer-open #workflowDrawer.open {
-  right: 360px;
-}
 
 .workflow-drawer-header {
   flex-shrink: 0;
@@ -247,8 +243,74 @@ header span {
   padding: 10px;
 }
 
-.workflow-section.collapsed .workflow-artifact-list {
-  display: none;
+.workflow-section-flat {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+.workflow-section-flat .workflow-artifact-list {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.workflow-tool-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.workflow-tool-nav-horizontal {
+  flex-direction: row;
+}
+
+.workflow-tool-nav-item {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.workflow-tool-nav-item:hover {
+  color: var(--text);
+  border-color: rgb(255 255 255 / 25%);
+}
+
+.workflow-tool-nav-item.active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgb(108 140 255 / 10%);
+}
+
+.workflow-tool-block {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Ensure workflow panel visibility toggles driven by the `hidden` attribute always win. */
+.workflow-content [hidden] {
+  display: none !important;
+}
+
+.workflow-tool-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 4px;
 }
 
 .workflow-section-header {
@@ -259,31 +321,6 @@ header span {
   cursor: pointer;
   user-select: none;
   margin-bottom: 8px;
-}
-
-.workflow-section.collapsed .workflow-section-header {
-  margin-bottom: 0;
-}
-
-.workflow-section-toggle {
-  flex-shrink: 0;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  padding: 2px 4px;
-  font-size: 10px;
-  line-height: 1;
-  cursor: pointer;
-  border-radius: 4px;
-  transition: transform 0.15s ease, color 0.15s;
-}
-
-.workflow-section-toggle:hover {
-  color: var(--text);
-}
-
-.workflow-section.collapsed .workflow-section-toggle {
-  transform: rotate(-90deg);
 }
 
 .workflow-section-title {
@@ -306,6 +343,11 @@ header span {
   margin-top: 10px;
 }
 
+.workflow-section-flat .workflow-artifact-list {
+  margin-top: 0;
+  gap: 24px;
+}
+
 .workflow-artifact-row {
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -313,36 +355,6 @@ header span {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.workflow-artifact-row.collapsed > *:not(:first-child) {
-  display: none;
-}
-
-.workflow-artifact-row-header {
-  cursor: pointer;
-  user-select: none;
-}
-
-.workflow-artifact-toggle {
-  flex-shrink: 0;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  padding: 2px 4px;
-  font-size: 10px;
-  line-height: 1;
-  cursor: pointer;
-  border-radius: 4px;
-  transition: transform 0.15s ease, color 0.15s;
-}
-
-.workflow-artifact-toggle:hover {
-  color: var(--text);
-}
-
-.workflow-artifact-row.collapsed .workflow-artifact-toggle {
-  transform: rotate(-90deg);
 }
 
 .workflow-artifact-meta {
@@ -521,6 +533,11 @@ header span {
   min-height: 80px;
 }
 
+.workflow-body-selector-host .body-group {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
 .workflow-sequence-list {
   display: flex;
   flex-direction: column;
@@ -577,9 +594,13 @@ header span {
 
 .workflow-chain-builder {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0 4px;
   margin-top: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
 }
 
 .workflow-chain-step {
@@ -587,6 +608,14 @@ header span {
   border-radius: 8px;
   padding: 8px;
   background: rgb(255 255 255 / 2%);
+  flex-shrink: 0;
+}
+
+.workflow-chain-step:has(+ *)::after {
+  content: "→";
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .workflow-chain-step--fixed {
@@ -688,9 +717,17 @@ header span {
 
 .workflow-param-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  grid-template-columns: repeat(3, 1fr);
+  row-gap: 8px;
+  column-gap: 24px;
   margin-top: 8px;
+}
+
+.workflow-param-grid > div {
+  min-height: 100px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .workflow-param-grid label {
@@ -891,10 +928,135 @@ header span {
 }
 
 .main {
-  display: grid;
-  grid-template-rows: 1fr auto auto auto;
+  display: flex;
+  flex-direction: column;
   position: relative;
   overflow: hidden;
+  min-height: 0;
+}
+
+.main-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.main-workspace-tabs {
+  flex-shrink: 0;
+  display: flex;
+  gap: 2px;
+  padding: 8px 16px 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.main-workspace-tabs button {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  padding: 8px 16px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  border-radius: 6px 6px 0 0;
+  transition: background 0.15s, color 0.15s;
+}
+
+.main-workspace-tabs button.active {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-bottom-color: var(--surface);
+  margin-bottom: -1px;
+}
+
+.main-workspace-tabs button:hover:not(.active) {
+  color: var(--text);
+  background: rgb(255 255 255 / 4%);
+}
+
+.main-workspace-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.main-workspace[data-workspace-mode="scene"] .main-workspace-content {
+  display: flex;
+}
+
+.main-workspace[data-workspace-mode="scene"] .workspace-scene-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.main-workspace[data-workspace-mode="scene"] .workspace-workflow-wrap {
+  display: none;
+}
+
+.main-workspace[data-workspace-mode="workflow"] .workspace-scene-wrap {
+  display: none;
+}
+
+.main-workspace[data-workspace-mode="workflow"] .workspace-workflow-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface);
+  padding: 16px;
+}
+
+.main-workspace[data-workspace-mode="split"] .main-workspace-content {
+  display: grid;
+  grid-template-columns: 1fr minmax(320px, 480px);
+  gap: 0;
+}
+
+.main-workspace[data-workspace-mode="split"] .workspace-scene-wrap {
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+}
+
+.main-workspace[data-workspace-mode="split"] .workspace-workflow-wrap {
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  padding: 16px;
+}
+
+.workspace-scene-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-scene-wrap .scene-container {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.workspace-workflow-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-workflow-wrap > .workflow-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 @media (max-width: 720px) {

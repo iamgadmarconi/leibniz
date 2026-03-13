@@ -26,6 +26,7 @@ export function resolveWorkflowElements() {
     cr3bpIcStatusEl: document.getElementById("cr3bpIcStatus"),
     workflowCr3bpSectionEl: document.getElementById("workflowCr3bpSection"),
     workflowInterplanetarySectionEl: document.getElementById("workflowInterplanetarySection"),
+    workspaceWorkflowWrapEl: document.getElementById("workspaceWorkflowWrap"),
     workflowArtifactIcInputsHostEl: document.getElementById("workflowArtifactIcInputsHost"),
     workflowEmptyStateEl: document.getElementById("workflowEmptyState"),
     cr3bpIcSectionEl: document.getElementById("cr3bpIcSection"),
@@ -198,8 +199,6 @@ export function resolveWorkflowElements() {
 
     workflowLogStreamEl: document.getElementById("workflowLogStream"),
     workflowLogClearBtn: document.getElementById("workflowLogClearBtn"),
-    workflowDrawerOpenBtn: document.getElementById("workflowDrawerOpen"),
-    workflowDrawerCloseBtn: document.getElementById("workflowDrawerClose"),
 
     artifactDrawerEl: document.getElementById("artifactDrawer"),
     artifactDrawerOpenBtn: document.getElementById("artifactDrawerOpen"),

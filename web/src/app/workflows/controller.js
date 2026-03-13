@@ -1,12 +1,7 @@
 import { workflowRegistry } from "./registry.js";
 
-export function createWorkflowController({ elements }) {
-  const drawerRoot = document.getElementById("workflowDrawer");
-  const openBtn = document.getElementById("workflowDrawerOpen");
-  const closeBtn = document.getElementById("workflowDrawerClose");
-
+export function createWorkflowController({ elements, getWorkspaceController }) {
   let active = null;
-  let drawerOpen = false;
 
   const ctx = {
     setVisibleTabs(tabIds, preferredActiveId) {
@@ -66,41 +61,14 @@ export function createWorkflowController({ elements }) {
     return active?.id || null;
   }
 
-  function setDrawerOpen(nextOpen) {
-    drawerOpen = Boolean(nextOpen);
-    if (drawerRoot) {
-      drawerRoot.classList.toggle("open", drawerOpen);
-      drawerRoot.setAttribute("aria-hidden", drawerOpen ? "false" : "true");
-    }
-    if (openBtn) {
-      openBtn.setAttribute("aria-expanded", drawerOpen ? "true" : "false");
-    }
-  }
-
   function openDrawer() {
-    setDrawerOpen(true);
+    const wc = getWorkspaceController?.();
+    if (wc) wc.setMode("workflow");
   }
-
-  function closeDrawer() {
-    setDrawerOpen(false);
-  }
-
-  function toggleDrawer() {
-    setDrawerOpen(!drawerOpen);
-  }
-
-  if (openBtn) {
-    openBtn.addEventListener("click", toggleDrawer);
-  }
-  if (closeBtn) {
-    closeBtn.addEventListener("click", closeDrawer);
-  }
-  setDrawerOpen(false);
 
   return {
     selectWorkflow,
     getActiveWorkflowId,
     openDrawer,
-    closeDrawer,
   };
 }

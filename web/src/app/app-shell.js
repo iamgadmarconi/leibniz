@@ -93,15 +93,6 @@ export async function renderAppShell(root = document) {
         <span>Astrodynamics Toolkit</span>
         <button
           type="button"
-          id="workflowDrawerOpen"
-          class="workflow-drawer-open"
-          aria-controls="workflowDrawer"
-          aria-expanded="false"
-        >
-          Workflow
-        </button>
-        <button
-          type="button"
           id="artifactDrawerOpen"
           class="workflow-drawer-open"
           aria-controls="artifactDrawer"
@@ -134,27 +125,31 @@ export async function renderAppShell(root = document) {
       </div>
 
       <div class="main">
-        ${mainSceneTemplate}
-        ${mainPlotsTemplate}
-        <aside id="workflowDrawer" class="workflow-drawer" aria-hidden="true">
-          <div class="workflow-drawer-header">
-            <span>Workflow</span>
-            <button type="button" id="workflowDrawerClose" class="workflow-drawer-close" aria-label="Close workflow">
-              &times;
-            </button>
+        <div class="main-workspace" id="mainWorkspace" data-workspace-mode="scene">
+          <div class="main-workspace-tabs">
+            <button type="button" class="active" data-workspace-tab="scene" aria-selected="true">Scene</button>
+            <button type="button" data-workspace-tab="workflow" aria-selected="false">Workflow</button>
+            <button type="button" data-workspace-tab="split" aria-selected="false">Split</button>
           </div>
-          <div id="workflowContent" class="workflow-content">
-            <section id="workflowCr3bpSection" class="workflow-section" hidden>
-              <div class="workflow-section-header">
-                <span class="workflow-section-title">CR3BP Artifacts</span>
-                <button type="button" class="workflow-section-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
-              </div>
+          <div class="main-workspace-content">
+            <div class="workspace-scene-wrap" id="workspaceSceneWrap">
+              ${mainSceneTemplate}
+            </div>
+            <div class="workspace-workflow-wrap" id="workspaceWorkflowWrap">
+              <div id="workflowContent" class="workflow-content workflow-panel-layout">
+            <section id="workflowCr3bpSection" class="workflow-section workflow-section-flat" hidden>
+              <nav id="workflowCr3bpNav" class="workflow-tool-nav workflow-tool-nav-horizontal" aria-label="CR3BP tools">
+                <button type="button" class="workflow-tool-nav-item active" data-workflow-cr3bp-tool="ic">Initial Condition</button>
+                <button type="button" class="workflow-tool-nav-item" data-workflow-cr3bp-tool="orbit">Orbit</button>
+                <button type="button" class="workflow-tool-nav-item" data-workflow-cr3bp-tool="center">Center Manifold</button>
+                <button type="button" class="workflow-tool-nav-item" data-workflow-cr3bp-tool="heteroclinic">Heteroclinic</button>
+                <button type="button" class="workflow-tool-nav-item" data-workflow-cr3bp-tool="libration">Libration Points</button>
+              </nav>
               <div id="workflowArtifactList" class="workflow-artifact-list">
-                <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta workflow-artifact-row-header">
-                    <div class="workflow-artifact-name">Initial Condition</div>
-                    <div id="workflowArtifactIcState" class="workflow-artifact-state">Not generated</div>
-                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                <div class="workflow-tool-block" data-workflow-cr3bp-panel="ic">
+                  <div class="workflow-tool-heading">
+                    <span class="workflow-artifact-name">Initial Condition</span>
+                    <span id="workflowArtifactIcState" class="workflow-artifact-state">Not generated</span>
                   </div>
                   <div class="workflow-artifact-actions">
                     <button id="workflowArtifactIcGenerateBtn" type="button" class="subtle-btn">Generate</button>
@@ -163,10 +158,9 @@ export async function renderAppShell(root = document) {
                   </div>
                   <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
                 </div>
-                <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta workflow-artifact-row-header">
-                    <div class="workflow-artifact-name">Orbit Workflows</div>
-                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                <div class="workflow-tool-block" data-workflow-cr3bp-panel="orbit" hidden>
+                  <div class="workflow-tool-heading">
+                    <span class="workflow-artifact-name">Orbit Workflows</span>
                   </div>
                   <div class="workflow-param-grid">
                     <div id="workflowOrbitFamilyField">
@@ -287,10 +281,9 @@ export async function renderAppShell(root = document) {
                     <div id="workflowArtifactManifoldStatus" class="mini-status"></div>
                   </div>
                 </div>
-                <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta workflow-artifact-row-header">
-                    <div class="workflow-artifact-name">Center Manifold Workflows</div>
-                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                <div class="workflow-tool-block" data-workflow-cr3bp-panel="center" hidden>
+                  <div class="workflow-tool-heading">
+                    <span class="workflow-artifact-name">Center Manifold Workflows</span>
                   </div>
                   <div class="workflow-param-grid">
                     <div><label>Libration point</label><select id="workflowCenterLibrationPoint"><option value="1" selected>L1</option><option value="2">L2</option></select></div>
@@ -336,11 +329,10 @@ export async function renderAppShell(root = document) {
                     <div id="workflowArtifactPoincareStatus" class="mini-status"></div>
                   </div>
                 </div>
-                <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta workflow-artifact-row-header">
-                    <div class="workflow-artifact-name">Heteroclinic Connections</div>
-                    <div id="workflowArtifactHeteroclinicState" class="workflow-artifact-state">Not computed</div>
-                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                <div class="workflow-tool-block" data-workflow-cr3bp-panel="heteroclinic" hidden>
+                  <div class="workflow-tool-heading">
+                    <span class="workflow-artifact-name">Heteroclinic Connections</span>
+                    <span id="workflowArtifactHeteroclinicState" class="workflow-artifact-state">Not computed</span>
                   </div>
                   <div class="workflow-artifact-actions">
                     <button id="workflowArtifactHeteroclinicComputeBtn" type="button" class="subtle-btn">Compute</button>
@@ -379,11 +371,10 @@ export async function renderAppShell(root = document) {
                   </div>
                   <div id="workflowArtifactHeteroclinicStatus" class="mini-status"></div>
                 </div>
-                <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta workflow-artifact-row-header">
-                    <div class="workflow-artifact-name">Libration Points</div>
-                    <div id="workflowArtifactLibrationState" class="workflow-artifact-state">Hidden</div>
-                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                <div class="workflow-tool-block" data-workflow-cr3bp-panel="libration" hidden>
+                  <div class="workflow-tool-heading">
+                    <span class="workflow-artifact-name">Libration Points</span>
+                    <span id="workflowArtifactLibrationState" class="workflow-artifact-state">Hidden</span>
                   </div>
                   <div class="workflow-artifact-actions">
                     <button id="workflowArtifactLibrationShowBtn" type="button" class="subtle-btn">Show</button>
@@ -394,16 +385,16 @@ export async function renderAppShell(root = document) {
                 </div>
               </div>
             </section>
-            <section id="workflowInterplanetarySection" class="workflow-section" hidden>
-              <div class="workflow-section-header">
-                <span class="workflow-section-title">Interplanetary Transfers</span>
-                <button type="button" class="workflow-section-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
-              </div>
+            <section id="workflowInterplanetarySection" class="workflow-section workflow-section-flat" hidden>
+              <nav id="workflowInterplanetaryNav" class="workflow-tool-nav workflow-tool-nav-horizontal" aria-label="Interplanetary tools">
+                <button type="button" class="workflow-tool-nav-item active" data-workflow-ip-tool="lambert">Lambert</button>
+                <button type="button" class="workflow-tool-nav-item" data-workflow-ip-tool="tisserand">Tisserand</button>
+                <button type="button" class="workflow-tool-nav-item" data-workflow-ip-tool="mga">MGADSM</button>
+              </nav>
               <div class="workflow-artifact-list">
-                <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta workflow-artifact-row-header">
-                    <div class="workflow-artifact-name">Lambert Transfer</div>
-                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                <div class="workflow-tool-block" data-workflow-ip-panel="lambert">
+                  <div class="workflow-tool-heading">
+                    <span class="workflow-artifact-name">Lambert Transfer</span>
                   </div>
                   <div class="workflow-param-grid">
                     <div>
@@ -479,10 +470,9 @@ export async function renderAppShell(root = document) {
                   <div id="workflowTransferSummary" class="workflow-shared-note"></div>
                 </div>
 
-                <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta workflow-artifact-row-header">
-                    <div class="workflow-artifact-name">Tisserand Graph</div>
-                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                <div class="workflow-tool-block" data-workflow-ip-panel="tisserand" hidden>
+                  <div class="workflow-tool-heading">
+                    <span class="workflow-artifact-name">Tisserand Graph</span>
                   </div>
                   <div class="workflow-param-grid">
                     <div>
@@ -508,10 +498,9 @@ export async function renderAppShell(root = document) {
                   <div id="workflowTisserandStatus" class="mini-status"></div>
                 </div>
 
-                <div class="workflow-artifact-row">
-                  <div class="workflow-artifact-meta workflow-artifact-row-header">
-                    <div class="workflow-artifact-name">Patched-Conic MGADSM</div>
-                    <button type="button" class="workflow-artifact-toggle" aria-label="Collapse" aria-expanded="true" title="Collapse">▼</button>
+                <div class="workflow-tool-block" data-workflow-ip-panel="mga" hidden>
+                  <div class="workflow-tool-heading">
+                    <span class="workflow-artifact-name">Patched-Conic MGADSM</span>
                   </div>
                   <div class="workflow-param-grid">
                     <div>
@@ -544,10 +533,12 @@ export async function renderAppShell(root = document) {
                       <label>Max flybys</label>
                       <input id="workflowMgaMaxFlybys" type="number" min="0" max="5" step="1" value="2" />
                     </div>
-                    <div class="workflow-checkbox-row">
-                      <label>
-                        <input id="workflowMgaAllowResonant" type="checkbox" /> Allow resonant
-                      </label>
+                    <div>
+                      <label>Allow resonant</label>
+                      <select id="workflowMgaAllowResonant">
+                        <option value="false" selected>No</option>
+                        <option value="true">Yes</option>
+                      </select>
                     </div>
                     <div>
                       <label>Mission mode</label>
@@ -612,25 +603,33 @@ export async function renderAppShell(root = document) {
                       <label>Max revolutions / leg</label>
                       <input id="workflowMgaMaxRevolutions" type="number" min="0" max="4" step="1" value="0" />
                     </div>
-                    <div class="workflow-checkbox-row">
-                      <label>
-                        <input id="workflowMgaAllowShortWay" type="checkbox" checked /> Search short-way
-                      </label>
+                    <div>
+                      <label>Search short-way</label>
+                      <select id="workflowMgaAllowShortWay">
+                        <option value="false">No</option>
+                        <option value="true" selected>Yes</option>
+                      </select>
                     </div>
-                    <div class="workflow-checkbox-row">
-                      <label>
-                        <input id="workflowMgaAllowLongWay" type="checkbox" /> Search long-way
-                      </label>
+                    <div>
+                      <label>Search long-way</label>
+                      <select id="workflowMgaAllowLongWay">
+                        <option value="false" selected>No</option>
+                        <option value="true">Yes</option>
+                      </select>
                     </div>
-                    <div class="workflow-checkbox-row">
-                      <label>
-                        <input id="workflowMgaAllowRightBranch" type="checkbox" checked /> Right branch
-                      </label>
+                    <div>
+                      <label>Right branch</label>
+                      <select id="workflowMgaAllowRightBranch">
+                        <option value="false">No</option>
+                        <option value="true" selected>Yes</option>
+                      </select>
                     </div>
-                    <div class="workflow-checkbox-row">
-                      <label>
-                        <input id="workflowMgaAllowLeftBranch" type="checkbox" checked /> Left branch
-                      </label>
+                    <div>
+                      <label>Left branch</label>
+                      <select id="workflowMgaAllowLeftBranch">
+                        <option value="false">No</option>
+                        <option value="true" selected>Yes</option>
+                      </select>
                     </div>
                     <div>
                       <label>Population size (0 = auto)</label>
@@ -663,7 +662,10 @@ export async function renderAppShell(root = document) {
             </div>
             <div id="workflowLogStream" class="workflow-log-stream"></div>
           </div>
-        </aside>
+            </div>
+          </div>
+        </div>
+        ${mainPlotsTemplate}
         <aside id="artifactDrawer" class="workflow-drawer artifact-drawer" aria-hidden="true">
           <div class="workflow-drawer-header">
             <span>Artifacts</span>

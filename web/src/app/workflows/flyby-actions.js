@@ -136,6 +136,7 @@ export function createFlybyActions({
   handleSimulationResult,
   setupPlaybackUI,
   addSpacecraftFocusButton,
+  setMgaTrajectoryArc,
   getSimulationController,
   getEpochInputElement,
   els,
@@ -314,7 +315,7 @@ export function createFlybyActions({
       target_asteroid_number: Number.isFinite(asteroidNumber) ? asteroidNumber : null,
       flyby_candidates: flybyCandidates.length > 0 ? flybyCandidates : ["venus", "earth", "mars"],
       max_flybys: parseInt(els.workflowMgaMaxFlybysEl?.value, 10) || 2,
-      allow_resonant: els.workflowMgaAllowResonantEl?.checked || false,
+      allow_resonant: els.workflowMgaAllowResonantEl?.value === "true",
       mission_mode: missionMode,
       ...(function () {
         const r = readLaunchRange();
@@ -331,10 +332,10 @@ export function createFlybyActions({
       arrival_altitude_km: parseFloat(els.workflowMgaArrivalAltitudeEl?.value) || 300,
       arrival_eccentricity: parseFloat(els.workflowMgaArrivalEccentricityEl?.value) || 0,
       max_revolutions: parseInt(els.workflowMgaMaxRevolutionsEl?.value, 10) || 0,
-      allow_short_way: els.workflowMgaAllowShortWayEl?.checked !== false,
-      allow_long_way: els.workflowMgaAllowLongWayEl?.checked || false,
-      allow_right_branch: els.workflowMgaAllowRightBranchEl?.checked !== false,
-      allow_left_branch: els.workflowMgaAllowLeftBranchEl?.checked !== false,
+      allow_short_way: els.workflowMgaAllowShortWayEl?.value === "true",
+      allow_long_way: els.workflowMgaAllowLongWayEl?.value === "true",
+      allow_right_branch: els.workflowMgaAllowRightBranchEl?.value === "true",
+      allow_left_branch: els.workflowMgaAllowLeftBranchEl?.value === "true",
       population_size: parseInt(els.workflowMgaPopSizeEl?.value, 10) || 0,
       generations: parseInt(els.workflowMgaGenerationsEl?.value, 10) || 500,
     };
@@ -1252,6 +1253,8 @@ export function createFlybyActions({
 
     await handleSimulationResult(result, sol.launch_epoch_utc, "sun");
 
+    const mgaPayload = { ...result, sequence, launch_epoch_utc: sol.launch_epoch_utc, solution: sol };
+
     if (result.times && result.times.length > 1) {
       setupPlaybackUI(result.times);
       if (result.states && result.states.length >= 2) {
@@ -1264,6 +1267,7 @@ export function createFlybyActions({
       "ok",
     );
     appendWorkflowLog(`MGADSM patched-conic trajectory rendered: ${seqLabel}`);
+    let overlayKey = "transfer:mga";
     if (artifactLibraryController) {
       const trajectoryArtifactId = artifactId || latestMgaTrajectoryArtifactId || buildMgaTrajectoryArtifactId(sequence, sol);
       latestMgaTrajectoryArtifactId = artifactLibraryController.registerArtifact({
@@ -1271,15 +1275,14 @@ export function createFlybyActions({
         type: "mga_trajectory",
         label: seqLabel,
         params: propagateRequest,
-        payload: {
-          ...result,
-          sequence,
-          launch_epoch_utc: sol.launch_epoch_utc,
-          solution: sol,
-        },
+        payload: mgaPayload,
         summary: summarizeMgaSolution(sol),
         visible: true,
       });
+      overlayKey = `transfer:${latestMgaTrajectoryArtifactId}`;
+    }
+    if (setMgaTrajectoryArc && result.states?.length >= 2) {
+      setMgaTrajectoryArc(mgaPayload, overlayKey);
     }
     return result;
   }

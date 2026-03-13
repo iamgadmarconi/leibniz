@@ -34,7 +34,7 @@ export function buildArtifactLibraryCallbacks(config) {
   const {
     setCr3bpOrbitFamily, setCr3bpOrbit, setCr3bpManifold,
     clearCr3bpOrbitFamilyOverlay, clearCr3bpOrbitOverlay, clearCr3bpManifoldOverlay,
-    setLibrationPoints, setTransferArc, clearTransferArcOverlay, previewBodyEphemeris,
+    setLibrationPoints, setTransferArc, setMgaTrajectoryArc, clearTransferArcOverlay, previewBodyEphemeris,
   } = scene;
 
   function syncLibrationArtifactContext(systemId) {
@@ -119,7 +119,7 @@ export function buildArtifactLibraryCallbacks(config) {
         if (payload?.body_ephemeris && Array.isArray(payload?.times)) {
           await previewBodyEphemeris(payload.body_ephemeris, payload.times, payload.launch_epoch_utc || "");
         }
-        setTransferArc(payload?.states || [], artifactOverlayKey("transfer", item.id));
+        setMgaTrajectoryArc(payload, artifactOverlayKey("transfer", item.id));
         return { exclusiveType: "mga_trajectory" };
       }
       if (item.type === "mga_solution") {

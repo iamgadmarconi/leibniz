@@ -6,7 +6,7 @@
 export function setupWorkflowSubmenus(root = document) {
   const menuHosts = Array.from(root.querySelectorAll("[data-workflow-menu-group]"));
   for (const host of menuHosts) {
-    const row = host.closest(".workflow-artifact-row");
+    const row = host.closest(".workflow-tool-block, .workflow-artifact-row");
     if (!row) continue;
     const buttons = Array.from(host.querySelectorAll("[data-workflow-menu-tab]"));
     const panels = Array.from(row.querySelectorAll("[data-workflow-menu-panel]"));
