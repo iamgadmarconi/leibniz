@@ -37,6 +37,15 @@ def _utc_or_et(et: float) -> str:
         return str(et)
 
 
+def _optional_utc_or_none(et: Any) -> str | None:
+    if et is None:
+        return None
+    try:
+        return _utc_or_et(float(et))
+    except Exception:
+        return None
+
+
 def _body_entry(body_id: str):
     key = str(body_id).strip().lower()
     if key == "custom_target":
@@ -145,7 +154,7 @@ def _add_solution_utc_fields(result: dict[str, Any]) -> dict[str, Any]:
         for leg in solution.get("legs", []):
             leg["departure_epoch_utc"] = _utc_or_et(float(leg.get("departure_epoch_et", 0.0)))
             leg["arrival_epoch_utc"] = _utc_or_et(float(leg.get("arrival_epoch_et", 0.0)))
-            leg["dsm_epoch_utc"] = _utc_or_et(float(leg.get("dsm_epoch_et", 0.0)))
+            leg["dsm_epoch_utc"] = _optional_utc_or_none(leg.get("dsm_epoch_et"))
         for flyby in solution.get("flybys", []):
             flyby["epoch_utc"] = _utc_or_et(float(flyby.get("epoch_et", 0.0)))
     return result
