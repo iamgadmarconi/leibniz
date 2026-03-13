@@ -7,7 +7,7 @@
 </div>
 
 <div class="frame-bar" id="frameBar" data-role="frameBar">
-  <label style="font-size:11px; color:#8b8fa3; margin-right:6px;">Frame:</label>
+  <label class="frame-bar-label">Frame:</label>
   <select id="frameSelect" data-role="frameSelect">
     <option value="sun_inertial">Sun Inertial (Heliocentric)</option>
     <option value="body_inertial" selected>Body Inertial</option>
@@ -16,6 +16,10 @@
     <option value="cr3bp_rotating">CR3BP Rotating (Synodic)</option>
   </select>
   <select id="frameBody" data-role="frameBody" style="display:none;"></select>
+  <label class="frame-axes-toggle" title="Show frame axes and LVLH vectors">
+    <input type="checkbox" id="frameAxesToggle" data-role="frameAxesToggle" />
+    <span>Axes</span>
+  </label>
   <span class="frame-help" id="frameHelp" data-role="frameHelp"></span>
 </div>
 

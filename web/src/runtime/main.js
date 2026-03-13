@@ -8,6 +8,7 @@ import { sceneBodyColors } from "./scene/colors.js";
 import { createOrbitLine, clearOrbitLines, updateOrbitTrails } from "./scene/orbits.js";
 import { TrajectoryRenderer } from "./scene/trajectory.js";
 import { HUD } from "./scene/hud.js";
+import { createFrameVectorsOverlay } from "./scene/vectors.js";
 import { CR3BP_SYSTEMS } from "../app/constants.js";
 import { getBodyDisplayName as getSharedBodyDisplayName } from "../features/simulation-form/body-systems.js";
 
@@ -44,6 +45,9 @@ const manifoldGroups = new Map();
 const orbitFamilyGroups = new Map();
 const orbitGroups = new Map();
 const transferArcGroups = new Map();
+let frameVectorsData = null;
+let frameReferenceBody = null;
+let vectorsOverlay = null;
 
 function isAsteroidBodyId(bodyId) {
   return /^ast_\d+$/i.test(String(bodyId || ""));
@@ -131,6 +135,9 @@ async function initializeScene(root = document) {
   hud = new HUD(container);
 
   trajectoryRenderer = new TrajectoryRenderer();
+
+  vectorsOverlay = createFrameVectorsOverlay(eclipticToScene, SCENE_SCALE);
+  scene.add(vectorsOverlay.group);
 
   const raycaster = new THREE.Raycaster();
   const mouse = new THREE.Vector2();
@@ -394,6 +401,22 @@ function renderLoop(frameTimestampMs = 0) {
   }
 
   hud.update(hudData);
+
+  if (vectorsOverlay) {
+    const axesVisible = document.getElementById("frameAxesToggle")?.checked ?? false;
+    vectorsOverlay.update(
+      animTime,
+      axesVisible ? frameVectorsData : null,
+      animTimes,
+      scStates,
+      bodyMeshes ? Object.fromEntries(
+        Object.entries(bodyMeshes).map(([id, m]) => [id, m.position])
+      ) : {},
+      frameReferenceBody,
+      (id) => getBodyRadiusKm(id),
+      SCENE_SCALE,
+    );
+  }
 
   renderer.render(scene, camera);
 }
@@ -1133,6 +1156,9 @@ export async function setReferenceFrame(frameType, referenceBody) {
     }
     const data = await fetchReframe(frameType, referenceBody, frameParams);
     if (!data || !data.body_ephemeris) return null;
+
+    frameVectorsData = data.frame_vectors ?? null;
+    frameReferenceBody = referenceBody;
 
     await applyBodyEphemeris(data.body_ephemeris);
 

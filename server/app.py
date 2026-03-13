@@ -35,6 +35,7 @@ from leibniz.dynamics import (
 )
 from leibniz.frames import (
     apply_frame,
+    compute_frame_vectors,
     compute_ground_track_terminator,
     create_native_frame_bundle,
 )
@@ -448,11 +449,36 @@ def reframe(req: ReframeRequest):
             frame_params=req.frame_params,
         )
 
+    vectors = None
+    try:
+        raw = compute_frame_vectors(
+            _last_result["body_ephemeris"],
+            req.frame_type,
+            req.reference_body,
+            trajectory_states=_last_result.get("trajectory_states"),
+            sample_times_et=_last_result.get("sample_times_et"),
+            trajectory_times_et=_last_result.get("trajectory_times_et"),
+            frame_params=req.frame_params,
+        )
+        def to_list(arr):
+            if arr is None:
+                return None
+            return arr.tolist() if hasattr(arr, "tolist") else arr
+
+        vectors = {
+            "frame_type": raw["frame_type"],
+            "frame_xyz": to_list(raw.get("frame_xyz")),
+            "lvlh": to_list(raw.get("lvlh")),
+        }
+    except Exception:
+        vectors = None
+
     return {
         "body_ephemeris": result["body_ephemeris"],
         "trajectory_states": result["trajectory_states"],
         "trajectory_times": _last_result["trajectory_times"],
         "ground_track_terminator": terminator,
+        "frame_vectors": vectors,
     }
 
 

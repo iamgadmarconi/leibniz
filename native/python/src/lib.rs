@@ -12,5 +12,6 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     bindings::frames::register(m)?;
     bindings::cr3bp::register(m)?;
     bindings::transfers::register(m)?;
+    bindings::vectors::register(m)?;
     Ok(())
 }
