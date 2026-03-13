@@ -596,14 +596,15 @@ header span {
   display: flex;
   flex-direction: row;
   flex-wrap: nowrap;
-  align-items: center;
-  gap: 0 4px;
+  align-items: stretch;
+  gap: 0 20px;
   margin-top: 8px;
   overflow-x: auto;
   padding-bottom: 4px;
 }
 
 .workflow-chain-step {
+  position: relative;
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px;
@@ -613,9 +614,14 @@ header span {
 
 .workflow-chain-step:has(+ *)::after {
   content: "→";
-  margin-left: 8px;
+  position: absolute;
+  left: 100%;
+  top: 50%;
+  transform: translate(5px, -50%);
+  margin: 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 14px;
+  pointer-events: none;
 }
 
 .workflow-chain-step--fixed {
@@ -655,7 +661,8 @@ header span {
 
 .workflow-chain-options {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  flex-wrap: nowrap;
   gap: 6px;
 }
 
@@ -663,8 +670,10 @@ header span {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
   max-width: 100%;
   padding: 6px 8px;
+  box-sizing: border-box;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 6px;
