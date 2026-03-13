@@ -184,9 +184,9 @@ impl GravityFieldModel for Egm2008FieldModel {
 
         let mu_r2 = self.mu / r2;
         let a_r = -mu_r2 * sum_r;
-        let a_phi = -mu_r2 * sum_phi;
+        let a_phi = mu_r2 * sum_phi;
         let a_lambda = if cos_phi > 1.0e-12 {
-            -mu_r2 * sum_lambda / cos_phi
+            mu_r2 * sum_lambda / cos_phi
         } else {
             0.0
         };
