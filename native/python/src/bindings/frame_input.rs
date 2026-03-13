@@ -172,7 +172,7 @@ fn array_states_to_vec(
     Ok(Some(rows))
 }
 
-fn py_ephemeris_to_bundle(dict: &Bound<'_, PyDict>) -> PyResult<frames::FrameBundle> {
+pub(crate) fn py_ephemeris_to_bundle(dict: &Bound<'_, PyDict>) -> PyResult<frames::FrameBundle> {
     let mut out = Vec::with_capacity(dict.len());
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
@@ -207,7 +207,7 @@ fn py_ephemeris_to_bundle(dict: &Bound<'_, PyDict>) -> PyResult<frames::FrameBun
     frames::FrameBundle::new(out).map_err(to_py_err)
 }
 
-fn py_states_to_vec(states: Option<&Bound<'_, PyList>>) -> PyResult<Option<Vec<Vec<f64>>>> {
+pub(crate) fn py_states_to_vec(states: Option<&Bound<'_, PyList>>) -> PyResult<Option<Vec<Vec<f64>>>> {
     let Some(list) = states else {
         return Ok(None);
     };
