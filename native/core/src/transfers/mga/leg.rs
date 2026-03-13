@@ -1,17 +1,17 @@
 use crate::transfers::lambert::request::LambertRequest;
-use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 use crate::transfers::LambertService;
 
+use super::family::{default_lambert_family, geometry_derived_family, LambertFamily};
 use super::propagation::{
-    cross3, norm3, position_of, propagate_two_body_state, state_from_parts, sub3, velocity_of,
+    norm3, position_of, propagate_two_body_state, state_from_parts, sub3, velocity_of,
 };
-use super::types::{LambertFamily, MgaLegResult};
+use super::results::MgaLegResult;
 
 /// Evaluate a GTOP-style leg:
 /// 1. Propagate from the encounter patch point to the DSM point.
 /// 2. Solve Lambert from the DSM point to the next encounter.
 /// 3. Charge the DSM as the velocity discontinuity at the DSM point.
-pub fn evaluate_leg(
+pub fn evaluate_mgadsm_leg(
     departure_state: [f64; 6],
     departure_body_state: [f64; 6],
     arrival_body_state: [f64; 6],
@@ -26,7 +26,7 @@ pub fn evaluate_leg(
         return infeasible_leg_result(
             departure_epoch,
             arrival_epoch,
-            family.unwrap_or(default_reference_family()),
+            family.unwrap_or(default_lambert_family()),
         );
     }
 
@@ -36,7 +36,7 @@ pub fn evaluate_leg(
         return infeasible_leg_result(
             departure_epoch,
             arrival_epoch,
-            family.unwrap_or(default_reference_family()),
+            family.unwrap_or(default_lambert_family()),
         );
     }
 
@@ -46,7 +46,7 @@ pub fn evaluate_leg(
             return infeasible_leg_result(
                 departure_epoch,
                 arrival_epoch,
-                family.unwrap_or(default_reference_family()),
+                family.unwrap_or(default_lambert_family()),
             );
         }
     };
@@ -58,8 +58,7 @@ pub fn evaluate_leg(
         arrival_body_state[1],
         arrival_body_state[2],
     ];
-    let family =
-        family.unwrap_or_else(|| reference_family_from_geometry(dsm_position, arrival_position));
+    let family = family.unwrap_or_else(|| geometry_derived_family(dsm_position, arrival_position));
     let request = LambertRequest {
         r1: dsm_position,
         r2: arrival_position,
@@ -109,7 +108,7 @@ pub fn evaluate_leg(
 }
 
 /// Evaluate a plain MGA Lambert leg with no deep-space maneuver.
-pub fn evaluate_plain_leg(
+pub fn evaluate_mga_leg(
     departure_body_state: [f64; 6],
     arrival_body_state: [f64; 6],
     departure_epoch: f64,
@@ -122,7 +121,7 @@ pub fn evaluate_plain_leg(
         return infeasible_leg_result(
             departure_epoch,
             arrival_epoch,
-            family.unwrap_or(default_reference_family()),
+            family.unwrap_or(default_lambert_family()),
         );
     }
 
@@ -136,8 +135,8 @@ pub fn evaluate_plain_leg(
         arrival_body_state[1],
         arrival_body_state[2],
     ];
-    let family = family
-        .unwrap_or_else(|| reference_family_from_geometry(departure_position, arrival_position));
+    let family =
+        family.unwrap_or_else(|| geometry_derived_family(departure_position, arrival_position));
     let request = LambertRequest {
         r1: departure_position,
         r2: arrival_position,
@@ -182,36 +181,6 @@ pub fn evaluate_plain_leg(
         dsm_delta_v: [0.0; 3],
         dsm_dv_mag: 0.0,
         feasible: true,
-    }
-}
-
-pub fn default_reference_family() -> LambertFamily {
-    LambertFamily {
-        revolutions: 0,
-        path: TransferPath::ShortWay,
-        branch: MultiRevBranch::Right,
-    }
-}
-
-pub fn reference_family_from_geometry(r1: [f64; 3], r2: [f64; 3]) -> LambertFamily {
-    let cross_z = cross3(r1, r2)[2];
-    // PaGMO heuristic: cross(r_dsm, r_arrival).z > 0 → lw=0, else lw=1
-    let pagmo_long_way = cross_z <= 0.0;
-    // The Izzo solver flips ll (and the tangential basis) when the orbit
-    // plane normal has negative z. Since normal_z shares the sign of cross_z,
-    // the mapping from PaGMO's lw to our TransferPath is an XOR:
-    //   lw=0, normal>=0 → ShortWay    lw=1, normal>=0 → LongWay
-    //   lw=0, normal<0  → LongWay     lw=1, normal<0  → ShortWay
-    let solver_flips = cross_z < 0.0;
-    let path = if pagmo_long_way == solver_flips {
-        TransferPath::ShortWay
-    } else {
-        TransferPath::LongWay
-    };
-    LambertFamily {
-        revolutions: 0,
-        path,
-        branch: MultiRevBranch::Right,
     }
 }
 
@@ -266,7 +235,7 @@ mod tests {
             path: TransferPath::ShortWay,
             branch: MultiRevBranch::Right,
         };
-        let result = evaluate_leg(
+        let result = evaluate_mgadsm_leg(
             departure_state,
             departure_body,
             arrival_body,
@@ -301,7 +270,7 @@ mod tests {
             path: TransferPath::ShortWay,
             branch: MultiRevBranch::Right,
         };
-        let result = evaluate_plain_leg(
+        let result = evaluate_mga_leg(
             departure_body,
             arrival_body,
             0.0,

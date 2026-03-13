@@ -10,7 +10,6 @@ from leibniz.astro import (
     BODY_CATALOG,
     epoch_to_et,
     et_to_utc,
-    get_body_positions,
     get_body_state,
     load_kernels,
 )
@@ -145,6 +144,23 @@ def _build_ephemeris_tables(
             table["velocities"] = velocities
         tables.append(table)
     return tables
+
+
+def _sample_body_positions_at_offsets(
+    body_names: list[str],
+    epoch_et: float,
+    sample_offsets: list[float],
+) -> dict[str, list[list[float]]]:
+    offsets = [float(offset) for offset in sample_offsets]
+    positions_by_body: dict[str, list[list[float]]] = {}
+    for body_name in body_names:
+        if body_name == "sun":
+            positions_by_body[body_name] = [[0.0, 0.0, 0.0] for _ in offsets]
+            continue
+        positions_by_body[body_name] = [
+            get_body_state(body_name, float(epoch_et) + offset)[:3] for offset in offsets
+        ]
+    return positions_by_body
 
 
 def _add_solution_utc_fields(result: dict[str, Any]) -> dict[str, Any]:
@@ -362,20 +378,20 @@ def propagate_mga_solution(req: Any) -> dict[str, Any]:
         mu_central=MU_SUN,
     )
 
+    raw_times = [float(t) for t in raw["times"]]
     total_tof_days = float(_field(req, "total_tof_days", 0.0))
-    total_tof_s = total_tof_days * 86400.0
     render_bodies = list(
         dict.fromkeys(["sun"] + [body for body in sequence if body != "custom_target"])
     )
-    ephem = get_body_positions(render_bodies, launch_epoch_et, 0.0, total_tof_s, len(raw["times"]))
-    body_ephemeris = {
-        body_name: data["positions"]
-        for body_name, data in ephem["bodies"].items()
-    }
+    body_ephemeris = _sample_body_positions_at_offsets(
+        render_bodies,
+        launch_epoch_et,
+        raw_times,
+    )
 
     launch_epoch_utc = str(_field(req, "launch_epoch_utc", "")) or _utc_or_et(launch_epoch_et)
     return {
-        "times": raw["times"],
+        "times": raw_times,
         "states": raw["states"],
         "body_ephemeris": body_ephemeris,
         "sequence": sequence,

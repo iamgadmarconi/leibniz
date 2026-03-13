@@ -1,14 +1,15 @@
-use std::f64::consts::PI;
-use std::sync::Arc;
-
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::optimization::{Bounds, OptimizationProblem};
 
+use super::bounds::MgaVariableBounds;
+use super::constraints::{validate_constraints_for_mission, MgaConstraintDefinition};
+use super::domain::{MgaMissionMode, MgaOptimizeOptions, MgaTrajectoryModel};
+use super::family::MgaLambertMode;
 use super::model;
-use super::types::{
-    BodyEphemerisTable, LambertFamily, MgaMissionMode, MgaOptimizeOptions, MgaResult,
-    MgaTrajectoryModel, MgaVariableLayout, MgaVariables, SequenceSpec,
-};
+use super::provider::SharedStateProvider;
+use super::results::MgaResult;
+use super::sequence::SequenceSpec;
+use super::variables::{MgaVariableLayout, MgaVariables};
 
 #[derive(Debug, Clone)]
 pub struct MgaCustomTargetSpec {
@@ -25,18 +26,6 @@ pub struct MgaTimeToAusConfig {
     pub au_distance: f64,
     pub dv_total_limit: f64,
     pub dv_onboard_limit: f64,
-}
-
-#[derive(Debug, Clone)]
-pub enum MgaLambertMode {
-    Reference,
-    AssignedFamilies(Vec<LambertFamily>),
-}
-
-impl Default for MgaLambertMode {
-    fn default() -> Self {
-        Self::Reference
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,257 +72,9 @@ impl MgaEvaluationWorkspace {
         let n_bodies = problem.sequence.body_indices.len();
         Self {
             body_states: vec![[0.0; 6]; n_bodies],
-            dv_breakdown: vec![0.0; problem.sequence.body_indices.len()],
+            dv_breakdown: vec![0.0; n_bodies],
             vrelin_vec: vec![0.0; problem.sequence.n_flybys()],
         }
-    }
-}
-
-pub trait MgaStateProvider: Send + Sync {
-    fn body(&self, idx: usize) -> LeibnizResult<&BodyEphemerisTable>;
-    fn state_at(&self, idx: usize, et: f64) -> LeibnizResult<[f64; 6]>;
-}
-
-#[derive(Debug, Clone)]
-pub struct TableStateProvider {
-    pub bodies: Vec<BodyEphemerisTable>,
-}
-
-impl TableStateProvider {
-    pub fn new(bodies: Vec<BodyEphemerisTable>) -> Self {
-        Self { bodies }
-    }
-}
-
-impl MgaStateProvider for TableStateProvider {
-    fn body(&self, idx: usize) -> LeibnizResult<&BodyEphemerisTable> {
-        self.bodies
-            .get(idx)
-            .ok_or_else(|| LeibnizError::validation(format!("body index {idx} is out of range")))
-    }
-
-    fn state_at(&self, idx: usize, et: f64) -> LeibnizResult<[f64; 6]> {
-        Ok(self.body(idx)?.state_at(et))
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct MgaVariableBounds {
-    pub trajectory_model: MgaTrajectoryModel,
-    pub t0: Bounds,
-    pub launch_vinf: Bounds,
-    pub launch_dir_u: Bounds,
-    pub launch_dir_v: Bounds,
-    pub tof: Vec<Bounds>,
-    pub alpha: Vec<Bounds>,
-    pub rp: Vec<Bounds>,
-    pub gamma: Vec<Bounds>,
-}
-
-impl MgaVariableBounds {
-    pub fn for_sequence(
-        trajectory_model: MgaTrajectoryModel,
-        sequence: &SequenceSpec,
-        ephemeris: &[BodyEphemerisTable],
-        t0_bounds: [f64; 2],
-        launch_vinf_bounds: [f64; 2],
-        launch_dir_u_bounds: [f64; 2],
-        launch_dir_v_bounds: [f64; 2],
-        tof_bounds: [f64; 2],
-        tof_bounds_per_leg: Option<&[[f64; 2]]>,
-        alpha_bounds_per_leg: Option<&[[f64; 2]]>,
-        rp_bounds_per_flyby: Option<&[[f64; 2]]>,
-        gamma_bounds_per_flyby: Option<&[[f64; 2]]>,
-    ) -> LeibnizResult<Self> {
-        let n_legs = sequence.n_legs();
-        let n_flybys = sequence.n_flybys();
-
-        let tof = bounds_from_pairs_or_default(tof_bounds_per_leg, n_legs, tof_bounds)?;
-        let alpha = if matches!(trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            bounds_from_pairs_or_default(alpha_bounds_per_leg, n_legs, [0.01, 0.99])?
-        } else {
-            vec![]
-        };
-        let rp = if matches!(trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            match rp_bounds_per_flyby {
-                Some(bounds) => bounds_from_pairs(bounds)?,
-                None => default_flyby_periapsis_bounds(sequence, ephemeris, n_flybys)?,
-            }
-        } else {
-            vec![]
-        };
-        let gamma = if matches!(trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            bounds_from_pairs_or_default(gamma_bounds_per_flyby, n_flybys, [-PI, PI])?
-        } else {
-            vec![]
-        };
-
-        let out = Self {
-            trajectory_model,
-            t0: pair_to_bounds(t0_bounds)?,
-            launch_vinf: pair_to_bounds(launch_vinf_bounds)?,
-            launch_dir_u: pair_to_bounds(launch_dir_u_bounds)?,
-            launch_dir_v: pair_to_bounds(launch_dir_v_bounds)?,
-            tof,
-            alpha,
-            rp,
-            gamma,
-        };
-        out.validate(sequence)?;
-        Ok(out)
-    }
-
-    pub fn validate(&self, sequence: &SequenceSpec) -> LeibnizResult<()> {
-        let n_legs = sequence.n_legs();
-        if self.tof.len() != n_legs {
-            return Err(LeibnizError::validation(format!(
-                "expected {n_legs} per-leg TOF bounds, got {}",
-                self.tof.len()
-            )));
-        }
-        if matches!(self.trajectory_model, MgaTrajectoryModel::Mgadsm) && self.alpha.len() != n_legs
-        {
-            return Err(LeibnizError::validation(format!(
-                "expected {n_legs} per-leg alpha bounds, got {}",
-                self.alpha.len()
-            )));
-        }
-        if self.rp.len() != self.gamma.len() {
-            return Err(LeibnizError::validation(format!(
-                "periapsis/gamma bound counts must match, got {} and {}",
-                self.rp.len(),
-                self.gamma.len()
-            )));
-        }
-
-        validate_bounds("launch epoch", self.t0)?;
-        validate_bounds("launch v-infinity", self.launch_vinf)?;
-        validate_bounds("launch_dir_u", self.launch_dir_u)?;
-        validate_bounds("launch_dir_v", self.launch_dir_v)?;
-        validate_bound_list("tof", &self.tof)?;
-        if matches!(self.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            validate_bound_list("alpha", &self.alpha)?;
-            validate_bound_list("periapsis radius", &self.rp)?;
-            validate_bound_list("gamma", &self.gamma)?;
-        }
-        Ok(())
-    }
-
-    pub fn as_flat_bounds(&self) -> Vec<Bounds> {
-        let layout = self.layout(self.tof.len());
-        let mut bounds = Vec::with_capacity(layout.n_variables());
-        bounds.push(self.t0);
-        if layout.includes_launch() {
-            bounds.push(self.launch_vinf);
-            bounds.push(self.launch_dir_u);
-            bounds.push(self.launch_dir_v);
-        }
-        bounds.extend(self.tof.iter().copied());
-        if layout.includes_alpha() {
-            bounds.extend(self.alpha.iter().copied());
-        }
-        bounds.extend(self.rp.iter().copied());
-        bounds.extend(self.gamma.iter().copied());
-        bounds
-    }
-
-    pub fn build_initial_guess(&self) -> Vec<f64> {
-        let layout = self.layout(self.tof.len());
-        let mut x0 = Vec::with_capacity(layout.n_variables());
-        x0.push(midpoint(self.t0));
-        if layout.includes_launch() {
-            x0.push(midpoint(self.launch_vinf));
-            x0.push(midpoint(self.launch_dir_u));
-            x0.push(midpoint(self.launch_dir_v));
-        }
-        x0.extend(self.tof.iter().copied().map(midpoint));
-        if layout.includes_alpha() {
-            x0.extend(self.alpha.iter().copied().map(midpoint));
-        }
-        x0.extend(self.rp.iter().copied().map(midpoint));
-        x0.extend(self.gamma.iter().copied().map(midpoint));
-        x0
-    }
-
-    pub fn layout(&self, n_legs: usize) -> MgaVariableLayout {
-        MgaVariableLayout::new(
-            self.trajectory_model,
-            n_legs,
-            self.rp.len(),
-            self.gamma.len(),
-        )
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct MgaConstraintDefinition {
-    pub total_tof_bounds: Option<[f64; 2]>,
-    pub max_c3: Option<f64>,
-    pub max_arrival_vinf: Option<f64>,
-}
-
-impl MgaConstraintDefinition {
-    pub fn n_inequality_constraints(&self) -> usize {
-        let mut n = 0;
-        if self.max_c3.is_some() {
-            n += 1;
-        }
-        if self.max_arrival_vinf.is_some() {
-            n += 1;
-        }
-        if let Some([lo, hi]) = self.total_tof_bounds {
-            if lo.is_finite() {
-                n += 1;
-            }
-            if hi.is_finite() {
-                n += 1;
-            }
-        }
-        n
-    }
-
-    pub fn penalty_cost(&self, result: &MgaResult) -> f64 {
-        let mut cost = 0.0;
-        if let Some(c3_max) = self.max_c3 {
-            if result.c3_departure > c3_max {
-                cost += 1000.0 * (result.c3_departure - c3_max);
-            }
-        }
-        if let Some(vinf_max) = self.max_arrival_vinf {
-            if result.v_inf_arrival > vinf_max {
-                cost += 1000.0 * (result.v_inf_arrival - vinf_max);
-            }
-        }
-        if let Some([tof_lo, tof_hi]) = self.total_tof_bounds {
-            let total_tof = result.decision.tof.iter().sum::<f64>();
-            if tof_lo.is_finite() && total_tof < tof_lo {
-                cost += 1000.0 * (tof_lo - total_tof);
-            }
-            if tof_hi.is_finite() && total_tof > tof_hi {
-                cost += 1000.0 * (total_tof - tof_hi);
-            }
-        }
-        cost
-    }
-
-    pub fn values(&self, result: &MgaResult) -> Vec<f64> {
-        let mut constraints = Vec::with_capacity(self.n_inequality_constraints());
-        if let Some(c3_max) = self.max_c3 {
-            constraints.push(result.c3_departure - c3_max);
-        }
-        if let Some(vinf_max) = self.max_arrival_vinf {
-            constraints.push(result.v_inf_arrival - vinf_max);
-        }
-        if let Some([tof_lo, tof_hi]) = self.total_tof_bounds {
-            let total_tof = result.decision.tof.iter().sum::<f64>();
-            if tof_lo.is_finite() {
-                constraints.push(tof_lo - total_tof);
-            }
-            if tof_hi.is_finite() {
-                constraints.push(total_tof - tof_hi);
-            }
-        }
-        constraints
     }
 }
 
@@ -406,19 +147,19 @@ impl MgaProblemDefinition {
 
 impl OptimizationProblem for MgaProblemDefinition {
     fn dimension(&self) -> usize {
-        MgaProblemDefinition::n_variables(self)
+        Self::n_variables(self)
     }
 
     fn bounds(&self) -> Vec<Bounds> {
-        MgaProblemDefinition::flat_bounds(self)
+        Self::flat_bounds(self)
     }
 
     fn initial_guess(&self) -> Vec<f64> {
-        MgaProblemDefinition::initial_guess(self)
+        Self::initial_guess(self)
     }
 
     fn objective(&self, x: &[f64]) -> f64 {
-        let result = MgaProblemDefinition::evaluate_flat(self, x);
+        let result = Self::evaluate_flat(self, x);
         if result.feasible {
             result.total_dv + self.constraints.penalty_cost(&result)
         } else {
@@ -431,8 +172,7 @@ impl OptimizationProblem for MgaProblemDefinition {
     }
 
     fn inequality_constraints(&self, x: &[f64]) -> Vec<f64> {
-        self.constraints
-            .values(&MgaProblemDefinition::evaluate_flat(self, x))
+        self.constraints.values(&Self::evaluate_flat(self, x))
     }
 }
 
@@ -449,119 +189,7 @@ impl From<(SequenceSpec, MgaOptimizeOptions)> for MgaKernelProblem {
             mu_central: options.mu_central,
             custom_target: None,
             time_to_aus: None,
-            lambert_mode: MgaLambertMode::Reference,
+            lambert_mode: MgaLambertMode::GeometryDerived,
         }
     }
-}
-
-pub type SharedStateProvider = Arc<dyn MgaStateProvider>;
-
-fn validate_bounds(label: &str, bounds: Bounds) -> LeibnizResult<()> {
-    if !bounds.lower.is_finite() || !bounds.upper.is_finite() {
-        return Err(LeibnizError::validation(format!(
-            "{label} bounds must be finite"
-        )));
-    }
-    if bounds.lower > bounds.upper {
-        return Err(LeibnizError::validation(format!(
-            "{label} lower bound exceeds upper bound"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_bound_list(label: &str, bounds: &[Bounds]) -> LeibnizResult<()> {
-    for (idx, bound) in bounds.iter().copied().enumerate() {
-        validate_bounds(&format!("{label}[{idx}]"), bound)?;
-    }
-    Ok(())
-}
-
-fn pair_to_bounds(pair: [f64; 2]) -> LeibnizResult<Bounds> {
-    let bounds = Bounds::new(pair[0], pair[1]);
-    validate_bounds("bound pair", bounds)?;
-    Ok(bounds)
-}
-
-fn bounds_from_pairs(pairs: &[[f64; 2]]) -> LeibnizResult<Vec<Bounds>> {
-    pairs.iter().copied().map(pair_to_bounds).collect()
-}
-
-fn bounds_from_pairs_or_default(
-    pairs: Option<&[[f64; 2]]>,
-    count: usize,
-    default_pair: [f64; 2],
-) -> LeibnizResult<Vec<Bounds>> {
-    match pairs {
-        Some(pairs) => bounds_from_pairs(pairs),
-        None => Ok(vec![pair_to_bounds(default_pair)?; count]),
-    }
-}
-
-fn default_flyby_periapsis_bounds(
-    sequence: &SequenceSpec,
-    ephemeris: &[BodyEphemerisTable],
-    n_flybys: usize,
-) -> LeibnizResult<Vec<Bounds>> {
-    let mut bounds = Vec::with_capacity(n_flybys);
-    for flyby_idx in 0..n_flybys {
-        let flyby_body_idx = sequence.body_indices[flyby_idx + 1];
-        let body = ephemeris.get(flyby_body_idx).ok_or_else(|| {
-            LeibnizError::validation(format!(
-                "flyby body index {} is out of ephemeris range",
-                flyby_body_idx
-            ))
-        })?;
-        let min_periapsis_radius = body.radius_km + body.min_flyby_altitude_km;
-        let max_periapsis_radius = body.radius_km * 100.0;
-        bounds.push(Bounds::new(min_periapsis_radius, max_periapsis_radius));
-    }
-    Ok(bounds)
-}
-
-fn midpoint(bounds: Bounds) -> f64 {
-    (bounds.lower + bounds.upper) * 0.5
-}
-
-fn validate_constraints_for_mission(
-    kernel: &MgaKernelProblem,
-    constraints: &MgaConstraintDefinition,
-) -> LeibnizResult<()> {
-    if matches!(kernel.trajectory_model, MgaTrajectoryModel::Mga)
-        && matches!(kernel.mission_mode, MgaMissionMode::TimeToAus)
-    {
-        return Err(LeibnizError::validation(
-            "plain MGA does not support time2AUs mission mode",
-        ));
-    }
-    if matches!(kernel.mission_mode, MgaMissionMode::TimeToAus) {
-        if kernel.time_to_aus.is_none() {
-            return Err(LeibnizError::validation(
-                "time_to_aus configuration is required for time2AUs mission mode",
-            ));
-        }
-        if kernel.sequence.n_flybys() == 0 {
-            return Err(LeibnizError::validation(
-                "time2AUs mission mode requires at least one flyby body",
-            ));
-        }
-        if kernel.sequence.body_indices.len() < 2 {
-            return Err(LeibnizError::validation(
-                "time2AUs mission mode requires a valid sequence",
-            ));
-        }
-        if kernel.sequence.n_legs() < 2 {
-            return Err(LeibnizError::validation(
-                "time2AUs mission mode requires at least two trajectory legs",
-            ));
-        }
-    }
-    if constraints.total_tof_bounds.is_some_and(|bounds| {
-        bounds[0].is_finite() && bounds[1].is_finite() && bounds[0] > bounds[1]
-    }) {
-        return Err(LeibnizError::validation(
-            "total TOF lower bound exceeds upper bound",
-        ));
-    }
-    Ok(())
 }

@@ -553,7 +553,7 @@ fn solve_lambert_porkchop<'py>(
 ///
 /// Each dict must have: body_id (str), mu (float), radius_km (float),
 /// min_flyby_altitude_km (float). `times_et`, `positions`, and `velocities`
-/// are optional compatibility fields used by the legacy table-backed path.
+/// are optional table-sample fields for precomputed body states.
 fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphemerisTable>> {
     let mut tables = Vec::with_capacity(py_list.len());
     for item in py_list.iter() {
