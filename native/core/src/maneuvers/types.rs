@@ -1,4 +1,5 @@
 /// Maneuver types for impulsive and future finite-burn trajectory planning.
+use crate::math::norm3;
 
 /// Classification of a maneuver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,8 +25,7 @@ impl ImpulsiveBurnSpec {
 
     /// Delta-V magnitude (km/s).
     pub fn magnitude(&self) -> f64 {
-        let [dx, dy, dz] = self.delta_v;
-        (dx * dx + dy * dy + dz * dz).sqrt()
+        norm3(self.delta_v)
     }
 }
 

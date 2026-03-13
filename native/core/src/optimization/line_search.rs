@@ -1,4 +1,6 @@
 /// Backtracking line search with Armijo condition on an L1 merit function.
+use crate::math::dot;
+
 use super::types::Bounds;
 
 /// L1 exact penalty merit function:
@@ -38,12 +40,12 @@ pub fn l1_merit_directional_derivative(
     let m_ineq = c_ineq.len();
 
     // grad_f^T p
-    let df_dp: f64 = grad_f.iter().zip(p.iter()).map(|(gi, pi)| gi * pi).sum();
+    let df_dp: f64 = dot(grad_f, p);
 
     // Directional derivative of |c_eq_i|: sign(c_eq_i) * (Jac_i . p), or |Jac_i . p| if c_eq_i ≈ 0
     let mut eq_dd = 0.0;
     for i in 0..m_eq {
-        let jac_dot_p: f64 = (0..n).map(|j| jac_eq[i * n + j] * p[j]).sum();
+        let jac_dot_p: f64 = dot(&jac_eq[i * n..(i + 1) * n], p);
         if c_eq[i].abs() < 1.0e-15 {
             eq_dd += jac_dot_p.abs();
         } else {
@@ -55,7 +57,7 @@ pub fn l1_merit_directional_derivative(
     let mut ineq_dd = 0.0;
     for i in 0..m_ineq {
         if c_ineq[i] > 0.0 {
-            let jac_dot_p: f64 = (0..n).map(|j| jac_ineq[i * n + j] * p[j]).sum();
+            let jac_dot_p: f64 = dot(&jac_ineq[i * n..(i + 1) * n], p);
             ineq_dd += jac_dot_p;
         }
     }

@@ -1,8 +1,8 @@
 /// Core flyby geometry: turning angle, v-infinity rotation, B-plane mapping.
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use super::super::lambert::helpers::{cross3, norm3, scale3};
 use super::types::{BPlane, FlybyResult, PoweredFlybyResult, PoweredSwingbyInverseResult};
+use crate::math::{cross3, norm3, scale3};
 
 // ---------------------------------------------------------------------------
 // Turning angle
@@ -421,10 +421,9 @@ pub fn powered_swingby_inverse(
 
     let turning_angle_in = (a_in / (a_in + r_p)).clamp(-1.0, 1.0).asin();
     let turning_angle_out = (a_out / (a_out + r_p)).clamp(-1.0, 1.0).asin();
-    let delta_v_periapsis =
-        ((v_inf_out_mag * v_inf_out_mag + 2.0 * mu / r_p).sqrt()
-            - (v_inf_in_mag * v_inf_in_mag + 2.0 * mu / r_p).sqrt())
-        .abs();
+    let delta_v_periapsis = ((v_inf_out_mag * v_inf_out_mag + 2.0 * mu / r_p).sqrt()
+        - (v_inf_in_mag * v_inf_in_mag + 2.0 * mu / r_p).sqrt())
+    .abs();
 
     Ok(PoweredSwingbyInverseResult {
         turning_angle_in,
@@ -453,7 +452,7 @@ pub fn soi_radius(a_body: f64, mu_body: f64, mu_sun: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfers::lambert::helpers::dot3;
+    use crate::math::dot3;
     use std::f64::consts::PI;
     const MU_EARTH: f64 = 398_600.435507;
     const MU_JUPITER: f64 = 126_686_531.9003704;

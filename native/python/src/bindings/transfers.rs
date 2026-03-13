@@ -8,13 +8,14 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 
 use native_core::errors::{LeibnizError, LeibnizResult};
-use native_core::optimization::{de::DeOptions, mbh::MbhOptions, SqpOptions};
-use native_core::transfers::mga::propagation::{norm3, sample_two_body_segment};
+use native_core::math::norm3;
+use native_core::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions};
+use native_core::transfers::mga::propagation::sample_two_body_segment;
 use native_core::transfers::mga::{
-    enumerate_sequences, optimize_problem_with_provider, BodyEphemerisTable, EnumerationConfig,
-    MgaAlgorithmKind, MgaAlgorithmOptions, MgaConstraintDefinition, MgaFamilySearchOptions,
-    MgaMissionMode, MgaOptimizeOptions, MgaProblemDefinition, MgaResult, MgaStateProvider,
-    MgaTrajectoryModel, MgaVariableBounds, SequenceSpec, SharedStateProvider,
+    BodyEphemerisTable, EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions,
+    MgaConstraintDefinition, MgaFamilySearchOptions, MgaMissionMode, MgaOptimizeOptions,
+    MgaProblemDefinition, MgaResult, MgaStateProvider, MgaTrajectoryModel, MgaVariableBounds,
+    SequenceSpec, SharedStateProvider, enumerate_sequences, optimize_problem_with_provider,
 };
 use native_core::transfers::{
     LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,

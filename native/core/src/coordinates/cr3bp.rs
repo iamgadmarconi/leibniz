@@ -16,7 +16,7 @@
 ///
 /// # References
 /// Szebehely, V. (1967). *Theory of Orbits*. Academic Press.
-
+use crate::math::{norm3, scale3};
 /// SI gravitational constant (m³ kg⁻¹ s⁻²). Used only when SI-unit
 /// functions are called with physical masses and distances.
 const G_SI: f64 = 6.674e-11;
@@ -131,14 +131,9 @@ pub fn to_crtbp_units(state_si: &[f64; 6], m1: f64, m2: f64, distance: f64) -> (
     let mu = get_mass_parameter(m1, m2);
     let v_scale = distance * n;
 
-    let state = [
-        state_si[0] / distance,
-        state_si[1] / distance,
-        state_si[2] / distance,
-        state_si[3] / v_scale,
-        state_si[4] / v_scale,
-        state_si[5] / v_scale,
-    ];
+    let pos = scale3([state_si[0], state_si[1], state_si[2]], 1.0 / distance);
+    let vel = scale3([state_si[3], state_si[4], state_si[5]], 1.0 / v_scale);
+    let state = [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]];
     (state, mu)
 }
 
@@ -147,14 +142,9 @@ pub fn to_si_units(state: &[f64; 6], m1: f64, m2: f64, distance: f64) -> [f64; 6
     let n = get_angular_velocity(m1, m2, distance);
     let v_scale = distance * n;
 
-    [
-        state[0] * distance,
-        state[1] * distance,
-        state[2] * distance,
-        state[3] * v_scale,
-        state[4] * v_scale,
-        state[5] * v_scale,
-    ]
+    let pos = scale3([state[0], state[1], state[2]], distance);
+    let vel = scale3([state[3], state[4], state[5]], v_scale);
+    [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]]
 }
 
 /// Convert time from SI seconds to nondimensional CR3BP time units.
@@ -184,7 +174,7 @@ pub fn si_time(t_dimless: f64, m1: f64, m2: f64, distance: f64) -> f64 {
 #[inline]
 pub fn primary_distance(state: &[f64; 6], mu: f64) -> f64 {
     let (x, y, z) = (state[0], state[1], state[2]);
-    ((x + mu) * (x + mu) + y * y + z * z).sqrt()
+    norm3([x + mu, y, z])
 }
 
 /// Distance from the test particle to the **secondary** body.
@@ -195,7 +185,7 @@ pub fn primary_distance(state: &[f64; 6], mu: f64) -> f64 {
 pub fn secondary_distance(state: &[f64; 6], mu: f64) -> f64 {
     let (x, y, z) = (state[0], state[1], state[2]);
     let mu1 = 1.0 - mu;
-    ((x - mu1) * (x - mu1) + y * y + z * z).sqrt()
+    norm3([x - mu1, y, z])
 }
 
 /// Gravitational potential energy of the test particle.

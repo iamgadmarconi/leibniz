@@ -1,10 +1,10 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use super::helpers::{dot3, norm3, sub3};
 use super::izzo;
 use super::lancaster_blanchard;
 use super::request::{LambertPorkchopRequest, LambertRequest};
 use super::types::{LambertPorkchopSolution, LambertSolution, LambertSolveError};
+use crate::math::{dot3, norm3, sub3};
 
 pub struct LambertService;
 
@@ -128,9 +128,9 @@ fn map_solve_error(error: LambertSolveError) -> LeibnizError {
 #[cfg(test)]
 mod tests {
     use super::LambertService;
-    use crate::transfers::lambert::{izzo, lancaster_blanchard};
     use crate::transfers::lambert::request::{LambertPorkchopRequest, LambertRequest};
     use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
+    use crate::transfers::lambert::{izzo, lancaster_blanchard};
 
     #[test]
     fn matches_reference_single_revolution_velocities() {

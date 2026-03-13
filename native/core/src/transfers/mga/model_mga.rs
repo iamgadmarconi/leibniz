@@ -7,10 +7,10 @@ use super::objective::{
     flyby_penalty_coefficient, infeasible_result, is_asteroid_body_id, terminal_arrival_cost,
 };
 use super::problem::{MgaEvaluationWorkspace, MgaKernelProblem};
-use super::propagation::norm3;
 use super::provider::MgaStateProvider;
 use super::results::{MgaFlybyResult, MgaResult};
 use super::variables::MgaVariables;
+use crate::math::{dot3, norm3};
 
 pub(super) fn evaluate_mga_trajectory(
     vars: &MgaVariables,
@@ -204,8 +204,6 @@ pub(super) fn evaluate_mga_trajectory(
 }
 
 fn turning_angle(v_inf_in: [f64; 3], v_inf_out: [f64; 3], vin: f64, vout: f64) -> f64 {
-    let cos_turn =
-        (v_inf_in[0] * v_inf_out[0] + v_inf_in[1] * v_inf_out[1] + v_inf_in[2] * v_inf_out[2])
-            / (vin * vout);
+    let cos_turn = dot3(v_inf_in, v_inf_out) / (vin * vout);
     cos_turn.clamp(-1.0, 1.0).acos()
 }

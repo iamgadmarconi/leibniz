@@ -2,6 +2,7 @@ use crate::correctors::operators::DenseJacobian;
 use crate::correctors::step::{infinity_norm, plain_step};
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::linalg::{DenseSolveOptions, solve_dense_update};
+use crate::math::normalize;
 
 use super::predictor::{StepProposal, accept_step, reject_step};
 use super::types::{ContinuationPoint, ContinuationResult, PseudoArclengthOptions};
@@ -407,14 +408,6 @@ fn l2_norm_difference(lhs: &[f64], rhs: &[f64]) -> f64 {
         })
         .sum::<f64>()
         .sqrt()
-}
-
-fn normalize(values: &[f64]) -> Option<Vec<f64>> {
-    let norm = values.iter().map(|value| value * value).sum::<f64>().sqrt();
-    if norm == 0.0 || !norm.is_finite() {
-        return None;
-    }
-    Some(values.iter().map(|value| value / norm).collect())
 }
 
 #[cfg(test)]

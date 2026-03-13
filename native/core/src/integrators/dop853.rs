@@ -168,18 +168,90 @@ static DENSE_STAGE_ROWS: [&[(usize, f64)]; N_EXT - S1] = [
     ],
 ];
 static DENSE_CACHE_TERMS: &[(usize, f64, f64, f64, f64)] = &[
-    (0, D_COEFF[0][0], D_COEFF[1][0], D_COEFF[2][0], D_COEFF[3][0]),
-    (5, D_COEFF[0][5], D_COEFF[1][5], D_COEFF[2][5], D_COEFF[3][5]),
-    (6, D_COEFF[0][6], D_COEFF[1][6], D_COEFF[2][6], D_COEFF[3][6]),
-    (7, D_COEFF[0][7], D_COEFF[1][7], D_COEFF[2][7], D_COEFF[3][7]),
-    (8, D_COEFF[0][8], D_COEFF[1][8], D_COEFF[2][8], D_COEFF[3][8]),
-    (9, D_COEFF[0][9], D_COEFF[1][9], D_COEFF[2][9], D_COEFF[3][9]),
-    (10, D_COEFF[0][10], D_COEFF[1][10], D_COEFF[2][10], D_COEFF[3][10]),
-    (11, D_COEFF[0][11], D_COEFF[1][11], D_COEFF[2][11], D_COEFF[3][11]),
-    (12, D_COEFF[0][12], D_COEFF[1][12], D_COEFF[2][12], D_COEFF[3][12]),
-    (13, D_COEFF[0][13], D_COEFF[1][13], D_COEFF[2][13], D_COEFF[3][13]),
-    (14, D_COEFF[0][14], D_COEFF[1][14], D_COEFF[2][14], D_COEFF[3][14]),
-    (15, D_COEFF[0][15], D_COEFF[1][15], D_COEFF[2][15], D_COEFF[3][15]),
+    (
+        0,
+        D_COEFF[0][0],
+        D_COEFF[1][0],
+        D_COEFF[2][0],
+        D_COEFF[3][0],
+    ),
+    (
+        5,
+        D_COEFF[0][5],
+        D_COEFF[1][5],
+        D_COEFF[2][5],
+        D_COEFF[3][5],
+    ),
+    (
+        6,
+        D_COEFF[0][6],
+        D_COEFF[1][6],
+        D_COEFF[2][6],
+        D_COEFF[3][6],
+    ),
+    (
+        7,
+        D_COEFF[0][7],
+        D_COEFF[1][7],
+        D_COEFF[2][7],
+        D_COEFF[3][7],
+    ),
+    (
+        8,
+        D_COEFF[0][8],
+        D_COEFF[1][8],
+        D_COEFF[2][8],
+        D_COEFF[3][8],
+    ),
+    (
+        9,
+        D_COEFF[0][9],
+        D_COEFF[1][9],
+        D_COEFF[2][9],
+        D_COEFF[3][9],
+    ),
+    (
+        10,
+        D_COEFF[0][10],
+        D_COEFF[1][10],
+        D_COEFF[2][10],
+        D_COEFF[3][10],
+    ),
+    (
+        11,
+        D_COEFF[0][11],
+        D_COEFF[1][11],
+        D_COEFF[2][11],
+        D_COEFF[3][11],
+    ),
+    (
+        12,
+        D_COEFF[0][12],
+        D_COEFF[1][12],
+        D_COEFF[2][12],
+        D_COEFF[3][12],
+    ),
+    (
+        13,
+        D_COEFF[0][13],
+        D_COEFF[1][13],
+        D_COEFF[2][13],
+        D_COEFF[3][13],
+    ),
+    (
+        14,
+        D_COEFF[0][14],
+        D_COEFF[1][14],
+        D_COEFF[2][14],
+        D_COEFF[3][14],
+    ),
+    (
+        15,
+        D_COEFF[0][15],
+        D_COEFF[1][15],
+        D_COEFF[2][15],
+        D_COEFF[3][15],
+    ),
 ];
 
 fn dop853_step(
@@ -805,7 +877,15 @@ mod tests {
         let mut deriv_pair = vec![0.0; dim];
 
         dop853_eval_dense(&y_old, &f_cache, dim, 0.37, &mut state_only);
-        dop853_eval_dense_pair(&y_old, &f_cache, dim, 0.37, 0.25, &mut state_pair, &mut deriv_pair);
+        dop853_eval_dense_pair(
+            &y_old,
+            &f_cache,
+            dim,
+            0.37,
+            0.25,
+            &mut state_pair,
+            &mut deriv_pair,
+        );
 
         for i in 0..dim {
             assert!((state_only[i] - state_pair[i]).abs() < 1.0e-12);

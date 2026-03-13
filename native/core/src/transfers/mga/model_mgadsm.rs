@@ -1,5 +1,6 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use crate::math::{add3, cross3, norm3, normalize3, scale3};
 use crate::transfers::flyby;
 
 use super::domain::MgaMissionMode;
@@ -7,7 +8,7 @@ use super::leg;
 use super::model::{build_encounter_epochs, has_valid_assigned_families, leg_family_for};
 use super::objective::{infeasible_result, is_asteroid_body_id, terminal_arrival_cost};
 use super::problem::{MgaEvaluationWorkspace, MgaKernelProblem};
-use super::propagation::{add3, cross3, norm3, normalize3, scale3, state_from_parts};
+use super::propagation::state_from_parts;
 use super::provider::MgaStateProvider;
 use super::results::{MgaFlybyResult, MgaResult};
 use super::time_to_distance::time_to_distance;
@@ -277,16 +278,15 @@ fn evaluate_time_to_aus(
     let v_scale = (problem.mu_central / au).sqrt();
     let t_scale = au / v_scale;
     let outgoing_velocity = add3(final_body_velocity, terminal_flyby.v_inf_out);
-    let r_per_au = [
-        final_body_state[0] / au,
-        final_body_state[1] / au,
-        final_body_state[2] / au,
-    ];
-    let v_per_v = [
-        outgoing_velocity[0] / v_scale,
-        outgoing_velocity[1] / v_scale,
-        outgoing_velocity[2] / v_scale,
-    ];
+    let r_per_au = scale3(
+        [
+            final_body_state[0],
+            final_body_state[1],
+            final_body_state[2],
+        ],
+        1.0 / au,
+    );
+    let v_per_v = scale3(outgoing_velocity, 1.0 / v_scale);
     let time_nd = match time_to_distance(r_per_au, v_per_v, config.au_distance) {
         Ok(time) => time,
         Err(_) => return Err(()),

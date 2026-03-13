@@ -5,6 +5,8 @@ use crate::atmosphere::{AtmosphereConfig, AtmosphereService};
 use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
 use crate::errors::{LeibnizError, LeibnizResult};
 
+use crate::math::{cross3, norm3, scale3, sub3};
+
 use super::config::{PerturbationConfig, PerturbationKind};
 use super::ephemeris::EphemerisProvider;
 use super::registry::PerturbationDescriptor;
@@ -93,14 +95,13 @@ impl Perturbation for DragWithAtmosphereModel {
     }
 
     fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]) {
-        let (rx, ry, rz, vx, vy, vz) = if let Some(ref prov) = self.cb_provider {
-            let cb = prov.position_at(t);
-            (r[0] - cb[0], r[1] - cb[1], r[2] - cb[2], v[0], v[1], v[2])
+        let r_rel = if let Some(ref prov) = self.cb_provider {
+            sub3(*r, prov.position_at(t))
         } else {
-            (r[0], r[1], r[2], v[0], v[1], v[2])
+            *r
         };
 
-        let r_mag = (rx * rx + ry * ry + rz * rz).sqrt();
+        let r_mag = norm3(r_rel);
         if r_mag < 1.0 {
             return;
         }
@@ -110,13 +111,16 @@ impl Perturbation for DragWithAtmosphereModel {
         }
 
         let (lat, lon) = if let Some(rot) = &self.rotation_provider {
-            let fixed = rot.inertial_to_fixed(t, &[rx, ry, rz]);
+            let fixed = rot.inertial_to_fixed(t, &r_rel);
             (
-                fixed[2].atan2((fixed[0] * fixed[0] + fixed[1] * fixed[1]).sqrt()),
+                fixed[2].atan2(norm3([fixed[0], fixed[1], 0.0])),
                 fixed[1].atan2(fixed[0]),
             )
         } else {
-            (rz.atan2((rx * rx + ry * ry).sqrt()), ry.atan2(rx))
+            (
+                r_rel[2].atan2(norm3([r_rel[0], r_rel[1], 0.0])),
+                r_rel[1].atan2(r_rel[0]),
+            )
         };
         let rho = self.atmosphere.density_kg_m3(t, h, lat, lon);
         if !rho.is_finite() || rho < 1.0e-30 {
@@ -124,23 +128,15 @@ impl Perturbation for DragWithAtmosphereModel {
         }
 
         // v_rel = v - omega x r_rel  (all in km/s)
-        let vrel_x = vx - (self.omega[1] * rz - self.omega[2] * ry);
-        let vrel_y = vy - (self.omega[2] * rx - self.omega[0] * rz);
-        let vrel_z = vz - (self.omega[0] * ry - self.omega[1] * rx);
-        let vrel_mag = (vrel_x * vrel_x + vrel_y * vrel_y + vrel_z * vrel_z).sqrt();
+        let vrel = sub3(*v, cross3(self.omega, r_rel));
+        let vrel_mag = norm3(vrel);
 
         // a_drag = -0.5 * Cd * (A/m) * rho * |v_rel| * v_rel
-        // rho is kg/m^3; area is m^2; mass is kg -> a is m/s^2.
-        // Positions/velocities are km,km/s.
-        // |v_rel| is km/s = 1e3 m/s,  v_rel components are km/s.
-        // rho_km = rho * 1e9 (kg/km^3), then a = -0.5*Cd*(A/m)*rho_km*|v|*v  in km/s^2
-        // Equivalent: factor = 0.5 * Cd * (A/m) * rho * 1e9 * vrel_mag (gives 1/s)
-        //             a_i = -factor * vrel_i  (km/s^2)
         let factor = 0.5 * self.cd * self.area_over_mass * rho * KG_PER_M3_TO_KG_PER_KM3 * vrel_mag;
-
-        a_out[0] -= factor * vrel_x;
-        a_out[1] -= factor * vrel_y;
-        a_out[2] -= factor * vrel_z;
+        let a_drag = scale3(vrel, -factor);
+        a_out[0] += a_drag[0];
+        a_out[1] += a_drag[1];
+        a_out[2] += a_drag[2];
     }
 
     fn acceleration_with_context(
@@ -151,14 +147,13 @@ impl Perturbation for DragWithAtmosphereModel {
         step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
     ) {
-        let (rx, ry, rz, vx, vy, vz) = if let Some(ref prov) = self.cb_provider {
-            let cb = prov.position_at_in_step(t, step);
-            (r[0] - cb[0], r[1] - cb[1], r[2] - cb[2], v[0], v[1], v[2])
+        let r_rel = if let Some(ref prov) = self.cb_provider {
+            sub3(*r, prov.position_at_in_step(t, step))
         } else {
-            (r[0], r[1], r[2], v[0], v[1], v[2])
+            *r
         };
 
-        let r_mag = (rx * rx + ry * ry + rz * rz).sqrt();
+        let r_mag = norm3(r_rel);
         if r_mag < 1.0 {
             return;
         }
@@ -168,28 +163,29 @@ impl Perturbation for DragWithAtmosphereModel {
         }
 
         let (lat, lon) = if let Some(rot) = &self.rotation_provider {
-            let fixed = rot.inertial_to_fixed_in_step(t, &[rx, ry, rz], step);
+            let fixed = rot.inertial_to_fixed_in_step(t, &r_rel, step);
             (
-                fixed[2].atan2((fixed[0] * fixed[0] + fixed[1] * fixed[1]).sqrt()),
+                fixed[2].atan2(norm3([fixed[0], fixed[1], 0.0])),
                 fixed[1].atan2(fixed[0]),
             )
         } else {
-            (rz.atan2((rx * rx + ry * ry).sqrt()), ry.atan2(rx))
+            (
+                r_rel[2].atan2(norm3([r_rel[0], r_rel[1], 0.0])),
+                r_rel[1].atan2(r_rel[0]),
+            )
         };
         let rho = self.atmosphere.density_kg_m3(t, h, lat, lon);
         if !rho.is_finite() || rho < 1.0e-30 {
             return;
         }
 
-        let vrel_x = vx - (self.omega[1] * rz - self.omega[2] * ry);
-        let vrel_y = vy - (self.omega[2] * rx - self.omega[0] * rz);
-        let vrel_z = vz - (self.omega[0] * ry - self.omega[1] * rx);
-        let vrel_mag = (vrel_x * vrel_x + vrel_y * vrel_y + vrel_z * vrel_z).sqrt();
+        let vrel = sub3(*v, cross3(self.omega, r_rel));
+        let vrel_mag = norm3(vrel);
         let factor = 0.5 * self.cd * self.area_over_mass * rho * KG_PER_M3_TO_KG_PER_KM3 * vrel_mag;
-
-        a_out[0] -= factor * vrel_x;
-        a_out[1] -= factor * vrel_y;
-        a_out[2] -= factor * vrel_z;
+        let a_drag = scale3(vrel, -factor);
+        a_out[0] += a_drag[0];
+        a_out[1] += a_drag[1];
+        a_out[2] += a_drag[2];
     }
 }
 

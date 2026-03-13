@@ -1,20 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn norm3(v: [f64; 3]) -> f64 {
-    dot3(v, v).sqrt()
-}
+use crate::math::{cross3, dot3, norm3, scale3, sub3};
 
 fn orbital_elements_from_state(
     r: [f64; 3],
@@ -36,11 +21,7 @@ fn orbital_elements_from_state(
     }
     let v_sq = dot3(v, v);
     let rv = dot3(r, v);
-    let e_vec = [
-        ((v_sq - mu / r_norm) * r[0] - rv * v[0]) / mu,
-        ((v_sq - mu / r_norm) * r[1] - rv * v[1]) / mu,
-        ((v_sq - mu / r_norm) * r[2] - rv * v[2]) / mu,
-    ];
+    let e_vec = scale3(sub3(scale3(r, v_sq - mu / r_norm), scale3(v, rv)), 1.0 / mu);
     let e = norm3(e_vec);
     let p = h_norm * h_norm / mu;
     let energy = 0.5 * v_sq - mu / r_norm;

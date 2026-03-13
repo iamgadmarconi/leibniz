@@ -8,6 +8,7 @@ use super::sampled::{
 };
 use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::math::{norm3, scale3, sub3};
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {
@@ -122,16 +123,14 @@ impl NBody {
     #[inline]
     fn body_acceleration(&self, body: usize, segment: InterpolationSegment, y: &[f64]) -> [f64; 3] {
         let pos = self.body_position(body, segment);
-        let dx = y[0] - pos[0];
-        let dy = y[1] - pos[1];
-        let dz = y[2] - pos[2];
-        let r2 = dx * dx + dy * dy + dz * dz;
-        if r2 <= 0.0 {
+        let r_rel = sub3([y[0], y[1], y[2]], pos);
+        let r = norm3(r_rel);
+        if r <= 0.0 {
             return [0.0, 0.0, 0.0];
         }
-        let r = r2.sqrt();
+        let r2 = r * r;
         let factor = -self.mus[body] / (r * r2);
-        [factor * dx, factor * dy, factor * dz]
+        scale3(r_rel, factor)
     }
 }
 

@@ -12,6 +12,7 @@ use crate::dynamics::sampled::{
     validate_strictly_increasing_times,
 };
 use crate::errors::LeibnizResult;
+use crate::math::{cross3, mul_mat3_vec3, normalize3, orthonormalize_rows, transpose3};
 
 use super::PerturbationStepContext;
 
@@ -147,7 +148,8 @@ impl RotationProvider {
     }
 
     fn sampled_rotation(&self, t: f64) -> RotationSnapshot {
-        self.cache.get_or_update(t, || self.interpolate_sampled_rotation(t))
+        self.cache
+            .get_or_update(t, || self.interpolate_sampled_rotation(t))
     }
 
     pub fn inertial_to_fixed_in_step(
@@ -193,55 +195,6 @@ impl RotationProvider {
     pub fn cache_snapshot(&self) -> CacheSnapshot {
         self.cache.snapshot()
     }
-}
-
-fn mul_mat3_vec3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
-}
-
-fn transpose3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    [
-        [m[0][0], m[1][0], m[2][0]],
-        [m[0][1], m[1][1], m[2][1]],
-        [m[0][2], m[1][2], m[2][2]],
-    ]
-}
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
-    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if n <= 0.0 || !n.is_finite() {
-        None
-    } else {
-        Some([v[0] / n, v[1] / n, v[2] / n])
-    }
-}
-
-fn orthonormalize_rows(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let r0 = normalize3(m[0]).unwrap_or([1.0, 0.0, 0.0]);
-    let mut r1 = [
-        m[1][0] - dot3(m[1], r0) * r0[0],
-        m[1][1] - dot3(m[1], r0) * r0[1],
-        m[1][2] - dot3(m[1], r0) * r0[2],
-    ];
-    r1 = normalize3(r1).unwrap_or([0.0, 1.0, 0.0]);
-    let r2 = normalize3(cross3(r0, r1)).unwrap_or([0.0, 0.0, 1.0]);
-    [r0, r1, r2]
 }
 
 #[cfg(test)]
