@@ -7,39 +7,37 @@ use super::problem::{MgaEvaluationWorkspace, MgaKernelProblem, MgaLambertMode, M
 use super::propagation::{add3, cross3, norm3, normalize3, scale3, state_from_parts};
 use super::time_to_distance::time_to_distance;
 use super::types::{
-    BodyEphemerisTable, MgaDsmResult, MgaDsmVariables, MgaFlybyResult, MgaMissionMode,
-    MgaTrajectoryModel,
+    BodyEphemerisTable, LambertFamily, MgaFlybyResult, MgaMissionMode, MgaResult,
+    MgaTrajectoryModel, MgaVariables,
 };
 
-/// Evaluate the full GTOP-style MGADSM trajectory for the given continuous
-/// variables and kernel problem definition.
+/// Evaluate a full MGA-family trajectory for the given continuous variables
+/// and kernel problem definition.
 pub fn evaluate(
-    vars: &MgaDsmVariables,
+    vars: &MgaVariables,
     problem: &MgaKernelProblem,
     provider: &dyn MgaStateProvider,
     workspace: &mut MgaEvaluationWorkspace,
     launch_vinf_cap: Option<f64>,
-) -> MgaDsmResult {
+) -> MgaResult {
     match problem.trajectory_model {
-        MgaTrajectoryModel::Mgadsm => evaluate_mgadsm(vars, problem, provider, workspace),
-        MgaTrajectoryModel::Mga => evaluate_mga(vars, problem, provider, workspace, launch_vinf_cap),
+        MgaTrajectoryModel::Mgadsm => evaluate_mga_dsm(vars, problem, provider, workspace),
+        MgaTrajectoryModel::Mga => {
+            evaluate_mga(vars, problem, provider, workspace, launch_vinf_cap)
+        }
     }
 }
 
-fn evaluate_mgadsm(
-    vars: &MgaDsmVariables,
+fn evaluate_mga_dsm(
+    vars: &MgaVariables,
     problem: &MgaKernelProblem,
     provider: &dyn MgaStateProvider,
     workspace: &mut MgaEvaluationWorkspace,
-) -> MgaDsmResult {
+) -> MgaResult {
     let sequence = &problem.sequence;
     let n_legs = sequence.n_legs();
     let n_flybys = sequence.n_flybys();
-    let required_turning_events = if problem.mission_mode == MgaMissionMode::TimeToAus {
-        n_flybys + 1
-    } else {
-        n_flybys
-    };
+    let required_turning_events = problem.required_turning_events();
 
     if n_legs == 0
         || vars.tof.len() != n_legs
@@ -49,22 +47,13 @@ fn evaluate_mgadsm(
     {
         return infeasible_result(vars, problem);
     }
-    if let MgaLambertMode::AssignedFamilies(families) = &problem.lambert_mode {
-        if families.len() != n_legs {
-            return infeasible_result(vars, problem);
-        }
+    if !has_valid_assigned_families(problem, n_legs) {
+        return infeasible_result(vars, problem);
     }
 
-    let mut encounter_epochs = Vec::with_capacity(n_flybys + 2);
-    encounter_epochs.push(vars.t0);
-    let mut t = vars.t0;
-    for &tof in &vars.tof {
-        if !tof.is_finite() || tof <= 0.0 {
-            return infeasible_result(vars, problem);
-        }
-        t += tof;
-        encounter_epochs.push(t);
-    }
+    let Some(encounter_epochs) = build_encounter_epochs(vars) else {
+        return infeasible_result(vars, problem);
+    };
 
     let dep_body_idx = sequence.body_indices[0];
     let dep_body = match provider.body(dep_body_idx) {
@@ -115,10 +104,7 @@ fn evaluate_mgadsm(
             workspace.body_states[i + 1] = arr_body_state;
         }
 
-        let family = match &problem.lambert_mode {
-            MgaLambertMode::Reference => None,
-            MgaLambertMode::AssignedFamilies(families) => Some(families[i]),
-        };
+        let family = leg_family_for(problem, i);
         let leg_result = leg::evaluate_leg(
             current_state,
             dep_body_state,
@@ -280,7 +266,7 @@ fn evaluate_mgadsm(
                 let mut dv_penalty = 0.0;
                 let total_dv_sum: f64 = dv_breakdown.iter().sum();
                 if total_dv_sum > config.dv_total_limit {
-                    dv_penalty += dv_penalty + (total_dv_sum - config.dv_total_limit);
+                    dv_penalty += total_dv_sum - config.dv_total_limit;
                 }
                 let onboard_sum: f64 = dv_breakdown.iter().skip(1).sum();
                 if onboard_sum > config.dv_onboard_limit {
@@ -292,7 +278,7 @@ fn evaluate_mgadsm(
         }
     };
 
-    MgaDsmResult {
+    MgaResult {
         trajectory_model: problem.trajectory_model,
         total_dv,
         onboard_dv,
@@ -318,34 +304,26 @@ fn evaluate_mgadsm(
 }
 
 fn evaluate_mga(
-    vars: &MgaDsmVariables,
+    vars: &MgaVariables,
     problem: &MgaKernelProblem,
     provider: &dyn MgaStateProvider,
     workspace: &mut MgaEvaluationWorkspace,
     launch_vinf_cap: Option<f64>,
-) -> MgaDsmResult {
+) -> MgaResult {
     let sequence = &problem.sequence;
     let n_legs = sequence.n_legs();
     let n_flybys = sequence.n_flybys();
-    if n_legs == 0 || vars.tof.len() != n_legs || problem.mission_mode == MgaMissionMode::TimeToAus {
+    if n_legs == 0 || vars.tof.len() != n_legs || problem.mission_mode == MgaMissionMode::TimeToAus
+    {
         return infeasible_result(vars, problem);
     }
-    if let MgaLambertMode::AssignedFamilies(families) = &problem.lambert_mode {
-        if families.len() != n_legs {
-            return infeasible_result(vars, problem);
-        }
+    if !has_valid_assigned_families(problem, n_legs) {
+        return infeasible_result(vars, problem);
     }
 
-    let mut encounter_epochs = Vec::with_capacity(n_flybys + 2);
-    encounter_epochs.push(vars.t0);
-    let mut t = vars.t0;
-    for &tof in &vars.tof {
-        if !tof.is_finite() || tof <= 0.0 {
-            return infeasible_result(vars, problem);
-        }
-        t += tof;
-        encounter_epochs.push(t);
-    }
+    let Some(encounter_epochs) = build_encounter_epochs(vars) else {
+        return infeasible_result(vars, problem);
+    };
 
     let mut leg_results = Vec::with_capacity(n_legs);
     for i in 0..n_legs {
@@ -365,10 +343,7 @@ fn evaluate_mga(
         if i + 1 < workspace.body_states.len() {
             workspace.body_states[i + 1] = arr_body_state;
         }
-        let family = match &problem.lambert_mode {
-            MgaLambertMode::Reference => None,
-            MgaLambertMode::AssignedFamilies(families) => Some(families[i]),
-        };
+        let family = leg_family_for(problem, i);
         let leg_result = leg::evaluate_plain_leg(
             dep_body_state,
             arr_body_state,
@@ -493,7 +468,7 @@ fn evaluate_mga(
         MgaMissionMode::TimeToAus => return infeasible_result(vars, problem),
     };
 
-    MgaDsmResult {
+    MgaResult {
         trajectory_model: problem.trajectory_model,
         total_dv,
         onboard_dv,
@@ -511,14 +486,45 @@ fn evaluate_mga(
         t0: vars.t0,
         encounter_epochs,
         departure_state: first_leg.departure_state,
-        arrival_state: leg_results.last().map(|leg| leg.arrival_state).unwrap_or([0.0; 6]),
+        arrival_state: leg_results
+            .last()
+            .map(|leg| leg.arrival_state)
+            .unwrap_or([0.0; 6]),
         dv_breakdown,
         vrelin_vec: workspace.vrelin_vec.clone(),
         decision: vars.clone(),
     }
 }
 
-fn build_launch_vinf(dep_body_state: [f64; 6], vars: &MgaDsmVariables) -> Option<[f64; 3]> {
+fn build_encounter_epochs(vars: &MgaVariables) -> Option<Vec<f64>> {
+    let mut encounter_epochs = Vec::with_capacity(vars.tof.len() + 1);
+    encounter_epochs.push(vars.t0);
+    let mut epoch = vars.t0;
+    for &tof in &vars.tof {
+        if !tof.is_finite() || tof <= 0.0 {
+            return None;
+        }
+        epoch += tof;
+        encounter_epochs.push(epoch);
+    }
+    Some(encounter_epochs)
+}
+
+fn has_valid_assigned_families(problem: &MgaKernelProblem, n_legs: usize) -> bool {
+    match &problem.lambert_mode {
+        MgaLambertMode::Reference => true,
+        MgaLambertMode::AssignedFamilies(families) => families.len() == n_legs,
+    }
+}
+
+fn leg_family_for(problem: &MgaKernelProblem, leg_index: usize) -> Option<LambertFamily> {
+    match &problem.lambert_mode {
+        MgaLambertMode::Reference => None,
+        MgaLambertMode::AssignedFamilies(families) => Some(families[leg_index]),
+    }
+}
+
+fn build_launch_vinf(dep_body_state: [f64; 6], vars: &MgaVariables) -> Option<[f64; 3]> {
     if vars.launch_vinf < 0.0
         || !vars.launch_vinf.is_finite()
         || !vars.launch_dir_u.is_finite()
@@ -602,9 +608,9 @@ fn flyby_penalty_coefficient(body_id: &str) -> f64 {
     }
 }
 
-fn infeasible_result(vars: &MgaDsmVariables, problem: &MgaKernelProblem) -> MgaDsmResult {
+fn infeasible_result(vars: &MgaVariables, problem: &MgaKernelProblem) -> MgaResult {
     let n_bodies = problem.sequence.body_indices.len();
-    MgaDsmResult {
+    MgaResult {
         trajectory_model: problem.trajectory_model,
         total_dv: f64::INFINITY,
         onboard_dv: f64::INFINITY,
@@ -702,7 +708,7 @@ mod tests {
         let sequence = SequenceSpec {
             body_indices: vec![0, 1, 2],
         };
-        let vars = MgaDsmVariables {
+        let vars = MgaVariables {
             t0: 20.0 * DAY,
             launch_vinf: 3.5,
             launch_dir_u: 0.25,
@@ -754,7 +760,7 @@ mod tests {
         let sequence = SequenceSpec {
             body_indices: vec![0, 2],
         };
-        let vars = MgaDsmVariables {
+        let vars = MgaVariables {
             t0: 15.0 * DAY,
             launch_vinf: 2.8,
             launch_dir_u: 0.15,
@@ -832,7 +838,7 @@ mod tests {
         let sequence = SequenceSpec {
             body_indices: vec![0, 3],
         };
-        let vars = MgaDsmVariables {
+        let vars = MgaVariables {
             t0: 18.0 * DAY,
             launch_vinf: 2.2,
             launch_dir_u: 0.2,
@@ -877,7 +883,7 @@ mod tests {
         let sequence = SequenceSpec {
             body_indices: vec![0, 1, 2],
         };
-        let vars = MgaDsmVariables {
+        let vars = MgaVariables {
             t0: 20.0 * DAY,
             launch_vinf: 3.1,
             launch_dir_u: 0.2,
@@ -923,7 +929,7 @@ mod tests {
         let sequence = SequenceSpec {
             body_indices: vec![0, 1, 2],
         };
-        let vars = MgaDsmVariables {
+        let vars = MgaVariables {
             t0: 20.0 * DAY,
             launch_vinf: 3.4,
             launch_dir_u: 0.22,
@@ -977,7 +983,7 @@ mod tests {
         let sequence = SequenceSpec {
             body_indices: vec![0, 0, 3],
         };
-        let vars = MgaDsmVariables {
+        let vars = MgaVariables {
             t0: 12.0 * DAY,
             launch_vinf: 2.5,
             launch_dir_u: 0.2,
@@ -1027,7 +1033,7 @@ mod tests {
         let sequence = SequenceSpec {
             body_indices: vec![0, 1, 2],
         };
-        let vars = MgaDsmVariables {
+        let vars = MgaVariables {
             t0: 20.0 * DAY,
             launch_vinf: 0.0,
             launch_dir_u: 0.0,

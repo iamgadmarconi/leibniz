@@ -6,8 +6,8 @@ use crate::optimization::{Bounds, OptimizationProblem};
 
 use super::model;
 use super::types::{
-    BodyEphemerisTable, LambertFamily, MgaDsmResult, MgaDsmVariables, MgaMissionMode,
-    MgaOptimizeOptions, MgaTrajectoryModel, MgaVariableLayout, SequenceSpec,
+    BodyEphemerisTable, LambertFamily, MgaMissionMode, MgaOptimizeOptions, MgaResult,
+    MgaTrajectoryModel, MgaVariableLayout, MgaVariables, SequenceSpec,
 };
 
 #[derive(Debug, Clone)]
@@ -61,6 +61,14 @@ impl MgaKernelProblem {
     pub fn n_flybys(&self) -> usize {
         self.sequence.n_flybys()
     }
+
+    pub fn required_turning_events(&self) -> usize {
+        if matches!(self.mission_mode, MgaMissionMode::TimeToAus) {
+            self.n_flybys() + 1
+        } else {
+            self.n_flybys()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -110,7 +118,7 @@ impl MgaStateProvider for TableStateProvider {
 }
 
 #[derive(Debug, Clone)]
-pub struct MgadsmVariableBounds {
+pub struct MgaVariableBounds {
     pub trajectory_model: MgaTrajectoryModel,
     pub t0: Bounds,
     pub launch_vinf: Bounds,
@@ -122,7 +130,7 @@ pub struct MgadsmVariableBounds {
     pub gamma: Vec<Bounds>,
 }
 
-impl MgadsmVariableBounds {
+impl MgaVariableBounds {
     pub fn for_sequence(
         trajectory_model: MgaTrajectoryModel,
         sequence: &SequenceSpec,
@@ -140,62 +148,22 @@ impl MgadsmVariableBounds {
         let n_legs = sequence.n_legs();
         let n_flybys = sequence.n_flybys();
 
-        let tof = match tof_bounds_per_leg {
-            Some(bounds) => bounds
-                .iter()
-                .copied()
-                .map(pair_to_bounds)
-                .collect::<LeibnizResult<Vec<_>>>()?,
-            None => vec![pair_to_bounds(tof_bounds)?; n_legs],
-        };
+        let tof = bounds_from_pairs_or_default(tof_bounds_per_leg, n_legs, tof_bounds)?;
         let alpha = if matches!(trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            match alpha_bounds_per_leg {
-                Some(bounds) => bounds
-                    .iter()
-                    .copied()
-                    .map(pair_to_bounds)
-                    .collect::<LeibnizResult<Vec<_>>>()?,
-                None => vec![Bounds::new(0.01, 0.99); n_legs],
-            }
+            bounds_from_pairs_or_default(alpha_bounds_per_leg, n_legs, [0.01, 0.99])?
         } else {
             vec![]
         };
         let rp = if matches!(trajectory_model, MgaTrajectoryModel::Mgadsm) {
             match rp_bounds_per_flyby {
-                Some(bounds) => bounds
-                    .iter()
-                    .copied()
-                    .map(pair_to_bounds)
-                    .collect::<LeibnizResult<Vec<_>>>()?,
-                None => {
-                    let mut out = Vec::with_capacity(n_flybys);
-                    for i in 0..n_flybys {
-                        let flyby_body_idx = sequence.body_indices[i + 1];
-                        let body = ephemeris.get(flyby_body_idx).ok_or_else(|| {
-                            LeibnizError::validation(format!(
-                                "flyby body index {} is out of ephemeris range",
-                                flyby_body_idx
-                            ))
-                        })?;
-                        let r_p_min = body.radius_km + body.min_flyby_altitude_km;
-                        let r_p_max = body.radius_km * 100.0;
-                        out.push(Bounds::new(r_p_min, r_p_max));
-                    }
-                    out
-                }
+                Some(bounds) => bounds_from_pairs(bounds)?,
+                None => default_flyby_periapsis_bounds(sequence, ephemeris, n_flybys)?,
             }
         } else {
             vec![]
         };
         let gamma = if matches!(trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            match gamma_bounds_per_flyby {
-                Some(bounds) => bounds
-                    .iter()
-                    .copied()
-                    .map(pair_to_bounds)
-                    .collect::<LeibnizResult<Vec<_>>>()?,
-                None => vec![Bounds::new(-PI, PI); n_flybys],
-            }
+            bounds_from_pairs_or_default(gamma_bounds_per_flyby, n_flybys, [-PI, PI])?
         } else {
             vec![]
         };
@@ -288,7 +256,12 @@ impl MgadsmVariableBounds {
     }
 
     pub fn layout(&self, n_legs: usize) -> MgaVariableLayout {
-        MgaVariableLayout::new(self.trajectory_model, n_legs, self.rp.len(), self.gamma.len())
+        MgaVariableLayout::new(
+            self.trajectory_model,
+            n_legs,
+            self.rp.len(),
+            self.gamma.len(),
+        )
     }
 }
 
@@ -319,7 +292,7 @@ impl MgaConstraintDefinition {
         n
     }
 
-    pub fn penalty_cost(&self, result: &MgaDsmResult) -> f64 {
+    pub fn penalty_cost(&self, result: &MgaResult) -> f64 {
         let mut cost = 0.0;
         if let Some(c3_max) = self.max_c3 {
             if result.c3_departure > c3_max {
@@ -343,7 +316,7 @@ impl MgaConstraintDefinition {
         cost
     }
 
-    pub fn values(&self, result: &MgaDsmResult) -> Vec<f64> {
+    pub fn values(&self, result: &MgaResult) -> Vec<f64> {
         let mut constraints = Vec::with_capacity(self.n_inequality_constraints());
         if let Some(c3_max) = self.max_c3 {
             constraints.push(result.c3_departure - c3_max);
@@ -367,7 +340,7 @@ impl MgaConstraintDefinition {
 #[derive(Clone)]
 pub struct MgaProblemDefinition {
     pub kernel: MgaKernelProblem,
-    pub variable_bounds: MgadsmVariableBounds,
+    pub variable_bounds: MgaVariableBounds,
     pub constraints: MgaConstraintDefinition,
     pub provider: SharedStateProvider,
 }
@@ -375,19 +348,14 @@ pub struct MgaProblemDefinition {
 impl MgaProblemDefinition {
     pub fn new(
         kernel: MgaKernelProblem,
-        variable_bounds: MgadsmVariableBounds,
+        variable_bounds: MgaVariableBounds,
         constraints: MgaConstraintDefinition,
         provider: SharedStateProvider,
     ) -> LeibnizResult<Self> {
         variable_bounds.validate(&kernel.sequence)?;
         validate_constraints_for_mission(&kernel, &constraints)?;
         if matches!(kernel.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            let expected_turning_events = if matches!(kernel.mission_mode, MgaMissionMode::TimeToAus)
-            {
-                kernel.sequence.n_flybys() + 1
-            } else {
-                kernel.sequence.n_flybys()
-            };
+            let expected_turning_events = kernel.required_turning_events();
             if variable_bounds.rp.len() != expected_turning_events
                 || variable_bounds.gamma.len() != expected_turning_events
             {
@@ -408,13 +376,11 @@ impl MgaProblemDefinition {
     }
 
     pub fn n_variables(&self) -> usize {
-        MgaDsmVariables::n_variables_with_layout(self.variable_layout())
+        MgaVariables::n_variables_with_layout(self.variable_layout())
     }
 
     pub fn variable_layout(&self) -> MgaVariableLayout {
-        self.variable_bounds.layout(
-            self.kernel.sequence.n_legs(),
-        )
+        self.variable_bounds.layout(self.kernel.sequence.n_legs())
     }
 
     pub fn flat_bounds(&self) -> Vec<Bounds> {
@@ -425,8 +391,8 @@ impl MgaProblemDefinition {
         self.variable_bounds.build_initial_guess()
     }
 
-    pub fn evaluate_flat(&self, x: &[f64]) -> MgaDsmResult {
-        let vars = MgaDsmVariables::from_flat_with_layout(x, self.variable_layout());
+    pub fn evaluate_flat(&self, x: &[f64]) -> MgaResult {
+        let vars = MgaVariables::from_flat_with_layout(x, self.variable_layout());
         let mut workspace = MgaEvaluationWorkspace::for_problem(&self.kernel);
         model::evaluate(
             &vars,
@@ -514,6 +480,42 @@ fn validate_bound_list(label: &str, bounds: &[Bounds]) -> LeibnizResult<()> {
 fn pair_to_bounds(pair: [f64; 2]) -> LeibnizResult<Bounds> {
     let bounds = Bounds::new(pair[0], pair[1]);
     validate_bounds("bound pair", bounds)?;
+    Ok(bounds)
+}
+
+fn bounds_from_pairs(pairs: &[[f64; 2]]) -> LeibnizResult<Vec<Bounds>> {
+    pairs.iter().copied().map(pair_to_bounds).collect()
+}
+
+fn bounds_from_pairs_or_default(
+    pairs: Option<&[[f64; 2]]>,
+    count: usize,
+    default_pair: [f64; 2],
+) -> LeibnizResult<Vec<Bounds>> {
+    match pairs {
+        Some(pairs) => bounds_from_pairs(pairs),
+        None => Ok(vec![pair_to_bounds(default_pair)?; count]),
+    }
+}
+
+fn default_flyby_periapsis_bounds(
+    sequence: &SequenceSpec,
+    ephemeris: &[BodyEphemerisTable],
+    n_flybys: usize,
+) -> LeibnizResult<Vec<Bounds>> {
+    let mut bounds = Vec::with_capacity(n_flybys);
+    for flyby_idx in 0..n_flybys {
+        let flyby_body_idx = sequence.body_indices[flyby_idx + 1];
+        let body = ephemeris.get(flyby_body_idx).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "flyby body index {} is out of ephemeris range",
+                flyby_body_idx
+            ))
+        })?;
+        let min_periapsis_radius = body.radius_km + body.min_flyby_altitude_km;
+        let max_periapsis_radius = body.radius_km * 100.0;
+        bounds.push(Bounds::new(min_periapsis_radius, max_periapsis_radius));
+    }
     Ok(bounds)
 }
 

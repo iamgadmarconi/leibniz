@@ -1,18 +1,18 @@
-/// MGADSM optimizer: separate problem-definition and algorithm-selection layers,
-/// inspired by the Pagmo "problem + algorithm" split.
+/// MGA-family optimizer with separate problem-definition and algorithm-selection
+/// layers, inspired by the Pagmo "problem + algorithm" split.
 use crate::optimization::de::{self, DeOptions};
-use crate::optimization::mbh::{MbhOptions, solve_mbh};
+use crate::optimization::mbh::{solve_mbh, MbhOptions};
 use crate::optimization::{
-    self, NlpProblem, SqpOptions, solve_problem_de, solve_problem_mbh, solve_problem_sqp,
+    self, solve_problem_de, solve_problem_mbh, solve_problem_sqp, NlpProblem, SqpOptions,
 };
 use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 
 use super::problem::{
-    MgaConstraintDefinition, MgaLambertMode, MgaProblemDefinition, MgadsmVariableBounds,
+    MgaConstraintDefinition, MgaLambertMode, MgaProblemDefinition, MgaVariableBounds,
     SharedStateProvider, TableStateProvider,
 };
 use super::types::{
-    BodyEphemerisTable, LambertFamily, MgaDsmResult, MgaOptimizeOptions, MgaTrajectoryModel,
+    BodyEphemerisTable, LambertFamily, MgaOptimizeOptions, MgaResult, MgaTrajectoryModel,
     SequenceSpec,
 };
 
@@ -139,7 +139,7 @@ impl Default for MgaAlgorithmOptions {
 
 #[derive(Debug, Clone)]
 pub struct MgaOptimizationResult {
-    pub results: Vec<MgaDsmResult>,
+    pub results: Vec<MgaResult>,
     pub f_evals: usize,
     pub family_assignments_considered: usize,
     pub converged: bool,
@@ -272,19 +272,22 @@ fn build_nlp_problem(problem: MgaProblemDefinition) -> NlpProblem<'static> {
     }
 }
 
-fn evaluate_candidate(problem: &MgaProblemDefinition, x: &[f64]) -> MgaDsmResult {
+fn evaluate_candidate(problem: &MgaProblemDefinition, x: &[f64]) -> MgaResult {
     problem.evaluate_flat(x)
 }
 
 fn optimize_family_with_jde_sqp(
     problem: &MgaProblemDefinition,
     options: &MgaAlgorithmOptions,
-) -> (Vec<MgaDsmResult>, usize) {
+) -> (Vec<MgaResult>, usize) {
     let mut total_f_evals = 0usize;
     let de_result = solve_problem_de(problem, &options.de_options);
     total_f_evals += de_result.f_evals;
 
-    let k = options.sqp_refinement_count.max(1).min(de_result.population.len());
+    let k = options
+        .sqp_refinement_count
+        .max(1)
+        .min(de_result.population.len());
     let candidates: Vec<Vec<f64>> = de_result.population[..k].to_vec();
     let mut results = Vec::with_capacity(candidates.len());
 
@@ -304,7 +307,7 @@ fn optimize_family_with_jde_sqp(
 fn optimize_family_with_mbh_sqp(
     problem: &MgaProblemDefinition,
     options: &MgaAlgorithmOptions,
-) -> (MgaDsmResult, usize) {
+) -> (MgaResult, usize) {
     let mut mbh_options = options.mbh_options.clone();
     mbh_options.sqp_options = options.sqp_options.clone();
     let mbh_result = solve_problem_mbh(problem, &mbh_options, None);
@@ -318,7 +321,7 @@ fn optimize_family_with_sqp(
     problem: &MgaProblemDefinition,
     options: &MgaAlgorithmOptions,
     x0: Option<&[f64]>,
-) -> (MgaDsmResult, usize) {
+) -> (MgaResult, usize) {
     let opt_result = solve_problem_sqp(problem, &options.sqp_options, x0);
     (
         evaluate_candidate(problem, &opt_result.x),
@@ -411,7 +414,7 @@ pub fn optimize_sequence_global(
     mga_bounds: &MgaBounds,
     global_opts: &MgaGlobalOptions,
 ) -> MgaOptimizationResult {
-    let variable_bounds = MgadsmVariableBounds::for_sequence(
+    let variable_bounds = MgaVariableBounds::for_sequence(
         MgaTrajectoryModel::Mgadsm,
         sequence,
         ephemeris,
@@ -470,8 +473,8 @@ pub fn optimize_sequence(
     options: &MgaOptimizeOptions,
     mga_bounds: &MgaBounds,
     x0: Option<&[f64]>,
-) -> MgaDsmResult {
-    let variable_bounds = MgadsmVariableBounds::for_sequence(
+) -> MgaResult {
+    let variable_bounds = MgaVariableBounds::for_sequence(
         MgaTrajectoryModel::Mgadsm,
         sequence,
         ephemeris,
@@ -538,7 +541,9 @@ pub fn optimize_sequence(
 mod tests {
     use super::*;
     use crate::optimization::Bounds;
-    use crate::transfers::mga::{MgaConstraintDefinition, MgaProblemDefinition, MgaTrajectoryModel};
+    use crate::transfers::mga::{
+        MgaConstraintDefinition, MgaProblemDefinition, MgaTrajectoryModel,
+    };
 
     fn test_body(body_id: &str, mu: f64, radius_km: f64) -> BodyEphemerisTable {
         BodyEphemerisTable {
@@ -603,7 +608,7 @@ mod tests {
         let sequence = SequenceSpec {
             body_indices: vec![0, 1, 2],
         };
-        let variable_bounds = MgadsmVariableBounds::for_sequence(
+        let variable_bounds = MgaVariableBounds::for_sequence(
             MgaTrajectoryModel::Mga,
             &sequence,
             &ephemeris,

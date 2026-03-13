@@ -1,7 +1,6 @@
 use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 
-/// Types for the MGADSM (Multiple Gravity Assist with Deep Space Maneuvers)
-/// trajectory model.
+/// Shared types for MGA-family trajectory models.
 
 /// Pre-computed ephemeris for a single body over a time window.
 ///
@@ -218,14 +217,14 @@ impl LambertFamily {
     }
 }
 
-/// Continuous GTOP-style MGADSM decision vector.
+/// Continuous decision variables shared across MGA-family trajectory models.
 ///
-/// For MGADSM this retains the full GTOP-style direct decision vector.
-/// For plain MGA only `t0` and `tof` are active in the flattened NLP layout;
-/// the remaining fields are left at zero or empty and are used only for
-/// uniform result/reporting payloads.
+/// For `MgaTrajectoryModel::Mgadsm` this stores the full GTOP-style direct
+/// decision vector. For `MgaTrajectoryModel::Mga`, only `t0` and `tof` are
+/// active in the flattened NLP layout; the remaining fields stay empty or zero
+/// so result/reporting payloads can share one shape.
 #[derive(Debug, Clone)]
-pub struct MgaDsmVariables {
+pub struct MgaVariables {
     pub t0: f64,
     pub launch_vinf: f64,
     pub launch_dir_u: f64,
@@ -284,7 +283,7 @@ impl MgaVariableLayout {
     }
 }
 
-impl MgaDsmVariables {
+impl MgaVariables {
     /// Pack variables into a flat decision vector.
     pub fn to_flat(&self, layout: MgaVariableLayout) -> Vec<f64> {
         let mut x = Vec::with_capacity(layout.n_variables());
@@ -307,8 +306,8 @@ impl MgaDsmVariables {
         x
     }
 
-    /// Unpack from a flat decision vector given the number of flybys.
-    pub fn from_flat(x: &[f64], n_flybys: usize) -> Self {
+    /// Unpack a full MGADSM decision vector given the number of flybys.
+    pub fn from_mga_dsm_flat(x: &[f64], n_flybys: usize) -> Self {
         let n_legs = n_flybys + 1;
         Self::from_flat_with_layout(
             x,
@@ -364,8 +363,8 @@ impl MgaDsmVariables {
         }
     }
 
-    /// Number of decision variables for a given number of flybys.
-    pub fn n_variables(n_flybys: usize) -> usize {
+    /// Number of decision variables in the full MGADSM transcription.
+    pub fn n_mga_dsm_variables(n_flybys: usize) -> usize {
         let n_legs = n_flybys + 1;
         Self::n_variables_with_layout(MgaVariableLayout::new(
             MgaTrajectoryModel::Mgadsm,
@@ -380,9 +379,9 @@ impl MgaDsmVariables {
     }
 }
 
-/// Result of a single leg in the patched-conic MGADSM event chain.
+/// Result of a single leg in the patched-conic MGA event chain.
 #[derive(Debug, Clone)]
-pub struct MgadsmLegResult {
+pub struct MgaLegResult {
     pub departure_epoch: f64,
     pub arrival_epoch: f64,
     pub dsm_epoch: f64,
@@ -418,9 +417,9 @@ pub struct MgaFlybyResult {
     pub feasible: bool,
 }
 
-/// Result of evaluating the full MGADSM trajectory.
+/// Result of evaluating a full MGA-family trajectory.
 #[derive(Debug, Clone)]
-pub struct MgaDsmResult {
+pub struct MgaResult {
     /// Trajectory model used for this solution.
     pub trajectory_model: MgaTrajectoryModel,
     /// Objective value for the selected mission mode.
@@ -444,7 +443,7 @@ pub struct MgaDsmResult {
     /// Mission objective definition used to produce `total_dv`.
     pub mission_mode: MgaMissionMode,
     /// Per-leg results.
-    pub legs: Vec<MgadsmLegResult>,
+    pub legs: Vec<MgaLegResult>,
     /// Per-flyby results.
     pub flybys: Vec<MgaFlybyResult>,
     /// Whether the full trajectory is feasible.
@@ -462,10 +461,10 @@ pub struct MgaDsmResult {
     /// Reference-style incoming relative speed squared values at each flyby.
     pub vrelin_vec: Vec<f64>,
     /// Continuous variables used to build this trajectory.
-    pub decision: MgaDsmVariables,
+    pub decision: MgaVariables,
 }
 
-/// Options for the MGA/MGADSM optimizer.
+/// Options for MGA-family optimization.
 #[derive(Debug, Clone)]
 pub struct MgaOptimizeOptions {
     /// Trajectory transcription model.

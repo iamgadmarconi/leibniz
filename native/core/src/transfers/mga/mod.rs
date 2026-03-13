@@ -1,5 +1,4 @@
-/// MGADSM (Multiple Gravity Assist with Deep Space Maneuvers) trajectory
-/// model, optimizer, and sequence enumeration.
+/// MGA-family trajectory models, optimization, and sequence enumeration.
 pub mod leg;
 pub mod model;
 pub mod optimize;
@@ -11,18 +10,18 @@ pub mod types;
 
 pub use model::evaluate;
 pub use optimize::{
+    optimize_problem, optimize_problem_with_provider, optimize_sequence, optimize_sequence_global,
     MgaAlgorithmKind, MgaAlgorithmOptions, MgaBounds, MgaFamilySearchOptions, MgaGlobalOptions,
-    MgaOptimizationResult, optimize_problem, optimize_problem_with_provider, optimize_sequence,
-    optimize_sequence_global,
+    MgaOptimizationResult,
 };
 pub use problem::{
     MgaConstraintDefinition, MgaCustomTargetSpec, MgaEvaluationWorkspace, MgaKernelProblem,
-    MgaLambertMode, MgaProblemDefinition, MgaStateProvider, MgaTimeToAusConfig, MgadsmVariableBounds,
+    MgaLambertMode, MgaProblemDefinition, MgaStateProvider, MgaTimeToAusConfig, MgaVariableBounds,
     SharedStateProvider, TableStateProvider,
 };
-pub use sequence::{EnumerationConfig, enumerate_sequences};
+pub use sequence::{enumerate_sequences, EnumerationConfig};
 pub use types::{
-    BodyEphemerisTable, LambertFamily, MgadsmLegResult, MgaDsmResult, MgaDsmVariables,
-    MgaFlybyResult, MgaMissionMode, MgaOptimizeOptions, MgaTrajectoryModel, MgaVariableLayout,
+    BodyEphemerisTable, LambertFamily, MgaFlybyResult, MgaLegResult, MgaMissionMode,
+    MgaOptimizeOptions, MgaResult, MgaTrajectoryModel, MgaVariableLayout, MgaVariables,
     SequenceSpec,
 };

@@ -8,13 +8,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 
 use native_core::errors::{LeibnizError, LeibnizResult};
-use native_core::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions};
+use native_core::optimization::{de::DeOptions, mbh::MbhOptions, SqpOptions};
 use native_core::transfers::mga::propagation::{norm3, sample_two_body_segment};
 use native_core::transfers::mga::{
-    BodyEphemerisTable, EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions,
-    MgaConstraintDefinition, MgaFamilySearchOptions, MgaMissionMode, MgaOptimizeOptions,
-    MgaProblemDefinition, MgaStateProvider, MgaTrajectoryModel, MgadsmVariableBounds, SequenceSpec,
-    SharedStateProvider, enumerate_sequences, optimize_problem_with_provider,
+    enumerate_sequences, optimize_problem_with_provider, BodyEphemerisTable, EnumerationConfig,
+    MgaAlgorithmKind, MgaAlgorithmOptions, MgaConstraintDefinition, MgaFamilySearchOptions,
+    MgaMissionMode, MgaOptimizeOptions, MgaProblemDefinition, MgaResult, MgaStateProvider,
+    MgaTrajectoryModel, MgaVariableBounds, SequenceSpec, SharedStateProvider,
 };
 use native_core::transfers::{
     LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
@@ -300,7 +300,7 @@ fn seconds_bounds_from_days(bounds_days: [f64; 2]) -> [f64; 2] {
 
 fn decorate_mga_solution<'py>(
     py: Python<'py>,
-    result: &native_core::transfers::mga::MgaDsmResult,
+    result: &MgaResult,
     sequence_body_ids: &[String],
     ephemeris: &[BodyEphemerisTable],
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -763,16 +763,15 @@ fn solve_mga_global<'py>(
         custom_targets.insert(body_id, orbit);
     }
     let sequence = SequenceSpec { body_indices };
-    let trajectory_model = MgaTrajectoryModel::parse(trajectory_model).ok_or_else(|| {
-        PyValueError::new_err("trajectory_model must be one of: mgadsm, mga")
-    })?;
+    let trajectory_model = MgaTrajectoryModel::parse(trajectory_model)
+        .ok_or_else(|| PyValueError::new_err("trajectory_model must be one of: mgadsm, mga"))?;
     let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
         PyValueError::new_err(
             "mission_mode must be one of: orbit_insertion, total_dv_orbit_insertion, rendezvous, total_dv_rendezvous, asteroid_target, time2aus",
         )
     })?;
 
-    let variable_bounds = MgadsmVariableBounds::for_sequence(
+    let variable_bounds = MgaVariableBounds::for_sequence(
         trajectory_model,
         &sequence,
         &ephemeris,
@@ -1119,9 +1118,8 @@ fn solve_mga<'py>(
         custom_targets.insert(body_id, orbit);
     }
     let (sequence_spec, sequence_body_ids) = sequence_from_names(sequence, &ephemeris)?;
-    let trajectory_model = MgaTrajectoryModel::parse(trajectory_model).ok_or_else(|| {
-        PyValueError::new_err("trajectory_model must be one of: mgadsm, mga")
-    })?;
+    let trajectory_model = MgaTrajectoryModel::parse(trajectory_model)
+        .ok_or_else(|| PyValueError::new_err("trajectory_model must be one of: mgadsm, mga"))?;
     let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
         PyValueError::new_err(
             "mission_mode must be one of: orbit_insertion, total_dv_orbit_insertion, rendezvous, total_dv_rendezvous, asteroid_target, time2aus",
@@ -1136,7 +1134,7 @@ fn solve_mga<'py>(
             .collect::<Vec<_>>()
     });
     let total_tof_bounds = total_tof_bounds_days.map(seconds_bounds_from_days);
-    let variable_bounds = MgadsmVariableBounds::for_sequence(
+    let variable_bounds = MgaVariableBounds::for_sequence(
         trajectory_model,
         &sequence_spec,
         &ephemeris,
@@ -1335,8 +1333,8 @@ fn propagate_mga<'py>(
                 if dt <= 0.0 {
                     continue;
                 }
-                let (times, states) =
-                    sample_two_body_segment(state0, dt, mu_central, n_samples).map_err(to_py_err)?;
+                let (times, states) = sample_two_body_segment(state0, dt, mu_central, n_samples)
+                    .map_err(to_py_err)?;
                 for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
                     let absolute_offset = segment_start_et - launch_epoch_et + *t_local;
                     if sample_idx == 0
