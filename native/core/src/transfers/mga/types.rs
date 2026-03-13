@@ -175,6 +175,30 @@ impl MgaMissionMode {
     }
 }
 
+/// Trajectory transcription model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MgaTrajectoryModel {
+    Mgadsm,
+    Mga,
+}
+
+impl MgaTrajectoryModel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mgadsm => "mgadsm",
+            Self::Mga => "mga",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mgadsm" | "mga_dsm" => Some(Self::Mgadsm),
+            "mga" | "plain_mga" | "normal_mga" => Some(Self::Mga),
+            _ => None,
+        }
+    }
+}
+
 /// Discrete Lambert-family choice for a leg.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LambertFamily {
@@ -196,15 +220,10 @@ impl LambertFamily {
 
 /// Continuous GTOP-style MGADSM decision vector.
 ///
-/// For a sequence with `L = N + 1` legs and `N` flybys:
-/// - `t0`: launch epoch (ET seconds)
-/// - `launch_vinf`: launch hyperbolic excess magnitude (km/s)
-/// - `launch_dir_u`, `launch_dir_v`: two unit-interval parameters used to
-///   place the launch asymptote on the sphere
-/// - `tof`: time of flight for each leg (seconds), length `L`
-/// - `alpha`: DSM fraction along each leg, length `L`
-/// - `rp`: periapsis radius at each flyby (km), length `N`
-/// - `gamma`: B-plane rotation angle at each flyby (rad), length `N`
+/// For MGADSM this retains the full GTOP-style direct decision vector.
+/// For plain MGA only `t0` and `tof` are active in the flattened NLP layout;
+/// the remaining fields are left at zero or empty and are used only for
+/// uniform result/reporting payloads.
 #[derive(Debug, Clone)]
 pub struct MgaDsmVariables {
     pub t0: f64,
@@ -217,46 +236,122 @@ pub struct MgaDsmVariables {
     pub gamma: Vec<f64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MgaVariableLayout {
+    pub trajectory_model: MgaTrajectoryModel,
+    pub n_legs: usize,
+    pub n_rp: usize,
+    pub n_gamma: usize,
+}
+
+impl MgaVariableLayout {
+    pub fn new(
+        trajectory_model: MgaTrajectoryModel,
+        n_legs: usize,
+        n_rp: usize,
+        n_gamma: usize,
+    ) -> Self {
+        Self {
+            trajectory_model,
+            n_legs,
+            n_rp,
+            n_gamma,
+        }
+    }
+
+    pub fn includes_launch(self) -> bool {
+        matches!(self.trajectory_model, MgaTrajectoryModel::Mgadsm)
+    }
+
+    pub fn includes_alpha(self) -> bool {
+        matches!(self.trajectory_model, MgaTrajectoryModel::Mgadsm)
+    }
+
+    pub fn n_alpha(self) -> usize {
+        if self.includes_alpha() {
+            self.n_legs
+        } else {
+            0
+        }
+    }
+
+    pub fn n_variables(self) -> usize {
+        1 + usize::from(self.includes_launch()) * 3
+            + self.n_legs
+            + self.n_alpha()
+            + self.n_rp
+            + self.n_gamma
+    }
+}
+
 impl MgaDsmVariables {
     /// Pack variables into a flat decision vector.
-    pub fn to_flat(&self) -> Vec<f64> {
-        let n_legs = self.tof.len();
-        let n_flybys = self.rp.len();
-        let mut x = Vec::with_capacity(4 + 2 * n_legs + 2 * n_flybys);
+    pub fn to_flat(&self, layout: MgaVariableLayout) -> Vec<f64> {
+        let mut x = Vec::with_capacity(layout.n_variables());
         x.push(self.t0);
-        x.push(self.launch_vinf);
-        x.push(self.launch_dir_u);
-        x.push(self.launch_dir_v);
+        if layout.includes_launch() {
+            x.push(self.launch_vinf);
+            x.push(self.launch_dir_u);
+            x.push(self.launch_dir_v);
+        }
         x.extend_from_slice(&self.tof);
-        x.extend_from_slice(&self.alpha);
-        x.extend_from_slice(&self.rp);
-        x.extend_from_slice(&self.gamma);
+        if layout.includes_alpha() {
+            x.extend_from_slice(&self.alpha);
+        }
+        if layout.n_rp > 0 {
+            x.extend_from_slice(&self.rp[..layout.n_rp]);
+        }
+        if layout.n_gamma > 0 {
+            x.extend_from_slice(&self.gamma[..layout.n_gamma]);
+        }
         x
     }
 
     /// Unpack from a flat decision vector given the number of flybys.
     pub fn from_flat(x: &[f64], n_flybys: usize) -> Self {
         let n_legs = n_flybys + 1;
-        Self::from_flat_with_layout(x, n_legs, n_flybys, n_flybys)
+        Self::from_flat_with_layout(
+            x,
+            MgaVariableLayout::new(MgaTrajectoryModel::Mgadsm, n_legs, n_flybys, n_flybys),
+        )
     }
 
-    pub fn from_flat_with_layout(x: &[f64], n_legs: usize, n_rp: usize, n_gamma: usize) -> Self {
+    pub fn from_flat_with_layout(x: &[f64], layout: MgaVariableLayout) -> Self {
         let mut idx = 0;
         let t0 = x[idx];
         idx += 1;
-        let launch_vinf = x[idx];
-        idx += 1;
-        let launch_dir_u = x[idx];
-        idx += 1;
-        let launch_dir_v = x[idx];
-        idx += 1;
-        let tof = x[idx..idx + n_legs].to_vec();
-        idx += n_legs;
-        let alpha = x[idx..idx + n_legs].to_vec();
-        idx += n_legs;
-        let rp = x[idx..idx + n_rp].to_vec();
-        idx += n_rp;
-        let gamma = x[idx..idx + n_gamma].to_vec();
+        let (launch_vinf, launch_dir_u, launch_dir_v) = if layout.includes_launch() {
+            let launch_vinf = x[idx];
+            idx += 1;
+            let launch_dir_u = x[idx];
+            idx += 1;
+            let launch_dir_v = x[idx];
+            idx += 1;
+            (launch_vinf, launch_dir_u, launch_dir_v)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let tof = x[idx..idx + layout.n_legs].to_vec();
+        idx += layout.n_legs;
+        let alpha = if layout.includes_alpha() {
+            let values = x[idx..idx + layout.n_legs].to_vec();
+            idx += layout.n_legs;
+            values
+        } else {
+            vec![]
+        };
+        let rp = if layout.n_rp > 0 {
+            let values = x[idx..idx + layout.n_rp].to_vec();
+            idx += layout.n_rp;
+            values
+        } else {
+            vec![]
+        };
+        let gamma = if layout.n_gamma > 0 {
+            x[idx..idx + layout.n_gamma].to_vec()
+        } else {
+            vec![]
+        };
         Self {
             t0,
             launch_vinf,
@@ -272,17 +367,22 @@ impl MgaDsmVariables {
     /// Number of decision variables for a given number of flybys.
     pub fn n_variables(n_flybys: usize) -> usize {
         let n_legs = n_flybys + 1;
-        Self::n_variables_with_layout(n_legs, n_flybys, n_flybys)
+        Self::n_variables_with_layout(MgaVariableLayout::new(
+            MgaTrajectoryModel::Mgadsm,
+            n_legs,
+            n_flybys,
+            n_flybys,
+        ))
     }
 
-    pub fn n_variables_with_layout(n_legs: usize, n_rp: usize, n_gamma: usize) -> usize {
-        4 + 2 * n_legs + n_rp + n_gamma
+    pub fn n_variables_with_layout(layout: MgaVariableLayout) -> usize {
+        layout.n_variables()
     }
 }
 
-/// Result of a single leg in the patched-conic event chain.
+/// Result of a single leg in the patched-conic MGADSM event chain.
 #[derive(Debug, Clone)]
-pub struct LegResult {
+pub struct MgadsmLegResult {
     pub departure_epoch: f64,
     pub arrival_epoch: f64,
     pub dsm_epoch: f64,
@@ -310,6 +410,7 @@ pub struct MgaFlybyResult {
     pub v_inf_out: [f64; 3],
     pub periapsis_radius: f64,
     pub gamma: f64,
+    pub delta_v: f64,
     pub turning_angle: f64,
     pub eccentricity: f64,
     pub semi_major_axis: f64,
@@ -320,6 +421,8 @@ pub struct MgaFlybyResult {
 /// Result of evaluating the full MGADSM trajectory.
 #[derive(Debug, Clone)]
 pub struct MgaDsmResult {
+    /// Trajectory model used for this solution.
+    pub trajectory_model: MgaTrajectoryModel,
     /// Objective value for the selected mission mode.
     pub total_dv: f64,
     /// Onboard maneuver budget (DSM + arrival terminal maneuver).
@@ -330,6 +433,8 @@ pub struct MgaDsmResult {
     pub arrival_dv: f64,
     /// Sum of all DSM magnitudes.
     pub total_dsm_dv: f64,
+    /// Sum of all powered flyby periapsis maneuvers.
+    pub total_flyby_dv: f64,
     /// Launch hyperbolic excess magnitude (km/s).
     pub launch_vinf: f64,
     /// Departure C3 (km^2/s^2).
@@ -339,7 +444,7 @@ pub struct MgaDsmResult {
     /// Mission objective definition used to produce `total_dv`.
     pub mission_mode: MgaMissionMode,
     /// Per-leg results.
-    pub legs: Vec<LegResult>,
+    pub legs: Vec<MgadsmLegResult>,
     /// Per-flyby results.
     pub flybys: Vec<MgaFlybyResult>,
     /// Whether the full trajectory is feasible.
@@ -360,9 +465,11 @@ pub struct MgaDsmResult {
     pub decision: MgaDsmVariables,
 }
 
-/// Options for the MGADSM optimizer.
+/// Options for the MGA/MGADSM optimizer.
 #[derive(Debug, Clone)]
 pub struct MgaOptimizeOptions {
+    /// Trajectory transcription model.
+    pub trajectory_model: MgaTrajectoryModel,
     /// Mission objective definition.
     pub mission_mode: MgaMissionMode,
     /// Departure parking orbit altitude (km), used for reporting.
@@ -378,6 +485,7 @@ pub struct MgaOptimizeOptions {
 impl Default for MgaOptimizeOptions {
     fn default() -> Self {
         Self {
+            trajectory_model: MgaTrajectoryModel::Mgadsm,
             mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
             departure_altitude_km: 200.0,
             arrival_altitude_km: 300.0,

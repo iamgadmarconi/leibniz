@@ -8,11 +8,12 @@ use crate::optimization::{
 use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 
 use super::problem::{
-    MgaConstraintDefinition, MgaLambertMode, MgaProblemDefinition, MgaVariableBounds,
+    MgaConstraintDefinition, MgaLambertMode, MgaProblemDefinition, MgadsmVariableBounds,
     SharedStateProvider, TableStateProvider,
 };
 use super::types::{
-    BodyEphemerisTable, LambertFamily, MgaDsmResult, MgaOptimizeOptions, SequenceSpec,
+    BodyEphemerisTable, LambertFamily, MgaDsmResult, MgaOptimizeOptions, MgaTrajectoryModel,
+    SequenceSpec,
 };
 
 /// Legacy uniform-bounds input retained as a convenience wrapper.
@@ -410,7 +411,8 @@ pub fn optimize_sequence_global(
     mga_bounds: &MgaBounds,
     global_opts: &MgaGlobalOptions,
 ) -> MgaOptimizationResult {
-    let variable_bounds = MgaVariableBounds::for_sequence(
+    let variable_bounds = MgadsmVariableBounds::for_sequence(
+        MgaTrajectoryModel::Mgadsm,
         sequence,
         ephemeris,
         mga_bounds.t0_bounds,
@@ -469,7 +471,8 @@ pub fn optimize_sequence(
     mga_bounds: &MgaBounds,
     x0: Option<&[f64]>,
 ) -> MgaDsmResult {
-    let variable_bounds = MgaVariableBounds::for_sequence(
+    let variable_bounds = MgadsmVariableBounds::for_sequence(
+        MgaTrajectoryModel::Mgadsm,
         sequence,
         ephemeris,
         mga_bounds.t0_bounds,
@@ -535,6 +538,19 @@ pub fn optimize_sequence(
 mod tests {
     use super::*;
     use crate::optimization::Bounds;
+    use crate::transfers::mga::{MgaConstraintDefinition, MgaProblemDefinition, MgaTrajectoryModel};
+
+    fn test_body(body_id: &str, mu: f64, radius_km: f64) -> BodyEphemerisTable {
+        BodyEphemerisTable {
+            body_id: body_id.to_string(),
+            mu,
+            radius_km,
+            min_flyby_altitude_km: 250.0,
+            times_et: vec![0.0, 1.0],
+            positions: vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            velocities: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        }
+    }
 
     #[test]
     fn family_enumeration_respects_multi_rev_search_space() {
@@ -575,5 +591,50 @@ mod tests {
         let assignments = enumerate_family_assignments(3, &families, 10);
         assert_eq!(assignments.len(), 10);
         assert!(assignments.iter().all(|assignment| assignment.len() == 3));
+    }
+
+    #[test]
+    fn plain_mga_problem_uses_timing_only_layout() {
+        let ephemeris = vec![
+            test_body("earth", 398_600.435507, 6_378.1363),
+            test_body("venus", 324_858.592, 6_051.8),
+            test_body("mars", 42_828.375214, 3_396.19),
+        ];
+        let sequence = SequenceSpec {
+            body_indices: vec![0, 1, 2],
+        };
+        let variable_bounds = MgadsmVariableBounds::for_sequence(
+            MgaTrajectoryModel::Mga,
+            &sequence,
+            &ephemeris,
+            [0.0, 10.0],
+            [0.0, 8.0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            [10.0, 400.0],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let provider: SharedStateProvider = std::sync::Arc::new(TableStateProvider::new(ephemeris));
+        let problem = MgaProblemDefinition::new(
+            (
+                sequence,
+                MgaOptimizeOptions {
+                    trajectory_model: MgaTrajectoryModel::Mga,
+                    ..Default::default()
+                },
+            )
+                .into(),
+            variable_bounds,
+            MgaConstraintDefinition::default(),
+            provider,
+        )
+        .unwrap();
+        assert_eq!(problem.n_variables(), 3, "expected t0 plus two TOFs");
+        assert_eq!(problem.flat_bounds().len(), 3);
+        assert_eq!(problem.initial_guess().len(), 3);
     }
 }

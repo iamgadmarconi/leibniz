@@ -118,7 +118,7 @@ def solve_lambert_porkchop(*args: Any, **kwargs: Any) -> Any:
     return _native.solve_lambert_porkchop(*args, **kwargs)
 
 
-def solve_mga_global(*args: Any, **kwargs: Any) -> Any:
+def solve_mgadsm_global(*args: Any, **kwargs: Any) -> Any:
     require_native()
     return _native.solve_mga_global(*args, **kwargs)
 
@@ -128,7 +128,12 @@ def enumerate_mga_sequences_native(*args: Any, **kwargs: Any) -> Any:
     return _native.enumerate_mga_sequences_native(*args, **kwargs)
 
 
-def solve_mga(*args: Any, **kwargs: Any) -> Any:
+def solve_mgadsm(*args: Any, **kwargs: Any) -> Any:
+    require_native()
+    return _native.solve_mga(*args, **kwargs)
+
+
+def solve_mga_transfer(*args: Any, **kwargs: Any) -> Any:
     require_native()
     return _native.solve_mga(*args, **kwargs)
 

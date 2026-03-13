@@ -865,8 +865,8 @@ function buildStateLineGroup(name, states, color) {
   return group;
 }
 
-/** Distinct colors for MGA legs (hex). */
-const MGA_LEG_COLORS = [
+/** Distinct colors for MGADSM legs (hex). */
+const MGADSM_LEG_COLORS = [
   0xe4b8c6, 0xdd99bb, 0xac7595, 0x7b506f, 0x4d3554, 0x1f1a38,
 ];
 
@@ -878,7 +878,7 @@ function stateToScenePoint(state) {
   return new THREE.Vector3(sx, sy, sz);
 }
 
-function buildMgaTrajectoryGroup(payload, overlayId) {
+function buildMgadsmTrajectoryGroup(payload, overlayId) {
   const states = Array.isArray(payload?.states) ? payload.states : [];
   const times = Array.isArray(payload?.times) ? payload.times : [];
   const legs = Array.isArray(payload?.solution?.legs) ? payload.solution.legs : payload?.legs || [];
@@ -887,10 +887,10 @@ function buildMgaTrajectoryGroup(payload, overlayId) {
   if (states.length < 2) return null;
 
   const group = new THREE.Group();
-  group.name = "mga-trajectory";
+  group.name = "mgadsm-trajectory";
 
   if (legs.length === 0) {
-    const lineGroup = buildStateLineGroup("mga-trajectory", states, MGA_LEG_COLORS[0]);
+    const lineGroup = buildStateLineGroup("mgadsm-trajectory", states, MGADSM_LEG_COLORS[0]);
     if (lineGroup) group.add(lineGroup);
     return group;
   }
@@ -914,7 +914,7 @@ function buildMgaTrajectoryGroup(payload, overlayId) {
     while (legIdx < legBoundaries.length && t > legBoundaries[legIdx].end + tol) {
       if (legPoints.length >= 2) {
         const geometry = new THREE.BufferGeometry().setFromPoints(legPoints);
-        const color = MGA_LEG_COLORS[legIdx % MGA_LEG_COLORS.length];
+        const color = MGADSM_LEG_COLORS[legIdx % MGADSM_LEG_COLORS.length];
         group.add(new THREE.Line(geometry, new THREE.LineBasicMaterial({ color })));
       }
       legPoints = [];
@@ -928,7 +928,7 @@ function buildMgaTrajectoryGroup(payload, overlayId) {
   }
   if (legPoints.length >= 2) {
     const geometry = new THREE.BufferGeometry().setFromPoints(legPoints);
-    const color = MGA_LEG_COLORS[legIdx % MGA_LEG_COLORS.length];
+    const color = MGADSM_LEG_COLORS[legIdx % MGADSM_LEG_COLORS.length];
     group.add(new THREE.Line(geometry, new THREE.LineBasicMaterial({ color })));
   }
 
@@ -1065,10 +1065,10 @@ export function setTransferArc(states, overlayId = "default") {
   transferArcGroups.set(String(overlayId), group);
 }
 
-export function setMgaTrajectoryArc(payload, overlayId = "default") {
+export function setMgadsmTrajectoryArc(payload, overlayId = "default") {
   clearTransferArcOverlay(overlayId);
   if (!scene || !payload) return;
-  const group = buildMgaTrajectoryGroup(payload, overlayId);
+  const group = buildMgadsmTrajectoryGroup(payload, overlayId);
   if (!group) return;
   scene.add(group);
   transferArcGroups.set(String(overlayId), group);

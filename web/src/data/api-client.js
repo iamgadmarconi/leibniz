@@ -148,6 +148,10 @@ export function fetchMGAEnumerate(body) {
   return postJson("/transfers/mga/enumerate", body);
 }
 
+export function fetchMGADSMOptimize(body) {
+  return postJson("/transfers/mgadsm/optimize", body);
+}
+
 export function fetchMGAOptimize(body) {
   return postJson("/transfers/mga/optimize", body);
 }

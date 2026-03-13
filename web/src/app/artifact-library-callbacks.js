@@ -34,7 +34,7 @@ export function buildArtifactLibraryCallbacks(config) {
   const {
     setCr3bpOrbitFamily, setCr3bpOrbit, setCr3bpManifold,
     clearCr3bpOrbitFamilyOverlay, clearCr3bpOrbitOverlay, clearCr3bpManifoldOverlay,
-    setLibrationPoints, setTransferArc, setMgaTrajectoryArc, clearTransferArcOverlay, previewBodyEphemeris,
+    setLibrationPoints, setTransferArc, setMgadsmTrajectoryArc, clearTransferArcOverlay, previewBodyEphemeris,
   } = scene;
 
   function syncLibrationArtifactContext(systemId) {
@@ -115,16 +115,16 @@ export function buildArtifactLibraryCallbacks(config) {
         setTransferArc(payload?.states || [], artifactOverlayKey("transfer", item.id));
         return null;
       }
-      if (item.type === "mga_trajectory") {
+      if (item.type === "mgadsm_trajectory") {
         if (payload?.body_ephemeris && Array.isArray(payload?.times)) {
           await previewBodyEphemeris(payload.body_ephemeris, payload.times, payload.launch_epoch_utc || "");
         }
-        setMgaTrajectoryArc(payload, artifactOverlayKey("transfer", item.id));
-        return { exclusiveType: "mga_trajectory" };
+        setMgadsmTrajectoryArc(payload, artifactOverlayKey("transfer", item.id));
+        return { exclusiveType: "mgadsm_trajectory" };
       }
-      if (item.type === "mga_solution") {
+      if (item.type === "mgadsm_solution") {
         const actions = getActions();
-        await actions.restoreMgaSolutionArtifact?.(payload);
+        await actions.restoreMgadsmSolutionArtifact?.(payload);
         return null;
       }
       if (item.type === "libration_points") {
@@ -192,7 +192,7 @@ export function buildArtifactLibraryCallbacks(config) {
         clearCr3bpManifoldOverlay(artifactOverlayKey("manifold", item.id));
       } else if (item.type === "transfer_arc") {
         clearTransferArcOverlay(artifactOverlayKey("transfer", item.id));
-      } else if (item.type === "mga_trajectory") {
+      } else if (item.type === "mgadsm_trajectory") {
         clearTransferArcOverlay(artifactOverlayKey("transfer", item.id));
       } else if (item.type === "libration_points") {
         librationController.clearOverlay();
@@ -221,11 +221,11 @@ export function buildArtifactLibraryCallbacks(config) {
         await actions.computeOrbitArtifact({ requestOverride: item.params, artifactId: item.id });
       } else if (item.type === "transfer_arc") {
         await actions.computeLambertTransferArtifact({ requestOverride: item.params, artifactId: item.id });
-      } else if (item.type === "mga_solution") {
-        await actions.restoreMgaSolutionArtifact?.(getArtifactLibraryController()?.getPayloadById(item.id));
-      } else if (item.type === "mga_trajectory") {
+      } else if (item.type === "mgadsm_solution") {
+        await actions.restoreMgadsmSolutionArtifact?.(getArtifactLibraryController()?.getPayloadById(item.id));
+      } else if (item.type === "mgadsm_trajectory") {
         const payload = getArtifactLibraryController()?.getPayloadById(item.id);
-        await actions.propagateAndRenderMgaSolution?.({
+        await actions.propagateAndRenderMgadsmSolution?.({
           requestOverride: item.params,
           artifactId: item.id,
           solutionOverride: payload?.solution,
@@ -253,15 +253,15 @@ export function buildArtifactLibraryCallbacks(config) {
   };
 
   function getArtifactActionSpecs(item, payload) {
-    if (item?.type === "mga_solution") {
+    if (item?.type === "mgadsm_solution") {
       return [
         {
-          action: "seed-mga-solution",
+          action: "seed-mgadsm-solution",
           label: "Seed Simulation",
           disabled: !(payload?.solution && Array.isArray(payload?.sequence)),
         },
         {
-          action: "run-mga-solution",
+          action: "run-mgadsm-solution",
           label: "Render Trajectory",
           disabled: !(payload?.solution && Array.isArray(payload?.sequence)),
         },
@@ -282,17 +282,17 @@ export function buildArtifactLibraryCallbacks(config) {
 
   async function onArtifactAction({ action, item, payload }) {
     const actions = getActions();
-    if (action === "seed-mga-solution" && item?.type === "mga_solution") {
-      await actions.restoreMgaSolutionArtifact?.(payload);
-      await actions.seedMgaSolutionToSimulation?.({
+    if (action === "seed-mgadsm-solution" && item?.type === "mgadsm_solution") {
+      await actions.restoreMgadsmSolutionArtifact?.(payload);
+      await actions.seedMgadsmSolutionToSimulation?.({
         solutionOverride: payload?.solution,
         sequenceOverride: payload?.sequence,
       });
       return;
     }
-    if (action === "run-mga-solution" && item?.type === "mga_solution") {
-      await actions.restoreMgaSolutionArtifact?.(payload);
-      await actions.propagateAndRenderMgaSolution?.({
+    if (action === "run-mgadsm-solution" && item?.type === "mgadsm_solution") {
+      await actions.restoreMgadsmSolutionArtifact?.(payload);
+      await actions.propagateAndRenderMgadsmSolution?.({
         solutionOverride: payload?.solution,
         sequenceOverride: payload?.sequence,
       });

@@ -35,7 +35,7 @@ import {
   setCr3bpOrbit,
   setCr3bpOrbitFamily,
   setTransferArc,
-  setMgaTrajectoryArc,
+  setMgadsmTrajectoryArc,
   focusOnBody,
   handleSimulationResult,
   initScene,
@@ -62,10 +62,12 @@ import {
   fetchTisserandGraph,
   fetchMGAEnumerate,
   fetchMGAOptimize,
+  fetchMGADSMOptimize,
   fetchMGAPropagate,
   fetchModels,
   runSimulation,
 } from "../data/api-client.js";
+import { getBodyDisplayName } from "../features/simulation-form/body-systems.js";
 import { CR3BP_SYSTEMS, bodyColors, bodyMuFallback, presets } from "./constants.js";
 import { getLastResult, setBodyCatalog, setLastResult, setModels } from "./state.js";
 import { getRequiredElement, setEpochInputToNow } from "./dom.js";
@@ -240,7 +242,7 @@ export async function initApp(options = {}) {
       clearCr3bpOrbitFamilyOverlay, clearCr3bpOrbitOverlay, clearCr3bpManifoldOverlay,
       setLibrationPoints,
       setTransferArc,
-      setMgaTrajectoryArc,
+      setMgadsmTrajectoryArc,
       clearTransferArcOverlay,
       previewBodyEphemeris,
     },
@@ -477,11 +479,12 @@ export async function initApp(options = {}) {
     fetchTisserandGraph,
     fetchMGAEnumerate,
     fetchMGAOptimize,
+    fetchMGADSMOptimize,
     fetchMGAPropagate,
     handleSimulationResult,
     setupPlaybackUI: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
     addSpacecraftFocusButton,
-    setMgaTrajectoryArc,
+    setMgadsmTrajectoryArc,
     getSimulationController: () => simulationController,
     getEpochInputElement: () => simulationController?.getEpochInputElement?.(),
     els,
@@ -501,10 +504,14 @@ export async function initApp(options = {}) {
     computeHeteroclinicWorkflow,
     computeTisserandGraph: flybyActions.computeTisserandGraph,
     optimizeMGASequence: flybyActions.optimizeMGASequence,
+    optimizeMGADSMSequence: flybyActions.optimizeMGADSMSequence,
     enumerateMGASequences: flybyActions.enumerateMGASequences,
-    restoreMgaSolutionArtifact: flybyActions.restoreMgaSolutionArtifact,
+    enumerateMGADSMSequences: flybyActions.enumerateMGADSMSequences,
+    restoreMgadsmSolutionArtifact: flybyActions.restoreMgadsmSolutionArtifact,
     seedMgaSolutionToSimulation: flybyActions.seedMgaSolutionToSimulation,
+    seedMgadsmSolutionToSimulation: flybyActions.seedMgadsmSolutionToSimulation,
     propagateAndRenderMgaSolution: flybyActions.propagateAndRenderMgaSolution,
+    propagateAndRenderMgadsmSolution: flybyActions.propagateAndRenderMgadsmSolution,
   };
 
   // ── IC generation & Poincare lift ─────────────────────────────────
@@ -938,7 +945,7 @@ export async function initApp(options = {}) {
         if (!body?.id) continue;
         const option = document.createElement("option");
         option.value = body.id;
-        option.textContent = body.name || body.id;
+        option.textContent = getBodyDisplayName(body, bodies);
         selectEl.appendChild(option);
       }
     }

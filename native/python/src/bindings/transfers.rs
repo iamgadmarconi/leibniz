@@ -13,8 +13,8 @@ use native_core::transfers::mga::propagation::{norm3, sample_two_body_segment};
 use native_core::transfers::mga::{
     BodyEphemerisTable, EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions,
     MgaConstraintDefinition, MgaFamilySearchOptions, MgaMissionMode, MgaOptimizeOptions,
-    MgaProblemDefinition, MgaStateProvider, MgaVariableBounds, SequenceSpec, SharedStateProvider,
-    enumerate_sequences, optimize_problem_with_provider,
+    MgaProblemDefinition, MgaStateProvider, MgaTrajectoryModel, MgadsmVariableBounds, SequenceSpec,
+    SharedStateProvider, enumerate_sequences, optimize_problem_with_provider,
 };
 use native_core::transfers::{
     LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
@@ -310,6 +310,7 @@ fn decorate_mga_solution<'py>(
         .map(|tof| *tof / 86_400.0)
         .collect();
 
+    out.set_item("trajectory_model", result.trajectory_model.as_str())?;
     out.set_item("mission_mode", result.mission_mode.as_str())?;
     out.set_item("total_dv", result.total_dv)?;
     out.set_item("onboard_dv", result.onboard_dv)?;
@@ -324,13 +325,22 @@ fn decorate_mga_solution<'py>(
     out.set_item("total_tof_days", tof_days.iter().sum::<f64>())?;
 
     let decision = PyDict::new(py);
-    decision.set_item("launch_vinf", result.decision.launch_vinf)?;
-    decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
-    decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
+    if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
+        decision.set_item("launch_vinf", result.decision.launch_vinf)?;
+        decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
+        decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
+        decision.set_item("alpha", result.decision.alpha.clone())?;
+        decision.set_item("periapsis_radius_km", result.decision.rp.clone())?;
+        decision.set_item("gamma_rad", result.decision.gamma.clone())?;
+    } else {
+        decision.set_item("launch_vinf", py.None())?;
+        decision.set_item("launch_dir_u", py.None())?;
+        decision.set_item("launch_dir_v", py.None())?;
+        decision.set_item("alpha", py.None())?;
+        decision.set_item("periapsis_radius_km", py.None())?;
+        decision.set_item("gamma_rad", py.None())?;
+    }
     decision.set_item("tof_days", tof_days)?;
-    decision.set_item("alpha", result.decision.alpha.clone())?;
-    decision.set_item("periapsis_radius_km", result.decision.rp.clone())?;
-    decision.set_item("gamma_rad", result.decision.gamma.clone())?;
     out.set_item("decision", decision)?;
 
     let legs = PyList::empty(py);
@@ -346,21 +356,29 @@ fn decorate_mga_solution<'py>(
         )?;
         entry.set_item("departure_epoch_et", leg.departure_epoch)?;
         entry.set_item("arrival_epoch_et", leg.arrival_epoch)?;
-        entry.set_item("dsm_epoch_et", leg.dsm_epoch)?;
+        if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
+            entry.set_item("dsm_epoch_et", leg.dsm_epoch)?;
+            entry.set_item("alpha", leg.alpha)?;
+            entry.set_item("dsm_state_pre", leg.dsm_state_pre.to_vec())?;
+            entry.set_item("dsm_state_post", leg.dsm_state_post.to_vec())?;
+            entry.set_item("dsm_delta_v", leg.dsm_delta_v.to_vec())?;
+        } else {
+            entry.set_item("dsm_epoch_et", py.None())?;
+            entry.set_item("alpha", py.None())?;
+            entry.set_item("dsm_state_pre", py.None())?;
+            entry.set_item("dsm_state_post", py.None())?;
+            entry.set_item("dsm_delta_v", py.None())?;
+        }
         entry.set_item("tof_days", leg.tof_seconds / 86_400.0)?;
-        entry.set_item("alpha", leg.alpha)?;
         entry.set_item("revolutions", leg.family.revolutions)?;
         entry.set_item("path", leg.family.path.as_str())?;
         entry.set_item("branch", leg.family.branch.as_str())?;
         entry.set_item("departure_state", leg.departure_state.to_vec())?;
-        entry.set_item("dsm_state_pre", leg.dsm_state_pre.to_vec())?;
-        entry.set_item("dsm_state_post", leg.dsm_state_post.to_vec())?;
         entry.set_item("arrival_state", leg.arrival_state.to_vec())?;
         entry.set_item("v_inf_dep", leg.v_inf_dep.to_vec())?;
         entry.set_item("v_inf_arr", leg.v_inf_arr.to_vec())?;
         entry.set_item("v_inf_dep_mag", norm3(leg.v_inf_dep))?;
         entry.set_item("v_inf_arr_mag", norm3(leg.v_inf_arr))?;
-        entry.set_item("dsm_delta_v", leg.dsm_delta_v.to_vec())?;
         entry.set_item("dsm_dv", leg.dsm_dv_mag)?;
         legs.append(entry)?;
     }
@@ -390,7 +408,12 @@ fn decorate_mga_solution<'py>(
         entry.set_item("v_inf_out_mag", norm3(flyby.v_inf_out))?;
         entry.set_item("periapsis_radius_km", flyby.periapsis_radius)?;
         entry.set_item("periapsis_altitude_km", periapsis_altitude)?;
-        entry.set_item("gamma_rad", flyby.gamma)?;
+        if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
+            entry.set_item("gamma_rad", flyby.gamma)?;
+        } else {
+            entry.set_item("gamma_rad", py.None())?;
+        }
+        entry.set_item("delta_v", flyby.delta_v)?;
         entry.set_item("turning_angle_rad", flyby.turning_angle)?;
         entry.set_item("turning_angle_deg", flyby.turning_angle.to_degrees())?;
         entry.set_item("eccentricity", flyby.eccentricity)?;
@@ -659,6 +682,7 @@ fn parse_custom_target(
     rp_bounds_per_flyby = None,
     gamma_bounds_per_flyby = None,
     total_tof_bounds = None,
+    trajectory_model = "mgadsm",
     mission_mode = "total_dv_orbit_insertion",
     custom_target = None,
     departure_altitude_km = 200.0,
@@ -698,6 +722,7 @@ fn solve_mga_global<'py>(
     rp_bounds_per_flyby: Option<Vec<[f64; 2]>>,
     gamma_bounds_per_flyby: Option<Vec<[f64; 2]>>,
     total_tof_bounds: Option<[f64; 2]>,
+    trajectory_model: &str,
     mission_mode: &str,
     custom_target: Option<&Bound<'py, PyDict>>,
     departure_altitude_km: f64,
@@ -736,13 +761,17 @@ fn solve_mga_global<'py>(
         custom_targets.insert(body_id, orbit);
     }
     let sequence = SequenceSpec { body_indices };
+    let trajectory_model = MgaTrajectoryModel::parse(trajectory_model).ok_or_else(|| {
+        PyValueError::new_err("trajectory_model must be one of: mgadsm, mga")
+    })?;
     let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
         PyValueError::new_err(
             "mission_mode must be one of: orbit_insertion, total_dv_orbit_insertion, rendezvous, total_dv_rendezvous, asteroid_target, time2aus",
         )
     })?;
 
-    let variable_bounds = MgaVariableBounds::for_sequence(
+    let variable_bounds = MgadsmVariableBounds::for_sequence(
+        trajectory_model,
         &sequence,
         &ephemeris,
         t0_bounds,
@@ -762,6 +791,7 @@ fn solve_mga_global<'py>(
         (
             sequence,
             MgaOptimizeOptions {
+                trajectory_model,
                 mission_mode,
                 departure_altitude_km,
                 arrival_altitude_km,
@@ -820,6 +850,7 @@ fn solve_mga_global<'py>(
     for result in &results.results {
         let d = PyDict::new(py);
         d.set_item("feasible", result.feasible)?;
+        d.set_item("trajectory_model", result.trajectory_model.as_str())?;
         d.set_item("total_dv", result.total_dv)?;
         d.set_item("onboard_dv", result.onboard_dv)?;
         d.set_item("departure_dv", result.departure_dv)?;
@@ -836,13 +867,22 @@ fn solve_mga_global<'py>(
 
         let decision = PyDict::new(py);
         decision.set_item("t0", result.decision.t0)?;
-        decision.set_item("launch_vinf", result.decision.launch_vinf)?;
-        decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
-        decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
+        if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
+            decision.set_item("launch_vinf", result.decision.launch_vinf)?;
+            decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
+            decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
+            decision.set_item("alpha", result.decision.alpha.clone())?;
+            decision.set_item("rp", result.decision.rp.clone())?;
+            decision.set_item("gamma", result.decision.gamma.clone())?;
+        } else {
+            decision.set_item("launch_vinf", py.None())?;
+            decision.set_item("launch_dir_u", py.None())?;
+            decision.set_item("launch_dir_v", py.None())?;
+            decision.set_item("alpha", py.None())?;
+            decision.set_item("rp", py.None())?;
+            decision.set_item("gamma", py.None())?;
+        }
         decision.set_item("tof", result.decision.tof.clone())?;
-        decision.set_item("alpha", result.decision.alpha.clone())?;
-        decision.set_item("rp", result.decision.rp.clone())?;
-        decision.set_item("gamma", result.decision.gamma.clone())?;
         d.set_item("decision", decision)?;
 
         let legs_list = PyList::empty(py);
@@ -850,16 +890,24 @@ fn solve_mga_global<'py>(
             let ld = PyDict::new(py);
             ld.set_item("departure_epoch", leg.departure_epoch)?;
             ld.set_item("arrival_epoch", leg.arrival_epoch)?;
-            ld.set_item("dsm_epoch", leg.dsm_epoch)?;
+            if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
+                ld.set_item("dsm_epoch", leg.dsm_epoch)?;
+                ld.set_item("alpha", leg.alpha)?;
+                ld.set_item("dsm_state_pre", leg.dsm_state_pre.to_vec())?;
+                ld.set_item("dsm_state_post", leg.dsm_state_post.to_vec())?;
+                ld.set_item("dsm_delta_v", leg.dsm_delta_v.to_vec())?;
+            } else {
+                ld.set_item("dsm_epoch", py.None())?;
+                ld.set_item("alpha", py.None())?;
+                ld.set_item("dsm_state_pre", py.None())?;
+                ld.set_item("dsm_state_post", py.None())?;
+                ld.set_item("dsm_delta_v", py.None())?;
+            }
             ld.set_item("tof_seconds", leg.tof_seconds)?;
-            ld.set_item("alpha", leg.alpha)?;
             ld.set_item("departure_state", leg.departure_state.to_vec())?;
-            ld.set_item("dsm_state_pre", leg.dsm_state_pre.to_vec())?;
-            ld.set_item("dsm_state_post", leg.dsm_state_post.to_vec())?;
             ld.set_item("arrival_state", leg.arrival_state.to_vec())?;
             ld.set_item("v_inf_dep", leg.v_inf_dep.to_vec())?;
             ld.set_item("v_inf_arr", leg.v_inf_arr.to_vec())?;
-            ld.set_item("dsm_delta_v", leg.dsm_delta_v.to_vec())?;
             ld.set_item("dsm_dv_mag", leg.dsm_dv_mag)?;
             ld.set_item("revolutions", leg.family.revolutions)?;
             ld.set_item("path", leg.family.path.as_str())?;
@@ -878,7 +926,12 @@ fn solve_mga_global<'py>(
             fd.set_item("v_inf_in", flyby.v_inf_in.to_vec())?;
             fd.set_item("v_inf_out", flyby.v_inf_out.to_vec())?;
             fd.set_item("periapsis_radius", flyby.periapsis_radius)?;
-            fd.set_item("gamma", flyby.gamma)?;
+            if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
+                fd.set_item("gamma", flyby.gamma)?;
+            } else {
+                fd.set_item("gamma", py.None())?;
+            }
+            fd.set_item("delta_v", flyby.delta_v)?;
             fd.set_item("turning_angle", flyby.turning_angle)?;
             fd.set_item("eccentricity", flyby.eccentricity)?;
             fd.set_item("semi_major_axis", flyby.semi_major_axis)?;
@@ -985,6 +1038,7 @@ fn enumerate_mga_sequences_native<'py>(
     rp_bounds_per_flyby = None,
     gamma_bounds_per_flyby = None,
     total_tof_bounds_days = None,
+    trajectory_model = "mgadsm",
     mission_mode = "total_dv_orbit_insertion",
     custom_target = None,
     departure_altitude_km = 200.0,
@@ -1024,6 +1078,7 @@ fn solve_mga<'py>(
     rp_bounds_per_flyby: Option<Vec<[f64; 2]>>,
     gamma_bounds_per_flyby: Option<Vec<[f64; 2]>>,
     total_tof_bounds_days: Option<[f64; 2]>,
+    trajectory_model: &str,
     mission_mode: &str,
     custom_target: Option<&Bound<'py, PyDict>>,
     departure_altitude_km: f64,
@@ -1062,6 +1117,9 @@ fn solve_mga<'py>(
         custom_targets.insert(body_id, orbit);
     }
     let (sequence_spec, sequence_body_ids) = sequence_from_names(sequence, &ephemeris)?;
+    let trajectory_model = MgaTrajectoryModel::parse(trajectory_model).ok_or_else(|| {
+        PyValueError::new_err("trajectory_model must be one of: mgadsm, mga")
+    })?;
     let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
         PyValueError::new_err(
             "mission_mode must be one of: orbit_insertion, total_dv_orbit_insertion, rendezvous, total_dv_rendezvous, asteroid_target, time2aus",
@@ -1076,7 +1134,8 @@ fn solve_mga<'py>(
             .collect::<Vec<_>>()
     });
     let total_tof_bounds = total_tof_bounds_days.map(seconds_bounds_from_days);
-    let variable_bounds = MgaVariableBounds::for_sequence(
+    let variable_bounds = MgadsmVariableBounds::for_sequence(
+        trajectory_model,
         &sequence_spec,
         &ephemeris,
         t0_bounds,
@@ -1096,6 +1155,7 @@ fn solve_mga<'py>(
         (
             sequence_spec,
             MgaOptimizeOptions {
+                trajectory_model,
                 mission_mode,
                 departure_altitude_km,
                 arrival_altitude_km,
@@ -1174,6 +1234,7 @@ fn solve_mga<'py>(
 
     let out = PyDict::new(py);
     out.set_item("sequence", sequence_body_ids)?;
+    out.set_item("trajectory_model", trajectory_model.as_str())?;
     out.set_item(
         "mission_mode",
         feasible_results
@@ -1242,12 +1303,7 @@ fn propagate_mga<'py>(
         let leg: &Bound<'_, PyDict> = item.cast()?;
         let leg_departure_values = extract_optional_vec_f64(leg, "departure_state")?
             .unwrap_or_else(|| departure_state.clone());
-        let dsm_state_post_values =
-            extract_optional_vec_f64(leg, "dsm_state_post")?.ok_or_else(|| {
-                PyValueError::new_err("Each leg must include departure_state and dsm_state_post")
-            })?;
         let leg_departure_state = read_state_vec6("departure_state", &leg_departure_values)?;
-        let dsm_state_post = read_state_vec6("dsm_state_post", &dsm_state_post_values)?;
         let departure_epoch_et = extract_optional_f64(leg, "departure_epoch_et")?
             .or(extract_optional_f64(leg, "departure_epoch")?)
             .unwrap_or(launch_epoch_et);
@@ -1261,24 +1317,43 @@ fn propagate_mga<'py>(
         let pre_dt = (dsm_epoch_et - departure_epoch_et).max(0.0);
         let post_dt = (arrival_epoch_et - dsm_epoch_et).max(0.0);
         let total_dt = (arrival_epoch_et - departure_epoch_et).max(0.0);
-        let pre_samples = if total_dt > 0.0 {
-            (((samples_per_leg as f64) * (pre_dt / total_dt)).round() as usize).max(2)
-        } else {
-            2
-        };
-        let post_samples = (samples_per_leg - pre_samples + 1).max(2);
+        if let Some(dsm_state_post_values) = extract_optional_vec_f64(leg, "dsm_state_post")? {
+            let dsm_state_post = read_state_vec6("dsm_state_post", &dsm_state_post_values)?;
+            let pre_samples = if total_dt > 0.0 {
+                (((samples_per_leg as f64) * (pre_dt / total_dt)).round() as usize).max(2)
+            } else {
+                2
+            };
+            let post_samples = (samples_per_leg - pre_samples + 1).max(2);
 
-        for (state0, dt, segment_start_et, n_samples) in [
-            (leg_departure_state, pre_dt, departure_epoch_et, pre_samples),
-            (dsm_state_post, post_dt, dsm_epoch_et, post_samples),
-        ] {
-            if dt <= 0.0 {
-                continue;
+            for (state0, dt, segment_start_et, n_samples) in [
+                (leg_departure_state, pre_dt, departure_epoch_et, pre_samples),
+                (dsm_state_post, post_dt, dsm_epoch_et, post_samples),
+            ] {
+                if dt <= 0.0 {
+                    continue;
+                }
+                let (times, states) =
+                    sample_two_body_segment(state0, dt, mu_central, n_samples).map_err(to_py_err)?;
+                for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
+                    let absolute_offset = segment_start_et - launch_epoch_et + *t_local;
+                    if sample_idx == 0
+                        && all_times
+                            .last()
+                            .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
+                    {
+                        continue;
+                    }
+                    all_times.push(absolute_offset);
+                    all_states.push(state.to_vec());
+                }
             }
+        } else {
             let (times, states) =
-                sample_two_body_segment(state0, dt, mu_central, n_samples).map_err(to_py_err)?;
+                sample_two_body_segment(leg_departure_state, total_dt, mu_central, samples_per_leg)
+                    .map_err(to_py_err)?;
             for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
-                let absolute_offset = segment_start_et - launch_epoch_et + *t_local;
+                let absolute_offset = departure_epoch_et - launch_epoch_et + *t_local;
                 if sample_idx == 0
                     && all_times
                         .last()

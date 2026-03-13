@@ -1,5 +1,5 @@
 /**
- * Flyby workflow actions: Tisserand graph rendering, MGA sequence enumeration,
+ * Flyby workflow actions: Tisserand graph rendering, MGADSM sequence enumeration,
  * global optimization, and ranked result display.
  */
 
@@ -47,6 +47,10 @@ function formatMissionMode(mode) {
   }
 }
 
+function formatTrajectoryModelLabel(model) {
+  return String(model || "").toLowerCase() === "mga" ? "MGA" : "MGADSM";
+}
+
 function formatSequenceLabel(sequence) {
   return (Array.isArray(sequence) ? sequence : [])
     .map((bodyId) => getBodyDisplayName(bodyId))
@@ -60,7 +64,7 @@ function formatLegFamily(leg) {
   return `${revs} rev, ${path}, ${branch}`;
 }
 
-function summarizeMgaSolution(result) {
+function summarizeMgadsmSolution(result) {
   if (!result) return "No solution";
   const launch = String(result.launch_epoch_utc || "").trim() || "launch n/a";
   const tof = Number.isFinite(Number(result.total_tof_days))
@@ -72,20 +76,20 @@ function summarizeMgaSolution(result) {
   return `${objective} | ${launch} | ${tof}`;
 }
 
-function buildMgaSolutionArtifactId(sequence, result) {
+function buildMgadsmSolutionArtifactId(sequence, result) {
   const seq = (Array.isArray(sequence) ? sequence : []).map((part) => String(part || "").toLowerCase()).join("-");
   const launchKey = String(result?.launch_epoch_utc || "unknown")
     .toLowerCase()
     .replaceAll(/[^a-z0-9]+/g, "-")
     .replaceAll(/^-+|-+$/g, "");
-  return `mga-solution:${seq || "sequence"}:${launchKey || "launch"}`;
+  return `mgadsm-solution:${seq || "sequence"}:${launchKey || "launch"}`;
 }
 
-function buildMgaTrajectoryArtifactId(sequence, result) {
-  return `mga-trajectory:${buildMgaSolutionArtifactId(sequence, result).replace(/^mga-solution:/, "")}`;
+function buildMgadsmTrajectoryArtifactId(sequence, result) {
+  return `mgadsm-trajectory:${buildMgadsmSolutionArtifactId(sequence, result).replace(/^mgadsm-solution:/, "")}`;
 }
 
-const MGA_BODY_FALLBACK_IDS = [
+const MGADSM_BODY_FALLBACK_IDS = [
   "mercury",
   "venus",
   "earth",
@@ -104,7 +108,7 @@ function bodyEntriesFromIds(ids, colors = bodyColors) {
   }));
 }
 
-function getMgaSelectableBodies(bodyCatalog) {
+function getMgadsmSelectableBodies(bodyCatalog) {
   const catalogBodies = (Array.isArray(bodyCatalog) ? bodyCatalog : [])
     .map((body) => {
       const id = String(getBodyName(body) || "").trim().toLowerCase();
@@ -113,11 +117,11 @@ function getMgaSelectableBodies(bodyCatalog) {
     .filter((body) => body && body.id !== "sun" && !isAsteroidBodyId(body.id));
 
   if (catalogBodies.length > 0) return catalogBodies;
-  return MGA_BODY_FALLBACK_IDS.map((id) => ({ id }));
+  return MGADSM_BODY_FALLBACK_IDS.map((id) => ({ id }));
 }
 
 function bodyEntriesFromCatalog(bodyCatalog) {
-  return getMgaSelectableBodies(bodyCatalog).map((body) => ({
+  return getMgadsmSelectableBodies(bodyCatalog).map((body) => ({
     id: body.id,
     label: getBodyDisplayName(body, bodyCatalog),
     color: body.color || bodyColors[body.id] || "#808080",
@@ -132,25 +136,39 @@ export function createFlybyActions({
   fetchTisserandGraph,
   fetchMGAEnumerate,
   fetchMGAOptimize,
+  fetchMGADSMOptimize,
   fetchMGAPropagate,
   handleSimulationResult,
   setupPlaybackUI,
   addSpacecraftFocusButton,
-  setMgaTrajectoryArc,
+  setMgadsmTrajectoryArc,
   getSimulationController,
   getEpochInputElement,
   els,
 }) {
   let tisserandData = null;
-  let mgaResult = null;
+  let mgadsmResult = null;
   let optimizeResult = null;
   let selectedSolutionIndex = -1;
-  let latestMgaSolutionArtifactId = null;
-  let latestMgaTrajectoryArtifactId = null;
+  let latestMgadsmSolutionArtifactId = null;
+  let latestMgadsmTrajectoryArtifactId = null;
   let enumeratedSequences = [];
   let selectedSequence = null;
   let selectedSequencePrefix = [];
-  let mgaBodyCatalog = [];
+  let mgaResult = null;
+  let mgaOptimizeResult = null;
+  let mgaSelectedSolutionIndex = -1;
+  let mgaLatestSolutionArtifactId = null;
+  let mgaLatestTrajectoryArtifactId = null;
+  let mgaEnumeratedSequences = [];
+  let mgaSelectedSequence = null;
+  let mgaSelectedSequencePrefix = [];
+  let mgadsmBodyCatalog = [];
+  let isMgadsmEnumerating = false;
+  let hasMgadsmEnumerationStarted = false;
+  let mgadsmEnumerationError = "";
+  let mgadsmEnumerateTimer = null;
+  let mgadsmEnumerateRequestId = 0;
   let isMgaEnumerating = false;
   let hasMgaEnumerationStarted = false;
   let mgaEnumerationError = "";
@@ -159,13 +177,18 @@ export function createFlybyActions({
 
   let tisserandSelectedIds = new Set(["venus", "earth", "mars", "jupiter"]);
   let flybySelectedIds = new Set(["venus", "earth", "mars"]);
+  let mgaFlybySelectedIds = new Set(["venus", "earth", "mars"]);
 
   function getTisserandBodyEntries() {
-    return bodyEntriesFromCatalog(mgaBodyCatalog);
+    return bodyEntriesFromCatalog(mgadsmBodyCatalog);
+  }
+
+  function getMgadsmBodyEntries() {
+    return bodyEntriesFromCatalog(mgadsmBodyCatalog);
   }
 
   function getMgaBodyEntries() {
-    return bodyEntriesFromCatalog(mgaBodyCatalog);
+    return bodyEntriesFromCatalog(mgadsmBodyCatalog);
   }
 
   function syncTisserandBodyControls() {
@@ -181,9 +204,9 @@ export function createFlybyActions({
     });
   }
 
-  function syncMgaSelectOptions(selectEl, preferredValue) {
+  function syncMgadsmSelectOptions(selectEl, preferredValue) {
     if (!selectEl) return;
-    const options = getMgaBodyEntries();
+    const options = getMgadsmBodyEntries();
     const currentValue = String(selectEl.value || "").trim().toLowerCase();
     const nextValue = currentValue || preferredValue;
 
@@ -204,25 +227,42 @@ export function createFlybyActions({
     }
   }
 
-  function syncMgaBodyControls() {
-    const entries = getMgaBodyEntries();
+  function syncMgadsmBodyControls() {
+    const entries = getMgadsmBodyEntries();
     const validIds = new Set(entries.map((entry) => entry.id));
 
     flybySelectedIds = new Set(
       Array.from(flybySelectedIds).filter((id) => validIds.has(id)),
     );
-    syncMgaSelectOptions(els.workflowMgaDepartureBodyEl, "earth");
-    syncMgaSelectOptions(els.workflowMgaArrivalBodyEl, "mars");
+    syncMgadsmSelectOptions(els.workflowMgadsmDepartureBodyEl, "earth");
+    syncMgadsmSelectOptions(els.workflowMgadsmArrivalBodyEl, "mars");
     flybyBodySelector?.update({
       bodyEntries: entries,
       selectedIds: flybySelectedIds,
     });
   }
 
+  function syncMgaBodyControls() {
+    const entries = getMgaBodyEntries();
+    const validIds = new Set(entries.map((entry) => entry.id));
+
+    mgaFlybySelectedIds = new Set(
+      Array.from(mgaFlybySelectedIds).filter((id) => validIds.has(id)),
+    );
+    syncMgadsmSelectOptions(els.workflowMgaDepartureBodyEl, "earth");
+    syncMgadsmSelectOptions(els.workflowMgaArrivalBodyEl, "mars");
+    mgaFlybyBodySelector?.update({
+      bodyEntries: entries,
+      selectedIds: mgaFlybySelectedIds,
+    });
+  }
+
   function setBodyCatalog(nextBodyCatalog) {
-    mgaBodyCatalog = Array.isArray(nextBodyCatalog) ? [...nextBodyCatalog] : [];
+    mgadsmBodyCatalog = Array.isArray(nextBodyCatalog) ? [...nextBodyCatalog] : [];
     syncTisserandBodyControls();
+    syncMgadsmBodyControls();
     syncMgaBodyControls();
+    scheduleMgadsmEnumeration();
     scheduleMgaEnumeration();
   }
 
@@ -239,14 +279,28 @@ export function createFlybyActions({
       })
     : null;
 
-  const flybyBodySelector = els.workflowMgaFlybyCandidatesEl
+  const flybyBodySelector = els.workflowMgadsmFlybyCandidatesEl
     ? createBodySelector({
-        container: els.workflowMgaFlybyCandidatesEl,
-        bodyEntries: getMgaBodyEntries(),
+        container: els.workflowMgadsmFlybyCandidatesEl,
+        bodyEntries: getMgadsmBodyEntries(),
         selectedIds: flybySelectedIds,
         onSelectionChange: (next) => {
           flybySelectedIds = next;
           flybyBodySelector?.update({ selectedIds: next });
+          scheduleMgadsmEnumeration();
+        },
+        groupLabel: "Flyby candidates",
+      })
+    : null;
+
+  const mgaFlybyBodySelector = els.workflowMgaFlybyCandidatesEl
+    ? createBodySelector({
+        container: els.workflowMgaFlybyCandidatesEl,
+        bodyEntries: getMgaBodyEntries(),
+        selectedIds: mgaFlybySelectedIds,
+        onSelectionChange: (next) => {
+          mgaFlybySelectedIds = next;
+          mgaFlybyBodySelector?.update({ selectedIds: next });
           scheduleMgaEnumeration();
         },
         groupLabel: "Flyby candidates",
@@ -254,9 +308,24 @@ export function createFlybyActions({
     : null;
 
   syncTisserandBodyControls();
+  syncMgadsmBodyControls();
   syncMgaBodyControls();
 
-  const launchRangePicker = els.workflowMgaLaunchRangeEl
+  const launchRangePicker = els.workflowMgadsmLaunchRangeEl
+    ? flatpickr(els.workflowMgadsmLaunchRangeEl, {
+        mode: "range",
+        dateFormat: "Y-m-d",
+        allowInput: false,
+        clickOpens: true,
+        disableMobile: true,
+        defaultDate: (() => {
+          const y = new Date().getUTCFullYear();
+          return [`${y}-01-01`, `${y}-12-31`];
+        })(),
+      })
+    : null;
+
+  const mgaLaunchRangePicker = els.workflowMgaLaunchRangeEl
     ? flatpickr(els.workflowMgaLaunchRangeEl, {
         mode: "range",
         dateFormat: "Y-m-d",
@@ -279,6 +348,20 @@ export function createFlybyActions({
         end: picker.formatDate(selectedDates[1], "Y-m-d"),
       };
     }
+    const raw = String(els.workflowMgadsmLaunchRangeEl?.value || "").trim();
+    const parts = raw.split(" to ").map((p) => p.trim()).filter(Boolean);
+    return { start: parts[0] || "", end: parts[1] || "" };
+  }
+
+  function readMgaLaunchRange() {
+    const picker = mgaLaunchRangePicker;
+    const selectedDates = Array.isArray(picker?.selectedDates) ? picker.selectedDates : [];
+    if (selectedDates.length >= 2 && typeof picker?.formatDate === "function") {
+      return {
+        start: picker.formatDate(selectedDates[0], "Y-m-d"),
+        end: picker.formatDate(selectedDates[1], "Y-m-d"),
+      };
+    }
     const raw = String(els.workflowMgaLaunchRangeEl?.value || "").trim();
     const parts = raw.split(" to ").map((p) => p.trim()).filter(Boolean);
     return { start: parts[0] || "", end: parts[1] || "" };
@@ -294,8 +377,55 @@ export function createFlybyActions({
     };
   }
 
-  function readMgaParams() {
+  function readMgadsmParams() {
     const flybyCandidates = Array.from(flybySelectedIds);
+
+    const maxTotalTofRaw = els.workflowMgadsmMaxTotalTofEl?.value;
+    const maxC3Raw = els.workflowMgadsmMaxC3El?.value;
+    const maxArrVinfRaw = els.workflowMgadsmMaxArrVinfEl?.value;
+    const minLaunchVinfRaw = els.workflowMgadsmLaunchVinfMinEl?.value;
+    const maxLaunchVinfRaw = els.workflowMgadsmLaunchVinfMaxEl?.value;
+    const missionMode = els.workflowMgadsmMissionModeEl?.value || "total_dv_orbit_insertion";
+    const asteroidNumberRaw = String(els.workflowMgadsmArrivalAsteroidNumberEl?.value || "").trim();
+    const asteroidNumber = asteroidNumberRaw ? parseInt(asteroidNumberRaw, 10) : null;
+    const arrivalBody = missionMode === "asteroid_target" && Number.isFinite(asteroidNumber) && asteroidNumber > 0
+      ? `ast_${asteroidNumber}`
+      : (els.workflowMgadsmArrivalBodyEl?.value || "mars");
+
+    return {
+      departure_body: els.workflowMgadsmDepartureBodyEl?.value || "earth",
+      arrival_body: arrivalBody,
+      target_asteroid_number: Number.isFinite(asteroidNumber) ? asteroidNumber : null,
+      flyby_candidates: flybyCandidates.length > 0 ? flybyCandidates : ["venus", "earth", "mars"],
+      max_flybys: parseInt(els.workflowMgadsmMaxFlybysEl?.value, 10) || 2,
+      allow_resonant: els.workflowMgadsmAllowResonantEl?.value === "true",
+      mission_mode: missionMode,
+      ...(function () {
+        const r = readLaunchRange();
+        return { launch_start: r.start, launch_end: r.end };
+      })(),
+      launch_vinf_min: minLaunchVinfRaw ? parseFloat(minLaunchVinfRaw) : 0.0,
+      launch_vinf_max: maxLaunchVinfRaw ? parseFloat(maxLaunchVinfRaw) : 8.0,
+      tof_min: parseFloat(els.workflowMgadsmTofMinEl?.value) || 60,
+      tof_max: parseFloat(els.workflowMgadsmTofMaxEl?.value) || 500,
+      max_total_tof_days: maxTotalTofRaw ? parseFloat(maxTotalTofRaw) : null,
+      max_c3: maxC3Raw ? parseFloat(maxC3Raw) : null,
+      max_arrival_vinf: maxArrVinfRaw ? parseFloat(maxArrVinfRaw) : null,
+      departure_altitude_km: parseFloat(els.workflowMgadsmDepartureAltitudeEl?.value) || 200,
+      arrival_altitude_km: parseFloat(els.workflowMgadsmArrivalAltitudeEl?.value) || 300,
+      arrival_eccentricity: parseFloat(els.workflowMgadsmArrivalEccentricityEl?.value) || 0,
+      max_revolutions: parseInt(els.workflowMgadsmMaxRevolutionsEl?.value, 10) || 0,
+      allow_short_way: els.workflowMgadsmAllowShortWayEl?.value === "true",
+      allow_long_way: els.workflowMgadsmAllowLongWayEl?.value === "true",
+      allow_right_branch: els.workflowMgadsmAllowRightBranchEl?.value === "true",
+      allow_left_branch: els.workflowMgadsmAllowLeftBranchEl?.value === "true",
+      population_size: parseInt(els.workflowMgadsmPopSizeEl?.value, 10) || 0,
+      generations: parseInt(els.workflowMgadsmGenerationsEl?.value, 10) || 500,
+    };
+  }
+
+  function readMgaParams() {
+    const flybyCandidates = Array.from(mgaFlybySelectedIds);
 
     const maxTotalTofRaw = els.workflowMgaMaxTotalTofEl?.value;
     const maxC3Raw = els.workflowMgaMaxC3El?.value;
@@ -310,6 +440,7 @@ export function createFlybyActions({
       : (els.workflowMgaArrivalBodyEl?.value || "mars");
 
     return {
+      trajectory_model: "mga",
       departure_body: els.workflowMgaDepartureBodyEl?.value || "earth",
       arrival_body: arrivalBody,
       target_asteroid_number: Number.isFinite(asteroidNumber) ? asteroidNumber : null,
@@ -318,7 +449,7 @@ export function createFlybyActions({
       allow_resonant: els.workflowMgaAllowResonantEl?.value === "true",
       mission_mode: missionMode,
       ...(function () {
-        const r = readLaunchRange();
+        const r = readMgaLaunchRange();
         return { launch_start: r.start, launch_end: r.end };
       })(),
       launch_vinf_min: minLaunchVinfRaw ? parseFloat(minLaunchVinfRaw) : 0.0,
@@ -380,8 +511,8 @@ export function createFlybyActions({
     return Array.from(counts.entries())
       .map(([bodyId, count]) => ({ bodyId, count }))
       .sort((left, right) =>
-        getBodyDisplayName(left.bodyId, mgaBodyCatalog).localeCompare(
-          getBodyDisplayName(right.bodyId, mgaBodyCatalog),
+        getBodyDisplayName(left.bodyId, mgadsmBodyCatalog).localeCompare(
+          getBodyDisplayName(right.bodyId, mgadsmBodyCatalog),
         ));
   }
 
@@ -399,30 +530,30 @@ export function createFlybyActions({
     return nextPrefix;
   }
 
-  function syncMgaActionState() {
-    if (els.workflowMgaOptimizeBtnEl) {
-      els.workflowMgaOptimizeBtnEl.disabled = isMgaEnumerating || !selectedSequence;
+  function syncMgadsmActionState() {
+    if (els.workflowMgadsmOptimizeBtnEl) {
+      els.workflowMgadsmOptimizeBtnEl.disabled = isMgadsmEnumerating || !selectedSequence;
     }
 
     const hasSelectedSolution = Boolean(
-      !isMgaEnumerating && mgaResult && Array.isArray(optimizeResult?.sequence),
+      !isMgadsmEnumerating && mgadsmResult && Array.isArray(optimizeResult?.sequence),
     );
-    if (els.workflowMgaSeedBtnEl) {
-      els.workflowMgaSeedBtnEl.disabled = !hasSelectedSolution;
+    if (els.workflowMgadsmSeedBtnEl) {
+      els.workflowMgadsmSeedBtnEl.disabled = !hasSelectedSolution;
     }
-    if (els.workflowMgaRunBtnEl) {
-      els.workflowMgaRunBtnEl.disabled = !hasSelectedSolution;
+    if (els.workflowMgadsmRunBtnEl) {
+      els.workflowMgadsmRunBtnEl.disabled = !hasSelectedSolution;
     }
   }
 
   function setSelectedSolutionCard(idx) {
-    if (!els.workflowMgaResultEl) return;
-    els.workflowMgaResultEl.querySelectorAll(".workflow-solution-card").forEach((card, cardIdx) => {
+    if (!els.workflowMgadsmResultEl) return;
+    els.workflowMgadsmResultEl.querySelectorAll(".workflow-solution-card").forEach((card, cardIdx) => {
       card.classList.toggle("workflow-sequence-card--selected", cardIdx === idx);
     });
   }
 
-  function renderMgaTradePlot(result, selectedIdx = 0) {
+  function renderMgadsmTradePlot(result, selectedIdx = 0) {
     if (!plotController) return;
 
     const solutions = Array.isArray(result?.solutions) ? result.solutions : [];
@@ -437,7 +568,7 @@ export function createFlybyActions({
         xLabel: "Total TOF (days)",
         yLabel: "Objective J (km/s)",
         showLegend: false,
-        metaHtml: buildMgaResultHtml(selected),
+        metaHtml: buildMgadsmResultHtml(selected),
       });
       plotController.activateWorkflowTab();
       return;
@@ -518,7 +649,7 @@ export function createFlybyActions({
       xLabel: "Total TOF (days)",
       yLabel: "Objective J (km/s)",
       showLegend: false,
-      metaHtml: buildMgaResultHtml(selected),
+      metaHtml: buildMgadsmResultHtml(selected),
       layout: {
         hovermode: "closest",
       },
@@ -526,9 +657,9 @@ export function createFlybyActions({
     plotController.activateWorkflowTab();
   }
 
-  function registerSelectedMgaSolutionArtifact(solution = mgaResult, optimization = optimizeResult) {
+  function registerSelectedMgadsmSolutionArtifact(solution = mgadsmResult, optimization = optimizeResult) {
     if (!artifactLibraryController || !solution || !Array.isArray(optimization?.sequence)) return null;
-    const artifactId = latestMgaSolutionArtifactId || buildMgaSolutionArtifactId(optimization.sequence, solution);
+    const artifactId = latestMgadsmSolutionArtifactId || buildMgadsmSolutionArtifactId(optimization.sequence, solution);
     const payload = {
       sequence: optimization.sequence,
       optimization_request: optimization.request || null,
@@ -536,9 +667,9 @@ export function createFlybyActions({
       solution,
       optimization,
     };
-    latestMgaSolutionArtifactId = artifactLibraryController.registerArtifact({
+    latestMgadsmSolutionArtifactId = artifactLibraryController.registerArtifact({
       id: artifactId,
-      type: "mga_solution",
+      type: "mgadsm_solution",
       label: formatSequenceLabel(optimization.sequence),
       params: {
         sequence: optimization.sequence,
@@ -546,13 +677,13 @@ export function createFlybyActions({
         optimization_request: optimization.request || null,
       },
       payload,
-      summary: summarizeMgaSolution(solution),
+      summary: summarizeMgadsmSolution(solution),
       visible: false,
     });
-    return latestMgaSolutionArtifactId;
+    return latestMgadsmSolutionArtifactId;
   }
 
-  function restoreMgaSolutionArtifact(payload) {
+  function restoreMgadsmSolutionArtifact(payload) {
     const solution = payload?.solution;
     const optimization = payload?.optimization;
     const sequence = Array.isArray(payload?.sequence) ? payload.sequence : optimization?.sequence;
@@ -568,43 +699,43 @@ export function createFlybyActions({
     selectedSolutionIndex = matchedIndex >= 0 ? matchedIndex : 0;
     renderOptimizeResults(optimizeResult);
     if (selectedSolutionIndex >= 0) {
-      selectMgaSolution(selectedSolutionIndex);
+      selectMgadsmSolution(selectedSolutionIndex);
     }
     return true;
   }
 
-  function selectMgaSolution(idx) {
+  function selectMgadsmSolution(idx) {
     const solutions = Array.isArray(optimizeResult?.solutions) ? optimizeResult.solutions : [];
     if (!Number.isInteger(idx) || idx < 0 || idx >= solutions.length) return false;
     selectedSolutionIndex = idx;
-    mgaResult = solutions[idx];
+    mgadsmResult = solutions[idx];
     setSelectedSolutionCard(idx);
-    renderMgaTradePlot(optimizeResult, idx);
-    registerSelectedMgaSolutionArtifact();
-    syncMgaActionState();
+    renderMgadsmTradePlot(optimizeResult, idx);
+    registerSelectedMgadsmSolutionArtifact();
+    syncMgadsmActionState();
     return true;
   }
 
   function renderOptimizeResults(result) {
-    if (!els.workflowMgaResultEl) return;
+    if (!els.workflowMgadsmResultEl) return;
     if (!result) {
-      mgaResult = null;
+      mgadsmResult = null;
       selectedSolutionIndex = -1;
-      els.workflowMgaResultEl.innerHTML =
+      els.workflowMgadsmResultEl.innerHTML =
         '<div class="workflow-meta-empty">Optimize a resolved chain to see ranked solutions.</div>';
-      renderMgaTradePlot(null, -1);
-      syncMgaActionState();
+      renderMgadsmTradePlot(null, -1);
+      syncMgadsmActionState();
       return;
     }
 
     const solutions = result.solutions || [];
     if (solutions.length === 0) {
-      mgaResult = null;
+      mgadsmResult = null;
       selectedSolutionIndex = -1;
-      els.workflowMgaResultEl.innerHTML =
+      els.workflowMgadsmResultEl.innerHTML =
         '<div class="workflow-meta-empty">No feasible solutions.</div>';
-      renderMgaTradePlot(result, -1);
-      syncMgaActionState();
+      renderMgadsmTradePlot(result, -1);
+      syncMgadsmActionState();
       return;
     }
 
@@ -618,32 +749,32 @@ export function createFlybyActions({
       </div>`;
     });
 
-    els.workflowMgaResultEl.innerHTML =
+    els.workflowMgadsmResultEl.innerHTML =
       `<div class="workflow-meta-title">Ranked Solutions (click to inspect)</div>` +
       `<div class="workflow-sequence-list">${rows.join("")}</div>`;
 
-    els.workflowMgaResultEl.querySelectorAll(".workflow-solution-card").forEach((row) => {
+    els.workflowMgadsmResultEl.querySelectorAll(".workflow-solution-card").forEach((row) => {
       row.addEventListener("click", () => {
         const idx = parseInt(row.dataset.solIdx, 10);
-        if (Number.isFinite(idx) && solutions[idx]) selectMgaSolution(idx);
+        if (Number.isFinite(idx) && solutions[idx]) selectMgadsmSolution(idx);
       });
     });
 
-    selectMgaSolution(0);
+    selectMgadsmSolution(0);
   }
 
-  function clearMgaOptimizationState() {
+  function clearMgadsmOptimizationState() {
     optimizeResult = null;
-    mgaResult = null;
+    mgadsmResult = null;
     selectedSolutionIndex = -1;
-    latestMgaSolutionArtifactId = null;
+    latestMgadsmSolutionArtifactId = null;
     renderOptimizeResults(null);
   }
 
   function renderSequenceList(sequences = enumeratedSequences) {
-    if (!els.workflowMgaSequenceListEl) return;
+    if (!els.workflowMgadsmSequenceListEl) return;
 
-    const params = readMgaParams();
+    const params = readMgadsmParams();
     const departureBody = params.departure_body;
     selectedSequencePrefix = buildInitialSequencePrefix(departureBody, selectedSequencePrefix);
 
@@ -651,16 +782,16 @@ export function createFlybyActions({
     const matching = getMatchingSequences(selectedSequencePrefix, sequences);
     const resolvedSequence = resolveCompletedSequence(selectedSequencePrefix, sequences);
 
-    let summaryText = "Adjust MGA inputs to build a candidate chain.";
-    if (mgaEnumerationError) {
-      summaryText = mgaEnumerationError;
-    } else if (isMgaEnumerating) {
+    let summaryText = "Adjust MGADSM inputs to build a candidate chain.";
+    if (mgadsmEnumerationError) {
+      summaryText = mgadsmEnumerationError;
+    } else if (isMgadsmEnumerating) {
       summaryText = "Updating candidate chains...";
     } else if (resolvedSequence) {
       summaryText = "Resolved sequence selected. Ready to optimize.";
     } else if (matching.length > 0) {
       summaryText = `${matching.length} valid completion(s) remain for this prefix.`;
-    } else if (hasMgaEnumerationStarted) {
+    } else if (hasMgadsmEnumerationStarted) {
       summaryText = "No valid sequences match the current settings.";
     }
 
@@ -672,27 +803,27 @@ export function createFlybyActions({
       </div>`,
     ];
 
-    if (mgaEnumerationError) {
-      parts.push(`<div class="workflow-meta-empty workflow-chain-empty">${escapeHtml(mgaEnumerationError)}</div>`);
-      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+    if (mgadsmEnumerationError) {
+      parts.push(`<div class="workflow-meta-empty workflow-chain-empty">${escapeHtml(mgadsmEnumerationError)}</div>`);
+      els.workflowMgadsmSequenceListEl.innerHTML = parts.join("");
       return;
     }
 
-    if (isMgaEnumerating) {
+    if (isMgadsmEnumerating) {
       parts.push('<div class="workflow-meta-empty workflow-chain-empty">Enumerating candidate chains...</div>');
-      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      els.workflowMgadsmSequenceListEl.innerHTML = parts.join("");
       return;
     }
 
-    if (!hasMgaEnumerationStarted) {
-      parts.push('<div class="workflow-meta-empty workflow-chain-empty">Waiting for MGA settings...</div>');
-      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+    if (!hasMgadsmEnumerationStarted) {
+      parts.push('<div class="workflow-meta-empty workflow-chain-empty">Waiting for MGADSM settings...</div>');
+      els.workflowMgadsmSequenceListEl.innerHTML = parts.join("");
       return;
     }
 
     if (!Array.isArray(sequences) || sequences.length === 0) {
       parts.push('<div class="workflow-meta-empty workflow-chain-empty">No candidate sequences found for the current settings.</div>');
-      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      els.workflowMgadsmSequenceListEl.innerHTML = parts.join("");
       return;
     }
 
@@ -702,7 +833,7 @@ export function createFlybyActions({
           <span class="workflow-chain-step-title">Start</span>
           <span class="workflow-chain-step-meta">fixed</span>
         </div>
-        <div class="workflow-chain-fixed">${escapeHtml(getBodyDisplayName(departureBody, mgaBodyCatalog))}</div>
+        <div class="workflow-chain-fixed">${escapeHtml(getBodyDisplayName(departureBody, mgadsmBodyCatalog))}</div>
       </div>`,
     ];
 
@@ -716,7 +847,7 @@ export function createFlybyActions({
         ? selectedSequencePrefix[stepIndex]
         : "";
       const selectedDisplay = selectedBodyId
-        ? getBodyDisplayName(selectedBodyId, mgaBodyCatalog)
+        ? getBodyDisplayName(selectedBodyId, mgadsmBodyCatalog)
         : "Select next body";
 
       stepCards.push(
@@ -735,7 +866,7 @@ export function createFlybyActions({
                 data-body-id="${escapeHtml(option.bodyId)}"
                 aria-pressed="${isSelected ? "true" : "false"}"
               >
-                <span class="workflow-chain-option-label">${escapeHtml(getBodyDisplayName(option.bodyId, mgaBodyCatalog))}</span>
+                <span class="workflow-chain-option-label">${escapeHtml(getBodyDisplayName(option.bodyId, mgadsmBodyCatalog))}</span>
                 <span class="workflow-chain-option-count">${option.count}</span>
               </button>`;
             }).join("")}
@@ -758,15 +889,15 @@ export function createFlybyActions({
     }
 
     parts.push(`<div class="workflow-chain-builder">${stepCards.join("")}</div>`);
-    els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+    els.workflowMgadsmSequenceListEl.innerHTML = parts.join("");
 
-    els.workflowMgaSequenceListEl.querySelectorAll(".workflow-chain-option").forEach((button) => {
+    els.workflowMgadsmSequenceListEl.querySelectorAll(".workflow-chain-option").forEach((button) => {
       button.addEventListener("click", () => {
         const stepIdx = parseInt(button.dataset.stepIdx, 10);
         const bodyId = String(button.dataset.bodyId || "").trim().toLowerCase();
         if (!Number.isFinite(stepIdx) || !bodyId) return;
 
-        const departure = readMgaParams().departure_body;
+        const departure = readMgadsmParams().departure_body;
         const nextPrefix = buildInitialSequencePrefix(departure, selectedSequencePrefix).slice(0, stepIdx);
         nextPrefix.push(bodyId);
         const normalizedPrefix = normalizeSequencePrefix(nextPrefix, enumeratedSequences, departure);
@@ -777,9 +908,9 @@ export function createFlybyActions({
 
         selectedSequencePrefix = normalizedPrefix;
         selectedSequence = nextSelectedSequence;
-        clearMgaOptimizationState();
+        clearMgadsmOptimizationState();
         renderSequenceList(enumeratedSequences);
-        syncMgaActionState();
+        syncMgadsmActionState();
 
         if (nextSelectedSequence) {
           appendWorkflowLog(`Selected sequence: ${formatSequenceLabel(nextSelectedSequence)}`);
@@ -788,31 +919,31 @@ export function createFlybyActions({
     });
   }
 
-  function scheduleMgaEnumeration({ immediate = false } = {}) {
-    if (mgaEnumerateTimer) {
-      clearTimeout(mgaEnumerateTimer);
-      mgaEnumerateTimer = null;
+  function scheduleMgadsmEnumeration({ immediate = false } = {}) {
+    if (mgadsmEnumerateTimer) {
+      clearTimeout(mgadsmEnumerateTimer);
+      mgadsmEnumerateTimer = null;
     }
 
-    const params = readMgaParams();
+    const params = readMgadsmParams();
     selectedSequence = null;
     selectedSequencePrefix = buildInitialSequencePrefix(params.departure_body, selectedSequencePrefix);
-    mgaEnumerationError = "";
-    hasMgaEnumerationStarted = true;
-    isMgaEnumerating = true;
-    clearMgaOptimizationState();
+    mgadsmEnumerationError = "";
+    hasMgadsmEnumerationStarted = true;
+    isMgadsmEnumerating = true;
+    clearMgadsmOptimizationState();
     renderSequenceList(enumeratedSequences);
-    syncMgaActionState();
+    syncMgadsmActionState();
 
     const runEnumeration = () => {
-      mgaEnumerateTimer = null;
-      enumerateMGASequences().catch(() => {});
+      mgadsmEnumerateTimer = null;
+      enumerateMGADSMSequences().catch(() => {});
     };
 
     if (immediate) {
       runEnumeration();
     } else {
-      mgaEnumerateTimer = setTimeout(runEnumeration, 250);
+      mgadsmEnumerateTimer = setTimeout(runEnumeration, 250);
     }
   }
 
@@ -894,29 +1025,29 @@ export function createFlybyActions({
 
   // ---- Enumerate ----
 
-  async function enumerateMGASequences() {
-    const params = readMgaParams();
-    const requestId = ++mgaEnumerateRequestId;
+  async function enumerateMGADSMSequences() {
+    const params = readMgadsmParams();
+    const requestId = ++mgadsmEnumerateRequestId;
     selectedSequence = null;
     selectedSequencePrefix = buildInitialSequencePrefix(params.departure_body, selectedSequencePrefix);
-    mgaEnumerationError = "";
-    hasMgaEnumerationStarted = true;
-    isMgaEnumerating = true;
-    clearMgaOptimizationState();
+    mgadsmEnumerationError = "";
+    hasMgadsmEnumerationStarted = true;
+    isMgadsmEnumerating = true;
+    clearMgadsmOptimizationState();
     renderSequenceList(enumeratedSequences);
-    syncMgaActionState();
+    syncMgadsmActionState();
 
     if (params.mission_mode === "asteroid_target" && !(params.target_asteroid_number > 0)) {
-      isMgaEnumerating = false;
+      isMgadsmEnumerating = false;
       enumeratedSequences = [];
       selectedSequencePrefix = buildInitialSequencePrefix(params.departure_body);
-      mgaEnumerationError = "Target asteroid number required";
-      setStatus(els.workflowMgaStatusEl, "Target asteroid number required", "error");
+      mgadsmEnumerationError = "Target asteroid number required";
+      setStatus(els.workflowMgadsmStatusEl, "Target asteroid number required", "error");
       renderSequenceList(enumeratedSequences);
-      syncMgaActionState();
+      syncMgadsmActionState();
       return null;
     }
-    setStatus(els.workflowMgaStatusEl, "Enumerating...");
+    setStatus(els.workflowMgadsmStatusEl, "Enumerating...");
     appendWorkflowLog(
       `Enumerating sequences: ${formatSequenceLabel([params.departure_body, params.arrival_body])}, ` +
       `candidates: ${params.flyby_candidates.join(", ")}, max flybys: ${params.max_flybys}...`,
@@ -931,11 +1062,11 @@ export function createFlybyActions({
         allow_resonant: params.allow_resonant,
       });
 
-      if (requestId !== mgaEnumerateRequestId) return null;
+      if (requestId !== mgadsmEnumerateRequestId) return null;
 
       enumeratedSequences = result.sequences || [];
       const count = enumeratedSequences.length;
-      isMgaEnumerating = false;
+      isMgadsmEnumerating = false;
       selectedSequencePrefix = normalizeSequencePrefix(
         selectedSequencePrefix,
         enumeratedSequences,
@@ -943,60 +1074,60 @@ export function createFlybyActions({
       );
       selectedSequence = resolveCompletedSequence(selectedSequencePrefix, enumeratedSequences);
 
-      setStatus(els.workflowMgaStatusEl, `Found ${count} sequence(s)`, "ok");
+      setStatus(els.workflowMgadsmStatusEl, `Found ${count} sequence(s)`, "ok");
       appendWorkflowLog(`Found ${count} candidate sequence(s).`);
       renderSequenceList(enumeratedSequences);
-      syncMgaActionState();
+      syncMgadsmActionState();
       return result;
     } catch (error) {
-      if (requestId !== mgaEnumerateRequestId) return null;
+      if (requestId !== mgadsmEnumerateRequestId) return null;
       const msg = error instanceof Error ? error.message : String(error);
-      isMgaEnumerating = false;
+      isMgadsmEnumerating = false;
       enumeratedSequences = [];
       selectedSequence = null;
       selectedSequencePrefix = buildInitialSequencePrefix(params.departure_body);
-      mgaEnumerationError = msg;
-      setStatus(els.workflowMgaStatusEl, `Error: ${msg}`, "error");
+      mgadsmEnumerationError = msg;
+      setStatus(els.workflowMgadsmStatusEl, `Error: ${msg}`, "error");
       appendWorkflowLog(`Sequence enumeration failed: ${msg}`);
       renderSequenceList(enumeratedSequences);
-      syncMgaActionState();
+      syncMgadsmActionState();
       throw error;
     }
   }
 
   // ---- Optimize ----
 
-  async function optimizeMGASequence() {
-    const params = readMgaParams();
+  async function optimizeMGADSMSequence() {
+    const params = readMgadsmParams();
 
     if (!params.launch_start || !params.launch_end) {
-      setStatus(els.workflowMgaStatusEl, "Launch window start/end required", "error");
+      setStatus(els.workflowMgadsmStatusEl, "Launch window start/end required", "error");
       return;
     }
     if (!selectedSequence) {
-      setStatus(els.workflowMgaStatusEl, "Resolve a candidate chain first", "error");
+      setStatus(els.workflowMgadsmStatusEl, "Resolve a candidate chain first", "error");
       return;
     }
     if (!params.allow_short_way && !params.allow_long_way) {
-      setStatus(els.workflowMgaStatusEl, "Enable at least one Lambert path", "error");
+      setStatus(els.workflowMgadsmStatusEl, "Enable at least one Lambert path", "error");
       return;
     }
     if (params.mission_mode === "asteroid_target" && !(params.target_asteroid_number > 0)) {
-      setStatus(els.workflowMgaStatusEl, "Target asteroid number required", "error");
+      setStatus(els.workflowMgadsmStatusEl, "Target asteroid number required", "error");
       return;
     }
     if (!params.allow_left_branch && !params.allow_right_branch) {
-      setStatus(els.workflowMgaStatusEl, "Enable at least one multi-rev branch", "error");
+      setStatus(els.workflowMgadsmStatusEl, "Enable at least one multi-rev branch", "error");
       return;
     }
     if (!(params.launch_vinf_max > params.launch_vinf_min)) {
-      setStatus(els.workflowMgaStatusEl, "Launch v∞ bounds are invalid", "error");
+      setStatus(els.workflowMgadsmStatusEl, "Launch v∞ bounds are invalid", "error");
       return;
     }
 
     const sequence = selectedSequence;
 
-    setStatus(els.workflowMgaStatusEl, "Optimizing (this may take a while)...");
+    setStatus(els.workflowMgadsmStatusEl, "Optimizing (this may take a while)...");
     appendWorkflowLog(
       `Optimizing sequence: ${formatSequenceLabel(sequence)} ` +
       `(${formatMissionMode(params.mission_mode)}, ` +
@@ -1027,13 +1158,13 @@ export function createFlybyActions({
       if (params.max_c3 != null) body.max_c3 = params.max_c3;
       if (params.max_arrival_vinf != null) body.max_arrival_vinf = params.max_arrival_vinf;
 
-      const result = await fetchMGAOptimize(body);
+      const result = await fetchMGADSMOptimize(body);
       optimizeResult = { ...result, request: body };
 
       const nSolutions = result.solutions?.length || 0;
       if (nSolutions > 0) {
         setStatus(
-          els.workflowMgaStatusEl,
+          els.workflowMgadsmStatusEl,
           `Best objective = ${result.best_dv.toFixed(3)} km/s (${nSolutions} solutions, ${result.family_assignments_considered} families)`,
           "ok",
         );
@@ -1044,7 +1175,7 @@ export function createFlybyActions({
         );
         renderOptimizeResults(result);
       } else {
-        setStatus(els.workflowMgaStatusEl, "No feasible solutions found", "error");
+        setStatus(els.workflowMgadsmStatusEl, "No feasible solutions found", "error");
         appendWorkflowLog("Optimization found no feasible solutions.");
         renderOptimizeResults(result);
       }
@@ -1052,8 +1183,8 @@ export function createFlybyActions({
       return result;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      setStatus(els.workflowMgaStatusEl, `Error: ${msg}`, "error");
-      appendWorkflowLog(`MGA optimization failed: ${msg}`);
+      setStatus(els.workflowMgadsmStatusEl, `Error: ${msg}`, "error");
+      appendWorkflowLog(`MGADSM optimization failed: ${msg}`);
       throw error;
     }
   }
@@ -1062,23 +1193,37 @@ export function createFlybyActions({
     const solutions = Array.isArray(optimizeResult?.solutions) ? optimizeResult.solutions : [];
     const idx = solutions.indexOf(sol);
     if (idx >= 0) {
-      selectMgaSolution(idx);
+      selectMgadsmSolution(idx);
       return;
     }
-    mgaResult = sol;
-    renderMgaTradePlot({ solutions: [sol] }, 0);
-    syncMgaActionState();
+    mgadsmResult = sol;
+    renderMgadsmTradePlot({ solutions: [sol] }, 0);
+    syncMgadsmActionState();
   }
 
   // ---- Result rendering ----
 
-  function buildMgaResultHtml(result) {
+  function buildMgadsmResultHtml(result) {
     if (!result) {
       return '<div class="workflow-meta-empty">No result.</div>';
     }
 
+    const launchStr = result.launch_epoch_utc || "—";
+    const decision = result.decision || {};
+    const trajectoryModel = String(result.trajectory_model || "mgadsm").toLowerCase();
+    const isMga = trajectoryModel === "mga";
     const legRows = (result.legs || []).map((leg, i) => {
       const dsmCell = leg.dsm_dv > 0.001 ? `${leg.dsm_dv.toFixed(3)} km/s` : "—";
+      if (isMga) {
+        return `<tr>
+          <td>${i + 1}</td>
+          <td>${escapeHtml(formatSequenceLabel([leg.departure_body, leg.arrival_body]))}</td>
+          <td>${escapeHtml(formatLegFamily(leg))}</td>
+          <td>${leg.tof_days?.toFixed(1) ?? "—"}</td>
+          <td>${leg.v_inf_dep_mag?.toFixed(3) ?? "—"}</td>
+          <td>${leg.v_inf_arr_mag?.toFixed(3) ?? "—"}</td>
+        </tr>`;
+      }
       return `<tr>
         <td>${i + 1}</td>
         <td>${escapeHtml(formatSequenceLabel([leg.departure_body, leg.arrival_body]))}</td>
@@ -1091,24 +1236,49 @@ export function createFlybyActions({
       </tr>`;
     }).join("");
 
-    const flybyRows = (result.flybys || []).map((flyby, i) => `<tr>
-      <td>${i + 1}</td>
-      <td>${escapeHtml(getBodyDisplayName(flyby.body))}</td>
-      <td>${escapeHtml(flyby.epoch_utc || "—")}</td>
-      <td>${flyby.periapsis_radius_km?.toFixed(0) ?? "—"}</td>
-      <td>${flyby.periapsis_altitude_km?.toFixed(0) ?? "—"}</td>
-      <td>${flyby.turning_angle_deg?.toFixed(2) ?? "—"}</td>
-      <td>${flyby.v_inf_in_mag?.toFixed(3) ?? "—"}</td>
-      <td>${flyby.v_inf_out_mag?.toFixed(3) ?? "—"}</td>
-    </tr>`).join("");
-
-    const launchStr = result.launch_epoch_utc || "—";
-    const decision = result.decision || {};
+    const flybyRows = (result.flybys || []).map((flyby, i) => {
+      if (isMga) {
+        return `<tr>
+          <td>${i + 1}</td>
+          <td>${escapeHtml(getBodyDisplayName(flyby.body))}</td>
+          <td>${escapeHtml(flyby.epoch_utc || "—")}</td>
+          <td>${flyby.periapsis_radius_km?.toFixed(0) ?? "—"}</td>
+          <td>${flyby.periapsis_altitude_km?.toFixed(0) ?? "—"}</td>
+          <td>${Number(flyby.delta_v ?? 0).toFixed(3)}</td>
+          <td>${flyby.turning_angle_deg?.toFixed(2) ?? "—"}</td>
+          <td>${flyby.v_inf_in_mag?.toFixed(3) ?? "—"}</td>
+          <td>${flyby.v_inf_out_mag?.toFixed(3) ?? "—"}</td>
+        </tr>`;
+      }
+      return `<tr>
+        <td>${i + 1}</td>
+        <td>${escapeHtml(getBodyDisplayName(flyby.body))}</td>
+        <td>${escapeHtml(flyby.epoch_utc || "—")}</td>
+        <td>${flyby.periapsis_radius_km?.toFixed(0) ?? "—"}</td>
+        <td>${flyby.periapsis_altitude_km?.toFixed(0) ?? "—"}</td>
+        <td>${flyby.turning_angle_deg?.toFixed(2) ?? "—"}</td>
+        <td>${flyby.v_inf_in_mag?.toFixed(3) ?? "—"}</td>
+        <td>${flyby.v_inf_out_mag?.toFixed(3) ?? "—"}</td>
+      </tr>`;
+    }).join("");
+    const launchDirectionRow = isMga
+      ? ""
+      : `<tr><td>Launch direction</td><td>u=${Number(decision.launch_dir_u ?? 0).toFixed(3)}, v=${Number(decision.launch_dir_v ?? 0).toFixed(3)}</td></tr>`;
+    const dsmSummaryRow = isMga
+      ? `<tr><td>Total flyby ΔV</td><td>${Number(result.total_flyby_dv ?? 0).toFixed(3)} km/s</td></tr>`
+      : `<tr><td>Total DSM ΔV</td><td>${result.total_dsm_dv.toFixed(3)} km/s</td></tr>`;
+    const legHeader = isMga
+      ? `<thead><tr><th>#</th><th>Leg</th><th>Family</th><th>TOF (d)</th><th>v∞ dep</th><th>v∞ arr</th></tr></thead>`
+      : `<thead><tr><th>#</th><th>Leg</th><th>Family</th><th>TOF (d)</th><th>DSM epoch</th><th>DSM ΔV</th><th>v∞ dep</th><th>v∞ arr</th></tr></thead>`;
+    const flybyHeader = isMga
+      ? `<thead><tr><th>#</th><th>Body</th><th>Epoch</th><th>rp (km)</th><th>Alt (km)</th><th>Flyby ΔV</th><th>Turn (deg)</th><th>v∞ in</th><th>v∞ out</th></tr></thead>`
+      : `<thead><tr><th>#</th><th>Body</th><th>Epoch</th><th>rp (km)</th><th>Alt (km)</th><th>Turn (deg)</th><th>v∞ in</th><th>v∞ out</th></tr></thead>`;
 
     return `
       <div class="workflow-meta-title">Mission Summary</div>
       <table class="workflow-coeff-table" style="width:100%;font-size:0.82em;">
         <tbody>
+          <tr><td>Trajectory model</td><td>${escapeHtml(formatTrajectoryModelLabel(trajectoryModel))}</td></tr>
           <tr><td>Mode</td><td>${escapeHtml(formatMissionMode(result.mission_mode))}</td></tr>
           <tr><td>Launch</td><td>${escapeHtml(launchStr)}</td></tr>
           <tr><td>Objective J</td><td><strong>${result.total_dv.toFixed(3)} km/s</strong></td></tr>
@@ -1116,23 +1286,23 @@ export function createFlybyActions({
           <tr><td>Launch v∞</td><td>${result.launch_vinf.toFixed(3)} km/s</td></tr>
           <tr><td>C3 (departure)</td><td>${result.c3_departure.toFixed(2)} km²/s²</td></tr>
           <tr><td>Departure ΔV eqv</td><td>${result.departure_dv.toFixed(3)} km/s</td></tr>
-          <tr><td>Total DSM ΔV</td><td>${result.total_dsm_dv.toFixed(3)} km/s</td></tr>
+          ${dsmSummaryRow}
           <tr><td>Arrival ΔV</td><td>${result.arrival_dv.toFixed(3)} km/s</td></tr>
           <tr><td>Arrival v∞</td><td>${result.v_inf_arrival.toFixed(3)} km/s</td></tr>
           <tr><td>Total TOF</td><td>${result.total_tof_days.toFixed(1)} days</td></tr>
-          <tr><td>Launch direction</td><td>u=${Number(decision.launch_dir_u ?? 0).toFixed(3)}, v=${Number(decision.launch_dir_v ?? 0).toFixed(3)}</td></tr>
+          ${launchDirectionRow}
         </tbody>
       </table>
       ${legRows ? `
       <div class="workflow-meta-title" style="margin-top:6px;">Leg Details</div>
       <table class="workflow-coeff-table" style="width:100%;font-size:0.78em;">
-        <thead><tr><th>#</th><th>Leg</th><th>Family</th><th>TOF (d)</th><th>DSM epoch</th><th>DSM ΔV</th><th>v∞ dep</th><th>v∞ arr</th></tr></thead>
+        ${legHeader}
         <tbody>${legRows}</tbody>
       </table>` : ""}
       ${flybyRows ? `
       <div class="workflow-meta-title" style="margin-top:6px;">Flyby Details</div>
       <table class="workflow-coeff-table" style="width:100%;font-size:0.78em;">
-        <thead><tr><th>#</th><th>Body</th><th>Epoch</th><th>rp (km)</th><th>Alt (km)</th><th>Turn (deg)</th><th>v∞ in</th><th>v∞ out</th></tr></thead>
+        ${flybyHeader}
         <tbody>${flybyRows}</tbody>
       </table>` : ""}
     `;
@@ -1141,16 +1311,16 @@ export function createFlybyActions({
   async function onWorkflowPointClick(point) {
     const idx = parseInt(point?.customdata?.[0], 10);
     if (!Number.isFinite(idx)) return false;
-    return selectMgaSolution(idx);
+    return selectMgadsmSolution(idx);
   }
 
   // ---- Seed simulation ----
 
-  async function seedMgaSolutionToSimulation({ runAfterSeed = false, solutionOverride = null, sequenceOverride = null } = {}) {
-    const sol = solutionOverride || mgaResult;
+  async function seedMgadsmSolutionToSimulation({ runAfterSeed = false, solutionOverride = null, sequenceOverride = null } = {}) {
+    const sol = solutionOverride || mgadsmResult;
     const sequence = Array.isArray(sequenceOverride) ? sequenceOverride : optimizeResult?.sequence;
     if (!sol || !Array.isArray(sequence)) {
-      throw new Error("Optimize an MGA sequence and select a solution first.");
+      throw new Error("Optimize an MGADSM sequence and select a solution first.");
     }
     if (!Array.isArray(sol.departure_state) || sol.departure_state.length < 6) {
       throw new Error("Selected solution has no departure state. Restart the backend and re-run the optimization.");
@@ -1215,7 +1385,7 @@ export function createFlybyActions({
     if (nptsEl) nptsEl.value = "2000";
 
     const seqLabel = formatSequenceLabel(sequence);
-    setStatus(els.workflowMgaStatusEl, `Seeded heliocentric patch state for ${seqLabel}.`);
+    setStatus(els.workflowMgadsmStatusEl, `Seeded heliocentric patch state for ${seqLabel}.`);
     appendWorkflowLog(
       `MGADSM seed: ${seqLabel}, launch ${sol.launch_epoch_utc || ""}, ` +
       `TOF ${sol.total_tof_days?.toFixed(0) || "?"} d, objective ${sol.total_dv?.toFixed(3)} km/s`,
@@ -1223,21 +1393,21 @@ export function createFlybyActions({
     return sol;
   }
 
-  async function propagateAndRenderMgaSolution({
+  async function propagateAndRenderMgadsmSolution({
     requestOverride = null,
     artifactId = null,
     solutionOverride = null,
     sequenceOverride = null,
   } = {}) {
-    const sol = solutionOverride || mgaResult;
+    const sol = solutionOverride || mgadsmResult;
     const sequence = Array.isArray(sequenceOverride) ? sequenceOverride : optimizeResult?.sequence;
     if (!sol || !Array.isArray(sequence)) {
-      throw new Error("Optimize an MGA sequence and select a solution first.");
+      throw new Error("Optimize an MGADSM sequence and select a solution first.");
     }
 
     const seqLabel = formatSequenceLabel(sequence);
-    setStatus(els.workflowMgaStatusEl, `Propagating ${seqLabel}...`);
-    appendWorkflowLog(`Propagating MGA trajectory: ${seqLabel}...`);
+    setStatus(els.workflowMgadsmStatusEl, `Propagating ${seqLabel}...`);
+    appendWorkflowLog(`Propagating MGADSM trajectory: ${seqLabel}...`);
 
     const propagateRequest = requestOverride || {
       sequence,
@@ -1253,7 +1423,7 @@ export function createFlybyActions({
 
     await handleSimulationResult(result, sol.launch_epoch_utc, "sun");
 
-    const mgaPayload = { ...result, sequence, launch_epoch_utc: sol.launch_epoch_utc, solution: sol };
+    const mgadsmPayload = { ...result, sequence, launch_epoch_utc: sol.launch_epoch_utc, solution: sol };
 
     if (result.times && result.times.length > 1) {
       setupPlaybackUI(result.times);
@@ -1262,27 +1432,549 @@ export function createFlybyActions({
       }
     }
 
-    setStatus(els.workflowMgaStatusEl,
+    setStatus(els.workflowMgadsmStatusEl,
       `Rendered ${seqLabel} — J ${sol.total_dv?.toFixed(3)} km/s, TOF ${sol.total_tof_days?.toFixed(0)} d`,
       "ok",
     );
     appendWorkflowLog(`MGADSM patched-conic trajectory rendered: ${seqLabel}`);
+    let overlayKey = "transfer:mgadsm";
+    if (artifactLibraryController) {
+      const trajectoryArtifactId = artifactId || latestMgadsmTrajectoryArtifactId || buildMgadsmTrajectoryArtifactId(sequence, sol);
+      latestMgadsmTrajectoryArtifactId = artifactLibraryController.registerArtifact({
+        id: trajectoryArtifactId,
+        type: "mgadsm_trajectory",
+        label: seqLabel,
+        params: propagateRequest,
+        payload: mgadsmPayload,
+        summary: summarizeMgadsmSolution(sol),
+        visible: true,
+      });
+      overlayKey = `transfer:${latestMgadsmTrajectoryArtifactId}`;
+    }
+    if (setMgadsmTrajectoryArc && result.states?.length >= 2) {
+      setMgadsmTrajectoryArc(mgadsmPayload, overlayKey);
+    }
+    return result;
+  }
+
+  function syncMgaActionState() {
+    if (els.workflowMgaOptimizeBtnEl) {
+      els.workflowMgaOptimizeBtnEl.disabled = isMgaEnumerating || !mgaSelectedSequence;
+    }
+    const hasSelectedSolution = Boolean(
+      !isMgaEnumerating && mgaResult && Array.isArray(mgaOptimizeResult?.sequence),
+    );
+    if (els.workflowMgaSeedBtnEl) {
+      els.workflowMgaSeedBtnEl.disabled = !hasSelectedSolution;
+    }
+    if (els.workflowMgaRunBtnEl) {
+      els.workflowMgaRunBtnEl.disabled = !hasSelectedSolution;
+    }
+  }
+
+  function setSelectedMgaSolutionCard(idx) {
+    if (!els.workflowMgaResultEl) return;
+    els.workflowMgaResultEl.querySelectorAll(".workflow-solution-card").forEach((card, cardIdx) => {
+      card.classList.toggle("workflow-sequence-card--selected", cardIdx === idx);
+    });
+  }
+
+  function renderMgaTradePlot(result, selectedIdx = 0) {
+    if (!plotController) return;
+    const solutions = Array.isArray(result?.solutions) ? result.solutions : [];
+    const selected = Number.isInteger(selectedIdx) && selectedIdx >= 0 && selectedIdx < solutions.length
+      ? solutions[selectedIdx]
+      : null;
+    if (solutions.length === 0) {
+      plotController.renderWorkflowPanel({
+        traces: [],
+        title: "MGA Trade Space",
+        xLabel: "Total TOF (days)",
+        yLabel: "Objective J (km/s)",
+        showLegend: false,
+        metaHtml: buildMgadsmResultHtml(selected),
+      });
+      plotController.activateWorkflowTab();
+      return;
+    }
+    const traces = [{
+      x: solutions.map((sol) => Number(sol.total_tof_days)),
+      y: solutions.map((sol) => Number(sol.total_dv)),
+      customdata: solutions.map((sol, idx) => ([idx, String(sol.launch_epoch_utc || ""), String(formatMissionMode(sol.mission_mode))])),
+      type: "scatter",
+      mode: "markers",
+      name: "Ranked solutions",
+      marker: {
+        size: 10,
+        color: solutions.map((sol) => Number(sol.c3_departure)),
+        colorscale: "Viridis",
+        opacity: 0.9,
+        line: { color: "rgba(12, 16, 24, 0.85)", width: 1 },
+      },
+      hovertemplate: [
+        "<b>%{customdata[2]}</b>",
+        "TOF: %{x:.1f} d",
+        "Objective J: %{y:.3f} km/s",
+        "Launch: %{customdata[1]}",
+        "<extra></extra>",
+      ].join("<br>"),
+    }];
+    if (selected) {
+      traces.push({
+        x: [Number(selected.total_tof_days)],
+        y: [Number(selected.total_dv)],
+        type: "scatter",
+        mode: "markers",
+        marker: {
+          size: 20,
+          color: "rgba(0,0,0,0)",
+          symbol: "circle-open",
+          line: { color: "#ffffff", width: 2.5 },
+        },
+        showlegend: false,
+        hoverinfo: "skip",
+      });
+    }
+    plotController.renderWorkflowPanel({
+      traces,
+      title: `MGA Trade Space — ${solutions.length} solution${solutions.length === 1 ? "" : "s"}`,
+      xLabel: "Total TOF (days)",
+      yLabel: "Objective J (km/s)",
+      showLegend: false,
+      metaHtml: buildMgadsmResultHtml(selected),
+      layout: { hovermode: "closest" },
+    });
+    plotController.activateWorkflowTab();
+  }
+
+  function selectMgaSolution(idx) {
+    const solutions = Array.isArray(mgaOptimizeResult?.solutions) ? mgaOptimizeResult.solutions : [];
+    if (!Number.isInteger(idx) || idx < 0 || idx >= solutions.length) return false;
+    mgaSelectedSolutionIndex = idx;
+    mgaResult = solutions[idx];
+    setSelectedMgaSolutionCard(idx);
+    renderMgaTradePlot(mgaOptimizeResult, idx);
+    syncMgaActionState();
+    return true;
+  }
+
+  function renderMgaOptimizeResults(result) {
+    if (!els.workflowMgaResultEl) return;
+    if (!result) {
+      mgaResult = null;
+      mgaSelectedSolutionIndex = -1;
+      els.workflowMgaResultEl.innerHTML =
+        '<div class="workflow-meta-empty">Optimize a resolved chain to see ranked solutions.</div>';
+      renderMgaTradePlot(null, -1);
+      syncMgaActionState();
+      return;
+    }
+    const solutions = result.solutions || [];
+    if (solutions.length === 0) {
+      mgaResult = null;
+      mgaSelectedSolutionIndex = -1;
+      els.workflowMgaResultEl.innerHTML =
+        '<div class="workflow-meta-empty">No feasible solutions.</div>';
+      renderMgaTradePlot(result, -1);
+      syncMgaActionState();
+      return;
+    }
+    const rows = solutions.slice(0, 15).map((sol, idx) => {
+      const launchStr = sol.launch_epoch_utc || sol.launch_epoch_et?.toFixed(0) || "—";
+      const tofStr = sol.total_tof_days?.toFixed(0) || "—";
+      return `<div class="workflow-sequence-card workflow-solution-card" data-mga-sol-idx="${idx}">
+        <strong>#${idx + 1}</strong> J = ${sol.total_dv.toFixed(3)} km/s &middot;
+        ${escapeHtml(formatMissionMode(sol.mission_mode))} &middot;
+        Launch: ${escapeHtml(launchStr)} &middot; TOF: ${tofStr} d
+      </div>`;
+    });
+    els.workflowMgaResultEl.innerHTML =
+      `<div class="workflow-meta-title">Ranked Solutions (click to inspect)</div>` +
+      `<div class="workflow-sequence-list">${rows.join("")}</div>`;
+    els.workflowMgaResultEl.querySelectorAll(".workflow-solution-card").forEach((row) => {
+      row.addEventListener("click", () => {
+        const idx = parseInt(row.dataset.mgaSolIdx, 10);
+        if (Number.isFinite(idx) && solutions[idx]) selectMgaSolution(idx);
+      });
+    });
+    selectMgaSolution(0);
+  }
+
+  function clearMgaOptimizationState() {
+    mgaOptimizeResult = null;
+    mgaResult = null;
+    mgaSelectedSolutionIndex = -1;
+    mgaLatestSolutionArtifactId = null;
+    mgaLatestTrajectoryArtifactId = null;
+    renderMgaOptimizeResults(null);
+  }
+
+  function renderMgaSequenceList(sequences = mgaEnumeratedSequences) {
+    if (!els.workflowMgaSequenceListEl) return;
+    const params = readMgaParams();
+    const departureBody = params.departure_body;
+    mgaSelectedSequencePrefix = buildInitialSequencePrefix(departureBody, mgaSelectedSequencePrefix);
+    const currentPathLabel = formatSequenceLabel(mgaSelectedSequencePrefix);
+    const matching = getMatchingSequences(mgaSelectedSequencePrefix, sequences);
+    const resolvedSequence = resolveCompletedSequence(mgaSelectedSequencePrefix, sequences);
+
+    let summaryText = "Adjust MGA inputs to build a candidate chain.";
+    if (mgaEnumerationError) {
+      summaryText = mgaEnumerationError;
+    } else if (isMgaEnumerating) {
+      summaryText = "Updating candidate chains...";
+    } else if (resolvedSequence) {
+      summaryText = "Resolved sequence selected. Ready to optimize.";
+    } else if (matching.length > 0) {
+      summaryText = `${matching.length} valid completion(s) remain for this prefix.`;
+    } else if (hasMgaEnumerationStarted) {
+      summaryText = "No valid sequences match the current settings.";
+    }
+
+    const parts = [
+      '<div class="workflow-meta-title">Candidate Chain</div>',
+      `<div class="workflow-chain-summary"><div class="workflow-chain-path">${escapeHtml(currentPathLabel)}</div><div class="workflow-chain-caption">${escapeHtml(summaryText)}</div></div>`,
+    ];
+    if (mgaEnumerationError) {
+      parts.push(`<div class="workflow-meta-empty workflow-chain-empty">${escapeHtml(mgaEnumerationError)}</div>`);
+      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      return;
+    }
+    if (isMgaEnumerating) {
+      parts.push('<div class="workflow-meta-empty workflow-chain-empty">Enumerating candidate chains...</div>');
+      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      return;
+    }
+    if (!hasMgaEnumerationStarted) {
+      parts.push('<div class="workflow-meta-empty workflow-chain-empty">Waiting for MGA settings...</div>');
+      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      return;
+    }
+    if (!Array.isArray(sequences) || sequences.length === 0) {
+      parts.push('<div class="workflow-meta-empty workflow-chain-empty">No candidate sequences found for the current settings.</div>');
+      els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+      return;
+    }
+
+    const stepCards = [
+      `<div class="workflow-chain-step workflow-chain-step--fixed"><div class="workflow-chain-step-header"><span class="workflow-chain-step-title">Start</span><span class="workflow-chain-step-meta">fixed</span></div><div class="workflow-chain-fixed">${escapeHtml(getBodyDisplayName(departureBody, mgadsmBodyCatalog))}</div></div>`,
+    ];
+    let stepPrefix = [departureBody];
+    let stepIndex = 1;
+    while (true) {
+      const options = getNextBodyOptions(stepPrefix, sequences);
+      if (options.length === 0) break;
+      const selectedBodyId = options.some((option) => option.bodyId === mgaSelectedSequencePrefix[stepIndex])
+        ? mgaSelectedSequencePrefix[stepIndex]
+        : "";
+      const selectedDisplay = selectedBodyId
+        ? getBodyDisplayName(selectedBodyId, mgadsmBodyCatalog)
+        : "Select next body";
+      stepCards.push(
+        `<div class="workflow-chain-step"><div class="workflow-chain-step-header"><span class="workflow-chain-step-title">Body ${stepIndex}</span><span class="workflow-chain-step-meta">${escapeHtml(selectedDisplay)}</span></div><div class="workflow-chain-options">${options.map((option) => {
+          const isSelected = option.bodyId === selectedBodyId;
+          return `<button type="button" class="workflow-chain-option${isSelected ? " selected" : ""}" data-mga-step-idx="${stepIndex}" data-body-id="${escapeHtml(option.bodyId)}" aria-pressed="${isSelected ? "true" : "false"}"><span class="workflow-chain-option-label">${escapeHtml(getBodyDisplayName(option.bodyId, mgadsmBodyCatalog))}</span><span class="workflow-chain-option-count">${option.count}</span></button>`;
+        }).join("")}</div></div>`,
+      );
+      if (!selectedBodyId) break;
+      stepPrefix = [...stepPrefix, selectedBodyId];
+      stepIndex += 1;
+    }
+    if (resolvedSequence) {
+      const flybyCount = Math.max(0, resolvedSequence.length - 2);
+      stepCards.push(`<div class="workflow-chain-resolution">Ready to optimize · ${flybyCount} flyby${flybyCount === 1 ? "" : "s"}</div>`);
+    }
+    parts.push(`<div class="workflow-chain-builder">${stepCards.join("")}</div>`);
+    els.workflowMgaSequenceListEl.innerHTML = parts.join("");
+    els.workflowMgaSequenceListEl.querySelectorAll(".workflow-chain-option").forEach((button) => {
+      button.addEventListener("click", () => {
+        const stepIdx = parseInt(button.dataset.mgaStepIdx, 10);
+        const bodyId = String(button.dataset.bodyId || "").trim().toLowerCase();
+        if (!Number.isFinite(stepIdx) || !bodyId) return;
+        const departure = readMgaParams().departure_body;
+        const nextPrefix = buildInitialSequencePrefix(departure, mgaSelectedSequencePrefix).slice(0, stepIdx);
+        nextPrefix.push(bodyId);
+        const normalizedPrefix = normalizeSequencePrefix(nextPrefix, mgaEnumeratedSequences, departure);
+        const prefixChanged = !sameSequence(mgaSelectedSequencePrefix, normalizedPrefix);
+        const nextSelectedSequence = resolveCompletedSequence(normalizedPrefix, mgaEnumeratedSequences);
+        const selectionChanged = !sameSequence(mgaSelectedSequence, nextSelectedSequence);
+        if (!prefixChanged && !selectionChanged) return;
+        mgaSelectedSequencePrefix = normalizedPrefix;
+        mgaSelectedSequence = nextSelectedSequence;
+        clearMgaOptimizationState();
+        renderMgaSequenceList(mgaEnumeratedSequences);
+        syncMgaActionState();
+        if (nextSelectedSequence) {
+          appendWorkflowLog(`Selected MGA sequence: ${formatSequenceLabel(nextSelectedSequence)}`);
+        }
+      });
+    });
+  }
+
+  async function enumerateMGASequences() {
+    const params = readMgaParams();
+    const requestId = ++mgaEnumerateRequestId;
+    mgaSelectedSequence = null;
+    mgaSelectedSequencePrefix = buildInitialSequencePrefix(params.departure_body, mgaSelectedSequencePrefix);
+    mgaEnumerationError = "";
+    hasMgaEnumerationStarted = true;
+    isMgaEnumerating = true;
+    clearMgaOptimizationState();
+    renderMgaSequenceList(mgaEnumeratedSequences);
+    syncMgaActionState();
+    if (params.mission_mode === "asteroid_target" && !(params.target_asteroid_number > 0)) {
+      isMgaEnumerating = false;
+      mgaEnumeratedSequences = [];
+      mgaSelectedSequencePrefix = buildInitialSequencePrefix(params.departure_body);
+      mgaEnumerationError = "Target asteroid number required";
+      setStatus(els.workflowMgaStatusEl, "Target asteroid number required", "error");
+      renderMgaSequenceList(mgaEnumeratedSequences);
+      syncMgaActionState();
+      return null;
+    }
+    setStatus(els.workflowMgaStatusEl, "Enumerating...");
+    appendWorkflowLog(
+      `Enumerating MGA sequences: ${formatSequenceLabel([params.departure_body, params.arrival_body])}, ` +
+      `candidates: ${params.flyby_candidates.join(", ")}, max flybys: ${params.max_flybys}...`,
+    );
+    try {
+      const result = await fetchMGAEnumerate({
+        departure_body: params.departure_body,
+        arrival_body: params.arrival_body,
+        flyby_candidates: params.flyby_candidates,
+        max_flybys: params.max_flybys,
+        allow_resonant: params.allow_resonant,
+      });
+      if (requestId !== mgaEnumerateRequestId) return null;
+      mgaEnumeratedSequences = result.sequences || [];
+      const count = mgaEnumeratedSequences.length;
+      isMgaEnumerating = false;
+      mgaSelectedSequencePrefix = normalizeSequencePrefix(
+        mgaSelectedSequencePrefix,
+        mgaEnumeratedSequences,
+        params.departure_body,
+      );
+      mgaSelectedSequence = resolveCompletedSequence(mgaSelectedSequencePrefix, mgaEnumeratedSequences);
+      setStatus(els.workflowMgaStatusEl, `Found ${count} sequence(s)`, "ok");
+      appendWorkflowLog(`Found ${count} MGA candidate sequence(s).`);
+      renderMgaSequenceList(mgaEnumeratedSequences);
+      syncMgaActionState();
+      return result;
+    } catch (error) {
+      if (requestId !== mgaEnumerateRequestId) return null;
+      const msg = error instanceof Error ? error.message : String(error);
+      isMgaEnumerating = false;
+      mgaEnumeratedSequences = [];
+      mgaSelectedSequence = null;
+      mgaSelectedSequencePrefix = buildInitialSequencePrefix(params.departure_body);
+      mgaEnumerationError = msg;
+      setStatus(els.workflowMgaStatusEl, `Error: ${msg}`, "error");
+      appendWorkflowLog(`MGA sequence enumeration failed: ${msg}`);
+      renderMgaSequenceList(mgaEnumeratedSequences);
+      syncMgaActionState();
+      throw error;
+    }
+  }
+
+  function scheduleMgaEnumeration({ immediate = false } = {}) {
+    if (mgaEnumerateTimer) {
+      clearTimeout(mgaEnumerateTimer);
+      mgaEnumerateTimer = null;
+    }
+    const params = readMgaParams();
+    mgaSelectedSequence = null;
+    mgaSelectedSequencePrefix = buildInitialSequencePrefix(params.departure_body, mgaSelectedSequencePrefix);
+    mgaEnumerationError = "";
+    hasMgaEnumerationStarted = true;
+    isMgaEnumerating = true;
+    clearMgaOptimizationState();
+    renderMgaSequenceList(mgaEnumeratedSequences);
+    syncMgaActionState();
+    const runEnumeration = () => {
+      mgaEnumerateTimer = null;
+      enumerateMGASequences().catch(() => {});
+    };
+    if (immediate) {
+      runEnumeration();
+    } else {
+      mgaEnumerateTimer = setTimeout(runEnumeration, 250);
+    }
+  }
+
+  async function optimizeMGASequence() {
+    const params = readMgaParams();
+    if (!params.launch_start || !params.launch_end) {
+      setStatus(els.workflowMgaStatusEl, "Launch window start/end required", "error");
+      return;
+    }
+    if (!mgaSelectedSequence) {
+      setStatus(els.workflowMgaStatusEl, "Resolve a candidate chain first", "error");
+      return;
+    }
+    if (!params.allow_short_way && !params.allow_long_way) {
+      setStatus(els.workflowMgaStatusEl, "Enable at least one Lambert path", "error");
+      return;
+    }
+    if (params.mission_mode === "asteroid_target" && !(params.target_asteroid_number > 0)) {
+      setStatus(els.workflowMgaStatusEl, "Target asteroid number required", "error");
+      return;
+    }
+    if (!params.allow_left_branch && !params.allow_right_branch) {
+      setStatus(els.workflowMgaStatusEl, "Enable at least one multi-rev branch", "error");
+      return;
+    }
+    if (!(params.launch_vinf_max > params.launch_vinf_min)) {
+      setStatus(els.workflowMgaStatusEl, "Launch v∞ bounds are invalid", "error");
+      return;
+    }
+    const sequence = mgaSelectedSequence;
+    setStatus(els.workflowMgaStatusEl, "Optimizing (this may take a while)...");
+    appendWorkflowLog(
+      `Optimizing MGA sequence: ${formatSequenceLabel(sequence)} (${formatMissionMode(params.mission_mode)})...`,
+    );
+    try {
+      const body = {
+        trajectory_model: "mga",
+        sequence,
+        mission_mode: params.mission_mode,
+        launch_window: [params.launch_start, params.launch_end],
+        launch_vinf_bounds_kms: [params.launch_vinf_min, params.launch_vinf_max],
+        tof_bounds_days: [params.tof_min, params.tof_max],
+        departure_altitude_km: params.departure_altitude_km,
+        arrival_altitude_km: params.arrival_altitude_km,
+        arrival_eccentricity: params.arrival_eccentricity,
+        max_revolutions: params.max_revolutions,
+        allow_short_way: params.allow_short_way,
+        allow_long_way: params.allow_long_way,
+        allow_right_branch: params.allow_right_branch,
+        allow_left_branch: params.allow_left_branch,
+        population_size: params.population_size,
+        generations: params.generations,
+      };
+      if (params.max_total_tof_days != null) body.max_total_tof_days = params.max_total_tof_days;
+      if (params.max_c3 != null) body.max_c3 = params.max_c3;
+      if (params.max_arrival_vinf != null) body.max_arrival_vinf = params.max_arrival_vinf;
+      const result = await fetchMGAOptimize(body);
+      mgaOptimizeResult = { ...result, request: body };
+      const nSolutions = result.solutions?.length || 0;
+      if (nSolutions > 0) {
+        setStatus(
+          els.workflowMgaStatusEl,
+          `Best objective = ${result.best_dv.toFixed(3)} km/s (${nSolutions} solutions, ${result.family_assignments_considered} families)`,
+          "ok",
+        );
+        appendWorkflowLog(
+          `MGA optimization complete: best objective = ${result.best_dv.toFixed(3)} km/s, ${nSolutions} solution(s).`,
+        );
+        renderMgaOptimizeResults(result);
+      } else {
+        setStatus(els.workflowMgaStatusEl, "No feasible solutions found", "error");
+        appendWorkflowLog("MGA optimization found no feasible solutions.");
+        renderMgaOptimizeResults(result);
+      }
+      return result;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setStatus(els.workflowMgaStatusEl, `Error: ${msg}`, "error");
+      appendWorkflowLog(`MGA optimization failed: ${msg}`);
+      throw error;
+    }
+  }
+
+  async function seedMgaSolutionToSimulation() {
+    const sol = mgaResult;
+    const sequence = Array.isArray(mgaOptimizeResult?.sequence) ? mgaOptimizeResult.sequence : null;
+    if (!sol || !Array.isArray(sequence)) {
+      throw new Error("Optimize an MGA sequence and select a solution first.");
+    }
+    if (!Array.isArray(sol.departure_state) || sol.departure_state.length < 6) {
+      throw new Error("Selected MGA solution has no departure state. Restart the backend and re-run the optimization.");
+    }
+    const simulationController = getSimulationController();
+    if (!simulationController) {
+      throw new Error("Simulation controller is unavailable.");
+    }
+    const uniqueBodies = [...new Set(sequence.map((b) => b.trim().toLowerCase()))];
+    const dynTypeEl = document.getElementById("dynType");
+    const modelSelectEl = document.getElementById("modelSelect");
+    const epochInputEl = getEpochInputElement?.() ?? document.getElementById("epochInput");
+    const y0El = document.getElementById("y0Input");
+    const t0El = document.getElementById("t0");
+    const tfEl = document.getElementById("tf");
+    const nptsEl = document.getElementById("npts");
+    const stateTypeEl = document.getElementById("stateType");
+    const centralBodyEl = document.getElementById("centralBody");
+    if (epochInputEl) {
+      epochInputEl.value = String(sol.launch_epoch_utc || "");
+      epochInputEl.dispatchEvent(new Event("input", { bubbles: true }));
+      epochInputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (dynTypeEl && dynTypeEl.value !== "builtin") dynTypeEl.value = "builtin";
+    if (modelSelectEl && modelSelectEl.value !== "nbody") modelSelectEl.value = "nbody";
+    if (stateTypeEl && stateTypeEl.value !== "cartesian") stateTypeEl.value = "cartesian";
+    if (centralBodyEl && centralBodyEl.value !== "sun") centralBodyEl.value = "sun";
+    simulationController.setHasObjectAdded(true);
+    simulationController.ensureBodyChipSelected("sun");
+    for (const bodyId of uniqueBodies) simulationController.ensureBodyChipSelected(bodyId);
+    if (y0El) y0El.value = sol.departure_state.map((v) => Number(v).toPrecision(16)).join(", ");
+    const totalTofSeconds = (sol.total_tof_days || 0) * 86400;
+    if (t0El) t0El.value = "0";
+    if (tfEl && totalTofSeconds > 0) tfEl.value = String(totalTofSeconds);
+    if (nptsEl) nptsEl.value = "2000";
+    setStatus(els.workflowMgaStatusEl, `Seeded heliocentric patch state for ${formatSequenceLabel(sequence)}.`);
+    appendWorkflowLog(
+      `MGA seed: ${formatSequenceLabel(sequence)}, launch ${sol.launch_epoch_utc || ""}, TOF ${sol.total_tof_days?.toFixed(0) || "?"} d`,
+    );
+    return sol;
+  }
+
+  async function propagateAndRenderMgaSolution() {
+    const sol = mgaResult;
+    const sequence = Array.isArray(mgaOptimizeResult?.sequence) ? mgaOptimizeResult.sequence : null;
+    if (!sol || !Array.isArray(sequence)) {
+      throw new Error("Optimize an MGA sequence and select a solution first.");
+    }
+    const seqLabel = formatSequenceLabel(sequence);
+    setStatus(els.workflowMgaStatusEl, `Propagating ${seqLabel}...`);
+    appendWorkflowLog(`Propagating MGA trajectory: ${seqLabel}...`);
+    const propagateRequest = {
+      sequence,
+      launch_epoch_et: sol.launch_epoch_et,
+      launch_epoch_utc: sol.launch_epoch_utc,
+      total_tof_days: sol.total_tof_days,
+      departure_state: sol.departure_state,
+      legs: sol.legs,
+      samples_per_leg: 300,
+    };
+    const result = await fetchMGAPropagate(propagateRequest);
+    await handleSimulationResult(result, sol.launch_epoch_utc, "sun");
+    const mgaPayload = { ...result, sequence, launch_epoch_utc: sol.launch_epoch_utc, solution: sol };
+    if (result.times && result.times.length > 1) {
+      setupPlaybackUI(result.times);
+      if (result.states && result.states.length >= 2) addSpacecraftFocusButton();
+    }
+    setStatus(
+      els.workflowMgaStatusEl,
+      `Rendered ${seqLabel} — J ${sol.total_dv?.toFixed(3)} km/s, TOF ${sol.total_tof_days?.toFixed(0)} d`,
+      "ok",
+    );
+    appendWorkflowLog(`MGA patched-conic trajectory rendered: ${seqLabel}`);
     let overlayKey = "transfer:mga";
     if (artifactLibraryController) {
-      const trajectoryArtifactId = artifactId || latestMgaTrajectoryArtifactId || buildMgaTrajectoryArtifactId(sequence, sol);
-      latestMgaTrajectoryArtifactId = artifactLibraryController.registerArtifact({
+      const trajectoryArtifactId = mgaLatestTrajectoryArtifactId || `mga-trajectory:${Date.now()}`;
+      mgaLatestTrajectoryArtifactId = artifactLibraryController.registerArtifact({
         id: trajectoryArtifactId,
-        type: "mga_trajectory",
+        type: "mgadsm_trajectory",
         label: seqLabel,
         params: propagateRequest,
         payload: mgaPayload,
-        summary: summarizeMgaSolution(sol),
+        summary: summarizeMgadsmSolution(sol),
         visible: true,
       });
-      overlayKey = `transfer:${latestMgaTrajectoryArtifactId}`;
+      overlayKey = `transfer:${mgaLatestTrajectoryArtifactId}`;
     }
-    if (setMgaTrajectoryArc && result.states?.length >= 2) {
-      setMgaTrajectoryArc(mgaPayload, overlayKey);
+    if (setMgadsmTrajectoryArc && result.states?.length >= 2) {
+      setMgadsmTrajectoryArc(mgaPayload, overlayKey);
     }
     return result;
   }
@@ -1293,11 +1985,26 @@ export function createFlybyActions({
     els.workflowTisserandComputeBtnEl?.addEventListener("click", () => {
       computeTisserandGraph().catch(() => {});
     });
+    els.workflowMgadsmOptimizeBtnEl?.addEventListener("click", () => {
+      optimizeMGADSMSequence().catch(() => {});
+    });
+    els.workflowMgadsmSeedBtnEl?.addEventListener("click", () => {
+      seedMgadsmSolutionToSimulation({ runAfterSeed: false }).catch((error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        setStatus(els.workflowMgadsmStatusEl, `Error: ${msg}`, "error");
+      });
+    });
+    els.workflowMgadsmRunBtnEl?.addEventListener("click", () => {
+      propagateAndRenderMgadsmSolution().catch((error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        setStatus(els.workflowMgadsmStatusEl, `Error: ${msg}`, "error");
+      });
+    });
     els.workflowMgaOptimizeBtnEl?.addEventListener("click", () => {
       optimizeMGASequence().catch(() => {});
     });
     els.workflowMgaSeedBtnEl?.addEventListener("click", () => {
-      seedMgaSolutionToSimulation({ runAfterSeed: false }).catch((error) => {
+      seedMgaSolutionToSimulation().catch((error) => {
         const msg = error instanceof Error ? error.message : String(error);
         setStatus(els.workflowMgaStatusEl, `Error: ${msg}`, "error");
       });
@@ -1310,6 +2017,21 @@ export function createFlybyActions({
     });
 
     const autoEnumerateBindings = [
+      [els.workflowMgadsmDepartureBodyEl, "change"],
+      [els.workflowMgadsmArrivalBodyEl, "change"],
+      [els.workflowMgadsmMissionModeEl, "change"],
+      [els.workflowMgadsmArrivalAsteroidNumberEl, "input"],
+      [els.workflowMgadsmMaxFlybysEl, "input"],
+      [els.workflowMgadsmAllowResonantEl, "change"],
+    ];
+
+    for (const [element, eventName] of autoEnumerateBindings) {
+      element?.addEventListener(eventName, () => {
+        scheduleMgadsmEnumeration();
+      });
+    }
+
+    const mgaAutoEnumerateBindings = [
       [els.workflowMgaDepartureBodyEl, "change"],
       [els.workflowMgaArrivalBodyEl, "change"],
       [els.workflowMgaMissionModeEl, "change"],
@@ -1318,7 +2040,7 @@ export function createFlybyActions({
       [els.workflowMgaAllowResonantEl, "change"],
     ];
 
-    for (const [element, eventName] of autoEnumerateBindings) {
+    for (const [element, eventName] of mgaAutoEnumerateBindings) {
       element?.addEventListener(eventName, () => {
         scheduleMgaEnumeration();
       });
@@ -1328,20 +2050,30 @@ export function createFlybyActions({
   bindEvents();
   renderSequenceList(enumeratedSequences);
   renderOptimizeResults(null);
+  syncMgadsmActionState();
+  scheduleMgadsmEnumeration({ immediate: true });
+  renderMgaSequenceList(mgaEnumeratedSequences);
+  renderMgaOptimizeResults(null);
   syncMgaActionState();
   scheduleMgaEnumeration({ immediate: true });
 
   return {
     computeTisserandGraph,
+    optimizeMGADSMSequence,
     optimizeMGASequence,
+    enumerateMGADSMSequences,
     enumerateMGASequences,
     onWorkflowPointClick,
-    restoreMgaSolutionArtifact,
+    restoreMgadsmSolutionArtifact,
+    seedMgadsmSolutionToSimulation,
     seedMgaSolutionToSimulation,
+    propagateAndRenderMgadsmSolution,
     propagateAndRenderMgaSolution,
     setBodyCatalog,
     getTisserandData() { return tisserandData; },
+    getMgadsmResult() { return mgadsmResult; },
     getMgaResult() { return mgaResult; },
     getOptimizeResult() { return optimizeResult; },
+    getMgaOptimizeResult() { return mgaOptimizeResult; },
   };
 }

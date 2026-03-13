@@ -389,7 +389,8 @@ export async function renderAppShell(root = document) {
               <nav id="workflowInterplanetaryNav" class="workflow-tool-nav workflow-tool-nav-horizontal" aria-label="Interplanetary tools">
                 <button type="button" class="workflow-tool-nav-item active" data-workflow-ip-tool="lambert">Lambert</button>
                 <button type="button" class="workflow-tool-nav-item" data-workflow-ip-tool="tisserand">Tisserand</button>
-                <button type="button" class="workflow-tool-nav-item" data-workflow-ip-tool="mga">MGADSM</button>
+                <button type="button" class="workflow-tool-nav-item" data-workflow-ip-tool="mga">MGA</button>
+                <button type="button" class="workflow-tool-nav-item" data-workflow-ip-tool="mgadsm">MGADSM</button>
               </nav>
               <div class="workflow-artifact-list">
                 <div class="workflow-tool-block" data-workflow-ip-panel="lambert">
@@ -500,7 +501,7 @@ export async function renderAppShell(root = document) {
 
                 <div class="workflow-tool-block" data-workflow-ip-panel="mga" hidden>
                   <div class="workflow-tool-heading">
-                    <span class="workflow-artifact-name">Patched-Conic MGADSM</span>
+                    <span class="workflow-artifact-name">Patched-Conic MGA</span>
                   </div>
                   <div class="workflow-param-grid">
                     <div>
@@ -641,13 +642,165 @@ export async function renderAppShell(root = document) {
                     </div>
                   </div>
                   <div class="workflow-artifact-actions">
-                    <button id="workflowMgaOptimizeBtn" type="button" class="subtle-btn">Optimize MGADSM</button>
+                    <button id="workflowMgaOptimizeBtn" type="button" class="subtle-btn">Optimize MGA</button>
                     <button id="workflowMgaSeedBtn" type="button" class="subtle-btn">Seed Simulation</button>
                     <button id="workflowMgaRunBtn" type="button" class="subtle-btn">Plot 3D</button>
                   </div>
                   <div id="workflowMgaStatus" class="mini-status"></div>
                   <div id="workflowMgaSequenceList" class="workflow-shared-note"></div>
                   <div id="workflowMgaResult" class="workflow-shared-note"></div>
+                </div>
+
+                <div class="workflow-tool-block" data-workflow-ip-panel="mgadsm" hidden>
+                  <div class="workflow-tool-heading">
+                    <span class="workflow-artifact-name">Patched-Conic MGADSM</span>
+                  </div>
+                  <div class="workflow-param-grid">
+                    <div>
+                      <label>Departure body</label>
+                      <select id="workflowMgadsmDepartureBody">
+                        <option value="earth" selected>Earth</option>
+                        <option value="venus">Venus</option>
+                        <option value="mars">Mars</option>
+                        <option value="jupiter">Jupiter</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Arrival body</label>
+                      <select id="workflowMgadsmArrivalBody">
+                        <option value="jupiter">Jupiter</option>
+                        <option value="saturn">Saturn</option>
+                        <option value="mars" selected>Mars</option>
+                        <option value="venus">Venus</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Target asteroid number</label>
+                      <input id="workflowMgadsmArrivalAsteroidNumber" type="number" min="1" step="1" placeholder="e.g. 433" />
+                    </div>
+                    <div>
+                      <label>Flyby candidates</label>
+                      <div id="workflowMgadsmFlybyCandidates" class="workflow-body-selector-host"></div>
+                    </div>
+                    <div>
+                      <label>Max flybys</label>
+                      <input id="workflowMgadsmMaxFlybys" type="number" min="0" max="5" step="1" value="2" />
+                    </div>
+                    <div>
+                      <label>Allow resonant</label>
+                      <select id="workflowMgadsmAllowResonant">
+                        <option value="false" selected>No</option>
+                        <option value="true">Yes</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Mission mode</label>
+                      <select id="workflowMgadsmMissionMode">
+                        <option value="total_dv_orbit_insertion" selected>Total ΔV + launch</option>
+                        <option value="orbit_insertion">Onboard ΔV only</option>
+                        <option value="total_dv_rendezvous">Total ΔV + rendezvous</option>
+                        <option value="rendezvous">Rendezvous only</option>
+                        <option value="asteroid_target">Asteroid target</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Launch window (UTC)</label>
+                      <input
+                        id="workflowMgadsmLaunchRange"
+                        type="text"
+                        readonly
+                        placeholder="Select launch date range"
+                      />
+                    </div>
+                    <div>
+                      <label>Min launch v∞ (km/s)</label>
+                      <input id="workflowMgadsmLaunchVinfMin" type="number" min="0" step="0.25" value="0.0" />
+                    </div>
+                    <div>
+                      <label>Max launch v∞ (km/s)</label>
+                      <input id="workflowMgadsmLaunchVinfMax" type="number" min="0.5" step="0.25" value="8.0" />
+                    </div>
+                    <div>
+                      <label>Min TOF per leg (days)</label>
+                      <input id="workflowMgadsmTofMin" type="number" min="10" step="10" value="60" />
+                    </div>
+                    <div>
+                      <label>Max TOF per leg (days)</label>
+                      <input id="workflowMgadsmTofMax" type="number" min="30" step="10" value="500" />
+                    </div>
+                    <div>
+                      <label>Max total TOF (days, opt.)</label>
+                      <input id="workflowMgadsmMaxTotalTof" type="number" min="0" step="30" placeholder="optional" />
+                    </div>
+                    <div>
+                      <label>Max C3 (km²/s², opt.)</label>
+                      <input id="workflowMgadsmMaxC3" type="number" min="0" step="1" placeholder="optional" />
+                    </div>
+                    <div>
+                      <label>Max arrival v∞ (km/s, opt.)</label>
+                      <input id="workflowMgadsmMaxArrVinf" type="number" min="0" step="0.5" placeholder="optional" />
+                    </div>
+                    <div>
+                      <label>Departure parking alt (km)</label>
+                      <input id="workflowMgadsmDepartureAltitude" type="number" min="100" step="10" value="200" />
+                    </div>
+                    <div>
+                      <label>Arrival orbit alt (km)</label>
+                      <input id="workflowMgadsmArrivalAltitude" type="number" min="100" step="10" value="300" />
+                    </div>
+                    <div>
+                      <label>Arrival eccentricity</label>
+                      <input id="workflowMgadsmArrivalEccentricity" type="number" min="0" max="0.99" step="0.05" value="0.0" />
+                    </div>
+                    <div>
+                      <label>Max revolutions / leg</label>
+                      <input id="workflowMgadsmMaxRevolutions" type="number" min="0" max="4" step="1" value="0" />
+                    </div>
+                    <div>
+                      <label>Search short-way</label>
+                      <select id="workflowMgadsmAllowShortWay">
+                        <option value="false">No</option>
+                        <option value="true" selected>Yes</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Search long-way</label>
+                      <select id="workflowMgadsmAllowLongWay">
+                        <option value="false" selected>No</option>
+                        <option value="true">Yes</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Right branch</label>
+                      <select id="workflowMgadsmAllowRightBranch">
+                        <option value="false">No</option>
+                        <option value="true" selected>Yes</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Left branch</label>
+                      <select id="workflowMgadsmAllowLeftBranch">
+                        <option value="false">No</option>
+                        <option value="true" selected>Yes</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Population size (0 = auto)</label>
+                      <input id="workflowMgadsmPopSize" type="number" min="0" step="10" value="0" />
+                    </div>
+                    <div>
+                      <label>DE generations</label>
+                      <input id="workflowMgadsmGenerations" type="number" min="50" step="50" value="500" />
+                    </div>
+                  </div>
+                  <div class="workflow-artifact-actions">
+                    <button id="workflowMgadsmOptimizeBtn" type="button" class="subtle-btn">Optimize MGADSM</button>
+                    <button id="workflowMgadsmSeedBtn" type="button" class="subtle-btn">Seed Simulation</button>
+                    <button id="workflowMgadsmRunBtn" type="button" class="subtle-btn">Plot 3D</button>
+                  </div>
+                  <div id="workflowMgadsmStatus" class="mini-status"></div>
+                  <div id="workflowMgadsmSequenceList" class="workflow-shared-note"></div>
+                  <div id="workflowMgadsmResult" class="workflow-shared-note"></div>
                 </div>
               </div>
             </section>

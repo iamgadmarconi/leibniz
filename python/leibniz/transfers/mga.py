@@ -1,4 +1,4 @@
-"""GTOP-style MGADSM orchestration helpers."""
+"""GTOP-style MGA and MGADSM orchestration helpers."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from leibniz.astro.asteroids import ASTEROID_BODY_CATALOG, is_asteroid_body_name
 from leibniz.dynamics.native_gateway import (
     enumerate_mga_sequences_native,
     propagate_mga,
-    solve_mga,
+    solve_mgadsm,
 )
 
 MU_SUN = BODY_CATALOG["sun"].mu
@@ -160,10 +160,10 @@ def _plain_mapping(value: Any) -> dict[str, Any]:
     dict_method = getattr(value, "dict", None)
     if callable(dict_method):
         return dict(dict_method())
-    raise TypeError("Expected mapping-like MGA leg payload")
+    raise TypeError("Expected mapping-like mgadsm leg payload")
 
 
-def enumerate_mga_sequences(req: Any) -> dict[str, Any]:
+def enumerate_mgadsm_sequences(req: Any) -> dict[str, Any]:
     """Enumerate candidate flyby body sequences."""
     departure = str(_field(req, "departure_body", "earth")).strip().lower()
     arrival = str(_field(req, "arrival_body", "jupiter")).strip().lower()
@@ -181,11 +181,14 @@ def enumerate_mga_sequences(req: Any) -> dict[str, Any]:
     )
 
 
-def optimize_mga_sequence(req: Any) -> dict[str, Any]:
-    """Global patched-conic MGADSM optimization using the native Rust solver."""
+def optimize_mgadsm_sequence(req: Any) -> dict[str, Any]:
+    """Global patched-conic MGA/MGADSM optimization using the native Rust solver."""
     custom_target = _field(req, "custom_target", None)
     sequence = _validate_sequence(list(_field(req, "sequence", [])), custom_target)
     load_kernels(include_asteroids=any(is_asteroid_body_name(body) for body in sequence))
+    trajectory_model = str(_field(req, "trajectory_model", "mgadsm")).strip().lower()
+    if trajectory_model not in {"mgadsm", "mga"}:
+        raise ValueError("trajectory_model must be one of: mgadsm, mga")
 
     launch_window = list(_field(req, "launch_window", []))
     if len(launch_window) != 2:
@@ -196,6 +199,8 @@ def optimize_mga_sequence(req: Any) -> dict[str, Any]:
     launch_vinf_bounds = _field(decision_bounds, "launch_vinf_bounds_kms", None)
     if launch_vinf_bounds is None:
         launch_vinf_bounds = _field(req, "launch_vinf_bounds_kms", None)
+    if launch_vinf_bounds is None and trajectory_model == "mga":
+        launch_vinf_bounds = [0.0, 20.0]
     launch_vinf_bounds = _normalize_bound_pair(launch_vinf_bounds, "launch_vinf_bounds_kms")
 
     launch_dir_u_bounds = _normalize_bound_pair(
@@ -278,7 +283,7 @@ def optimize_mga_sequence(req: Any) -> dict[str, Any]:
         else float(tof_bounds_days[1]) * 86400.0 * (len(sequence) - 1)
     )
     tables = _build_ephemeris_tables(sequence, t0_bounds[0], t0_bounds[1], horizon_s)
-    result = solve_mga(
+    result = solve_mgadsm(
         sequence=sequence,
         ephemeris_tables=tables,
         t0_bounds=t0_bounds,
@@ -291,6 +296,7 @@ def optimize_mga_sequence(req: Any) -> dict[str, Any]:
         rp_bounds_per_flyby=periapsis_radius_bounds_km_per_flyby,
         gamma_bounds_per_flyby=gamma_bounds_rad_per_flyby,
         total_tof_bounds_days=total_tof_bounds_days,
+        trajectory_model=trajectory_model,
         mission_mode=mission_mode,
         departure_altitude_km=float(_field(req, "departure_altitude_km", 200.0)),
         arrival_altitude_km=float(_field(req, "arrival_altitude_km", 300.0)),
@@ -319,6 +325,11 @@ def optimize_mga_sequence(req: Any) -> dict[str, Any]:
     return _add_solution_utc_fields(result)
 
 
+def optimize_mga_sequence(req: Any) -> dict[str, Any]:
+    """Compatibility wrapper for model-selectable MGA optimization."""
+    return optimize_mgadsm_sequence(req)
+
+
 def propagate_mga_solution(req: Any) -> dict[str, Any]:
     """Replay the optimized patched-conic event chain as heliocentric two-body arcs."""
     custom_target = _field(req, "custom_target", None)
@@ -331,7 +342,7 @@ def propagate_mga_solution(req: Any) -> dict[str, Any]:
     samples_per_leg = max(int(_field(req, "samples_per_leg", 300)), 20)
 
     if len(departure_state) != 6 or len(legs) != len(sequence) - 1:
-        raise ValueError("Invalid MGADSM propagation payload")
+        raise ValueError("Invalid mgadsm propagation payload")
 
     raw = propagate_mga(
         sequence=sequence,
