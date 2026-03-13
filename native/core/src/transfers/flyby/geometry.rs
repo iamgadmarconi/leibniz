@@ -2,7 +2,7 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
 use super::super::lambert::helpers::{cross3, norm3, scale3};
-use super::types::{BPlane, FlybyResult, PoweredFlybyResult};
+use super::types::{BPlane, FlybyResult, PoweredFlybyResult, PoweredSwingbyInverseResult};
 
 // ---------------------------------------------------------------------------
 // Turning angle
@@ -352,6 +352,85 @@ pub fn powered_flyby(
         turning_angle_out: delta_out,
         total_bending,
         delta_v_periapsis: dv_periapsis,
+        periapsis_radius: r_p,
+    })
+}
+
+/// Invert a GTOP-style powered swingby from incoming/outgoing v-infinity
+/// magnitudes and the required total bending angle.
+pub fn powered_swingby_inverse(
+    v_inf_in_mag: f64,
+    v_inf_out_mag: f64,
+    total_bending: f64,
+    mu: f64,
+) -> LeibnizResult<PoweredSwingbyInverseResult> {
+    if v_inf_in_mag <= 0.0 || !v_inf_in_mag.is_finite() {
+        return Err(LeibnizError::validation(
+            "incoming v-infinity magnitude must be positive and finite",
+        ));
+    }
+    if v_inf_out_mag <= 0.0 || !v_inf_out_mag.is_finite() {
+        return Err(LeibnizError::validation(
+            "outgoing v-infinity magnitude must be positive and finite",
+        ));
+    }
+    if !total_bending.is_finite() || !(0.0..std::f64::consts::PI).contains(&total_bending) {
+        return Err(LeibnizError::validation(
+            "total bending angle must be finite and in [0, pi)",
+        ));
+    }
+    if mu <= 0.0 || !mu.is_finite() {
+        return Err(LeibnizError::validation(
+            "gravitational parameter must be positive and finite",
+        ));
+    }
+
+    let max_iter = 30usize;
+    let tolerance = 1.0e-8;
+    let a_in = mu / (v_inf_in_mag * v_inf_in_mag);
+    let a_out = mu / (v_inf_out_mag * v_inf_out_mag);
+    let mut r_p = mu.max(1.0);
+    let mut err = f64::INFINITY;
+
+    for _ in 0..max_iter {
+        let f = (a_in / (a_in + r_p)).clamp(-1.0, 1.0).asin()
+            + (a_out / (a_out + r_p)).clamp(-1.0, 1.0).asin()
+            - total_bending;
+        let df = -a_in / (((r_p + 2.0 * a_in) * r_p).sqrt() * (a_in + r_p))
+            - a_out / (((r_p + 2.0 * a_out) * r_p).sqrt() * (a_out + r_p));
+        if !df.is_finite() || df.abs() < 1.0e-15 {
+            break;
+        }
+        let r_p_new = r_p - f / df;
+        if r_p_new > 0.0 && r_p_new.is_finite() {
+            err = (r_p_new - r_p).abs();
+            r_p = r_p_new;
+            if err <= tolerance {
+                break;
+            }
+        } else {
+            r_p *= 0.5;
+        }
+    }
+
+    if !r_p.is_finite() || r_p <= 0.0 || err.is_nan() {
+        return Err(LeibnizError::validation(
+            "failed to invert powered swingby geometry",
+        ));
+    }
+
+    let turning_angle_in = (a_in / (a_in + r_p)).clamp(-1.0, 1.0).asin();
+    let turning_angle_out = (a_out / (a_out + r_p)).clamp(-1.0, 1.0).asin();
+    let delta_v_periapsis =
+        ((v_inf_out_mag * v_inf_out_mag + 2.0 * mu / r_p).sqrt()
+            - (v_inf_in_mag * v_inf_in_mag + 2.0 * mu / r_p).sqrt())
+        .abs();
+
+    Ok(PoweredSwingbyInverseResult {
+        turning_angle_in,
+        turning_angle_out,
+        total_bending,
+        delta_v_periapsis,
         periapsis_radius: r_p,
     })
 }

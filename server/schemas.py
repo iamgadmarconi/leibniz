@@ -269,33 +269,33 @@ class FlybyResponse(BaseModel):
     beta_rad: float
 
 
-class MGALegResult(BaseModel):
+class MGADSMLegResult(BaseModel):
     departure_body: str
     arrival_body: str
     departure_epoch_et: float
     departure_epoch_utc: str
     arrival_epoch_et: float
     arrival_epoch_utc: str
-    dsm_epoch_et: float
-    dsm_epoch_utc: str
+    dsm_epoch_et: float | None = None
+    dsm_epoch_utc: str | None = None
     tof_days: float
-    alpha: float
+    alpha: float | None = None
     revolutions: int
     path: str
     branch: str
     departure_state: list[float]
-    dsm_state_pre: list[float]
-    dsm_state_post: list[float]
+    dsm_state_pre: list[float] | None = None
+    dsm_state_post: list[float] | None = None
     arrival_state: list[float]
     v_inf_dep: list[float]
     v_inf_arr: list[float]
     v_inf_dep_mag: float
     v_inf_arr_mag: float
-    dsm_delta_v: list[float]
+    dsm_delta_v: list[float] | None = None
     dsm_dv: float
 
 
-class MGAFlybyResult(BaseModel):
+class MGADSMFlybyResult(BaseModel):
     body: str
     epoch_et: float
     epoch_utc: str
@@ -306,7 +306,8 @@ class MGAFlybyResult(BaseModel):
     v_inf_out_mag: float
     periapsis_radius_km: float
     periapsis_altitude_km: float
-    gamma_rad: float
+    gamma_rad: float | None = None
+    delta_v: float = 0.0
     turning_angle_rad: float
     turning_angle_deg: float
     eccentricity: float
@@ -314,14 +315,14 @@ class MGAFlybyResult(BaseModel):
     impact_parameter_km: float
 
 
-class MGADecisionVector(BaseModel):
-    launch_vinf: float
-    launch_dir_u: float
-    launch_dir_v: float
+class MGADSMDecisionVector(BaseModel):
+    launch_vinf: float | None = None
+    launch_dir_u: float | None = None
+    launch_dir_v: float | None = None
     tof_days: list[float]
-    alpha: list[float]
-    periapsis_radius_km: list[float]
-    gamma_rad: list[float]
+    alpha: list[float] | None = None
+    periapsis_radius_km: list[float] | None = None
+    gamma_rad: list[float] | None = None
 
 
 class MGAEnumerateRequest(BaseModel):
@@ -342,7 +343,7 @@ class MGAEnumerateResponse(BaseModel):
     count: int
 
 
-class MGADecisionBoundsRequest(BaseModel):
+class MGADSMDecisionBoundsRequest(BaseModel):
     launch_vinf_bounds_kms: list[float] | None = Field(default=None, min_length=2, max_length=2)
     launch_dir_u_bounds: list[float] = Field(default_factory=lambda: [0.0, 1.0], min_length=2, max_length=2)
     launch_dir_v_bounds: list[float] = Field(default_factory=lambda: [0.0, 1.0], min_length=2, max_length=2)
@@ -352,13 +353,13 @@ class MGADecisionBoundsRequest(BaseModel):
     gamma_bounds_rad_per_flyby: list[list[float]] | None = None
 
 
-class MGAConstraintRequest(BaseModel):
+class MGADSMConstraintRequest(BaseModel):
     total_tof_days: list[float] | None = Field(default=None, min_length=2, max_length=2)
     max_c3: float | None = None
     max_arrival_vinf: float | None = None
 
 
-class MGAAlgorithmRequest(BaseModel):
+class MGADSMAlgorithmRequest(BaseModel):
     name: Literal["jde_sqp", "mbh_sqp", "sqp"] = "jde_sqp"
     population_size: int = 0
     generations: int = 500
@@ -371,7 +372,7 @@ class MGAAlgorithmRequest(BaseModel):
     seed: int = 42
 
 
-class MGACustomTargetRequest(BaseModel):
+class MGADSMCustomTargetRequest(BaseModel):
     body_id: str = "custom_target"
     epoch_et: float
     keplerian: list[float] = Field(min_length=6, max_length=6)
@@ -380,9 +381,10 @@ class MGACustomTargetRequest(BaseModel):
     min_flyby_altitude_km: float = 0.0
 
 
-class MGAOptimizeRequest(BaseModel):
+class MGADSMOptimizeRequest(BaseModel):
     sequence: list[str]
     launch_window: list[str] = Field(min_length=2, max_length=2)
+    trajectory_model: Literal["mgadsm", "mga"] = "mgadsm"
     launch_vinf_bounds_kms: list[float] | None = Field(default=None, min_length=2, max_length=2)
     tof_bounds_days: list[float] | None = Field(default=None, min_length=2, max_length=2)
     max_total_tof_days: float | None = None
@@ -405,15 +407,16 @@ class MGAOptimizeRequest(BaseModel):
     allow_right_branch: bool = True
     allow_left_branch: bool = True
     max_family_combinations: int = 256
-    decision_bounds: MGADecisionBoundsRequest | None = None
-    constraints: MGAConstraintRequest | None = None
-    algorithm: MGAAlgorithmRequest | None = None
-    custom_target: MGACustomTargetRequest | None = None
+    decision_bounds: MGADSMDecisionBoundsRequest | None = None
+    constraints: MGADSMConstraintRequest | None = None
+    algorithm: MGADSMAlgorithmRequest | None = None
+    custom_target: MGADSMCustomTargetRequest | None = None
     population_size: int = 0
     generations: int = 500
 
 
-class MGASolution(BaseModel):
+class MGADSMSolution(BaseModel):
+    trajectory_model: str
     mission_mode: str
     total_dv: float
     onboard_dv: float
@@ -427,18 +430,19 @@ class MGASolution(BaseModel):
     launch_epoch_utc: str
     tof_days: list[float]
     total_tof_days: float
-    decision: MGADecisionVector
-    legs: list[MGALegResult]
-    flybys: list[MGAFlybyResult]
+    decision: MGADSMDecisionVector
+    legs: list[MGADSMLegResult]
+    flybys: list[MGADSMFlybyResult]
     departure_state: list[float]
     arrival_state: list[float]
 
 
-class MGAOptimizeResponse(BaseModel):
+class MGADSMOptimizeResponse(BaseModel):
     sequence: list[str]
+    trajectory_model: str
     mission_mode: str
     algorithm_used: str
-    solutions: list[MGASolution]
+    solutions: list[MGADSMSolution]
     best_dv: float
     f_evals: int
     family_assignments_considered: int
@@ -451,7 +455,7 @@ class MGAPropagateRequest(BaseModel):
     launch_epoch_utc: str | None = None
     total_tof_days: float
     departure_state: list[float]
-    legs: list[MGALegResult]
+    legs: list[MGADSMLegResult]
     samples_per_leg: int = 300
 
 

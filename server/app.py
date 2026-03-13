@@ -43,8 +43,9 @@ from leibniz.transfers import (
     solve_lambert_transfer,
     compute_flyby,
     compute_tisserand_graph,
-    enumerate_mga_sequences,
+    enumerate_mgadsm_sequences,
     optimize_mga_sequence,
+    optimize_mgadsm_sequence,
     propagate_mga_solution,
 )
 
@@ -76,8 +77,8 @@ from .schemas import (
     LambertTransferResponse,
     MGAEnumerateRequest,
     MGAEnumerateResponse,
-    MGAOptimizeRequest,
-    MGAOptimizeResponse,
+    MGADSMOptimizeRequest,
+    MGADSMOptimizeResponse,
     MGAPropagateRequest,
     MGAPropagateResponse,
     ModelSchema,
@@ -487,15 +488,25 @@ def flyby_compute(req: FlybyRequest):
 @app.post("/api/transfers/mga/enumerate", response_model=MGAEnumerateResponse)
 def mga_enumerate(req: MGAEnumerateRequest):
     try:
-        return enumerate_mga_sequences(req)
+        return enumerate_mgadsm_sequences(req)
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
 
-@app.post("/api/transfers/mga/optimize", response_model=MGAOptimizeResponse)
-def mga_optimize(req: MGAOptimizeRequest):
+@app.post("/api/transfers/mgadsm/optimize", response_model=MGADSMOptimizeResponse)
+def mgadsm_optimize(req: MGADSMOptimizeRequest):
+    try:
+        return optimize_mgadsm_sequence(req)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(500, detail=str(exc)) from exc
+
+
+@app.post("/api/transfers/mga/optimize", response_model=MGADSMOptimizeResponse)
+def mga_optimize(req: MGADSMOptimizeRequest):
     try:
         return optimize_mga_sequence(req)
     except ValueError as exc:

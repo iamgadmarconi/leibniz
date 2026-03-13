@@ -34,6 +34,22 @@ pub struct PoweredFlybyResult {
     pub periapsis_radius: f64,
 }
 
+/// Result of inverting a powered swingby from incoming/outgoing v-infinity
+/// magnitudes and a required total bending angle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoweredSwingbyInverseResult {
+    /// Incoming-side half deflection angle (rad).
+    pub turning_angle_in: f64,
+    /// Outgoing-side half deflection angle (rad).
+    pub turning_angle_out: f64,
+    /// Total bending angle (rad).
+    pub total_bending: f64,
+    /// Periapsis delta-V magnitude (km/s).
+    pub delta_v_periapsis: f64,
+    /// Periapsis radius (km).
+    pub periapsis_radius: f64,
+}
+
 /// Result of a departure maneuver from a circular parking orbit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepartureResult {

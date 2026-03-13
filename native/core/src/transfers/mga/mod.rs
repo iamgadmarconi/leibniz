@@ -17,11 +17,12 @@ pub use optimize::{
 };
 pub use problem::{
     MgaConstraintDefinition, MgaCustomTargetSpec, MgaEvaluationWorkspace, MgaKernelProblem,
-    MgaLambertMode, MgaProblemDefinition, MgaStateProvider, MgaTimeToAusConfig, MgaVariableBounds,
+    MgaLambertMode, MgaProblemDefinition, MgaStateProvider, MgaTimeToAusConfig, MgadsmVariableBounds,
     SharedStateProvider, TableStateProvider,
 };
 pub use sequence::{EnumerationConfig, enumerate_sequences};
 pub use types::{
-    BodyEphemerisTable, LambertFamily, LegResult, MgaDsmResult, MgaDsmVariables, MgaFlybyResult,
-    MgaMissionMode, MgaOptimizeOptions, SequenceSpec,
+    BodyEphemerisTable, LambertFamily, MgadsmLegResult, MgaDsmResult, MgaDsmVariables,
+    MgaFlybyResult, MgaMissionMode, MgaOptimizeOptions, MgaTrajectoryModel, MgaVariableLayout,
+    SequenceSpec,
 };
