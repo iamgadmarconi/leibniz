@@ -1,4 +1,6 @@
 /// Maneuver types for impulsive and future finite-burn trajectory planning.
+use crate::dynamics::DynamicsModel;
+use crate::integrators::IntegrationResult;
 use crate::math::norm3;
 
 /// Classification of a maneuver.
@@ -74,4 +76,44 @@ pub struct ManeuverTrajectory {
     pub event_time: Option<f64>,
     /// State at the event crossing (if any).
     pub event_state: Option<Vec<f64>>,
+}
+
+impl ManeuverTrajectory {
+    /// Convert to IntegrationResult for compatibility with integrator output format.
+    pub fn to_integration_result(&self, model: &dyn DynamicsModel) -> IntegrationResult {
+        let dim = model.dim();
+        let mut times = Vec::new();
+        let mut states_flat = Vec::new();
+        let mut derivatives_flat = Vec::new();
+        let mut out = vec![0.0; dim];
+
+        for leg in &self.legs {
+            for (i, &t) in leg.times.iter().enumerate() {
+                times.push(t);
+                let state_start = i * dim;
+                let state_end = state_start + dim;
+                let state = &leg.states_flat[state_start..state_end];
+                states_flat.extend_from_slice(state);
+                if model.rhs(t, state, &mut out).is_ok() {
+                    derivatives_flat.extend_from_slice(&out);
+                } else {
+                    derivatives_flat.extend(std::iter::repeat(0.0).take(dim));
+                }
+            }
+        }
+
+        IntegrationResult {
+            dim,
+            times,
+            states_flat,
+            derivatives_flat,
+            internal_times: None,
+            internal_states_flat: None,
+            accepted_steps: 0,
+            rejected_steps: 0,
+            event_hit: self.event_hit,
+            event_time: self.event_time,
+            event_state: self.event_state.clone(),
+        }
+    }
 }

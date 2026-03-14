@@ -6,12 +6,9 @@
 use std::collections::HashMap;
 
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::frames::{
-    resolve_body_positions, FrameContext, FrameParamValue, FrameSpec,
-};
+use crate::frames::{FrameContext, FrameParamValue, FrameSpec, resolve_body_positions};
 use crate::math::{cross3, norm3, scale3, transpose3};
 use crate::spice::SpiceBackend;
-
 
 // ---------------------------------------------------------------------------
 // Types
@@ -82,8 +79,8 @@ pub fn frame_xyz_basis(
         FrameSpec::SunInertial => sun_inertial_basis(n_points),
         FrameSpec::BodyInertial { .. } => body_inertial_basis(n_points),
         FrameSpec::BodyOrbitalRotating { .. } => {
-            let ref_positions =
-                resolve_body_positions(ctx.body_ephemeris, reference_body).ok_or_else(|| {
+            let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
+                .ok_or_else(|| {
                     LeibnizError::ValueError(format!(
                         "reference body '{}' not in ephemeris",
                         reference_body
@@ -97,8 +94,8 @@ pub fn frame_xyz_basis(
             })?;
             spice.load_kernels()?;
             let fixed_frame = spice.validate_body_fixed_frame(reference_body)?;
-            let ref_positions =
-                resolve_body_positions(ctx.body_ephemeris, reference_body).ok_or_else(|| {
+            let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
+                .ok_or_else(|| {
                     LeibnizError::ValueError(format!(
                         "reference body '{}' not in ephemeris",
                         reference_body
@@ -108,12 +105,16 @@ pub fn frame_xyz_basis(
         }
         FrameSpec::Cr3bpRotating { .. } => {
             let (primary, secondary) = spec.cr3bp_bodies().ok_or_else(|| {
-                LeibnizError::ValueError("cr3bp_rotating requires primary_body and secondary_body".into())
+                LeibnizError::ValueError(
+                    "cr3bp_rotating requires primary_body and secondary_body".into(),
+                )
             })?;
             let primary_pos = resolve_body_positions(ctx.body_ephemeris, primary)
                 .ok_or_else(|| LeibnizError::ValueError("missing primary body ephemeris".into()))?;
-            let secondary_pos = resolve_body_positions(ctx.body_ephemeris, secondary)
-                .ok_or_else(|| LeibnizError::ValueError("missing secondary body ephemeris".into()))?;
+            let secondary_pos =
+                resolve_body_positions(ctx.body_ephemeris, secondary).ok_or_else(|| {
+                    LeibnizError::ValueError("missing secondary body ephemeris".into())
+                })?;
             if primary_pos.len() != n_points || secondary_pos.len() != n_points {
                 return Err(LeibnizError::ValueError(
                     "primary/secondary ephemeris length mismatch".into(),
@@ -130,11 +131,7 @@ pub fn frame_xyz_basis(
 }
 
 fn sun_inertial_basis(n_points: usize) -> Vec<Basis3> {
-    let identity: Basis3 = [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-    ];
+    let identity: Basis3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     vec![identity; n_points]
 }
 
@@ -148,11 +145,7 @@ fn body_orbital_rotating_basis(ref_positions: &[[f64; 3]]) -> Vec<Basis3> {
         .map(|ref_pos| {
             let theta = ref_pos[1].atan2(ref_pos[0]);
             let (s, c) = theta.sin_cos();
-            [
-                [c, -s, 0.0],
-                [s, c, 0.0],
-                [0.0, 0.0, 1.0],
-            ]
+            [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
         })
         .collect()
 }
@@ -184,11 +177,7 @@ fn cr3bp_rotating_basis(
             let dy = s[1] - p[1];
             let theta = dy.atan2(dx);
             let (s, c) = theta.sin_cos();
-            [
-                [c, -s, 0.0],
-                [s, c, 0.0],
-                [0.0, 0.0, 1.0],
-            ]
+            [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
         })
         .collect()
 }
@@ -231,10 +220,7 @@ pub fn lvlh_basis(
         let mut v = [state[3], state[4], state[5]];
 
         if let (Some(ref_pos), Some(ref_vel)) = (ref_positions, ref_velocities) {
-            let et = traj_times
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| i as f64);
+            let et = traj_times.get(i).copied().unwrap_or_else(|| i as f64);
             let rp = crate::frames::interp_vector_at(ref_pos, sample_times, et);
             let rv = crate::frames::interp_vector_at(ref_vel, sample_times, et);
             r = [r[0] - rp[0], r[1] - rp[1], r[2] - rp[2]];
@@ -274,11 +260,7 @@ fn lvlh_basis_single(r: [f64; 3], v: [f64; 3]) -> LeibnizResult<Basis3> {
 }
 
 fn identity_basis() -> Basis3 {
-    [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-    ]
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 }
 
 // ---------------------------------------------------------------------------
@@ -317,13 +299,7 @@ impl FrameVectorsRequest {
             trajectory_times_et: self.trajectory_times_et.as_deref(),
         };
 
-        let frame_xyz = frame_xyz_basis(
-            spice,
-            frame_type,
-            reference_body,
-            &frame_params,
-            &ctx,
-        )?;
+        let frame_xyz = frame_xyz_basis(spice, frame_type, reference_body, &frame_params, &ctx)?;
 
         let lvlh = if let Some(ref states) = self.trajectory_states {
             let ref_pos = resolve_body_positions(&self.body_ephemeris, reference_body);
@@ -345,9 +321,6 @@ impl FrameVectorsRequest {
             None
         };
 
-        Ok(FrameVectorsBundle {
-            frame_xyz,
-            lvlh,
-        })
+        Ok(FrameVectorsBundle { frame_xyz, lvlh })
     }
 }

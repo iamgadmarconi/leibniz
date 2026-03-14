@@ -81,6 +81,13 @@ class AccelerationDiagnosticsRequest(BaseModel):
     max_points: int = 4000
 
 
+class ImpulsiveBurnSpec(BaseModel):
+    """Single impulsive burn: epoch (s from t0) and delta-V [vx, vy, vz] km/s in dynamics frame."""
+
+    epoch: float
+    delta_v: list[float] = Field(min_length=3, max_length=3)
+
+
 class SimulationRequest(BaseModel):
     dynamics: BuiltinDynamics | CustomDynamics | NBodyDynamics
     initial_state: list[float] | None = None  # Optional for n-body (solar-system-only mode)
@@ -95,6 +102,7 @@ class SimulationRequest(BaseModel):
     render_bodies: list[str] | None = None
     perturbations: PerturbationConfig | None = None
     acceleration_diagnostics: AccelerationDiagnosticsRequest | None = None
+    maneuvers: list[ImpulsiveBurnSpec] | None = None
 
 
 class Diagnostics(BaseModel):

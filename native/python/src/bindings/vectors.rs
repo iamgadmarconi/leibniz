@@ -9,7 +9,7 @@ use crate::bindings::frame_input::{
 use crate::bindings::py_errors::to_py_err;
 use crate::bindings::spice::PySpiceBackend;
 use native_core::frames;
-use native_core::vectors::{frame_xyz_basis, lvlh_basis, FrameVectorsRequest};
+use native_core::vectors::{FrameVectorsRequest, frame_xyz_basis, lvlh_basis};
 
 fn basis_to_array3(basis: &[[[f64; 3]; 3]]) -> Array3<f64> {
     let n = basis.len();
@@ -105,15 +105,10 @@ fn compute_lvlh_basis<'py>(
     let n_cols = shape[1];
     let states_slice = trajectory_states.as_slice()?;
     let states: Vec<Vec<f64>> = (0..n_rows)
-        .map(|i| {
-            (0..n_cols)
-                .map(|j| states_slice[i * n_cols + j])
-                .collect()
-        })
+        .map(|i| (0..n_cols).map(|j| states_slice[i * n_cols + j]).collect())
         .collect();
 
-    let traj_times = trajectory_times_et
-        .map(|a| a.as_slice().unwrap_or_default().to_vec());
+    let traj_times = trajectory_times_et.map(|a| a.as_slice().unwrap_or_default().to_vec());
 
     let ref_pos: Option<Vec<[f64; 3]>> = ref_positions.and_then(|a| {
         let arr = a.as_array();

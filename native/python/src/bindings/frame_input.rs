@@ -207,7 +207,9 @@ pub(crate) fn py_ephemeris_to_bundle(dict: &Bound<'_, PyDict>) -> PyResult<frame
     frames::FrameBundle::new(out).map_err(to_py_err)
 }
 
-pub(crate) fn py_states_to_vec(states: Option<&Bound<'_, PyList>>) -> PyResult<Option<Vec<Vec<f64>>>> {
+pub(crate) fn py_states_to_vec(
+    states: Option<&Bound<'_, PyList>>,
+) -> PyResult<Option<Vec<Vec<f64>>>> {
     let Some(list) = states else {
         return Ok(None);
     };
