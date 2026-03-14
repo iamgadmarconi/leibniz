@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from threading import RLock
 from typing import Any, Callable, Iterable, TypeVar
@@ -23,7 +24,22 @@ class EphemerisUnavailableError(Exception):
         super().__init__(f"Ephemeris unavailable for {body_name}: {detail}")
 
 
-KERNELS_DIR = Path(__file__).resolve().parents[3] / "data" / "kernels"
+def _resolve_kernels_dir() -> Path:
+    """Resolve data/kernels path. Works when package is in repo or installed via pip."""
+    if path := os.environ.get("LEIBNIZ_KERNELS"):
+        return Path(path)
+    if path := os.environ.get("LEIBNIZ_DATA"):
+        return Path(path) / "kernels"
+    # Walk up from __file__ until we find a directory containing data/kernels
+    for p in Path(__file__).resolve().parents:
+        candidate = p / "data" / "kernels"
+        if candidate.is_dir():
+            return candidate
+    # Fallback for repo layout: python/leibniz/astro/ephemeris.py -> parents[3] = repo root
+    return Path(__file__).resolve().parents[3] / "data" / "kernels"
+
+
+KERNELS_DIR = _resolve_kernels_dir()
 
 CORE_KERNEL_FILES = [
     "naif0012.tls",
