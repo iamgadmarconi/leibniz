@@ -1018,12 +1018,29 @@ header span {
   overflow: hidden;
 }
 
-.main-workspace[data-workspace-mode="scene"] .workspace-workflow-wrap {
+.main-workspace[data-workspace-mode="scene"] .workspace-workflow-wrap,
+.main-workspace[data-workspace-mode="scene"] .workspace-scripting-wrap {
   display: none;
 }
 
-.main-workspace[data-workspace-mode="workflow"] .workspace-scene-wrap {
+.main-workspace[data-workspace-mode="workflow"] .workspace-scene-wrap,
+.main-workspace[data-workspace-mode="workflow"] .workspace-scripting-wrap {
   display: none;
+}
+
+.main-workspace[data-workspace-mode="scripting"] .workspace-scene-wrap,
+.main-workspace[data-workspace-mode="scripting"] .workspace-workflow-wrap {
+  display: none;
+}
+
+.main-workspace[data-workspace-mode="scripting"] .workspace-scripting-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  background: var(--surface);
+  padding: 16px;
 }
 
 .main-workspace[data-workspace-mode="workflow"] .workspace-workflow-wrap {
@@ -1036,10 +1053,133 @@ header span {
   padding: 16px;
 }
 
+.workspace-scripting-wrap {
+  display: none;
+}
+
+.scripting-panel-fieldset {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  margin: 0;
+}
+
+.scripting-panel-fieldset legend {
+  font-weight: 600;
+  padding: 0 8px;
+}
+
+.scripting-hint {
+  font-size: 11px;
+  margin-bottom: 8px;
+  color: var(--muted);
+}
+
+.maneuver-nodes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 12px;
+  min-height: 48px;
+}
+
+.maneuver-empty {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0;
+  padding: 12px 0;
+}
+
+.maneuver-node {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--surface-elevated, rgb(18 21 32));
+}
+
+.maneuver-node-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.maneuver-node-label {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.maneuver-node-remove {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+
+.maneuver-node-remove:hover {
+  background: rgb(255 255 255 / 0.08);
+  color: var(--text);
+}
+
+.maneuver-node-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 1fr;
+  gap: 10px;
+}
+
+@media (max-width: 420px) {
+  .maneuver-node-fields {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.maneuver-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.maneuver-field label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.maneuver-field input {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.maneuver-field input:focus {
+  outline: none;
+  border-color: var(--accent, #4a9eff);
+}
+
+.maneuver-toolbar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
 .main-workspace[data-workspace-mode="split"] .main-workspace-content {
   display: grid;
   grid-template-columns: 1fr minmax(320px, 480px);
   gap: 0;
+}
+
+.main-workspace[data-workspace-mode="split"] .workspace-scripting-wrap {
+  display: none;
 }
 
 .main-workspace[data-workspace-mode="split"] .workspace-scene-wrap {

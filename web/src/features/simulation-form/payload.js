@@ -1,3 +1,4 @@
+import { getManeuvers } from "../../app/maneuver-state.js";
 import { getBodyMu } from "./body-systems.js";
 import {
   parseCsvNumbers,
@@ -190,9 +191,17 @@ export function buildSimulationPayload(ctx) {
       };
     }
 
-    if (Object.keys(perturbations).length > 0) {
-      payload.perturbations = perturbations;
-    }
+  if (Object.keys(perturbations).length > 0) {
+    payload.perturbations = perturbations;
+  }
+  }
+
+  const maneuverList = getManeuvers();
+  if (maneuverList.length > 0) {
+    payload.maneuvers = maneuverList.map((m) => ({
+      epoch: m.epoch,
+      delta_v: m.delta_v,
+    }));
   }
 
   return {

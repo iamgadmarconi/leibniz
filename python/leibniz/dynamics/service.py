@@ -20,8 +20,8 @@ from .cr3bp import (
     generate_cr3bp_orbit_family,
 )
 from .diagnostics import acceleration_diagnostics_request
-from .models import execute_model
-from .native_gateway import list_models, require_native, validate_equations
+from .models import ModelExecution, execute_model
+from .native_gateway import integrate_native_with_maneuvers, list_models, require_native, validate_equations
 from .perturbations import build_perturbation_args
 from .postprocess import to_simulation_result
 from .state import prepare_initial_state
@@ -49,6 +49,54 @@ def simulate_request(req: Any) -> SimulationResult:
         if is_cr3bp
         else build_perturbation_args(req, cb, tuple(time_span))
     )
+
+    maneuvers = _field(req, "maneuvers", None)
+    if maneuvers and kind == "builtin" and y0 is not None:
+        model_id = str(_field(dynamics, "model_id", "")).lower()
+        if model_id in ("two_body", "cr3bp"):
+            params = dict(_field(dynamics, "params"))
+            if is_cr3bp:
+                params["mu"] = cr3bp_mu_for_system(str(_field(dynamics, "system", "earth_moon")))
+            burns = [
+                {"epoch": float(m.epoch if hasattr(m, "epoch") else m["epoch"]), "delta_v": list(m.delta_v if hasattr(m, "delta_v") else m["delta_v"])}
+                for m in maneuvers
+            ]
+            raw = integrate_native_with_maneuvers(
+                model_id,
+                params,
+                y0,
+                t_eval,
+                burns,
+                method=_field(cfg, "method"),
+                rtol=_field(cfg, "rtol"),
+                atol=_field(cfg, "atol"),
+                max_step=_field(cfg, "max_step"),
+                min_step=_field(cfg, "min_step"),
+                max_steps=_field(cfg, "max_steps"),
+                order=_field(cfg, "order"),
+                steps_per_segment=max(2, int(_field(req, "num_points", 1000)) // max(1, len(burns) + 1)),
+            )
+            # Resample to uniform t_eval so trajectory/body ephemeris stay aligned
+            raw_times, raw_states, raw_derivs, acc, rej, event_hit, event_time, event_state = raw
+            dim = raw_states.shape[1]
+            states_resampled = np.column_stack([
+                np.interp(t_eval, raw_times, raw_states[:, i])
+                for i in range(dim)
+            ])
+            derivs_resampled = np.column_stack([
+                np.interp(t_eval, raw_times, raw_derivs[:, i])
+                for i in range(dim)
+            ])
+            raw = (t_eval, states_resampled, derivs_resampled, acc, rej, event_hit, event_time, event_state)
+            execution = ModelExecution(
+                kind="builtin",
+                is_cr3bp=is_cr3bp,
+                cr3bp_system_id=str(_field(dynamics, "system", "earth_moon")) if is_cr3bp else None,
+                nbody_physics_body_names=None,
+                nbody_render_body_names=None,
+                raw_result=raw,
+            )
+            return to_simulation_result(req=req, dynamics=dynamics, execution=execution)
 
     execution = execute_model(
         req=req,

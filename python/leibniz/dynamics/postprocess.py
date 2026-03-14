@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
+from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, get_body_positions_at_times, load_kernels
 from leibniz.astro.asteroids import ASTEROID_RENDER_BODIES
 
 from .common import _NO_OFFSET_MODELS, _field
@@ -60,12 +60,10 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         )
     elif execution.kind == "nbody":
         render_names = execution.nbody_render_body_names or [str(b).lower() for b in _field(dynamics, "bodies")]
-        render_ephem = get_body_positions(
+        render_ephem = get_body_positions_at_times(
             render_names,
             epoch_to_et(str(_field(dynamics, "epoch"))),
-            output_times[0],
-            output_times[-1],
-            len(output_times),
+            output_times,
         )
         body_ephem = {
             name: data["positions"]
@@ -77,12 +75,10 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         try:
             load_kernels()
             epoch_et = epoch_to_et(str(epoch_str))
-            render_ephem = get_body_positions(
+            render_ephem = get_body_positions_at_times(
                 render_names,
                 epoch_et,
-                output_times[0],
-                output_times[-1],
-                len(output_times),
+                output_times,
             )
             body_ephem = {
                 name: data["positions"]
@@ -103,12 +99,10 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
             load_kernels()
             epoch_et = epoch_to_et(str(epoch_str))
             body_names = _dedupe_body_names(_offset_render_body_names(cb) + asteroid_render_names)
-            render_ephem = get_body_positions(
+            render_ephem = get_body_positions_at_times(
                 body_names,
                 epoch_et,
-                output_times[0],
-                output_times[-1],
-                len(output_times),
+                output_times,
             )
             body_ephem = {
                 name: data["positions"]
@@ -141,12 +135,10 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         )
         try:
             epoch_et = epoch_to_et(str(epoch_str))
-            render_ephem = get_body_positions(
+            render_ephem = get_body_positions_at_times(
                 asteroid_render_names,
                 epoch_et,
-                output_times[0],
-                output_times[-1],
-                len(output_times),
+                output_times,
             )
             body_ephem = {
                 name: data["positions"]

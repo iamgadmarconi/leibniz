@@ -129,11 +129,24 @@ export async function renderAppShell(root = document) {
           <div class="main-workspace-tabs">
             <button type="button" class="active" data-workspace-tab="scene" aria-selected="true">Scene</button>
             <button type="button" data-workspace-tab="workflow" aria-selected="false">Workflow</button>
+            <button type="button" data-workspace-tab="scripting" aria-selected="false">Scripting</button>
             <button type="button" data-workspace-tab="split" aria-selected="false">Split</button>
           </div>
           <div class="main-workspace-content">
             <div class="workspace-scene-wrap" id="workspaceSceneWrap">
               ${mainSceneTemplate}
+            </div>
+            <div class="workspace-scripting-wrap" id="workspaceScriptingWrap">
+              <fieldset id="maneuversFieldset" data-role="maneuversFieldset" class="scripting-panel-fieldset">
+                <legend>Maneuvers</legend>
+                <p class="scripting-hint">Epoch in seconds from t0. Delta-v in km/s (inertial frame). Two-body and CR3BP only.</p>
+                <div id="maneuverNodesList" class="maneuver-nodes-list" data-role="maneuverNodesList"></div>
+                <div class="maneuver-toolbar">
+                  <button type="button" id="maneuverAddBtn" data-role="maneuverAddBtn" class="subtle-btn">Add maneuver</button>
+                  <button type="button" id="maneuverClearBtn" data-role="maneuverClearBtn" class="subtle-btn">Clear all</button>
+                </div>
+                <div id="maneuversStatus" data-role="maneuversStatus" class="mini-status"></div>
+              </fieldset>
             </div>
             <div class="workspace-workflow-wrap" id="workspaceWorkflowWrap">
               <div id="workflowContent" class="workflow-content workflow-panel-layout">

@@ -141,3 +141,8 @@ def solve_mga_transfer(*args: Any, **kwargs: Any) -> Any:
 def propagate_mga(*args: Any, **kwargs: Any) -> Any:
     require_native()
     return _native.propagate_mga(*args, **kwargs)
+
+
+def integrate_native_with_maneuvers(*args: Any, **kwargs: Any) -> Any:
+    require_native()
+    return _native.integrate_native_with_maneuvers(*args, **kwargs)

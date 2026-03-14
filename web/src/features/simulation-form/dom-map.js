@@ -105,6 +105,11 @@ const OPTIONAL_IDS = [
   "addObjectBtn",
   "initialStateForm",
   "initialStateFieldset",
+  "maneuversFieldset",
+  "maneuverNodesList",
+  "maneuverAddBtn",
+  "maneuverClearBtn",
+  "maneuversStatus",
 ];
 
 function queryByIdOrRole(root, id) {

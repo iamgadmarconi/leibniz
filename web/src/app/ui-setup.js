@@ -37,7 +37,7 @@ export function setupWorkspaceTabs(root = document) {
   if (!workspaceEl || !tabButtons.length) return;
 
   const stored = (typeof localStorage !== "undefined" && localStorage.getItem(WORKSPACE_STORAGE_KEY)) || "scene";
-  const validModes = ["scene", "workflow", "split"];
+  const validModes = ["scene", "workflow", "scripting", "split"];
   const initialMode = validModes.includes(stored) ? stored : "scene";
   workspaceEl.setAttribute("data-workspace-mode", initialMode);
 

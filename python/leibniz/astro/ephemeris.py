@@ -243,6 +243,40 @@ def get_body_positions(
     return {"sample_times": sample_times, "bodies": bodies}
 
 
+def get_body_positions_at_times(
+    body_names: list[str],
+    epoch_et: float,
+    time_offsets: list[float],
+) -> dict:
+    """Compute body positions at specific time offsets from epoch_et.
+
+    Use this when trajectory times are non-uniform (e.g. maneuver propagation).
+    Returns {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
+    """
+    load_kernels(include_asteroids=_requires_asteroid_kernels(body_names))
+    sample_times = [epoch_et + t for t in time_offsets]
+
+    bodies: dict[str, dict] = {}
+    for name in body_names:
+        entry = _resolve_body_entry(name)
+        if entry.spice_id == 10:
+            bodies[name] = {"positions": [[0.0, 0.0, 0.0]] * len(time_offsets)}
+            continue
+        positions = []
+        for et in sample_times:
+            _assert_has_spk_coverage(name, entry, et)
+            try:
+                pos, _ = _with_spice_lock(
+                    spiceypy.spkpos, str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10"
+                )
+                positions.append([pos[0], pos[1], pos[2]])
+            except Exception as exc:
+                _raise_spice_lookup_error(name, entry, et, exc)
+        bodies[name] = {"positions": positions}
+
+    return {"sample_times": sample_times, "bodies": bodies}
+
+
 def sample_body_fixed_rotations(
     body_name: str,
     epoch_et: float,
@@ -293,5 +327,6 @@ __all__ = [
     "body_fixed_frame_name",
     "validate_body_fixed_frame",
     "get_body_positions",
+    "get_body_positions_at_times",
     "sample_body_fixed_rotations",
 ]

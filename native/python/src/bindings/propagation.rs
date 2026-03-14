@@ -7,11 +7,14 @@ use crate::bindings::common::{
     pack_result_with_diag, to_py_err,
 };
 use crate::bindings::propagation_inputs::{
-    parse_jit_request, parse_native_request, parse_nbody_request,
+    make_integrator_config, parse_jit_request, parse_native_request, parse_nbody_request,
 };
+use crate::bindings::py_arrays::read_vec1_bounded;
 use native_core::dynamics;
 use native_core::jit;
-use native_core::propagation::{DiagnosticsOptions, PropagationService};
+use native_core::maneuvers::sequence::propagate_with_maneuvers;
+use native_core::maneuvers::types::ImpulsiveBurnSpec;
+use native_core::propagation::{DiagnosticsOptions, EventOptions, PropagationService};
 
 const DEFAULT_MAX_STEPS: usize = native_core::propagation::MAX_INTEGRATOR_STEPS;
 const DEFAULT_DIAG_MAX_POINTS: usize = native_core::propagation::DEFAULT_ACCEL_DIAGNOSTIC_POINTS;
@@ -300,10 +303,127 @@ fn validate_equations(equations: Vec<String>, constants: &Bound<'_, PyDict>) -> 
     Ok(true)
 }
 
+fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<Vec<ImpulsiveBurnSpec>> {
+    let mut out = Vec::with_capacity(burns.len());
+    for item in burns.iter() {
+        let dict = item.downcast::<PyDict>().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(
+                "each burn must be a dict with 'epoch' and 'delta_v'",
+            )
+        })?;
+        let epoch: f64 = dict
+            .get_item("epoch")?
+            .and_then(|v| v.extract().ok())
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("burn missing 'epoch' (float)")
+            })?;
+        let dv_any = dict.get_item("delta_v")?.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("burn missing 'delta_v' (list of 3 floats)")
+        })?;
+        let dv_list = dv_any.downcast::<PyList>().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("delta_v must be a list of 3 floats")
+        })?;
+        if dv_list.len() != 3 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "delta_v must have exactly 3 elements [vx, vy, vz]",
+            ));
+        }
+        let vx: f64 = dv_list.get_item(0)?.extract().unwrap_or(0.0);
+        let vy: f64 = dv_list.get_item(1)?.extract().unwrap_or(0.0);
+        let vz: f64 = dv_list.get_item(2)?.extract().unwrap_or(0.0);
+        out.push(ImpulsiveBurnSpec::new(epoch, [vx, vy, vz]));
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    model_id,
+    params,
+    y0,
+    t_eval,
+    burns,
+    method = "dop853",
+    rtol = 1e-9,
+    atol = 1e-9,
+    max_step = 1e300,
+    min_step = 1e-12,
+    max_steps = DEFAULT_MAX_STEPS,
+    order = 4,
+    steps_per_segment = 100,
+))]
+fn integrate_native_with_maneuvers<'py>(
+    py: Python<'py>,
+    model_id: &str,
+    params: &Bound<'py, PyDict>,
+    y0: PyReadonlyArray1<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+    burns: &Bound<'py, PyList>,
+    method: &str,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+    order: u8,
+    steps_per_segment: usize,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    let params_map = extract_params(params)?;
+    let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
+
+    use native_core::dynamics::catalog::{ModelFactory, ModelId};
+    let model_id_parsed = ModelId::parse(model_id);
+    let supported = model_id_parsed
+        .map(|id| matches!(id, ModelId::TwoBody | ModelId::Cr3bp))
+        .unwrap_or(false);
+    if !supported {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "maneuver propagation supports only 'two_body' and 'cr3bp' models",
+        ));
+    }
+
+    let model = ModelFactory::build(&model_spec).map_err(to_py_err)?;
+    let y0_vec = read_vec1_bounded("y0", y0, true, 4096)?;
+    let t_vec = read_vec1_bounded("t_eval", t_eval, true, 250_000)?;
+
+    if t_vec.len() < 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "t_eval must have at least 2 points",
+        ));
+    }
+    let t_start = t_vec[0];
+    let t_end = t_vec[t_vec.len() - 1];
+    if t_end <= t_start {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "t_eval must be strictly increasing",
+        ));
+    }
+
+    let burn_specs = parse_burns(burns)?;
+    let integrator =
+        make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?;
+
+    let traj = propagate_with_maneuvers(
+        model.as_ref(),
+        &y0_vec,
+        &burn_specs,
+        [t_start, t_end],
+        integrator,
+        steps_per_segment.max(2),
+        None,
+        EventOptions::default(),
+    )
+    .map_err(to_py_err)?;
+
+    let result = traj.to_integration_result(model.as_ref());
+    pack_result(py, result)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(integrate_native, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_jit, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_nbody, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_native_with_maneuvers, m)?)?;
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
     m.add_function(wrap_pyfunction!(validate_equations, m)?)?;
     Ok(())

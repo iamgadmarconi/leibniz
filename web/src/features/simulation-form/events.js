@@ -1,3 +1,9 @@
+import { initManeuverUI } from "../../app/maneuver-ui.js";
+
+function bindManeuverScripting(ctx) {
+  initManeuverUI(ctx.root);
+}
+
 function bindPerturbationToggles(ctx) {
   const optional = ctx.elements.optional;
 
@@ -117,4 +123,5 @@ export function bindSimulationEvents(ctx) {
 
   bindPresetButtons(ctx);
   bindPerturbationToggles(ctx);
+  bindManeuverScripting(ctx);
 }
