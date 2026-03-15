@@ -9,6 +9,7 @@ from typing import Any, Callable, Iterable, TypeVar
 
 from .asteroids import ASTEROID_BODY_CATALOG, is_asteroid_body_name
 from .catalog import BODY_CATALOG, BodyEntry
+from .comets import COMET_BODY_CATALOG, is_comet_body_name
 
 T = TypeVar("T")
 
@@ -66,7 +67,15 @@ ASTEROID_KERNEL_FILES = [
     "codes_300ast_20100725.tf",
     "codes_300ast_20100725.bsp",
 ]
-KERNEL_FILES = [*CORE_KERNEL_FILES, *ASTEROID_KERNEL_FILES]
+COMET_KERNEL_FILES = [
+    "halley_1p.bsp",
+    "encke_2p.bsp",
+    "c-g_67p.bsp",
+    "tempel1_9p.bsp",
+    "wild2_81p.bsp",
+    "borrelly_19p.bsp",
+]
+KERNEL_FILES = [*CORE_KERNEL_FILES, *ASTEROID_KERNEL_FILES, *COMET_KERNEL_FILES]
 
 _loaded_kernel_files: set[str] = set()
 _spk_coverage_cache: dict[int, tuple[tuple[float, float], ...]] = {}
@@ -85,11 +94,18 @@ def _resolve_body_entry(body_name: str) -> BodyEntry:
     entry = ASTEROID_BODY_CATALOG.get(key)
     if entry is not None:
         return entry
+    entry = COMET_BODY_CATALOG.get(key)
+    if entry is not None:
+        return entry
     raise KeyError(key)
 
 
 def _requires_asteroid_kernels(body_names: Iterable[str]) -> bool:
     return any(is_asteroid_body_name(name) for name in body_names)
+
+
+def _requires_comet_kernels(body_names: Iterable[str]) -> bool:
+    return any(is_comet_body_name(name) for name in body_names)
 
 
 def _with_spice_lock(fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
@@ -159,13 +175,15 @@ def _raise_spice_lookup_error(body_name: str, entry: BodyEntry, epoch_et: float,
     ) from exc
 
 
-def load_kernels(*, include_asteroids: bool = False) -> None:
+def load_kernels(*, include_asteroids: bool = False, include_comets: bool = False) -> None:
     """Load SPICE kernel files needed for the current request."""
     with _spice_lock:
         native = _get_native()
         required_files = [*CORE_KERNEL_FILES]
         if include_asteroids:
             required_files.extend(ASTEROID_KERNEL_FILES)
+        if include_comets:
+            required_files.extend(COMET_KERNEL_FILES)
 
         missing = [f for f in required_files if not (KERNELS_DIR / f).exists()]
         if missing:
@@ -200,7 +218,10 @@ def et_to_utc(epoch_et: float, fmt: str = "ISOC", prec: int = 3) -> str:
 
 def get_body_state(body_name: str, epoch_et: float) -> list[float]:
     """Return [x, y, z, vx, vy, vz] (km, km/s) in ECLIPJ2000 relative to Sun."""
-    load_kernels(include_asteroids=is_asteroid_body_name(body_name))
+    load_kernels(
+        include_asteroids=is_asteroid_body_name(body_name),
+        include_comets=is_comet_body_name(body_name),
+    )
     entry = _resolve_body_entry(body_name)
     if entry.spice_id == 10:
         return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -240,7 +261,10 @@ def get_body_positions(
 
     Returns {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
     """
-    load_kernels(include_asteroids=_requires_asteroid_kernels(body_names))
+    load_kernels(
+        include_asteroids=_requires_asteroid_kernels(body_names),
+        include_comets=_requires_comet_kernels(body_names),
+    )
     native = _get_native()
     dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
     sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
@@ -276,7 +300,10 @@ def get_body_positions_at_times(
     Use this when trajectory times are non-uniform (e.g. maneuver propagation).
     Returns {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
     """
-    load_kernels(include_asteroids=_requires_asteroid_kernels(body_names))
+    load_kernels(
+        include_asteroids=_requires_asteroid_kernels(body_names),
+        include_comets=_requires_comet_kernels(body_names),
+    )
     native = _get_native()
     sample_times = [epoch_et + t for t in time_offsets]
 

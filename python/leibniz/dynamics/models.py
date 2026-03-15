@@ -7,6 +7,7 @@ import numpy as np
 
 from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
 from leibniz.astro.asteroids import ASTEROID_BODY_CATALOG, ASTEROID_PHYSICS_BODIES, ASTEROID_RENDER_BODIES
+from leibniz.astro.comets import COMET_BODY_CATALOG, COMET_PHYSICS_BODIES, COMET_RENDER_BODIES
 
 from .common import _field
 from .cr3bp import _cr3bp_mu_for_system
@@ -52,6 +53,8 @@ def _nbody_physics_body_names(req: Any, dynamics: Any) -> list[str]:
     body_names = _base_nbody_body_names(req, dynamics)
     if _field(req, "include_asteroid_physics", False):
         body_names.extend(ASTEROID_PHYSICS_BODIES)
+    if _field(req, "include_comet_physics", False):
+        body_names.extend(COMET_PHYSICS_BODIES)
     return _dedupe_body_names(body_names)
 
 
@@ -59,6 +62,8 @@ def _nbody_render_body_names(req: Any, dynamics: Any) -> list[str]:
     body_names = _base_nbody_body_names(req, dynamics)
     if _field(req, "render_asteroids", False):
         body_names.extend(ASTEROID_RENDER_BODIES)
+    if _field(req, "render_comets", False):
+        body_names.extend(COMET_RENDER_BODIES)
     return _dedupe_body_names(body_names)
 
 

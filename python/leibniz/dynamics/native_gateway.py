@@ -165,3 +165,8 @@ def propagate_mga(*args: Any, **kwargs: Any) -> Any:
 def integrate_native_with_maneuvers(*args: Any, **kwargs: Any) -> Any:
     require_native()
     return _native.integrate_native_with_maneuvers(*args, **kwargs)
+
+
+def integrate_nbody_with_maneuvers(*args: Any, **kwargs: Any) -> Any:
+    require_native()
+    return _native.integrate_nbody_with_maneuvers(*args, **kwargs)

@@ -19,6 +19,15 @@ from leibniz.astro.asteroids import (
     ASTEROID_RENDER_BODIES,
     asteroid_display_name,
 )
+from leibniz.astro.comets import (
+    COMET_BODY_CATALOG,
+    COMET_RENDER_BODIES,
+    comet_display_name,
+)
+from leibniz.astro.ground_stations import (
+    GROUND_STATION_CATALOG,
+    get_ground_station_positions,
+)
 from leibniz.dynamics import (
     generate_cr3bp_initial_condition,
     generate_cr3bp_libration_points,
@@ -52,6 +61,7 @@ from leibniz.transfers import (
 
 from .schemas import (
     BodyInfo,
+    GroundStationInfo,
     Cr3bpInitialConditionRequest,
     Cr3bpInitialConditionResponse,
     Cr3bpLibrationPointsRequest,
@@ -349,7 +359,36 @@ def get_bodies():
                 name=asteroid_display_name(num),
             )
         )
+    for body_id, entry in COMET_BODY_CATALOG.items():
+        key = body_id.replace("comet_", "") if body_id.startswith("comet_") else body_id
+        result.append(
+            BodyInfo(
+                id=body_id,
+                spice_id=entry.spice_id,
+                mu=entry.mu,
+                radius_km=entry.radius_km,
+                color=entry.color,
+                name=comet_display_name(key),
+            )
+        )
     return result
+
+
+@app.get("/api/ground-stations", response_model=list[GroundStationInfo])
+def get_ground_stations():
+    return [
+        GroundStationInfo(
+            id=gs_id,
+            name=gs.name,
+            code=gs.code,
+            body=gs.body,
+            lat_deg=gs.lat_deg,
+            lon_deg=gs.lon_deg,
+            alt_km=gs.alt_km,
+            network=gs.network,
+        )
+        for gs_id, gs in GROUND_STATION_CATALOG.items()
+    ]
 
 
 @app.post("/api/ephemeris")
@@ -363,10 +402,24 @@ def get_ephemeris(req: EphemerisRequest):
     if req.render_asteroids:
         body_names.extend(ASTEROID_RENDER_BODIES)
         body_names = list(dict.fromkeys(body_names))
+    if req.render_comets:
+        body_names.extend(COMET_RENDER_BODIES)
+        body_names = list(dict.fromkeys(body_names))
     try:
         raw = get_body_positions(body_names, epoch_et, req.t0_offset, req.tf_offset, req.n_samples)
     except EphemerisUnavailableError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
+
+    # Merge ground station positions into the same bodies dict.
+    if req.ground_stations:
+        try:
+            gs_raw = get_ground_station_positions(
+                req.ground_stations, epoch_et, req.t0_offset, req.tf_offset, req.n_samples,
+            )
+            for gs_name, gs_data in gs_raw["bodies"].items():
+                raw["bodies"][gs_name] = gs_data
+        except Exception as exc:
+            raise HTTPException(400, detail=f"Ground station error: {exc}") from exc
 
     body_ephem = {
         name: data["positions"]

@@ -98,7 +98,9 @@ class SimulationRequest(BaseModel):
     state_type: Literal["cartesian", "keplerian"] = "cartesian"
     epoch: str | None = None
     render_asteroids: bool = False
+    render_comets: bool = False
     include_asteroid_physics: bool = False
+    include_comet_physics: bool = False
     render_bodies: list[str] | None = None
     perturbations: PerturbationConfig | None = None
     acceleration_diagnostics: AccelerationDiagnosticsRequest | None = None
@@ -476,6 +478,17 @@ class MGAPropagateResponse(BaseModel):
     total_tof_days: float
 
 
+class GroundStationInfo(BaseModel):
+    id: str
+    name: str
+    code: str
+    body: str
+    lat_deg: float
+    lon_deg: float
+    alt_km: float
+    network: str
+
+
 class EphemerisRequest(BaseModel):
     bodies: list[str]
     epoch: str
@@ -483,6 +496,8 @@ class EphemerisRequest(BaseModel):
     tf_offset: float = 86400.0
     n_samples: int = 1000
     render_asteroids: bool = False
+    render_comets: bool = False
+    ground_stations: list[str] | None = None
 
 
 class ReframeRequest(BaseModel):

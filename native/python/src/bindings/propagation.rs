@@ -419,11 +419,116 @@ fn integrate_native_with_maneuvers<'py>(
     pack_result(py, result)
 }
 
+#[pyfunction]
+#[pyo3(signature = (
+    body_mus,
+    body_positions_flat,
+    sample_times,
+    n_bodies,
+    y0,
+    t_eval,
+    burns,
+    method = "dop853",
+    rtol = 1e-9,
+    atol = 1e-9,
+    max_step = 1e300,
+    min_step = 1e-12,
+    max_steps = DEFAULT_MAX_STEPS,
+    order = 4,
+    steps_per_segment = 100,
+))]
+fn integrate_nbody_with_maneuvers<'py>(
+    py: Python<'py>,
+    body_mus: PyReadonlyArray1<'py, f64>,
+    body_positions_flat: PyReadonlyArray1<'py, f64>,
+    sample_times: PyReadonlyArray1<'py, f64>,
+    n_bodies: usize,
+    y0: PyReadonlyArray1<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+    burns: &Bound<'py, PyList>,
+    method: &str,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+    order: u8,
+    steps_per_segment: usize,
+) -> PyResult<PyIntegrateReturn<'py>> {
+    let mus = read_vec1_bounded("body_mus", body_mus, true, native_core::propagation::MAX_NBODY_BODIES)?;
+    let positions = read_vec1_bounded(
+        "body_positions_flat",
+        body_positions_flat,
+        true,
+        native_core::propagation::MAX_NBODY_POSITION_SCALARS,
+    )?;
+    let sample_times_vec = read_vec1_bounded(
+        "sample_times",
+        sample_times,
+        true,
+        native_core::propagation::MAX_NBODY_SAMPLE_POINTS,
+    )?;
+    if mus.len() != n_bodies {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "body_mus length ({}) != n_bodies ({n_bodies})",
+            mus.len()
+        )));
+    }
+
+    let y0_vec = read_vec1_bounded("y0", y0, true, 4096)?;
+    let t_vec = read_vec1_bounded("t_eval", t_eval, true, 250_000)?;
+
+    if t_vec.len() < 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "t_eval must have at least 2 points",
+        ));
+    }
+    let t_start = t_vec[0];
+    let t_end = t_vec[t_vec.len() - 1];
+    if t_end <= t_start {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "t_eval must be strictly increasing",
+        ));
+    }
+
+    let positions_arc = std::sync::Arc::<[f64]>::from(positions);
+    let sample_times_arc = std::sync::Arc::<[f64]>::from(sample_times_vec);
+
+    let model_spec = dynamics::build_n_body_model_spec(
+        mus,
+        positions_arc,
+        sample_times_arc,
+    )
+    .map_err(to_py_err)?;
+
+    let model = dynamics::catalog::ModelFactory::build(&model_spec).map_err(to_py_err)?;
+
+    let burn_specs = parse_burns(burns)?;
+    let integrator =
+        make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?;
+
+    let traj = propagate_with_maneuvers(
+        model.as_ref(),
+        &y0_vec,
+        &burn_specs,
+        [t_start, t_end],
+        integrator,
+        steps_per_segment.max(2),
+        None,
+        EventOptions::default(),
+    )
+    .map_err(to_py_err)?;
+
+    let result = traj.to_integration_result(model.as_ref());
+    pack_result(py, result)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(integrate_native, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_jit, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_nbody, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_native_with_maneuvers, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_nbody_with_maneuvers, m)?)?;
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
     m.add_function(wrap_pyfunction!(validate_equations, m)?)?;
     Ok(())
