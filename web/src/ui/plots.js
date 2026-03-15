@@ -384,12 +384,12 @@ function getGroundTrackBackdropImage(referenceBody, overrideSource = null) {
   return [
     {
       source,
-      xref: "x",
-      yref: "y",
-      x: -180,
-      y: 90,
-      sizex: 360,
-      sizey: 180,
+      xref: "paper",
+      yref: "paper",
+      x: 0,
+      y: 1,
+      sizex: 1,
+      sizey: 1,
       xanchor: "left",
       yanchor: "top",
       sizing: "stretch",
@@ -418,6 +418,8 @@ export function createPlotController(config) {
   const timeseriesEl = getRequiredElement(root, "timeseries");
   const phaseEl = getRequiredElement(root, "phase");
   const groundTrackEl = getRequiredElement(root, "groundtrack");
+  const groundTrackPlotEl = getOptionalElement(root, "groundtrackPlot") || groundTrackEl;
+  const groundTrackMetaEl = getOptionalElement(root, "groundtrackMeta");
   const workflowPanelEl = getOptionalElement(root, "workflowpanel");
   const workflowPanelPlotEl = getOptionalElement(root, "workflowpanelPlot") || workflowPanelEl;
   const workflowPanelMetaEl = getOptionalElement(root, "workflowpanelMeta");
@@ -505,7 +507,7 @@ export function createPlotController(config) {
     const cacheKey = `${bodyKey}:${idx}`;
     const cachedSource = blendedBackdropSourceCache.get(cacheKey);
     if (cachedSource) {
-      plotly.relayout(groundTrackEl.id, {
+      plotly.relayout(groundTrackPlotEl.id, {
         images: getGroundTrackBackdropImage(bodyKey, cachedSource),
       });
       return;
@@ -521,7 +523,7 @@ export function createPlotController(config) {
         const activeTime = latestCurrentTime == null ? currentTimes[0] : latestCurrentTime;
         const currentIdx = findNearestTimeIndex(currentTimes, activeTime);
         if (currentIdx !== idx) return;
-        plotly.relayout(groundTrackEl.id, {
+        plotly.relayout(groundTrackPlotEl.id, {
           images: getGroundTrackBackdropImage(bodyKey, source),
         });
       })
@@ -824,7 +826,7 @@ export function createPlotController(config) {
     }
 
     plotly.react(
-      groundTrackEl.id,
+      groundTrackPlotEl.id,
       [
         {
           x: visibleLineLon,
@@ -856,6 +858,8 @@ export function createPlotController(config) {
           range: [-180, 180],
           dtick: 30,
           autorange: false,
+          scaleanchor: "y",
+          scaleratio: 1,
         },
         yaxis: {
           ...plotLayout.yaxis,
@@ -871,6 +875,28 @@ export function createPlotController(config) {
       plotConfig,
     );
     updateGroundTrackBackdrop(referenceBody, idx, true);
+    if (groundTrackMetaEl) {
+      const lon = hasMarker ? markerX : null;
+      const lat = hasMarker ? markerY : null;
+      const t = activeTime != null ? activeTime : (times[idx] ?? null);
+      const rows = [];
+      if (referenceBody) rows.push(["Reference", String(referenceBody)]);
+      rows.push(["Frame", getGroundTrackFrameMode(frameType)]);
+      if (t != null && Number.isFinite(t)) rows.push(["Time", t.toFixed(2) + " s"]);
+      if (lon != null && lat != null && Number.isFinite(lon) && Number.isFinite(lat)) {
+        rows.push(["Lon", lon.toFixed(3) + "°"]);
+        rows.push(["Lat", lat.toFixed(3) + "°"]);
+      }
+      if (rows.length === 0) {
+        groundTrackMetaEl.innerHTML = '<div class="workflow-meta-empty">No result.</div>';
+      } else {
+        groundTrackMetaEl.innerHTML =
+          '<div class="workflow-meta-title">Ground Track</div>' +
+          '<table class="workflow-meta-table">' +
+          rows.map(([l, v]) => `<tr><td class="workflow-meta-label">${l}</td><td class="workflow-meta-value">${v}</td></tr>`).join("") +
+          "</table>";
+      }
+    }
   }
 
   function updateGroundTrackMarker(t) {
@@ -903,7 +929,7 @@ export function createPlotController(config) {
     const visibleLineLat = latestTrack.lineLat.slice(0, lineEnd);
 
     plotly.restyle(
-      groundTrackEl.id,
+      groundTrackPlotEl.id,
       {
         x: [visibleLineLon],
         y: [visibleLineLat],
@@ -911,7 +937,7 @@ export function createPlotController(config) {
       [0],
     );
     plotly.restyle(
-      groundTrackEl.id,
+      groundTrackPlotEl.id,
       {
         x: [[lon]],
         y: [[lat]],
@@ -919,7 +945,7 @@ export function createPlotController(config) {
       [1],
     );
     plotly.restyle(
-      groundTrackEl.id,
+      groundTrackPlotEl.id,
       {
         x: [termLon],
         y: [termLat],
@@ -927,6 +953,20 @@ export function createPlotController(config) {
       [2],
     );
     updateGroundTrackBackdrop(latestReferenceBody, idx);
+    if (groundTrackMetaEl) {
+      const t = latestTrack.times[idx];
+      const rows = [];
+      if (latestReferenceBody) rows.push(["Reference", String(latestReferenceBody)]);
+      rows.push(["Frame", getGroundTrackFrameMode(latestFrameType)]);
+      if (t != null && Number.isFinite(t)) rows.push(["Time", t.toFixed(2) + " s"]);
+      rows.push(["Lon", lon.toFixed(3) + "°"]);
+      rows.push(["Lat", lat.toFixed(3) + "°"]);
+      groundTrackMetaEl.innerHTML =
+        '<div class="workflow-meta-title">Ground Track</div>' +
+        '<table class="workflow-meta-table">' +
+        rows.map(([l, v]) => `<tr><td class="workflow-meta-label">${l}</td><td class="workflow-meta-value">${v}</td></tr>`).join("") +
+        "</table>";
+    }
   }
 
   function bindPhaseAxisHandlers(getLastResult) {
@@ -991,7 +1031,9 @@ export function createPlotController(config) {
             ? perturbationsPlotEl
             : tab === "workflowpanel"
               ? workflowPanelPlotEl
-              : root.getElementById(tab);
+              : tab === "groundtrack"
+                ? groundTrackPlotEl
+                : root.getElementById(tab);
           if (target) {
             requestAnimationFrame(() => {
               plotly.Plots.resize(target);

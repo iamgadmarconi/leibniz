@@ -108,6 +108,31 @@
   height: 100%;
 }
 
+#groundtrack {
+  display: grid;
+  grid-template-columns: 720px 1fr;
+  gap: 0;
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+}
+
+#groundtrackPlot {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+#groundtrackMeta {
+  border-left: 1px solid var(--border);
+  padding: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  overflow: auto;
+}
+
 #workflowpanel {
   display: grid;
   grid-template-columns: 1fr 380px;
