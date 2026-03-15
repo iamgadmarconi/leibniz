@@ -220,7 +220,7 @@ export function createSimulationFormController(config) {
 
   function buildGroundStationGrid(stations) {
     state.groundStationCatalog = stations;
-    const grid = elements.optional.gsStationGrid;
+    const grid = elements.optional.gsStationGrid || root.getElementById("gsStationGrid") || root.querySelector('[data-role="gsStationGrid"]');
     if (!grid) return;
     grid.innerHTML = "";
     for (const gs of stations) {
@@ -281,10 +281,15 @@ export function createSimulationFormController(config) {
   ctx.loadGroundStationCatalog = async () => {
     try {
       const resp = await fetch("/api/ground-stations");
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        console.warn("Failed to load ground stations:", resp.status);
+        return;
+      }
       const stations = await resp.json();
       buildGroundStationGrid(stations);
-    } catch { /* ignore */ }
+    } catch (e) {
+      console.warn("Failed to load ground stations:", e);
+    }
   };
   ctx.syncGroundStationsTab = () => {
     const tabBtn = elements.optional.groundStationsTabBtn
@@ -580,6 +585,7 @@ export function createSimulationFormController(config) {
     getLastResult,
     getEpochInputElement: () => elements.required.epochInput,
     setHasObjectAdded: ctx.setHasObjectAdded,
+    loadGroundStationCatalog: ctx.loadGroundStationCatalog,
   };
 }
 

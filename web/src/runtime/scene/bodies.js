@@ -868,6 +868,8 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   }
 
   // Ground stations: render as a small antenna marker instead of a sphere.
+  // The marker is built pointing along +Y; orientation is applied in main.js
+  // by looking up the parent body position and aligning to the surface normal.
   if (defaults?.style === "station") {
     const markerColor = new THREE.Color(
       (defaults.baseColor[0] / 255),
@@ -875,16 +877,18 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
       (defaults.baseColor[2] / 255),
     );
     const markerMat = new THREE.MeshBasicMaterial({ color: markerColor });
-    // Cone (antenna dish) on top of a small cylinder (base).
-    const markerScale = Math.max(sceneRadius, 0.0002);
-    const coneGeom = new THREE.ConeGeometry(markerScale * 0.6, markerScale * 2.0, 8);
+    // Size relative to Earth radius (~6378 km) so markers are visible at planetary scale.
+    const ms = 6378.0 * sceneScale * 0.06;
+    const coneGeom = new THREE.ConeGeometry(ms * 0.3, ms * 0.8, 6);
     const cone = new THREE.Mesh(coneGeom, markerMat);
-    cone.position.y = markerScale * 1.5;
+    cone.position.y = ms * 0.6;
     mesh.add(cone);
-    const baseGeom = new THREE.CylinderGeometry(markerScale * 0.25, markerScale * 0.35, markerScale * 0.6, 8);
+    const baseGeom = new THREE.CylinderGeometry(ms * 0.1, ms * 0.15, ms * 0.2, 6);
     const base = new THREE.Mesh(baseGeom, markerMat);
-    base.position.y = markerScale * 0.3;
+    base.position.y = ms * 0.1;
     mesh.add(base);
+    mesh.userData.isStation = true;
+    mesh.userData.parentBody = "earth";
     return mesh;
   }
 
@@ -906,7 +910,6 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     });
   } else if (bodyId === "earth") {
     const earthLod = new EarthLOD(sceneRadius);
-    earthLod.setMaterialTemplate(surfaceMaterial);
     const fallbackSphere = new THREE.Mesh(sharedSphereGeometry, surfaceMaterial);
     fallbackSphere.scale.setScalar(sceneRadius);
     earthLod.setFallback(fallbackSphere);
@@ -933,9 +936,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
       if (modelMaterial) {
         setTriplanarTexture(modelMaterial, real);
       }
-      if (mesh.userData.earthLOD) {
-        mesh.userData.earthLOD.setFallbackTexture(real);
-      }
+      // earthLOD tiles use their own textures, no equirect fallback needed
     } else if (realTextureCache[bodyId] === null) {
       requestAnimationFrame(checkTexture);
     }

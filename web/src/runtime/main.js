@@ -494,6 +494,22 @@ function syncBodyMesh(bodyId, positions) {
   return mesh;
 }
 
+const _upVec = new THREE.Vector3(0, 1, 0);
+const _dirVec = new THREE.Vector3();
+const _quatAlign = new THREE.Quaternion();
+
+function orientStationsToSurface() {
+  for (const [bodyId, mesh] of Object.entries(bodyMeshes)) {
+    if (!mesh.userData.isStation) continue;
+    const parentId = mesh.userData.parentBody;
+    const parentMesh = bodyMeshes[parentId];
+    if (!parentMesh) continue;
+    _dirVec.copy(mesh.position).sub(parentMesh.position).normalize();
+    _quatAlign.setFromUnitVectors(_upVec, _dirVec);
+    mesh.quaternion.copy(_quatAlign);
+  }
+}
+
 function applyBodyPositionsAtTime(t = animTime) {
   if (!bodyEphemerisData) return;
 
@@ -501,6 +517,7 @@ function applyBodyPositionsAtTime(t = animTime) {
     for (const [bodyId, mesh] of Object.entries(bodyMeshes)) {
       setMeshPositionFromPositions(mesh, bodyEphemerisData[bodyId], 0);
     }
+    orientStationsToSurface();
     return;
   }
 
@@ -508,6 +525,7 @@ function applyBodyPositionsAtTime(t = animTime) {
     const pos = interpolateBodyPosition(bodyId, t);
     if (pos) mesh.position.set(pos[0], pos[1], pos[2]);
   }
+  orientStationsToSurface();
 }
 
 function refreshSunLightPosition(t = animTime) {
@@ -616,13 +634,14 @@ function enforceMinPixelSize() {
   const halfHeight = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
   const canvasHeight = renderer.domElement.height;
 
-  for (const mesh of Object.values(bodyMeshes)) {
+  for (const [bodyId, mesh] of Object.entries(bodyMeshes)) {
     const dist = camera.position.distanceTo(mesh.position);
     const worldRadius = mesh.userData.radiusKm * SCENE_SCALE;
     const screenPixels = (worldRadius / (dist * halfHeight)) * canvasHeight;
+    const minPx = isGroundStationId(bodyId) ? 3 : MIN_PIXEL_SIZE;
 
-    if (screenPixels < MIN_PIXEL_SIZE && screenPixels > 0) {
-      const neededScale = MIN_PIXEL_SIZE / screenPixels;
+    if (screenPixels < minPx && screenPixels > 0) {
+      const neededScale = minPx / screenPixels;
       mesh.scale.setScalar(neededScale);
     } else {
       mesh.scale.setScalar(1);

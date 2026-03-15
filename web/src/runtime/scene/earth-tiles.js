@@ -85,7 +85,7 @@ export function createTilePatchGeometry(face, level, col, row, radius, segments 
       normals[idx * 3 + 1] = ny;
       normals[idx * 3 + 2] = nz;
       uvs[idx * 2] = tu;
-      uvs[idx * 2 + 1] = tv;
+      uvs[idx * 2 + 1] = 1 - tv; // match Three.js SphereGeometry convention (flipY=true: v=0 is image bottom)
     }
   }
 

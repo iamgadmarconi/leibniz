@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import {
-  cubeFaceToSphere,
   tileCenterDirection,
   tileAngularRadius,
   createTilePatchGeometry,
@@ -14,6 +13,7 @@ const TILE_SEGMENTS = 32;
 const NUM_FACES = 6;
 
 const _tileCenter = new THREE.Vector3();
+const _localTileCenter = new THREE.Vector3();
 const _camLocal = new THREE.Vector3();
 const _inverseWorld = new THREE.Matrix4();
 const _frustum = new THREE.Frustum();
@@ -26,11 +26,12 @@ class QuadtreeNode {
     this.level = level;
     this.col = col;
     this.row = row;
-    this.children = null;    // [4] or null
-    this.mesh = null;        // THREE.Mesh
-    this.geometry = null;    // THREE.BufferGeometry
-    this.material = null;    // THREE.Material
+    this.children = null;
+    this.mesh = null;
+    this.geometry = null;
+    this.material = null;
     this.visible = false;
+    this.textureLoaded = false;
     this.centerDir = tileCenterDirection(face, level, col, row);
     this.angularRadius = tileAngularRadius(level);
   }
@@ -44,7 +45,11 @@ class QuadtreeNode {
       this.material.dispose();
       this.material = null;
     }
+    if (this.mesh && this.mesh.parent) {
+      this.mesh.parent.remove(this.mesh);
+    }
     this.mesh = null;
+    this.textureLoaded = false;
     if (this.children) {
       for (const child of this.children) child.dispose();
       this.children = null;
@@ -61,53 +66,41 @@ export class EarthLOD {
     this.roots = [];
     this.enabled = false;
     this.fallbackMesh = null;
-    this.materialTemplate = null;
     this._probed = false;
+    this._level0Ready = false;
 
     for (let face = 0; face < NUM_FACES; face++) {
       this.roots.push(new QuadtreeNode(face, 0, 0, 0));
     }
   }
 
-  /**
-   * Set the material template used for tile meshes (cloned per tile).
-   * Should be a MeshPhongMaterial matching Earth's surface appearance.
-   */
-  setMaterialTemplate(material) {
-    this.materialTemplate = material;
+  setMaterialTemplate() {
+    // No longer used — tile materials are created fresh without equirect maps
   }
 
-  /**
-   * Set the fallback mesh (standard single-texture sphere) used when tiles are unavailable.
-   */
   setFallback(mesh) {
     this.fallbackMesh = mesh;
     if (mesh) this.group.add(mesh);
   }
 
-  /**
-   * Set the fallback texture for the tile manager (existing earth daymap).
-   */
-  setFallbackTexture(texture) {
-    this.textureManager.setFallbackTexture(texture);
+  setFallbackTexture() {
+    // No longer used — tiles don't fall back to equirectangular daymap
   }
 
   getGroup() {
     return this.group;
   }
 
-  /**
-   * Per-frame update. Probes for tile availability on first call.
-   * @param {THREE.PerspectiveCamera} camera
-   * @param {THREE.Matrix4} earthWorldMatrix — the Earth mesh's matrixWorld
-   */
   update(camera, earthWorldMatrix) {
     if (!this._probed) {
       this._probed = true;
       this.textureManager.probe().then((available) => {
         this.enabled = available;
-        if (available && this.fallbackMesh) {
-          this.fallbackMesh.visible = false;
+        if (available) {
+          // Pre-request all 6 level-0 tiles immediately
+          for (let f = 0; f < NUM_FACES; f++) {
+            this.textureManager.request(f, 0, 0, 0);
+          }
         }
       });
       return;
@@ -115,11 +108,26 @@ export class EarthLOD {
 
     if (!this.enabled) return;
 
-    // Compute camera position in Earth's local space
+    // Don't hide fallback until all level-0 tiles are loaded
+    if (!this._level0Ready) {
+      let allLoaded = true;
+      for (let f = 0; f < NUM_FACES; f++) {
+        if (!this.textureManager.get(f, 0, 0, 0)) {
+          allLoaded = false;
+          break;
+        }
+      }
+      if (allLoaded) {
+        this._level0Ready = true;
+        if (this.fallbackMesh) this.fallbackMesh.visible = false;
+      } else {
+        return; // Keep showing fallback sphere until tiles are ready
+      }
+    }
+
     _inverseWorld.copy(earthWorldMatrix).invert();
     _camLocal.copy(camera.position).applyMatrix4(_inverseWorld);
 
-    // Build frustum in world space
     _projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     _frustum.setFromProjectionMatrix(_projScreenMatrix);
 
@@ -129,13 +137,14 @@ export class EarthLOD {
   }
 
   _updateNode(node, earthWorldMatrix) {
-    // Frustum cull: compute tile's bounding sphere in world space
-    _tileCenter.set(
+    _localTileCenter.set(
       node.centerDir[0] * this.sceneRadius,
       node.centerDir[1] * this.sceneRadius,
       node.centerDir[2] * this.sceneRadius,
     );
-    _tileCenter.applyMatrix4(earthWorldMatrix);
+
+    // Frustum cull in world space
+    _tileCenter.copy(_localTileCenter).applyMatrix4(earthWorldMatrix);
     const boundRadius = Math.sin(node.angularRadius) * this.sceneRadius;
     _sphere.set(_tileCenter, boundRadius);
 
@@ -144,35 +153,46 @@ export class EarthLOD {
       return;
     }
 
-    // Compute screen-space angular size
-    const dist = _camLocal.distanceTo(
-      new THREE.Vector3(
-        node.centerDir[0] * this.sceneRadius,
-        node.centerDir[1] * this.sceneRadius,
-        node.centerDir[2] * this.sceneRadius,
-      ),
-    );
+    // Distance in local space
+    const dist = _camLocal.distanceTo(_localTileCenter);
     const screenSize = dist > 0 ? boundRadius / dist : 999;
 
     if (screenSize > SPLIT_THRESHOLD && node.level < MAX_LEVEL) {
-      // Split
       this._ensureChildren(node);
-      this._hideNodeMesh(node);
+      // Pre-request all children textures
       for (const child of node.children) {
-        this._updateNode(child, earthWorldMatrix);
+        this.textureManager.request(child.face, child.level, child.col, child.row);
+      }
+      // Only hide parent once ALL children have their textures ready
+      const allChildrenReady = node.children.every(
+        (c) => this.textureManager.get(c.face, c.level, c.col, c.row) != null,
+      );
+      if (allChildrenReady) {
+        this._hideNodeMesh(node);
+        for (const child of node.children) {
+          this._updateNode(child, earthWorldMatrix);
+        }
+      } else {
+        // Keep parent visible as stand-in while children load
+        this._showNode(node);
       }
     } else if (node.children && screenSize < MERGE_THRESHOLD) {
-      // Merge
       this._disposeChildren(node);
       this._showNode(node);
     } else if (node.children) {
-      // Already split but not merging — keep children
-      this._hideNodeMesh(node);
-      for (const child of node.children) {
-        this._updateNode(child, earthWorldMatrix);
+      // Already split — check if children are still all ready
+      const allChildrenReady = node.children.every(
+        (c) => this.textureManager.get(c.face, c.level, c.col, c.row) != null,
+      );
+      if (allChildrenReady) {
+        this._hideNodeMesh(node);
+        for (const child of node.children) {
+          this._updateNode(child, earthWorldMatrix);
+        }
+      } else {
+        this._showNode(node);
       }
     } else {
-      // Leaf — show this node
       this._showNode(node);
     }
   }
@@ -200,24 +220,41 @@ export class EarthLOD {
   }
 
   _showNode(node) {
+    // Request tile texture (starts async load if not cached)
+    const tex = this.textureManager.request(node.face, node.level, node.col, node.row);
+
     if (!node.mesh) {
       this._createNodeMesh(node);
     }
-    if (node.mesh && !node.visible) {
-      node.mesh.visible = true;
-      node.visible = true;
-    }
-    // Request tile texture
-    const tex = this.textureManager.request(node.face, node.level, node.col, node.row);
-    if (tex && node.material && node.material.map !== tex) {
-      node.material.map = tex;
-      node.material.needsUpdate = true;
-    } else if (!tex && node.material) {
-      // Use fallback from parent
-      const fb = this.textureManager.getWithFallback(node.face, node.level, node.col, node.row);
-      if (fb && node.material.map !== fb.texture) {
-        node.material.map = fb.texture;
+
+    if (tex) {
+      // Tile texture is available
+      if (!node.textureLoaded || node.material.map !== tex) {
+        node.material.map = tex;
         node.material.needsUpdate = true;
+        node.textureLoaded = true;
+      }
+      if (!node.visible) {
+        node.mesh.visible = true;
+        node.visible = true;
+      }
+    } else if (!node.textureLoaded) {
+      // Texture not loaded yet — try parent tile texture
+      const fb = this.textureManager.getWithFallback(node.face, node.level, node.col, node.row);
+      if (fb && fb.level >= 0) {
+        // Use parent tile texture with adjusted UVs would be complex;
+        // instead just show the parent tile (the parent node is still showing)
+        // Keep this node hidden until its own texture loads
+        if (node.visible) {
+          node.mesh.visible = false;
+          node.visible = false;
+        }
+      } else {
+        // No parent tile either — keep hidden
+        if (node.visible) {
+          node.mesh.visible = false;
+          node.visible = false;
+        }
       }
     }
   }
@@ -245,29 +282,17 @@ export class EarthLOD {
     );
     node.geometry = geometry;
 
-    let material;
-    if (this.materialTemplate) {
-      material = this.materialTemplate.clone();
-    } else {
-      material = new THREE.MeshPhongMaterial({
-        shininess: 18,
-        specular: new THREE.Color(0x5a6672),
-      });
-    }
-
-    // Try to get tile texture, fall back to parent or daymap
-    const tex = this.textureManager.get(node.face, node.level, node.col, node.row);
-    if (tex) {
-      material.map = tex;
-    } else {
-      const fb = this.textureManager.getWithFallback(node.face, node.level, node.col, node.row);
-      if (fb) material.map = fb.texture;
-    }
+    // Fresh material — no equirectangular maps inherited
+    const material = new THREE.MeshPhongMaterial({
+      shininess: 18,
+      specular: new THREE.Color(0x5a6672),
+    });
 
     node.material = material;
     node.mesh = new THREE.Mesh(geometry, material);
     node.mesh.visible = false;
     node.visible = false;
+    node.textureLoaded = false;
     this.group.add(node.mesh);
   }
 
