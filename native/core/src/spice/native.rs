@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -171,6 +172,26 @@ impl SpiceBackend for NativeSpiceBackend {
     fn sxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         let inner = self.inner.lock().unwrap();
         inner.lib.sxform(from_frame, to_frame, et)
+    }
+
+    fn pxform_batch(
+        &self,
+        from_frame: &str,
+        to_frame: &str,
+        ets: &[f64],
+    ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+        let c_from = CString::new(from_frame)
+            .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
+        let c_to = CString::new(to_frame)
+            .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
+        let inner = self.inner.lock().unwrap();
+        let mut results = Vec::with_capacity(ets.len());
+        for &et in ets {
+            results.push(unsafe {
+                inner.lib.pxform_raw(c_from.as_ptr(), c_to.as_ptr(), et)?
+            });
+        }
+        Ok(results)
     }
 }
 

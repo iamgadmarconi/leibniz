@@ -1,5 +1,10 @@
 pub use crate::math::{mul_mat3_vec3, mul_mat6_vec6_2d as mul_mat6_vec6};
 
+// Re-export interpolation helpers so existing call sites in the frames module keep working.
+pub use crate::interpolation::{
+    interp_matrix3_at, interp_scalar_at, interp_scalars, interp_vector_at, interp_vectors,
+};
+
 pub fn finite_difference_velocity(positions: &[[f64; 3]], times_et: &[f64]) -> Vec<[f64; 3]> {
     let n = positions.len();
     let mut out = vec![[0.0, 0.0, 0.0]; n];
@@ -16,84 +21,28 @@ pub fn finite_difference_velocity(positions: &[[f64; 3]], times_et: &[f64]) -> V
     out
 }
 
-pub fn interp_vectors(
-    values: &[[f64; 3]],
-    source_times_et: &[f64],
-    target_times_et: &[f64],
-) -> Vec<[f64; 3]> {
-    if values.is_empty() || source_times_et.is_empty() {
-        return vec![[0.0, 0.0, 0.0]; target_times_et.len()];
-    }
-    let mut out = vec![[0.0, 0.0, 0.0]; target_times_et.len()];
-    for (i, &t) in target_times_et.iter().enumerate() {
-        if t <= source_times_et[0] {
-            out[i] = values[0];
-            continue;
-        }
-        let last = source_times_et.len() - 1;
-        if t >= source_times_et[last] {
-            out[i] = values[last];
-            continue;
-        }
-
-        let mut lo = 0usize;
-        let mut hi = last;
-        while hi - lo > 1 {
-            let mid = (lo + hi) >> 1;
-            if source_times_et[mid] <= t {
-                lo = mid;
-            } else {
-                hi = mid;
+/// Compute rotation rate matrices via central finite differences.
+/// Returns dR/dt at each sample point.
+pub fn finite_difference_rotation_rate(
+    rotations: &[[[f64; 3]; 3]],
+    times_et: &[f64],
+) -> Vec<[[f64; 3]; 3]> {
+    let n = rotations.len();
+    let mut out = vec![[[0.0; 3]; 3]; n];
+    for i in 0..n {
+        let i0 = i.saturating_sub(1);
+        let i1 = (i + 1).min(n.saturating_sub(1));
+        let dt = times_et[i1] - times_et[i0];
+        if dt != 0.0 {
+            let inv_dt = 1.0 / dt;
+            for r in 0..3 {
+                for c in 0..3 {
+                    out[i][r][c] = (rotations[i1][r][c] - rotations[i0][r][c]) * inv_dt;
+                }
             }
         }
-        let t0 = source_times_et[lo];
-        let t1 = source_times_et[hi];
-        let f = if t1 == t0 { 0.0 } else { (t - t0) / (t1 - t0) };
-        out[i][0] = values[lo][0] * (1.0 - f) + values[hi][0] * f;
-        out[i][1] = values[lo][1] * (1.0 - f) + values[hi][1] * f;
-        out[i][2] = values[lo][2] * (1.0 - f) + values[hi][2] * f;
     }
     out
-}
-
-pub fn interp_vector_at(
-    values: &[[f64; 3]],
-    source_times_et: &[f64],
-    target_time_et: f64,
-) -> [f64; 3] {
-    if values.is_empty() || source_times_et.is_empty() {
-        return [0.0, 0.0, 0.0];
-    }
-    if target_time_et <= source_times_et[0] {
-        return values[0];
-    }
-    let last = source_times_et.len() - 1;
-    if target_time_et >= source_times_et[last] {
-        return values[last];
-    }
-
-    let mut lo = 0usize;
-    let mut hi = last;
-    while hi - lo > 1 {
-        let mid = (lo + hi) >> 1;
-        if source_times_et[mid] <= target_time_et {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let t0 = source_times_et[lo];
-    let t1 = source_times_et[hi];
-    let f = if t1 == t0 {
-        0.0
-    } else {
-        (target_time_et - t0) / (t1 - t0)
-    };
-    [
-        values[lo][0] * (1.0 - f) + values[hi][0] * f,
-        values[lo][1] * (1.0 - f) + values[hi][1] * f,
-        values[lo][2] * (1.0 - f) + values[hi][2] * f,
-    ]
 }
 
 pub fn interpolate_ref_positions(ref_positions: &[[f64; 3]], n_traj: usize) -> Vec<[f64; 3]> {
@@ -223,68 +172,4 @@ pub fn finite_difference_rates(values: &[f64], times: &[f64]) -> Vec<f64> {
         }
     }
     out
-}
-
-pub fn interp_scalars(values: &[f64], source_times: &[f64], target_times: &[f64]) -> Vec<f64> {
-    if values.is_empty() || source_times.is_empty() {
-        return vec![0.0; target_times.len()];
-    }
-    let mut out = vec![0.0; target_times.len()];
-    for (i, &t) in target_times.iter().enumerate() {
-        if t <= source_times[0] {
-            out[i] = values[0];
-            continue;
-        }
-        let last = source_times.len() - 1;
-        if t >= source_times[last] {
-            out[i] = values[last];
-            continue;
-        }
-        let mut lo = 0usize;
-        let mut hi = last;
-        while hi - lo > 1 {
-            let mid = (lo + hi) >> 1;
-            if source_times[mid] <= t {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let t0 = source_times[lo];
-        let t1 = source_times[hi];
-        let f = if t1 == t0 { 0.0 } else { (t - t0) / (t1 - t0) };
-        out[i] = values[lo] * (1.0 - f) + values[hi] * f;
-    }
-    out
-}
-
-pub fn interp_scalar_at(values: &[f64], source_times: &[f64], target_time: f64) -> f64 {
-    if values.is_empty() || source_times.is_empty() {
-        return 0.0;
-    }
-    if target_time <= source_times[0] {
-        return values[0];
-    }
-    let last = source_times.len() - 1;
-    if target_time >= source_times[last] {
-        return values[last];
-    }
-    let mut lo = 0usize;
-    let mut hi = last;
-    while hi - lo > 1 {
-        let mid = (lo + hi) >> 1;
-        if source_times[mid] <= target_time {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let t0 = source_times[lo];
-    let t1 = source_times[hi];
-    let f = if t1 == t0 {
-        0.0
-    } else {
-        (target_time - t0) / (t1 - t0)
-    };
-    values[lo] * (1.0 - f) + values[hi] * f
 }

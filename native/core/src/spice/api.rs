@@ -5,4 +5,17 @@ pub trait SpiceBackend {
     fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String>;
     fn pxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]>;
     fn sxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]>;
+
+    /// Batch pxform: compute rotation matrices for multiple ETs under one lock.
+    /// Default implementation calls pxform in a loop.
+    fn pxform_batch(
+        &self,
+        from_frame: &str,
+        to_frame: &str,
+        ets: &[f64],
+    ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+        ets.iter()
+            .map(|&et| self.pxform(from_frame, to_frame, et))
+            .collect()
+    }
 }

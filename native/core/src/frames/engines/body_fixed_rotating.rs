@@ -2,10 +2,11 @@ use std::collections::HashMap;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_velocity,
-    interp_vector_at, mul_mat3_vec3, mul_mat6_vec6, resolve_trajectory_times_et,
+    FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rotation_rate,
+    finite_difference_velocity, mul_mat3_vec3, resolve_trajectory_times_et,
 };
-use crate::math::sub3;
+use crate::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets};
+use crate::math::{add3, sub3};
 use crate::spice::SpiceBackend;
 
 use super::super::spec::{
@@ -62,10 +63,8 @@ pub(crate) fn transform(
     spice.load_kernels()?;
     let fixed_frame = spice.validate_body_fixed_frame(reference_body)?;
 
-    let sample_rotations = sample_times
-        .iter()
-        .map(|&et| spice.pxform("ECLIPJ2000", &fixed_frame, et))
-        .collect::<LeibnizResult<Vec<_>>>()?;
+    // Batch pxform — single lock acquisition, CStrings allocated once
+    let sample_rotations = spice.pxform_batch("ECLIPJ2000", &fixed_frame, sample_times)?;
 
     let ref_vel = finite_difference_velocity(ref_positions, sample_times);
     let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
@@ -90,43 +89,50 @@ pub(crate) fn transform(
         let traj_times =
             resolve_trajectory_times_et(n_points, n_traj, sample_times, ctx.trajectory_times_et)
                 .map_err(LeibnizError::ValueError)?;
-        let needs_rotation = states
-            .iter()
-            .any(|state: &Vec<f64>| state.len() < 6 && state.len() >= 3);
+
+        // Precompute rotation rates via finite differences of the rotation matrices.
+        // This lets us interpolate R and Ṙ instead of calling sxform per trajectory point.
+        let has_velocity_states = states.iter().any(|s| s.len() >= 6);
+        let rotation_rates = if has_velocity_states {
+            Some(finite_difference_rotation_rate(&sample_rotations, sample_times))
+        } else {
+            None
+        };
+
+        // Merge-scan: precompute interpolation brackets in O(n_traj + n_points)
+        // instead of O(n_traj · log(n_points)) from per-point binary searches.
+        let brackets = precompute_brackets(sample_times, &traj_times);
 
         let mut out_states = Vec::with_capacity(n_traj);
         for (i, state) in states.iter().enumerate() {
-            let mut new_state = state.clone();
-            if new_state.len() < 3 {
-                out_states.push(new_state);
+            if state.len() < 3 {
+                out_states.push(state.clone());
                 continue;
             }
 
-            let et = traj_times[i];
-            let ref_pos = interp_vector_at(ref_positions, sample_times, et);
-            let rel_pos = sub3([new_state[0], new_state[1], new_state[2]], ref_pos);
-            if new_state.len() >= 6 {
-                let ref_vel_i = interp_vector_at(&ref_vel, sample_times, et);
-                let rel_vel = sub3([new_state[3], new_state[4], new_state[5]], ref_vel_i);
-                let rel_state = [
-                    rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
-                ];
-                let out_state =
-                    mul_mat6_vec6(spice.sxform("ECLIPJ2000", &fixed_frame, et)?, rel_state);
-                new_state[0] = out_state[0];
-                new_state[1] = out_state[1];
-                new_state[2] = out_state[2];
-                new_state[3] = out_state[3];
-                new_state[4] = out_state[4];
-                new_state[5] = out_state[5];
+            let (lo, f) = brackets[i];
+            let hi = (lo + 1).min(n_points - 1);
+
+            let ref_pos = lerp_vec3(&ref_positions[lo], &ref_positions[hi], f);
+            let rel_pos = sub3([state[0], state[1], state[2]], ref_pos);
+
+            let r = lerp_mat3(&sample_rotations[lo], &sample_rotations[hi], f);
+            let out_pos = mul_mat3_vec3(r, rel_pos);
+
+            if state.len() >= 6 {
+                let ref_vel_i = lerp_vec3(&ref_vel[lo], &ref_vel[hi], f);
+                let rel_vel = sub3([state[3], state[4], state[5]], ref_vel_i);
+                // State transform: pos' = R·pos, vel' = Ṙ·pos + R·vel
+                let rates = rotation_rates.as_ref().unwrap();
+                let rdot = lerp_mat3(&rates[lo], &rates[hi], f);
+                let out_vel = add3(mul_mat3_vec3(rdot, rel_pos), mul_mat3_vec3(r, rel_vel));
+                out_states.push(vec![
+                    out_pos[0], out_pos[1], out_pos[2],
+                    out_vel[0], out_vel[1], out_vel[2],
+                ]);
             } else {
-                debug_assert!(needs_rotation);
-                let out_pos = mul_mat3_vec3(spice.pxform("ECLIPJ2000", &fixed_frame, et)?, rel_pos);
-                new_state[0] = out_pos[0];
-                new_state[1] = out_pos[1];
-                new_state[2] = out_pos[2];
+                out_states.push(vec![out_pos[0], out_pos[1], out_pos[2]]);
             }
-            out_states.push(new_state);
         }
         Some(out_states)
     } else {
