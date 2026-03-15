@@ -36,9 +36,9 @@ export const BODY_MODELS = {
 };
 
 export const BODY_DEFAULTS = {
-  sun: { texture: "assets/sun/sun.jpg", baseColor: [253, 184, 19], accent: [255, 120, 0], emissive: true, style: "star", obliquity: 7.25, rotationPeriod: 25.05 },
-  mercury: { texture: "assets/mercury/mercury.jpg", baseColor: [140, 126, 108], accent: [90, 80, 70], emissive: false, style: "cratered", obliquity: 0.034, rotationPeriod: 58.646 },
-  venus: { texture: "assets/venus/venus_surface.jpg", atmosphereTexture: "assets/venus/venus_atmosphere.jpg", atmosphereOpacity: 0.55, baseColor: [232, 205, 160], accent: [200, 170, 120], emissive: false, style: "banded", obliquity: 177.36, rotationPeriod: 243.023 },
+  sun: { texture: "assets/sun/sun.jpg", baseColor: [253, 184, 19], accent: [255, 120, 0], emissive: true, style: "star", obliquity: 7.25, rotationPeriod: 25.05, primeMeridianDeg: 84.176 },
+  mercury: { texture: "assets/mercury/mercury.jpg", baseColor: [140, 126, 108], accent: [90, 80, 70], emissive: false, style: "cratered", obliquity: 0.034, rotationPeriod: 58.646, primeMeridianDeg: 329.5469 },
+  venus: { texture: "assets/venus/venus_surface.jpg", atmosphereTexture: "assets/venus/venus_atmosphere.jpg", atmosphereOpacity: 0.55, baseColor: [232, 205, 160], accent: [200, 170, 120], emissive: false, style: "banded", obliquity: 177.36, rotationPeriod: 243.023, primeMeridianDeg: 160.20 },
   earth: {
     texture: "assets/earth/earth_daymap.jpg",
     bumpTexture: "assets/earth/earth_bump.jpg",
@@ -52,12 +52,13 @@ export const BODY_DEFAULTS = {
     style: "earthlike",
     obliquity: 23.44,
     rotationPeriod: 0.99727,
+    primeMeridianDeg: 190.147,
   },
-  moon: { texture: "assets/earth/satellites/moon.jpg", baseColor: [180, 180, 180], accent: [120, 120, 120], emissive: false, style: "cratered", obliquity: 6.68, rotationPeriod: 27.322 },
-  mars: { texture: "assets/mars/mars.jpg", baseColor: [193, 68, 14], accent: [160, 50, 10], emissive: false, style: "banded", obliquity: 25.19, rotationPeriod: 1.02596 },
+  moon: { texture: "assets/earth/satellites/moon.jpg", baseColor: [180, 180, 180], accent: [120, 120, 120], emissive: false, style: "cratered", obliquity: 6.68, rotationPeriod: 27.322, primeMeridianDeg: 38.3213 },
+  mars: { texture: "assets/mars/mars.jpg", baseColor: [193, 68, 14], accent: [160, 50, 10], emissive: false, style: "banded", obliquity: 25.19, rotationPeriod: 1.02596, primeMeridianDeg: 176.630 },
   phobos: { texture: "assets/mars/satellites/phobos.jpg", baseColor: [184, 115, 51], accent: [139, 90, 43], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.31891 },
   deimos: { texture: "assets/mars/satellites/deimos.jpg", baseColor: [139, 115, 85], accent: [100, 85, 65], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.26244 },
-  jupiter: { texture: "assets/jupiter/jupiter.jpg", baseColor: [210, 165, 120], accent: [180, 130, 80], emissive: false, style: "banded", obliquity: 3.13, rotationPeriod: 0.41354 },
+  jupiter: { texture: "assets/jupiter/jupiter.jpg", baseColor: [210, 165, 120], accent: [180, 130, 80], emissive: false, style: "banded", obliquity: 3.13, rotationPeriod: 0.41354, primeMeridianDeg: 284.95 },
   io: { texture: "assets/jupiter/satellites/io.jpg", baseColor: [244, 208, 63], accent: [200, 160, 40], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.76914 },
   europa: { texture: "assets/jupiter/satellites/europa.jpg", baseColor: [245, 245, 220], accent: [220, 220, 180], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 3.55118 },
   ganymede: { texture: "assets/jupiter/satellites/ganymede.jpg", baseColor: [192, 192, 192], accent: [140, 140, 140], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 7.15455 },
@@ -86,6 +87,7 @@ export const BODY_DEFAULTS = {
     style: "banded",
     obliquity: 26.73,
     rotationPeriod: 0.44401,
+    primeMeridianDeg: 38.90,
   },
   mimas: { texture: "assets/saturn/satellites/mimas.jpg", baseColor: [211, 211, 211], accent: [180, 180, 180], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.94242 },
   enceladus: { texture: "assets/saturn/satellites/enceladus.jpg", baseColor: [255, 250, 240], accent: [240, 235, 220], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.37022 },
@@ -96,18 +98,18 @@ export const BODY_DEFAULTS = {
   hyperion: { texture: "assets/saturn/satellites/hyperion.jpg", baseColor: [139, 115, 85], accent: [100, 85, 65], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 21.27661 },
   iapetus: { texture: "assets/saturn/satellites/iapetus.jpg", baseColor: [47, 79, 79], accent: [35, 60, 60], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 79.32154 },
   phoebe: { texture: "assets/saturn/satellites/phoebe.jpg", baseColor: [74, 74, 74], accent: [50, 50, 50], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.386 },
-  uranus: { texture: "assets/uranus/uranus.jpg", baseColor: [180, 220, 230], accent: [140, 190, 210], emissive: false, style: "banded", obliquity: 97.77, rotationPeriod: 0.71833 },
+  uranus: { texture: "assets/uranus/uranus.jpg", baseColor: [180, 220, 230], accent: [140, 190, 210], emissive: false, style: "banded", obliquity: 97.77, rotationPeriod: 0.71833, primeMeridianDeg: 203.81 },
   ariel: { texture: "assets/uranus/satellites/ariel.jpg", baseColor: [176, 224, 230], accent: [140, 190, 200], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 2.52038 },
   umbriel: { texture: "assets/uranus/satellites/umbirel.jpg", baseColor: [74, 74, 74], accent: [50, 50, 50], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 4.14418 },
   titania: { texture: "assets/uranus/satellites/titania.jpg", baseColor: [192, 192, 192], accent: [160, 160, 160], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 8.70587 },
   oberon: { texture: "assets/uranus/satellites/oberon.jpg", baseColor: [128, 128, 128], accent: [100, 100, 100], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 13.46323 },
   miranda: { texture: "assets/uranus/satellites/miranda.jpg", baseColor: [211, 211, 211], accent: [180, 180, 180], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.41348 },
   puck: { texture: "assets/uranus/satellites/puck.jpg", baseColor: [169, 169, 169], accent: [140, 140, 140], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.76183 },
-  neptune: { texture: "assets/neptune/neptune.jpg", baseColor: [65, 105, 225], accent: [45, 85, 200], emissive: false, style: "banded", obliquity: 28.32, rotationPeriod: 0.67125 },
+  neptune: { texture: "assets/neptune/neptune.jpg", baseColor: [65, 105, 225], accent: [45, 85, 200], emissive: false, style: "banded", obliquity: 28.32, rotationPeriod: 0.67125, primeMeridianDeg: 253.18 },
   triton: { texture: "assets/neptune/satellites/triton.jpg", baseColor: [224, 255, 255], accent: [200, 235, 235], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 5.87685 },
   nereid: { texture: "assets/neptune/satellites/nereid.jpg", baseColor: [176, 196, 222], accent: [140, 160, 190], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 360.14 },
   proteus: { texture: "assets/neptune/satellites/proteus.jpg", baseColor: [105, 105, 105], accent: [80, 80, 80], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.12231 },
-  pluto: { texture: "assets/pluto/pluto.jpg", baseColor: [222, 184, 135], accent: [180, 150, 100], emissive: false, style: "cratered", obliquity: 122.53, rotationPeriod: 6.38723 },
+  pluto: { texture: "assets/pluto/pluto.jpg", baseColor: [222, 184, 135], accent: [180, 150, 100], emissive: false, style: "cratered", obliquity: 122.53, rotationPeriod: 6.38723, primeMeridianDeg: 302.695 },
 };
 
 /** Parse spin.txt: line 1 = λ (deg), β (deg), P (hours); line 2 = t0 (JD), φ0 (deg). Returns obliquity (deg) and rotationPeriod (days). */
@@ -851,6 +853,17 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
   }));
 }
 
+// Station geodetic coordinates set by setGroundStationGeodata().
+const _stationGeodata = {};
+
+export function setGroundStationGeodata(catalog) {
+  for (const gs of catalog) {
+    if (gs.id && gs.lat_deg != null && gs.lon_deg != null) {
+      _stationGeodata[gs.id] = { latDeg: gs.lat_deg, lonDeg: gs.lon_deg };
+    }
+  }
+}
+
 export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   const sceneRadius = radiusKm * sceneScale;
 
@@ -861,7 +874,8 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
 
   const mesh = new THREE.Group();
   const rotPeriodSec = (defaults?.rotationPeriod ?? 1) * 86400;
-  mesh.userData = { bodyId, radiusKm, baseScale: 1, rotationPeriodSec: rotPeriodSec };
+  const primeMeridianRad = (defaults?.primeMeridianDeg ?? 0) * (Math.PI / 180);
+  mesh.userData = { bodyId, radiusKm, baseScale: 1, rotationPeriodSec: rotPeriodSec, primeMeridianRad };
 
   if (defaults?.obliquity != null) {
     mesh.rotation.x = THREE.MathUtils.degToRad(defaults.obliquity);
@@ -889,6 +903,11 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     mesh.add(base);
     mesh.userData.isStation = true;
     mesh.userData.parentBody = "earth";
+    const geo = _stationGeodata[bodyId];
+    if (geo) {
+      mesh.userData.latRad = geo.latDeg * (Math.PI / 180);
+      mesh.userData.lonRad = geo.lonDeg * (Math.PI / 180);
+    }
     return mesh;
   }
 

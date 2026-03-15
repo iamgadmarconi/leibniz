@@ -20,6 +20,7 @@ export function setManeuvers(list) {
     id: m.id ?? `m${i}`,
     epoch: Number(m.epoch),
     delta_v: Array.isArray(m.delta_v) ? m.delta_v.map(Number) : [0, 0, 0],
+    frame: m.frame || "inertial",
   }));
   notify();
 }
@@ -32,6 +33,7 @@ export function addManeuver(m) {
       id,
       epoch: Number(m.epoch ?? 0),
       delta_v: Array.isArray(m.delta_v) ? m.delta_v.map(Number) : [0, 0, 0],
+      frame: m.frame || "inertial",
     },
   ];
   notify();
@@ -49,6 +51,7 @@ export function updateManeuver(id, m) {
       m.delta_v !== undefined
         ? (Array.isArray(m.delta_v) ? m.delta_v : maneuvers[idx].delta_v).map(Number)
         : maneuvers[idx].delta_v,
+    frame: m.frame !== undefined ? m.frame : maneuvers[idx].frame,
   };
   notify();
 }

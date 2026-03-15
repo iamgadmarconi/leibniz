@@ -22,10 +22,7 @@ const CORE_KERNEL_FILES: &[&str] = &[
     "plu060.bsp",
 ];
 
-const ASTEROID_KERNEL_FILES: &[&str] = &[
-    "codes_300ast_20100725.tf",
-    "codes_300ast_20100725.bsp",
-];
+const ASTEROID_KERNEL_FILES: &[&str] = &["codes_300ast_20100725.tf", "codes_300ast_20100725.bsp"];
 
 const COMET_KERNEL_FILES: &[&str] = &[
     "halley_1p.bsp",
@@ -204,9 +201,7 @@ impl SpiceBackend for NativeSpiceBackend {
         let inner = self.inner.lock().unwrap();
         let mut results = Vec::with_capacity(ets.len());
         for &et in ets {
-            results.push(unsafe {
-                inner.lib.pxform_raw(c_from.as_ptr(), c_to.as_ptr(), et)?
-            });
+            results.push(unsafe { inner.lib.pxform_raw(c_from.as_ptr(), c_to.as_ptr(), et)? });
         }
         Ok(results)
     }
@@ -216,9 +211,9 @@ static GLOBAL_NATIVE_SPICE: OnceLock<NativeSpiceBackend> = OnceLock::new();
 
 pub fn init_native_spice(dll_path: &Path) -> LeibnizResult<()> {
     let backend = NativeSpiceBackend::new(dll_path)?;
-    GLOBAL_NATIVE_SPICE.set(backend).map_err(|_| {
-        LeibnizError::Runtime("Native SPICE backend already initialized".into())
-    })
+    GLOBAL_NATIVE_SPICE
+        .set(backend)
+        .map_err(|_| LeibnizError::Runtime("Native SPICE backend already initialized".into()))
 }
 
 pub fn global_native_spice() -> LeibnizResult<&'static NativeSpiceBackend> {

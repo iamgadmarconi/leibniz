@@ -287,6 +287,7 @@ export function createSimulationFormController(config) {
       }
       const stations = await resp.json();
       buildGroundStationGrid(stations);
+      config.onGroundStationCatalogLoaded?.(stations);
     } catch (e) {
       console.warn("Failed to load ground stations:", e);
     }

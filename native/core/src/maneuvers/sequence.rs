@@ -8,7 +8,9 @@ use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{self, EventFn, IntegratorConfig};
 use crate::propagation::EventOptions;
 
-use super::types::{ImpulsiveBurnSpec, ManeuverLeg, ManeuverTrajectory};
+use crate::math::{cross3, mul_mat3_vec3, normalize3};
+
+use super::types::{BurnFrame, ImpulsiveBurnSpec, ManeuverLeg, ManeuverTrajectory};
 
 /// Propagate a trajectory with impulsive burns applied at specified epochs.
 ///
@@ -75,7 +77,13 @@ pub fn propagate_with_maneuvers(
     // Apply burns at t_start immediately (before any propagation)
     for burn in &sorted_burns {
         if (burn.epoch - t_start).abs() < 1.0e-12 {
-            apply_dv(&mut current_state, &burn.delta_v);
+            let dv = resolve_dv(
+                &current_state,
+                &burn.delta_v,
+                burn.frame,
+                &burn.frame_origin,
+            );
+            apply_dv(&mut current_state, &dv);
         }
     }
 
@@ -153,7 +161,13 @@ pub fn propagate_with_maneuvers(
         // Apply burns at this segment boundary (skip if we just broke on a terminal event)
         for burn in &sorted_burns {
             if (burn.epoch - seg_end).abs() < 1.0e-12 && (burn.epoch - t_start).abs() > 1.0e-12 {
-                apply_dv(&mut current_state, &burn.delta_v);
+                let dv = resolve_dv(
+                    &current_state,
+                    &burn.delta_v,
+                    burn.frame,
+                    &burn.frame_origin,
+                );
+                apply_dv(&mut current_state, &dv);
             }
         }
     }
@@ -169,6 +183,60 @@ pub fn propagate_with_maneuvers(
         event_time: hit_event_time,
         event_state: hit_event_state,
     })
+}
+
+/// Rotate delta-V from the specified burn frame into the inertial frame.
+/// `frame_origin` is subtracted from the state to obtain the relative
+/// position/velocity used to compute the LVLH/VNB basis (zero for
+/// body-centered integrations, non-zero for n-body heliocentric states).
+fn resolve_dv(state: &[f64], dv: &[f64; 3], frame: BurnFrame, frame_origin: &[f64; 6]) -> [f64; 3] {
+    match frame {
+        BurnFrame::Inertial => *dv,
+        BurnFrame::Lvlh => {
+            let r = [
+                state[0] - frame_origin[0],
+                state[1] - frame_origin[1],
+                state[2] - frame_origin[2],
+            ];
+            let v = [
+                state[3] - frame_origin[3],
+                state[4] - frame_origin[4],
+                state[5] - frame_origin[5],
+            ];
+            let r_hat = normalize3(r).unwrap_or([1.0, 0.0, 0.0]);
+            let h = cross3(r, v);
+            let w_hat = normalize3(h).unwrap_or([0.0, 0.0, 1.0]);
+            let s_hat = cross3(w_hat, r_hat);
+            let dcm = [
+                [r_hat[0], s_hat[0], w_hat[0]],
+                [r_hat[1], s_hat[1], w_hat[1]],
+                [r_hat[2], s_hat[2], w_hat[2]],
+            ];
+            mul_mat3_vec3(dcm, *dv)
+        }
+        BurnFrame::Vnb => {
+            let v = [
+                state[3] - frame_origin[3],
+                state[4] - frame_origin[4],
+                state[5] - frame_origin[5],
+            ];
+            let r = [
+                state[0] - frame_origin[0],
+                state[1] - frame_origin[1],
+                state[2] - frame_origin[2],
+            ];
+            let v_hat = normalize3(v).unwrap_or([1.0, 0.0, 0.0]);
+            let h = cross3(r, v);
+            let n_hat = normalize3(h).unwrap_or([0.0, 0.0, 1.0]);
+            let b_hat = cross3(v_hat, n_hat);
+            let dcm = [
+                [v_hat[0], n_hat[0], b_hat[0]],
+                [v_hat[1], n_hat[1], b_hat[1]],
+                [v_hat[2], n_hat[2], b_hat[2]],
+            ];
+            mul_mat3_vec3(dcm, *dv)
+        }
+    }
 }
 
 fn apply_dv(state: &mut [f64], dv: &[f64; 3]) {
@@ -193,6 +261,7 @@ mod tests {
     use crate::dynamics::two_body::TwoBody;
     use crate::events::SurfaceEvent;
     use crate::integrators::{IntegratorConfig, IntegratorMethod};
+    use crate::maneuvers::types::BurnFrame;
     use crate::math::norm3;
 
     const MU_EARTH: f64 = 398_600.4418;
@@ -342,6 +411,120 @@ mod tests {
             (et - expected).abs() < 1.0,
             "event time {et} should be near period/4 ({expected})"
         );
+    }
+
+    #[test]
+    fn lvlh_prograde_burn_increases_speed() {
+        let r = 7000.0;
+        let v = (MU_EARTH / r).sqrt();
+        let model = TwoBody::new(MU_EARTH);
+        let y0 = [r, 0.0, 0.0, 0.0, v, 0.0];
+
+        // Along-track (S) burn in LVLH should increase orbital energy
+        let burns = vec![ImpulsiveBurnSpec::with_frame(
+            0.0,
+            [0.0, 0.1, 0.0],
+            BurnFrame::Lvlh,
+        )];
+
+        let traj = propagate_with_maneuvers(
+            &model,
+            &y0,
+            &burns,
+            [0.0, 100.0],
+            test_integrator(),
+            50,
+            None,
+            EventOptions::default(),
+        )
+        .unwrap();
+
+        // At [r,0,0] with v in +y, S aligns with +y, so speed should increase
+        let fs = &traj.final_state;
+        let v_final = norm3([fs[3], fs[4], fs[5]]);
+        assert!(
+            v_final > v,
+            "prograde LVLH burn should increase speed: {v_final} vs {v}"
+        );
+    }
+
+    #[test]
+    fn vnb_velocity_burn_increases_speed() {
+        let r = 7000.0;
+        let v = (MU_EARTH / r).sqrt();
+        let model = TwoBody::new(MU_EARTH);
+        let y0 = [r, 0.0, 0.0, 0.0, v, 0.0];
+
+        // Velocity-direction burn in VNB
+        let burns = vec![ImpulsiveBurnSpec::with_frame(
+            0.0,
+            [0.1, 0.0, 0.0],
+            BurnFrame::Vnb,
+        )];
+
+        let traj = propagate_with_maneuvers(
+            &model,
+            &y0,
+            &burns,
+            [0.0, 100.0],
+            test_integrator(),
+            50,
+            None,
+            EventOptions::default(),
+        )
+        .unwrap();
+
+        let fs = &traj.final_state;
+        let v_final = norm3([fs[3], fs[4], fs[5]]);
+        assert!(
+            v_final > v,
+            "VNB velocity burn should increase speed: {v_final} vs {v}"
+        );
+    }
+
+    #[test]
+    fn inertial_frame_unchanged() {
+        let r = 7000.0;
+        let v = (MU_EARTH / r).sqrt();
+        let model = TwoBody::new(MU_EARTH);
+        let y0 = [r, 0.0, 0.0, 0.0, v, 0.0];
+
+        let burns_old = vec![ImpulsiveBurnSpec::new(100.0, [0.0, 0.1, 0.0])];
+        let burns_new = vec![ImpulsiveBurnSpec::with_frame(
+            100.0,
+            [0.0, 0.1, 0.0],
+            BurnFrame::Inertial,
+        )];
+
+        let traj_old = propagate_with_maneuvers(
+            &model,
+            &y0,
+            &burns_old,
+            [0.0, 300.0],
+            test_integrator(),
+            50,
+            None,
+            EventOptions::default(),
+        )
+        .unwrap();
+        let traj_new = propagate_with_maneuvers(
+            &model,
+            &y0,
+            &burns_new,
+            [0.0, 300.0],
+            test_integrator(),
+            50,
+            None,
+            EventOptions::default(),
+        )
+        .unwrap();
+
+        for i in 0..6 {
+            assert!(
+                (traj_old.final_state[i] - traj_new.final_state[i]).abs() < 1.0e-12,
+                "component {i} differs"
+            );
+        }
     }
 
     #[test]

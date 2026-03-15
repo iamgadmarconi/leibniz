@@ -42,6 +42,7 @@ import {
   loadInitialView,
   previewBodyEphemeris,
   setSceneBodyCatalog,
+  setGroundStationGeodata,
   setReferenceFrame,
 } from "../runtime/main.js";
 import { preloadSceneBackground } from "../runtime/scene/scene.js";
@@ -660,6 +661,7 @@ export async function initApp(options = {}) {
         await librationController.showCurrentSystem({ artifactIdForSystem: artifactLibraryController.librationArtifactId });
       }
     },
+    onGroundStationCatalogLoaded: (stations) => setGroundStationGeodata(stations),
     onSimulationError: ({ error }) => {
       alert(`Simulation failed: ${error.message}`);
     },

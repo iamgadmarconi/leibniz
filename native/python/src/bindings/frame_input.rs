@@ -110,12 +110,14 @@ fn array_ephemeris_to_bundle(
             body_names.len()
         )));
     }
-    if shape[2] != 3 {
+    let cols = shape[2];
+    if cols != 3 && cols != 6 {
         return Err(PyValueError::new_err(format!(
-            "body_ephemeris last dimension must be 3, got {}",
-            shape[2]
+            "body_ephemeris last dimension must be 3 or 6, got {}",
+            cols
         )));
     }
+    let has_vel = cols == 6;
 
     let n_times = shape[1];
     validate_len_limit("body_ephemeris time axis", n_times, MAX_FRAME_TIME_SAMPLES)?;
@@ -123,6 +125,11 @@ fn array_ephemeris_to_bundle(
     let mut out = Vec::with_capacity(body_names.len());
     for (body_idx, name) in body_names.iter().enumerate() {
         let mut positions = Vec::with_capacity(n_times);
+        let mut velocities = if has_vel {
+            Some(Vec::with_capacity(n_times))
+        } else {
+            None
+        };
         for time_idx in 0..n_times {
             let x = arr[[body_idx, time_idx, 0]];
             let y = arr[[body_idx, time_idx, 1]];
@@ -133,10 +140,22 @@ fn array_ephemeris_to_bundle(
                 )));
             }
             positions.push([x, y, z]);
+            if has_vel {
+                let vx = arr[[body_idx, time_idx, 3]];
+                let vy = arr[[body_idx, time_idx, 4]];
+                let vz = arr[[body_idx, time_idx, 5]];
+                if !(vx.is_finite() && vy.is_finite() && vz.is_finite()) {
+                    return Err(PyValueError::new_err(format!(
+                        "body_ephemeris[{body_idx}, {time_idx}, 3:6] contains non-finite values"
+                    )));
+                }
+                velocities.as_mut().unwrap().push([vx, vy, vz]);
+            }
         }
         out.push(frames::FrameBody {
             name: name.clone(),
             positions,
+            velocities,
         });
     }
     frames::FrameBundle::new(out).map_err(to_py_err)
@@ -182,7 +201,13 @@ pub(crate) fn py_ephemeris_to_bundle(dict: &Bound<'_, PyDict>) -> PyResult<frame
             positions.len(),
             MAX_FRAME_TIME_SAMPLES,
         )?;
-        let mut body = Vec::with_capacity(positions.len());
+        let has_vel = positions.first().map_or(false, |p| p.len() >= 6);
+        let mut body_positions = Vec::with_capacity(positions.len());
+        let mut body_velocities: Option<Vec<[f64; 3]>> = if has_vel {
+            Some(Vec::with_capacity(positions.len()))
+        } else {
+            None
+        };
         for (i, p) in positions.iter().enumerate() {
             if p.len() < 3 {
                 return Err(PyValueError::new_err(format!(
@@ -197,11 +222,28 @@ pub(crate) fn py_ephemeris_to_bundle(dict: &Bound<'_, PyDict>) -> PyResult<frame
                     "body_ephemeris['{key}'][{i}] contains non-finite values"
                 )));
             }
-            body.push([x, y, z]);
+            body_positions.push([x, y, z]);
+            if has_vel {
+                if p.len() < 6 {
+                    return Err(PyValueError::new_err(format!(
+                        "body_ephemeris['{key}'][{i}] must have 6 elements when velocities are provided"
+                    )));
+                }
+                let vx = p[3];
+                let vy = p[4];
+                let vz = p[5];
+                if !(vx.is_finite() && vy.is_finite() && vz.is_finite()) {
+                    return Err(PyValueError::new_err(format!(
+                        "body_ephemeris['{key}'][{i}] velocity contains non-finite values"
+                    )));
+                }
+                body_velocities.as_mut().unwrap().push([vx, vy, vz]);
+            }
         }
         out.push(frames::FrameBody {
             name: key,
-            positions: body,
+            positions: body_positions,
+            velocities: body_velocities,
         });
     }
     frames::FrameBundle::new(out).map_err(to_py_err)

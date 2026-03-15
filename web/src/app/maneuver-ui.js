@@ -11,6 +11,12 @@ import {
   updateManeuver,
 } from "./maneuver-state.js";
 
+const FRAME_LABELS = {
+  inertial: ["vx (km/s)", "vy (km/s)", "vz (km/s)"],
+  lvlh: ["R (km/s)", "S (km/s)", "W (km/s)"],
+  vnb: ["V (km/s)", "N (km/s)", "B (km/s)"],
+};
+
 function parseNum(val, fallback = 0) {
   const n = Number(val);
   return Number.isFinite(n) ? n : fallback;
@@ -20,10 +26,20 @@ function createNodeEl(m, index) {
   const div = document.createElement("div");
   div.className = "maneuver-node";
   div.dataset.maneuverId = m.id;
+  const frame = m.frame || "inertial";
+  const labels = FRAME_LABELS[frame] || FRAME_LABELS.inertial;
   div.innerHTML = `
     <div class="maneuver-node-header">
       <span class="maneuver-node-label">Maneuver ${index + 1}</span>
       <button type="button" class="maneuver-node-remove" aria-label="Remove maneuver">&times;</button>
+    </div>
+    <div class="maneuver-frame-row">
+      <label>Frame</label>
+      <select data-field="frame" class="maneuver-frame-select">
+        <option value="inertial"${frame === "inertial" ? " selected" : ""}>Inertial</option>
+        <option value="lvlh"${frame === "lvlh" ? " selected" : ""}>LVLH (RSW)</option>
+        <option value="vnb"${frame === "vnb" ? " selected" : ""}>VNB</option>
+      </select>
     </div>
     <div class="maneuver-node-fields">
       <div class="maneuver-field">
@@ -31,15 +47,15 @@ function createNodeEl(m, index) {
         <input type="number" step="any" data-field="epoch" value="${m.epoch}" placeholder="0" />
       </div>
       <div class="maneuver-field">
-        <label>vx (km/s)</label>
+        <label data-dv-label="0">${labels[0]}</label>
         <input type="number" step="any" data-field="vx" value="${m.delta_v[0]}" placeholder="0" />
       </div>
       <div class="maneuver-field">
-        <label>vy (km/s)</label>
+        <label data-dv-label="1">${labels[1]}</label>
         <input type="number" step="any" data-field="vy" value="${m.delta_v[1]}" placeholder="0" />
       </div>
       <div class="maneuver-field">
-        <label>vz (km/s)</label>
+        <label data-dv-label="2">${labels[2]}</label>
         <input type="number" step="any" data-field="vz" value="${m.delta_v[2]}" placeholder="0" />
       </div>
     </div>
@@ -47,6 +63,17 @@ function createNodeEl(m, index) {
 
   const removeBtn = div.querySelector(".maneuver-node-remove");
   removeBtn.onclick = () => removeManeuver(m.id);
+
+  const frameSelect = div.querySelector('select[data-field="frame"]');
+  frameSelect.onchange = () => {
+    const newFrame = frameSelect.value;
+    updateManeuver(m.id, { frame: newFrame });
+    const newLabels = FRAME_LABELS[newFrame] || FRAME_LABELS.inertial;
+    div.querySelectorAll("[data-dv-label]").forEach((lbl) => {
+      const idx = parseInt(lbl.dataset.dvLabel, 10);
+      lbl.textContent = newLabels[idx];
+    });
+  };
 
   const inputs = div.querySelectorAll("input[data-field]");
   inputs.forEach((input) => {
@@ -62,6 +89,7 @@ function syncNodeFromInputs(nodeEl, id) {
   const vxInput = nodeEl.querySelector('input[data-field="vx"]');
   const vyInput = nodeEl.querySelector('input[data-field="vy"]');
   const vzInput = nodeEl.querySelector('input[data-field="vz"]');
+  const frameSelect = nodeEl.querySelector('select[data-field="frame"]');
   updateManeuver(id, {
     epoch: parseNum(epochInput?.value, 0),
     delta_v: [
@@ -69,6 +97,7 @@ function syncNodeFromInputs(nodeEl, id) {
       parseNum(vyInput?.value, 0),
       parseNum(vzInput?.value, 0),
     ],
+    frame: frameSelect?.value || "inertial",
   });
 }
 
@@ -111,6 +140,18 @@ function patchList(container, statusEl) {
       if (label && label.textContent !== expectedLabel) {
         label.textContent = expectedLabel;
       }
+
+      // Update frame select and labels
+      const frameSelect = nodeEl.querySelector('select[data-field="frame"]');
+      const currentFrame = m.frame || "inertial";
+      if (frameSelect && frameSelect !== activeEl && frameSelect.value !== currentFrame) {
+        frameSelect.value = currentFrame;
+      }
+      const frameLabels = FRAME_LABELS[currentFrame] || FRAME_LABELS.inertial;
+      nodeEl.querySelectorAll("[data-dv-label]").forEach((lbl) => {
+        const idx = parseInt(lbl.dataset.dvLabel, 10);
+        if (lbl.textContent !== frameLabels[idx]) lbl.textContent = frameLabels[idx];
+      });
 
       // Update input values, but skip the focused input
       const fieldMap = { epoch: m.epoch, vx: m.delta_v[0], vy: m.delta_v[1], vz: m.delta_v[2] };

@@ -91,7 +91,8 @@ def _pack_body_ephemeris_arrays(
             raise ValueError(
                 f"body_ephemeris['{name}'] length {arr.shape[0]} does not match expected {n_times}"
             )
-        body_arrays.append(np.ascontiguousarray(arr[:, :3], dtype=np.float64))
+        cols = min(arr.shape[1], 6)
+        body_arrays.append(np.ascontiguousarray(arr[:, :cols], dtype=np.float64))
 
     return body_names, np.stack(body_arrays, axis=0)
 

@@ -206,6 +206,7 @@ export function buildSimulationPayload(ctx) {
     payload.maneuvers = maneuverList.map((m) => ({
       epoch: m.epoch,
       delta_v: m.delta_v,
+      frame: m.frame || "inertial",
     }));
   }
 

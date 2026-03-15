@@ -31,6 +31,12 @@ const FRAME_DEFINITIONS = {
     description: "CR3BP synodic rotating frame (Hiten-port transform).",
     groundTrackMode: "orbital_rotating",
   },
+  lvlh: {
+    apiKey: "lvlh",
+    requiresReferenceBody: true,
+    description: "LVLH frame: R=radial, S=along-track, W=cross-track (requires trajectory).",
+    groundTrackMode: null,
+  },
 };
 
 function toTitleCase(name) {

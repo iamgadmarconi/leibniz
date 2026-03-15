@@ -5,4 +5,6 @@ pub mod service;
 pub mod types;
 
 pub use service::ManeuverService;
-pub use types::{ImpulsiveBurnSpec, ManeuverKind, ManeuverLeg, ManeuverPlan, ManeuverTrajectory};
+pub use types::{
+    BurnFrame, ImpulsiveBurnSpec, ManeuverKind, ManeuverLeg, ManeuverPlan, ManeuverTrajectory,
+};

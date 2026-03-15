@@ -1,7 +1,7 @@
 import * as THREE from "three";
 
 import { fetchBodies, fetchEphemeris, fetchReframe } from "./api.js";
-import { createBodyMesh, MIN_PIXEL_SIZE } from "./scene/bodies.js";
+import { createBodyMesh, MIN_PIXEL_SIZE, setGroundStationGeodata } from "./scene/bodies.js";
 import { createScene, resizeRenderer } from "./scene/scene.js";
 import { CameraController } from "./scene/camera.js";
 import { sceneBodyColors } from "./scene/colors.js";
@@ -9,7 +9,7 @@ import { createOrbitLine, clearOrbitLines, updateOrbitTrails } from "./scene/orb
 import { TrajectoryRenderer } from "./scene/trajectory.js";
 import { HUD } from "./scene/hud.js";
 import { createFrameVectorsOverlay } from "./scene/vectors.js";
-import { getManeuvers } from "../app/maneuver-state.js";
+import { getManeuvers, subscribe as subscribeManeuvers } from "../app/maneuver-state.js";
 import { CR3BP_SYSTEMS } from "../app/constants.js";
 import { getBodyDisplayName as getSharedBodyDisplayName } from "../features/simulation-form/body-systems.js";
 
@@ -37,6 +37,18 @@ let lastFrameTimestampMs = null;
 let bodyEphemerisData = null;
 let scStates = null;
 let epochStr = "";
+// Approximate ET (seconds past J2000) that corresponds to animTime = 0.
+// When animTimes are absolute ET values (preview mode) this is 0;
+// when they are offsets from the simulation epoch this is the epoch's ET.
+let animEpochET = 0;
+
+const J2000_UNIX_MS = Date.UTC(2000, 0, 1, 12, 0, 0);
+function approxEpochToET(epoch) {
+  if (!epoch) return 0;
+  const ms = new Date(epoch).getTime();
+  if (Number.isNaN(ms)) return 0;
+  return (ms - J2000_UNIX_MS) / 1000;
+}
 let onScrubberUpdate = null;
 let sceneInitialized = false;
 let sceneInitPromise = null;
@@ -102,6 +114,8 @@ function getLibrationMarker(bodyId) {
   }
   return null;
 }
+
+export { setGroundStationGeodata };
 
 export function setSceneBodyCatalog(bodies) {
   const nextCatalog = {};
@@ -182,6 +196,8 @@ async function initializeScene(root = document) {
   } catch {
     // bodies endpoint may not be available yet
   }
+
+  subscribeManeuvers(syncBurnMarkers);
 
   sceneInitialized = true;
   requestAnimationFrame(renderLoop);
@@ -342,10 +358,11 @@ function renderLoop(frameTimestampMs = 0) {
     trajectoryRenderer.setTime(animTime);
 
     for (const [id, mesh] of Object.entries(bodyMeshes)) {
+      if (mesh.userData.isStation) continue; // positioned by positionStationsOnSurface
       const pos = interpolateBodyPosition(id, animTime);
       if (pos) mesh.position.set(pos[0], pos[1], pos[2]);
     }
-    orientStationsToSurface();
+    positionStationsOnSurface();
 
     updateOrbitTrails(orbitLines, getTimeFraction(animTime));
 
@@ -498,13 +515,45 @@ function syncBodyMesh(bodyId, positions) {
 const _upVec = new THREE.Vector3(0, 1, 0);
 const _dirVec = new THREE.Vector3();
 const _quatAlign = new THREE.Quaternion();
+const _stationLocal = new THREE.Vector3();
 
-function orientStationsToSurface() {
-  for (const [bodyId, mesh] of Object.entries(bodyMeshes)) {
+/**
+ * Position ground-station markers on the parent body's surface using their
+ * geographic coordinates.  The station is placed in the parent mesh's LOCAL
+ * frame so it automatically follows the texture rotation and obliquity tilt,
+ * eliminating any frame-mismatch with SPICE ephemeris data.
+ */
+function positionStationsOnSurface() {
+  for (const [, mesh] of Object.entries(bodyMeshes)) {
     if (!mesh.userData.isStation) continue;
-    const parentId = mesh.userData.parentBody;
-    const parentMesh = bodyMeshes[parentId];
+    const parentMesh = bodyMeshes[mesh.userData.parentBody];
     if (!parentMesh) continue;
+    const lat = mesh.userData.latRad;
+    const lon = mesh.userData.lonRad;
+    if (lat == null || lon == null) continue;
+
+    // Compute local-frame position on the unit sphere using the same UV
+    // convention as Three.js SphereGeometry:
+    //   u = (lonDeg + 180) / 360,  v = (90 - latDeg) / 180
+    //   x = -cos(u·2π)·sin(v·π),  y = cos(v·π),  z = sin(u·2π)·sin(v·π)
+    const u = (lon + Math.PI) / (2 * Math.PI);
+    const v = (Math.PI / 2 - lat) / Math.PI;
+    const sinV = Math.sin(v * Math.PI);
+    _stationLocal.set(
+      -Math.cos(u * 2 * Math.PI) * sinV,
+      Math.cos(v * Math.PI),
+      Math.sin(u * 2 * Math.PI) * sinV,
+    );
+
+    // Scale by Earth's scene radius and apply the parent mesh's full world
+    // transform (position + obliquity + daily rotation + enforceMinPixelSize).
+    const R = parentMesh.userData.radiusKm * SCENE_SCALE;
+    _stationLocal.multiplyScalar(R);
+    parentMesh.updateMatrixWorld(true);
+    _stationLocal.applyMatrix4(parentMesh.matrixWorld);
+    mesh.position.copy(_stationLocal);
+
+    // Orient the marker to point outward from the parent body's center.
     _dirVec.copy(mesh.position).sub(parentMesh.position).normalize();
     _quatAlign.setFromUnitVectors(_upVec, _dirVec);
     mesh.quaternion.copy(_quatAlign);
@@ -516,17 +565,19 @@ function applyBodyPositionsAtTime(t = animTime) {
 
   if (!animTimes || animTimes.length === 0) {
     for (const [bodyId, mesh] of Object.entries(bodyMeshes)) {
+      if (mesh.userData.isStation) continue; // positioned by positionStationsOnSurface
       setMeshPositionFromPositions(mesh, bodyEphemerisData[bodyId], 0);
     }
-    orientStationsToSurface();
+    positionStationsOnSurface();
     return;
   }
 
   for (const [bodyId, mesh] of Object.entries(bodyMeshes)) {
+    if (mesh.userData.isStation) continue; // positioned by positionStationsOnSurface
     const pos = interpolateBodyPosition(bodyId, t);
     if (pos) mesh.position.set(pos[0], pos[1], pos[2]);
   }
-  orientStationsToSurface();
+  positionStationsOnSurface();
 }
 
 function refreshSunLightPosition(t = animTime) {
@@ -612,14 +663,49 @@ async function applyBodyEphemeris(bodyEphemeris) {
   }
 }
 
+/**
+ * Compute the frame's rotation angle in the ecliptic plane from frame_xyz
+ * basis vectors.  For rotating frames (LVLH, orbital-rotating, etc.) this is
+ * the angle of the frame X-axis, which must be subtracted from the sidereal
+ * body spin so that body surface textures rotate correctly in the co-rotating
+ * frame.  Returns 0 for inertial frames (X = [1,0,0]).
+ */
+function getFrameRotationOffset() {
+  if (!frameVectorsData?.frame_xyz || !animTimes || animTimes.length < 2) return 0;
+  const xyz = frameVectorsData.frame_xyz;
+  if (!xyz || xyz.length < 2) return 0;
+  let lo = 0;
+  for (let i = 1; i < animTimes.length; i++) {
+    if (animTimes[i] > animTime) break;
+    lo = i;
+  }
+  const loC = Math.min(lo, xyz.length - 1);
+  const hiC = Math.min(lo + 1, xyz.length - 1);
+  const loT = Math.min(lo, animTimes.length - 1);
+  const hiT = Math.min(lo + 1, animTimes.length - 1);
+  const dt = animTimes[hiT] - animTimes[loT];
+  const f = dt > 0 ? Math.max(0, Math.min(1, (animTime - animTimes[loT]) / dt)) : 0;
+  const xLo = xyz[loC]?.[0];
+  const xHi = xyz[hiC]?.[0];
+  if (!xLo || !xHi) return 0;
+  const xX = xLo[0] * (1 - f) + xHi[0] * f;
+  const xY = xLo[1] * (1 - f) + xHi[1] * f;
+  return Math.atan2(xY, xX);
+}
+
 function updateBodyRotations() {
+  const frameRotOffset = getFrameRotationOffset();
   for (const mesh of Object.values(bodyMeshes)) {
     if (mesh.userData.isStation) continue;
     const period = mesh.userData.rotationPeriodSec;
     if (!period) continue;
+    const w0 = mesh.userData.primeMeridianRad || 0;
     let theta;
     if (animTimes && animTimes.length > 0) {
-      theta = (animTime / period) * TWO_PI;
+      // animEpochET + animTime gives the true ET (seconds past J2000).
+      // This matches the IAU rotation model: W = W₀ + rate × d.
+      const currentET = animEpochET + animTime;
+      theta = w0 + (currentET / period) * TWO_PI - frameRotOffset;
     } else {
       theta = (performance.now() / 1000 / IDLE_ROTATION_PERIOD) * TWO_PI;
     }
@@ -653,6 +739,18 @@ function enforceMinPixelSize() {
   trajectoryRenderer.scaleToCamera(camera, renderer.domElement.height);
 }
 
+function syncBurnMarkers() {
+  if (!trajectoryRenderer?.times || !trajectoryRenderer?.positions) return;
+  if (trajectoryRenderer.burnMarkers) {
+    scene.remove(trajectoryRenderer.burnMarkers);
+  }
+  const maneuvers = getManeuvers();
+  trajectoryRenderer.setManeuvers(maneuvers, SCENE_SCALE, eclipticToScene);
+  if (trajectoryRenderer.burnMarkers) {
+    scene.add(trajectoryRenderer.burnMarkers);
+  }
+}
+
 export async function handleSimulationResult(result, epoch, focusBodyId) {
   const { body_ephemeris, times, states } = result;
 
@@ -662,6 +760,7 @@ export async function handleSimulationResult(result, epoch, focusBodyId) {
   removeFocusOption("spacecraft");
 
   if (epoch) epochStr = epoch;
+  animEpochET = approxEpochToET(epoch);
   if (Array.isArray(times) && times.length > 0) {
     animTimes = times;
     animTime = times[0];
@@ -716,6 +815,7 @@ export async function handleSimulationResult(result, epoch, focusBodyId) {
 
 export async function previewBodyEphemeris(bodyEphemeris, times, epoch = "") {
   if (epoch) epochStr = epoch;
+  animEpochET = 0; // preview sample_times are absolute ET
   if (bodyEphemeris) {
     await applyBodyEphemeris(bodyEphemeris);
   }
@@ -752,6 +852,7 @@ export async function loadInitialView() {
 
     animTimes = ephem.sample_times;
     epochStr = epoch;
+    animEpochET = 0; // sample_times are absolute ET
     await applyBodyEphemeris(bodyEphemeris);
     refreshSceneForCurrentTime();
 
@@ -1214,7 +1315,19 @@ export async function setReferenceFrame(frameType, referenceBody) {
     ) {
       scStates = data.trajectory_states;
       animTimes = data.trajectory_times;
+      // trajectory_times are offsets from epoch, so restore the epoch ET
+      animEpochET = approxEpochToET(epochStr);
       trajectoryRenderer.rebuildVertices(data.trajectory_states, SCENE_SCALE, eclipticToScene);
+      if (trajectoryRenderer.burnMarkers) {
+        scene.remove(trajectoryRenderer.burnMarkers);
+      }
+      const maneuvers = getManeuvers();
+      if (maneuvers.length > 0) {
+        trajectoryRenderer.setManeuvers(maneuvers, SCENE_SCALE, eclipticToScene);
+        if (trajectoryRenderer.burnMarkers) {
+          scene.add(trajectoryRenderer.burnMarkers);
+        }
+      }
     } else {
       scStates = null;
     }

@@ -215,7 +215,6 @@ pub fn transpose6(m: [[f64; 6]; 6]) -> [[f64; 6]; 6] {
     ]
 }
 
-
 #[inline]
 pub fn mul_mat3_vec3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     #[cfg(target_arch = "x86_64")]
@@ -396,17 +395,11 @@ pub fn add_scaled6(state: [f64; 6], direction: &[f64; 6], scale: f64) -> [f64; 6
 
         let s23 = _mm_loadu_pd(state.as_ptr().add(2));
         let d23 = _mm_loadu_pd(direction.as_ptr().add(2));
-        _mm_storeu_pd(
-            out.as_mut_ptr().add(2),
-            _mm_add_pd(s23, _mm_mul_pd(d23, s)),
-        );
+        _mm_storeu_pd(out.as_mut_ptr().add(2), _mm_add_pd(s23, _mm_mul_pd(d23, s)));
 
         let s45 = _mm_loadu_pd(state.as_ptr().add(4));
         let d45 = _mm_loadu_pd(direction.as_ptr().add(4));
-        _mm_storeu_pd(
-            out.as_mut_ptr().add(4),
-            _mm_add_pd(s45, _mm_mul_pd(d45, s)),
-        );
+        _mm_storeu_pd(out.as_mut_ptr().add(4), _mm_add_pd(s45, _mm_mul_pd(d45, s)));
 
         out
     }

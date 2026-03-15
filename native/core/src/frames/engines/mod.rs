@@ -7,6 +7,7 @@ pub(crate) mod body_fixed_rotating;
 pub(crate) mod body_inertial;
 pub(crate) mod body_orbital_rotating;
 pub(crate) mod cr3bp_rotating;
+pub(crate) mod lvlh;
 pub(crate) mod sun_inertial;
 
 pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
@@ -58,6 +59,22 @@ pub(crate) fn frame_body(name: &str, positions: Vec<[f64; 3]>) -> FrameBody {
     FrameBody {
         name: name.to_string(),
         positions,
+        velocities: None,
+    }
+}
+
+/// Resolve reference body velocities: prefer provided velocities from the
+/// FrameBundle, fall back to finite-difference computation from positions.
+pub(crate) fn resolve_reference_velocities(
+    ctx: &FrameContext<'_>,
+    reference_body: &str,
+    ref_positions: &[[f64; 3]],
+    sample_times: &[f64],
+) -> Vec<[f64; 3]> {
+    if let Some(vel) = ctx.body_ephemeris.body_velocities(reference_body) {
+        vel.to_vec()
+    } else {
+        super::math::finite_difference_velocity(ref_positions, sample_times)
     }
 }
 

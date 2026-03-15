@@ -208,6 +208,19 @@
   width: 38%;
 }
 
+/* Ground stations panel – scrollable content */
+#groundstations {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+#groundStationsPanelContent {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 /* Ground station cards */
 .gs-card-grid {
   display: grid;

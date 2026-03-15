@@ -1129,6 +1129,35 @@ header span {
   color: var(--text);
 }
 
+.maneuver-frame-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.maneuver-frame-row label {
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 36px;
+}
+
+.maneuver-frame-select {
+  flex: 1;
+  max-width: 160px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.maneuver-frame-select:focus {
+  outline: none;
+  border-color: var(--accent, #4a9eff);
+}
+
 .maneuver-node-fields {
   display: grid;
   grid-template-columns: 1fr 1fr 1fr 1fr;

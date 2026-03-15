@@ -58,7 +58,11 @@ def simulate_request(req: Any) -> SimulationResult:
             if is_cr3bp:
                 params["mu"] = cr3bp_mu_for_system(str(_field(dynamics, "system", "earth_moon")))
             burns = [
-                {"epoch": float(m.epoch if hasattr(m, "epoch") else m["epoch"]), "delta_v": list(m.delta_v if hasattr(m, "delta_v") else m["delta_v"])}
+                {
+                    "epoch": float(m.epoch if hasattr(m, "epoch") else m["epoch"]),
+                    "delta_v": list(m.delta_v if hasattr(m, "delta_v") else m["delta_v"]),
+                    "frame": str(getattr(m, "frame", "inertial") if hasattr(m, "frame") else m.get("frame", "inertial") if isinstance(m, dict) else "inertial"),
+                }
                 for m in maneuvers
             ]
             raw = integrate_native_with_maneuvers(
@@ -132,11 +136,41 @@ def simulate_request(req: Any) -> SimulationResult:
         )
         sample_times_arr = np.array(sample_times_list, dtype=np.float64) - float(epoch_et)
 
-        burns = [
-            {"epoch": float(m.epoch if hasattr(m, "epoch") else m["epoch"]),
-             "delta_v": list(m.delta_v if hasattr(m, "delta_v") else m["delta_v"])}
-            for m in maneuvers
-        ]
+        # For LVLH/VNB burns in n-body mode, compute the central body's state
+        # at each burn epoch so the Rust side can compute the relative state.
+        central = str(_field(req, "central_body", "earth")).strip().lower()
+        central_idx = next((i for i, b in enumerate(body_names) if b.strip().lower() == central), None)
+        central_positions = None
+        if central_idx is not None:
+            n_s = len(sample_times_list)
+            central_positions = np.array(
+                ephem["bodies"][body_names[central_idx]]["positions"], dtype=np.float64
+            )  # (n_s, 3)
+
+        def _burn_frame_origin(m_epoch: float, m_frame: str) -> list[float]:
+            if m_frame == "inertial" or central_positions is None:
+                return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            # Times relative to epoch_et (matching sample_times_arr)
+            t_rel = m_epoch
+            pos = [float(np.interp(t_rel, sample_times_arr, central_positions[:, k])) for k in range(3)]
+            # Velocity via finite differences of position
+            dt = 1.0  # 1-second central difference
+            pos_p = [float(np.interp(t_rel + dt, sample_times_arr, central_positions[:, k])) for k in range(3)]
+            pos_m = [float(np.interp(t_rel - dt, sample_times_arr, central_positions[:, k])) for k in range(3)]
+            vel = [(pos_p[k] - pos_m[k]) / (2.0 * dt) for k in range(3)]
+            return pos + vel
+
+        burns = []
+        for m in maneuvers:
+            b_epoch = float(m.epoch if hasattr(m, "epoch") else m["epoch"])
+            b_dv = list(m.delta_v if hasattr(m, "delta_v") else m["delta_v"])
+            b_frame = str(getattr(m, "frame", "inertial") if hasattr(m, "frame") else m.get("frame", "inertial") if isinstance(m, dict) else "inertial")
+            burns.append({
+                "epoch": b_epoch,
+                "delta_v": b_dv,
+                "frame": b_frame,
+                "frame_origin": _burn_frame_origin(b_epoch, b_frame),
+            })
         raw = integrate_nbody_with_maneuvers(
             body_mus,
             body_positions_flat,

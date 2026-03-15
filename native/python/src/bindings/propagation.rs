@@ -13,7 +13,7 @@ use crate::bindings::py_arrays::read_vec1_bounded;
 use native_core::dynamics;
 use native_core::jit;
 use native_core::maneuvers::sequence::propagate_with_maneuvers;
-use native_core::maneuvers::types::ImpulsiveBurnSpec;
+use native_core::maneuvers::types::{BurnFrame, ImpulsiveBurnSpec};
 use native_core::propagation::{DiagnosticsOptions, EventOptions, PropagationService};
 
 const DEFAULT_MAX_STEPS: usize = native_core::propagation::MAX_INTEGRATOR_STEPS;
@@ -331,7 +331,36 @@ fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<Vec<ImpulsiveBurnSpec>> {
         let vx: f64 = dv_list.get_item(0)?.extract().unwrap_or(0.0);
         let vy: f64 = dv_list.get_item(1)?.extract().unwrap_or(0.0);
         let vz: f64 = dv_list.get_item(2)?.extract().unwrap_or(0.0);
-        out.push(ImpulsiveBurnSpec::new(epoch, [vx, vy, vz]));
+
+        let frame_str: String = dict
+            .get_item("frame")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_else(|| "inertial".to_string());
+        let frame = match frame_str.to_ascii_lowercase().as_str() {
+            "inertial" => BurnFrame::Inertial,
+            "lvlh" | "rsw" => BurnFrame::Lvlh,
+            "vnb" => BurnFrame::Vnb,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown burn frame '{other}', expected 'inertial', 'lvlh', or 'vnb'"
+                )));
+            }
+        };
+
+        // Parse optional frame_origin [x, y, z, vx, vy, vz] of the reference body
+        let mut frame_origin = [0.0f64; 6];
+        if let Some(origin_any) = dict.get_item("frame_origin")? {
+            if let Ok(origin_list) = origin_any.downcast::<PyList>() {
+                let n = origin_list.len().min(6);
+                for j in 0..n {
+                    frame_origin[j] = origin_list.get_item(j)?.extract().unwrap_or(0.0);
+                }
+            }
+        }
+
+        let mut spec = ImpulsiveBurnSpec::with_frame(epoch, [vx, vy, vz], frame);
+        spec.frame_origin = frame_origin;
+        out.push(spec);
     }
     Ok(out)
 }
@@ -455,7 +484,12 @@ fn integrate_nbody_with_maneuvers<'py>(
     order: u8,
     steps_per_segment: usize,
 ) -> PyResult<PyIntegrateReturn<'py>> {
-    let mus = read_vec1_bounded("body_mus", body_mus, true, native_core::propagation::MAX_NBODY_BODIES)?;
+    let mus = read_vec1_bounded(
+        "body_mus",
+        body_mus,
+        true,
+        native_core::propagation::MAX_NBODY_BODIES,
+    )?;
     let positions = read_vec1_bounded(
         "body_positions_flat",
         body_positions_flat,
@@ -494,12 +528,8 @@ fn integrate_nbody_with_maneuvers<'py>(
     let positions_arc = std::sync::Arc::<[f64]>::from(positions);
     let sample_times_arc = std::sync::Arc::<[f64]>::from(sample_times_vec);
 
-    let model_spec = dynamics::build_n_body_model_spec(
-        mus,
-        positions_arc,
-        sample_times_arc,
-    )
-    .map_err(to_py_err)?;
+    let model_spec = dynamics::build_n_body_model_spec(mus, positions_arc, sample_times_arc)
+        .map_err(to_py_err)?;
 
     let model = dynamics::catalog::ModelFactory::build(&model_spec).map_err(to_py_err)?;
 
