@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
     FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rotation_rate,
-    finite_difference_velocity, mul_mat3_vec3, resolve_trajectory_times_et,
+    mul_mat3_vec3, resolve_trajectory_times_et,
 };
 use crate::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets};
 use crate::math::{add3, sub3};
@@ -66,7 +66,8 @@ pub(crate) fn transform(
     // Batch pxform — single lock acquisition, CStrings allocated once
     let sample_rotations = spice.pxform_batch("ECLIPJ2000", &fixed_frame, sample_times)?;
 
-    let ref_vel = finite_difference_velocity(ref_positions, sample_times);
+    let ref_vel =
+        super::resolve_reference_velocities(ctx, reference_body, ref_positions, sample_times);
     let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
     for body in ctx.body_ephemeris.bodies() {
         let positions = body.positions.as_slice();
@@ -94,7 +95,10 @@ pub(crate) fn transform(
         // This lets us interpolate R and Ṙ instead of calling sxform per trajectory point.
         let has_velocity_states = states.iter().any(|s| s.len() >= 6);
         let rotation_rates = if has_velocity_states {
-            Some(finite_difference_rotation_rate(&sample_rotations, sample_times))
+            Some(finite_difference_rotation_rate(
+                &sample_rotations,
+                sample_times,
+            ))
         } else {
             None
         };
@@ -127,8 +131,7 @@ pub(crate) fn transform(
                 let rdot = lerp_mat3(&rates[lo], &rates[hi], f);
                 let out_vel = add3(mul_mat3_vec3(rdot, rel_pos), mul_mat3_vec3(r, rel_vel));
                 out_states.push(vec![
-                    out_pos[0], out_pos[1], out_pos[2],
-                    out_vel[0], out_vel[1], out_vel[2],
+                    out_pos[0], out_pos[1], out_pos[2], out_vel[0], out_vel[1], out_vel[2],
                 ]);
             } else {
                 out_states.push(vec![out_pos[0], out_pos[1], out_pos[2]]);

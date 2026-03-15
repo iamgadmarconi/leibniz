@@ -82,10 +82,12 @@ class AccelerationDiagnosticsRequest(BaseModel):
 
 
 class ImpulsiveBurnSpec(BaseModel):
-    """Single impulsive burn: epoch (s from t0) and delta-V [vx, vy, vz] km/s in dynamics frame."""
+    """Single impulsive burn: epoch (s from t0) and delta-V [vx, vy, vz] km/s."""
 
     epoch: float
     delta_v: list[float] = Field(min_length=3, max_length=3)
+    frame: Literal["inertial", "lvlh", "vnb"] = "inertial"
+    frame_origin: list[float] = Field(default=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0], min_length=6, max_length=6)
 
 
 class SimulationRequest(BaseModel):
@@ -485,6 +487,8 @@ class GroundStationInfo(BaseModel):
     spice_id: int
     complex: str
     network: str
+    lat_deg: float
+    lon_deg: float
 
 
 class EphemerisRequest(BaseModel):
@@ -505,6 +509,7 @@ class ReframeRequest(BaseModel):
         "body_orbital_rotating",
         "body_fixed_rotating",
         "cr3bp_rotating",
+        "lvlh",
     ] = "sun_inertial"
     reference_body: str = "sun"
     frame_params: dict[str, Any] = Field(default_factory=dict)

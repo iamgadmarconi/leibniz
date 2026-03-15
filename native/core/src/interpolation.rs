@@ -59,7 +59,11 @@ pub fn hermite_derivative_scalar(s: f64, y0: f64, y1: f64, dy0: f64, dy1: f64, d
 #[inline]
 pub fn lerp_vec3(a: &[f64; 3], b: &[f64; 3], f: f64) -> [f64; 3] {
     let g = 1.0 - f;
-    [a[0] * g + b[0] * f, a[1] * g + b[1] * f, a[2] * g + b[2] * f]
+    [
+        a[0] * g + b[0] * f,
+        a[1] * g + b[1] * f,
+        a[2] * g + b[2] * f,
+    ]
 }
 
 /// Linearly interpolate two 3×3 matrices element-wise.
@@ -67,9 +71,21 @@ pub fn lerp_vec3(a: &[f64; 3], b: &[f64; 3], f: f64) -> [f64; 3] {
 pub fn lerp_mat3(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3], f: f64) -> [[f64; 3]; 3] {
     let g = 1.0 - f;
     [
-        [a[0][0] * g + b[0][0] * f, a[0][1] * g + b[0][1] * f, a[0][2] * g + b[0][2] * f],
-        [a[1][0] * g + b[1][0] * f, a[1][1] * g + b[1][1] * f, a[1][2] * g + b[1][2] * f],
-        [a[2][0] * g + b[2][0] * f, a[2][1] * g + b[2][1] * f, a[2][2] * g + b[2][2] * f],
+        [
+            a[0][0] * g + b[0][0] * f,
+            a[0][1] * g + b[0][1] * f,
+            a[0][2] * g + b[0][2] * f,
+        ],
+        [
+            a[1][0] * g + b[1][0] * f,
+            a[1][1] * g + b[1][1] * f,
+            a[1][2] * g + b[1][2] * f,
+        ],
+        [
+            a[2][0] * g + b[2][0] * f,
+            a[2][1] * g + b[2][1] * f,
+            a[2][2] * g + b[2][2] * f,
+        ],
     ]
 }
 
@@ -130,11 +146,7 @@ pub fn interp_scalar_at(values: &[f64], source_times: &[f64], target_time: f64) 
 }
 
 /// Interpolate a `[f64; 3]` time series at a single target time via binary search.
-pub fn interp_vector_at(
-    values: &[[f64; 3]],
-    source_times: &[f64],
-    target_time: f64,
-) -> [f64; 3] {
+pub fn interp_vector_at(values: &[[f64; 3]], source_times: &[f64], target_time: f64) -> [f64; 3] {
     if values.is_empty() || source_times.is_empty() {
         return [0.0, 0.0, 0.0];
     }

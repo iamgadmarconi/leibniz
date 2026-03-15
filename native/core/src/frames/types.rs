@@ -8,6 +8,7 @@ use super::groundtrack;
 pub struct FrameBody {
     pub name: String,
     pub positions: Vec<[f64; 3]>,
+    pub velocities: Option<Vec<[f64; 3]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,6 +26,16 @@ impl FrameBundle {
                 return Err(LeibnizError::ValueError(
                     "frame bundle body names must be non-empty".into(),
                 ));
+            }
+            if let Some(ref vel) = body.velocities {
+                if vel.len() != body.positions.len() {
+                    return Err(LeibnizError::ValueError(format!(
+                        "frame bundle body '{}' velocities length {} does not match positions length {}",
+                        body.name,
+                        vel.len(),
+                        body.positions.len()
+                    )));
+                }
             }
             if index_by_name.insert(normalized, idx).is_some() {
                 return Err(LeibnizError::ValueError(format!(
@@ -54,6 +65,11 @@ impl FrameBundle {
     pub fn body_positions(&self, body_name: &str) -> Option<&[[f64; 3]]> {
         let idx = *self.index_by_name.get(&body_name.to_ascii_lowercase())?;
         Some(self.bodies[idx].positions.as_slice())
+    }
+
+    pub fn body_velocities(&self, body_name: &str) -> Option<&[[f64; 3]]> {
+        let idx = *self.index_by_name.get(&body_name.to_ascii_lowercase())?;
+        self.bodies[idx].velocities.as_deref()
     }
 }
 

@@ -435,6 +435,8 @@ def get_ground_stations():
             spice_id=gs.spice_id,
             complex=gs.complex,
             network=gs.network,
+            lat_deg=gs.lat_deg,
+            lon_deg=gs.lon_deg,
         )
         for gs_id, gs in GROUND_STATION_CATALOG.items()
     ]

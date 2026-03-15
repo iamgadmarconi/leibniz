@@ -148,6 +148,7 @@ mod tests {
     fn ground_track_request_rejects_frames_without_ground_track_capability() {
         let request = GroundTrackRequest {
             body_ephemeris: FrameBundle::new(vec![FrameBody {
+                velocities: None,
                 name: "sun".to_string(),
                 positions: vec![[0.0, 0.0, 0.0]],
             }])
@@ -202,14 +203,17 @@ mod tests {
     fn sample_ephemeris() -> FrameBundle {
         FrameBundle::new(vec![
             FrameBody {
+                velocities: None,
                 name: "earth".to_string(),
                 positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             },
             FrameBody {
+                velocities: None,
                 name: "sun".to_string(),
                 positions: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
             },
             FrameBody {
+                velocities: None,
                 name: "moon".to_string(),
                 positions: vec![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
             },
@@ -285,14 +289,17 @@ mod tests {
     fn cr3bp_rotating_uses_explicit_primary_and_secondary_bodies() {
         let body_ephemeris = FrameBundle::new(vec![
             FrameBody {
+                velocities: None,
                 name: "alpha".to_string(),
                 positions: vec![[10.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
             },
             FrameBody {
+                velocities: None,
                 name: "earth".to_string(),
                 positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             },
             FrameBody {
+                velocities: None,
                 name: "moon".to_string(),
                 positions: vec![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
             },

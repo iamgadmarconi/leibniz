@@ -21,6 +21,7 @@ pub enum FrameId {
     BodyOrbitalRotating,
     BodyFixedRotating,
     Cr3bpRotating,
+    Lvlh,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,12 +49,13 @@ pub(crate) struct FrameDescriptor {
     pub flat_transform: Option<FlatTransformFn>,
 }
 
-const FRAME_DESCRIPTORS: [FrameDescriptor; 5] = [
+const FRAME_DESCRIPTORS: [FrameDescriptor; 6] = [
     super::engines::sun_inertial::descriptor(),
     super::engines::body_inertial::descriptor(),
     super::engines::body_orbital_rotating::descriptor(),
     super::engines::body_fixed_rotating::descriptor(),
     super::engines::cr3bp_rotating::descriptor(),
+    super::engines::lvlh::descriptor(),
 ];
 
 pub(crate) fn descriptors() -> &'static [FrameDescriptor] {
@@ -123,6 +125,9 @@ pub enum FrameSpec {
         primary_body: String,
         secondary_body: String,
     },
+    Lvlh {
+        reference_body: String,
+    },
 }
 
 impl FrameSpec {
@@ -149,6 +154,7 @@ impl FrameSpec {
             Self::BodyOrbitalRotating { .. } => FrameId::BodyOrbitalRotating,
             Self::BodyFixedRotating { .. } => FrameId::BodyFixedRotating,
             Self::Cr3bpRotating { .. } => FrameId::Cr3bpRotating,
+            Self::Lvlh { .. } => FrameId::Lvlh,
         }
     }
 
@@ -160,7 +166,8 @@ impl FrameSpec {
         match self {
             Self::BodyInertial { reference_body }
             | Self::BodyOrbitalRotating { reference_body }
-            | Self::BodyFixedRotating { reference_body } => Some(reference_body.as_str()),
+            | Self::BodyFixedRotating { reference_body }
+            | Self::Lvlh { reference_body } => Some(reference_body.as_str()),
             Self::SunInertial | Self::Cr3bpRotating { .. } => None,
         }
     }

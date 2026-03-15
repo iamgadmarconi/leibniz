@@ -122,6 +122,59 @@ pub fn frame_xyz_basis(
             }
             cr3bp_rotating_basis(primary_pos, secondary_pos)
         }
+        FrameSpec::Lvlh { .. } => {
+            let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
+                .ok_or_else(|| {
+                    LeibnizError::ValueError(format!(
+                        "reference body '{}' not in ephemeris",
+                        reference_body
+                    ))
+                })?;
+            let ref_vel = crate::frames::finite_difference_velocity(ref_positions, &sample_times);
+            if let Some(states) = ctx.trajectory_states {
+                let traj_times = ctx
+                    .trajectory_times_et
+                    .map_or_else(|| sample_times.clone(), |t| t.to_vec());
+                let brackets =
+                    crate::interpolation::precompute_brackets(&traj_times, &sample_times);
+                let n_traj = states.len();
+                let mut basis = Vec::with_capacity(n_points);
+                for (i, &(lo, f)) in brackets.iter().enumerate() {
+                    let hi = (lo + 1).min(n_traj.saturating_sub(1));
+                    let pos_lo = [states[lo][0], states[lo][1], states[lo][2]];
+                    let pos_hi = [states[hi][0], states[hi][1], states[hi][2]];
+                    let traj_pos = crate::interpolation::lerp_vec3(&pos_lo, &pos_hi, f);
+                    let has_vel = states[lo].len() >= 6 && states[hi].len() >= 6;
+                    let traj_vel = if has_vel {
+                        let vel_lo = [states[lo][3], states[lo][4], states[lo][5]];
+                        let vel_hi = [states[hi][3], states[hi][4], states[hi][5]];
+                        crate::interpolation::lerp_vec3(&vel_lo, &vel_hi, f)
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let rel_pos = crate::math::sub3(traj_pos, ref_positions[i]);
+                    let rel_vel = crate::math::sub3(traj_vel, ref_vel[i]);
+                    let r_mag = crate::math::norm3(rel_pos);
+                    if r_mag < 1e-15 {
+                        basis.push([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+                        continue;
+                    }
+                    let r_hat = crate::math::scale3(rel_pos, 1.0 / r_mag);
+                    let h = crate::math::cross3(rel_pos, rel_vel);
+                    let h_mag = crate::math::norm3(h);
+                    if h_mag < 1e-15 {
+                        basis.push([r_hat, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+                        continue;
+                    }
+                    let w_hat = crate::math::scale3(h, 1.0 / h_mag);
+                    let s_hat = crate::math::cross3(w_hat, r_hat);
+                    basis.push([r_hat, s_hat, w_hat]);
+                }
+                basis
+            } else {
+                vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; n_points]
+            }
+        }
     };
 
     Ok(FrameVectorsResult {

@@ -3,6 +3,23 @@ use crate::dynamics::DynamicsModel;
 use crate::integrators::IntegrationResult;
 use crate::math::norm3;
 
+/// Reference frame in which a burn's delta-V is specified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BurnFrame {
+    /// Delta-V in the integration (inertial) frame.
+    Inertial,
+    /// Delta-V in the LVLH (RSW) frame: [R=radial, S=along-track, W=cross-track].
+    Lvlh,
+    /// Delta-V in the VNB frame: [V=velocity, N=normal, B=binormal].
+    Vnb,
+}
+
+impl Default for BurnFrame {
+    fn default() -> Self {
+        Self::Inertial
+    }
+}
+
 /// Classification of a maneuver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManeuverKind {
@@ -16,13 +33,33 @@ pub enum ManeuverKind {
 pub struct ImpulsiveBurnSpec {
     /// Epoch of the burn (seconds, in propagation time).
     pub epoch: f64,
-    /// Delta-V vector (km/s) in the dynamics frame.
+    /// Delta-V vector (km/s).
     pub delta_v: [f64; 3],
+    /// Reference frame for `delta_v`.
+    pub frame: BurnFrame,
+    /// Position + velocity `[x, y, z, vx, vy, vz]` of the reference body at the
+    /// burn epoch. Used to compute relative state for LVLH/VNB in n-body mode.
+    /// Defaults to zero (correct when the integration frame is body-centered).
+    pub frame_origin: [f64; 6],
 }
 
 impl ImpulsiveBurnSpec {
     pub fn new(epoch: f64, delta_v: [f64; 3]) -> Self {
-        Self { epoch, delta_v }
+        Self {
+            epoch,
+            delta_v,
+            frame: BurnFrame::Inertial,
+            frame_origin: [0.0; 6],
+        }
+    }
+
+    pub fn with_frame(epoch: f64, delta_v: [f64; 3], frame: BurnFrame) -> Self {
+        Self {
+            epoch,
+            delta_v,
+            frame,
+            frame_origin: [0.0; 6],
+        }
     }
 
     /// Delta-V magnitude (km/s).
