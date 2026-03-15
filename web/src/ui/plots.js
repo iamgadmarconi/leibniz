@@ -204,9 +204,10 @@ function buildGroundTrack(states) {
   const markerLat = [];
   const lineLon = [];
   const lineLat = [];
+  const lineIndexMap = [];
 
   if (!Array.isArray(states) || states.length === 0) {
-    return { markerLon, markerLat, lineLon, lineLat };
+    return { markerLon, markerLat, lineLon, lineLat, lineIndexMap };
   }
 
   let prevLon = null;
@@ -228,10 +229,11 @@ function buildGroundTrack(states) {
     }
     lineLon.push(lon);
     lineLat.push(lat);
+    lineIndexMap.push(lineLon.length - 1);
     prevLon = lon;
   }
 
-  return { markerLon, markerLat, lineLon, lineLat };
+  return { markerLon, markerLat, lineLon, lineLat, lineIndexMap };
 }
 
 function resolveBackdropSource(source) {
@@ -439,6 +441,9 @@ export function createPlotController(config) {
     times: [],
     markerLon: [],
     markerLat: [],
+    lineLon: [],
+    lineLat: [],
+    lineIndexMap: [],
     terminatorLon: [],
     terminatorLat: [],
     subsolarLon: [],
@@ -765,12 +770,15 @@ export function createPlotController(config) {
     const states = result && result.states;
     const times = Array.isArray(result?.times) ? result.times : [];
     const terminator = result?.ground_track_terminator;
-    const { markerLon, markerLat, lineLon, lineLat } = buildGroundTrack(states);
+    const { markerLon, markerLat, lineLon, lineLat, lineIndexMap } = buildGroundTrack(states);
 
     latestTrack = {
       times,
       markerLon,
       markerLat,
+      lineLon,
+      lineLat,
+      lineIndexMap,
       terminatorLon: Array.isArray(terminator?.lon) ? terminator.lon : [],
       terminatorLat: Array.isArray(terminator?.lat) ? terminator.lat : [],
       subsolarLon: Array.isArray(terminator?.subsolar_lon) ? terminator.subsolar_lon : [],
@@ -781,6 +789,11 @@ export function createPlotController(config) {
     const hasMarker = markerLon.length > 0 && markerLat.length > 0;
     const markerX = hasMarker ? markerLon[Math.max(0, Math.min(idx, markerLon.length - 1))] : null;
     const markerY = hasMarker ? markerLat[Math.max(0, Math.min(idx, markerLat.length - 1))] : null;
+    const lineEnd = lineIndexMap.length > 0
+      ? lineIndexMap[Math.max(0, Math.min(idx, lineIndexMap.length - 1))] + 1
+      : lineLon.length;
+    const visibleLineLon = lineLon.slice(0, lineEnd);
+    const visibleLineLat = lineLat.slice(0, lineEnd);
     const terminatorNow = getTerminatorAtIndex(terminator, idx);
     const frameMode = getGroundTrackFrameMode(frameType);
     const refLabel = referenceBody || "body";
@@ -814,8 +827,8 @@ export function createPlotController(config) {
       groundTrackEl.id,
       [
         {
-          x: lineLon,
-          y: lineLat,
+          x: visibleLineLon,
+          y: visibleLineLat,
           mode: "lines",
           line: { color: "#44ffff", width: 1.5 },
           hovertemplate: "Lon: %{x:.3f} deg<br>Lat: %{y:.3f} deg<extra></extra>",
@@ -883,6 +896,20 @@ export function createPlotController(config) {
       ? latestTrack.terminatorLat[termClamped]
       : [];
 
+    const lineEnd = latestTrack.lineIndexMap.length > 0
+      ? latestTrack.lineIndexMap[Math.max(0, Math.min(idx, latestTrack.lineIndexMap.length - 1))] + 1
+      : latestTrack.lineLon.length;
+    const visibleLineLon = latestTrack.lineLon.slice(0, lineEnd);
+    const visibleLineLat = latestTrack.lineLat.slice(0, lineEnd);
+
+    plotly.restyle(
+      groundTrackEl.id,
+      {
+        x: [visibleLineLon],
+        y: [visibleLineLat],
+      },
+      [0],
+    );
     plotly.restyle(
       groundTrackEl.id,
       {

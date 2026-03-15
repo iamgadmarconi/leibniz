@@ -2,7 +2,11 @@
 ///
 /// This module intentionally contains transport-neutral, algorithm-agnostic
 /// interpolation helpers that can be reused by integrators, Poincare-map
-/// algorithms, and any future sampled-trajectory utilities.
+/// algorithms, frame transforms, and any future sampled-trajectory utilities.
+
+// ---------------------------------------------------------------------------
+// Hermite interpolation
+// ---------------------------------------------------------------------------
 
 /// Hermite basis functions `(h00, h10, h01, h11)` at normalized parameter `s`.
 #[inline]
@@ -47,6 +51,177 @@ pub fn hermite_derivative_scalar(s: f64, y0: f64, y1: f64, dy0: f64, dy1: f64, d
     dh00 * y0 + dh10 * dy0 * dt + dh01 * y1 + dh11 * dy1 * dt
 }
 
+// ---------------------------------------------------------------------------
+// Linear interpolation primitives
+// ---------------------------------------------------------------------------
+
+/// Linearly interpolate two `[f64; 3]` vectors.
+#[inline]
+pub fn lerp_vec3(a: &[f64; 3], b: &[f64; 3], f: f64) -> [f64; 3] {
+    let g = 1.0 - f;
+    [a[0] * g + b[0] * f, a[1] * g + b[1] * f, a[2] * g + b[2] * f]
+}
+
+/// Linearly interpolate two 3×3 matrices element-wise.
+#[inline]
+pub fn lerp_mat3(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3], f: f64) -> [[f64; 3]; 3] {
+    let g = 1.0 - f;
+    [
+        [a[0][0] * g + b[0][0] * f, a[0][1] * g + b[0][1] * f, a[0][2] * g + b[0][2] * f],
+        [a[1][0] * g + b[1][0] * f, a[1][1] * g + b[1][1] * f, a[1][2] * g + b[1][2] * f],
+        [a[2][0] * g + b[2][0] * f, a[2][1] * g + b[2][1] * f, a[2][2] * g + b[2][2] * f],
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Bracket computation (merge-scan for sorted time arrays)
+// ---------------------------------------------------------------------------
+
+/// Precompute interpolation brackets for sorted target times against sorted source times.
+///
+/// Returns `(lo_index, fraction)` for each target time, enabling O(n+m) merge-scan
+/// instead of O(n·log(m)) per-point binary searches.
+pub fn precompute_brackets(source_times: &[f64], target_times: &[f64]) -> Vec<(usize, f64)> {
+    let n_src = source_times.len();
+    let last = n_src.saturating_sub(1);
+    let mut brackets = Vec::with_capacity(target_times.len());
+    let mut cursor = 0usize;
+
+    for &t in target_times {
+        if t <= source_times[0] {
+            brackets.push((0, 0.0));
+            continue;
+        }
+        if t >= source_times[last] {
+            brackets.push((last.saturating_sub(1), 1.0));
+            continue;
+        }
+        // Advance cursor until source_times[cursor+1] > t
+        while cursor + 1 < last && source_times[cursor + 1] <= t {
+            cursor += 1;
+        }
+        let t0 = source_times[cursor];
+        let t1 = source_times[cursor + 1];
+        let f = if t1 == t0 { 0.0 } else { (t - t0) / (t1 - t0) };
+        brackets.push((cursor, f));
+    }
+    brackets
+}
+
+// ---------------------------------------------------------------------------
+// Binary-search interpolation (single-point lookups)
+// ---------------------------------------------------------------------------
+
+/// Interpolate a scalar time series at a single target time via binary search.
+pub fn interp_scalar_at(values: &[f64], source_times: &[f64], target_time: f64) -> f64 {
+    if values.is_empty() || source_times.is_empty() {
+        return 0.0;
+    }
+    if target_time <= source_times[0] {
+        return values[0];
+    }
+    let last = source_times.len() - 1;
+    if target_time >= source_times[last] {
+        return values[last];
+    }
+    let (lo, hi) = binary_bracket(source_times, target_time);
+    let f = frac(source_times[lo], source_times[hi], target_time);
+    values[lo] * (1.0 - f) + values[hi] * f
+}
+
+/// Interpolate a `[f64; 3]` time series at a single target time via binary search.
+pub fn interp_vector_at(
+    values: &[[f64; 3]],
+    source_times: &[f64],
+    target_time: f64,
+) -> [f64; 3] {
+    if values.is_empty() || source_times.is_empty() {
+        return [0.0, 0.0, 0.0];
+    }
+    if target_time <= source_times[0] {
+        return values[0];
+    }
+    let last = source_times.len() - 1;
+    if target_time >= source_times[last] {
+        return values[last];
+    }
+    let (lo, hi) = binary_bracket(source_times, target_time);
+    let f = frac(source_times[lo], source_times[hi], target_time);
+    lerp_vec3(&values[lo], &values[hi], f)
+}
+
+/// Interpolate a 3×3 matrix time series at a single target time via binary search.
+pub fn interp_matrix3_at(
+    matrices: &[[[f64; 3]; 3]],
+    source_times: &[f64],
+    target_time: f64,
+) -> [[f64; 3]; 3] {
+    if matrices.is_empty() || source_times.is_empty() {
+        return [[0.0; 3]; 3];
+    }
+    if target_time <= source_times[0] {
+        return matrices[0];
+    }
+    let last = source_times.len() - 1;
+    if target_time >= source_times[last] {
+        return matrices[last];
+    }
+    let (lo, hi) = binary_bracket(source_times, target_time);
+    let f = frac(source_times[lo], source_times[hi], target_time);
+    lerp_mat3(&matrices[lo], &matrices[hi], f)
+}
+
+/// Interpolate a `[f64; 3]` time series at multiple target times via binary search.
+pub fn interp_vectors(
+    values: &[[f64; 3]],
+    source_times: &[f64],
+    target_times: &[f64],
+) -> Vec<[f64; 3]> {
+    target_times
+        .iter()
+        .map(|&t| interp_vector_at(values, source_times, t))
+        .collect()
+}
+
+/// Interpolate a scalar time series at multiple target times via binary search.
+pub fn interp_scalars(values: &[f64], source_times: &[f64], target_times: &[f64]) -> Vec<f64> {
+    target_times
+        .iter()
+        .map(|&t| interp_scalar_at(values, source_times, t))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Binary search for the bracket `(lo, hi)` such that `source[lo] <= t < source[hi]`.
+#[inline]
+fn binary_bracket(source_times: &[f64], t: f64) -> (usize, usize) {
+    let last = source_times.len() - 1;
+    let mut lo = 0usize;
+    let mut hi = last;
+    while hi - lo > 1 {
+        let mid = (lo + hi) >> 1;
+        if source_times[mid] <= t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo, hi)
+}
+
+/// Compute linear interpolation fraction.
+#[inline]
+fn frac(t0: f64, t1: f64, t: f64) -> f64 {
+    if t1 == t0 { 0.0 } else { (t - t0) / (t1 - t0) }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,8 +240,29 @@ mod tests {
 
     #[test]
     fn hermite_derivative_matches_linear_case() {
-        // For y(t) = 2 + 3 t on a unit segment, dH/ds = 3 exactly.
         let d = hermite_derivative_scalar(0.37, 2.0, 5.0, 3.0, 3.0, 1.0);
         assert!((d - 3.0).abs() < 1e-12, "expected 3, got {d}");
+    }
+
+    #[test]
+    fn precompute_brackets_matches_binary_search() {
+        let src = vec![0.0, 1.0, 2.0, 3.0, 4.0];
+        let tgt = vec![0.5, 1.5, 2.5, 3.5];
+        let brackets = precompute_brackets(&src, &tgt);
+        assert_eq!(brackets.len(), 4);
+        assert_eq!(brackets[0].0, 0);
+        assert!((brackets[0].1 - 0.5).abs() < 1e-14);
+        assert_eq!(brackets[2].0, 2);
+        assert!((brackets[2].1 - 0.5).abs() < 1e-14);
+    }
+
+    #[test]
+    fn lerp_vec3_endpoints() {
+        let a = [1.0, 2.0, 3.0];
+        let b = [5.0, 6.0, 7.0];
+        let r0 = lerp_vec3(&a, &b, 0.0);
+        let r1 = lerp_vec3(&a, &b, 1.0);
+        assert_eq!(r0, a);
+        assert_eq!(r1, b);
     }
 }

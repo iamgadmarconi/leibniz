@@ -187,11 +187,7 @@ impl CSpiceLibrary {
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
         let c_to = CString::new(to)
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
-        let mut rotate = [[0.0f64; 3]; 3];
-        unsafe { (self.pxform_c)(c_from.as_ptr(), c_to.as_ptr(), et, &mut rotate) };
-        self.check_error()?;
-        // CSPICE C API uses row-major (C convention), same as Rust — no transpose needed
-        Ok(rotate)
+        unsafe { self.pxform_raw(c_from.as_ptr(), c_to.as_ptr(), et) }
     }
 
     pub fn sxform(&self, from: &str, to: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
@@ -199,10 +195,34 @@ impl CSpiceLibrary {
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
         let c_to = CString::new(to)
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
-        let mut xform = [[0.0f64; 6]; 6];
-        unsafe { (self.sxform_c)(c_from.as_ptr(), c_to.as_ptr(), et, &mut xform) };
+        unsafe { self.sxform_raw(c_from.as_ptr(), c_to.as_ptr(), et) }
+    }
+
+    /// # Safety
+    /// `from_ptr` and `to_ptr` must be valid pointers to null-terminated C strings.
+    pub unsafe fn pxform_raw(
+        &self,
+        from_ptr: *const c_char,
+        to_ptr: *const c_char,
+        et: f64,
+    ) -> LeibnizResult<[[f64; 3]; 3]> {
+        let mut rotate = [[0.0f64; 3]; 3];
+        unsafe { (self.pxform_c)(from_ptr, to_ptr, et, &mut rotate) };
         self.check_error()?;
-        // CSPICE C API uses row-major (C convention), same as Rust — no transpose needed
+        Ok(rotate)
+    }
+
+    /// # Safety
+    /// `from_ptr` and `to_ptr` must be valid pointers to null-terminated C strings.
+    pub unsafe fn sxform_raw(
+        &self,
+        from_ptr: *const c_char,
+        to_ptr: *const c_char,
+        et: f64,
+    ) -> LeibnizResult<[[f64; 6]; 6]> {
+        let mut xform = [[0.0f64; 6]; 6];
+        unsafe { (self.sxform_c)(from_ptr, to_ptr, et, &mut xform) };
+        self.check_error()?;
         Ok(xform)
     }
 
