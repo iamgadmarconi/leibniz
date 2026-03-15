@@ -1,9 +1,7 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 
-// Optional: place satellite.glb in models/ for a custom spacecraft mesh; otherwise the octahedron placeholder is used.
-const SATELLITE_PATH = "/assets/earth/satellite.glb";
-const MODEL_SIZE = 0.6;
+const SATELLITE_PATH = "assets/satellite.obj";
 const SC_BASE_RADIUS = 0.001;
 const SC_TARGET_PX = 12;
 
@@ -26,28 +24,26 @@ export class TrajectoryRenderer {
 
   loadModel() {
     if (modelTemplate) return;
-    new GLTFLoader().load(
+    new OBJLoader().load(
       SATELLITE_PATH,
-      (gltf) => {
-        const raw = gltf.scene;
-        const box = new THREE.Box3().setFromObject(raw);
+      (obj) => {
+        const box = new THREE.Box3().setFromObject(obj);
         const center = box.getCenter(new THREE.Vector3());
         const size = box.getSize(new THREE.Vector3());
         const maxDim = Math.max(size.x, size.y, size.z) || 1;
 
-        raw.position.sub(center);
+        obj.position.sub(center);
         const wrapper = new THREE.Group();
-        wrapper.add(raw);
-        wrapper.scale.setScalar(MODEL_SIZE / maxDim);
+        wrapper.add(obj);
+        wrapper.scale.setScalar(SC_BASE_RADIUS / maxDim);
 
         modelTemplate = wrapper;
         this.attachModel();
       },
       undefined,
       () => {
-        // Model optional: fallback octahedron is already added in setData()
         if (import.meta.env?.DEV) {
-          console.debug("Satellite model not loaded (using placeholder). Add assets/earth/satellite.glb for a custom mesh.");
+          console.debug("Satellite model not loaded (using placeholder). Add assets/satellite.obj for a custom mesh.");
         }
       },
     );
