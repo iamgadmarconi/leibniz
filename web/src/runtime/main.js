@@ -694,11 +694,35 @@ function getFrameRotationOffset() {
 }
 
 function updateBodyRotations() {
+  const isBodyFixed = frameVectorsData?.frame_type === "body_fixed_rotating";
   const frameRotOffset = getFrameRotationOffset();
   for (const mesh of Object.values(bodyMeshes)) {
     if (mesh.userData.isStation) continue;
     const period = mesh.userData.rotationPeriodSec;
     if (!period) continue;
+
+    // In body-fixed rotating frame the reference body is stationary: the
+    // coordinate system IS the body-fixed frame, so no obliquity tilt and
+    // no spin are needed.  The old atan2-projection offset introduced a
+    // slow oscillation because it projected a 3-D cone onto the ecliptic
+    // plane — skip that entirely for the reference body.
+    if (isBodyFixed && mesh.userData.bodyId === frameReferenceBody) {
+      mesh.rotation.x = 0;
+      mesh.rotation.y = 0;
+      for (const child of mesh.children) {
+        if (child.userData?.isCloudLayer) {
+          child.rotation.y = 0;
+        }
+      }
+      continue;
+    }
+
+    // Restore obliquity that may have been zeroed when this body was the
+    // reference body in a previous body-fixed frame.
+    if (mesh.userData.obliquityRad != null) {
+      mesh.rotation.x = mesh.userData.obliquityRad;
+    }
+
     const w0 = mesh.userData.primeMeridianRad || 0;
     let theta;
     if (animTimes && animTimes.length > 0) {

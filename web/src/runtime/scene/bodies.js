@@ -209,7 +209,8 @@ function loadAsteroidSpinAndApply(spinPath, mesh) {
     .then((parsed) => {
       if (!parsed || !mesh.userData) return;
       mesh.userData.rotationPeriodSec = parsed.rotationPeriodDays * 86400;
-      mesh.rotation.x = THREE.MathUtils.degToRad(parsed.obliquityDeg);
+      mesh.userData.obliquityRad = THREE.MathUtils.degToRad(parsed.obliquityDeg);
+      mesh.rotation.x = mesh.userData.obliquityRad;
     })
     .catch(() => {});
 }
@@ -875,11 +876,9 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   const mesh = new THREE.Group();
   const rotPeriodSec = (defaults?.rotationPeriod ?? 1) * 86400;
   const primeMeridianRad = (defaults?.primeMeridianDeg ?? 0) * (Math.PI / 180);
-  mesh.userData = { bodyId, radiusKm, baseScale: 1, rotationPeriodSec: rotPeriodSec, primeMeridianRad };
-
-  if (defaults?.obliquity != null) {
-    mesh.rotation.x = THREE.MathUtils.degToRad(defaults.obliquity);
-  }
+  const obliquityRad = defaults?.obliquity != null ? THREE.MathUtils.degToRad(defaults.obliquity) : 0;
+  mesh.userData = { bodyId, radiusKm, baseScale: 1, rotationPeriodSec: rotPeriodSec, primeMeridianRad, obliquityRad };
+  mesh.rotation.x = obliquityRad;
 
   // Ground stations: render as a small antenna marker instead of a sphere.
   // The marker is built pointing along +Y; orientation is applied in main.js
