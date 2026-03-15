@@ -482,10 +482,8 @@ class GroundStationInfo(BaseModel):
     id: str
     name: str
     code: str
-    body: str
-    lat_deg: float
-    lon_deg: float
-    alt_km: float
+    spice_id: int
+    complex: str
     network: str
 
 

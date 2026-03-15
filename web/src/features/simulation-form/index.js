@@ -250,9 +250,9 @@ export function createSimulationFormController(config) {
       details.className = "gs-card-details";
       details.innerHTML =
         `<span>Code: <strong>${gs.code}</strong></span>` +
-        `<span>Lat: <strong>${gs.lat_deg.toFixed(4)}\u00b0</strong></span>` +
-        `<span>Lon: <strong>${gs.lon_deg.toFixed(4)}\u00b0</strong></span>` +
-        `<span>Alt: <strong>${gs.alt_km.toFixed(3)} km</strong></span>`;
+        `<span>Complex: <strong>${gs.complex}</strong></span>` +
+        `<span>SPICE ID: <strong>${gs.spice_id}</strong></span>` +
+        `<span>Network: <strong>${gs.network}</strong></span>`;
 
       card.appendChild(header);
       card.appendChild(details);

@@ -55,6 +55,9 @@ ASTEROID_KERNELS = [
     ("codes_300ast_20100725.tf", "spk/asteroids/codes_300ast_20100725.tf"),
     ("codes_300ast_20100725.bsp", "spk/asteroids/codes_300ast_20100725.bsp"),
 ]
+STATION_KERNELS = [
+    ("earthstns_itrf93_201023.bsp", "spk/stations/earthstns_itrf93_201023.bsp"),
+]
 
 # Comets generated via Horizons API: (filename, horizons_record, start, stop)
 # Using Horizons record numbers for the most recent apparition of each comet.
@@ -192,7 +195,7 @@ def main() -> None:
     out_dir = root / "data" / "kernels"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    kernels = list(CORE_KERNELS)
+    kernels = list(CORE_KERNELS) + list(STATION_KERNELS)
     if args.all:
         kernels = kernels + list(ASTEROID_KERNELS)
 
