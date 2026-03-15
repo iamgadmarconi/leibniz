@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{FrameContext, FrameParamValue, FrameSpec, resolve_body_positions};
-use crate::math::{cross3, norm3, scale3, transpose3};
+use crate::math::{cross3, norm3, scale3};
 use crate::spice::SpiceBackend;
 
 // ---------------------------------------------------------------------------
@@ -145,7 +145,7 @@ fn body_orbital_rotating_basis(ref_positions: &[[f64; 3]]) -> Vec<Basis3> {
         .map(|ref_pos| {
             let theta = ref_pos[1].atan2(ref_pos[0]);
             let (s, c) = theta.sin_cos();
-            [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+            [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]
         })
         .collect()
 }
@@ -160,7 +160,7 @@ fn body_fixed_rotating_basis(
         .iter()
         .map(|&et| {
             let m = spice.pxform("ECLIPJ2000", fixed_frame, et)?;
-            Ok(transpose3(m))
+            Ok(m)
         })
         .collect()
 }
@@ -177,7 +177,7 @@ fn cr3bp_rotating_basis(
             let dy = s[1] - p[1];
             let theta = dy.atan2(dx);
             let (s, c) = theta.sin_cos();
-            [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+            [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]
         })
         .collect()
 }
