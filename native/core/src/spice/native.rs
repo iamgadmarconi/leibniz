@@ -36,6 +36,10 @@ const COMET_KERNEL_FILES: &[&str] = &[
     "borrelly_19p.bsp",
 ];
 
+const STATION_KERNEL_FILES: &[&str] = &[
+    "earthstns_itrf93_201023.bsp",
+];
+
 struct NativeSpiceInner {
     lib: CSpiceLibrary,
     loaded_kernels: HashSet<String>,
@@ -148,7 +152,8 @@ impl SpiceBackend for NativeSpiceBackend {
         let all_kernels = CORE_KERNEL_FILES
             .iter()
             .chain(ASTEROID_KERNEL_FILES.iter())
-            .chain(COMET_KERNEL_FILES.iter());
+            .chain(COMET_KERNEL_FILES.iter())
+            .chain(STATION_KERNEL_FILES.iter());
         for &filename in all_kernels {
             if inner.loaded_kernels.contains(filename) {
                 continue;

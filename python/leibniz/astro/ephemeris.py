@@ -75,7 +75,10 @@ COMET_KERNEL_FILES = [
     "wild2_81p.bsp",
     "borrelly_19p.bsp",
 ]
-KERNEL_FILES = [*CORE_KERNEL_FILES, *ASTEROID_KERNEL_FILES, *COMET_KERNEL_FILES]
+STATION_KERNEL_FILES = [
+    "earthstns_itrf93_201023.bsp",
+]
+KERNEL_FILES = [*CORE_KERNEL_FILES, *ASTEROID_KERNEL_FILES, *COMET_KERNEL_FILES, *STATION_KERNEL_FILES]
 
 _loaded_kernel_files: set[str] = set()
 _spk_coverage_cache: dict[int, tuple[tuple[float, float], ...]] = {}
@@ -179,7 +182,7 @@ def load_kernels(*, include_asteroids: bool = False, include_comets: bool = Fals
     """Load SPICE kernel files needed for the current request."""
     with _spice_lock:
         native = _get_native()
-        required_files = [*CORE_KERNEL_FILES]
+        required_files = [*CORE_KERNEL_FILES, *STATION_KERNEL_FILES]
         if include_asteroids:
             required_files.extend(ASTEROID_KERNEL_FILES)
         if include_comets:
