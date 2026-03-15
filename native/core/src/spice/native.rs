@@ -37,6 +37,8 @@ const COMET_KERNEL_FILES: &[&str] = &[
 ];
 
 const STATION_KERNEL_FILES: &[&str] = &[
+    "earth_latest_high_prec.bpc",
+    "earth_2025_250826_2125_predict.bpc",
     "earthstns_itrf93_201023.bsp",
 ];
 

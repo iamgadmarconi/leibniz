@@ -76,6 +76,8 @@ COMET_KERNEL_FILES = [
     "borrelly_19p.bsp",
 ]
 STATION_KERNEL_FILES = [
+    "earth_latest_high_prec.bpc",          # Earth orientation (ITRF93 ↔ J2000 rotation)
+    "earth_2025_250826_2125_predict.bpc",  # Long-range predict fallback (~2025-2125)
     "earthstns_itrf93_201023.bsp",
 ]
 KERNEL_FILES = [*CORE_KERNEL_FILES, *ASTEROID_KERNEL_FILES, *COMET_KERNEL_FILES, *STATION_KERNEL_FILES]

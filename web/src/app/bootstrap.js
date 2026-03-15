@@ -604,7 +604,26 @@ export async function initApp(options = {}) {
       });
     },
     handleSimulationResult,
-    previewBodyEphemeris,
+    previewBodyEphemeris: async (bodyEphemeris, times, epoch) => {
+      // Always apply the incoming ephemeris first (handles the no-simulation
+      // case and gives the render loop valid positions to work with).
+      await previewBodyEphemeris(bodyEphemeris, times, epoch);
+
+      // When a simulation has been run the scene is in a specific reference
+      // frame (e.g. body-inertial around Earth).  The preview ephemeris from
+      // /api/ephemeris is always sun-inertial, which creates a frame mismatch
+      // — body positions reset to heliocentric while the spacecraft trajectory
+      // stays in the old frame.  Re-applying the current frame fixes this:
+      // the server's cached result (updated by the ephemeris call above) is
+      // re-framed and the entire scene is restored to the correct frame.
+      if (getLastResult()) {
+        try {
+          await setReferenceFrame(state.currentFrameType, state.currentReferenceBody);
+        } catch {
+          // Reframe failure is non-critical — scene stays in sun-inertial.
+        }
+      }
+    },
     onPlaybackReady: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
     addSpacecraftFocusButton,
     bodyColors,

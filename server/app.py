@@ -153,6 +153,57 @@ def _cache_result(
     }
 
 
+def _update_cached_ground_stations(
+    station_names: list[str],
+    sample_times_et: list[float] | None,
+) -> None:
+    """Add or remove ground-station entries in the cached simulation result.
+
+    This keeps trajectory states, times, and the rest of the cache intact so
+    that a subsequent ``/api/reframe`` includes the correct station set.
+    """
+    global _last_result
+    if _last_result is None:
+        return
+
+    cached_ephem = dict(_last_result["body_ephemeris"])
+
+    # Remove any existing ground-station entries.
+    gs_keys = [k for k in cached_ephem if k.startswith("gs_")]
+    for k in gs_keys:
+        del cached_ephem[k]
+
+    # Add requested stations at the simulation's sample times.
+    if station_names and sample_times_et:
+        try:
+            gs_raw = get_ground_station_positions(
+                station_names, 0.0, 0.0, 0.0, 0,
+                sample_times_et=sample_times_et,
+            )
+            for gs_name, gs_data in gs_raw["bodies"].items():
+                cached_ephem[gs_name] = gs_data["positions"]
+        except Exception:
+            pass  # Non-critical — reframe will simply omit stations.
+
+    # Rebuild the native frame bundle with the updated body list.
+    native_frame_bundle = None
+    try:
+        native_frame_bundle = create_native_frame_bundle(
+            cached_ephem,
+            _last_result["trajectory_states"],
+            sample_times_et=_last_result.get("sample_times_et"),
+            trajectory_times_et=_last_result.get("trajectory_times_et"),
+        )
+    except Exception:
+        native_frame_bundle = None
+
+    _last_result = {
+        **_last_result,
+        "body_ephemeris": cached_ephem,
+        "native_frame_bundle": native_frame_bundle,
+    }
+
+
 def _safe_compute_ground_track_terminator(
     body_ephemeris: dict[str, list[list[float]]] | None,
     reference_body: str,
@@ -423,10 +474,24 @@ def get_ephemeris(req: EphemerisRequest):
         name: data["positions"]
         for name, data in raw["bodies"].items()
     }
-    _cache_result(
-        body_ephem,
-        sample_times_et=list(raw.get("sample_times", [])),
-    )
+
+    # When a simulation result with trajectory data is already cached, do NOT
+    # overwrite it — only update the ground-station entries so that a
+    # subsequent /api/reframe includes them.  This avoids destroying the
+    # trajectory states / frame bundle that the frontend relies on.
+    if (
+        _last_result is not None
+        and _last_result.get("trajectory_states") is not None
+    ):
+        _update_cached_ground_stations(
+            req.ground_stations or [],
+            _last_result.get("sample_times_et"),
+        )
+    else:
+        _cache_result(
+            body_ephem,
+            sample_times_et=list(raw.get("sample_times", [])),
+        )
 
     return raw
 
