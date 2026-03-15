@@ -72,11 +72,12 @@ function syncNodeFromInputs(nodeEl, id) {
   });
 }
 
-function renderList(container, statusEl) {
+/** Patch existing DOM to match state without destroying focused inputs. */
+function patchList(container, statusEl) {
   const list = getManeuvers();
-  container.innerHTML = "";
 
   if (list.length === 0) {
+    container.innerHTML = "";
     const empty = document.createElement("p");
     empty.className = "maneuver-empty";
     empty.textContent = "No maneuvers. Click Add to insert a burn.";
@@ -85,10 +86,66 @@ function renderList(container, statusEl) {
     return;
   }
 
-  list.forEach((m, i) => {
-    container.appendChild(createNodeEl(m, i));
-  });
+  // Remove the empty placeholder if present
+  const emptyEl = container.querySelector(".maneuver-empty");
+  if (emptyEl) emptyEl.remove();
 
+  // Build a map of existing DOM nodes by maneuver ID
+  const existing = new Map();
+  for (const child of Array.from(container.children)) {
+    if (child.dataset.maneuverId) existing.set(child.dataset.maneuverId, child);
+  }
+
+  const activeEl = document.activeElement;
+
+  // Reconcile: add/reorder/update nodes
+  let prevNode = null;
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    let nodeEl = existing.get(m.id);
+
+    if (nodeEl) {
+      // Update label index if changed
+      const label = nodeEl.querySelector(".maneuver-node-label");
+      const expectedLabel = `Maneuver ${i + 1}`;
+      if (label && label.textContent !== expectedLabel) {
+        label.textContent = expectedLabel;
+      }
+
+      // Update input values, but skip the focused input
+      const fieldMap = { epoch: m.epoch, vx: m.delta_v[0], vy: m.delta_v[1], vz: m.delta_v[2] };
+      for (const [field, val] of Object.entries(fieldMap)) {
+        const input = nodeEl.querySelector(`input[data-field="${field}"]`);
+        if (input && input !== activeEl) {
+          const strVal = String(val);
+          if (input.value !== strVal) input.value = strVal;
+        }
+      }
+
+      existing.delete(m.id);
+    } else {
+      // Create new node
+      nodeEl = createNodeEl(m, i);
+    }
+
+    // Ensure correct order in DOM
+    const expectedAfter = prevNode ? prevNode.nextSibling : container.firstChild;
+    if (nodeEl !== expectedAfter) {
+      if (prevNode) {
+        prevNode.after(nodeEl);
+      } else {
+        container.prepend(nodeEl);
+      }
+    }
+    prevNode = nodeEl;
+  }
+
+  // Remove nodes for deleted maneuvers
+  for (const orphan of existing.values()) {
+    orphan.remove();
+  }
+
+  // Update status
   const total = list.reduce(
     (sum, m) =>
       sum +
@@ -118,8 +175,8 @@ export function initManeuverUI(root = document) {
     clearManeuvers();
   });
 
-  const unsub = subscribe(() => renderList(container, statusEl));
-  renderList(container, statusEl);
+  const unsub = subscribe(() => patchList(container, statusEl));
+  patchList(container, statusEl);
 
   return () => unsub();
 }

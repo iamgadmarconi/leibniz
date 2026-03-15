@@ -9,6 +9,7 @@ import { createOrbitLine, clearOrbitLines, updateOrbitTrails } from "./scene/orb
 import { TrajectoryRenderer } from "./scene/trajectory.js";
 import { HUD } from "./scene/hud.js";
 import { createFrameVectorsOverlay } from "./scene/vectors.js";
+import { getManeuvers } from "../app/maneuver-state.js";
 import { CR3BP_SYSTEMS } from "../app/constants.js";
 import { getBodyDisplayName as getSharedBodyDisplayName } from "../features/simulation-form/body-systems.js";
 
@@ -51,6 +52,14 @@ let vectorsOverlay = null;
 
 function isAsteroidBodyId(bodyId) {
   return /^ast_\d+$/i.test(String(bodyId || ""));
+}
+
+function isCometBodyId(bodyId) {
+  return String(bodyId || "").startsWith("comet_");
+}
+
+function isGroundStationId(bodyId) {
+  return String(bodyId || "").startsWith("gs_");
 }
 
 function getBodyDisplayName(bodyId) {
@@ -356,6 +365,12 @@ function renderLoop(frameTimestampMs = 0) {
   cameraController.update();
 
   updateBodyRotations();
+
+  const earthMesh = bodyMeshes["earth"];
+  if (earthMesh?.userData.earthLOD) {
+    earthMesh.userData.earthLOD.update(camera, earthMesh.matrixWorld);
+  }
+
   enforceMinPixelSize();
 
   const bodyPositions = {};
@@ -452,6 +467,8 @@ function getBodyRadiusKm(bodyId) {
 function getBodyColor(bodyId) {
   if (sceneBodyColors[bodyId]) return sceneBodyColors[bodyId];
   if (isAsteroidBodyId(bodyId)) return 0x9a9a9a;
+  if (isCometBodyId(bodyId)) return 0x88ddff;
+  if (isGroundStationId(bodyId)) return 0xffc832;
   return 0x888888;
 }
 
@@ -642,6 +659,10 @@ export async function handleSimulationResult(result, epoch, focusBodyId) {
 
   if (times && states && states.length >= 2) {
     trajectoryRenderer.setData(times, states, SCENE_SCALE, eclipticToScene);
+    const maneuvers = getManeuvers();
+    if (maneuvers.length > 0) {
+      trajectoryRenderer.setManeuvers(maneuvers, SCENE_SCALE, eclipticToScene);
+    }
     trajectoryRenderer.addToScene(scene);
   }
 
@@ -688,7 +709,7 @@ export async function previewBodyEphemeris(bodyEphemeris, times, epoch = "") {
 export async function loadInitialView() {
   const allBodyNames = Object.keys(bodyCatalog);
   if (allBodyNames.length === 0) return;
-  const bodyNames = allBodyNames.filter((id) => !isAsteroidBodyId(id));
+  const bodyNames = allBodyNames.filter((id) => !isAsteroidBodyId(id) && !isCometBodyId(id) && !isGroundStationId(id));
 
   try {
     const epochEl = document.getElementById("epochInput");
@@ -724,6 +745,8 @@ export async function loadInitialView() {
 
 function estimateRadius(bodyId) {
   if (isAsteroidBodyId(bodyId)) return 50;
+  if (isCometBodyId(bodyId)) return 5;
+  if (isGroundStationId(bodyId)) return 1;
   const radii = {
     sun: 696340,
     mercury: 2439.7,

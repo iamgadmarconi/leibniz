@@ -208,3 +208,77 @@
   width: 38%;
 }
 
+/* Ground station cards */
+.gs-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.gs-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.gs-card:hover {
+  border-color: var(--accent);
+}
+
+.gs-card.selected {
+  border-color: var(--accent);
+  background: rgb(108 140 255 / 8%);
+}
+
+.gs-card-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gs-card-toggle {
+  width: auto;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.gs-card-title {
+  font-weight: 600;
+  font-size: 0.85em;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-card-badge {
+  font-size: 0.7em;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 6%);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.gs-card-details {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px 12px;
+  margin-top: 8px;
+  font-size: 0.78em;
+  color: var(--muted);
+}
+
+.gs-card-details strong {
+  color: var(--text);
+  font-weight: 500;
+}
+

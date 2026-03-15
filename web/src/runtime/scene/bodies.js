@@ -1,10 +1,17 @@
 import * as THREE from "three";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import { EarthLOD } from "./earth-lod.js";
 
 export const MIN_PIXEL_SIZE = 6;
 
 /** Base path for asteroid OBJ and spin.txt assets (per-asteroid folders: {base}/{number}/{number}.obj, {base}/{number}/spin.txt). */
 export const ASTEROID_ASSETS_BASE = "assets/asteroids";
+
+/** Base path for comet OBJ and texture assets (per-comet folders: {base}/{key}/{key}.obj, {base}/{key}/{key}.jpg). */
+export const COMET_ASSETS_BASE = "assets/comets";
+
+/** Comet keys that have model/texture assets under assets/comets/{key}/. */
+const COMET_ASSET_KEYS = ["67p", "halley", "tempel1", "wild2"];
 
 /** Bodies with custom OBJ models (path relative to project root). */
 export const BODY_MODELS = {
@@ -133,6 +140,22 @@ export function getAsteroidSpinPath(bodyId) {
   return n != null ? `${ASTEROID_ASSETS_BASE}/${n}/spin.txt` : null;
 }
 
+function getCometKey(bodyId) {
+  if (!isCometBody(bodyId)) return null;
+  const key = String(bodyId).replace(/^comet_/i, "").toLowerCase();
+  return key || null;
+}
+
+export function getCometModelPath(bodyId) {
+  const key = getCometKey(bodyId);
+  return key && COMET_ASSET_KEYS.includes(key) ? `${COMET_ASSETS_BASE}/${key}/${key}.obj` : null;
+}
+
+export function getCometTexturePath(bodyId) {
+  const key = getCometKey(bodyId);
+  return key && COMET_ASSET_KEYS.includes(key) ? `${COMET_ASSETS_BASE}/${key}/${key}.jpg` : null;
+}
+
 function getAsteroidDefaults(bodyId) {
   if (getAsteroidNumber(bodyId) == null) return null;
   return {
@@ -142,6 +165,38 @@ function getAsteroidDefaults(bodyId) {
     style: "cratered",
     obliquity: 0,
     rotationPeriod: 1,
+  };
+}
+
+export function isCometBody(bodyId) {
+  return String(bodyId || "").startsWith("comet_");
+}
+
+function getCometDefaults(bodyId) {
+  if (!isCometBody(bodyId)) return null;
+  const texture = getCometTexturePath(bodyId);
+  return {
+    texture,
+    baseColor: [136, 221, 255],
+    accent: [180, 240, 255],
+    emissive: false,
+    style: "cratered",
+    obliquity: 0,
+    rotationPeriod: 1,
+  };
+}
+
+export function isGroundStation(bodyId) {
+  return String(bodyId || "").startsWith("gs_");
+}
+
+function getGroundStationDefaults(bodyId) {
+  if (!isGroundStation(bodyId)) return null;
+  return {
+    baseColor: [255, 200, 50],
+    accent: [255, 255, 200],
+    emissive: true,
+    style: "station",
   };
 }
 
@@ -178,7 +233,7 @@ function generateProceduralTexture(bodyId) {
   canvas.width = TEX_SIZE;
   canvas.height = TEX_SIZE;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId);
+  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
   if (!defaults) {
     ctx.fillStyle = "#888888";
     ctx.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
@@ -416,7 +471,7 @@ function generateRingProfileTexture(bodyId) {
 }
 
 function createBodySurfaceMaterial(bodyId, texture) {
-  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId);
+  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
   if (defaults?.emissive) {
     return new THREE.MeshBasicMaterial({ map: texture });
   }
@@ -435,7 +490,7 @@ function createBodySurfaceMaterial(bodyId, texture) {
 }
 
 function createTriplanarBodyMaterial(bodyId, texture, projectionScale = 1) {
-  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId);
+  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
   const material = defaults?.emissive
     ? new THREE.MeshBasicMaterial()
     : new THREE.MeshStandardMaterial({
@@ -529,7 +584,7 @@ function loadRealTexture(bodyId) {
   const cached = getLoadedTexture(realTextureCache, bodyId);
   if (cached) return cached;
   if (realTextureCache[bodyId] !== undefined) return realTextureCache[bodyId];
-  const defaults = BODY_DEFAULTS[bodyId];
+  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
   if (!defaults?.texture) return null;
 
   loadTextureWithFallback(defaults.texture, realTextureCache, bodyId, { colorSpace: THREE.SRGBColorSpace });
@@ -699,7 +754,7 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
   const normalizedBodyIds = [...new Set((Array.isArray(bodyIds) ? bodyIds : []).map((bodyId) => String(bodyId || "").toLowerCase()).filter(Boolean))];
 
   for (const bodyId of normalizedBodyIds) {
-    const defaults = BODY_DEFAULTS[bodyId];
+    const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
     if (!defaults) continue;
 
     if (defaults.texture) {
@@ -768,6 +823,16 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
         () => ensureModelTemplate(asteroidModelPath),
       );
     }
+    const cometModelPath = getCometModelPath(bodyId);
+    if (cometModelPath) {
+      enqueueAssetTask(
+        tasks,
+        seenKeys,
+        `model:${cometModelPath}`,
+        `${bodyId} comet mesh`,
+        () => ensureModelTemplate(cometModelPath),
+      );
+    }
   }
 
   const total = tasks.length;
@@ -789,7 +854,7 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
 export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   const sceneRadius = radiusKm * sceneScale;
 
-  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId);
+  const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
   const realTexture = loadRealTexture(bodyId);
   const baseTexture = realTexture instanceof THREE.Texture ? realTexture : generateProceduralTexture(bodyId);
   const surfaceMaterial = createBodySurfaceMaterial(bodyId, baseTexture);
@@ -802,7 +867,28 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     mesh.rotation.x = THREE.MathUtils.degToRad(defaults.obliquity);
   }
 
-  const modelPath = BODY_MODELS[bodyId] ?? getAsteroidModelPath(bodyId);
+  // Ground stations: render as a small antenna marker instead of a sphere.
+  if (defaults?.style === "station") {
+    const markerColor = new THREE.Color(
+      (defaults.baseColor[0] / 255),
+      (defaults.baseColor[1] / 255),
+      (defaults.baseColor[2] / 255),
+    );
+    const markerMat = new THREE.MeshBasicMaterial({ color: markerColor });
+    // Cone (antenna dish) on top of a small cylinder (base).
+    const markerScale = Math.max(sceneRadius, 0.0002);
+    const coneGeom = new THREE.ConeGeometry(markerScale * 0.6, markerScale * 2.0, 8);
+    const cone = new THREE.Mesh(coneGeom, markerMat);
+    cone.position.y = markerScale * 1.5;
+    mesh.add(cone);
+    const baseGeom = new THREE.CylinderGeometry(markerScale * 0.25, markerScale * 0.35, markerScale * 0.6, 8);
+    const base = new THREE.Mesh(baseGeom, markerMat);
+    base.position.y = markerScale * 0.3;
+    mesh.add(base);
+    return mesh;
+  }
+
+  const modelPath = BODY_MODELS[bodyId] ?? getAsteroidModelPath(bodyId) ?? getCometModelPath(bodyId);
   let placeholderMaterial = null;
   let modelMaterial = null;
   if (modelPath) {
@@ -818,6 +904,14 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
         mesh.add(modelMesh);
       }
     });
+  } else if (bodyId === "earth") {
+    const earthLod = new EarthLOD(sceneRadius);
+    earthLod.setMaterialTemplate(surfaceMaterial);
+    const fallbackSphere = new THREE.Mesh(sharedSphereGeometry, surfaceMaterial);
+    fallbackSphere.scale.setScalar(sceneRadius);
+    earthLod.setFallback(fallbackSphere);
+    mesh.add(earthLod.getGroup());
+    mesh.userData.earthLOD = earthLod;
   } else {
     const bodySurfaceMesh = new THREE.Mesh(sharedSphereGeometry, surfaceMaterial);
     bodySurfaceMesh.scale.setScalar(sceneRadius);
@@ -838,6 +932,9 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
       }
       if (modelMaterial) {
         setTriplanarTexture(modelMaterial, real);
+      }
+      if (mesh.userData.earthLOD) {
+        mesh.userData.earthLOD.setFallbackTexture(real);
       }
     } else if (realTextureCache[bodyId] === null) {
       requestAnimationFrame(checkTexture);

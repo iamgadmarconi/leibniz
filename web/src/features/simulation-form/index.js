@@ -94,9 +94,14 @@ export function createSimulationFormController(config) {
     nbodyOpenGroups: null,
     asteroidToggles: {
       render: !!elements.optional.renderAsteroids?.checked,
+      renderComets: !!elements.optional.renderComets?.checked,
       includePhysics: !!elements.optional.includeAsteroidPhysics?.checked,
+      includeCometPhysics: !!elements.optional.includeCometPhysics?.checked,
     },
     asteroidTogglesForcedOff: false,
+    groundStationsEnabled: false,
+    groundStationCatalog: [],
+    selectedGroundStations: new Set(),
   };
   const ctx = {
     root,
@@ -146,12 +151,25 @@ export function createSimulationFormController(config) {
       state.asteroidToggles.render = !!value;
       return;
     }
+    if (key === "renderComets") {
+      state.asteroidToggles.renderComets = !!value;
+      return;
+    }
     if (key === "includePhysics") {
       state.asteroidToggles.includePhysics = !!value;
+      return;
+    }
+    if (key === "includeCometPhysics") {
+      state.asteroidToggles.includeCometPhysics = !!value;
+      return;
+    }
+    if (key === "groundStations") {
+      state.groundStationsEnabled = !!value;
     }
   };
   ctx.syncAsteroidOptionAvailability = () => {
     const renderAsteroidsEl = elements.optional.renderAsteroids;
+    const renderCometsEl = elements.optional.renderComets;
     const includeAsteroidPhysicsEl = elements.optional.includeAsteroidPhysics;
     const asteroidOptionsEnabled = ctx.isNbodyMode?.();
 
@@ -159,8 +177,15 @@ export function createSimulationFormController(config) {
       if (renderAsteroidsEl) {
         state.asteroidToggles.render = !!renderAsteroidsEl.checked;
       }
+      if (renderCometsEl) {
+        state.asteroidToggles.renderComets = !!renderCometsEl.checked;
+      }
       if (includeAsteroidPhysicsEl) {
         state.asteroidToggles.includePhysics = !!includeAsteroidPhysicsEl.checked;
+      }
+      const includeCometPhysicsEl2 = elements.optional.includeCometPhysics;
+      if (includeCometPhysicsEl2) {
+        state.asteroidToggles.includeCometPhysics = !!includeCometPhysicsEl2.checked;
       }
     }
 
@@ -170,25 +195,124 @@ export function createSimulationFormController(config) {
         ? !!state.asteroidToggles.render
         : false;
     }
+    if (renderCometsEl) {
+      renderCometsEl.disabled = !asteroidOptionsEnabled;
+      renderCometsEl.checked = asteroidOptionsEnabled
+        ? !!state.asteroidToggles.renderComets
+        : false;
+    }
     if (includeAsteroidPhysicsEl) {
       includeAsteroidPhysicsEl.disabled = !asteroidOptionsEnabled;
       includeAsteroidPhysicsEl.checked = asteroidOptionsEnabled
         ? !!state.asteroidToggles.includePhysics
         : false;
     }
+    const includeCometPhysicsEl = elements.optional.includeCometPhysics;
+    if (includeCometPhysicsEl) {
+      includeCometPhysicsEl.disabled = !asteroidOptionsEnabled;
+      includeCometPhysicsEl.checked = asteroidOptionsEnabled
+        ? !!state.asteroidToggles.includeCometPhysics
+        : false;
+    }
 
     state.asteroidTogglesForcedOff = !asteroidOptionsEnabled;
+  };
+
+  function buildGroundStationGrid(stations) {
+    state.groundStationCatalog = stations;
+    const grid = elements.optional.gsStationGrid;
+    if (!grid) return;
+    grid.innerHTML = "";
+    for (const gs of stations) {
+      const card = document.createElement("div");
+      card.className = "gs-card";
+      card.dataset.gs = gs.id;
+      const selected = state.selectedGroundStations.has(gs.id);
+      if (selected) card.classList.add("selected");
+
+      const header = document.createElement("div");
+      header.className = "gs-card-header";
+      const toggle = document.createElement("input");
+      toggle.type = "checkbox";
+      toggle.checked = selected;
+      toggle.className = "gs-card-toggle";
+      const title = document.createElement("span");
+      title.className = "gs-card-title";
+      title.textContent = gs.name;
+      const badge = document.createElement("span");
+      badge.className = "gs-card-badge";
+      badge.textContent = gs.network;
+      header.appendChild(toggle);
+      header.appendChild(title);
+      header.appendChild(badge);
+
+      const details = document.createElement("div");
+      details.className = "gs-card-details";
+      details.innerHTML =
+        `<span>Code: <strong>${gs.code}</strong></span>` +
+        `<span>Lat: <strong>${gs.lat_deg.toFixed(4)}\u00b0</strong></span>` +
+        `<span>Lon: <strong>${gs.lon_deg.toFixed(4)}\u00b0</strong></span>` +
+        `<span>Alt: <strong>${gs.alt_km.toFixed(3)} km</strong></span>`;
+
+      card.appendChild(header);
+      card.appendChild(details);
+
+      const syncSelection = () => {
+        if (toggle.checked) {
+          state.selectedGroundStations.add(gs.id);
+          card.classList.add("selected");
+        } else {
+          state.selectedGroundStations.delete(gs.id);
+          card.classList.remove("selected");
+        }
+        void ctx.refreshEphemerisPreview?.();
+      };
+      toggle.onchange = syncSelection;
+      card.onclick = (e) => {
+        if (e.target === toggle) return;
+        toggle.checked = !toggle.checked;
+        syncSelection();
+      };
+      grid.appendChild(card);
+    }
+  }
+
+  ctx.getSelectedGroundStations = () => [...state.selectedGroundStations];
+  ctx.loadGroundStationCatalog = async () => {
+    try {
+      const resp = await fetch("/api/ground-stations");
+      if (!resp.ok) return;
+      const stations = await resp.json();
+      buildGroundStationGrid(stations);
+    } catch { /* ignore */ }
+  };
+  ctx.syncGroundStationsTab = () => {
+    const tabBtn = elements.optional.groundStationsTabBtn
+      || root.getElementById("groundStationsTabBtn");
+    if (!tabBtn) return;
+    const enabled = state.groundStationsEnabled;
+    tabBtn.style.display = enabled ? "" : "none";
+    if (enabled) {
+      // Switch to the ground stations tab
+      tabBtn.click();
+    } else {
+      // If ground stations tab is active, switch back to timeseries
+      if (tabBtn.classList.contains("active")) {
+        const tsBtn = root.querySelector('.secondary-panel .tabs button[data-tab="timeseries"]');
+        if (tsBtn) tsBtn.click();
+      }
+    }
   };
 
   function getPreviewBaseBodies() {
     const lastBodyEphemeris = state.lastResult?.body_ephemeris;
     if (lastBodyEphemeris && typeof lastBodyEphemeris === "object") {
       return Object.keys(lastBodyEphemeris)
-        .filter((name) => !/^ast_\d+$/i.test(String(name || "")));
+        .filter((name) => !/^ast_\d+$/i.test(String(name || "")) && !/^comet_/i.test(String(name || "")) && !/^gs_/i.test(String(name || "")));
     }
     return state.bodyCatalog
       .map((body) => body?.id || body?.name || "")
-      .filter(Boolean);
+      .filter((id) => id && !/^ast_\d+$/i.test(id) && !/^comet_/i.test(id) && !/^gs_/i.test(id));
   }
 
   function getPreviewRange() {
@@ -313,7 +437,12 @@ export function createSimulationFormController(config) {
       epoch,
       ...getPreviewRange(),
       render_asteroids: ctx.isNbodyMode() && !!elements.optional.renderAsteroids?.checked,
+      render_comets: ctx.isNbodyMode() && !!elements.optional.renderComets?.checked,
     };
+    const gsIds = state.groundStationsEnabled ? ctx.getSelectedGroundStations() : [];
+    if (gsIds.length > 0) {
+      payload.ground_stations = gsIds;
+    }
     const ephem = await defaultEphemerisRequest(payload);
     if (requestSeq !== state.previewRequestSeq) return ephem;
     if (!ephem || !ephem.bodies) return ephem;

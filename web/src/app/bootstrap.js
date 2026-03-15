@@ -953,7 +953,8 @@ export async function initApp(options = {}) {
     if (els.workflowTransferArrivalBodyEl) els.workflowTransferArrivalBodyEl.value = "mars";
     transferActions.setSearchRanges(getDefaultSearchRanges());
     startup.complete("bodies", "Caching 3D textures", "Body catalog ready. Warming mesh and texture caches.");
-    const coreBodyIds = bodies.map((b) => b?.id || b?.name).filter((id) => id && !/^ast_\d+$/i.test(id));
+    void simulationController.loadGroundStationCatalog?.();
+    const coreBodyIds = bodies.map((b) => b?.id || b?.name).filter((id) => id && !/^ast_\d+$/i.test(id) && !/^comet_/i.test(id) && !/^gs_/i.test(id));
     await Promise.all([
       backgroundPreloadPromise,
       plotAssetPreloadPromise,

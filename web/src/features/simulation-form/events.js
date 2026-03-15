@@ -42,9 +42,27 @@ function bindPerturbationToggles(ctx) {
       void ctx.refreshEphemerisPreview?.();
     };
   }
+  if (optional.renderComets) {
+    optional.renderComets.onchange = () => {
+      ctx.setAsteroidTogglePreference?.("renderComets", optional.renderComets.checked);
+      void ctx.refreshEphemerisPreview?.();
+    };
+  }
   if (optional.includeAsteroidPhysics) {
     optional.includeAsteroidPhysics.onchange = () => {
       ctx.setAsteroidTogglePreference?.("includePhysics", optional.includeAsteroidPhysics.checked);
+    };
+  }
+  if (optional.includeCometPhysics) {
+    optional.includeCometPhysics.onchange = () => {
+      ctx.setAsteroidTogglePreference?.("includeCometPhysics", optional.includeCometPhysics.checked);
+    };
+  }
+  if (optional.groundStationsEnabled) {
+    optional.groundStationsEnabled.onchange = () => {
+      ctx.setAsteroidTogglePreference?.("groundStations", optional.groundStationsEnabled.checked);
+      ctx.syncGroundStationsTab?.();
+      void ctx.refreshEphemerisPreview?.();
     };
   }
 }

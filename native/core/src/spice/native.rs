@@ -27,6 +27,15 @@ const ASTEROID_KERNEL_FILES: &[&str] = &[
     "codes_300ast_20100725.bsp",
 ];
 
+const COMET_KERNEL_FILES: &[&str] = &[
+    "halley_1p.bsp",
+    "encke_2p.bsp",
+    "c-g_67p.bsp",
+    "tempel1_9p.bsp",
+    "wild2_81p.bsp",
+    "borrelly_19p.bsp",
+];
+
 struct NativeSpiceInner {
     lib: CSpiceLibrary,
     loaded_kernels: HashSet<String>,
@@ -138,7 +147,8 @@ impl SpiceBackend for NativeSpiceBackend {
         let mut inner = self.inner.lock().unwrap();
         let all_kernels = CORE_KERNEL_FILES
             .iter()
-            .chain(ASTEROID_KERNEL_FILES.iter());
+            .chain(ASTEROID_KERNEL_FILES.iter())
+            .chain(COMET_KERNEL_FILES.iter());
         for &filename in all_kernels {
             if inner.loaded_kernels.contains(filename) {
                 continue;

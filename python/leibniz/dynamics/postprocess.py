@@ -4,6 +4,7 @@ from typing import Any
 
 from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, get_body_positions_at_times, load_kernels
 from leibniz.astro.asteroids import ASTEROID_RENDER_BODIES
+from leibniz.astro.comets import COMET_RENDER_BODIES
 
 from .common import _NO_OFFSET_MODELS, _field
 from .cr3bp import convert_cr3bp_output
@@ -25,12 +26,15 @@ def _dedupe_body_names(body_names: list[str]) -> list[str]:
     return list(dict.fromkeys(str(name).strip().lower() for name in body_names if str(name).strip()))
 
 
-def _requested_asteroid_render_names(req: Any, dynamics: Any) -> list[str]:
+def _requested_extra_render_names(req: Any, dynamics: Any) -> list[str]:
     if str(_field(dynamics, "type", "")).lower() != "nbody":
         return []
-    if not _field(req, "render_asteroids", False):
-        return []
-    return list(ASTEROID_RENDER_BODIES)
+    names: list[str] = []
+    if _field(req, "render_asteroids", False):
+        names.extend(ASTEROID_RENDER_BODIES)
+    if _field(req, "render_comets", False):
+        names.extend(COMET_RENDER_BODIES)
+    return names
 
 
 def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> SimulationResult:
@@ -48,7 +52,7 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         if isinstance(name, str) and str(name).strip()
     ]
     body_ephem = None
-    asteroid_render_names = _requested_asteroid_render_names(req, dynamics)
+    asteroid_render_names = _requested_extra_render_names(req, dynamics)
 
     if execution.is_cr3bp:
         if execution.cr3bp_system_id is None:

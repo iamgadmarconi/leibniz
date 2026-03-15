@@ -20,6 +20,7 @@ export class TrajectoryRenderer {
     this.model = null;
     this.fallback = null;
     this.loadModel();
+    this.burnMarkers = null;
   }
 
   loadModel() {
@@ -115,6 +116,56 @@ export class TrajectoryRenderer {
     this.attachModel();
   }
 
+  setManeuvers(maneuvers, sceneScale, toScene) {
+    this.disposeBurnMarkers();
+    if (!maneuvers || maneuvers.length === 0 || !this.times || !this.positions) return;
+
+    this.burnMarkers = new THREE.Group();
+    const coneGeom = new THREE.ConeGeometry(SC_BASE_RADIUS * 0.8, SC_BASE_RADIUS * 2.5, 8);
+    coneGeom.rotateX(Math.PI / 2);
+
+    for (const m of maneuvers) {
+      const fidx = this.getTimeFraction(m.epoch);
+      const iidx = Math.floor(fidx);
+      const frac = fidx - iidx;
+      const n = this.positions.length;
+      const a = this.positions[Math.min(iidx, n - 1)];
+      const b = this.positions[Math.min(iidx + 1, n - 1)];
+      const px = a[0] + (b[0] - a[0]) * frac;
+      const py = a[1] + (b[1] - a[1]) * frac;
+      const pz = a[2] + (b[2] - a[2]) * frac;
+
+      const marker = new THREE.Group();
+      marker.position.set(px, py, pz);
+
+      const cone = new THREE.Mesh(
+        coneGeom,
+        new THREE.MeshBasicMaterial({ color: 0xff8800 }),
+      );
+
+      // Orient cone along delta-V direction in scene coords
+      const dv = toScene(m.delta_v[0], m.delta_v[1], m.delta_v[2], 1);
+      const dvDir = new THREE.Vector3(dv[0], dv[1], dv[2]);
+      if (dvDir.lengthSq() > 1e-20) {
+        dvDir.normalize();
+        cone.quaternion.setFromUnitVectors(forward, dvDir);
+      }
+      marker.add(cone);
+
+      const ringGeom = new THREE.RingGeometry(SC_BASE_RADIUS * 1.2, SC_BASE_RADIUS * 1.5, 16);
+      const ring = new THREE.Mesh(ringGeom, new THREE.MeshBasicMaterial({
+        color: 0xff8800,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.4,
+      }));
+      ring.lookAt(dvDir.lengthSq() > 1e-20 ? dvDir : new THREE.Vector3(0, 0, 1));
+      marker.add(ring);
+
+      this.burnMarkers.add(marker);
+    }
+  }
+
   setTime(t) {
     if (!this.times || !this.positions || !this.posAttr) return;
 
@@ -175,19 +226,40 @@ export class TrajectoryRenderer {
     const pixelsPerUnit = canvasHeight / (2 * dist * halfH);
     const desiredWorld = SC_TARGET_PX / pixelsPerUnit;
     this.marker.scale.setScalar(desiredWorld / SC_BASE_RADIUS);
+    if (this.burnMarkers) {
+      for (const bm of this.burnMarkers.children) {
+        const d = camera.position.distanceTo(bm.position);
+        if (d < 1e-10) continue;
+        const px = canvasHeight / (2 * d * halfH);
+        bm.scale.setScalar((SC_TARGET_PX / px) / SC_BASE_RADIUS);
+      }
+    }
   }
 
   addToScene(scene) {
     if (this.line) scene.add(this.line);
     if (this.marker) scene.add(this.marker);
+    if (this.burnMarkers) scene.add(this.burnMarkers);
   }
 
   removeFromScene(scene) {
     if (this.line) scene.remove(this.line);
     if (this.marker) scene.remove(this.marker);
+    if (this.burnMarkers) scene.remove(this.burnMarkers);
+  }
+
+  disposeBurnMarkers() {
+    if (this.burnMarkers) {
+      this.burnMarkers.traverse((child) => {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) child.material.dispose();
+      });
+      this.burnMarkers = null;
+    }
   }
 
   dispose() {
+    this.disposeBurnMarkers();
     if (this.line) {
       this.line.geometry.dispose();
       this.line.material.dispose();

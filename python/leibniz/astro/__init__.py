@@ -20,11 +20,19 @@ from .ephemeris import (
     sample_body_fixed_rotations,
     validate_body_fixed_frame,
 )
+from .ground_stations import (
+    GROUND_STATION_CATALOG,
+    GroundStationEntry,
+    get_ground_station_positions,
+    is_ground_station,
+)
 
 __all__ = [
     "EphemerisUnavailableError",
     "BodyEntry",
     "BODY_CATALOG",
+    "GROUND_STATION_CATALOG",
+    "GroundStationEntry",
     "_CR3BP_SYSTEMS",
     "_CR3BP_DISTANCE_SCALE_KM",
     "KERNELS_DIR",
@@ -37,5 +45,7 @@ __all__ = [
     "get_body_state",
     "get_body_positions",
     "get_body_positions_at_times",
+    "get_ground_station_positions",
+    "is_ground_station",
     "sample_body_fixed_rotations",
 ]

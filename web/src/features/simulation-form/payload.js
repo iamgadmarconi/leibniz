@@ -17,8 +17,11 @@ export function buildSimulationPayload(ctx) {
   let selectedModel = null;
   const asteroidOptionsEnabled = ctx.isNbodyMode?.();
   const renderAsteroids = asteroidOptionsEnabled && !!elements.optional.renderAsteroids?.checked;
+  const renderComets = asteroidOptionsEnabled && !!elements.optional.renderComets?.checked;
   const includeAsteroidPhysics =
     asteroidOptionsEnabled && !!elements.optional.includeAsteroidPhysics?.checked;
+  const includeCometPhysics =
+    asteroidOptionsEnabled && !!elements.optional.includeCometPhysics?.checked;
 
   if (dynType === "builtin") {
     const modelId = elements.required.modelSelect.value;
@@ -107,7 +110,9 @@ export function buildSimulationPayload(ctx) {
     state_type: stateType,
     epoch: elements.required.epochInput.value,
     render_asteroids: renderAsteroids,
+    render_comets: renderComets,
     include_asteroid_physics: includeAsteroidPhysics,
+    include_comet_physics: includeCometPhysics,
   };
 
   if (

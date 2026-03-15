@@ -5,6 +5,7 @@
     <button data-tab="groundtrack" type="button">Ground Track</button>
     <button data-tab="workflowpanel" type="button">Workflow</button>
     <button data-tab="perturbations" type="button">Perturbations</button>
+    <button data-tab="groundstations" type="button" id="groundStationsTabBtn" style="display:none;">Ground Stations</button>
     <div class="phase-axis-controls" id="phaseAxisControls" data-role="phaseAxisControls" style="display:none;">
       <label for="phaseXSelect">X</label>
       <select id="phaseXSelect" data-role="phaseXSelect" aria-label="Phase plot X axis"></select>
@@ -53,6 +54,11 @@
     </div>
     <div id="perturbations" data-role="perturbations" style="display:none">
       <div id="perturbationsPlot" data-role="perturbationsPlot"></div>
+    </div>
+    <div id="groundstations" data-role="groundstations" style="display:none">
+      <div id="groundStationsPanelContent" data-role="groundStationsPanelContent" style="padding:12px;overflow-y:auto;">
+        <div id="gsStationGrid" data-role="gsStationGrid" class="gs-card-grid"></div>
+      </div>
     </div>
   </div>
 </div>
