@@ -12,6 +12,7 @@ metrics = "0.24"
 nalgebra = "0.33"
 num-complex = "0.4"
 tracing = "0.1.44"
+libloading = "0.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
@@ -25,3 +26,7 @@ harness = false
 [[example]]
 name = "profile_mga"
 path = "../../_debug/mga/profile_mga.rs"
+
+[[example]]
+name = "profile_frames"
+path = "../../_debug/examples/profile_frames.rs"

@@ -8,8 +8,8 @@ use crate::bindings::frame_input::{
 };
 use crate::bindings::frame_output::{groundtrack_to_pydict, pack_frame_result_arrays};
 use crate::bindings::py_errors::to_py_err;
-use crate::bindings::spice::PySpiceBackend;
 use native_core::frames::{FrameRequest, transform_positions_flat};
+use native_core::spice::global_native_spice;
 
 #[pyclass]
 pub(crate) struct NativeFrameBundle {
@@ -44,10 +44,10 @@ impl NativeFrameBundle {
         n_curve_points: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let spec = parse_frame_spec(frame_type, reference_body, frame_params)?;
-        let spice_backend = PySpiceBackend::new(py).map_err(to_py_err)?;
+        let spice = global_native_spice().map_err(to_py_err)?;
         let result = self
             .input
-            .execute(Some(&spice_backend), &spec, n_curve_points)
+            .execute(Some(spice), &spec, n_curve_points)
             .map_err(to_py_err)?;
         pack_frame_result_arrays(py, result)
     }

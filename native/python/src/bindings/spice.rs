@@ -1,106 +1,103 @@
-use pyo3::exceptions::PyValueError;
+use std::path::Path;
+
 use pyo3::prelude::*;
-use pyo3::types::PyModule;
 
-use native_core::errors::{LeibnizError, LeibnizResult};
-use native_core::spice::SpiceBackend;
+use crate::bindings::py_errors::to_py_err;
+use native_core::spice::global_native_spice;
 
-fn extract_mat3(obj: &Bound<'_, PyAny>) -> PyResult<[[f64; 3]; 3]> {
-    let rows: Vec<Vec<f64>> = obj.extract()?;
-    if rows.len() != 3 || rows.iter().any(|r| r.len() != 3) {
-        return Err(PyValueError::new_err(
-            "SPICE pxform expected a 3x3 matrix result",
-        ));
-    }
-    let mut out = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            let v = rows[i][j];
-            if !v.is_finite() {
-                return Err(PyValueError::new_err(
-                    "SPICE pxform returned non-finite matrix entry",
-                ));
-            }
-            out[i][j] = v;
-        }
-    }
-    Ok(out)
+#[pyfunction]
+fn init_spice_backend(dll_path: &str) -> PyResult<()> {
+    let path = Path::new(dll_path);
+    native_core::spice::init_native_spice(path).map_err(to_py_err)
 }
 
-fn extract_mat6(obj: &Bound<'_, PyAny>) -> PyResult<[[f64; 6]; 6]> {
-    let rows: Vec<Vec<f64>> = obj.extract()?;
-    if rows.len() != 6 || rows.iter().any(|r| r.len() != 6) {
-        return Err(PyValueError::new_err(
-            "SPICE sxform expected a 6x6 matrix result",
-        ));
-    }
-    let mut out = [[0.0; 6]; 6];
-    for i in 0..6 {
-        for j in 0..6 {
-            let v = rows[i][j];
-            if !v.is_finite() {
-                return Err(PyValueError::new_err(
-                    "SPICE sxform returned non-finite matrix entry",
-                ));
-            }
-            out[i][j] = v;
-        }
-    }
-    Ok(out)
+#[pyfunction]
+fn spice_furnsh(path: &str) -> PyResult<()> {
+    global_native_spice()
+        .map_err(to_py_err)?
+        .furnsh(path)
+        .map_err(to_py_err)
 }
 
-pub struct PySpiceBackend<'py> {
-    astro: Bound<'py, PyModule>,
-    spiceypy: Bound<'py, PyModule>,
+#[pyfunction]
+fn spice_utc2et(utcstr: &str) -> PyResult<f64> {
+    global_native_spice()
+        .map_err(to_py_err)?
+        .utc2et(utcstr)
+        .map_err(to_py_err)
 }
 
-impl<'py> PySpiceBackend<'py> {
-    pub fn new(py: Python<'py>) -> LeibnizResult<Self> {
-        let astro = PyModule::import(py, "leibniz.astro")
-            .map_err(|e| LeibnizError::External(Box::new(e)))?;
-        let spiceypy =
-            PyModule::import(py, "spiceypy").map_err(|e| LeibnizError::External(Box::new(e)))?;
-        Ok(Self { astro, spiceypy })
-    }
+#[pyfunction]
+#[pyo3(signature = (et, fmt = "ISOC", prec = 3))]
+fn spice_et2utc(et: f64, fmt: &str, prec: i32) -> PyResult<String> {
+    global_native_spice()
+        .map_err(to_py_err)?
+        .et2utc(et, fmt, prec)
+        .map_err(to_py_err)
 }
 
-impl SpiceBackend for PySpiceBackend<'_> {
-    fn load_kernels(&self) -> LeibnizResult<()> {
-        self.astro
-            .getattr("load_kernels")
-            .map_err(|e| LeibnizError::External(Box::new(e)))?
-            .call0()
-            .map_err(|e| LeibnizError::External(Box::new(e)))?;
-        Ok(())
-    }
+#[pyfunction]
+#[pyo3(signature = (target, et, frame = "ECLIPJ2000", abcorr = "NONE", observer = "10"))]
+fn spice_spkezr(
+    target: &str,
+    et: f64,
+    frame: &str,
+    abcorr: &str,
+    observer: &str,
+) -> PyResult<([f64; 6], f64)> {
+    global_native_spice()
+        .map_err(to_py_err)?
+        .spkezr(target, et, frame, abcorr, observer)
+        .map_err(to_py_err)
+}
 
-    fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
-        self.astro
-            .getattr("validate_body_fixed_frame")
-            .map_err(|e| LeibnizError::External(Box::new(e)))?
-            .call1((body_name,))
-            .map_err(|e| LeibnizError::External(Box::new(e)))?
-            .extract::<String>()
-            .map_err(|e| LeibnizError::External(Box::new(e)))
-    }
+#[pyfunction]
+#[pyo3(signature = (target, et, frame = "ECLIPJ2000", abcorr = "NONE", observer = "10"))]
+fn spice_spkpos(
+    target: &str,
+    et: f64,
+    frame: &str,
+    abcorr: &str,
+    observer: &str,
+) -> PyResult<([f64; 3], f64)> {
+    global_native_spice()
+        .map_err(to_py_err)?
+        .spkpos(target, et, frame, abcorr, observer)
+        .map_err(to_py_err)
+}
 
-    fn pxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        let rot = self
-            .spiceypy
-            .getattr("pxform")
-            .map_err(|e| LeibnizError::External(Box::new(e)))?
-            .call1((from_frame, to_frame, et))
-            .map_err(|e| LeibnizError::External(Box::new(e)))?;
-        extract_mat3(&rot).map_err(|e| LeibnizError::External(Box::new(e)))
-    }
+#[pyfunction]
+fn spice_namfrm(name: &str) -> PyResult<i32> {
+    global_native_spice()
+        .map_err(to_py_err)?
+        .namfrm_code(name)
+        .map_err(to_py_err)
+}
 
-    fn sxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
-        let xform = self
-            .spiceypy
-            .getattr("sxform")
-            .map_err(|e| LeibnizError::External(Box::new(e)))?
-            .call1((from_frame, to_frame, et))
-            .map_err(|e| LeibnizError::External(Box::new(e)))?;
-        extract_mat6(&xform).map_err(|e| LeibnizError::External(Box::new(e)))
-    }
+#[pyfunction]
+fn spice_pxform(from_frame: &str, to_frame: &str, et: f64) -> PyResult<[[f64; 3]; 3]> {
+    let spice = global_native_spice().map_err(to_py_err)?;
+    use native_core::spice::SpiceBackend;
+    spice.pxform(from_frame, to_frame, et).map_err(to_py_err)
+}
+
+#[pyfunction]
+fn spice_spkcov(kernel_paths: Vec<String>, spice_id: i32) -> PyResult<Vec<(f64, f64)>> {
+    global_native_spice()
+        .map_err(to_py_err)?
+        .spk_coverage(&kernel_paths, spice_id)
+        .map_err(to_py_err)
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(pyo3::wrap_pyfunction!(init_spice_backend, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_furnsh, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_utc2et, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_et2utc, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_spkezr, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_spkpos, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_namfrm, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_pxform, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_spkcov, m)?)?;
+    Ok(())
 }

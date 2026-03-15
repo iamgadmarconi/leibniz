@@ -7,7 +7,6 @@ use crate::bindings::frame_input::{
     extract_frame_params, py_ephemeris_to_bundle, py_states_to_vec,
 };
 use crate::bindings::py_errors::to_py_err;
-use crate::bindings::spice::PySpiceBackend;
 use native_core::frames;
 use native_core::vectors::{FrameVectorsRequest, frame_xyz_basis, lvlh_basis};
 
@@ -66,10 +65,10 @@ fn compute_frame_xyz_basis<'py>(
     };
 
     let frame_params_map = extract_frame_params(frame_params)?;
-    let spice_backend = PySpiceBackend::new(py).map_err(to_py_err)?;
+    let spice_backend = native_core::spice::global_native_spice().map_err(to_py_err)?;
 
     let result = frame_xyz_basis(
-        Some(&spice_backend),
+        Some(spice_backend),
         frame_type,
         reference_body,
         &frame_params_map,
@@ -206,11 +205,11 @@ fn compute_frame_vectors<'py>(
     };
 
     let frame_params_map = extract_frame_params(frame_params)?;
-    let spice_backend = PySpiceBackend::new(py).map_err(to_py_err)?;
+    let spice_backend = native_core::spice::global_native_spice().map_err(to_py_err)?;
 
     let result = request
         .compute(
-            Some(&spice_backend),
+            Some(spice_backend),
             frame_type,
             reference_body,
             frame_params_map,

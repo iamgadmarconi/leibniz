@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+from pathlib import Path
 from typing import Any, Mapping
 
 _native = None
@@ -13,6 +14,24 @@ for _module_name in ("leibniz._native_dev", "leibniz._native", "_native_dev", "_
     else:
         _NATIVE_IMPORT_ERROR = None
         break
+
+
+def _init_spice_backend() -> None:
+    """Initialize the native SPICE backend by discovering the CSPICE DLL."""
+    if _native is None:
+        return
+    try:
+        import spiceypy
+        dll_path = Path(spiceypy.__file__).parent / "utils" / "cspice.dll"
+        if dll_path.exists():
+            _native.init_spice_backend(str(dll_path))
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+
+_init_spice_backend()
 
 
 def require_native() -> None:

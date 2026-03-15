@@ -7,12 +7,20 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Callable, Iterable, TypeVar
 
-import spiceypy
-
 from .asteroids import ASTEROID_BODY_CATALOG, is_asteroid_body_name
 from .catalog import BODY_CATALOG, BodyEntry
 
 T = TypeVar("T")
+
+
+def _get_native():
+    """Lazily import the native module to avoid circular imports."""
+    from leibniz.dynamics.native_gateway import _native
+    if _native is None:
+        raise ImportError(
+            "Native module not available. Build with maturin first."
+        )
+    return _native
 
 
 class EphemerisUnavailableError(Exception):
@@ -95,17 +103,10 @@ def _get_spk_coverage_intervals(spice_id: int) -> tuple[tuple[float, float], ...
         if cached is not None:
             return cached
 
-        cover = spiceypy.cell_double(200000)
-        for kernel_name in _loaded_spk_kernel_files():
-            kernel_path = KERNELS_DIR / kernel_name
-            try:
-                _with_spice_lock(spiceypy.spkcov, str(kernel_path), spice_id, cover)
-            except spiceypy.utils.exceptions.SpiceSPKINSUFFDATA:
-                continue
-
+        native = _get_native()
+        kernel_paths = [str(KERNELS_DIR / name) for name in _loaded_spk_kernel_files()]
         intervals = tuple(
-            tuple(float(value) for value in _with_spice_lock(spiceypy.wnfetd, cover, idx))
-            for idx in range(_with_spice_lock(spiceypy.wncard, cover))
+            tuple(iv) for iv in native.spice_spkcov(kernel_paths, spice_id)
         )
         _spk_coverage_cache[spice_id] = intervals
         return intervals
@@ -161,6 +162,7 @@ def _raise_spice_lookup_error(body_name: str, entry: BodyEntry, epoch_et: float,
 def load_kernels(*, include_asteroids: bool = False) -> None:
     """Load SPICE kernel files needed for the current request."""
     with _spice_lock:
+        native = _get_native()
         required_files = [*CORE_KERNEL_FILES]
         if include_asteroids:
             required_files.extend(ASTEROID_KERNEL_FILES)
@@ -176,7 +178,7 @@ def load_kernels(*, include_asteroids: bool = False) -> None:
         for f in required_files:
             if f in _loaded_kernel_files:
                 continue
-            spiceypy.furnsh(str(KERNELS_DIR / f))
+            native.spice_furnsh(str(KERNELS_DIR / f))
             _loaded_kernel_files.add(f)
             loaded_new_file = True
 
@@ -186,12 +188,14 @@ def load_kernels(*, include_asteroids: bool = False) -> None:
 
 def epoch_to_et(iso_str: str) -> float:
     """Convert an ISO 8601 UTC string to SPICE ephemeris time (ET)."""
-    return _with_spice_lock(spiceypy.utc2et, iso_str)
+    native = _get_native()
+    return _with_spice_lock(native.spice_utc2et, iso_str)
 
 
 def et_to_utc(epoch_et: float, fmt: str = "ISOC", prec: int = 3) -> str:
     """Convert SPICE ephemeris time (ET) to a UTC string."""
-    return _with_spice_lock(spiceypy.et2utc, epoch_et, fmt, prec)
+    native = _get_native()
+    return _with_spice_lock(native.spice_et2utc, epoch_et, fmt, prec)
 
 
 def get_body_state(body_name: str, epoch_et: float) -> list[float]:
@@ -201,9 +205,10 @@ def get_body_state(body_name: str, epoch_et: float) -> list[float]:
     if entry.spice_id == 10:
         return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     _assert_has_spk_coverage(body_name, entry, epoch_et)
+    native = _get_native()
     try:
         state, _ = _with_spice_lock(
-            spiceypy.spkezr, str(entry.spice_id), epoch_et, "ECLIPJ2000", "NONE", "10"
+            native.spice_spkezr, str(entry.spice_id), epoch_et, "ECLIPJ2000", "NONE", "10"
         )
     except Exception as exc:
         _raise_spice_lookup_error(body_name, entry, epoch_et, exc)
@@ -217,8 +222,9 @@ def body_fixed_frame_name(body_name: str) -> str:
 
 def validate_body_fixed_frame(body_name: str) -> str:
     """Return body-fixed frame name if known to loaded kernels, else raise."""
+    native = _get_native()
     frame_name = body_fixed_frame_name(body_name)
-    if _with_spice_lock(spiceypy.namfrm, frame_name) == 0:
+    if _with_spice_lock(native.spice_namfrm, frame_name) == 0:
         raise ValueError(f"body-fixed frame '{frame_name}' is unavailable in loaded kernels")
     return frame_name
 
@@ -235,6 +241,7 @@ def get_body_positions(
     Returns {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
     """
     load_kernels(include_asteroids=_requires_asteroid_kernels(body_names))
+    native = _get_native()
     dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
     sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
 
@@ -249,7 +256,7 @@ def get_body_positions(
             _assert_has_spk_coverage(name, entry, et)
             try:
                 pos, _ = _with_spice_lock(
-                    spiceypy.spkpos, str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10"
+                    native.spice_spkpos, str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10"
                 )
                 positions.append([pos[0], pos[1], pos[2]])
             except Exception as exc:
@@ -270,6 +277,7 @@ def get_body_positions_at_times(
     Returns {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
     """
     load_kernels(include_asteroids=_requires_asteroid_kernels(body_names))
+    native = _get_native()
     sample_times = [epoch_et + t for t in time_offsets]
 
     bodies: dict[str, dict] = {}
@@ -283,7 +291,7 @@ def get_body_positions_at_times(
             _assert_has_spk_coverage(name, entry, et)
             try:
                 pos, _ = _with_spice_lock(
-                    spiceypy.spkpos, str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10"
+                    native.spice_spkpos, str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10"
                 )
                 positions.append([pos[0], pos[1], pos[2]])
             except Exception as exc:
@@ -309,12 +317,13 @@ def sample_body_fixed_rotations(
     }.
     """
     load_kernels()
+    native = _get_native()
     fixed_frame = validate_body_fixed_frame(body_name)
     dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
     sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
     rotations_flat: list[float] = []
     for et in sample_times:
-        rot = _with_spice_lock(spiceypy.pxform, from_frame, fixed_frame, et)
+        rot = _with_spice_lock(native.spice_pxform, from_frame, fixed_frame, et)
         rotations_flat.extend(
             [
                 float(rot[0][0]),
