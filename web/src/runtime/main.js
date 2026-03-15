@@ -345,6 +345,7 @@ function renderLoop(frameTimestampMs = 0) {
       const pos = interpolateBodyPosition(id, animTime);
       if (pos) mesh.position.set(pos[0], pos[1], pos[2]);
     }
+    orientStationsToSurface();
 
     updateOrbitTrails(orbitLines, getTimeFraction(animTime));
 
@@ -613,6 +614,7 @@ async function applyBodyEphemeris(bodyEphemeris) {
 
 function updateBodyRotations() {
   for (const mesh of Object.values(bodyMeshes)) {
+    if (mesh.userData.isStation) continue;
     const period = mesh.userData.rotationPeriodSec;
     if (!period) continue;
     let theta;
@@ -765,7 +767,7 @@ export async function loadInitialView() {
 function estimateRadius(bodyId) {
   if (isAsteroidBodyId(bodyId)) return 50;
   if (isCometBodyId(bodyId)) return 5;
-  if (isGroundStationId(bodyId)) return 1;
+  if (isGroundStationId(bodyId)) return 6378 * 0.06;
   const radii = {
     sun: 696340,
     mercury: 2439.7,
