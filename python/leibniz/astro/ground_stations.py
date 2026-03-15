@@ -60,10 +60,15 @@ def get_ground_station_positions(
     t0_offset: float,
     tf_offset: float,
     n_samples: int,
+    *,
+    sample_times_et: list[float] | None = None,
 ) -> dict[str, Any]:
     """Compute ground station positions in ECLIPJ2000 over a time span.
 
     Uses SPICE station SPK kernels directly — no manual geodetic conversion.
+
+    If *sample_times_et* is provided, those exact epochs are used instead of
+    computing evenly-spaced samples from the offset/count parameters.
 
     Returns the same format as ``get_body_positions()``:
         {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
@@ -73,8 +78,11 @@ def get_ground_station_positions(
     load_kernels()
     native = _get_native()
 
-    dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
-    sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
+    if sample_times_et is not None:
+        sample_times = list(sample_times_et)
+    else:
+        dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
+        sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
 
     bodies: dict[str, dict] = {}
 

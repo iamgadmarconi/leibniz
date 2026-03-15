@@ -56,6 +56,8 @@ ASTEROID_KERNELS = [
     ("codes_300ast_20100725.bsp", "spk/asteroids/codes_300ast_20100725.bsp"),
 ]
 STATION_KERNELS = [
+    ("earth_latest_high_prec.bpc", "pck/earth_latest_high_prec.bpc"),
+    ("earth_2025_250826_2125_predict.bpc", "pck/earth_2025_250826_2125_predict.bpc"),
     ("earthstns_itrf93_201023.bsp", "spk/stations/earthstns_itrf93_201023.bsp"),
 ]
 
