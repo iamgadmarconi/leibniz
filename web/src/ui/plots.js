@@ -199,15 +199,54 @@ function componentAxisLabel(component) {
   return "|a|";
 }
 
-function buildGroundTrack(states) {
+const BODY_RADIUS_KM = {
+  sun: 696340,
+  mercury: 2439.7,
+  venus: 6051.8,
+  earth: 6371,
+  moon: 1737.4,
+  mars: 3389.5,
+  jupiter: 69911,
+  saturn: 58232,
+  uranus: 25362,
+  neptune: 24622,
+  pluto: 1188.3,
+};
+
+function formatTimeSeconds(t) {
+  if (!Number.isFinite(t) || t < 0) return null;
+  if (t < 60) return t.toFixed(2) + " s";
+  if (t < 3600) return (t / 60).toFixed(2) + " min";
+  if (t < 86400) return (t / 3600).toFixed(2) + " h";
+  const d = Math.floor(t / 86400);
+  const h = Math.floor((t % 86400) / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  return `${h}h ${m}m`;
+}
+
+function isPointInSunlight(lonDeg, latDeg, subsolarLonDeg, subsolarLatDeg) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const slat = Math.sin(toRad(latDeg));
+  const clat = Math.cos(toRad(latDeg));
+  const sslat = Math.sin(toRad(subsolarLatDeg));
+  const cslat = Math.cos(toRad(subsolarLatDeg));
+  const dlon = toRad(subsolarLonDeg - lonDeg);
+  const cosSep = slat * sslat + clat * cslat * Math.cos(dlon);
+  return cosSep > 0;
+}
+
+function buildGroundTrack(states, bodyRadiusKm) {
   const markerLon = [];
   const markerLat = [];
+  const markerAlt = [];
   const lineLon = [];
   const lineLat = [];
   const lineIndexMap = [];
+  const R = typeof bodyRadiusKm === "number" && bodyRadiusKm > 0 ? bodyRadiusKm : null;
 
   if (!Array.isArray(states) || states.length === 0) {
-    return { markerLon, markerLat, lineLon, lineLat, lineIndexMap };
+    return { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap };
   }
 
   let prevLon = null;
@@ -219,6 +258,12 @@ function buildGroundTrack(states) {
     const rho = Math.hypot(x, y);
     const lon = clampAngleDeg((Math.atan2(y, x) * 180) / Math.PI);
     const lat = (Math.atan2(z, rho) * 180) / Math.PI;
+    const r = Math.hypot(x, y, z);
+    if (R != null && r > 0 && r !== R) {
+      markerAlt.push(r - R);
+    } else if (R != null) {
+      markerAlt.push(0);
+    }
 
     markerLon.push(lon);
     markerLat.push(lat);
@@ -233,7 +278,7 @@ function buildGroundTrack(states) {
     prevLon = lon;
   }
 
-  return { markerLon, markerLat, lineLon, lineLat, lineIndexMap };
+  return { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap };
 }
 
 function resolveBackdropSource(source) {
@@ -384,12 +429,12 @@ function getGroundTrackBackdropImage(referenceBody, overrideSource = null) {
   return [
     {
       source,
-      xref: "paper",
-      yref: "paper",
-      x: 0,
-      y: 1,
-      sizex: 1,
-      sizey: 1,
+      xref: "x",
+      yref: "y",
+      x: -180,
+      y: 90,
+      sizex: 360,
+      sizey: 180,
       xanchor: "left",
       yanchor: "top",
       sizing: "stretch",
@@ -443,6 +488,7 @@ export function createPlotController(config) {
     times: [],
     markerLon: [],
     markerLat: [],
+    markerAlt: [],
     lineLon: [],
     lineLat: [],
     lineIndexMap: [],
@@ -772,12 +818,17 @@ export function createPlotController(config) {
     const states = result && result.states;
     const times = Array.isArray(result?.times) ? result.times : [];
     const terminator = result?.ground_track_terminator;
-    const { markerLon, markerLat, lineLon, lineLat, lineIndexMap } = buildGroundTrack(states);
+    const bodyRadiusKm = BODY_RADIUS_KM[(referenceBody || "").toLowerCase()];
+    const { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap } = buildGroundTrack(
+      states,
+      bodyRadiusKm,
+    );
 
     latestTrack = {
       times,
       markerLon,
       markerLat,
+      markerAlt,
       lineLon,
       lineLat,
       lineIndexMap,
@@ -882,10 +933,23 @@ export function createPlotController(config) {
       const rows = [];
       if (referenceBody) rows.push(["Reference", String(referenceBody)]);
       rows.push(["Frame", getGroundTrackFrameMode(frameType)]);
-      if (t != null && Number.isFinite(t)) rows.push(["Time", t.toFixed(2) + " s"]);
+      if (times.length > 0) rows.push(["Point", `${idx + 1} of ${times.length}`]);
+      if (t != null && Number.isFinite(t)) {
+        rows.push(["Time", t.toFixed(2) + " s"]);
+        const fmt = formatTimeSeconds(t);
+        if (fmt && fmt !== t.toFixed(2) + " s") rows.push(["Elapsed", fmt]);
+      }
       if (lon != null && lat != null && Number.isFinite(lon) && Number.isFinite(lat)) {
         rows.push(["Lon", lon.toFixed(3) + "°"]);
         rows.push(["Lat", lat.toFixed(3) + "°"]);
+      }
+      const alt = Array.isArray(markerAlt) && idx < markerAlt.length ? markerAlt[idx] : null;
+      if (alt != null && Number.isFinite(alt)) rows.push(["Altitude", alt.toFixed(1) + " km"]);
+      const subsolar = getSubsolarAtIndex(idx);
+      if (subsolar) {
+        rows.push(["Subsolar", `${subsolar.lon.toFixed(1)}°, ${subsolar.lat.toFixed(1)}°`]);
+        if (lon != null && lat != null)
+          rows.push(["Illumination", isPointInSunlight(lon, lat, subsolar.lon, subsolar.lat) ? "Day" : "Night"]);
       }
       if (rows.length === 0) {
         groundTrackMetaEl.innerHTML = '<div class="workflow-meta-empty">No result.</div>';
@@ -958,9 +1022,22 @@ export function createPlotController(config) {
       const rows = [];
       if (latestReferenceBody) rows.push(["Reference", String(latestReferenceBody)]);
       rows.push(["Frame", getGroundTrackFrameMode(latestFrameType)]);
-      if (t != null && Number.isFinite(t)) rows.push(["Time", t.toFixed(2) + " s"]);
+      const n = latestTrack.times?.length ?? 0;
+      if (n > 0) rows.push(["Point", `${idx + 1} of ${n}`]);
+      if (t != null && Number.isFinite(t)) {
+        rows.push(["Time", t.toFixed(2) + " s"]);
+        const fmt = formatTimeSeconds(t);
+        if (fmt && fmt !== t.toFixed(2) + " s") rows.push(["Elapsed", fmt]);
+      }
       rows.push(["Lon", lon.toFixed(3) + "°"]);
       rows.push(["Lat", lat.toFixed(3) + "°"]);
+      const alt = latestTrack.markerAlt?.[idx];
+      if (alt != null && Number.isFinite(alt)) rows.push(["Altitude", alt.toFixed(1) + " km"]);
+      const subsolar = getSubsolarAtIndex(idx);
+      if (subsolar) {
+        rows.push(["Subsolar", `${subsolar.lon.toFixed(1)}°, ${subsolar.lat.toFixed(1)}°`]);
+        rows.push(["Illumination", isPointInSunlight(lon, lat, subsolar.lon, subsolar.lat) ? "Day" : "Night"]);
+      }
       groundTrackMetaEl.innerHTML =
         '<div class="workflow-meta-title">Ground Track</div>' +
         '<table class="workflow-meta-table">' +
