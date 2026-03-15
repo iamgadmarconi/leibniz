@@ -129,26 +129,30 @@ export class TrajectoryRenderer {
       const iidx = Math.floor(fidx);
       const frac = fidx - iidx;
       const n = this.positions.length;
-      const a = this.positions[Math.min(iidx, n - 1)];
-      const b = this.positions[Math.min(iidx + 1, n - 1)];
+      const ai = Math.min(iidx, n - 1);
+      const bi = Math.min(iidx + 1, n - 1);
+      const a = this.positions[ai];
+      const b = this.positions[bi];
       const px = a[0] + (b[0] - a[0]) * frac;
       const py = a[1] + (b[1] - a[1]) * frac;
       const pz = a[2] + (b[2] - a[2]) * frac;
 
       const marker = new THREE.Group();
       marker.position.set(px, py, pz);
+      marker.userData.burnEpoch = m.epoch;
 
       const cone = new THREE.Mesh(
         coneGeom,
         new THREE.MeshBasicMaterial({ color: 0xff8800 }),
       );
 
-      // Orient cone along delta-V direction in scene coords
-      const dv = toScene(m.delta_v[0], m.delta_v[1], m.delta_v[2], 1);
-      const dvDir = new THREE.Vector3(dv[0], dv[1], dv[2]);
-      if (dvDir.lengthSq() > 1e-20) {
-        dvDir.normalize();
-        cone.quaternion.setFromUnitVectors(forward, dvDir);
+      // Orient cone along trajectory tangent (velocity direction) at burn epoch.
+      // This is frame-independent — always points prograde regardless of how
+      // the delta-v was specified (inertial, LVLH, VNB).
+      const tangent = new THREE.Vector3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      if (tangent.lengthSq() > 1e-20) {
+        tangent.normalize();
+        cone.quaternion.setFromUnitVectors(forward, tangent);
       }
       marker.add(cone);
 
@@ -159,7 +163,7 @@ export class TrajectoryRenderer {
         transparent: true,
         opacity: 0.4,
       }));
-      ring.lookAt(dvDir.lengthSq() > 1e-20 ? dvDir : new THREE.Vector3(0, 0, 1));
+      ring.lookAt(tangent.lengthSq() > 1e-20 ? tangent : new THREE.Vector3(0, 0, 1));
       marker.add(ring);
 
       this.burnMarkers.add(marker);
@@ -201,6 +205,13 @@ export class TrajectoryRenderer {
     if (dir.lengthSq() > 1e-20) {
       dir.normalize();
       this.marker.quaternion.setFromUnitVectors(forward, dir);
+    }
+
+    // Show burn markers only at and after their maneuver epoch
+    if (this.burnMarkers) {
+      for (const bm of this.burnMarkers.children) {
+        bm.visible = t >= bm.userData.burnEpoch;
+      }
     }
   }
 
