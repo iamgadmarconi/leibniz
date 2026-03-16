@@ -1,13 +1,14 @@
-use super::sqp::{NlpProblem, solve};
 /// Monotonic Basin Hopping -- a meta-algorithm that wraps a local optimizer
 /// with random perturbation restarts.
 ///
 /// Based on PaGMO's generalized MBH (pagmo::mbh):
 ///   1. Perturb the current best solution within a neighborhood.
 ///   2. Run the inner optimizer from the perturbed point.
-///   3. Keep the result only if it improves on the current best.
+///   3. Keep the result only if it improves on the current best
+///      (using feasibility-first comparison for constrained problems).
 ///   4. Stop after `stop` consecutive non-improvements.
-use super::types::{SqpOptions, TerminationReason};
+use super::sqp::{NlpProblem, solve};
+use super::types::{OptimizationResult, SqpOptions, TerminationReason};
 
 /// Configuration for Monotonic Basin Hopping.
 #[derive(Debug, Clone)]
@@ -42,12 +43,52 @@ pub struct MbhResult {
     pub x: Vec<f64>,
     /// Objective value at best solution.
     pub f: f64,
+    /// Constraint violation norm at best solution (0.0 = feasible).
+    pub constraint_violation: f64,
     /// Total number of inner optimizer calls (hops).
     pub hops: usize,
     /// Total objective function evaluations across all hops.
     pub f_evals: usize,
     /// Termination reason.
     pub termination: TerminationReason,
+}
+
+/// Compute total constraint violation from an SQP result.
+///
+/// Equality constraints (first `m_eq`) use absolute value; inequality
+/// constraints use max(0, c_i).  Values within `c_tol` are treated as
+/// satisfied.
+fn constraint_violation(result: &OptimizationResult, m_eq: usize, c_tol: f64) -> f64 {
+    let mut cv = 0.0;
+    for (i, &c) in result.constraints.iter().enumerate() {
+        let v = if i < m_eq { c.abs() } else { c.max(0.0) };
+        if v > c_tol {
+            cv += v;
+        }
+    }
+    cv
+}
+
+/// PaGMO-style feasibility-first comparison (`compare_fc`).
+///
+/// Returns `true` if the candidate is strictly better than the incumbent:
+///   - feasible beats infeasible regardless of objective
+///   - both feasible: lower objective wins
+///   - both infeasible: lower total constraint violation wins
+fn is_improvement(
+    candidate_f: f64,
+    candidate_cv: f64,
+    incumbent_f: f64,
+    incumbent_cv: f64,
+) -> bool {
+    let cand_feas = candidate_cv == 0.0;
+    let inc_feas = incumbent_cv == 0.0;
+    match (cand_feas, inc_feas) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => candidate_f < incumbent_f,
+        (false, false) => candidate_cv < incumbent_cv,
+    }
 }
 
 /// Simple xorshift64 PRNG (same as in de.rs, kept local to avoid coupling).
@@ -102,12 +143,14 @@ pub fn solve_mbh(problem: &mut NlpProblem<'_>, x0: &[f64], options: &MbhOptions)
         "perturbation must be in (0, 1]"
     );
 
+    let c_tol = options.sqp_options.constraint_tolerance;
     let mut rng = Rng::new(options.seed);
 
     // Run the first local solve from x0
     let first = solve(problem, x0, &options.sqp_options);
     let mut best_x = first.x.clone();
     let mut best_f = first.f;
+    let mut best_cv = constraint_violation(&first, problem.m_eq, c_tol);
     let mut total_f_evals = first.f_evals;
     let mut hops = 1usize;
     let mut consecutive_failures = 0usize;
@@ -129,8 +172,10 @@ pub fn solve_mbh(problem: &mut NlpProblem<'_>, x0: &[f64], options: &MbhOptions)
         total_f_evals += result.f_evals;
         hops += 1;
 
-        if result.f < best_f {
+        let candidate_cv = constraint_violation(&result, problem.m_eq, c_tol);
+        if is_improvement(result.f, candidate_cv, best_f, best_cv) {
             best_f = result.f;
+            best_cv = candidate_cv;
             best_x = result.x;
             consecutive_failures = 0;
         } else {
@@ -141,9 +186,10 @@ pub fn solve_mbh(problem: &mut NlpProblem<'_>, x0: &[f64], options: &MbhOptions)
     MbhResult {
         x: best_x,
         f: best_f,
+        constraint_violation: best_cv,
         hops,
         f_evals: total_f_evals,
-        termination: TerminationReason::Converged,
+        termination: TerminationReason::Stagnated,
     }
 }
 

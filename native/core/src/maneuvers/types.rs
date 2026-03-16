@@ -28,11 +28,107 @@ pub enum ManeuverKind {
     FiniteBurn,
 }
 
+// ---------------------------------------------------------------------------
+// Event-based trigger types
+// ---------------------------------------------------------------------------
+
+/// Direction of a threshold crossing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrossingDirection {
+    /// Detect crossings in either direction.
+    Either,
+    /// Value increasing through threshold.
+    Ascending,
+    /// Value decreasing through threshold.
+    Descending,
+}
+
+impl CrossingDirection {
+    /// Convert to the integrator direction convention: 0 = either, +1 = ascending, -1 = descending.
+    pub fn to_direction_int(self) -> i32 {
+        match self {
+            Self::Either => 0,
+            Self::Ascending => 1,
+            Self::Descending => -1,
+        }
+    }
+}
+
+/// Orbital event conditions that can trigger a burn.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventCondition {
+    // --- Tier 1: Apsidal and nodal events ---
+    /// Periapsis passage (radial velocity crosses zero, negative → positive).
+    Periapsis,
+    /// Apoapsis passage (radial velocity crosses zero, positive → negative).
+    Apoapsis,
+    /// Ascending node crossing (z crosses zero, negative → positive).
+    AscendingNode,
+    /// Descending node crossing (z crosses zero, positive → negative).
+    DescendingNode,
+
+    // --- Tier 2: Threshold crossings ---
+    /// True anomaly crossing. Angle in radians.
+    TrueAnomaly { angle_deg: f64 },
+    /// Radius/altitude crossing (km from origin or frame_origin).
+    Radius {
+        radius_km: f64,
+        direction: CrossingDirection,
+    },
+
+    // --- Tier 3: Multi-body events ---
+    /// Closest approach to a body (d/dt(distance) crosses zero, negative → positive).
+    ClosestApproach { body_index: usize },
+    /// Entry into a body's sphere of influence (distance drops below threshold).
+    SoiEntry {
+        body_index: usize,
+        soi_radius_km: f64,
+    },
+    /// Exit from a body's sphere of influence (distance rises above threshold).
+    SoiExit {
+        body_index: usize,
+        soi_radius_km: f64,
+    },
+    /// Entry into eclipse behind a body (shadow factor drops below 0.5).
+    EclipseEntry {
+        occulting_body_index: usize,
+        sun_index: usize,
+    },
+    /// Exit from eclipse (shadow factor rises above 0.5).
+    EclipseExit {
+        occulting_body_index: usize,
+        sun_index: usize,
+    },
+}
+
+/// Specification of an event-based burn trigger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventTrigger {
+    /// The event condition to detect.
+    pub condition: EventCondition,
+    /// Which occurrence to fire on (1 = first, 2 = second, etc.).
+    pub occurrence: u32,
+    /// Optional time window `[t_min, t_max]` restricting the search.
+    pub window: Option<[f64; 2]>,
+    /// Offset in seconds applied after the event is detected.
+    /// Allows patterns like "burn 30 seconds after periapsis".
+    pub offset: f64,
+}
+
+/// How a burn's application time is determined.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BurnTrigger {
+    /// Absolute epoch (seconds from t0). Original behavior.
+    Epoch(f64),
+    /// Triggered by an orbital event.
+    Event(EventTrigger),
+}
+
 /// Specification of a single impulsive burn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImpulsiveBurnSpec {
-    /// Epoch of the burn (seconds, in propagation time).
-    pub epoch: f64,
+    /// How the burn time is determined.
+    pub trigger: BurnTrigger,
     /// Delta-V vector (km/s).
     pub delta_v: [f64; 3],
     /// Reference frame for `delta_v`.
@@ -41,30 +137,62 @@ pub struct ImpulsiveBurnSpec {
     /// burn epoch. Used to compute relative state for LVLH/VNB in n-body mode.
     /// Defaults to zero (correct when the integration frame is body-centered).
     pub frame_origin: [f64; 6],
+    /// Epoch resolved during propagation (filled for event-triggered burns).
+    pub resolved_epoch: Option<f64>,
 }
 
 impl ImpulsiveBurnSpec {
+    /// Create a burn at a fixed epoch (backwards-compatible constructor).
     pub fn new(epoch: f64, delta_v: [f64; 3]) -> Self {
         Self {
-            epoch,
+            trigger: BurnTrigger::Epoch(epoch),
             delta_v,
             frame: BurnFrame::Inertial,
             frame_origin: [0.0; 6],
+            resolved_epoch: Some(epoch),
         }
     }
 
+    /// Create a burn at a fixed epoch with a specified frame.
     pub fn with_frame(epoch: f64, delta_v: [f64; 3], frame: BurnFrame) -> Self {
         Self {
-            epoch,
+            trigger: BurnTrigger::Epoch(epoch),
             delta_v,
             frame,
             frame_origin: [0.0; 6],
+            resolved_epoch: Some(epoch),
         }
+    }
+
+    /// Create a burn triggered by an orbital event.
+    pub fn event_triggered(trigger: EventTrigger, delta_v: [f64; 3], frame: BurnFrame) -> Self {
+        Self {
+            trigger: BurnTrigger::Event(trigger),
+            delta_v,
+            frame,
+            frame_origin: [0.0; 6],
+            resolved_epoch: None,
+        }
+    }
+
+    /// Return the epoch if already known (fixed or resolved).
+    pub fn epoch(&self) -> Option<f64> {
+        self.resolved_epoch
     }
 
     /// Delta-V magnitude (km/s).
     pub fn magnitude(&self) -> f64 {
         norm3(self.delta_v)
+    }
+
+    /// True if this burn's trigger is a fixed epoch.
+    pub fn is_epoch_trigger(&self) -> bool {
+        matches!(self.trigger, BurnTrigger::Epoch(_))
+    }
+
+    /// True if this burn's trigger is event-based.
+    pub fn is_event_trigger(&self) -> bool {
+        matches!(self.trigger, BurnTrigger::Event(_))
     }
 }
 
@@ -101,7 +229,7 @@ pub struct ManeuverLeg {
 pub struct ManeuverTrajectory {
     /// Trajectory legs between burns.
     pub legs: Vec<ManeuverLeg>,
-    /// Burns that were applied.
+    /// Burns that were applied (with resolved_epoch filled in).
     pub burns: Vec<ImpulsiveBurnSpec>,
     /// Total delta-V (km/s).
     pub total_delta_v: f64,
@@ -113,6 +241,8 @@ pub struct ManeuverTrajectory {
     pub event_time: Option<f64>,
     /// State at the event crossing (if any).
     pub event_state: Option<Vec<f64>>,
+    /// Indices of burns whose event triggers were never resolved.
+    pub unresolved_burns: Vec<usize>,
 }
 
 impl ManeuverTrajectory {

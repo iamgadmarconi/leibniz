@@ -13,3 +13,4 @@ class SimulationResult:
     rejected_steps: int
     body_ephemeris: dict[str, list[list[float]]] | None = None
     acceleration_diagnostics: dict[str, Any] | None = None
+    resolved_maneuver_epochs: list[float] | None = None

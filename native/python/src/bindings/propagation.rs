@@ -12,8 +12,11 @@ use crate::bindings::propagation_inputs::{
 use crate::bindings::py_arrays::read_vec1_bounded;
 use native_core::dynamics;
 use native_core::jit;
-use native_core::maneuvers::sequence::propagate_with_maneuvers;
-use native_core::maneuvers::types::{BurnFrame, ImpulsiveBurnSpec};
+use native_core::maneuvers::event_conditions::EventContext;
+use native_core::maneuvers::sequence::{propagate_with_maneuvers, propagate_with_maneuvers_ctx};
+use native_core::maneuvers::types::{
+    BurnFrame, BurnTrigger, CrossingDirection, EventCondition, EventTrigger, ImpulsiveBurnSpec,
+};
 use native_core::propagation::{DiagnosticsOptions, EventOptions, PropagationService};
 
 const DEFAULT_MAX_STEPS: usize = native_core::propagation::MAX_INTEGRATOR_STEPS;
@@ -303,20 +306,17 @@ fn validate_equations(equations: Vec<String>, constants: &Bound<'_, PyDict>) -> 
     Ok(true)
 }
 
-fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<Vec<ImpulsiveBurnSpec>> {
+fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<(Vec<ImpulsiveBurnSpec>, bool)> {
     let mut out = Vec::with_capacity(burns.len());
+    let mut has_event_triggers = false;
     for item in burns.iter() {
         let dict = item.downcast::<PyDict>().map_err(|_| {
             pyo3::exceptions::PyValueError::new_err(
-                "each burn must be a dict with 'epoch' and 'delta_v'",
+                "each burn must be a dict with 'epoch' or 'trigger', and 'delta_v'",
             )
         })?;
-        let epoch: f64 = dict
-            .get_item("epoch")?
-            .and_then(|v| v.extract().ok())
-            .ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err("burn missing 'epoch' (float)")
-            })?;
+
+        // Parse delta_v (required for all burns)
         let dv_any = dict.get_item("delta_v")?.ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err("burn missing 'delta_v' (list of 3 floats)")
         })?;
@@ -332,6 +332,7 @@ fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<Vec<ImpulsiveBurnSpec>> {
         let vy: f64 = dv_list.get_item(1)?.extract().unwrap_or(0.0);
         let vz: f64 = dv_list.get_item(2)?.extract().unwrap_or(0.0);
 
+        // Parse frame
         let frame_str: String = dict
             .get_item("frame")?
             .and_then(|v| v.extract().ok())
@@ -347,7 +348,7 @@ fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<Vec<ImpulsiveBurnSpec>> {
             }
         };
 
-        // Parse optional frame_origin [x, y, z, vx, vy, vz] of the reference body
+        // Parse optional frame_origin
         let mut frame_origin = [0.0f64; 6];
         if let Some(origin_any) = dict.get_item("frame_origin")? {
             if let Ok(origin_list) = origin_any.downcast::<PyList>() {
@@ -358,11 +359,150 @@ fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<Vec<ImpulsiveBurnSpec>> {
             }
         }
 
-        let mut spec = ImpulsiveBurnSpec::with_frame(epoch, [vx, vy, vz], frame);
-        spec.frame_origin = frame_origin;
+        // Determine trigger: epoch-based or event-based
+        let trigger_dict = dict.get_item("trigger")?;
+        let epoch_val: Option<f64> = dict.get_item("epoch")?.and_then(|v| v.extract().ok());
+
+        let spec = if let Some(trigger_any) = trigger_dict {
+            // Event-triggered burn
+            has_event_triggers = true;
+            let trigger = trigger_any
+                .downcast::<PyDict>()
+                .map_err(|_| pyo3::exceptions::PyValueError::new_err("trigger must be a dict"))?;
+            let event_trigger = parse_event_trigger(trigger)?;
+            let mut s = ImpulsiveBurnSpec::event_triggered(event_trigger, [vx, vy, vz], frame);
+            s.frame_origin = frame_origin;
+            s
+        } else if let Some(epoch) = epoch_val {
+            // Epoch-triggered burn (backwards compatible)
+            let mut s = ImpulsiveBurnSpec::with_frame(epoch, [vx, vy, vz], frame);
+            s.frame_origin = frame_origin;
+            s
+        } else {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "burn must have either 'epoch' (float) or 'trigger' (dict)",
+            ));
+        };
+
         out.push(spec);
     }
-    Ok(out)
+    Ok((out, has_event_triggers))
+}
+
+fn parse_event_trigger(dict: &Bound<'_, PyDict>) -> PyResult<EventTrigger> {
+    let condition_str: String = dict
+        .get_item("condition")?
+        .and_then(|v| v.extract().ok())
+        .ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("trigger missing 'condition' (string)")
+        })?;
+
+    let occurrence: u32 = dict
+        .get_item("occurrence")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(1);
+
+    let offset: f64 = dict
+        .get_item("offset")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(0.0);
+
+    let threshold: Option<f64> = dict.get_item("threshold")?.and_then(|v| v.extract().ok());
+
+    let direction_str: String = dict
+        .get_item("direction")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or_else(|| "either".to_string());
+    let direction = match direction_str.to_ascii_lowercase().as_str() {
+        "ascending" => CrossingDirection::Ascending,
+        "descending" => CrossingDirection::Descending,
+        _ => CrossingDirection::Either,
+    };
+
+    let body_index: Option<usize> = dict.get_item("body_index")?.and_then(|v| v.extract().ok());
+
+    let soi_radius_km: Option<f64> = dict
+        .get_item("soi_radius_km")?
+        .and_then(|v| v.extract().ok());
+
+    let sun_index: Option<usize> = dict.get_item("sun_index")?.and_then(|v| v.extract().ok());
+
+    // Parse optional window [t_min, t_max]
+    let window: Option<[f64; 2]> = dict.get_item("window")?.and_then(|v| {
+        let list = v.downcast::<PyList>().ok()?;
+        if list.len() == 2 {
+            let a: f64 = list.get_item(0).ok()?.extract().ok()?;
+            let b: f64 = list.get_item(1).ok()?.extract().ok()?;
+            Some([a, b])
+        } else {
+            None
+        }
+    });
+
+    let condition = match condition_str.to_ascii_lowercase().as_str() {
+        "periapsis" => EventCondition::Periapsis,
+        "apoapsis" => EventCondition::Apoapsis,
+        "ascending_node" => EventCondition::AscendingNode,
+        "descending_node" => EventCondition::DescendingNode,
+        "true_anomaly" => EventCondition::TrueAnomaly {
+            angle_deg: threshold.unwrap_or(0.0),
+        },
+        "radius" => EventCondition::Radius {
+            radius_km: threshold.ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "radius event requires 'threshold' (radius_km)",
+                )
+            })?,
+            direction,
+        },
+        "closest_approach" => EventCondition::ClosestApproach {
+            body_index: body_index.ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "closest_approach event requires 'body_index'",
+                )
+            })?,
+        },
+        "soi_entry" => EventCondition::SoiEntry {
+            body_index: body_index.ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("soi_entry event requires 'body_index'")
+            })?,
+            soi_radius_km: soi_radius_km.ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("soi_entry event requires 'soi_radius_km'")
+            })?,
+        },
+        "soi_exit" => EventCondition::SoiExit {
+            body_index: body_index.ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("soi_exit event requires 'body_index'")
+            })?,
+            soi_radius_km: soi_radius_km.ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("soi_exit event requires 'soi_radius_km'")
+            })?,
+        },
+        "eclipse_entry" => EventCondition::EclipseEntry {
+            occulting_body_index: body_index.ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("eclipse_entry event requires 'body_index'")
+            })?,
+            sun_index: sun_index.unwrap_or(0),
+        },
+        "eclipse_exit" => EventCondition::EclipseExit {
+            occulting_body_index: body_index.ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("eclipse_exit event requires 'body_index'")
+            })?,
+            sun_index: sun_index.unwrap_or(0),
+        },
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown event condition '{other}'"
+            )));
+        }
+    };
+
+    Ok(EventTrigger {
+        condition,
+        occurrence,
+        window,
+        offset,
+    })
 }
 
 #[pyfunction]
@@ -396,7 +536,7 @@ fn integrate_native_with_maneuvers<'py>(
     max_steps: usize,
     order: u8,
     steps_per_segment: usize,
-) -> PyResult<PyIntegrateReturn<'py>> {
+) -> PyResult<Py<pyo3::types::PyTuple>> {
     let params_map = extract_params(params)?;
     let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
 
@@ -428,24 +568,90 @@ fn integrate_native_with_maneuvers<'py>(
         ));
     }
 
-    let burn_specs = parse_burns(burns)?;
+    let (burn_specs, has_events) = parse_burns(burns)?;
     let integrator =
         make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?;
 
-    let traj = propagate_with_maneuvers(
-        model.as_ref(),
-        &y0_vec,
-        &burn_specs,
-        [t_start, t_end],
-        integrator,
-        steps_per_segment.max(2),
-        None,
-        EventOptions::default(),
-    )
-    .map_err(to_py_err)?;
+    // Build EventContext with mu from the model params
+    let mu: f64 = params
+        .get_item("mu")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(398_600.4418);
+    let event_ctx = EventContext {
+        mu,
+        ..EventContext::default()
+    };
+
+    let traj = if has_events {
+        propagate_with_maneuvers_ctx(
+            model.as_ref(),
+            &y0_vec,
+            &burn_specs,
+            [t_start, t_end],
+            integrator,
+            steps_per_segment.max(2),
+            None,
+            EventOptions::default(),
+            &event_ctx,
+        )
+        .map_err(to_py_err)?
+    } else {
+        propagate_with_maneuvers(
+            model.as_ref(),
+            &y0_vec,
+            &burn_specs,
+            [t_start, t_end],
+            integrator,
+            steps_per_segment.max(2),
+            None,
+            EventOptions::default(),
+        )
+        .map_err(to_py_err)?
+    };
+
+    // Build resolved epochs in original input order (not queue/applied order).
+    // For each original burn, find its resolved epoch from the applied burns.
+    let resolved_epochs: Vec<Option<f64>> = burn_specs
+        .iter()
+        .map(|orig| {
+            // Epoch burns: resolved epoch is always the trigger epoch
+            if let BurnTrigger::Epoch(ep) = &orig.trigger {
+                return Some(*ep);
+            }
+            // Event burns: find the matching applied burn by delta_v and frame
+            traj.burns
+                .iter()
+                .find(|ab| {
+                    ab.delta_v == orig.delta_v && ab.frame == orig.frame && ab.is_event_trigger()
+                })
+                .and_then(|ab| ab.resolved_epoch)
+        })
+        .collect();
 
     let result = traj.to_integration_result(model.as_ref());
-    pack_result(py, result)
+    let base = pack_result(py, result)?;
+    // Append resolved_epochs as a 9th element
+    let epochs_list =
+        pyo3::types::PyList::new(py, resolved_epochs.iter().map(|e| e.unwrap_or(f64::NAN)))?;
+    let tup = pyo3::types::PyTuple::new(py, &[base.0.as_any(), base.1.as_any(), base.2.as_any()])?;
+    // Build full result tuple with all fields including resolved epochs
+    let full = pyo3::types::PyTuple::new(
+        py,
+        &[
+            tup.get_item(0)?,
+            tup.get_item(1)?,
+            tup.get_item(2)?,
+            base.3.into_pyobject(py)?.to_owned().into_any(),
+            base.4.into_pyobject(py)?.to_owned().into_any(),
+            base.5.into_pyobject(py)?.to_owned().into_any(),
+            base.6.into_pyobject(py)?.to_owned().into_any(),
+            base.7
+                .map(|v| v.into_any())
+                .unwrap_or_else(|| py.None().into_bound(py)),
+            epochs_list.into_any(),
+        ],
+    )?;
+    Ok(full.unbind())
 }
 
 #[pyfunction]
@@ -465,6 +671,7 @@ fn integrate_native_with_maneuvers<'py>(
     max_steps = DEFAULT_MAX_STEPS,
     order = 4,
     steps_per_segment = 100,
+    central_body_index = None,
 ))]
 fn integrate_nbody_with_maneuvers<'py>(
     py: Python<'py>,
@@ -483,7 +690,8 @@ fn integrate_nbody_with_maneuvers<'py>(
     max_steps: usize,
     order: u8,
     steps_per_segment: usize,
-) -> PyResult<PyIntegrateReturn<'py>> {
+    central_body_index: Option<usize>,
+) -> PyResult<Py<pyo3::types::PyTuple>> {
     let mus = read_vec1_bounded(
         "body_mus",
         body_mus,
@@ -525,32 +733,92 @@ fn integrate_nbody_with_maneuvers<'py>(
         ));
     }
 
-    let positions_arc = std::sync::Arc::<[f64]>::from(positions);
-    let sample_times_arc = std::sync::Arc::<[f64]>::from(sample_times_vec);
+    let positions_arc = std::sync::Arc::<[f64]>::from(positions.clone());
+    let sample_times_arc = std::sync::Arc::<[f64]>::from(sample_times_vec.clone());
 
-    let model_spec = dynamics::build_n_body_model_spec(mus, positions_arc, sample_times_arc)
-        .map_err(to_py_err)?;
+    let model_spec =
+        dynamics::build_n_body_model_spec(mus.clone(), positions_arc, sample_times_arc)
+            .map_err(to_py_err)?;
 
     let model = dynamics::catalog::ModelFactory::build(&model_spec).map_err(to_py_err)?;
 
-    let burn_specs = parse_burns(burns)?;
+    let (burn_specs, has_events) = parse_burns(burns)?;
     let integrator =
         make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?;
 
-    let traj = propagate_with_maneuvers(
-        model.as_ref(),
-        &y0_vec,
-        &burn_specs,
-        [t_start, t_end],
-        integrator,
-        steps_per_segment.max(2),
-        None,
-        EventOptions::default(),
-    )
-    .map_err(to_py_err)?;
+    // Build EventContext for n-body mode with the central body index from Python.
+    let event_ctx = if has_events {
+        use native_core::maneuvers::event_conditions::BodyPositionProvider;
+        let bp = BodyPositionProvider {
+            sample_times: sample_times_vec,
+            positions_flat: positions,
+            n_bodies,
+        };
+        let cb_idx = central_body_index.unwrap_or(0);
+        EventContext {
+            mu: mus.get(cb_idx).copied().unwrap_or(398_600.4418),
+            frame_origin: [0.0; 6],
+            central_body_index: Some(cb_idx),
+            body_positions: Some(bp),
+            body_radii: None,
+        }
+    } else {
+        EventContext::default()
+    };
+
+    let traj = if has_events {
+        propagate_with_maneuvers_ctx(
+            model.as_ref(),
+            &y0_vec,
+            &burn_specs,
+            [t_start, t_end],
+            integrator,
+            steps_per_segment.max(2),
+            None,
+            EventOptions::default(),
+            &event_ctx,
+        )
+        .map_err(to_py_err)?
+    } else {
+        propagate_with_maneuvers(
+            model.as_ref(),
+            &y0_vec,
+            &burn_specs,
+            [t_start, t_end],
+            integrator,
+            steps_per_segment.max(2),
+            None,
+            EventOptions::default(),
+        )
+        .map_err(to_py_err)?
+    };
+
+    // Extract resolved burn epochs
+    let resolved_epochs: Vec<Option<f64>> = traj.burns.iter().map(|b| b.resolved_epoch).collect();
 
     let result = traj.to_integration_result(model.as_ref());
-    pack_result(py, result)
+    let base = pack_result(py, result)?;
+    let epochs_list =
+        pyo3::types::PyList::new(py, resolved_epochs.iter().map(|e| e.unwrap_or(f64::NAN)))?;
+    let tup = pyo3::types::PyTuple::new(py, &[base.0.as_any(), base.1.as_any(), base.2.as_any()])?;
+    // Build full result tuple with all fields including resolved epochs
+    let full = pyo3::types::PyTuple::new(
+        py,
+        &[
+            tup.get_item(0)?,
+            tup.get_item(1)?,
+            tup.get_item(2)?,
+            base.3.into_pyobject(py)?.to_owned().into_any(),
+            base.4.into_pyobject(py)?.to_owned().into_any(),
+            base.5.into_pyobject(py)?.to_owned().into_any(),
+            base.6.into_pyobject(py)?.to_owned().into_any(),
+            base.7
+                .map(|v| v.into_any())
+                .unwrap_or_else(|| py.None().into_bound(py)),
+            epochs_list.into_any(),
+        ],
+    )?;
+    Ok(full.unbind())
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

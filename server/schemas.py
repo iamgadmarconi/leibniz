@@ -81,10 +81,28 @@ class AccelerationDiagnosticsRequest(BaseModel):
     max_points: int = 4000
 
 
-class ImpulsiveBurnSpec(BaseModel):
-    """Single impulsive burn: epoch (s from t0) and delta-V [vx, vy, vz] km/s."""
+class EventTriggerSpec(BaseModel):
+    """Event-based trigger for a burn."""
 
-    epoch: float
+    condition: Literal[
+        "periapsis", "apoapsis", "ascending_node", "descending_node",
+        "true_anomaly", "radius",
+        "closest_approach", "soi_entry", "soi_exit", "eclipse_entry", "eclipse_exit",
+    ]
+    occurrence: int = 1
+    window: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    offset: float = 0.0
+    threshold: float | None = None  # angle (deg) for true_anomaly, radius (km) for radius
+    direction: Literal["ascending", "descending", "either"] = "either"
+    body: str | None = None  # for multi-body events (closest_approach, soi_*, eclipse_*)
+    soi_radius_km: float | None = None
+
+
+class ImpulsiveBurnSpec(BaseModel):
+    """Single impulsive burn: epoch or event trigger, delta-V [vx, vy, vz] km/s."""
+
+    epoch: float | None = None
+    trigger: EventTriggerSpec | None = None
     delta_v: list[float] = Field(min_length=3, max_length=3)
     frame: Literal["inertial", "lvlh", "vnb"] = "inertial"
     frame_origin: list[float] = Field(default=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0], min_length=6, max_length=6)
@@ -132,6 +150,7 @@ class SimulationResponse(BaseModel):
     body_ephemeris: dict[str, list[list[float]]] | None = None
     ground_track_terminator: dict[str, list[list[float]] | list[float]] | None = None
     acceleration_diagnostics: AccelerationDiagnosticsResponse | None = None
+    resolved_maneuver_epochs: list[float] | None = None
 
 
 class ModelSchema(BaseModel):

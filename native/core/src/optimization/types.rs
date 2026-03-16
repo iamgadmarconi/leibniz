@@ -42,6 +42,8 @@ pub enum TerminationReason {
     MaxIterations,
     StepTooSmall,
     NumericalFailure,
+    /// MBH: inner optimizer produced no improvement for `stop` consecutive hops.
+    Stagnated,
 }
 
 /// Result of an optimization run.

@@ -7,7 +7,7 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 // Mean anomaly → Eccentric anomaly (elliptic) or Gudermannian (hyperbolic).
 // ---------------------------------------------------------------------------
 
-fn mean_to_eccentric(m: f64, e: f64) -> f64 {
+pub(crate) fn mean_to_eccentric(m: f64, e: f64) -> f64 {
     const TOLERANCE: f64 = 1e-13;
 
     if e < 1.0 {
@@ -35,7 +35,7 @@ fn mean_to_eccentric(m: f64, e: f64) -> f64 {
 // inclination (the caller rotates the frame to avoid this).
 // ---------------------------------------------------------------------------
 
-fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
+pub(crate) fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
     let h = cross3(r0, v0);
 
     let mut p = 0.0;
