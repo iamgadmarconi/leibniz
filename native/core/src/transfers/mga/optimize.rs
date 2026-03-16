@@ -1,7 +1,9 @@
 /// Core MGA-family optimizer orchestration.
 use crate::optimization::de::DeOptions;
 use crate::optimization::mbh::MbhOptions;
-use crate::optimization::{SqpOptions, solve_problem_de, solve_problem_mbh, solve_problem_sqp};
+use crate::optimization::{
+    SqpOptions, SqpSolver, solve_problem_de, solve_problem_mbh, solve_problem_sqp,
+};
 
 use super::ephemeris::BodyEphemerisTable;
 use super::family::{
@@ -50,11 +52,6 @@ pub struct MgaAlgorithmOptions {
 
 impl Default for MgaAlgorithmOptions {
     fn default() -> Self {
-        let sqp_options = SqpOptions {
-            max_iterations: 150,
-            finite_diff_step: 1.0e-5,
-            ..Default::default()
-        };
         Self {
             kind: MgaAlgorithmKind::JdeSqp,
             family_search: MgaFamilySearchOptions::default(),
@@ -65,13 +62,17 @@ impl Default for MgaAlgorithmOptions {
                 self_adaptive: true,
                 ..Default::default()
             },
-            sqp_options: sqp_options.clone(),
+            sqp_options: SqpOptions {
+                max_iterations: 150,
+                finite_diff_step: 1.0e-5,
+                ..Default::default()
+            },
             enable_sqp_refinement: false,
             sqp_refinement_count: 5,
             mbh_options: MbhOptions {
                 stop: 5,
                 perturb: 0.01,
-                sqp_options,
+                constraint_tolerance: 1.0e-6,
                 seed: 0,
             },
         }
@@ -123,9 +124,10 @@ fn optimize_family_with_mbh_sqp(
     problem: &MgaProblemDefinition,
     options: &MgaAlgorithmOptions,
 ) -> (MgaResult, usize) {
-    let mut mbh_options = options.mbh_options.clone();
-    mbh_options.sqp_options = options.sqp_options.clone();
-    let mbh_result = solve_problem_mbh(problem, &mbh_options, None);
+    let sqp = SqpSolver {
+        options: options.sqp_options.clone(),
+    };
+    let mbh_result = solve_problem_mbh(problem, &sqp, &options.mbh_options, None);
     (
         evaluate_candidate(problem, &mbh_result.x),
         mbh_result.f_evals,

@@ -7,8 +7,9 @@
 ///   3. Keep the result only if it improves on the current best
 ///      (using feasibility-first comparison for constrained problems).
 ///   4. Stop after `stop` consecutive non-improvements.
-use super::sqp::{NlpProblem, solve};
-use super::types::{OptimizationResult, SqpOptions, TerminationReason};
+use super::solver::LocalSolver;
+use super::sqp::NlpProblem;
+use super::types::{OptimizationResult, TerminationReason};
 
 /// Configuration for Monotonic Basin Hopping.
 #[derive(Debug, Clone)]
@@ -19,8 +20,8 @@ pub struct MbhOptions {
     /// Perturbation fraction relative to bounds width (0, 1].
     /// Each component is perturbed by `perturb * (ub - lb)`.
     pub perturb: f64,
-    /// Options forwarded to the inner SQP solver.
-    pub sqp_options: SqpOptions,
+    /// Constraint violation tolerance for feasibility comparison.
+    pub constraint_tolerance: f64,
     /// Random seed. 0 = use default.
     pub seed: u64,
 }
@@ -30,7 +31,7 @@ impl Default for MbhOptions {
         Self {
             stop: 5,
             perturb: 0.01,
-            sqp_options: SqpOptions::default(),
+            constraint_tolerance: 1.0e-6,
             seed: 0,
         }
     }
@@ -53,7 +54,7 @@ pub struct MbhResult {
     pub termination: TerminationReason,
 }
 
-/// Compute total constraint violation from an SQP result.
+/// Compute total constraint violation from an inner solver result.
 ///
 /// Equality constraints (first `m_eq`) use absolute value; inequality
 /// constraints use max(0, c_i).  Values within `c_tol` are treated as
@@ -125,13 +126,19 @@ impl Rng {
     }
 }
 
-/// Run Monotonic Basin Hopping with SQP as the inner optimizer.
+/// Run Monotonic Basin Hopping with a pluggable inner optimizer.
 ///
+/// `inner`:   local solver used at each hop (e.g. `SqpSolver`).
 /// `problem`: NLP problem definition (objective, constraints, bounds).
 ///            The problem is mutably borrowed because closures may carry state.
 /// `x0`:      initial guess for the first hop.
 /// `options`:  MBH configuration.
-pub fn solve_mbh(problem: &mut NlpProblem<'_>, x0: &[f64], options: &MbhOptions) -> MbhResult {
+pub fn solve_mbh(
+    inner: &dyn LocalSolver,
+    problem: &mut NlpProblem<'_>,
+    x0: &[f64],
+    options: &MbhOptions,
+) -> MbhResult {
     let n = problem.n;
     assert_eq!(
         x0.len(),
@@ -143,11 +150,11 @@ pub fn solve_mbh(problem: &mut NlpProblem<'_>, x0: &[f64], options: &MbhOptions)
         "perturbation must be in (0, 1]"
     );
 
-    let c_tol = options.sqp_options.constraint_tolerance;
+    let c_tol = options.constraint_tolerance;
     let mut rng = Rng::new(options.seed);
 
     // Run the first local solve from x0
-    let first = solve(problem, x0, &options.sqp_options);
+    let first = inner.solve_local(problem, x0);
     let mut best_x = first.x.clone();
     let mut best_f = first.f;
     let mut best_cv = constraint_violation(&first, problem.m_eq, c_tol);
@@ -168,7 +175,7 @@ pub fn solve_mbh(problem: &mut NlpProblem<'_>, x0: &[f64], options: &MbhOptions)
             perturbed[d] = rng.uniform_range(lo, hi);
         }
 
-        let result = solve(problem, &perturbed, &options.sqp_options);
+        let result = inner.solve_local(problem, &perturbed);
         total_f_evals += result.f_evals;
         hops += 1;
 
@@ -200,7 +207,8 @@ pub fn solve_mbh(problem: &mut NlpProblem<'_>, x0: &[f64], options: &MbhOptions)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optimization::types::Bounds;
+    use crate::optimization::solver::SqpSolver;
+    use crate::optimization::types::{Bounds, SqpOptions};
 
     #[test]
     fn mbh_sphere_function() {
@@ -217,19 +225,21 @@ mod tests {
             bounds: bounds.clone(),
         };
 
+        let sqp = SqpSolver {
+            options: SqpOptions {
+                max_iterations: 50,
+                ..SqpOptions::default()
+            },
+        };
         let x0 = vec![3.0, -4.0, 2.0];
         let opts = MbhOptions {
             stop: 3,
             perturb: 0.1,
             seed: 42,
-            sqp_options: SqpOptions {
-                max_iterations: 50,
-                ..SqpOptions::default()
-            },
             ..Default::default()
         };
 
-        let result = solve_mbh(&mut problem, &x0, &opts);
+        let result = solve_mbh(&sqp, &mut problem, &x0, &opts);
         assert!(result.f < 0.01, "MBH sphere f={}", result.f);
         assert!(result.hops >= 2, "should have done multiple hops");
     }
@@ -262,19 +272,21 @@ mod tests {
             bounds: bounds.clone(),
         };
 
+        let sqp = SqpSolver {
+            options: SqpOptions {
+                max_iterations: 100,
+                ..SqpOptions::default()
+            },
+        };
         let x0 = vec![3.5, -3.5];
         let opts = MbhOptions {
             stop: 5,
             perturb: 0.3,
             seed: 77,
-            sqp_options: SqpOptions {
-                max_iterations: 100,
-                ..SqpOptions::default()
-            },
             ..Default::default()
         };
 
-        let result = solve_mbh(&mut problem, &x0, &opts);
+        let result = solve_mbh(&sqp, &mut problem, &x0, &opts);
         assert!(
             result.f < 1.0,
             "MBH should find near-global minimum, got f={}",

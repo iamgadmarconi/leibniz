@@ -672,6 +672,7 @@ fn integrate_native_with_maneuvers<'py>(
     order = 4,
     steps_per_segment = 100,
     central_body_index = None,
+    soi_radii = None,
 ))]
 fn integrate_nbody_with_maneuvers<'py>(
     py: Python<'py>,
@@ -691,6 +692,7 @@ fn integrate_nbody_with_maneuvers<'py>(
     order: u8,
     steps_per_segment: usize,
     central_body_index: Option<usize>,
+    soi_radii: Option<Vec<f64>>,
 ) -> PyResult<Py<pyo3::types::PyTuple>> {
     let mus = read_vec1_bounded(
         "body_mus",
@@ -761,6 +763,7 @@ fn integrate_nbody_with_maneuvers<'py>(
             central_body_index: Some(cb_idx),
             body_positions: Some(bp),
             body_radii: None,
+            soi_radii,
         }
     } else {
         EventContext::default()
