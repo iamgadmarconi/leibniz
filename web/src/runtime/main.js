@@ -763,15 +763,31 @@ function enforceMinPixelSize() {
   trajectoryRenderer.scaleToCamera(camera, renderer.domElement.height);
 }
 
+let lastResolvedEpochs = null;
+
+function mergeResolvedEpochs(maneuvers, resolvedEpochs) {
+  if (!resolvedEpochs) return maneuvers;
+  return maneuvers.map((m, i) => {
+    if (m.trigger_type === "event" && resolvedEpochs[i] != null && isFinite(resolvedEpochs[i])) {
+      return { ...m, epoch: resolvedEpochs[i] };
+    }
+    return m;
+  });
+}
+
 function syncBurnMarkers() {
   if (!trajectoryRenderer?.times || !trajectoryRenderer?.positions) return;
   if (trajectoryRenderer.burnMarkers) {
     scene.remove(trajectoryRenderer.burnMarkers);
   }
-  const maneuvers = getManeuvers();
+  const maneuvers = mergeResolvedEpochs(getManeuvers(), lastResolvedEpochs);
   trajectoryRenderer.setManeuvers(maneuvers, SCENE_SCALE, eclipticToScene);
   if (trajectoryRenderer.burnMarkers) {
     scene.add(trajectoryRenderer.burnMarkers);
+    // Update visibility for current playback time
+    if (typeof animTime === "number") {
+      trajectoryRenderer.setTime(animTime);
+    }
   }
 }
 
@@ -805,7 +821,9 @@ export async function handleSimulationResult(result, epoch, focusBodyId) {
     trajectoryRenderer.setData(times, states, SCENE_SCALE, eclipticToScene);
     const maneuvers = getManeuvers();
     if (maneuvers.length > 0) {
-      trajectoryRenderer.setManeuvers(maneuvers, SCENE_SCALE, eclipticToScene);
+      lastResolvedEpochs = result.resolved_maneuver_epochs || null;
+      const renderedManeuvers = mergeResolvedEpochs(maneuvers, lastResolvedEpochs);
+      trajectoryRenderer.setManeuvers(renderedManeuvers, SCENE_SCALE, eclipticToScene);
     }
     trajectoryRenderer.addToScene(scene);
   }
@@ -1345,7 +1363,7 @@ export async function setReferenceFrame(frameType, referenceBody) {
       if (trajectoryRenderer.burnMarkers) {
         scene.remove(trajectoryRenderer.burnMarkers);
       }
-      const maneuvers = getManeuvers();
+      const maneuvers = mergeResolvedEpochs(getManeuvers(), lastResolvedEpochs);
       if (maneuvers.length > 0) {
         trajectoryRenderer.setManeuvers(maneuvers, SCENE_SCALE, eclipticToScene);
         if (trajectoryRenderer.burnMarkers) {

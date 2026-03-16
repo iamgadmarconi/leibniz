@@ -256,7 +256,7 @@ mod tests {
         let r1 = 6578.0;
         let r2 = 42164.0;
         let plan = hohmann_transfer(r1, r2, MU_EARTH).unwrap();
-        let tof = plan.burns[1].epoch - plan.burns[0].epoch;
+        let tof = plan.burns[1].epoch().unwrap() - plan.burns[0].epoch().unwrap();
         let a_t = (r1 + r2) / 2.0;
         let expected_tof = PI * (a_t.powi(3) / MU_EARTH).sqrt();
         assert!(
@@ -306,7 +306,7 @@ mod tests {
         let plan = general_two_impulse(r1, v1, r2, v2, tof, MU_EARTH).unwrap();
         assert_eq!(plan.burns.len(), 2);
         assert!(plan.total_delta_v > 0.0);
-        assert!(plan.burns[0].epoch == 0.0);
-        assert!(plan.burns[1].epoch == tof);
+        assert!(plan.burns[0].epoch().unwrap() == 0.0);
+        assert!(plan.burns[1].epoch().unwrap() == tof);
     }
 }

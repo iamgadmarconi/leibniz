@@ -1129,23 +1129,41 @@ header span {
   color: var(--text);
 }
 
-.maneuver-frame-row {
+.maneuver-trigger-frame-row {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-end;
+  margin-top: 12px;
   margin-bottom: 10px;
+  width: 100%;
 }
 
+.maneuver-trigger-frame-row .maneuver-trigger-row,
+.maneuver-trigger-frame-row .maneuver-frame-row {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.maneuver-trigger-row,
+.maneuver-frame-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.maneuver-trigger-row label,
 .maneuver-frame-row label {
   font-size: 11px;
   color: var(--muted);
-  min-width: 36px;
 }
 
+.maneuver-trigger-select,
 .maneuver-frame-select {
-  flex: 1;
-  max-width: 160px;
-  padding: 4px 8px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
   border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--bg);
@@ -1153,21 +1171,56 @@ header span {
   font-size: 12px;
 }
 
+.maneuver-trigger-select:focus,
 .maneuver-frame-select:focus {
   outline: none;
   border-color: var(--accent, #4a9eff);
 }
 
+.maneuver-event-row {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.maneuver-condition-body-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.maneuver-condition-body-row .maneuver-field {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.maneuver-condition-body-row .maneuver-body-field {
+  flex: 1 1 140px;
+}
+
 .maneuver-node-fields {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr 1fr;
+  grid-template-columns: 1fr 1fr 1fr;
   gap: 10px;
+  margin-top: 12px;
+  width: 100%;
 }
 
 @media (max-width: 420px) {
   .maneuver-node-fields {
     grid-template-columns: 1fr 1fr;
   }
+}
+
+.maneuver-node-fields .maneuver-field {
+  min-width: 0;
+}
+
+.maneuver-node-fields .maneuver-field input {
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .maneuver-field {
@@ -1191,6 +1244,20 @@ header span {
 }
 
 .maneuver-field input:focus {
+  outline: none;
+  border-color: var(--accent, #4a9eff);
+}
+
+.maneuver-field select {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.maneuver-field select:focus {
   outline: none;
   border-color: var(--accent, #4a9eff);
 }

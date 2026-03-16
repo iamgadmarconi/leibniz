@@ -203,11 +203,27 @@ export function buildSimulationPayload(ctx) {
 
   const maneuverList = getManeuvers();
   if (maneuverList.length > 0) {
-    payload.maneuvers = maneuverList.map((m) => ({
-      epoch: m.epoch,
-      delta_v: m.delta_v,
-      frame: m.frame || "inertial",
-    }));
+    payload.maneuvers = maneuverList.map((m) => {
+      const burn = {
+        delta_v: m.delta_v,
+        frame: m.frame || "inertial",
+      };
+      if (m.trigger_type === "event") {
+        const trigger = {
+          condition: m.event_condition || "periapsis",
+          occurrence: m.event_occurrence || 1,
+          offset: m.event_offset || 0,
+        };
+        if (m.event_threshold != null) trigger.threshold = m.event_threshold;
+        if (m.event_direction && m.event_direction !== "either") trigger.direction = m.event_direction;
+        if (m.event_body) trigger.body = m.event_body;
+        if (m.event_soi_radius != null) trigger.soi_radius_km = m.event_soi_radius;
+        burn.trigger = trigger;
+      } else {
+        burn.epoch = m.epoch;
+      }
+      return burn;
+    });
   }
 
   return {

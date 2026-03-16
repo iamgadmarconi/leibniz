@@ -57,14 +57,14 @@ def simulate_request(req: Any) -> SimulationResult:
             params = dict(_field(dynamics, "params"))
             if is_cr3bp:
                 params["mu"] = cr3bp_mu_for_system(str(_field(dynamics, "system", "earth_moon")))
-            burns = [
-                {
-                    "epoch": float(m.epoch if hasattr(m, "epoch") else m["epoch"]),
-                    "delta_v": list(m.delta_v if hasattr(m, "delta_v") else m["delta_v"]),
-                    "frame": str(getattr(m, "frame", "inertial") if hasattr(m, "frame") else m.get("frame", "inertial") if isinstance(m, dict) else "inertial"),
-                }
-                for m in maneuvers
-            ]
+            _TIER3 = {"closest_approach", "soi_entry", "soi_exit", "eclipse_entry", "eclipse_exit"}
+            for m in maneuvers:
+                trig = getattr(m, "trigger", None) or (m.get("trigger") if isinstance(m, dict) else None)
+                if trig:
+                    cond = trig.condition if hasattr(trig, "condition") else trig.get("condition")
+                    if cond in _TIER3:
+                        raise ValueError(f"Event condition '{cond}' requires n-body dynamics mode")
+            burns = [_serialize_burn(m, None) for m in maneuvers]
             raw = integrate_native_with_maneuvers(
                 model_id,
                 params,
@@ -81,7 +81,9 @@ def simulate_request(req: Any) -> SimulationResult:
                 steps_per_segment=max(2, int(_field(req, "num_points", 1000)) // max(1, len(burns) + 1)),
             )
             # Resample to uniform t_eval so trajectory/body ephemeris stay aligned
-            raw_times, raw_states, raw_derivs, acc, rej, event_hit, event_time, event_state = raw
+            *raw_parts, = raw
+            raw_times, raw_states, raw_derivs, acc, rej, event_hit, event_time, event_state = raw_parts[:8]
+            resolved_epochs = list(raw_parts[8]) if len(raw_parts) > 8 else None
             dim = raw_states.shape[1]
             states_resampled = np.column_stack([
                 np.interp(t_eval, raw_times, raw_states[:, i])
@@ -100,7 +102,10 @@ def simulate_request(req: Any) -> SimulationResult:
                 nbody_render_body_names=None,
                 raw_result=raw,
             )
-            return to_simulation_result(req=req, dynamics=dynamics, execution=execution)
+            result = to_simulation_result(req=req, dynamics=dynamics, execution=execution)
+            if resolved_epochs:
+                result.resolved_maneuver_epochs = resolved_epochs
+            return result
 
     if maneuvers and kind == "nbody" and y0 is not None:
         from .models import _nbody_physics_body_names, _nbody_render_body_names, _resolve_body_mu
@@ -162,15 +167,12 @@ def simulate_request(req: Any) -> SimulationResult:
 
         burns = []
         for m in maneuvers:
-            b_epoch = float(m.epoch if hasattr(m, "epoch") else m["epoch"])
-            b_dv = list(m.delta_v if hasattr(m, "delta_v") else m["delta_v"])
-            b_frame = str(getattr(m, "frame", "inertial") if hasattr(m, "frame") else m.get("frame", "inertial") if isinstance(m, dict) else "inertial")
-            burns.append({
-                "epoch": b_epoch,
-                "delta_v": b_dv,
-                "frame": b_frame,
-                "frame_origin": _burn_frame_origin(b_epoch, b_frame),
-            })
+            burn = _serialize_burn(m, body_names)
+            b_epoch = burn.get("epoch")
+            b_frame = burn.get("frame", "inertial")
+            if b_epoch is not None:
+                burn["frame_origin"] = _burn_frame_origin(b_epoch, b_frame)
+            burns.append(burn)
         raw = integrate_nbody_with_maneuvers(
             body_mus,
             body_positions_flat,
@@ -187,8 +189,11 @@ def simulate_request(req: Any) -> SimulationResult:
             max_steps=_field(cfg, "max_steps"),
             order=_field(cfg, "order"),
             steps_per_segment=max(2, int(_field(req, "num_points", 1000)) // max(1, len(burns) + 1)),
+            central_body_index=central_idx,
         )
-        raw_times, raw_states, raw_derivs, acc, rej, event_hit, event_time, event_state = raw
+        *raw_parts_nb, = raw
+        raw_times, raw_states, raw_derivs, acc, rej, event_hit, event_time, event_state = raw_parts_nb[:8]
+        resolved_epochs_nb = list(raw_parts_nb[8]) if len(raw_parts_nb) > 8 else None
         dim = raw_states.shape[1]
         states_resampled = np.column_stack([
             np.interp(t_eval, raw_times, raw_states[:, i])
@@ -207,7 +212,10 @@ def simulate_request(req: Any) -> SimulationResult:
             nbody_render_body_names=render_body_names,
             raw_result=raw,
         )
-        return to_simulation_result(req=req, dynamics=dynamics, execution=execution)
+        result = to_simulation_result(req=req, dynamics=dynamics, execution=execution)
+        if resolved_epochs_nb:
+            result.resolved_maneuver_epochs = resolved_epochs_nb
+        return result
 
     execution = execute_model(
         req=req,
@@ -221,6 +229,132 @@ def simulate_request(req: Any) -> SimulationResult:
         accel_diag_max_points=accel_diag_max_points,
     )
     return to_simulation_result(req=req, dynamics=dynamics, execution=execution)
+
+
+# Parent body and orbital semi-major axis (km) for Hill sphere computation.
+# Planets orbit the Sun; moons orbit their parent planet.
+_ORBITAL_PARENTS: dict[str, tuple[str, float]] = {
+    # Planets: (parent, sma_km)
+    "mercury": ("sun", 57_909_050),
+    "venus": ("sun", 108_208_000),
+    "earth": ("sun", 149_597_871),
+    "mars": ("sun", 227_939_200),
+    "jupiter": ("sun", 778_479_000),
+    "saturn": ("sun", 1_432_090_000),
+    "uranus": ("sun", 2_867_043_000),
+    "neptune": ("sun", 4_514_953_000),
+    "pluto": ("sun", 5_906_376_272),
+    # Earth moons
+    "moon": ("earth", 384_400),
+    # Mars moons
+    "phobos": ("mars", 9_376),
+    "deimos": ("mars", 23_463),
+    # Jupiter moons
+    "io": ("jupiter", 421_700),
+    "europa": ("jupiter", 671_100),
+    "ganymede": ("jupiter", 1_070_400),
+    "callisto": ("jupiter", 1_882_700),
+    "amalthea": ("jupiter", 181_366),
+    # Saturn moons
+    "mimas": ("saturn", 185_539),
+    "enceladus": ("saturn", 238_042),
+    "tethys": ("saturn", 294_672),
+    "dione": ("saturn", 377_415),
+    "rhea": ("saturn", 527_068),
+    "titan": ("saturn", 1_221_870),
+    "iapetus": ("saturn", 3_560_820),
+    # Uranus moons
+    "miranda": ("uranus", 129_390),
+    "ariel": ("uranus", 190_900),
+    "umbriel": ("uranus", 266_000),
+    "titania": ("uranus", 436_300),
+    "oberon": ("uranus", 583_500),
+    # Neptune moons
+    "triton": ("neptune", 354_759),
+}
+
+
+def _resolve_soi_km(body_name: str | None) -> float:
+    """Compute SOI radius (km) via Hill sphere: R ≈ a * (mu_body / (3 * mu_parent))^(1/3)."""
+    if not body_name:
+        return 0.0
+    key = body_name.strip().lower()
+    try:
+        from leibniz.astro.catalog import BODY_CATALOG
+        # Check catalog's explicit soi_km first
+        entry = BODY_CATALOG.get(key)
+        if entry and entry.soi_km > 0:
+            return entry.soi_km
+        # Compute from Hill sphere
+        if key in _ORBITAL_PARENTS and entry and entry.mu > 0:
+            parent_name, sma = _ORBITAL_PARENTS[key]
+            parent = BODY_CATALOG.get(parent_name)
+            if parent and parent.mu > 0:
+                return sma * (entry.mu / (3.0 * parent.mu)) ** (1.0 / 3.0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _serialize_burn(m, body_names: list[str] | None = None) -> dict:
+    """Serialize a maneuver (Pydantic model or dict) into a dict for the Rust FFI."""
+    if isinstance(m, dict):
+        epoch = m.get("epoch")
+        delta_v = list(m.get("delta_v", [0, 0, 0]))
+        frame = m.get("frame", "inertial")
+        trigger = m.get("trigger")
+    else:
+        epoch = getattr(m, "epoch", None)
+        delta_v = list(getattr(m, "delta_v", [0, 0, 0]))
+        frame = str(getattr(m, "frame", "inertial"))
+        trigger = getattr(m, "trigger", None)
+
+    burn: dict = {"delta_v": delta_v, "frame": frame}
+
+    if trigger is not None:
+        # Event-triggered burn
+        trig = trigger if isinstance(trigger, dict) else trigger.model_dump() if hasattr(trigger, "model_dump") else dict(trigger)
+        burn["trigger"] = {
+            "condition": trig["condition"],
+            "occurrence": int(trig.get("occurrence", 1)),
+            "offset": float(trig.get("offset", 0.0)),
+        }
+        if trig.get("threshold") is not None:
+            burn["trigger"]["threshold"] = float(trig["threshold"])
+        if trig.get("direction") and trig["direction"] != "either":
+            burn["trigger"]["direction"] = trig["direction"]
+        if trig.get("window"):
+            burn["trigger"]["window"] = [float(x) for x in trig["window"]]
+        # Resolve body_index for Tier 3 events that need it
+        _needs_body = trig["condition"] in (
+            "closest_approach", "soi_entry", "soi_exit", "eclipse_entry", "eclipse_exit",
+        )
+        if trig.get("body_index") is not None:
+            burn["trigger"]["body_index"] = int(trig["body_index"])
+        elif trig.get("body") is not None and body_names:
+            body_name = str(trig["body"]).strip().lower()
+            idx = next((i for i, b in enumerate(body_names) if b.strip().lower() == body_name), None)
+            if idx is not None:
+                burn["trigger"]["body_index"] = idx
+        elif _needs_body and body_names:
+            # Default: use the first non-sun body (typically the central body)
+            idx = next((i for i, b in enumerate(body_names) if b.strip().lower() != "sun"), 0)
+            burn["trigger"]["body_index"] = idx
+        if trig.get("soi_radius_km") is not None:
+            burn["trigger"]["soi_radius_km"] = float(trig["soi_radius_km"])
+        elif trig["condition"] in ("soi_entry", "soi_exit"):
+            # Auto-resolve SOI radius from the body catalog
+            _body_idx = burn["trigger"].get("body_index")
+            _body_name = (body_names[_body_idx] if body_names and _body_idx is not None else None)
+            _soi = _resolve_soi_km(_body_name)
+            if _soi > 0:
+                burn["trigger"]["soi_radius_km"] = _soi
+    elif epoch is not None:
+        burn["epoch"] = float(epoch)
+    else:
+        burn["epoch"] = 0.0
+
+    return burn
 
 
 __all__ = [

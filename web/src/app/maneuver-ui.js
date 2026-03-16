@@ -1,15 +1,19 @@
 /**
- * Structured UI for maneuver nodes: add/remove, epoch + delta-v fields.
+ * Structured UI for maneuver nodes: add/remove, epoch + delta-v fields,
+ * and event-triggered burn configuration.
  */
 
+import { getBodyCatalog } from "./state.js";
 import {
   addManeuver,
   clearManeuvers,
+  EVENT_CONDITIONS,
   getManeuvers,
   removeManeuver,
   subscribe,
   updateManeuver,
 } from "./maneuver-state.js";
+import { getBodyDisplayName } from "../features/simulation-form/body-systems.js";
 
 const FRAME_LABELS = {
   inertial: ["vx (km/s)", "vy (km/s)", "vz (km/s)"],
@@ -22,30 +26,125 @@ function parseNum(val, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function conditionMeta(condId) {
+  return EVENT_CONDITIONS.find((c) => c.id === condId) || EVENT_CONDITIONS[0];
+}
+
+function getBodyOptions() {
+  const catalog = getBodyCatalog();
+  if (Array.isArray(catalog) && catalog.length > 0) {
+    return catalog
+      .map((b) => ({ id: (b.id || b.name || "").toString().toLowerCase().trim() }))
+      .filter((b) => b.id && b.id !== "sun" && !/^ast_\d+$/i.test(b.id) && !/^comet_/i.test(b.id));
+  }
+  return [
+    "mercury", "venus", "earth", "moon", "mars", "phobos", "deimos",
+    "jupiter", "io", "europa", "ganymede", "callisto",
+    "saturn", "titan", "enceladus", "uranus", "neptune", "triton", "pluto",
+  ].map((id) => ({ id }));
+}
+
+function buildBodySelectOptions(selectedBody) {
+  const bodies = getBodyOptions();
+  const catalog = getBodyCatalog();
+  const selNorm = selectedBody ? String(selectedBody).toLowerCase().trim() : "";
+  const emptyOpt = `<option value="">Select body…</option>`;
+  let options = bodies
+    .map((b) => {
+      const label = getBodyDisplayName(b.id, catalog);
+      const val = b.id;
+      const sel = selNorm && val === selNorm ? " selected" : "";
+      return `<option value="${escapeHtml(val)}"${sel}>${escapeHtml(label)}</option>`;
+    })
+    .join("");
+  if (selNorm && !bodies.some((b) => b.id === selNorm)) {
+    const label = getBodyDisplayName(selNorm, catalog);
+    options = `<option value="${escapeHtml(selNorm)}" selected>${escapeHtml(label || selNorm)}</option>` + options;
+  }
+  return emptyOpt + options;
+}
+
+function escapeHtml(s) {
+  const div = document.createElement("div");
+  div.textContent = s ?? "";
+  return div.innerHTML;
+}
+
 function createNodeEl(m, index) {
   const div = document.createElement("div");
   div.className = "maneuver-node";
   div.dataset.maneuverId = m.id;
   const frame = m.frame || "inertial";
   const labels = FRAME_LABELS[frame] || FRAME_LABELS.inertial;
+  const isEvent = m.trigger_type === "event";
+  const meta = conditionMeta(m.event_condition);
+
+  const conditionOptions = EVENT_CONDITIONS.map(
+    (c) =>
+      `<option value="${c.id}"${c.id === m.event_condition ? " selected" : ""}>${c.label}</option>`,
+  ).join("");
+
   div.innerHTML = `
     <div class="maneuver-node-header">
       <span class="maneuver-node-label">Maneuver ${index + 1}</span>
       <button type="button" class="maneuver-node-remove" aria-label="Remove maneuver">&times;</button>
     </div>
-    <div class="maneuver-frame-row">
-      <label>Frame</label>
-      <select data-field="frame" class="maneuver-frame-select">
-        <option value="inertial"${frame === "inertial" ? " selected" : ""}>Inertial</option>
-        <option value="lvlh"${frame === "lvlh" ? " selected" : ""}>LVLH (RSW)</option>
-        <option value="vnb"${frame === "vnb" ? " selected" : ""}>VNB</option>
-      </select>
+    <div class="maneuver-trigger-frame-row">
+      <div class="maneuver-trigger-row">
+        <label>Trigger</label>
+        <select data-field="trigger_type" class="maneuver-trigger-select">
+          <option value="epoch"${!isEvent ? " selected" : ""}>Epoch</option>
+          <option value="event"${isEvent ? " selected" : ""}>Event</option>
+        </select>
+      </div>
+      <div class="maneuver-frame-row">
+        <label>Frame</label>
+        <select data-field="frame" class="maneuver-frame-select">
+          <option value="inertial"${frame === "inertial" ? " selected" : ""}>Inertial</option>
+          <option value="lvlh"${frame === "lvlh" ? " selected" : ""}>LVLH (RSW)</option>
+          <option value="vnb"${frame === "vnb" ? " selected" : ""}>VNB</option>
+        </select>
+      </div>
     </div>
-    <div class="maneuver-node-fields">
+    <div class="maneuver-epoch-row" ${isEvent ? 'style="display:none"' : ""}>
       <div class="maneuver-field">
         <label>Epoch (s)</label>
         <input type="number" step="any" data-field="epoch" value="${m.epoch}" placeholder="0" />
       </div>
+    </div>
+    <div class="maneuver-event-row" ${!isEvent ? 'style="display:none"' : ""}>
+      <div class="maneuver-condition-body-row">
+        <div class="maneuver-field">
+          <label>Condition</label>
+          <select data-field="event_condition" class="maneuver-event-condition">${conditionOptions}</select>
+        </div>
+        <div class="maneuver-field maneuver-body-field" ${!meta.hasBody ? 'style="display:none"' : ""}>
+          <label>Body</label>
+          <select data-field="event_body" class="maneuver-body-select">${buildBodySelectOptions(m.event_body)}</select>
+        </div>
+      </div>
+      <div class="maneuver-field">
+        <label>Occurrence</label>
+        <input type="number" min="1" step="1" data-field="event_occurrence" value="${m.event_occurrence}" />
+      </div>
+      <div class="maneuver-field">
+        <label>Offset (s)</label>
+        <input type="number" step="any" data-field="event_offset" value="${m.event_offset}" placeholder="0" />
+      </div>
+      <div class="maneuver-field maneuver-threshold-field" ${!meta.hasThreshold ? 'style="display:none"' : ""}>
+        <label data-threshold-label>${meta.thresholdLabel || "Threshold"}</label>
+        <input type="number" step="any" data-field="event_threshold" value="${m.event_threshold ?? meta.thresholdDefault ?? ""}" />
+      </div>
+      <div class="maneuver-field maneuver-direction-field" ${!meta.hasDirection ? 'style="display:none"' : ""}>
+        <label>Direction</label>
+        <select data-field="event_direction">
+          <option value="either"${m.event_direction === "either" ? " selected" : ""}>Either</option>
+          <option value="ascending"${m.event_direction === "ascending" ? " selected" : ""}>Ascending</option>
+          <option value="descending"${m.event_direction === "descending" ? " selected" : ""}>Descending</option>
+        </select>
+      </div>
+    </div>
+    <div class="maneuver-node-fields">
       <div class="maneuver-field">
         <label data-dv-label="0">${labels[0]}</label>
         <input type="number" step="any" data-field="vx" value="${m.delta_v[0]}" placeholder="0" />
@@ -61,9 +160,35 @@ function createNodeEl(m, index) {
     </div>
   `;
 
+  // --- Event handlers ---
   const removeBtn = div.querySelector(".maneuver-node-remove");
   removeBtn.onclick = () => removeManeuver(m.id);
 
+  // Trigger type toggle
+  const triggerSelect = div.querySelector('select[data-field="trigger_type"]');
+  triggerSelect.onchange = () => {
+    const tt = triggerSelect.value;
+    updateManeuver(m.id, { trigger_type: tt });
+    div.querySelector(".maneuver-epoch-row").style.display = tt === "event" ? "none" : "";
+    div.querySelector(".maneuver-event-row").style.display = tt === "event" ? "" : "none";
+  };
+
+  // Event condition change → show/hide threshold and direction fields
+  const condSelect = div.querySelector('select[data-field="event_condition"]');
+  condSelect.onchange = () => {
+    const newMeta = conditionMeta(condSelect.value);
+    updateManeuver(m.id, { event_condition: condSelect.value });
+    const threshField = div.querySelector(".maneuver-threshold-field");
+    const dirField = div.querySelector(".maneuver-direction-field");
+    const bodyField = div.querySelector(".maneuver-body-field");
+    threshField.style.display = newMeta.hasThreshold ? "" : "none";
+    dirField.style.display = newMeta.hasDirection ? "" : "none";
+    if (bodyField) bodyField.style.display = newMeta.hasBody ? "" : "none";
+    const threshLabel = div.querySelector("[data-threshold-label]");
+    if (threshLabel) threshLabel.textContent = newMeta.thresholdLabel || "Threshold";
+  };
+
+  // Frame select
   const frameSelect = div.querySelector('select[data-field="frame"]');
   frameSelect.onchange = () => {
     const newFrame = frameSelect.value;
@@ -75,8 +200,16 @@ function createNodeEl(m, index) {
     });
   };
 
-  const inputs = div.querySelectorAll("input[data-field]");
+  // Body select (event_body)
+  const bodySelect = div.querySelector('select[data-field="event_body"]');
+  if (bodySelect) {
+    bodySelect.onchange = () => syncNodeFromInputs(div, m.id);
+  }
+
+  // All inputs
+  const inputs = div.querySelectorAll("input[data-field], select[data-field]");
   inputs.forEach((input) => {
+    if (input.tagName === "SELECT") return; // handled above
     input.onchange = () => syncNodeFromInputs(div, m.id);
     input.onblur = () => syncNodeFromInputs(div, m.id);
   });
@@ -85,19 +218,22 @@ function createNodeEl(m, index) {
 }
 
 function syncNodeFromInputs(nodeEl, id) {
-  const epochInput = nodeEl.querySelector('input[data-field="epoch"]');
-  const vxInput = nodeEl.querySelector('input[data-field="vx"]');
-  const vyInput = nodeEl.querySelector('input[data-field="vy"]');
-  const vzInput = nodeEl.querySelector('input[data-field="vz"]');
-  const frameSelect = nodeEl.querySelector('select[data-field="frame"]');
+  const get = (field) => nodeEl.querySelector(`[data-field="${field}"]`);
   updateManeuver(id, {
-    epoch: parseNum(epochInput?.value, 0),
+    epoch: parseNum(get("epoch")?.value, 0),
     delta_v: [
-      parseNum(vxInput?.value, 0),
-      parseNum(vyInput?.value, 0),
-      parseNum(vzInput?.value, 0),
+      parseNum(get("vx")?.value, 0),
+      parseNum(get("vy")?.value, 0),
+      parseNum(get("vz")?.value, 0),
     ],
-    frame: frameSelect?.value || "inertial",
+    frame: get("frame")?.value || "inertial",
+    trigger_type: get("trigger_type")?.value || "epoch",
+    event_condition: get("event_condition")?.value || "periapsis",
+    event_occurrence: parseNum(get("event_occurrence")?.value, 1),
+    event_offset: parseNum(get("event_offset")?.value, 0),
+    event_threshold: get("event_threshold")?.value !== "" ? parseNum(get("event_threshold")?.value) : null,
+    event_direction: get("event_direction")?.value || "either",
+    event_body: get("event_body")?.value?.trim() || null,
   });
 }
 
@@ -115,11 +251,9 @@ function patchList(container, statusEl) {
     return;
   }
 
-  // Remove the empty placeholder if present
   const emptyEl = container.querySelector(".maneuver-empty");
   if (emptyEl) emptyEl.remove();
 
-  // Build a map of existing DOM nodes by maneuver ID
   const existing = new Map();
   for (const child of Array.from(container.children)) {
     if (child.dataset.maneuverId) existing.set(child.dataset.maneuverId, child);
@@ -127,19 +261,29 @@ function patchList(container, statusEl) {
 
   const activeEl = document.activeElement;
 
-  // Reconcile: add/reorder/update nodes
   let prevNode = null;
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
     let nodeEl = existing.get(m.id);
 
     if (nodeEl) {
-      // Update label index if changed
+      // Update label index
       const label = nodeEl.querySelector(".maneuver-node-label");
       const expectedLabel = `Maneuver ${i + 1}`;
       if (label && label.textContent !== expectedLabel) {
         label.textContent = expectedLabel;
       }
+
+      // Update trigger type visibility
+      const triggerSelect = nodeEl.querySelector('select[data-field="trigger_type"]');
+      const isEvent = m.trigger_type === "event";
+      if (triggerSelect && triggerSelect !== activeEl && triggerSelect.value !== m.trigger_type) {
+        triggerSelect.value = m.trigger_type;
+      }
+      const epochRow = nodeEl.querySelector(".maneuver-epoch-row");
+      const eventRow = nodeEl.querySelector(".maneuver-event-row");
+      if (epochRow) epochRow.style.display = isEvent ? "none" : "";
+      if (eventRow) eventRow.style.display = isEvent ? "" : "none";
 
       // Update frame select and labels
       const frameSelect = nodeEl.querySelector('select[data-field="frame"]');
@@ -153,8 +297,16 @@ function patchList(container, statusEl) {
         if (lbl.textContent !== frameLabels[idx]) lbl.textContent = frameLabels[idx];
       });
 
-      // Update input values, but skip the focused input
-      const fieldMap = { epoch: m.epoch, vx: m.delta_v[0], vy: m.delta_v[1], vz: m.delta_v[2] };
+      // Update input values (skip focused input)
+      const fieldMap = {
+        epoch: m.epoch,
+        vx: m.delta_v[0],
+        vy: m.delta_v[1],
+        vz: m.delta_v[2],
+        event_occurrence: m.event_occurrence,
+        event_offset: m.event_offset,
+        event_threshold: m.event_threshold ?? "",
+      };
       for (const [field, val] of Object.entries(fieldMap)) {
         const input = nodeEl.querySelector(`input[data-field="${field}"]`);
         if (input && input !== activeEl) {
@@ -163,13 +315,31 @@ function patchList(container, statusEl) {
         }
       }
 
+      // Update selects
+      const selectMap = {
+        event_condition: m.event_condition,
+        event_direction: m.event_direction,
+        event_body: m.event_body || "",
+      };
+      for (const [field, val] of Object.entries(selectMap)) {
+        const sel = nodeEl.querySelector(`select[data-field="${field}"]`);
+        if (sel && sel !== activeEl && sel.value !== val) sel.value = val;
+      }
+
+      // Show/hide conditional fields
+      const meta = conditionMeta(m.event_condition);
+      const threshField = nodeEl.querySelector(".maneuver-threshold-field");
+      const dirField = nodeEl.querySelector(".maneuver-direction-field");
+      const bodyField = nodeEl.querySelector(".maneuver-body-field");
+      if (threshField) threshField.style.display = meta.hasThreshold ? "" : "none";
+      if (dirField) dirField.style.display = meta.hasDirection ? "" : "none";
+      if (bodyField) bodyField.style.display = meta.hasBody ? "" : "none";
+
       existing.delete(m.id);
     } else {
-      // Create new node
       nodeEl = createNodeEl(m, i);
     }
 
-    // Ensure correct order in DOM
     const expectedAfter = prevNode ? prevNode.nextSibling : container.firstChild;
     if (nodeEl !== expectedAfter) {
       if (prevNode) {
@@ -181,7 +351,6 @@ function patchList(container, statusEl) {
     prevNode = nodeEl;
   }
 
-  // Remove nodes for deleted maneuvers
   for (const orphan of existing.values()) {
     orphan.remove();
   }

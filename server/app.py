@@ -281,6 +281,7 @@ def simulate(req: SimulationRequest):
         body_ephemeris=sim.body_ephemeris,
         ground_track_terminator=terminator,
         acceleration_diagnostics=sim.acceleration_diagnostics,
+        resolved_maneuver_epochs=getattr(sim, "resolved_maneuver_epochs", None),
     )
 
 

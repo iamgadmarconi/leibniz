@@ -1,3 +1,4 @@
+pub mod event_conditions;
 pub mod impulsive;
 pub mod optimizer;
 pub mod sequence;
@@ -6,5 +7,6 @@ pub mod types;
 
 pub use service::ManeuverService;
 pub use types::{
-    BurnFrame, ImpulsiveBurnSpec, ManeuverKind, ManeuverLeg, ManeuverPlan, ManeuverTrajectory,
+    BurnFrame, BurnTrigger, CrossingDirection, EventCondition, EventTrigger, ImpulsiveBurnSpec,
+    ManeuverKind, ManeuverLeg, ManeuverPlan, ManeuverTrajectory,
 };

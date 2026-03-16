@@ -140,6 +140,7 @@ export class TrajectoryRenderer {
       const marker = new THREE.Group();
       marker.position.set(px, py, pz);
       marker.userData.burnEpoch = m.epoch;
+      marker.visible = false;
 
       const cone = new THREE.Mesh(
         coneGeom,
