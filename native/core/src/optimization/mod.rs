@@ -13,6 +13,6 @@ pub mod types;
 pub use de::{DeOptions, DeResult, solve_de};
 pub use mbh::{MbhOptions, MbhResult, solve_mbh};
 pub use problem::{OptimizationProblem, solve_problem_de, solve_problem_mbh, solve_problem_sqp};
-pub use solver::{LocalSolver, SqpSolver};
+pub use solver::{DeSolver, LocalSolver, MbhSolver, SqpSolver};
 pub use sqp::{NlpProblem, solve};
 pub use types::{Bounds, OptimizationResult, SqpOptions, TerminationReason};

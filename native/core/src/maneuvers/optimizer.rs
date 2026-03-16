@@ -8,7 +8,7 @@ use crate::dynamics::DynamicsModel;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::IntegratorConfig;
 use crate::math::norm3;
-use crate::optimization::{self, Bounds, NlpProblem, SqpOptions};
+use crate::optimization::{Bounds, LocalSolver, NlpProblem};
 use crate::propagation::EventOptions;
 
 use super::sequence::propagate_with_maneuvers;
@@ -36,7 +36,7 @@ fn build_burns(x: &[f64], n_burns: usize) -> Vec<ImpulsiveBurnSpec> {
 /// `initial_burn_epochs`: initial guess for burn epochs (seconds)
 /// `t_end`: end time of the propagation window (seconds)
 /// `integrator`: integrator configuration for propagation
-/// `options`: SQP solver options
+/// `solver`: local optimizer (e.g. `SqpSolver`, or `MbhSolver` for global search)
 pub fn optimize_maneuvers(
     model: &dyn DynamicsModel,
     y0: &[f64],
@@ -45,7 +45,7 @@ pub fn optimize_maneuvers(
     initial_burn_epochs: &[f64],
     t_end: f64,
     integrator: IntegratorConfig,
-    options: &SqpOptions,
+    solver: &dyn LocalSolver,
 ) -> LeibnizResult<ManeuverPlan> {
     let n_burns = initial_burn_epochs.len();
     if n_burns == 0 {
@@ -139,7 +139,7 @@ pub fn optimize_maneuvers(
         bounds,
     };
 
-    let result = optimization::solve(&mut problem, &x0, options);
+    let result = solver.solve_local(&mut problem, &x0);
     let burns = build_burns(&result.x, n_burns);
     Ok(ManeuverPlan::from_burns(burns))
 }
@@ -153,6 +153,7 @@ mod tests {
     use super::*;
     use crate::dynamics::two_body::TwoBody;
     use crate::integrators::{IntegratorConfig, IntegratorMethod};
+    use crate::optimization::{SqpOptions, SqpSolver};
 
     const MU_EARTH: f64 = 398_600.4418;
 
@@ -180,9 +181,11 @@ mod tests {
         // Only constrain vy
         let target_mask = [false, false, false, false, true, false];
 
-        let options = SqpOptions {
-            max_iterations: 50,
-            ..SqpOptions::default()
+        let sqp = SqpSolver {
+            options: SqpOptions {
+                max_iterations: 50,
+                ..SqpOptions::default()
+            },
         };
 
         let result = optimize_maneuvers(
@@ -193,7 +196,7 @@ mod tests {
             &[0.0],
             1.0,
             test_integrator(),
-            &options,
+            &sqp,
         );
 
         assert!(result.is_ok(), "optimizer failed: {:?}", result.err());
@@ -210,6 +213,9 @@ mod tests {
     fn optimizer_rejects_empty_burns() {
         let model = TwoBody::new(MU_EARTH);
         let y0 = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0];
+        let sqp = SqpSolver {
+            options: SqpOptions::default(),
+        };
         let result = optimize_maneuvers(
             &model,
             &y0,
@@ -218,7 +224,7 @@ mod tests {
             &[],
             100.0,
             test_integrator(),
-            &SqpOptions::default(),
+            &sqp,
         );
         assert!(result.is_err());
     }
