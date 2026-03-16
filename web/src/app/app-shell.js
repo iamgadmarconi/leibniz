@@ -139,7 +139,6 @@ export async function renderAppShell(root = document) {
             <div class="workspace-scripting-wrap" id="workspaceScriptingWrap">
               <fieldset id="maneuversFieldset" data-role="maneuversFieldset" class="scripting-panel-fieldset">
                 <legend>Maneuvers</legend>
-                <p class="scripting-hint">Epoch in seconds from t0. Delta-v in km/s (inertial frame).</p>
                 <div id="maneuverNodesList" class="maneuver-nodes-list" data-role="maneuverNodesList"></div>
                 <div class="maneuver-toolbar">
                   <button type="button" id="maneuverAddBtn" data-role="maneuverAddBtn" class="subtle-btn">Add maneuver</button>
