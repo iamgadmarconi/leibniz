@@ -2,7 +2,7 @@
 use crate::dynamics::DynamicsModel;
 use crate::errors::LeibnizResult;
 use crate::integrators::{EventFn, IntegratorConfig};
-use crate::optimization::SqpOptions;
+use crate::optimization::LocalSolver;
 use crate::propagation::EventOptions;
 
 use super::impulsive;
@@ -72,7 +72,7 @@ impl ManeuverService {
         initial_burn_epochs: &[f64],
         t_end: f64,
         integrator: IntegratorConfig,
-        options: &SqpOptions,
+        solver: &dyn LocalSolver,
     ) -> LeibnizResult<ManeuverPlan> {
         optimizer::optimize_maneuvers(
             model,
@@ -82,7 +82,7 @@ impl ManeuverService {
             initial_burn_epochs,
             t_end,
             integrator,
-            options,
+            solver,
         )
     }
 }

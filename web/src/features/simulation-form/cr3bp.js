@@ -48,24 +48,24 @@ export function syncCr3bpIcControls(ctx) {
   if (family === "halo") {
     setLabelAndPlaceholder(
       ctx.elements.optional.cr3bpAmplitudeZ,
-      "Amplitude Z (hiten: amplitude_z)",
+      "Amplitude Z",
       "0.2",
     );
   } else if (family === "vertical") {
     setLabelAndPlaceholder(
       ctx.elements.optional.cr3bpAmplitudeZ,
-      "Amplitude Z (hiten: amplitude_z / amplitude)",
+      "Amplitude Z",
       "0.05",
     );
   } else if (family === "lissajous") {
     setLabelAndPlaceholder(
       ctx.elements.optional.cr3bpAmplitudeY,
-      "Amplitude Y (hiten: amplitude_y / amplitude)",
+      "Amplitude Y",
       "0.02",
     );
     setLabelAndPlaceholder(
       ctx.elements.optional.cr3bpAmplitudeZ,
-      "Amplitude Z (hiten: amplitude_z)",
+      "Amplitude Z",
       "0.02",
     );
     setLabelAndPlaceholder(
@@ -81,7 +81,7 @@ export function syncCr3bpIcControls(ctx) {
   } else if (family === "lyapunov") {
     setLabelAndPlaceholder(
       ctx.elements.optional.cr3bpAmplitudeX,
-      "Amplitude X (hiten: amplitude_x)",
+      "Amplitude X",
       "0.01",
     );
   }

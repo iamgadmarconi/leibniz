@@ -28,7 +28,7 @@ const FRAME_DEFINITIONS = {
   cr3bp_rotating: {
     apiKey: "cr3bp_rotating",
     requiresReferenceBody: true,
-    description: "CR3BP synodic rotating frame (Hiten-port transform).",
+    description: "CR3BP synodic rotating frame.",
     groundTrackMode: "orbital_rotating",
   },
   lvlh: {
