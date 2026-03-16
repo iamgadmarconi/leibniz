@@ -437,7 +437,8 @@ export function createArtifactLibraryController(config) {
       const section = document.createElement("details");
       section.className = "artifact-library-category";
       section.dataset.category = category.id;
-      section.open = artifactCategoryOpenState.get(category.id) !== false;
+      const defaultOpen = category.id !== "geometry";
+      section.open = artifactCategoryOpenState.has(category.id) ? artifactCategoryOpenState.get(category.id) : defaultOpen;
       section.addEventListener("toggle", () => {
         artifactCategoryOpenState.set(category.id, section.open);
       });
