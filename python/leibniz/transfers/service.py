@@ -56,9 +56,7 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
     if departure_body == arrival_body:
         raise ValueError("departure_body and arrival_body must be different")
 
-    central_body = str(_field(req, "central_body", "sun") or "sun").strip().lower()
-    if central_body != "sun":
-        raise ValueError("Lambert workflow currently supports only sun-centered transfers")
+    central_body = _validate_body(_field(req, "central_body", "sun"), "central_body")
 
     departure_epoch = str(_field(req, "departure_epoch"))
     arrival_epoch = str(_field(req, "arrival_epoch"))
@@ -78,8 +76,8 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
     n_samples = max(2, int(_field(req, "n_samples", 400) or 400))
     mu = float(BODY_CATALOG[central_body].mu)
 
-    departure_body_state = np.asarray(get_body_state(departure_body, departure_et), dtype=np.float64)
-    arrival_body_state = np.asarray(get_body_state(arrival_body, arrival_et), dtype=np.float64)
+    departure_body_state = np.asarray(get_body_state(departure_body, departure_et, observer=central_body), dtype=np.float64)
+    arrival_body_state = np.asarray(get_body_state(arrival_body, arrival_et, observer=central_body), dtype=np.float64)
     departure_position = departure_body_state[:3]
     arrival_position = arrival_body_state[:3]
 
@@ -113,8 +111,8 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
     )
     times_arr, states_arr, _derivs_arr, accepted_steps, rejected_steps, *_tail = raw_result
 
-    render_bodies = list(dict.fromkeys(["sun", departure_body, arrival_body]))
-    ephem = get_body_positions(render_bodies, departure_et, 0.0, float(tof_seconds), len(times_arr))
+    render_bodies = list(dict.fromkeys([central_body, departure_body, arrival_body]))
+    ephem = get_body_positions(render_bodies, departure_et, 0.0, float(tof_seconds), len(times_arr), observer=central_body)
     body_ephemeris = {
         name: data["positions"]
         for name, data in ephem["bodies"].items()
@@ -165,9 +163,7 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
     if departure_body == arrival_body:
         raise ValueError("departure_body and arrival_body must be different")
 
-    central_body = str(_field(req, "central_body", "sun") or "sun").strip().lower()
-    if central_body != "sun":
-        raise ValueError("Lambert workflow currently supports only sun-centered transfers")
+    central_body = _validate_body(_field(req, "central_body", "sun"), "central_body")
 
     departure_epoch = str(_field(req, "departure_epoch"))
     arrival_epoch = str(_field(req, "arrival_epoch"))
@@ -211,11 +207,11 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
     ]
 
     departure_states = [
-        np.asarray(get_body_state(departure_body, float(sample_et)), dtype=np.float64)
+        np.asarray(get_body_state(departure_body, float(sample_et), observer=central_body), dtype=np.float64)
         for sample_et in dep_ets
     ]
     arrival_states = [
-        np.asarray(get_body_state(arrival_body, float(sample_et)), dtype=np.float64)
+        np.asarray(get_body_state(arrival_body, float(sample_et), observer=central_body), dtype=np.float64)
         for sample_et in arr_ets
     ]
     native = solve_native_lambert_porkchop(

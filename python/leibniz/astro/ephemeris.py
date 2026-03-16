@@ -221,20 +221,21 @@ def et_to_utc(epoch_et: float, fmt: str = "ISOC", prec: int = 3) -> str:
     return _with_spice_lock(native.spice_et2utc, epoch_et, fmt, prec)
 
 
-def get_body_state(body_name: str, epoch_et: float) -> list[float]:
-    """Return [x, y, z, vx, vy, vz] (km, km/s) in ECLIPJ2000 relative to Sun."""
+def get_body_state(body_name: str, epoch_et: float, observer: str = "sun") -> list[float]:
+    """Return [x, y, z, vx, vy, vz] (km, km/s) in ECLIPJ2000 relative to *observer*."""
     load_kernels(
         include_asteroids=is_asteroid_body_name(body_name),
         include_comets=is_comet_body_name(body_name),
     )
     entry = _resolve_body_entry(body_name)
-    if entry.spice_id == 10:
+    observer_entry = _resolve_body_entry(observer)
+    if entry.spice_id == observer_entry.spice_id:
         return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     _assert_has_spk_coverage(body_name, entry, epoch_et)
     native = _get_native()
     try:
         state, _ = _with_spice_lock(
-            native.spice_spkezr, str(entry.spice_id), epoch_et, "ECLIPJ2000", "NONE", "10"
+            native.spice_spkezr, str(entry.spice_id), epoch_et, "ECLIPJ2000", "NONE", str(observer_entry.spice_id)
         )
     except Exception as exc:
         _raise_spice_lookup_error(body_name, entry, epoch_et, exc)
@@ -261,6 +262,7 @@ def get_body_positions(
     t0_offset: float,
     tf_offset: float,
     n_samples: int,
+    observer: str = "sun",
 ) -> dict:
     """Compute body positions over a time span relative to epoch_et.
 
@@ -271,13 +273,15 @@ def get_body_positions(
         include_comets=_requires_comet_kernels(body_names),
     )
     native = _get_native()
+    observer_entry = _resolve_body_entry(observer)
+    observer_id = str(observer_entry.spice_id)
     dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
     sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
 
     bodies: dict[str, dict] = {}
     for name in body_names:
         entry = _resolve_body_entry(name)
-        if entry.spice_id == 10:
+        if entry.spice_id == observer_entry.spice_id:
             bodies[name] = {"positions": [[0.0, 0.0, 0.0]] * n_samples}
             continue
         positions = []
@@ -285,7 +289,7 @@ def get_body_positions(
             _assert_has_spk_coverage(name, entry, et)
             try:
                 pos, _ = _with_spice_lock(
-                    native.spice_spkpos, str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10"
+                    native.spice_spkpos, str(entry.spice_id), et, "ECLIPJ2000", "NONE", observer_id
                 )
                 positions.append([pos[0], pos[1], pos[2]])
             except Exception as exc:
