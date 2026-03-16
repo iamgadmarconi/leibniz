@@ -101,6 +101,27 @@ pub enum EventCondition {
     },
 }
 
+impl EventCondition {
+    /// Return the target body index for conditions that reference a specific body.
+    /// Used to compute LVLH/VNB frame origin relative to the correct body.
+    pub fn target_body_index(&self) -> Option<usize> {
+        match self {
+            Self::ClosestApproach { body_index } => Some(*body_index),
+            Self::SoiEntry { body_index, .. } => Some(*body_index),
+            Self::SoiExit { body_index, .. } => Some(*body_index),
+            Self::EclipseEntry {
+                occulting_body_index,
+                ..
+            } => Some(*occulting_body_index),
+            Self::EclipseExit {
+                occulting_body_index,
+                ..
+            } => Some(*occulting_body_index),
+            _ => None,
+        }
+    }
+}
+
 /// Specification of an event-based burn trigger.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventTrigger {

@@ -395,12 +395,8 @@ fn propagate_with_events(
                     }
                 }
 
-                // Apply the burn. In n-body mode, compute frame origin dynamically.
-                let burn_origin = if event_ctx.central_body_index.is_some() {
-                    super::event_conditions::dynamic_origin_for_ctx(event_ctx, ep)
-                } else {
-                    burn.frame_origin
-                };
+                // Apply the burn. Frame origin is the dominant body at burn time.
+                let burn_origin = compute_burn_origin(&current_state, ep, None, event_ctx);
                 let dv = resolve_dv(&current_state, &burn.delta_v, burn.frame, &burn_origin);
                 apply_dv(&mut current_state, &dv);
                 current_time = ep;
@@ -506,14 +502,14 @@ fn propagate_with_events(
                         }
                     }
 
-                    // Apply the burn. In n-body mode, compute the frame origin
-                    // dynamically so LVLH/VNB frames use the Earth-relative state.
+                    // Apply the burn. Frame origin uses event target body or dominant body.
                     burn.resolved_epoch = Some(t_with_offset);
-                    let burn_origin = if event_ctx.central_body_index.is_some() {
-                        super::event_conditions::dynamic_origin_for_ctx(event_ctx, t_with_offset)
-                    } else {
-                        burn.frame_origin
-                    };
+                    let burn_origin = compute_burn_origin(
+                        &current_state,
+                        t_with_offset,
+                        Some(&trigger.condition),
+                        event_ctx,
+                    );
                     let dv = resolve_dv(&current_state, &burn.delta_v, burn.frame, &burn_origin);
                     apply_dv(&mut current_state, &dv);
                     current_time = t_with_offset;
@@ -592,8 +588,8 @@ fn find_nth_event(
         return Ok(None);
     }
 
-    // Compute the frame origin at t_start (dynamic for n-body, static otherwise)
-    let origin_at_start = super::event_conditions::dynamic_origin_for_ctx(ctx, t_start);
+    // Compute the frame origin at t_start using dominant body detection
+    let origin_at_start = compute_burn_origin(y0, t_start, None, ctx);
 
     // --- Analytical shortcut for apsidal events (two-body only) ---
     // Skipped in n-body mode: Keplerian prediction is inaccurate with perturbations.
@@ -621,7 +617,8 @@ fn find_nth_event(
             let dt = t_predicted - t_start;
             let (r_new, v_new) = crate::transfers::kepler::propagate_kep(r, v, dt, ctx.mu);
             // Add back the central body's state at the predicted time
-            let origin_at_event = super::event_conditions::dynamic_origin_for_ctx(ctx, t_predicted);
+            // Use the same body for reconstruction as at t_start (Kepler assumes single body)
+            let origin_at_event = compute_burn_origin(y0, t_predicted, None, ctx);
             let mut state = y0.to_vec();
             state[0] = r_new[0] + origin_at_event[0];
             state[1] = r_new[1] + origin_at_event[1];
@@ -895,6 +892,30 @@ fn propagate_segment(
 // ---------------------------------------------------------------------------
 // Shared utilities
 // ---------------------------------------------------------------------------
+
+/// Determine the frame origin for a burn in n-body mode.
+///
+/// Determine the frame origin for a burn in n-body mode.
+///
+/// Priority:
+/// 1. If the burn's event condition references a specific body, use that body.
+/// 2. Otherwise, use `resolve_frame_origin` (dominant SOI → central body → static).
+fn compute_burn_origin(
+    sc_state: &[f64],
+    t: f64,
+    event_condition: Option<&super::types::EventCondition>,
+    ctx: &super::event_conditions::EventContext,
+) -> [f64; 6] {
+    // Priority 1: event's target body
+    if let Some(cond) = event_condition {
+        if let Some(bi) = cond.target_body_index() {
+            return super::event_conditions::origin_for_body(ctx, bi, t);
+        }
+    }
+
+    // Priority 2+3: dominant body or central body or static
+    super::event_conditions::resolve_frame_origin(ctx, sc_state, t)
+}
 
 /// Rotate delta-V from the specified burn frame into the inertial frame.
 fn resolve_dv(state: &[f64], dv: &[f64; 3], frame: BurnFrame, frame_origin: &[f64; 6]) -> [f64; 3] {

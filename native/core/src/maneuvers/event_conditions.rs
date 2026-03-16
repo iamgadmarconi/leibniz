@@ -31,6 +31,9 @@ pub struct EventContext {
     pub body_positions: Option<BodyPositionProvider>,
     /// For eclipse events: body radii indexed by body_index.
     pub body_radii: Option<Vec<f64>>,
+    /// SOI radii (km) for each body, indexed by body_index.
+    /// Used by `dominant_body_at` to determine which body's SOI the spacecraft is in.
+    pub soi_radii: Option<Vec<f64>>,
 }
 
 impl Default for EventContext {
@@ -41,6 +44,7 @@ impl Default for EventContext {
             central_body_index: None,
             body_positions: None,
             body_radii: None,
+            soi_radii: None,
         }
     }
 }
@@ -132,16 +136,83 @@ impl BodyPositionProvider {
     }
 }
 
-/// Compute the frame origin at a given time for an EventContext.
-/// In n-body mode (central_body_index set), interpolates the central body's state.
-/// In body-centered mode, returns the static frame_origin.
-pub(crate) fn dynamic_origin_for_ctx(ctx: &EventContext, t: f64) -> [f64; 6] {
-    dynamic_origin(
-        t,
-        &ctx.frame_origin,
-        ctx.central_body_index,
-        &ctx.body_positions,
-    )
+/// Find the dominant body (innermost SOI) at a spacecraft position and time.
+///
+/// Checks which body's SOI the spacecraft is inside, preferring the smallest
+/// (most nested) SOI. Falls back to `fallback_idx`.
+fn find_dominant_body(
+    sc_pos: [f64; 3],
+    t: f64,
+    provider: &BodyPositionProvider,
+    soi_radii: &[f64],
+    fallback_idx: usize,
+) -> usize {
+    let mut best_idx = fallback_idx;
+    let mut best_soi = f64::MAX;
+
+    for (bi, &soi_r) in soi_radii.iter().enumerate() {
+        if soi_r <= 0.0 || bi >= provider.n_bodies {
+            continue;
+        }
+        let body_pos = provider.position_at(bi, t);
+        let dx = sc_pos[0] - body_pos[0];
+        let dy = sc_pos[1] - body_pos[1];
+        let dz = sc_pos[2] - body_pos[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if dist < soi_r && soi_r < best_soi {
+            best_soi = soi_r;
+            best_idx = bi;
+        }
+    }
+
+    best_idx
+}
+
+/// Interpolate a body's full state [x,y,z,vx,vy,vz] at time t.
+fn body_state_at(provider: &BodyPositionProvider, body_index: usize, t: f64) -> [f64; 6] {
+    let pos = provider.position_at(body_index, t);
+    let vel = provider.velocity_at(body_index, t);
+    [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]]
+}
+
+/// Compute the frame origin at time t, using dominant-body SOI detection
+/// when available, otherwise falling back to the central body or static origin.
+///
+/// This is the single entry point for all frame-origin lookups in n-body mode.
+/// Used by event functions (Tier 1/2) and burn application (LVLH/VNB).
+pub(crate) fn resolve_frame_origin(ctx: &EventContext, sc_state: &[f64], t: f64) -> [f64; 6] {
+    let provider = match &ctx.body_positions {
+        Some(bp) => bp,
+        None => return ctx.frame_origin,
+    };
+
+    // With SOI radii: find the dominant body
+    if let Some(ref radii) = ctx.soi_radii {
+        let fallback = ctx.central_body_index.unwrap_or(0);
+        let dom = find_dominant_body(
+            [sc_state[0], sc_state[1], sc_state[2]],
+            t,
+            provider,
+            radii,
+            fallback,
+        );
+        return body_state_at(provider, dom, t);
+    }
+
+    // Without SOI radii: use the central body
+    if let Some(ci) = ctx.central_body_index {
+        return body_state_at(provider, ci, t);
+    }
+
+    ctx.frame_origin
+}
+
+/// Compute the frame origin for a specific body at a given time.
+pub(crate) fn origin_for_body(ctx: &EventContext, body_index: usize, t: f64) -> [f64; 6] {
+    match &ctx.body_positions {
+        Some(bp) => body_state_at(bp, body_index, t),
+        None => ctx.frame_origin,
+    }
 }
 
 /// Compute the relative position and velocity of the spacecraft w.r.t. the frame origin.
@@ -163,39 +234,19 @@ fn radial_velocity(r: [f64; 3], v: [f64; 3]) -> f64 {
     dot3(r, v) / r_mag
 }
 
-/// Compute the dynamic frame origin at time t. For n-body mode, interpolates
-/// the central body's position and velocity from the body position provider.
-/// For body-centered mode, returns the static frame_origin.
-fn dynamic_origin(
-    t: f64,
-    static_origin: &[f64; 6],
-    central_idx: Option<usize>,
-    bp: &Option<BodyPositionProvider>,
-) -> [f64; 6] {
-    if let (Some(ci), Some(provider)) = (central_idx, bp) {
-        let pos = provider.position_at(ci, t);
-        let vel = provider.velocity_at(ci, t);
-        [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]]
-    } else {
-        *static_origin
-    }
-}
-
 /// Build a `BuiltEventFn` for the given condition and context.
 pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEventFn {
-    let origin = ctx.frame_origin;
-    let central_idx = ctx.central_body_index;
-    let bp = ctx.body_positions.clone();
+    let ctx_clone = ctx.clone();
 
     match condition {
         // -----------------------------------------------------------------
-        // Tier 1
+        // Tier 1 — use dominant body for frame origin at each evaluation
         // -----------------------------------------------------------------
         EventCondition::Periapsis => {
-            let bp_c = bp.clone();
+            let c = ctx_clone.clone();
             BuiltEventFn {
                 func: Box::new(move |t, y| {
-                    let o = dynamic_origin(t, &origin, central_idx, &bp_c);
+                    let o = resolve_frame_origin(&c, y, t);
                     let (r, v) = relative_state(y, &o);
                     Ok(radial_velocity(r, v))
                 }),
@@ -204,10 +255,10 @@ pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEv
         }
 
         EventCondition::Apoapsis => {
-            let bp_c = bp.clone();
+            let c = ctx_clone.clone();
             BuiltEventFn {
                 func: Box::new(move |t, y| {
-                    let o = dynamic_origin(t, &origin, central_idx, &bp_c);
+                    let o = resolve_frame_origin(&c, y, t);
                     let (r, v) = relative_state(y, &o);
                     Ok(radial_velocity(r, v))
                 }),
@@ -216,10 +267,10 @@ pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEv
         }
 
         EventCondition::AscendingNode => {
-            let bp_c = bp.clone();
+            let c = ctx_clone.clone();
             BuiltEventFn {
                 func: Box::new(move |t, y| {
-                    let o = dynamic_origin(t, &origin, central_idx, &bp_c);
+                    let o = resolve_frame_origin(&c, y, t);
                     Ok(y[2] - o[2])
                 }),
                 direction: 1,
@@ -227,10 +278,10 @@ pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEv
         }
 
         EventCondition::DescendingNode => {
-            let bp_c = bp.clone();
+            let c = ctx_clone.clone();
             BuiltEventFn {
                 func: Box::new(move |t, y| {
-                    let o = dynamic_origin(t, &origin, central_idx, &bp_c);
+                    let o = resolve_frame_origin(&c, y, t);
                     Ok(y[2] - o[2])
                 }),
                 direction: -1,
@@ -243,10 +294,10 @@ pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEv
         EventCondition::TrueAnomaly { angle_deg } => {
             let mu = ctx.mu;
             let target_rad = angle_deg.to_radians();
-            let bp_c = bp.clone();
+            let c = ctx_clone.clone();
             BuiltEventFn {
                 func: Box::new(move |t, y| {
-                    let o = dynamic_origin(t, &origin, central_idx, &bp_c);
+                    let o = resolve_frame_origin(&c, y, t);
                     let (r, v) = relative_state(y, &o);
                     let nu = true_anomaly_from_rv(r, v, mu);
                     let diff = nu - target_rad;
@@ -262,10 +313,10 @@ pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEv
         } => {
             let target = *radius_km;
             let dir = direction.to_direction_int();
-            let bp_c = bp.clone();
+            let c = ctx_clone.clone();
             BuiltEventFn {
                 func: Box::new(move |t, y| {
-                    let o = dynamic_origin(t, &origin, central_idx, &bp_c);
+                    let o = resolve_frame_origin(&c, y, t);
                     let (r, _) = relative_state(y, &o);
                     Ok(norm3(r) - target)
                 }),

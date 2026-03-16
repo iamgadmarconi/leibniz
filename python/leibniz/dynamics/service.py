@@ -190,6 +190,7 @@ def simulate_request(req: Any) -> SimulationResult:
             order=_field(cfg, "order"),
             steps_per_segment=max(2, int(_field(req, "num_points", 1000)) // max(1, len(burns) + 1)),
             central_body_index=central_idx,
+            soi_radii=[_resolve_soi_km(b) for b in body_names],
         )
         *raw_parts_nb, = raw
         raw_times, raw_states, raw_derivs, acc, rej, event_hit, event_time, event_state = raw_parts_nb[:8]

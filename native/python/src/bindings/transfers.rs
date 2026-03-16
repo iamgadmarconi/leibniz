@@ -842,7 +842,7 @@ fn solve_mga_global<'py>(
         mbh_options: MbhOptions {
             stop: mbh_stop,
             perturb: mbh_perturb,
-            sqp_options,
+            constraint_tolerance: sqp_options.constraint_tolerance,
             seed,
         },
     };
@@ -1205,7 +1205,7 @@ fn solve_mga<'py>(
         mbh_options: MbhOptions {
             stop: mbh_stop,
             perturb: mbh_perturb,
-            sqp_options,
+            constraint_tolerance: sqp_options.constraint_tolerance,
             seed,
         },
     };
