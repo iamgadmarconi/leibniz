@@ -2,22 +2,19 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from .common import _field
+from leibniz.types import SimulationRequest
 
 # Must match native/core propagation::diagnostics::MAX_DIAGNOSTIC_STATE_VALUES
 MAX_DIAGNOSTIC_STATE_VALUES = 12_000_000
 
 
-def acceleration_diagnostics_request(req: Any) -> tuple[bool, int]:
-    cfg = _field(req, "acceleration_diagnostics", None)
+def acceleration_diagnostics_request(req: SimulationRequest) -> tuple[bool, int]:
+    cfg = req.acceleration_diagnostics
     if cfg is None:
         return False, 4000
-    enabled = bool(_field(cfg, "enabled", False))
-    try:
-        max_points = int(_field(cfg, "max_points", 4000))
-    except Exception:
-        max_points = 4000
-    return enabled, max(1, max_points)
+    enabled = bool(cfg.enabled)
+    max_points = max(1, int(cfg.max_points))
+    return enabled, max_points
 
 
 def cap_max_steps_for_diagnostics(max_steps: int, model_dim: int) -> int:

@@ -14,8 +14,7 @@ from leibniz.astro import (
     load_kernels,
     sample_body_fixed_rotations,
 )
-
-from .common import _field
+from leibniz.types import SimulationRequest
 
 _DEFAULT_EGM2008_COEFF_PATH = (
     Path(__file__).resolve().parents[3]
@@ -62,22 +61,22 @@ def _optional_float_list(value: Any) -> list[float] | None:
 
 
 def build_perturbation_args(
-    req: Any,
+    req: SimulationRequest,
     cb: str,
     time_span: tuple[float, float],
 ) -> dict[str, Any]:
     """Build kwargs for perturbation-related native args."""
-    pert_cfg = _field(req, "perturbations", None)
+    pert_cfg = req.perturbations
     if pert_cfg is None:
         return {}
 
-    gravity = _field(pert_cfg, "gravity", None)
-    drag = _field(pert_cfg, "drag", None)
-    srp = _field(pert_cfg, "srp", None)
+    gravity = pert_cfg.gravity
+    drag = pert_cfg.drag
+    srp = pert_cfg.srp
 
-    gravity_enabled = gravity is not None and _field(gravity, "enabled", False)
-    drag_enabled = drag is not None and _field(drag, "enabled", False)
-    srp_enabled = srp is not None and _field(srp, "enabled", False)
+    gravity_enabled = gravity is not None and gravity.enabled
+    drag_enabled = drag is not None and drag.enabled
+    srp_enabled = srp is not None and srp.enabled
 
     if not (gravity_enabled or drag_enabled or srp_enabled):
         return {}
@@ -90,10 +89,10 @@ def build_perturbation_args(
     result: dict[str, Any] = {}
     n_samp = max(500, int((time_span[1] - time_span[0]) / 600))
 
-    epoch_str = _field(req, "epoch", None)
-    dynamics = _field(req, "dynamics", {})
-    if not epoch_str and _field(dynamics, "epoch", None):
-        epoch_str = _field(dynamics, "epoch")
+    dynamics = req.dynamics
+    epoch_str = req.epoch
+    if not epoch_str and hasattr(dynamics, "epoch"):
+        epoch_str = getattr(dynamics, "epoch", None)
     if not epoch_str:
         epoch_str = "2025-01-01T00:00:00"
 
@@ -105,13 +104,13 @@ def build_perturbation_args(
         except Exception:
             epoch_et = None
 
-    if gravity_enabled:
-        gravity_model = str(_field(gravity, "model", "zonal")).lower()
-        degree = max(2, int(_field(gravity, "degree", 2)))
+    if gravity_enabled and gravity is not None:
+        gravity_model = gravity.model.lower()
+        degree = max(2, gravity.degree)
         if gravity_model == "egm2008":
-            order = _field(gravity, "order", None)
+            order = gravity.order
             order = degree if order is None else int(order)
-            coeff_file = _field(gravity, "coeff_file", None)
+            coeff_file = gravity.coeff_file
             coeff_path = (
                 str(coeff_file)
                 if coeff_file
@@ -161,7 +160,7 @@ def build_perturbation_args(
                 }
             )
 
-    if drag_enabled:
+    if drag_enabled and drag is not None:
         omega_mag = body.rotation_rate
         pole_ra_rad = math.radians(body.pole_ra)
         pole_dec_rad = math.radians(body.pole_dec)
@@ -170,13 +169,13 @@ def build_perturbation_args(
             omega_mag * math.cos(pole_dec_rad) * math.sin(pole_ra_rad),
             omega_mag * math.sin(pole_dec_rad),
         ]
-        atmosphere = str(_field(drag, "atmosphere", "exponential")).lower()
+        atmosphere = drag.atmosphere.lower()
         drag_dict: dict[str, Any] = {
             "type": "drag",
             "atmosphere": atmosphere,
-            "cd": float(_field(drag, "cd", 2.2)),
-            "area_m2": float(_field(drag, "area_m2", 10.0)),
-            "mass_kg": float(_field(drag, "mass_kg", 1000.0)),
+            "cd": float(drag.cd),
+            "area_m2": float(drag.area_m2),
+            "mass_kg": float(drag.mass_kg),
             "body_radius_km": body.radius_km,
             "rho0": body.atmo_rho0 if body.atmo_rho0 > 0 else 1.225,
             "h0": body.atmo_h0,
@@ -184,12 +183,10 @@ def build_perturbation_args(
             "omega": omega_vec,
         }
         if atmosphere == "nrlmsis21":
-            drag_dict["f107"] = float(_field(drag, "f107", 150.0) or 150.0)
-            drag_dict["f107a"] = float(
-                _field(drag, "f107a", drag_dict["f107"]) or drag_dict["f107"]
-            )
-            drag_dict["ap"] = float(_field(drag, "ap", 4.0) or 4.0)
-            drag_dict["allow_fallback"] = bool(_field(drag, "allow_fallback", False))
+            drag_dict["f107"] = float(drag.f107 or 150.0)
+            drag_dict["f107a"] = float(drag.f107a or drag_dict["f107"])
+            drag_dict["ap"] = float(drag.ap or 4.0)
+            drag_dict["allow_fallback"] = bool(drag.allow_fallback)
             try:
                 epoch_day, epoch_utsec = _epoch_day_utsec(str(epoch_str))
             except Exception:
@@ -197,16 +194,14 @@ def build_perturbation_args(
             drag_dict["epoch_day"] = epoch_day
             drag_dict["epoch_utsec"] = epoch_utsec
 
-            ap_history = _optional_float_list(_field(drag, "ap_history", None))
+            ap_history = _optional_float_list(drag.ap_history)
             if ap_history is not None and len(ap_history) == 7:
                 drag_dict["ap_history"] = ap_history
 
-            weather_sample_times = _optional_float_list(
-                _field(drag, "weather_sample_times", None)
-            )
-            f107_series = _optional_float_list(_field(drag, "f107_series", None))
-            f107a_series = _optional_float_list(_field(drag, "f107a_series", None))
-            ap_series_flat = _optional_float_list(_field(drag, "ap_series_flat", None))
+            weather_sample_times = _optional_float_list(drag.weather_sample_times)
+            f107_series = _optional_float_list(drag.f107_series)
+            f107a_series = _optional_float_list(drag.f107a_series)
+            ap_series_flat = _optional_float_list(drag.ap_series_flat)
             if (
                 weather_sample_times is not None
                 and f107_series is not None
@@ -244,21 +239,19 @@ def build_perturbation_args(
                     pass
         pert_list.append(drag_dict)
 
-    if srp_enabled:
+    if srp_enabled and srp is not None:
         sun_entry = BODY_CATALOG.get("sun")
         sun_radius_default = float(sun_entry.radius_km) if sun_entry is not None else 695700.0
         occulting_radius_default = float(body.radius_km)
-        sun_radius_value = _field(srp, "sun_radius_km", sun_radius_default)
-        occulting_radius_value = _field(
-            srp, "occulting_body_radius_km", occulting_radius_default
-        )
+        sun_radius_value = srp.sun_radius_km
+        occulting_radius_value = srp.occulting_body_radius_km
         pert_list.append(
             {
                 "type": "srp",
-                "cr": float(_field(srp, "cr", 1.2)),
-                "area_m2": float(_field(srp, "area_m2", 10.0)),
-                "mass_kg": float(_field(srp, "mass_kg", 1000.0)),
-                "eclipse_model": str(_field(srp, "eclipse_model", "conical")).lower(),
+                "cr": float(srp.cr),
+                "area_m2": float(srp.area_m2),
+                "mass_kg": float(srp.mass_kg),
+                "eclipse_model": srp.eclipse_model.lower(),
                 "sun_radius_km": (
                     sun_radius_default
                     if sun_radius_value is None

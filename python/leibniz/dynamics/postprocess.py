@@ -2,15 +2,23 @@ from __future__ import annotations
 
 from typing import Any
 
-from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, get_body_positions_at_times, load_kernels
+from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions_at_times, load_kernels
 from leibniz.astro.asteroids import ASTEROID_RENDER_BODIES
 from leibniz.astro.comets import COMET_RENDER_BODIES
+from leibniz.types import (
+    BuiltinDynamics,
+    NBodyDynamics,
+    SimulationRequest,
+)
 
-from .common import _NO_OFFSET_MODELS, _field
 from .cr3bp import convert_cr3bp_output
 from .diagnostics import normalize_acceleration_diagnostics
 from .models import ModelExecution
+
+# Import the dataclass SimulationResult that is still used internally
 from .types import SimulationResult
+
+_NO_OFFSET_MODELS = {"cr3bp"}
 
 
 def _offset_render_body_names(central_body: str) -> list[str]:
@@ -26,29 +34,28 @@ def _dedupe_body_names(body_names: list[str]) -> list[str]:
     return list(dict.fromkeys(str(name).strip().lower() for name in body_names if str(name).strip()))
 
 
-def _requested_extra_render_names(req: Any, dynamics: Any) -> list[str]:
-    if str(_field(dynamics, "type", "")).lower() != "nbody":
+def _requested_extra_render_names(req: SimulationRequest, dynamics: Any) -> list[str]:
+    if not isinstance(dynamics, NBodyDynamics):
         return []
     names: list[str] = []
-    if _field(req, "render_asteroids", False):
+    if req.render_asteroids:
         names.extend(ASTEROID_RENDER_BODIES)
-    if _field(req, "render_comets", False):
+    if req.render_comets:
         names.extend(COMET_RENDER_BODIES)
     return names
 
 
-def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> SimulationResult:
+def to_simulation_result(req: SimulationRequest, dynamics: Any, execution: ModelExecution) -> SimulationResult:
     times_arr, states_arr, derivs_arr, accepted, rejected, *tail = execution.raw_result
     accel_diag_raw = tail[3] if len(tail) > 3 else None
     acceleration_diagnostics = normalize_acceleration_diagnostics(accel_diag_raw)
 
     output_times = times_arr.tolist()
     output_states = states_arr.tolist()
-    cb = str(_field(req, "central_body")).lower()
-    render_bodies_raw = _field(req, "render_bodies", None)
+    cb = req.central_body.lower()
     render_bodies = [
         str(name).lower()
-        for name in (render_bodies_raw or [])
+        for name in (req.render_bodies or [])
         if isinstance(name, str) and str(name).strip()
     ]
     body_ephem = None
@@ -63,10 +70,12 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
             output_states,
         )
     elif execution.kind == "nbody":
-        render_names = execution.nbody_render_body_names or [str(b).lower() for b in _field(dynamics, "bodies")]
+        render_names = execution.nbody_render_body_names or (
+            [str(b).lower() for b in dynamics.bodies] if isinstance(dynamics, NBodyDynamics) else []
+        )
         render_ephem = get_body_positions_at_times(
             render_names,
-            epoch_to_et(str(_field(dynamics, "epoch"))),
+            epoch_to_et(dynamics.epoch if isinstance(dynamics, NBodyDynamics) else "2025-01-01T00:00:00"),
             output_times,
         )
         body_ephem = {
@@ -74,7 +83,7 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
             for name, data in render_ephem["bodies"].items()
         }
     elif render_bodies:
-        epoch_str = _field(req, "epoch", None) or "2025-01-01T00:00:00"
+        epoch_str = req.epoch or "2025-01-01T00:00:00"
         render_names = _dedupe_body_names(render_bodies + asteroid_render_names)
         try:
             load_kernels()
@@ -91,12 +100,12 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         except Exception:
             pass
     elif cb != "sun" and cb in BODY_CATALOG and not (
-        execution.kind == "builtin"
-        and str(_field(dynamics, "model_id", "")).lower() in _NO_OFFSET_MODELS
+        isinstance(dynamics, BuiltinDynamics)
+        and dynamics.model_id.lower() in _NO_OFFSET_MODELS
     ):
-        epoch_str = _field(req, "epoch", None) or (
-            _field(dynamics, "epoch")
-            if execution.kind == "nbody"
+        epoch_str = req.epoch or (
+            dynamics.epoch
+            if isinstance(dynamics, NBodyDynamics)
             else "2025-01-01T00:00:00"
         )
         try:
@@ -132,9 +141,9 @@ def to_simulation_result(req: Any, dynamics: Any, execution: ModelExecution) -> 
         except Exception:
             pass
     elif asteroid_render_names:
-        epoch_str = _field(req, "epoch", None) or (
-            _field(dynamics, "epoch")
-            if execution.kind == "nbody"
+        epoch_str = req.epoch or (
+            dynamics.epoch
+            if isinstance(dynamics, NBodyDynamics)
             else "2025-01-01T00:00:00"
         )
         try:

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import time
+from functools import wraps
 from pathlib import Path
+from typing import Any, Callable, TypeVar
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -86,6 +88,8 @@ from .schemas import (
     LambertPorkchopResponse,
     LambertTransferRequest,
     LambertTransferResponse,
+    ListRecipesRequest,
+    ListRecipesResponse,
     MGAEnumerateRequest,
     MGAEnumerateResponse,
     MGADSMOptimizeRequest,
@@ -94,14 +98,20 @@ from .schemas import (
     MGAPropagateResponse,
     ModelSchema,
     NBodyDynamics,
+    ObjectivePlanRequest,
+    ObjectivePlanResponse,
+    PlannedBurnSchema,
+    RecipeInfoSchema,
     ReframeRequest,
     SimulationRequest,
     SimulationResponse,
+    StepResultSchema,
     TisserandRequest,
     TisserandResponse,
     ValidateRequest,
     ValidateResponse,
 )
+from .state import SimulationState
 
 app = FastAPI(
     title="Leibniz Astrodynamics Toolkit",
@@ -116,92 +126,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_last_result: dict | None = None
+state = SimulationState()
 
-
-def _cache_result(
-    body_ephemeris: dict[str, list[list[float]]],
-    trajectory_states: list[list[float]] | None = None,
-    trajectory_times: list[float] | None = None,
-    sample_times_et: list[float] | None = None,
-    trajectory_times_et: list[float] | None = None,
-) -> None:
-    global _last_result
-    if not trajectory_states:
-        trajectory_states = None
-        trajectory_times = None
-        trajectory_times_et = None
-
-    native_frame_bundle = None
-    try:
-        native_frame_bundle = create_native_frame_bundle(
-            body_ephemeris,
-            trajectory_states,
-            sample_times_et=sample_times_et,
-            trajectory_times_et=trajectory_times_et,
-        )
-    except Exception:
-        native_frame_bundle = None
-
-    _last_result = {
-        "body_ephemeris": body_ephemeris,
-        "trajectory_states": trajectory_states,
-        "trajectory_times": trajectory_times,
-        "sample_times_et": sample_times_et,
-        "trajectory_times_et": trajectory_times_et,
-        "native_frame_bundle": native_frame_bundle,
-    }
-
-
-def _update_cached_ground_stations(
-    station_names: list[str],
-    sample_times_et: list[float] | None,
-) -> None:
-    """Add or remove ground-station entries in the cached simulation result.
-
-    This keeps trajectory states, times, and the rest of the cache intact so
-    that a subsequent ``/api/reframe`` includes the correct station set.
-    """
-    global _last_result
-    if _last_result is None:
-        return
-
-    cached_ephem = dict(_last_result["body_ephemeris"])
-
-    # Remove any existing ground-station entries.
-    gs_keys = [k for k in cached_ephem if k.startswith("gs_")]
-    for k in gs_keys:
-        del cached_ephem[k]
-
-    # Add requested stations at the simulation's sample times.
-    if station_names and sample_times_et:
-        try:
-            gs_raw = get_ground_station_positions(
-                station_names, 0.0, 0.0, 0.0, 0,
-                sample_times_et=sample_times_et,
-            )
-            for gs_name, gs_data in gs_raw["bodies"].items():
-                cached_ephem[gs_name] = gs_data["positions"]
-        except Exception:
-            pass  # Non-critical — reframe will simply omit stations.
-
-    # Rebuild the native frame bundle with the updated body list.
-    native_frame_bundle = None
-    try:
-        native_frame_bundle = create_native_frame_bundle(
-            cached_ephem,
-            _last_result["trajectory_states"],
-            sample_times_et=_last_result.get("sample_times_et"),
-            trajectory_times_et=_last_result.get("trajectory_times_et"),
-        )
-    except Exception:
-        native_frame_bundle = None
-
-    _last_result = {
-        **_last_result,
-        "body_ephemeris": cached_ephem,
-        "native_frame_bundle": native_frame_bundle,
-    }
+T = TypeVar("T")
 
 
 def _safe_compute_ground_track_terminator(
@@ -225,19 +152,40 @@ def _safe_compute_ground_track_terminator(
         raise
 
 
+def _cr3bp_handler(fn: Callable[..., T]) -> Callable[..., T]:
+    """Shared error handler for CR3BP endpoints."""
+    @wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> T:
+        try:
+            return fn(*args, **kwargs)
+        except ImportError as exc:
+            raise HTTPException(503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+    return wrapper
+
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+
 @app.get("/api/models", response_model=list[ModelSchema])
 def get_models():
     return list_dynamics_models()
 
+
+# ---------------------------------------------------------------------------
+# Simulation
+# ---------------------------------------------------------------------------
 
 @app.post("/api/simulate", response_model=SimulationResponse)
 def simulate(req: SimulationRequest):
     t0 = time.perf_counter()
     try:
         sim = simulate_request(req)
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
+    except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
     wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -256,17 +204,11 @@ def simulate(req: SimulationRequest):
             else list(sim.times)
         )
         terminator = _safe_compute_ground_track_terminator(
-            sim.body_ephemeris,
-            req.central_body,
-            "sun_inertial",
-            len(sim.times),
+            sim.body_ephemeris, req.central_body, "sun_inertial", len(sim.times),
         )
-        _cache_result(
-            sim.body_ephemeris,
-            sim.states,
-            sim.times,
-            sample_times_et=sample_times_et,
-            trajectory_times_et=sample_times_et,
+        state.cache_result(
+            sim.body_ephemeris, sim.states, sim.times,
+            sample_times_et=sample_times_et, trajectory_times_et=sample_times_et,
         )
 
     return SimulationResponse(
@@ -285,144 +227,83 @@ def simulate(req: SimulationRequest):
     )
 
 
+# ---------------------------------------------------------------------------
+# CR3BP
+# ---------------------------------------------------------------------------
+
 @app.post("/api/cr3bp/initial-conditions", response_model=Cr3bpInitialConditionResponse)
+@_cr3bp_handler
 def cr3bp_initial_conditions(req: Cr3bpInitialConditionRequest):
-    try:
-        return generate_cr3bp_initial_condition(req)
-    except ImportError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
+    return generate_cr3bp_initial_condition(req)
 
 
 @app.post("/api/cr3bp/libration-points", response_model=Cr3bpLibrationPointsResponse)
+@_cr3bp_handler
 def cr3bp_libration_points(req: Cr3bpLibrationPointsRequest):
-    try:
-        return generate_cr3bp_libration_points(req)
-    except ImportError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
+    return generate_cr3bp_libration_points(req)
 
 
 @app.post("/api/cr3bp/orbit-family", response_model=Cr3bpOrbitFamilyResponse)
+@_cr3bp_handler
 def cr3bp_orbit_family(req: Cr3bpOrbitFamilyRequest):
-    try:
-        return generate_cr3bp_orbit_family(req)
-    except ImportError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
+    return generate_cr3bp_orbit_family(req)
 
 
 @app.post("/api/cr3bp/manifold", response_model=Cr3bpManifoldResponse)
+@_cr3bp_handler
 def cr3bp_manifold(req: Cr3bpManifoldRequest):
-    try:
-        return generate_cr3bp_manifold(req)
-    except ImportError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
+    return generate_cr3bp_manifold(req)
 
 
 @app.post("/api/cr3bp/center-manifold", response_model=Cr3bpCenterManifoldResponse)
+@_cr3bp_handler
 def cr3bp_center_manifold(req: Cr3bpCenterManifoldRequest):
-    try:
-        return generate_cr3bp_center_manifold(req)
-    except ImportError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
+    return generate_cr3bp_center_manifold(req)
 
 
-@app.post(
-    "/api/cr3bp/heteroclinic-connections",
-    response_model=Cr3bpHeteroclinicConnectionsResponse,
-)
+@app.post("/api/cr3bp/heteroclinic-connections", response_model=Cr3bpHeteroclinicConnectionsResponse)
+@_cr3bp_handler
 def cr3bp_heteroclinic_connections(req: Cr3bpHeteroclinicConnectionsRequest):
-    try:
-        return generate_cr3bp_heteroclinic_connections(req)
-    except ImportError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
+    return generate_cr3bp_heteroclinic_connections(req)
 
 
 @app.post("/api/cr3bp/center-manifold-map", response_model=Cr3bpCenterManifoldMapResponse)
+@_cr3bp_handler
 def cr3bp_center_manifold_map(req: Cr3bpCenterManifoldMapRequest):
-    try:
-        return generate_cr3bp_center_manifold_map(req)
-    except ImportError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
+    return generate_cr3bp_center_manifold_map(req)
 
 
-@app.post(
-    "/api/cr3bp/center-manifold-map/lift-point",
-    response_model=Cr3bpCenterManifoldMapLiftPointResponse,
-)
+@app.post("/api/cr3bp/center-manifold-map/lift-point", response_model=Cr3bpCenterManifoldMapLiftPointResponse)
+@_cr3bp_handler
 def cr3bp_center_manifold_map_lift_point(req: Cr3bpCenterManifoldMapLiftPointRequest):
-    try:
-        return lift_cr3bp_center_manifold_map_point(req)
-    except ImportError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
+    return lift_cr3bp_center_manifold_map_point(req)
 
+
+# ---------------------------------------------------------------------------
+# Bodies / Ground Stations
+# ---------------------------------------------------------------------------
 
 @app.get("/api/bodies", response_model=list[BodyInfo])
 def get_bodies():
     result = [
         BodyInfo(
-            id=name,
-            spice_id=entry.spice_id,
-            mu=entry.mu,
-            radius_km=entry.radius_km,
-            color=entry.color,
+            id=name, spice_id=entry.spice_id, mu=entry.mu,
+            radius_km=entry.radius_km, color=entry.color,
         )
         for name, entry in BODY_CATALOG.items()
     ]
     for body_id, entry in ASTEROID_BODY_CATALOG.items():
         num = int(body_id.replace("ast_", "")) if body_id.startswith("ast_") else 0
-        result.append(
-            BodyInfo(
-                id=body_id,
-                spice_id=entry.spice_id,
-                mu=entry.mu,
-                radius_km=entry.radius_km,
-                color=entry.color,
-                name=asteroid_display_name(num),
-            )
-        )
+        result.append(BodyInfo(
+            id=body_id, spice_id=entry.spice_id, mu=entry.mu,
+            radius_km=entry.radius_km, color=entry.color, name=asteroid_display_name(num),
+        ))
     for body_id, entry in COMET_BODY_CATALOG.items():
         key = body_id.replace("comet_", "") if body_id.startswith("comet_") else body_id
-        result.append(
-            BodyInfo(
-                id=body_id,
-                spice_id=entry.spice_id,
-                mu=entry.mu,
-                radius_km=entry.radius_km,
-                color=entry.color,
-                name=comet_display_name(key),
-            )
-        )
+        result.append(BodyInfo(
+            id=body_id, spice_id=entry.spice_id, mu=entry.mu,
+            radius_km=entry.radius_km, color=entry.color, name=comet_display_name(key),
+        ))
     return result
 
 
@@ -430,18 +311,16 @@ def get_bodies():
 def get_ground_stations():
     return [
         GroundStationInfo(
-            id=gs_id,
-            name=gs.name,
-            code=gs.code,
-            spice_id=gs.spice_id,
-            complex=gs.complex,
-            network=gs.network,
-            lat_deg=gs.lat_deg,
-            lon_deg=gs.lon_deg,
+            id=gs_id, name=gs.name, code=gs.code, spice_id=gs.spice_id,
+            complex=gs.complex, network=gs.network, lat_deg=gs.lat_deg, lon_deg=gs.lon_deg,
         )
         for gs_id, gs in GROUND_STATION_CATALOG.items()
     ]
 
+
+# ---------------------------------------------------------------------------
+# Ephemeris
+# ---------------------------------------------------------------------------
 
 @app.post("/api/ephemeris")
 def get_ephemeris(req: EphemerisRequest):
@@ -462,7 +341,6 @@ def get_ephemeris(req: EphemerisRequest):
     except EphemerisUnavailableError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
 
-    # Merge ground station positions into the same bodies dict.
     if req.ground_stations:
         try:
             gs_raw = get_ground_station_positions(
@@ -473,54 +351,35 @@ def get_ephemeris(req: EphemerisRequest):
         except Exception as exc:
             raise HTTPException(400, detail=f"Ground station error: {exc}") from exc
 
-    body_ephem = {
-        name: data["positions"]
-        for name, data in raw["bodies"].items()
-    }
+    body_ephem = {name: data["positions"] for name, data in raw["bodies"].items()}
 
-    # When a simulation result with trajectory data is already cached, do NOT
-    # overwrite it — only update the ground-station entries so that a
-    # subsequent /api/reframe includes them.  This avoids destroying the
-    # trajectory states / frame bundle that the frontend relies on.
-    if (
-        _last_result is not None
-        and _last_result.get("trajectory_states") is not None
-    ):
-        _update_cached_ground_stations(
-            req.ground_stations or [],
-            _last_result.get("sample_times_et"),
-        )
+    if state.has_trajectory:
+        state.update_ground_stations(req.ground_stations or [], state.sample_times_et)
     else:
-        _cache_result(
-            body_ephem,
-            sample_times_et=list(raw.get("sample_times", [])),
-        )
+        state.cache_result(body_ephem, sample_times_et=list(raw.get("sample_times", [])))
 
     return raw
 
+
+# ---------------------------------------------------------------------------
+# Transfers
+# ---------------------------------------------------------------------------
 
 @app.post("/api/transfers/lambert", response_model=LambertTransferResponse)
 def lambert_transfer(req: LambertTransferRequest):
     try:
         result = solve_lambert_transfer(req)
-    except ImportError as exc:
+    except (ImportError, FileNotFoundError) as exc:
         raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except Exception as exc:
+    except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
     departure_et = epoch_to_et(req.departure_epoch)
     trajectory_times = list(result.get("times", []))
     trajectory_times_et = [departure_et + t for t in trajectory_times]
-    _cache_result(
-        result["body_ephemeris"],
-        result.get("states"),
-        trajectory_times,
-        sample_times_et=trajectory_times_et,
-        trajectory_times_et=trajectory_times_et,
+    state.cache_result(
+        result["body_ephemeris"], result.get("states"), trajectory_times,
+        sample_times_et=trajectory_times_et, trajectory_times_et=trajectory_times_et,
     )
     return result
 
@@ -529,94 +388,17 @@ def lambert_transfer(req: LambertTransferRequest):
 def lambert_porkchop(req: LambertPorkchopRequest):
     try:
         return solve_lambert_porkchop(req)
-    except ImportError as exc:
+    except (ImportError, FileNotFoundError) as exc:
         raise HTTPException(503, detail=str(exc)) from exc
-    except ValueError as exc:
+    except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(503, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-
-
-@app.post("/api/reframe")
-def reframe(req: ReframeRequest):
-    if _last_result is None:
-        raise HTTPException(400, "no cached result to reframe; run a simulation or load ephemeris first")
-
-    try:
-        result = apply_frame(
-            _last_result["body_ephemeris"],
-            _last_result["trajectory_states"],
-            req.frame_type,
-            req.reference_body,
-            sample_times_et=_last_result.get("sample_times_et"),
-            trajectory_times_et=_last_result.get("trajectory_times_et"),
-            frame_params=req.frame_params,
-            native_bundle=_last_result.get("native_frame_bundle"),
-        )
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-
-    terminator = result.get("ground_track_terminator")
-    if terminator is None:
-        terminator = _safe_compute_ground_track_terminator(
-            result["body_ephemeris"],
-            req.reference_body,
-            req.frame_type,
-            len(_last_result["trajectory_times"]) if _last_result["trajectory_times"] else 0,
-            frame_params=req.frame_params,
-        )
-
-    vectors = None
-    try:
-        raw = compute_frame_vectors(
-            _last_result["body_ephemeris"],
-            req.frame_type,
-            req.reference_body,
-            trajectory_states=_last_result.get("trajectory_states"),
-            sample_times_et=_last_result.get("sample_times_et"),
-            trajectory_times_et=_last_result.get("trajectory_times_et"),
-            frame_params=req.frame_params,
-        )
-        def to_list(arr):
-            if arr is None:
-                return None
-            return arr.tolist() if hasattr(arr, "tolist") else arr
-
-        vectors = {
-            "frame_type": raw["frame_type"],
-            "frame_xyz": to_list(raw.get("frame_xyz")),
-            "lvlh": to_list(raw.get("lvlh")),
-        }
-    except Exception:
-        vectors = None
-
-    return {
-        "body_ephemeris": result["body_ephemeris"],
-        "trajectory_states": result["trajectory_states"],
-        "trajectory_times": _last_result["trajectory_times"],
-        "ground_track_terminator": terminator,
-        "frame_vectors": vectors,
-    }
-
-
-@app.post("/api/validate", response_model=ValidateResponse)
-def validate_equations(req: ValidateRequest):
-    try:
-        validate_dynamics_equations(req.equations, req.constants)
-        return ValidateResponse(valid=True)
-    except Exception as exc:
-        return ValidateResponse(valid=False, error=str(exc))
 
 
 @app.post("/api/transfers/tisserand", response_model=TisserandResponse)
 def tisserand_graph(req: TisserandRequest):
     try:
         return compute_tisserand_graph(req)
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
+    except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
 
@@ -624,9 +406,7 @@ def tisserand_graph(req: TisserandRequest):
 def flyby_compute(req: FlybyRequest):
     try:
         return compute_flyby(req)
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
+    except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
 
@@ -634,9 +414,7 @@ def flyby_compute(req: FlybyRequest):
 def mga_enumerate(req: MGAEnumerateRequest):
     try:
         return enumerate_mgadsm_sequences(req)
-    except ValueError as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-    except Exception as exc:
+    except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
 
@@ -670,33 +448,93 @@ def mga_propagate(req: MGAPropagateRequest):
         raise HTTPException(500, detail=str(exc)) from exc
 
     launch_et = float(req.launch_epoch_et)
-    total_tof_s = float(req.total_tof_days) * 86400.0
     trajectory_times = result.get("times", [])
     trajectory_times_et = [launch_et + t for t in trajectory_times]
-    _cache_result(
-        result["body_ephemeris"],
-        result.get("states"),
-        trajectory_times,
-        sample_times_et=trajectory_times_et,
-        trajectory_times_et=trajectory_times_et,
+    state.cache_result(
+        result["body_ephemeris"], result.get("states"), trajectory_times,
+        sample_times_et=trajectory_times_et, trajectory_times_et=trajectory_times_et,
     )
     return result
 
 
 # ---------------------------------------------------------------------------
-# Objective-based maneuver planning
+# Reframe / Validate
 # ---------------------------------------------------------------------------
 
-from .schemas import (
-    ListRecipesRequest,
-    ListRecipesResponse,
-    ObjectivePlanRequest,
-    ObjectivePlanResponse,
-    PlannedBurnSchema,
-    RecipeInfoSchema,
-    StepResultSchema,
-)
+@app.post("/api/reframe")
+def reframe(req: ReframeRequest):
+    if state.body_ephemeris is None:
+        raise HTTPException(400, "no cached result to reframe; run a simulation or load ephemeris first")
 
+    try:
+        result = apply_frame(
+            state.body_ephemeris,
+            state.trajectory_states,
+            req.frame_type,
+            req.reference_body,
+            sample_times_et=state.sample_times_et,
+            trajectory_times_et=state.trajectory_times_et,
+            frame_params=req.frame_params,
+            native_bundle=state.native_frame_bundle,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+    terminator = result.get("ground_track_terminator")
+    if terminator is None:
+        terminator = _safe_compute_ground_track_terminator(
+            result["body_ephemeris"],
+            req.reference_body,
+            req.frame_type,
+            len(state.trajectory_times) if state.trajectory_times else 0,
+            frame_params=req.frame_params,
+        )
+
+    vectors = None
+    try:
+        raw = compute_frame_vectors(
+            state.body_ephemeris,
+            req.frame_type,
+            req.reference_body,
+            trajectory_states=state.trajectory_states,
+            sample_times_et=state.sample_times_et,
+            trajectory_times_et=state.trajectory_times_et,
+            frame_params=req.frame_params,
+        )
+        def to_list(arr):
+            if arr is None:
+                return None
+            return arr.tolist() if hasattr(arr, "tolist") else arr
+
+        vectors = {
+            "frame_type": raw["frame_type"],
+            "frame_xyz": to_list(raw.get("frame_xyz")),
+            "lvlh": to_list(raw.get("lvlh")),
+        }
+    except Exception:
+        vectors = None
+
+    return {
+        "body_ephemeris": result["body_ephemeris"],
+        "trajectory_states": result["trajectory_states"],
+        "trajectory_times": state.trajectory_times,
+        "ground_track_terminator": terminator,
+        "frame_vectors": vectors,
+    }
+
+
+@app.post("/api/validate", response_model=ValidateResponse)
+def validate_equations(req: ValidateRequest):
+    try:
+        validate_dynamics_equations(req.equations, req.constants)
+        return ValidateResponse(valid=True)
+    except Exception as exc:
+        return ValidateResponse(valid=False, error=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Objective-based maneuver planning
+# ---------------------------------------------------------------------------
 
 @app.post("/api/objective/plan")
 def objective_plan(req: ObjectivePlanRequest) -> ObjectivePlanResponse:
@@ -707,22 +545,14 @@ def objective_plan(req: ObjectivePlanRequest) -> ObjectivePlanResponse:
         result = plan_objective(req)
         return ObjectivePlanResponse(
             burns=[
-                PlannedBurnSchema(
-                    epoch=b["epoch"],
-                    delta_v=b["delta_v"],
-                    magnitude=b["magnitude"],
-                )
+                PlannedBurnSchema(epoch=b["epoch"], delta_v=b["delta_v"], magnitude=b["magnitude"])
                 for b in result.get("burns", [])
             ],
             total_delta_v=result.get("total_delta_v", 0.0),
             converged=result.get("converged", False),
             recipe_used=result.get("recipe_used", ""),
             steps=[
-                StepResultSchema(
-                    label=s["label"],
-                    delta_v=s["delta_v"],
-                    n_burns=s["n_burns"],
-                )
+                StepResultSchema(label=s["label"], delta_v=s["delta_v"], n_burns=s["n_burns"])
                 for s in result.get("steps", [])
             ],
         )
@@ -739,17 +569,17 @@ def objective_recipes(req: ListRecipesRequest) -> ListRecipesResponse:
         recipes = list_recipes(req)
         return ListRecipesResponse(
             recipes=[
-                RecipeInfoSchema(
-                    name=r["name"],
-                    description=r["description"],
-                    score=r["score"],
-                )
+                RecipeInfoSchema(name=r["name"], description=r["description"], score=r["score"])
                 for r in recipes
             ]
         )
     except Exception as exc:
         raise HTTPException(500, detail=str(exc)) from exc
 
+
+# ---------------------------------------------------------------------------
+# Static files
+# ---------------------------------------------------------------------------
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 if WEB_DIR.is_dir():
