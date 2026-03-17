@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::maneuvers::types::ImpulsiveBurnSpec;
-use crate::math::{cross3, join_state, norm3, position, scale3, split_pos_vel, sub3};
+use crate::math::{add3, cross3, dot3, join_state, norm3, normalize3, position, scale3, split_pos_vel, sub3};
 use crate::objectives::types::{PlanningContext, StepResult};
 use crate::transfers::kepler::propagate_kep;
 use crate::transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath};
@@ -270,6 +270,94 @@ pub fn solve_plane_change(ctx: &PlanningContext, delta_inc_rad: f64) -> LeibnizR
         burns,
         delta_v: total_dv,
         final_state: join_state(r, v_final),
+        final_epoch: ctx.epoch,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Full plane change (match orbital plane)
+// ---------------------------------------------------------------------------
+
+/// Analytical plane change to match a target orbital plane defined by its
+/// normal vector.
+///
+/// Rotates the velocity vector so the resulting orbit normal aligns with the
+/// target. Uses Rodrigues' rotation formula: v_new = R(k, θ) · v, where k is
+/// the axis from the current to the target orbit normal and θ is the angle
+/// between them.
+///
+/// `target_h_hat`: unit orbit-normal of the target plane.
+pub fn solve_match_plane(
+    ctx: &PlanningContext,
+    target_h_hat: [f64; 3],
+) -> LeibnizResult<StepResult> {
+    let (r, v) = split_pos_vel(&ctx.state);
+    let v_mag = norm3(v);
+
+    if v_mag < 1.0e-15 {
+        return Err(LeibnizError::validation("velocity magnitude is zero"));
+    }
+
+    // Current orbit normal
+    let h = cross3(r, v);
+    let h1 = normalize3(h)
+        .ok_or_else(|| LeibnizError::validation("degenerate orbit: angular momentum is zero"))?;
+
+    // Angle between the two planes
+    let cos_theta = dot3(h1, target_h_hat).clamp(-1.0, 1.0);
+
+    // If planes are already aligned, no burn needed
+    if (1.0 - cos_theta.abs()) < 1.0e-12 {
+        // Check if anti-parallel (180° plane change)
+        if cos_theta < 0.0 {
+            // Can't do a 180° plane change analytically in a single burn
+            // at an arbitrary position; fall back to the scalar formula.
+            let dv_mag = 2.0 * v_mag;
+            let v_hat = scale3(v, 1.0 / v_mag);
+            let dv = scale3(v_hat, -dv_mag);
+            let v_final = add3(v, dv);
+            return Ok(StepResult {
+                label: "Plane change 180°".to_string(),
+                burns: vec![ImpulsiveBurnSpec::new(ctx.epoch, dv)],
+                delta_v: dv_mag,
+                final_state: join_state(r, v_final),
+                final_epoch: ctx.epoch,
+            });
+        }
+        return Ok(StepResult {
+            label: "Plane change (already aligned)".to_string(),
+            burns: vec![],
+            delta_v: 0.0,
+            final_state: ctx.state,
+            final_epoch: ctx.epoch,
+        });
+    }
+
+    let theta = cos_theta.acos();
+
+    // Rotation axis: k = h1 × h2 (normalized)
+    let k = normalize3(cross3(h1, target_h_hat))
+        .ok_or_else(|| LeibnizError::validation("orbit normals are parallel"))?;
+
+    // Rodrigues' rotation: v_new = v cos θ + (k × v) sin θ + k(k·v)(1 − cos θ)
+    let sin_theta = theta.sin();
+    let k_cross_v = cross3(k, v);
+    let k_dot_v = dot3(k, v);
+
+    let v_new = [
+        v[0] * cos_theta + k_cross_v[0] * sin_theta + k[0] * k_dot_v * (1.0 - cos_theta),
+        v[1] * cos_theta + k_cross_v[1] * sin_theta + k[1] * k_dot_v * (1.0 - cos_theta),
+        v[2] * cos_theta + k_cross_v[2] * sin_theta + k[2] * k_dot_v * (1.0 - cos_theta),
+    ];
+
+    let dv = sub3(v_new, v);
+    let total_dv = norm3(dv);
+
+    Ok(StepResult {
+        label: format!("Match orbital plane (Δθ = {:.2}°)", theta.to_degrees()),
+        burns: vec![ImpulsiveBurnSpec::new(ctx.epoch, dv)],
+        delta_v: total_dv,
+        final_state: join_state(r, v_new),
         final_epoch: ctx.epoch,
     })
 }

@@ -227,7 +227,7 @@ impl Recipe for MatchPlaneRecipe {
         "Match orbital plane"
     }
     fn description(&self) -> &'static str {
-        "Plane-change burn(s) to match the inclination and RAAN of a reference body"
+        "Analytical plane-change burn to match the orbital plane of a reference body"
     }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::MatchPlane { .. })
@@ -248,20 +248,16 @@ impl Recipe for MatchPlaneRecipe {
         let target_inc = body_el[2]; // radians
         let target_raan = body_el[3]; // radians
 
+        // Orbit-normal unit vector from classical elements:
+        //   h = [sin(i)sin(Ω), −sin(i)cos(Ω), cos(i)]
+        let si = target_inc.sin();
+        let ci = target_inc.cos();
+        let so = target_raan.sin();
+        let co = target_raan.cos();
+        let target_h_hat = [si * so, -si * co, ci];
+
         Ok(vec![RecipeStep {
-            kind: StepKind::ElementTarget {
-                targets: vec![
-                    ElementTarget {
-                        element: OrbitalElement::Inclination,
-                        value: target_inc,
-                    },
-                    ElementTarget {
-                        element: OrbitalElement::Raan,
-                        value: target_raan,
-                    },
-                ],
-                max_burns: 1,
-            },
+            kind: StepKind::MatchPlane { target_h_hat },
             label: format!("Match plane of {body}"),
             constraints: StepConstraints::default(),
         }])
