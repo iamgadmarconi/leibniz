@@ -2,6 +2,7 @@
 use std::f64::consts::PI;
 
 use crate::errors::LeibnizResult;
+use crate::math::split_pos_vel;
 use crate::objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext};
 use crate::transfers::kepler::ic2par_ta;
 
@@ -121,8 +122,7 @@ impl Recipe for PhasingManeuverRecipe {
             unreachable!()
         };
 
-        let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
-        let v = [ctx.state[3], ctx.state[4], ctx.state[5]];
+        let (r, v) = split_pos_vel(&ctx.state);
         let el = ic2par_ta(r, v, ctx.mu);
         let a = el[0];
         let current_period = 2.0 * PI * (a.powi(3) / ctx.mu).sqrt();

@@ -1,6 +1,9 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::events::SurfaceEvent;
 use crate::poincare::synodic::SynodicDetectionSpec;
+use crate::validation::{
+    require_all_finite, require_finite, require_positive_finite, require_strictly_increasing,
+};
 
 const STATE_DIM: usize = 6;
 const MAX_BRANCH_TRAJECTORIES: usize = 100_000;
@@ -29,17 +32,9 @@ impl TrajectoryStateSamples {
                 "each trajectory must contain at least two samples",
             ));
         }
-        for window in self.times.windows(2) {
-            if !window[0].is_finite() || !window[1].is_finite() || window[1] <= window[0] {
-                return Err(LeibnizError::validation(
-                    "trajectory times must be finite and strictly increasing",
-                ));
-            }
-        }
-        if self.states.iter().flatten().any(|value| !value.is_finite()) {
-            return Err(LeibnizError::validation(
-                "trajectory states must contain only finite values",
-            ));
+        require_strictly_increasing(&self.times, "trajectory times")?;
+        for state in &self.states {
+            require_all_finite(state, "trajectory states")?;
         }
         Ok(())
     }
@@ -105,11 +100,7 @@ impl Default for ManifoldConnectionsOptions {
 
 impl ManifoldConnectionsOptions {
     fn validate(self) -> LeibnizResult<()> {
-        if !self.delta_v_tol.is_finite() || self.delta_v_tol <= 0.0 {
-            return Err(LeibnizError::validation(
-                "delta_v_tol must be finite and > 0",
-            ));
-        }
+        require_positive_finite(self.delta_v_tol, "delta_v_tol")?;
         if !self.ballistic_tol.is_finite()
             || self.ballistic_tol <= 0.0
             || self.ballistic_tol > self.delta_v_tol
@@ -118,9 +109,7 @@ impl ManifoldConnectionsOptions {
                 "ballistic_tol must be finite, > 0, and <= delta_v_tol",
             ));
         }
-        if !self.eps2d.is_finite() || self.eps2d <= 0.0 {
-            return Err(LeibnizError::validation("eps2d must be finite and > 0"));
-        }
+        require_positive_finite(self.eps2d, "eps2d")?;
         if let Some(n_workers) = self.n_workers
             && n_workers == 0
         {
@@ -183,11 +172,7 @@ fn validate_surface(surface: &SurfaceEvent) -> LeibnizResult<()> {
                     "section plane component must be in 0..6",
                 ));
             }
-            if !value.is_finite() {
-                return Err(LeibnizError::validation(
-                    "section plane offset must be finite",
-                ));
-            }
+            require_finite(*value, "section plane offset")?;
         }
         SurfaceEvent::AffinePlane { normal, offset, .. } => {
             if normal.len() != STATE_DIM {
@@ -195,18 +180,11 @@ fn validate_surface(surface: &SurfaceEvent) -> LeibnizResult<()> {
                     "affine section normal must have length 6",
                 ));
             }
-            if normal.iter().any(|value| !value.is_finite()) || !offset.is_finite() {
-                return Err(LeibnizError::validation(
-                    "affine section data must contain only finite values",
-                ));
-            }
+            require_all_finite(normal, "affine section data")?;
+            require_finite(*offset, "affine section data")?;
         }
         SurfaceEvent::Sphere { radius, .. } => {
-            if !radius.is_finite() || *radius <= 0.0 {
-                return Err(LeibnizError::validation(
-                    "sphere section radius must be finite and > 0",
-                ));
-            }
+            require_positive_finite(*radius, "sphere section radius")?;
         }
     }
     Ok(())

@@ -11,9 +11,7 @@ name = "native_core"
 metrics = "0.24"
 nalgebra = "0.33"
 num-complex = "0.4"
-tracing = "0.1.44"
 libloading = "0.8"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 criterion = "0.8.2"

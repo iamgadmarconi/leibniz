@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::validation::require_strictly_increasing;
 pub trait AtmosphereModel: Send + Sync {
     fn density_kg_m3(&self, t: f64, altitude_km: f64, lat_rad: f64, lon_rad: f64) -> f64;
 }
@@ -71,11 +72,7 @@ pub fn validate_weather_series(
             expected_ap_len
         )));
     }
-    if sample_times.windows(2).any(|window| window[1] <= window[0]) {
-        return Err(LeibnizError::validation(
-            "weather_sample_times must be strictly increasing",
-        ));
-    }
+    require_strictly_increasing(sample_times, "weather_sample_times")?;
     Ok(())
 }
 

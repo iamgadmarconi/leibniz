@@ -5,7 +5,7 @@
 /// concrete impulsive burns via recipes and solvers.
 use crate::integrators::IntegratorConfig;
 use crate::maneuvers::types::{EventCondition, ImpulsiveBurnSpec};
-use crate::math::add3;
+use crate::math::{add3, join_state, split_pos_vel};
 use crate::optimization::types::TerminationReason;
 use crate::transfers::kepler::propagate_kep;
 use crate::transfers::mga::BodyEphemerisTable;
@@ -318,8 +318,7 @@ impl PlanningContext {
             ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let mut r = [self.state[0], self.state[1], self.state[2]];
-        let mut v = [self.state[3], self.state[4], self.state[5]];
+        let (mut r, mut v) = split_pos_vel(&self.state);
         let mut t = self.epoch;
 
         for burn in &sorted {
@@ -342,9 +341,7 @@ impl PlanningContext {
         // (avoids being exactly at the burn point where the state is discontinuous)
         let (r_final, v_final) = propagate_kep(r, v, 1.0, self.mu);
 
-        self.state = [
-            r_final[0], r_final[1], r_final[2], v_final[0], v_final[1], v_final[2],
-        ];
+        self.state = join_state(r_final, v_final);
         self.epoch = t + 1.0;
     }
 

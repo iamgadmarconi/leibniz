@@ -7,7 +7,7 @@
 ///
 /// Uses a damped BFGS Hessian approximation, L1 exact penalty merit function,
 /// and backtracking line search.
-use crate::math::{norm, norm3};
+use crate::math::norm;
 
 use super::{
     bfgs::BfgsHessian,
@@ -68,8 +68,10 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
     f_evals += 2 * n;
 
     let mut termination = TerminationReason::MaxIterations;
+    let mut iterations = 0usize;
 
     for _iter in 0..options.max_iterations {
+        iterations = _iter + 1;
         // Compute constraint Jacobians
         let jac_eq = if problem.m_eq > 0 {
             finite_diff::jacobian(
@@ -270,7 +272,7 @@ pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> 
         x,
         f: f_val,
         constraints: [c_eq_val, c_ineq_val].concat(),
-        iterations: 0, // will be set properly
+        iterations,
         f_evals,
         termination,
     }

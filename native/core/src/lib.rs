@@ -25,4 +25,5 @@ pub mod recipes;
 pub mod rootfinding;
 pub mod spice;
 pub mod transfers;
+pub mod validation;
 pub mod vectors;

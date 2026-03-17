@@ -39,10 +39,16 @@ pub struct MbhSolver<'a> {
 impl LocalSolver for MbhSolver<'_> {
     fn solve_local(&self, problem: &mut NlpProblem<'_>, x0: &[f64]) -> OptimizationResult {
         let result = mbh::solve_mbh(self.inner, problem, x0, &self.options);
+        // Evaluate constraints at the best solution so callers can inspect them
+        let constraints = {
+            let mut c = (problem.c_eq)(&result.x);
+            c.extend((problem.c_ineq)(&result.x));
+            c
+        };
         OptimizationResult {
             x: result.x,
             f: result.f,
-            constraints: vec![],
+            constraints,
             iterations: result.hops,
             f_evals: result.f_evals,
             termination: result.termination,

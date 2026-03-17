@@ -3,15 +3,14 @@
 /// Good seeds dramatically improve convergence. These functions compute
 /// approximate delta-V vectors using closed-form solutions, which the
 /// optimizer then refines.
-use crate::math::{cross3, norm3, normalize3, scale3};
+use crate::math::{cross3, norm3, normalize3, position, scale3, split_pos_vel};
 use crate::objectives::types::{ElementTarget, OrbitalElement, PlanningContext};
 use crate::transfers::kepler::ic2par_ta;
 
 /// Seed for element targeting: compute an approximate delta-V to move a single
 /// element toward its target value.
 pub fn seed_element_target(ctx: &PlanningContext, target: &ElementTarget) -> [f64; 3] {
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
-    let v = [ctx.state[3], ctx.state[4], ctx.state[5]];
+    let (r, v) = split_pos_vel(&ctx.state);
     let el = ic2par_ta(r, v, ctx.mu);
     let v_mag = norm3(v);
 
@@ -68,8 +67,7 @@ pub fn seed_element_target(ctx: &PlanningContext, target: &ElementTarget) -> [f6
 
 /// Seed for escape burn: compute tangential burn magnitude from vis-viva.
 pub fn seed_escape(ctx: &PlanningContext, c3: f64) -> [f64; 3] {
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
-    let v = [ctx.state[3], ctx.state[4], ctx.state[5]];
+    let (r, v) = split_pos_vel(&ctx.state);
     let r_mag = norm3(r);
     let v_current = norm3(v);
 
@@ -90,6 +88,6 @@ pub fn seed_escape(ctx: &PlanningContext, c3: f64) -> [f64; 3] {
 
 /// Compute the circular velocity at the current radius.
 pub fn circular_velocity(ctx: &PlanningContext) -> f64 {
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
+    let r = position(&ctx.state);
     (ctx.mu / norm3(r)).sqrt()
 }

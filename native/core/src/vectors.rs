@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{FrameContext, FrameParamValue, FrameSpec, resolve_body_positions};
-use crate::math::{cross3, norm3, scale3};
+use crate::math::{cross3, norm3, position, scale3, velocity};
 use crate::spice::SpiceBackend;
 
 // ---------------------------------------------------------------------------
@@ -141,13 +141,13 @@ pub fn frame_xyz_basis(
                 let mut basis = Vec::with_capacity(n_points);
                 for (i, &(lo, f)) in brackets.iter().enumerate() {
                     let hi = (lo + 1).min(n_traj.saturating_sub(1));
-                    let pos_lo = [states[lo][0], states[lo][1], states[lo][2]];
-                    let pos_hi = [states[hi][0], states[hi][1], states[hi][2]];
+                    let pos_lo = position(&states[lo]);
+                    let pos_hi = position(&states[hi]);
                     let traj_pos = crate::interpolation::lerp_vec3(&pos_lo, &pos_hi, f);
                     let has_vel = states[lo].len() >= 6 && states[hi].len() >= 6;
                     let traj_vel = if has_vel {
-                        let vel_lo = [states[lo][3], states[lo][4], states[lo][5]];
-                        let vel_hi = [states[hi][3], states[hi][4], states[hi][5]];
+                        let vel_lo = velocity(&states[lo]);
+                        let vel_hi = velocity(&states[hi]);
                         crate::interpolation::lerp_vec3(&vel_lo, &vel_hi, f)
                     } else {
                         [0.0, 0.0, 0.0]
@@ -269,8 +269,8 @@ pub fn lvlh_basis(
             continue;
         }
 
-        let mut r = [state[0], state[1], state[2]];
-        let mut v = [state[3], state[4], state[5]];
+        let mut r = position(state);
+        let mut v = velocity(state);
 
         if let (Some(ref_pos), Some(ref_vel)) = (ref_positions, ref_velocities) {
             let et = traj_times.get(i).copied().unwrap_or_else(|| i as f64);

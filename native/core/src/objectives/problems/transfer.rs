@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::maneuvers::types::ImpulsiveBurnSpec;
-use crate::math::{cross3, norm3, scale3, sub3};
+use crate::math::{cross3, join_state, norm3, position, scale3, split_pos_vel, sub3};
 use crate::objectives::types::{PlanningContext, StepResult};
 use crate::transfers::kepler::propagate_kep;
 use crate::transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath};
@@ -38,8 +38,7 @@ fn tangential_burn(v: [f64; 3], dv_mag: f64) -> [f64; 3] {
 /// Single tangential burn to change SMA to a target value.
 /// Uses vis-viva directly — no optimizer, no propagation, no element singularities.
 pub fn solve_tangential_burn(ctx: &PlanningContext, target_sma: f64) -> LeibnizResult<StepResult> {
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
-    let v = [ctx.state[3], ctx.state[4], ctx.state[5]];
+    let (r, v) = split_pos_vel(&ctx.state);
     let r_mag = norm3(r);
     let v_mag = norm3(v);
 
@@ -73,14 +72,14 @@ pub fn solve_tangential_burn(ctx: &PlanningContext, target_sma: f64) -> LeibnizR
         label: format!("Tangential burn (target SMA = {target_sma:.1} km, Δv = {dv_mag:+.4} km/s)"),
         burns,
         delta_v: dv_mag.abs(),
-        final_state: [r[0], r[1], r[2], v_final[0], v_final[1], v_final[2]],
+        final_state: join_state(r, v_final),
         final_epoch: ctx.epoch,
     })
 }
 
 /// Single burn to circularize at the current radius.
 pub fn solve_circularize(ctx: &PlanningContext) -> LeibnizResult<StepResult> {
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
+    let r = position(&ctx.state);
     let r_mag = norm3(r);
     // Target SMA = current radius (circular orbit at this altitude)
     solve_tangential_burn(ctx, r_mag)
@@ -96,8 +95,7 @@ pub fn solve_circularize(ctx: &PlanningContext) -> LeibnizResult<StepResult> {
 /// we compute the scalar delta-v magnitudes from vis-viva and apply them along
 /// the velocity direction at each burn point.
 pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult<StepResult> {
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
-    let v = [ctx.state[3], ctx.state[4], ctx.state[5]];
+    let (r, v) = split_pos_vel(&ctx.state);
     let r1 = norm3(r);
     let r2 = target_radius;
     let mu = ctx.mu;
@@ -139,14 +137,7 @@ pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult
         label: format!("Hohmann transfer to r = {target_radius:.1} km"),
         burns,
         delta_v: total_dv,
-        final_state: [
-            r2_actual[0],
-            r2_actual[1],
-            r2_actual[2],
-            v_final[0],
-            v_final[1],
-            v_final[2],
-        ],
+        final_state: join_state(r2_actual, v_final),
         final_epoch: ctx.epoch + tof,
     })
 }
@@ -161,8 +152,7 @@ pub fn solve_bielliptic(
     target_radius: f64,
     intermediate_radius: f64,
 ) -> LeibnizResult<StepResult> {
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
-    let v = [ctx.state[3], ctx.state[4], ctx.state[5]];
+    let (r, v) = split_pos_vel(&ctx.state);
     let r1 = norm3(r);
     let r2 = target_radius;
     let r_b = intermediate_radius;
@@ -225,9 +215,7 @@ pub fn solve_bielliptic(
         label: format!("Bi-elliptic transfer to r = {target_radius:.1} km"),
         burns,
         delta_v: total_dv,
-        final_state: [
-            r_at_r2[0], r_at_r2[1], r_at_r2[2], v_final[0], v_final[1], v_final[2],
-        ],
+        final_state: join_state(r_at_r2, v_final),
         final_epoch: ctx.epoch + tof1 + tof2,
     })
 }
@@ -242,8 +230,7 @@ pub fn solve_bielliptic(
 /// - Along-track (velocity direction): v·(cos(Δi) - 1)
 /// - Cross-track (orbit normal direction): v·sin(Δi)
 pub fn solve_plane_change(ctx: &PlanningContext, delta_inc_rad: f64) -> LeibnizResult<StepResult> {
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
-    let v = [ctx.state[3], ctx.state[4], ctx.state[5]];
+    let (r, v) = split_pos_vel(&ctx.state);
     let v_mag = norm3(v);
 
     if v_mag < 1.0e-15 {
@@ -282,7 +269,7 @@ pub fn solve_plane_change(ctx: &PlanningContext, delta_inc_rad: f64) -> LeibnizR
         label: format!("Plane change Δi = {:.2}°", delta_inc_rad.to_degrees()),
         burns,
         delta_v: total_dv,
-        final_state: [r[0], r[1], r[2], v_final[0], v_final[1], v_final[2]],
+        final_state: join_state(r, v_final),
         final_epoch: ctx.epoch,
     })
 }
@@ -298,8 +285,7 @@ pub fn solve_lambert_arc(
     target_velocity: Option<[f64; 3]>,
     tof: f64,
 ) -> LeibnizResult<StepResult> {
-    let r1 = [ctx.state[0], ctx.state[1], ctx.state[2]];
-    let v1 = [ctx.state[3], ctx.state[4], ctx.state[5]];
+    let (r1, v1) = split_pos_vel(&ctx.state);
 
     let request = LambertRequest {
         r1,
@@ -330,14 +316,7 @@ pub fn solve_lambert_arc(
         label: "Lambert arc".into(),
         burns,
         delta_v: total_dv,
-        final_state: [
-            target_position[0],
-            target_position[1],
-            target_position[2],
-            solution.v2[0],
-            solution.v2[1],
-            solution.v2[2],
-        ],
+        final_state: join_state(target_position, solution.v2),
         final_epoch: ctx.epoch + tof,
     })
 }
@@ -352,8 +331,7 @@ pub fn solve_escape(
     c3: f64,
     _direction: Option<[f64; 3]>,
 ) -> LeibnizResult<StepResult> {
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
-    let v = [ctx.state[3], ctx.state[4], ctx.state[5]];
+    let (r, v) = split_pos_vel(&ctx.state);
     let r_mag = norm3(r);
     let v_mag = norm3(v);
 
@@ -382,14 +360,7 @@ pub fn solve_escape(
         label: format!("Escape burn (C3 = {c3:.2} km²/s²)"),
         burns,
         delta_v: total_dv,
-        final_state: [
-            ctx.state[0],
-            ctx.state[1],
-            ctx.state[2],
-            ctx.state[3] + dv[0],
-            ctx.state[4] + dv[1],
-            ctx.state[5] + dv[2],
-        ],
+        final_state: join_state(r, [v[0] + dv[0], v[1] + dv[1], v[2] + dv[2]]),
         final_epoch: ctx.epoch,
     })
 }

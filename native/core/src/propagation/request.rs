@@ -8,6 +8,7 @@ use crate::dynamics::{
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
+use crate::validation::{require_all_finite, require_strictly_increasing};
 
 use super::diagnostics::{DiagnosticsOptions, validate_history_budget};
 use super::events::{EventLocator, EventOptions};
@@ -31,13 +32,7 @@ pub fn validate_t_eval(t_eval: &[f64]) -> LeibnizResult<()> {
             MAX_T_EVAL_POINTS
         )));
     }
-    for window in t_eval.windows(2) {
-        if !window[0].is_finite() || !window[1].is_finite() || window[1] <= window[0] {
-            return Err(LeibnizError::validation(
-                "t_eval must be strictly increasing (forward integration only)",
-            ));
-        }
-    }
+    require_strictly_increasing(t_eval, "t_eval")?;
     Ok(())
 }
 
@@ -306,11 +301,7 @@ impl PropagationRequest {
         if self.y0.is_empty() {
             return Err(LeibnizError::validation("y0 must be non-empty"));
         }
-        if self.y0.iter().any(|v| !v.is_finite()) {
-            return Err(LeibnizError::validation(
-                "y0 must contain only finite values",
-            ));
-        }
+        require_all_finite(&self.y0, "y0")?;
         if self.y0.len() != model_dim {
             return Err(LeibnizError::validation(format!(
                 "y0 length ({}) does not match model dimension ({})",

@@ -161,8 +161,10 @@ def _build_context_dict(req: Any) -> dict:
             if not cb_name and body_names_list:
                 # Use the first non-sun body as likely central body
                 cb_name = next((b for b in body_names_list if b.lower() != "sun"), "earth")
+            max_window = _max_time_window(obj_dict)
             tables = _build_body_ephemeris_tables(
-                referenced, ctx["epoch"], epoch_str, central_body=cb_name
+                referenced, ctx["epoch"], epoch_str,
+                central_body=cb_name, max_window_s=max_window,
             )
             if tables:
                 ctx["body_ephemerides"] = tables
@@ -205,11 +207,35 @@ def _collect_referenced_bodies(obj: dict) -> list[str]:
     return list(dict.fromkeys(bodies))  # deduplicate, preserve order
 
 
+def _max_time_window(obj: dict) -> float:
+    """Extract the largest time span (seconds) from an objective dict tree.
+
+    Scans for ``window`` entries (with ``earliest``/``latest``) and
+    ``tof_bounds`` and returns the maximum span found. Falls back to
+    30 days if nothing is found.
+    """
+    best = 0.0
+    if not obj or not isinstance(obj, dict):
+        return 30.0 * 86400.0
+    w = obj.get("window")
+    if isinstance(w, dict):
+        span = float(w.get("latest", 0)) - float(w.get("earliest", 0))
+        best = max(best, span)
+    for key in ("latest_days", "latest"):
+        v = obj.get(key)
+        if v is not None:
+            best = max(best, float(v) * (86400.0 if "days" in key else 1.0))
+    for sub in obj.get("objectives") or []:
+        best = max(best, _max_time_window(sub))
+    return best if best > 0 else 30.0 * 86400.0
+
+
 def _build_body_ephemeris_tables(
     body_names: list[str],
     epoch_offset: float,
     epoch_iso: str | None,
     central_body: str | None = None,
+    max_window_s: float = 0.0,
 ) -> list[dict]:
     """Build ephemeris tables for the given bodies, relative to the central body.
 
@@ -230,12 +256,20 @@ def _build_body_ephemeris_tables(
     else:
         base_et = 0.0  # J2000
 
-    # Time window: cover ~30 days centered on epoch
-    half_window = 15.0 * 86400.0
-    start_et = base_et + epoch_offset - half_window
+    # Time window: cover the objective's time span (or 30 days minimum),
+    # with padding on both sides.
+    min_half = 15.0 * 86400.0  # 15 days minimum
+    half_window = max(min_half, max_window_s * 0.6)
+    start_et = base_et + epoch_offset - min_half
     end_et = base_et + epoch_offset + half_window
-    n_samples = 500
-    sample_times = np.linspace(start_et, end_et, n_samples).tolist()
+    n_samples = max(500, int(half_window / 3600))  # at least 1 sample/hour
+    sample_times_et = np.linspace(start_et, end_et, n_samples)
+
+    # The planning context uses relative time (0 = mission start at
+    # base_et + epoch_offset). Convert the time axis so that
+    # table.state_at(0.0) returns the body state at mission start.
+    mission_origin_et = base_et + epoch_offset
+    sample_times_rel = (sample_times_et - mission_origin_et).tolist()
 
     cb = (central_body or "earth").lower()
 
@@ -247,7 +281,7 @@ def _build_body_ephemeris_tables(
         try:
             positions: list[float] = []
             velocities: list[float] = []
-            for et in sample_times:
+            for et in sample_times_et:
                 body_state = get_body_state(body_id, float(et))
                 # Compute state relative to central body
                 if cb and cb != "sun" and cb in BODY_CATALOG:
@@ -262,7 +296,7 @@ def _build_body_ephemeris_tables(
                 "mu": float(entry.mu),
                 "radius_km": float(entry.radius_km),
                 "min_flyby_altitude_km": float(getattr(entry, "min_flyby_altitude_km", 200.0)),
-                "times_et": sample_times,
+                "times_et": sample_times_rel,
                 "positions": positions,
                 "velocities": velocities,
             })

@@ -194,6 +194,19 @@ pub fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+/// Rodrigues rotation of vector `v` about unit axis `k` by angle given as
+/// `(cos_a, sin_a)`.
+#[inline]
+pub fn rodrigues_rotation(v: [f64; 3], k: [f64; 3], cos_a: f64, sin_a: f64) -> [f64; 3] {
+    let vdk = dot3(v, k);
+    let kxv = cross3(k, v);
+    [
+        v[0] * cos_a + kxv[0] * sin_a + k[0] * vdk * (1.0 - cos_a),
+        v[1] * cos_a + kxv[1] * sin_a + k[1] * vdk * (1.0 - cos_a),
+        v[2] * cos_a + kxv[2] * sin_a + k[2] * vdk * (1.0 - cos_a),
+    ]
+}
+
 #[inline]
 pub fn transpose3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     [
@@ -264,6 +277,34 @@ pub fn orthonormalize_rows(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     r1 = normalize3(r1).unwrap_or([0.0, 1.0, 0.0]);
     let r2 = normalize3(cross3(r0, r1)).unwrap_or([0.0, 0.0, 1.0]);
     [r0, r1, r2]
+}
+
+// ---------------------------------------------------------------------------
+// 6D state-vector accessors
+// ---------------------------------------------------------------------------
+
+/// Extract the position [x, y, z] from a 6D state vector.
+#[inline]
+pub fn position(state: &[f64]) -> [f64; 3] {
+    [state[0], state[1], state[2]]
+}
+
+/// Extract the velocity [vx, vy, vz] from a 6D state vector.
+#[inline]
+pub fn velocity(state: &[f64]) -> [f64; 3] {
+    [state[3], state[4], state[5]]
+}
+
+/// Split a 6D state vector into position and velocity.
+#[inline]
+pub fn split_pos_vel(state: &[f64]) -> ([f64; 3], [f64; 3]) {
+    (position(state), velocity(state))
+}
+
+/// Combine position and velocity into a 6D state vector.
+#[inline]
+pub fn join_state(r: [f64; 3], v: [f64; 3]) -> [f64; 6] {
+    [r[0], r[1], r[2], v[0], v[1], v[2]]
 }
 
 // ---------------------------------------------------------------------------

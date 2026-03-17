@@ -1,7 +1,6 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::observability::run_observed;
 use crate::spice::SpiceBackend;
-use tracing::{debug, info_span};
 
 use super::request::{GroundTrackRequest, validate_curve_points, validate_len_limit};
 use super::{FrameContext, FrameId, FrameResult, FrameSpec, MAX_GROUND_TRACK_TIMES};
@@ -15,43 +14,23 @@ impl FrameService {
         ctx: &FrameContext<'_>,
         n_curve_points: usize,
     ) -> LeibnizResult<FrameResult> {
-        run_observed(
-            info_span!(
-                "frames.execute",
-                frame_type = spec.frame_type(),
-                body_count = ctx.body_ephemeris.len(),
-                has_trajectory = ctx.trajectory_states.is_some(),
-                has_sample_times = ctx.sample_times_et.is_some(),
-            ),
-            "frames.execute",
-            || -> LeibnizResult<FrameResult> {
-                let (body_ephemeris, trajectory_states) =
-                    super::engines::transform_frame_data(spice, spec, ctx)?;
-                let ground_track_terminator = trajectory_states.as_ref().and_then(|states| {
-                    super::groundtrack::compute_ground_track_terminator(
-                        &body_ephemeris,
-                        spec,
-                        states.len(),
-                        n_curve_points,
-                    )
-                });
-                Ok(FrameResult {
-                    body_ephemeris,
-                    trajectory_states,
-                    ground_track_terminator,
-                })
-            },
-            |elapsed_ms, result| {
-                debug!(
-                    elapsed_ms,
-                    output_body_count = result.body_ephemeris.len(),
-                    output_trajectory_states =
-                        result.trajectory_states.as_ref().map_or(0, Vec::len),
-                    has_ground_track = result.ground_track_terminator.is_some(),
-                    "frame execution completed"
-                );
-            },
-        )
+        run_observed("frames.execute", || -> LeibnizResult<FrameResult> {
+            let (body_ephemeris, trajectory_states) =
+                super::engines::transform_frame_data(spice, spec, ctx)?;
+            let ground_track_terminator = trajectory_states.as_ref().and_then(|states| {
+                super::groundtrack::compute_ground_track_terminator(
+                    &body_ephemeris,
+                    spec,
+                    states.len(),
+                    n_curve_points,
+                )
+            });
+            Ok(FrameResult {
+                body_ephemeris,
+                trajectory_states,
+                ground_track_terminator,
+            })
+        })
     }
 
     pub fn compute_ground_track(
