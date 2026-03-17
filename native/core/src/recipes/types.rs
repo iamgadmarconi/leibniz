@@ -54,6 +54,33 @@ pub struct RecipeStep {
     pub constraints: StepConstraints,
 }
 
+impl RecipeStep {
+    pub fn coast(until: CoastUntil, label: impl Into<String>) -> Self {
+        Self {
+            kind: StepKind::Coast { until },
+            label: label.into(),
+            constraints: StepConstraints::default(),
+        }
+    }
+
+    pub fn lambert(
+        target_position: Option<[f64; 3]>,
+        target_velocity: Option<[f64; 3]>,
+        tof_bounds: [f64; 2],
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: StepKind::LambertArc {
+                target_position,
+                target_velocity,
+                tof_bounds,
+            },
+            label: label.into(),
+            constraints: StepConstraints::default(),
+        }
+    }
+}
+
 /// What a step asks the planner to do.
 #[derive(Debug, Clone)]
 pub enum StepKind {

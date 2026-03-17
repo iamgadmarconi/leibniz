@@ -1,3 +1,8 @@
+mod epoch;
+mod event;
+mod event_search;
+mod segment;
+
 pub mod event_conditions;
 pub mod impulsive;
 pub mod optimizer;

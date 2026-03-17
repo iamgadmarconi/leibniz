@@ -194,6 +194,16 @@ pub fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+/// Orbit-normal unit vector from inclination and RAAN (radians).
+///
+/// h = [sin(i)sin(Ω), −sin(i)cos(Ω), cos(i)]
+#[inline]
+pub fn orbit_normal(inc: f64, raan: f64) -> [f64; 3] {
+    let (si, ci) = (inc.sin(), inc.cos());
+    let (so, co) = (raan.sin(), raan.cos());
+    [si * so, -si * co, ci]
+}
+
 /// Rodrigues rotation of vector `v` about unit axis `k` by angle given as
 /// `(cos_a, sin_a)`.
 #[inline]
@@ -277,6 +287,16 @@ pub fn orthonormalize_rows(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     r1 = normalize3(r1).unwrap_or([0.0, 1.0, 0.0]);
     let r2 = normalize3(cross3(r0, r1)).unwrap_or([0.0, 0.0, 1.0]);
     [r0, r1, r2]
+}
+
+/// Orbital period for an elliptical orbit: T = 2π√(a³/μ).
+/// Returns `f64::INFINITY` for non-positive or non-finite `a`.
+#[inline]
+pub fn orbital_period(a: f64, mu: f64) -> f64 {
+    if !a.is_finite() || a <= 0.0 || mu <= 0.0 {
+        return f64::INFINITY;
+    }
+    std::f64::consts::TAU * (a.powi(3) / mu).sqrt()
 }
 
 // ---------------------------------------------------------------------------
