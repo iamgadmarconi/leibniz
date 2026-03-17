@@ -17,7 +17,7 @@ use crate::recipes::types::{CoastUntil, RecipeStep, StepKind};
 use super::problems::element::solve_element_targeting;
 use super::problems::transfer::{
     solve_bielliptic, solve_circularize, solve_escape, solve_hohmann, solve_lambert_arc,
-    solve_plane_change, solve_tangential_burn,
+    solve_match_plane, solve_plane_change, solve_tangential_burn,
 };
 
 /// Execute a sequence of recipe steps, threading state between them.
@@ -75,6 +75,8 @@ fn execute_step(
         StepKind::AnalyticalPlaneChange {
             delta_inclination_rad,
         } => solve_plane_change(ctx, *delta_inclination_rad),
+
+        StepKind::MatchPlane { target_h_hat } => solve_match_plane(ctx, *target_h_hat),
 
         StepKind::TangentialBurn { target_sma } => solve_tangential_burn(ctx, *target_sma),
 

@@ -88,6 +88,10 @@ pub enum StepKind {
     /// Analytical plane change at a node.
     AnalyticalPlaneChange { delta_inclination_rad: f64 },
 
+    /// Analytical full plane change to match a target orbital plane.
+    /// The target is specified as the orbit-normal unit vector of the desired plane.
+    MatchPlane { target_h_hat: [f64; 3] },
+
     /// Direct tangential burn computed from vis-viva.
     /// Used for simple single-element targets (apoapsis, periapsis, SMA, period)
     /// where the analytical solution is a prograde/retrograde burn at the current point.
