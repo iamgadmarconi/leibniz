@@ -16,7 +16,7 @@
 ///
 /// # References
 /// Szebehely, V. (1967). *Theory of Orbits*. Academic Press.
-use crate::math::{norm3, scale3};
+use crate::math::{join_state, norm3, position, scale3, velocity};
 /// SI gravitational constant (m³ kg⁻¹ s⁻²). Used only when SI-unit
 /// functions are called with physical masses and distances.
 const G_SI: f64 = 6.674e-11;
@@ -131,9 +131,9 @@ pub fn to_crtbp_units(state_si: &[f64; 6], m1: f64, m2: f64, distance: f64) -> (
     let mu = get_mass_parameter(m1, m2);
     let v_scale = distance * n;
 
-    let pos = scale3([state_si[0], state_si[1], state_si[2]], 1.0 / distance);
-    let vel = scale3([state_si[3], state_si[4], state_si[5]], 1.0 / v_scale);
-    let state = [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]];
+    let pos = scale3(position(state_si), 1.0 / distance);
+    let vel = scale3(velocity(state_si), 1.0 / v_scale);
+    let state = join_state(pos, vel);
     (state, mu)
 }
 
@@ -142,9 +142,9 @@ pub fn to_si_units(state: &[f64; 6], m1: f64, m2: f64, distance: f64) -> [f64; 6
     let n = get_angular_velocity(m1, m2, distance);
     let v_scale = distance * n;
 
-    let pos = scale3([state[0], state[1], state[2]], distance);
-    let vel = scale3([state[3], state[4], state[5]], v_scale);
-    [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]]
+    let pos = scale3(position(state), distance);
+    let vel = scale3(velocity(state), v_scale);
+    join_state(pos, vel)
 }
 
 /// Convert time from SI seconds to nondimensional CR3BP time units.
@@ -173,7 +173,7 @@ pub fn si_time(t_dimless: f64, m1: f64, m2: f64, distance: f64) -> f64 {
 /// r₁ = ‖(x + μ, y, z)‖
 #[inline]
 pub fn primary_distance(state: &[f64; 6], mu: f64) -> f64 {
-    let (x, y, z) = (state[0], state[1], state[2]);
+    let [x, y, z] = position(state);
     norm3([x + mu, y, z])
 }
 
@@ -183,7 +183,7 @@ pub fn primary_distance(state: &[f64; 6], mu: f64) -> f64 {
 /// r₂ = ‖(x − (1−μ), y, z)‖
 #[inline]
 pub fn secondary_distance(state: &[f64; 6], mu: f64) -> f64 {
-    let (x, y, z) = (state[0], state[1], state[2]);
+    let [x, y, z] = position(state);
     let mu1 = 1.0 - mu;
     norm3([x - mu1, y, z])
 }
@@ -204,7 +204,7 @@ pub fn gravitational_potential(state: &[f64; 6], mu: f64) -> f64 {
 /// U_eff = −½(x² + y² + z²) + U_grav
 #[inline]
 pub fn effective_potential(state: &[f64; 6], mu: f64) -> f64 {
-    let (x, y, z) = (state[0], state[1], state[2]);
+    let [x, y, z] = position(state);
     -0.5 * (x * x + y * y + z * z) + gravitational_potential(state, mu)
 }
 
@@ -215,7 +215,7 @@ pub fn effective_potential(state: &[f64; 6], mu: f64) -> f64 {
 /// The Jacobi constant is C = −2E.
 #[inline]
 pub fn crtbp_energy(state: &[f64; 6], mu: f64) -> f64 {
-    let (vx, vy, vz) = (state[3], state[4], state[5]);
+    let [vx, vy, vz] = velocity(state);
     0.5 * (vx * vx + vy * vy + vz * vz) + effective_potential(state, mu)
 }
 

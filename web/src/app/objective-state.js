@@ -104,6 +104,7 @@ export const OBJECTIVE_PARAMS = {
   orbit_insertion: [
     { key: "body", label: "Target Body", type: "body", default: "" },
     { key: "window", label: "Arrival Window", type: "time_window", default: { earliest_days: 30, latest_days: 90 } },
+    { key: "target_orbit", label: "Target Orbit Elements", type: "element_targets", default: [{ element: "semi_major_axis", value: 7000 }] },
   ],
   escape: [
     { key: "energy_type", label: "Energy Type", type: "select", options: ["c3", "vinf"], default: "c3" },

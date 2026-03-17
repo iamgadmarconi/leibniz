@@ -7,7 +7,6 @@ use crate::dynamics::{DynamicsRequest, DynamicsService};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
 use crate::observability::run_observed;
-use tracing::{debug, info_span};
 
 use super::diagnostics::collect_requested_accel_diagnostics;
 use super::request::PropagationRequest;
@@ -23,17 +22,7 @@ pub struct PropagationService;
 
 impl PropagationService {
     pub fn run(request: PropagationRequest) -> LeibnizResult<PropagationResponse> {
-        let model_dim = request.model.expected_dim();
         run_observed(
-            info_span!(
-                "propagation.run",
-                model_dim,
-                t_eval_len = request.t_eval.len(),
-                perturbation_count = request.perturbations.len(),
-                vector_provider_count = request.providers.vector_count(),
-                has_rotation_provider = request.providers.has_rotation(),
-                accel_diagnostics = request.diagnostics.return_accel_diagnostics,
-            ),
             "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
                 let mut prepared = Self::prepare(request)?;
@@ -51,26 +40,6 @@ impl PropagationService {
                     provider_cache_stats,
                     egm_cache_stats,
                 })
-            },
-            |elapsed_ms, response| {
-                let provider_cache_hits = [
-                    response.provider_cache_stats.sun,
-                    response.provider_cache_stats.central_body,
-                    response.provider_cache_stats.rotation,
-                ]
-                .into_iter()
-                .flatten()
-                .map(|stats| stats.hits)
-                .sum::<usize>();
-                debug!(
-                    elapsed_ms,
-                    accepted_steps = response.result.accepted_steps,
-                    rejected_steps = response.result.rejected_steps,
-                    event_hit = response.result.event_hit,
-                    provider_cache_hits,
-                    egm_cache_hits = response.egm_cache_stats.hits,
-                    "propagation completed"
-                );
             },
         )
     }

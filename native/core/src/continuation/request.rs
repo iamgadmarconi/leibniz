@@ -3,6 +3,7 @@ use crate::correctors::cr3bp_operator::{TARGET_JACOBI_INDEX, family_definition};
 use crate::correctors::request::CorrectionRequest;
 use crate::correctors::types::CorrectionSpec;
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::validation::{require_all_finite, require_in_open_interval, require_positive_finite};
 
 use super::types::{
     ContinuationDiagnosticsOptions, ContinuationParameterSelector, ContinuationPredictor,
@@ -91,22 +92,13 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
                 "max_retries_per_step must be in 0..={MAX_RETRIES_PER_STEP}"
             )));
         }
-        if !self.spec.step_min.is_finite() || self.spec.step_min <= 0.0 {
-            return Err(LeibnizError::validation("step_min must be finite and > 0"));
-        }
+        require_positive_finite(self.spec.step_min, "step_min")?;
         if !self.spec.step_max.is_finite() || self.spec.step_max <= self.spec.step_min {
             return Err(LeibnizError::validation(
                 "step_max must be finite and > step_min",
             ));
         }
-        if !self.spec.shrink_factor.is_finite()
-            || self.spec.shrink_factor <= 0.0
-            || self.spec.shrink_factor >= 1.0
-        {
-            return Err(LeibnizError::validation(
-                "shrink_factor must be finite and in (0, 1)",
-            ));
-        }
+        require_in_open_interval(self.spec.shrink_factor, 0.0, 1.0, "shrink_factor")?;
         validate_diagnostics(self.spec.diagnostics)?;
         if self.target_min.len() != parameter_dim || self.target_max.len() != parameter_dim {
             return Err(LeibnizError::validation(
@@ -118,19 +110,10 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
                 "normalized continuation step does not match parameter dimension",
             ));
         }
-        for (&min_value, &max_value) in self.target_min.iter().zip(&self.target_max) {
-            if !min_value.is_finite() || !max_value.is_finite() {
-                return Err(LeibnizError::validation(
-                    "continuation target bounds must contain only finite values",
-                ));
-            }
-        }
+        require_all_finite(&self.target_min, "continuation target bounds")?;
+        require_all_finite(&self.target_max, "continuation target bounds")?;
+        require_all_finite(&self.step, "continuation step")?;
         for &value in &self.step {
-            if !value.is_finite() {
-                return Err(LeibnizError::validation(
-                    "continuation step must contain only finite values",
-                ));
-            }
             let magnitude = value.abs();
             if magnitude < self.spec.step_min || magnitude > self.spec.step_max {
                 return Err(LeibnizError::validation(
@@ -190,11 +173,7 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
         }
         let mut state = [0.0_f64; 6];
         state.copy_from_slice(&prediction[..6]);
-        if state.iter().any(|value| !value.is_finite()) {
-            return Err(LeibnizError::validation(
-                "CR3BP continuation predictions must contain only finite values",
-            ));
-        }
+        require_all_finite(&state, "CR3BP continuation predictions")?;
         Ok(state)
     }
 
@@ -350,21 +329,9 @@ fn validate_pseudo_arclength(request: &Cr3bpPeriodicOrbitContinuationRequest) ->
     match request.spec.predictor {
         ContinuationPredictor::PseudoArclength => {
             let options = request.palc_options()?;
-            if !options.ds.is_finite() || options.ds <= 0.0 {
-                return Err(LeibnizError::validation(
-                    "pseudo_arclength.ds must be finite and > 0",
-                ));
-            }
-            if !options.tol.is_finite() || options.tol <= 0.0 {
-                return Err(LeibnizError::validation(
-                    "pseudo_arclength.tol must be finite and > 0",
-                ));
-            }
-            if !options.fd_step.is_finite() || options.fd_step <= 0.0 {
-                return Err(LeibnizError::validation(
-                    "pseudo_arclength.fd_step must be finite and > 0",
-                ));
-            }
+            require_positive_finite(options.ds, "pseudo_arclength.ds")?;
+            require_positive_finite(options.tol, "pseudo_arclength.tol")?;
+            require_positive_finite(options.fd_step, "pseudo_arclength.fd_step")?;
             if options.max_attempts == 0 || options.max_attempts > MAX_PALC_ATTEMPTS {
                 return Err(LeibnizError::validation(format!(
                     "pseudo_arclength.max_attempts must be in 1..={MAX_PALC_ATTEMPTS}"

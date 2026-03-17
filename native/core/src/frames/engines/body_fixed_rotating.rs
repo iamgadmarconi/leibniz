@@ -6,7 +6,7 @@ use crate::frames::{
     mul_mat3_vec3, resolve_trajectory_times_et,
 };
 use crate::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets};
-use crate::math::{add3, sub3};
+use crate::math::{add3, position, sub3, velocity};
 use crate::spice::SpiceBackend;
 
 use super::super::spec::{
@@ -118,14 +118,14 @@ pub(crate) fn transform(
             let hi = (lo + 1).min(n_points - 1);
 
             let ref_pos = lerp_vec3(&ref_positions[lo], &ref_positions[hi], f);
-            let rel_pos = sub3([state[0], state[1], state[2]], ref_pos);
+            let rel_pos = sub3(position(state), ref_pos);
 
             let r = lerp_mat3(&sample_rotations[lo], &sample_rotations[hi], f);
             let out_pos = mul_mat3_vec3(r, rel_pos);
 
             if state.len() >= 6 {
                 let ref_vel_i = lerp_vec3(&ref_vel[lo], &ref_vel[hi], f);
-                let rel_vel = sub3([state[3], state[4], state[5]], ref_vel_i);
+                let rel_vel = sub3(velocity(state), ref_vel_i);
                 // State transform: pos' = R·pos, vel' = Ṙ·pos + R·vel
                 let rates = rotation_rates.as_ref().unwrap();
                 let rdot = lerp_mat3(&rates[lo], &rates[hi], f);

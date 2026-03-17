@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::validation::{require_finite, require_finite_gt, require_positive_finite};
 
 use super::types::{
     CenterEnergySolveOptions, CenterManifoldMapSpec, CenterManifoldSeedingOptions,
@@ -43,9 +44,7 @@ impl CenterManifoldMapRequest {
         )?;
         validate_energy_solve(self.spec.energy_solve)?;
 
-        if !self.spec.energy.is_finite() {
-            return Err(LeibnizError::validation("energy must be finite"));
-        }
+        require_finite(self.spec.energy, "energy")?;
         if self.spec.iterations == 0 || self.spec.iterations > MAX_CENTER_MANIFOLD_ITERATIONS {
             return Err(LeibnizError::validation(format!(
                 "iterations must be in 1..={MAX_CENTER_MANIFOLD_ITERATIONS}"
@@ -93,11 +92,7 @@ fn validate_seeding(seeding: CenterManifoldSeedingOptions) -> LeibnizResult<()> 
 }
 
 fn validate_integration(method: CenterStepMethod, dt: f64, max_steps: usize) -> LeibnizResult<()> {
-    if !dt.is_finite() || dt <= 0.0 {
-        return Err(LeibnizError::validation(
-            "integration.dt must be finite and > 0",
-        ));
-    }
+    require_positive_finite(dt, "integration.dt")?;
     if max_steps == 0 || max_steps > MAX_CENTER_MANIFOLD_STEPS {
         return Err(LeibnizError::validation(format!(
             "integration.max_steps must be in 1..={MAX_CENTER_MANIFOLD_STEPS}"
@@ -109,36 +104,20 @@ fn validate_integration(method: CenterStepMethod, dt: f64, max_steps: usize) -> 
                 "symplectic integration order must be > 0",
             ));
         }
-        if !c_omega.is_finite() || c_omega <= 0.0 {
-            return Err(LeibnizError::validation(
-                "symplectic c_omega must be finite and > 0",
-            ));
-        }
+        require_positive_finite(c_omega, "symplectic c_omega")?;
     }
     Ok(())
 }
 
 fn validate_energy_solve(options: CenterEnergySolveOptions) -> LeibnizResult<()> {
-    if !options.initial_guess.is_finite() || options.initial_guess <= 0.0 {
-        return Err(LeibnizError::validation(
-            "energy_solve.initial_guess must be finite and > 0",
-        ));
-    }
-    if !options.expand_factor.is_finite() || options.expand_factor <= 1.0 {
-        return Err(LeibnizError::validation(
-            "energy_solve.expand_factor must be finite and > 1",
-        ));
-    }
+    require_positive_finite(options.initial_guess, "energy_solve.initial_guess")?;
+    require_finite_gt(options.expand_factor, 1.0, "energy_solve.expand_factor")?;
     if options.max_expand == 0 {
         return Err(LeibnizError::validation(
             "energy_solve.max_expand must be > 0",
         ));
     }
-    if !options.xtol.is_finite() || options.xtol <= 0.0 {
-        return Err(LeibnizError::validation(
-            "energy_solve.xtol must be finite and > 0",
-        ));
-    }
+    require_positive_finite(options.xtol, "energy_solve.xtol")?;
     Ok(())
 }
 

@@ -9,10 +9,6 @@ use metrics::{
     SharedString, Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge,
     histogram,
 };
-use tracing::{Span, debug, span::EnteredSpan};
-use tracing_subscriber::EnvFilter;
-
-const DEFAULT_TRACING_FILTER: &str = "native_core=info,native_python=info";
 const SERVICE_CALLS_TOTAL: &str = "native.service.calls_total";
 const SERVICE_DURATION_MS: &str = "native.service.duration_ms";
 const CACHE_HITS_TOTAL: &str = "native.cache.hits_total";
@@ -29,57 +25,25 @@ pub enum InitOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObservabilityInitState {
-    pub tracing: InitOutcome,
     pub metrics: InitOutcome,
 }
 
 #[derive(Debug, Clone)]
 pub struct ObservabilityRuntimeOptions {
-    pub install_tracing_subscriber: bool,
     pub install_metrics_recorder: bool,
-    pub tracing_filter: Option<String>,
 }
 
 impl Default for ObservabilityRuntimeOptions {
     fn default() -> Self {
         Self {
-            install_tracing_subscriber: true,
             install_metrics_recorder: true,
-            tracing_filter: None,
         }
-    }
-}
-
-pub struct TimedSpan {
-    started: Instant,
-    _entered: EnteredSpan,
-}
-
-impl TimedSpan {
-    pub fn enter(span: Span) -> Self {
-        Self {
-            started: Instant::now(),
-            _entered: span.entered(),
-        }
-    }
-
-    pub fn elapsed_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
-    }
-
-    pub fn finish(self, log: impl FnOnce(u64)) {
-        log(self.elapsed_ms());
     }
 }
 
 pub fn init_runtime(options: ObservabilityRuntimeOptions) -> ObservabilityInitState {
     describe_runtime_metrics();
     ObservabilityInitState {
-        tracing: if options.install_tracing_subscriber {
-            init_tracing_subscriber(options.tracing_filter.as_deref())
-        } else {
-            InitOutcome::Skipped
-        },
         metrics: if options.install_metrics_recorder {
             init_default_metrics_recorder()
         } else {
@@ -98,37 +62,22 @@ where
     }
 }
 
-pub fn run_timed<T>(span: Span, run: impl FnOnce() -> T, finish: impl FnOnce(u64, &T)) -> T {
-    let scope = TimedSpan::enter(span);
-    let result = run();
-    finish(scope.elapsed_ms(), &result);
-    result
-}
-
-pub fn run_observed<T, E>(
-    span: Span,
-    service: &'static str,
-    run: impl FnOnce() -> Result<T, E>,
-    on_ok: impl FnOnce(u64, &T),
-) -> Result<T, E>
+pub fn run_observed<T, E>(service: &'static str, run: impl FnOnce() -> Result<T, E>) -> Result<T, E>
 where
     E: fmt::Display,
 {
-    let scope = TimedSpan::enter(span);
+    let started = Instant::now();
     let result = run();
-    let elapsed_ms = scope.elapsed_ms();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
 
     histogram!(SERVICE_DURATION_MS, "service" => service).record(elapsed_ms as f64);
 
     match &result {
-        Ok(value) => {
+        Ok(_) => {
             counter!(SERVICE_CALLS_TOTAL, "service" => service, "outcome" => "ok").increment(1);
-            debug!(service, elapsed_ms, "service completed");
-            on_ok(elapsed_ms, value);
         }
-        Err(err) => {
+        Err(_) => {
             counter!(SERVICE_CALLS_TOTAL, "service" => service, "outcome" => "error").increment(1);
-            debug!(service, elapsed_ms, error = %err, "service failed");
         }
     }
 
@@ -157,23 +106,6 @@ pub fn record_cache_eviction(cache_id: &str, scope: &str) {
 pub fn record_cache_entries(cache_id: &str, scope: &str, entries: usize) {
     gauge!(CACHE_ENTRIES, "cache" => cache_id.to_string(), "scope" => scope.to_string())
         .set(entries as f64);
-}
-
-fn init_tracing_subscriber(filter: Option<&str>) -> InitOutcome {
-    let env_filter = match filter {
-        Some(value) => EnvFilter::new(value.to_string()),
-        None => EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new(DEFAULT_TRACING_FILTER)),
-    };
-
-    match tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(true)
-        .try_init()
-    {
-        Ok(()) => InitOutcome::Installed,
-        Err(_) => InitOutcome::AlreadyInstalled,
-    }
 }
 
 fn init_default_metrics_recorder() -> InitOutcome {
@@ -406,9 +338,7 @@ mod tests {
         let first = init_runtime(ObservabilityRuntimeOptions::default());
         let second = init_runtime(ObservabilityRuntimeOptions::default());
 
-        assert_ne!(first.tracing, InitOutcome::Skipped);
         assert_ne!(first.metrics, InitOutcome::Skipped);
-        assert_eq!(second.tracing, InitOutcome::AlreadyInstalled);
         assert_eq!(second.metrics, InitOutcome::AlreadyInstalled);
     }
 

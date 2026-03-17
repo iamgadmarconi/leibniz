@@ -24,12 +24,12 @@ impl ObjectiveService {
         &self,
         objective: &ManeuverObjective,
         constraints: &ObjectiveConstraints,
-        _strategy: SolverStrategy,
+        strategy: SolverStrategy,
         context: &PlanningContext,
     ) -> LeibnizResult<PlanResult> {
         // Handle Sequence objectives by recursively planning each sub-objective
         if let ManeuverObjective::Sequence { objectives } = objective {
-            return self.plan_sequence(objectives, constraints, _strategy, context);
+            return self.plan_sequence(objectives, constraints, strategy, context);
         }
 
         // Resolve the best recipe
@@ -38,7 +38,6 @@ impl ObjectiveService {
         })?;
 
         let recipe_name = recipe.name().to_string();
-
         // Decompose objective into steps
         let steps = recipe.decompose(objective, context)?;
 
@@ -54,7 +53,7 @@ impl ObjectiveService {
         }
 
         // Execute steps
-        let step_results = execute_steps(&steps, context, context.integrator)?;
+        let step_results = execute_steps(&steps, context, context.integrator, strategy)?;
 
         // Merge into final result
         let mut result = merge_steps(step_results, &recipe_name);

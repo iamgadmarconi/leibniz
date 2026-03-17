@@ -511,7 +511,8 @@ fn solve_lambert_porkchop<'py>(
         path,
         branch,
     };
-    let solution = LambertService::solve_porkchop(request).map_err(to_py_err)?;
+    let solution =
+        native_core::transfers::lambert::porkchop::solve_porkchop(request).map_err(to_py_err)?;
 
     let out = PyDict::new(py);
     out.set_item(

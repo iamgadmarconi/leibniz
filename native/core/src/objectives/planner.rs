@@ -8,7 +8,10 @@ use crate::dynamics::two_body::TwoBody;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::IntegratorConfig;
 use crate::maneuvers::EventCondition;
-use crate::objectives::types::{DynamicsMode, PlanResult, PlanningContext, StepResult};
+use crate::math::{join_state, position, split_pos_vel};
+use crate::objectives::types::{
+    DynamicsMode, PlanResult, PlanningContext, SolverStrategy, StepResult,
+};
 use crate::recipes::types::{CoastUntil, RecipeStep, StepKind};
 
 use super::problems::element::solve_element_targeting;
@@ -22,12 +25,13 @@ pub fn execute_steps(
     steps: &[RecipeStep],
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
+    strategy: SolverStrategy,
 ) -> LeibnizResult<Vec<StepResult>> {
     let mut results = Vec::new();
     let mut current_ctx = ctx.clone();
 
-    for step in steps {
-        let result = execute_step(step, &current_ctx, integrator)?;
+    for step in steps.iter() {
+        let result = execute_step(step, &current_ctx, integrator, strategy)?;
 
         // Thread state: next step starts from this step's final state/epoch
         current_ctx.state = result.final_state;
@@ -44,13 +48,21 @@ fn execute_step(
     step: &RecipeStep,
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
+    strategy: SolverStrategy,
 ) -> LeibnizResult<StepResult> {
     match &step.kind {
         StepKind::Coast { until } => execute_coast(until, ctx, integrator),
 
         StepKind::ElementTarget { targets, max_burns } => {
             let model = build_dynamics_model(ctx)?;
-            solve_element_targeting(model.as_ref(), ctx, targets, *max_burns, integrator)
+            solve_element_targeting(
+                model.as_ref(),
+                ctx,
+                targets,
+                *max_burns,
+                integrator,
+                strategy,
+            )
         }
 
         StepKind::AnalyticalHohmann { target_radius } => solve_hohmann(ctx, *target_radius),
@@ -76,8 +88,12 @@ fn execute_step(
             let target_pos = target_position.ok_or_else(|| {
                 LeibnizError::validation("Lambert arc requires a target position")
             })?;
-            // Use midpoint of tof bounds as initial guess
-            let tof = (tof_bounds[0] + tof_bounds[1]) / 2.0;
+            // Estimate TOF from Hohmann transfer geometry, clamped to bounds
+            let r1 = crate::math::norm3(position(&ctx.state));
+            let r2 = crate::math::norm3(target_pos);
+            let a_t = (r1 + r2) / 2.0;
+            let hohmann_tof = std::f64::consts::PI * (a_t.powi(3) / ctx.mu).sqrt();
+            let tof = hohmann_tof.clamp(tof_bounds[0], tof_bounds[1]);
             solve_lambert_arc(ctx, target_pos, *target_velocity, tof)
         }
 
@@ -89,7 +105,14 @@ fn execute_step(
         } => {
             // Capture is essentially element targeting from a hyperbolic state
             let model = build_dynamics_model(ctx)?;
-            solve_element_targeting(model.as_ref(), ctx, target_elements, 2, integrator)
+            solve_element_targeting(
+                model.as_ref(),
+                ctx,
+                target_elements,
+                2,
+                integrator,
+                strategy,
+            )
         }
 
         StepKind::MgaTour { .. } => {
@@ -129,8 +152,7 @@ fn execute_coast(
 ) -> LeibnizResult<StepResult> {
     use crate::transfers::kepler::propagate_kep;
 
-    let r = [ctx.state[0], ctx.state[1], ctx.state[2]];
-    let v = [ctx.state[3], ctx.state[4], ctx.state[5]];
+    let (r, v) = split_pos_vel(&ctx.state);
 
     match until {
         CoastUntil::Duration(dt) => {
@@ -139,7 +161,7 @@ fn execute_coast(
                 label: format!("Coast {dt:.1} s"),
                 burns: vec![],
                 delta_v: 0.0,
-                final_state: [r_f[0], r_f[1], r_f[2], v_f[0], v_f[1], v_f[2]],
+                final_state: join_state(r_f, v_f),
                 final_epoch: ctx.epoch + dt,
             })
         }
@@ -153,7 +175,7 @@ fn execute_coast(
                 label: format!("Coast to epoch {t:.1} s"),
                 burns: vec![],
                 delta_v: 0.0,
-                final_state: [r_f[0], r_f[1], r_f[2], v_f[0], v_f[1], v_f[2]],
+                final_state: join_state(r_f, v_f),
                 final_epoch: *t,
             })
         }
@@ -439,7 +461,7 @@ fn coast_to_event(
         label: format!("Coast to {event:?}"),
         burns: vec![],
         delta_v: 0.0,
-        final_state: [r_f[0], r_f[1], r_f[2], v_f[0], v_f[1], v_f[2]],
+        final_state: join_state(r_f, v_f),
         final_epoch: ctx.epoch + dt,
     })
 }

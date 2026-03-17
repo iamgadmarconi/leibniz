@@ -1,5 +1,5 @@
 use crate::errors::LeibnizResult;
-use crate::math::{cross3, norm2, norm3, scale3};
+use crate::math::{cross3, norm2, norm3, rodrigues_rotation, scale3};
 use crate::rootfinding::{amsterdam, brent};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
@@ -234,10 +234,30 @@ pub fn par2ic(e: [f64; 6], mu: f64) -> ([f64; 3], [f64; 3]) {
 
 pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64; 3], [f64; 3]) {
     // Short-circuit: zero propagation time returns the input unchanged.
-    // The ic2par → par2ic round-trip can introduce NaN for near-circular orbits.
     if t.abs() < 1.0e-15 {
         return (r0_in, v0_in);
     }
+
+    // For near-circular orbits the ic2par → par2ic round-trip produces NaN
+    // because the argument of periapsis and eccentric anomaly are undefined
+    // when e ≈ 0.  Use Rodrigues rotation about the angular momentum vector
+    // instead — this is exact for circular orbits and accurate for near-circular.
+    let el = ic2par_ta(r0_in, v0_in, mu);
+    if el[1] < 1.0e-6 && el[0] > 0.0 {
+        let period = 2.0 * PI * (el[0].powi(3) / mu).sqrt();
+        let angle = 2.0 * PI * t / period;
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+        let h = cross3(r0_in, v0_in);
+        let h_norm = norm2(h);
+        if h_norm > 1.0e-15 {
+            let h_hat = scale3(h, 1.0 / h_norm);
+            let r1 = rodrigues_rotation(r0_in, h_hat, cos_a, sin_a);
+            let v1 = rodrigues_rotation(v0_in, h_hat, cos_a, sin_a);
+            return (r1, v1);
+        }
+    }
+
     let mut dd = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
     let mut r0 = r0_in;

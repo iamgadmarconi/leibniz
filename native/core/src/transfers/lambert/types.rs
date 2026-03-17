@@ -81,21 +81,6 @@ pub struct LambertSolution {
     pub solver: LambertSolverKind,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct LambertPorkchopSolution {
-    pub c3_departure_grid: Vec<f64>,
-    pub v_inf_arrival_grid: Vec<f64>,
-    pub tof_days_grid: Vec<f64>,
-    pub n_departures: usize,
-    pub n_arrivals: usize,
-    pub feasible_count: usize,
-    pub best_departure_index: Option<usize>,
-    pub best_arrival_index: Option<usize>,
-    pub best_c3_departure: Option<f64>,
-    pub best_v_inf_arrival: Option<f64>,
-    pub best_tof_days: Option<f64>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LambertSolveError {
     DegenerateGeometry(String),

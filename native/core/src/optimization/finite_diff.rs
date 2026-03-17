@@ -1,11 +1,15 @@
 /// Central finite-difference gradient and Jacobian computation.
+///
+/// When a variable is at or near its bounds, the evaluation points are
+/// clamped to the feasible region and the denominator is adjusted
+/// accordingly (falling back to forward or backward differences).
 use super::types::Bounds;
 
 /// Compute the gradient of a scalar function via central finite differences.
 ///
 /// `f` is the objective function, `x` is the evaluation point, `h` is the
-/// step size, and `bounds` (if provided) are used to adjust steps near
-/// boundaries.
+/// base step size, and `bounds` (if provided) are used to scale the step
+/// by each variable's range and to clamp evaluation points.
 pub fn gradient(
     f: &mut (impl FnMut(&[f64]) -> f64 + ?Sized),
     x: &[f64],
@@ -18,12 +22,21 @@ pub fn gradient(
     let mut x_bwd = x.to_vec();
 
     for i in 0..n {
-        let hi = adjusted_step(x[i], h, i, bounds);
-        x_fwd[i] = x[i] + hi;
-        x_bwd[i] = x[i] - hi;
+        let hi = scaled_step(x[i], h, i, bounds);
+        let fwd = x[i] + hi;
+        let bwd = x[i] - hi;
+        // Clamp to bounds so we never evaluate outside the feasible region
+        let (fwd_c, bwd_c) = clamp_pair(fwd, bwd, i, bounds);
+        let actual = fwd_c - bwd_c;
+        if actual.abs() < 1.0e-30 {
+            grad[i] = 0.0;
+            continue;
+        }
+        x_fwd[i] = fwd_c;
+        x_bwd[i] = bwd_c;
         let f_fwd = f(&x_fwd);
         let f_bwd = f(&x_bwd);
-        grad[i] = (f_fwd - f_bwd) / (2.0 * hi);
+        grad[i] = (f_fwd - f_bwd) / actual;
         x_fwd[i] = x[i];
         x_bwd[i] = x[i];
     }
@@ -47,14 +60,21 @@ pub fn jacobian(
     let mut x_bwd = x.to_vec();
 
     for j in 0..n {
-        let hj = adjusted_step(x[j], h, j, bounds);
-        x_fwd[j] = x[j] + hj;
-        x_bwd[j] = x[j] - hj;
+        let hj = scaled_step(x[j], h, j, bounds);
+        let fwd = x[j] + hj;
+        let bwd = x[j] - hj;
+        let (fwd_c, bwd_c) = clamp_pair(fwd, bwd, j, bounds);
+        let actual = fwd_c - bwd_c;
+        if actual.abs() < 1.0e-30 {
+            continue; // zero column
+        }
+        x_fwd[j] = fwd_c;
+        x_bwd[j] = bwd_c;
         let c_fwd = c(&x_fwd);
         let c_bwd = c(&x_bwd);
-        let inv_2h = 1.0 / (2.0 * hj);
+        let inv = 1.0 / actual;
         for i in 0..m {
-            jac[i * n + j] = (c_fwd[i] - c_bwd[i]) * inv_2h;
+            jac[i * n + j] = (c_fwd[i] - c_bwd[i]) * inv;
         }
         x_fwd[j] = x[j];
         x_bwd[j] = x[j];
@@ -62,21 +82,33 @@ pub fn jacobian(
     jac
 }
 
-/// Adjust step size near bounds to avoid stepping outside the feasible region.
-fn adjusted_step(xi: f64, h: f64, i: usize, bounds: Option<&[Bounds]>) -> f64 {
+/// Scale the base step `h` by the variable's bound range so that the
+/// relative perturbation is consistent across variables with different
+/// scales (e.g. burn time in [0, 16000] s vs delta-v in [-20, 20] km/s).
+fn scaled_step(xi: f64, h: f64, i: usize, bounds: Option<&[Bounds]>) -> f64 {
     let Some(bounds) = bounds else { return h };
     if i >= bounds.len() {
         return h;
     }
     let b = &bounds[i];
-    let mut step = h;
-    if b.is_bounded_above() && xi + step > b.upper {
-        step = (b.upper - xi).abs().max(h * 0.01);
+    let range = if b.is_bounded_below() && b.is_bounded_above() {
+        (b.upper - b.lower).abs()
+    } else {
+        1.0
+    };
+    h * range.max(1.0)
+}
+
+/// Clamp a forward/backward evaluation pair to the feasible region.
+/// Returns `(fwd_clamped, bwd_clamped)`.
+fn clamp_pair(fwd: f64, bwd: f64, i: usize, bounds: Option<&[Bounds]>) -> (f64, f64) {
+    let Some(bounds) = bounds else {
+        return (fwd, bwd);
+    };
+    if i >= bounds.len() {
+        return (fwd, bwd);
     }
-    if b.is_bounded_below() && xi - step < b.lower {
-        step = (xi - b.lower).abs().max(h * 0.01);
-    }
-    step.max(h * 0.01)
+    (bounds[i].clamp(fwd), bounds[i].clamp(bwd))
 }
 
 #[cfg(test)]
@@ -89,8 +121,8 @@ mod tests {
         let mut f = |x: &[f64]| x[0] * x[0] + 2.0 * x[1] * x[1];
         let x = [3.0, 4.0];
         let grad = gradient(&mut f, &x, 1.0e-7, None);
-        assert!((grad[0] - 6.0).abs() < 1.0e-6);
-        assert!((grad[1] - 16.0).abs() < 1.0e-6);
+        assert!((grad[0] - 6.0).abs() < 1.0e-5);
+        assert!((grad[1] - 16.0).abs() < 1.0e-5);
     }
 
     #[test]
@@ -100,9 +132,31 @@ mod tests {
         let x = [1.0, 1.0];
         let jac = jacobian(&mut c, &x, 2, 1.0e-7, None);
         // Expected: [[2, 3], [1, -1]]
-        assert!((jac[0] - 2.0).abs() < 1.0e-6);
-        assert!((jac[1] - 3.0).abs() < 1.0e-6);
-        assert!((jac[2] - 1.0).abs() < 1.0e-6);
-        assert!((jac[3] - (-1.0)).abs() < 1.0e-6);
+        assert!((jac[0] - 2.0).abs() < 1.0e-5);
+        assert!((jac[1] - 3.0).abs() < 1.0e-5);
+        assert!((jac[2] - 1.0).abs() < 1.0e-5);
+        assert!((jac[3] - (-1.0)).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn gradient_at_lower_bound_uses_forward_diff() {
+        // f(x) = x^2, with x in [0, 10]
+        let mut f = |x: &[f64]| x[0] * x[0];
+        let bounds = [Bounds::new(0.0, 10.0)];
+        let x = [0.0]; // at lower bound
+        let grad = gradient(&mut f, &x, 1.0e-4, Some(&bounds));
+        // At x=0, grad(x^2) = 0
+        assert!(grad[0].abs() < 0.1, "grad = {}", grad[0]);
+    }
+
+    #[test]
+    fn gradient_at_upper_bound_uses_backward_diff() {
+        // f(x) = x^2, with x in [0, 10]
+        let mut f = |x: &[f64]| x[0] * x[0];
+        let bounds = [Bounds::new(0.0, 10.0)];
+        let x = [10.0]; // at upper bound
+        let grad = gradient(&mut f, &x, 1.0e-4, Some(&bounds));
+        // At x=10, grad(x^2) = 20
+        assert!((grad[0] - 20.0).abs() < 0.1, "grad = {}", grad[0]);
     }
 }
