@@ -683,6 +683,74 @@ def mga_propagate(req: MGAPropagateRequest):
     return result
 
 
+# ---------------------------------------------------------------------------
+# Objective-based maneuver planning
+# ---------------------------------------------------------------------------
+
+from .schemas import (
+    ListRecipesRequest,
+    ListRecipesResponse,
+    ObjectivePlanRequest,
+    ObjectivePlanResponse,
+    PlannedBurnSchema,
+    RecipeInfoSchema,
+    StepResultSchema,
+)
+
+
+@app.post("/api/objective/plan")
+def objective_plan(req: ObjectivePlanRequest) -> ObjectivePlanResponse:
+    """Plan a maneuver to achieve a declared objective."""
+    try:
+        from leibniz.objectives.service import plan_objective
+
+        result = plan_objective(req)
+        return ObjectivePlanResponse(
+            burns=[
+                PlannedBurnSchema(
+                    epoch=b["epoch"],
+                    delta_v=b["delta_v"],
+                    magnitude=b["magnitude"],
+                )
+                for b in result.get("burns", [])
+            ],
+            total_delta_v=result.get("total_delta_v", 0.0),
+            converged=result.get("converged", False),
+            recipe_used=result.get("recipe_used", ""),
+            steps=[
+                StepResultSchema(
+                    label=s["label"],
+                    delta_v=s["delta_v"],
+                    n_burns=s["n_burns"],
+                )
+                for s in result.get("steps", [])
+            ],
+        )
+    except Exception as exc:
+        raise HTTPException(500, detail=str(exc)) from exc
+
+
+@app.post("/api/objective/recipes")
+def objective_recipes(req: ListRecipesRequest) -> ListRecipesResponse:
+    """List available recipes for an objective and context."""
+    try:
+        from leibniz.objectives.service import list_recipes
+
+        recipes = list_recipes(req)
+        return ListRecipesResponse(
+            recipes=[
+                RecipeInfoSchema(
+                    name=r["name"],
+                    description=r["description"],
+                    score=r["score"],
+                )
+                for r in recipes
+            ]
+        )
+    except Exception as exc:
+        raise HTTPException(500, detail=str(exc)) from exc
+
+
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 if WEB_DIR.is_dir():
     app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")

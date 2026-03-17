@@ -1,0 +1,451 @@
+/// Types for objective-based maneuver planning.
+///
+/// An *objective* is a declarative description of what the user wants to achieve
+/// (e.g., "raise apoapsis to 42 164 km"). The planning system decomposes it into
+/// concrete impulsive burns via recipes and solvers.
+use crate::integrators::IntegratorConfig;
+use crate::maneuvers::types::{EventCondition, ImpulsiveBurnSpec};
+use crate::math::add3;
+use crate::optimization::types::TerminationReason;
+use crate::transfers::kepler::propagate_kep;
+use crate::transfers::mga::BodyEphemerisTable;
+
+// ---------------------------------------------------------------------------
+// Supporting enums and structs
+// ---------------------------------------------------------------------------
+
+/// Specify a distance as either altitude above the central body or absolute radius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AltitudeOrRadius {
+    Altitude(f64),
+    Radius(f64),
+}
+
+impl AltitudeOrRadius {
+    /// Resolve to an absolute radius given the central body's equatorial radius.
+    pub fn to_radius(&self, body_radius: f64) -> f64 {
+        match self {
+            Self::Altitude(alt) => body_radius + alt,
+            Self::Radius(r) => *r,
+        }
+    }
+}
+
+/// Where to perform a circularization burn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircularizeLocation {
+    Apoapsis,
+    Periapsis,
+    /// Let the optimizer choose.
+    Optimal,
+}
+
+/// How to determine a reference body's orbital elements.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EpochRef {
+    /// Evaluate body elements at a fixed epoch (ET seconds).
+    Fixed(f64),
+    /// Evaluate at the optimizer-chosen maneuver time.
+    AtManeuver,
+}
+
+/// Time window for body-relative objectives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimeWindow {
+    pub earliest: f64,
+    pub latest: f64,
+}
+
+/// Specify departure energy as C3 or V-infinity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum C3OrVinf {
+    C3(f64),
+    VInfinity(f64),
+}
+
+impl C3OrVinf {
+    pub fn to_c3(&self) -> f64 {
+        match self {
+            Self::C3(c3) => *c3,
+            Self::VInfinity(v) => v * v,
+        }
+    }
+
+    pub fn to_vinf(&self) -> f64 {
+        match self {
+            Self::C3(c3) => c3.sqrt(),
+            Self::VInfinity(v) => *v,
+        }
+    }
+}
+
+/// Orbital element representation system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementRepr {
+    Keplerian,
+    Equinoctial,
+}
+
+/// Which orbital element to target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrbitalElement {
+    // Keplerian
+    SemiMajorAxis,
+    Eccentricity,
+    Inclination,
+    Raan,
+    ArgPeriapsis,
+    TrueAnomaly,
+    // Equinoctial
+    SemiLatusRectum,
+    H,
+    K,
+    P,
+    Q,
+}
+
+/// A single element target: which element and what value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementTarget {
+    pub element: OrbitalElement,
+    pub value: f64,
+}
+
+/// Departure direction constraints for escape maneuvers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DepartureDirection {
+    pub declination_deg: Option<f64>,
+    pub raan_deg: Option<f64>,
+}
+
+/// Per-leg specification for a multi-body tour.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TourLeg {
+    pub body: String,
+    pub arrival: ArrivalType,
+    pub window: TimeWindow,
+}
+
+/// What happens when arriving at a body in a tour.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrivalType {
+    Flyby { periapsis_km: f64 },
+    Rendezvous,
+    OrbitInsertion { orbit: Vec<ElementTarget> },
+}
+
+// ---------------------------------------------------------------------------
+// Wait conditions for sequencing
+// ---------------------------------------------------------------------------
+
+/// Condition that gates the next step in a mission script.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WaitCondition {
+    /// Wait for the Nth occurrence of an orbital event.
+    Event {
+        event: EventCondition,
+        occurrence: u32,
+    },
+    /// Coast for a fixed duration (seconds).
+    Duration(f64),
+    /// Coast until an absolute epoch (seconds from t0).
+    Epoch(f64),
+}
+
+// ---------------------------------------------------------------------------
+// The main objective enum
+// ---------------------------------------------------------------------------
+
+/// Declarative description of what the user wants to achieve.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ManeuverObjective {
+    // --- Tier 1: Element targeting ---
+    SetApoapsis {
+        target: AltitudeOrRadius,
+    },
+    SetPeriapsis {
+        target: AltitudeOrRadius,
+    },
+    SetSemiMajorAxis {
+        target_km: f64,
+    },
+    SetEccentricity {
+        target: f64,
+    },
+    SetInclination {
+        target_deg: f64,
+    },
+    SetRaan {
+        target_deg: f64,
+    },
+    SetArgPeriapsis {
+        target_deg: f64,
+    },
+    SetPeriod {
+        target_seconds: f64,
+    },
+    Circularize {
+        at: CircularizeLocation,
+    },
+    TargetOrbit {
+        targets: Vec<ElementTarget>,
+        repr: ElementRepr,
+    },
+
+    // --- Tier 2: Standard transfers ---
+    HohmannTransfer {
+        target: AltitudeOrRadius,
+    },
+    BiEllipticTransfer {
+        target: AltitudeOrRadius,
+        intermediate: AltitudeOrRadius,
+    },
+    PhasingManeuver {
+        target_phase_deg: f64,
+        n_revs: Option<u32>,
+    },
+    GeneralTransfer {
+        target_orbit: Vec<ElementTarget>,
+    },
+
+    // --- Tier 3: Body-relative ---
+    MatchElement {
+        body: String,
+        element: OrbitalElement,
+        epoch_ref: EpochRef,
+    },
+    MatchPlane {
+        body: String,
+        epoch_ref: EpochRef,
+    },
+    CoplanarTransfer {
+        body: String,
+        epoch_ref: EpochRef,
+    },
+    Rendezvous {
+        body: String,
+        window: TimeWindow,
+    },
+    Flyby {
+        body: String,
+        periapsis_km: f64,
+        window: TimeWindow,
+    },
+    OrbitInsertion {
+        body: String,
+        target_orbit: Vec<ElementTarget>,
+        window: TimeWindow,
+    },
+
+    // --- Tier 4: Escape/Capture ---
+    Escape {
+        energy: C3OrVinf,
+        direction: Option<DepartureDirection>,
+    },
+    Capture {
+        target_orbit: Vec<ElementTarget>,
+    },
+
+    // --- Conditions ---
+    /// Wait for a condition before the next objective in a sequence.
+    WaitFor {
+        condition: WaitCondition,
+    },
+
+    // --- Composite ---
+    Sequence {
+        objectives: Vec<ManeuverObjective>,
+    },
+    MultiBodyTour {
+        legs: Vec<TourLeg>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Planning context and constraints
+// ---------------------------------------------------------------------------
+
+/// Dynamics mode the simulation is running in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DynamicsMode {
+    TwoBody { mu: f64 },
+    Cr3bp { mu_star: f64 },
+    NBody,
+}
+
+/// Everything the planner needs to formulate an optimization problem.
+#[derive(Debug, Clone)]
+pub struct PlanningContext {
+    /// Current spacecraft state [x, y, z, vx, vy, vz] (km, km/s).
+    pub state: [f64; 6],
+    /// Current epoch (ET seconds).
+    pub epoch: f64,
+    /// Central body gravitational parameter (km^3/s^2).
+    pub mu: f64,
+    /// Dynamics mode.
+    pub dynamics_mode: DynamicsMode,
+    /// Integrator configuration for trajectory propagation.
+    pub integrator: IntegratorConfig,
+    /// Pre-computed body ephemerides for body-relative objectives.
+    pub body_ephemerides: Option<Vec<BodyEphemerisTable>>,
+    /// Central body equatorial radius (km), for altitude ↔ radius conversion.
+    pub central_body_radius: Option<f64>,
+}
+
+impl PlanningContext {
+    /// Resolve an `AltitudeOrRadius` to an absolute radius.
+    /// Falls back to treating altitude as radius if `central_body_radius` is not set.
+    pub fn resolve_radius(&self, aor: &AltitudeOrRadius) -> f64 {
+        aor.to_radius(self.central_body_radius.unwrap_or(0.0))
+    }
+
+    /// Advance the context state through a list of prior burns using Keplerian
+    /// propagation. Each burn is applied at its epoch, and the state is propagated
+    /// to the next burn (or to the last burn's epoch if it's the final one).
+    ///
+    /// This lets the planner work from the post-maneuver state rather than the
+    /// initial state when the user has already planned earlier burns.
+    pub fn advance_through_burns(&mut self, burns: &[ImpulsiveBurnSpec]) {
+        if burns.is_empty() {
+            return;
+        }
+
+        // Sort burns by epoch
+        let mut sorted: Vec<&ImpulsiveBurnSpec> = burns.iter().collect();
+        sorted.sort_by(|a, b| {
+            let ea = a.epoch().unwrap_or(0.0);
+            let eb = b.epoch().unwrap_or(0.0);
+            ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut r = [self.state[0], self.state[1], self.state[2]];
+        let mut v = [self.state[3], self.state[4], self.state[5]];
+        let mut t = self.epoch;
+
+        for burn in &sorted {
+            let burn_epoch = burn.epoch().unwrap_or(t);
+
+            // Coast to burn epoch
+            let dt = burn_epoch - t;
+            if dt > 1.0e-10 {
+                let (r_new, v_new) = propagate_kep(r, v, dt, self.mu);
+                r = r_new;
+                v = v_new;
+                t = burn_epoch;
+            }
+
+            // Apply burn (inertial frame delta-v added directly to velocity)
+            v = add3(v, burn.delta_v);
+        }
+
+        // Propagate a tiny bit past the last burn to ensure we're on the new orbit
+        // (avoids being exactly at the burn point where the state is discontinuous)
+        let (r_final, v_final) = propagate_kep(r, v, 1.0, self.mu);
+
+        self.state = [
+            r_final[0], r_final[1], r_final[2], v_final[0], v_final[1], v_final[2],
+        ];
+        self.epoch = t + 1.0;
+    }
+
+    /// Look up a body ephemeris table by name.
+    pub fn find_body(&self, name: &str) -> Option<&BodyEphemerisTable> {
+        self.body_ephemerides
+            .as_ref()
+            .and_then(|tables: &Vec<BodyEphemerisTable>| tables.iter().find(|t| t.body_id == name))
+    }
+}
+
+/// Hint for how the optimizer should handle burn timing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BurnTimingHint {
+    /// Optimizer picks the optimal timing.
+    Free,
+    /// Constrain the burn to occur at a specific event.
+    AtEvent(EventCondition),
+    /// Soft constraint: burn should occur near the given epoch.
+    NearEpoch { epoch: f64, tolerance_s: f64 },
+    /// Hard constraint: burn must occur within this window.
+    WithinWindow(TimeWindow),
+}
+
+/// User-specified constraints on the objective solution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectiveConstraints {
+    pub max_burns: Option<u32>,
+    pub max_total_dv_km_s: Option<f64>,
+    pub time_window: Option<TimeWindow>,
+    pub burn_timing: BurnTimingHint,
+}
+
+impl Default for ObjectiveConstraints {
+    fn default() -> Self {
+        Self {
+            max_burns: None,
+            max_total_dv_km_s: None,
+            time_window: None,
+            burn_timing: BurnTimingHint::Free,
+        }
+    }
+}
+
+/// Solver strategy selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolverStrategy {
+    /// System picks the best approach for the objective + dynamics mode.
+    Auto,
+    /// Force analytical solution only (error if unavailable).
+    Analytical,
+    /// Local NLP (SQP).
+    Local,
+    /// Global search (DE) → local refinement (SQP).
+    Global,
+    /// Basin hopping (MBH) → local refinement (SQP).
+    Hybrid,
+}
+
+impl Default for SolverStrategy {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output types
+// ---------------------------------------------------------------------------
+
+/// Diagnostics about the solver run.
+#[derive(Debug, Clone)]
+pub struct SolverDiagnostics {
+    pub iterations: usize,
+    pub f_evals: usize,
+    pub termination: TerminationReason,
+    pub constraint_violation: f64,
+}
+
+/// Result of completing a single recipe step.
+#[derive(Debug, Clone)]
+pub struct StepResult {
+    pub label: String,
+    pub burns: Vec<ImpulsiveBurnSpec>,
+    pub delta_v: f64,
+    pub final_state: [f64; 6],
+    pub final_epoch: f64,
+}
+
+/// Complete result of objective planning.
+#[derive(Debug, Clone)]
+pub struct PlanResult {
+    /// Ordered burns that achieve the objective.
+    pub burns: Vec<ImpulsiveBurnSpec>,
+    /// Total delta-V (km/s).
+    pub total_delta_v: f64,
+    /// Whether the solver converged to a feasible solution.
+    pub converged: bool,
+    /// Name of the recipe that was used.
+    pub recipe_used: String,
+    /// Per-step results.
+    pub steps_completed: Vec<StepResult>,
+    /// Solver diagnostics (from the final/dominant solve).
+    pub diagnostics: Option<SolverDiagnostics>,
+}

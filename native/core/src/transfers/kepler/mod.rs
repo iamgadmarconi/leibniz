@@ -35,7 +35,14 @@ pub(crate) fn mean_to_eccentric(m: f64, e: f64) -> f64 {
 // inclination (the caller rotates the frame to avoid this).
 // ---------------------------------------------------------------------------
 
-pub(crate) fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
+pub fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
+    // Clamp helper: acos argument must be in [-1, 1] to avoid NaN from
+    // floating-point drift in near-circular or near-equatorial orbits.
+    #[inline]
+    fn safe_acos(x: f64) -> f64 {
+        x.clamp(-1.0, 1.0).acos()
+    }
+
     let h = cross3(r0, v0);
 
     let mut p = 0.0;
@@ -72,18 +79,18 @@ pub(crate) fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
     let a = p / (1.0 - e_sq);
     let e = e_sq.sqrt();
 
-    let incl = (h[2] / norm2(h)).acos();
+    let incl = safe_acos(h[2] / norm2(h));
 
     temp = 0.0;
     for i in 0..3 {
         temp += n[i] * evett[i];
     }
-    let mut omp = (temp / e).acos();
+    let mut omp = safe_acos(temp / e);
     if evett[2] < 0.0 {
         omp = 2.0 * PI - omp;
     }
 
-    let mut omg = n[0].acos();
+    let mut omg = safe_acos(n[0]);
     if n[1] < 0.0 {
         omg = 2.0 * PI - omg;
     }
@@ -92,7 +99,7 @@ pub(crate) fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
     for i in 0..3 {
         temp += evett[i] * r0[i];
     }
-    let mut ni = (temp / e / r0_mag).acos();
+    let mut ni = safe_acos(temp / e / r0_mag);
 
     temp = 0.0;
     for i in 0..3 {
@@ -111,6 +118,26 @@ pub(crate) fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
     [a, e, incl, omg, omp, ea]
 }
 
+/// Convert state vector to classical orbital elements [a, e, i, OM, om, true_anomaly].
+///
+/// Wrapper around `ic2par` that converts the eccentric anomaly output to true anomaly.
+/// All angles in radians.
+pub fn ic2par_ta(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
+    let mut el = ic2par(r0, v0, mu);
+    let ecc = el[1];
+    let ea = el[5];
+    let ta = if ecc < 1.0 {
+        let sin_ta = (1.0 - ecc * ecc).sqrt() * ea.sin() / (1.0 - ecc * ea.cos());
+        let cos_ta = (ea.cos() - ecc) / (1.0 - ecc * ea.cos());
+        sin_ta.atan2(cos_ta)
+    } else {
+        let tan_half = ((ecc + 1.0) / (ecc - 1.0)).sqrt() * ea.tan();
+        2.0 * tan_half.atan()
+    };
+    el[5] = if ta < 0.0 { ta + 2.0 * PI } else { ta };
+    el
+}
+
 // ---------------------------------------------------------------------------
 // par2IC: Keplerian elements [a, e, i, OM, om, EA] → state vector.
 //
@@ -118,7 +145,7 @@ pub(crate) fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
 // For hyperbolas, a is negative and EA is the Gudermannian.
 // ---------------------------------------------------------------------------
 
-fn par2ic(e: [f64; 6], mu: f64) -> ([f64; 3], [f64; 3]) {
+pub fn par2ic(e: [f64; 6], mu: f64) -> ([f64; 3], [f64; 3]) {
     let a = e[0];
     let ecc = e[1];
     let i = e[2];
@@ -206,6 +233,11 @@ fn par2ic(e: [f64; 6], mu: f64) -> ([f64; 3], [f64; 3]) {
 // ---------------------------------------------------------------------------
 
 pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64; 3], [f64; 3]) {
+    // Short-circuit: zero propagation time returns the input unchanged.
+    // The ic2par → par2ic round-trip can introduce NaN for near-circular orbits.
+    if t.abs() < 1.0e-15 {
+        return (r0_in, v0_in);
+    }
     let mut dd = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
     let mut r0 = r0_in;
