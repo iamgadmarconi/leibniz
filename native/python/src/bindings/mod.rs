@@ -4,6 +4,7 @@ pub mod frame_input;
 pub mod frame_output;
 pub mod frames;
 pub mod integrators;
+pub mod objectives;
 pub mod perturbation_inputs;
 pub mod propagation;
 pub mod propagation_inputs;

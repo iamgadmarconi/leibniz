@@ -10,10 +10,13 @@ import {
   EVENT_CONDITIONS,
   getManeuvers,
   removeManeuver,
+  reorderManeuvers,
   subscribe,
   updateManeuver,
 } from "./maneuver-state.js";
 import { getBodyDisplayName } from "../features/simulation-form/body-systems.js";
+
+let draggingManeuverId = null;
 
 const FRAME_LABELS = {
   inertial: ["vx (km/s)", "vy (km/s)", "vz (km/s)"],
@@ -86,6 +89,7 @@ function createNodeEl(m, index) {
 
   div.innerHTML = `
     <div class="maneuver-node-header">
+      <span class="maneuver-node-drag" draggable="true" data-drag-handle aria-label="Drag to reorder">⋮⋮</span>
       <span class="maneuver-node-label">Maneuver ${index + 1}</span>
       <button type="button" class="maneuver-node-remove" aria-label="Remove maneuver">&times;</button>
     </div>
@@ -93,7 +97,7 @@ function createNodeEl(m, index) {
       <div class="maneuver-trigger-row">
         <label>Trigger</label>
         <select data-field="trigger_type" class="maneuver-trigger-select">
-          <option value="epoch"${!isEvent ? " selected" : ""}>Epoch</option>
+          <option value="epoch"${m.trigger_type === "epoch" ? " selected" : ""}>Epoch</option>
           <option value="event"${isEvent ? " selected" : ""}>Event</option>
         </select>
       </div>
@@ -169,8 +173,44 @@ function createNodeEl(m, index) {
   triggerSelect.onchange = () => {
     const tt = triggerSelect.value;
     updateManeuver(m.id, { trigger_type: tt });
-    div.querySelector(".maneuver-epoch-row").style.display = tt === "event" ? "none" : "";
+    div.querySelector(".maneuver-epoch-row").style.display = tt === "epoch" ? "" : "none";
     div.querySelector(".maneuver-event-row").style.display = tt === "event" ? "" : "none";
+  };
+
+  // Drag to reorder
+  const dragHandle = div.querySelector("[data-drag-handle]");
+  if (dragHandle) {
+    dragHandle.ondragstart = (e) => {
+      e.dataTransfer.effectAllowed = "move";
+      const fromIndex = getManeuvers().findIndex((x) => x.id === m.id);
+      e.dataTransfer.setData("application/json", JSON.stringify({ maneuverId: m.id, index: fromIndex }));
+      draggingManeuverId = m.id;
+      div.classList.add("maneuver-node-dragging");
+    };
+    dragHandle.ondragend = () => {
+      draggingManeuverId = null;
+      div.classList.remove("maneuver-node-dragging");
+    };
+  }
+  div.ondragover = (e) => {
+    if (e.dataTransfer.types.includes("application/json") && draggingManeuverId !== m.id) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      div.classList.add("maneuver-node-drag-over");
+    }
+  };
+  div.ondragleave = () => div.classList.remove("maneuver-node-drag-over");
+  div.ondrop = (e) => {
+    e.preventDefault();
+    div.classList.remove("maneuver-node-drag-over");
+    try {
+      const { maneuverId, index: fromIndex } = JSON.parse(e.dataTransfer.getData("application/json"));
+      if (maneuverId === m.id) return;
+      const toIndex = getManeuvers().findIndex((x) => x.id === m.id);
+      if (fromIndex >= 0 && toIndex >= 0 && fromIndex !== toIndex) {
+        reorderManeuvers(fromIndex, toIndex);
+      }
+    } catch (_) {}
   };
 
   // Event condition change → show/hide threshold and direction fields
@@ -282,7 +322,7 @@ function patchList(container, statusEl) {
       }
       const epochRow = nodeEl.querySelector(".maneuver-epoch-row");
       const eventRow = nodeEl.querySelector(".maneuver-event-row");
-      if (epochRow) epochRow.style.display = isEvent ? "none" : "";
+      if (epochRow) epochRow.style.display = m.trigger_type === "epoch" ? "" : "none";
       if (eventRow) eventRow.style.display = isEvent ? "" : "none";
 
       // Update frame select and labels

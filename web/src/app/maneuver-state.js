@@ -29,10 +29,13 @@ function notify() {
   for (const cb of listeners) cb();
 }
 
+const VALID_TRIGGER_TYPES = new Set(["epoch", "event"]);
+
 function normalizeManeuver(m, index) {
+  const tt = VALID_TRIGGER_TYPES.has(m.trigger_type) ? m.trigger_type : "epoch";
   return {
     id: m.id ?? `m${index}`,
-    trigger_type: m.trigger_type || "epoch",
+    trigger_type: tt,
     epoch: Number(m.epoch ?? 0),
     event_condition: m.event_condition || "periapsis",
     event_occurrence: Number(m.event_occurrence ?? 1),
@@ -79,6 +82,15 @@ export function updateManeuver(id, m) {
 
 export function removeManeuver(id) {
   maneuvers = maneuvers.filter((x) => x.id !== id);
+  notify();
+}
+
+export function reorderManeuvers(fromIndex, toIndex) {
+  if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
+  const list = [...maneuvers];
+  const [removed] = list.splice(fromIndex, 1);
+  list.splice(toIndex, 0, removed);
+  maneuvers = list;
   notify();
 }
 

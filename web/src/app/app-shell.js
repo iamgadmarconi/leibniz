@@ -146,6 +146,10 @@ export async function renderAppShell(root = document) {
                 </div>
                 <div id="maneuversStatus" data-role="maneuversStatus" class="mini-status"></div>
               </fieldset>
+              <fieldset id="objectiveFieldset" class="scripting-panel-fieldset">
+                <legend>Mission Script</legend>
+                <div id="objectivePanel" class="objective-panel"></div>
+              </fieldset>
             </div>
             <div class="workspace-workflow-wrap" id="workspaceWorkflowWrap">
               <div id="workflowContent" class="workflow-content workflow-panel-layout">

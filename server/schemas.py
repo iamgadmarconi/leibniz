@@ -809,3 +809,136 @@ class Cr3bpHeteroclinicConnectionsResponse(BaseModel):
     impulsive_count: int = 0
     best_delta_v: float | None = None
     logs: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Objective-based maneuver planning
+# ---------------------------------------------------------------------------
+
+
+class ElementTargetSchema(BaseModel):
+    element: str
+    value: float
+
+
+class TimeWindowSchema(BaseModel):
+    earliest: float
+    latest: float
+
+
+class ObjectiveConstraintsSchema(BaseModel):
+    max_burns: int | None = None
+    max_total_dv_km_s: float | None = None
+    time_window: TimeWindowSchema | None = None
+
+
+class ManeuverObjectiveSchema(BaseModel):
+    """Discriminated union for maneuver objectives. The ``type`` field selects
+    the variant."""
+
+    type: str
+    # Element targeting
+    target_km: float | None = None
+    is_altitude: bool = True
+    target: float | None = None
+    target_deg: float | None = None
+    target_seconds: float | None = None
+    at: str | None = None
+    # Target orbit / general transfer
+    targets: list[ElementTargetSchema] | None = None
+    target_orbit: list[ElementTargetSchema] | None = None
+    repr: str | None = None
+    # Bi-elliptic
+    intermediate_km: float | None = None
+    intermediate_is_altitude: bool = True
+    # Phasing
+    target_phase_deg: float | None = None
+    n_revs: int | None = None
+    # Body-relative
+    body: str | None = None
+    element_name: str | None = None
+    epoch_ref: str | None = None
+    window: TimeWindowSchema | None = None
+    periapsis_km: float | None = None
+    # Escape
+    energy_type: str | None = None
+    energy_value: float | None = None
+    declination_deg: float | None = None
+    raan_deg: float | None = None
+    # WaitFor condition
+    condition: str | None = None
+    seconds: float | None = None
+    occurrence: int | None = None
+    threshold: float | None = None
+    direction: str | None = None
+    body_index: int | None = None
+    sun_index: int | None = None
+    soi_radius_km: float | None = None
+    # Sequence
+    objectives: list["ManeuverObjectiveSchema"] | None = None
+
+
+class PriorBurnSchema(BaseModel):
+    epoch: float = 0.0
+    delta_v: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+
+
+class ObjectivePlanRequest(BaseModel):
+    objective: ManeuverObjectiveSchema
+    # Body names for SOI resolution (order matches body_index in conditions)
+    body_names: list[str] | None = None
+    # Context
+    initial_state: list[float] = Field(default_factory=lambda: [0.0] * 6)
+    state_type: str = "cartesian"
+    epoch: float = 0.0
+    epoch_iso: str | None = None
+    mu: float = 398600.4418
+    dynamics_mode: str = "two_body"
+    mu_star: float | None = None
+    central_body: str | None = None
+    central_body_radius: float | None = None
+    # Prior maneuvers (planner propagates through these before planning)
+    prior_burns: list[PriorBurnSchema] | None = None
+    # Constraints & strategy
+    constraints: ObjectiveConstraintsSchema | None = None
+    strategy: str = "auto"
+
+
+class PlannedBurnSchema(BaseModel):
+    epoch: float
+    delta_v: list[float]
+    magnitude: float
+
+
+class StepResultSchema(BaseModel):
+    label: str
+    delta_v: float
+    n_burns: int
+
+
+class ObjectivePlanResponse(BaseModel):
+    burns: list[PlannedBurnSchema]
+    total_delta_v: float
+    converged: bool
+    recipe_used: str
+    steps: list[StepResultSchema] = Field(default_factory=list)
+
+
+class RecipeInfoSchema(BaseModel):
+    name: str
+    description: str
+    score: float
+
+
+class ListRecipesRequest(BaseModel):
+    objective: ManeuverObjectiveSchema
+    # Context (same as ObjectivePlanRequest)
+    initial_state: list[float] = Field(default_factory=lambda: [0.0] * 6)
+    epoch: float = 0.0
+    mu: float = 398600.4418
+    dynamics_mode: str = "two_body"
+    central_body_radius: float | None = None
+
+
+class ListRecipesResponse(BaseModel):
+    recipes: list[RecipeInfoSchema]

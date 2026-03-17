@@ -70,7 +70,7 @@ import {
 } from "../data/api-client.js";
 import { getBodyDisplayName } from "../features/simulation-form/body-systems.js";
 import { CR3BP_SYSTEMS, bodyColors, bodyMuFallback, presets } from "./constants.js";
-import { getLastResult, setBodyCatalog, setLastResult, setModels } from "./state.js";
+import { getLastResult, setBodyCatalog, setFormController, setLastResult, setModels } from "./state.js";
 import { getRequiredElement, setEpochInputToNow } from "./dom.js";
 import { setupGlobalHotkeys } from "./hotkeys.js";
 import { createLibrationOverlayController } from "./libration-overlay.js";
@@ -666,6 +666,7 @@ export async function initApp(options = {}) {
       alert(`Simulation failed: ${error.message}`);
     },
   });
+  setFormController(simulationController);
 
   frameController = createFrameControlsController({
     root: document,
