@@ -9,7 +9,7 @@ use crate::errors::LeibnizResult;
 use crate::integrators::IntegratorConfig;
 use crate::maneuvers::sequence::propagate_with_maneuvers;
 use crate::maneuvers::types::ImpulsiveBurnSpec;
-use crate::math::{join_state, norm3, position, split_pos_vel, velocity};
+use crate::math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity};
 use crate::objectives::seeds::seed_element_target;
 use crate::objectives::types::{
     ElementTarget, OrbitalElement, PlanningContext, SolverStrategy, StepResult,
@@ -401,7 +401,7 @@ pub fn solve_element_targeting(
 ) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
     let el = ic2par_ta(r, v, ctx.mu);
-    let period = 2.0 * PI * (el[0].abs().powi(3) / ctx.mu).sqrt();
+    let period = orbital_period(el[0].abs(), ctx.mu);
     let t_end = period * (max_burns as f64 + 1.0);
 
     let x0 = build_initial_guess(ctx, targets, max_burns, period);

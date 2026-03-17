@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::maneuvers::types::ImpulsiveBurnSpec;
-use crate::math::{add3, cross3, dot3, join_state, norm3, normalize3, position, scale3, split_pos_vel, sub3};
+use crate::math::{add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3, split_pos_vel, sub3};
 use crate::objectives::types::{PlanningContext, StepResult};
 use crate::transfers::kepler::propagate_kep;
 use crate::transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath};
@@ -66,7 +66,7 @@ pub fn solve_tangential_burn(ctx: &PlanningContext, target_sma: f64) -> LeibnizR
     let dv = tangential_burn(v, dv_mag);
     let burns = vec![ImpulsiveBurnSpec::new(ctx.epoch, dv)];
 
-    let v_final = [v[0] + dv[0], v[1] + dv[1], v[2] + dv[2]];
+    let v_final = add3(v, dv);
 
     Ok(StepResult {
         label: format!("Tangential burn (target SMA = {target_sma:.1} km, Δv = {dv_mag:+.4} km/s)"),
@@ -121,7 +121,7 @@ pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult
     let burn1 = ImpulsiveBurnSpec::new(ctx.epoch, dv1);
 
     // Propagate to burn 2 epoch (on the transfer orbit, so add dv1 first)
-    let v_after_burn1 = [v[0] + dv1[0], v[1] + dv1[1], v[2] + dv1[2]];
+    let v_after_burn1 = add3(v, dv1);
     let (r2_actual, v2_pre) = propagate_kep(r, v_after_burn1, tof, mu);
 
     // Burn 2: tangential at arrival
@@ -131,7 +131,7 @@ pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult
     let burns = vec![burn1, burn2];
     let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
 
-    let v_final = [v2_pre[0] + dv2[0], v2_pre[1] + dv2[1], v2_pre[2] + dv2[2]];
+    let v_final = add3(v2_pre, dv2);
 
     Ok(StepResult {
         label: format!("Hohmann transfer to r = {target_radius:.1} km"),
@@ -186,7 +186,7 @@ pub fn solve_bielliptic(
     let burn1 = ImpulsiveBurnSpec::new(ctx.epoch, dv1);
 
     // Propagate to burn 2
-    let v_after1 = [v[0] + dv1[0], v[1] + dv1[1], v[2] + dv1[2]];
+    let v_after1 = add3(v, dv1);
     let (r_at_b, v_at_b) = propagate_kep(r, v_after1, tof1, mu);
 
     // Burn 2: at intermediate radius, the velocity direction reverses (half orbit)
@@ -195,18 +195,14 @@ pub fn solve_bielliptic(
     let burn2 = ImpulsiveBurnSpec::new(ctx.epoch + tof1, dv2);
 
     // Propagate to burn 3
-    let v_after2 = [v_at_b[0] + dv2[0], v_at_b[1] + dv2[1], v_at_b[2] + dv2[2]];
+    let v_after2 = add3(v_at_b, dv2);
     let (r_at_r2, v_at_r2) = propagate_kep(r_at_b, v_after2, tof2, mu);
 
     // Burn 3
     let dv3 = tangential_burn(v_at_r2, dv3_mag);
     let burn3 = ImpulsiveBurnSpec::new(ctx.epoch + tof1 + tof2, dv3);
 
-    let v_final = [
-        v_at_r2[0] + dv3[0],
-        v_at_r2[1] + dv3[1],
-        v_at_r2[2] + dv3[2],
-    ];
+    let v_final = add3(v_at_r2, dv3);
 
     let burns = vec![burn1, burn2, burn3];
     let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
@@ -263,7 +259,7 @@ pub fn solve_plane_change(ctx: &PlanningContext, delta_inc_rad: f64) -> LeibnizR
     let burns = vec![ImpulsiveBurnSpec::new(ctx.epoch, dv)];
     let total_dv = norm3(dv);
 
-    let v_final = [v[0] + dv[0], v[1] + dv[1], v[2] + dv[2]];
+    let v_final = add3(v, dv);
 
     Ok(StepResult {
         label: format!("Plane change Δi = {:.2}°", delta_inc_rad.to_degrees()),
@@ -339,16 +335,7 @@ pub fn solve_match_plane(
     let k = normalize3(cross3(h1, target_h_hat))
         .ok_or_else(|| LeibnizError::validation("orbit normals are parallel"))?;
 
-    // Rodrigues' rotation: v_new = v cos θ + (k × v) sin θ + k(k·v)(1 − cos θ)
-    let sin_theta = theta.sin();
-    let k_cross_v = cross3(k, v);
-    let k_dot_v = dot3(k, v);
-
-    let v_new = [
-        v[0] * cos_theta + k_cross_v[0] * sin_theta + k[0] * k_dot_v * (1.0 - cos_theta),
-        v[1] * cos_theta + k_cross_v[1] * sin_theta + k[1] * k_dot_v * (1.0 - cos_theta),
-        v[2] * cos_theta + k_cross_v[2] * sin_theta + k[2] * k_dot_v * (1.0 - cos_theta),
-    ];
+    let v_new = rodrigues_rotation(v, k, cos_theta, theta.sin());
 
     let dv = sub3(v_new, v);
     let total_dv = norm3(dv);
@@ -448,7 +435,7 @@ pub fn solve_escape(
         label: format!("Escape burn (C3 = {c3:.2} km²/s²)"),
         burns,
         delta_v: total_dv,
-        final_state: join_state(r, [v[0] + dv[0], v[1] + dv[1], v[2] + dv[2]]),
+        final_state: join_state(r, add3(v, dv)),
         final_epoch: ctx.epoch,
     })
 }

@@ -1,3 +1,4 @@
+mod coast;
 pub mod planner;
 pub mod problems;
 pub mod seeds;

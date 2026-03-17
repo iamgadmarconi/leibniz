@@ -2,7 +2,7 @@
 use std::f64::consts::PI;
 
 use crate::errors::LeibnizResult;
-use crate::math::split_pos_vel;
+use crate::math::{orbit_normal, split_pos_vel};
 use crate::objectives::types::{
     CircularizeLocation, ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext,
 };
@@ -217,16 +217,10 @@ impl Recipe for SetInclinationRecipe {
             unreachable!()
         };
         let el = keplerian(ctx);
-        let current_inc = el[2].to_degrees();
-        let delta_inc = (target_deg - current_inc).to_radians();
+        let target_h_hat = orbit_normal(target_deg.to_radians(), el[3]);
 
-        // No automatic coast — the user controls timing via the mission script.
-        // If they want to burn at a node (most efficient), they add a
-        // "Wait For Ascending Node" condition before this objective.
         Ok(vec![RecipeStep {
-            kind: StepKind::AnalyticalPlaneChange {
-                delta_inclination_rad: delta_inc,
-            },
+            kind: StepKind::MatchPlane { target_h_hat },
             label: format!("Change inclination to {target_deg:.2}°"),
             constraints: StepConstraints::default(),
         }])
@@ -244,7 +238,7 @@ impl Recipe for SetRaanRecipe {
         "Set RAAN"
     }
     fn description(&self) -> &'static str {
-        "Optimized burn(s) to change the right ascension of ascending node"
+        "Analytical plane-change burn to change the right ascension of ascending node"
     }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetRaan { .. })
@@ -255,19 +249,16 @@ impl Recipe for SetRaanRecipe {
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        _ctx: &PlanningContext,
+        ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetRaan { target_deg } = obj else {
             unreachable!()
         };
+        let el = keplerian(ctx);
+        let target_h_hat = orbit_normal(el[2], target_deg.to_radians());
+
         Ok(vec![RecipeStep {
-            kind: StepKind::ElementTarget {
-                targets: vec![ElementTarget {
-                    element: OrbitalElement::Raan,
-                    value: target_deg.to_radians(),
-                }],
-                max_burns: 2,
-            },
+            kind: StepKind::MatchPlane { target_h_hat },
             label: format!("Set RAAN to {target_deg:.2}°"),
             constraints: StepConstraints::default(),
         }])

@@ -2,7 +2,7 @@
 use std::f64::consts::PI;
 
 use crate::errors::LeibnizResult;
-use crate::math::split_pos_vel;
+use crate::math::{orbital_period, split_pos_vel};
 use crate::objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext};
 use crate::transfers::kepler::ic2par_ta;
 
@@ -125,7 +125,7 @@ impl Recipe for PhasingManeuverRecipe {
         let (r, v) = split_pos_vel(&ctx.state);
         let el = ic2par_ta(r, v, ctx.mu);
         let a = el[0];
-        let current_period = 2.0 * PI * (a.powi(3) / ctx.mu).sqrt();
+        let current_period = orbital_period(a, ctx.mu);
         let k = n_revs.unwrap_or(1) as f64;
 
         // Phase shift requires changing the period for k revolutions

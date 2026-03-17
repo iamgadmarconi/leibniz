@@ -236,65 +236,74 @@ fn radial_velocity(r: [f64; 3], v: [f64; 3]) -> f64 {
 
 /// Build a `BuiltEventFn` for the given condition and context.
 pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEventFn {
-    let ctx_clone = ctx.clone();
+    match condition {
+        EventCondition::Periapsis
+        | EventCondition::Apoapsis
+        | EventCondition::AscendingNode
+        | EventCondition::DescendingNode => build_tier1_event(condition, ctx),
+
+        EventCondition::TrueAnomaly { .. }
+        | EventCondition::Radius { .. } => build_tier2_event(condition, ctx),
+
+        EventCondition::ClosestApproach { .. }
+        | EventCondition::SoiEntry { .. }
+        | EventCondition::SoiExit { .. }
+        | EventCondition::EclipseEntry { .. }
+        | EventCondition::EclipseExit { .. } => build_tier3_event(condition, ctx),
+    }
+}
+
+/// Tier 1 events: orbital geometry events that use the dominant body for frame
+/// origin at each evaluation (Periapsis, Apoapsis, AscendingNode, DescendingNode).
+fn build_tier1_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEventFn {
+    let c = ctx.clone();
 
     match condition {
-        // -----------------------------------------------------------------
-        // Tier 1 — use dominant body for frame origin at each evaluation
-        // -----------------------------------------------------------------
-        EventCondition::Periapsis => {
-            let c = ctx_clone.clone();
-            BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let o = resolve_frame_origin(&c, y, t);
-                    let (r, v) = relative_state(y, &o);
-                    Ok(radial_velocity(r, v))
-                }),
-                direction: 1,
-            }
-        }
+        EventCondition::Periapsis => BuiltEventFn {
+            func: Box::new(move |t, y| {
+                let o = resolve_frame_origin(&c, y, t);
+                let (r, v) = relative_state(y, &o);
+                Ok(radial_velocity(r, v))
+            }),
+            direction: 1,
+        },
 
-        EventCondition::Apoapsis => {
-            let c = ctx_clone.clone();
-            BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let o = resolve_frame_origin(&c, y, t);
-                    let (r, v) = relative_state(y, &o);
-                    Ok(radial_velocity(r, v))
-                }),
-                direction: -1,
-            }
-        }
+        EventCondition::Apoapsis => BuiltEventFn {
+            func: Box::new(move |t, y| {
+                let o = resolve_frame_origin(&c, y, t);
+                let (r, v) = relative_state(y, &o);
+                Ok(radial_velocity(r, v))
+            }),
+            direction: -1,
+        },
 
-        EventCondition::AscendingNode => {
-            let c = ctx_clone.clone();
-            BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let o = resolve_frame_origin(&c, y, t);
-                    Ok(y[2] - o[2])
-                }),
-                direction: 1,
-            }
-        }
+        EventCondition::AscendingNode => BuiltEventFn {
+            func: Box::new(move |t, y| {
+                let o = resolve_frame_origin(&c, y, t);
+                Ok(y[2] - o[2])
+            }),
+            direction: 1,
+        },
 
-        EventCondition::DescendingNode => {
-            let c = ctx_clone.clone();
-            BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let o = resolve_frame_origin(&c, y, t);
-                    Ok(y[2] - o[2])
-                }),
-                direction: -1,
-            }
-        }
+        EventCondition::DescendingNode => BuiltEventFn {
+            func: Box::new(move |t, y| {
+                let o = resolve_frame_origin(&c, y, t);
+                Ok(y[2] - o[2])
+            }),
+            direction: -1,
+        },
 
-        // -----------------------------------------------------------------
-        // Tier 2
-        // -----------------------------------------------------------------
+        _ => unreachable!("build_tier1_event called with non-Tier-1 condition"),
+    }
+}
+
+/// Tier 2 events: parameterized orbital geometry events (TrueAnomaly, Radius).
+fn build_tier2_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEventFn {
+    match condition {
         EventCondition::TrueAnomaly { angle_deg } => {
             let mu = ctx.mu;
             let target_rad = angle_deg.to_radians();
-            let c = ctx_clone.clone();
+            let c = ctx.clone();
             BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let o = resolve_frame_origin(&c, y, t);
@@ -313,7 +322,7 @@ pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEv
         } => {
             let target = *radius_km;
             let dir = direction.to_direction_int();
-            let c = ctx_clone.clone();
+            let c = ctx.clone();
             BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let o = resolve_frame_origin(&c, y, t);
@@ -324,9 +333,14 @@ pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEv
             }
         }
 
-        // -----------------------------------------------------------------
-        // Tier 3
-        // -----------------------------------------------------------------
+        _ => unreachable!("build_tier2_event called with non-Tier-2 condition"),
+    }
+}
+
+/// Tier 3 events: multi-body events requiring body position providers
+/// (ClosestApproach, SoiEntry, SoiExit, EclipseEntry, EclipseExit).
+fn build_tier3_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEventFn {
+    match condition {
         EventCondition::ClosestApproach { body_index } => {
             // g(t, y) = d/dt(|r_sc - r_body|)
             // Zero-crossing from negative to positive = closest approach.
@@ -444,6 +458,8 @@ pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEv
                 direction: 1, // rises above 0.5
             }
         }
+
+        _ => unreachable!("build_tier3_event called with non-Tier-3 condition"),
     }
 }
 
