@@ -10,6 +10,27 @@ function setArtifactState(el, text, isActive = false) {
   el.classList.toggle("active", isActive);
 }
 
+/** Derive the standard status text for an artifact slot. */
+function slotStatusText(computing, hasData, visible, { computingLabel = "Computing...", readyLabel = "Computed", notReadyLabel = "Not computed", visibleLabel = "Visible" } = {}) {
+  if (computing) return computingLabel;
+  if (hasData) return visible ? visibleLabel : readyLabel;
+  return notReadyLabel;
+}
+
+/**
+ * Update the standard set of artifact slot buttons (compute, show, hide, refresh, clear).
+ * Each button is disabled based on the slot's computing/hasData/visible state.
+ * `computeExtra` allows additional disable conditions for the compute button.
+ * `refreshExtra` allows additional disable conditions for the refresh button.
+ */
+function updateSlotButtons({ computeBtn, showBtn, hideBtn, refreshBtn, clearBtn }, { computing, hasData, visible, computeExtra = false, refreshExtra = false }) {
+  if (computeBtn) computeBtn.disabled = computing || computeExtra;
+  if (showBtn) showBtn.disabled = computing || !hasData || visible;
+  if (hideBtn) hideBtn.disabled = computing || !visible;
+  if (refreshBtn) refreshBtn.disabled = computing || !hasData || refreshExtra;
+  if (clearBtn) clearBtn.disabled = computing || !hasData;
+}
+
 export function createArtifactUISync({ els, state, overlays, librationController, artifactLibraryController }) {
   function setIcStatus(text, isError = false) {
     if (!els.cr3bpIcStatusEl) return;
@@ -20,140 +41,95 @@ export function createArtifactUISync({ els, state, overlays, librationController
   function updateArtifactStates() {
     const s = overlays.getState();
 
+    // --- IC (non-standard: generate/refresh/clear, no show/hide) ---
     setArtifactState(
       els.workflowArtifactIcStateEl,
       state.icGenerating ? "Generating..." : (state.icGenerated ? "Generated" : "Not generated"),
       state.icGenerating || state.icGenerated,
     );
+    if (els.workflowArtifactIcGenerateBtn) els.workflowArtifactIcGenerateBtn.disabled = state.icGenerating;
+    if (els.workflowArtifactIcRefreshBtn) els.workflowArtifactIcRefreshBtn.disabled = state.icGenerating || !state.icGenerated;
+    if (els.workflowArtifactIcClearBtn) els.workflowArtifactIcClearBtn.disabled = state.icGenerating || !state.icGenerated;
+
+    // --- Libration (non-standard: show/hide/refresh/clear, no compute) ---
     setArtifactState(
       els.workflowArtifactLibrationStateEl,
       librationController.isLoading() ? "Loading..." : (librationController.isVisible() ? "Visible" : "Hidden"),
       librationController.isLoading() || librationController.isVisible(),
     );
+    const libBusy = librationController.isLoading();
+    const libVis = librationController.isVisible();
+    if (els.workflowArtifactLibrationShowBtn) els.workflowArtifactLibrationShowBtn.disabled = libBusy || libVis;
+    if (els.workflowArtifactLibrationHideBtn) els.workflowArtifactLibrationHideBtn.disabled = libBusy || !libVis;
+    if (els.workflowArtifactLibrationRefreshBtn) els.workflowArtifactLibrationRefreshBtn.disabled = libBusy || !libVis;
+    if (els.workflowArtifactLibrationClearBtn) els.workflowArtifactLibrationClearBtn.disabled = libBusy || !libVis;
 
-    if (els.workflowArtifactIcGenerateBtn) els.workflowArtifactIcGenerateBtn.disabled = state.icGenerating;
-    if (els.workflowArtifactIcRefreshBtn) els.workflowArtifactIcRefreshBtn.disabled = state.icGenerating || !state.icGenerated;
-    if (els.workflowArtifactIcClearBtn) els.workflowArtifactIcClearBtn.disabled = state.icGenerating || !state.icGenerated;
-    if (els.workflowArtifactLibrationShowBtn) els.workflowArtifactLibrationShowBtn.disabled = librationController.isLoading() || librationController.isVisible();
-    if (els.workflowArtifactLibrationHideBtn) els.workflowArtifactLibrationHideBtn.disabled = librationController.isLoading() || !librationController.isVisible();
-    if (els.workflowArtifactLibrationRefreshBtn) els.workflowArtifactLibrationRefreshBtn.disabled = librationController.isLoading() || !librationController.isVisible();
-    if (els.workflowArtifactLibrationClearBtn) els.workflowArtifactLibrationClearBtn.disabled = librationController.isLoading() || !librationController.isVisible();
-
+    // --- Shared data flags ---
     const hasFamily = Array.isArray(s.orbitFamilyData?.trajectories) && s.orbitFamilyData.trajectories.length > 0;
     const hasOrbit = Array.isArray(s.orbitData?.states) && s.orbitData.states.length > 1;
     const hasOrbitSeed = s.orbitData?.seed_request && typeof s.orbitData.seed_request === "object";
 
-    setArtifactState(
-      els.workflowArtifactOrbitStateEl,
-      state.orbitComputing
-        ? "Computing..."
-        : (hasOrbit ? (s.orbitVisible ? "Visible" : "Computed") : "Not computed"),
-      state.orbitComputing || hasOrbit,
+    // --- Orbit ---
+    setArtifactState(els.workflowArtifactOrbitStateEl, slotStatusText(state.orbitComputing, hasOrbit, s.orbitVisible), state.orbitComputing || hasOrbit);
+    updateSlotButtons(
+      { computeBtn: els.workflowArtifactOrbitComputeBtn, showBtn: els.workflowArtifactOrbitShowBtn, hideBtn: els.workflowArtifactOrbitHideBtn, refreshBtn: els.workflowArtifactOrbitRefreshBtn, clearBtn: els.workflowArtifactOrbitClearBtn },
+      { computing: state.orbitComputing, hasData: hasOrbit, visible: s.orbitVisible },
     );
-    if (els.workflowArtifactOrbitComputeBtn) els.workflowArtifactOrbitComputeBtn.disabled = state.orbitComputing;
-    if (els.workflowArtifactOrbitShowBtn) els.workflowArtifactOrbitShowBtn.disabled = state.orbitComputing || !hasOrbit || s.orbitVisible;
-    if (els.workflowArtifactOrbitHideBtn) els.workflowArtifactOrbitHideBtn.disabled = state.orbitComputing || !s.orbitVisible;
-    if (els.workflowArtifactOrbitRefreshBtn) els.workflowArtifactOrbitRefreshBtn.disabled = state.orbitComputing || !hasOrbit;
-    if (els.workflowArtifactOrbitClearBtn) els.workflowArtifactOrbitClearBtn.disabled = state.orbitComputing || !hasOrbit;
 
-    setArtifactState(
-      els.workflowArtifactFamilyStateEl,
-      state.familyGenerating
-        ? "Generating..."
-        : (hasFamily ? (s.orbitFamilyVisible ? "Visible" : "Generated") : "Not generated"),
-      state.familyGenerating || hasFamily,
+    // --- Family ---
+    setArtifactState(els.workflowArtifactFamilyStateEl, slotStatusText(state.familyGenerating, hasFamily, s.orbitFamilyVisible, { computingLabel: "Generating...", readyLabel: "Generated", notReadyLabel: "Not generated" }), state.familyGenerating || hasFamily);
+    updateSlotButtons(
+      { computeBtn: els.workflowArtifactFamilyGenerateBtn, showBtn: els.workflowArtifactFamilyShowBtn, hideBtn: els.workflowArtifactFamilyHideBtn, refreshBtn: els.workflowArtifactFamilyRefreshBtn, clearBtn: els.workflowArtifactFamilyClearBtn },
+      { computing: state.familyGenerating, hasData: hasFamily, visible: s.orbitFamilyVisible, computeExtra: !hasOrbit, refreshExtra: !hasOrbit },
     );
-    if (els.workflowArtifactFamilyGenerateBtn) els.workflowArtifactFamilyGenerateBtn.disabled = state.familyGenerating || !hasOrbit;
-    if (els.workflowArtifactFamilyShowBtn) els.workflowArtifactFamilyShowBtn.disabled = state.familyGenerating || !hasFamily || s.orbitFamilyVisible;
-    if (els.workflowArtifactFamilyHideBtn) els.workflowArtifactFamilyHideBtn.disabled = state.familyGenerating || !s.orbitFamilyVisible;
-    if (els.workflowArtifactFamilyRefreshBtn) els.workflowArtifactFamilyRefreshBtn.disabled = state.familyGenerating || !hasFamily || !hasOrbit;
-    if (els.workflowArtifactFamilyClearBtn) els.workflowArtifactFamilyClearBtn.disabled = state.familyGenerating || !hasFamily;
 
-    const hasManifold = Array.isArray(s.manifoldData?.trajectories) && s.manifoldData.trajectories.length > 0;
-    setArtifactState(
-      els.workflowArtifactManifoldStateEl,
-      state.manifoldComputing
-        ? "Computing..."
-        : (hasManifold ? (s.manifoldVisible ? "Visible" : "Computed") : "Not computed"),
-      state.manifoldComputing || hasManifold,
+    // --- Manifold ---
+    setArtifactState(els.workflowArtifactManifoldStateEl, slotStatusText(state.manifoldComputing, hasManifold(), s.manifoldVisible), state.manifoldComputing || hasManifold());
+    updateSlotButtons(
+      { computeBtn: els.workflowArtifactManifoldComputeBtn, showBtn: els.workflowArtifactManifoldShowBtn, hideBtn: els.workflowArtifactManifoldHideBtn, refreshBtn: els.workflowArtifactManifoldRefreshBtn, clearBtn: els.workflowArtifactManifoldClearBtn },
+      { computing: state.manifoldComputing, hasData: hasManifold(), visible: s.manifoldVisible, computeExtra: !hasOrbitSeed, refreshExtra: !hasOrbitSeed },
     );
-    if (els.workflowArtifactManifoldComputeBtn) els.workflowArtifactManifoldComputeBtn.disabled = state.manifoldComputing || !hasOrbitSeed;
-    if (els.workflowArtifactManifoldShowBtn) els.workflowArtifactManifoldShowBtn.disabled = state.manifoldComputing || !hasManifold || s.manifoldVisible;
-    if (els.workflowArtifactManifoldHideBtn) els.workflowArtifactManifoldHideBtn.disabled = state.manifoldComputing || !s.manifoldVisible;
-    if (els.workflowArtifactManifoldRefreshBtn) els.workflowArtifactManifoldRefreshBtn.disabled = state.manifoldComputing || !hasManifold || !hasOrbitSeed;
-    if (els.workflowArtifactManifoldClearBtn) els.workflowArtifactManifoldClearBtn.disabled = state.manifoldComputing || !hasManifold;
 
+    // --- Center (non-standard: compute/refresh/clear, no show/hide) ---
     const hasCenter = Array.isArray(s.centerData?.seed_state) && s.centerData.seed_state.length === 6;
-    setArtifactState(
-      els.workflowArtifactCenterStateEl,
-      state.centerComputing ? "Computing..." : (hasCenter ? "Computed" : "Not computed"),
-      state.centerComputing || hasCenter,
-    );
+    setArtifactState(els.workflowArtifactCenterStateEl, slotStatusText(state.centerComputing, hasCenter, false), state.centerComputing || hasCenter);
     if (els.workflowArtifactCenterComputeBtn) els.workflowArtifactCenterComputeBtn.disabled = state.centerComputing;
     if (els.workflowArtifactCenterRefreshBtn) els.workflowArtifactCenterRefreshBtn.disabled = state.centerComputing || !hasCenter;
     if (els.workflowArtifactCenterClearBtn) els.workflowArtifactCenterClearBtn.disabled = state.centerComputing || !hasCenter;
 
+    // --- Poincare (extra: poincareLiftInProgress) ---
     const hasPoincare = Array.isArray(s.poincareData?.points) && s.poincareData.points.length > 0;
-    setArtifactState(
-      els.workflowArtifactPoincareStateEl,
-      state.poincareComputing
-        ? "Computing..."
-        : (state.poincareLiftInProgress
-          ? "Lifting..."
-          : (hasPoincare ? (s.poincareVisible ? "Visible" : "Computed") : "Not computed")),
-      state.poincareComputing || state.poincareLiftInProgress || hasPoincare,
+    const poincareBusy = state.poincareComputing || state.poincareLiftInProgress;
+    const poincareStatusText = state.poincareComputing
+      ? "Computing..."
+      : (state.poincareLiftInProgress ? "Lifting..." : slotStatusText(false, hasPoincare, s.poincareVisible));
+    setArtifactState(els.workflowArtifactPoincareStateEl, poincareStatusText, poincareBusy || hasPoincare);
+    updateSlotButtons(
+      { computeBtn: els.workflowArtifactPoincareComputeBtn, showBtn: els.workflowArtifactPoincareShowBtn, hideBtn: els.workflowArtifactPoincareHideBtn, refreshBtn: els.workflowArtifactPoincareRefreshBtn, clearBtn: els.workflowArtifactPoincareClearBtn },
+      { computing: poincareBusy, hasData: hasPoincare, visible: s.poincareVisible },
     );
-    if (els.workflowArtifactPoincareComputeBtn) {
-      els.workflowArtifactPoincareComputeBtn.disabled = state.poincareComputing || state.poincareLiftInProgress;
-    }
-    if (els.workflowArtifactPoincareShowBtn) {
-      els.workflowArtifactPoincareShowBtn.disabled =
-        state.poincareComputing || state.poincareLiftInProgress || !hasPoincare || s.poincareVisible;
-    }
-    if (els.workflowArtifactPoincareHideBtn) {
-      els.workflowArtifactPoincareHideBtn.disabled = state.poincareComputing || state.poincareLiftInProgress || !s.poincareVisible;
-    }
-    if (els.workflowArtifactPoincareRefreshBtn) {
-      els.workflowArtifactPoincareRefreshBtn.disabled = state.poincareComputing || state.poincareLiftInProgress || !hasPoincare;
-    }
-    if (els.workflowArtifactPoincareClearBtn) {
-      els.workflowArtifactPoincareClearBtn.disabled = state.poincareComputing || state.poincareLiftInProgress || !hasPoincare;
-    }
 
+    // --- Heteroclinic (extra: canComputeHeteroclinic) ---
     const hd = s.heteroclinicData;
     const hasHeteroclinic =
       (Array.isArray(hd?.points_src) && hd.points_src.length > 0) ||
       (Array.isArray(hd?.points_tgt) && hd.points_tgt.length > 0) ||
       (Array.isArray(hd?.connections) && hd.connections.length > 0);
-    const manifoldCount = artifactLibraryController.getManifoldArtifactOptions().length;
-    const canComputeHeteroclinic = manifoldCount >= 2;
-    setArtifactState(
-      els.workflowArtifactHeteroclinicStateEl,
-      state.heteroclinicComputing
-        ? "Computing..."
-        : (hasHeteroclinic ? (s.heteroclinicVisible ? "Visible" : "Computed") : "Not computed"),
-      state.heteroclinicComputing || hasHeteroclinic,
+    const canComputeHeteroclinic = artifactLibraryController.getManifoldArtifactOptions().length >= 2;
+    setArtifactState(els.workflowArtifactHeteroclinicStateEl, slotStatusText(state.heteroclinicComputing, hasHeteroclinic, s.heteroclinicVisible), state.heteroclinicComputing || hasHeteroclinic);
+    updateSlotButtons(
+      { computeBtn: els.workflowArtifactHeteroclinicComputeBtn, showBtn: els.workflowArtifactHeteroclinicShowBtn, hideBtn: els.workflowArtifactHeteroclinicHideBtn, refreshBtn: els.workflowArtifactHeteroclinicRefreshBtn, clearBtn: els.workflowArtifactHeteroclinicClearBtn },
+      { computing: state.heteroclinicComputing, hasData: hasHeteroclinic, visible: s.heteroclinicVisible, computeExtra: !canComputeHeteroclinic },
     );
-    if (els.workflowArtifactHeteroclinicComputeBtn) {
-      els.workflowArtifactHeteroclinicComputeBtn.disabled = state.heteroclinicComputing || !canComputeHeteroclinic;
-    }
-    if (els.workflowArtifactHeteroclinicShowBtn) {
-      els.workflowArtifactHeteroclinicShowBtn.disabled = state.heteroclinicComputing || !hasHeteroclinic || s.heteroclinicVisible;
-    }
-    if (els.workflowArtifactHeteroclinicHideBtn) {
-      els.workflowArtifactHeteroclinicHideBtn.disabled = state.heteroclinicComputing || !s.heteroclinicVisible;
-    }
-    if (els.workflowArtifactHeteroclinicRefreshBtn) {
-      els.workflowArtifactHeteroclinicRefreshBtn.disabled = state.heteroclinicComputing || !hasHeteroclinic;
-    }
-    if (els.workflowArtifactHeteroclinicClearBtn) {
-      els.workflowArtifactHeteroclinicClearBtn.disabled = state.heteroclinicComputing || !hasHeteroclinic;
-    }
     const heteroStatusText = String(els.workflowArtifactHeteroclinicStatusEl?.textContent || "");
     if (!state.heteroclinicComputing && !hasHeteroclinic && !canComputeHeteroclinic) {
       setMiniStatus(els.workflowArtifactHeteroclinicStatusEl, "Create at least two manifold artifacts first.");
     } else if (!state.heteroclinicComputing && canComputeHeteroclinic && heteroStatusText.startsWith("Create at least two manifold artifacts")) {
       setMiniStatus(els.workflowArtifactHeteroclinicStatusEl, "");
+    }
+
+    function hasManifold() {
+      return Array.isArray(s.manifoldData?.trajectories) && s.manifoldData.trajectories.length > 0;
     }
   }
 

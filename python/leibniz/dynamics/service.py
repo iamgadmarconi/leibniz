@@ -6,7 +6,13 @@ from typing import Any
 
 import numpy as np
 
-from .common import _dynamics_kind, _field, is_cr3bp_builtin
+from leibniz.native import NativeBackend
+from leibniz.types import (
+    BuiltinDynamics,
+    NBodyDynamics,
+    SimulationRequest,
+)
+
 from .cr3bp import (
     cr3bp_mu_for_system,
     cr3bp_state_geometry,
@@ -20,65 +26,79 @@ from .cr3bp import (
     generate_cr3bp_orbit_family,
 )
 from .diagnostics import acceleration_diagnostics_request
-from .models import ModelExecution, execute_model
-from .native_gateway import integrate_native_with_maneuvers, integrate_nbody_with_maneuvers, list_models, require_native, validate_equations
+from .models import ModelExecution, execute_model, _nbody_physics_body_names, _nbody_render_body_names, _resolve_body_mu
 from .perturbations import build_perturbation_args
 from .postprocess import to_simulation_result
 from .state import prepare_initial_state
 from .types import SimulationResult
 
 
-def simulate_request(req: Any) -> SimulationResult:
-    require_native()
-    time_span = _field(req, "time_span")
-    t_eval = np.linspace(time_span[0], time_span[1], int(_field(req, "num_points")))
-    dynamics = _field(req, "dynamics")
-    kind = _dynamics_kind(dynamics)
+def is_cr3bp_builtin(req: SimulationRequest) -> bool:
+    dynamics = req.dynamics
+    return (
+        isinstance(dynamics, BuiltinDynamics)
+        and dynamics.model_id.lower() == "cr3bp"
+    )
+
+
+def list_models() -> list[dict[str, Any]]:
+    return NativeBackend.get().list_models()
+
+
+def validate_equations(equations: list[str], constants: dict[str, float] | None = None) -> None:
+    NativeBackend.get().validate_equations(equations, constants)
+
+
+def simulate_request(req: SimulationRequest) -> SimulationResult:
+    native = NativeBackend.get()
+    time_span = req.time_span
+    t_eval = np.linspace(time_span[0], time_span[1], req.num_points)
+    dynamics = req.dynamics
+    kind = dynamics.type.lower()
 
     y0 = prepare_initial_state(req)
-    cfg = _field(req, "integrator")
+    cfg = req.integrator
     accel_diag_enabled, accel_diag_max_points = acceleration_diagnostics_request(req)
 
     is_cr3bp = (
-        kind == "builtin"
-        and str(_field(dynamics, "model_id", "")).lower() == "cr3bp"
+        isinstance(dynamics, BuiltinDynamics)
+        and dynamics.model_id.lower() == "cr3bp"
     )
-    cb = str(_field(req, "central_body")).lower()
+    cb = req.central_body.lower()
     pert_kwargs = (
         {}
         if is_cr3bp
         else build_perturbation_args(req, cb, tuple(time_span))
     )
 
-    maneuvers = _field(req, "maneuvers", None)
-    if maneuvers and kind == "builtin" and y0 is not None:
-        model_id = str(_field(dynamics, "model_id", "")).lower()
+    maneuvers = req.maneuvers
+    if maneuvers and isinstance(dynamics, BuiltinDynamics) and y0 is not None:
+        model_id = dynamics.model_id.lower()
         if model_id in ("two_body", "cr3bp"):
-            params = dict(_field(dynamics, "params"))
+            params = dict(dynamics.params)
             if is_cr3bp:
-                params["mu"] = cr3bp_mu_for_system(str(_field(dynamics, "system", "earth_moon")))
+                params["mu"] = cr3bp_mu_for_system(dynamics.system or "earth_moon")
             _TIER3 = {"closest_approach", "soi_entry", "soi_exit", "eclipse_entry", "eclipse_exit"}
             for m in maneuvers:
-                trig = getattr(m, "trigger", None) or (m.get("trigger") if isinstance(m, dict) else None)
+                trig = m.trigger
                 if trig:
-                    cond = trig.condition if hasattr(trig, "condition") else trig.get("condition")
-                    if cond in _TIER3:
-                        raise ValueError(f"Event condition '{cond}' requires n-body dynamics mode")
+                    if trig.condition in _TIER3:
+                        raise ValueError(f"Event condition '{trig.condition}' requires n-body dynamics mode")
             burns = [_serialize_burn(m, None) for m in maneuvers]
-            raw = integrate_native_with_maneuvers(
+            raw = native.integrate_native_with_maneuvers(
                 model_id,
                 params,
                 y0,
                 t_eval,
                 burns,
-                method=_field(cfg, "method"),
-                rtol=_field(cfg, "rtol"),
-                atol=_field(cfg, "atol"),
-                max_step=_field(cfg, "max_step"),
-                min_step=_field(cfg, "min_step"),
-                max_steps=_field(cfg, "max_steps"),
-                order=_field(cfg, "order"),
-                steps_per_segment=max(2, int(_field(req, "num_points", 1000)) // max(1, len(burns) + 1)),
+                method=cfg.method,
+                rtol=cfg.rtol,
+                atol=cfg.atol,
+                max_step=cfg.max_step,
+                min_step=cfg.min_step,
+                max_steps=cfg.max_steps,
+                order=cfg.order,
+                steps_per_segment=max(2, req.num_points // max(1, len(burns) + 1)),
             )
             # Resample to uniform t_eval so trajectory/body ephemeris stay aligned
             *raw_parts, = raw
@@ -97,7 +117,7 @@ def simulate_request(req: Any) -> SimulationResult:
             execution = ModelExecution(
                 kind="builtin",
                 is_cr3bp=is_cr3bp,
-                cr3bp_system_id=str(_field(dynamics, "system", "earth_moon")) if is_cr3bp else None,
+                cr3bp_system_id=(dynamics.system or "earth_moon") if is_cr3bp else None,
                 nbody_physics_body_names=None,
                 nbody_render_body_names=None,
                 raw_result=raw,
@@ -107,13 +127,12 @@ def simulate_request(req: Any) -> SimulationResult:
                 result.resolved_maneuver_epochs = resolved_epochs
             return result
 
-    if maneuvers and kind == "nbody" and y0 is not None:
-        from .models import _nbody_physics_body_names, _nbody_render_body_names, _resolve_body_mu
+    if maneuvers and isinstance(dynamics, NBodyDynamics) and y0 is not None:
         from leibniz.astro import epoch_to_et, get_body_positions, load_kernels
 
         load_kernels()
-        epoch_et = epoch_to_et(str(_field(dynamics, "epoch")))
-        span_start, span_end = _field(req, "time_span")
+        epoch_et = epoch_to_et(dynamics.epoch)
+        span_start, span_end = req.time_span
         span_duration = span_end - span_start
         span_days = span_duration / 86400.0
         body_names = _nbody_physics_body_names(req, dynamics)
@@ -143,11 +162,10 @@ def simulate_request(req: Any) -> SimulationResult:
 
         # For LVLH/VNB burns in n-body mode, compute the central body's state
         # at each burn epoch so the Rust side can compute the relative state.
-        central = str(_field(req, "central_body", "earth")).strip().lower()
+        central = req.central_body.strip().lower()
         central_idx = next((i for i, b in enumerate(body_names) if b.strip().lower() == central), None)
         central_positions = None
         if central_idx is not None:
-            n_s = len(sample_times_list)
             central_positions = np.array(
                 ephem["bodies"][body_names[central_idx]]["positions"], dtype=np.float64
             )  # (n_s, 3)
@@ -155,11 +173,9 @@ def simulate_request(req: Any) -> SimulationResult:
         def _burn_frame_origin(m_epoch: float, m_frame: str) -> list[float]:
             if m_frame == "inertial" or central_positions is None:
                 return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-            # Times relative to epoch_et (matching sample_times_arr)
             t_rel = m_epoch
             pos = [float(np.interp(t_rel, sample_times_arr, central_positions[:, k])) for k in range(3)]
-            # Velocity via finite differences of position
-            dt = 1.0  # 1-second central difference
+            dt = 1.0
             pos_p = [float(np.interp(t_rel + dt, sample_times_arr, central_positions[:, k])) for k in range(3)]
             pos_m = [float(np.interp(t_rel - dt, sample_times_arr, central_positions[:, k])) for k in range(3)]
             vel = [(pos_p[k] - pos_m[k]) / (2.0 * dt) for k in range(3)]
@@ -173,7 +189,7 @@ def simulate_request(req: Any) -> SimulationResult:
             if b_epoch is not None:
                 burn["frame_origin"] = _burn_frame_origin(b_epoch, b_frame)
             burns.append(burn)
-        raw = integrate_nbody_with_maneuvers(
+        raw = native.integrate_nbody_with_maneuvers(
             body_mus,
             body_positions_flat,
             sample_times_arr,
@@ -181,14 +197,14 @@ def simulate_request(req: Any) -> SimulationResult:
             y0,
             t_eval,
             burns,
-            method=_field(cfg, "method"),
-            rtol=_field(cfg, "rtol"),
-            atol=_field(cfg, "atol"),
-            max_step=_field(cfg, "max_step"),
-            min_step=_field(cfg, "min_step"),
-            max_steps=_field(cfg, "max_steps"),
-            order=_field(cfg, "order"),
-            steps_per_segment=max(2, int(_field(req, "num_points", 1000)) // max(1, len(burns) + 1)),
+            method=cfg.method,
+            rtol=cfg.rtol,
+            atol=cfg.atol,
+            max_step=cfg.max_step,
+            min_step=cfg.min_step,
+            max_steps=cfg.max_steps,
+            order=cfg.order,
+            steps_per_segment=max(2, req.num_points // max(1, len(burns) + 1)),
             central_body_index=central_idx,
             soi_radii=[_resolve_soi_km(b) for b in body_names],
         )
@@ -282,11 +298,9 @@ def _resolve_soi_km(body_name: str | None) -> float:
     key = body_name.strip().lower()
     try:
         from leibniz.astro.catalog import BODY_CATALOG
-        # Check catalog's explicit soi_km first
         entry = BODY_CATALOG.get(key)
         if entry and entry.soi_km > 0:
             return entry.soi_km
-        # Compute from Hill sphere
         if key in _ORBITAL_PARENTS and entry and entry.mu > 0:
             parent_name, sma = _ORBITAL_PARENTS[key]
             parent = BODY_CATALOG.get(parent_name)
@@ -297,7 +311,7 @@ def _resolve_soi_km(body_name: str | None) -> float:
     return 0.0
 
 
-def _serialize_burn(m, body_names: list[str] | None = None) -> dict:
+def _serialize_burn(m: Any, body_names: list[str] | None = None) -> dict:
     """Serialize a maneuver (Pydantic model or dict) into a dict for the Rust FFI."""
     if isinstance(m, dict):
         epoch = m.get("epoch")
@@ -305,15 +319,14 @@ def _serialize_burn(m, body_names: list[str] | None = None) -> dict:
         frame = m.get("frame", "inertial")
         trigger = m.get("trigger")
     else:
-        epoch = getattr(m, "epoch", None)
-        delta_v = list(getattr(m, "delta_v", [0, 0, 0]))
-        frame = str(getattr(m, "frame", "inertial"))
-        trigger = getattr(m, "trigger", None)
+        epoch = m.epoch
+        delta_v = list(m.delta_v)
+        frame = str(m.frame)
+        trigger = m.trigger
 
     burn: dict = {"delta_v": delta_v, "frame": frame}
 
     if trigger is not None:
-        # Event-triggered burn
         trig = trigger if isinstance(trigger, dict) else trigger.model_dump() if hasattr(trigger, "model_dump") else dict(trigger)
         burn["trigger"] = {
             "condition": trig["condition"],
@@ -326,7 +339,6 @@ def _serialize_burn(m, body_names: list[str] | None = None) -> dict:
             burn["trigger"]["direction"] = trig["direction"]
         if trig.get("window"):
             burn["trigger"]["window"] = [float(x) for x in trig["window"]]
-        # Resolve body_index for Tier 3 events that need it
         _needs_body = trig["condition"] in (
             "closest_approach", "soi_entry", "soi_exit", "eclipse_entry", "eclipse_exit",
         )
@@ -338,13 +350,11 @@ def _serialize_burn(m, body_names: list[str] | None = None) -> dict:
             if idx is not None:
                 burn["trigger"]["body_index"] = idx
         elif _needs_body and body_names:
-            # Default: use the first non-sun body (typically the central body)
             idx = next((i for i, b in enumerate(body_names) if b.strip().lower() != "sun"), 0)
             burn["trigger"]["body_index"] = idx
         if trig.get("soi_radius_km") is not None:
             burn["trigger"]["soi_radius_km"] = float(trig["soi_radius_km"])
         elif trig["condition"] in ("soi_entry", "soi_exit"):
-            # Auto-resolve SOI radius from the body catalog
             _body_idx = burn["trigger"].get("body_index")
             _body_name = (body_names[_body_idx] if body_names and _body_idx is not None else None)
             _soi = _resolve_soi_km(_body_name)

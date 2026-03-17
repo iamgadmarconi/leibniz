@@ -16,14 +16,4 @@ export function createWorkflowState(frameSelectEl, frameBodyEl) {
   };
 }
 
-export function parsePositiveNumber(value, fallback = null) {
-  const num = Number(value);
-  if (!Number.isFinite(num) || num <= 0) return fallback;
-  return num;
-}
-
-export function parseInteger(value, fallback = null) {
-  const num = Number.parseInt(String(value), 10);
-  if (!Number.isFinite(num)) return fallback;
-  return num;
-}
+export { parsePositiveNumber, parseInteger } from "./utils.js";

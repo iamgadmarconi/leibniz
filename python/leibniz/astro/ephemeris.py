@@ -1,4 +1,9 @@
-"""SPICE ephemeris backend for Leibniz n-body simulations."""
+"""SPICE ephemeris backend for Leibniz n-body simulations.
+
+This module delegates to :class:`~leibniz.ephemeris.EphemerisService` for all
+SPICE operations. The public function signatures are preserved for backward
+compatibility.
+"""
 
 from __future__ import annotations
 
@@ -14,14 +19,10 @@ from .comets import COMET_BODY_CATALOG, is_comet_body_name
 T = TypeVar("T")
 
 
-def _get_native():
-    """Lazily import the native module to avoid circular imports."""
-    from leibniz.dynamics.native_gateway import _native
-    if _native is None:
-        raise ImportError(
-            "Native module not available. Build with maturin first."
-        )
-    return _native
+def _get_service():
+    """Return the EphemerisService singleton."""
+    from leibniz.ephemeris import EphemerisService
+    return EphemerisService.get()
 
 
 class EphemerisUnavailableError(Exception):
@@ -82,13 +83,16 @@ STATION_KERNEL_FILES = [
 ]
 KERNEL_FILES = [*CORE_KERNEL_FILES, *ASTEROID_KERNEL_FILES, *COMET_KERNEL_FILES, *STATION_KERNEL_FILES]
 
+# Legacy global state — kept for backward compatibility with code that
+# accesses these directly (e.g., ground_stations.py).
 _loaded_kernel_files: set[str] = set()
 _spk_coverage_cache: dict[int, tuple[tuple[float, float], ...]] = {}
 _spice_lock = RLock()
 
 
 def _loaded_spk_kernel_files() -> tuple[str, ...]:
-    return tuple(name for name in KERNEL_FILES if name in _loaded_kernel_files and name.lower().endswith(".bsp"))
+    svc = _get_service()
+    return svc.loaded_spk_files()
 
 
 def _resolve_body_entry(body_name: str) -> BodyEntry:
@@ -119,30 +123,12 @@ def _with_spice_lock(fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
 
 
 def _get_spk_coverage_intervals(spice_id: int) -> tuple[tuple[float, float], ...]:
-    with _spice_lock:
-        cached = _spk_coverage_cache.get(spice_id)
-        if cached is not None:
-            return cached
-
-        native = _get_native()
-        kernel_paths = [str(KERNELS_DIR / name) for name in _loaded_spk_kernel_files()]
-        intervals = tuple(
-            tuple(iv) for iv in native.spice_spkcov(kernel_paths, spice_id)
-        )
-        _spk_coverage_cache[spice_id] = intervals
-        return intervals
+    svc = _get_service()
+    return svc.get_spk_coverage(spice_id)
 
 
 def _sample_coverage_bounds(intervals: Iterable[tuple[float, float]]) -> str:
-    interval_list = list(intervals)
-    if not interval_list:
-        return "no SPK coverage intervals found"
-    first_left, first_right = interval_list[0]
-    last_left, last_right = interval_list[-1]
-    return (
-        f"coverage starts at ET {first_left:.6f} and ends at ET {last_right:.6f} "
-        f"across {len(interval_list)} interval(s)"
-    )
+    return EphemerisService._coverage_bounds_str(intervals)
 
 
 def _coverage_summary(spice_id: int) -> str:
@@ -150,11 +136,8 @@ def _coverage_summary(spice_id: int) -> str:
 
 
 def _has_spk_coverage(spice_id: int, epoch_et: float) -> bool:
-    sample_et = float(epoch_et)
-    for left, right in _get_spk_coverage_intervals(spice_id):
-        if left <= sample_et <= right:
-            return True
-    return False
+    svc = _get_service()
+    return svc.has_coverage(spice_id, float(epoch_et))
 
 
 def _assert_has_spk_coverage(body_name: str, entry: BodyEntry, epoch_et: float) -> None:
@@ -180,66 +163,42 @@ def _raise_spice_lookup_error(body_name: str, entry: BodyEntry, epoch_et: float,
     ) from exc
 
 
+# ---------------------------------------------------------------------------
+# Public API — delegates to EphemerisService
+# ---------------------------------------------------------------------------
+
+# Import EphemerisService lazily to avoid circular imports
+from leibniz.ephemeris import EphemerisService as _EphemerisService
+
+
 def load_kernels(*, include_asteroids: bool = False, include_comets: bool = False) -> None:
     """Load SPICE kernel files needed for the current request."""
-    with _spice_lock:
-        native = _get_native()
-        required_files = [*CORE_KERNEL_FILES, *STATION_KERNEL_FILES]
-        if include_asteroids:
-            required_files.extend(ASTEROID_KERNEL_FILES)
-        if include_comets:
-            required_files.extend(COMET_KERNEL_FILES)
-
-        missing = [f for f in required_files if not (KERNELS_DIR / f).exists()]
-        if missing:
-            raise FileNotFoundError(
-                f"Missing SPICE kernels in {KERNELS_DIR}: {missing}. "
-                "Run `python _scripts/download_kernels.py` first."
-            )
-
-        loaded_new_file = False
-        for f in required_files:
-            if f in _loaded_kernel_files:
-                continue
-            native.spice_furnsh(str(KERNELS_DIR / f))
-            _loaded_kernel_files.add(f)
-            loaded_new_file = True
-
-        if loaded_new_file:
-            _spk_coverage_cache.clear()
+    svc = _get_service()
+    svc.load_kernels(include_asteroids=include_asteroids, include_comets=include_comets)
+    # Sync legacy global state
+    _loaded_kernel_files.update(svc._loaded_kernels)
 
 
 def epoch_to_et(iso_str: str) -> float:
     """Convert an ISO 8601 UTC string to SPICE ephemeris time (ET)."""
-    native = _get_native()
-    return _with_spice_lock(native.spice_utc2et, iso_str)
+    return _get_service().epoch_to_et(iso_str)
 
 
 def et_to_utc(epoch_et: float, fmt: str = "ISOC", prec: int = 3) -> str:
     """Convert SPICE ephemeris time (ET) to a UTC string."""
-    native = _get_native()
-    return _with_spice_lock(native.spice_et2utc, epoch_et, fmt, prec)
+    return _get_service().et_to_utc(epoch_et, fmt, prec)
 
 
 def get_body_state(body_name: str, epoch_et: float, observer: str = "sun") -> list[float]:
     """Return [x, y, z, vx, vy, vz] (km, km/s) in ECLIPJ2000 relative to *observer*."""
-    load_kernels(
-        include_asteroids=is_asteroid_body_name(body_name),
-        include_comets=is_comet_body_name(body_name),
-    )
-    entry = _resolve_body_entry(body_name)
-    observer_entry = _resolve_body_entry(observer)
-    if entry.spice_id == observer_entry.spice_id:
-        return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    _assert_has_spk_coverage(body_name, entry, epoch_et)
-    native = _get_native()
     try:
-        state, _ = _with_spice_lock(
-            native.spice_spkezr, str(entry.spice_id), epoch_et, "ECLIPJ2000", "NONE", str(observer_entry.spice_id)
-        )
+        return _get_service().get_body_state(body_name, epoch_et, observer)
     except Exception as exc:
-        _raise_spice_lookup_error(body_name, entry, epoch_et, exc)
-    return [float(v) for v in state]
+        # Preserve EphemerisUnavailableError for backward compatibility
+        if not isinstance(exc, EphemerisUnavailableError):
+            entry = _resolve_body_entry(body_name)
+            _raise_spice_lookup_error(body_name, entry, epoch_et, exc)
+        raise
 
 
 def body_fixed_frame_name(body_name: str) -> str:
@@ -249,11 +208,7 @@ def body_fixed_frame_name(body_name: str) -> str:
 
 def validate_body_fixed_frame(body_name: str) -> str:
     """Return body-fixed frame name if known to loaded kernels, else raise."""
-    native = _get_native()
-    frame_name = body_fixed_frame_name(body_name)
-    if _with_spice_lock(native.spice_namfrm, frame_name) == 0:
-        raise ValueError(f"body-fixed frame '{frame_name}' is unavailable in loaded kernels")
-    return frame_name
+    return _get_service().validate_body_fixed_frame(body_name)
 
 
 def get_body_positions(
@@ -268,35 +223,14 @@ def get_body_positions(
 
     Returns {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
     """
-    load_kernels(
-        include_asteroids=_requires_asteroid_kernels(body_names),
-        include_comets=_requires_comet_kernels(body_names),
-    )
-    native = _get_native()
-    observer_entry = _resolve_body_entry(observer)
-    observer_id = str(observer_entry.spice_id)
-    dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
-    sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
-
-    bodies: dict[str, dict] = {}
-    for name in body_names:
-        entry = _resolve_body_entry(name)
-        if entry.spice_id == observer_entry.spice_id:
-            bodies[name] = {"positions": [[0.0, 0.0, 0.0]] * n_samples}
-            continue
-        positions = []
-        for et in sample_times:
-            _assert_has_spk_coverage(name, entry, et)
-            try:
-                pos, _ = _with_spice_lock(
-                    native.spice_spkpos, str(entry.spice_id), et, "ECLIPJ2000", "NONE", observer_id
-                )
-                positions.append([pos[0], pos[1], pos[2]])
-            except Exception as exc:
-                _raise_spice_lookup_error(name, entry, et, exc)
-        bodies[name] = {"positions": positions}
-
-    return {"sample_times": sample_times, "bodies": bodies}
+    try:
+        return _get_service().get_body_positions(
+            body_names, epoch_et, t0_offset, tf_offset, n_samples, observer,
+        )
+    except Exception as exc:
+        if not isinstance(exc, (EphemerisUnavailableError, FileNotFoundError)):
+            raise
+        raise
 
 
 def get_body_positions_at_times(
@@ -306,35 +240,9 @@ def get_body_positions_at_times(
 ) -> dict:
     """Compute body positions at specific time offsets from epoch_et.
 
-    Use this when trajectory times are non-uniform (e.g. maneuver propagation).
     Returns {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
     """
-    load_kernels(
-        include_asteroids=_requires_asteroid_kernels(body_names),
-        include_comets=_requires_comet_kernels(body_names),
-    )
-    native = _get_native()
-    sample_times = [epoch_et + t for t in time_offsets]
-
-    bodies: dict[str, dict] = {}
-    for name in body_names:
-        entry = _resolve_body_entry(name)
-        if entry.spice_id == 10:
-            bodies[name] = {"positions": [[0.0, 0.0, 0.0]] * len(time_offsets)}
-            continue
-        positions = []
-        for et in sample_times:
-            _assert_has_spk_coverage(name, entry, et)
-            try:
-                pos, _ = _with_spice_lock(
-                    native.spice_spkpos, str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10"
-                )
-                positions.append([pos[0], pos[1], pos[2]])
-            except Exception as exc:
-                _raise_spice_lookup_error(name, entry, et, exc)
-        bodies[name] = {"positions": positions}
-
-    return {"sample_times": sample_times, "bodies": bodies}
+    return _get_service().get_body_positions_at_times(body_names, epoch_et, time_offsets)
 
 
 def sample_body_fixed_rotations(
@@ -345,35 +253,10 @@ def sample_body_fixed_rotations(
     n_samples: int,
     from_frame: str = "ECLIPJ2000",
 ) -> dict:
-    """Sample inertial->body-fixed rotation matrices over a time span.
-
-    Returns {
-      "sample_times": [ET...],
-      "rotations_flat": [r00,r01,...,r22, r00,r01,...] row-major
-    }.
-    """
-    load_kernels()
-    native = _get_native()
-    fixed_frame = validate_body_fixed_frame(body_name)
-    dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
-    sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
-    rotations_flat: list[float] = []
-    for et in sample_times:
-        rot = _with_spice_lock(native.spice_pxform, from_frame, fixed_frame, et)
-        rotations_flat.extend(
-            [
-                float(rot[0][0]),
-                float(rot[0][1]),
-                float(rot[0][2]),
-                float(rot[1][0]),
-                float(rot[1][1]),
-                float(rot[1][2]),
-                float(rot[2][0]),
-                float(rot[2][1]),
-                float(rot[2][2]),
-            ]
-        )
-    return {"sample_times": sample_times, "rotations_flat": rotations_flat}
+    """Sample inertial->body-fixed rotation matrices over a time span."""
+    return _get_service().sample_body_fixed_rotations(
+        body_name, epoch_et, t0_offset, tf_offset, n_samples, from_frame,
+    )
 
 
 __all__ = [

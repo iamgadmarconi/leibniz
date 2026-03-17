@@ -1,5 +1,35 @@
 import { getRequiredElement } from "./dom.js";
 
+/** Resolve a group of elements sharing a common ID prefix. */
+function resolveGroup(prefix, suffixes) {
+  const group = {};
+  for (const suffix of suffixes) {
+    const idSuffix = suffix.endsWith("El") ? suffix.slice(0, -2) : suffix;
+    group[prefix + suffix] = document.getElementById(prefix + idSuffix);
+  }
+  return group;
+}
+
+// Suffixes shared by the MGA and MGADSM element groups.
+const MGA_SUFFIXES = [
+  "DepartureBodyEl", "ArrivalBodyEl", "ArrivalAsteroidNumberEl",
+  "FlybyCandidatesEl", "MaxFlybysEl", "AllowResonantEl", "MissionModeEl",
+  "LaunchRangeEl", "LaunchVinfMinEl", "LaunchVinfMaxEl",
+  "TofMinEl", "TofMaxEl", "MaxTotalTofEl", "MaxC3El", "MaxArrVinfEl",
+  "DepartureAltitudeEl", "ArrivalAltitudeEl", "ArrivalEccentricityEl",
+  "MaxRevolutionsEl", "AllowShortWayEl", "AllowLongWayEl",
+  "AllowRightBranchEl", "AllowLeftBranchEl",
+  "PopSizeEl", "GenerationsEl",
+  "OptimizeBtnEl", "SeedBtnEl", "RunBtnEl",
+  "StatusEl", "SequenceListEl", "ResultEl",
+];
+
+// Suffixes shared by the standard artifact button groups.
+const ARTIFACT_FULL_SUFFIXES = ["StateEl", "ComputeBtn", "ShowBtn", "HideBtn", "RefreshBtn", "ClearBtn", "StatusEl"];
+const ARTIFACT_NO_COMPUTE_SUFFIXES = ["StateEl", "ShowBtn", "HideBtn", "RefreshBtn", "ClearBtn"];
+const ARTIFACT_NO_SHOW_HIDE_SUFFIXES = ["StateEl", "ComputeBtn", "RefreshBtn", "ClearBtn", "StatusEl"];
+const ARTIFACT_MINIMAL_SUFFIXES = ["StateEl", "GenerateBtn", "RefreshBtn", "ClearBtn"];
+
 export function resolveWorkflowElements() {
   const frameSelectEl = getRequiredElement("frameSelect");
   const frameBodyEl = getRequiredElement("frameBody");
@@ -30,6 +60,8 @@ export function resolveWorkflowElements() {
     workflowArtifactIcInputsHostEl: document.getElementById("workflowArtifactIcInputsHost"),
     workflowEmptyStateEl: document.getElementById("workflowEmptyState"),
     cr3bpIcSectionEl: document.getElementById("cr3bpIcSection"),
+
+    // Transfer elements
     workflowTransferDepartureBodyEl: document.getElementById("workflowTransferDepartureBody"),
     workflowTransferArrivalBodyEl: document.getElementById("workflowTransferArrivalBody"),
     workflowTransferDepartureRangeEl: document.getElementById("workflowTransferDepartureRange"),
@@ -48,6 +80,7 @@ export function resolveWorkflowElements() {
     workflowTransferStatusEl: document.getElementById("workflowTransferStatus"),
     workflowTransferSummaryEl: document.getElementById("workflowTransferSummary"),
 
+    // Tisserand elements
     workflowTisserandBodiesEl: document.getElementById("workflowTisserandBodies"),
     workflowTisserandVinfMinEl: document.getElementById("workflowTisserandVinfMin"),
     workflowTisserandVinfMaxEl: document.getElementById("workflowTisserandVinfMax"),
@@ -55,127 +88,21 @@ export function resolveWorkflowElements() {
     workflowTisserandComputeBtnEl: document.getElementById("workflowTisserandComputeBtn"),
     workflowTisserandStatusEl: document.getElementById("workflowTisserandStatus"),
 
-    workflowMgadsmDepartureBodyEl: document.getElementById("workflowMgadsmDepartureBody"),
-    workflowMgadsmArrivalBodyEl: document.getElementById("workflowMgadsmArrivalBody"),
-    workflowMgadsmArrivalAsteroidNumberEl: document.getElementById("workflowMgadsmArrivalAsteroidNumber"),
-    workflowMgadsmFlybyCandidatesEl: document.getElementById("workflowMgadsmFlybyCandidates"),
-    workflowMgadsmMaxFlybysEl: document.getElementById("workflowMgadsmMaxFlybys"),
-    workflowMgadsmAllowResonantEl: document.getElementById("workflowMgadsmAllowResonant"),
-    workflowMgadsmMissionModeEl: document.getElementById("workflowMgadsmMissionMode"),
-    workflowMgadsmLaunchRangeEl: document.getElementById("workflowMgadsmLaunchRange"),
-    workflowMgadsmLaunchVinfMinEl: document.getElementById("workflowMgadsmLaunchVinfMin"),
-    workflowMgadsmLaunchVinfMaxEl: document.getElementById("workflowMgadsmLaunchVinfMax"),
-    workflowMgadsmTofMinEl: document.getElementById("workflowMgadsmTofMin"),
-    workflowMgadsmTofMaxEl: document.getElementById("workflowMgadsmTofMax"),
-    workflowMgadsmMaxTotalTofEl: document.getElementById("workflowMgadsmMaxTotalTof"),
-    workflowMgadsmMaxC3El: document.getElementById("workflowMgadsmMaxC3"),
-    workflowMgadsmMaxArrVinfEl: document.getElementById("workflowMgadsmMaxArrVinf"),
-    workflowMgadsmDepartureAltitudeEl: document.getElementById("workflowMgadsmDepartureAltitude"),
-    workflowMgadsmArrivalAltitudeEl: document.getElementById("workflowMgadsmArrivalAltitude"),
-    workflowMgadsmArrivalEccentricityEl: document.getElementById("workflowMgadsmArrivalEccentricity"),
-    workflowMgadsmMaxRevolutionsEl: document.getElementById("workflowMgadsmMaxRevolutions"),
-    workflowMgadsmAllowShortWayEl: document.getElementById("workflowMgadsmAllowShortWay"),
-    workflowMgadsmAllowLongWayEl: document.getElementById("workflowMgadsmAllowLongWay"),
-    workflowMgadsmAllowRightBranchEl: document.getElementById("workflowMgadsmAllowRightBranch"),
-    workflowMgadsmAllowLeftBranchEl: document.getElementById("workflowMgadsmAllowLeftBranch"),
-    workflowMgadsmPopSizeEl: document.getElementById("workflowMgadsmPopSize"),
-    workflowMgadsmGenerationsEl: document.getElementById("workflowMgadsmGenerations"),
-    workflowMgadsmOptimizeBtnEl: document.getElementById("workflowMgadsmOptimizeBtn"),
-    workflowMgadsmSeedBtnEl: document.getElementById("workflowMgadsmSeedBtn"),
-    workflowMgadsmRunBtnEl: document.getElementById("workflowMgadsmRunBtn"),
-    workflowMgadsmStatusEl: document.getElementById("workflowMgadsmStatus"),
-    workflowMgadsmSequenceListEl: document.getElementById("workflowMgadsmSequenceList"),
-    workflowMgadsmResultEl: document.getElementById("workflowMgadsmResult"),
+    // MGA-DSM and MGA element groups
+    ...resolveGroup("workflowMgadsm", MGA_SUFFIXES),
+    ...resolveGroup("workflowMga", MGA_SUFFIXES),
 
-    workflowMgaDepartureBodyEl: document.getElementById("workflowMgaDepartureBody"),
-    workflowMgaArrivalBodyEl: document.getElementById("workflowMgaArrivalBody"),
-    workflowMgaArrivalAsteroidNumberEl: document.getElementById("workflowMgaArrivalAsteroidNumber"),
-    workflowMgaFlybyCandidatesEl: document.getElementById("workflowMgaFlybyCandidates"),
-    workflowMgaMaxFlybysEl: document.getElementById("workflowMgaMaxFlybys"),
-    workflowMgaAllowResonantEl: document.getElementById("workflowMgaAllowResonant"),
-    workflowMgaMissionModeEl: document.getElementById("workflowMgaMissionMode"),
-    workflowMgaLaunchRangeEl: document.getElementById("workflowMgaLaunchRange"),
-    workflowMgaLaunchVinfMinEl: document.getElementById("workflowMgaLaunchVinfMin"),
-    workflowMgaLaunchVinfMaxEl: document.getElementById("workflowMgaLaunchVinfMax"),
-    workflowMgaTofMinEl: document.getElementById("workflowMgaTofMin"),
-    workflowMgaTofMaxEl: document.getElementById("workflowMgaTofMax"),
-    workflowMgaMaxTotalTofEl: document.getElementById("workflowMgaMaxTotalTof"),
-    workflowMgaMaxC3El: document.getElementById("workflowMgaMaxC3"),
-    workflowMgaMaxArrVinfEl: document.getElementById("workflowMgaMaxArrVinf"),
-    workflowMgaDepartureAltitudeEl: document.getElementById("workflowMgaDepartureAltitude"),
-    workflowMgaArrivalAltitudeEl: document.getElementById("workflowMgaArrivalAltitude"),
-    workflowMgaArrivalEccentricityEl: document.getElementById("workflowMgaArrivalEccentricity"),
-    workflowMgaMaxRevolutionsEl: document.getElementById("workflowMgaMaxRevolutions"),
-    workflowMgaAllowShortWayEl: document.getElementById("workflowMgaAllowShortWay"),
-    workflowMgaAllowLongWayEl: document.getElementById("workflowMgaAllowLongWay"),
-    workflowMgaAllowRightBranchEl: document.getElementById("workflowMgaAllowRightBranch"),
-    workflowMgaAllowLeftBranchEl: document.getElementById("workflowMgaAllowLeftBranch"),
-    workflowMgaPopSizeEl: document.getElementById("workflowMgaPopSize"),
-    workflowMgaGenerationsEl: document.getElementById("workflowMgaGenerations"),
-    workflowMgaOptimizeBtnEl: document.getElementById("workflowMgaOptimizeBtn"),
-    workflowMgaSeedBtnEl: document.getElementById("workflowMgaSeedBtn"),
-    workflowMgaRunBtnEl: document.getElementById("workflowMgaRunBtn"),
-    workflowMgaStatusEl: document.getElementById("workflowMgaStatus"),
-    workflowMgaSequenceListEl: document.getElementById("workflowMgaSequenceList"),
-    workflowMgaResultEl: document.getElementById("workflowMgaResult"),
+    // Artifact slot button groups
+    ...resolveGroup("workflowArtifactIc", ARTIFACT_MINIMAL_SUFFIXES),
+    ...resolveGroup("workflowArtifactLibration", ARTIFACT_NO_COMPUTE_SUFFIXES),
+    ...resolveGroup("workflowArtifactOrbit", ARTIFACT_FULL_SUFFIXES),
+    ...resolveGroup("workflowArtifactFamily", [...ARTIFACT_FULL_SUFFIXES.filter((s) => s !== "ComputeBtn"), "GenerateBtn"]),
+    ...resolveGroup("workflowArtifactManifold", ARTIFACT_FULL_SUFFIXES),
+    ...resolveGroup("workflowArtifactCenter", ARTIFACT_NO_SHOW_HIDE_SUFFIXES),
+    ...resolveGroup("workflowArtifactPoincare", ARTIFACT_FULL_SUFFIXES),
+    ...resolveGroup("workflowArtifactHeteroclinic", ARTIFACT_FULL_SUFFIXES),
 
-    workflowArtifactIcStateEl: document.getElementById("workflowArtifactIcState"),
-    workflowArtifactIcGenerateBtn: document.getElementById("workflowArtifactIcGenerateBtn"),
-    workflowArtifactIcRefreshBtn: document.getElementById("workflowArtifactIcRefreshBtn"),
-    workflowArtifactIcClearBtn: document.getElementById("workflowArtifactIcClearBtn"),
-
-    workflowArtifactLibrationStateEl: document.getElementById("workflowArtifactLibrationState"),
-    workflowArtifactLibrationShowBtn: document.getElementById("workflowArtifactLibrationShowBtn"),
-    workflowArtifactLibrationHideBtn: document.getElementById("workflowArtifactLibrationHideBtn"),
-    workflowArtifactLibrationRefreshBtn: document.getElementById("workflowArtifactLibrationRefreshBtn"),
-    workflowArtifactLibrationClearBtn: document.getElementById("workflowArtifactLibrationClearBtn"),
-
-    workflowArtifactOrbitStateEl: document.getElementById("workflowArtifactOrbitState"),
-    workflowArtifactOrbitComputeBtn: document.getElementById("workflowArtifactOrbitComputeBtn"),
-    workflowArtifactOrbitShowBtn: document.getElementById("workflowArtifactOrbitShowBtn"),
-    workflowArtifactOrbitHideBtn: document.getElementById("workflowArtifactOrbitHideBtn"),
-    workflowArtifactOrbitRefreshBtn: document.getElementById("workflowArtifactOrbitRefreshBtn"),
-    workflowArtifactOrbitClearBtn: document.getElementById("workflowArtifactOrbitClearBtn"),
-    workflowArtifactOrbitStatusEl: document.getElementById("workflowArtifactOrbitStatus"),
-
-    workflowArtifactFamilyStateEl: document.getElementById("workflowArtifactFamilyState"),
-    workflowArtifactFamilyGenerateBtn: document.getElementById("workflowArtifactFamilyGenerateBtn"),
-    workflowArtifactFamilyShowBtn: document.getElementById("workflowArtifactFamilyShowBtn"),
-    workflowArtifactFamilyHideBtn: document.getElementById("workflowArtifactFamilyHideBtn"),
-    workflowArtifactFamilyRefreshBtn: document.getElementById("workflowArtifactFamilyRefreshBtn"),
-    workflowArtifactFamilyClearBtn: document.getElementById("workflowArtifactFamilyClearBtn"),
-    workflowArtifactFamilyStatusEl: document.getElementById("workflowArtifactFamilyStatus"),
-
-    workflowArtifactManifoldStateEl: document.getElementById("workflowArtifactManifoldState"),
-    workflowArtifactManifoldComputeBtn: document.getElementById("workflowArtifactManifoldComputeBtn"),
-    workflowArtifactManifoldShowBtn: document.getElementById("workflowArtifactManifoldShowBtn"),
-    workflowArtifactManifoldHideBtn: document.getElementById("workflowArtifactManifoldHideBtn"),
-    workflowArtifactManifoldRefreshBtn: document.getElementById("workflowArtifactManifoldRefreshBtn"),
-    workflowArtifactManifoldClearBtn: document.getElementById("workflowArtifactManifoldClearBtn"),
-    workflowArtifactManifoldStatusEl: document.getElementById("workflowArtifactManifoldStatus"),
-
-    workflowArtifactCenterStateEl: document.getElementById("workflowArtifactCenterState"),
-    workflowArtifactCenterComputeBtn: document.getElementById("workflowArtifactCenterComputeBtn"),
-    workflowArtifactCenterRefreshBtn: document.getElementById("workflowArtifactCenterRefreshBtn"),
-    workflowArtifactCenterClearBtn: document.getElementById("workflowArtifactCenterClearBtn"),
-    workflowArtifactCenterStatusEl: document.getElementById("workflowArtifactCenterStatus"),
-
-    workflowArtifactPoincareStateEl: document.getElementById("workflowArtifactPoincareState"),
-    workflowArtifactPoincareComputeBtn: document.getElementById("workflowArtifactPoincareComputeBtn"),
-    workflowArtifactPoincareShowBtn: document.getElementById("workflowArtifactPoincareShowBtn"),
-    workflowArtifactPoincareHideBtn: document.getElementById("workflowArtifactPoincareHideBtn"),
-    workflowArtifactPoincareRefreshBtn: document.getElementById("workflowArtifactPoincareRefreshBtn"),
-    workflowArtifactPoincareClearBtn: document.getElementById("workflowArtifactPoincareClearBtn"),
-    workflowArtifactPoincareStatusEl: document.getElementById("workflowArtifactPoincareStatus"),
-
-    workflowArtifactHeteroclinicStateEl: document.getElementById("workflowArtifactHeteroclinicState"),
-    workflowArtifactHeteroclinicComputeBtn: document.getElementById("workflowArtifactHeteroclinicComputeBtn"),
-    workflowArtifactHeteroclinicShowBtn: document.getElementById("workflowArtifactHeteroclinicShowBtn"),
-    workflowArtifactHeteroclinicHideBtn: document.getElementById("workflowArtifactHeteroclinicHideBtn"),
-    workflowArtifactHeteroclinicRefreshBtn: document.getElementById("workflowArtifactHeteroclinicRefreshBtn"),
-    workflowArtifactHeteroclinicClearBtn: document.getElementById("workflowArtifactHeteroclinicClearBtn"),
-    workflowArtifactHeteroclinicStatusEl: document.getElementById("workflowArtifactHeteroclinicStatus"),
-
+    // Heteroclinic form elements
     workflowHeteroclinicSourceArtifactEl: document.getElementById("workflowHeteroclinicSourceArtifact"),
     workflowHeteroclinicTargetArtifactEl: document.getElementById("workflowHeteroclinicTargetArtifact"),
     workflowHeteroclinicSectionAxisEl: document.getElementById("workflowHeteroclinicSectionAxis"),
@@ -188,11 +115,13 @@ export function resolveWorkflowElements() {
     workflowHeteroclinicEps2dEl: document.getElementById("workflowHeteroclinicEps2d"),
     workflowHeteroclinicWorkersEl: document.getElementById("workflowHeteroclinicWorkers"),
 
+    // Orbit family form elements
     workflowFamilyTargetParameterEl: document.getElementById("workflowFamilyTargetParameter"),
     workflowFamilyStepSizeEl: document.getElementById("workflowFamilyStepSize"),
     workflowFamilyMaxMembersEl: document.getElementById("workflowFamilyMaxMembers"),
     workflowFamilyPropagationStepsEl: document.getElementById("workflowFamilyPropagationSteps"),
 
+    // Orbit seed form elements
     workflowOrbitFamilyEl: document.getElementById("workflowOrbitFamily"),
     workflowOrbitLibrationPointEl: document.getElementById("workflowOrbitLibrationPoint"),
     workflowOrbitZenithEl: document.getElementById("workflowOrbitZenith"),
@@ -210,6 +139,7 @@ export function resolveWorkflowElements() {
     workflowOrbitPhiFieldEl: document.getElementById("workflowOrbitPhiField"),
     workflowOrbitPsiFieldEl: document.getElementById("workflowOrbitPsiField"),
 
+    // Manifold form elements
     workflowManifoldStableEl: document.getElementById("workflowManifoldStable"),
     workflowManifoldDirectionEl: document.getElementById("workflowManifoldDirection"),
     workflowManifoldNumTrajectoriesEl: document.getElementById("workflowManifoldNumTrajectories"),
@@ -218,20 +148,22 @@ export function resolveWorkflowElements() {
     workflowManifoldEigenvectorIndexEl: document.getElementById("workflowManifoldEigenvectorIndex"),
     workflowManifoldDisplacementEl: document.getElementById("workflowManifoldDisplacement"),
 
+    // Center manifold / Poincare form elements
     workflowCenterDegreeEl,
     workflowCenterLibrationPointEl,
     workflowCenterEnergyEl,
     workflowCenterSectionCoordEl,
-
     workflowPoincareAxisXEl: document.getElementById("workflowPoincareAxisX"),
     workflowPoincareAxisYEl: document.getElementById("workflowPoincareAxisY"),
     workflowPoincareSeedingEl: document.getElementById("workflowPoincareSeeding"),
     workflowPoincareNSeedsEl: document.getElementById("workflowPoincareNSeeds"),
     workflowPoincareIterationsEl: document.getElementById("workflowPoincareIterations"),
 
+    // Log
     workflowLogStreamEl: document.getElementById("workflowLogStream"),
     workflowLogClearBtn: document.getElementById("workflowLogClearBtn"),
 
+    // Artifact drawer
     artifactDrawerEl: document.getElementById("artifactDrawer"),
     artifactDrawerOpenBtn: document.getElementById("artifactDrawerOpen"),
     artifactDrawerCloseBtn: document.getElementById("artifactDrawerClose"),
@@ -240,6 +172,7 @@ export function resolveWorkflowElements() {
     artifactHideAllBtn: document.getElementById("artifactHideAllBtn"),
     artifactClearAllBtn: document.getElementById("artifactClearAllBtn"),
 
+    // CR3BP IC seed form elements
     cr3bpFamilyEl: document.getElementById("cr3bpFamily"),
     cr3bpLibrationPointEl: document.getElementById("cr3bpLibrationPoint"),
     cr3bpZenithEl: document.getElementById("cr3bpZenith"),

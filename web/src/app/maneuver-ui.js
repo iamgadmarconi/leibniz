@@ -14,7 +14,7 @@ import {
   subscribe,
   updateManeuver,
 } from "./maneuver-state.js";
-import { getBodyDisplayName } from "../features/simulation-form/body-systems.js";
+import { parseNum, escapeHtml, buildBodySelectOptions } from "./utils.js";
 
 let draggingManeuverId = null;
 
@@ -24,53 +24,8 @@ const FRAME_LABELS = {
   vnb: ["V (km/s)", "N (km/s)", "B (km/s)"],
 };
 
-function parseNum(val, fallback = 0) {
-  const n = Number(val);
-  return Number.isFinite(n) ? n : fallback;
-}
-
 function conditionMeta(condId) {
   return EVENT_CONDITIONS.find((c) => c.id === condId) || EVENT_CONDITIONS[0];
-}
-
-function getBodyOptions() {
-  const catalog = getBodyCatalog();
-  if (Array.isArray(catalog) && catalog.length > 0) {
-    return catalog
-      .map((b) => ({ id: (b.id || b.name || "").toString().toLowerCase().trim() }))
-      .filter((b) => b.id && b.id !== "sun" && !/^ast_\d+$/i.test(b.id) && !/^comet_/i.test(b.id));
-  }
-  return [
-    "mercury", "venus", "earth", "moon", "mars", "phobos", "deimos",
-    "jupiter", "io", "europa", "ganymede", "callisto",
-    "saturn", "titan", "enceladus", "uranus", "neptune", "triton", "pluto",
-  ].map((id) => ({ id }));
-}
-
-function buildBodySelectOptions(selectedBody) {
-  const bodies = getBodyOptions();
-  const catalog = getBodyCatalog();
-  const selNorm = selectedBody ? String(selectedBody).toLowerCase().trim() : "";
-  const emptyOpt = `<option value="">Select body…</option>`;
-  let options = bodies
-    .map((b) => {
-      const label = getBodyDisplayName(b.id, catalog);
-      const val = b.id;
-      const sel = selNorm && val === selNorm ? " selected" : "";
-      return `<option value="${escapeHtml(val)}"${sel}>${escapeHtml(label)}</option>`;
-    })
-    .join("");
-  if (selNorm && !bodies.some((b) => b.id === selNorm)) {
-    const label = getBodyDisplayName(selNorm, catalog);
-    options = `<option value="${escapeHtml(selNorm)}" selected>${escapeHtml(label || selNorm)}</option>` + options;
-  }
-  return emptyOpt + options;
-}
-
-function escapeHtml(s) {
-  const div = document.createElement("div");
-  div.textContent = s ?? "";
-  return div.innerHTML;
 }
 
 function createNodeEl(m, index) {
@@ -124,7 +79,7 @@ function createNodeEl(m, index) {
         </div>
         <div class="maneuver-field maneuver-body-field" ${!meta.hasBody ? 'style="display:none"' : ""}>
           <label>Body</label>
-          <select data-field="event_body" class="maneuver-body-select">${buildBodySelectOptions(m.event_body)}</select>
+          <select data-field="event_body" class="maneuver-body-select">${buildBodySelectOptions(m.event_body, getBodyCatalog())}</select>
         </div>
       </div>
       <div class="maneuver-field">

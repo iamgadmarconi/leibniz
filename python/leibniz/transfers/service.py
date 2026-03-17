@@ -6,17 +6,7 @@ from typing import Any
 import numpy as np
 
 from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, get_body_state, load_kernels
-from leibniz.dynamics.native_gateway import (
-    integrate_native,
-    solve_lambert,
-    solve_lambert_porkchop as solve_native_lambert_porkchop,
-)
-
-
-def _field(obj: Any, name: str, default: Any = None) -> Any:
-    if isinstance(obj, dict):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
+from leibniz.native import NativeBackend
 
 
 def _validate_body(body: str, field_name: str) -> str:
@@ -51,29 +41,30 @@ def _grid_to_nullable_lists(grid: Any) -> list[list[float | None]]:
 def solve_lambert_transfer(req: Any) -> dict[str, Any]:
     load_kernels()
 
-    departure_body = _validate_body(_field(req, "departure_body"), "departure_body")
-    arrival_body = _validate_body(_field(req, "arrival_body"), "arrival_body")
+    native = NativeBackend.get()
+    departure_body = _validate_body(req.departure_body, "departure_body")
+    arrival_body = _validate_body(req.arrival_body, "arrival_body")
     if departure_body == arrival_body:
         raise ValueError("departure_body and arrival_body must be different")
 
-    central_body = _validate_body(_field(req, "central_body", "sun"), "central_body")
+    central_body = _validate_body(req.central_body, "central_body")
 
-    departure_epoch = str(_field(req, "departure_epoch"))
-    arrival_epoch = str(_field(req, "arrival_epoch"))
+    departure_epoch = str(req.departure_epoch)
+    arrival_epoch = str(req.arrival_epoch)
     departure_et = float(epoch_to_et(departure_epoch))
     arrival_et = float(epoch_to_et(arrival_epoch))
     tof_seconds = arrival_et - departure_et
     if not np.isfinite(tof_seconds) or tof_seconds <= 0.0:
         raise ValueError("arrival_epoch must be later than departure_epoch")
 
-    path = str(_field(req, "path", "short") or "short").strip().lower()
-    branch = str(_field(req, "branch", "right") or "right").strip().lower()
-    prograde = bool(_field(req, "prograde", True))
-    revolutions = int(_field(req, "revolutions", 0) or 0)
+    path = (req.path or "short").strip().lower()
+    branch = (req.branch or "right").strip().lower()
+    prograde = bool(req.prograde)
+    revolutions = int(req.revolutions or 0)
     if revolutions < 0:
         raise ValueError("revolutions must be non-negative")
 
-    n_samples = max(2, int(_field(req, "n_samples", 400) or 400))
+    n_samples = max(2, int(req.n_samples or 400))
     mu = float(BODY_CATALOG[central_body].mu)
 
     departure_body_state = np.asarray(get_body_state(departure_body, departure_et, observer=central_body), dtype=np.float64)
@@ -81,7 +72,7 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
     departure_position = departure_body_state[:3]
     arrival_position = arrival_body_state[:3]
 
-    lambert = solve_lambert(
+    lambert = native.solve_lambert(
         departure_position,
         arrival_position,
         float(tof_seconds),
@@ -96,7 +87,7 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
     arrival_velocity = np.asarray(lambert["v2"], dtype=np.float64)
     transfer_state0 = np.concatenate((departure_position, departure_velocity))
     sample_times = np.linspace(0.0, float(tof_seconds), n_samples, dtype=np.float64)
-    raw_result = integrate_native(
+    raw_result = native.integrate_native(
         "two_body",
         {"mu": mu},
         transfer_state0,
@@ -158,15 +149,15 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
 def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
     load_kernels()
 
-    departure_body = _validate_body(_field(req, "departure_body"), "departure_body")
-    arrival_body = _validate_body(_field(req, "arrival_body"), "arrival_body")
+    departure_body = _validate_body(req.departure_body, "departure_body")
+    arrival_body = _validate_body(req.arrival_body, "arrival_body")
     if departure_body == arrival_body:
         raise ValueError("departure_body and arrival_body must be different")
 
-    central_body = _validate_body(_field(req, "central_body", "sun"), "central_body")
+    central_body = _validate_body(req.central_body, "central_body")
 
-    departure_epoch = str(_field(req, "departure_epoch"))
-    arrival_epoch = str(_field(req, "arrival_epoch"))
+    departure_epoch = str(req.departure_epoch)
+    arrival_epoch = str(req.arrival_epoch)
     departure_dt = _parse_epoch_datetime(departure_epoch, "departure_epoch")
     arrival_dt = _parse_epoch_datetime(arrival_epoch, "arrival_epoch")
     departure_et = float(epoch_to_et(departure_epoch))
@@ -175,16 +166,16 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
     if not np.isfinite(nominal_tof_seconds) or nominal_tof_seconds <= 0.0:
         raise ValueError("arrival_epoch must be later than departure_epoch")
 
-    path = str(_field(req, "path", "short") or "short").strip().lower()
-    branch = str(_field(req, "branch", "right") or "right").strip().lower()
-    prograde = bool(_field(req, "prograde", True))
-    revolutions = int(_field(req, "revolutions", 0) or 0)
+    path = (req.path or "short").strip().lower()
+    branch = (req.branch or "right").strip().lower()
+    prograde = bool(req.prograde)
+    revolutions = int(req.revolutions or 0)
     if revolutions < 0:
         raise ValueError("revolutions must be non-negative")
 
-    departure_window_days = float(_field(req, "departure_window_days", 120.0) or 120.0)
-    arrival_window_days = float(_field(req, "arrival_window_days", 120.0) or 120.0)
-    grid_size = int(_field(req, "grid_size", 31) or 31)
+    departure_window_days = float(req.departure_window_days or 120.0)
+    arrival_window_days = float(req.arrival_window_days or 120.0)
+    grid_size = int(req.grid_size or 31)
     if not np.isfinite(departure_window_days) or departure_window_days <= 0.0:
         raise ValueError("departure_window_days must be positive")
     if not np.isfinite(arrival_window_days) or arrival_window_days <= 0.0:
@@ -214,7 +205,7 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
         np.asarray(get_body_state(arrival_body, float(sample_et), observer=central_body), dtype=np.float64)
         for sample_et in arr_ets
     ]
-    native = solve_native_lambert_porkchop(
+    native_result = NativeBackend.get().solve_lambert_porkchop(
         np.asarray(departure_states, dtype=np.float64),
         np.asarray(arrival_states, dtype=np.float64),
         np.asarray(dep_ets, dtype=np.float64),
@@ -226,8 +217,8 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
         branch,
     )
 
-    best_departure_index = native.get("best_departure_index")
-    best_arrival_index = native.get("best_arrival_index")
+    best_departure_index = native_result.get("best_departure_index")
+    best_arrival_index = native_result.get("best_arrival_index")
     best_departure_epoch = (
         departure_epochs[int(best_departure_index)]
         if best_departure_index is not None and 0 <= int(best_departure_index) < len(departure_epochs)
@@ -254,25 +245,25 @@ def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
         "grid_size": grid_size,
         "departure_epochs": departure_epochs,
         "arrival_epochs": arrival_epochs,
-        "c3_departure_grid": _grid_to_nullable_lists(native["c3_departure_grid"]),
-        "v_inf_arrival_grid": _grid_to_nullable_lists(native["v_inf_arrival_grid"]),
-        "tof_days_grid": _grid_to_nullable_lists(native["tof_days_grid"]),
-        "feasible_count": int(native.get("feasible_count", 0)),
+        "c3_departure_grid": _grid_to_nullable_lists(native_result["c3_departure_grid"]),
+        "v_inf_arrival_grid": _grid_to_nullable_lists(native_result["v_inf_arrival_grid"]),
+        "tof_days_grid": _grid_to_nullable_lists(native_result["tof_days_grid"]),
+        "feasible_count": int(native_result.get("feasible_count", 0)),
         "best_departure_epoch": best_departure_epoch,
         "best_arrival_epoch": best_arrival_epoch,
         "best_c3_departure": (
             None
-            if not np.isfinite(float(native.get("best_c3_departure", float("nan"))))
-            else float(native["best_c3_departure"])
+            if not np.isfinite(float(native_result.get("best_c3_departure", float("nan"))))
+            else float(native_result["best_c3_departure"])
         ),
         "best_v_inf_arrival": (
             None
-            if not np.isfinite(float(native.get("best_v_inf_arrival", float("nan"))))
-            else float(native["best_v_inf_arrival"])
+            if not np.isfinite(float(native_result.get("best_v_inf_arrival", float("nan"))))
+            else float(native_result["best_v_inf_arrival"])
         ),
         "best_tof_days": (
             None
-            if not np.isfinite(float(native.get("best_tof_days", float("nan"))))
-            else float(native["best_tof_days"])
+            if not np.isfinite(float(native_result.get("best_tof_days", float("nan"))))
+            else float(native_result["best_tof_days"])
         ),
     }

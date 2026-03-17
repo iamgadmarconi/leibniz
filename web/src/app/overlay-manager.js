@@ -3,6 +3,49 @@
  * Encapsulates show/hide/clear logic for orbits, families, manifolds,
  * Poincare maps, and heteroclinic intersections.
  */
+
+// ---------------------------------------------------------------------------
+// Scene overlay slot factory — shared by orbit, orbitFamily, manifold
+// ---------------------------------------------------------------------------
+
+function createSceneOverlaySlot({ defaultOverlayId, setScene, clearScene, statusEl, getLibraryVisible, setMiniStatus, onStateChange }) {
+  let data = null;
+  let visible = false;
+
+  function show(d = data, overlayId = defaultOverlayId) {
+    if (!d) return;
+    setScene(d, overlayId);
+    visible = true;
+    onStateChange();
+  }
+
+  function clearOverlay() {
+    clearScene(defaultOverlayId);
+    visible = getLibraryVisible();
+    onStateChange();
+  }
+
+  function clearData() {
+    data = null;
+    clearOverlay();
+    setMiniStatus(statusEl, "");
+  }
+
+  return {
+    show,
+    clearOverlay,
+    clearData,
+    getData: () => data,
+    setData: (d) => { data = d; },
+    isVisible: () => visible,
+    refreshVisible: () => { visible = getLibraryVisible(); },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Main overlay manager
+// ---------------------------------------------------------------------------
+
 export function createOverlayManager(config) {
   const {
     plotController,
@@ -29,13 +72,6 @@ export function createOverlayManager(config) {
     heteroclinicStatusEl,
   } = statusElements;
 
-  // Mutable overlay state
-  let orbitData = null;
-  let orbitVisible = false;
-  let orbitFamilyData = null;
-  let orbitFamilyVisible = false;
-  let manifoldData = null;
-  let manifoldVisible = false;
   let centerData = null;
   let poincareData = null;
   let poincareVisible = false;
@@ -43,6 +79,42 @@ export function createOverlayManager(config) {
   let heteroclinicVisible = false;
   let workflowPanelMode = null;
   let visiblePoincareArtifactId = null;
+
+  let onStateChange = () => {};
+
+  // --- Scene overlays (orbit, orbitFamily, manifold) ---
+
+  const orbit = createSceneOverlaySlot({
+    defaultOverlayId: "active-orbit",
+    setScene: (d, id) => { if (Array.isArray(d?.states) && d.states.length >= 2) setCr3bpOrbit(d.states, id); },
+    clearScene: (id) => clearCr3bpOrbitOverlay(id),
+    statusEl: orbitStatusEl,
+    getLibraryVisible: () => getArtifactLibraryController().isAnyVisible("orbit"),
+    setMiniStatus,
+    onStateChange: () => onStateChange(),
+  });
+
+  const orbitFamily = createSceneOverlaySlot({
+    defaultOverlayId: "active-family",
+    setScene: (d, id) => { if (d?.trajectories?.length) setCr3bpOrbitFamily(d.trajectories, id); },
+    clearScene: (id) => clearCr3bpOrbitFamilyOverlay(id),
+    statusEl: familyStatusEl,
+    getLibraryVisible: () => getArtifactLibraryController().isAnyVisible("orbit_family"),
+    setMiniStatus,
+    onStateChange: () => onStateChange(),
+  });
+
+  const manifold = createSceneOverlaySlot({
+    defaultOverlayId: "active-manifold",
+    setScene: (d, id) => { if (d?.trajectories?.length) setCr3bpManifold(d.trajectories, id); },
+    clearScene: (id) => clearCr3bpManifoldOverlay(id),
+    statusEl: manifoldStatusEl,
+    getLibraryVisible: () => getArtifactLibraryController().isAnyVisible("manifold"),
+    setMiniStatus,
+    onStateChange: () => onStateChange(),
+  });
+
+  // --- Poincare Map (panel overlay) ---
 
   function formatSectionDescriptor(data) {
     const axis = String(data?.section_axis || "x");
@@ -53,69 +125,6 @@ export function createOverlayManager(config) {
     return `${axisLabel} (${planeLabel})`;
   }
 
-  let onStateChange = () => {};
-
-  // --- Orbit ---
-  function showOrbitOverlay(data = orbitData, overlayId = "active-orbit") {
-    if (!Array.isArray(data?.states) || data.states.length < 2) return;
-    setCr3bpOrbit(data.states, overlayId);
-    orbitVisible = true;
-    onStateChange();
-  }
-
-  function clearOrbitOverlay() {
-    clearCr3bpOrbitOverlay("active-orbit");
-    orbitVisible = getArtifactLibraryController().isAnyVisible("orbit");
-    onStateChange();
-  }
-
-  function clearOrbitData() {
-    orbitData = null;
-    clearOrbitOverlay();
-    setMiniStatus(orbitStatusEl, "");
-  }
-
-  // --- Orbit Family ---
-  function showOrbitFamilyOverlay(data = orbitFamilyData, overlayId = "active-family") {
-    if (!data?.trajectories?.length) return;
-    setCr3bpOrbitFamily(data.trajectories, overlayId);
-    orbitFamilyVisible = true;
-    onStateChange();
-  }
-
-  function clearOrbitFamilyOverlay() {
-    clearCr3bpOrbitFamilyOverlay("active-family");
-    orbitFamilyVisible = getArtifactLibraryController().isAnyVisible("orbit_family");
-    onStateChange();
-  }
-
-  function clearOrbitFamilyData() {
-    orbitFamilyData = null;
-    clearOrbitFamilyOverlay();
-    setMiniStatus(familyStatusEl, "");
-  }
-
-  // --- Manifold ---
-  function showManifoldOverlay(data = manifoldData, overlayId = "active-manifold") {
-    if (!data?.trajectories?.length) return;
-    setCr3bpManifold(data.trajectories, overlayId);
-    manifoldVisible = true;
-    onStateChange();
-  }
-
-  function clearManifoldOverlay() {
-    clearCr3bpManifoldOverlay("active-manifold");
-    manifoldVisible = getArtifactLibraryController().isAnyVisible("manifold");
-    onStateChange();
-  }
-
-  function clearManifoldData() {
-    manifoldData = null;
-    clearManifoldOverlay();
-    setMiniStatus(manifoldStatusEl, "");
-  }
-
-  // --- Poincare Map ---
   function showPoincareMapPanel() {
     if (!poincareData?.points?.length) return;
     plotController.renderWorkflowPanel({
@@ -151,7 +160,8 @@ export function createOverlayManager(config) {
     setMiniStatus(poincareStatusEl, "");
   }
 
-  // --- Heteroclinic ---
+  // --- Heteroclinic (panel overlay) ---
+
   function showHeteroclinicMapPanel(data = heteroclinicData) {
     if (!data) return;
     const sourcePoints = Array.isArray(data.points_src) ? data.points_src : [];
@@ -217,22 +227,22 @@ export function createOverlayManager(config) {
   }
 
   // --- State accessors ---
+
   function refreshFlagsFromLibrary() {
-    const lib = getArtifactLibraryController();
-    orbitVisible = lib.isAnyVisible("orbit");
-    orbitFamilyVisible = lib.isAnyVisible("orbit_family");
-    manifoldVisible = lib.isAnyVisible("manifold");
+    orbit.refreshVisible();
+    orbitFamily.refreshVisible();
+    manifold.refreshVisible();
     poincareVisible = Boolean(visiblePoincareArtifactId);
   }
 
   function getState() {
     return {
-      orbitData,
-      orbitVisible,
-      orbitFamilyData,
-      orbitFamilyVisible,
-      manifoldData,
-      manifoldVisible,
+      orbitData: orbit.getData(),
+      orbitVisible: orbit.isVisible(),
+      orbitFamilyData: orbitFamily.getData(),
+      orbitFamilyVisible: orbitFamily.isVisible(),
+      manifoldData: manifold.getData(),
+      manifoldVisible: manifold.isVisible(),
       centerData,
       poincareData,
       poincareVisible,
@@ -245,28 +255,28 @@ export function createOverlayManager(config) {
 
   return {
     // Orbit
-    showOrbitOverlay,
-    clearOrbitOverlay,
-    clearOrbitData,
-    getOrbitData: () => orbitData,
-    setOrbitData: (d) => { orbitData = d; },
-    isOrbitVisible: () => orbitVisible,
+    showOrbitOverlay: orbit.show,
+    clearOrbitOverlay: orbit.clearOverlay,
+    clearOrbitData: orbit.clearData,
+    getOrbitData: orbit.getData,
+    setOrbitData: orbit.setData,
+    isOrbitVisible: orbit.isVisible,
 
     // Orbit Family
-    showOrbitFamilyOverlay,
-    clearOrbitFamilyOverlay,
-    clearOrbitFamilyData,
-    getOrbitFamilyData: () => orbitFamilyData,
-    setOrbitFamilyData: (d) => { orbitFamilyData = d; },
-    isOrbitFamilyVisible: () => orbitFamilyVisible,
+    showOrbitFamilyOverlay: orbitFamily.show,
+    clearOrbitFamilyOverlay: orbitFamily.clearOverlay,
+    clearOrbitFamilyData: orbitFamily.clearData,
+    getOrbitFamilyData: orbitFamily.getData,
+    setOrbitFamilyData: orbitFamily.setData,
+    isOrbitFamilyVisible: orbitFamily.isVisible,
 
     // Manifold
-    showManifoldOverlay,
-    clearManifoldOverlay,
-    clearManifoldData,
-    getManifoldData: () => manifoldData,
-    setManifoldData: (d) => { manifoldData = d; },
-    isManifoldVisible: () => manifoldVisible,
+    showManifoldOverlay: manifold.show,
+    clearManifoldOverlay: manifold.clearOverlay,
+    clearManifoldData: manifold.clearData,
+    getManifoldData: manifold.getData,
+    setManifoldData: manifold.setData,
+    isManifoldVisible: manifold.isVisible,
 
     // Poincare
     showPoincareMapPanel,

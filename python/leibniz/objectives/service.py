@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..dynamics.native_gateway import require_native
 from ..dynamics.service import _resolve_soi_km
+from leibniz.native import NativeBackend
 
 
 def plan_objective(req: Any) -> dict:
@@ -25,9 +25,7 @@ def plan_objective(req: Any) -> dict:
     -------
     dict with keys: burns, total_delta_v, converged, recipe_used, steps.
     """
-    require_native()
-    from leibniz._native import plan_objective as _native_plan
-
+    native = NativeBackend.get()
     objective_dict = _build_objective_dict(req.objective)
     body_names = getattr(req, "body_names", None) or []
     _resolve_condition_params(objective_dict, body_names)
@@ -36,10 +34,8 @@ def plan_objective(req: Any) -> dict:
     strategy = getattr(req, "strategy", "auto") or "auto"
 
     try:
-        result = _native_plan(objective_dict, context_dict, constraints_dict, strategy)
+        result = native.plan_objective(objective_dict, context_dict, constraints_dict, strategy)
     except Exception as exc:
-        # Catch native panics (pyo3_runtime.PanicException) and convert to a
-        # structured error result instead of crashing the server.
         msg = str(exc)
         raise ValueError(f"Planning failed: {msg}") from exc
     return result
@@ -52,14 +48,12 @@ def list_recipes(req: Any) -> list[dict]:
     -------
     list of dicts with keys: name, description, score.
     """
-    require_native()
-    from leibniz._native import list_available_recipes as _native_list
-
+    native = NativeBackend.get()
     objective_dict = _build_objective_dict(req.objective)
     body_names = getattr(req, "body_names", None) or []
     _resolve_condition_params(objective_dict, body_names)
     context_dict = _build_context_dict(req)
-    return _native_list(objective_dict, context_dict)
+    return native.list_available_recipes(objective_dict, context_dict)
 
 
 # ---------------------------------------------------------------------------

@@ -94,10 +94,11 @@ def get_ground_station_positions(
     Returns the same format as ``get_body_positions()``:
         {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
     """
-    from .ephemeris import _get_native, _with_spice_lock, load_kernels
+    from .ephemeris import load_kernels
+    from leibniz.native import NativeBackend
 
     load_kernels()
-    native = _get_native()
+    native = NativeBackend.get()
 
     if sample_times_et is not None:
         sample_times = list(sample_times_et)
@@ -114,13 +115,8 @@ def get_ground_station_positions(
         positions: list[list[float]] = []
 
         for et in sample_times:
-            pos, _ = _with_spice_lock(
-                native.spice_spkpos,
-                str(entry.spice_id),
-                et,
-                "ECLIPJ2000",
-                "NONE",
-                "10",
+            pos, _ = native.spice_spkpos(
+                str(entry.spice_id), et, "ECLIPJ2000", "NONE", "10",
             )
             positions.append([pos[0], pos[1], pos[2]])
 

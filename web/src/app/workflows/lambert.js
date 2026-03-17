@@ -1,4 +1,5 @@
 import flatpickr from "flatpickr";
+import { escapeHtml } from "../utils.js";
 
 const DEFAULT_PORKCHOP_GRID_SIZE = 31;
 const MILLIS_PER_DAY = 86400 * 1000;
@@ -51,15 +52,6 @@ function summarizeTransfer(data) {
     solver,
   ].filter(Boolean);
   return parts.join(" | ");
-}
-
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
 }
 
 function formatMetric(value, digits = 3, suffix = "") {
@@ -572,34 +564,24 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
   };
 }
 
-export function createTransferActions(config) {
-  const {
-    workflowTransferDepartureBodyEl,
-    workflowTransferArrivalBodyEl,
-    workflowTransferDepartureRangeEl,
-    workflowTransferArrivalRangeEl,
-    workflowTransferSelectedDepartureEpochEl,
-    workflowTransferSelectedArrivalEpochEl,
-    workflowTransferPlotViewEl,
-    workflowTransferProgradeEl,
-    workflowTransferPathEl,
-    workflowTransferBranchEl,
-    workflowTransferRevolutionsEl,
-    workflowTransferSamplesEl,
-    workflowTransferStatusEl,
-    workflowTransferSummaryEl,
-    workflowTransferComputeBtn,
-    workflowTransferSeedBtn,
-    workflowTransferRunBtn,
-    appendWorkflowLog,
-    setMiniStatus,
-    artifactLibraryController,
-    fetchLambertPorkchop,
-    fetchLambertTransfer,
-    getSimulationController,
-    getEpochInputElement,
-    plotController,
-  } = config || {};
+export function createLambertWorkflow(ctx) {
+  const workflowTransferDepartureBodyEl = ctx.els.workflowTransferDepartureBodyEl;
+  const workflowTransferArrivalBodyEl = ctx.els.workflowTransferArrivalBodyEl;
+  const workflowTransferDepartureRangeEl = ctx.els.workflowTransferDepartureRangeEl;
+  const workflowTransferArrivalRangeEl = ctx.els.workflowTransferArrivalRangeEl;
+  const workflowTransferSelectedDepartureEpochEl = ctx.els.workflowTransferSelectedDepartureEpochEl;
+  const workflowTransferSelectedArrivalEpochEl = ctx.els.workflowTransferSelectedArrivalEpochEl;
+  const workflowTransferPlotViewEl = ctx.els.workflowTransferPlotViewEl;
+  const workflowTransferProgradeEl = ctx.els.workflowTransferProgradeEl;
+  const workflowTransferPathEl = ctx.els.workflowTransferPathEl;
+  const workflowTransferBranchEl = ctx.els.workflowTransferBranchEl;
+  const workflowTransferRevolutionsEl = ctx.els.workflowTransferRevolutionsEl;
+  const workflowTransferSamplesEl = ctx.els.workflowTransferSamplesEl;
+  const workflowTransferStatusEl = ctx.els.workflowTransferStatusEl;
+  const workflowTransferSummaryEl = ctx.els.workflowTransferSummaryEl;
+  const workflowTransferComputeBtn = ctx.els.workflowTransferComputeBtn;
+  const workflowTransferSeedBtn = ctx.els.workflowTransferSeedBtn;
+  const workflowTransferRunBtn = ctx.els.workflowTransferRunBtn;
 
   const defaults = getDefaultSearchRanges();
   const departureRangePicker = createRangePicker(
@@ -684,11 +666,11 @@ export function createTransferActions(config) {
   }
 
   function renderCurrentWorkflowPlot(lambertData, porkchopData = latestPorkchopData, searchRanges = latestSearchRanges) {
-    if (!plotController || !porkchopData || !lambertData || !searchRanges) return;
-    plotController.renderWorkflowPanel(
+    if (!ctx.plot || !porkchopData || !lambertData || !searchRanges) return;
+    ctx.plot.renderWorkflowPanel(
       buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, getCurrentPlotView()),
     );
-    plotController.activateWorkflowTab();
+    ctx.plot.activateWorkflowTab();
   }
 
   function buildSearchRanges() {
@@ -751,15 +733,15 @@ export function createTransferActions(config) {
   function getLatestTransferPayload() {
     const latestId = latestTransferArtifactId;
     if (latestId) {
-      const payload = artifactLibraryController.getPayloadById(latestId);
+      const payload = ctx.artifacts.getPayloadById(latestId);
       if (payload) return payload;
     }
-    const candidates = artifactLibraryController
+    const candidates = ctx.artifacts
       .getArtifacts()
       .filter((item) => item.type === "transfer_arc")
       .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
     for (const item of candidates) {
-      const payload = artifactLibraryController.getPayloadById(item.id);
+      const payload = ctx.artifacts.getPayloadById(item.id);
       if (payload) {
         latestTransferArtifactId = item.id;
         if (payload?.porkchop) latestPorkchopData = payload.porkchop;
@@ -810,21 +792,21 @@ export function createTransferActions(config) {
       }
       setSelectedEpochPair(requestPayload);
       const reusingPorkchop = porkchopDataOverride !== undefined;
-      setMiniStatus(
+      ctx.setMiniStatus(
         workflowTransferStatusEl,
         reusingPorkchop
           ? "Resolving Lambert transfer for selected porkchop point..."
           : "Searching ranges and solving Lambert transfer...",
       );
-      appendWorkflowLog(
+      ctx.logger.append(
         `Lambert: ${requestPayload.departure_body} -> ${requestPayload.arrival_body} @ ${requestPayload.departure_epoch} -> ${requestPayload.arrival_epoch}`,
       );
       const [transferResult, porkchopResult] = await Promise.allSettled([
-        fetchLambertTransfer(requestPayload),
+        ctx.api.fetchLambertTransfer(requestPayload),
         porkchopDataOverride !== undefined
           ? Promise.resolve(porkchopDataOverride)
-          : typeof fetchLambertPorkchop === "function"
-            ? fetchLambertPorkchop(buildPorkchopRequest(requestPayload, searchRanges))
+          : typeof ctx.api.fetchLambertPorkchop === "function"
+            ? ctx.api.fetchLambertPorkchop(buildPorkchopRequest(requestPayload, searchRanges))
             : Promise.resolve(null),
       ]);
       if (transferResult.status !== "fulfilled") {
@@ -839,7 +821,7 @@ export function createTransferActions(config) {
         data.porkchop = porkchopData;
         latestPorkchopData = porkchopData;
       }
-      latestTransferArtifactId = artifactLibraryController.registerArtifact({
+      latestTransferArtifactId = ctx.artifacts.registerArtifact({
         id: artifactId || latestTransferArtifactId,
         type: "transfer_arc",
         label: `${requestPayload.departure_body} -> ${requestPayload.arrival_body}`,
@@ -849,9 +831,9 @@ export function createTransferActions(config) {
         visible: true,
       });
       renderSummary(data);
-      if (porkchopData && plotController) {
+      if (porkchopData && ctx.plot) {
         renderCurrentWorkflowPlot(data, porkchopData, searchRanges);
-        setMiniStatus(
+        ctx.setMiniStatus(
           workflowTransferStatusEl,
           reusingPorkchop
             ? "Lambert transfer updated from clicked porkchop point."
@@ -862,9 +844,9 @@ export function createTransferActions(config) {
           ? (porkchopResult.reason instanceof Error ? porkchopResult.reason.message : String(porkchopResult.reason))
           : "";
         if (porkchopError) {
-          appendWorkflowLog(`Lambert porkchop preview unavailable: ${porkchopError}`);
+          ctx.logger.append(`Lambert porkchop preview unavailable: ${porkchopError}`);
         }
-        setMiniStatus(workflowTransferStatusEl, "Lambert transfer solved.");
+        ctx.setMiniStatus(workflowTransferStatusEl, "Lambert transfer solved.");
       }
       return data;
     } finally {
@@ -899,60 +881,42 @@ export function createTransferActions(config) {
     if (!payload) {
       throw new Error("Solve a Lambert transfer first.");
     }
-    const simulationController = getSimulationController();
+    const simulationController = ctx.getSimulationController();
     if (!simulationController) {
       throw new Error("Simulation controller is unavailable.");
     }
 
-    const dynTypeEl = document.getElementById("dynType");
-    const modelSelectEl = document.getElementById("modelSelect");
-    const stateTypeEl = document.getElementById("stateType");
-    const epochInputEl = getEpochInputElement?.() ?? document.getElementById("epochInput");
-    const y0El = document.getElementById("y0Input");
-    const t0El = document.getElementById("t0");
-    const tfEl = document.getElementById("tf");
-    const nptsEl = document.getElementById("npts");
-
     const departureEpoch =
       payload.departure_epoch ??
-      (latestTransferArtifactId && artifactLibraryController.getArtifactById(latestTransferArtifactId)?.params?.departure_epoch) ??
+      (latestTransferArtifactId && ctx.artifacts.getArtifactById(latestTransferArtifactId)?.params?.departure_epoch) ??
       "";
 
+    const epochInputEl = ctx.getSimulationController()?.getEpochInputElement?.();
     if (epochInputEl) {
       epochInputEl.value = String(departureEpoch);
       epochInputEl.dispatchEvent(new Event("input", { bubbles: true }));
       epochInputEl.dispatchEvent(new Event("change", { bubbles: true }));
     }
 
-    if (dynTypeEl && dynTypeEl.value !== "builtin") {
-      dynTypeEl.value = "builtin";
-      dynTypeEl.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-    if (modelSelectEl && modelSelectEl.value !== "two_body") {
-      modelSelectEl.value = "two_body";
-      modelSelectEl.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-    if (stateTypeEl && stateTypeEl.value !== "cartesian") {
-      stateTypeEl.value = "cartesian";
-      stateTypeEl.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-    if (t0El) t0El.value = "0";
-    if (tfEl && Number.isFinite(Number(payload.tof_seconds))) tfEl.value = String(payload.tof_seconds);
-    if (nptsEl && Array.isArray(payload.times) && payload.times.length > 1) nptsEl.value = String(payload.times.length);
-    if (y0El && Array.isArray(payload.states?.[0])) {
-      y0El.value = payload.states[0].map((value) => Number(value).toPrecision(16)).join(", ");
+    ctx.form.setSimulationFields({
+      dynType: "builtin",
+      modelSelect: "two_body",
+      stateType: "cartesian",
+      t0: "0",
+      tf: Number.isFinite(Number(payload.tof_seconds)) ? String(payload.tof_seconds) : undefined,
+      npts: Array.isArray(payload.times) && payload.times.length > 1 ? String(payload.times.length) : undefined,
+      centralBody: "sun",
+    });
+
+    if (Array.isArray(payload.states?.[0])) {
+      ctx.form.setInitialState(payload.states[0].map((value) => Number(value).toPrecision(16)).join(", "));
     }
 
-    const centralBodyEl = document.getElementById("centralBody");
-    if (centralBodyEl && centralBodyEl.value !== "sun") {
-      centralBodyEl.value = "sun";
-      centralBodyEl.dispatchEvent(new Event("change", { bubbles: true }));
-    }
     simulationController.ensureBodyChipSelected("sun");
     simulationController.ensureBodyChipSelected(String(payload.departure_body || ""));
     simulationController.ensureBodyChipSelected(String(payload.arrival_body || ""));
 
-    setMiniStatus(
+    ctx.setMiniStatus(
       workflowTransferStatusEl,
       runAfterSeed
         ? "Lambert state seeded. Running Sun-centered two-body propagation..."
@@ -974,15 +938,17 @@ export function createTransferActions(config) {
   });
 
   return {
-    buildLambertTransferRequest: buildRequest,
-    buildLambertSearchRanges: buildSearchRanges,
-    computeLambertTransferArtifact,
-    getLatestTransferPayload,
-    isoToDateInput,
-    onWorkflowPointClick,
-    renderTransferSummary: renderSummary,
-    seedLambertTransferToSimulation,
+    actions: {
+      buildLambertTransferRequest: buildRequest,
+      buildLambertSearchRanges: buildSearchRanges,
+      computeLambertTransferArtifact,
+      getLatestTransferPayload,
+      isoToDateInput,
+      onWorkflowPointClick,
+      renderTransferSummary: renderSummary,
+      seedLambertTransferToSimulation,
+      setSelectedEpochPair,
+    },
     setSearchRanges,
-    setSelectedEpochPair,
   };
 }

@@ -1,59 +1,42 @@
-import { getRequiredElement } from "./dom.js";
 import { setMiniStatus } from "./artifact-ui-state.js";
 
-export function createIcWorkflow(config) {
-  const {
-    state,
-    logger,
-    overlays,
-    els,
-    setIcStatus,
-    updateArtifactStates,
-    getSimulationController,
-    artifactLibraryController,
-    buildCr3bpSeedRequest,
-    workflowSessionId,
-    fetchCr3bpInitialCondition,
-    fetchCr3bpCenterManifoldMapLiftPoint,
-  } = config;
-
+export function createIcWorkflow(ctx) {
   async function runIcGeneration({ requestOverride = null, artifactId = null } = {}) {
-    state.icGenerating = true;
-    updateArtifactStates();
+    ctx.state.icGenerating = true;
+    ctx.updateArtifactStates();
     try {
       const hasOverride = requestOverride && typeof requestOverride === "object" && Object.keys(requestOverride).length > 0;
       const requestPayload = hasOverride
-        ? { ...buildCr3bpSeedRequest(), ...requestOverride, session_id: workflowSessionId }
-        : buildCr3bpSeedRequest();
+        ? { ...ctx.form.buildCr3bpSeedRequest(), ...requestOverride, session_id: ctx.sessionId }
+        : ctx.form.buildCr3bpSeedRequest();
       let seedState = [];
       if (hasOverride) {
-        const icResult = await fetchCr3bpInitialCondition(requestPayload);
-        state.latestIcPeriodNd = Number.isFinite(Number(icResult?.period_nd)) ? Number(icResult.period_nd) : state.latestIcPeriodNd;
+        const icResult = await ctx.api.fetchCr3bpInitialCondition(requestPayload);
+        ctx.state.latestIcPeriodNd = Number.isFinite(Number(icResult?.period_nd)) ? Number(icResult.period_nd) : ctx.state.latestIcPeriodNd;
         seedState = Array.isArray(icResult?.initial_state)
           ? icResult.initial_state.map((v) => Number(v)).filter((v) => Number.isFinite(v))
           : [];
         if (seedState.length === 6) {
-          const y0 = getRequiredElement("y0Input");
-          y0.value = seedState.map((v) => Number(v).toPrecision(16)).join(", ");
+          ctx.form.setInitialState(seedState.map((v) => Number(v).toPrecision(16)).join(", "));
         }
       } else {
-        const simulationController = getSimulationController();
+        const simulationController = ctx.getSimulationController();
         const icResult = await simulationController.generateCr3bpInitialState({
           cr3bpInitialConditionRequest: (payload) =>
-            fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
+            ctx.api.fetchCr3bpInitialCondition({ ...payload, session_id: ctx.sessionId }),
         });
-        state.latestIcPeriodNd = Number.isFinite(Number(icResult?.period_nd)) ? Number(icResult.period_nd) : state.latestIcPeriodNd;
-        const y0 = getRequiredElement("y0Input");
-        seedState = String(y0.value || "")
+        ctx.state.latestIcPeriodNd = Number.isFinite(Number(icResult?.period_nd)) ? Number(icResult.period_nd) : ctx.state.latestIcPeriodNd;
+        const y0El = document.getElementById("y0Input");
+        seedState = String(y0El?.value || "")
           .split(",")
           .map((v) => Number(v.trim()))
           .filter((v) => Number.isFinite(v));
       }
       if (seedState.length === 6) {
-        artifactLibraryController.registerArtifact({
+        ctx.artifacts.registerArtifact({
           id: artifactId,
           type: "initial_condition",
-          label: `${String(requestPayload.family || els.cr3bpFamilyEl?.value || "halo").toLowerCase()} L${String(requestPayload.libration_point || els.cr3bpLibrationPointEl?.value || "1")}`,
+          label: `${String(requestPayload.family || ctx.els.cr3bpFamilyEl?.value || "halo").toLowerCase()} L${String(requestPayload.libration_point || ctx.els.cr3bpLibrationPointEl?.value || "1")}`,
           params: requestPayload,
           payload: { seed_state: seedState },
           summary: `State seed: [${seedState[0].toPrecision(4)}, ...]`,
@@ -61,51 +44,50 @@ export function createIcWorkflow(config) {
         });
       }
     } finally {
-      state.icGenerating = false;
-      updateArtifactStates();
+      ctx.state.icGenerating = false;
+      ctx.updateArtifactStates();
     }
   }
 
   async function onWorkflowMapPointClick(point) {
-    const pd = overlays.getPoincareData();
-    if (!pd || state.poincareLiftInProgress || overlays.getWorkflowPanelMode() !== "poincare") return;
+    const pd = ctx.overlays.getPoincareData();
+    if (!pd || ctx.state.poincareLiftInProgress || ctx.overlays.getWorkflowPanelMode() !== "poincare") return;
     const x = Number(point?.x);
     const y = Number(point?.y);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    state.poincareLiftInProgress = true;
-    setMiniStatus(els.workflowArtifactPoincareStatusEl, "Lifting map point to synodic IC...");
-    logger.append(`Poincare Map: clicked point (${x.toPrecision(6)}, ${y.toPrecision(6)})`);
+    ctx.state.poincareLiftInProgress = true;
+    setMiniStatus(ctx.els.workflowArtifactPoincareStatusEl, "Lifting map point to synodic IC...");
+    ctx.logger.append(`Poincare Map: clicked point (${x.toPrecision(6)}, ${y.toPrecision(6)})`);
     try {
-      const lift = await fetchCr3bpCenterManifoldMapLiftPoint({
-        session_id: workflowSessionId,
-        system: pd.system || els.centralBodyEl.value,
-        libration_point: Number(pd.libration_point || els.workflowCenterLibrationPointEl?.value || 1),
-        degree: Number(pd.degree || els.workflowCenterDegreeEl?.value || 6),
-        energy: Number(pd.energy || els.workflowCenterEnergyEl?.value || 0.7),
-        section_coord: String(pd.section_coord || els.workflowCenterSectionCoordEl?.value || "q3"),
+      const lift = await ctx.api.fetchCr3bpCenterManifoldMapLiftPoint({
+        session_id: ctx.sessionId,
+        system: pd.system || ctx.els.centralBodyEl.value,
+        libration_point: Number(pd.libration_point || ctx.els.workflowCenterLibrationPointEl?.value || 1),
+        degree: Number(pd.degree || ctx.els.workflowCenterDegreeEl?.value || 6),
+        energy: Number(pd.energy || ctx.els.workflowCenterEnergyEl?.value || 0.7),
+        section_coord: String(pd.section_coord || ctx.els.workflowCenterSectionCoordEl?.value || "q3"),
         point: [x, y],
       });
-      logger.appendMany(lift?.logs);
+      ctx.logger.appendMany(lift?.logs);
       if (Array.isArray(lift?.seed_state) && lift.seed_state.length === 6) {
-        const y0 = getRequiredElement("y0Input");
-        y0.value = lift.seed_state.map((v) => Number(v).toPrecision(16)).join(", ");
-        state.icGenerated = true;
-        setIcStatus("Poincare point lifted to initial state.");
-        setMiniStatus(els.workflowArtifactPoincareStatusEl, "Lifted point to IC. Running propagation...");
-        updateArtifactStates();
-        const simulationController = getSimulationController();
+        ctx.form.setInitialState(lift.seed_state.map((v) => Number(v).toPrecision(16)).join(", "));
+        ctx.state.icGenerated = true;
+        ctx.setIcStatus("Poincare point lifted to initial state.");
+        setMiniStatus(ctx.els.workflowArtifactPoincareStatusEl, "Lifted point to IC. Running propagation...");
+        ctx.updateArtifactStates();
+        const simulationController = ctx.getSimulationController();
         await simulationController.runSim();
-        logger.append("Propagation completed from lifted Poincare point.");
+        ctx.logger.append("Propagation completed from lifted Poincare point.");
       } else {
         throw new Error("Lift endpoint returned an invalid synodic state.");
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      logger.append(`Poincare lift error: ${msg}`);
-      setMiniStatus(els.workflowArtifactPoincareStatusEl, msg, true);
+      ctx.logger.append(`Poincare lift error: ${msg}`);
+      setMiniStatus(ctx.els.workflowArtifactPoincareStatusEl, msg, true);
     } finally {
-      state.poincareLiftInProgress = false;
-      updateArtifactStates();
+      ctx.state.poincareLiftInProgress = false;
+      ctx.updateArtifactStates();
     }
   }
 

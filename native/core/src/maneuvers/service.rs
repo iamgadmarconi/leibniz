@@ -7,6 +7,7 @@ use crate::propagation::EventOptions;
 
 use super::impulsive;
 use super::optimizer;
+use super::primer;
 use super::sequence;
 use super::types::{ManeuverPlan, ManeuverTrajectory};
 
@@ -84,5 +85,25 @@ impl ManeuverService {
             integrator,
             solver,
         )
+    }
+
+    /// Analyze a trajectory for fuel-optimality using primer vector theory.
+    pub fn analyze_primer(
+        model: &dyn DynamicsModel,
+        trajectory: &ManeuverTrajectory,
+        spec: &primer::PrimerAnalysisSpec,
+    ) -> LeibnizResult<primer::PrimerAnalysisResult> {
+        primer::analyze_primer(model, trajectory, spec)
+    }
+
+    /// Iteratively optimize a trajectory using primer vector theory.
+    pub fn optimize_primer(
+        model: &dyn DynamicsModel,
+        y0: &[f64],
+        initial_plan: &ManeuverPlan,
+        t_span: [f64; 2],
+        spec: &primer::PrimerOptimizationSpec,
+    ) -> LeibnizResult<primer::PrimerOptimizationResult> {
+        primer::optimize_primer(model, y0, initial_plan, t_span, spec)
     }
 }
