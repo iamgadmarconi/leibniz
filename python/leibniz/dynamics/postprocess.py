@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions_at_times, load_kernels
+from leibniz.astro.catalog import BODY_CATALOG
+from leibniz.ephemeris import epoch_to_et, get_body_positions_at_times, load_kernels
 from leibniz.astro.asteroids import ASTEROID_RENDER_BODIES
+from leibniz.astro.catalog import dedupe_body_names
 from leibniz.astro.comets import COMET_RENDER_BODIES
 from leibniz.types import (
     BuiltinDynamics,
@@ -28,10 +30,6 @@ def _offset_render_body_names(central_body: str) -> list[str]:
         if key in BODY_CATALOG and key not in names:
             names.append(key)
     return names
-
-
-def _dedupe_body_names(body_names: list[str]) -> list[str]:
-    return list(dict.fromkeys(str(name).strip().lower() for name in body_names if str(name).strip()))
 
 
 def _requested_extra_render_names(req: SimulationRequest, dynamics: Any) -> list[str]:
@@ -84,7 +82,7 @@ def to_simulation_result(req: SimulationRequest, dynamics: Any, execution: Model
         }
     elif render_bodies:
         epoch_str = req.epoch or "2025-01-01T00:00:00"
-        render_names = _dedupe_body_names(render_bodies + asteroid_render_names)
+        render_names = dedupe_body_names(render_bodies + asteroid_render_names)
         try:
             load_kernels()
             epoch_et = epoch_to_et(str(epoch_str))
@@ -111,7 +109,7 @@ def to_simulation_result(req: SimulationRequest, dynamics: Any, execution: Model
         try:
             load_kernels()
             epoch_et = epoch_to_et(str(epoch_str))
-            body_names = _dedupe_body_names(_offset_render_body_names(cb) + asteroid_render_names)
+            body_names = dedupe_body_names(_offset_render_body_names(cb) + asteroid_render_names)
             render_ephem = get_body_positions_at_times(
                 body_names,
                 epoch_et,

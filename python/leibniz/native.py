@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from importlib import import_module
 from pathlib import Path
+from threading import Lock, RLock
 from typing import Any, ClassVar
 
 from .errors import NativeError
@@ -32,9 +33,11 @@ class NativeBackend:
 
     _instance: ClassVar[NativeBackend | None] = None
     _discovery_error: ClassVar[Exception | None] = None
+    _lock: ClassVar[Lock] = Lock()
 
     def __init__(self, mod: Any) -> None:
         self._mod = mod
+        self._call_lock = RLock()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -45,11 +48,14 @@ class NativeBackend:
         """Return the singleton NativeBackend, creating it on first call."""
         if cls._instance is not None:
             return cls._instance
-        mod = cls._discover_module()
-        instance = cls(mod)
-        instance._init_spice_backend()
-        cls._instance = instance
-        return instance
+        with cls._lock:
+            if cls._instance is not None:
+                return cls._instance
+            mod = cls._discover_module()
+            instance = cls(mod)
+            instance._init_spice_backend()
+            cls._instance = instance
+            return instance
 
     @classmethod
     def try_get(cls) -> NativeBackend | None:
@@ -112,12 +118,13 @@ class NativeBackend:
                 f"Native module is missing `{name}`. "
                 "Rebuild the extension with `maturin develop --release`."
             )
-        try:
-            return fn(*args, **kwargs)
-        except Exception as exc:
-            if type(exc).__name__ == "PanicException":
-                raise NativeError(str(exc)) from exc
-            raise
+        with self._call_lock:
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                if type(exc).__name__ == "PanicException":
+                    raise NativeError(str(exc)) from exc
+                raise
 
     # ------------------------------------------------------------------
     # Integration
@@ -173,6 +180,9 @@ class NativeBackend:
 
     def integrate_dop853(self, **kwargs: Any) -> Any:
         return self._call("integrate_dop853", **kwargs)
+
+    def integrate_symplectic(self, **kwargs: Any) -> Any:
+        return self._call("integrate_symplectic", **kwargs)
 
     # ------------------------------------------------------------------
     # Models
@@ -300,6 +310,27 @@ class NativeBackend:
 
     def propagate_mga(self, *args: Any, **kwargs: Any) -> Any:
         return self._call("propagate_mga", *args, **kwargs)
+
+    def compute_flyby(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call("compute_flyby", *args, **kwargs)
+
+    def compute_departure_delta_v(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call("compute_departure_delta_v", *args, **kwargs)
+
+    def compute_arrival_delta_v(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call("compute_arrival_delta_v", *args, **kwargs)
+
+    def compute_tisserand_grids(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call("compute_tisserand_grids", *args, **kwargs)
+
+    def coe_to_cartesian_ta_deg(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call("coe_to_cartesian_ta_deg", *args, **kwargs)
+
+    def cartesian_to_coe(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call("cartesian_to_coe", *args, **kwargs)
+
+    def resample_trajectory(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call("resample_trajectory", *args, **kwargs)
 
     # ------------------------------------------------------------------
     # Frames

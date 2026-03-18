@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 # ---------------------------------------------------------------------------
@@ -48,6 +48,27 @@ class IntegratorConfig(BaseModel):
     min_step: float = 1e-15
     max_steps: int = 10_000_000
     order: int = 4
+
+    @field_validator("rtol", "atol")
+    @classmethod
+    def _positive_tolerance(cls, v: float, info: Any) -> float:
+        if v <= 0:
+            raise ValueError(f"{info.field_name} must be positive, got {v}")
+        return v
+
+    @field_validator("max_step")
+    @classmethod
+    def _positive_max_step(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError(f"max_step must be positive, got {v}")
+        return v
+
+    @field_validator("max_steps")
+    @classmethod
+    def _bounded_max_steps(cls, v: int) -> int:
+        if v < 1 or v > 100_000_000:
+            raise ValueError(f"max_steps must be between 1 and 100_000_000, got {v}")
+        return v
 
 
 # ---------------------------------------------------------------------------
@@ -154,24 +175,6 @@ class SimulationRequest(BaseModel):
     maneuvers: list[ImpulsiveBurnSpec] | None = None
 
 
-class SimulationResult(BaseModel):
-    """Domain result from a simulation run.
-
-    This replaces the ``dynamics.types.SimulationResult`` dataclass with a
-    Pydantic model that can be serialised, validated, and used directly as
-    a FastAPI response body.
-    """
-
-    times: list[float]
-    states: list[list[float]]
-    derivatives: list[list[float]]
-    accepted_steps: int
-    rejected_steps: int
-    body_ephemeris: dict[str, list[list[float]]] | None = None
-    acceleration_diagnostics: dict[str, Any] | None = None
-    resolved_maneuver_epochs: list[float] | None = None
-
-
 class Diagnostics(BaseModel):
     accepted_steps: int
     rejected_steps: int
@@ -196,6 +199,29 @@ class SimulationResponse(BaseModel):
     ground_track_terminator: dict[str, list[list[float]] | list[float]] | None = None
     acceleration_diagnostics: AccelerationDiagnosticsResponse | None = None
     resolved_maneuver_epochs: list[float] | None = None
+
+    @classmethod
+    def from_trajectory(cls, traj: Any, wall_ms: float = 0.0) -> "SimulationResponse":
+        """Build from a :class:`~leibniz.results.Trajectory`."""
+        body_eph = None
+        if traj.body_ephemeris is not None:
+            body_eph = {
+                k: (v.tolist() if hasattr(v, "tolist") else v)
+                for k, v in traj.body_ephemeris.items()
+            }
+        return cls(
+            times=traj.times.tolist() if hasattr(traj.times, "tolist") else list(traj.times),
+            states=traj.states.tolist() if hasattr(traj.states, "tolist") else list(traj.states),
+            derivatives=traj.derivatives.tolist() if hasattr(traj.derivatives, "tolist") else list(traj.derivatives),
+            diagnostics=Diagnostics(
+                accepted_steps=traj.accepted_steps,
+                rejected_steps=traj.rejected_steps,
+                wall_time_ms=round(wall_ms, 3),
+            ),
+            body_ephemeris=body_eph,
+            acceleration_diagnostics=traj.acceleration_diagnostics,
+            resolved_maneuver_epochs=traj.resolved_maneuver_epochs,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +261,31 @@ class LambertTransferRequest(BaseModel):
     branch: Literal["right", "left"] = "right"
     revolutions: int = 0
     n_samples: int = 400
+
+    @field_validator("departure_body", "arrival_body", "central_body")
+    @classmethod
+    def _normalize_body(cls, v: str) -> str:
+        return v.strip().lower()
+
+    @field_validator("revolutions")
+    @classmethod
+    def _non_negative_revs(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("revolutions must be non-negative")
+        return v
+
+    @field_validator("n_samples")
+    @classmethod
+    def _min_samples(cls, v: int) -> int:
+        if v < 2:
+            raise ValueError("n_samples must be at least 2")
+        return v
+
+    @model_validator(mode="after")
+    def _bodies_differ(self) -> LambertTransferRequest:
+        if self.departure_body == self.arrival_body:
+            raise ValueError("departure_body and arrival_body must be different")
+        return self
 
 
 class LambertTransferResponse(BaseModel):
@@ -279,6 +330,25 @@ class LambertPorkchopRequest(BaseModel):
     departure_window_days: float = 120.0
     arrival_window_days: float = 120.0
     grid_size: int = 31
+
+    @field_validator("departure_body", "arrival_body", "central_body")
+    @classmethod
+    def _normalize_body(cls, v: str) -> str:
+        return v.strip().lower()
+
+    @field_validator("departure_window_days", "arrival_window_days")
+    @classmethod
+    def _positive_window(cls, v: float, info: Any) -> float:
+        if v <= 0:
+            raise ValueError(f"{info.field_name} must be positive")
+        return v
+
+    @field_validator("grid_size")
+    @classmethod
+    def _bounded_grid(cls, v: int) -> int:
+        if v < 5 or v > 81:
+            raise ValueError("grid_size must be between 5 and 81")
+        return v
 
 
 class LambertPorkchopResponse(BaseModel):
@@ -505,6 +575,14 @@ class MGADSMOptimizeRequest(BaseModel):
     custom_target: MGADSMCustomTargetRequest | None = None
     population_size: int = 0
     generations: int = 500
+
+    @field_validator("sequence")
+    @classmethod
+    def _min_sequence(cls, v: list[str]) -> list[str]:
+        normalized = [s.strip().lower() for s in v]
+        if len(normalized) < 2:
+            raise ValueError("sequence must have at least 2 bodies")
+        return normalized
 
 
 class MGADSMSolution(BaseModel):
@@ -974,6 +1052,13 @@ class ObjectivePlanRequest(BaseModel):
     # Constraints & strategy
     constraints: ObjectiveConstraintsSchema | None = None
     strategy: str = "auto"
+
+    @field_validator("mu")
+    @classmethod
+    def _positive_mu(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError(f"mu must be positive, got {v}")
+        return v
 
 
 class PlannedBurnSchema(BaseModel):

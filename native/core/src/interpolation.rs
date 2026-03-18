@@ -203,6 +203,39 @@ pub fn interp_scalars(values: &[f64], source_times: &[f64], target_times: &[f64]
         .collect()
 }
 
+/// Resample a trajectory matrix from source times to target times via linear interpolation.
+///
+/// `source_flat` is row-major: `n_source` rows × `dim` columns, i.e. row `i` column `j`
+/// is at `source_flat[i * dim + j]`.
+///
+/// Returns a flat buffer of length `n_target * dim` (row-major).
+pub fn resample_matrix(
+    source_times: &[f64],
+    source_flat: &[f64],
+    dim: usize,
+    target_times: &[f64],
+) -> Vec<f64> {
+    let n_src = source_times.len();
+    let n_tgt = target_times.len();
+    if n_src == 0 || dim == 0 || source_flat.len() < n_src * dim {
+        return Vec::new();
+    }
+
+    let brackets = precompute_brackets(source_times, target_times);
+    let mut out = Vec::with_capacity(n_tgt * dim);
+
+    for &(lo, f) in &brackets {
+        let hi = (lo + 1).min(n_src - 1);
+        let g = 1.0 - f;
+        for j in 0..dim {
+            let v_lo = source_flat[lo * dim + j];
+            let v_hi = source_flat[hi * dim + j];
+            out.push(v_lo * g + v_hi * f);
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------

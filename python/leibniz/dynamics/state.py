@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
-from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_state, load_kernels
+from leibniz.astro.catalog import BODY_CATALOG
+from leibniz.ephemeris import epoch_to_et, get_body_state, load_kernels
+from leibniz.native import NativeBackend
 from leibniz.types import (
     BuiltinDynamics,
     NBodyDynamics,
@@ -14,7 +14,7 @@ from leibniz.types import (
 _NO_OFFSET_MODELS = {"cr3bp"}
 
 
-def _coe_to_cartesian(
+def coe_to_cartesian(
     a: float,
     e: float,
     i_deg: float,
@@ -24,31 +24,20 @@ def _coe_to_cartesian(
     mu: float,
 ) -> list[float]:
     """Convert classical orbital elements to Cartesian [x,y,z,vx,vy,vz] (km, km/s)."""
-    i = math.radians(i_deg)
-    raan = math.radians(raan_deg)
-    aop = math.radians(aop_deg)
-    ta = math.radians(ta_deg)
+    return NativeBackend.get().coe_to_cartesian_ta_deg(
+        a, e, i_deg, raan_deg, aop_deg, ta_deg, mu
+    )
 
-    p = a * (1.0 - e * e)
-    r_mag = p / (1.0 + e * math.cos(ta))
-    sqrt_mu_p = math.sqrt(mu / p)
 
-    r_pqw = [r_mag * math.cos(ta), r_mag * math.sin(ta), 0.0]
-    v_pqw = [-sqrt_mu_p * math.sin(ta), sqrt_mu_p * (e + math.cos(ta)), 0.0]
-
-    co, so = math.cos(raan), math.sin(raan)
-    ci, si = math.cos(i), math.sin(i)
-    cw, sw = math.cos(aop), math.sin(aop)
-
-    rot = [
-        [co * cw - so * sw * ci, -co * sw - so * cw * ci, so * si],
-        [so * cw + co * sw * ci, -so * sw + co * cw * ci, -co * si],
-        [sw * si, cw * si, ci],
-    ]
-
-    r_ijk = [sum(rot[row][j] * r_pqw[j] for j in range(3)) for row in range(3)]
-    v_ijk = [sum(rot[row][j] * v_pqw[j] for j in range(3)) for row in range(3)]
-    return r_ijk + v_ijk
+def cartesian_to_coe(
+    r: list[float] | np.ndarray,
+    v: list[float] | np.ndarray,
+    mu: float,
+) -> list[float]:
+    """Convert Cartesian state [r, v] to classical orbital elements [a, e, i, RAAN, AoP, TA] (rad)."""
+    r_arr = np.asarray(r, dtype=np.float64).reshape(3)
+    v_arr = np.asarray(v, dtype=np.float64).reshape(3)
+    return NativeBackend.get().cartesian_to_coe(r_arr, v_arr, mu)
 
 
 def prepare_initial_state(req: SimulationRequest) -> np.ndarray | None:
@@ -76,7 +65,7 @@ def prepare_initial_state(req: SimulationRequest) -> np.ndarray | None:
         if cb not in BODY_CATALOG:
             raise ValueError(f"unknown central body '{cb}' for keplerian conversion")
         mu = BODY_CATALOG[cb].mu
-        raw = _coe_to_cartesian(raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], mu)
+        raw = coe_to_cartesian(raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], mu)
 
     if isinstance(dynamics, NBodyDynamics) and cb != "sun":
         if cb not in BODY_CATALOG:

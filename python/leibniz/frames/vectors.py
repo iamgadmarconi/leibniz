@@ -10,23 +10,11 @@ from typing import Any
 
 import numpy as np
 
-try:
-    from leibniz import _native
-except ImportError:
-    _native = None
+from leibniz.native import NativeBackend
 
 
-def _require_native() -> Any:
-    if _native is None:
-        raise ImportError(
-            "Frame vectors require the native extension. "
-            "Build/install with maturin first."
-        )
-    if not hasattr(_native, "compute_frame_xyz_basis"):
-        raise ImportError(
-            "Native extension is missing frame vectors. Rebuild with maturin."
-        )
-    return _native
+def _require_native() -> NativeBackend:
+    return NativeBackend.get()
 
 
 def frame_xyz_basis(
@@ -61,13 +49,13 @@ def frame_xyz_basis(
         - frame_type: str
         - basis: ndarray (n_times, 3, 3) - rows are x, y, z axes
     """
-    _native = _require_native()
+    backend = _require_native()
     n_times = next(len(v) for v in body_ephemeris.values() if len(v) > 0)
     if sample_times_et is None:
         sample_times_et = np.arange(n_times, dtype=np.float64)
     else:
         sample_times_et = np.asarray(sample_times_et, dtype=np.float64)
-    return _native.compute_frame_xyz_basis(
+    return backend.compute_frame_xyz_basis(
         body_ephemeris,
         frame_type,
         reference_body,
@@ -110,7 +98,7 @@ def lvlh_basis(
     dict
         - basis: ndarray (n, 3, 3) - rows are R, S, W axes
     """
-    _native = _require_native()
+    backend = _require_native()
     trajectory_states = np.asarray(trajectory_states, dtype=np.float64)
     if trajectory_states.ndim != 2 or trajectory_states.shape[1] < 6:
         raise ValueError("trajectory_states must be (n, 6)")
@@ -134,7 +122,7 @@ def lvlh_basis(
         if sample_times_et is not None
         else None
     )
-    return _native.compute_lvlh_basis(
+    return backend.compute_lvlh_basis(
         trajectory_states,
         traj_t,
         ref_p,
@@ -178,7 +166,7 @@ def compute_frame_vectors(
         - frame_xyz: ndarray (n_times, 3, 3)
         - lvlh: ndarray (n_traj, 3, 3) or None
     """
-    _native = _require_native()
+    backend = _require_native()
     n_times = next(len(v) for v in body_ephemeris.values() if len(v) > 0)
     if sample_times_et is None:
         sample_times_et = np.arange(n_times, dtype=np.float64)
@@ -195,7 +183,7 @@ def compute_frame_vectors(
         if arr.ndim != 2 or arr.shape[1] < 6:
             raise ValueError("trajectory_states must be (n, 6)")
         states = arr.tolist()
-    return _native.compute_frame_vectors(
+    return backend.compute_frame_vectors(
         body_ephemeris,
         frame_type,
         reference_body,

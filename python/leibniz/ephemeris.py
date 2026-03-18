@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from typing import Any, ClassVar, Iterable
 
 from .errors import EphemerisError
@@ -68,22 +68,26 @@ class EphemerisService:
     """Thread-safe singleton for SPICE kernel management and body state queries."""
 
     _instance: ClassVar[EphemerisService | None] = None
+    _init_lock: ClassVar[Lock] = Lock()
 
-    def __init__(self, native: NativeBackend) -> None:
+    def __init__(self, native: NativeBackend, *, kernels_dir: Path | None = None) -> None:
         self._native = native
         self._lock = RLock()
         self._loaded_kernels: set[str] = set()
         self._coverage_cache: dict[int, tuple[tuple[float, float], ...]] = {}
-        self._kernels_dir = _resolve_kernels_dir()
+        self._kernels_dir = kernels_dir or _resolve_kernels_dir()
 
     @classmethod
     def get(cls) -> EphemerisService:
         """Return the singleton EphemerisService."""
         if cls._instance is not None:
             return cls._instance
-        native = NativeBackend.get()
-        cls._instance = cls(native)
-        return cls._instance
+        with cls._init_lock:
+            if cls._instance is not None:
+                return cls._instance
+            native = NativeBackend.get()
+            cls._instance = cls(native)
+            return cls._instance
 
     # ------------------------------------------------------------------
     # Kernel management
@@ -372,6 +376,75 @@ class EphemerisService:
         return {"sample_times": sample_times, "rotations_flat": rotations_flat}
 
     # ------------------------------------------------------------------
+    # Bulk ephemeris table builder
+    # ------------------------------------------------------------------
+
+    def compute_sample_times_et(
+        self,
+        start_et: float,
+        end_et: float,
+        *,
+        min_samples: int = 256,
+        max_samples: int = 8192,
+        samples_per_day: float = 1.0,
+    ) -> list[float]:
+        """Compute linearly spaced sample times in ET between *start_et* and *end_et*."""
+        import numpy as _np
+        duration_s = max(float(end_et) - float(start_et), 0.0)
+        n = int(_np.ceil(duration_s / 86400.0 * samples_per_day)) + 1
+        n = max(min_samples, min(n, max_samples))
+        return _np.linspace(float(start_et), float(end_et), n, dtype=_np.float64).tolist()
+
+    def build_ephemeris_tables(
+        self,
+        body_names: list[str],
+        sample_times_et: list[float],
+        *,
+        observer: str = "sun",
+        include_velocities: bool = True,
+    ) -> list[dict]:
+        """Build tabulated ephemeris for *body_names* at *sample_times_et*.
+
+        Returns a list of dicts, one per body::
+
+            {"body_id", "mu", "radius_km", "min_flyby_altitude_km",
+             "times_et", "positions" (flat), "velocities" (flat)}
+        """
+        from .astro.asteroids import is_asteroid_body_name
+        from .astro.comets import is_comet_body_name
+
+        self.load_kernels(
+            include_asteroids=any(is_asteroid_body_name(n) for n in body_names),
+            include_comets=any(is_comet_body_name(n) for n in body_names),
+        )
+
+        tables: list[dict] = []
+        for body_id in body_names:
+            try:
+                entry = self.resolve_body(body_id)
+            except KeyError:
+                continue
+            table = {
+                "body_id": body_id,
+                "mu": float(entry.mu),
+                "radius_km": float(entry.radius_km),
+                "min_flyby_altitude_km": float(getattr(entry, "min_flyby_altitude_km", 200.0)),
+            }
+            positions: list[float] = []
+            velocities: list[float] = []
+            for et in sample_times_et:
+                state = self.get_body_state(body_id, float(et), observer=observer)
+                positions.extend(state[:3])
+                if include_velocities:
+                    velocities.extend(state[3:])
+            table["times_et"] = list(sample_times_et)
+            table["positions"] = positions
+            if include_velocities:
+                table["velocities"] = velocities
+            tables.append(table)
+        return tables
+
+    # ------------------------------------------------------------------
     # Frame helpers
     # ------------------------------------------------------------------
 
@@ -389,3 +462,61 @@ class EphemerisService:
                     f"body-fixed frame '{frame_name}' is unavailable in loaded kernels"
                 )
         return frame_name
+
+
+# ---------------------------------------------------------------------------
+# Module-level convenience functions (delegate to singleton)
+# ---------------------------------------------------------------------------
+
+def load_kernels(*, include_asteroids: bool = False, include_comets: bool = False) -> None:
+    """Load SPICE kernel files."""
+    EphemerisService.get().load_kernels(include_asteroids=include_asteroids, include_comets=include_comets)
+
+
+def epoch_to_et(iso_str: str) -> float:
+    """Convert ISO 8601 UTC → SPICE ET."""
+    return EphemerisService.get().epoch_to_et(iso_str)
+
+
+def et_to_utc(epoch_et: float, fmt: str = "ISOC", prec: int = 3) -> str:
+    """Convert SPICE ET → UTC string."""
+    return EphemerisService.get().et_to_utc(epoch_et, fmt, prec)
+
+
+def resolve_body(name: str):
+    """Resolve a body name to its catalog entry."""
+    return EphemerisService.get().resolve_body(name)
+
+
+def get_body_state(body: str, et: float, observer: str = "sun") -> list[float]:
+    """Return [x,y,z,vx,vy,vz] (km, km/s) in ECLIPJ2000."""
+    return EphemerisService.get().get_body_state(body, et, observer)
+
+
+def get_body_positions(
+    body_names: list[str], epoch_et: float,
+    t0_offset: float, tf_offset: float, n_samples: int,
+    observer: str = "sun",
+) -> dict:
+    """Compute body positions over a time span."""
+    return EphemerisService.get().get_body_positions(
+        body_names, epoch_et, t0_offset, tf_offset, n_samples, observer,
+    )
+
+
+def get_body_positions_at_times(
+    body_names: list[str], epoch_et: float, time_offsets: list[float],
+) -> dict:
+    """Compute body positions at specific time offsets."""
+    return EphemerisService.get().get_body_positions_at_times(body_names, epoch_et, time_offsets)
+
+
+def sample_body_fixed_rotations(
+    body_name: str, epoch_et: float,
+    t0_offset: float, tf_offset: float, n_samples: int,
+    from_frame: str = "ECLIPJ2000",
+) -> dict:
+    """Sample inertial→body-fixed rotation matrices over a time span."""
+    return EphemerisService.get().sample_body_fixed_rotations(
+        body_name, epoch_et, t0_offset, tf_offset, n_samples, from_frame,
+    )

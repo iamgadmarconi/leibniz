@@ -1,4 +1,4 @@
-use numpy::PyReadonlyArray1;
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 
@@ -9,7 +9,7 @@ use crate::bindings::common::{
 use crate::bindings::propagation_inputs::{
     make_integrator_config, parse_jit_request, parse_native_request, parse_nbody_request,
 };
-use crate::bindings::py_arrays::read_vec1_bounded;
+use crate::bindings::py_arrays::{flat_to_pyarray2, read_vec1_bounded};
 use native_core::dynamics;
 use native_core::jit;
 use native_core::maneuvers::event_conditions::EventContext;
@@ -17,7 +17,11 @@ use native_core::maneuvers::sequence::{propagate_with_maneuvers, propagate_with_
 use native_core::maneuvers::types::{
     BurnFrame, BurnTrigger, CrossingDirection, EventCondition, EventTrigger, ImpulsiveBurnSpec,
 };
-use native_core::propagation::{DiagnosticsOptions, EventOptions, PropagationService};
+use native_core::interpolation::resample_matrix;
+use native_core::propagation::{
+    BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions,
+    PropagationService,
+};
 
 const DEFAULT_MAX_STEPS: usize = native_core::propagation::MAX_INTEGRATOR_STEPS;
 const DEFAULT_DIAG_MAX_POINTS: usize = native_core::propagation::DEFAULT_ACCEL_DIAGNOSTIC_POINTS;
@@ -824,12 +828,337 @@ fn integrate_nbody_with_maneuvers<'py>(
     Ok(full.unbind())
 }
 
+#[pyfunction]
+fn resample_trajectory<'py>(
+    py: Python<'py>,
+    source_times: PyReadonlyArray1<'py, f64>,
+    source_states: PyReadonlyArray2<'py, f64>,
+    target_times: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    use pyo3::exceptions::PyValueError;
+
+    let src_t = source_times.as_slice()?;
+    let tgt_t = target_times.as_slice()?;
+    let arr = source_states.as_array();
+    let shape = arr.shape();
+    if shape.len() != 2 {
+        return Err(PyValueError::new_err("source_states must be 2D"));
+    }
+    let n_src = shape[0];
+    let dim = shape[1];
+    if src_t.len() != n_src {
+        return Err(PyValueError::new_err(
+            "source_times length must match source_states rows",
+        ));
+    }
+    let src_flat = arr.as_slice().ok_or_else(|| {
+        PyValueError::new_err("source_states must be C-contiguous")
+    })?;
+    let flat = resample_matrix(src_t, src_flat, dim, tgt_t);
+    flat_to_pyarray2(py, flat, tgt_t.len(), dim)
+}
+
+/// Propagate multiple initial conditions in parallel using a shared dynamics model.
+///
+/// This is the fast path for Monte Carlo, constellation propagation, and debris
+/// tracking: the model spec, integrator config, and time grid are shared across
+/// all items, and only the initial state varies.
+///
+/// Returns a dict with:
+///   - "results": list of per-item dicts (times, states, derivs, metadata)
+///   - "errors": list of per-item error strings (None if successful)
+///   - "wall_time_ms": total wall-clock time
+///   - "success_count": number of successful propagations
+///   - "failure_count": number of failed propagations
+#[pyfunction]
+#[pyo3(signature = (
+    model_id,
+    params,
+    y0_batch,
+    t_eval,
+    method = "dop853",
+    rtol = 1e-9,
+    atol = 1e-9,
+    max_step = 1e300,
+    min_step = 1e-12,
+    max_steps = DEFAULT_MAX_STEPS,
+    order = 4,
+    max_threads = None,
+))]
+fn integrate_batch<'py>(
+    py: Python<'py>,
+    model_id: &str,
+    params: &Bound<'py, PyDict>,
+    y0_batch: PyReadonlyArray2<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+    method: &str,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+    order: u8,
+    max_threads: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use native_core::dynamics::providers::ProviderBundleSpec;
+    use native_core::propagation::request::{PropagationModel, PropagationRequest};
+    use native_core::propagation::events::EventOptions;
+    use native_core::propagation::diagnostics::DiagnosticsOptions;
+
+    let params_map = extract_params(params)?;
+    let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
+
+    let t_vec = read_vec1_bounded("t_eval", t_eval, true, native_core::propagation::MAX_T_EVAL_POINTS)?;
+    let integrator = make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?;
+
+    // Read y0_batch as (N, dim) array
+    let arr = y0_batch.as_array();
+    let shape = arr.shape();
+    if shape.len() != 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "y0_batch must be a 2D array of shape (N, state_dim)",
+        ));
+    }
+    let n_items = shape[0];
+    let dim = shape[1];
+
+    if n_items == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "y0_batch must contain at least one initial condition",
+        ));
+    }
+    if n_items > native_core::propagation::MAX_BATCH_SIZE {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "batch size ({n_items}) exceeds the supported limit of {}",
+            native_core::propagation::MAX_BATCH_SIZE,
+        )));
+    }
+
+    // Build one PropagationRequest per row
+    let requests: Vec<PropagationRequest> = (0..n_items)
+        .map(|i| {
+            let y0: Vec<f64> = arr.row(i).iter().copied().collect();
+            PropagationRequest {
+                model: PropagationModel::Spec(model_spec.clone()),
+                y0,
+                t_eval: t_vec.clone(),
+                integrator,
+                perturbations: Vec::new(),
+                providers: ProviderBundleSpec::default(),
+                event: None,
+                event_options: EventOptions::default(),
+                diagnostics: DiagnosticsOptions::default(),
+            }
+        })
+        .collect();
+
+    let batch_response =
+        BatchPropagationService::run_with_parallelism(requests, max_threads)
+            .map_err(to_py_err)?;
+
+    // Capture counts before consuming results
+    let wall_time_ms = batch_response.wall_time_ms;
+    let success_count = batch_response.success_count();
+    let failure_count = batch_response.failure_count();
+
+    // Pack results back into Python
+    let results_list = PyList::empty(py);
+    let errors_list = PyList::empty(py);
+
+    for item in batch_response.results {
+        match item {
+            BatchItemResult::Ok(resp) => {
+                let n_pts = resp.result.times.len();
+                let d = PyDict::new(py);
+                d.set_item("times", PyArray1::from_vec(py, resp.result.times))?;
+                d.set_item("states", flat_to_pyarray2(py, resp.result.states_flat, n_pts, dim)?)?;
+                d.set_item("derivatives", flat_to_pyarray2(py, resp.result.derivatives_flat, n_pts, dim)?)?;
+                d.set_item("accepted_steps", resp.result.accepted_steps)?;
+                d.set_item("rejected_steps", resp.result.rejected_steps)?;
+                d.set_item("event_hit", resp.result.event_hit)?;
+                d.set_item("event_time", resp.result.event_time)?;
+                results_list.append(d)?;
+                errors_list.append(py.None())?;
+            }
+            BatchItemResult::Err(e) => {
+                results_list.append(py.None())?;
+                errors_list.append(e.to_string())?;
+            }
+        }
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("results", results_list)?;
+    out.set_item("errors", errors_list)?;
+    out.set_item("wall_time_ms", wall_time_ms)?;
+    out.set_item("success_count", success_count)?;
+    out.set_item("failure_count", failure_count)?;
+    Ok(out)
+}
+
+/// Propagate a batch of fully independent requests in parallel.
+///
+/// Each element in `requests` is a dict with the same fields as integrate_native:
+///   model_id, params, y0, t_eval, method, rtol, atol, max_step, min_step,
+///   max_steps, order
+///
+/// Returns the same dict structure as integrate_batch.
+#[pyfunction]
+#[pyo3(signature = (requests, max_threads = None))]
+fn integrate_batch_heterogeneous<'py>(
+    py: Python<'py>,
+    requests: &Bound<'py, PyList>,
+    max_threads: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use native_core::propagation::request::PropagationRequest;
+    use native_core::dynamics::providers::ProviderBundleSpec;
+    use native_core::propagation::request::{PropagationModel, NativeEventConfig};
+    use native_core::propagation::events::EventOptions;
+    use native_core::propagation::diagnostics::DiagnosticsOptions;
+
+    let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
+
+    for item in requests.iter() {
+        let dict = item.downcast::<PyDict>().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("each request must be a dict")
+        })?;
+
+        let model_id: String = dict
+            .get_item("model_id")?
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'model_id'"))?
+            .extract()?;
+        let params = dict
+            .get_item("params")?
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'params'"))?;
+        let params = params.downcast::<PyDict>().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("'params' must be a dict")
+        })?;
+        let params_map = extract_params(params)?;
+        let model_spec =
+            dynamics::parse_model_spec(&model_id, &params_map).map_err(to_py_err)?;
+
+        let y0_any = dict
+            .get_item("y0")?
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'y0'"))?;
+        let y0_arr: PyReadonlyArray1<'py, f64> = y0_any.extract()?;
+        let y0_vec = read_vec1_bounded("y0", y0_arr, true, 4096)?;
+
+        let t_any = dict
+            .get_item("t_eval")?
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 't_eval'"))?;
+        let t_arr: PyReadonlyArray1<'py, f64> = t_any.extract()?;
+        let t_vec = read_vec1_bounded(
+            "t_eval",
+            t_arr,
+            true,
+            native_core::propagation::MAX_T_EVAL_POINTS,
+        )?;
+
+        let method: String = dict
+            .get_item("method")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_else(|| "dop853".to_string());
+        let rtol: f64 = dict
+            .get_item("rtol")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or(1e-9);
+        let atol: f64 = dict
+            .get_item("atol")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or(1e-9);
+        let max_step: f64 = dict
+            .get_item("max_step")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or(1e300);
+        let min_step: f64 = dict
+            .get_item("min_step")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or(1e-12);
+        let max_steps: usize = dict
+            .get_item("max_steps")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or(DEFAULT_MAX_STEPS);
+        let order: u8 = dict
+            .get_item("order")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or(4);
+
+        let integrator =
+            make_integrator_config(&method, order, rtol, atol, max_step, min_step, max_steps)?;
+
+        rust_requests.push(PropagationRequest {
+            model: PropagationModel::Spec(model_spec),
+            y0: y0_vec,
+            t_eval: t_vec,
+            integrator,
+            perturbations: Vec::new(),
+            providers: ProviderBundleSpec::default(),
+            event: None,
+            event_options: EventOptions::default(),
+            diagnostics: DiagnosticsOptions::default(),
+        });
+    }
+
+    let batch_response =
+        BatchPropagationService::run_with_parallelism(rust_requests, max_threads)
+            .map_err(to_py_err)?;
+
+    // Capture counts before consuming results
+    let wall_time_ms = batch_response.wall_time_ms;
+    let success_count = batch_response.success_count();
+    let failure_count = batch_response.failure_count();
+
+    // Pack results
+    let results_list = PyList::empty(py);
+    let errors_list = PyList::empty(py);
+
+    for item in batch_response.results {
+        match item {
+            BatchItemResult::Ok(resp) => {
+                let n_pts = resp.result.times.len();
+                let dim = resp.result.dim;
+                let d = PyDict::new(py);
+                d.set_item("times", PyArray1::from_vec(py, resp.result.times))?;
+                d.set_item(
+                    "states",
+                    flat_to_pyarray2(py, resp.result.states_flat, n_pts, dim)?,
+                )?;
+                d.set_item(
+                    "derivatives",
+                    flat_to_pyarray2(py, resp.result.derivatives_flat, n_pts, dim)?,
+                )?;
+                d.set_item("accepted_steps", resp.result.accepted_steps)?;
+                d.set_item("rejected_steps", resp.result.rejected_steps)?;
+                d.set_item("event_hit", resp.result.event_hit)?;
+                d.set_item("event_time", resp.result.event_time)?;
+                results_list.append(d)?;
+                errors_list.append(py.None())?;
+            }
+            BatchItemResult::Err(e) => {
+                results_list.append(py.None())?;
+                errors_list.append(e.to_string())?;
+            }
+        }
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("results", results_list)?;
+    out.set_item("errors", errors_list)?;
+    out.set_item("wall_time_ms", wall_time_ms)?;
+    out.set_item("success_count", success_count)?;
+    out.set_item("failure_count", failure_count)?;
+    Ok(out)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(resample_trajectory, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_native, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_jit, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_nbody, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_native_with_maneuvers, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_nbody_with_maneuvers, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(integrate_batch_heterogeneous, m)?)?;
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
     m.add_function(wrap_pyfunction!(validate_equations, m)?)?;
     Ok(())

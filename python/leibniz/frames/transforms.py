@@ -4,18 +4,7 @@ from typing import Any
 
 import numpy as np
 
-try:
-    from leibniz import _native
-except Exception as _exc:  # pragma: no cover - import error path
-    try:
-        import _native  # type: ignore
-    except Exception as _exc2:  # pragma: no cover - import error path
-        _native = None
-        _NATIVE_IMPORT_ERROR = _exc2
-    else:
-        _NATIVE_IMPORT_ERROR = None
-else:
-    _NATIVE_IMPORT_ERROR = None
+from leibniz.native import NativeBackend
 
 FRAME_SUN_INERTIAL = "sun_inertial"
 FRAME_BODY_INERTIAL = "body_inertial"
@@ -25,35 +14,42 @@ FRAME_CR3BP_ROTATING = "cr3bp_rotating"
 
 
 def _native_frame_backend_available() -> bool:
-    return _native is not None and hasattr(_native, "transform_frame_bundle")
+    backend = NativeBackend.try_get()
+    return backend is not None and backend.has_feature("transform_frame_bundle")
 
 
 def _native_array_frame_backend_available() -> bool:
+    backend = NativeBackend.try_get()
     return (
-        _native is not None
-        and hasattr(_native, "transform_frame_bundle_arrays")
-        and hasattr(_native, "NativeFrameBundle")
+        backend is not None
+        and backend.has_feature("transform_frame_bundle_arrays")
+        and backend.has_feature("NativeFrameBundle")
     )
 
 
-NativeFrameBundle = getattr(_native, "NativeFrameBundle", None) if _native is not None else None
+def _get_native_frame_bundle_class() -> Any:
+    backend = NativeBackend.try_get()
+    if backend is None:
+        return None
+    return backend.NativeFrameBundle
+
+
+# Module-level alias for backward compatibility with ``from .transforms import NativeFrameBundle``.
+NativeFrameBundle = _get_native_frame_bundle_class()
 
 
 def normalize_frame_type(frame_type: str) -> str:
     return frame_type.strip().lower()
 
 
-def _require_native_feature(feature: str) -> None:
-    if _native is None:
-        raise ImportError(
-            "Failed to import `leibniz._native`. "
-            "Build/install the extension with maturin first."
-        ) from _NATIVE_IMPORT_ERROR
-    if not hasattr(_native, feature):
+def _require_native_feature(feature: str) -> NativeBackend:
+    backend = NativeBackend.get()
+    if not backend.has_feature(feature):
         raise ImportError(
             f"The native extension is missing `{feature}`. "
             "Rebuild/install the extension with maturin first."
         )
+    return backend
 
 
 def _as_f64_vector(name: str, values: list[float] | np.ndarray) -> np.ndarray:
@@ -184,7 +180,7 @@ def apply_frame_arrays(
     frame_params: dict[str, Any] | None = None,
     n_curve_points: int = 181,
 ) -> dict[str, Any]:
-    _require_native_feature("transform_frame_bundle_arrays")
+    backend = _require_native_feature("transform_frame_bundle_arrays")
 
     normalized_frame = normalize_frame_type(frame_type)
     ref_body = reference_body.lower()
@@ -216,7 +212,7 @@ def apply_frame_arrays(
     )
 
     try:
-        out = _native.transform_frame_bundle_arrays(
+        out = backend.transform_frame_bundle_arrays(
             body_names_out,
             np.ascontiguousarray(body_ephemeris_arr, dtype=np.float64),
             normalized_frame,
@@ -238,7 +234,7 @@ def create_native_frame_bundle(
     sample_times_et: list[float] | None = None,
     trajectory_times_et: list[float] | None = None,
 ) -> Any:
-    _require_native_feature("NativeFrameBundle")
+    backend = _require_native_feature("NativeFrameBundle")
     (
         body_names,
         body_ephemeris_arr,
@@ -252,7 +248,7 @@ def create_native_frame_bundle(
         trajectory_times_et,
     )
     try:
-        return _native.NativeFrameBundle(
+        return backend.NativeFrameBundle(
             body_names,
             body_ephemeris_arr,
             trajectory_states_arr,
@@ -310,11 +306,7 @@ def apply_frame(
                 n_curve_points=181,
             )
         else:
-            if _native is None or not hasattr(_native, "transform_frame_bundle"):
-                raise ImportError(
-                    "Failed to import `leibniz._native`. "
-                    "Build/install the extension with maturin first."
-                ) from _NATIVE_IMPORT_ERROR
+            backend = _require_native_feature("transform_frame_bundle")
             sample_times_arr = (
                 np.asarray(sample_times_et, dtype=np.float64)
                 if sample_times_et is not None
@@ -325,7 +317,7 @@ def apply_frame(
                 if trajectory_times_et is not None
                 else None
             )
-            out = _native.transform_frame_bundle(
+            out = backend.transform_frame_bundle(
                 body_ephemeris,
                 trajectory_states,
                 normalized_frame,
@@ -369,21 +361,9 @@ def compute_ground_track_terminator(
         return None
     normalized_frame = normalize_frame_type(frame_type)
     ref_body = (reference_body or "").lower()
-    if _native is None or not (
-        hasattr(_native, "compute_ground_track_terminator")
-        or hasattr(_native, "compute_ground_track_terminator_native")
-    ):
-        raise ImportError(
-            "Failed to import `leibniz._native`. "
-            "Build/install the extension with maturin first."
-        ) from _NATIVE_IMPORT_ERROR
+    backend = NativeBackend.get()
     try:
-        compute_ground_track = getattr(
-            _native,
-            "compute_ground_track_terminator",
-            getattr(_native, "compute_ground_track_terminator_native"),
-        )
-        return compute_ground_track(
+        return backend.compute_ground_track_terminator(
             body_ephemeris=body_ephemeris,
             reference_body=ref_body,
             frame_type=normalized_frame,

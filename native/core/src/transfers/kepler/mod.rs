@@ -28,6 +28,55 @@ pub(crate) fn mean_to_eccentric(m: f64, e: f64) -> f64 {
     }
 }
 
+/// Propagate Keplerian elements by a time step and return the resulting state vector.
+///
+/// Elements: a (km), e, i, raan, aop, mean_anomaly (all angles in radians).
+/// dt: time step in seconds.
+/// Returns (r, v) in km and km/s.
+pub fn propagate_keplerian_elements(
+    a_km: f64,
+    e: f64,
+    i: f64,
+    raan: f64,
+    aop: f64,
+    mean_anomaly_0: f64,
+    dt: f64,
+    mu: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let n = if e < 1.0 {
+        (mu / a_km.powi(3)).sqrt()
+    } else {
+        (-mu / a_km.powi(3)).sqrt()
+    };
+    let m = mean_anomaly_0 + n * dt;
+    let m_wrapped = if e < 1.0 {
+        m.rem_euclid(2.0 * PI)
+    } else {
+        m
+    };
+    let ea = mean_to_eccentric(m_wrapped, e);
+    let elements = [a_km, e, i, raan, aop, ea];
+    par2ic(elements, mu)
+}
+
+/// Convert true anomaly to eccentric anomaly (elliptic) or Gudermannian (hyperbolic).
+///
+/// All angles in radians.
+pub fn true_anomaly_to_eccentric_anomaly(ta_rad: f64, e: f64) -> f64 {
+    if e < 1.0 {
+        let cos_ta = ta_rad.cos();
+        let sin_ta = ta_rad.sin();
+        let denom = 1.0 + e * cos_ta;
+        let cos_ea = (e + cos_ta) / denom;
+        let sin_ea = (1.0 - e * e).sqrt() * sin_ta / denom;
+        sin_ea.atan2(cos_ea)
+    } else {
+        let tan_half_ta = (ta_rad / 2.0).tan();
+        let tan_half_ea = ((e - 1.0) / (e + 1.0)).sqrt() * tan_half_ta;
+        2.0 * tan_half_ea.atan()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // IC2par: state vector → Keplerian elements [a, e, i, OM, om, EA].
 //

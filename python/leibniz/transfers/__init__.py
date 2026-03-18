@@ -5,7 +5,6 @@ from .flyby import compute_flyby, compute_departure_dv, compute_arrival_dv
 from .tisserand import compute_tisserand_graph
 from .mga import (
     enumerate_mgadsm_sequences,
-    optimize_mga_sequence,
     optimize_mgadsm_sequence,
     propagate_mga_solution,
 )
@@ -18,7 +17,6 @@ __all__ = [
     "compute_arrival_dv",
     "compute_tisserand_graph",
     "enumerate_mgadsm_sequences",
-    "optimize_mga_sequence",
     "optimize_mgadsm_sequence",
     "propagate_mga_solution",
 ]
