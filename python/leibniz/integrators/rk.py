@@ -9,26 +9,11 @@ import numpy as np
 
 from leibniz.integrators.base import _Integrator
 from leibniz.integrators.types import EventConfig, EventOptions, _Solution
-
-try:
-    from leibniz import _native
-except Exception as _exc:  # pragma: no cover - import error path
-    try:
-        import _native  # type: ignore
-    except Exception as _exc2:  # pragma: no cover - import error path
-        _native = None
-        _NATIVE_IMPORT_ERROR = _exc2
-    else:
-        _NATIVE_IMPORT_ERROR = None
-else:
-    _NATIVE_IMPORT_ERROR = None
+from leibniz.native import NativeBackend
 
 
-def _require_native() -> None:
-    if _native is None:  # pragma: no cover - environment-dependent
-        raise ImportError(
-            "Failed to import `leibniz._native`. Build/install the extension with maturin first."
-        ) from _NATIVE_IMPORT_ERROR
+def _require_native() -> NativeBackend:
+    return NativeBackend.get()
 
 
 def _as_float64_1d(name: str, value: np.ndarray) -> np.ndarray:
@@ -179,7 +164,7 @@ class _FixedStepRK(_RungeKuttaBase):
         event_options: EventOptions | None = None,
         **kwargs,
     ) -> _Solution:
-        _require_native()
+        backend = _require_native()
         y0_arr = _as_float64_1d("y0", y0)
         t_vals_arr = _as_float64_1d("t_vals", t_vals)
         self.validate_inputs(system, y0_arr, t_vals_arr)
@@ -195,7 +180,7 @@ class _FixedStepRK(_RungeKuttaBase):
             rhs, t_vals_arr, event_cb, direction
         )
 
-        native_result = _native.integrate_fixed(
+        native_result = backend.integrate_fixed(
             rhs=rhs_int,
             y0=y0_arr,
             t_vals=t_vals_int,
@@ -272,7 +257,7 @@ class _RK45(_AdaptiveStepRK):
         event_options: EventOptions | None = None,
         **kwargs,
     ) -> _Solution:
-        _require_native()
+        backend = _require_native()
         y0_arr = _as_float64_1d("y0", y0)
         t_vals_arr = _as_float64_1d("t_vals", t_vals)
         self.validate_inputs(system, y0_arr, t_vals_arr)
@@ -288,7 +273,7 @@ class _RK45(_AdaptiveStepRK):
             rhs, t_vals_arr, event_cb, direction
         )
 
-        native_result = _native.integrate_rk45(
+        native_result = backend.integrate_rk45(
             rhs=rhs_int,
             y0=y0_arr,
             t_eval=t_vals_int,
@@ -344,7 +329,7 @@ class _DOP853(_AdaptiveStepRK):
         event_options: EventOptions | None = None,
         **kwargs,
     ) -> _Solution:
-        _require_native()
+        backend = _require_native()
         y0_arr = _as_float64_1d("y0", y0)
         t_vals_arr = _as_float64_1d("t_vals", t_vals)
         self.validate_inputs(system, y0_arr, t_vals_arr)
@@ -360,7 +345,7 @@ class _DOP853(_AdaptiveStepRK):
             rhs, t_vals_arr, event_cb, direction
         )
 
-        native_result = _native.integrate_dop853(
+        native_result = backend.integrate_dop853(
             rhs=rhs_int,
             y0=y0_arr,
             t_eval=t_vals_int,

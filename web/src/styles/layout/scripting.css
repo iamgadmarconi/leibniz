@@ -1,0 +1,383 @@
+.main-workspace[data-workspace-mode="workflow"] .workspace-workflow-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface);
+  padding: 16px;
+}
+
+.workspace-scripting-wrap {
+  display: none;
+}
+
+.scripting-panel-fieldset {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  margin: 0;
+}
+
+.scripting-panel-fieldset legend {
+  font-weight: 600;
+  padding: 0 8px;
+}
+
+.scripting-hint {
+  font-size: 11px;
+  margin-bottom: 8px;
+  color: var(--muted);
+}
+
+.maneuver-nodes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 12px;
+  min-height: 48px;
+}
+
+.maneuver-empty {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0;
+  padding: 12px 0;
+}
+
+.maneuver-node {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--surface-elevated, rgb(18 21 32));
+}
+
+.maneuver-node-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  gap: 8px;
+}
+
+.maneuver-node-drag {
+  cursor: grab;
+  color: var(--muted);
+  font-size: 14px;
+  padding: 2px 4px;
+  user-select: none;
+}
+
+.maneuver-node-drag:hover {
+  color: var(--text);
+}
+
+.maneuver-node-drag:active {
+  cursor: grabbing;
+}
+
+.maneuver-node-dragging {
+  opacity: 0.5;
+}
+
+.maneuver-node-drag-over {
+  outline: 2px dashed var(--accent, #4a9eff);
+  outline-offset: 2px;
+}
+
+.maneuver-node-label {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.maneuver-node-remove {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+
+.maneuver-node-remove:hover {
+  background: rgb(255 255 255 / 0.08);
+  color: var(--text);
+}
+
+.maneuver-trigger-frame-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-end;
+  margin-top: 12px;
+  margin-bottom: 10px;
+  width: 100%;
+}
+
+.maneuver-trigger-frame-row .maneuver-trigger-row,
+.maneuver-trigger-frame-row .maneuver-frame-row {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.maneuver-trigger-row,
+.maneuver-frame-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.maneuver-trigger-row label,
+.maneuver-frame-row label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.maneuver-trigger-select,
+.maneuver-frame-select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.maneuver-trigger-select:focus,
+.maneuver-frame-select:focus {
+  outline: none;
+  border-color: var(--accent, #4a9eff);
+}
+
+.maneuver-event-row {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.maneuver-condition-body-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.maneuver-condition-body-row .maneuver-field {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.maneuver-condition-body-row .maneuver-body-field {
+  flex: 1 1 140px;
+}
+
+.maneuver-node-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 10px;
+  margin-top: 12px;
+  width: 100%;
+}
+
+@media (max-width: 420px) {
+  .maneuver-node-fields {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.maneuver-node-fields .maneuver-field {
+  min-width: 0;
+}
+
+.maneuver-node-fields .maneuver-field input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.maneuver-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.maneuver-field label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.maneuver-field input {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.maneuver-field input:focus {
+  outline: none;
+  border-color: var(--accent, #4a9eff);
+}
+
+.maneuver-field select {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.maneuver-field select:focus {
+  outline: none;
+  border-color: var(--accent, #4a9eff);
+}
+
+.maneuver-toolbar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+/* Objective trigger type */
+.maneuver-objective-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 0;
+}
+
+.maneuver-objective-params {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.maneuver-objective-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.maneuver-objective-plan-btn {
+  white-space: nowrap;
+}
+
+.maneuver-objective-status {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.maneuver-objective-select {
+  width: 100%;
+}
+
+/* Mission script queue */
+.objective-panel { display: flex; flex-direction: column; gap: 8px; }
+
+.script-queue { display: flex; flex-direction: column; gap: 6px; }
+.script-empty { font-size: 12px; color: var(--muted); margin: 0; }
+
+.script-item {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px;
+  background: var(--surface-elevated, rgb(18 21 32));
+}
+.script-item-objective { border-left: 3px solid var(--accent, #4a9eff); }
+.script-item-condition { border-left: 3px solid #f0ad4e; }
+
+.script-item-header {
+  display: flex; align-items: center; gap: 6px;
+}
+.script-item-icon { font-size: 12px; color: var(--muted); flex-shrink: 0; }
+.script-item-wait-label {
+  font-size: 11px; color: var(--muted); flex-shrink: 0;
+}
+.script-item-type {
+  flex: 1;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+.script-item-remove {
+  width: 20px; height: 20px;
+  border: none; background: none; color: var(--muted);
+  cursor: pointer; font-size: 14px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+}
+.script-item-remove:hover { color: #f44336; }
+
+.script-item-params {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px;
+}
+.script-param-field { display: flex; flex-direction: column; gap: 2px; }
+.script-param-row { display: flex; align-items: center; gap: 8px; }
+.script-param-row .frame-axes-toggle { margin-left: 0; }
+.script-param-inline-label { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.script-element-targets { display: flex; flex-direction: column; gap: 4px; }
+.script-element-targets .script-param-row input { min-width: 60px; }
+.script-target-remove {
+  padding: 2px 6px; font-size: 14px; line-height: 1;
+  background: transparent; border: none; color: var(--muted); cursor: pointer;
+}
+.script-target-remove:hover { color: #f44336; }
+.script-add-target { margin-top: 4px; }
+.script-param-field > label { font-size: 10px; color: var(--muted); }
+.script-param-field input:not([type="checkbox"]),
+.script-param-field select {
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  min-width: 70px;
+}
+.script-toolbar { display: flex; gap: 6px; }
+.script-actions { display: flex; gap: 6px; align-items: center; }
+.script-strategy {
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+.script-plan-btn {
+  padding: 4px 14px;
+  border: 1px solid var(--accent, #4a9eff);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--accent, #4a9eff);
+  cursor: pointer; font-size: 12px; font-weight: 600;
+}
+.script-plan-btn:hover { background: var(--accent, #4a9eff); color: var(--bg); }
+
+.script-result {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px;
+  font-size: 12px;
+}
+.script-result-header { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.script-converged { color: #4caf50; font-weight: 600; }
+.script-failed { color: #f44336; font-weight: 600; }
+.script-burns, .script-steps { margin-top: 4px; }
+.script-burn-line, .script-step-line { font-family: monospace; font-size: 11px; padding: 1px 0; }
+.script-apply-btn { margin-top: 6px; }

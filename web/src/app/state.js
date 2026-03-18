@@ -1,4 +1,6 @@
-export const appState = {
+import { createStore } from "./store.js";
+
+const store = createStore({
   models: [],
   lastResult: null,
   bodyCatalog: [],
@@ -12,55 +14,64 @@ export const appState = {
     central_body_radius: 6378.137,
     state_type: "cartesian",
   },
-};
+});
+
+/** Backwards-compatible mutable reference to app state. */
+export const appState = store.getState();
+
+/** Subscribe to all app state changes. */
+export function subscribeAppState(cb) {
+  return store.subscribe(cb);
+}
 
 export function getModels() {
-  return appState.models;
+  return store.getState().models;
 }
 
 export function setModels(models) {
-  appState.models = models;
-  return appState.models;
+  store.setState({ models });
+  return store.getState().models;
 }
 
 export function getLastResult() {
-  return appState.lastResult;
+  return store.getState().lastResult;
 }
 
 export function setLastResult(lastResult) {
-  appState.lastResult = lastResult;
-  return appState.lastResult;
+  store.setState({ lastResult });
+  return store.getState().lastResult;
 }
 
 export function getBodyCatalog() {
-  return appState.bodyCatalog;
+  return store.getState().bodyCatalog;
 }
 
 export function setBodyCatalog(bodyCatalog) {
-  appState.bodyCatalog = bodyCatalog;
-  return appState.bodyCatalog;
+  store.setState({ bodyCatalog });
+  return store.getState().bodyCatalog;
 }
 
 export function getCr3bpMode() {
-  return appState.cr3bpMode;
+  return store.getState().cr3bpMode;
 }
 
 export function setCr3bpMode(cr3bpMode) {
-  appState.cr3bpMode = cr3bpMode;
-  return appState.cr3bpMode;
+  store.setState({ cr3bpMode });
+  return store.getState().cr3bpMode;
 }
 
 export function getPlanningContext() {
-  return appState.planningContext;
+  return store.getState().planningContext;
 }
 
 export function updatePlanningContext(updates) {
-  Object.assign(appState.planningContext, updates);
+  const current = store.getState().planningContext;
+  store.setState({ planningContext: { ...current, ...updates } });
 }
 
 /** Store a reference to the simulation form controller for the objective planner. */
 export function setFormController(controller) {
-  appState.formController = controller;
+  store.setState({ formController: controller });
 }
 
 /**
@@ -68,7 +79,8 @@ export function setFormController(controller) {
  * Falls back to appState.planningContext if the form controller isn't available.
  */
 export function readFormPlanningContext() {
-  const ctrl = appState.formController;
+  const s = store.getState();
+  const ctrl = s.formController;
   if (!ctrl?.buildSimulationPayload) {
     throw new Error("Simulation form not initialized — cannot read planning context");
   }
@@ -87,7 +99,7 @@ export function readFormPlanningContext() {
   let mu = payload.dynamics?.params?.mu;
   if (mu == null || !Number.isFinite(mu) || mu <= 0) {
     const cb = (payload.central_body || "earth").toLowerCase();
-    const catalog = appState.bodyCatalog || [];
+    const catalog = s.bodyCatalog || [];
     const entry = catalog.find((b) => (b.id || b.name || "").toLowerCase() === cb);
     mu = entry?.mu;
   }
@@ -102,7 +114,7 @@ export function readFormPlanningContext() {
     : (payload.dynamics?.model_id === "cr3bp" ? "cr3bp" : "two_body");
 
   const cb = (payload.central_body || "earth").toLowerCase();
-  const catalog = appState.bodyCatalog || [];
+  const catalog = s.bodyCatalog || [];
   const bodyEntry = catalog.find((b) => (b.id || b.name || "").toLowerCase() === cb);
   const radius = bodyEntry?.radius_km ?? null;
 

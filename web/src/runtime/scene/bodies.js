@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
-import { EarthLOD } from "./earth-lod.js";
+import { createEarthSurfaceMaterial, setupEarthLOD, loadEarthDetailTextures } from "./earth-renderer.js";
+import { swallow } from "../../app/errors.js";
 
 export const MIN_PIXEL_SIZE = 6;
 
@@ -212,7 +213,7 @@ function loadAsteroidSpinAndApply(spinPath, mesh) {
       mesh.userData.obliquityRad = THREE.MathUtils.degToRad(parsed.obliquityDeg);
       mesh.rotation.x = mesh.userData.obliquityRad;
     })
-    .catch(() => {});
+    .catch(swallow);
 }
 
 const TEX_SIZE = 128;
@@ -421,6 +422,36 @@ function getTexturePromiseKey(cache, cacheKey) {
   return `texture:${cacheKey}`;
 }
 
+/**
+ * Creates ring geometry with polar UV mapping so textures map correctly:
+ * - u = radial (0 at inner edge, 1 at outer edge)
+ * - v = angular (0 to 1 around the ring)
+ * This matches Saturn ring textures where horizontal = radial, vertical = angular.
+ */
+function createRingGeometryWithPolarUVs(innerRadius, outerRadius, thetaSegments, phiSegments) {
+  const geom = new THREE.RingGeometry(innerRadius, outerRadius, thetaSegments, phiSegments);
+  const pos = geom.attributes.position;
+  const uvs = new Float32Array(pos.count * 2);
+  const radiusSpan = outerRadius - innerRadius;
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const r = Math.hypot(x, y);
+    const angle = Math.atan2(y, x);
+    const u = (r - innerRadius) / radiusSpan;
+    const v = (angle + Math.PI) / (2 * Math.PI);
+    uvs[i * 2] = u;
+    uvs[i * 2 + 1] = v;
+  }
+  geom.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+  return geom;
+}
+
+/**
+ * Generates a radial profile texture for ring alpha. Uses horizontal axis = radial
+ * (0 = inner edge, 1 = outer edge) to match polar UV mapping. Vertical is uniform.
+ */
 function generateRingProfileTexture(bodyId) {
   if (ringProfileTextureCache[bodyId]) return ringProfileTextureCache[bodyId];
 
@@ -431,20 +462,19 @@ function generateRingProfileTexture(bodyId) {
   const outerRadiusKm = defaults.ringOuterRadiusKm ?? Math.max(...ringZones.map((zone) => zone.outerRadiusKm));
   const innerRadiusKm = defaults.ringInnerRadiusKm ?? Math.min(...ringZones.map((zone) => zone.innerRadiusKm));
   const featherKm = Math.max(80, (outerRadiusKm - innerRadiusKm) * 0.002);
-  const size = 1024;
+  const width = 1024;
+  const height = 64;
   const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
+  canvas.width = width;
+  canvas.height = height;
   const ctx = canvas.getContext("2d");
-  const image = ctx.createImageData(size, size);
+  const image = ctx.createImageData(width, height);
   const data = image.data;
-  const half = size * 0.5;
 
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const dx = (x + 0.5 - half) / half;
-      const dy = (y + 0.5 - half) / half;
-      const radiusKm = Math.hypot(dx, dy) * outerRadiusKm;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const u = (x + 0.5) / width;
+      const radiusKm = innerRadiusKm + u * (outerRadiusKm - innerRadiusKm);
 
       let alpha = 0;
       for (const zone of ringZones) {
@@ -458,7 +488,7 @@ function generateRingProfileTexture(bodyId) {
       }
 
       const shade = Math.round(255 * alpha);
-      const idx = (y * size + x) * 4;
+      const idx = (y * width + x) * 4;
       data[idx] = shade;
       data[idx + 1] = shade;
       data[idx + 2] = shade;
@@ -468,6 +498,8 @@ function generateRingProfileTexture(bodyId) {
 
   ctx.putImageData(image, 0, 0);
   const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
   tex.needsUpdate = true;
   ringProfileTextureCache[bodyId] = tex;
   return tex;
@@ -479,11 +511,7 @@ function createBodySurfaceMaterial(bodyId, texture) {
     return new THREE.MeshBasicMaterial({ map: texture });
   }
   if (bodyId === "earth") {
-    return new THREE.MeshPhongMaterial({
-      map: texture,
-      shininess: 18,
-      specular: new THREE.Color(0x5a6672),
-    });
+    return createEarthSurfaceMaterial(texture);
   }
   return new THREE.MeshStandardMaterial({
     map: texture,
@@ -927,12 +955,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
       }
     });
   } else if (bodyId === "earth") {
-    const earthLod = new EarthLOD(sceneRadius);
-    const fallbackSphere = new THREE.Mesh(sharedSphereGeometry, surfaceMaterial);
-    fallbackSphere.scale.setScalar(sceneRadius);
-    earthLod.setFallback(fallbackSphere);
-    mesh.add(earthLod.getGroup());
-    mesh.userData.earthLOD = earthLod;
+    setupEarthLOD(mesh, sceneRadius, surfaceMaterial, sharedSphereGeometry);
   } else {
     const bodySurfaceMesh = new THREE.Mesh(sharedSphereGeometry, surfaceMaterial);
     bodySurfaceMesh.scale.setScalar(sceneRadius);
@@ -964,25 +987,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   }
 
   if (bodyId === "earth" && surfaceMaterial.isMeshPhongMaterial) {
-    loadSurfaceDetailTexture(bodyId, "bumpTexture", (tex) => {
-      surfaceMaterial.bumpMap = tex;
-      surfaceMaterial.bumpScale = 0.03;
-      surfaceMaterial.needsUpdate = true;
-      if (placeholderMaterial?.isMeshPhongMaterial) {
-        placeholderMaterial.bumpMap = tex;
-        placeholderMaterial.bumpScale = 0.03;
-        placeholderMaterial.needsUpdate = true;
-      }
-    });
-
-    loadSurfaceDetailTexture(bodyId, "specularTexture", (tex) => {
-      surfaceMaterial.specularMap = tex;
-      surfaceMaterial.needsUpdate = true;
-      if (placeholderMaterial?.isMeshPhongMaterial) {
-        placeholderMaterial.specularMap = tex;
-        placeholderMaterial.needsUpdate = true;
-      }
-    });
+    loadEarthDetailTextures(surfaceMaterial, placeholderMaterial, loadSurfaceDetailTexture);
   }
 
   if (defaults?.atmosphereTexture) {
@@ -1016,7 +1021,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     const innerRadius = (defaults.ringInnerRadiusKm ?? radiusKm * (defaults.ringInnerRadius ?? 1.2)) * sceneScale;
     const outerRadius = (defaults.ringOuterRadiusKm ?? radiusKm * (defaults.ringOuterRadius ?? 2.3)) * sceneScale;
     const ringProfile = generateRingProfileTexture(bodyId);
-    const ringGeom = new THREE.RingGeometry(innerRadius, outerRadius, 128);
+    const ringGeom = createRingGeometryWithPolarUVs(innerRadius, outerRadius, 128, 64);
     const ringMat = new THREE.MeshStandardMaterial({
       color: 0xf0dfc2,
       transparent: true,
@@ -1032,6 +1037,10 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     ringMesh.rotation.x = Math.PI / 2;
     mesh.add(ringMesh);
     loadRingTexture(bodyId, (tex) => {
+      if (tex) {
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+      }
       ringMat.map = tex;
       ringMat.needsUpdate = true;
     });

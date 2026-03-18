@@ -1,14 +1,10 @@
-import { initManeuverUI } from "../../app/maneuver-ui.js";
-import { renderObjectivePanel } from "../../app/objective-ui.js";
-import { subscribe as subscribeObjective } from "../../app/objective-state.js";
-
 function bindManeuverScripting(ctx) {
-  initManeuverUI(ctx.root);
+  ctx.onManeuverInit?.(ctx.root);
 
   const objectivePanel = ctx.root.getElementById("objectivePanel");
   if (objectivePanel) {
-    renderObjectivePanel(objectivePanel);
-    subscribeObjective(() => renderObjectivePanel(objectivePanel));
+    ctx.onObjectivePanelRender?.(objectivePanel);
+    ctx.onObjectiveStateSubscribe?.(() => ctx.onObjectivePanelRender?.(objectivePanel));
   }
 }
 

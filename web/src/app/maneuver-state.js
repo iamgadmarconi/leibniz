@@ -7,6 +7,8 @@
  * trigger_type: "epoch" (default) or "event".
  */
 
+import { createStore } from "./store.js";
+
 /** All supported event conditions. */
 export const EVENT_CONDITIONS = [
   { id: "periapsis", label: "Periapsis", tier: 1 },
@@ -22,12 +24,7 @@ export const EVENT_CONDITIONS = [
   { id: "eclipse_exit", label: "Eclipse Exit", tier: 3, hasBody: true },
 ];
 
-let maneuvers = [];
-const listeners = new Set();
-
-function notify() {
-  for (const cb of listeners) cb();
-}
+const store = createStore([]);
 
 const VALID_TRIGGER_TYPES = new Set(["epoch", "event"]);
 
@@ -50,56 +47,55 @@ function normalizeManeuver(m, index) {
 }
 
 export function getManeuvers() {
-  return [...maneuvers];
+  return [...store.getState()];
 }
 
 export function setManeuvers(list) {
-  maneuvers = (list || []).map((m, i) => normalizeManeuver(m, i));
-  notify();
+  const normalized = (list || []).map((m, i) => normalizeManeuver(m, i));
+  store.setState(normalized);
 }
 
 export function addManeuver(m) {
   const id = m.id ?? `m${Date.now()}`;
-  maneuvers = [...maneuvers, normalizeManeuver({ ...m, id }, maneuvers.length)];
-  notify();
+  store.setState((prev) => [...prev, normalizeManeuver({ ...m, id }, prev.length)]);
   return id;
 }
 
 export function updateManeuver(id, m) {
-  const idx = maneuvers.findIndex((x) => x.id === id);
-  if (idx < 0) return;
-  maneuvers = [...maneuvers];
-  const prev = maneuvers[idx];
-  maneuvers[idx] = {
-    ...prev,
-    ...Object.fromEntries(
-      Object.entries(m).filter(([, v]) => v !== undefined),
-    ),
-    id,
-  };
-  notify();
+  store.setState((prev) => {
+    const idx = prev.findIndex((x) => x.id === id);
+    if (idx < 0) return prev;
+    const updated = [...prev];
+    const existing = updated[idx];
+    updated[idx] = {
+      ...existing,
+      ...Object.fromEntries(
+        Object.entries(m).filter(([, v]) => v !== undefined),
+      ),
+      id,
+    };
+    return updated;
+  });
 }
 
 export function removeManeuver(id) {
-  maneuvers = maneuvers.filter((x) => x.id !== id);
-  notify();
+  store.setState((prev) => prev.filter((x) => x.id !== id));
 }
 
 export function reorderManeuvers(fromIndex, toIndex) {
   if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
-  const list = [...maneuvers];
-  const [removed] = list.splice(fromIndex, 1);
-  list.splice(toIndex, 0, removed);
-  maneuvers = list;
-  notify();
+  store.setState((prev) => {
+    const list = [...prev];
+    const [removed] = list.splice(fromIndex, 1);
+    list.splice(toIndex, 0, removed);
+    return list;
+  });
 }
 
 export function clearManeuvers() {
-  maneuvers = [];
-  notify();
+  store.setState([]);
 }
 
 export function subscribe(callback) {
-  listeners.add(callback);
-  return () => listeners.delete(callback);
+  return store.subscribe(() => callback());
 }

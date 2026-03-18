@@ -1,9 +1,3 @@
-import {
-  CR3BP_SYSTEMS as DEFAULT_CR3BP_SYSTEMS,
-  bodyColors as DEFAULT_BODY_COLORS,
-  bodyMuFallback as DEFAULT_BODY_MU_FALLBACK,
-  presets as DEFAULT_PRESETS,
-} from "../../app/constants.js";
 import { createDomMap } from "./dom-map.js";
 import { createSimulationFormApi } from "./api.js";
 import {
@@ -57,10 +51,14 @@ export function createSimulationFormController(config) {
       }
     },
     onRunComplete = null,
-    bodyColors = DEFAULT_BODY_COLORS,
-    bodyMuFallback = DEFAULT_BODY_MU_FALLBACK,
-    cr3bpSystems = DEFAULT_CR3BP_SYSTEMS,
-    presets = DEFAULT_PRESETS,
+    bodyColors = {},
+    bodyMuFallback = {},
+    cr3bpSystems = [],
+    presets = {},
+    getManeuvers = () => [],
+    onManeuverInit = () => {},
+    onObjectivePanelRender = () => {},
+    onObjectiveStateSubscribe = () => {},
     initialModels = [],
     initialBodyCatalog = [],
     simulateRequest = null,
@@ -111,6 +109,10 @@ export function createSimulationFormController(config) {
     bodyMuFallback,
     cr3bpSystems,
     presets,
+    getManeuvers,
+    onManeuverInit,
+    onObjectivePanelRender,
+    onObjectiveStateSubscribe,
     focusOnBody,
     populateModelSelect: () => {},
     populateCentralBodySelect: () => {},
@@ -590,9 +592,3 @@ export function createSimulationFormController(config) {
   };
 }
 
-export {
-  DEFAULT_BODY_COLORS,
-  DEFAULT_BODY_MU_FALLBACK,
-  DEFAULT_CR3BP_SYSTEMS,
-  DEFAULT_PRESETS,
-};

@@ -1,0 +1,269 @@
+/**
+ * scene-lifecycle.js
+ *
+ * Scene initialisation, the render/animation loop, and animation-state
+ * accessors (play/pause, speed, scrubber, time).
+ */
+
+import * as THREE from "three";
+import { fetchBodies } from "./api.js";
+import { createScene, resizeRenderer } from "./scene/scene.js";
+import { CameraController } from "./scene/camera.js";
+import { updateOrbitTrails } from "./scene/orbits.js";
+import { TrajectoryRenderer } from "./scene/trajectory.js";
+import { HUD } from "./scene/hud.js";
+import { createFrameVectorsOverlay } from "./scene/vectors.js";
+import { eclipticToScene, SCENE_SCALE } from "./scene-context.js";
+
+const MAX_FRAME_DELTA_SEC = 0.25;
+
+export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
+
+  // ── Animation-state accessors ─────────────────────────────────────
+
+  function setAnimationTime(t) {
+    sctx.animTime = t;
+    bodyManager.refreshSceneForCurrentTime();
+  }
+
+  function setAnimationPlaying(playing) {
+    sctx.animPlaying = playing;
+    sctx.lastFrameTimestampMs = null;
+  }
+
+  function setAnimationSpeed(speed) {
+    sctx.animSpeed = speed;
+  }
+
+  function setScrubberCallback(cb) {
+    sctx.onScrubberUpdate = cb;
+  }
+
+  function hasTrajectory() {
+    return sctx.trajectoryRenderer.marker != null;
+  }
+
+  function getHUD() {
+    return sctx.hud;
+  }
+
+  // ── Render loop ───────────────────────────────────────────────────
+
+  function renderLoop(frameTimestampMs = 0) {
+    requestAnimationFrame(renderLoop);
+
+    const container = sctx.renderer.domElement.parentElement;
+    resizeRenderer(sctx.renderer, sctx.camera, container);
+
+    const frameDeltaSec = sctx.lastFrameTimestampMs == null
+      ? 0
+      : Math.min(Math.max((frameTimestampMs - sctx.lastFrameTimestampMs) / 1000, 0), MAX_FRAME_DELTA_SEC);
+    sctx.lastFrameTimestampMs = frameTimestampMs;
+
+    if (sctx.animPlaying && sctx.animTimes && sctx.animTimes.length > 1) {
+      const startTime = sctx.animTimes[0];
+      const endTime = sctx.animTimes[sctx.animTimes.length - 1];
+      const span = endTime - startTime;
+      if (span > 0 && frameDeltaSec > 0) {
+        sctx.animTime += frameDeltaSec * sctx.animSpeed;
+        if (sctx.animTime > endTime) {
+          sctx.animTime = startTime + ((sctx.animTime - startTime) % span);
+        }
+      }
+
+      sctx.trajectoryRenderer.setTime(sctx.animTime);
+
+      for (const [id, mesh] of Object.entries(sctx.bodyMeshes)) {
+        if (mesh.userData.isStation) continue;
+        const pos = bodyManager.interpolateBodyPosition(id, sctx.animTime);
+        if (pos) mesh.position.set(pos[0], pos[1], pos[2]);
+      }
+      bodyManager.positionStationsOnSurface();
+
+      updateOrbitTrails(sctx.orbitLines, bodyManager.getTimeFraction(sctx.animTime));
+
+      if (sctx.onScrubberUpdate) sctx.onScrubberUpdate(sctx.animTime);
+    }
+
+    if (sctx.cameraController.currentFocus) {
+      if (sctx.cameraController.currentFocus === "spacecraft" && sctx.trajectoryRenderer.marker) {
+        sctx.cameraController.trackBody(sctx.trajectoryRenderer.marker.position);
+      } else {
+        const focusMesh = sctx.bodyMeshes[sctx.cameraController.currentFocus];
+        if (focusMesh) {
+          sctx.cameraController.trackBody(focusMesh.position);
+        }
+      }
+    }
+
+    sctx.cameraController.update();
+
+    bodyManager.updateBodyRotations();
+
+    const earthMesh = sctx.bodyMeshes["earth"];
+    if (earthMesh?.userData.earthLOD) {
+      earthMesh.userData.earthLOD.update(sctx.camera, earthMesh.matrixWorld);
+    }
+
+    bodyManager.enforceMinPixelSize();
+
+    const bodyPositions = {};
+    for (const [id, mesh] of Object.entries(sctx.bodyMeshes)) {
+      bodyPositions[id] = mesh.position;
+    }
+    sctx.hud.updateLabels(bodyPositions, sctx.camera, sctx.renderer, { getDisplayName: bodyManager.getBodyDisplayName });
+
+    const hudData = {
+      epoch: sctx.epochStr,
+      elapsed: sctx.animTimes ? sctx.animTime - sctx.animTimes[0] : 0,
+      focusedBody: bodyManager.getBodyDisplayName(sctx.cameraController.currentFocus) || "\u2014",
+      bodyDistances: {},
+    };
+
+    if (sctx.cameraController.currentFocus) {
+      const focusMesh = sctx.bodyMeshes[sctx.cameraController.currentFocus];
+      if (focusMesh) {
+        hudData.bodyDistances.sun = focusMesh.position.length() / SCENE_SCALE;
+        if (sctx.trajectoryRenderer.marker) {
+          hudData.bodyDistances._spacecraft =
+            focusMesh.position.distanceTo(sctx.trajectoryRenderer.marker.position) / SCENE_SCALE;
+        }
+      }
+    }
+
+    const scState = bodyManager.interpolateSpacecraftState(sctx.animTime);
+    if (scState && scState.length >= 6) {
+      let relPos = [scState[0], scState[1], scState[2]];
+      let relVel = [scState[3], scState[4], scState[5]];
+
+      const focusedId = sctx.cameraController.currentFocus;
+      if (focusedId && focusedId !== "spacecraft") {
+        const bodyState = bodyManager.interpolateBodyEclipticState(focusedId, sctx.animTime);
+        if (bodyState) {
+          relPos = [relPos[0] - bodyState.pos[0], relPos[1] - bodyState.pos[1], relPos[2] - bodyState.pos[2]];
+          relVel = [relVel[0] - bodyState.vel[0], relVel[1] - bodyState.vel[1], relVel[2] - bodyState.vel[2]];
+        }
+      }
+
+      hudData.scPosition = relPos;
+      hudData.scVelocity = relVel;
+    }
+
+    sctx.hud.update(hudData);
+
+    if (sctx.vectorsOverlay) {
+      const axesVisible = document.getElementById("frameAxesToggle")?.checked ?? false;
+      sctx.vectorsOverlay.update(
+        sctx.animTime,
+        axesVisible ? sctx.frameVectorsData : null,
+        sctx.animTimes,
+        sctx.scStates,
+        sctx.bodyMeshes ? Object.fromEntries(
+          Object.entries(sctx.bodyMeshes).map(([id, m]) => [id, m.position])
+        ) : {},
+        sctx.frameReferenceBody,
+        (id) => bodyManager.getBodyRadiusKm(id),
+        SCENE_SCALE,
+      );
+    }
+
+    sctx.renderer.render(sctx.scene, sctx.camera);
+  }
+
+  // ── Scene initialisation ──────────────────────────────────────────
+
+  async function initializeScene(root = document) {
+    if (sctx.sceneInitialized) return true;
+
+    const canvas = root.getElementById("solarCanvas");
+    if (!canvas) return false;
+
+    const sceneData = createScene(canvas);
+    sctx.renderer = sceneData.renderer;
+    sctx.scene = sceneData.scene;
+    sctx.camera = sceneData.camera;
+    sctx.sunLight = sceneData.sunLight;
+
+    sctx.cameraController = new CameraController(sctx.camera, sctx.renderer.domElement, sctx.scene);
+
+    const container = canvas.parentElement;
+    container.style.position = "relative";
+    sctx.hud = new HUD(container);
+
+    sctx.trajectoryRenderer = new TrajectoryRenderer();
+
+    sctx.vectorsOverlay = createFrameVectorsOverlay(eclipticToScene, SCENE_SCALE);
+    sctx.scene.add(sctx.vectorsOverlay.group);
+
+    const raycaster = new THREE.Raycaster();
+    const mouse = new THREE.Vector2();
+
+    sctx.renderer.domElement.addEventListener("dblclick", (event) => {
+      const rect = sctx.renderer.domElement.getBoundingClientRect();
+      mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(mouse, sctx.camera);
+
+      const targets = Object.values(sctx.bodyMeshes);
+      if (sctx.trajectoryRenderer.marker) targets.push(sctx.trajectoryRenderer.marker);
+      const hits = raycaster.intersectObjects(targets, true);
+      if (hits.length > 0) {
+        let obj = hits[0].object;
+        while (obj && !obj.userData.bodyId && obj.parent) obj = obj.parent;
+        const bodyId = obj?.userData?.bodyId || "spacecraft";
+        const radius = (obj?.userData?.radiusKm || 100) * SCENE_SCALE;
+        const pos = obj === sctx.trajectoryRenderer.marker
+          ? sctx.trajectoryRenderer.marker.position
+          : obj.position;
+        sctx.cameraController.focusBody(bodyId, pos, radius);
+        const focusSelect = document.getElementById("focusSelect");
+        if (focusSelect && focusSelect.querySelector(`option[value="${bodyId}"]`)) {
+          focusSelect.value = bodyId;
+        }
+      }
+    });
+
+    try {
+      const bodies = await fetchBodies();
+      bodyManager.setSceneBodyCatalog(bodies);
+    } catch {
+      // bodies endpoint may not be available yet
+    }
+
+    frameManager.subscribeBurnMarkers();
+
+    sctx.sceneInitialized = true;
+    requestAnimationFrame(renderLoop);
+    return true;
+  }
+
+  function initScene(root = document) {
+    if (sctx.sceneInitialized) {
+      return Promise.resolve(true);
+    }
+
+    if (!sctx.sceneInitPromise) {
+      sctx.sceneInitPromise = initializeScene(root).catch((error) => {
+        sctx.sceneInitPromise = null;
+        throw error;
+      });
+    }
+
+    return sctx.sceneInitPromise.then((initialized) => {
+      if (!initialized) {
+        sctx.sceneInitPromise = null;
+      }
+      return initialized;
+    });
+  }
+
+  return {
+    initScene,
+    setAnimationTime,
+    setAnimationPlaying,
+    setAnimationSpeed,
+    setScrubberCallback,
+    hasTrajectory,
+    getHUD,
+  };
+}

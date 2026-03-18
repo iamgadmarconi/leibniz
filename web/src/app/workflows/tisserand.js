@@ -4,6 +4,7 @@
  */
 
 import { createBodySelector } from "../../ui/body-selector.js";
+import { swallow } from "../errors.js";
 import { TISSERAND_COLORS, bodyEntriesFromCatalog } from "./flyby-shared.js";
 
 /**
@@ -146,7 +147,7 @@ export function createTisserandWorkflow(ctx) {
   // ---- Bind events ----
 
   ctx.els.workflowTisserandComputeBtnEl?.addEventListener("click", () => {
-    computeTisserandGraph().catch(() => {});
+    computeTisserandGraph().catch(swallow);
   });
 
   // ---- Initial sync ----

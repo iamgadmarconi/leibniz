@@ -1,4 +1,5 @@
 import { createArtifactStore } from "./artifact-store.js";
+import { swallow } from "./errors.js";
 
 function typeLabel(type) {
   const map = {
@@ -116,7 +117,7 @@ export function createArtifactLibraryController(config) {
 
   function queuePersist(task) {
     persistChain = persistChain
-      .catch(() => {})
+      .catch(swallow)
       .then(async () => {
         await task();
       });

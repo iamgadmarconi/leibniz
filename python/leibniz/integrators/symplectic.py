@@ -8,27 +8,11 @@ import numpy as np
 
 from leibniz.integrators.base import _Integrator
 from leibniz.integrators.types import EventConfig, EventOptions, _Solution
-
-try:
-    from leibniz import _native
-except Exception as _exc:  # pragma: no cover - import error path
-    try:
-        import _native  # type: ignore
-    except Exception as _exc2:  # pragma: no cover - import error path
-        _native = None
-        _NATIVE_IMPORT_ERROR = _exc2
-    else:
-        _NATIVE_IMPORT_ERROR = None
-else:
-    _NATIVE_IMPORT_ERROR = None
+from leibniz.native import NativeBackend
 
 
-def _require_native() -> None:
-    if _native is None:  # pragma: no cover - environment-dependent
-        raise ImportError(
-            "Failed to import `leibniz._native`. "
-            "Build/install the extension with maturin first."
-        ) from _NATIVE_IMPORT_ERROR
+def _require_native() -> NativeBackend:
+    return NativeBackend.get()
 
 
 def _typed_list_to_python(typed_list) -> list:
@@ -79,7 +63,7 @@ class _ExtendedSymplectic(_Integrator):
         event_options: EventOptions | None = None,
         **kwargs,
     ) -> _Solution:
-        _require_native()
+        backend = _require_native()
         y0_arr = np.asarray(y0, dtype=np.float64).ravel()
         t_vals_arr = np.asarray(t_vals, dtype=np.float64).ravel()
         self.validate_inputs(system, y0_arr, t_vals_arr)
@@ -101,7 +85,7 @@ class _ExtendedSymplectic(_Integrator):
         # Symplectic splitting operators naturally reverse when given negative
         # dt, so we pass the user's time array directly -- no negation needed
         # for backward integration (unlike RK where we must negate the RHS).
-        native_result = _native.integrate_symplectic(
+        native_result = backend.integrate_symplectic(
             jac_h=jac_h_py,
             clmo_h=clmo_h_py,
             y0=y0_arr,

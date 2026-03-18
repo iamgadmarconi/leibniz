@@ -6,15 +6,15 @@ from typing import Any
 
 import numpy as np
 
-from leibniz.astro import (
-    BODY_CATALOG,
-    epoch_to_et,
-    et_to_utc,
-    get_body_state,
-    load_kernels,
-)
-from leibniz.astro.asteroids import ASTEROID_BODY_CATALOG, is_asteroid_body_name
+from leibniz.astro.catalog import BODY_CATALOG
+from leibniz.ephemeris import epoch_to_et, et_to_utc, load_kernels
+from leibniz.astro.asteroids import is_asteroid_body_name
 from leibniz.native import NativeBackend
+from leibniz.types import (
+    MGAEnumerateRequest,
+    MGADSMOptimizeRequest,
+    MGAPropagateRequest,
+)
 
 MU_SUN = BODY_CATALOG["sun"].mu
 
@@ -43,13 +43,11 @@ def _body_entry(body_id: str):
             (),
             {"mu": 0.0, "radius_km": 0.0, "min_flyby_altitude_km": 0.0},
         )()
-    entry = BODY_CATALOG.get(key)
-    if entry is not None:
-        return entry
-    entry = ASTEROID_BODY_CATALOG.get(key)
-    if entry is not None:
-        return entry
-    raise ValueError(f"Unknown body: {body_id}")
+    from leibniz.ephemeris import EphemerisService
+    try:
+        return EphemerisService.get().resolve_body(key)
+    except KeyError:
+        raise ValueError(f"Unknown body: {body_id}")
 
 
 def _normalize_bound_pair(raw: Any, label: str) -> list[float]:
@@ -91,66 +89,32 @@ def _validate_sequence(sequence: list[str], custom_target: Any = None) -> list[s
     return normalized
 
 
-def _ephemeris_sample_count(start_et: float, end_et: float) -> int:
-    duration_s = max(float(end_et) - float(start_et), 0.0)
-    samples_per_day = 1.0
-    n_samples = int(np.ceil(duration_s / 86400.0 * samples_per_day)) + 1
-    return max(256, min(n_samples, 8192))
-
-
 def _build_ephemeris_tables(
     sequence: list[str],
     t0_lo: float,
     t0_hi: float,
     mission_horizon_s: float,
 ) -> list[dict[str, Any]]:
+    from leibniz.ephemeris import EphemerisService
+    svc = EphemerisService.get()
     unique_bodies = list(dict.fromkeys(sequence))
     start_et = float(t0_lo)
     end_et = max(float(t0_hi), start_et) + max(float(mission_horizon_s), 0.0)
-    sample_times = np.linspace(
-        start_et,
-        end_et,
-        num=_ephemeris_sample_count(start_et, end_et),
-        dtype=np.float64,
-    ).tolist()
-    tables: list[dict[str, Any]] = []
+    sample_times = svc.compute_sample_times_et(start_et, end_et)
+
+    regular = [b for b in unique_bodies if b != "custom_target"]
+    tables = svc.build_ephemeris_tables(regular, sample_times)
+
     for body_id in unique_bodies:
-        body = _body_entry(body_id)
-        table = {
-            "body_id": body_id,
-            "mu": body.mu,
-            "radius_km": body.radius_km,
-            "min_flyby_altitude_km": getattr(body, "min_flyby_altitude_km", 200.0),
-        }
-        if body_id != "custom_target":
-            positions: list[float] = []
-            velocities: list[float] = []
-            for epoch_et in sample_times:
-                state = get_body_state(body_id, float(epoch_et))
-                positions.extend(float(value) for value in state[:3])
-                velocities.extend(float(value) for value in state[3:])
-            table["times_et"] = sample_times
-            table["positions"] = positions
-            table["velocities"] = velocities
-        tables.append(table)
+        if body_id == "custom_target":
+            body = _body_entry(body_id)
+            tables.append({
+                "body_id": body_id,
+                "mu": body.mu,
+                "radius_km": body.radius_km,
+                "min_flyby_altitude_km": getattr(body, "min_flyby_altitude_km", 200.0),
+            })
     return tables
-
-
-def _sample_body_positions_at_offsets(
-    body_names: list[str],
-    epoch_et: float,
-    sample_offsets: list[float],
-) -> dict[str, list[list[float]]]:
-    offsets = [float(offset) for offset in sample_offsets]
-    positions_by_body: dict[str, list[list[float]]] = {}
-    for body_name in body_names:
-        if body_name == "sun":
-            positions_by_body[body_name] = [[0.0, 0.0, 0.0] for _ in offsets]
-            continue
-        positions_by_body[body_name] = [
-            get_body_state(body_name, float(epoch_et) + offset)[:3] for offset in offsets
-        ]
-    return positions_by_body
 
 
 def _add_solution_utc_fields(result: dict[str, Any]) -> dict[str, Any]:
@@ -178,12 +142,12 @@ def _plain_mapping(value: Any) -> dict[str, Any]:
     raise TypeError("Expected mapping-like mgadsm leg payload")
 
 
-def enumerate_mgadsm_sequences(req: Any) -> dict[str, Any]:
+def enumerate_mgadsm_sequences(req: MGAEnumerateRequest) -> dict[str, Any]:
     """Enumerate candidate flyby body sequences."""
     native = NativeBackend.get()
-    departure = str(getattr(req, "departure_body", "earth")).strip().lower()
-    arrival = str(getattr(req, "arrival_body", "jupiter")).strip().lower()
-    candidates = [str(body).strip().lower() for body in getattr(req, "flyby_candidates", ["venus", "earth", "mars"])]
+    departure = req.departure_body.strip().lower()
+    arrival = req.arrival_body.strip().lower()
+    candidates = [str(body).strip().lower() for body in req.flyby_candidates]
     _body_entry(departure)
     _body_entry(arrival)
     for candidate in candidates:
@@ -192,168 +156,156 @@ def enumerate_mgadsm_sequences(req: Any) -> dict[str, Any]:
         departure_body=departure,
         arrival_body=arrival,
         flyby_candidates=candidates,
-        max_flybys=int(getattr(req, "max_flybys", 2)),
-        allow_resonant=bool(getattr(req, "allow_resonant", False)),
+        max_flybys=req.max_flybys,
+        allow_resonant=req.allow_resonant,
     )
 
 
-def optimize_mgadsm_sequence(req: Any) -> dict[str, Any]:
+def _extract_decision_bounds(req: MGADSMOptimizeRequest, sequence: list[str], trajectory_model: str) -> dict:
+    """Extract and normalize decision variable bounds from the request."""
+    db = req.decision_bounds
+    launch_vinf = db.launch_vinf_bounds_kms if db else None
+    if launch_vinf is None:
+        launch_vinf = req.launch_vinf_bounds_kms
+    if launch_vinf is None and trajectory_model == "mga":
+        launch_vinf = [0.0, 20.0]
+    n_legs = len(sequence) - 1
+    n_flybys = len(sequence) - 2
+
+    tof_per_leg = _normalize_bound_matrix(
+        db.tof_bounds_days_per_leg if db else None, n_legs, "tof_bounds_days_per_leg",
+    )
+    tof_raw = req.tof_bounds_days
+    if tof_raw is None and tof_per_leg is not None:
+        tof = [min(b[0] for b in tof_per_leg), max(b[1] for b in tof_per_leg)]
+    else:
+        tof = _normalize_bound_pair(tof_raw, "tof_bounds_days")
+
+    return {
+        "launch_vinf_bounds": _normalize_bound_pair(launch_vinf, "launch_vinf_bounds_kms"),
+        "launch_dir_u_bounds": _normalize_bound_pair(
+            db.launch_dir_u_bounds if db else [0.0, 1.0], "launch_dir_u_bounds",
+        ),
+        "launch_dir_v_bounds": _normalize_bound_pair(
+            db.launch_dir_v_bounds if db else [0.0, 1.0], "launch_dir_v_bounds",
+        ),
+        "tof_bounds_days": tof,
+        "tof_bounds_per_leg_days": tof_per_leg,
+        "alpha_bounds_per_leg": _normalize_bound_matrix(
+            db.alpha_bounds_per_leg if db else None, n_legs, "alpha_bounds_per_leg",
+        ),
+        "rp_bounds_per_flyby": _normalize_bound_matrix(
+            db.periapsis_radius_bounds_km_per_flyby if db else None, n_flybys, "periapsis_radius_bounds_km_per_flyby",
+        ),
+        "gamma_bounds_per_flyby": _normalize_bound_matrix(
+            db.gamma_bounds_rad_per_flyby if db else None, n_flybys, "gamma_bounds_rad_per_flyby",
+        ),
+    }
+
+
+def _extract_constraints(req: MGADSMOptimizeRequest) -> dict:
+    """Extract constraint bounds from the request."""
+    c = req.constraints
+    max_c3 = c.max_c3 if c and c.max_c3 is not None else req.max_c3
+    max_vinf = c.max_arrival_vinf if c and c.max_arrival_vinf is not None else req.max_arrival_vinf
+    tof_raw = c.total_tof_days if c else None
+    if tof_raw is not None:
+        total_tof = _normalize_bound_pair(tof_raw, "constraints.total_tof_days")
+    else:
+        mt = req.max_total_tof_days
+        total_tof = [0.0, float(mt)] if mt is not None else None
+    return {
+        "max_c3": float(max_c3) if max_c3 is not None else None,
+        "max_arrival_vinf": float(max_vinf) if max_vinf is not None else None,
+        "total_tof_bounds_days": total_tof,
+    }
+
+
+def _extract_algorithm_params(req: MGADSMOptimizeRequest) -> dict:
+    """Extract algorithm configuration from the request."""
+    a = req.algorithm
+    return {
+        "algorithm": a.name.strip() if a else "jde_sqp",
+        "population_size": a.population_size if a else req.population_size,
+        "generations": a.generations if a else req.generations,
+        "enable_sqp_refinement": a.enable_sqp_refinement if a else False,
+        "sqp_refinement_count": a.sqp_refinement_count if a else 5,
+        "sqp_max_iterations": a.sqp_max_iterations if a else 150,
+        "sqp_finite_diff_step": a.sqp_finite_diff_step if a else 1.0e-5,
+        "mbh_stop": a.mbh_stop if a else 5,
+        "mbh_perturb": a.mbh_perturb if a else 0.01,
+        "seed": a.seed if a else 42,
+    }
+
+
+def optimize_mgadsm_sequence(req: MGADSMOptimizeRequest) -> dict[str, Any]:
     """Global patched-conic MGA/MGADSM optimization using the native Rust solver."""
     native = NativeBackend.get()
-    custom_target = getattr(req, "custom_target", None)
-    sequence = _validate_sequence(list(getattr(req, "sequence", [])), custom_target)
+    custom_target = req.custom_target
+    sequence = _validate_sequence(list(req.sequence), custom_target)
     load_kernels(include_asteroids=any(is_asteroid_body_name(body) for body in sequence))
-    trajectory_model = str(getattr(req, "trajectory_model", "mgadsm")).strip().lower()
+
+    trajectory_model = req.trajectory_model.strip().lower()
     if trajectory_model not in {"mgadsm", "mga"}:
         raise ValueError("trajectory_model must be one of: mgadsm, mga")
 
-    launch_window = list(getattr(req, "launch_window", []))
+    launch_window = list(req.launch_window)
     if len(launch_window) != 2:
         raise ValueError("launch_window must have exactly 2 elements [start, end]")
     t0_bounds = [float(epoch_to_et(launch_window[0])), float(epoch_to_et(launch_window[1]))]
 
-    decision_bounds = getattr(req, "decision_bounds", None)
-    launch_vinf_bounds = getattr(decision_bounds, "launch_vinf_bounds_kms", None) if decision_bounds else None
-    if launch_vinf_bounds is None:
-        launch_vinf_bounds = getattr(req, "launch_vinf_bounds_kms", None)
-    if launch_vinf_bounds is None and trajectory_model == "mga":
-        launch_vinf_bounds = [0.0, 20.0]
-    launch_vinf_bounds = _normalize_bound_pair(launch_vinf_bounds, "launch_vinf_bounds_kms")
-
-    launch_dir_u_bounds = _normalize_bound_pair(
-        getattr(decision_bounds, "launch_dir_u_bounds", [0.0, 1.0]) if decision_bounds else [0.0, 1.0],
-        "launch_dir_u_bounds",
-    )
-    launch_dir_v_bounds = _normalize_bound_pair(
-        getattr(decision_bounds, "launch_dir_v_bounds", [0.0, 1.0]) if decision_bounds else [0.0, 1.0],
-        "launch_dir_v_bounds",
-    )
-    tof_bounds_per_leg_days = _normalize_bound_matrix(
-        getattr(decision_bounds, "tof_bounds_days_per_leg", None) if decision_bounds else None,
-        len(sequence) - 1,
-        "tof_bounds_days_per_leg",
-    )
-    tof_bounds_days_raw = getattr(req, "tof_bounds_days", None)
-    if tof_bounds_days_raw is None and tof_bounds_per_leg_days is not None:
-        tof_bounds_days = [
-            min(bound[0] for bound in tof_bounds_per_leg_days),
-            max(bound[1] for bound in tof_bounds_per_leg_days),
-        ]
-    else:
-        tof_bounds_days = _normalize_bound_pair(tof_bounds_days_raw, "tof_bounds_days")
-    alpha_bounds_per_leg = _normalize_bound_matrix(
-        getattr(decision_bounds, "alpha_bounds_per_leg", None) if decision_bounds else None,
-        len(sequence) - 1,
-        "alpha_bounds_per_leg",
-    )
-    periapsis_radius_bounds_km_per_flyby = _normalize_bound_matrix(
-        getattr(decision_bounds, "periapsis_radius_bounds_km_per_flyby", None) if decision_bounds else None,
-        len(sequence) - 2,
-        "periapsis_radius_bounds_km_per_flyby",
-    )
-    gamma_bounds_rad_per_flyby = _normalize_bound_matrix(
-        getattr(decision_bounds, "gamma_bounds_rad_per_flyby", None) if decision_bounds else None,
-        len(sequence) - 2,
-        "gamma_bounds_rad_per_flyby",
-    )
-
-    mission_mode = str(getattr(req, "mission_mode", "total_dv_orbit_insertion")).strip()
+    mission_mode = req.mission_mode.strip()
     if mission_mode == "asteroid_target" and not is_asteroid_body_name(sequence[-1]):
         raise ValueError("asteroid_target mode requires the final body in the sequence to be an asteroid")
     if sequence[-1] == "custom_target" and custom_target is None:
         raise ValueError("sequence ends at custom_target but no custom_target payload was provided")
 
-    constraints = getattr(req, "constraints", None)
-    max_c3 = getattr(constraints, "max_c3", getattr(req, "max_c3", None)) if constraints else getattr(req, "max_c3", None)
-    max_c3 = float(max_c3) if max_c3 is not None else None
-    max_arrival_vinf = getattr(constraints, "max_arrival_vinf", getattr(req, "max_arrival_vinf", None)) if constraints else getattr(req, "max_arrival_vinf", None)
-    max_arrival_vinf = float(max_arrival_vinf) if max_arrival_vinf is not None else None
-    total_tof_days_raw = getattr(constraints, "total_tof_days", None) if constraints else None
-    if total_tof_days_raw is not None:
-        total_tof_bounds_days = _normalize_bound_pair(
-            total_tof_days_raw,
-            "constraints.total_tof_days",
-        )
-    else:
-        max_total_tof_days = getattr(req, "max_total_tof_days", None)
-        total_tof_bounds_days = [0.0, float(max_total_tof_days)] if max_total_tof_days is not None else None
+    bounds = _extract_decision_bounds(req, sequence, trajectory_model)
+    constraints = _extract_constraints(req)
+    algo = _extract_algorithm_params(req)
 
-    algorithm = getattr(req, "algorithm", None)
-    algorithm_name = str(getattr(algorithm, "name", "jde_sqp")).strip() if algorithm else "jde_sqp"
-    population_size = int(getattr(algorithm, "population_size", getattr(req, "population_size", 0))) if algorithm else int(getattr(req, "population_size", 0))
-    generations = int(getattr(algorithm, "generations", getattr(req, "generations", 500))) if algorithm else int(getattr(req, "generations", 500))
-    enable_sqp_refinement = bool(getattr(algorithm, "enable_sqp_refinement", False)) if algorithm else False
-    sqp_refinement_count = int(getattr(algorithm, "sqp_refinement_count", 5)) if algorithm else 5
-    sqp_max_iterations = int(getattr(algorithm, "sqp_max_iterations", 150)) if algorithm else 150
-    sqp_finite_diff_step = float(getattr(algorithm, "sqp_finite_diff_step", 1.0e-5)) if algorithm else 1.0e-5
-    mbh_stop = int(getattr(algorithm, "mbh_stop", 5)) if algorithm else 5
-    mbh_perturb = float(getattr(algorithm, "mbh_perturb", 0.01)) if algorithm else 0.01
-    seed = int(getattr(algorithm, "seed", 42)) if algorithm else 42
-
+    total_tof = constraints["total_tof_bounds_days"]
     horizon_s = (
-        float(total_tof_bounds_days[1]) * 86400.0
-        if total_tof_bounds_days is not None
-        else float(tof_bounds_days[1]) * 86400.0 * (len(sequence) - 1)
+        float(total_tof[1]) * 86400.0
+        if total_tof is not None
+        else float(bounds["tof_bounds_days"][1]) * 86400.0 * (len(sequence) - 1)
     )
     tables = _build_ephemeris_tables(sequence, t0_bounds[0], t0_bounds[1], horizon_s)
+
     result = native.solve_mga(
         sequence=sequence,
         ephemeris_tables=tables,
         t0_bounds=t0_bounds,
-        launch_vinf_bounds=launch_vinf_bounds,
-        tof_bounds_days=tof_bounds_days,
-        launch_dir_u_bounds=launch_dir_u_bounds,
-        launch_dir_v_bounds=launch_dir_v_bounds,
-        tof_bounds_per_leg_days=tof_bounds_per_leg_days,
-        alpha_bounds_per_leg=alpha_bounds_per_leg,
-        rp_bounds_per_flyby=periapsis_radius_bounds_km_per_flyby,
-        gamma_bounds_per_flyby=gamma_bounds_rad_per_flyby,
-        total_tof_bounds_days=total_tof_bounds_days,
         trajectory_model=trajectory_model,
         mission_mode=mission_mode,
-        departure_altitude_km=float(getattr(req, "departure_altitude_km", 200.0)),
-        arrival_altitude_km=float(getattr(req, "arrival_altitude_km", 300.0)),
-        arrival_eccentricity=float(getattr(req, "arrival_eccentricity", 0.0)),
-        max_c3=max_c3,
-        max_arrival_vinf=max_arrival_vinf,
-        max_revolutions=int(getattr(req, "max_revolutions", 0)),
-        allow_short_way=bool(getattr(req, "allow_short_way", True)),
-        allow_long_way=bool(getattr(req, "allow_long_way", False)),
-        allow_right_branch=bool(getattr(req, "allow_right_branch", True)),
-        allow_left_branch=bool(getattr(req, "allow_left_branch", True)),
-        max_family_combinations=int(getattr(req, "max_family_combinations", 256)),
-        algorithm=algorithm_name,
+        departure_altitude_km=req.departure_altitude_km,
+        arrival_altitude_km=req.arrival_altitude_km,
+        arrival_eccentricity=req.arrival_eccentricity,
+        max_revolutions=req.max_revolutions,
+        allow_short_way=req.allow_short_way,
+        allow_long_way=req.allow_long_way,
+        allow_right_branch=req.allow_right_branch,
+        allow_left_branch=req.allow_left_branch,
+        max_family_combinations=req.max_family_combinations,
         custom_target=_plain_mapping(custom_target) if custom_target is not None else None,
         mu_central=MU_SUN,
-        population_size=population_size,
-        generations=generations,
-        enable_sqp_refinement=enable_sqp_refinement,
-        sqp_refinement_count=sqp_refinement_count,
-        sqp_max_iterations=sqp_max_iterations,
-        sqp_finite_diff_step=sqp_finite_diff_step,
-        mbh_stop=mbh_stop,
-        mbh_perturb=mbh_perturb,
-        seed=seed,
+        **bounds,
+        **constraints,
+        **algo,
     )
     return _add_solution_utc_fields(result)
 
 
-def optimize_mga_sequence(req: Any) -> dict[str, Any]:
-    """Compatibility wrapper for model-selectable MGA optimization."""
-    return optimize_mgadsm_sequence(req)
-
-
-def propagate_mga_solution(req: Any) -> dict[str, Any]:
+def propagate_mga_solution(req: MGAPropagateRequest) -> dict[str, Any]:
     """Replay the optimized patched-conic event chain as heliocentric two-body arcs."""
     native = NativeBackend.get()
-    custom_target = getattr(req, "custom_target", None)
-    sequence = _validate_sequence(list(getattr(req, "sequence", [])), custom_target)
+    sequence = _validate_sequence(list(req.sequence))
     load_kernels(include_asteroids=any(is_asteroid_body_name(body) for body in sequence))
 
     launch_epoch_et = float(req.launch_epoch_et)
-    departure_state = [float(v) for v in getattr(req, "departure_state", [])]
-    legs = [_plain_mapping(leg) for leg in list(getattr(req, "legs", []))]
-    samples_per_leg = max(int(getattr(req, "samples_per_leg", 300)), 20)
+    departure_state = [float(v) for v in req.departure_state]
+    legs = [_plain_mapping(leg) for leg in list(req.legs)]
+    samples_per_leg = max(req.samples_per_leg, 20)
 
     if len(departure_state) != 6 or len(legs) != len(sequence) - 1:
         raise ValueError("Invalid mgadsm propagation payload")
@@ -368,17 +320,18 @@ def propagate_mga_solution(req: Any) -> dict[str, Any]:
     )
 
     raw_times = [float(t) for t in raw["times"]]
-    total_tof_days = float(getattr(req, "total_tof_days", 0.0))
+    total_tof_days = float(req.total_tof_days)
     render_bodies = list(
         dict.fromkeys(["sun"] + [body for body in sequence if body != "custom_target"])
     )
-    body_ephemeris = _sample_body_positions_at_offsets(
-        render_bodies,
-        launch_epoch_et,
-        raw_times,
-    )
+    from leibniz.ephemeris import get_body_positions_at_times
+    ephem = get_body_positions_at_times(render_bodies, launch_epoch_et, raw_times)
+    body_ephemeris = {
+        name: data["positions"]
+        for name, data in ephem["bodies"].items()
+    }
 
-    launch_epoch_utc = str(getattr(req, "launch_epoch_utc", "")) or _utc_or_et(launch_epoch_et)
+    launch_epoch_utc = req.launch_epoch_utc or _utc_or_et(launch_epoch_et)
     return {
         "times": raw_times,
         "states": raw["states"],

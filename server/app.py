@@ -9,13 +9,10 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from leibniz.astro import (
-    BODY_CATALOG,
-    EphemerisUnavailableError,
-    epoch_to_et,
-    get_body_positions,
-    load_kernels,
-)
+from leibniz.api import Leibniz
+from leibniz.astro.catalog import BODY_CATALOG
+from leibniz.ephemeris import epoch_to_et, get_body_positions, load_kernels
+from leibniz.errors import EphemerisUnavailableError
 from leibniz.astro.asteroids import (
     ASTEROID_BODY_CATALOG,
     ASTEROID_RENDER_BODIES,
@@ -30,38 +27,13 @@ from leibniz.astro.ground_stations import (
     GROUND_STATION_CATALOG,
     get_ground_station_positions,
 )
-from leibniz.dynamics import (
-    generate_cr3bp_initial_condition,
-    generate_cr3bp_libration_points,
-    generate_cr3bp_heteroclinic_connections,
-    generate_cr3bp_center_manifold,
-    generate_cr3bp_center_manifold_map,
-    lift_cr3bp_center_manifold_map_point,
-    generate_cr3bp_manifold,
-    generate_cr3bp_orbit_family,
-    is_cr3bp_builtin,
-    list_models as list_dynamics_models,
-    simulate_request,
-    validate_equations as validate_dynamics_equations,
-)
 from leibniz.frames import (
     apply_frame,
     compute_frame_vectors,
     compute_ground_track_terminator,
-    create_native_frame_bundle,
-)
-from leibniz.transfers import (
-    solve_lambert_porkchop,
-    solve_lambert_transfer,
-    compute_flyby,
-    compute_tisserand_graph,
-    enumerate_mgadsm_sequences,
-    optimize_mga_sequence,
-    optimize_mgadsm_sequence,
-    propagate_mga_solution,
 )
 
-from .schemas import (
+from leibniz.types import (
     BodyInfo,
     GroundStationInfo,
     Cr3bpInitialConditionRequest,
@@ -126,6 +98,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+lz = Leibniz()
 state = SimulationState()
 
 T = TypeVar("T")
@@ -173,7 +146,7 @@ def _cr3bp_handler(fn: Callable[..., T]) -> Callable[..., T]:
 
 @app.get("/api/models", response_model=list[ModelSchema])
 def get_models():
-    return list_dynamics_models()
+    return lz._native.list_models()
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +155,7 @@ def get_models():
 
 @app.post("/api/simulate", response_model=SimulationResponse)
 def simulate(req: SimulationRequest):
+    from leibniz.dynamics import simulate_request, is_cr3bp_builtin
     t0 = time.perf_counter()
     try:
         sim = simulate_request(req)
@@ -228,54 +202,62 @@ def simulate(req: SimulationRequest):
 
 
 # ---------------------------------------------------------------------------
-# CR3BP
+# CR3BP — delegates to internal service via Pydantic-typed requests
 # ---------------------------------------------------------------------------
 
 @app.post("/api/cr3bp/initial-conditions", response_model=Cr3bpInitialConditionResponse)
 @_cr3bp_handler
 def cr3bp_initial_conditions(req: Cr3bpInitialConditionRequest):
+    from leibniz.dynamics import generate_cr3bp_initial_condition
     return generate_cr3bp_initial_condition(req)
 
 
 @app.post("/api/cr3bp/libration-points", response_model=Cr3bpLibrationPointsResponse)
 @_cr3bp_handler
 def cr3bp_libration_points(req: Cr3bpLibrationPointsRequest):
+    from leibniz.dynamics import generate_cr3bp_libration_points
     return generate_cr3bp_libration_points(req)
 
 
 @app.post("/api/cr3bp/orbit-family", response_model=Cr3bpOrbitFamilyResponse)
 @_cr3bp_handler
 def cr3bp_orbit_family(req: Cr3bpOrbitFamilyRequest):
+    from leibniz.dynamics import generate_cr3bp_orbit_family
     return generate_cr3bp_orbit_family(req)
 
 
 @app.post("/api/cr3bp/manifold", response_model=Cr3bpManifoldResponse)
 @_cr3bp_handler
 def cr3bp_manifold(req: Cr3bpManifoldRequest):
+    from leibniz.dynamics import generate_cr3bp_manifold
     return generate_cr3bp_manifold(req)
 
 
 @app.post("/api/cr3bp/center-manifold", response_model=Cr3bpCenterManifoldResponse)
 @_cr3bp_handler
 def cr3bp_center_manifold(req: Cr3bpCenterManifoldRequest):
+    from leibniz.dynamics import generate_cr3bp_center_manifold
     return generate_cr3bp_center_manifold(req)
 
 
 @app.post("/api/cr3bp/heteroclinic-connections", response_model=Cr3bpHeteroclinicConnectionsResponse)
 @_cr3bp_handler
 def cr3bp_heteroclinic_connections(req: Cr3bpHeteroclinicConnectionsRequest):
+    from leibniz.dynamics import generate_cr3bp_heteroclinic_connections
     return generate_cr3bp_heteroclinic_connections(req)
 
 
 @app.post("/api/cr3bp/center-manifold-map", response_model=Cr3bpCenterManifoldMapResponse)
 @_cr3bp_handler
 def cr3bp_center_manifold_map(req: Cr3bpCenterManifoldMapRequest):
+    from leibniz.dynamics import generate_cr3bp_center_manifold_map
     return generate_cr3bp_center_manifold_map(req)
 
 
 @app.post("/api/cr3bp/center-manifold-map/lift-point", response_model=Cr3bpCenterManifoldMapLiftPointResponse)
 @_cr3bp_handler
 def cr3bp_center_manifold_map_lift_point(req: Cr3bpCenterManifoldMapLiftPointRequest):
+    from leibniz.dynamics import lift_cr3bp_center_manifold_map_point
     return lift_cr3bp_center_manifold_map_point(req)
 
 
@@ -362,32 +344,49 @@ def get_ephemeris(req: EphemerisRequest):
 
 
 # ---------------------------------------------------------------------------
-# Transfers
+# Transfers — use Leibniz API where simple, internal services for caching
 # ---------------------------------------------------------------------------
 
 @app.post("/api/transfers/lambert", response_model=LambertTransferResponse)
 def lambert_transfer(req: LambertTransferRequest):
     try:
-        result = solve_lambert_transfer(req)
+        result = lz.transfers.lambert(
+            req.departure_body, req.arrival_body,
+            req.departure_epoch, req.arrival_epoch,
+            central_body=req.central_body,
+            prograde=req.prograde, path=req.path, branch=req.branch,
+            revolutions=req.revolutions, n_samples=req.n_samples,
+        )
     except (ImportError, FileNotFoundError) as exc:
         raise HTTPException(503, detail=str(exc)) from exc
     except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
+    raw = result.to_dict()
     departure_et = epoch_to_et(req.departure_epoch)
-    trajectory_times = list(result.get("times", []))
+    trajectory_times = list(raw.get("times", []))
     trajectory_times_et = [departure_et + t for t in trajectory_times]
     state.cache_result(
-        result["body_ephemeris"], result.get("states"), trajectory_times,
+        raw["body_ephemeris"], raw.get("states"), trajectory_times,
         sample_times_et=trajectory_times_et, trajectory_times_et=trajectory_times_et,
     )
-    return result
+    return raw
 
 
 @app.post("/api/transfers/lambert/porkchop", response_model=LambertPorkchopResponse)
 def lambert_porkchop(req: LambertPorkchopRequest):
     try:
-        return solve_lambert_porkchop(req)
+        result = lz.transfers.porkchop(
+            req.departure_body, req.arrival_body,
+            req.departure_epoch, req.arrival_epoch,
+            central_body=req.central_body,
+            departure_window_days=req.departure_window_days,
+            arrival_window_days=req.arrival_window_days,
+            grid_size=req.grid_size,
+            prograde=req.prograde, path=req.path, branch=req.branch,
+            revolutions=req.revolutions,
+        )
+        return result.to_dict()
     except (ImportError, FileNotFoundError) as exc:
         raise HTTPException(503, detail=str(exc)) from exc
     except (ValueError, Exception) as exc:
@@ -397,7 +396,13 @@ def lambert_porkchop(req: LambertPorkchopRequest):
 @app.post("/api/transfers/tisserand", response_model=TisserandResponse)
 def tisserand_graph(req: TisserandRequest):
     try:
-        return compute_tisserand_graph(req)
+        result = lz.transfers.tisserand(
+            req.bodies,
+            v_inf_range=(req.v_inf_min, req.v_inf_max),
+            n_contours=req.n_contours,
+            n_points=req.n_points,
+        )
+        return result.to_dict()
     except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
@@ -405,7 +410,13 @@ def tisserand_graph(req: TisserandRequest):
 @app.post("/api/transfers/flyby", response_model=FlybyResponse)
 def flyby_compute(req: FlybyRequest):
     try:
-        return compute_flyby(req)
+        result = lz.transfers.flyby(
+            req.body,
+            req.v_inf_in,
+            periapsis_radius=req.periapsis_radius,
+            beta=req.beta,
+        )
+        return result.to_dict()
     except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
@@ -413,13 +424,21 @@ def flyby_compute(req: FlybyRequest):
 @app.post("/api/transfers/mga/enumerate", response_model=MGAEnumerateResponse)
 def mga_enumerate(req: MGAEnumerateRequest):
     try:
-        return enumerate_mgadsm_sequences(req)
+        result = lz.mga.enumerate(
+            req.departure_body,
+            req.arrival_body,
+            flyby_candidates=req.flyby_candidates,
+            max_flybys=req.max_flybys,
+            allow_resonant=req.allow_resonant,
+        )
+        return result.to_dict()
     except (ValueError, Exception) as exc:
         raise HTTPException(422, detail=str(exc)) from exc
 
 
 @app.post("/api/transfers/mgadsm/optimize", response_model=MGADSMOptimizeResponse)
 def mgadsm_optimize(req: MGADSMOptimizeRequest):
+    from leibniz.transfers import optimize_mgadsm_sequence
     try:
         return optimize_mgadsm_sequence(req)
     except ValueError as exc:
@@ -430,8 +449,9 @@ def mgadsm_optimize(req: MGADSMOptimizeRequest):
 
 @app.post("/api/transfers/mga/optimize", response_model=MGADSMOptimizeResponse)
 def mga_optimize(req: MGADSMOptimizeRequest):
+    from leibniz.transfers import optimize_mgadsm_sequence
     try:
-        return optimize_mga_sequence(req)
+        return optimize_mgadsm_sequence(req)
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc
     except Exception as exc:
@@ -440,6 +460,7 @@ def mga_optimize(req: MGADSMOptimizeRequest):
 
 @app.post("/api/transfers/mga/propagate", response_model=MGAPropagateResponse)
 def mga_propagate(req: MGAPropagateRequest):
+    from leibniz.transfers import propagate_mga_solution
     try:
         result = propagate_mga_solution(req)
     except ValueError as exc:
@@ -458,24 +479,25 @@ def mga_propagate(req: MGAPropagateRequest):
 
 
 # ---------------------------------------------------------------------------
-# Reframe / Validate
+# Reframe / Validate — uses snapshot for thread safety
 # ---------------------------------------------------------------------------
 
 @app.post("/api/reframe")
 def reframe(req: ReframeRequest):
-    if state.body_ephemeris is None:
+    snap = state.snapshot()
+    if snap.body_ephemeris is None:
         raise HTTPException(400, "no cached result to reframe; run a simulation or load ephemeris first")
 
     try:
         result = apply_frame(
-            state.body_ephemeris,
-            state.trajectory_states,
+            snap.body_ephemeris,
+            snap.trajectory_states,
             req.frame_type,
             req.reference_body,
-            sample_times_et=state.sample_times_et,
-            trajectory_times_et=state.trajectory_times_et,
+            sample_times_et=snap.sample_times_et,
+            trajectory_times_et=snap.trajectory_times_et,
             frame_params=req.frame_params,
-            native_bundle=state.native_frame_bundle,
+            native_bundle=snap.native_frame_bundle,
         )
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc
@@ -486,19 +508,19 @@ def reframe(req: ReframeRequest):
             result["body_ephemeris"],
             req.reference_body,
             req.frame_type,
-            len(state.trajectory_times) if state.trajectory_times else 0,
+            len(snap.trajectory_times) if snap.trajectory_times else 0,
             frame_params=req.frame_params,
         )
 
     vectors = None
     try:
         raw = compute_frame_vectors(
-            state.body_ephemeris,
+            snap.body_ephemeris,
             req.frame_type,
             req.reference_body,
-            trajectory_states=state.trajectory_states,
-            sample_times_et=state.sample_times_et,
-            trajectory_times_et=state.trajectory_times_et,
+            trajectory_states=snap.trajectory_states,
+            sample_times_et=snap.sample_times_et,
+            trajectory_times_et=snap.trajectory_times_et,
             frame_params=req.frame_params,
         )
         def to_list(arr):
@@ -517,7 +539,7 @@ def reframe(req: ReframeRequest):
     return {
         "body_ephemeris": result["body_ephemeris"],
         "trajectory_states": result["trajectory_states"],
-        "trajectory_times": state.trajectory_times,
+        "trajectory_times": snap.trajectory_times,
         "ground_track_terminator": terminator,
         "frame_vectors": vectors,
     }
@@ -526,7 +548,7 @@ def reframe(req: ReframeRequest):
 @app.post("/api/validate", response_model=ValidateResponse)
 def validate_equations(req: ValidateRequest):
     try:
-        validate_dynamics_equations(req.equations, req.constants)
+        lz._native.validate_equations(req.equations, req.constants)
         return ValidateResponse(valid=True)
     except Exception as exc:
         return ValidateResponse(valid=False, error=str(exc))
@@ -541,7 +563,6 @@ def objective_plan(req: ObjectivePlanRequest) -> ObjectivePlanResponse:
     """Plan a maneuver to achieve a declared objective."""
     try:
         from leibniz.objectives.service import plan_objective
-
         result = plan_objective(req)
         return ObjectivePlanResponse(
             burns=[
@@ -565,7 +586,6 @@ def objective_recipes(req: ListRecipesRequest) -> ListRecipesResponse:
     """List available recipes for an objective and context."""
     try:
         from leibniz.objectives.service import list_recipes
-
         recipes = list_recipes(req)
         return ListRecipesResponse(
             recipes=[

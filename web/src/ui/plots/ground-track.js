@@ -1,0 +1,374 @@
+import { GROUND_TRACK_TEXTURES, GROUND_TRACK_NIGHT_TEXTURES, BODY_RADIUS_KM } from "./constants.js";
+import {
+  clampAngleDeg,
+  findNearestTimeIndex,
+  getGroundTrackFrameMode,
+  formatTimeSeconds,
+  isPointInSunlight,
+  resolveBackdropSource,
+} from "./utils.js";
+import { blendedBackdropPromiseCache, blendedBackdropSourceCache, buildBlendedBackdropSource } from "./assets.js";
+
+function buildGroundTrack(states, bodyRadiusKm) {
+  const markerLon = [];
+  const markerLat = [];
+  const markerAlt = [];
+  const lineLon = [];
+  const lineLat = [];
+  const lineIndexMap = [];
+  const R = typeof bodyRadiusKm === "number" && bodyRadiusKm > 0 ? bodyRadiusKm : null;
+
+  if (!Array.isArray(states) || states.length === 0) {
+    return { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap };
+  }
+
+  let prevLon = null;
+  for (const row of states) {
+    if (!Array.isArray(row) || row.length < 3) continue;
+    const x = row[0];
+    const y = row[1];
+    const z = row[2];
+    const rho = Math.hypot(x, y);
+    const lon = clampAngleDeg((Math.atan2(y, x) * 180) / Math.PI);
+    const lat = (Math.atan2(z, rho) * 180) / Math.PI;
+    const r = Math.hypot(x, y, z);
+    if (R != null && r > 0 && r !== R) {
+      markerAlt.push(r - R);
+    } else if (R != null) {
+      markerAlt.push(0);
+    }
+
+    markerLon.push(lon);
+    markerLat.push(lat);
+
+    if (prevLon != null && Math.abs(lon - prevLon) > 180) {
+      lineLon.push(null);
+      lineLat.push(null);
+    }
+    lineLon.push(lon);
+    lineLat.push(lat);
+    lineIndexMap.push(lineLon.length - 1);
+    prevLon = lon;
+  }
+
+  return { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap };
+}
+
+function getGroundTrackBackdropImage(referenceBody, overrideSource = null) {
+  const key = typeof referenceBody === "string" ? referenceBody.toLowerCase() : "";
+  const source = overrideSource || resolveBackdropSource(GROUND_TRACK_TEXTURES[key]);
+  if (!source) return [];
+
+  return [
+    {
+      source,
+      xref: "x",
+      yref: "y",
+      x: -180,
+      y: 90,
+      sizex: 360,
+      sizey: 180,
+      xanchor: "left",
+      yanchor: "top",
+      sizing: "stretch",
+      layer: "below",
+      opacity: 0.85,
+    },
+  ];
+}
+
+function getTerminatorAtIndex(terminator, idx) {
+  const lonSeries = Array.isArray(terminator?.lon) ? terminator.lon : [];
+  const latSeries = Array.isArray(terminator?.lat) ? terminator.lat : [];
+  if (lonSeries.length === 0 || latSeries.length === 0) {
+    return { lon: [], lat: [] };
+  }
+  const clamped = Math.max(0, Math.min(idx, Math.min(lonSeries.length, latSeries.length) - 1));
+  const lon = Array.isArray(lonSeries[clamped]) ? lonSeries[clamped] : [];
+  const lat = Array.isArray(latSeries[clamped]) ? latSeries[clamped] : [];
+  return { lon, lat };
+}
+
+function getSubsolarAtIndex(pctx, idx) {
+  const n = Math.min(pctx.latestTrack.subsolarLon.length, pctx.latestTrack.subsolarLat.length);
+  if (n === 0) return null;
+  const clamped = Math.max(0, Math.min(idx, n - 1));
+  const lon = pctx.latestTrack.subsolarLon[clamped];
+  const lat = pctx.latestTrack.subsolarLat[clamped];
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null;
+  return { lon, lat };
+}
+
+function updateGroundTrackBackdrop(pctx, referenceBody, idx, force = false) {
+  const bodyKey = typeof referenceBody === "string" ? referenceBody.toLowerCase() : "";
+  if (!GROUND_TRACK_NIGHT_TEXTURES[bodyKey]) return;
+  const subsolar = getSubsolarAtIndex(pctx, idx);
+  if (!subsolar) return;
+
+  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+  if (!force && now - pctx.lastBackdropUpdateMs < 140) return;
+  pctx.lastBackdropUpdateMs = now;
+
+  const cacheKey = `${bodyKey}:${idx}`;
+  const cachedSource = blendedBackdropSourceCache.get(cacheKey);
+  if (cachedSource) {
+    pctx.plotly.relayout(pctx.groundTrackPlotEl.id, {
+      images: getGroundTrackBackdropImage(bodyKey, cachedSource),
+    });
+    return;
+  }
+
+  if (blendedBackdropPromiseCache.has(cacheKey)) return;
+  const promise = buildBlendedBackdropSource(bodyKey, idx, subsolar.lon, subsolar.lat)
+    .then((source) => {
+      blendedBackdropPromiseCache.delete(cacheKey);
+      if (!source) return;
+      const currentTimes = pctx.latestTrack.times || [];
+      if (currentTimes.length === 0) return;
+      const activeTime = pctx.latestCurrentTime == null ? currentTimes[0] : pctx.latestCurrentTime;
+      const currentIdx = findNearestTimeIndex(currentTimes, activeTime);
+      if (currentIdx !== idx) return;
+      pctx.plotly.relayout(pctx.groundTrackPlotEl.id, {
+        images: getGroundTrackBackdropImage(bodyKey, source),
+      });
+    })
+    .catch(() => {
+      blendedBackdropPromiseCache.delete(cacheKey);
+    });
+  blendedBackdropPromiseCache.set(cacheKey, promise);
+}
+
+export function renderGroundTrack(pctx, result, context) {
+  const frameType = context?.frameType || pctx.latestFrameType;
+  const referenceBody = context?.referenceBody || pctx.latestReferenceBody;
+  const currentTime = context?.currentTime;
+  const states = result && result.states;
+  const times = Array.isArray(result?.times) ? result.times : [];
+  const terminator = result?.ground_track_terminator;
+  const bodyRadiusKm = BODY_RADIUS_KM[(referenceBody || "").toLowerCase()];
+  const { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap } = buildGroundTrack(
+    states,
+    bodyRadiusKm,
+  );
+
+  pctx.latestTrack = {
+    times,
+    markerLon,
+    markerLat,
+    markerAlt,
+    lineLon,
+    lineLat,
+    lineIndexMap,
+    terminatorLon: Array.isArray(terminator?.lon) ? terminator.lon : [],
+    terminatorLat: Array.isArray(terminator?.lat) ? terminator.lat : [],
+    subsolarLon: Array.isArray(terminator?.subsolar_lon) ? terminator.subsolar_lon : [],
+    subsolarLat: Array.isArray(terminator?.subsolar_lat) ? terminator.subsolar_lat : [],
+  };
+  const activeTime = currentTime != null ? currentTime : pctx.latestCurrentTime;
+  const idx = activeTime == null ? 0 : findNearestTimeIndex(times, activeTime);
+  const hasMarker = markerLon.length > 0 && markerLat.length > 0;
+  const markerX = hasMarker ? markerLon[Math.max(0, Math.min(idx, markerLon.length - 1))] : null;
+  const markerY = hasMarker ? markerLat[Math.max(0, Math.min(idx, markerLat.length - 1))] : null;
+  const lineEnd = lineIndexMap.length > 0
+    ? lineIndexMap[Math.max(0, Math.min(idx, lineIndexMap.length - 1))] + 1
+    : lineLon.length;
+  const visibleLineLon = lineLon.slice(0, lineEnd);
+  const visibleLineLat = lineLat.slice(0, lineEnd);
+  const terminatorNow = getTerminatorAtIndex(terminator, idx);
+  const frameMode = getGroundTrackFrameMode(frameType);
+  const refLabel = referenceBody || "body";
+  const backdropImages = getGroundTrackBackdropImage(referenceBody);
+  const annotations = [];
+  if (frameMode === "inertial") {
+    annotations.push({
+      xref: "paper",
+      yref: "paper",
+      x: 0.01,
+      y: 1.08,
+      showarrow: false,
+      align: "left",
+      font: { color: "#8b8fa3", size: 10 },
+      text: `Inertial frame selected. Switch to Body-Fixed Rotating (${refLabel}) for true ground track.`,
+    });
+  } else if (frameMode === "orbital_rotating") {
+    annotations.push({
+      xref: "paper",
+      yref: "paper",
+      x: 0.01,
+      y: 1.08,
+      showarrow: false,
+      align: "left",
+      font: { color: "#8b8fa3", size: 10 },
+      text: `Orbital rotating frame (Sun-locked). Use Body-Fixed Rotating (${refLabel}) for surface-fixed track.`,
+    });
+  }
+
+  pctx.plotly.react(
+    pctx.groundTrackPlotEl.id,
+    [
+      {
+        x: visibleLineLon,
+        y: visibleLineLat,
+        mode: "lines",
+        line: { color: "#44ffff", width: 1.5 },
+        hovertemplate: "Lon: %{x:.3f} deg<br>Lat: %{y:.3f} deg<extra></extra>",
+      },
+      {
+        x: markerX == null ? [] : [markerX],
+        y: markerY == null ? [] : [markerY],
+        mode: "markers",
+        marker: { color: "#ffcc66", size: 8 },
+        hovertemplate: "SC<br>Lon: %{x:.3f} deg<br>Lat: %{y:.3f} deg<extra></extra>",
+      },
+      {
+        x: terminatorNow.lon,
+        y: terminatorNow.lat,
+        mode: "lines",
+        line: { color: "rgba(255,255,255,0.55)", width: 1.2, dash: "dot" },
+        hoverinfo: "skip",
+      },
+    ],
+    {
+      ...pctx.plotLayout,
+      xaxis: {
+        ...pctx.plotLayout.xaxis,
+        title: "Longitude (deg)",
+        range: [-180, 180],
+        dtick: 30,
+        autorange: false,
+        scaleanchor: "y",
+        scaleratio: 1,
+      },
+      yaxis: {
+        ...pctx.plotLayout.yaxis,
+        title: "Latitude (deg)",
+        range: [-90, 90],
+        dtick: 30,
+        autorange: false,
+      },
+      showlegend: false,
+      images: backdropImages,
+      annotations,
+    },
+    pctx.plotConfig,
+  );
+  updateGroundTrackBackdrop(pctx, referenceBody, idx, true);
+  if (pctx.groundTrackMetaEl) {
+    const lon = hasMarker ? markerX : null;
+    const lat = hasMarker ? markerY : null;
+    const t = activeTime != null ? activeTime : (times[idx] ?? null);
+    const rows = [];
+    if (referenceBody) rows.push(["Reference", String(referenceBody)]);
+    rows.push(["Frame", getGroundTrackFrameMode(frameType)]);
+    if (times.length > 0) rows.push(["Point", `${idx + 1} of ${times.length}`]);
+    if (t != null && Number.isFinite(t)) {
+      rows.push(["Time", t.toFixed(2) + " s"]);
+      const fmt = formatTimeSeconds(t);
+      if (fmt && fmt !== t.toFixed(2) + " s") rows.push(["Elapsed", fmt]);
+    }
+    if (lon != null && lat != null && Number.isFinite(lon) && Number.isFinite(lat)) {
+      rows.push(["Lon", lon.toFixed(3) + "\u00B0"]);
+      rows.push(["Lat", lat.toFixed(3) + "\u00B0"]);
+    }
+    const alt = Array.isArray(markerAlt) && idx < markerAlt.length ? markerAlt[idx] : null;
+    if (alt != null && Number.isFinite(alt)) rows.push(["Altitude", alt.toFixed(1) + " km"]);
+    const subsolar = getSubsolarAtIndex(pctx, idx);
+    if (subsolar) {
+      rows.push(["Subsolar", `${subsolar.lon.toFixed(1)}\u00B0, ${subsolar.lat.toFixed(1)}\u00B0`]);
+      if (lon != null && lat != null)
+        rows.push(["Illumination", isPointInSunlight(lon, lat, subsolar.lon, subsolar.lat) ? "Day" : "Night"]);
+    }
+    if (rows.length === 0) {
+      pctx.groundTrackMetaEl.innerHTML = '<div class="workflow-meta-empty">No result.</div>';
+    } else {
+      pctx.groundTrackMetaEl.innerHTML =
+        '<div class="workflow-meta-title">Ground Track</div>' +
+        '<table class="workflow-meta-table">' +
+        rows.map(([l, v]) => `<tr><td class="workflow-meta-label">${l}</td><td class="workflow-meta-value">${v}</td></tr>`).join("") +
+        "</table>";
+    }
+  }
+}
+
+export function updateGroundTrackMarker(pctx, t) {
+  if (!pctx.latestTrack.times || pctx.latestTrack.times.length === 0) return;
+  if (!pctx.latestTrack.markerLon || pctx.latestTrack.markerLon.length === 0) return;
+  pctx.latestCurrentTime = t;
+  const idx = findNearestTimeIndex(pctx.latestTrack.times, t);
+  const clamped = Math.max(0, Math.min(idx, pctx.latestTrack.markerLon.length - 1));
+  const lon = pctx.latestTrack.markerLon[clamped];
+  const lat = pctx.latestTrack.markerLat[clamped];
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
+  const termClamped = Math.max(
+    0,
+    Math.min(
+      idx,
+      Math.min(pctx.latestTrack.terminatorLon.length, pctx.latestTrack.terminatorLat.length) - 1,
+    ),
+  );
+  const termLon = Array.isArray(pctx.latestTrack.terminatorLon[termClamped])
+    ? pctx.latestTrack.terminatorLon[termClamped]
+    : [];
+  const termLat = Array.isArray(pctx.latestTrack.terminatorLat[termClamped])
+    ? pctx.latestTrack.terminatorLat[termClamped]
+    : [];
+
+  const lineEnd = pctx.latestTrack.lineIndexMap.length > 0
+    ? pctx.latestTrack.lineIndexMap[Math.max(0, Math.min(idx, pctx.latestTrack.lineIndexMap.length - 1))] + 1
+    : pctx.latestTrack.lineLon.length;
+  const visibleLineLon = pctx.latestTrack.lineLon.slice(0, lineEnd);
+  const visibleLineLat = pctx.latestTrack.lineLat.slice(0, lineEnd);
+
+  pctx.plotly.restyle(
+    pctx.groundTrackPlotEl.id,
+    {
+      x: [visibleLineLon],
+      y: [visibleLineLat],
+    },
+    [0],
+  );
+  pctx.plotly.restyle(
+    pctx.groundTrackPlotEl.id,
+    {
+      x: [[lon]],
+      y: [[lat]],
+    },
+    [1],
+  );
+  pctx.plotly.restyle(
+    pctx.groundTrackPlotEl.id,
+    {
+      x: [termLon],
+      y: [termLat],
+    },
+    [2],
+  );
+  updateGroundTrackBackdrop(pctx, pctx.latestReferenceBody, idx);
+  if (pctx.groundTrackMetaEl) {
+    const time = pctx.latestTrack.times[idx];
+    const rows = [];
+    if (pctx.latestReferenceBody) rows.push(["Reference", String(pctx.latestReferenceBody)]);
+    rows.push(["Frame", getGroundTrackFrameMode(pctx.latestFrameType)]);
+    const n = pctx.latestTrack.times?.length ?? 0;
+    if (n > 0) rows.push(["Point", `${idx + 1} of ${n}`]);
+    if (time != null && Number.isFinite(time)) {
+      rows.push(["Time", time.toFixed(2) + " s"]);
+      const fmt = formatTimeSeconds(time);
+      if (fmt && fmt !== time.toFixed(2) + " s") rows.push(["Elapsed", fmt]);
+    }
+    rows.push(["Lon", lon.toFixed(3) + "\u00B0"]);
+    rows.push(["Lat", lat.toFixed(3) + "\u00B0"]);
+    const alt = pctx.latestTrack.markerAlt?.[idx];
+    if (alt != null && Number.isFinite(alt)) rows.push(["Altitude", alt.toFixed(1) + " km"]);
+    const subsolar = getSubsolarAtIndex(pctx, idx);
+    if (subsolar) {
+      rows.push(["Subsolar", `${subsolar.lon.toFixed(1)}\u00B0, ${subsolar.lat.toFixed(1)}\u00B0`]);
+      rows.push(["Illumination", isPointInSunlight(lon, lat, subsolar.lon, subsolar.lat) ? "Day" : "Night"]);
+    }
+    pctx.groundTrackMetaEl.innerHTML =
+      '<div class="workflow-meta-title">Ground Track</div>' +
+      '<table class="workflow-meta-table">' +
+      rows.map(([l, v]) => `<tr><td class="workflow-meta-label">${l}</td><td class="workflow-meta-value">${v}</td></tr>`).join("") +
+      "</table>";
+  }
+}

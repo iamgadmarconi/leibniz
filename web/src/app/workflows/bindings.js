@@ -2,10 +2,12 @@
  * Declarative artifact button binding.
  * Replaces the 252-line repetitive addEventListener block with a slot-driven approach.
  */
+import { errorMessage, swallow } from "../errors.js";
+
 export function bindArtifactButtons(ctx, actions) {
   function catchAndStatus(statusEl, label, promise) {
     return promise.catch((error) => {
-      const msg = error instanceof Error ? error.message : String(error);
+      const msg = errorMessage(error);
       if (label) ctx.logger.append(`${label} error: ${msg}`);
       ctx.setMiniStatus(statusEl, msg, true);
     });
@@ -94,10 +96,10 @@ function bindIcButtons(ctx, actions) {
   const { runIcGeneration } = actions;
 
   if (ctx.els.workflowArtifactIcGenerateBtn) {
-    ctx.els.workflowArtifactIcGenerateBtn.addEventListener("click", () => void runIcGeneration().catch(() => {}));
+    ctx.els.workflowArtifactIcGenerateBtn.addEventListener("click", () => void runIcGeneration().catch(swallow));
   }
   if (ctx.els.workflowArtifactIcRefreshBtn) {
-    ctx.els.workflowArtifactIcRefreshBtn.addEventListener("click", () => void runIcGeneration().catch(() => {}));
+    ctx.els.workflowArtifactIcRefreshBtn.addEventListener("click", () => void runIcGeneration().catch(swallow));
   }
   if (ctx.els.workflowArtifactIcClearBtn) {
     ctx.els.workflowArtifactIcClearBtn.addEventListener("click", () => {

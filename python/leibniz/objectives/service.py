@@ -8,16 +8,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..dynamics.service import _resolve_soi_km
+from leibniz.astro.catalog import resolve_soi_km
 from leibniz.native import NativeBackend
+from leibniz.types import ObjectivePlanRequest, ListRecipesRequest
 
 
-def plan_objective(req: Any) -> dict:
+def plan_objective(req: ObjectivePlanRequest) -> dict:
     """Plan a maneuver to achieve the given objective.
 
     Parameters
     ----------
-    req : ObjectivePlanRequest (Pydantic model or dict-like)
+    req : ObjectivePlanRequest
         Must contain: objective, context (state, epoch, mu, dynamics_mode),
         optional: constraints, strategy, body_ephemerides.
 
@@ -27,11 +28,11 @@ def plan_objective(req: Any) -> dict:
     """
     native = NativeBackend.get()
     objective_dict = _build_objective_dict(req.objective)
-    body_names = getattr(req, "body_names", None) or []
+    body_names = req.body_names or []
     _resolve_condition_params(objective_dict, body_names)
     context_dict = _build_context_dict(req)
-    constraints_dict = _build_constraints_dict(getattr(req, "constraints", None))
-    strategy = getattr(req, "strategy", "auto") or "auto"
+    constraints_dict = _build_constraints_dict(req.constraints)
+    strategy = req.strategy or "auto"
 
     try:
         result = native.plan_objective(objective_dict, context_dict, constraints_dict, strategy)
@@ -41,7 +42,7 @@ def plan_objective(req: Any) -> dict:
     return result
 
 
-def list_recipes(req: Any) -> list[dict]:
+def list_recipes(req: ListRecipesRequest) -> list[dict]:
     """List available recipes for the given objective and context.
 
     Returns
@@ -50,7 +51,7 @@ def list_recipes(req: Any) -> list[dict]:
     """
     native = NativeBackend.get()
     objective_dict = _build_objective_dict(req.objective)
-    body_names = getattr(req, "body_names", None) or []
+    body_names: list[str] = []
     _resolve_condition_params(objective_dict, body_names)
     context_dict = _build_context_dict(req)
     return native.list_available_recipes(objective_dict, context_dict)
@@ -84,7 +85,7 @@ def _resolve_condition_params(obj: dict, body_names: list[str]) -> None:
                 if body_names and 0 <= body_idx < len(body_names)
                 else None
             )
-            soi = _resolve_soi_km(body_name)
+            soi = resolve_soi_km(body_name) if body_name else 0.0
             obj["soi_radius_km"] = soi if soi > 0 else 925000.0  # Earth SOI fallback
         if cond in ("eclipse_entry", "eclipse_exit") and "sun_index" not in obj:
             sun_idx = 0
@@ -99,77 +100,64 @@ def _resolve_condition_params(obj: dict, body_names: list[str]) -> None:
             _resolve_condition_params(sub, body_names)
 
 
-def _build_context_dict(req: Any) -> dict:
+def _build_context_dict(req: ObjectivePlanRequest | ListRecipesRequest) -> dict:
     """Build the planning context dict from the request."""
     ctx: dict[str, Any] = {}
+    is_plan = isinstance(req, ObjectivePlanRequest)
 
     # State — convert Keplerian to Cartesian if needed
-    state = getattr(req, "initial_state", None) or getattr(req, "state", [0] * 6)
-    if hasattr(state, "tolist"):
-        state = state.tolist()
-    state = list(state)
+    state = list(req.initial_state)
 
-    state_type = getattr(req, "state_type", "cartesian") or "cartesian"
+    state_type = req.state_type if is_plan else "cartesian"
     if state_type == "keplerian" and len(state) == 6:
-        mu = float(getattr(req, "mu", 398600.4418))
-        from leibniz.dynamics.state import _coe_to_cartesian
-        state = _coe_to_cartesian(
+        mu = float(req.mu)
+        from leibniz.dynamics.state import coe_to_cartesian
+        state = coe_to_cartesian(
             state[0], state[1], state[2], state[3], state[4], state[5], mu
         )
 
     ctx["state"] = state
+    ctx["epoch"] = float(req.epoch)
+    ctx["mu"] = float(req.mu)
 
-    ctx["epoch"] = float(getattr(req, "epoch", 0.0))
-    ctx["mu"] = float(getattr(req, "mu", 398600.4418))
-
-    dynamics_mode = getattr(req, "dynamics_mode", "two_body") or "two_body"
+    dynamics_mode = req.dynamics_mode or "two_body"
     ctx["dynamics_mode"] = dynamics_mode
 
-    if dynamics_mode == "cr3bp":
-        ctx["mu_star"] = float(getattr(req, "mu_star", 0.0))
+    if dynamics_mode == "cr3bp" and is_plan:
+        mu_star = req.mu_star
+        ctx["mu_star"] = float(mu_star) if mu_star is not None else 0.0
 
-    central_body_radius = getattr(req, "central_body_radius", None)
-    if central_body_radius is not None:
-        ctx["central_body_radius"] = float(central_body_radius)
+    if req.central_body_radius is not None:
+        ctx["central_body_radius"] = float(req.central_body_radius)
 
-    # Body ephemerides — build from SPICE if body-relative objectives are present
-    body_eph = getattr(req, "body_ephemerides", None)
-    if body_eph:
-        ctx["body_ephemerides"] = [_serialize_body_ephemeris(b) for b in body_eph]
-    else:
-        # Auto-detect bodies referenced in the objective and load ephemeris
-        objective = getattr(req, "objective", None)
-        obj_dict = _build_objective_dict(objective) if objective else {}
-        referenced = _collect_referenced_bodies(obj_dict)
-        if referenced:
-            epoch_str = getattr(req, "epoch_iso", None)
-            # Determine central body from body_names (first entry) or form
-            body_names_list = getattr(req, "body_names", None) or []
-            cb_name = None
-            # In n-body mode, central_body comes from the form
-            for attr in ("central_body", "central_body_name"):
-                v = getattr(req, attr, None)
-                if v:
-                    cb_name = str(v).lower()
-                    break
-            if not cb_name and body_names_list:
-                # Use the first non-sun body as likely central body
-                cb_name = next((b for b in body_names_list if b.lower() != "sun"), "earth")
-            max_window = _max_time_window(obj_dict)
-            tables = _build_body_ephemeris_tables(
-                referenced, ctx["epoch"], epoch_str,
-                central_body=cb_name, max_window_s=max_window,
-            )
-            if tables:
-                ctx["body_ephemerides"] = tables
+    if not is_plan:
+        return ctx
 
-    # Prior burns (existing maneuvers to propagate through before planning)
-    prior_burns = getattr(req, "prior_burns", None)
-    if prior_burns:
+    # Below: fields only on ObjectivePlanRequest
+    # Auto-detect bodies referenced in the objective and load ephemeris
+    objective = req.objective
+    obj_dict = _build_objective_dict(objective) if objective else {}
+    referenced = _collect_referenced_bodies(obj_dict)
+    if referenced:
+        epoch_str = req.epoch_iso
+        body_names_list = req.body_names or []
+        cb_name = None
+        if req.central_body:
+            cb_name = str(req.central_body).lower()
+        if not cb_name and body_names_list:
+            cb_name = next((b for b in body_names_list if b.lower() != "sun"), "earth")
+        max_window = _max_time_window(obj_dict)
+        tables = _build_body_ephemeris_tables(
+            referenced, ctx["epoch"], epoch_str,
+            central_body=cb_name, max_window_s=max_window,
+        )
+        if tables:
+            ctx["body_ephemerides"] = tables
+
+    if req.prior_burns:
         ctx["prior_burns"] = [
-            {"epoch": float(b.get("epoch", 0) if isinstance(b, dict) else getattr(b, "epoch", 0)),
-             "delta_v": list(b.get("delta_v", [0, 0, 0]) if isinstance(b, dict) else getattr(b, "delta_v", [0, 0, 0]))}
-            for b in prior_burns
+            {"epoch": float(b.epoch), "delta_v": list(b.delta_v)}
+            for b in req.prior_burns
         ]
 
     return ctx
@@ -231,71 +219,41 @@ def _build_body_ephemeris_tables(
     central_body: str | None = None,
     max_window_s: float = 0.0,
 ) -> list[dict]:
-    """Build ephemeris tables for the given bodies, relative to the central body.
-
-    States are computed as (body - central_body) so they're in the same
-    frame as the spacecraft's Earth-centered (or other body-centered) state.
-    """
+    """Build ephemeris tables for the given bodies, relative to the central body."""
     import numpy as np
 
     try:
-        from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_state, load_kernels
-        load_kernels()
+        from leibniz.ephemeris import EphemerisService
+        svc = EphemerisService.get()
+        svc.load_kernels()
     except Exception:
         return []
 
-    # Determine ET epoch
     if epoch_iso:
-        base_et = epoch_to_et(epoch_iso)
+        base_et = svc.epoch_to_et(epoch_iso)
     else:
-        base_et = 0.0  # J2000
+        base_et = 0.0
 
-    # Time window: cover the objective's time span (or 30 days minimum),
-    # with padding on both sides.
-    min_half = 15.0 * 86400.0  # 15 days minimum
+    min_half = 15.0 * 86400.0
     half_window = max(min_half, max_window_s * 0.6)
     start_et = base_et + epoch_offset - min_half
     end_et = base_et + epoch_offset + half_window
-    n_samples = max(500, int(half_window / 3600))  # at least 1 sample/hour
-    sample_times_et = np.linspace(start_et, end_et, n_samples)
-
-    # The planning context uses relative time (0 = mission start at
-    # base_et + epoch_offset). Convert the time axis so that
-    # table.state_at(0.0) returns the body state at mission start.
-    mission_origin_et = base_et + epoch_offset
-    sample_times_rel = (sample_times_et - mission_origin_et).tolist()
+    n_samples = max(500, int(half_window / 3600))
+    sample_times_et = np.linspace(start_et, end_et, n_samples, dtype=np.float64).tolist()
 
     cb = (central_body or "earth").lower()
+    observer = cb if cb != "sun" else "sun"
 
-    tables = []
-    for body_id in body_names:
-        if body_id not in BODY_CATALOG:
-            continue
-        entry = BODY_CATALOG[body_id]
-        try:
-            positions: list[float] = []
-            velocities: list[float] = []
-            for et in sample_times_et:
-                body_state = get_body_state(body_id, float(et))
-                # Compute state relative to central body
-                if cb and cb != "sun" and cb in BODY_CATALOG:
-                    cb_state = get_body_state(cb, float(et))
-                    rel = [float(body_state[i]) - float(cb_state[i]) for i in range(6)]
-                else:
-                    rel = [float(v) for v in body_state]
-                positions.extend(rel[:3])
-                velocities.extend(rel[3:])
-            tables.append({
-                "body_id": body_id,
-                "mu": float(entry.mu),
-                "radius_km": float(entry.radius_km),
-                "min_flyby_altitude_km": float(getattr(entry, "min_flyby_altitude_km", 200.0)),
-                "times_et": sample_times_rel,
-                "positions": positions,
-                "velocities": velocities,
-            })
-        except Exception:
-            pass
+    try:
+        tables = svc.build_ephemeris_tables(body_names, sample_times_et, observer=observer)
+    except Exception:
+        return []
+
+    # Convert absolute ET to relative time (0 = mission start)
+    mission_origin_et = base_et + epoch_offset
+    for table in tables:
+        table["times_et"] = [t - mission_origin_et for t in table["times_et"]]
+
     return tables
 
 

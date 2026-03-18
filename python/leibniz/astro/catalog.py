@@ -166,9 +166,81 @@ _CR3BP_DISTANCE_SCALE_KM: dict[str, float] = {
 }
 
 
+# Parent body and orbital semi-major axis (km) for Hill sphere computation.
+# Planets orbit the Sun; moons orbit their parent planet.
+_ORBITAL_PARENTS: dict[str, tuple[str, float]] = {
+    # Planets: (parent, sma_km)
+    "mercury": ("sun", 57_909_050),
+    "venus": ("sun", 108_208_000),
+    "earth": ("sun", 149_597_871),
+    "mars": ("sun", 227_939_200),
+    "jupiter": ("sun", 778_479_000),
+    "saturn": ("sun", 1_432_090_000),
+    "uranus": ("sun", 2_867_043_000),
+    "neptune": ("sun", 4_514_953_000),
+    "pluto": ("sun", 5_906_376_272),
+    # Earth moons
+    "moon": ("earth", 384_400),
+    # Mars moons
+    "phobos": ("mars", 9_376),
+    "deimos": ("mars", 23_463),
+    # Jupiter moons
+    "io": ("jupiter", 421_700),
+    "europa": ("jupiter", 671_100),
+    "ganymede": ("jupiter", 1_070_400),
+    "callisto": ("jupiter", 1_882_700),
+    "amalthea": ("jupiter", 181_366),
+    # Saturn moons
+    "mimas": ("saturn", 185_539),
+    "enceladus": ("saturn", 238_042),
+    "tethys": ("saturn", 294_672),
+    "dione": ("saturn", 377_415),
+    "rhea": ("saturn", 527_068),
+    "titan": ("saturn", 1_221_870),
+    "iapetus": ("saturn", 3_560_820),
+    # Uranus moons
+    "miranda": ("uranus", 129_390),
+    "ariel": ("uranus", 190_900),
+    "umbriel": ("uranus", 266_000),
+    "titania": ("uranus", 436_300),
+    "oberon": ("uranus", 583_500),
+    # Neptune moons
+    "triton": ("neptune", 354_759),
+}
+
+
+def resolve_soi_km(body_name: str) -> float:
+    """Compute SOI radius (km) via Hill sphere: R = a * (mu_body / (3 * mu_parent))^(1/3).
+
+    Returns the catalog ``soi_km`` when available, otherwise falls back to the
+    Hill sphere approximation using ``_ORBITAL_PARENTS``.  Returns ``0.0`` for
+    unknown or unsupported bodies.
+    """
+    if not body_name:
+        return 0.0
+    key = body_name.strip().lower()
+    entry = BODY_CATALOG.get(key)
+    if entry and entry.soi_km > 0:
+        return entry.soi_km
+    if key in _ORBITAL_PARENTS and entry and entry.mu > 0:
+        parent_name, sma = _ORBITAL_PARENTS[key]
+        parent = BODY_CATALOG.get(parent_name)
+        if parent and parent.mu > 0:
+            return sma * (entry.mu / (3.0 * parent.mu)) ** (1.0 / 3.0)
+    return 0.0
+
+
+def dedupe_body_names(body_names: list[str]) -> list[str]:
+    """Deduplicate and lowercase a list of body names, preserving order."""
+    return list(dict.fromkeys(str(name).strip().lower() for name in body_names if str(name).strip()))
+
+
 __all__ = [
     "BodyEntry",
     "BODY_CATALOG",
     "_CR3BP_SYSTEMS",
     "_CR3BP_DISTANCE_SCALE_KM",
+    "_ORBITAL_PARENTS",
+    "resolve_soi_km",
+    "dedupe_body_names",
 ]

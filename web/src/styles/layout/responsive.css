@@ -1,0 +1,62 @@
+.main-workspace[data-workspace-mode="split"] .main-workspace-content {
+  display: grid;
+  grid-template-columns: 1fr minmax(320px, 480px);
+  gap: 0;
+}
+
+.main-workspace[data-workspace-mode="split"] .workspace-scripting-wrap {
+  display: none;
+}
+
+.main-workspace[data-workspace-mode="split"] .workspace-scene-wrap {
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+}
+
+.main-workspace[data-workspace-mode="split"] .workspace-workflow-wrap {
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  padding: 16px;
+}
+
+.workspace-scene-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-scene-wrap .scene-container {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.workspace-workflow-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-workflow-wrap > .workflow-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+@media (max-width: 720px) {
+  .app-loading-card {
+    padding: 24px 20px 20px;
+  }
+
+  .app-loading-animation {
+    width: 92px;
+    height: 92px;
+  }
+
+  .app-loading-title {
+    font-size: 20px;
+  }
+}

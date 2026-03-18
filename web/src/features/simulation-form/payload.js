@@ -1,4 +1,3 @@
-import { getManeuvers } from "../../app/maneuver-state.js";
 import { getBodyMu } from "./body-systems.js";
 import {
   parseCsvNumbers,
@@ -201,7 +200,7 @@ export function buildSimulationPayload(ctx) {
   }
   }
 
-  const maneuverList = getManeuvers();
+  const maneuverList = ctx.getManeuvers?.() ?? [];
   if (maneuverList.length > 0) {
     payload.maneuvers = maneuverList.map((m) => {
       const burn = {

@@ -5,8 +5,10 @@ from typing import Any, Callable
 
 import numpy as np
 
-from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, load_kernels
+from leibniz.astro.catalog import BODY_CATALOG
+from leibniz.ephemeris import epoch_to_et, get_body_positions, load_kernels
 from leibniz.astro.asteroids import ASTEROID_BODY_CATALOG, ASTEROID_PHYSICS_BODIES, ASTEROID_RENDER_BODIES
+from leibniz.astro.catalog import dedupe_body_names
 from leibniz.astro.comets import COMET_BODY_CATALOG, COMET_PHYSICS_BODIES, COMET_RENDER_BODIES
 from leibniz.native import NativeBackend
 from leibniz.types import (
@@ -16,7 +18,7 @@ from leibniz.types import (
     SimulationRequest,
 )
 
-from .cr3bp import _cr3bp_mu_for_system
+from .cr3bp import cr3bp_mu_for_system
 from .diagnostics import cap_max_steps_for_diagnostics
 
 # Must match native/core MAX_NBODY_POSITION_SCALARS (body_positions_flat length limit)
@@ -33,15 +35,13 @@ class ModelExecution:
     raw_result: Any
 
 
-def _dedupe_body_names(body_names: list[str]) -> list[str]:
-    return list(dict.fromkeys(str(name).strip().lower() for name in body_names if str(name).strip()))
-
-
 def _resolve_body_mu(body_name: str) -> float:
-    entry = BODY_CATALOG.get(body_name) or ASTEROID_BODY_CATALOG.get(body_name)
-    if entry is None:
+    from leibniz.ephemeris import EphemerisService
+    try:
+        entry = EphemerisService.get().resolve_body(body_name)
+        return float(entry.mu)
+    except KeyError:
         raise ValueError(f"unknown body '{body_name}' in n-body model")
-    return float(entry.mu)
 
 
 def _base_nbody_body_names(req: SimulationRequest, dynamics: NBodyDynamics) -> list[str]:
@@ -51,7 +51,7 @@ def _base_nbody_body_names(req: SimulationRequest, dynamics: NBodyDynamics) -> l
         body_names.append(cb)
     if "sun" not in body_names:
         body_names.insert(0, "sun")
-    return _dedupe_body_names(body_names)
+    return dedupe_body_names(body_names)
 
 
 def _nbody_physics_body_names(req: SimulationRequest, dynamics: NBodyDynamics) -> list[str]:
@@ -60,7 +60,7 @@ def _nbody_physics_body_names(req: SimulationRequest, dynamics: NBodyDynamics) -
         body_names.extend(ASTEROID_PHYSICS_BODIES)
     if req.include_comet_physics:
         body_names.extend(COMET_PHYSICS_BODIES)
-    return _dedupe_body_names(body_names)
+    return dedupe_body_names(body_names)
 
 
 def _nbody_render_body_names(req: SimulationRequest, dynamics: NBodyDynamics) -> list[str]:
@@ -69,7 +69,7 @@ def _nbody_render_body_names(req: SimulationRequest, dynamics: NBodyDynamics) ->
         body_names.extend(ASTEROID_RENDER_BODIES)
     if req.render_comets:
         body_names.extend(COMET_RENDER_BODIES)
-    return _dedupe_body_names(body_names)
+    return dedupe_body_names(body_names)
 
 
 def _simulate_builtin(
@@ -89,7 +89,7 @@ def _simulate_builtin(
         cr3bp_system_id = cr3bp_system_id or "earth_moon"
     params = dict(dynamics.params)
     if is_cr3bp:
-        params["mu"] = _cr3bp_mu_for_system(str(cr3bp_system_id))
+        params["mu"] = cr3bp_mu_for_system(str(cr3bp_system_id))
     max_steps = int(cfg.max_steps)
     if accel_diag_enabled:
         max_steps = cap_max_steps_for_diagnostics(max_steps, len(y0))

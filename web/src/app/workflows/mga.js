@@ -7,6 +7,8 @@ import flatpickr from "flatpickr";
 import { createBodySelector } from "../../ui/body-selector.js";
 import { getBodyDisplayName } from "../../features/simulation-form/body-systems.js";
 import { escapeHtml } from "../utils.js";
+import { swallow } from "../errors.js";
+import { setStatus } from "./workflow-ui.js";
 import {
   formatMissionMode, formatSequenceLabel, summarizeMgadsmSolution,
   bodyEntriesFromCatalog, sameSequence, buildInitialSequencePrefix,
@@ -36,12 +38,6 @@ export function createMgaWorkflow(ctx) {
 
   function getMgaBodyEntries() {
     return bodyEntriesFromCatalog(mgadsmBodyCatalog);
-  }
-
-  function setStatus(el, text, type = "") {
-    if (!el) return;
-    el.textContent = text;
-    el.className = "mini-status" + (type ? ` mini-status--${type}` : "");
   }
 
   function syncMgaBodyControls() {
@@ -419,7 +415,7 @@ export function createMgaWorkflow(ctx) {
     syncMgaActionState();
     const runEnumeration = () => {
       mgaEnumerateTimer = null;
-      enumerateMGASequences().catch(() => {});
+      enumerateMGASequences().catch(swallow);
     };
     if (immediate) {
       runEnumeration();
@@ -684,7 +680,7 @@ export function createMgaWorkflow(ctx) {
 
   function bindEvents() {
     els.workflowMgaOptimizeBtnEl?.addEventListener("click", () => {
-      optimizeMGASequence().catch(() => {});
+      optimizeMGASequence().catch(swallow);
     });
     els.workflowMgaSeedBtnEl?.addEventListener("click", () => {
       seedMgaSolutionToSimulation().catch((error) => {

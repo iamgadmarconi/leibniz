@@ -1,7 +1,11 @@
+pub mod batch;
 pub mod diagnostics;
 pub mod events;
 pub mod request;
 pub mod service;
+pub use batch::{
+    BatchItemResult, BatchPropagationResponse, BatchPropagationService, MAX_BATCH_SIZE,
+};
 pub use diagnostics::{
     DEFAULT_ACCEL_DIAGNOSTIC_POINTS, DiagnosticsOptions, MAX_ACCEL_DIAGNOSTIC_POINTS,
 };

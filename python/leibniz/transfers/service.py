@@ -5,8 +5,10 @@ from typing import Any
 
 import numpy as np
 
-from leibniz.astro import BODY_CATALOG, epoch_to_et, get_body_positions, get_body_state, load_kernels
+from leibniz.astro.catalog import BODY_CATALOG
+from leibniz.ephemeris import epoch_to_et, get_body_positions, get_body_state, load_kernels
 from leibniz.native import NativeBackend
+from leibniz.types import LambertTransferRequest, LambertPorkchopRequest
 
 
 def _validate_body(body: str, field_name: str) -> str:
@@ -38,7 +40,7 @@ def _grid_to_nullable_lists(grid: Any) -> list[list[float | None]]:
     ]
 
 
-def solve_lambert_transfer(req: Any) -> dict[str, Any]:
+def solve_lambert_transfer(req: LambertTransferRequest) -> dict[str, Any]:
     load_kernels()
 
     native = NativeBackend.get()
@@ -146,7 +148,7 @@ def solve_lambert_transfer(req: Any) -> dict[str, Any]:
     }
 
 
-def solve_lambert_porkchop(req: Any) -> dict[str, Any]:
+def solve_lambert_porkchop(req: LambertPorkchopRequest) -> dict[str, Any]:
     load_kernels()
 
     departure_body = _validate_body(req.departure_body, "departure_body")

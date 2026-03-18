@@ -1,0 +1,606 @@
+/**
+ * body-manager.js
+ *
+ * Manages body meshes, orbit lines, body catalog, interpolation,
+ * rotation updates, ground stations, and focus logic.
+ */
+
+import * as THREE from "three";
+import { createBodyMesh, MIN_PIXEL_SIZE } from "./scene/bodies.js";
+import { createOrbitLine, clearOrbitLines, updateOrbitTrails } from "./scene/orbits.js";
+import { sceneBodyColors } from "./scene/colors.js";
+import { eclipticToScene, SCENE_SCALE } from "./scene-context.js";
+import { getBodyDisplayName as getSharedBodyDisplayName } from "../features/simulation-form/body-systems.js";
+import { CR3BP_SYSTEMS } from "../app/constants.js";
+
+// ── Constants ───────────────────────────────────────────────────────────────
+
+const TWO_PI = Math.PI * 2;
+const IDLE_ROTATION_PERIOD = 120;
+const CLOUD_SPEED_FACTOR = 1.1;
+
+// ── Reusable THREE objects (avoid per-frame allocation) ─────────────────────
+
+const _upVec = new THREE.Vector3(0, 1, 0);
+const _dirVec = new THREE.Vector3();
+const _quatAlign = new THREE.Quaternion();
+const _stationLocal = new THREE.Vector3();
+
+// ── Helpers (body classification) ───────────────────────────────────────────
+
+function isAsteroidBodyId(bodyId) {
+  return /^ast_\d+$/i.test(String(bodyId || ""));
+}
+
+function isCometBodyId(bodyId) {
+  return String(bodyId || "").startsWith("comet_");
+}
+
+function isGroundStationId(bodyId) {
+  return String(bodyId || "").startsWith("gs_");
+}
+
+// ── Public API factory ──────────────────────────────────────────────────────
+
+export function initBodyManager(sctx) {
+  // ── Display name helpers ──────────────────────────────────────────
+
+  function getBodyDisplayName(bodyId) {
+    if (!bodyId) return "";
+    const catalog = sctx.bodyCatalog[bodyId];
+    return getSharedBodyDisplayName(catalog || bodyId, Object.values(sctx.bodyCatalog));
+  }
+
+  function upsertFocusOption(bodyId) {
+    const focusSelect = document.getElementById("focusSelect");
+    if (!focusSelect || !bodyId) return;
+    if (focusSelect.querySelector(`option[value="${bodyId}"]`)) return;
+    const option = document.createElement("option");
+    option.value = bodyId;
+    option.textContent = getBodyDisplayName(bodyId);
+    focusSelect.appendChild(option);
+  }
+
+  function removeFocusOption(bodyId) {
+    const focusSelect = document.getElementById("focusSelect");
+    if (!focusSelect || !bodyId) return;
+    const option = focusSelect.querySelector(`option[value="${bodyId}"]`);
+    if (option?.dataset?.cr3bpFocusFixed === "1") return;
+    if (option) option.remove();
+  }
+
+  // ── Catalog ───────────────────────────────────────────────────────
+
+  function setSceneBodyCatalog(bodies) {
+    const nextCatalog = {};
+
+    if (Array.isArray(bodies)) {
+      for (const body of bodies) {
+        if (!body || typeof body !== "object") continue;
+        const key = body.id || body.name;
+        if (!key) continue;
+        nextCatalog[key] = body;
+      }
+    } else if (bodies && typeof bodies === "object") {
+      for (const [key, value] of Object.entries(bodies)) {
+        if (!key) continue;
+        nextCatalog[key] = value;
+      }
+    }
+
+    if (Object.keys(nextCatalog).length > 0) {
+      sctx.bodyCatalog = nextCatalog;
+    }
+  }
+
+  // ── Radius / color ───────────────────────────────────────────────
+
+  function estimateRadius(bodyId) {
+    if (isAsteroidBodyId(bodyId)) return 50;
+    if (isCometBodyId(bodyId)) return 5;
+    if (isGroundStationId(bodyId)) return 6378 * 0.06;
+    const radii = {
+      sun: 696340,
+      mercury: 2439.7,
+      venus: 6051.8,
+      earth: 6371,
+      moon: 1737.4,
+      mars: 3389.5,
+      phobos: 11.2,
+      deimos: 6.3,
+      jupiter: 69911,
+      io: 1821.5,
+      europa: 1560.8,
+      ganymede: 2631.2,
+      callisto: 2410.3,
+      saturn: 58232,
+      mimas: 198.2,
+      enceladus: 252.1,
+      tethys: 531,
+      dione: 561.4,
+      rhea: 763.5,
+      titan: 2574.8,
+      iapetus: 734.5,
+      uranus: 25362,
+      ariel: 578.9,
+      umbriel: 584.7,
+      titania: 788.9,
+      oberon: 761.4,
+      miranda: 235.8,
+      neptune: 24622,
+      triton: 1352.6,
+      pluto: 1188.3,
+    };
+    return radii[bodyId] || 1000;
+  }
+
+  function getBodyRadiusKm(bodyId) {
+    const catalog = sctx.bodyCatalog[bodyId] || {};
+    return catalog.radius_km || estimateRadius(bodyId);
+  }
+
+  function getBodyColor(bodyId) {
+    if (sceneBodyColors[bodyId]) return sceneBodyColors[bodyId];
+    if (isAsteroidBodyId(bodyId)) return 0x9a9a9a;
+    if (isCometBodyId(bodyId)) return 0x88ddff;
+    if (isGroundStationId(bodyId)) return 0xffc832;
+    return 0x888888;
+  }
+
+  // ── Mesh lifecycle ────────────────────────────────────────────────
+
+  function disposeMesh(mesh) {
+    if (mesh.geometry && !mesh.geometry.userData?.shared) mesh.geometry.dispose();
+    if (mesh.material) {
+      if (Array.isArray(mesh.material)) mesh.material.forEach((mat) => mat.dispose());
+      else mesh.material.dispose();
+    }
+    mesh.children.slice().forEach(disposeMesh);
+  }
+
+  function setMeshPositionFromPositions(mesh, positions, sampleIndex = 0) {
+    if (!mesh || !Array.isArray(positions) || positions.length === 0) return;
+    const index = Math.max(0, Math.min(sampleIndex, positions.length - 1));
+    const p = positions[index];
+    if (!Array.isArray(p) || p.length < 3) return;
+    const [sx, sy, sz] = eclipticToScene(p[0], p[1], p[2], SCENE_SCALE);
+    mesh.position.set(sx, sy, sz);
+  }
+
+  function syncBodyMesh(bodyId, positions) {
+    const radiusKm = getBodyRadiusKm(bodyId);
+    const color = getBodyColor(bodyId);
+    let mesh = sctx.bodyMeshes[bodyId];
+
+    if (mesh && mesh.userData.radiusKm !== radiusKm) {
+      sctx.scene.remove(mesh);
+      disposeMesh(mesh);
+      delete sctx.bodyMeshes[bodyId];
+      mesh = null;
+    }
+
+    if (!mesh) {
+      mesh = createBodyMesh(bodyId, radiusKm, color, SCENE_SCALE);
+      setMeshPositionFromPositions(mesh, positions, 0);
+      sctx.scene.add(mesh);
+      sctx.bodyMeshes[bodyId] = mesh;
+    }
+
+    return mesh;
+  }
+
+  // ── Interpolation ─────────────────────────────────────────────────
+
+  function getTimeFraction(t) {
+    if (!sctx.animTimes || sctx.animTimes.length === 0) return 0;
+    if (t <= sctx.animTimes[0]) return 0;
+    if (t >= sctx.animTimes[sctx.animTimes.length - 1]) return sctx.animTimes.length - 1;
+    let lo = 0;
+    let hi = sctx.animTimes.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (sctx.animTimes[mid] <= t) lo = mid;
+      else hi = mid;
+    }
+    return lo + (t - sctx.animTimes[lo]) / (sctx.animTimes[hi] - sctx.animTimes[lo]);
+  }
+
+  function interpolateBodyPosition(bodyId, t) {
+    if (!sctx.bodyEphemerisData || !sctx.bodyEphemerisData[bodyId] || !sctx.animTimes) return null;
+    const positions = sctx.bodyEphemerisData[bodyId];
+    const times = sctx.animTimes;
+    if (times.length === 0) return null;
+
+    if (t <= times[0]) {
+      const p = positions[0];
+      return eclipticToScene(p[0], p[1], p[2], SCENE_SCALE);
+    }
+    if (t >= times[times.length - 1]) {
+      const p = positions[positions.length - 1];
+      return eclipticToScene(p[0], p[1], p[2], SCENE_SCALE);
+    }
+
+    let lo = 0;
+    let hi = times.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (times[mid] <= t) lo = mid;
+      else hi = mid;
+    }
+
+    const frac = (t - times[lo]) / (times[hi] - times[lo]);
+    const a = positions[lo];
+    const b = positions[hi];
+    const x = a[0] + (b[0] - a[0]) * frac;
+    const y = a[1] + (b[1] - a[1]) * frac;
+    const z = a[2] + (b[2] - a[2]) * frac;
+    return eclipticToScene(x, y, z, SCENE_SCALE);
+  }
+
+  function interpolateBodyEclipticState(bodyId, t) {
+    if (!sctx.bodyEphemerisData || !sctx.bodyEphemerisData[bodyId] || !sctx.animTimes) return null;
+    const positions = sctx.bodyEphemerisData[bodyId];
+    const times = sctx.animTimes;
+    if (times.length === 0) return null;
+
+    let lo;
+    let hi;
+    let frac;
+    if (t <= times[0]) {
+      lo = 0;
+      hi = Math.min(1, times.length - 1);
+      frac = 0;
+    } else if (t >= times[times.length - 1]) {
+      lo = Math.max(0, times.length - 2);
+      hi = times.length - 1;
+      frac = 1;
+    } else {
+      lo = 0;
+      hi = times.length - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (times[mid] <= t) lo = mid;
+        else hi = mid;
+      }
+      frac = (t - times[lo]) / (times[hi] - times[lo]);
+    }
+
+    const a = positions[lo];
+    const b = positions[hi];
+    const pos = [
+      a[0] + (b[0] - a[0]) * frac,
+      a[1] + (b[1] - a[1]) * frac,
+      a[2] + (b[2] - a[2]) * frac,
+    ];
+
+    const dt = times[hi] - times[lo];
+    const vel = dt > 0
+      ? [(b[0] - a[0]) / dt, (b[1] - a[1]) / dt, (b[2] - a[2]) / dt]
+      : [0, 0, 0];
+
+    return { pos, vel };
+  }
+
+  function interpolateSpacecraftState(t) {
+    if (!sctx.scStates || !sctx.animTimes || sctx.animTimes.length === 0) return null;
+    if (!Array.isArray(sctx.scStates) || sctx.scStates.length === 0) return null;
+    if (sctx.scStates.length !== sctx.animTimes.length) return null;
+    if (t <= sctx.animTimes[0]) return sctx.scStates[0];
+    if (t >= sctx.animTimes[sctx.animTimes.length - 1]) return sctx.scStates[sctx.scStates.length - 1];
+    let lo = 0;
+    let hi = sctx.animTimes.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (sctx.animTimes[mid] <= t) lo = mid;
+      else hi = mid;
+    }
+    const frac = (t - sctx.animTimes[lo]) / (sctx.animTimes[hi] - sctx.animTimes[lo]);
+    const a = sctx.scStates[lo];
+    const b = sctx.scStates[hi];
+    return a.map((v, i) => v + (b[i] - v) * frac);
+  }
+
+  // ── Ground stations ───────────────────────────────────────────────
+
+  function positionStationsOnSurface() {
+    for (const [, mesh] of Object.entries(sctx.bodyMeshes)) {
+      if (!mesh.userData.isStation) continue;
+      const parentMesh = sctx.bodyMeshes[mesh.userData.parentBody];
+      if (!parentMesh) continue;
+      const lat = mesh.userData.latRad;
+      const lon = mesh.userData.lonRad;
+      if (lat == null || lon == null) continue;
+
+      const u = (lon + Math.PI) / (2 * Math.PI);
+      const v = (Math.PI / 2 - lat) / Math.PI;
+      const sinV = Math.sin(v * Math.PI);
+      _stationLocal.set(
+        -Math.cos(u * 2 * Math.PI) * sinV,
+        Math.cos(v * Math.PI),
+        Math.sin(u * 2 * Math.PI) * sinV,
+      );
+
+      const R = parentMesh.userData.radiusKm * SCENE_SCALE;
+      _stationLocal.multiplyScalar(R);
+      parentMesh.updateMatrixWorld(true);
+      _stationLocal.applyMatrix4(parentMesh.matrixWorld);
+      mesh.position.copy(_stationLocal);
+
+      _dirVec.copy(mesh.position).sub(parentMesh.position).normalize();
+      _quatAlign.setFromUnitVectors(_upVec, _dirVec);
+      mesh.quaternion.copy(_quatAlign);
+    }
+  }
+
+  // ── Body positions ────────────────────────────────────────────────
+
+  function applyBodyPositionsAtTime(t) {
+    if (!sctx.bodyEphemerisData) return;
+
+    if (!sctx.animTimes || sctx.animTimes.length === 0) {
+      for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+        if (mesh.userData.isStation) continue;
+        setMeshPositionFromPositions(mesh, sctx.bodyEphemerisData[bodyId], 0);
+      }
+      positionStationsOnSurface();
+      return;
+    }
+
+    for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+      if (mesh.userData.isStation) continue;
+      const pos = interpolateBodyPosition(bodyId, t);
+      if (pos) mesh.position.set(pos[0], pos[1], pos[2]);
+    }
+    positionStationsOnSurface();
+  }
+
+  function refreshSunLightPosition(t) {
+    const sunPos = interpolateBodyPosition("sun", t);
+    if (sunPos && sctx.sunLight) {
+      sctx.sunLight.position.set(sunPos[0], sunPos[1], sunPos[2]);
+    }
+  }
+
+  function refreshSceneForCurrentTime() {
+    applyBodyPositionsAtTime(sctx.animTime);
+    if (sctx.animTimes && sctx.animTimes.length > 0) {
+      updateOrbitTrails(sctx.orbitLines, getTimeFraction(sctx.animTime));
+    }
+    sctx.trajectoryRenderer.setTime(sctx.animTime);
+    refreshSunLightPosition(sctx.animTime);
+  }
+
+  // ── Body ephemeris application ────────────────────────────────────
+
+  function nextFrame() {
+    return new Promise((resolve) => {
+      requestAnimationFrame(resolve);
+    });
+  }
+
+  async function applyBodyEphemeris(bodyEphemeris) {
+    if (!bodyEphemeris) return;
+    sctx.bodyEphemerisData = bodyEphemeris;
+    const nextBodyIds = new Set(Object.keys(bodyEphemeris));
+    const removedBodyIds = [];
+    for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+      if (nextBodyIds.has(bodyId)) continue;
+      sctx.scene.remove(mesh);
+      disposeMesh(mesh);
+      delete sctx.bodyMeshes[bodyId];
+      removedBodyIds.push(bodyId);
+    }
+    if (removedBodyIds.length > 0) sctx.hud.removeLabels(removedBodyIds);
+
+    const entries = Object.entries(bodyEphemeris);
+    const BODY_BATCH = 1;
+    for (let i = 0; i < entries.length; i += BODY_BATCH) {
+      const batch = entries.slice(i, i + BODY_BATCH);
+      for (const [bodyId, positions] of batch) {
+        syncBodyMesh(bodyId, positions);
+      }
+      await nextFrame();
+    }
+
+    clearOrbitLines(sctx.scene, sctx.orbitLines);
+    sctx.orbitLines = {};
+    const ORBIT_BATCH = 1;
+    for (let i = 0; i < entries.length; i += ORBIT_BATCH) {
+      const batch = entries.slice(i, i + ORBIT_BATCH);
+      for (const [bodyId, positions] of batch) {
+        const line = createOrbitLine(sctx.scene, bodyId, positions, SCENE_SCALE, eclipticToScene);
+        if (line) sctx.orbitLines[bodyId] = line;
+      }
+      await nextFrame();
+    }
+  }
+
+  // ── Rotation ──────────────────────────────────────────────────────
+
+  /**
+   * Compute the frame's rotation angle in the ecliptic plane from frame_xyz
+   * basis vectors.
+   */
+  function getFrameRotationOffset() {
+    if (!sctx.frameVectorsData?.frame_xyz || !sctx.animTimes || sctx.animTimes.length < 2) return 0;
+    const xyz = sctx.frameVectorsData.frame_xyz;
+    if (!xyz || xyz.length < 2) return 0;
+    let lo = 0;
+    for (let i = 1; i < sctx.animTimes.length; i++) {
+      if (sctx.animTimes[i] > sctx.animTime) break;
+      lo = i;
+    }
+    const loC = Math.min(lo, xyz.length - 1);
+    const hiC = Math.min(lo + 1, xyz.length - 1);
+    const loT = Math.min(lo, sctx.animTimes.length - 1);
+    const hiT = Math.min(lo + 1, sctx.animTimes.length - 1);
+    const dt = sctx.animTimes[hiT] - sctx.animTimes[loT];
+    const f = dt > 0 ? Math.max(0, Math.min(1, (sctx.animTime - sctx.animTimes[loT]) / dt)) : 0;
+    const xLo = xyz[loC]?.[0];
+    const xHi = xyz[hiC]?.[0];
+    if (!xLo || !xHi) return 0;
+    const xX = xLo[0] * (1 - f) + xHi[0] * f;
+    const xY = xLo[1] * (1 - f) + xHi[1] * f;
+    return Math.atan2(xY, xX);
+  }
+
+  function updateBodyRotations() {
+    const isBodyFixed = sctx.frameVectorsData?.frame_type === "body_fixed_rotating";
+    const frameRotOffset = getFrameRotationOffset();
+    for (const mesh of Object.values(sctx.bodyMeshes)) {
+      if (mesh.userData.isStation) continue;
+      const period = mesh.userData.rotationPeriodSec;
+      if (!period) continue;
+
+      if (isBodyFixed && mesh.userData.bodyId === sctx.frameReferenceBody) {
+        mesh.rotation.x = 0;
+        mesh.rotation.y = 0;
+        for (const child of mesh.children) {
+          if (child.userData?.isCloudLayer) {
+            child.rotation.y = 0;
+          }
+        }
+        continue;
+      }
+
+      if (mesh.userData.obliquityRad != null) {
+        mesh.rotation.x = mesh.userData.obliquityRad;
+      }
+
+      const w0 = mesh.userData.primeMeridianRad || 0;
+      let theta;
+      if (sctx.animTimes && sctx.animTimes.length > 0) {
+        const currentET = sctx.animEpochET + sctx.animTime;
+        theta = w0 + (currentET / period) * TWO_PI - frameRotOffset;
+      } else {
+        theta = (performance.now() / 1000 / IDLE_ROTATION_PERIOD) * TWO_PI;
+      }
+      mesh.rotation.y = theta;
+      for (const child of mesh.children) {
+        if (child.userData?.isCloudLayer) {
+          child.rotation.y = theta * (CLOUD_SPEED_FACTOR - 1);
+        }
+      }
+    }
+  }
+
+  // ── Min-pixel-size enforcement ────────────────────────────────────
+
+  function enforceMinPixelSize() {
+    const halfHeight = Math.tan(THREE.MathUtils.degToRad(sctx.camera.fov / 2));
+    const canvasHeight = sctx.renderer.domElement.height;
+
+    for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+      const dist = sctx.camera.position.distanceTo(mesh.position);
+      const worldRadius = mesh.userData.radiusKm * SCENE_SCALE;
+      const screenPixels = (worldRadius / (dist * halfHeight)) * canvasHeight;
+      const minPx = isGroundStationId(bodyId) ? 3 : MIN_PIXEL_SIZE;
+
+      if (screenPixels < minPx && screenPixels > 0) {
+        const neededScale = minPx / screenPixels;
+        mesh.scale.setScalar(neededScale);
+      } else {
+        mesh.scale.setScalar(1);
+      }
+    }
+
+    sctx.trajectoryRenderer.scaleToCamera(sctx.camera, sctx.renderer.domElement.height);
+  }
+
+  // ── Focus ─────────────────────────────────────────────────────────
+
+  function resolveCr3bpSystemSpecFromUi() {
+    const centralBody = document.getElementById("centralBody");
+    const systemId = String(centralBody?.value || "").toLowerCase();
+    return CR3BP_SYSTEMS.find((spec) => spec.id === systemId) || null;
+  }
+
+  function focusReferenceBody(referenceBody) {
+    const refMesh = sctx.bodyMeshes[referenceBody];
+    if (refMesh) {
+      sctx.cameraController.focusBody(referenceBody, refMesh.position, refMesh.userData.radiusKm * SCENE_SCALE);
+    }
+  }
+
+  function syncFrameFocus(referenceBody) {
+    const currentFocus = sctx.cameraController.currentFocus;
+    if (!currentFocus) {
+      focusReferenceBody(referenceBody);
+      return;
+    }
+    if (currentFocus === "spacecraft") {
+      if (!sctx.trajectoryRenderer.marker) {
+        focusReferenceBody(referenceBody);
+      }
+      return;
+    }
+    if (!sctx.bodyMeshes[currentFocus]) {
+      focusReferenceBody(referenceBody);
+    }
+  }
+
+  function focusOnBody(bodyName, overlays) {
+    const id = String(bodyName || "");
+    if (id === "spacecraft") {
+      if (!sctx.trajectoryRenderer.marker) return;
+      sctx.cameraController.focusBody("spacecraft", sctx.trajectoryRenderer.marker.position, 100 * SCENE_SCALE);
+      return;
+    }
+
+    if (id === "barycenter") {
+      sctx.cameraController.focusBody("barycenter", new THREE.Vector3(0, 0, 0), 200 * SCENE_SCALE);
+      return;
+    }
+
+    if (id === "primary" || id === "secondary") {
+      const spec = resolveCr3bpSystemSpecFromUi();
+      const mappedId = spec ? spec[id] : null;
+      if (mappedId && sctx.bodyMeshes[mappedId]) {
+        const mesh = sctx.bodyMeshes[mappedId];
+        sctx.cameraController.focusBody(mappedId, mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
+      }
+      return;
+    }
+
+    const lPointMarker = overlays.getLibrationMarker(id);
+    if (lPointMarker) {
+      sctx.cameraController.focusBody(
+        String(lPointMarker.userData.bodyId || id),
+        lPointMarker.position,
+        (lPointMarker.userData.radiusKm || 5000) * SCENE_SCALE,
+      );
+      return;
+    }
+
+    const mesh = sctx.bodyMeshes[id];
+    if (!mesh) return;
+    sctx.cameraController.focusBody(id, mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
+  }
+
+  return {
+    // Catalog
+    setSceneBodyCatalog,
+    getBodyDisplayName,
+    getBodyRadiusKm,
+    // Focus helpers
+    upsertFocusOption,
+    removeFocusOption,
+    focusOnBody,
+    focusReferenceBody,
+    syncFrameFocus,
+    resolveCr3bpSystemSpecFromUi,
+    // Interpolation
+    getTimeFraction,
+    interpolateBodyPosition,
+    interpolateBodyEclipticState,
+    interpolateSpacecraftState,
+    // Mesh lifecycle
+    applyBodyEphemeris,
+    refreshSceneForCurrentTime,
+    // Rotation & sizing
+    updateBodyRotations,
+    enforceMinPixelSize,
+    positionStationsOnSurface,
+    applyBodyPositionsAtTime,
+  };
+}

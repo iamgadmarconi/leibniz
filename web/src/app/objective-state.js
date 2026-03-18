@@ -6,6 +6,8 @@
  * as a Sequence to the backend, which threads state through each item.
  */
 
+import { createStore } from "./store.js";
+
 /** All supported objective types, grouped by tier for the UI selector. */
 export const OBJECTIVE_TYPES = [
   // Tier 1: Element targeting
@@ -156,19 +158,16 @@ let nextId = 1;
 /**
  * Queue item: { id, kind: "objective"|"condition", objectiveType?, conditionType?, params: {} }
  */
-let state = {
+const store = createStore({
   queue: [],
   strategy: "auto",
   plan_result: null,
   planning: false,
-};
+});
 
-const listeners = new Set();
-function notify() { for (const cb of listeners) cb(state); }
-
-export function subscribe(cb) { listeners.add(cb); return () => listeners.delete(cb); }
-export function getState() { return state; }
-export function getQueue() { return [...state.queue]; }
+export function subscribe(cb) { return store.subscribe(cb); }
+export function getState() { return store.getState(); }
+export function getQueue() { return [...store.getState().queue]; }
 
 /** Build default params from param defs. */
 function defaultParams(type) {
@@ -190,84 +189,76 @@ function condDefaultParams(condType) {
 }
 
 export function addObjective(objectiveType = "set_apoapsis") {
-  state = {
-    ...state,
-    queue: [...state.queue, { id: nextId++, kind: "objective", objectiveType, params: defaultParams(objectiveType) }],
+  store.setState((prev) => ({
+    ...prev,
+    queue: [...prev.queue, { id: nextId++, kind: "objective", objectiveType, params: defaultParams(objectiveType) }],
     plan_result: null,
-  };
-  notify();
+  }));
 }
 
 export function addCondition(conditionType = "apoapsis") {
-  state = {
-    ...state,
-    queue: [...state.queue, { id: nextId++, kind: "condition", conditionType, params: condDefaultParams(conditionType) }],
+  store.setState((prev) => ({
+    ...prev,
+    queue: [...prev.queue, { id: nextId++, kind: "condition", conditionType, params: condDefaultParams(conditionType) }],
     plan_result: null,
-  };
-  notify();
+  }));
 }
 
 export function removeItem(id) {
-  state = { ...state, queue: state.queue.filter((item) => item.id !== id), plan_result: null };
-  notify();
+  store.setState((prev) => ({ ...prev, queue: prev.queue.filter((item) => item.id !== id), plan_result: null }));
 }
 
 export function updateItem(id, updates) {
-  state = {
-    ...state,
-    queue: state.queue.map((item) =>
+  store.setState((prev) => ({
+    ...prev,
+    queue: prev.queue.map((item) =>
       item.id === id ? { ...item, ...updates, plan_result: null } : item
     ),
     plan_result: null,
-  };
-  notify();
+  }));
 }
 
 export function updateItemParam(id, key, value) {
-  state = {
-    ...state,
-    queue: state.queue.map((item) =>
+  store.setState((prev) => ({
+    ...prev,
+    queue: prev.queue.map((item) =>
       item.id === id ? { ...item, params: { ...item.params, [key]: value } } : item
     ),
     plan_result: null,
-  };
-  notify();
+  }));
 }
 
 export function reorderQueue(fromIndex, toIndex) {
   if (fromIndex === toIndex) return;
-  const q = [...state.queue];
-  const [item] = q.splice(fromIndex, 1);
-  q.splice(toIndex, 0, item);
-  state = { ...state, queue: q, plan_result: null };
-  notify();
+  store.setState((prev) => {
+    const q = [...prev.queue];
+    const [item] = q.splice(fromIndex, 1);
+    q.splice(toIndex, 0, item);
+    return { ...prev, queue: q, plan_result: null };
+  });
 }
 
 export function clearQueue() {
-  state = { ...state, queue: [], plan_result: null };
-  notify();
+  store.setState((prev) => ({ ...prev, queue: [], plan_result: null }));
 }
 
 export function setStrategy(strategy) {
-  state = { ...state, strategy };
-  notify();
+  store.setState({ strategy });
 }
 
 export function setPlanResult(result) {
-  state = { ...state, plan_result: result, planning: false };
-  notify();
+  store.setState({ plan_result: result, planning: false });
 }
 
 export function setPlanning(planning) {
-  state = { ...state, planning };
-  notify();
+  store.setState({ planning });
 }
 
 /**
  * Build the Sequence payload from the queue for the API.
  */
 export function buildSequencePayload() {
-  const objectives = state.queue.map((item) => {
+  const objectives = store.getState().queue.map((item) => {
     if (item.kind === "condition") {
       return { type: "wait_for", condition: item.conditionType, ...item.params };
     }

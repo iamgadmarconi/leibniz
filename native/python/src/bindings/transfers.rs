@@ -17,6 +17,11 @@ use native_core::transfers::mga::{
     MgaProblemDefinition, MgaResult, MgaStateProvider, MgaTrajectoryModel, MgaVariableBounds,
     SequenceSpec, SharedStateProvider, enumerate_sequences, optimize_problem_with_provider,
 };
+use native_core::transfers::flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby};
+use native_core::transfers::kepler::{
+    ic2par_ta, par2ic, propagate_keplerian_elements, true_anomaly_to_eccentric_anomaly,
+};
+use native_core::transfers::tisserand::{compute_multi_body_grids, TisserandBodySpec};
 use native_core::transfers::{
     LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
     TransferPath,
@@ -148,94 +153,23 @@ struct CustomTargetOrbit {
 
 impl CustomTargetOrbit {
     fn state_at(&self, et: f64) -> [f64; 6] {
-        const AU: f64 = 149_597_870.66;
+        const AU_KM: f64 = 149_597_870.66;
         const MU_SUN: f64 = 1.327_124_28e11;
-        let pi = std::f64::consts::PI;
-        let rad = pi / 180.0;
+        const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
 
-        let a = self.keplerian[0] * AU;
+        let a_km = self.keplerian[0] * AU_KM;
         let e = self.keplerian[1];
-        let i = self.keplerian[2] * rad;
-        let raan = self.keplerian[3] * rad;
-        let aop = self.keplerian[4] * rad;
-        let mut mean_anomaly = self.keplerian[5] * rad;
+        let i = self.keplerian[2] * DEG2RAD;
+        let raan = self.keplerian[3] * DEG2RAD;
+        let aop = self.keplerian[4] * DEG2RAD;
+        let mean_anomaly_0 = self.keplerian[5] * DEG2RAD;
         let dt = et - self.epoch_et;
-        let mean_motion = (MU_SUN / a.powi(3)).sqrt();
-        mean_anomaly = (mean_anomaly + mean_motion * dt).rem_euclid(2.0 * pi);
-        let eccentric_anomaly = mean_to_eccentric(mean_anomaly, e);
-        let (position, velocity) =
-            orbital_elements_to_state(a, e, i, raan, aop, eccentric_anomaly, MU_SUN);
-        [
-            position[0],
-            position[1],
-            position[2],
-            velocity[0],
-            velocity[1],
-            velocity[2],
-        ]
+
+        let (r, v) = propagate_keplerian_elements(
+            a_km, e, i, raan, aop, mean_anomaly_0, dt, MU_SUN,
+        );
+        [r[0], r[1], r[2], v[0], v[1], v[2]]
     }
-}
-
-fn mean_to_eccentric(mean_anomaly: f64, eccentricity: f64) -> f64 {
-    let mut ecc = mean_anomaly + eccentricity * mean_anomaly.cos();
-    for _ in 0..100 {
-        let next = ecc
-            - (ecc - eccentricity * ecc.sin() - mean_anomaly) / (1.0 - eccentricity * ecc.cos());
-        if (next - ecc).abs() < 1.0e-13 {
-            return next;
-        }
-        ecc = next;
-    }
-    ecc
-}
-
-fn orbital_elements_to_state(
-    a: f64,
-    e: f64,
-    inclination: f64,
-    raan: f64,
-    aop: f64,
-    eccentric_anomaly: f64,
-    mu: f64,
-) -> ([f64; 3], [f64; 3]) {
-    let b = a * (1.0 - e * e).sqrt();
-    let n = (mu / a.powi(3)).sqrt();
-    let x_per = a * (eccentric_anomaly.cos() - e);
-    let y_per = b * eccentric_anomaly.sin();
-    let denom = 1.0 - e * eccentric_anomaly.cos();
-    let x_dot_per = -(a * n * eccentric_anomaly.sin()) / denom;
-    let y_dot_per = (b * n * eccentric_anomaly.cos()) / denom;
-
-    let cos_raan = raan.cos();
-    let sin_raan = raan.sin();
-    let cos_aop = aop.cos();
-    let sin_aop = aop.sin();
-    let cos_i = inclination.cos();
-    let sin_i = inclination.sin();
-
-    let rot = [
-        [
-            cos_raan * cos_aop - sin_raan * sin_aop * cos_i,
-            -cos_raan * sin_aop - sin_raan * cos_aop * cos_i,
-        ],
-        [
-            sin_raan * cos_aop + cos_raan * sin_aop * cos_i,
-            -sin_raan * sin_aop + cos_raan * cos_aop * cos_i,
-        ],
-        [sin_aop * sin_i, cos_aop * sin_i],
-    ];
-
-    let position = [
-        rot[0][0] * x_per + rot[0][1] * y_per,
-        rot[1][0] * x_per + rot[1][1] * y_per,
-        rot[2][0] * x_per + rot[2][1] * y_per,
-    ];
-    let velocity = [
-        rot[0][0] * x_dot_per + rot[0][1] * y_dot_per,
-        rot[1][0] * x_dot_per + rot[1][1] * y_dot_per,
-        rot[2][0] * x_dot_per + rot[2][1] * y_dot_per,
-    ];
-    (position, velocity)
 }
 
 impl PyExactStateProvider {
@@ -1377,9 +1311,192 @@ fn propagate_mga<'py>(
     Ok(out)
 }
 
+#[pyfunction]
+#[pyo3(signature = (v_inf_in, r_p, beta, mu))]
+fn compute_flyby<'py>(
+    py: Python<'py>,
+    v_inf_in: PyReadonlyArray1<'py, f64>,
+    r_p: f64,
+    beta: f64,
+    mu: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v_inf = read_vec3("v_inf_in", v_inf_in)?;
+    let result = unpowered_flyby(v_inf, r_p, beta, mu).map_err(to_py_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("v_inf_mag", norm3(v_inf))?;
+    out.set_item("v_inf_out", result.v_inf_out.to_vec())?;
+    out.set_item("turning_angle_rad", result.turning_angle)?;
+    out.set_item("turning_angle_deg", result.turning_angle.to_degrees())?;
+    out.set_item("eccentricity", result.eccentricity)?;
+    out.set_item("semi_major_axis_km", result.semi_major_axis)?;
+    out.set_item("periapsis_radius_km", result.periapsis_radius)?;
+    out.set_item("impact_parameter_km", result.impact_parameter)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (v_inf, orbit_radius, mu))]
+fn compute_departure_delta_v<'py>(
+    py: Python<'py>,
+    v_inf: f64,
+    orbit_radius: f64,
+    mu: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let result = departure_delta_v(v_inf, orbit_radius, mu).map_err(to_py_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("delta_v", result.delta_v)?;
+    out.set_item("v_inf", result.v_inf)?;
+    out.set_item("c3", result.c3)?;
+    out.set_item("v_circular", result.v_circular)?;
+    out.set_item("v_escape", result.v_escape)?;
+    out.set_item("orbit_radius_km", result.orbit_radius)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (v_inf, orbit_radius, mu))]
+fn compute_arrival_delta_v<'py>(
+    py: Python<'py>,
+    v_inf: f64,
+    orbit_radius: f64,
+    mu: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let result = arrival_delta_v(v_inf, orbit_radius, mu).map_err(to_py_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("delta_v", result.delta_v)?;
+    out.set_item("v_inf", result.v_inf)?;
+    out.set_item("v_circular", result.v_circular)?;
+    out.set_item("v_approach", result.v_approach)?;
+    out.set_item("orbit_radius_km", result.orbit_radius)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, e, i_deg, raan_deg, aop_deg, ta_deg, mu))]
+fn coe_to_cartesian_ta_deg(
+    a: f64,
+    e: f64,
+    i_deg: f64,
+    raan_deg: f64,
+    aop_deg: f64,
+    ta_deg: f64,
+    mu: f64,
+) -> PyResult<Vec<f64>> {
+    const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
+    let i = i_deg * DEG2RAD;
+    let raan = raan_deg * DEG2RAD;
+    let aop = aop_deg * DEG2RAD;
+    let ta = ta_deg * DEG2RAD;
+    let ea = true_anomaly_to_eccentric_anomaly(ta, e);
+
+    let elements = [a, e, i, raan, aop, ea];
+    let (r, v) = par2ic(elements, mu);
+    Ok([r[0], r[1], r[2], v[0], v[1], v[2]].to_vec())
+}
+
+#[pyfunction]
+fn cartesian_to_coe<'py>(
+    r: PyReadonlyArray1<'py, f64>,
+    v: PyReadonlyArray1<'py, f64>,
+    mu: f64,
+) -> PyResult<Vec<f64>> {
+    let r_vec = read_vec3("r", r)?;
+    let v_vec = read_vec3("v", v)?;
+    let el = ic2par_ta(r_vec, v_vec, mu);
+    Ok(el.to_vec())
+}
+
+fn parse_tisserand_body(d: &Bound<'_, PyDict>) -> PyResult<(TisserandBodySpec, String)> {
+    let body_id: String = d
+        .get_item("body_id")?
+        .ok_or_else(|| PyValueError::new_err("body dict missing 'body_id'"))?
+        .extract()?;
+    let semi_major_axis_km: f64 = d
+        .get_item("semi_major_axis_km")?
+        .ok_or_else(|| PyValueError::new_err("body dict missing 'semi_major_axis_km'"))?
+        .extract()?;
+    let mu_body: f64 = d
+        .get_item("mu_body")?
+        .ok_or_else(|| PyValueError::new_err("body dict missing 'mu_body'"))?
+        .extract()?;
+    let radius_km: f64 = d
+        .get_item("radius_km")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(0.0);
+    let color: String = d
+        .get_item("color")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or_else(|| "#888888".to_string());
+    Ok((
+        TisserandBodySpec {
+            body_id: body_id.clone(),
+            semi_major_axis_km,
+            mu_body,
+            radius_km,
+        },
+        color,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (bodies, v_inf_range, n_vinf, n_points))]
+fn compute_tisserand_grids<'py>(
+    py: Python<'py>,
+    bodies: &Bound<'py, PyList>,
+    v_inf_range: [f64; 2],
+    n_vinf: usize,
+    n_points: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let mut body_specs = Vec::with_capacity(bodies.len());
+    let mut colors = Vec::with_capacity(bodies.len());
+    for item in bodies.iter() {
+        let d: &Bound<'_, PyDict> = item.cast()?;
+        let (spec, color) = parse_tisserand_body(d)?;
+        if spec.semi_major_axis_km <= 0.0 {
+            continue;
+        }
+        body_specs.push(spec);
+        colors.push(color);
+    }
+
+    let grids = compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points);
+
+    let out = PyList::empty(py);
+    for (grid, color) in grids.iter().zip(colors.iter()) {
+        let contours_py = PyList::empty(py);
+        for contour in &grid.contour_lines {
+            if contour.r_p_au.is_empty() {
+                continue;
+            }
+            let c = PyDict::new(py);
+            c.set_item("v_inf", contour.v_inf)?;
+            c.set_item("r_p_au", contour.r_p_au.clone())?;
+            c.set_item("r_a_au", contour.r_a_au.clone())?;
+            contours_py.append(c)?;
+        }
+        let entry = PyDict::new(py);
+        entry.set_item("body_id", &grid.body_id)?;
+        entry.set_item("color", color)?;
+        entry.set_item("contours", contours_py)?;
+        out.append(entry)?;
+    }
+    Ok(out)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_lambert, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_porkchop, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_flyby, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_departure_delta_v, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_arrival_delta_v, m)?)?;
+    m.add_function(wrap_pyfunction!(coe_to_cartesian_ta_deg, m)?)?;
+    m.add_function(wrap_pyfunction!(cartesian_to_coe, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_tisserand_grids, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga_global, m)?)?;
     m.add_function(wrap_pyfunction!(enumerate_mga_sequences_native, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga, m)?)?;

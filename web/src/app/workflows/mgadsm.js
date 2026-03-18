@@ -2,6 +2,8 @@ import flatpickr from "flatpickr";
 import { createBodySelector } from "../../ui/body-selector.js";
 import { getBodyDisplayName } from "../../features/simulation-form/body-systems.js";
 import { escapeHtml } from "../utils.js";
+import { swallow } from "../errors.js";
+import { setStatus } from "./workflow-ui.js";
 import {
   formatMissionMode, formatSequenceLabel, summarizeMgadsmSolution,
   buildMgadsmSolutionArtifactId, buildMgadsmTrajectoryArtifactId,
@@ -26,12 +28,6 @@ export function createMgadsmWorkflow(ctx) {
   let mgadsmEnumerateTimer = null;
   let mgadsmEnumerateRequestId = 0;
   let flybySelectedIds = new Set(["venus", "earth", "mars"]);
-
-  function setStatus(el, text, type = "") {
-    if (!el) return;
-    el.textContent = text;
-    el.className = "mini-status" + (type ? ` mini-status--${type}` : "");
-  }
 
   function getMgadsmBodyEntries() {
     return bodyEntriesFromCatalog(mgadsmBodyCatalog);
@@ -520,7 +516,7 @@ export function createMgadsmWorkflow(ctx) {
 
     const runEnumeration = () => {
       mgadsmEnumerateTimer = null;
-      enumerateMGADSMSequences().catch(() => {});
+      enumerateMGADSMSequences().catch(swallow);
     };
 
     if (immediate) {
@@ -858,7 +854,7 @@ export function createMgadsmWorkflow(ctx) {
 
   function bindEvents() {
     ctx.els.workflowMgadsmOptimizeBtnEl?.addEventListener("click", () => {
-      optimizeMGADSMSequence().catch(() => {});
+      optimizeMGADSMSequence().catch(swallow);
     });
     ctx.els.workflowMgadsmSeedBtnEl?.addEventListener("click", () => {
       seedMgadsmSolutionToSimulation({ runAfterSeed: false }).catch((error) => {

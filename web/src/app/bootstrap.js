@@ -71,6 +71,10 @@ import {
 } from "../data/api-client.js";
 import { getBodyDisplayName } from "../features/simulation-form/body-systems.js";
 import { CR3BP_SYSTEMS, bodyColors, bodyMuFallback, presets } from "./constants.js";
+import { getManeuvers } from "./maneuver-state.js";
+import { initManeuverUI } from "./maneuver-ui.js";
+import { renderObjectivePanel } from "./objective-ui.js";
+import { subscribe as subscribeObjective } from "./objective-state.js";
 import { getLastResult, setBodyCatalog, setFormController, setLastResult, setModels } from "./state.js";
 import { setEpochInputToNow } from "./dom.js";
 import { setupGlobalHotkeys } from "./hotkeys.js";
@@ -86,6 +90,7 @@ import {
 import { resolveWorkflowElements } from "./workflow-elements.js";
 import { createWorkflowLogger } from "./workflow-log.js";
 import { setMiniStatus, createArtifactUISync } from "./artifact-ui-state.js";
+import { catchToStatus, swallow } from "./errors.js";
 import { buildArtifactLibraryCallbacks } from "./artifact-library-callbacks.js";
 import { createIcWorkflow } from "./ic-generation.js";
 import { createModelFrameSync } from "./model-frame-sync.js";
@@ -323,6 +328,10 @@ export async function initApp(options = {}) {
     addSpacecraftFocusButton,
     bodyColors, bodyMuFallback,
     cr3bpSystems: CR3BP_SYSTEMS, presets,
+    getManeuvers,
+    onManeuverInit: (root) => initManeuverUI(root),
+    onObjectivePanelRender: (el) => renderObjectivePanel(el),
+    onObjectiveStateSubscribe: (cb) => subscribeObjective(cb),
     simulateRequest: runSimulation,
     cr3bpInitialConditionRequest: (payload) => fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
     onFrameBodyOptionsChange: (bodyNames) => {
@@ -371,7 +380,7 @@ export async function initApp(options = {}) {
         overlays.hidePoincareMapPanel();
         overlays.hideHeteroclinicMapPanel();
       } else if (librationController.isVisible()) {
-        void librationController.showCurrentSystem({ artifactIdForSystem: artifactLibraryController.librationArtifactId }).catch(() => {});
+        void librationController.showCurrentSystem({ artifactIdForSystem: artifactLibraryController.librationArtifactId }).catch(swallow);
         if (overlays.getOrbitData()?.states?.length) overlays.showOrbitOverlay();
         if (overlays.getOrbitFamilyData()?.trajectories?.length) overlays.showOrbitFamilyOverlay();
         if (overlays.getManifoldData()?.trajectories?.length) overlays.showManifoldOverlay();
@@ -457,23 +466,17 @@ export async function initApp(options = {}) {
 
   if (els.workflowTransferComputeBtn) {
     els.workflowTransferComputeBtn.addEventListener("click", () => {
-      void allActions.computeLambertTransferArtifact().catch((error) => {
-        setMiniStatus(els.workflowTransferStatusEl, error instanceof Error ? error.message : String(error), true);
-      });
+      void allActions.computeLambertTransferArtifact().catch(catchToStatus(els.workflowTransferStatusEl));
     });
   }
   if (els.workflowTransferSeedBtn) {
     els.workflowTransferSeedBtn.addEventListener("click", () => {
-      void allActions.seedLambertTransferToSimulation({ runAfterSeed: false }).catch((error) => {
-        setMiniStatus(els.workflowTransferStatusEl, error instanceof Error ? error.message : String(error), true);
-      });
+      void allActions.seedLambertTransferToSimulation({ runAfterSeed: false }).catch(catchToStatus(els.workflowTransferStatusEl));
     });
   }
   if (els.workflowTransferRunBtn) {
     els.workflowTransferRunBtn.addEventListener("click", () => {
-      void allActions.seedLambertTransferToSimulation({ runAfterSeed: true }).catch((error) => {
-        setMiniStatus(els.workflowTransferStatusEl, error instanceof Error ? error.message : String(error), true);
-      });
+      void allActions.seedLambertTransferToSimulation({ runAfterSeed: true }).catch(catchToStatus(els.workflowTransferStatusEl));
     });
   }
 
