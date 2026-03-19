@@ -90,12 +90,12 @@ pub(crate) fn build(
     })?;
     Ok(Box::new(SolarRadiationPressure::new(
         cr,
-        area_m2,
-        mass_kg,
+        area_m2.raw(),
+        mass_kg.raw(),
         sun_provider,
         eclipse_model,
-        sun_radius_km,
-        occulting_body_radius_km,
+        sun_radius_km.raw(),
+        occulting_body_radius_km.raw(),
         providers.vector(ProviderKey::CentralBody),
     )))
 }

@@ -1,5 +1,6 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::optimization::{Bounds, OptimizationProblem};
+use crate::units::AltitudeKm;
 
 use super::bounds::MgaVariableBounds;
 use super::constraints::{MgaConstraintDefinition, validate_constraints_for_mission};
@@ -33,8 +34,8 @@ pub struct MgaKernelProblem {
     pub trajectory_model: MgaTrajectoryModel,
     pub mission_mode: MgaMissionMode,
     pub sequence: SequenceSpec,
-    pub departure_altitude_km: f64,
-    pub arrival_altitude_km: f64,
+    pub departure_altitude_km: AltitudeKm,
+    pub arrival_altitude_km: AltitudeKm,
     pub arrival_eccentricity: f64,
     pub mu_central: f64,
     pub custom_target: Option<MgaCustomTargetSpec>,

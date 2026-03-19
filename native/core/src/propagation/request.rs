@@ -8,7 +8,7 @@ use crate::dynamics::{
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
-use crate::validation::{require_all_finite, require_strictly_increasing};
+use crate::validation::{Validatable, Validated, require_all_finite, require_strictly_increasing};
 
 use super::diagnostics::{DiagnosticsOptions, validate_history_budget};
 use super::events::{EventLocator, EventOptions};
@@ -154,7 +154,7 @@ impl PropagationRequest {
         params: PropagationParams,
     ) -> LeibnizResult<Self> {
         let request = Self::from_model_spec_unvalidated(model, params)?;
-        request.validate()?;
+        Self::validate(&request)?;
         Ok(request)
     }
 
@@ -235,7 +235,7 @@ impl PropagationRequest {
         params: PropagationParams,
     ) -> LeibnizResult<Self> {
         let request = Self::from_hamiltonian_inputs_unvalidated(hamiltonian, params)?;
-        request.validate()?;
+        Self::validate(&request)?;
         Ok(request)
     }
 
@@ -270,12 +270,12 @@ impl PropagationRequest {
             event.validate_for_dim(model_dim)?;
         }
         if let PropagationModel::Spec(model) = &self.model {
-            DynamicsRequest::new(
+            let dynamics_request = DynamicsRequest::new(
                 model.clone(),
                 self.providers.clone(),
                 self.perturbations.clone(),
-            )
-            .validate()?;
+            );
+            DynamicsRequest::validate(&dynamics_request)?;
         }
         Ok(())
     }
@@ -285,6 +285,14 @@ impl PropagationRequest {
             .as_ref()
             .map(|event| event.build_event_fn(self.model.expected_dim()))
             .transpose()
+    }
+}
+
+impl Validatable for PropagationRequest {
+    fn validate(self) -> LeibnizResult<Validated<Self>> {
+        // Delegate to the inherent by-ref validation.
+        PropagationRequest::validate(&self)?;
+        Ok(Validated::new(self))
     }
 }
 
@@ -301,10 +309,11 @@ mod tests {
     use crate::integrators::{IntegratorConfig, IntegratorMethod};
     use crate::polynomial::algebra::C64;
     use crate::polynomial::{IndexTables, ops};
+    use crate::units::{AreaM2, BodyRadiusKm, GravParam, MassKg};
 
     fn base_request() -> PropagationRequest {
         PropagationRequest {
-            model: PropagationModel::Spec(ModelSpec::TwoBody { mu: 1.0 }),
+            model: PropagationModel::Spec(ModelSpec::TwoBody { mu: GravParam::new(1.0) }),
             y0: vec![1.0; 6],
             t_eval: vec![0.0, 1.0],
             integrator: IntegratorConfig {
@@ -344,8 +353,7 @@ mod tests {
     fn rejects_invalid_event_direction() {
         let mut request = base_request();
         request.event_options.direction = 2;
-        let err = request
-            .validate()
+        let err = PropagationRequest::validate(&request)
             .expect_err("invalid direction should fail");
         assert!(err.to_string().contains("direction must be -1, 0, or 1"));
     }
@@ -372,7 +380,7 @@ mod tests {
     #[test]
     fn rejects_event_component_out_of_range() {
         let err = match PropagationRequest::from_model_spec(
-            ModelSpec::TwoBody { mu: 1.0 },
+            ModelSpec::TwoBody { mu: GravParam::new(1.0) },
             PropagationParams {
                 y0: vec![1.0; 6],
                 t_eval: vec![0.0, 1.0],
@@ -407,8 +415,7 @@ mod tests {
                 Arc::<[f64]>::from(vec![0.0]),
             ),
         );
-        let err = request
-            .validate()
+        let err = PropagationRequest::validate(&request)
             .expect_err("invalid provider bundle lengths should fail");
         assert!(err.to_string().contains("values length"));
     }
@@ -428,7 +435,7 @@ mod tests {
     #[test]
     fn builder_rejects_state_dimension_mismatch() {
         let err = match PropagationRequest::from_model_spec(
-            ModelSpec::TwoBody { mu: 1.0 },
+            ModelSpec::TwoBody { mu: GravParam::new(1.0) },
             PropagationParams {
                 y0: vec![1.0; 5],
                 t_eval: vec![0.0, 1.0],
@@ -477,8 +484,7 @@ mod tests {
             },
         )
         .expect("hamiltonian request should build");
-        request
-            .validate()
+        PropagationRequest::validate(&request)
             .expect("hamiltonian request should validate");
     }
 
@@ -517,8 +523,7 @@ mod tests {
     fn rejects_oversized_t_eval() {
         let mut request = base_request();
         request.t_eval = (0..=MAX_T_EVAL_POINTS).map(|i| i as f64).collect();
-        let err = request
-            .validate()
+        let err = PropagationRequest::validate(&request)
             .expect_err("oversized t_eval should fail");
         assert!(err.to_string().contains("supported limit"));
     }
@@ -527,8 +532,7 @@ mod tests {
     fn rejects_excessive_max_steps() {
         let mut request = base_request();
         request.integrator.max_steps = MAX_INTEGRATOR_STEPS + 1;
-        let err = request
-            .validate()
+        let err = PropagationRequest::validate(&request)
             .expect_err("oversized max_steps should fail");
         assert!(err.to_string().contains("max_steps must be"));
     }
@@ -538,14 +542,13 @@ mod tests {
         let mut request = base_request();
         request.perturbations = vec![PerturbationConfig::Srp {
             cr: 1.2,
-            area_m2: 1.0,
-            mass_kg: 1.0,
-            occulting_body_radius_km: 6378.0,
-            sun_radius_km: 695700.0,
+            area_m2: AreaM2::new(1.0),
+            mass_kg: MassKg::new(1.0),
+            occulting_body_radius_km: BodyRadiusKm::new(6378.0),
+            sun_radius_km: BodyRadiusKm::new(695700.0),
             eclipse_model: crate::dynamics::perturbations::srp::EclipseModel::Conical,
         }];
-        let err = request
-            .validate()
+        let err = PropagationRequest::validate(&request)
             .expect_err("srp without sun provider should fail");
         assert!(err.to_string().contains("require 'sun' provider"));
     }
@@ -554,8 +557,8 @@ mod tests {
     fn accepts_required_rotation_provider_for_egm2008() {
         let mut request = base_request();
         request.perturbations = vec![PerturbationConfig::Egm2008 {
-            body_mu: 398600.0,
-            body_radius: 6378.0,
+            body_mu: GravParam::new(398600.0),
+            body_radius: BodyRadiusKm::new(6378.0),
             coeff_path: "earth.egm".into(),
             degree: 2,
             order: 2,
@@ -566,8 +569,7 @@ mod tests {
                 Arc::<[f64]>::from(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
                 Arc::<[f64]>::from(vec![0.0]),
             ));
-        request
-            .validate()
+        PropagationRequest::validate(&request)
             .expect("egm2008 request with rotation provider should validate");
     }
 }

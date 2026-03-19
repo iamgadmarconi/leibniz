@@ -30,40 +30,8 @@ pub fn execute_steps(
     let mut results = Vec::new();
     let mut current_ctx = ctx.clone();
 
-    for (i, step) in steps.iter().enumerate() {
-        eprintln!(
-            "[PLANNER] step[{i}] '{}'  kind={:?}",
-            step.label,
-            std::mem::discriminant(&step.kind)
-        );
-        eprintln!("[PLANNER]   input  state={:?}", current_ctx.state);
-        eprintln!(
-            "[PLANNER]   input  epoch={:.3}  |r|={:.3}  |v|={:.6}  mu={:.4}",
-            current_ctx.epoch,
-            crate::math::norm3(position(&current_ctx.state)),
-            crate::math::norm3(crate::math::velocity(&current_ctx.state)),
-            current_ctx.mu
-        );
-
+    for (_i, step) in steps.iter().enumerate() {
         let result = execute_step(step, &current_ctx, integrator, strategy)?;
-
-        eprintln!("[PLANNER]   output state={:?}", result.final_state);
-        eprintln!(
-            "[PLANNER]   output epoch={:.3}  |r|={:.3}  |v|={:.6}  dv={:.6}  burns={}",
-            result.final_epoch,
-            crate::math::norm3(position(&result.final_state)),
-            crate::math::norm3(crate::math::velocity(&result.final_state)),
-            result.delta_v,
-            result.burns.len()
-        );
-        for (bi, b) in result.burns.iter().enumerate() {
-            eprintln!(
-                "[PLANNER]   burn[{bi}]: epoch={:.3} dv={:?} |dv|={:.6}",
-                b.epoch().unwrap_or(0.0),
-                b.delta_v,
-                b.magnitude()
-            );
-        }
 
         // Thread state: next step starts from this step's final state/epoch
         current_ctx.state = result.final_state;

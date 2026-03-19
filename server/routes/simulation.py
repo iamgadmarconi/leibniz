@@ -1,6 +1,5 @@
 """Simulation, model listing, and equation validation routes."""
 
-import logging
 import time
 
 from fastapi import APIRouter
@@ -24,7 +23,6 @@ from leibniz.types.models.dynamics import (
 )
 from leibniz.types.models.frames import StateType
 
-logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["simulation"])
 
 
@@ -41,16 +39,6 @@ def simulate(req: SimulationRequest):
     t0 = time.perf_counter()
 
     dynamics = req.dynamics
-    logger.info(
-        "simulate: dynamics=%s central_body=%s state_type=%s epoch=%s",
-        dynamics.type, req.central_body, req.state_type,
-        req.epoch.model_dump() if req.epoch else None,
-    )
-    if isinstance(dynamics, TwoBodyDynamics):
-        logger.info("  two_body: mu=%.4f", dynamics.mu)
-    if req.initial_state is not None:
-        logger.info("  initial_state: %s (frame=%s)", req.initial_state.state_vector, req.initial_state.frame)
-    logger.info("  time_span=%s num_points=%d", req.time_span, req.num_points)
 
     # -- Build Scenario from request dynamics --------------------------------
     scenario = Scenario(epoch=req.epoch)
@@ -68,8 +56,6 @@ def simulate(req: SimulationRequest):
     elif isinstance(dynamics, CustomDynamics):
         scenario.add_body(req.central_body, central=True)
         scenario.set_custom(dynamics.equations, dynamics.constants)
-
-    logger.info("  scenario: %s", scenario)
 
     # -- Perturbations -------------------------------------------------------
     if req.perturbations:
@@ -96,7 +82,6 @@ def simulate(req: SimulationRequest):
             )
             cart = to_cartesian(elems, mu)
             sv = cart.to_list()
-            logger.info("  keplerian→cartesian: %s", [round(x, 4) for x in sv])
         sc.set_state(
             sv,
             frame=req.initial_state.frame,
@@ -141,25 +126,6 @@ def simulate(req: SimulationRequest):
             name: data["positions"]
             for name, data in raw["bodies"].items()
         }
-
-    # Log trajectory diagnostics
-    if trajectory.states:
-        s0 = trajectory.states[0]
-        s_mid = trajectory.states[len(trajectory.states) // 2]
-        r0 = (s0[0]**2 + s0[1]**2 + s0[2]**2) ** 0.5
-        r_mid = (s_mid[0]**2 + s_mid[1]**2 + s_mid[2]**2) ** 0.5
-        logger.info(
-            "  trajectory: %d points, t=[%.1f, %.1f], "
-            "r0=%.1f km, r_mid=%.1f km, state0=%s",
-            len(trajectory.states), trajectory.times[0], trajectory.times[-1],
-            r0, r_mid, [round(x, 2) for x in s0[:6]],
-        )
-
-    if sample_times:
-        logger.info(
-            "  ephemeris: %d bodies, n_times=%d",
-            len(BODY_CATALOG), len(trajectory.times),
-        )
 
     # Always cache the result so reframe can work.
     # The propagator returns heliocentric trajectories for all dynamics types.

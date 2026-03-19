@@ -1,11 +1,8 @@
-import logging
 import os
 import sys
 from pathlib import Path
 
 import uvicorn
-
-logging.basicConfig(level=logging.INFO)
 
 # Repo root for path setup (server/__main__.py -> server/ -> repo root)
 _repo_root = Path(__file__).resolve().parents[1]

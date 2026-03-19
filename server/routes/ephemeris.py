@@ -1,7 +1,5 @@
 """Ephemeris computation routes."""
 
-import logging
-
 from fastapi import APIRouter
 
 from leibniz.core.ephemeris import EphemerisService
@@ -11,21 +9,11 @@ from ..deps import state
 from ..errors import handle_error
 
 router = APIRouter(prefix="/api", tags=["ephemeris"])
-logger = logging.getLogger(__name__)
 
 
 @router.post("/ephemeris")
 @handle_error
 def get_ephemeris(req: EphemerisRequest):
-    logger.info(
-        "ephemeris request: bodies=%s epoch=%s t0=%s tf=%s n=%s gs=%s",
-        req.bodies,
-        req.epoch.model_dump(),
-        req.t0_offset,
-        req.tf_offset,
-        req.n_samples,
-        req.ground_stations,
-    )
     ephemeris = EphemerisService.get()
 
     epoch = req.epoch.value

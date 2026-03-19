@@ -1,5 +1,7 @@
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::validation::{require_finite, require_finite_gt, require_positive_finite};
+use crate::validation::{
+    Validatable, Validated, require_finite, require_finite_gt, require_positive_finite,
+};
 
 use super::types::{
     CenterEnergySolveOptions, CenterManifoldMapSpec, CenterManifoldSeedingOptions,
@@ -31,7 +33,7 @@ impl CenterManifoldMapRequest {
             seeding_strategy: resolve_seeding_strategy(spec.section_coord, &spec.seeding),
             spec,
         };
-        request.validate()?;
+        Self::validate(&request)?;
         Ok(request)
     }
 
@@ -55,6 +57,13 @@ impl CenterManifoldMapRequest {
 
     pub(crate) fn plane_labels(&self) -> [&'static str; 2] {
         self.spec.section_coord.plane_labels()
+    }
+}
+
+impl Validatable for CenterManifoldMapRequest {
+    fn validate(self) -> LeibnizResult<Validated<Self>> {
+        CenterManifoldMapRequest::validate(&self)?;
+        Ok(Validated::new(self))
     }
 }
 

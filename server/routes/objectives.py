@@ -1,7 +1,5 @@
 """Objective-based maneuver planning routes."""
 
-import logging
-
 from fastapi import APIRouter
 
 from leibniz.api.elements import KeplerianElements, to_cartesian
@@ -16,8 +14,6 @@ from leibniz.types.models.epoch import Epoch
 from leibniz.types.models.frames import ReferenceFrame, StateType
 
 from ..errors import handle_error
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/objective", tags=["objectives"])
 
@@ -77,7 +73,6 @@ def objective_plan(req: ObjectivePlanRequest):
         )
         cart = to_cartesian(elems, req.mu)
         sv = cart.to_list()
-        logger.info("  keplerian→cartesian: %s", [round(x, 4) for x in sv])
 
     epoch = req.epoch.value if req.epoch else 0.0
 
@@ -117,50 +112,17 @@ def objective_plan(req: ObjectivePlanRequest):
             observer = req.central_body or "sun"
             span = 180 * _SECONDS_PER_DAY  # 180 days default coverage
             sample_times = ephemeris.compute_sample_times(epoch, epoch + span)
-            logger.info("  [FRAME-DIAG] building ephemeris tables:")
-            logger.info("    observer=%s  frame=%s  epoch_range=[%.1f..%.1f] (%d pts)",
-                        observer, sc_frame.value, sample_times[0], sample_times[-1], len(sample_times))
-            logger.info("    bodies=%s  central_body=%s  dynamics=%s  mu=%.4f",
-                        all_bodies, req.central_body, req.dynamics_mode, req.mu)
             tables = ephemeris.build_ephemeris_tables(
                 list(all_bodies), sample_times, observer=observer, frame=sc_frame,
             )
             if tables:
                 context["body_ephemerides"] = tables
-                for t in tables:
-                    pos0 = t["positions"][:3] if t["positions"] else [0, 0, 0]
-                    vel0 = t["velocities"][:3] if t.get("velocities") else [0, 0, 0]
-                    r_mag = sum(x**2 for x in pos0) ** 0.5
-                    v_mag = sum(x**2 for x in vel0) ** 0.5
-                    logger.info("    table '%s': mu=%.4f radius=%.1f km  state@t0: pos=%s |r|=%.1f  vel=%s |v|=%.4f",
-                                t["body_id"], t["mu"], t["radius_km"],
-                                [round(x, 2) for x in pos0], r_mag,
-                                [round(x, 4) for x in vel0], v_mag)
         except Exception:
-            logger.warning("Failed to build ephemeris tables for %s", all_bodies, exc_info=True)
-
-    logger.info("objective_plan: objective=%s", objective_dict)
-    logger.info("  context: state=%s state_type=%s mu=%.4f dynamics=%s central_body=%s radius=%s",
-                context.get("state"), context.get("state_type"), context.get("mu", 0),
-                context.get("dynamics_mode"), context.get("central_body"),
-                context.get("central_body_radius"))
-    if constraints_dict:
-        logger.info("  constraints: %s", constraints_dict)
+            pass
 
     result = _native.plan_objective(
         objective_dict, context, constraints_dict, req.strategy,
     )
-
-    logger.info("  result: converged=%s recipe=%s total_dv=%.6f n_burns=%d n_steps=%d",
-                result.converged, result.recipe_used,
-                result.total_delta_v, len(result.burns),
-                len(result.steps))
-    for i, b in enumerate(result.burns):
-        logger.info("  burn[%d]: epoch=%.2f delta_v=%s magnitude=%.6f",
-                     i, b.epoch, b.delta_v, b.magnitude)
-    for i, s in enumerate(result.steps):
-        logger.info("  step[%d]: label=%s delta_v=%s n_burns=%d",
-                     i, s.label, s.delta_v, s.n_burns)
 
     # Convert to dict for JSON serialization — frontend expects flat epoch (float),
     # delta_v (array), and magnitude (float) per burn.

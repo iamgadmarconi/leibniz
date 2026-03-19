@@ -9,6 +9,7 @@ use native_core::atmosphere::{
 use native_core::dynamics::perturbations::srp::EclipseModel as CoreEclipseModel;
 use native_core::dynamics::perturbations::{DragConfig, PerturbationConfig};
 use native_core::dynamics::providers::MAX_PROVIDER_SAMPLE_POINTS;
+use native_core::units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg};
 
 #[pyclass(eq, eq_int)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,11 +46,11 @@ impl ZonalHarmonics {
     ) -> Self {
         Self {
             config: PerturbationConfig::ZonalHarmonics {
-                body_mu,
-                body_radius,
+                body_mu: GravParam::new(body_mu),
+                body_radius: BodyRadiusKm::new(body_radius),
                 j_coeffs,
-                pole_ra,
-                pole_dec,
+                pole_ra: AngleDeg::new(pole_ra),
+                pole_dec: AngleDeg::new(pole_dec),
             },
         }
     }
@@ -77,8 +78,8 @@ impl Egm2008 {
     ) -> Self {
         Self {
             config: PerturbationConfig::Egm2008 {
-                body_mu,
-                body_radius,
+                body_mu: GravParam::new(body_mu),
+                body_radius: BodyRadiusKm::new(body_radius),
                 coeff_path,
                 degree,
                 order: order.unwrap_or(degree),
@@ -133,9 +134,9 @@ impl AtmosphericDrag {
     ) -> PyResult<Self> {
         let drag = DragConfig {
             cd,
-            area_m2,
-            mass_kg,
-            body_radius_km,
+            area_m2: AreaM2::new(area_m2),
+            mass_kg: MassKg::new(mass_kg),
+            body_radius_km: BodyRadiusKm::new(body_radius_km),
             omega,
         };
         let atm_name = normalize_atmosphere_name(atmosphere);
@@ -212,10 +213,10 @@ impl SolarRadiationPressure {
         Ok(Self {
             config: PerturbationConfig::Srp {
                 cr,
-                area_m2,
-                mass_kg,
-                occulting_body_radius_km,
-                sun_radius_km,
+                area_m2: AreaM2::new(area_m2),
+                mass_kg: MassKg::new(mass_kg),
+                occulting_body_radius_km: BodyRadiusKm::new(occulting_body_radius_km),
+                sun_radius_km: BodyRadiusKm::new(sun_radius_km),
                 eclipse_model: model,
             },
         })

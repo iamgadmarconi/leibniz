@@ -75,6 +75,32 @@ pub struct CacheStats {
     pub entries: usize,
 }
 
+impl CacheStats {
+    /// Total number of lookup operations (hits + misses).
+    pub fn total_lookups(&self) -> usize {
+        self.hits + self.misses
+    }
+
+    /// Hit rate as a fraction in `[0.0, 1.0]`.
+    /// Returns `0.0` when no lookups have occurred.
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.total_lookups();
+        if total == 0 { 0.0 } else { self.hits as f64 / total as f64 }
+    }
+
+    /// Miss rate as a fraction in `[0.0, 1.0]`.
+    /// Returns `0.0` when no lookups have occurred.
+    pub fn miss_rate(&self) -> f64 {
+        let total = self.total_lookups();
+        if total == 0 { 0.0 } else { self.misses as f64 / total as f64 }
+    }
+
+    /// Whether any lookups have occurred.
+    pub fn is_empty(&self) -> bool {
+        self.hits == 0 && self.misses == 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheSnapshot {
     pub policy: CachePolicy,
@@ -248,7 +274,7 @@ impl<T: Copy> TimeSampleCache<T> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{CachePolicy, CacheRegistry, CacheScope, TimeSampleCache};
+    use super::{CachePolicy, CacheRegistry, CacheScope, CacheStats, TimeSampleCache};
 
     #[test]
     fn reuses_cached_value_for_same_timestamp() {
@@ -314,5 +340,23 @@ mod tests {
         assert_eq!(total.hits, 1);
         assert_eq!(total.misses, 2);
         assert_eq!(registry.snapshot("cache.test.b").unwrap().stats.entries, 1);
+    }
+
+    #[test]
+    fn cache_stats_hit_rate_with_no_lookups() {
+        let stats = CacheStats::default();
+        assert_eq!(stats.hit_rate(), 0.0);
+        assert_eq!(stats.miss_rate(), 0.0);
+        assert_eq!(stats.total_lookups(), 0);
+        assert!(stats.is_empty());
+    }
+
+    #[test]
+    fn cache_stats_hit_rate_with_lookups() {
+        let stats = CacheStats { hits: 3, misses: 1, evictions: 0, entries: 1 };
+        assert_eq!(stats.total_lookups(), 4);
+        assert!((stats.hit_rate() - 0.75).abs() < f64::EPSILON);
+        assert!((stats.miss_rate() - 0.25).abs() < f64::EPSILON);
+        assert!(!stats.is_empty());
     }
 }

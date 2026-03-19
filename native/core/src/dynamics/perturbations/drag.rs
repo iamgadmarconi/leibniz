@@ -4,6 +4,7 @@ use crate::atmosphere::AtmosphereModel;
 use crate::atmosphere::{AtmosphereConfig, build_atmosphere};
 use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::units::{AreaM2, BodyRadiusKm, MassKg};
 
 use crate::math::{cross3, norm3, scale3, sub3};
 
@@ -20,9 +21,9 @@ use super::{Perturbation, PerturbationStepContext};
 #[derive(Debug, Clone, Copy)]
 pub struct DragParameters {
     pub cd: f64,
-    pub area_m2: f64,
-    pub mass_kg: f64,
-    pub body_radius_km: f64,
+    pub area_m2: AreaM2,
+    pub mass_kg: MassKg,
+    pub body_radius_km: BodyRadiusKm,
     pub omega: [f64; 3],
 }
 
@@ -79,8 +80,8 @@ impl DragWithAtmosphereModel {
     ) -> Self {
         Self {
             cd: params.cd,
-            area_over_mass: params.area_m2 / params.mass_kg,
-            body_radius_km: params.body_radius_km,
+            area_over_mass: params.area_m2.raw() / params.mass_kg.raw(),
+            body_radius_km: params.body_radius_km.raw(),
             omega: params.omega,
             cb_provider,
             rotation_provider,
@@ -194,6 +195,7 @@ mod tests {
     use super::{DragParameters, DragWithAtmosphereModel};
     use crate::atmosphere::AtmosphereModel;
     use crate::dynamics::perturbations::Perturbation;
+    use crate::units::{AreaM2, BodyRadiusKm, MassKg};
 
     struct FixedAtmosphere(f64);
 
@@ -208,9 +210,9 @@ mod tests {
         let drag = DragWithAtmosphereModel::new(
             DragParameters {
                 cd: 2.2,
-                area_m2: 2.0,
-                mass_kg: 4.0,
-                body_radius_km: 6378.0,
+                area_m2: AreaM2::new(2.0),
+                mass_kg: MassKg::new(4.0),
+                body_radius_km: BodyRadiusKm::new(6378.0),
                 omega: [0.0, 0.0, 0.0],
             },
             None,

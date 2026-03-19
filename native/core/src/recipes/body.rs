@@ -210,29 +210,7 @@ impl Recipe for RendezvousRecipe {
             unreachable!()
         };
 
-        eprintln!(
-            "[RENDEZVOUS] decompose: body='{}' window=[{:.1}..{:.1}]",
-            body, window.earliest, window.latest
-        );
-        eprintln!(
-            "[RENDEZVOUS]   ctx: |r|={:.3} |v|={:.6} epoch={:.3} mu={:.4}",
-            crate::math::norm3(crate::math::position(&ctx.state)),
-            crate::math::norm3(crate::math::velocity(&ctx.state)),
-            ctx.epoch,
-            ctx.mu
-        );
-
         let scan = scan_body_transfer(ctx, body, window, true)?;
-
-        eprintln!(
-            "[RENDEZVOUS]   scan: dep_offset={:.1} tof={:.1} ({:.2} days) target_pos={:?} |pos|={:.3} c3={:?}",
-            scan.dep_offset,
-            scan.tof,
-            scan.tof / 86400.0,
-            scan.target_position,
-            crate::math::norm3(scan.target_position),
-            scan.best_c3
-        );
 
         let mut steps = Vec::new();
 
@@ -291,33 +269,8 @@ impl Recipe for FlybyRecipe {
             unreachable!()
         };
 
-        eprintln!(
-            "[FLYBY] decompose: body='{}' periapsis_km={} window=[{:.1}..{:.1}]",
-            body, periapsis_km, window.earliest, window.latest
-        );
-        eprintln!(
-            "[FLYBY]   ctx: |r|={:.3} |v|={:.6} epoch={:.3} mu={:.4}",
-            crate::math::norm3(crate::math::position(&ctx.state)),
-            crate::math::norm3(crate::math::velocity(&ctx.state)),
-            ctx.epoch,
-            ctx.mu
-        );
-
         // Flyby: minimize departure C3 only (no arrival velocity matching)
         let scan = scan_body_transfer(ctx, body, window, false)?;
-
-        eprintln!(
-            "[FLYBY]   scan result: dep_offset={:.1} tof={:.1} ({:.2} days)",
-            scan.dep_offset,
-            scan.tof,
-            scan.tof / 86400.0
-        );
-        eprintln!(
-            "[FLYBY]   target_pos={:?} |pos|={:.3}",
-            scan.target_position,
-            crate::math::norm3(scan.target_position)
-        );
-        eprintln!("[FLYBY]   c3={:?}", scan.best_c3);
 
         let mut steps = Vec::new();
 
@@ -376,30 +329,8 @@ impl Recipe for OrbitInsertionRecipe {
             unreachable!()
         };
 
-        eprintln!(
-            "[ORBIT-INS] decompose: body='{}' window=[{:.1}..{:.1}] target_orbit={:?}",
-            body, window.earliest, window.latest, target_orbit
-        );
-        eprintln!(
-            "[ORBIT-INS]   ctx: |r|={:.3} |v|={:.6} epoch={:.3} mu={:.4}",
-            crate::math::norm3(crate::math::position(&ctx.state)),
-            crate::math::norm3(crate::math::velocity(&ctx.state)),
-            ctx.epoch,
-            ctx.mu
-        );
-
         // Include arrival dv in metric: lower v_inf → cheaper capture
         let scan = scan_body_transfer(ctx, body, window, true)?;
-
-        eprintln!(
-            "[ORBIT-INS]   scan: dep_offset={:.1} tof={:.1} ({:.2} days) target_pos={:?} |pos|={:.3} c3={:?}",
-            scan.dep_offset,
-            scan.tof,
-            scan.tof / 86400.0,
-            scan.target_position,
-            crate::math::norm3(scan.target_position),
-            scan.best_c3
-        );
 
         let mut steps = Vec::new();
 

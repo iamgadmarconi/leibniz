@@ -1,6 +1,5 @@
 """Leibniz server - FastAPI application with route modules."""
 
-import logging
 from pathlib import Path
 
 import numpy as np
@@ -16,8 +15,6 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .routes import all_routers
-
-logger = logging.getLogger(__name__)
 
 _numpy_encoders = {
     np.ndarray: lambda o: o.tolist(),
@@ -49,23 +46,9 @@ app.add_middleware(
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    """Log validation errors (422) with request path and body for debugging."""
-    body = None
-    try:
-        body = await request.body()
-        body_str = body.decode("utf-8", errors="replace") if body else None
-    except Exception:
-        body_str = "<unable to read body>"
-    logger.warning(
-        "Validation error on %s %s: %s | body=%s",
-        request.method,
-        request.url.path,
-        exc.errors(),
-        body_str[:500] if body_str else None,
-    )
     return JSONResponse(
         status_code=422,
-        content={"detail": exc.errors(), "body_preview": body_str[:200] if body_str else None},
+        content={"detail": exc.errors()},
     )
 
 

@@ -1,3 +1,5 @@
+use crate::units::{EpochS, PeriapsisRadiusKm, TimeOfFlightS, VelocityKmS};
+
 use super::domain::MgaTrajectoryModel;
 
 /// Continuous decision variables shared across MGA-family trajectory models.
@@ -8,13 +10,13 @@ use super::domain::MgaTrajectoryModel;
 /// so result/reporting payloads can share one shape.
 #[derive(Debug, Clone)]
 pub struct MgaVariables {
-    pub t0: f64,
-    pub launch_vinf: f64,
+    pub t0: EpochS,
+    pub launch_vinf: VelocityKmS,
     pub launch_dir_u: f64,
     pub launch_dir_v: f64,
-    pub tof: Vec<f64>,
+    pub tof: Vec<TimeOfFlightS>,
     pub alpha: Vec<f64>,
-    pub rp: Vec<f64>,
+    pub rp: Vec<PeriapsisRadiusKm>,
     pub gamma: Vec<f64>,
 }
 
@@ -79,18 +81,18 @@ impl MgaVariables {
     /// Pack variables into a flat decision vector.
     pub fn to_flat(&self, layout: MgaVariableLayout) -> Vec<f64> {
         let mut x = Vec::with_capacity(layout.n_variables());
-        x.push(self.t0);
+        x.push(self.t0.raw());
         if layout.includes_launch() {
-            x.push(self.launch_vinf);
+            x.push(self.launch_vinf.raw());
             x.push(self.launch_dir_u);
             x.push(self.launch_dir_v);
         }
-        x.extend_from_slice(&self.tof);
+        x.extend(self.tof.iter().map(|v| v.raw()));
         if layout.includes_alpha() {
             x.extend_from_slice(&self.alpha);
         }
         if layout.n_rp > 0 {
-            x.extend_from_slice(&self.rp[..layout.n_rp]);
+            x.extend(self.rp[..layout.n_rp].iter().map(|v| v.raw()));
         }
         if layout.n_gamma > 0 {
             x.extend_from_slice(&self.gamma[..layout.n_gamma]);
@@ -106,10 +108,10 @@ impl MgaVariables {
 
     pub fn from_flat_with_layout(x: &[f64], layout: MgaVariableLayout) -> Self {
         let mut idx = 0;
-        let t0 = x[idx];
+        let t0 = EpochS::new(x[idx]);
         idx += 1;
         let (launch_vinf, launch_dir_u, launch_dir_v) = if layout.includes_launch() {
-            let launch_vinf = x[idx];
+            let launch_vinf = VelocityKmS::new(x[idx]);
             idx += 1;
             let launch_dir_u = x[idx];
             idx += 1;
@@ -117,9 +119,12 @@ impl MgaVariables {
             idx += 1;
             (launch_vinf, launch_dir_u, launch_dir_v)
         } else {
-            (0.0, 0.0, 0.0)
+            (VelocityKmS::new(0.0), 0.0, 0.0)
         };
-        let tof = x[idx..idx + layout.n_legs].to_vec();
+        let tof = x[idx..idx + layout.n_legs]
+            .iter()
+            .map(|&v| TimeOfFlightS::new(v))
+            .collect();
         idx += layout.n_legs;
         let alpha = if layout.includes_alpha() {
             let values = x[idx..idx + layout.n_legs].to_vec();
@@ -129,7 +134,10 @@ impl MgaVariables {
             vec![]
         };
         let rp = if layout.n_rp > 0 {
-            let values = x[idx..idx + layout.n_rp].to_vec();
+            let values = x[idx..idx + layout.n_rp]
+                .iter()
+                .map(|&v| PeriapsisRadiusKm::new(v))
+                .collect();
             idx += layout.n_rp;
             values
         } else {
