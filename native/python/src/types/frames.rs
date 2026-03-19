@@ -1,3 +1,4 @@
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 #[pyclass(eq, eq_int)]
@@ -22,5 +23,32 @@ impl FrameType {
             Self::Cr3bpRotating => "cr3bp_rotating",
             Self::LVLH => "lvlh",
         }
+    }
+
+    #[staticmethod]
+    fn from_str(s: &str) -> PyResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "sun_inertial" => Ok(Self::SunInertial),
+            "body_inertial" => Ok(Self::BodyInertial),
+            "body_orbital_rotating" => Ok(Self::BodyOrbitalRotating),
+            "body_fixed_rotating" => Ok(Self::BodyFixedRotating),
+            "cr3bp_rotating" => Ok(Self::Cr3bpRotating),
+            "lvlh" => Ok(Self::LVLH),
+            _ => Err(PyValueError::new_err(format!("unknown frame type '{s}'"))),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FrameType.{}",
+            match self {
+                Self::SunInertial => "SunInertial",
+                Self::BodyInertial => "BodyInertial",
+                Self::BodyOrbitalRotating => "BodyOrbitalRotating",
+                Self::BodyFixedRotating => "BodyFixedRotating",
+                Self::Cr3bpRotating => "Cr3bpRotating",
+                Self::LVLH => "LVLH",
+            }
+        )
     }
 }

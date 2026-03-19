@@ -1,7 +1,7 @@
 /// PyO3 bindings for objective-based maneuver planning.
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList, PyModule};
+use pyo3::types::{PyDict, PyList, PyModule};
 
 use native_core::integrators::{IntegratorConfig, IntegratorMethod};
 use native_core::maneuvers::{CrossingDirection, EventCondition, ImpulsiveBurnSpec};
@@ -10,6 +10,7 @@ use native_core::objectives::types::*;
 use native_core::transfers::mga::BodyEphemerisTable;
 
 use crate::bindings::py_errors::to_py_err;
+use crate::types::objectives::ObjectivePlanResult;
 
 // ---------------------------------------------------------------------------
 // Parsing helpers
@@ -551,12 +552,11 @@ fn parse_prior_burns(context: &Bound<'_, PyDict>) -> PyResult<Vec<ImpulsiveBurnS
 
 #[pyfunction]
 fn plan_objective(
-    py: Python<'_>,
     objective: &Bound<'_, PyDict>,
     context: &Bound<'_, PyDict>,
     constraints: &Bound<'_, PyDict>,
     strategy: &str,
-) -> PyResult<Py<PyAny>> {
+) -> PyResult<ObjectivePlanResult> {
     let obj = parse_objective(objective)?;
     let mut ctx = parse_context(context)?;
     let cons = parse_constraints(constraints)?;
@@ -571,35 +571,7 @@ fn plan_objective(
     let service = ObjectiveService::new();
     let result = service.plan(&obj, &cons, strat, &ctx).map_err(to_py_err)?;
 
-    // Convert result to Python dict
-    let out = PyDict::new(py);
-    let burns_list = PyList::empty(py);
-    for burn in &result.burns {
-        let burn_dict = PyDict::new(py);
-        burn_dict.set_item("epoch", burn.epoch().unwrap_or(0.0))?;
-        burn_dict.set_item(
-            "delta_v",
-            vec![burn.delta_v[0], burn.delta_v[1], burn.delta_v[2]],
-        )?;
-        burn_dict.set_item("magnitude", burn.magnitude())?;
-        burns_list.append(burn_dict)?;
-    }
-    out.set_item("burns", burns_list)?;
-    out.set_item("total_delta_v", result.total_delta_v)?;
-    out.set_item("converged", result.converged)?;
-    out.set_item("recipe_used", &result.recipe_used)?;
-
-    let steps_list = PyList::empty(py);
-    for step in &result.steps_completed {
-        let step_dict = PyDict::new(py);
-        step_dict.set_item("label", &step.label)?;
-        step_dict.set_item("delta_v", step.delta_v)?;
-        step_dict.set_item("n_burns", step.burns.len())?;
-        steps_list.append(step_dict)?;
-    }
-    out.set_item("steps", steps_list)?;
-
-    Ok(out.into())
+    Ok(ObjectivePlanResult::from_core(&result))
 }
 
 #[pyfunction]

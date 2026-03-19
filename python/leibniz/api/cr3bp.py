@@ -27,6 +27,80 @@ from ..types.models.cr3bp import (
     CR3BPTrajectoryOverlay,
 )
 
+from leibniz._native import (
+    OrbitSeed,
+    OrbitFamily,
+    Zenith,
+    ManifoldConfig,
+    HeteroclinicSectionConfig,
+)
+
+
+_ORBIT_FAMILY_MAP = {
+    CR3BPOrbitType.HALO: OrbitFamily.Halo,
+    CR3BPOrbitType.LYAPUNOV: OrbitFamily.Lyapunov,
+    CR3BPOrbitType.VERTICAL: OrbitFamily.Vertical,
+}
+
+_ZENITH_MAP = {
+    CR3BPOrbitZenith.NORTHERN: Zenith.Northern,
+    CR3BPOrbitZenith.SOUTHERN: Zenith.Southern,
+}
+
+
+def _make_orbit_seed(
+    family: CR3BPOrbitType,
+    libration_point: int,
+    amplitude_x: Optional[float] = None,
+    amplitude_y: Optional[float] = None,
+    amplitude_z: Optional[float] = None,
+    zenith: CR3BPOrbitZenith = CR3BPOrbitZenith.NORTHERN,
+    target_jacobi: Optional[float] = None,
+) -> OrbitSeed:
+    """Build a native OrbitSeed from Python-side enum values."""
+    return OrbitSeed(
+        family=_ORBIT_FAMILY_MAP[family],
+        libration_point=libration_point,
+        amplitude_x=amplitude_x,
+        amplitude_y=amplitude_y,
+        amplitude_z=amplitude_z,
+        zenith=_ZENITH_MAP[zenith],
+        target_jacobi=target_jacobi,
+    )
+
+
+def _make_manifold_config(cfg: CR3BPManifoldConfig) -> ManifoldConfig:
+    """Build a native ManifoldConfig from a Python-side config."""
+    return ManifoldConfig(
+        stable=cfg.stable,
+        direction=cfg.direction.value,
+        step=cfg.step,
+        integration_fraction=cfg.integration_fraction,
+        eigenvector_index=cfg.eigenvector_index,
+        displacement=cfg.displacement,
+        dt=cfg.dt,
+        method=cfg.method.value,
+        order=cfg.order,
+        propagation_steps=cfg.propagation_steps,
+    )
+
+
+def _make_section_config(
+    sec: CR3BPSectionConfig,
+    srch: CR3BPSearchConfig,
+) -> HeteroclinicSectionConfig:
+    """Build a native HeteroclinicSectionConfig from Python-side configs."""
+    return HeteroclinicSectionConfig(
+        section_axis=sec.section_axis.value,
+        plane_coord0=sec.plane_coords[0].value,
+        plane_coord1=sec.plane_coords[1].value,
+        delta_v_tol=srch.delta_v_tol,
+        ballistic_tol=srch.ballistic_tol,
+        eps2d=srch.eps2d,
+        section_offset=sec.section_offset,
+        section_direction=sec.direction,
+    )
+
 
 class CR3BP:
     """Circular Restricted Three-Body Problem analysis for a named system.
@@ -128,12 +202,14 @@ class CR3BP:
     ) -> CR3BPOrbitFamily:
         """Compute a family of periodic orbits via numerical continuation."""
 
+        seed = _make_orbit_seed(
+            family, libration_point,
+            amplitude_x, amplitude_y, amplitude_z,
+            zenith, target_jacobi,
+        )
         raw = self._native.generate_cr3bp_orbit_family(
             self._system,
-            family.value,
-            libration_point,
-            amplitude_x, amplitude_y, amplitude_z,
-            zenith.value, target_jacobi,
+            seed,
             target_axis.value, target_parameter,
             step_size, max_members, propagation_steps,
         )
@@ -164,17 +240,16 @@ class CR3BP:
         """Compute stable or unstable invariant manifold of a periodic orbit."""
 
         cfg = config or CR3BPManifoldConfig()
+        seed = _make_orbit_seed(
+            family, libration_point,
+            amplitude_x, amplitude_y, amplitude_z,
+            zenith, target_jacobi,
+        )
+        manifold_cfg = _make_manifold_config(cfg)
         raw = self._native.generate_cr3bp_manifold(
             self._system,
-            family.value,
-            libration_point,
-            amplitude_x, amplitude_z,
-            zenith.value, target_jacobi,
-            cfg.stable, cfg.direction.value,
-            cfg.step, cfg.integration_fraction,
-            cfg.eigenvector_index, cfg.displacement,
-            cfg.dt, cfg.method.value,
-            cfg.order, cfg.propagation_steps,
+            seed,
+            manifold_cfg,
         )
         return CR3BPManifold(
             family=family,

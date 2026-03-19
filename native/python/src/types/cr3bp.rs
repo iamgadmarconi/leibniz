@@ -195,7 +195,7 @@ impl ManifoldConfig {
         }
     }
 
-    pub(crate) fn method_str(&self) -> &str {
+    pub(crate) fn method_str(&self) -> &'static str {
         match self.method.as_str() {
             "fixed" => "fixed",
             "symplectic" => "symplectic",
