@@ -29,6 +29,7 @@ use native_core::transfers::{
 
 use crate::bindings::common::to_py_err;
 use crate::bindings::py_arrays::flat_to_pyarray2;
+use crate::types::transfer::{DeltaVResult, FlybyResult, LambertSolution};
 
 fn read_vec3(label: &str, values: PyReadonlyArray1<'_, f64>) -> PyResult<[f64; 3]> {
     let slice = values.as_slice()?;
@@ -367,7 +368,7 @@ fn decorate_mga_solution<'py>(
 #[pyfunction]
 #[pyo3(signature = (r1, r2, tof_seconds, mu, revolutions = 0, prograde = true, path = "short", branch = "right"))]
 fn solve_lambert<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     r1: PyReadonlyArray1<'py, f64>,
     r2: PyReadonlyArray1<'py, f64>,
     tof_seconds: f64,
@@ -376,7 +377,7 @@ fn solve_lambert<'py>(
     prograde: bool,
     path: &str,
     branch: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<LambertSolution> {
     let path = TransferPath::parse(path)
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
@@ -394,16 +395,16 @@ fn solve_lambert<'py>(
     .map_err(to_py_err)?;
     let solution = LambertService::solve(request).map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("v1", solution.v1.to_vec())?;
-    out.set_item("v2", solution.v2.to_vec())?;
-    out.set_item("extremal_distances", solution.extremal_distances.to_vec())?;
-    out.set_item("solver", solution.solver.as_str())?;
-    out.set_item("prograde", prograde)?;
-    out.set_item("path", path.as_str())?;
-    out.set_item("branch", branch.as_str())?;
-    out.set_item("revolutions", revolutions)?;
-    Ok(out)
+    Ok(LambertSolution {
+        v1: solution.v1,
+        v2: solution.v2,
+        extremal_distances: solution.extremal_distances,
+        solver: solution.solver.as_str().to_owned(),
+        prograde,
+        path: path.as_str().to_owned(),
+        branch: branch.as_str().to_owned(),
+        revolutions,
+    })
 }
 
 #[pyfunction]
@@ -1311,64 +1312,65 @@ fn propagate_mga<'py>(
 #[pyfunction]
 #[pyo3(signature = (v_inf_in, r_p, beta, mu))]
 fn compute_flyby<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     v_inf_in: PyReadonlyArray1<'py, f64>,
     r_p: f64,
     beta: f64,
     mu: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<FlybyResult> {
     let v_inf = read_vec3("v_inf_in", v_inf_in)?;
     let result = unpowered_flyby(v_inf, r_p, beta, mu).map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("v_inf_mag", norm3(v_inf))?;
-    out.set_item("v_inf_out", result.v_inf_out.to_vec())?;
-    out.set_item("turning_angle_rad", result.turning_angle)?;
-    out.set_item("turning_angle_deg", result.turning_angle.to_degrees())?;
-    out.set_item("eccentricity", result.eccentricity)?;
-    out.set_item("semi_major_axis_km", result.semi_major_axis)?;
-    out.set_item("periapsis_radius_km", result.periapsis_radius)?;
-    out.set_item("impact_parameter_km", result.impact_parameter)?;
-    Ok(out)
+    Ok(FlybyResult {
+        v_inf_mag: norm3(v_inf),
+        v_inf_out: result.v_inf_out,
+        turning_angle_rad: result.turning_angle,
+        turning_angle_deg: result.turning_angle.to_degrees(),
+        eccentricity: result.eccentricity,
+        semi_major_axis_km: result.semi_major_axis,
+        periapsis_radius_km: result.periapsis_radius,
+        impact_parameter_km: result.impact_parameter,
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (v_inf, orbit_radius, mu))]
-fn compute_departure_delta_v<'py>(
-    py: Python<'py>,
+fn compute_departure_delta_v(
     v_inf: f64,
     orbit_radius: f64,
     mu: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<DeltaVResult> {
     let result = departure_delta_v(v_inf, orbit_radius, mu).map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("delta_v", result.delta_v)?;
-    out.set_item("v_inf", result.v_inf)?;
-    out.set_item("c3", result.c3)?;
-    out.set_item("v_circular", result.v_circular)?;
-    out.set_item("v_escape", result.v_escape)?;
-    out.set_item("orbit_radius_km", result.orbit_radius)?;
-    Ok(out)
+    Ok(DeltaVResult {
+        delta_v: result.delta_v,
+        v_inf: result.v_inf,
+        c3: Some(result.c3),
+        v_circular: result.v_circular,
+        v_escape: Some(result.v_escape),
+        v_approach: None,
+        orbit_radius_km: result.orbit_radius,
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (v_inf, orbit_radius, mu))]
-fn compute_arrival_delta_v<'py>(
-    py: Python<'py>,
+fn compute_arrival_delta_v(
     v_inf: f64,
     orbit_radius: f64,
     mu: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<DeltaVResult> {
     let result = arrival_delta_v(v_inf, orbit_radius, mu).map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("delta_v", result.delta_v)?;
-    out.set_item("v_inf", result.v_inf)?;
-    out.set_item("v_circular", result.v_circular)?;
-    out.set_item("v_approach", result.v_approach)?;
-    out.set_item("orbit_radius_km", result.orbit_radius)?;
-    Ok(out)
+    Ok(DeltaVResult {
+        delta_v: result.delta_v,
+        v_inf: result.v_inf,
+        c3: None,
+        v_circular: result.v_circular,
+        v_escape: None,
+        v_approach: Some(result.v_approach),
+        orbit_radius_km: result.orbit_radius,
+    })
 }
 
 #[pyfunction]

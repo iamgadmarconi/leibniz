@@ -2,6 +2,7 @@ pub mod burn;
 pub mod cr3bp;
 pub mod frames;
 pub mod integrator;
+pub mod objectives;
 pub mod perturbation;
 pub mod result;
 pub mod transfer;
@@ -37,9 +38,17 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Transfer types
     m.add_class::<transfer::LambertPath>()?;
     m.add_class::<transfer::LambertBranch>()?;
+    m.add_class::<transfer::LambertSolution>()?;
+    m.add_class::<transfer::FlybyResult>()?;
+    m.add_class::<transfer::DeltaVResult>()?;
 
     // Frame types
     m.add_class::<frames::FrameType>()?;
+
+    // Objective result types
+    m.add_class::<objectives::ObjectivePlanResult>()?;
+    m.add_class::<objectives::ObjectiveBurnResult>()?;
+    m.add_class::<objectives::ObjectiveStepResult>()?;
 
     // Result types
     m.add_class::<result::PropagationResult>()?;

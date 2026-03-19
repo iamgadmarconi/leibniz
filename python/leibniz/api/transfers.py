@@ -139,8 +139,8 @@ class Transfer:
             branch=self._branch.value,
         )
 
-        v1 = np.array(raw["v1"], dtype=np.float64)
-        v2 = np.array(raw["v2"], dtype=np.float64)
+        v1 = np.array(raw.v1, dtype=np.float64)
+        v2 = np.array(raw.v2, dtype=np.float64)
         transfer_y0 = np.concatenate((dep_state[:3], v1))
         t_eval = np.linspace(0.0, tof, max(n_samples, 2))
 
@@ -203,7 +203,7 @@ class Transfer:
             v_inf_departure_mag=float(np.linalg.norm(v_inf_dep)),
             v_inf_arrival_mag=float(np.linalg.norm(v_inf_arr)),
             c3_departure=c3,
-            extremal_distances=list(raw.get("extremal_distances", [float("nan")] * 2)),
+            extremal_distances=list(raw.extremal_distances),
         )
 
     # -- Porkchop ------------------------------------------------------------
@@ -296,15 +296,15 @@ class Transfer:
         return Flyby(
             body=body_key,
             v_inf_in=v_inf_in,
-            v_inf_out=raw["v_inf_out"],
-            v_inf_mag=raw["v_inf_mag"],
-            turning_angle_deg=raw["turning_angle_deg"],
-            turning_angle_rad=raw["turning_angle_rad"],
-            eccentricity=raw["eccentricity"],
-            semi_major_axis_km=raw["semi_major_axis_km"],
-            periapsis_radius_km=raw["periapsis_radius_km"],
+            v_inf_out=raw.v_inf_out,
+            v_inf_mag=raw.v_inf_mag,
+            turning_angle_deg=raw.turning_angle_deg,
+            turning_angle_rad=raw.turning_angle_rad,
+            eccentricity=raw.eccentricity,
+            semi_major_axis_km=raw.semi_major_axis_km,
+            periapsis_radius_km=raw.periapsis_radius_km,
             periapsis_altitude_km=r_p - body_entry.radius_km,
-            impact_parameter_km=raw["impact_parameter_km"],
+            impact_parameter_km=raw.impact_parameter_km,
             beta_rad=beta,
         )
 

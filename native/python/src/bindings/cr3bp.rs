@@ -34,6 +34,7 @@ use native_core::transfers::{
 use native_core::{dynamics, integrators};
 
 use crate::bindings::common::to_py_err;
+use crate::types::cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed};
 
 #[pyfunction]
 fn cr3bp_mu_for_system(system_id: &str) -> PyResult<f64> {
@@ -280,17 +281,11 @@ fn generate_cr3bp_initial_condition<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", target_jacobi=None, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
+#[pyo3(signature = (system_id, seed, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
 fn generate_cr3bp_orbit_family<'py>(
     py: Python<'py>,
     system_id: &str,
-    family: &str,
-    libration_point: usize,
-    amplitude_x: Option<f64>,
-    amplitude_y: Option<f64>,
-    amplitude_z: Option<f64>,
-    zenith: &str,
-    target_jacobi: Option<f64>,
+    seed: &OrbitSeed,
     target_axis: &str,
     target_parameter: Option<f64>,
     step_size: f64,
@@ -298,20 +293,11 @@ fn generate_cr3bp_orbit_family<'py>(
     propagation_steps: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let system = named_system(system_id).map_err(to_py_err)?;
-    let family = Cr3bpPeriodicOrbitFamily::parse(family).map_err(to_py_err)?;
-    let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
-    let zenith = parse_zenith(zenith)?;
-    let seed = native_core::cr3bp::corrected_initial_condition(OrbitFamilySeedRequest {
-        mu: system.mu,
-        family,
-        libration_point,
-        amplitude_x,
-        amplitude_y,
-        amplitude_z,
-        zenith,
-        target_jacobi,
-    })
-    .map_err(to_py_err)?;
+    let seed_request = seed.to_seed_request(system.mu)?;
+    let family = seed_request.family;
+    let libration_point = seed_request.libration_point;
+    let corrected =
+        native_core::cr3bp::corrected_initial_condition(seed_request.clone()).map_err(to_py_err)?;
     let use_jacobi_continuation = target_axis.trim().eq_ignore_ascii_case("jacobi");
     let (selector, target_bounds) = if use_jacobi_continuation {
         let step_sign = if step_size == 0.0 {
@@ -319,18 +305,18 @@ fn generate_cr3bp_orbit_family<'py>(
         } else {
             step_size.signum()
         };
-        let default_target = seed.jacobi + 0.05 * step_sign;
+        let default_target = corrected.jacobi + 0.05 * step_sign;
         let target = match target_parameter {
-            Some(t) if (t - seed.jacobi).abs() > 1.0e-8 => t,
+            Some(t) if (t - corrected.jacobi).abs() > 1.0e-8 => t,
             _ => default_target,
         };
         (
             ContinuationParameterSelector::TargetJacobi,
-            [seed.jacobi, target],
+            [corrected.jacobi, target],
         )
     } else {
         let axis = continuation_axis(family, target_axis)?;
-        let seed_value = seed.initial_state[axis];
+        let seed_value = corrected.initial_state[axis];
         let default_target = seed_value + 0.1;
         let target = match target_parameter {
             Some(t) if (t - seed_value).abs() > 1.0e-8 => t,
@@ -341,31 +327,11 @@ fn generate_cr3bp_orbit_family<'py>(
             [seed_value, target],
         )
     };
+    let initial_seed =
+        native_core::cr3bp::families::initial_seed(seed_request.clone()).map_err(to_py_err)?;
     let mut spec = Cr3bpPeriodicOrbitContinuationSpec::natural(
-        native_core::cr3bp::families::correction_spec(
-            OrbitFamilySeedRequest {
-                mu: system.mu,
-                family,
-                libration_point,
-                amplitude_x,
-                amplitude_y,
-                amplitude_z,
-                zenith,
-                target_jacobi,
-            },
-            native_core::cr3bp::families::initial_seed(OrbitFamilySeedRequest {
-                mu: system.mu,
-                family,
-                libration_point,
-                amplitude_x,
-                amplitude_y,
-                amplitude_z,
-                zenith,
-                target_jacobi,
-            })
+        native_core::cr3bp::families::correction_spec(seed_request, initial_seed)
             .map_err(to_py_err)?,
-        )
-        .map_err(to_py_err)?,
         selector,
         target_bounds,
         step_size,
@@ -411,54 +377,36 @@ fn generate_cr3bp_orbit_family<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_z=None, zenith="northern", target_jacobi=None, stable=true, direction="positive", step=0.02, integration_fraction=0.75, eigenvector_index=1, displacement=1e-6, dt=1e-3, method="adaptive", order=8, propagation_steps=1000))]
+#[pyo3(signature = (system_id, seed, config))]
 fn generate_cr3bp_manifold<'py>(
     py: Python<'py>,
     system_id: &str,
-    family: &str,
-    libration_point: usize,
-    amplitude_x: Option<f64>,
-    amplitude_z: Option<f64>,
-    zenith: &str,
-    target_jacobi: Option<f64>,
-    stable: bool,
-    direction: &str,
-    step: f64,
-    integration_fraction: f64,
-    eigenvector_index: usize,
-    displacement: f64,
-    dt: f64,
-    method: &str,
-    order: u8,
-    propagation_steps: usize,
+    seed: &OrbitSeed,
+    config: &ManifoldConfig,
 ) -> PyResult<Bound<'py, PyDict>> {
     let system = named_system(system_id).map_err(to_py_err)?;
-    let family = Cr3bpPeriodicOrbitFamily::parse(family).map_err(to_py_err)?;
-    let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
-    let zenith = parse_zenith(zenith)?;
-    let direction = parse_manifold_direction(direction)?;
+    let seed_request = seed.to_seed_request(system.mu)?;
+    let family = seed_request.family;
+    let libration_point = seed_request.libration_point;
+    let direction = config.parse_direction()?;
     let result = generate_manifold(Cr3bpManifoldRequest {
         mu: system.mu,
         family,
         libration_point,
-        amplitude_x,
-        amplitude_z,
-        zenith,
-        target_jacobi,
-        stable,
+        amplitude_x: seed_request.amplitude_x,
+        amplitude_z: seed_request.amplitude_z,
+        zenith: seed_request.zenith,
+        target_jacobi: seed_request.target_jacobi,
+        stable: config.stable,
         direction,
-        step,
-        integration_fraction,
-        eigenvector_index,
-        displacement,
-        dt,
-        method: match method {
-            "fixed" => "fixed",
-            "symplectic" => "symplectic",
-            _ => "adaptive",
-        },
-        order,
-        propagation_steps,
+        step: config.step,
+        integration_fraction: config.integration_fraction,
+        eigenvector_index: config.eigenvector_index,
+        displacement: config.displacement,
+        dt: config.dt,
+        method: config.method_str(),
+        order: config.order,
+        propagation_steps: config.propagation_steps,
     })
     .map_err(to_py_err)?;
     let trajectories = PyList::empty(py);
@@ -476,7 +424,7 @@ fn generate_cr3bp_manifold<'py>(
     out.set_item("system", system.id.as_str())?;
     out.set_item("family", family.as_str())?;
     out.set_item("libration_point", libration_point.index())?;
-    out.set_item("stable", stable)?;
+    out.set_item("stable", config.stable)?;
     out.set_item("direction", direction.as_str())?;
     out.set_item("success_rate", result.success_rate)?;
     out.set_item("trajectories", trajectories)?;
@@ -664,93 +612,66 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
 }
 
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (system_id, source_seed, target_seed, source_stable, source_direction, target_stable, target_direction, config, section))]
 fn generate_cr3bp_heteroclinic_connections<'py>(
     py: Python<'py>,
     system_id: &str,
-    source_family: &str,
-    source_libration_point: usize,
-    source_amplitude_x: Option<f64>,
-    source_amplitude_z: Option<f64>,
-    source_zenith: &str,
-    source_target_jacobi: Option<f64>,
-    target_family: &str,
-    target_libration_point: usize,
-    target_amplitude_x: Option<f64>,
-    target_amplitude_z: Option<f64>,
-    target_zenith: &str,
-    target_target_jacobi: Option<f64>,
+    source_seed: &OrbitSeed,
+    target_seed: &OrbitSeed,
     source_stable: bool,
     source_direction: &str,
     target_stable: bool,
     target_direction: &str,
-    section_axis: &str,
-    section_offset: Option<f64>,
-    plane_coord0: &str,
-    plane_coord1: &str,
-    section_direction: Option<i8>,
-    step: f64,
-    integration_fraction: f64,
-    eigenvector_index: usize,
-    displacement: f64,
-    dt: f64,
-    method: &str,
-    order: u8,
-    propagation_steps: usize,
-    delta_v_tol: f64,
-    ballistic_tol: f64,
-    eps2d: f64,
+    config: &ManifoldConfig,
+    section: &HeteroclinicSectionConfig,
 ) -> PyResult<Bound<'py, PyDict>> {
     let system = named_system(system_id).map_err(to_py_err)?;
+    let source_seed_request = source_seed.to_seed_request(system.mu)?;
+    let target_seed_request = target_seed.to_seed_request(system.mu)?;
     let source = generate_manifold(Cr3bpManifoldRequest {
         mu: system.mu,
-        family: Cr3bpPeriodicOrbitFamily::parse(source_family).map_err(to_py_err)?,
-        libration_point: Cr3bpLibrationPointId::parse(source_libration_point).map_err(to_py_err)?,
-        amplitude_x: source_amplitude_x,
-        amplitude_z: source_amplitude_z,
-        zenith: parse_zenith(source_zenith)?,
-        target_jacobi: source_target_jacobi,
+        family: source_seed_request.family,
+        libration_point: source_seed_request.libration_point,
+        amplitude_x: source_seed_request.amplitude_x,
+        amplitude_z: source_seed_request.amplitude_z,
+        zenith: source_seed_request.zenith,
+        target_jacobi: source_seed_request.target_jacobi,
         stable: source_stable,
         direction: parse_manifold_direction(source_direction)?,
-        step,
-        integration_fraction,
-        eigenvector_index,
-        displacement,
-        dt,
-        method: match method {
-            "fixed" => "fixed",
-            "symplectic" => "symplectic",
-            _ => "adaptive",
-        },
-        order,
-        propagation_steps,
+        step: config.step,
+        integration_fraction: config.integration_fraction,
+        eigenvector_index: config.eigenvector_index,
+        displacement: config.displacement,
+        dt: config.dt,
+        method: config.method_str(),
+        order: config.order,
+        propagation_steps: config.propagation_steps,
     })
     .map_err(to_py_err)?;
     let target = generate_manifold(Cr3bpManifoldRequest {
         mu: system.mu,
-        family: Cr3bpPeriodicOrbitFamily::parse(target_family).map_err(to_py_err)?,
-        libration_point: Cr3bpLibrationPointId::parse(target_libration_point).map_err(to_py_err)?,
-        amplitude_x: target_amplitude_x,
-        amplitude_z: target_amplitude_z,
-        zenith: parse_zenith(target_zenith)?,
-        target_jacobi: target_target_jacobi,
+        family: target_seed_request.family,
+        libration_point: target_seed_request.libration_point,
+        amplitude_x: target_seed_request.amplitude_x,
+        amplitude_z: target_seed_request.amplitude_z,
+        zenith: target_seed_request.zenith,
+        target_jacobi: target_seed_request.target_jacobi,
         stable: target_stable,
         direction: parse_manifold_direction(target_direction)?,
-        step,
-        integration_fraction,
-        eigenvector_index,
-        displacement,
-        dt,
-        method: match method {
-            "fixed" => "fixed",
-            "symplectic" => "symplectic",
-            _ => "adaptive",
-        },
-        order,
-        propagation_steps,
+        step: config.step,
+        integration_fraction: config.integration_fraction,
+        eigenvector_index: config.eigenvector_index,
+        displacement: config.displacement,
+        dt: config.dt,
+        method: config.method_str(),
+        order: config.order,
+        propagation_steps: config.propagation_steps,
     })
     .map_err(to_py_err)?;
 
+    let section_axis = &section.section_axis;
+    let plane_coord0 = &section.plane_coord0;
+    let plane_coord1 = &section.plane_coord1;
     let section_component = coord_component(section_axis)?;
     let projection = [
         coord_component(plane_coord0)?,
@@ -758,8 +679,8 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
     ];
     let surface = SurfaceEvent::Plane {
         component: section_component,
-        value: section_offset.unwrap_or(1.0 - system.mu),
-        direction: section_direction,
+        value: section.section_offset.unwrap_or(1.0 - system.mu),
+        direction: section.section_direction,
     };
     let mut detection = native_core::poincare::synodic::SynodicDetectionSpec::default();
     detection.projection = projection;
@@ -788,9 +709,9 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
             detection,
         },
         options: ManifoldConnectionsOptions {
-            delta_v_tol,
-            ballistic_tol,
-            eps2d,
+            delta_v_tol: section.delta_v_tol,
+            ballistic_tol: section.ballistic_tol,
+            eps2d: section.eps2d,
             n_workers: Some(1),
         },
     };
@@ -821,13 +742,16 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
     }
     let out = PyDict::new(py);
     out.set_item("system", system.id.as_str())?;
-    out.set_item("section_axis", section_axis)?;
-    out.set_item("section_offset", section_offset.unwrap_or(1.0 - system.mu))?;
+    out.set_item("section_axis", section_axis.as_str())?;
+    out.set_item(
+        "section_offset",
+        section.section_offset.unwrap_or(1.0 - system.mu),
+    )?;
     out.set_item(
         "plane_coords",
         vec![plane_coord0.to_string(), plane_coord1.to_string()],
     )?;
-    out.set_item("direction", section_direction)?;
+    out.set_item("direction", section.section_direction)?;
     out.set_item(
         "points_src",
         result
