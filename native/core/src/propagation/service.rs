@@ -123,7 +123,9 @@ mod tests {
     use crate::polynomial::{IndexTables, PolynomialSystem, ops};
     use crate::propagation::diagnostics::DiagnosticsOptions;
     use crate::propagation::events::EventOptions;
-    use crate::propagation::request::{PropagationModel, PropagationRequest};
+    use crate::propagation::request::{
+        HamiltonianInputs, PropagationModel, PropagationParams, PropagationRequest,
+    };
 
     fn harmonic_oscillator_model() -> HamiltonianModel {
         HamiltonianModel::from_polynomial_system(harmonic_oscillator_system())
@@ -202,20 +204,24 @@ mod tests {
         .expect("custom Hamiltonian propagation should succeed");
 
         let spec_request = PropagationRequest::from_hamiltonian_inputs(
-            system.jac_h,
-            system.clmo,
-            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            vec![0.0, 0.1],
-            integrator_config(),
-            Vec::new(),
-            crate::dynamics::providers::ProviderBundleSpec::default(),
-            crate::propagation::request::NativeEventConfig::from_parts(
-                None,
-                0,
-                0.0,
-                EventOptions::default(),
-            ),
-            DiagnosticsOptions::default(),
+            HamiltonianInputs {
+                jac_h: system.jac_h,
+                clmo: system.clmo,
+            },
+            PropagationParams {
+                y0: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                t_eval: vec![0.0, 0.1],
+                integrator: integrator_config(),
+                perturbations: Vec::new(),
+                providers: crate::dynamics::providers::ProviderBundleSpec::default(),
+                event: crate::propagation::request::NativeEventConfig::from_parts(
+                    None,
+                    0,
+                    0.0,
+                    EventOptions::default(),
+                ),
+                diagnostics: DiagnosticsOptions::default(),
+            },
         )
         .expect("descriptor-backed Hamiltonian request should build");
         let spec_response = PropagationService::run(spec_request)

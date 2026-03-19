@@ -25,7 +25,7 @@ use native_core::errors::LeibnizResult;
 use native_core::events::SurfaceEvent;
 use native_core::propagation::diagnostics::DiagnosticsOptions;
 use native_core::propagation::events::EventOptions;
-use native_core::propagation::request::{NativeEventConfig, PropagationRequest};
+use native_core::propagation::request::{NativeEventConfig, PropagationParams, PropagationRequest};
 use native_core::propagation::service::PropagationService;
 use native_core::transfers::{
     ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
@@ -897,13 +897,15 @@ fn propagate_periodic_orbit(
         .collect();
     let request = PropagationRequest::from_model_spec(
         dynamics::ModelSpec::Cr3bp { mu, scaling: None },
-        initial_state.to_vec(),
-        t_eval,
-        integrator_config(),
-        Vec::new(),
-        dynamics::providers::ProviderBundleSpec::default(),
-        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        DiagnosticsOptions::default(),
+        PropagationParams {
+            y0: initial_state.to_vec(),
+            t_eval,
+            integrator: integrator_config(),
+            perturbations: Vec::new(),
+            providers: dynamics::providers::ProviderBundleSpec::default(),
+            event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            diagnostics: DiagnosticsOptions::default(),
+        },
     )?;
     let response = PropagationService::run(request)?;
     unpack_states(&response.result.states_flat)

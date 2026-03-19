@@ -23,13 +23,74 @@ use native_core::maneuvers::types::{
     BurnFrame, BurnTrigger, CrossingDirection, EventCondition, EventTrigger, ImpulsiveBurnSpec,
 };
 use native_core::propagation::{
-    BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NativeEventConfig,
-    PropagationRequest, PropagationService,
+    BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NBodyInputs,
+    NativeEventConfig, PropagationParams, PropagationRequest, PropagationService,
 };
 
 const DEFAULT_MAX_STEPS: usize = native_core::propagation::MAX_INTEGRATOR_STEPS;
 const DEFAULT_DIAG_MAX_POINTS: usize = native_core::propagation::DEFAULT_ACCEL_DIAGNOSTIC_POINTS;
 const MAX_STATE_VECTOR_LEN: usize = 4096;
+
+// ---------------------------------------------------------------------------
+// Internal parameter structs -- group related Python kwargs for cleaner
+// threading through the function body. NOT exposed to Python.
+// ---------------------------------------------------------------------------
+
+/// Ephemeris provider arrays passed from Python for single-body propagation.
+struct ProviderArrays<'py> {
+    sun_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
+    sun_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    central_body_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
+    central_body_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
+    rot_sample_times: Option<PyReadonlyArray1<'py, f64>>,
+}
+
+/// SPICE fallback parameters (used when explicit arrays are not provided).
+struct SpiceParams<'a> {
+    central_body_spice_id: Option<&'a str>,
+    epoch: Option<f64>,
+}
+
+/// Event detection parameters.
+struct EventParams<'a> {
+    event_type: Option<&'a str>,
+    event_component: usize,
+    event_value: f64,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+}
+
+impl EventParams<'_> {
+    fn into_native_config(self) -> NativeEventConfig {
+        make_native_event_config(
+            self.event_type,
+            self.event_component,
+            self.event_value,
+            self.direction,
+            self.terminal,
+            self.xtol,
+            self.gtol,
+        )
+    }
+}
+
+/// Acceleration-diagnostic parameters.
+struct DiagParams {
+    return_accel_diagnostics: bool,
+    diag_max_points: usize,
+}
+
+impl DiagParams {
+    fn into_options(self) -> DiagnosticsOptions {
+        DiagnosticsOptions {
+            return_accel_diagnostics: self.return_accel_diagnostics,
+            max_points: self.diag_max_points,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Helpers inlined from the deleted propagation_inputs.rs
@@ -152,53 +213,51 @@ fn integrate_native<'py>(
     central_body_spice_id: Option<&str>,
     epoch: Option<f64>,
 ) -> PyResult<PropagationResult> {
+    // Group kwargs into internal structs
+    let provider_arrays = ProviderArrays {
+        sun_positions_flat,
+        sun_sample_times,
+        central_body_positions_flat,
+        central_body_sample_times,
+        rot_matrices_flat,
+        rot_sample_times,
+    };
+    let spice = SpiceParams {
+        central_body_spice_id,
+        epoch,
+    };
+    let event = EventParams {
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    };
+    let diag = DiagParams {
+        return_accel_diagnostics,
+        diag_max_points,
+    };
+
     let params_map = extract_params(params)?;
     let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
     let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
     let perturbation_configs = extract_perturbation_configs_opt(py, perturbations)?;
 
-    let has_explicit = sun_positions_flat.is_some() || central_body_positions_flat.is_some();
-    let providers = if has_explicit {
-        build_provider_bundle(
-            sun_positions_flat,
-            sun_sample_times,
-            central_body_positions_flat,
-            central_body_sample_times,
-            rot_matrices_flat,
-            rot_sample_times,
-        )?
-    } else if let (Some(cb_id), Some(et)) = (central_body_spice_id, epoch) {
-        if !perturbation_configs.is_empty() && !t_vec.is_empty() {
-            build_provider_bundle_from_spice(cb_id, et, t_vec[0], *t_vec.last().unwrap())?
-        } else {
-            ProviderBundleSpec::default()
-        }
-    } else {
-        ProviderBundleSpec::default()
-    };
-
-    let diagnostics = DiagnosticsOptions {
-        return_accel_diagnostics,
-        max_points: diag_max_points,
-    };
+    let providers = resolve_providers(provider_arrays, &spice, &perturbation_configs, &t_vec)?;
 
     let request = PropagationRequest::from_model_spec_unvalidated(
         model_spec,
-        y0_vec,
-        t_vec,
-        integrator.config,
-        perturbation_configs,
-        providers,
-        make_native_event_config(
-            event_type,
-            event_component,
-            event_value,
-            direction,
-            terminal,
-            xtol,
-            gtol,
-        ),
-        diagnostics,
+        PropagationParams {
+            y0: y0_vec,
+            t_eval: t_vec,
+            integrator: integrator.config,
+            perturbations: perturbation_configs,
+            providers,
+            event: event.into_native_config(),
+            diagnostics: diag.into_options(),
+        },
     )
     .map_err(to_py_err)?;
     let result = PropagationService::run(request).map_err(to_py_err)?;
@@ -206,6 +265,35 @@ fn integrate_native<'py>(
         result.result,
         result.accel_diagnostics,
     ))
+}
+
+/// Resolve ephemeris providers from explicit arrays or SPICE fallback.
+fn resolve_providers(
+    arrays: ProviderArrays<'_>,
+    spice: &SpiceParams<'_>,
+    perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
+    t_vec: &[f64],
+) -> PyResult<ProviderBundleSpec> {
+    let has_explicit = arrays.sun_positions_flat.is_some()
+        || arrays.central_body_positions_flat.is_some();
+    if has_explicit {
+        build_provider_bundle(
+            arrays.sun_positions_flat,
+            arrays.sun_sample_times,
+            arrays.central_body_positions_flat,
+            arrays.central_body_sample_times,
+            arrays.rot_matrices_flat,
+            arrays.rot_sample_times,
+        )
+    } else if let (Some(cb_id), Some(et)) = (spice.central_body_spice_id, spice.epoch) {
+        if !perturbation_configs.is_empty() && !t_vec.is_empty() {
+            build_provider_bundle_from_spice(cb_id, et, t_vec[0], *t_vec.last().unwrap())
+        } else {
+            Ok(ProviderBundleSpec::default())
+        }
+    } else {
+        Ok(ProviderBundleSpec::default())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +330,16 @@ fn integrate_jit<'py>(
     xtol: f64,
     gtol: f64,
 ) -> PyResult<PropagationResult> {
+    let event = EventParams {
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    };
+
     let const_map = extract_params(constants)?;
     let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
     let system = jit::JitSystem::compile(&expr_refs, &const_map).map_err(to_py_err)?;
@@ -252,15 +350,7 @@ fn integrate_jit<'py>(
         y0_vec,
         t_vec,
         integrator.config,
-        make_native_event_config(
-            event_type,
-            event_component,
-            event_value,
-            direction,
-            terminal,
-            xtol,
-            gtol,
-        ),
+        event.into_native_config(),
     )
     .map_err(to_py_err)?;
     let result = PropagationService::run(request).map_err(to_py_err)?;
@@ -323,6 +413,20 @@ fn integrate_nbody<'py>(
     return_accel_diagnostics: bool,
     diag_max_points: usize,
 ) -> PyResult<PropagationResult> {
+    let event = EventParams {
+        event_type,
+        event_component,
+        event_value,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    };
+    let diag = DiagParams {
+        return_accel_diagnostics,
+        diag_max_points,
+    };
+
     let mus = read_vec1_bounded(
         "body_mus",
         body_mus,
@@ -364,30 +468,21 @@ fn integrate_nbody<'py>(
         rot_sample_times,
     )?;
 
-    let diagnostics = DiagnosticsOptions {
-        return_accel_diagnostics,
-        max_points: diag_max_points,
-    };
-
     let request = PropagationRequest::from_nbody_inputs_unvalidated(
-        mus,
-        positions_arc,
-        sample_times_arc,
-        y0_vec,
-        t_vec,
-        integrator.config,
-        perturbation_configs,
-        providers,
-        make_native_event_config(
-            event_type,
-            event_component,
-            event_value,
-            direction,
-            terminal,
-            xtol,
-            gtol,
-        ),
-        diagnostics,
+        NBodyInputs {
+            mus,
+            positions: positions_arc,
+            sample_times: sample_times_arc,
+        },
+        PropagationParams {
+            y0: y0_vec,
+            t_eval: t_vec,
+            integrator: integrator.config,
+            perturbations: perturbation_configs,
+            providers,
+            event: event.into_native_config(),
+            diagnostics: diag.into_options(),
+        },
     )
     .map_err(to_py_err)?;
     let result = PropagationService::run(request).map_err(to_py_err)?;
@@ -398,7 +493,7 @@ fn integrate_nbody<'py>(
 }
 
 // ---------------------------------------------------------------------------
-// list_models / validate_equations — unchanged
+// list_models / validate_equations -- unchanged
 // ---------------------------------------------------------------------------
 
 #[pyfunction]

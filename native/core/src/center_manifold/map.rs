@@ -348,7 +348,10 @@ pub fn plane_points_from_states(
     states.iter().map(|state| [state[i0], state[i1]]).collect()
 }
 
-#[expect(dead_code)]
+/// Convert a full 6D Hamiltonian state to 4D center-manifold reduced form.
+/// Inverse of `reduced_to_full_state`. Currently unused externally — retained
+/// as the intended public API for this conversion.
+#[allow(dead_code)]
 pub fn reduced_state_from_full(state: &[f64; 6]) -> [f64; 4] {
     full_to_reduced_state(state)
 }
