@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::propagation::events::EventOptions;
 
 pub(crate) mod coefficients;
 pub mod dop853;
@@ -16,10 +17,7 @@ pub(crate) type IntegratorDispatchFn = for<'rhs, 'event> fn(
     &[f64],
     bool,
     Option<&mut EventFn<'event>>,
-    i32,
-    bool,
-    f64,
-    f64,
+    &EventOptions,
 ) -> LeibnizResult<IntegrationResult>;
 
 pub enum EventFn<'a> {
@@ -141,9 +139,9 @@ pub(crate) fn validate_tol(rtol: f64, atol: f64) -> LeibnizResult<()> {
 }
 
 pub(crate) fn validate_steps(max_step: f64, min_step: f64, max_steps: usize) -> LeibnizResult<()> {
-    if !max_step.is_finite() && !max_step.is_infinite() {
+    if max_step.is_nan() {
         return Err(LeibnizError::ValueError(
-            "max_step must be finite or +inf".into(),
+            "max_step must be finite or +inf (got NaN)".into(),
         ));
     }
     if max_step <= 0.0 {
@@ -172,10 +170,7 @@ pub fn dispatch(
     t_vec: &[f64],
     retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
+    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
     (config.method.descriptor().dispatch)(
         config,
@@ -184,10 +179,7 @@ pub fn dispatch(
         t_vec,
         retain_internal_history,
         event_fn,
-        direction,
-        terminal,
-        xtol,
-        gtol,
+        event_options,
     )
 }
 

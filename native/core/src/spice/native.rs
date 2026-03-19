@@ -160,8 +160,12 @@ impl NativeSpiceBackend {
         let mut out = Vec::with_capacity(states.len());
         for (st, cb) in states.iter().zip(cb_states.iter()) {
             out.push([
-                st[0] + cb[0], st[1] + cb[1], st[2] + cb[2],
-                st[3] + cb[3], st[4] + cb[4], st[5] + cb[5],
+                st[0] + cb[0],
+                st[1] + cb[1],
+                st[2] + cb[2],
+                st[3] + cb[3],
+                st[4] + cb[4],
+                st[5] + cb[5],
             ]);
         }
         Ok(out)
@@ -195,8 +199,12 @@ impl NativeSpiceBackend {
                 mu1 * p_states[i][5] + mu * s_states[i][5],
             ];
             out.push([
-                states[i][0] + bary[0], states[i][1] + bary[1], states[i][2] + bary[2],
-                states[i][3] + bary[3], states[i][4] + bary[4], states[i][5] + bary[5],
+                states[i][0] + bary[0],
+                states[i][1] + bary[1],
+                states[i][2] + bary[2],
+                states[i][3] + bary[3],
+                states[i][4] + bary[4],
+                states[i][5] + bary[5],
             ]);
         }
         Ok(out)

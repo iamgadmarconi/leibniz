@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::atmosphere::AtmosphereModel;
-use crate::atmosphere::{AtmosphereConfig, AtmosphereService};
+use crate::atmosphere::{AtmosphereConfig, build_atmosphere};
 use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
 use crate::errors::{LeibnizError, LeibnizResult};
 
@@ -66,7 +66,7 @@ fn build_drag(
         drag,
         providers.vector(ProviderKey::CentralBody),
         providers.rotation(),
-        AtmosphereService::build(atmosphere).map_err(LeibnizError::provider_config)?,
+        build_atmosphere(atmosphere).map_err(LeibnizError::provider_config)?,
     )))
 }
 

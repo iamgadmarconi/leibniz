@@ -11,7 +11,10 @@ use std::f64::consts::PI;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::maneuvers::types::ImpulsiveBurnSpec;
-use crate::math::{add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3, split_pos_vel, sub3};
+use crate::math::{
+    add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3,
+    split_pos_vel, sub3,
+};
 use crate::objectives::types::{PlanningContext, StepResult};
 use crate::transfers::kepler::propagate_kep;
 use crate::transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath};
@@ -362,6 +365,33 @@ pub fn solve_lambert_arc(
 ) -> LeibnizResult<StepResult> {
     let (r1, v1) = split_pos_vel(&ctx.state);
 
+    eprintln!("[LAMBERT] solve_lambert_arc:");
+    eprintln!("[LAMBERT]   r1(SC)={:?}  |r1|={:.3}", r1, norm3(r1));
+    eprintln!("[LAMBERT]   v1(SC)={:?}  |v1|={:.6}", v1, norm3(v1));
+    eprintln!(
+        "[LAMBERT]   r2(target)={:?}  |r2|={:.3}",
+        target_position,
+        norm3(target_position)
+    );
+    eprintln!(
+        "[LAMBERT]   tof={:.1} s ({:.2} days)  mu={:.4}",
+        tof,
+        tof / 86400.0,
+        ctx.mu
+    );
+    eprintln!(
+        "[LAMBERT]   epoch={:.3}  arrival_epoch={:.3}",
+        ctx.epoch,
+        ctx.epoch + tof
+    );
+    // Sanity: transfer angle
+    let cos_angle = dot3(r1, target_position) / (norm3(r1) * norm3(target_position));
+    eprintln!(
+        "[LAMBERT]   transfer angle={:.2}°  r1/r2 ratio={:.4}",
+        cos_angle.clamp(-1.0, 1.0).acos().to_degrees(),
+        norm3(r1) / norm3(target_position)
+    );
+
     let request = LambertRequest {
         r1,
         r2: target_position,
@@ -379,13 +409,27 @@ pub fn solve_lambert_arc(
     let dv1 = sub3(solution.v1, v1);
     let mut burns = vec![ImpulsiveBurnSpec::new(ctx.epoch, dv1)];
 
+    eprintln!(
+        "[LAMBERT]   lambert v1={:?}  |v1|={:.6}",
+        solution.v1,
+        norm3(solution.v1)
+    );
+    eprintln!(
+        "[LAMBERT]   lambert v2={:?}  |v2|={:.6}",
+        solution.v2,
+        norm3(solution.v2)
+    );
+    eprintln!("[LAMBERT]   departure dv={:?}  |dv|={:.6}", dv1, norm3(dv1));
+
     // Arrival matching burn (if velocity target specified)
     if let Some(v_target) = target_velocity {
         let dv2 = sub3(v_target, solution.v2);
+        eprintln!("[LAMBERT]   arrival dv={:?}  |dv|={:.6}", dv2, norm3(dv2));
         burns.push(ImpulsiveBurnSpec::new(ctx.epoch + tof, dv2));
     }
 
     let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
+    eprintln!("[LAMBERT]   total_dv={:.6} km/s", total_dv);
 
     Ok(StepResult {
         label: "Lambert arc".into(),

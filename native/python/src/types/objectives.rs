@@ -85,7 +85,10 @@ impl ObjectiveBurnResult {
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("epoch", self.epoch)?;
-        d.set_item("delta_v", vec![self.delta_v[0], self.delta_v[1], self.delta_v[2]])?;
+        d.set_item(
+            "delta_v",
+            vec![self.delta_v[0], self.delta_v[1], self.delta_v[2]],
+        )?;
         d.set_item("magnitude", self.magnitude)?;
         Ok(d)
     }
@@ -182,7 +185,11 @@ impl ObjectivePlanResult {
 impl ObjectivePlanResult {
     pub(crate) fn from_core(result: &PlanResult) -> Self {
         Self {
-            burns: result.burns.iter().map(ObjectiveBurnResult::from_spec).collect(),
+            burns: result
+                .burns
+                .iter()
+                .map(ObjectiveBurnResult::from_spec)
+                .collect(),
             total_delta_v: result.total_delta_v,
             converged: result.converged,
             recipe_used: result.recipe_used.clone(),

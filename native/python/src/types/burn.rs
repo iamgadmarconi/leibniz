@@ -50,7 +50,7 @@ pub struct EventTrigger {
 impl EventTrigger {
     #[new]
     #[pyo3(signature = (condition, occurrence=1, offset=0.0, threshold=None, direction="either", window=None, body_index=None, soi_radius_km=None, sun_index=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         condition: &str,
         occurrence: u32,
@@ -76,9 +76,8 @@ impl EventTrigger {
                 angle_deg: threshold.unwrap_or(0.0),
             },
             "radius" => CoreEventCondition::Radius {
-                radius_km: threshold.ok_or_else(|| {
-                    PyValueError::new_err("radius event requires 'threshold'")
-                })?,
+                radius_km: threshold
+                    .ok_or_else(|| PyValueError::new_err("radius event requires 'threshold'"))?,
                 direction: dir,
             },
             "closest_approach" => CoreEventCondition::ClosestApproach {
@@ -89,27 +88,23 @@ impl EventTrigger {
             "soi_entry" => CoreEventCondition::SoiEntry {
                 body_index: body_index
                     .ok_or_else(|| PyValueError::new_err("soi_entry requires 'body_index'"))?,
-                soi_radius_km: soi_radius_km.ok_or_else(|| {
-                    PyValueError::new_err("soi_entry requires 'soi_radius_km'")
-                })?,
+                soi_radius_km: soi_radius_km
+                    .ok_or_else(|| PyValueError::new_err("soi_entry requires 'soi_radius_km'"))?,
             },
             "soi_exit" => CoreEventCondition::SoiExit {
                 body_index: body_index
                     .ok_or_else(|| PyValueError::new_err("soi_exit requires 'body_index'"))?,
-                soi_radius_km: soi_radius_km.ok_or_else(|| {
-                    PyValueError::new_err("soi_exit requires 'soi_radius_km'")
-                })?,
+                soi_radius_km: soi_radius_km
+                    .ok_or_else(|| PyValueError::new_err("soi_exit requires 'soi_radius_km'"))?,
             },
             "eclipse_entry" => CoreEventCondition::EclipseEntry {
-                occulting_body_index: body_index.ok_or_else(|| {
-                    PyValueError::new_err("eclipse_entry requires 'body_index'")
-                })?,
+                occulting_body_index: body_index
+                    .ok_or_else(|| PyValueError::new_err("eclipse_entry requires 'body_index'"))?,
                 sun_index: sun_index.unwrap_or(0),
             },
             "eclipse_exit" => CoreEventCondition::EclipseExit {
-                occulting_body_index: body_index.ok_or_else(|| {
-                    PyValueError::new_err("eclipse_exit requires 'body_index'")
-                })?,
+                occulting_body_index: body_index
+                    .ok_or_else(|| PyValueError::new_err("eclipse_exit requires 'body_index'"))?,
                 sun_index: sun_index.unwrap_or(0),
             },
             other => {

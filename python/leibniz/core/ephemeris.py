@@ -250,8 +250,9 @@ class EphemerisService:
         body: str,
         et: float,
         observer: str = "sun",
+        frame: ReferenceFrame = ReferenceFrame.ECLIPJ2000,
     ) -> list[float]:
-        """Return [x,y,z,vx,vy,vz] (km, km/s) in ECLIPJ2000 relative to *observer*."""
+        """Return [x,y,z,vx,vy,vz] (km, km/s) in *frame* relative to *observer*."""
         entry = self.resolve_body(body)
         observer_entry = self.resolve_body(observer)
         if entry.spice_id == observer_entry.spice_id:
@@ -261,7 +262,7 @@ class EphemerisService:
         with self._lock:
             try:
                 state, _ = _native.spice_spkezr(
-                    str(entry.spice_id), et, ReferenceFrame.ECLIPJ2000.value, "NONE",
+                    str(entry.spice_id), et, frame.value, "NONE",
                     str(observer_entry.spice_id),
                 )
             except Exception as exc:
@@ -457,6 +458,7 @@ class EphemerisService:
         sample_times: list[float],
         *,
         observer: str = "sun",
+        frame: ReferenceFrame = ReferenceFrame.ECLIPJ2000,
         include_velocities: bool = True,
     ) -> list[dict]:
         """Build tabulated ephemeris for *body_names* at *sample_times*.
@@ -483,7 +485,7 @@ class EphemerisService:
             positions: list[float] = []
             velocities: list[float] = []
             for et in sample_times:
-                state = self.get_body_state(body_id, float(et), observer=observer)
+                state = self.get_body_state(body_id, float(et), observer=observer, frame=frame)
                 positions.extend(state[:3])
                 if include_velocities:
                     velocities.extend(state[3:])

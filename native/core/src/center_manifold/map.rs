@@ -108,7 +108,9 @@ pub fn poincare_step(
                 propagate_one_fixed_step(
                     &state_old,
                     dt,
-                    method.fixed_order().unwrap(),
+                    method
+                        .fixed_order()
+                        .expect("BUG: Rk4/Rk6/Rk8 matched but fixed_order() returned None"),
                     sys,
                     &mut k_flat,
                     &mut y_stage,
@@ -346,7 +348,7 @@ pub fn plane_points_from_states(
     states.iter().map(|state| [state[i0], state[i1]]).collect()
 }
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub fn reduced_state_from_full(state: &[f64; 6]) -> [f64; 4] {
     full_to_reduced_state(state)
 }

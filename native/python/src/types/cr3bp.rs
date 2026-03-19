@@ -149,7 +149,7 @@ pub struct ManifoldConfig {
 impl ManifoldConfig {
     #[new]
     #[pyo3(signature = (stable=true, direction="positive", step=0.02, integration_fraction=0.75, eigenvector_index=1, displacement=1e-6, dt=1e-3, method="adaptive", order=8, propagation_steps=1000))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         stable: bool,
         direction: &str,

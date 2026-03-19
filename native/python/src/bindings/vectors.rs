@@ -212,7 +212,7 @@ fn compute_frame_vectors<'py>(
             Some(spice_backend),
             frame_type,
             reference_body,
-            frame_params_map,
+            &frame_params_map,
         )
         .map_err(to_py_err)?;
 

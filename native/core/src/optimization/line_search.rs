@@ -84,7 +84,7 @@ pub fn l1_merit_directional_derivative(
 ///
 /// Returns `(Some(alpha), evals)` if a step satisfies Armijo, otherwise
 /// `(None, evals)` when the search exhausts all backtracking attempts.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn backtracking_line_search(
     x: &[f64],
     p: &[f64],

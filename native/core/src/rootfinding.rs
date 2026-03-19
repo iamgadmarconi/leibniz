@@ -239,7 +239,7 @@ pub fn amsterdam(
         xtol,
         max_iter,
     )
-    .unwrap()
+    .expect("BUG: infallible closure returned Err")
 }
 
 // ---------------------------------------------------------------------------
@@ -380,5 +380,5 @@ pub fn brent(
         xtol,
         max_iter,
     )
-    .unwrap()
+    .expect("BUG: infallible closure returned Err")
 }

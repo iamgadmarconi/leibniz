@@ -23,7 +23,7 @@ impl NativeEventKind {
         descriptors()
             .iter()
             .find(|descriptor| descriptor.kind == self)
-            .expect("native event descriptor must exist for every event kind")
+            .expect("BUG: native event descriptor must exist for every event kind")
     }
 
     pub fn supported_ids() -> Vec<&'static str> {

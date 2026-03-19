@@ -15,16 +15,16 @@
 /// integrator's FFI path and operates on pre-computed real `f64` gradient data.
 use crate::errors::{LeibnizError, LeibnizResult};
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports)]
 pub mod algebra;
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports)]
 pub mod base;
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports)]
 pub mod ops;
 
-#[allow(unused_imports)]
+#[expect(unused_imports)]
 pub use base::IndexTables;
-#[allow(unused_imports)]
+#[expect(unused_imports)]
 pub use ops::Poly;
 
 use algebra::C64;

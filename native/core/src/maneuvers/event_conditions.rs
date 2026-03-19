@@ -36,6 +36,34 @@ pub struct EventContext {
     pub soi_radii: Option<Vec<f64>>,
 }
 
+impl EventContext {
+    /// Build an EventContext for n-body propagation with body-position data.
+    pub fn for_nbody(
+        body_mus: &[f64],
+        sample_times: Vec<f64>,
+        positions_flat: Vec<f64>,
+        n_bodies: usize,
+        central_body_index: Option<usize>,
+        soi_radii: Option<Vec<f64>>,
+        body_radii: Option<Vec<f64>>,
+    ) -> Self {
+        let cb_idx = central_body_index.unwrap_or(0);
+        let mu = body_mus.get(cb_idx).copied().unwrap_or(398_600.4418);
+        Self {
+            mu,
+            frame_origin: [0.0; 6],
+            central_body_index: Some(cb_idx),
+            body_positions: Some(BodyPositionProvider {
+                sample_times,
+                positions_flat,
+                n_bodies,
+            }),
+            body_radii,
+            soi_radii,
+        }
+    }
+}
+
 impl Default for EventContext {
     fn default() -> Self {
         Self {
@@ -235,15 +263,19 @@ fn radial_velocity(r: [f64; 3], v: [f64; 3]) -> f64 {
 }
 
 /// Build a `BuiltEventFn` for the given condition and context.
-pub fn build_event_fn(condition: &EventCondition, ctx: &EventContext) -> BuiltEventFn {
+pub fn build_event_fn(
+    condition: &EventCondition,
+    ctx: &EventContext,
+) -> LeibnizResult<BuiltEventFn> {
     match condition {
         EventCondition::Periapsis
         | EventCondition::Apoapsis
         | EventCondition::AscendingNode
-        | EventCondition::DescendingNode => build_tier1_event(condition, ctx),
+        | EventCondition::DescendingNode => Ok(build_tier1_event(condition, ctx)),
 
-        EventCondition::TrueAnomaly { .. }
-        | EventCondition::Radius { .. } => build_tier2_event(condition, ctx),
+        EventCondition::TrueAnomaly { .. } | EventCondition::Radius { .. } => {
+            Ok(build_tier2_event(condition, ctx))
+        }
 
         EventCondition::ClosestApproach { .. }
         | EventCondition::SoiEntry { .. }
@@ -339,7 +371,11 @@ fn build_tier2_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEve
 
 /// Tier 3 events: multi-body events requiring body position providers
 /// (ClosestApproach, SoiEntry, SoiExit, EclipseEntry, EclipseExit).
-fn build_tier3_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEventFn {
+fn build_tier3_event(
+    condition: &EventCondition,
+    ctx: &EventContext,
+) -> LeibnizResult<BuiltEventFn> {
+    use crate::errors::LeibnizError;
     match condition {
         EventCondition::ClosestApproach { body_index } => {
             // g(t, y) = d/dt(|r_sc - r_body|)
@@ -347,10 +383,14 @@ fn build_tier3_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEve
             let bp = ctx
                 .body_positions
                 .as_ref()
-                .expect("ClosestApproach requires body_positions in EventContext")
+                .ok_or_else(|| {
+                    LeibnizError::event_config(
+                        "ClosestApproach requires body_positions in EventContext",
+                    )
+                })?
                 .clone();
             let bi = *body_index;
-            BuiltEventFn {
+            Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let bp_pos = bp.position_at(bi, t);
                     let bp_vel = bp.velocity_at(bi, t);
@@ -364,7 +404,7 @@ fn build_tier3_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEve
                     Ok(dot3(dr, dv) / dist)
                 }),
                 direction: 1,
-            }
+            })
         }
 
         EventCondition::SoiEntry {
@@ -374,18 +414,20 @@ fn build_tier3_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEve
             let bp = ctx
                 .body_positions
                 .as_ref()
-                .expect("SoiEntry requires body_positions in EventContext")
+                .ok_or_else(|| {
+                    LeibnizError::event_config("SoiEntry requires body_positions in EventContext")
+                })?
                 .clone();
             let bi = *body_index;
             let soi_r = *soi_radius_km;
-            BuiltEventFn {
+            Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let bp_pos = bp.position_at(bi, t);
                     let dr = [y[0] - bp_pos[0], y[1] - bp_pos[1], y[2] - bp_pos[2]];
                     Ok(norm3(dr) - soi_r)
                 }),
                 direction: -1, // positive → negative = entering SOI
-            }
+            })
         }
 
         EventCondition::SoiExit {
@@ -395,18 +437,20 @@ fn build_tier3_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEve
             let bp = ctx
                 .body_positions
                 .as_ref()
-                .expect("SoiExit requires body_positions in EventContext")
+                .ok_or_else(|| {
+                    LeibnizError::event_config("SoiExit requires body_positions in EventContext")
+                })?
                 .clone();
             let bi = *body_index;
             let soi_r = *soi_radius_km;
-            BuiltEventFn {
+            Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let bp_pos = bp.position_at(bi, t);
                     let dr = [y[0] - bp_pos[0], y[1] - bp_pos[1], y[2] - bp_pos[2]];
                     Ok(norm3(dr) - soi_r)
                 }),
                 direction: 1, // negative → positive = exiting SOI
-            }
+            })
         }
 
         EventCondition::EclipseEntry {
@@ -416,22 +460,28 @@ fn build_tier3_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEve
             let bp = ctx
                 .body_positions
                 .as_ref()
-                .expect("EclipseEntry requires body_positions in EventContext")
+                .ok_or_else(|| {
+                    LeibnizError::event_config(
+                        "EclipseEntry requires body_positions in EventContext",
+                    )
+                })?
                 .clone();
             let radii = ctx
                 .body_radii
                 .as_ref()
-                .expect("EclipseEntry requires body_radii in EventContext")
+                .ok_or_else(|| {
+                    LeibnizError::event_config("EclipseEntry requires body_radii in EventContext")
+                })?
                 .clone();
             let occ_i = *occulting_body_index;
             let sun_i = *sun_index;
-            BuiltEventFn {
+            Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let shadow = conical_shadow_factor(y, &bp, &radii, occ_i, sun_i, t);
                     Ok(shadow - 0.5)
                 }),
                 direction: -1, // drops below 0.5
-            }
+            })
         }
 
         EventCondition::EclipseExit {
@@ -441,22 +491,28 @@ fn build_tier3_event(condition: &EventCondition, ctx: &EventContext) -> BuiltEve
             let bp = ctx
                 .body_positions
                 .as_ref()
-                .expect("EclipseExit requires body_positions in EventContext")
+                .ok_or_else(|| {
+                    LeibnizError::event_config(
+                        "EclipseExit requires body_positions in EventContext",
+                    )
+                })?
                 .clone();
             let radii = ctx
                 .body_radii
                 .as_ref()
-                .expect("EclipseExit requires body_radii in EventContext")
+                .ok_or_else(|| {
+                    LeibnizError::event_config("EclipseExit requires body_radii in EventContext")
+                })?
                 .clone();
             let occ_i = *occulting_body_index;
             let sun_i = *sun_index;
-            BuiltEventFn {
+            Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let shadow = conical_shadow_factor(y, &bp, &radii, occ_i, sun_i, t);
                     Ok(shadow - 0.5)
                 }),
                 direction: 1, // rises above 0.5
-            }
+            })
         }
 
         _ => unreachable!("build_tier3_event called with non-Tier-3 condition"),
@@ -602,7 +658,7 @@ mod tests {
             mu: MU_EARTH,
             ..Default::default()
         };
-        let mut built = build_event_fn(&EventCondition::Periapsis, &ctx);
+        let mut built = build_event_fn(&EventCondition::Periapsis, &ctx).unwrap();
 
         // At periapsis of a circular orbit: r_dot should be ~0
         let r = 7000.0;
@@ -616,7 +672,7 @@ mod tests {
     #[test]
     fn ascending_node_positive_z() {
         let ctx = EventContext::default();
-        let built = build_event_fn(&EventCondition::AscendingNode, &ctx);
+        let built = build_event_fn(&EventCondition::AscendingNode, &ctx).unwrap();
         assert_eq!(built.direction, 1);
     }
 
@@ -629,7 +685,8 @@ mod tests {
                 direction: CrossingDirection::Ascending,
             },
             &ctx,
-        );
+        )
+        .unwrap();
         assert_eq!(built.direction, 1);
 
         let mut f = built.func;

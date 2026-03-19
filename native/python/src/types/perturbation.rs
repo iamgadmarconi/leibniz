@@ -108,7 +108,7 @@ impl AtmosphericDrag {
         weather_sample_times=None, f107_series=None, f107a_series=None, ap_series_flat=None,
         allow_fallback=false
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         cd: f64,
         area_m2: f64,

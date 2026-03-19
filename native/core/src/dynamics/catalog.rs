@@ -114,8 +114,8 @@ impl ModelFactory {
         &MODEL_DESCRIPTORS
     }
 
-    pub fn descriptors() -> Vec<ModelDescriptor> {
-        Self::registry().to_vec()
+    pub fn descriptors() -> &'static [ModelDescriptor] {
+        Self::registry()
     }
 
     pub fn descriptor(id: ModelId) -> &'static ModelDescriptor {
@@ -167,7 +167,7 @@ mod tests {
         );
         assert_eq!(
             descriptors
-                .into_iter()
+                .iter()
                 .find(|desc| desc.id == ModelId::Cr3bp)
                 .expect("cr3bp descriptor should exist")
                 .input_kind,

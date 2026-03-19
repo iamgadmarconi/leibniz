@@ -41,10 +41,7 @@ fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     let ModelSpec::Hamiltonian { jac_h, clmo } = spec else {
         unreachable!("hamiltonian descriptor received non-hamiltonian spec")
     };
-    Ok(Box::new(HamiltonianModel::from_runtime_parts(
-        jac_h.clone(),
-        clmo.clone(),
-    )?))
+    Ok(Box::new(HamiltonianModel::from_runtime_refs(jac_h, clmo)?))
 }
 
 /// Runtime adapter for canonical polynomial Hamiltonian systems.
@@ -84,6 +81,13 @@ impl HamiltonianModel {
         Ok(Self::new(PolynomialSystem::from_runtime_parts(
             jac_h, clmo,
         )?))
+    }
+
+    /// Like [`from_runtime_parts`](Self::from_runtime_parts) but borrows the
+    /// data, cloning internally. Used by the model factory where the spec is
+    /// borrowed and cannot be consumed.
+    pub fn from_runtime_refs(jac_h: &[Vec<Vec<f64>>], clmo: &[Vec<u32>]) -> LeibnizResult<Self> {
+        Self::from_runtime_parts(jac_h.to_vec(), clmo.to_vec())
     }
 
     pub fn from_poly(poly_h: &Poly, tables: &IndexTables, imag_tol: f64) -> LeibnizResult<Self> {

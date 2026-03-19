@@ -100,8 +100,8 @@ pub fn propagate_with_maneuvers_ctx(
     // Sort epoch burns by epoch
     epoch_burns.sort_by(|a, b| {
         a.epoch()
-            .unwrap()
-            .partial_cmp(&b.epoch().unwrap())
+            .unwrap_or(f64::NAN)
+            .partial_cmp(&b.epoch().unwrap_or(f64::NAN))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 

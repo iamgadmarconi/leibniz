@@ -85,20 +85,14 @@ pub enum PrimerViolation {
         direction: [f64; 3],
     },
     /// |p| < 1 at a burn — the burn is suboptimal and should be removed.
-    BurnBelowUnity {
-        burn_index: usize,
-        magnitude: f64,
-    },
+    BurnBelowUnity { burn_index: usize, magnitude: f64 },
     /// d|p|/dt != 0 at a burn — the burn timing is suboptimal.
     BurnNonStationaryRate {
         burn_index: usize,
         magnitude_rate: f64,
     },
     /// Primer direction misaligned with burn delta-v.
-    BurnMisaligned {
-        burn_index: usize,
-        angle_rad: f64,
-    },
+    BurnMisaligned { burn_index: usize, angle_rad: f64 },
 }
 
 /// Complete result of primer vector analysis on a trajectory.
@@ -291,6 +285,12 @@ fn propagate_primer_arc(
         Ok(())
     };
 
+    let no_event_options = EventOptions {
+        direction: 0,
+        terminal: false,
+        xtol: 1.0e-12,
+        gtol: 1.0e-12,
+    };
     let result = integrators::dispatch(
         spec.integrator,
         &mut rhs_cb,
@@ -298,10 +298,7 @@ fn propagate_primer_arc(
         &t_eval,
         false,
         None,
-        0,
-        false,
-        1.0e-12,
-        1.0e-12,
+        &no_event_options,
     )?;
 
     // Extract primer samples
@@ -362,15 +359,8 @@ fn solve_primer_bvp(
     spec: &PrimerAnalysisSpec,
 ) -> LeibnizResult<([f64; 3], [f64; 3])> {
     // Propagate base solution: [p0=dv1_hat, q0=0]
-    let base_samples = propagate_primer_arc(
-        model,
-        state_at_t1,
-        dv1_hat,
-        [0.0, 0.0, 0.0],
-        t1,
-        t2,
-        spec,
-    )?;
+    let base_samples =
+        propagate_primer_arc(model, state_at_t1, dv1_hat, [0.0, 0.0, 0.0], t1, t2, spec)?;
     let p_base = base_samples
         .last()
         .ok_or_else(|| LeibnizError::integration("empty primer propagation result"))?
@@ -383,15 +373,8 @@ fn solve_primer_bvp(
         let mut q_basis = [0.0; 3];
         q_basis[j] = 1.0;
 
-        let basis_samples = propagate_primer_arc(
-            model,
-            state_at_t1,
-            [0.0, 0.0, 0.0],
-            q_basis,
-            t1,
-            t2,
-            spec,
-        )?;
+        let basis_samples =
+            propagate_primer_arc(model, state_at_t1, [0.0, 0.0, 0.0], q_basis, t1, t2, spec)?;
         let p_end = basis_samples
             .last()
             .ok_or_else(|| LeibnizError::integration("empty primer propagation result"))?
@@ -403,9 +386,15 @@ fn solve_primer_bvp(
     // Build 3x3 matrix M (row-major flat) and RHS
     // p(t2) = p_base + M * q0 => M * q0 = dv2_hat - p_base
     let m_flat = [
-        m_cols[0][0], m_cols[1][0], m_cols[2][0],
-        m_cols[0][1], m_cols[1][1], m_cols[2][1],
-        m_cols[0][2], m_cols[1][2], m_cols[2][2],
+        m_cols[0][0],
+        m_cols[1][0],
+        m_cols[2][0],
+        m_cols[0][1],
+        m_cols[1][1],
+        m_cols[2][1],
+        m_cols[0][2],
+        m_cols[1][2],
+        m_cols[2][2],
     ];
     let rhs = [
         dv2_hat[0] - p_base[0],
@@ -500,14 +489,11 @@ pub fn analyze_primer(
         let epoch = burn
             .resolved_epoch
             .or(burn.epoch())
-            .ok_or_else(|| {
-                LeibnizError::validation(format!("burn {i} has no resolved epoch"))
-            })?;
+            .ok_or_else(|| LeibnizError::validation(format!("burn {i} has no resolved epoch")))?;
         burn_epochs.push(epoch);
 
-        let dv_hat = normalize3(burn.delta_v).ok_or_else(|| {
-            LeibnizError::validation(format!("burn {i} has zero delta-v"))
-        })?;
+        let dv_hat = normalize3(burn.delta_v)
+            .ok_or_else(|| LeibnizError::validation(format!("burn {i} has zero delta-v")))?;
         dv_hats.push(dv_hat);
     }
 
@@ -545,8 +531,7 @@ pub fn analyze_primer(
         }
 
         // Post-burn-i state: first state of the leg covering [t1, t2]
-        let post_burn_state =
-            find_coast_arc_state(trajectory, t1, t2)?;
+        let post_burn_state = find_coast_arc_state(trajectory, t1, t2)?;
 
         let (p0, q0) = solve_primer_bvp(
             model,
@@ -558,8 +543,7 @@ pub fn analyze_primer(
             spec,
         )?;
 
-        let samples =
-            propagate_primer_arc(model, &post_burn_state, p0, q0, t1, t2, spec)?;
+        let samples = propagate_primer_arc(model, &post_burn_state, p0, q0, t1, t2, spec)?;
 
         // Record primer at burn i (start of arc)
         if let Some(first) = samples.first() {
@@ -593,17 +577,10 @@ pub fn analyze_primer(
                     let mut state0 = [0.0; 6];
                     state0.copy_from_slice(&first_leg.states_flat[..6]);
 
-                    if let Ok(samples) = propagate_primer_arc(
-                        model,
-                        &state0,
-                        bp0.p,
-                        bp0.q,
-                        t0,
-                        burn_epochs[0],
-                        spec,
-                    ) {
-                        let (max_mag, max_time, max_dir) =
-                            find_max_magnitude(&samples);
+                    if let Ok(samples) =
+                        propagate_primer_arc(model, &state0, bp0.p, bp0.q, t0, burn_epochs[0], spec)
+                    {
+                        let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
                         arc_histories.insert(
                             0,
                             ArcPrimerHistory {
@@ -628,9 +605,7 @@ pub fn analyze_primer(
             // Find the leg that starts near the last burn's epoch
             for leg in trajectory.legs.iter().rev() {
                 let lt0 = leg.times.first().copied().unwrap_or(f64::NAN);
-                if (lt0 - burn_epochs[n_burns - 1]).abs() < 10.0
-                    && leg.states_flat.len() >= 6
-                {
+                if (lt0 - burn_epochs[n_burns - 1]).abs() < 10.0 && leg.states_flat.len() >= 6 {
                     let mut post_state = [0.0; 6];
                     post_state.copy_from_slice(&leg.states_flat[..6]);
                     let lt1 = leg.times.last().copied().unwrap_or(traj_tf);
@@ -644,8 +619,7 @@ pub fn analyze_primer(
                         lt1,
                         spec,
                     ) {
-                        let (max_mag, max_time, max_dir) =
-                            find_max_magnitude(&samples);
+                        let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
                         arc_histories.push(ArcPrimerHistory {
                             arc_index: n_burns,
                             samples,
@@ -895,8 +869,7 @@ pub fn optimize_primer(
                 None,
                 EventOptions::default(),
             )?;
-            let analysis_final =
-                analyze_primer(model, &traj_final, &spec.analysis)?;
+            let analysis_final = analyze_primer(model, &traj_final, &spec.analysis)?;
             converged = analysis_final.is_optimal;
             final_analysis = Some(analysis_final);
             break;
@@ -1029,8 +1002,7 @@ mod tests {
         let r = [state[0], state[1], state[2]];
 
         let g_analytical = gravity_gradient_two_body(r, MU_EARTH);
-        let g_numerical =
-            gravity_gradient_numerical(&model, 0.0, &state, 1.0).unwrap();
+        let g_numerical = gravity_gradient_numerical(&model, 0.0, &state, 1.0).unwrap();
 
         for i in 0..3 {
             for j in 0..3 {
@@ -1072,8 +1044,7 @@ mod tests {
 
         // Independently propagate trajectory
         let t_eval = linspace(0.0, period, spec.steps_per_arc);
-        let mut rhs_cb =
-            |t: f64, y: &[f64], dy: &mut [f64]| model.rhs(t, y, dy);
+        let mut rhs_cb = |t: f64, y: &[f64], dy: &mut [f64]| model.rhs(t, y, dy);
         let result = integrators::dispatch(
             spec.integrator,
             &mut rhs_cb,
@@ -1081,10 +1052,12 @@ mod tests {
             &t_eval,
             false,
             None,
-            0,
-            false,
-            1.0e-12,
-            1.0e-12,
+            &EventOptions {
+                direction: 0,
+                terminal: false,
+                xtol: 1.0e-12,
+                gtol: 1.0e-12,
+            },
         )
         .unwrap();
 
@@ -1130,14 +1103,17 @@ mod tests {
         let state_pre = [r1, 0.0, 0.0, 0.0, v_c1, 0.0];
         let dv = plan.burns[0].delta_v;
         let state_post: [f64; 6] = [
-            state_pre[0], state_pre[1], state_pre[2],
-            state_pre[3] + dv[0], state_pre[4] + dv[1], state_pre[5] + dv[2],
+            state_pre[0],
+            state_pre[1],
+            state_pre[2],
+            state_pre[3] + dv[0],
+            state_pre[4] + dv[1],
+            state_pre[5] + dv[2],
         ];
 
         let spec = test_analysis_spec();
         let (p0, q0) =
-            solve_primer_bvp(&model, &state_post, dv1_hat, dv2_hat, t1, t2, &spec)
-                .unwrap();
+            solve_primer_bvp(&model, &state_post, dv1_hat, dv2_hat, t1, t2, &spec).unwrap();
 
         // Verify p(t1) = dv1_hat, |p(t1)| = 1
         assert!(
@@ -1155,9 +1131,7 @@ mod tests {
         }
 
         // Propagate to t2 and check boundary condition
-        let samples =
-            propagate_primer_arc(&model, &state_post, p0, q0, t1, t2, &spec)
-                .unwrap();
+        let samples = propagate_primer_arc(&model, &state_post, p0, q0, t1, t2, &spec).unwrap();
         let p_end = samples.last().unwrap().p;
         let mag_end = norm3(p_end);
 
@@ -1233,7 +1207,7 @@ mod tests {
 
         // Non-optimal burns: radial kick at t=0, then tangential at t=3600
         let burns = vec![
-            ImpulsiveBurnSpec::new(0.0, [0.5, 0.0, 0.0]),   // radial (suboptimal)
+            ImpulsiveBurnSpec::new(0.0, [0.5, 0.0, 0.0]), // radial (suboptimal)
             ImpulsiveBurnSpec::new(3600.0, [0.0, 0.3, 0.0]), // tangential
         ];
 
@@ -1282,8 +1256,7 @@ mod tests {
             steps_per_segment: 200,
         };
 
-        let result =
-            optimize_primer(&model, &y0, &plan, [0.0, t_end], &spec).unwrap();
+        let result = optimize_primer(&model, &y0, &plan, [0.0, t_end], &spec).unwrap();
 
         // Should converge immediately since Hohmann is already optimal
         assert!(

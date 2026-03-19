@@ -15,6 +15,10 @@ pub struct PreparedDynamics {
 }
 
 impl DynamicsService {
+    pub fn run(request: DynamicsRequest) -> LeibnizResult<PreparedDynamics> {
+        Self::prepare(request)
+    }
+
     pub fn prepare(request: DynamicsRequest) -> LeibnizResult<PreparedDynamics> {
         run_observed("dynamics.prepare", || {
             request.validate()?;

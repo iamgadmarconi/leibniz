@@ -32,9 +32,9 @@ pub(crate) const fn descriptor() -> FrameDescriptor {
 
 fn parse_spec(
     reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
+    frame_params: &HashMap<String, FrameParamValue>,
 ) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::BodyFixedRotating, &frame_params)?;
+    expect_no_frame_params(FrameId::BodyFixedRotating, frame_params)?;
     Ok(FrameSpec::BodyFixedRotating {
         reference_body: normalize_body_name(reference_body, "reference_body")?,
     })
@@ -127,7 +127,9 @@ pub(crate) fn transform(
                 let ref_vel_i = lerp_vec3(&ref_vel[lo], &ref_vel[hi], f);
                 let rel_vel = sub3(velocity(state), ref_vel_i);
                 // State transform: pos' = R·pos, vel' = Ṙ·pos + R·vel
-                let rates = rotation_rates.as_ref().unwrap();
+                let rates = rotation_rates.as_ref().ok_or_else(|| {
+                    LeibnizError::Runtime("body_fixed_rotating: rotation rates not computed".into())
+                })?;
                 let rdot = lerp_mat3(&rates[lo], &rates[hi], f);
                 let out_vel = add3(mul_mat3_vec3(rdot, rel_pos), mul_mat3_vec3(r, rel_vel));
                 out_states.push(vec![

@@ -69,7 +69,11 @@ where
     while points.len() < request.spec.max_members && !terminated_by_failure && !target_reached {
         let last = family
             .last()
-            .expect("continuation family always contains the accepted seed")
+            .ok_or_else(|| {
+                crate::errors::LeibnizError::Runtime(
+                    "continuation family unexpectedly empty".into(),
+                )
+            })?
             .clone();
         let mut attempt = 0usize;
 
@@ -323,7 +327,7 @@ impl PalcProblem for Cr3bpPalcProblem<'_> {
     fn palc_options(&self) -> super::types::PseudoArclengthOptions {
         self.request
             .palc_options()
-            .expect("validated CR3BP PALC requests always carry pseudo-arclength options")
+            .expect("BUG: validated CR3BP PALC request must carry pseudo-arclength options")
     }
 
     fn max_delta(&self) -> Option<f64> {

@@ -130,9 +130,7 @@ impl BatchPropagationService {
                         .num_threads(n)
                         .build()
                         .map_err(|e| {
-                            LeibnizError::Runtime(format!(
-                                "failed to create thread pool: {e}"
-                            ))
+                            LeibnizError::Runtime(format!("failed to create thread pool: {e}"))
                         })?;
                     pool.install(|| {
                         requests
@@ -245,8 +243,7 @@ mod tests {
         let requests: Vec<_> = (0..MAX_BATCH_SIZE + 1)
             .map(|_| two_body_request(6778.0))
             .collect();
-        let err =
-            BatchPropagationService::run(requests).expect_err("oversized batch should fail");
+        let err = BatchPropagationService::run(requests).expect_err("oversized batch should fail");
         assert!(err.to_string().contains("supported limit"));
     }
 
@@ -296,12 +293,7 @@ mod tests {
                 _ => panic!("parallel item failed"),
             };
             assert_eq!(s.result.times.len(), p.result.times.len());
-            for (sv, pv) in s
-                .result
-                .states_flat
-                .iter()
-                .zip(p.result.states_flat.iter())
-            {
+            for (sv, pv) in s.result.states_flat.iter().zip(p.result.states_flat.iter()) {
                 assert!(
                     (sv - pv).abs() < 1e-10,
                     "state mismatch: sequential={sv}, parallel={pv}"

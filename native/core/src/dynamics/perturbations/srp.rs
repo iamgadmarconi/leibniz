@@ -101,7 +101,7 @@ pub(crate) fn build(
 }
 
 impl SolarRadiationPressure {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         cr: f64,
         area_m2: f64,

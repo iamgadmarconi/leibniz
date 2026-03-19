@@ -1,6 +1,6 @@
 pub(crate) mod build;
-pub mod config;
 pub(crate) mod composition;
+pub mod config;
 pub(crate) mod diagnostics;
 pub mod drag;
 pub mod egm_coefficients;
@@ -16,7 +16,9 @@ mod transforms;
 pub(crate) use build::build_many;
 pub use composition::compose_dynamics;
 pub use config::{DragConfig, PerturbationConfig, PerturbationKind};
-pub use diagnostics::{AccelDiagnostics, AccelTermSample, collect_accel_diagnostics, decimated_indices};
+pub use diagnostics::{
+    AccelDiagnostics, AccelTermSample, collect_accel_diagnostics, decimated_indices,
+};
 pub(crate) use registry::required_providers;
 
 /// A perturbation contributes an additive acceleration in an inertial,
@@ -66,6 +68,7 @@ impl PerturbationStepContext {
         provider: &ephemeris::EphemerisProvider,
         sample: impl FnOnce() -> [f64; 3],
     ) -> [f64; 3] {
+        // SAFETY: pointer address used as identity key; provider outlives this context
         let key = provider as *const ephemeris::EphemerisProvider as usize;
         if let Some(slot) = self.vector_samples[0] {
             if slot.key == key {
@@ -92,6 +95,7 @@ impl PerturbationStepContext {
         provider: &rotation::RotationProvider,
         sample: impl FnOnce() -> rotation::RotationSnapshot,
     ) -> rotation::RotationSnapshot {
+        // SAFETY: pointer address used as identity key; provider outlives this context
         let key = provider as *const rotation::RotationProvider as usize;
         if let Some(slot) = self.rotation_samples[0] {
             if slot.key == key {

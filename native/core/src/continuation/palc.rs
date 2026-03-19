@@ -166,7 +166,11 @@ pub(crate) fn run_palc<P: PalcProblem>(
     while points.len() < problem.max_members() && !terminated_by_failure && !target_reached {
         let last = family
             .last()
-            .expect("PALC continuation family always contains the accepted seed")
+            .ok_or_else(|| {
+                crate::errors::LeibnizError::Runtime(
+                    "PALC continuation family unexpectedly empty".into(),
+                )
+            })?
             .clone();
         let mut attempt = 0usize;
         loop {
