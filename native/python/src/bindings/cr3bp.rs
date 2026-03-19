@@ -320,19 +320,25 @@ fn generate_cr3bp_orbit_family<'py>(
             step_size.signum()
         };
         let default_target = seed.jacobi + 0.05 * step_sign;
+        let target = match target_parameter {
+            Some(t) if (t - seed.jacobi).abs() > 1.0e-8 => t,
+            _ => default_target,
+        };
         (
             ContinuationParameterSelector::TargetJacobi,
-            [seed.jacobi, target_parameter.unwrap_or(default_target)],
+            [seed.jacobi, target],
         )
     } else {
         let axis = continuation_axis(family, target_axis)?;
-        let default_target = seed.initial_state[axis] + 0.1;
+        let seed_value = seed.initial_state[axis];
+        let default_target = seed_value + 0.1;
+        let target = match target_parameter {
+            Some(t) if (t - seed_value).abs() > 1.0e-8 => t,
+            _ => default_target,
+        };
         (
             ContinuationParameterSelector::state_index(axis),
-            [
-                seed.initial_state[axis],
-                target_parameter.unwrap_or(default_target),
-            ],
+            [seed_value, target],
         )
     };
     let mut spec = Cr3bpPeriodicOrbitContinuationSpec::natural(
