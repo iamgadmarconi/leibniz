@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..core.native import NativeBackend
+import leibniz._native as _native
 
 
 @dataclass(frozen=True)
@@ -91,7 +91,7 @@ def to_keplerian(
     """
     r = np.asarray(elements.position, dtype=np.float64).reshape(3)
     v = np.asarray(elements.velocity, dtype=np.float64).reshape(3)
-    raw = NativeBackend.get().cartesian_to_coe(r, v, mu)
+    raw = _native.cartesian_to_coe(r, v, mu)
     return KeplerianElements(
         a=raw[0],
         e=raw[1],
@@ -115,7 +115,7 @@ def to_cartesian(
     Returns:
         CartesianElements with position and velocity [km, km/s].
     """
-    raw = NativeBackend.get().coe_to_cartesian_ta_deg(
+    raw = _native.coe_to_cartesian_ta_deg(
         elements.a, elements.e, elements.i_deg,
         elements.raan_deg, elements.aop_deg, elements.ta_deg,
         mu

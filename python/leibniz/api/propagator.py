@@ -4,8 +4,9 @@ from typing import Any, Optional
 
 import numpy as np
 
+import leibniz._native as _native
+
 from ..core.errors import ValidationError
-from ..core.native import NativeBackend
 from ..core.ephemeris import EphemerisService
 from ..types.configs.diagnostics import AccelerationDiagnosticsConfig
 from ..types.configs.integrator import IntegratorConfig
@@ -107,7 +108,7 @@ class Propagator:
     @staticmethod
     def list_models() -> list[dict[str, Any]]:
         """List all dynamics models available in the native backend."""
-        return NativeBackend.get().list_models()
+        return _native.list_models()
 
     @staticmethod
     def validate_equations(
@@ -118,7 +119,7 @@ class Propagator:
 
         Raises NativeError if the equations are invalid.
         """
-        NativeBackend.get().validate_equations(equations, constants)
+        _native.validate_equations(list(equations), dict(constants or {}))
 
     # -- Propagation ---------------------------------------------------------
 
@@ -172,14 +173,13 @@ class Propagator:
         time_span: tuple[float, float],
         num_points: int,
         diagnostics_override: Optional[AccelerationDiagnosticsConfig] = None,
-    ) -> tuple[NativeBackend, np.ndarray, np.ndarray, dict[str, Any]]:
-        """Validate inputs and return (native, y0, t_eval, kwargs)."""
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        """Validate inputs and return (y0, t_eval, kwargs)."""
         if scenario.dynamics is None:
             raise ValidationError("Scenario has no dynamics set. Call set_two_body(), set_nbody(), etc.")
         if spacecraft.state is None:
             raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state. Call set_state() first.")
 
-        native = NativeBackend.get()
         y0 = self._resolve_initial_state(scenario, spacecraft)
         t_eval = np.linspace(time_span[0], time_span[1], num_points)
 
@@ -196,7 +196,7 @@ class Propagator:
             kwargs["return_accel_diagnostics"] = True
             kwargs["diag_max_points"] = diag_cfg.max_points
 
-        return native, y0, t_eval, kwargs
+        return y0, t_eval, kwargs
 
     # -- Two-body ------------------------------------------------------------
 
@@ -209,7 +209,7 @@ class Propagator:
         diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> PropagationResult:
         dynamics: TwoBodyDynamics = scenario.dynamics  # type: ignore[assignment]
-        native, y0, t_eval, kwargs = self._prepare(
+        y0, t_eval, kwargs = self._prepare(
             scenario, spacecraft, time_span, num_points, diagnostics,
         )
         perturbations = self._build_perturbations(scenario, spacecraft)
@@ -223,7 +223,7 @@ class Propagator:
             kwargs["central_body_spice_id"] = str(entry.spice_id)
             kwargs["epoch"] = scenario.epoch.value
 
-        result = native.integrate_native(
+        result = _native.integrate_native(
             "two_body", {"mu": dynamics.mu}, y0, t_eval, **kwargs,
         )
         prop_result = self._to_result(result, scenario)
@@ -250,7 +250,7 @@ class Propagator:
         diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> PropagationResult:
         dynamics: NBodyDynamics = scenario.dynamics  # type: ignore[assignment]
-        native, y0, t_eval, kwargs = self._prepare(
+        y0, t_eval, kwargs = self._prepare(
             scenario, spacecraft, time_span, num_points, diagnostics,
         )
         perturbations = self._build_perturbations(scenario, spacecraft)
@@ -273,7 +273,7 @@ class Propagator:
             [s - epoch for s in sample_times], dtype=np.float64
         )
 
-        result = native.integrate_nbody(
+        result = _native.integrate_nbody(
             body_mus, positions_flat, sample_times_rel,
             len(tables), y0, t_eval, **kwargs,
         )
@@ -290,22 +290,22 @@ class Propagator:
         diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> PropagationResult:
         dynamics: CR3BPDynamics = scenario.dynamics  # type: ignore[assignment]
-        native, y0, t_eval, kwargs = self._prepare(
+        y0, t_eval, kwargs = self._prepare(
             scenario, spacecraft, time_span, num_points, diagnostics,
         )
 
         mu = dynamics.mu
         if mu is None:
-            mu = native.cr3bp_mu_for_system(dynamics.system)
+            mu = _native.cr3bp_mu_for_system(dynamics.system)
 
-        result = native.integrate_native(
+        result = _native.integrate_native(
             "cr3bp", {"mu": mu}, y0, t_eval, **kwargs,
         )
         raw = self._to_result(result, scenario)
 
         # Dimensionalize: nondimensional rotating → dimensional barycentric
         # inertial (km, km/s, seconds) using the native convert function.
-        converted = native.convert_cr3bp_output(
+        converted = _native.convert_cr3bp_output(
             dynamics.system,
             raw.trajectory.times,
             raw.trajectory.states,
@@ -316,7 +316,7 @@ class Propagator:
         dim_times = converted["times"]
         dim_states = converted["states"]
         if scenario.epoch is not None:
-            system_info = native.cr3bp_system_info(dynamics.system)
+            system_info = _native.cr3bp_system_info(dynamics.system)
             primary = system_info["primary"]
             secondary = system_info["secondary"]
             dim_states = self._offset_cr3bp_to_heliocentric(
@@ -347,11 +347,11 @@ class Propagator:
         diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> PropagationResult:
         dynamics: CustomDynamics = scenario.dynamics  # type: ignore[assignment]
-        native, y0, t_eval, kwargs = self._prepare(
+        y0, t_eval, kwargs = self._prepare(
             scenario, spacecraft, time_span, num_points, diagnostics,
         )
 
-        result = native.integrate_jit(
+        result = _native.integrate_jit(
             dynamics.equations, dynamics.constants, y0, t_eval, **kwargs,
         )
         prop_result = self._to_result(result, scenario)
@@ -380,7 +380,7 @@ class Propagator:
     ) -> PropagationResult:
         """Propagate two-body or CR3BP dynamics with mid-flight burns."""
         dynamics = scenario.dynamics
-        native, y0, t_eval, kwargs = self._prepare(
+        y0, t_eval, kwargs = self._prepare(
             scenario, spacecraft, time_span, num_points, diagnostics,
         )
 
@@ -392,7 +392,7 @@ class Propagator:
             model_id = "cr3bp"
             mu = dynamics_cr3bp.mu
             if mu is None:
-                mu = native.cr3bp_mu_for_system(dynamics_cr3bp.system)
+                mu = _native.cr3bp_mu_for_system(dynamics_cr3bp.system)
             params = {"mu": mu}
 
         for burn in burns:
@@ -404,10 +404,10 @@ class Propagator:
         serialized = [self._serialize_burn(b) for b in burns]
         kwargs["steps_per_segment"] = max(2, num_points // max(1, len(burns) + 1))
 
-        raw = native.integrate_native_with_maneuvers(
+        raw = _native.integrate_native_with_maneuvers(
             model_id, params, y0, t_eval, serialized, **kwargs,
         )
-        prop_result = self._maneuver_raw_to_result(native, raw, num_points, scenario)
+        prop_result = self._maneuver_raw_to_result(raw, num_points, scenario)
 
         # Offset body-centered trajectory to heliocentric (matches _propagate_two_body)
         cb = scenario.central_body
@@ -433,7 +433,7 @@ class Propagator:
     ) -> PropagationResult:
         """Propagate n-body dynamics with mid-flight burns."""
         dynamics: NBodyDynamics = scenario.dynamics  # type: ignore[assignment]
-        native, y0, t_eval, kwargs = self._prepare(
+        y0, t_eval, kwargs = self._prepare(
             scenario, spacecraft, time_span, num_points, diagnostics,
         )
 
@@ -485,11 +485,11 @@ class Propagator:
         kwargs["soi_radii"] = [resolve_soi_km(b) for b in body_names]
         kwargs["body_radii"] = [resolve_radius_km(b) for b in body_names]
 
-        raw = native.integrate_nbody_with_maneuvers(
+        raw = _native.integrate_nbody_with_maneuvers(
             body_mus, positions_flat, sample_times_rel,
             len(body_names), y0, t_eval, serialized, **kwargs,
         )
-        return self._maneuver_raw_to_result(native, raw, num_points, scenario)
+        return self._maneuver_raw_to_result(raw, num_points, scenario)
 
     # -- Initial state resolution --------------------------------------------
 
@@ -541,8 +541,7 @@ class Propagator:
         entry = ephemeris.resolve_body(central_body)
         spice_id = str(entry.spice_id) if entry else central_body
         times = [epoch + t for t in times]
-        native = NativeBackend.get()
-        result = native.spice_offset_to_heliocentric(states, times, spice_id)
+        result = _native.spice_offset_to_heliocentric(states, times, spice_id)
         return result.tolist()
 
     @staticmethod
@@ -565,8 +564,7 @@ class Propagator:
         p_id = str(p_entry.spice_id) if p_entry else primary
         s_id = str(s_entry.spice_id) if s_entry else secondary
         times = [epoch + t for t in times_s]
-        native = NativeBackend.get()
-        result = native.spice_offset_cr3bp_to_heliocentric(
+        result = _native.spice_offset_cr3bp_to_heliocentric(
             states, times, p_id, s_id, mu_ratio,
         )
         return result.tolist()
@@ -741,7 +739,6 @@ class Propagator:
 
     def _maneuver_raw_to_result(
         self,
-        native: NativeBackend,
         raw: Any,
         num_points: int,
         scenario: Scenario,
@@ -760,7 +757,7 @@ class Propagator:
         times_arr = np.asarray(raw_times, dtype=np.float64)
         states_arr = np.asarray(raw_states, dtype=np.float64)
         target_times = np.linspace(times_arr[0], times_arr[-1], num_points)
-        resampled = native.resample_trajectory(times_arr, states_arr, target_times)
+        resampled = _native.resample_trajectory(times_arr, states_arr, target_times)
 
         times = target_times.tolist()
         states = resampled.tolist()

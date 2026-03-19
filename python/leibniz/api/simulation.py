@@ -2,8 +2,9 @@ from typing import Any, Optional
 
 import numpy as np
 
+import leibniz._native as _native
+
 from ..core.ephemeris import EphemerisService
-from ..core.native import NativeBackend
 from ..core.errors import ValidationError
 from ..types.models.diagnostics import AccelerationDiagnostics
 from ..types.models.dynamics import CR3BPDynamics, NBodyDynamics
@@ -32,9 +33,8 @@ def resample_cr3bp_for_display(
     system as reference, so ephemeris requests cover a consistent duration
     regardless of which CR3BP system is being simulated.
     """
-    native = NativeBackend.get()
-    em_scale = native.cr3bp_system_info("earth_moon")["time_scale_s"]
-    sys_scale = native.cr3bp_system_info(system)["time_scale_s"]
+    em_scale = _native.cr3bp_system_info("earth_moon")["time_scale_s"]
+    sys_scale = _native.cr3bp_system_info(system)["time_scale_s"]
 
     display_times = np.linspace(0.0, time_span[1] * em_scale, num_points)
     system_times = display_times * (sys_scale / em_scale)

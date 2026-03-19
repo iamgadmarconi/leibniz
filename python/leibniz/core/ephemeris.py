@@ -12,14 +12,26 @@ from pathlib import Path
 from threading import Lock, RLock
 from typing import ClassVar, Iterable
 
+import leibniz._native as _native
+
 from .errors import EphemerisError
-from .native import NativeBackend
 from ..catalog.base import LeibnizObject
 from ..catalog.bodies import BODY_CATALOG
 from ..catalog.groundstations import GROUND_STATION_CATALOG, GroundStation
 from ..catalog.asteroids import is_asteroid_body_name, ASTEROID_CATALOG
 from ..catalog.comets import is_comet_body_name, COMET_CATALOG
 from ..types.models.frames import ReferenceFrame
+
+
+def _init_spice() -> None:
+    """Load CSPICE shared library for the native module."""
+    try:
+        import spiceypy
+        dll_path = Path(spiceypy.__file__).parent / "utils" / "cspice.dll"
+        if dll_path.exists():
+            _native.init_spice_backend(str(dll_path))
+    except (ImportError, Exception):
+        pass
 
 CORE_KERNEL_FILES = [
     "naif0012.tls",
@@ -77,8 +89,7 @@ class EphemerisService:
     _instance: ClassVar[EphemerisService | None] = None
     _init_lock: ClassVar[Lock] = Lock()
 
-    def __init__(self, native: NativeBackend, *, kernels_dir: Path | None = None) -> None:
-        self._native = native
+    def __init__(self, *, kernels_dir: Path | None = None) -> None:
         self._lock = RLock()
         self._loaded_kernels: set[str] = set()
         self._coverage_cache: dict[int, tuple[tuple[float, float], ...]] = {}
@@ -97,8 +108,8 @@ class EphemerisService:
         with cls._init_lock:
             if cls._instance is not None:
                 return cls._instance
-            native = NativeBackend.get()
-            cls._instance = cls(native)
+            _init_spice()
+            cls._instance = cls()
             return cls._instance
 
     # ------------------------------------------------------------------
@@ -134,7 +145,7 @@ class EphemerisService:
             for f in required:
                 if f in self._loaded_kernels:
                     continue
-                self._native.spice_furnsh(str(self._kernels_dir / f))
+                _native.spice_furnsh(str(self._kernels_dir / f))
                 self._loaded_kernels.add(f)
                 loaded_new = True
 
@@ -154,12 +165,12 @@ class EphemerisService:
     def epoch_to_et(self, iso_str: str) -> float:
         """Convert ISO 8601 UTC → SPICE ephemeris time (ET)."""
         with self._lock:
-            return self._native.spice_utc2et(iso_str)
+            return _native.spice_utc2et(iso_str)
 
     def et_to_utc(self, epoch: float, fmt: str = "ISOC", prec: int = 3) -> str:
         """Convert SPICE ET → UTC string."""
         with self._lock:
-            return self._native.spice_et2utc(epoch, fmt, prec)
+            return _native.spice_et2utc(epoch, fmt, prec)
 
     # ------------------------------------------------------------------
     # Body resolution
@@ -196,7 +207,7 @@ class EphemerisService:
                 str(self._kernels_dir / name) for name in self.loaded_spk_files()
             ]
             intervals = tuple(
-                tuple(iv) for iv in self._native.spice_spkcov(kernel_paths, spice_id)
+                tuple(iv) for iv in _native.spice_spkcov(kernel_paths, spice_id)
             )
             self._coverage_cache[spice_id] = intervals
             return intervals
@@ -249,7 +260,7 @@ class EphemerisService:
         self._assert_coverage(body, entry.spice_id, et)
         with self._lock:
             try:
-                state, _ = self._native.spice_spkezr(
+                state, _ = _native.spice_spkezr(
                     str(entry.spice_id), et, ReferenceFrame.ECLIPJ2000.value, "NONE",
                     str(observer_entry.spice_id),
                 )
@@ -289,7 +300,7 @@ class EphemerisService:
                 self._assert_coverage(name, entry.spice_id, et)
                 with self._lock:
                     try:
-                        pos, _ = self._native.spice_spkpos(
+                        pos, _ = _native.spice_spkpos(
                             str(entry.spice_id), et, ReferenceFrame.ECLIPJ2000.value, "NONE", observer_id,
                         )
                         positions.append([pos[0], pos[1], pos[2]])
@@ -328,7 +339,7 @@ class EphemerisService:
             entry = self.resolve_body(name)
             targets.append((name, str(entry.spice_id)))
 
-        raw = self._native.spice_body_states(
+        raw = _native.spice_body_states(
             targets, sample_times,
             ReferenceFrame.ECLIPJ2000.value, "NONE", "10",
         )
@@ -381,7 +392,7 @@ class EphemerisService:
             for et in sample_times:
                 with self._lock:
                     try:
-                        pos, _ = self._native.spice_spkpos(
+                        pos, _ = _native.spice_spkpos(
                             str(station.spice_id), et,
                             ReferenceFrame.ECLIPJ2000.value, "NONE", "10",
                         )
@@ -414,7 +425,7 @@ class EphemerisService:
         rotations_flat: list[float] = []
         for et in sample_times:
             with self._lock:
-                rot = self._native.spice_pxform(from_frame.value, fixed_frame, et)
+                rot = _native.spice_pxform(from_frame.value, fixed_frame, et)
             rotations_flat.extend(
                 float(rot[r][c]) for r in range(3) for c in range(3)
             )
@@ -496,7 +507,7 @@ class EphemerisService:
         """Return body-fixed frame name if known to loaded kernels, else raise."""
         frame_name = self.body_fixed_frame_name(body_name)
         with self._lock:
-            if self._native.spice_namfrm(frame_name) == 0:
+            if _native.spice_namfrm(frame_name) == 0:
                 raise EphemerisError(
                     f"body-fixed frame '{frame_name}' is unavailable in loaded kernels"
                 )
