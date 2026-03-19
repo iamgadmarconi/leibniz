@@ -19,7 +19,7 @@ const CORE_KERNEL_FILES: &[&str] = &[
     "sat441.bsp",
     "ura182.bsp",
     "nep095.bsp",
-    "nep097.bsp"
+    "nep097.bsp",
     "plu060.bsp",
 ];
 
