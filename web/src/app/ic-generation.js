@@ -71,8 +71,9 @@ export function createIcWorkflow(ctx) {
         point: [x, y],
       });
       ctx.logger.appendMany(lift?.logs);
-      if (Array.isArray(lift?.seed_state) && lift.seed_state.length === 6) {
-        ctx.form.setInitialState(lift.seed_state.map((v) => Number(v).toPrecision(16)).join(", "));
+      const seedState = lift?.lift_point?.seed_state ?? lift?.seed_state;
+      if (Array.isArray(seedState) && seedState.length === 6) {
+        ctx.form.setInitialState(seedState.map((v) => Number(v).toPrecision(16)).join(", "));
         ctx.state.icGenerated = true;
         ctx.setIcStatus("Poincare point lifted to initial state.");
         setMiniStatus(ctx.els.workflowArtifactPoincareStatusEl, "Lifted point to IC. Running propagation...");

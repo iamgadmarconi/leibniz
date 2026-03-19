@@ -10,7 +10,7 @@ from ..core.ephemeris import EphemerisService
 from ..types.configs.diagnostics import AccelerationDiagnosticsConfig
 from ..types.configs.integrator import IntegratorConfig
 from ..types.models.diagnostics import AccelerationDiagnostics
-from ..types.models.frames import ReferenceFrame
+from ..types.models.frames import ReferenceFrame, INERTIAL_FRAMES
 from ..types.models.dynamics import (
     CR3BPDynamics,
     CustomDynamics,
@@ -631,9 +631,14 @@ class Propagator:
     ) -> dict[str, Any]:
         """Convert a burn spec into the dict format expected by the native backend."""
         dv = burn.delta_v.to_list() if hasattr(burn, "delta_v") else [0.0, 0.0, 0.0]
-        frame = burn.delta_v.frame.value if hasattr(burn, "delta_v") else "inertial"
+        frame = burn.delta_v.frame if hasattr(burn, "delta_v") else None
+        frame_str = (
+            "inertial"
+            if frame in INERTIAL_FRAMES
+            else (frame.value if frame else "inertial")
+        )
 
-        out: dict[str, Any] = {"delta_v": dv, "frame": frame}
+        out: dict[str, Any] = {"delta_v": dv, "frame": frame_str}
 
         if burn.trigger is not None:
             trig = burn.trigger

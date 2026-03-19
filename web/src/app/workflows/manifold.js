@@ -76,21 +76,22 @@ export function createManifoldWorkflow(ctx) {
         propagation_steps: propagationSteps,
       };
       const data = await ctx.api.fetchCr3bpManifold(requestPayload);
-      ctx.overlays.setManifoldData(data);
-      if (Array.isArray(data?.manifold?.trajectories) && data.manifold.trajectories.length > 0) {
-        ctx.scene.clearCr3bpManifoldOverlay("active-manifold");
+      const manifoldData = data?.manifold || data;
+      ctx.overlays.setManifoldData(manifoldData);
+      if (Array.isArray(manifoldData?.trajectories) && manifoldData.trajectories.length > 0) {
+        ctx.overlays.showManifoldOverlay();
         ctx.artifacts.registerArtifact({
           id: artifactId,
           type: "manifold",
           label: `${String(baseSeed.family || "halo").toLowerCase()} L${baseSeed.libration_point ?? 1} ${stable ? "stable" : "unstable"}`,
           params: requestPayload,
-          payload: data,
-          summary: `${data.manifold.trajectories.length} branches`,
+          payload: manifoldData,
+          summary: `${manifoldData.trajectories.length} branches`,
           visible: true,
         });
         ctx.setMiniStatus(
           ctx.els.workflowArtifactManifoldStatusEl,
-          `Computed ${data.manifold.trajectories.length} branches (${Math.round((data.manifold?.success_rate || 0) * 100)}% success).`,
+          `Computed ${manifoldData.trajectories.length} branches (${Math.round((manifoldData?.success_rate || 0) * 100)}% success).`,
         );
       } else {
         ctx.setMiniStatus(ctx.els.workflowArtifactManifoldStatusEl, "No manifold trajectories returned.", true);

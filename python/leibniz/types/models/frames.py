@@ -5,6 +5,7 @@ class FrameKind(str, Enum):
     """Category of reference frame."""
     INERTIAL = "inertial"
     BODY_FIXED = "body_fixed"
+    ROTATING = "rotating"
 
 
 class ReferenceFrame(str, Enum):
@@ -39,3 +40,6 @@ class ReframeType(str, Enum):
     BODY_FIXED_ROTATING = "body_fixed_rotating"
     CR3BP_ROTATING = "cr3bp_rotating"
     LVLH = "lvlh"
+
+INERTIAL_FRAMES = frozenset({ReferenceFrame.J2000, ReferenceFrame.ECLIPJ2000, ReferenceFrame.GCRF})
+ROTATING_FRAMES = frozenset({ReferenceFrame.VNB, ReferenceFrame.LVLH})

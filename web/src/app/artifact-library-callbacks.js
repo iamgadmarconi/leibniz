@@ -134,13 +134,14 @@ export function buildArtifactLibraryCallbacks(ctx) {
         return { exclusiveType: "heteroclinic_map" };
       }
       if (item.type === "center_manifold") {
+        const cm = payload?.center_manifold || payload;
         ctx.overlays.setCenterData(payload);
         ctx.plot.renderWorkflowPanel({
-          title: `Center manifold coefficients (L${payload.libration_point})`,
+          title: `Center manifold coefficients (L${cm.libration_point})`,
           xLabel: "x",
           yLabel: "y",
           points: [],
-          coefficients: payload?.coefficients || [],
+          coefficients: cm?.coefficients || [],
         });
         ctx.plot.activateWorkflowTab();
         return null;

@@ -21,17 +21,23 @@ from ..models.cr3bp import (
 # Fields that belong to CR3BPOrbitSelection but may arrive at the top level
 # when the frontend sends a flat request body.
 _ORBIT_FIELDS = frozenset(CR3BPOrbitSelection.model_fields.keys())
+_MANIFOLD_FIELDS = frozenset(CR3BPManifoldConfig.model_fields.keys())
 
 
-def _nest_orbit_fields(data: dict) -> dict:
-    """Promote flat orbit-related fields into a nested ``orbit`` dict."""
-    if not isinstance(data, dict) or "orbit" in data:
+def _nest_flat_fields(data: dict, field_sets: dict[str, frozenset[str]]) -> dict:
+    """Promote flat fields into their nested sub-objects.
+
+    ``field_sets`` maps sub-object key → set of field names that belong to it.
+    Fields are only nested when the sub-object key is absent from the data.
+    """
+    if not isinstance(data, dict):
         return data
-    flat_keys = _ORBIT_FIELDS & data.keys()
-    if not flat_keys:
-        return data
-    orbit = {k: data.pop(k) for k in flat_keys}
-    data["orbit"] = orbit
+    for key, fields in field_sets.items():
+        if key in data:
+            continue
+        flat_keys = fields & data.keys()
+        if flat_keys:
+            data[key] = {k: data.pop(k) for k in flat_keys}
     return data
 
 
@@ -47,7 +53,7 @@ class CR3BPInitialConditionRequest(LeibnizBaseModel):
     @model_validator(mode="before")
     @classmethod
     def _nest_orbit(cls, data):
-        return _nest_orbit_fields(data)
+        return _nest_flat_fields(data, {"orbit": _ORBIT_FIELDS})
 
 
 class CR3BPOrbitFamilyRequest(LeibnizBaseModel):
@@ -61,7 +67,7 @@ class CR3BPOrbitFamilyRequest(LeibnizBaseModel):
     @model_validator(mode="before")
     @classmethod
     def _nest_orbit(cls, data):
-        return _nest_orbit_fields(data)
+        return _nest_flat_fields(data, {"orbit": _ORBIT_FIELDS})
 
 
 class CR3BPManifoldRequest(LeibnizBaseModel):
@@ -71,8 +77,8 @@ class CR3BPManifoldRequest(LeibnizBaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _nest_orbit(cls, data):
-        return _nest_orbit_fields(data)
+    def _nest_fields(cls, data):
+        return _nest_flat_fields(data, {"orbit": _ORBIT_FIELDS, "manifold": _MANIFOLD_FIELDS})
 
 
 class CR3BPCenterManifoldRequest(LeibnizBaseModel):

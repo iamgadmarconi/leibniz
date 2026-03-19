@@ -202,24 +202,30 @@ export function buildSimulationPayload(ctx) {
 
   const maneuverList = ctx.getManeuvers?.() ?? [];
   if (maneuverList.length > 0) {
+    const frameToRef = { lvlh: "LVLH", rsw: "LVLH", vnb: "VNB", inertial: "J2000" };
     payload.maneuvers = maneuverList.map((m) => {
+      const dv = Array.isArray(m.delta_v) ? m.delta_v : [0, 0, 0];
+      const frameRaw = (m.frame || "inertial").toLowerCase();
       const burn = {
-        delta_v: m.delta_v,
-        frame: m.frame || "inertial",
+        delta_v: {
+          dvx: Number(dv[0]) || 0,
+          dvy: Number(dv[1]) || 0,
+          dvz: Number(dv[2]) || 0,
+          frame: frameToRef[frameRaw] || "J2000",
+        },
       };
       if (m.trigger_type === "event") {
-        const trigger = {
+        burn.trigger = {
           condition: m.event_condition || "periapsis",
           occurrence: m.event_occurrence || 1,
           offset: m.event_offset || 0,
         };
-        if (m.event_threshold != null) trigger.threshold = m.event_threshold;
-        if (m.event_direction && m.event_direction !== "either") trigger.direction = m.event_direction;
-        if (m.event_body) trigger.body = m.event_body;
-        if (m.event_soi_radius != null) trigger.soi_radius_km = m.event_soi_radius;
-        burn.trigger = trigger;
+        if (m.event_threshold != null) burn.trigger.threshold = m.event_threshold;
+        if (m.event_direction && m.event_direction !== "either") burn.trigger.direction = m.event_direction;
+        if (m.event_body) burn.trigger.body = m.event_body;
+        if (m.event_soi_radius != null) burn.trigger.soi_radius_km = m.event_soi_radius;
       } else {
-        burn.epoch = m.epoch;
+        burn.epoch_with_frame = { epoch: Number(m.epoch) || 0 };
       }
       return burn;
     });

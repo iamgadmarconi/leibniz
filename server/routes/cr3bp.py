@@ -81,6 +81,14 @@ def cr3bp_initial_conditions(req: CR3BPInitialConditionRequest):
 @handle_error
 def cr3bp_orbit_family(req: CR3BPOrbitFamilyRequest):
     orbit = req.orbit
+    logger.info(
+        "orbit-family: system=%s family=%s LP=%s ax=%s ay=%s az=%s zenith=%s jacobi=%s "
+        "target_axis=%s target_param=%s step=%s max=%s",
+        orbit.system, orbit.family, orbit.libration_point,
+        orbit.amplitude_x, orbit.amplitude_y, orbit.amplitude_z,
+        orbit.zenith, orbit.target_jacobi,
+        req.target_axis, req.target_parameter, req.step_size, req.max_members,
+    )
     cr3bp = CR3BP(orbit.system)
     family = cr3bp.orbit_family(
         family=orbit.family,
@@ -95,6 +103,10 @@ def cr3bp_orbit_family(req: CR3BPOrbitFamilyRequest):
         step_size=req.step_size,
         max_members=req.max_members,
         propagation_steps=req.propagation_steps,
+    )
+    logger.info(
+        "orbit-family result: %d trajectories, accepted=%d rejected=%d",
+        len(family.trajectories), family.accepted_count, family.rejected_count,
     )
     return CR3BPOrbitFamilyResponse(system=orbit.system, orbit_family=family)
 

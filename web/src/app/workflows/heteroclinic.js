@@ -10,30 +10,31 @@ export function createHeteroclinicWorkflow(ctx) {
         ? { ...requestOverride }
         : ctx.form.buildHeteroclinicRequest();
       const data = await ctx.api.fetchCr3bpHeteroclinicConnections(requestPayload);
-      ctx.overlays.setHeteroclinicData(data);
-      ctx.overlays.showHeteroclinicMapPanel(data);
+      const connData = data?.connection_set || data;
+      ctx.overlays.setHeteroclinicData(connData);
+      ctx.overlays.showHeteroclinicMapPanel(connData);
       const sourceLabel = `L${Number(requestPayload.source_seed?.libration_point || 1)}`;
       const targetLabel = `L${Number(requestPayload.target_seed?.libration_point || 1)}`;
-      const planeCoords = Array.isArray(data?.connection_set?.plane_coords) && data.connection_set?.plane_coords.length === 2
-        ? data.connection_set?.plane_coords.join(",")
+      const planeCoords = Array.isArray(connData?.plane_coords) && connData.plane_coords.length === 2
+        ? connData.plane_coords.join(",")
         : String(requestPayload.section?.plane_coords || "y,z");
-      const sectionOffset = Number(data?.connection_set?.section_offset);
+      const sectionOffset = Number(connData?.section_offset);
       const sectionSummary = Number.isFinite(sectionOffset)
-        ? `${String(data?.connection_set?.section_axis || requestPayload.section?.section_axis || "x")}=${sectionOffset}`
-        : String(data?.connection_set?.section_axis || requestPayload.section?.section_axis || "x");
+        ? `${String(connData?.section_axis || requestPayload.section?.section_axis || "x")}=${sectionOffset}`
+        : String(connData?.section_axis || requestPayload.section?.section_axis || "x");
       ctx.artifacts.registerArtifact({
         id: artifactId,
         type: "heteroclinic_map",
         label: `${sourceLabel} -> ${targetLabel} (${planeCoords})`,
         params: requestPayload,
-        payload: data,
-        summary: `${Number(data?.connection_set?.points_src?.length || 0)} / ${Number(data?.connection_set?.points_tgt?.length || 0)} section hits on ${sectionSummary}`,
+        payload: connData,
+        summary: `${Number(connData?.points_src?.length || 0)} / ${Number(connData?.points_tgt?.length || 0)} section hits on ${sectionSummary}`,
         visible: true,
       });
-      const connectionCount = Number(data?.connection_set?.connection_count || 0);
-      const sourceHitCount = Number(data?.connection_set?.points_src?.length || 0);
-      const targetHitCount = Number(data?.connection_set?.points_tgt?.length || 0);
-      const bestDeltaV = Number(data?.connection_set?.best_delta_v);
+      const connectionCount = Number(connData?.connection_count || 0);
+      const sourceHitCount = Number(connData?.points_src?.length || 0);
+      const targetHitCount = Number(connData?.points_tgt?.length || 0);
+      const bestDeltaV = Number(connData?.best_delta_v);
       ctx.setMiniStatus(
         ctx.els.workflowArtifactHeteroclinicStatusEl,
         connectionCount > 0

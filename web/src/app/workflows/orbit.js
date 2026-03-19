@@ -24,8 +24,9 @@ export function createOrbitWorkflow(ctx) {
         ? String(requestOverride.target_axis)
         : (continuationMode === "amplitude" ? "auto" : "jacobi");
       const explicitTarget = Number(requestOverride?.target_parameter ?? ctx.els.workflowOrbitTargetJacobiEl?.value);
+      const seedJacobi = ctx.overlays.getOrbitData()?.jacobi;
       const target = targetAxis === "jacobi"
-        ? (Number.isFinite(explicitTarget) ? explicitTarget : undefined)
+        ? (Number.isFinite(explicitTarget) && Math.abs(explicitTarget - (seedJacobi ?? explicitTarget)) > 1e-6 ? explicitTarget : undefined)
         : (Number.isFinite(familyForTarget) ? Number(familyForTarget) + 0.2 : undefined);
       const stepSize = parsePositiveNumber(requestOverride?.step_size ?? ctx.els.workflowFamilyStepSizeEl?.value, 0.01);
       const maxMembers = parseInteger(requestOverride?.max_members ?? ctx.els.workflowFamilyMaxMembersEl?.value, 25);
@@ -42,20 +43,22 @@ export function createOrbitWorkflow(ctx) {
       ctx.setMiniStatus(ctx.els.workflowArtifactFamilyStatusEl, "Generating orbit family...");
       ctx.logger.append("Orbit Family: generation requested");
       const data = await ctx.api.fetchCr3bpOrbitFamily(requestPayload);
-      if (Array.isArray(data?.orbit_family?.trajectories) && data.orbit_family.trajectories.length > 0) {
-        ctx.scene.clearCr3bpOrbitFamilyOverlay("active-family");
+      const familyData = data?.orbit_family || data;
+      if (Array.isArray(familyData?.trajectories) && familyData.trajectories.length > 0) {
+        ctx.overlays.setOrbitFamilyData(familyData);
+        ctx.overlays.showOrbitFamilyOverlay();
         ctx.artifacts.registerArtifact({
           id: artifactId,
           type: "orbit_family",
           label: `${String(baseSeed.family || "halo").toLowerCase()} L${baseSeed.libration_point ?? 1}`,
           params: requestPayload,
-          payload: data,
-          summary: `${data.orbit_family.trajectories.length} members`,
+          payload: familyData,
+          summary: `${familyData.trajectories.length} members`,
           visible: true,
         });
         ctx.setMiniStatus(
           ctx.els.workflowArtifactFamilyStatusEl,
-          `Generated ${data.orbit_family.trajectories.length} members (${Math.round((data.orbit_family?.success_rate || 0) * 100)}% success).`,
+          `Generated ${familyData.trajectories.length} members (${Math.round((familyData?.success_rate || 0) * 100)}% success).`,
         );
         return data;
       }
