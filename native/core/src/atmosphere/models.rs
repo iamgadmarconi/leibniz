@@ -77,7 +77,7 @@ pub fn validate_weather_series(
 }
 
 impl Nrlmsis21Config {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn from_inputs(
         f107: f64,
         f107a: f64,
@@ -148,7 +148,7 @@ impl AtmosphereConfig {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn nrlmsis21_from_inputs(
         f107: f64,
         f107a: f64,

@@ -1,8 +1,6 @@
 pub use crate::atmosphere::{AtmosphereConfig, normalize_atmosphere_name, validate_weather_series};
-use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
-use crate::errors::LeibnizResult;
+use crate::dynamics::providers::ProviderKey;
 
-use super::Perturbation;
 pub use super::drag::DragParameters as DragConfig;
 use super::srp::EclipseModel;
 
@@ -71,10 +69,6 @@ impl PerturbationConfig {
 
     pub fn required_providers(&self) -> &'static [ProviderKey] {
         super::registry::descriptor(self.kind()).required_providers
-    }
-
-    pub fn build(self, providers: &ProviderRuntimeSet) -> LeibnizResult<Box<dyn Perturbation>> {
-        super::build::build(self, providers)
     }
 }
 

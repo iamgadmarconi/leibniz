@@ -165,7 +165,10 @@ pub(super) fn evaluate_mgadsm_trajectory(
         .last()
         .map(|leg| norm3(leg.v_inf_arr))
         .unwrap_or(f64::INFINITY);
-    let arr_body = match provider.body(*sequence.body_indices.last().unwrap()) {
+    let Some(last_body_idx) = sequence.body_indices.last() else {
+        return infeasible_result(vars, problem);
+    };
+    let arr_body = match provider.body(*last_body_idx) {
         Ok(body) => body,
         Err(_) => return infeasible_result(vars, problem),
     };

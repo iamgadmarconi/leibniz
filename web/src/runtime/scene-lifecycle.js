@@ -5,7 +5,7 @@
  * accessors (play/pause, speed, scrubber, time).
  */
 
-import * as THREE from "three";
+import { Raycaster, Vector2 } from "three";
 import { fetchBodies } from "./api.js";
 import { createScene, resizeRenderer } from "./scene/scene.js";
 import { CameraController } from "./scene/camera.js";
@@ -195,8 +195,8 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
     sctx.vectorsOverlay = createFrameVectorsOverlay(eclipticToScene, SCENE_SCALE);
     sctx.scene.add(sctx.vectorsOverlay.group);
 
-    const raycaster = new THREE.Raycaster();
-    const mouse = new THREE.Vector2();
+    const raycaster = new Raycaster();
+    const mouse = new Vector2();
 
     sctx.renderer.domElement.addEventListener("dblclick", (event) => {
       const rect = sctx.renderer.domElement.getBoundingClientRect();

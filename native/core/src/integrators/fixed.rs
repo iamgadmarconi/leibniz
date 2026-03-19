@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::propagation::events::EventOptions;
 
 use super::utils::{ensure_finite_vec, ensure_positive_finite_step};
 use crate::events::{event_crossed, event_satisfied};
@@ -48,12 +49,19 @@ fn dispatch_rk4(
     t_vec: &[f64],
     _retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
+    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
-    integrate_fixed(rhs, y0, t_vec, 4, event_fn, direction, terminal, xtol, gtol)
+    integrate_fixed(
+        rhs,
+        y0,
+        t_vec,
+        4,
+        event_fn,
+        event_options.direction,
+        event_options.terminal,
+        event_options.xtol,
+        event_options.gtol,
+    )
 }
 
 fn dispatch_rk6(
@@ -63,12 +71,19 @@ fn dispatch_rk6(
     t_vec: &[f64],
     _retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
+    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
-    integrate_fixed(rhs, y0, t_vec, 6, event_fn, direction, terminal, xtol, gtol)
+    integrate_fixed(
+        rhs,
+        y0,
+        t_vec,
+        6,
+        event_fn,
+        event_options.direction,
+        event_options.terminal,
+        event_options.xtol,
+        event_options.gtol,
+    )
 }
 
 fn dispatch_rk8(
@@ -78,12 +93,19 @@ fn dispatch_rk8(
     t_vec: &[f64],
     _retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
+    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
-    integrate_fixed(rhs, y0, t_vec, 8, event_fn, direction, terminal, xtol, gtol)
+    integrate_fixed(
+        rhs,
+        y0,
+        t_vec,
+        8,
+        event_fn,
+        event_options.direction,
+        event_options.terminal,
+        event_options.xtol,
+        event_options.gtol,
+    )
 }
 
 fn dispatch_fixed(
@@ -93,10 +115,7 @@ fn dispatch_fixed(
     t_vec: &[f64],
     _retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
+    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
     if !matches!(config.order, 4 | 6 | 8) {
         return Err(LeibnizError::ValueError("order must be 4, 6, or 8".into()));
@@ -107,10 +126,10 @@ fn dispatch_fixed(
         t_vec,
         config.order,
         event_fn,
-        direction,
-        terminal,
-        xtol,
-        gtol,
+        event_options.direction,
+        event_options.terminal,
+        event_options.xtol,
+        event_options.gtol,
     )
 }
 

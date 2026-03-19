@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use crate::cr3bp::Cr3bpSystemDescriptor;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameParamValue, FrameSpec,
-    interp_vector_at, mul_mat3_vec3, resolve_body_positions,
+    FrameBundle, FrameContext, FrameParamValue, FrameSpec, interp_vector_at, mul_mat3_vec3,
+    resolve_body_positions,
 };
 use crate::math::{cross3, norm3};
 use crate::spice::SpiceBackend;
@@ -32,13 +32,12 @@ pub(crate) const fn descriptor() -> FrameDescriptor {
 
 fn parse_spec(
     _reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
+    frame_params: &HashMap<String, FrameParamValue>,
 ) -> LeibnizResult<FrameSpec> {
-    let primary_body =
-        required_string_param(FrameId::Cr3bpRotating, &frame_params, "primary_body")?;
+    let primary_body = required_string_param(FrameId::Cr3bpRotating, frame_params, "primary_body")?;
     let secondary_body =
-        required_string_param(FrameId::Cr3bpRotating, &frame_params, "secondary_body")?;
-    reject_unknown_params(FrameId::Cr3bpRotating, &frame_params)?;
+        required_string_param(FrameId::Cr3bpRotating, frame_params, "secondary_body")?;
+    reject_unknown_params(FrameId::Cr3bpRotating, frame_params)?;
     if primary_body == secondary_body {
         return Err(LeibnizError::ValueError(
             "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
@@ -84,8 +83,16 @@ fn synodic_rotation_matrix(
     p_vel: [f64; 3],
     s_vel: [f64; 3],
 ) -> [[f64; 3]; 3] {
-    let sep = [s_pos[0] - p_pos[0], s_pos[1] - p_pos[1], s_pos[2] - p_pos[2]];
-    let vel_diff = [s_vel[0] - p_vel[0], s_vel[1] - p_vel[1], s_vel[2] - p_vel[2]];
+    let sep = [
+        s_pos[0] - p_pos[0],
+        s_pos[1] - p_pos[1],
+        s_pos[2] - p_pos[2],
+    ];
+    let vel_diff = [
+        s_vel[0] - p_vel[0],
+        s_vel[1] - p_vel[1],
+        s_vel[2] - p_vel[2],
+    ];
     let d = norm3(sep);
     let ex = if d > 0.0 {
         [sep[0] / d, sep[1] / d, sep[2] / d]
@@ -298,12 +305,16 @@ fn transform_cr3bp(
         })?;
 
     let n_points = primary_positions.len();
-    validate_body_length("secondary body ephemeris", secondary_positions.len(), n_points)?;
+    validate_body_length(
+        "secondary body ephemeris",
+        secondary_positions.len(),
+        n_points,
+    )?;
 
     let d = system.distance_scale_km;
     let mu = system.mu;
     let mu1 = 1.0 - mu;
-    let n = system.mean_motion();  // rad/s
+    let n = system.mean_motion(); // rad/s
 
     // Primary and secondary at fixed idealized positions for all time steps.
     let transformed_ephem = vec![
@@ -325,7 +336,9 @@ fn transform_cr3bp(
             sample_times.clone()
         } else if n_traj > 1 {
             let t0 = sample_times[0];
-            let tf = *sample_times.last().unwrap();
+            let tf = *sample_times.last().ok_or_else(|| {
+                LeibnizError::Runtime("cr3bp_rotating: empty sample times".into())
+            })?;
             let denom = (n_traj - 1) as f64;
             (0..n_traj)
                 .map(|i| t0 + (tf - t0) * (i as f64) / denom)

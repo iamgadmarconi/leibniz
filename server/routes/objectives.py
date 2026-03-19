@@ -47,6 +47,25 @@ def _flatten_epochs(obj: object) -> object:
     return obj
 
 
+def _offset_windows(obj: object, epoch_offset: float) -> object:
+    """Recursively add *epoch_offset* to ``window.earliest / window.latest``.
+
+    The frontend computes windows as offsets from simulation start (epoch=0).
+    This shifts them to absolute ET so the Rust planner and ephemeris tables
+    share the same time coordinate.
+    """
+    if isinstance(obj, dict):
+        if "earliest" in obj and "latest" in obj and len(obj) == 2:
+            return {
+                "earliest": obj["earliest"] + epoch_offset,
+                "latest": obj["latest"] + epoch_offset,
+            }
+        return {k: _offset_windows(v, epoch_offset) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_offset_windows(v, epoch_offset) for v in obj]
+    return obj
+
+
 @router.post("/plan")
 @handle_error
 def objective_plan(req: ObjectivePlanRequest):
@@ -79,7 +98,16 @@ def objective_plan(req: ObjectivePlanRequest):
         context["mu_star"] = req.mu_star
 
     objective_dict = _flatten_epochs(req.objective.model_dump())
+    # The frontend sends window times as offsets from simulation start (epoch=0).
+    # Shift to absolute ET so the planner and ephemeris share the same timeline.
+    if epoch != 0.0:
+        objective_dict = _offset_windows(objective_dict, epoch)
     constraints_dict = _flatten_epochs(req.constraints.model_dump()) if req.constraints else {}
+
+    # Resolve the spacecraft reference frame so ephemeris tables are queried in
+    # the same frame.  StateVector defaults to J2000 when the frontend sends a
+    # bare array, so this is safe even without an explicit frame in the request.
+    sc_frame = req.initial_state.frame if req.initial_state else ReferenceFrame.J2000
 
     # Build ephemeris tables for bodies referenced by the objective or context.
     all_bodies = set(req.body_names or []) | _collect_objective_bodies(objective_dict)
@@ -89,11 +117,25 @@ def objective_plan(req: ObjectivePlanRequest):
             observer = req.central_body or "sun"
             span = 180 * _SECONDS_PER_DAY  # 180 days default coverage
             sample_times = ephemeris.compute_sample_times(epoch, epoch + span)
+            logger.info("  [FRAME-DIAG] building ephemeris tables:")
+            logger.info("    observer=%s  frame=%s  epoch_range=[%.1f..%.1f] (%d pts)",
+                        observer, sc_frame.value, sample_times[0], sample_times[-1], len(sample_times))
+            logger.info("    bodies=%s  central_body=%s  dynamics=%s  mu=%.4f",
+                        all_bodies, req.central_body, req.dynamics_mode, req.mu)
             tables = ephemeris.build_ephemeris_tables(
-                list(all_bodies), sample_times, observer=observer,
+                list(all_bodies), sample_times, observer=observer, frame=sc_frame,
             )
             if tables:
                 context["body_ephemerides"] = tables
+                for t in tables:
+                    pos0 = t["positions"][:3] if t["positions"] else [0, 0, 0]
+                    vel0 = t["velocities"][:3] if t.get("velocities") else [0, 0, 0]
+                    r_mag = sum(x**2 for x in pos0) ** 0.5
+                    v_mag = sum(x**2 for x in vel0) ** 0.5
+                    logger.info("    table '%s': mu=%.4f radius=%.1f km  state@t0: pos=%s |r|=%.1f  vel=%s |v|=%.4f",
+                                t["body_id"], t["mu"], t["radius_km"],
+                                [round(x, 2) for x in pos0], r_mag,
+                                [round(x, 4) for x in vel0], v_mag)
         except Exception:
             logger.warning("Failed to build ephemeris tables for %s", all_bodies, exc_info=True)
 

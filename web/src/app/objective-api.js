@@ -9,12 +9,13 @@ import {
   setPlanning,
   setPlanResult,
 } from "./objective-state.js";
-import { readFormPlanningContext, appState } from "./state.js";
+import { readFormPlanningContext, getFormController } from "./state.js";
+import { postJson } from "../data/api-base.js";
 
 const SECONDS_PER_DAY = 86400;
 
 function getBodiesFromForm() {
-  const ctrl = appState.formController;
+  const ctrl = getFormController();
   if (!ctrl?.buildSimulationPayload) {
     return ["sun", "earth", "moon", "mars", "jupiter", "saturn"];
   }
@@ -74,15 +75,16 @@ export async function executePlan() {
     let objective = buildSequencePayload();
     const bodies = getBodiesFromForm();
     resolveBodyToIndex(objective, bodies);
-    expandTimeWindows(objective, formCtx.epoch || 0);
+    // Windows are computed as offsets from mission start (epoch=0 locally).
+    // The server offsets them by the real ET epoch for ephemeris alignment.
+    expandTimeWindows(objective, 0);
 
     const payload = {
       objective,
       body_names: bodies,
       initial_state: formCtx.initial_state,
       state_type: formCtx.state_type,
-      epoch: formCtx.epoch || 0,
-      epoch_iso: formCtx.epoch_iso || null,
+      epoch: formCtx.epoch || null,
       mu: formCtx.mu,
       dynamics_mode: formCtx.dynamics_mode,
       central_body: formCtx.central_body || null,
@@ -90,14 +92,7 @@ export async function executePlan() {
       strategy: getState().strategy,
     };
 
-    const resp = await fetch("/api/objective/plan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-
-    if (!resp.ok) throw new Error(await resp.text());
-    const result = await resp.json();
+    const result = await postJson("/objective/plan", payload);
     queueMicrotask(() => setPlanResult(result));
   } catch (err) {
     console.error("Mission script plan failed:", err);

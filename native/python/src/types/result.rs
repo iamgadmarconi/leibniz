@@ -226,9 +226,7 @@ impl AccelerationDiagnostics {
 }
 
 impl AccelerationDiagnostics {
-    pub(crate) fn from_core(
-        diag: native_core::dynamics::perturbations::AccelDiagnostics,
-    ) -> Self {
+    pub(crate) fn from_core(diag: native_core::dynamics::perturbations::AccelDiagnostics) -> Self {
         Self {
             term_ids: diag.term_ids,
             sample_times: diag.sample_times,

@@ -9,6 +9,14 @@ export function isAsteroidBodyId(bodyId) {
   return /^ast_\d+$/i.test(String(bodyId || ""));
 }
 
+export function isCometBodyId(bodyId) {
+  return String(bodyId || "").startsWith("comet_");
+}
+
+export function isGroundStationId(bodyId) {
+  return String(bodyId || "").startsWith("gs_");
+}
+
 export function getAsteroidBodyNumber(bodyId) {
   const match = /^ast_(\d+)$/i.exec(String(bodyId || ""));
   return match ? parseInt(match[1], 10) : null;

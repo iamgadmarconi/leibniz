@@ -57,10 +57,7 @@ impl PropagationService {
             &prepared.t_eval,
             prepared.diagnostics.return_accel_diagnostics,
             prepared.event.as_mut(),
-            prepared.event_options.direction,
-            prepared.event_options.terminal,
-            prepared.event_options.xtol,
-            prepared.event_options.gtol,
+            &prepared.event_options,
         )
     }
 }

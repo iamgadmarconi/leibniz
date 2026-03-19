@@ -7,29 +7,10 @@
 
 import { fetchEphemeris } from "./api.js";
 import { getManeuvers } from "../app/maneuver-state.js";
+import { isAsteroidBodyId, isCometBodyId, isGroundStationId } from "../features/simulation-form/body-systems.js";
 import { eclipticToScene, SCENE_SCALE, approxEpochToET } from "./scene-context.js";
 
 export function initSimulationHandler(sctx, { bodyManager }) {
-
-  function isAsteroidBodyId(bodyId) {
-    return /^ast_\d+$/i.test(String(bodyId || ""));
-  }
-
-  function isCometBodyId(bodyId) {
-    return String(bodyId || "").startsWith("comet_");
-  }
-
-  function isGroundStationId(bodyId) {
-    return String(bodyId || "").startsWith("gs_");
-  }
-
-  function removeFocusOption(bodyId) {
-    const focusSelect = document.getElementById("focusSelect");
-    if (!focusSelect || !bodyId) return;
-    const option = focusSelect.querySelector(`option[value="${bodyId}"]`);
-    if (option?.dataset?.cr3bpFocusFixed === "1") return;
-    if (option) option.remove();
-  }
 
   function mergeResolvedEpochs(maneuvers, resolvedEpochs) {
     if (!resolvedEpochs) return maneuvers;
@@ -46,22 +27,16 @@ export function initSimulationHandler(sctx, { bodyManager }) {
 
     sctx.trajectoryRenderer.removeFromScene(sctx.scene);
     sctx.trajectoryRenderer.dispose();
-    sctx.scStates = null;
-    removeFocusOption("spacecraft");
+    bodyManager.removeFocusOption("spacecraft");
 
-    if (epoch) sctx.epochStr = epoch;
-    sctx.animEpochET = approxEpochToET(epoch);
-    if (Array.isArray(times) && times.length > 0) {
-      sctx.animTimes = times;
-      sctx.animTime = times[0];
-      sctx.animPlaying = false;
-    } else {
-      sctx.animTimes = null;
-      sctx.animTime = 0;
-      sctx.animPlaying = false;
-    }
-
-    if (Array.isArray(states) && states.length > 0) sctx.scStates = states;
+    sctx.setAnimationState({
+      time: Array.isArray(times) && times.length > 0 ? times[0] : 0,
+      times: Array.isArray(times) && times.length > 0 ? times : null,
+      playing: false,
+      epochET: approxEpochToET(epoch),
+      epochStr: epoch || sctx.epochStr,
+    });
+    sctx.setTrajectoryData(states, times);
 
     if (body_ephemeris) {
       await bodyManager.applyBodyEphemeris(body_ephemeris);
@@ -71,7 +46,7 @@ export function initSimulationHandler(sctx, { bodyManager }) {
       sctx.trajectoryRenderer.setData(times, states, SCENE_SCALE, eclipticToScene);
       const maneuvers = getManeuvers();
       if (maneuvers.length > 0) {
-        sctx.lastResolvedEpochs = result.resolved_maneuver_epochs || null;
+        sctx.setResolvedEpochs(result.resolved_maneuver_epochs);
         const renderedManeuvers = mergeResolvedEpochs(maneuvers, sctx.lastResolvedEpochs);
         sctx.trajectoryRenderer.setManeuvers(renderedManeuvers, SCENE_SCALE, eclipticToScene);
       }
@@ -106,15 +81,15 @@ export function initSimulationHandler(sctx, { bodyManager }) {
   }
 
   async function previewBodyEphemeris(bodyEphemeris, times, epoch = "") {
-    if (epoch) sctx.epochStr = epoch;
-    sctx.animEpochET = 0; // preview sample_times are absolute ET
+    sctx.setAnimationState({
+      epochStr: epoch || sctx.epochStr,
+      epochET: 0, // preview sample_times are absolute ET
+      ...(Array.isArray(times) && times.length > 0
+        ? { times, time: times[0], playing: false }
+        : {}),
+    });
     if (bodyEphemeris) {
       await bodyManager.applyBodyEphemeris(bodyEphemeris);
-    }
-    if (Array.isArray(times) && times.length > 0) {
-      sctx.animTimes = times;
-      sctx.animTime = times[0];
-      sctx.animPlaying = false;
     }
     bodyManager.refreshSceneForCurrentTime();
   }
@@ -142,9 +117,7 @@ export function initSimulationHandler(sctx, { bodyManager }) {
         bodyEphemeris[name] = data.positions;
       }
 
-      sctx.animTimes = ephem.sample_times;
-      sctx.epochStr = epoch;
-      sctx.animEpochET = 0; // sample_times are absolute ET
+      sctx.setAnimationState({ times: ephem.sample_times, epochStr: epoch, epochET: 0 });
       await bodyManager.applyBodyEphemeris(bodyEphemeris);
       bodyManager.refreshSceneForCurrentTime();
 

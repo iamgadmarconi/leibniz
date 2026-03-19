@@ -125,7 +125,7 @@ fn extract_perturbation_configs_opt<'py>(
     central_body_spice_id = None,
     epoch = None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn integrate_native<'py>(
     py: Python<'py>,
     model_id: &str,
@@ -298,7 +298,7 @@ fn integrate_jit<'py>(
     return_accel_diagnostics = false,
     diag_max_points = DEFAULT_DIAG_MAX_POINTS,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn integrate_nbody<'py>(
     py: Python<'py>,
     body_mus: PyReadonlyArray1<'py, f64>,
@@ -406,7 +406,7 @@ fn integrate_nbody<'py>(
 fn list_models<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
     let models = dynamics::list_models();
     let list = PyList::empty(py);
-    for m in &models {
+    for m in models {
         let dict = PyDict::new(py);
         dict.set_item("id", m.id.as_str())?;
         dict.set_item("name", m.display_name)?;
@@ -674,7 +674,12 @@ fn integrate_native_with_maneuvers<'py>(
 
     let model = ModelFactory::build(&model_spec).map_err(to_py_err)?;
     let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
-    let t_vec = read_vec1_bounded("t_eval", t_eval, true, 250_000)?;
+    let t_vec = read_vec1_bounded(
+        "t_eval",
+        t_eval,
+        true,
+        native_core::propagation::MAX_T_EVAL_POINTS,
+    )?;
 
     if t_vec.len() < 2 {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -772,7 +777,7 @@ fn integrate_native_with_maneuvers<'py>(
     soi_radii = None,
     body_radii = None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn integrate_nbody_with_maneuvers<'py>(
     _py: Python<'py>,
     body_mus: PyReadonlyArray1<'py, f64>,
@@ -814,7 +819,12 @@ fn integrate_nbody_with_maneuvers<'py>(
     }
 
     let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
-    let t_vec = read_vec1_bounded("t_eval", t_eval, true, 250_000)?;
+    let t_vec = read_vec1_bounded(
+        "t_eval",
+        t_eval,
+        true,
+        native_core::propagation::MAX_T_EVAL_POINTS,
+    )?;
 
     if t_vec.len() < 2 {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -829,37 +839,36 @@ fn integrate_nbody_with_maneuvers<'py>(
         ));
     }
 
-    let positions_arc = Arc::<[f64]>::from(positions.clone());
-    let sample_times_arc = Arc::<[f64]>::from(sample_times_vec.clone());
-
-    let model_spec =
-        dynamics::build_n_body_model_spec(mus.clone(), positions_arc, sample_times_arc)
-            .map_err(to_py_err)?;
-
-    let model = dynamics::catalog::ModelFactory::build(&model_spec).map_err(to_py_err)?;
-
     let (burn_specs, has_events) = parse_burns(burns)?;
 
-    // Build EventContext for n-body mode with the central body index from Python.
-    let event_ctx = if has_events {
-        use native_core::maneuvers::event_conditions::BodyPositionProvider;
-        let bp = BodyPositionProvider {
-            sample_times: sample_times_vec,
-            positions_flat: positions,
+    // Build EventContext *before* consuming Vecs into Arcs so we only clone
+    // when events are actually present. When there are no events the original
+    // Vecs are moved straight into Arcs at zero extra cost.
+    let (positions_arc, sample_times_arc, event_ctx) = if has_events {
+        let positions_arc = Arc::<[f64]>::from(positions.clone());
+        let sample_times_arc = Arc::<[f64]>::from(sample_times_vec.clone());
+        let ctx = EventContext::for_nbody(
+            &mus,
+            sample_times_vec,
+            positions,
             n_bodies,
-        };
-        let cb_idx = central_body_index.unwrap_or(0);
-        EventContext {
-            mu: mus.get(cb_idx).copied().unwrap_or(398_600.4418),
-            frame_origin: [0.0; 6],
-            central_body_index: Some(cb_idx),
-            body_positions: Some(bp),
-            body_radii,
+            central_body_index,
             soi_radii,
-        }
+            body_radii,
+        );
+        (positions_arc, sample_times_arc, ctx)
     } else {
-        EventContext::default()
+        (
+            Arc::<[f64]>::from(positions),
+            Arc::<[f64]>::from(sample_times_vec),
+            EventContext::default(),
+        )
     };
+
+    let model_spec = dynamics::build_n_body_model_spec(mus, positions_arc, sample_times_arc)
+        .map_err(to_py_err)?;
+
+    let model = dynamics::catalog::ModelFactory::build(&model_spec).map_err(to_py_err)?;
 
     let traj = if has_events {
         propagate_with_maneuvers_ctx(
@@ -929,9 +938,9 @@ fn resample_trajectory<'py>(
             "source_times length must match source_states rows",
         ));
     }
-    let src_flat = arr.as_slice().ok_or_else(|| {
-        PyValueError::new_err("source_states must be C-contiguous")
-    })?;
+    let src_flat = arr
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("source_states must be C-contiguous"))?;
     let flat = resample_matrix(src_t, src_flat, dim, tgt_t);
     flat_to_pyarray2(py, flat, tgt_t.len(), dim)
 }
@@ -1077,9 +1086,9 @@ fn integrate_batch_heterogeneous<'py>(
     let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
 
     for item in requests.iter() {
-        let dict = item.downcast::<PyDict>().map_err(|_| {
-            pyo3::exceptions::PyValueError::new_err("each request must be a dict")
-        })?;
+        let dict = item
+            .downcast::<PyDict>()
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("each request must be a dict"))?;
 
         let model_id: String = dict
             .get_item("model_id")?
@@ -1088,12 +1097,11 @@ fn integrate_batch_heterogeneous<'py>(
         let params = dict
             .get_item("params")?
             .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'params'"))?;
-        let params = params.downcast::<PyDict>().map_err(|_| {
-            pyo3::exceptions::PyValueError::new_err("'params' must be a dict")
-        })?;
+        let params = params
+            .downcast::<PyDict>()
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("'params' must be a dict"))?;
         let params_map = extract_params(params)?;
-        let model_spec =
-            dynamics::parse_model_spec(&model_id, &params_map).map_err(to_py_err)?;
+        let model_spec = dynamics::parse_model_spec(&model_id, &params_map).map_err(to_py_err)?;
 
         let y0_any = dict
             .get_item("y0")?
@@ -1157,9 +1165,8 @@ fn integrate_batch_heterogeneous<'py>(
         });
     }
 
-    let batch_response =
-        BatchPropagationService::run_with_parallelism(rust_requests, max_threads)
-            .map_err(to_py_err)?;
+    let batch_response = BatchPropagationService::run_with_parallelism(rust_requests, max_threads)
+        .map_err(to_py_err)?;
 
     // Capture counts before consuming results
     let wall_time_ms = batch_response.wall_time_ms;

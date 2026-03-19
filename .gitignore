@@ -343,6 +343,7 @@ dist
 _debug/
 _scripts/
 data/
+!web/src/data/
 web/node_modules/
 web/dist/
 

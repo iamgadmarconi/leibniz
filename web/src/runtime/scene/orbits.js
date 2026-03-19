@@ -1,4 +1,4 @@
-import * as THREE from "three";
+import { BufferAttribute, BufferGeometry, DynamicDrawUsage, Line, LineBasicMaterial } from "three";
 import { orbitColors } from "./colors.js";
 
 export function clearOrbitLines(scene, existingLines) {
@@ -20,14 +20,14 @@ export function createOrbitLine(scene, bodyId, positions, sceneScale, toScene) {
     vertices[i * 3 + 1] = scaled[i][1];
     vertices[i * 3 + 2] = scaled[i][2];
   }
-  const geometry = new THREE.BufferGeometry();
-  const attr = new THREE.BufferAttribute(vertices, 3);
-  attr.setUsage(THREE.DynamicDrawUsage);
+  const geometry = new BufferGeometry();
+  const attr = new BufferAttribute(vertices, 3);
+  attr.setUsage(DynamicDrawUsage);
   geometry.setAttribute("position", attr);
   geometry.setDrawRange(0, 0);
   const color = orbitColors[bodyId] || 0x666688;
-  const material = new THREE.LineBasicMaterial({ color, opacity: 0.6, transparent: true });
-  const line = new THREE.Line(geometry, material);
+  const material = new LineBasicMaterial({ color, opacity: 0.6, transparent: true });
+  const line = new Line(geometry, material);
   line.userData.vertexCount = n;
   line.userData.srcPositions = scaled;
   line.userData.lastOverwriteIdx = -1;

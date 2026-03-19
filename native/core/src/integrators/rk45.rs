@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::propagation::events::EventOptions;
 
 use super::utils::{
     adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
@@ -64,10 +65,7 @@ fn dispatch(
     t_eval: &[f64],
     retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
+    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
     validate_tol(config.rtol, config.atol)?;
     validate_steps(config.max_step, config.min_step, config.max_steps)?;
@@ -82,10 +80,10 @@ fn dispatch(
         config.max_steps,
         retain_internal_history,
         event_fn,
-        direction,
-        terminal,
-        xtol,
-        gtol,
+        event_options.direction,
+        event_options.terminal,
+        event_options.xtol,
+        event_options.gtol,
     )
 }
 

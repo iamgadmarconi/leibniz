@@ -5,6 +5,62 @@ import {
   parseOptionalJson,
 } from "./parsers.js";
 
+// ── Payload validation ──────────────────────────────────────────────────
+
+class PayloadValidationError extends Error {
+  constructor(field, message) {
+    super(message);
+    this.name = "PayloadValidationError";
+    this.field = field;
+  }
+}
+
+function validatePayload(payload) {
+  const errors = [];
+
+  if (payload.initial_state != null) {
+    if (!Array.isArray(payload.initial_state) || payload.initial_state.length < 6) {
+      errors.push(new PayloadValidationError("initial_state", "Initial state must have at least 6 elements."));
+    } else if (payload.initial_state.some((v) => !Number.isFinite(v))) {
+      errors.push(new PayloadValidationError("initial_state", "Initial state contains non-finite values."));
+    }
+  }
+
+  if (!payload.dynamics || !payload.dynamics.type) {
+    errors.push(new PayloadValidationError("dynamics", "Dynamics model is required."));
+  }
+
+  if (payload.dynamics?.type === "builtin" && payload.dynamics?.params?.mu != null) {
+    const mu = payload.dynamics.params.mu;
+    if (!Number.isFinite(mu) || mu <= 0) {
+      errors.push(new PayloadValidationError("dynamics.params.mu", `Gravitational parameter mu must be positive (got ${mu}).`));
+    }
+  }
+
+  if (Array.isArray(payload.time_span) && payload.time_span.length === 2) {
+    const [t0, tf] = payload.time_span;
+    if (!Number.isFinite(t0) || !Number.isFinite(tf)) {
+      errors.push(new PayloadValidationError("time_span", "Time span values must be finite numbers."));
+    }
+    if (tf <= t0) {
+      errors.push(new PayloadValidationError("time_span", `Final time (${tf}) must be greater than initial time (${t0}).`));
+    }
+  }
+
+  if (payload.num_points != null && (!Number.isFinite(payload.num_points) || payload.num_points < 2)) {
+    errors.push(new PayloadValidationError("num_points", "Number of output points must be at least 2."));
+  }
+
+  if (errors.length > 0) {
+    const combined = errors.map((e) => e.message).join(" ");
+    const err = new PayloadValidationError("payload", combined);
+    err.errors = errors;
+    throw err;
+  }
+}
+
+// ── Payload builder ─────────────────────────────────────────────────────
+
 export function buildSimulationPayload(ctx) {
   const { elements, state } = ctx;
   const dynType = elements.required.dynType.value;
@@ -230,6 +286,8 @@ export function buildSimulationPayload(ctx) {
       return burn;
     });
   }
+
+  validatePayload(payload);
 
   return {
     payload,

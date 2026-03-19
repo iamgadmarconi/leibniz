@@ -9,17 +9,17 @@
 /// - `center`       – center-manifold partial normalization
 /// - `normal`       – full normal-form reduction
 
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports)]
 pub mod center;
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports)]
 pub mod construction;
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports)]
 pub mod lie;
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports)]
 pub mod normal;
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports)]
 pub mod point;
-#[allow(dead_code, unused_imports)]
+#[expect(dead_code, unused_imports)]
 pub mod transforms;
 
 pub(super) fn factorial(n: usize) -> f64 {

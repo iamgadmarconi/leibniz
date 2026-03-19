@@ -1,4 +1,23 @@
-export * from "./api-base.js";
-export * from "./api-core.js";
-export * from "./api-cr3bp.js";
-export * from "./api-transfers.js";
+// Named re-exports — avoids barrel-file * re-export (bundle-barrel-imports)
+export { API_BASE, request, postJson, cachedGet, createAbortable } from "./api-base.js";
+export { fetchModels, fetchBodies, runSimulation, fetchEphemeris, fetchReframe, fetchGroundStations, fetchObjectivePlan } from "./api-core.js";
+export {
+  fetchCr3bpLibrationPoints,
+  fetchCr3bpInitialCondition,
+  fetchCr3bpOrbitFamily,
+  fetchCr3bpManifold,
+  fetchCr3bpCenterManifold,
+  fetchCr3bpCenterManifoldMap,
+  fetchCr3bpCenterManifoldMapLiftPoint,
+  fetchCr3bpHeteroclinicConnections,
+} from "./api-cr3bp.js";
+export {
+  fetchLambertTransfer,
+  fetchLambertPorkchop,
+  fetchTisserandGraph,
+  fetchFlyby,
+  fetchMGAEnumerate,
+  fetchMGADSMOptimize,
+  fetchMGAOptimize,
+  fetchMGAPropagate,
+} from "./api-transfers.js";

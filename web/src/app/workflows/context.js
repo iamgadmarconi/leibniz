@@ -11,19 +11,34 @@ import { parsePositiveNumber, parseInteger } from "../workflow-state.js";
 
 export function createWorkflowContext(config) {
   const {
-    sessionId, els, logger, overlays, plot, scene, api,
-    librationController,
-    getSimulationController, getFrameController,
+    sessionId, els, logger, scene, api,
+    services,
     setMiniStatus,
   } = config;
 
   // Deferred references — assigned after artifact library & UI sync are created
-  let artifacts = config.artifacts || null;
   let updateArtifactStates = config.updateArtifactStates || (() => {});
   let setIcStatus = config.setIcStatus || (() => {});
 
-  // Central workflow state — each module owns its slice
-  const state = {
+  // ── Reactive workflow state ──────────────────────────────────────────
+  // Proxy intercepts property writes and schedules a batched notification
+  // via queueMicrotask, so multiple synchronous mutations only trigger one
+  // updateArtifactStates() call.  Existing `ctx.state.X = Y` code works
+  // unchanged — no migration needed at call sites.
+
+  const stateListeners = new Set();
+  let stateNotifyScheduled = false;
+
+  function scheduleStateNotify() {
+    if (stateNotifyScheduled) return;
+    stateNotifyScheduled = true;
+    queueMicrotask(() => {
+      stateNotifyScheduled = false;
+      for (const cb of stateListeners) cb(rawState);
+    });
+  }
+
+  const rawState = {
     orbitComputing: false,
     familyGenerating: false,
     latestIcPeriodNd: null,
@@ -34,13 +49,48 @@ export function createWorkflowContext(config) {
     icGenerated: false,
     icGenerating: false,
     poincareLiftInProgress: false,
-    currentFrameType: els.frameSelectEl.value || "body_inertial",
-    currentReferenceBody: els.frameBodyEl.value || "earth",
     artifactDrawerOpen: false,
   };
 
+  const state = new Proxy(rawState, {
+    set(target, prop, value) {
+      if (target[prop] !== value) {
+        target[prop] = value;
+        scheduleStateNotify();
+      }
+      return true;
+    },
+  });
+
   // Form interaction — abstracts simulation form DOM from workflow modules
   const form = {
+    setCentralBody(bodyId) {
+      if (els.centralBodyEl.querySelector(`option[value="${bodyId}"]`) && els.centralBodyEl.value !== bodyId) {
+        els.centralBodyEl.value = bodyId;
+        els.centralBodyEl.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    },
+    getCentralBody() { return els.centralBodyEl.value; },
+    setFrameType(type) { els.frameSelectEl.value = type; },
+    getFrameType() { return els.frameSelectEl.value; },
+    setFrameBody(bodyId) {
+      if (els.frameBodyEl.querySelector(`option[value="${bodyId}"]`)) {
+        els.frameBodyEl.value = bodyId;
+      }
+    },
+    getFrameBody() { return els.frameBodyEl.value; },
+    setModel(modelId) {
+      if (els.modelSelectEl.querySelector(`option[value="${modelId}"]`)) {
+        els.modelSelectEl.value = modelId;
+        els.modelSelectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    },
+    getModel() { return els.modelSelectEl.value; },
+    setDynType(dynType) {
+      els.dynTypeEl.value = dynType;
+      els.dynTypeEl.dispatchEvent(new Event("change", { bubbles: true }));
+    },
+    getDynType() { return els.dynTypeEl.value; },
     setInitialState(csvString) {
       const el = document.getElementById("y0Input");
       if (el) el.value = csvString;
@@ -101,7 +151,7 @@ export function createWorkflowContext(config) {
         workflowHeteroclinicBallisticTolEl: els.workflowHeteroclinicBallisticTolEl,
         workflowHeteroclinicEps2dEl: els.workflowHeteroclinicEps2dEl,
         workflowHeteroclinicWorkersEl: els.workflowHeteroclinicWorkersEl,
-        artifactLibraryController: artifacts,
+        artifactLibraryController: services.get("artifactLibrary"),
       });
     },
     buildCr3bpSeedRequest() {
@@ -120,10 +170,17 @@ export function createWorkflowContext(config) {
   };
 
   return {
-    sessionId, els, logger, overlays, plot, scene, api, state, form,
-    librationController, getSimulationController, getFrameController, setMiniStatus,
-    get artifacts() { return artifacts; },
-    set artifacts(v) { artifacts = v; },
+    sessionId, els, logger, scene, api, state, form,
+    setMiniStatus,
+    get overlays() { return services.get("overlays"); },
+    get plot() { return services.get("plot"); },
+    get librationController() { return services.get("libration"); },
+    get artifacts() { return services.get("artifactLibrary"); },
+    getSimulationController() { return services.tryGet("simulation"); },
+    getFrameController() { return services.tryGet("frame"); },
+    getWorkflowController() { return services.tryGet("workflow"); },
+    /** Subscribe to reactive state changes. Returns an unsubscribe function. */
+    subscribeState(cb) { stateListeners.add(cb); return () => stateListeners.delete(cb); },
     get updateArtifactStates() { return updateArtifactStates; },
     set updateArtifactStates(fn) { updateArtifactStates = fn; },
     get setIcStatus() { return setIcStatus; },

@@ -5,7 +5,7 @@
  * CR3BP orbits/families/manifolds, transfer arcs, and MGADSM trajectories.
  */
 
-import * as THREE from "three";
+import { BufferGeometry, Group, Line, LineBasicMaterial, Mesh, MeshBasicMaterial, SphereGeometry, Vector3 } from "three";
 import { eclipticToScene, SCENE_SCALE } from "./scene-context.js";
 
 // ── Module-level overlay state ──────────────────────────────────────────────
@@ -29,9 +29,9 @@ function disposeGroup(sctx, group) {
 }
 
 function buildTrajectoryGroup(name, trajectories, color) {
-  const group = new THREE.Group();
+  const group = new Group();
   group.name = name;
-  const material = new THREE.LineBasicMaterial({ color });
+  const material = new LineBasicMaterial({ color });
   for (const trajectory of trajectories || []) {
     const states = Array.isArray(trajectory?.states_rot_km) ? trajectory.states_rot_km : [];
     if (states.length < 2) continue;
@@ -41,11 +41,11 @@ function buildTrajectoryGroup(name, trajectories, color) {
       const [x, y, z] = state;
       if (![x, y, z].every((v) => Number.isFinite(v))) continue;
       const [sx, sy, sz] = eclipticToScene(x, y, z, SCENE_SCALE);
-      points.push(new THREE.Vector3(sx, sy, sz));
+      points.push(new Vector3(sx, sy, sz));
     }
     if (points.length < 2) continue;
-    const geometry = new THREE.BufferGeometry().setFromPoints(points);
-    const line = new THREE.Line(geometry, material.clone());
+    const geometry = new BufferGeometry().setFromPoints(points);
+    const line = new Line(geometry, material.clone());
     group.add(line);
   }
   return group;
@@ -58,14 +58,14 @@ function buildStateLineGroup(name, states, color) {
     const [x, y, z] = state;
     if (![x, y, z].every((v) => Number.isFinite(v))) continue;
     const [sx, sy, sz] = eclipticToScene(x, y, z, SCENE_SCALE);
-    points.push(new THREE.Vector3(sx, sy, sz));
+    points.push(new Vector3(sx, sy, sz));
   }
   if (points.length < 2) return null;
-  const geometry = new THREE.BufferGeometry().setFromPoints(points);
-  const material = new THREE.LineBasicMaterial({ color });
-  const group = new THREE.Group();
+  const geometry = new BufferGeometry().setFromPoints(points);
+  const material = new LineBasicMaterial({ color });
+  const group = new Group();
   group.name = name;
-  group.add(new THREE.Line(geometry, material));
+  group.add(new Line(geometry, material));
   return group;
 }
 
@@ -79,7 +79,7 @@ function stateToScenePoint(state) {
   const [x, y, z] = state;
   if (![x, y, z].every((v) => Number.isFinite(v))) return null;
   const [sx, sy, sz] = eclipticToScene(x, y, z, SCENE_SCALE);
-  return new THREE.Vector3(sx, sy, sz);
+  return new Vector3(sx, sy, sz);
 }
 
 function buildMgadsmTrajectoryGroup(payload, overlayId) {
@@ -90,7 +90,7 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
 
   if (states.length < 2) return null;
 
-  const group = new THREE.Group();
+  const group = new Group();
   group.name = "mgadsm-trajectory";
 
   if (legs.length === 0) {
@@ -117,9 +117,9 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
 
     while (legIdx < legBoundaries.length && t > legBoundaries[legIdx].end + tol) {
       if (legPoints.length >= 2) {
-        const geometry = new THREE.BufferGeometry().setFromPoints(legPoints);
+        const geometry = new BufferGeometry().setFromPoints(legPoints);
         const color = MGADSM_LEG_COLORS[legIdx % MGADSM_LEG_COLORS.length];
-        group.add(new THREE.Line(geometry, new THREE.LineBasicMaterial({ color })));
+        group.add(new Line(geometry, new LineBasicMaterial({ color })));
       }
       legPoints = [];
       legIdx++;
@@ -131,18 +131,18 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
     if (pt) legPoints.push(pt);
   }
   if (legPoints.length >= 2) {
-    const geometry = new THREE.BufferGeometry().setFromPoints(legPoints);
+    const geometry = new BufferGeometry().setFromPoints(legPoints);
     const color = MGADSM_LEG_COLORS[legIdx % MGADSM_LEG_COLORS.length];
-    group.add(new THREE.Line(geometry, new THREE.LineBasicMaterial({ color })));
+    group.add(new Line(geometry, new LineBasicMaterial({ color })));
   }
 
-  const markerGeom = new THREE.SphereGeometry(0.008, 12, 10);
+  const markerGeom = new SphereGeometry(0.008, 12, 10);
 
   const departureState = states[0];
   if (departureState) {
     const pt = stateToScenePoint(departureState);
     if (pt) {
-      const m = new THREE.Mesh(markerGeom.clone(), new THREE.MeshBasicMaterial({ color: 0x00ff88 }));
+      const m = new Mesh(markerGeom.clone(), new MeshBasicMaterial({ color: 0x00ff88 }));
       m.position.copy(pt);
       m.userData.label = "Departure";
       group.add(m);
@@ -158,7 +158,7 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
       if (Math.abs(dsmEpoch - depEpoch) > 1) {
         const pt = stateToScenePoint(dsmState);
         if (pt) {
-          const m = new THREE.Mesh(markerGeom.clone(), new THREE.MeshBasicMaterial({ color: 0xffaa00 }));
+          const m = new Mesh(markerGeom.clone(), new MeshBasicMaterial({ color: 0xffaa00 }));
           m.position.copy(pt);
           m.userData.label = `DSM ${i + 1}`;
           group.add(m);
@@ -170,7 +170,7 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
       if (Array.isArray(arrState) && arrState.length >= 3) {
         const pt = stateToScenePoint(arrState);
         if (pt) {
-          const m = new THREE.Mesh(markerGeom.clone(), new THREE.MeshBasicMaterial({ color: 0xaa66ff }));
+          const m = new Mesh(markerGeom.clone(), new MeshBasicMaterial({ color: 0xaa66ff }));
           m.position.copy(pt);
           m.userData.label = leg.arrival_body || `Flyby ${i + 1}`;
           group.add(m);
@@ -183,7 +183,7 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
   if (arrivalState) {
     const pt = stateToScenePoint(arrivalState);
     if (pt) {
-      const m = new THREE.Mesh(markerGeom.clone(), new THREE.MeshBasicMaterial({ color: 0xff4466 }));
+      const m = new Mesh(markerGeom.clone(), new MeshBasicMaterial({ color: 0xff4466 }));
       m.position.copy(pt);
       m.userData.label = "Arrival";
       group.add(m);
@@ -227,17 +227,17 @@ export function initOverlays(sctx, { upsertFocusOption, removeFocusOption }) {
     if (!Array.isArray(points) || points.length === 0) return;
     if (!sctx.scene) return;
 
-    librationPointGroup = new THREE.Group();
+    librationPointGroup = new Group();
     librationPointGroup.name = "libration-points";
-    const markerGeometry = new THREE.SphereGeometry(0.005, 16, 12);
+    const markerGeometry = new SphereGeometry(0.005, 16, 12);
 
     for (const point of points) {
       if (!point || !Array.isArray(point.position_rot_km) || point.position_rot_km.length < 3) continue;
       const [x, y, z] = point.position_rot_km;
       if (![x, y, z].every((v) => Number.isFinite(v))) continue;
       const [sx, sy, sz] = eclipticToScene(x, y, z, SCENE_SCALE);
-      const markerMaterial = new THREE.MeshBasicMaterial({ color: 0xff66aa });
-      const marker = new THREE.Mesh(markerGeometry, markerMaterial);
+      const markerMaterial = new MeshBasicMaterial({ color: 0xff66aa });
+      const marker = new Mesh(markerGeometry, markerMaterial);
       const bodyId = String(point.id || "");
       marker.userData.bodyId = bodyId;
       marker.userData.radiusKm = 5000;

@@ -16,9 +16,6 @@ const store = createStore({
   },
 });
 
-/** Backwards-compatible mutable reference to app state. */
-export const appState = store.getState();
-
 /** Subscribe to all app state changes. */
 export function subscribeAppState(cb) {
   return store.subscribe(cb);
@@ -74,9 +71,14 @@ export function setFormController(controller) {
   store.setState({ formController: controller });
 }
 
+/** Read the current simulation form controller. */
+export function getFormController() {
+  return store.getState().formController ?? null;
+}
+
 /**
  * Read the current simulation form state and return a planning context.
- * Falls back to appState.planningContext if the form controller isn't available.
+ * Falls back to the store's planningContext if the form controller isn't available.
  */
 export function readFormPlanningContext() {
   const s = store.getState();
@@ -121,8 +123,7 @@ export function readFormPlanningContext() {
   return {
     initial_state: state,
     state_type: payload.state_type || "cartesian",
-    epoch: 0,
-    epoch_iso: payload.epoch || null,
+    epoch: payload.epoch || null,
     mu,
     dynamics_mode: dynamicsMode,
     central_body: cb,

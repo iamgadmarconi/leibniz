@@ -308,7 +308,9 @@ impl CSpiceLibrary {
         let mut state = [0.0f64; 6];
         let mut lt: f64 = 0.0;
         unsafe {
-            (self.spkezr_c)(targ_ptr, et, ref_ptr, abcorr_ptr, obs_ptr, &mut state, &mut lt)
+            (self.spkezr_c)(
+                targ_ptr, et, ref_ptr, abcorr_ptr, obs_ptr, &mut state, &mut lt,
+            )
         };
         self.check_error()?;
         Ok(state)

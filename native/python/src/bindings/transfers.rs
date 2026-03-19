@@ -10,6 +10,10 @@ use pyo3::types::{PyDict, PyList, PyModule};
 use native_core::errors::{LeibnizError, LeibnizResult};
 use native_core::math::norm3;
 use native_core::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions};
+use native_core::transfers::flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby};
+use native_core::transfers::kepler::{
+    ic2par_ta, par2ic, propagate_keplerian_elements, true_anomaly_to_eccentric_anomaly,
+};
 use native_core::transfers::mga::propagation::sample_two_body_segment;
 use native_core::transfers::mga::{
     BodyEphemerisTable, EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions,
@@ -17,11 +21,7 @@ use native_core::transfers::mga::{
     MgaProblemDefinition, MgaResult, MgaStateProvider, MgaTrajectoryModel, MgaVariableBounds,
     SequenceSpec, SharedStateProvider, enumerate_sequences, optimize_problem_with_provider,
 };
-use native_core::transfers::flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby};
-use native_core::transfers::kepler::{
-    ic2par_ta, par2ic, propagate_keplerian_elements, true_anomaly_to_eccentric_anomaly,
-};
-use native_core::transfers::tisserand::{compute_multi_body_grids, TisserandBodySpec};
+use native_core::transfers::tisserand::{TisserandBodySpec, compute_multi_body_grids};
 use native_core::transfers::{
     LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
     TransferPath,
@@ -166,9 +166,8 @@ impl CustomTargetOrbit {
         let mean_anomaly_0 = self.keplerian[5] * DEG2RAD;
         let dt = et - self.epoch;
 
-        let (r, v) = propagate_keplerian_elements(
-            a_km, e, i, raan, aop, mean_anomaly_0, dt, MU_SUN,
-        );
+        let (r, v) =
+            propagate_keplerian_elements(a_km, e, i, raan, aop, mean_anomaly_0, dt, MU_SUN);
         [r[0], r[1], r[2], v[0], v[1], v[2]]
     }
 }
@@ -600,10 +599,7 @@ fn parse_custom_target(
             velocities: vec![],
         },
         normalized,
-        CustomTargetOrbit {
-            epoch,
-            keplerian,
-        },
+        CustomTargetOrbit { epoch, keplerian },
     ))
 }
 
@@ -1241,12 +1237,9 @@ fn propagate_mga<'py>(
         let leg_departure_values = extract_optional_vec_f64(leg, "departure_state")?
             .unwrap_or_else(|| departure_state.clone());
         let leg_departure_state = read_state_vec6("departure_state", &leg_departure_values)?;
-        let departure_epoch = extract_optional_f64(leg, "departure_epoch")?
-            .unwrap_or(launch_epoch);
-        let arrival_epoch = extract_optional_f64(leg, "arrival_epoch")?
-            .unwrap_or(departure_epoch);
-        let dsm_epoch = extract_optional_f64(leg, "dsm_epoch")?
-            .unwrap_or(departure_epoch);
+        let departure_epoch = extract_optional_f64(leg, "departure_epoch")?.unwrap_or(launch_epoch);
+        let arrival_epoch = extract_optional_f64(leg, "arrival_epoch")?.unwrap_or(departure_epoch);
+        let dsm_epoch = extract_optional_f64(leg, "dsm_epoch")?.unwrap_or(departure_epoch);
 
         let pre_dt = (dsm_epoch - departure_epoch).max(0.0);
         let post_dt = (arrival_epoch - dsm_epoch).max(0.0);
@@ -1335,11 +1328,7 @@ fn compute_flyby<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (v_inf, orbit_radius, mu))]
-fn compute_departure_delta_v(
-    v_inf: f64,
-    orbit_radius: f64,
-    mu: f64,
-) -> PyResult<DeltaVResult> {
+fn compute_departure_delta_v(v_inf: f64, orbit_radius: f64, mu: f64) -> PyResult<DeltaVResult> {
     let result = departure_delta_v(v_inf, orbit_radius, mu).map_err(to_py_err)?;
 
     Ok(DeltaVResult {
@@ -1355,11 +1344,7 @@ fn compute_departure_delta_v(
 
 #[pyfunction]
 #[pyo3(signature = (v_inf, orbit_radius, mu))]
-fn compute_arrival_delta_v(
-    v_inf: f64,
-    orbit_radius: f64,
-    mu: f64,
-) -> PyResult<DeltaVResult> {
+fn compute_arrival_delta_v(v_inf: f64, orbit_radius: f64, mu: f64) -> PyResult<DeltaVResult> {
     let result = arrival_delta_v(v_inf, orbit_radius, mu).map_err(to_py_err)?;
 
     Ok(DeltaVResult {

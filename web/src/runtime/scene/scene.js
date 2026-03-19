@@ -1,14 +1,14 @@
-import * as THREE from "three";
+import { EquirectangularReflectionMapping, HemisphereLight, PerspectiveCamera, PointLight, Scene, SRGBColorSpace, TextureLoader, WebGLRenderer } from "three";
 
 const SKY_TEXTURE_PATH = "/assets/sun/stars_milky_way.jpg";
-const textureLoader = new THREE.TextureLoader();
+const textureLoader = new TextureLoader();
 let skyTexture = null;
 let skyTexturePromise = null;
 
 function configureSkyTexture(texture) {
   if (!texture) return null;
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.mapping = THREE.EquirectangularReflectionMapping;
+  texture.colorSpace = SRGBColorSpace;
+  texture.mapping = EquirectangularReflectionMapping;
   return texture;
 }
 
@@ -29,11 +29,11 @@ export function preloadSceneBackground() {
 }
 
 export function createScene(canvas) {
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  const renderer = new WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(window.devicePixelRatio);
   renderer.setSize(canvas.clientWidth, canvas.clientHeight);
 
-  const scene = new THREE.Scene();
+  const scene = new Scene();
   if (skyTexture) {
     scene.background = skyTexture;
   } else {
@@ -44,14 +44,14 @@ export function createScene(canvas) {
     });
   }
 
-  const hemiLight = new THREE.HemisphereLight(0x4466aa, 0x222222, 0.3);
+  const hemiLight = new HemisphereLight(0x4466aa, 0x222222, 0.3);
   scene.add(hemiLight);
 
-  const sunLight = new THREE.PointLight(0xfff8e7, 3, 0, 0);
+  const sunLight = new PointLight(0xfff8e7, 3, 0, 0);
   sunLight.position.set(0, 0, 0);
   scene.add(sunLight);
 
-  const camera = new THREE.PerspectiveCamera(
+  const camera = new PerspectiveCamera(
     50,
     canvas.clientWidth / canvas.clientHeight,
     0.0001,

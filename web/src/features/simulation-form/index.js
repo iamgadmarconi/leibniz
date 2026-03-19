@@ -1,5 +1,6 @@
 import { createDomMap } from "./dom-map.js";
-import { createSimulationFormApi } from "./api.js";
+import { runSimulation as centralRunSimulation, fetchEphemeris as centralFetchEphemeris, fetchGroundStations } from "../../data/api-core.js";
+import { fetchCr3bpInitialCondition as centralFetchCr3bpIc } from "../../data/api-cr3bp.js";
 import {
   populateModelSelect,
   populateCentralBodySelect,
@@ -37,19 +38,13 @@ import {
 export function createSimulationFormController(config) {
   const {
     root,
-    fetchImpl = typeof fetch === "function" ? fetch.bind(globalThis) : null,
-    apiBaseUrl = "/api",
     focusOnBody = () => {},
     renderResults = () => {},
     handleSimulationResult = () => {},
     previewBodyEphemeris = async () => {},
     onPlaybackReady = () => {},
     addSpacecraftFocusButton = () => {},
-    onSimulationError = ({ error }) => {
-      if (typeof window !== "undefined" && typeof window.alert === "function") {
-        window.alert(`Simulation failed: ${error.message}`);
-      }
-    },
+    onSimulationError = () => {},
     onRunComplete = null,
     bodyColors = {},
     bodyMuFallback = {},
@@ -69,15 +64,11 @@ export function createSimulationFormController(config) {
   if (!root) {
     throw new Error("createSimulationFormController requires a root document");
   }
-  if (!fetchImpl) {
-    throw new Error("createSimulationFormController requires fetchImpl");
-  }
 
-  const api = createSimulationFormApi({ fetchImpl, apiBaseUrl });
-  const defaultSimulateRequest = simulateRequest || api.simulateRequest;
-  const defaultEphemerisRequest = api.ephemerisRequest;
+  const defaultSimulateRequest = simulateRequest || centralRunSimulation;
+  const defaultEphemerisRequest = centralFetchEphemeris;
   const defaultCr3bpInitialConditionRequest =
-    cr3bpInitialConditionRequest || api.cr3bpInitialConditionRequest;
+    cr3bpInitialConditionRequest || centralFetchCr3bpIc;
 
   const elements = createDomMap(root);
   const state = {
@@ -101,6 +92,42 @@ export function createSimulationFormController(config) {
     groundStationCatalog: [],
     selectedGroundStations: new Set(),
   };
+  // Strategy objects — implementations injected by modes.js, nbody-ui.js, cr3bp.js.
+  // Grouping related methods makes ownership clear and prevents "half-initialized" reads.
+  const noopModes = {
+    populateModelSelect: () => {},
+    populateCentralBodySelect: () => {},
+    populateCentralBodyFallback: () => {},
+    toggleStateType: () => {},
+    onModelChange: () => {},
+    toggleDynType: () => {},
+    applyPreset: () => {},
+    onCentralBodyChange: () => {},
+  };
+  const noopNbody = {
+    buildBodyGrid: () => {},
+    buildBodyGridFallback: () => {},
+    getSelectedBodies: () => [],
+    ensureBodyChipSelected: () => {},
+    setNbodyFilter: () => {},
+    selectAllBodies: () => {},
+    deselectAllBodies: () => {},
+    applyNbodyPreset: () => {},
+    onSelectedBodiesChange: () => {},
+    syncFrameBodyOptions: () => {},
+  };
+  const noopCr3bp = {
+    isCr3bpMode: () => false,
+    setCr3bpMode: () => {},
+    syncCr3bpIcControls: () => {},
+    setCr3bpIcStatus: () => {},
+    populateCentralBodyAsSystems: () => {},
+    syncCr3bpFocusTargets: () => {},
+    getCr3bpSystemSpec: () => null,
+    computeCr3bpMu: () => NaN,
+    updateCr3bpMuDisplay: () => {},
+  };
+
   const ctx = {
     root,
     elements,
@@ -114,37 +141,15 @@ export function createSimulationFormController(config) {
     onObjectivePanelRender,
     onObjectiveStateSubscribe,
     focusOnBody,
-    populateModelSelect: () => {},
-    populateCentralBodySelect: () => {},
-    populateCentralBodyFallback: () => {},
-    toggleStateType: () => {},
-    onModelChange: () => {},
-    toggleDynType: () => {},
-    applyPreset: () => {},
-    buildBodyGrid: () => {},
-    buildBodyGridFallback: () => {},
-    getSelectedBodies: () => [],
-    ensureBodyChipSelected: () => {},
-    setNbodyFilter: () => {},
-    selectAllBodies: () => {},
-    deselectAllBodies: () => {},
-    applyNbodyPreset: () => {},
-    isCr3bpMode: () => false,
-    setCr3bpMode: () => {},
-    syncCr3bpIcControls: () => {},
-    setCr3bpIcStatus: () => {},
-    populateCentralBodyAsSystems: () => {},
-    syncCr3bpFocusTargets: () => {},
-    getCr3bpSystemSpec: () => null,
-    computeCr3bpMu: () => NaN,
-    updateCr3bpMuDisplay: () => {},
-    onSelectedBodiesChange: () => {},
-    syncFrameBodyOptions: () => {},
+    // Strategy groups — replaced wholesale by modes.js, nbody-ui.js, cr3bp.js
+    ...noopModes,
+    ...noopNbody,
+    ...noopCr3bp,
+    // Core operations
     buildSimulationPayload: () => ({ payload: {}, context: {} }),
     generateCr3bpInitialState: async () => null,
     refreshEphemerisPreview: async () => null,
     runSim: async () => null,
-    onCentralBodyChange: () => {},
     bindEvents: () => {},
     cr3bpInitialConditionRequest: defaultCr3bpInitialConditionRequest,
   };
@@ -282,12 +287,7 @@ export function createSimulationFormController(config) {
   ctx.getSelectedGroundStations = () => [...state.selectedGroundStations];
   ctx.loadGroundStationCatalog = async () => {
     try {
-      const resp = await fetch("/api/ground-stations");
-      if (!resp.ok) {
-        console.warn("Failed to load ground stations:", resp.status);
-        return;
-      }
-      const stations = await resp.json();
+      const stations = await fetchGroundStations();
       buildGroundStationGrid(stations);
       config.onGroundStationCatalogLoaded?.(stations);
     } catch (e) {

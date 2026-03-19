@@ -5,7 +5,7 @@ use pyo3::types::{PyDict, PyList, PyModule};
 
 use native_core::integrators::{IntegratorConfig, IntegratorMethod};
 use native_core::maneuvers::{CrossingDirection, EventCondition, ImpulsiveBurnSpec};
-use native_core::objectives::ObjectiveService;
+use native_core::objectives::ObjectivePlanner;
 use native_core::objectives::types::*;
 use native_core::transfers::mga::BodyEphemerisTable;
 
@@ -568,7 +568,7 @@ fn plan_objective(
         ctx.advance_through_burns(&prior_burns);
     }
 
-    let service = ObjectiveService::new();
+    let service = ObjectivePlanner::new();
     let result = service.plan(&obj, &cons, strat, &ctx).map_err(to_py_err)?;
 
     Ok(ObjectivePlanResult::from_core(&result))
@@ -583,7 +583,7 @@ fn list_available_recipes(
     let obj = parse_objective(objective)?;
     let ctx = parse_context(context)?;
 
-    let service = ObjectiveService::new();
+    let service = ObjectivePlanner::new();
     let recipes = service.list_available(&obj, &ctx);
 
     let out = PyList::empty(py);

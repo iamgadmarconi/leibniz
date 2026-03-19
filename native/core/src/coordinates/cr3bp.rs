@@ -231,7 +231,6 @@ pub fn jacobi_to_energy(c: f64) -> f64 {
     -c / 2.0
 }
 
-
 /// Convert a CR3BP trajectory from nondimensional rotating-frame coordinates
 /// to dimensional barycentric inertial coordinates (km, km/s, seconds).
 ///

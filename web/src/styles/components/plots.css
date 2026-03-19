@@ -7,6 +7,8 @@
 
 .secondary-panel.collapsed {
   max-height: 36px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 36px;
 }
 
 .secondary-panel .tabs {

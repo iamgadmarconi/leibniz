@@ -1,11 +1,11 @@
 use crate::dynamics::{
-    AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel,
-    PerturbationTransform, PropagationDynamics, StateLayout,
+    AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, PerturbationTransform,
+    PropagationDynamics, StateLayout,
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 
-use super::{AccelTermSample, Perturbation, PerturbationStepContext};
 use super::transforms::synodic_to_inertial;
+use super::{AccelTermSample, Perturbation, PerturbationStepContext};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CompatibilityTransform {

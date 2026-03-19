@@ -94,6 +94,7 @@ pub struct PropagationRequest {
 }
 
 impl PropagationRequest {
+    /// Internal: caller is responsible for calling validate() separately.
     fn from_parts_unvalidated(
         model: PropagationModel,
         y0: Vec<f64>,
@@ -122,6 +123,7 @@ impl PropagationRequest {
         Ok(request)
     }
 
+    /// Internal: caller is responsible for calling validate() separately.
     pub fn from_model_spec_unvalidated(
         model: ModelSpec,
         y0: Vec<f64>,
@@ -168,6 +170,7 @@ impl PropagationRequest {
         Ok(request)
     }
 
+    /// Internal: caller is responsible for calling validate() separately.
     pub fn from_custom_model_unvalidated(
         model: Box<dyn PropagationDynamics>,
         y0: Vec<f64>,
@@ -187,7 +190,8 @@ impl PropagationRequest {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Internal: caller is responsible for calling validate() separately.
+    #[expect(clippy::too_many_arguments)]
     pub fn from_nbody_inputs_unvalidated(
         mus: Vec<f64>,
         positions: Arc<[f64]>,
@@ -244,7 +248,8 @@ impl PropagationRequest {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Internal: caller is responsible for calling validate() separately.
+    #[expect(clippy::too_many_arguments)]
     pub fn from_hamiltonian_inputs_unvalidated(
         jac_h: Vec<Vec<Vec<f64>>>,
         clmo: Vec<Vec<u32>>,
@@ -269,7 +274,7 @@ impl PropagationRequest {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn from_hamiltonian_inputs(
         jac_h: Vec<Vec<Vec<f64>>>,
         clmo: Vec<Vec<u32>>,

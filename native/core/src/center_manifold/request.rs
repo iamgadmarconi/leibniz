@@ -36,7 +36,7 @@ impl CenterManifoldMapRequest {
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
-        validate_seeding(self.spec.seeding.clone())?;
+        validate_seeding(&self.spec.seeding)?;
         validate_integration(
             self.spec.integration.method,
             self.spec.integration.dt,
@@ -82,7 +82,7 @@ fn resolve_seeding_strategy(
     }
 }
 
-fn validate_seeding(seeding: CenterManifoldSeedingOptions) -> LeibnizResult<()> {
+fn validate_seeding(seeding: &CenterManifoldSeedingOptions) -> LeibnizResult<()> {
     if seeding.n_seeds == 0 || seeding.n_seeds > MAX_CENTER_MANIFOLD_SEEDS {
         return Err(LeibnizError::validation(format!(
             "seeding.n_seeds must be in 1..={MAX_CENTER_MANIFOLD_SEEDS}"

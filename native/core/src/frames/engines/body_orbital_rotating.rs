@@ -28,9 +28,9 @@ pub(crate) const fn descriptor() -> FrameDescriptor {
 
 fn parse_spec(
     reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
+    frame_params: &HashMap<String, FrameParamValue>,
 ) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::BodyOrbitalRotating, &frame_params)?;
+    expect_no_frame_params(FrameId::BodyOrbitalRotating, frame_params)?;
     Ok(FrameSpec::BodyOrbitalRotating {
         reference_body: normalize_body_name(reference_body, "reference_body")?,
     })

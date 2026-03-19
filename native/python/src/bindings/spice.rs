@@ -97,7 +97,7 @@ fn spice_spkcov(kernel_paths: Vec<String>, spice_id: i32) -> PyResult<Vec<(f64, 
 #[pyo3(signature = (targets, times, frame = "ECLIPJ2000", abcorr = "NONE", observer = "10"))]
 fn spice_body_states<'py>(
     py: Python<'py>,
-    targets: Vec<(String, String)>,   // [(name, spice_id_str), ...]
+    targets: Vec<(String, String)>, // [(name, spice_id_str), ...]
     times: Vec<f64>,
     frame: &str,
     abcorr: &str,
@@ -142,7 +142,9 @@ fn spice_offset_to_heliocentric<'py>(
         .iter()
         .map(|s| {
             let mut a = [0.0; 6];
-            for (i, v) in s.iter().take(6).enumerate() { a[i] = *v; }
+            for (i, v) in s.iter().take(6).enumerate() {
+                a[i] = *v;
+            }
             a
         })
         .collect();
@@ -171,7 +173,9 @@ fn spice_offset_cr3bp_to_heliocentric<'py>(
         .iter()
         .map(|s| {
             let mut a = [0.0; 6];
-            for (i, v) in s.iter().take(6).enumerate() { a[i] = *v; }
+            for (i, v) in s.iter().take(6).enumerate() {
+                a[i] = *v;
+            }
             a
         })
         .collect();
@@ -195,6 +199,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(spice_spkcov, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_body_states, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_offset_to_heliocentric, m)?)?;
-    m.add_function(pyo3::wrap_pyfunction!(spice_offset_cr3bp_to_heliocentric, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(
+        spice_offset_cr3bp_to_heliocentric,
+        m
+    )?)?;
     Ok(())
 }

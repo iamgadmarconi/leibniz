@@ -13,16 +13,12 @@ export function buildArtifactLibraryCallbacks(ctx) {
   function syncLibrationArtifactContext(systemId) {
     const normalized = String(systemId || "").trim();
     if (!normalized) return;
-    if (ctx.els.centralBodyEl.querySelector(`option[value="${normalized}"]`) && ctx.els.centralBodyEl.value !== normalized) {
-      ctx.els.centralBodyEl.value = normalized;
-      ctx.els.centralBodyEl.dispatchEvent(new Event("change", { bubbles: true }));
-    }
+    ctx.form.setCentralBody(normalized);
     const simulationController = ctx.getSimulationController();
     const systemSpec = simulationController?.getCr3bpSystemSpec?.(normalized);
     const primary = typeof systemSpec?.primary === "string" ? systemSpec.primary : "";
-    if (primary && ctx.els.frameBodyEl.querySelector(`option[value="${primary}"]`)) {
-      ctx.els.frameBodyEl.value = primary;
-      ctx.state.currentReferenceBody = primary;
+    if (primary) {
+      ctx.form.setFrameBody(primary);
     }
   }
 
@@ -106,7 +102,7 @@ export function buildArtifactLibraryCallbacks(ctx) {
           ctx.updateArtifactStates();
           return null;
         }
-        if (ctx.state.currentFrameType !== "cr3bp_rotating") {
+        if (ctx.form.getFrameType() !== "cr3bp_rotating") {
           ctx.els.frameSelectEl.value = "cr3bp_rotating";
           if (frameController) {
             await frameController.handleFrameSelectChange();

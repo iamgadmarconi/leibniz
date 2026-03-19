@@ -6,6 +6,8 @@ resolver = "2"
 version = "0.1.0"
 edition = "2024"
 
+[workspace.lints]
+
 [workspace.dependencies]
 nalgebra = "0.33"
 num-complex = "0.4"

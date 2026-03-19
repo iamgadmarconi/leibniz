@@ -31,11 +31,7 @@ impl FrameRequest {
 
         validate_len_limit("sample_times", n_times, MAX_FRAME_TIME_SAMPLES)?;
         if let Some(sample_times) = sample_times.as_ref() {
-            validate_len_limit(
-                "sample_times",
-                sample_times.len(),
-                MAX_FRAME_TIME_SAMPLES,
-            )?;
+            validate_len_limit("sample_times", sample_times.len(), MAX_FRAME_TIME_SAMPLES)?;
             if sample_times.len() != n_times {
                 return Err(LeibnizError::ValueError(format!(
                     "sample_times length {} does not match ephemeris length {}",

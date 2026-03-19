@@ -71,7 +71,7 @@ fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>>
         unreachable!("n-body descriptor received non-n-body spec")
     };
     Ok(Box::new(NBody::new(
-        mus.clone(),
+        mus,
         positions.clone(),
         sample_times.clone(),
     )?))
@@ -95,7 +95,7 @@ pub struct NBody {
 }
 
 impl NBody {
-    pub fn new(mus: Vec<f64>, positions: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
+    pub fn new(mus: &[f64], positions: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
         let n_bodies = mus.len();
         let n_samples = times.len();
         if n_bodies == 0 {
@@ -109,7 +109,7 @@ impl NBody {
         Ok(Self {
             n_bodies,
             n_samples,
-            mus,
+            mus: mus.to_vec(),
             positions,
             times,
         })

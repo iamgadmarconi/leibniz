@@ -121,416 +121,15 @@ function buildVisibleBuiltinModels(models) {
   return [...visibleModels, nbodyModel];
 }
 
-export async function initApp(options = {}) {
-  const { loading = null } = options;
-  const workflowSessionId = (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function")
-    ? globalThis.crypto.randomUUID()
-    : `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const startup = createStartupProgressReporter(loading);
+// ── Startup data loading (extracted from initApp for readability) ─────────
 
-  startup.update("scene", 0.05, "Starting 3D renderer", "Preparing the scene canvas and renderer.");
-  const backgroundPreloadPromise = preloadSceneBackground().then(() => { startup.complete("background"); });
-  const plotAssetPreloadPromise = preloadPlotAssets({
-    onProgress: ({ completed, total, label }) => {
-      startup.update("plots", total > 0 ? completed / total : 1, "Caching plot textures", `Loading ${label}.`);
-    },
-  }).then(() => { startup.complete("plots"); });
-
-  await initScene(document);
-  startup.complete("scene", "Renderer ready", "Scene online. Loading startup data.");
-  setEpochInputToNow();
-
-  // ── DOM elements ───────────────────────────────────────────────────
-  const els = resolveWorkflowElements();
-  const logger = createWorkflowLogger(els.workflowLogStreamEl);
-
-  // Deferred controller references
-  let frameController = null;
-  let workflowController = null;
-  let workflowPanelController = null;
-  let simulationController = null;
-  let artifactLibraryController = null;
-
-  // ── WorkflowContext ────────────────────────────────────────────────
-  const ctx = createWorkflowContext({
-    sessionId: workflowSessionId,
-    els,
-    logger,
-    overlays: null,
-    plot: null,
-    scene: {
-      setCr3bpOrbit, clearCr3bpOrbitOverlay,
-      setCr3bpOrbitFamily, clearCr3bpOrbitFamilyOverlay,
-      setCr3bpManifold, clearCr3bpManifoldOverlay,
-      setTransferArc, clearTransferArcOverlay,
-      setMgadsmTrajectoryArc, setLibrationPoints,
-      previewBodyEphemeris, handleSimulationResult,
-      setupPlaybackUI: (times) => setupPlaybackUI(times, (t) => ctx.plot.updateGroundTrackMarker(t)),
-      addSpacecraftFocusButton,
-    },
-    api: {
-      fetchCr3bpOrbitFamily, fetchCr3bpInitialCondition, fetchReframe,
-      fetchCr3bpManifold, fetchCr3bpCenterManifold, fetchCr3bpCenterManifoldMap,
-      fetchCr3bpCenterManifoldMapLiftPoint, fetchCr3bpHeteroclinicConnections,
-      fetchLambertPorkchop, fetchLambertTransfer, fetchTisserandGraph,
-      fetchMGAEnumerate, fetchMGAOptimize, fetchMGADSMOptimize, fetchMGAPropagate,
-    },
-    librationController: null,
-    getSimulationController: () => simulationController,
-    getFrameController: () => frameController,
-    setMiniStatus,
-  });
-
-  // ── Libration overlay controller ───────────────────────────────────
-  const librationController = createLibrationOverlayController({
-    modelSelectEl: els.modelSelectEl,
-    centralBodyEl: els.centralBodyEl,
-    statusEl: els.librationStatusEl,
-    getCurrentFrameType: () => ctx.state.currentFrameType,
-    setLibrationPoints,
-    clearLibrationPoints,
-    getCachedPayloadById: (artifactId) => artifactLibraryController?.getPayloadById(artifactId),
-    registerArtifact: (artifact) => artifactLibraryController?.registerArtifact(artifact),
-    appendLog: (message) => logger.append(message),
-    updateArtifactStates: () => ctx.updateArtifactStates(),
-    loadPoints: (systemId) => fetchCr3bpLibrationPoints({ system: systemId, session_id: workflowSessionId }),
-  });
-  ctx.librationController = librationController;
-
-  // ── Plot controller & overlay manager ──────────────────────────────
-  const plotController = createPlotController({ root: document, plotly: window.Plotly });
-  ctx.plot = plotController;
-
-  const overlays = createOverlayManager({
-    plotController,
-    getArtifactLibraryController: () => artifactLibraryController,
-    setMiniStatus,
-    scene: {
-      setCr3bpOrbit, clearCr3bpOrbitOverlay,
-      setCr3bpOrbitFamily, clearCr3bpOrbitFamilyOverlay,
-      setCr3bpManifold, clearCr3bpManifoldOverlay,
-    },
-    statusElements: {
-      orbitStatusEl: els.workflowArtifactOrbitStatusEl,
-      familyStatusEl: els.workflowArtifactFamilyStatusEl,
-      manifoldStatusEl: els.workflowArtifactManifoldStatusEl,
-      poincareStatusEl: els.workflowArtifactPoincareStatusEl,
-      heteroclinicStatusEl: els.workflowArtifactHeteroclinicStatusEl,
-    },
-  });
-  ctx.overlays = overlays;
-
-  // ── Artifact UI state ──────────────────────────────────────────────
-  function rebuildUISync() {
-    const sync = createArtifactUISync({ els, state: ctx.state, overlays, librationController, artifactLibraryController });
-    ctx.updateArtifactStates = sync.updateArtifactStates;
-    ctx.setIcStatus = sync.setIcStatus;
-  }
-
-  // ── Artifact library callbacks ─────────────────────────────────────
-  let allActions = null;
-  let runIcGeneration = null;
-
-  const openWorkflowArtifactPanel = createWorkflowArtifactPanelOpener(els, {
-    getWorkflowController: () => workflowController,
-    getWorkflowPanelController: () => workflowPanelController,
-  });
-
-  // Set deferred getters on ctx for artifact-library-callbacks
-  ctx.getActions = () => allActions;
-  ctx.getRunIcGeneration = () => runIcGeneration;
-  ctx.getOpenWorkflowArtifactPanel = () => openWorkflowArtifactPanel;
-
-  const {
-    callbacks: artLibCallbacks,
-    refreshOverlayFlagsFromLibrary,
-    getArtifactActionSpecs,
-    onArtifactAction,
-  } = buildArtifactLibraryCallbacks(ctx);
-
-  // ── Artifact library controller ────────────────────────────────────
-  artifactLibraryController = createArtifactLibraryController({
-    storageKey: ARTIFACT_LIBRARY_STORAGE_KEY,
-    systemSpecs: CR3BP_SYSTEMS,
-    sessionId: workflowSessionId,
-    elements: {
-      artifactLibraryListEl: els.artifactLibraryListEl,
-      artifactShowAllBtn: els.artifactShowAllBtn,
-      artifactHideAllBtn: els.artifactHideAllBtn,
-      artifactClearAllBtn: els.artifactClearAllBtn,
-      workflowHeteroclinicSourceArtifactEl: els.workflowHeteroclinicSourceArtifactEl,
-      workflowHeteroclinicTargetArtifactEl: els.workflowHeteroclinicTargetArtifactEl,
-    },
-    appendWorkflowLog: logger.append,
-    preloadLibrationArtifact: ({ systemId }) => fetchCr3bpLibrationPoints({ system: systemId, session_id: workflowSessionId }),
-    getArtifactActionSpecs,
-    onArtifactAction,
-    ...artLibCallbacks,
-  });
-  ctx.artifacts = artifactLibraryController;
-
-  rebuildUISync();
-  overlays.setOnStateChange(() => ctx.updateArtifactStates());
-
-  // ── Workflow modules ───────────────────────────────────────────────
-  const orbit = createOrbitWorkflow(ctx);
-  const manifold = createManifoldWorkflow(ctx);
-  const center = createCenterWorkflow(ctx);
-  const poincare = createPoincareWorkflow(ctx);
-  const heteroclinic = createHeteroclinicWorkflow(ctx);
-  const lambert = createLambertWorkflow(ctx);
-  const tisserand = createTisserandWorkflow(ctx);
-  const mga = createMgaWorkflow(ctx);
-  const mgadsm = createMgadsmWorkflow(ctx);
-
-  allActions = {
-    ...orbit.actions, ...manifold.actions, ...center.actions,
-    ...poincare.actions, ...heteroclinic.actions, ...lambert.actions,
-    ...tisserand.actions, ...mga.actions, ...mgadsm.actions,
-  };
-
-  // ── IC generation & Poincare lift ──────────────────────────────────
-  const icWorkflow = createIcWorkflow(ctx);
-  runIcGeneration = icWorkflow.runIcGeneration;
-
-  // ── Model / frame synchronisation ──────────────────────────────────
-  ctx.getWorkflowController = () => workflowController;
-  const modelFrameSync = createModelFrameSync(ctx);
-  const { syncCr3bpFrameVisibility, syncWorkflowWithModel, syncWorkflowDrawerSections } = modelFrameSync;
-
-  // ── Artifact drawer helpers ────────────────────────────────────────
-  const setArtifactDrawerOpen = createArtifactDrawerToggle(els, ctx.state);
-
-  // ── Simulation & frame controllers ─────────────────────────────────
-  plotController.bindPhaseAxisHandlers(getLastResult);
-  bindGlobalPlaybackControls();
-
-  simulationController = createSimulationFormController({
-    root: document,
-    focusOnBody,
-    renderResults: (result, context = {}) => {
-      const nextCentralBody = context.centralBody;
-      if (typeof nextCentralBody === "string" && els.frameBodyEl.querySelector(`option[value="${nextCentralBody}"]`)) {
-        els.frameBodyEl.value = nextCentralBody;
-        ctx.state.currentReferenceBody = nextCentralBody;
-      }
-      setLastResult(result);
-      plotController.renderResults(result, { frameType: ctx.state.currentFrameType, referenceBody: ctx.state.currentReferenceBody });
-    },
-    handleSimulationResult,
-    previewBodyEphemeris: async (bodyEphemeris, times, epoch) => {
-      await previewBodyEphemeris(bodyEphemeris, times, epoch);
-      if (getLastResult()) {
-        try { await setReferenceFrame(ctx.state.currentFrameType, ctx.state.currentReferenceBody); } catch { /* non-critical */ }
-      }
-    },
-    onPlaybackReady: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
-    addSpacecraftFocusButton,
-    bodyColors, bodyMuFallback,
-    cr3bpSystems: CR3BP_SYSTEMS, presets,
-    getManeuvers,
-    onManeuverInit: (root) => initManeuverUI(root),
-    onObjectivePanelRender: (el) => renderObjectivePanel(el),
-    onObjectiveStateSubscribe: (cb) => subscribeObjective(cb),
-    simulateRequest: runSimulation,
-    cr3bpInitialConditionRequest: (payload) => fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
-    onFrameBodyOptionsChange: (bodyNames) => {
-      if (!frameController) return;
-      frameController.setAvailableBodyNames(bodyNames);
-      frameController.populateFrameBodySelect();
-    },
-    onRunComplete: async ({ result, context }) => {
-      const isCr3bpRun = context?.selectedModel?.id === "cr3bp";
-      const isBodyOnlyNbodyRun = context?.selectedModel?.id === "nbody" && !(Array.isArray(result?.states) && result.states.length >= 2);
-      if (isCr3bpRun && els.frameSelectEl.value !== "cr3bp_rotating") {
-        els.frameSelectEl.value = "cr3bp_rotating";
-      } else if (!isCr3bpRun && els.frameSelectEl.value === "cr3bp_rotating") {
-        els.frameSelectEl.value = isBodyOnlyNbodyRun ? "sun_inertial" : "body_inertial";
-      }
-      if (isCr3bpRun && context?.centralBody) {
-        const systemSpec = simulationController.getCr3bpSystemSpec(context.centralBody);
-        const primary = systemSpec?.primary;
-        if (typeof primary === "string" && els.frameBodyEl.querySelector(`option[value="${primary}"]`)) {
-          els.frameBodyEl.value = primary;
-          ctx.state.currentReferenceBody = primary;
-        }
-      }
-      if (frameController) await frameController.handleFrameSelectChange();
-      if (isCr3bpRun && librationController.isVisible()) {
-        await librationController.showCurrentSystem({ artifactIdForSystem: artifactLibraryController.librationArtifactId });
-      }
-    },
-    onGroundStationCatalogLoaded: (stations) => setGroundStationGeodata(stations),
-    onSimulationError: ({ error }) => { alert(`Simulation failed: ${error.message}`); },
-  });
-  setFormController(simulationController);
-
-  frameController = createFrameControlsController({
-    root: document,
-    setReferenceFrame,
-    bodyColors,
-    onFrameApplied: async ({ frameType, referenceBody, result }) => {
-      ctx.state.currentFrameType = frameType;
-      ctx.state.currentReferenceBody = referenceBody;
-      if (ctx.state.currentFrameType !== "cr3bp_rotating") {
-        librationController.clearOverlay();
-        overlays.clearOrbitOverlay();
-        overlays.clearOrbitFamilyOverlay();
-        overlays.clearManifoldOverlay();
-        overlays.hidePoincareMapPanel();
-        overlays.hideHeteroclinicMapPanel();
-      } else if (librationController.isVisible()) {
-        void librationController.showCurrentSystem({ artifactIdForSystem: artifactLibraryController.librationArtifactId }).catch(swallow);
-        if (overlays.getOrbitData()?.states?.length) overlays.showOrbitOverlay();
-        if (overlays.getOrbitFamilyData()?.trajectories?.length) overlays.showOrbitFamilyOverlay();
-        if (overlays.getManifoldData()?.trajectories?.length) overlays.showManifoldOverlay();
-        if (overlays.getPoincareData()?.points?.length) overlays.showPoincareMapPanel();
-        if (overlays.getHeteroclinicData()) overlays.showHeteroclinicMapPanel();
-      }
-      const prior = getLastResult();
-      if (!prior) return;
-      const merged = result && result.trajectory_states && result.trajectory_times
-        ? { ...prior, states: result.trajectory_states, times: result.trajectory_times, ground_track_terminator: result.ground_track_terminator }
-        : { ...prior };
-      setLastResult(merged);
-      plotController.renderResults(merged, { frameType: ctx.state.currentFrameType, referenceBody: ctx.state.currentReferenceBody });
-    },
-  });
-
-  // ── Bind events & initialise controllers ───────────────────────────
-  simulationController.bindEvents();
-  frameController.bindEvents();
-
-  const workspaceController = setupWorkspaceTabs();
-  workflowController = createWorkflowController({
-    elements: { dynType: els.dynTypeEl, modelSelect: els.modelSelectEl },
-    getWorkspaceController: () => workspaceController,
-  });
-  workflowController.selectWorkflow("general");
-
-  await artifactLibraryController.loadArtifactLibrary();
-  artifactLibraryController.renderArtifactLibrary();
-  void artifactLibraryController.ensureLibrationArtifactsOnLoad();
-
-  setArtifactDrawerOpen(false);
-  if (els.artifactDrawerOpenBtn) els.artifactDrawerOpenBtn.addEventListener("click", () => setArtifactDrawerOpen(!ctx.state.artifactDrawerOpen));
-
-  workflowPanelController = createWorkflowPanelController({ root: els.workspaceWorkflowWrapEl });
-  workflowPanelController.syncInitialState();
-  workflowPanelController.bindEvents();
-
-  if (els.artifactDrawerCloseBtn) els.artifactDrawerCloseBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
-
-  artifactLibraryController.bindEvents({
-    onClearAll: () => {
-      clearCr3bpOrbit(); clearCr3bpOrbitFamily(); clearCr3bpManifold();
-      clearTransferArcs(); clearLibrationPoints();
-      overlays.setVisiblePoincareArtifactId(null);
-      overlays.hidePoincareMapPanel();
-      overlays.clearHeteroclinicData();
-      refreshOverlayFlagsFromLibrary();
-      ctx.updateArtifactStates();
-    },
-  });
-
-  moveCr3bpSection(els);
-  syncWorkflowDrawerSections();
-
-  els.dynTypeEl.addEventListener("change", syncWorkflowWithModel);
-  els.dynTypeEl.addEventListener("change", syncWorkflowDrawerSections);
-
-  document.addEventListener("leibniz:cr3bp-ic-generated", (event) => {
-    ctx.state.icGenerated = true;
-    const detail = event?.detail;
-    if (detail && Number.isFinite(Number(detail.period_nd))) ctx.state.latestIcPeriodNd = Number(detail.period_nd);
-    ctx.updateArtifactStates();
-  });
-
-  els.modelSelectEl.addEventListener("change", () => {
-    syncCr3bpFrameVisibility();
-    syncWorkflowWithModel();
-    syncWorkflowDrawerSections();
-  });
-
-  if (els.showLibrationBtn) {
-    els.showLibrationBtn.addEventListener("click", () => {
-      void librationController.showCurrentSystem({ artifactIdForSystem: artifactLibraryController.librationArtifactId }).catch((error) => {
-        librationController.setStatus(error instanceof Error ? error.message : String(error), true);
-      });
-    });
-  }
-  if (els.clearLibrationBtn) els.clearLibrationBtn.addEventListener("click", () => librationController.clearOverlay());
-
-  // ── Artifact & transfer button bindings ─────────────────────────────
-  bindArtifactButtons(ctx, { ...allActions, runIcGeneration: icWorkflow.runIcGeneration });
-
-  if (els.workflowTransferComputeBtn) {
-    els.workflowTransferComputeBtn.addEventListener("click", () => {
-      void allActions.computeLambertTransferArtifact().catch(catchToStatus(els.workflowTransferStatusEl));
-    });
-  }
-  if (els.workflowTransferSeedBtn) {
-    els.workflowTransferSeedBtn.addEventListener("click", () => {
-      void allActions.seedLambertTransferToSimulation({ runAfterSeed: false }).catch(catchToStatus(els.workflowTransferStatusEl));
-    });
-  }
-  if (els.workflowTransferRunBtn) {
-    els.workflowTransferRunBtn.addEventListener("click", () => {
-      void allActions.seedLambertTransferToSimulation({ runAfterSeed: true }).catch(catchToStatus(els.workflowTransferStatusEl));
-    });
-  }
-
-  // ── Form sync bindings ─────────────────────────────────────────────
-  if (els.cr3bpLibrationPointEl && els.workflowCenterLibrationPointEl && els.workflowOrbitLibrationPointEl) {
-    const syncLibrationPoint = () => {
-      els.workflowCenterLibrationPointEl.value = els.cr3bpLibrationPointEl.value;
-      els.workflowOrbitLibrationPointEl.value = els.cr3bpLibrationPointEl.value;
-    };
-    els.cr3bpLibrationPointEl.addEventListener("change", syncLibrationPoint);
-    syncLibrationPoint();
-  }
-  if (els.workflowCenterSectionCoordEl) {
-    const syncAxes = () => poincare.setPoincareAxisOptions(inferValidAxes(els.workflowCenterSectionCoordEl.value));
-    els.workflowCenterSectionCoordEl.addEventListener("change", syncAxes);
-    syncAxes();
-  }
-  if (els.workflowHeteroclinicSectionAxisEl || els.workflowHeteroclinicPlaneCoordXEl || els.workflowHeteroclinicPlaneCoordYEl) {
-    const syncSectionPlane = () => syncHeteroCoordsFn(els.workflowHeteroclinicSectionAxisEl, els.workflowHeteroclinicPlaneCoordXEl, els.workflowHeteroclinicPlaneCoordYEl);
-    els.workflowHeteroclinicSectionAxisEl?.addEventListener("change", syncSectionPlane);
-    els.workflowHeteroclinicPlaneCoordXEl?.addEventListener("change", syncSectionPlane);
-    els.workflowHeteroclinicPlaneCoordYEl?.addEventListener("change", syncSectionPlane);
-    syncSectionPlane();
-  }
-  if (els.workflowOrbitFamilyEl) {
-    const seedFieldEls = {
-      zenith: els.workflowOrbitZenithFieldEl, amplitudeX: els.workflowOrbitAmplitudeXFieldEl,
-      amplitudeY: els.workflowOrbitAmplitudeYFieldEl, amplitudeZ: els.workflowOrbitAmplitudeZFieldEl,
-      targetJacobi: els.workflowOrbitTargetJacobiFieldEl, targetParameterEl: els.workflowFamilyTargetParameterEl,
-      phi: els.workflowOrbitPhiFieldEl, psi: els.workflowOrbitPsiFieldEl,
-    };
-    els.workflowOrbitFamilyEl.addEventListener("change", () => {
-      syncFamilyAxisFn(els.workflowOrbitFamilyEl, els.workflowFamilyTargetParameterEl);
-      syncSeedVisibilityFn(els.workflowOrbitFamilyEl, seedFieldEls);
-    });
-    els.workflowFamilyTargetParameterEl?.addEventListener("change", () => syncSeedVisibilityFn(els.workflowOrbitFamilyEl, seedFieldEls));
-    syncFamilyAxisFn(els.workflowOrbitFamilyEl, els.workflowFamilyTargetParameterEl);
-    syncSeedVisibilityFn(els.workflowOrbitFamilyEl, seedFieldEls);
-  }
-
-  setupPanelToggle();
-  setupSidebarTabs();
-  plotController.bindWorkflowPointClick((point) => {
-    void (async () => {
-      const handled = await lambert.actions.onWorkflowPointClick(point);
-      if (!handled) {
-        const flybyHandled = await mgadsm.actions.onWorkflowPointClick(point);
-        if (!flybyHandled) await icWorkflow.onWorkflowMapPointClick(point);
-      }
-    })();
-  });
-  setupGlobalHotkeys();
-
-  // ── Load remote data ───────────────────────────────────────────────
+async function loadStartupCatalogs({
+  startup, ctx, els,
+  simulationController, frameController,
+  tisserand, mga, mgadsm, lambert,
+  syncCr3bpFrameVisibility, syncWorkflowWithModel, syncWorkflowDrawerSections,
+  backgroundPreloadPromise, plotAssetPreloadPromise,
+}) {
   startup.update("models", 0.1, "Loading startup data", "Fetching model catalog.");
   startup.update("bodies", 0.1, "Loading startup data", "Fetching body catalog.");
   const [modelsResult, bodiesResult] = await Promise.allSettled([fetchModels(), fetchBodies()]);
@@ -606,4 +205,440 @@ export async function initApp(options = {}) {
     await Promise.allSettled([backgroundPreloadPromise, plotAssetPreloadPromise]);
     startup.complete("initialView", "Startup complete", "Fallback startup is ready.");
   }
+}
+
+export async function initApp(options = {}) {
+  const { loading = null } = options;
+  const workflowSessionId = (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function")
+    ? globalThis.crypto.randomUUID()
+    : `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const startup = createStartupProgressReporter(loading);
+
+  startup.update("scene", 0.05, "Starting 3D renderer", "Preparing the scene canvas and renderer.");
+  const backgroundPreloadPromise = preloadSceneBackground().then(() => { startup.complete("background"); });
+  const plotAssetPreloadPromise = preloadPlotAssets({
+    onProgress: ({ completed, total, label }) => {
+      startup.update("plots", total > 0 ? completed / total : 1, "Caching plot textures", `Loading ${label}.`);
+    },
+  }).then(() => { startup.complete("plots"); });
+
+  await initScene(document);
+  startup.complete("scene", "Renderer ready", "Scene online. Loading startup data.");
+  setEpochInputToNow();
+
+  // ── DOM elements ───────────────────────────────────────────────────
+  const els = resolveWorkflowElements();
+  const logger = createWorkflowLogger(els.workflowLogStreamEl);
+
+  // Service registry — collects all services so deferred references
+  // resolve through a single, inspectable object rather than scattered
+  // closures.  Accessing a service before it is registered throws an
+  // explicit error instead of silently returning null.
+  const services = {
+    _refs: {},
+    register(name, impl) { this._refs[name] = impl; },
+    get(name) {
+      const c = this._refs[name];
+      if (!c) throw new Error(`Service "${name}" accessed before registration`);
+      return c;
+    },
+    tryGet(name) { return this._refs[name] ?? null; },
+  };
+
+  // ── WorkflowContext ────────────────────────────────────────────────
+  const ctx = createWorkflowContext({
+    sessionId: workflowSessionId,
+    els,
+    logger,
+    scene: {
+      setCr3bpOrbit, clearCr3bpOrbitOverlay,
+      setCr3bpOrbitFamily, clearCr3bpOrbitFamilyOverlay,
+      setCr3bpManifold, clearCr3bpManifoldOverlay,
+      setTransferArc, clearTransferArcOverlay,
+      setMgadsmTrajectoryArc, setLibrationPoints,
+      previewBodyEphemeris, handleSimulationResult,
+      setupPlaybackUI: (times) => setupPlaybackUI(times, (t) => ctx.plot.updateGroundTrackMarker(t)),
+      addSpacecraftFocusButton,
+    },
+    api: {
+      fetchCr3bpOrbitFamily, fetchCr3bpInitialCondition, fetchReframe,
+      fetchCr3bpManifold, fetchCr3bpCenterManifold, fetchCr3bpCenterManifoldMap,
+      fetchCr3bpCenterManifoldMapLiftPoint, fetchCr3bpHeteroclinicConnections,
+      fetchLambertPorkchop, fetchLambertTransfer, fetchTisserandGraph,
+      fetchMGAEnumerate, fetchMGAOptimize, fetchMGADSMOptimize, fetchMGAPropagate,
+    },
+    services,
+    setMiniStatus,
+  });
+
+  // ── Libration overlay controller ───────────────────────────────────
+  const librationController = createLibrationOverlayController({
+    modelSelectEl: els.modelSelectEl,
+    centralBodyEl: els.centralBodyEl,
+    statusEl: els.librationStatusEl,
+    getCurrentFrameType: () => ctx.form.getFrameType(),
+    setLibrationPoints,
+    clearLibrationPoints,
+    getCachedPayloadById: (artifactId) => services.tryGet("artifactLibrary")?.getPayloadById(artifactId),
+    registerArtifact: (artifact) => services.tryGet("artifactLibrary")?.registerArtifact(artifact),
+    appendLog: (message) => logger.append(message),
+    updateArtifactStates: () => ctx.updateArtifactStates(),
+    loadPoints: (systemId) => fetchCr3bpLibrationPoints({ system: systemId, session_id: workflowSessionId }),
+  });
+  services.register("libration", librationController);
+
+  // ── Plot controller & overlay manager ──────────────────────────────
+  const plotController = createPlotController({ root: document });
+  services.register("plot", plotController);
+
+  const overlays = createOverlayManager({
+    plotController,
+    getArtifactLibraryController: () => services.tryGet("artifactLibrary"),
+    setMiniStatus,
+    scene: {
+      setCr3bpOrbit, clearCr3bpOrbitOverlay,
+      setCr3bpOrbitFamily, clearCr3bpOrbitFamilyOverlay,
+      setCr3bpManifold, clearCr3bpManifoldOverlay,
+    },
+    statusElements: {
+      orbitStatusEl: els.workflowArtifactOrbitStatusEl,
+      familyStatusEl: els.workflowArtifactFamilyStatusEl,
+      manifoldStatusEl: els.workflowArtifactManifoldStatusEl,
+      poincareStatusEl: els.workflowArtifactPoincareStatusEl,
+      heteroclinicStatusEl: els.workflowArtifactHeteroclinicStatusEl,
+    },
+  });
+  services.register("overlays", overlays);
+
+  // ── Artifact UI state ──────────────────────────────────────────────
+  function rebuildUISync() {
+    const sync = createArtifactUISync({ els, state: ctx.state, overlays, librationController, artifactLibraryController: services.tryGet("artifactLibrary") });
+    ctx.updateArtifactStates = sync.updateArtifactStates;
+    ctx.setIcStatus = sync.setIcStatus;
+  }
+
+  // ── Artifact library callbacks ─────────────────────────────────────
+  let allActions = null;
+  let runIcGeneration = null;
+
+  const openWorkflowArtifactPanel = createWorkflowArtifactPanelOpener(ctx.form, {
+    getWorkflowController: () => services.tryGet("workflow"),
+    getWorkflowPanelController: () => services.tryGet("workflowPanel"),
+  });
+
+  // Set deferred getters on ctx for artifact-library-callbacks
+  ctx.getActions = () => allActions;
+  ctx.getRunIcGeneration = () => runIcGeneration;
+  ctx.getOpenWorkflowArtifactPanel = () => openWorkflowArtifactPanel;
+
+  const {
+    callbacks: artLibCallbacks,
+    refreshOverlayFlagsFromLibrary,
+    getArtifactActionSpecs,
+    onArtifactAction,
+  } = buildArtifactLibraryCallbacks(ctx);
+
+  // ── Artifact library controller ────────────────────────────────────
+  const artifactLibraryController = createArtifactLibraryController({
+    storageKey: ARTIFACT_LIBRARY_STORAGE_KEY,
+    systemSpecs: CR3BP_SYSTEMS,
+    sessionId: workflowSessionId,
+    elements: {
+      artifactLibraryListEl: els.artifactLibraryListEl,
+      artifactShowAllBtn: els.artifactShowAllBtn,
+      artifactHideAllBtn: els.artifactHideAllBtn,
+      artifactClearAllBtn: els.artifactClearAllBtn,
+      workflowHeteroclinicSourceArtifactEl: els.workflowHeteroclinicSourceArtifactEl,
+      workflowHeteroclinicTargetArtifactEl: els.workflowHeteroclinicTargetArtifactEl,
+    },
+    appendWorkflowLog: logger.append,
+    preloadLibrationArtifact: ({ systemId }) => fetchCr3bpLibrationPoints({ system: systemId, session_id: workflowSessionId }),
+    getArtifactActionSpecs,
+    onArtifactAction,
+    ...artLibCallbacks,
+  });
+  services.register("artifactLibrary", artifactLibraryController);
+
+  rebuildUISync();
+  // App-lifetime subscriptions — no unsubscribe needed for this SPA.
+  // If modules are ever conditionally loaded/unloaded, capture return values.
+  overlays.setOnStateChange(() => ctx.updateArtifactStates());
+  ctx.subscribeState(() => ctx.updateArtifactStates());
+
+  // ── Workflow modules ───────────────────────────────────────────────
+  const orbit = createOrbitWorkflow(ctx);
+  const manifold = createManifoldWorkflow(ctx);
+  const center = createCenterWorkflow(ctx);
+  const poincare = createPoincareWorkflow(ctx);
+  const heteroclinic = createHeteroclinicWorkflow(ctx);
+  const lambert = createLambertWorkflow(ctx);
+  const tisserand = createTisserandWorkflow(ctx);
+  const mga = createMgaWorkflow(ctx);
+  const mgadsm = createMgadsmWorkflow(ctx);
+
+  allActions = {
+    ...orbit.actions, ...manifold.actions, ...center.actions,
+    ...poincare.actions, ...heteroclinic.actions, ...lambert.actions,
+    ...tisserand.actions, ...mga.actions, ...mgadsm.actions,
+  };
+
+  // ── IC generation & Poincare lift ──────────────────────────────────
+  const icWorkflow = createIcWorkflow(ctx);
+  runIcGeneration = icWorkflow.runIcGeneration;
+
+  // ── Model / frame synchronisation ──────────────────────────────────
+  const modelFrameSync = createModelFrameSync(ctx);
+  const { syncCr3bpFrameVisibility, syncWorkflowWithModel, syncWorkflowDrawerSections } = modelFrameSync;
+
+  // ── Artifact drawer helpers ────────────────────────────────────────
+  const setArtifactDrawerOpen = createArtifactDrawerToggle(els, ctx.state);
+
+  // ── Simulation & frame controllers ─────────────────────────────────
+  plotController.bindPhaseAxisHandlers(getLastResult);
+  bindGlobalPlaybackControls();
+
+  const simulationController = createSimulationFormController({
+    root: document,
+    focusOnBody,
+    renderResults: (result, context = {}) => {
+      const nextCentralBody = context.centralBody;
+      if (typeof nextCentralBody === "string") {
+        ctx.form.setFrameBody(nextCentralBody);
+      }
+      setLastResult(result);
+      plotController.renderResults(result, { frameType: ctx.form.getFrameType(), referenceBody: ctx.form.getFrameBody() });
+    },
+    handleSimulationResult,
+    previewBodyEphemeris: async (bodyEphemeris, times, epoch) => {
+      await previewBodyEphemeris(bodyEphemeris, times, epoch);
+      if (getLastResult()) {
+        try { await setReferenceFrame(ctx.form.getFrameType(), ctx.form.getFrameBody()); } catch { /* non-critical */ }
+      }
+    },
+    onPlaybackReady: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
+    addSpacecraftFocusButton,
+    bodyColors, bodyMuFallback,
+    cr3bpSystems: CR3BP_SYSTEMS, presets,
+    getManeuvers,
+    onManeuverInit: (root) => initManeuverUI(root),
+    onObjectivePanelRender: (el) => renderObjectivePanel(el),
+    onObjectiveStateSubscribe: (cb) => subscribeObjective(cb),
+    simulateRequest: runSimulation,
+    cr3bpInitialConditionRequest: (payload) => fetchCr3bpInitialCondition({ ...payload, session_id: workflowSessionId }),
+    onFrameBodyOptionsChange: (bodyNames) => {
+      const fc = services.tryGet("frame");
+      if (!fc) return;
+      fc.setAvailableBodyNames(bodyNames);
+      fc.populateFrameBodySelect();
+    },
+    onRunComplete: async ({ result, context }) => {
+      const isCr3bpRun = context?.selectedModel?.id === "cr3bp";
+      const isBodyOnlyNbodyRun = context?.selectedModel?.id === "nbody" && !(Array.isArray(result?.states) && result.states.length >= 2);
+      if (isCr3bpRun && ctx.form.getFrameType() !== "cr3bp_rotating") {
+        ctx.form.setFrameType("cr3bp_rotating");
+      } else if (!isCr3bpRun && ctx.form.getFrameType() === "cr3bp_rotating") {
+        ctx.form.setFrameType(isBodyOnlyNbodyRun ? "sun_inertial" : "body_inertial");
+      }
+      if (isCr3bpRun && context?.centralBody) {
+        const systemSpec = simulationController.getCr3bpSystemSpec(context.centralBody);
+        const primary = systemSpec?.primary;
+        if (typeof primary === "string") {
+          ctx.form.setFrameBody(primary);
+        }
+      }
+      const fc = services.tryGet("frame");
+      if (fc) await fc.handleFrameSelectChange();
+      if (isCr3bpRun && librationController.isVisible()) {
+        await librationController.showCurrentSystem({ artifactIdForSystem: services.get("artifactLibrary").librationArtifactId });
+      }
+    },
+    onGroundStationCatalogLoaded: (stations) => setGroundStationGeodata(stations),
+    onSimulationError: ({ error }) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      logger.append(`Simulation error: ${msg}`);
+      setMiniStatus(els.workflowArtifactOrbitStatusEl, `Simulation failed: ${msg}`, true);
+    },
+  });
+  setFormController(simulationController);
+  services.register("simulation", simulationController);
+
+  const frameController = createFrameControlsController({
+    root: document,
+    setReferenceFrame,
+    bodyColors,
+    onFrameApplied: async ({ frameType, referenceBody, result }) => {
+      if (frameType !== "cr3bp_rotating") {
+        librationController.clearOverlay();
+        overlays.clearOrbitOverlay();
+        overlays.clearOrbitFamilyOverlay();
+        overlays.clearManifoldOverlay();
+        overlays.hidePoincareMapPanel();
+        overlays.hideHeteroclinicMapPanel();
+      } else if (librationController.isVisible()) {
+        void librationController.showCurrentSystem({ artifactIdForSystem: services.get("artifactLibrary").librationArtifactId }).catch(swallow);
+        if (overlays.getOrbitData()?.states?.length) overlays.showOrbitOverlay();
+        if (overlays.getOrbitFamilyData()?.trajectories?.length) overlays.showOrbitFamilyOverlay();
+        if (overlays.getManifoldData()?.trajectories?.length) overlays.showManifoldOverlay();
+        if (overlays.getPoincareData()?.points?.length) overlays.showPoincareMapPanel();
+        if (overlays.getHeteroclinicData()) overlays.showHeteroclinicMapPanel();
+      }
+      const prior = getLastResult();
+      if (!prior) return;
+      const merged = result && result.trajectory_states && result.trajectory_times
+        ? { ...prior, states: result.trajectory_states, times: result.trajectory_times, ground_track_terminator: result.ground_track_terminator }
+        : { ...prior };
+      setLastResult(merged);
+      plotController.renderResults(merged, { frameType, referenceBody });
+    },
+  });
+
+  services.register("frame", frameController);
+
+  // ── Bind events & initialise controllers ───────────────────────────
+  simulationController.bindEvents();
+  frameController.bindEvents();
+
+  const workspaceController = setupWorkspaceTabs();
+  const workflowController = createWorkflowController({
+    elements: { dynType: els.dynTypeEl, modelSelect: els.modelSelectEl },
+    getWorkspaceController: () => workspaceController,
+  });
+  workflowController.selectWorkflow("general");
+  services.register("workflow", workflowController);
+
+  await artifactLibraryController.loadArtifactLibrary();
+  artifactLibraryController.renderArtifactLibrary();
+  void artifactLibraryController.ensureLibrationArtifactsOnLoad();
+
+  setArtifactDrawerOpen(false);
+  if (els.artifactDrawerOpenBtn) els.artifactDrawerOpenBtn.addEventListener("click", () => setArtifactDrawerOpen(!ctx.state.artifactDrawerOpen));
+
+  const workflowPanelController = createWorkflowPanelController({ root: els.workspaceWorkflowWrapEl });
+  workflowPanelController.syncInitialState();
+  workflowPanelController.bindEvents();
+  services.register("workflowPanel", workflowPanelController);
+
+  if (els.artifactDrawerCloseBtn) els.artifactDrawerCloseBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
+
+  artifactLibraryController.bindEvents({
+    onClearAll: () => {
+      clearCr3bpOrbit(); clearCr3bpOrbitFamily(); clearCr3bpManifold();
+      clearTransferArcs(); clearLibrationPoints();
+      overlays.setVisiblePoincareArtifactId(null);
+      overlays.hidePoincareMapPanel();
+      overlays.clearHeteroclinicData();
+      refreshOverlayFlagsFromLibrary();
+      ctx.updateArtifactStates();
+    },
+  });
+
+  moveCr3bpSection(els);
+  syncWorkflowDrawerSections();
+
+  els.dynTypeEl.addEventListener("change", syncWorkflowWithModel);
+  els.dynTypeEl.addEventListener("change", syncWorkflowDrawerSections);
+
+  document.addEventListener("leibniz:cr3bp-ic-generated", (event) => {
+    ctx.state.icGenerated = true;
+    const detail = event?.detail;
+    if (detail && Number.isFinite(Number(detail.period_nd))) ctx.state.latestIcPeriodNd = Number(detail.period_nd);
+    // Reactive state auto-triggers updateArtifactStates via subscribeState
+  });
+
+  els.modelSelectEl.addEventListener("change", () => {
+    syncCr3bpFrameVisibility();
+    syncWorkflowWithModel();
+    syncWorkflowDrawerSections();
+  });
+
+  if (els.showLibrationBtn) {
+    els.showLibrationBtn.addEventListener("click", () => {
+      void librationController.showCurrentSystem({ artifactIdForSystem: artifactLibraryController.librationArtifactId }).catch((error) => {
+        librationController.setStatus(error instanceof Error ? error.message : String(error), true);
+      });
+    });
+  }
+  if (els.clearLibrationBtn) els.clearLibrationBtn.addEventListener("click", () => librationController.clearOverlay());
+
+  // ── Artifact & transfer button bindings ─────────────────────────────
+  bindArtifactButtons(ctx, { ...allActions, runIcGeneration: icWorkflow.runIcGeneration });
+
+  if (els.workflowTransferComputeBtn) {
+    els.workflowTransferComputeBtn.addEventListener("click", () => {
+      void allActions.computeLambertTransferArtifact().catch(catchToStatus(els.workflowTransferStatusEl));
+    });
+  }
+  if (els.workflowTransferSeedBtn) {
+    els.workflowTransferSeedBtn.addEventListener("click", () => {
+      void allActions.seedLambertTransferToSimulation({ runAfterSeed: false }).catch(catchToStatus(els.workflowTransferStatusEl));
+    });
+  }
+  if (els.workflowTransferRunBtn) {
+    els.workflowTransferRunBtn.addEventListener("click", () => {
+      void allActions.seedLambertTransferToSimulation({ runAfterSeed: true }).catch(catchToStatus(els.workflowTransferStatusEl));
+    });
+  }
+
+  // ── Form sync bindings ─────────────────────────────────────────────
+  if (els.cr3bpLibrationPointEl && els.workflowCenterLibrationPointEl && els.workflowOrbitLibrationPointEl) {
+    const syncLibrationPoint = () => {
+      els.workflowCenterLibrationPointEl.value = els.cr3bpLibrationPointEl.value;
+      els.workflowOrbitLibrationPointEl.value = els.cr3bpLibrationPointEl.value;
+    };
+    els.cr3bpLibrationPointEl.addEventListener("change", syncLibrationPoint);
+    syncLibrationPoint();
+  }
+  if (els.workflowCenterSectionCoordEl) {
+    const syncAxes = () => poincare.setPoincareAxisOptions(inferValidAxes(els.workflowCenterSectionCoordEl.value));
+    els.workflowCenterSectionCoordEl.addEventListener("change", syncAxes);
+    syncAxes();
+  }
+  if (els.workflowHeteroclinicSectionAxisEl || els.workflowHeteroclinicPlaneCoordXEl || els.workflowHeteroclinicPlaneCoordYEl) {
+    const syncSectionPlane = () => syncHeteroCoordsFn(els.workflowHeteroclinicSectionAxisEl, els.workflowHeteroclinicPlaneCoordXEl, els.workflowHeteroclinicPlaneCoordYEl);
+    els.workflowHeteroclinicSectionAxisEl?.addEventListener("change", syncSectionPlane);
+    els.workflowHeteroclinicPlaneCoordXEl?.addEventListener("change", syncSectionPlane);
+    els.workflowHeteroclinicPlaneCoordYEl?.addEventListener("change", syncSectionPlane);
+    syncSectionPlane();
+  }
+  if (els.workflowOrbitFamilyEl) {
+    const seedFieldEls = {
+      zenith: els.workflowOrbitZenithFieldEl, amplitudeX: els.workflowOrbitAmplitudeXFieldEl,
+      amplitudeY: els.workflowOrbitAmplitudeYFieldEl, amplitudeZ: els.workflowOrbitAmplitudeZFieldEl,
+      targetJacobi: els.workflowOrbitTargetJacobiFieldEl, targetParameterEl: els.workflowFamilyTargetParameterEl,
+      phi: els.workflowOrbitPhiFieldEl, psi: els.workflowOrbitPsiFieldEl,
+    };
+    els.workflowOrbitFamilyEl.addEventListener("change", () => {
+      syncFamilyAxisFn(els.workflowOrbitFamilyEl, els.workflowFamilyTargetParameterEl);
+      syncSeedVisibilityFn(els.workflowOrbitFamilyEl, seedFieldEls);
+    });
+    els.workflowFamilyTargetParameterEl?.addEventListener("change", () => syncSeedVisibilityFn(els.workflowOrbitFamilyEl, seedFieldEls));
+    syncFamilyAxisFn(els.workflowOrbitFamilyEl, els.workflowFamilyTargetParameterEl);
+    syncSeedVisibilityFn(els.workflowOrbitFamilyEl, seedFieldEls);
+  }
+
+  setupPanelToggle();
+  setupSidebarTabs();
+  // Chain of responsibility — each handler returns true if it consumed the click
+  const workflowPointClickHandlers = [
+    (point) => lambert.actions.onWorkflowPointClick(point),
+    (point) => mgadsm.actions.onWorkflowPointClick(point),
+    (point) => icWorkflow.onWorkflowMapPointClick(point),
+  ];
+  plotController.bindWorkflowPointClick((point) => {
+    void (async () => {
+      for (const handler of workflowPointClickHandlers) {
+        if (await handler(point)) return;
+      }
+    })();
+  });
+  setupGlobalHotkeys();
+
+  // ── Load remote data ───────────────────────────────────────────────
+  await loadStartupCatalogs({
+    startup, ctx, els,
+    simulationController, frameController,
+    tisserand, mga, mgadsm, lambert,
+    syncCr3bpFrameVisibility, syncWorkflowWithModel, syncWorkflowDrawerSections,
+    backgroundPreloadPromise, plotAssetPreloadPromise,
+  });
 }

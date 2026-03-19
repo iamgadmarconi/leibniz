@@ -48,7 +48,7 @@ pub fn frame_xyz_basis(
     frame_params: &HashMap<String, FrameParamValue>,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameVectorsResult> {
-    let spec = FrameSpec::parse(frame_type, reference_body, frame_params.clone())?;
+    let spec = FrameSpec::parse(frame_type, reference_body, frame_params)?;
     let n_points = ctx
         .body_ephemeris
         .bodies()
@@ -343,7 +343,7 @@ impl FrameVectorsRequest {
         spice: Option<&dyn SpiceBackend>,
         frame_type: &str,
         reference_body: &str,
-        frame_params: HashMap<String, FrameParamValue>,
+        frame_params: &HashMap<String, FrameParamValue>,
     ) -> LeibnizResult<FrameVectorsBundle> {
         let ctx = crate::frames::FrameContext {
             body_ephemeris: &self.body_ephemeris,
@@ -352,7 +352,7 @@ impl FrameVectorsRequest {
             trajectory_times: self.trajectory_times.as_deref(),
         };
 
-        let frame_xyz = frame_xyz_basis(spice, frame_type, reference_body, &frame_params, &ctx)?;
+        let frame_xyz = frame_xyz_basis(spice, frame_type, reference_body, frame_params, &ctx)?;
 
         let lvlh = if let Some(ref states) = self.trajectory_states {
             let ref_pos = resolve_body_positions(&self.body_ephemeris, reference_body);

@@ -1,4 +1,4 @@
-import * as THREE from "three";
+import { Vector3 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 export class CameraController {
@@ -15,10 +15,10 @@ export class CameraController {
     this._transitioning = false;
     this._transitionStart = 0;
     this._transitionDuration = 1.0;
-    this._startTarget = new THREE.Vector3();
-    this._endTarget = new THREE.Vector3();
-    this._startPosition = new THREE.Vector3();
-    this._endPosition = new THREE.Vector3();
+    this._startTarget = new Vector3();
+    this._endTarget = new Vector3();
+    this._startPosition = new Vector3();
+    this._endPosition = new Vector3();
   }
 
   focusBody(bodyName, position, radius) {
@@ -32,7 +32,7 @@ export class CameraController {
     this._endTarget.set(position.x, position.y, position.z);
 
     const viewDist = Math.max(radius * 3, 0.002);
-    const dir = new THREE.Vector3()
+    const dir = new Vector3()
       .copy(this.camera.position)
       .sub(this.controls.target);
     if (dir.length() < 0.001) dir.set(1, 0.5, 1);

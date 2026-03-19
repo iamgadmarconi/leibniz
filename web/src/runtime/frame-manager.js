@@ -60,8 +60,7 @@ export function initFrameManager(sctx, { bodyManager }) {
       const data = await fetchReframe(frameType, referenceBody, frameParams);
       if (!data || !data.body_ephemeris) return null;
 
-      sctx.frameVectorsData = data.frame_vectors ?? null;
-      sctx.frameReferenceBody = referenceBody;
+      sctx.setFrameContext(data.frame_vectors, referenceBody);
 
       await bodyManager.applyBodyEphemeris(data.body_ephemeris);
 
@@ -71,9 +70,8 @@ export function initFrameManager(sctx, { bodyManager }) {
         && Array.isArray(data.trajectory_times)
         && data.trajectory_times.length === data.trajectory_states.length
       ) {
-        sctx.scStates = data.trajectory_states;
-        sctx.animTimes = data.trajectory_times;
-        sctx.animEpochET = approxEpochToET(sctx.epochStr);
+        sctx.setTrajectoryData(data.trajectory_states, data.trajectory_times);
+        sctx.setAnimationState({ epochET: approxEpochToET(sctx.epochStr) });
         sctx.trajectoryRenderer.rebuildVertices(data.trajectory_states, SCENE_SCALE, eclipticToScene);
         if (sctx.trajectoryRenderer.burnMarkers) {
           sctx.scene.remove(sctx.trajectoryRenderer.burnMarkers);
@@ -86,7 +84,7 @@ export function initFrameManager(sctx, { bodyManager }) {
           }
         }
       } else {
-        sctx.scStates = null;
+        sctx.setTrajectoryData(null, null);
       }
 
       bodyManager.refreshSceneForCurrentTime();

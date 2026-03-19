@@ -153,7 +153,11 @@ export const CONDITION_TYPES = [
 // State
 // ---------------------------------------------------------------------------
 
-let nextId = 1;
+function nextId() {
+  return (typeof crypto !== "undefined" && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `obj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 /**
  * Queue item: { id, kind: "objective"|"condition", objectiveType?, conditionType?, params: {} }
@@ -191,7 +195,7 @@ function condDefaultParams(condType) {
 export function addObjective(objectiveType = "set_apoapsis") {
   store.setState((prev) => ({
     ...prev,
-    queue: [...prev.queue, { id: nextId++, kind: "objective", objectiveType, params: defaultParams(objectiveType) }],
+    queue: [...prev.queue, { id: nextId(), kind: "objective", objectiveType, params: defaultParams(objectiveType) }],
     plan_result: null,
   }));
 }
@@ -199,7 +203,7 @@ export function addObjective(objectiveType = "set_apoapsis") {
 export function addCondition(conditionType = "apoapsis") {
   store.setState((prev) => ({
     ...prev,
-    queue: [...prev.queue, { id: nextId++, kind: "condition", conditionType, params: condDefaultParams(conditionType) }],
+    queue: [...prev.queue, { id: nextId(), kind: "condition", conditionType, params: condDefaultParams(conditionType) }],
     plan_result: null,
   }));
 }

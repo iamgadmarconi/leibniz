@@ -47,6 +47,7 @@
   display: none;
   flex-direction: column;
   gap: 18px;
+  content-visibility: auto;
 }
 
 .sidebar .tab-panel.active {

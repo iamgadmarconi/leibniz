@@ -1,9 +1,7 @@
-pub use crate::math::{mul_mat3_vec3, mul_mat6_vec6_2d as mul_mat6_vec6};
+pub use crate::math::mul_mat3_vec3;
 
 // Re-export interpolation helpers so existing call sites in the frames module keep working.
-pub use crate::interpolation::{
-    interp_matrix3_at, interp_scalar_at, interp_scalars, interp_vector_at, interp_vectors,
-};
+pub use crate::interpolation::{interp_scalar_at, interp_vector_at};
 
 pub fn finite_difference_velocity(positions: &[[f64; 3]], times: &[f64]) -> Vec<[f64; 3]> {
     let n = positions.len();

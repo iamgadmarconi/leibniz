@@ -10,6 +10,7 @@ import { renderPerturbationPlot } from "./perturbation-plot.js";
 import { renderGroundTrack, updateGroundTrackMarker } from "./ground-track.js";
 import { renderWorkflowPanel, activateWorkflowTab, bindWorkflowPointClick } from "./workflow-panel.js";
 import { attachMiddleMousePan, bindPhaseAxisHandlers } from "./tab-bindings.js";
+import { loadPlotly } from "./plotly-loader.js";
 
 export { preloadPlotAssets };
 
@@ -24,9 +25,6 @@ export function createPlotController(config) {
 
   if (!root) {
     throw new Error("createPlotController requires a root document");
-  }
-  if (!plotly) {
-    throw new Error("createPlotController requires Plotly");
   }
 
   const timeseriesEl = getRequiredElement(root, "timeseries");
@@ -105,9 +103,18 @@ export function createPlotController(config) {
     });
   }
 
-  attachMiddleMousePan(root, plotly);
+  async function ensurePlotly() {
+    if (pctx.plotly) return pctx.plotly;
+    pctx.plotly = await loadPlotly();
+    return pctx.plotly;
+  }
 
-  function renderResults(result, context = {}) {
+  // Attach middle-mouse pan — needs plotly, so we lazily resolve it.
+  ensurePlotly().then((pl) => attachMiddleMousePan(root, pl));
+
+  async function renderResults(result, context = {}) {
+    const plotly = await ensurePlotly();
+
     pctx.latestResult = result;
     pctx.latestFrameType = context.frameType || pctx.latestFrameType;
     pctx.latestReferenceBody = context.referenceBody || pctx.latestReferenceBody;
