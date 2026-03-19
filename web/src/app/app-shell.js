@@ -660,7 +660,7 @@ export async function renderAppShell(root = document) {
                   <div class="workflow-artifact-actions">
                     <button id="workflowMgaOptimizeBtn" type="button" class="subtle-btn">Optimize MGA</button>
                     <button id="workflowMgaSeedBtn" type="button" class="subtle-btn">Seed Simulation</button>
-                    <button id="workflowMgaRunBtn" type="button" class="subtle-btn">Plot 3D</button>
+                    <button id="workflowMgaRunBtn" type="button" class="subtle-btn">Seed + Run</button>
                   </div>
                   <div id="workflowMgaStatus" class="mini-status"></div>
                   <div id="workflowMgaSequenceList" class="workflow-shared-note"></div>
@@ -812,7 +812,7 @@ export async function renderAppShell(root = document) {
                   <div class="workflow-artifact-actions">
                     <button id="workflowMgadsmOptimizeBtn" type="button" class="subtle-btn">Optimize MGADSM</button>
                     <button id="workflowMgadsmSeedBtn" type="button" class="subtle-btn">Seed Simulation</button>
-                    <button id="workflowMgadsmRunBtn" type="button" class="subtle-btn">Plot 3D</button>
+                    <button id="workflowMgadsmRunBtn" type="button" class="subtle-btn">Seed + Run</button>
                   </div>
                   <div id="workflowMgadsmStatus" class="mini-status"></div>
                   <div id="workflowMgadsmSequenceList" class="workflow-shared-note"></div>
