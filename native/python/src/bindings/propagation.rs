@@ -1,30 +1,103 @@
+use std::sync::Arc;
+
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 
-use crate::bindings::common::{
-    PyIntegrateReturn, PyIntegrateReturnWithDiag, extract_params, pack_result,
-    pack_result_with_diag, to_py_err,
-};
-use crate::bindings::propagation_inputs::{
-    make_integrator_config, parse_jit_request, parse_native_request, parse_nbody_request,
+use crate::bindings::common::{extract_params, to_py_err};
+use crate::bindings::provider_inputs::{
+    build_nbody_provider_bundle, build_provider_bundle, build_provider_bundle_from_spice,
 };
 use crate::bindings::py_arrays::{flat_to_pyarray2, read_vec1_bounded};
+use crate::types::integrator::Integrator;
+use crate::types::perturbation::extract_perturbation_configs;
+use crate::types::result::{ManeuverResult, PropagationResult};
 use native_core::dynamics;
+use native_core::dynamics::providers::ProviderBundleSpec;
+use native_core::integrators::IntegratorConfig;
+use native_core::interpolation::resample_matrix;
 use native_core::jit;
 use native_core::maneuvers::event_conditions::EventContext;
 use native_core::maneuvers::sequence::{propagate_with_maneuvers, propagate_with_maneuvers_ctx};
 use native_core::maneuvers::types::{
     BurnFrame, BurnTrigger, CrossingDirection, EventCondition, EventTrigger, ImpulsiveBurnSpec,
 };
-use native_core::interpolation::resample_matrix;
 use native_core::propagation::{
-    BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions,
-    PropagationService,
+    BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NativeEventConfig,
+    PropagationRequest, PropagationService,
 };
 
 const DEFAULT_MAX_STEPS: usize = native_core::propagation::MAX_INTEGRATOR_STEPS;
 const DEFAULT_DIAG_MAX_POINTS: usize = native_core::propagation::DEFAULT_ACCEL_DIAGNOSTIC_POINTS;
+const MAX_STATE_VECTOR_LEN: usize = 4096;
+
+// ---------------------------------------------------------------------------
+// Helpers inlined from the deleted propagation_inputs.rs
+// ---------------------------------------------------------------------------
+
+fn read_state_and_times<'py>(
+    y0: PyReadonlyArray1<'py, f64>,
+    t_eval: PyReadonlyArray1<'py, f64>,
+) -> PyResult<(Vec<f64>, Vec<f64>)> {
+    Ok((
+        read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?,
+        read_vec1_bounded(
+            "t_eval",
+            t_eval,
+            true,
+            native_core::propagation::MAX_T_EVAL_POINTS,
+        )?,
+    ))
+}
+
+fn make_native_event_config(
+    event_type: Option<&str>,
+    event_component: usize,
+    event_value: f64,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> NativeEventConfig {
+    NativeEventConfig::from_parts(
+        event_type,
+        event_component,
+        event_value,
+        EventOptions {
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        },
+    )
+}
+
+pub(crate) fn make_integrator_config(
+    method: &str,
+    order: u8,
+    rtol: f64,
+    atol: f64,
+    max_step: f64,
+    min_step: f64,
+    max_steps: usize,
+) -> PyResult<IntegratorConfig> {
+    IntegratorConfig::from_method_str(method, order, rtol, atol, max_step, min_step, max_steps)
+        .map_err(to_py_err)
+}
+
+fn extract_perturbation_configs_opt<'py>(
+    py: Python<'py>,
+    perturbations: Option<Vec<Bound<'py, PyAny>>>,
+) -> PyResult<Vec<native_core::dynamics::perturbations::PerturbationConfig>> {
+    match perturbations {
+        Some(list) => extract_perturbation_configs(py, list),
+        None => Ok(Vec::new()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// integrate_native — returns PropagationResult
+// ---------------------------------------------------------------------------
 
 #[pyfunction]
 #[pyo3(signature = (
@@ -32,13 +105,7 @@ const DEFAULT_DIAG_MAX_POINTS: usize = native_core::propagation::DEFAULT_ACCEL_D
     params,
     y0,
     t_eval,
-    method = "dop853",
-    rtol = 1e-9,
-    atol = 1e-9,
-    max_step = 1e300,
-    min_step = 1e-12,
-    max_steps = DEFAULT_MAX_STEPS,
-    order = 4,
+    integrator,
     perturbations = None,
     sun_positions_flat = None,
     sun_sample_times = None,
@@ -58,20 +125,15 @@ const DEFAULT_DIAG_MAX_POINTS: usize = native_core::propagation::DEFAULT_ACCEL_D
     central_body_spice_id = None,
     epoch = None,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn integrate_native<'py>(
     py: Python<'py>,
     model_id: &str,
     params: &Bound<'py, PyDict>,
     y0: PyReadonlyArray1<'py, f64>,
     t_eval: PyReadonlyArray1<'py, f64>,
-    method: &str,
-    rtol: f64,
-    atol: f64,
-    max_step: f64,
-    min_step: f64,
-    max_steps: usize,
-    order: u8,
-    perturbations: Option<&Bound<'py, PyList>>,
+    integrator: &Integrator,
+    perturbations: Option<Vec<Bound<'py, PyAny>>>,
     sun_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
     sun_sample_times: Option<PyReadonlyArray1<'py, f64>>,
     central_body_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
@@ -89,43 +151,66 @@ fn integrate_native<'py>(
     diag_max_points: usize,
     central_body_spice_id: Option<&str>,
     epoch: Option<f64>,
-) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
-    let request = parse_native_request(
-        model_id,
-        params,
-        y0,
-        t_eval,
-        method,
-        rtol,
-        atol,
-        max_step,
-        min_step,
-        max_steps,
-        order,
-        perturbations,
-        sun_positions_flat,
-        sun_sample_times,
-        central_body_positions_flat,
-        central_body_sample_times,
-        rot_matrices_flat,
-        rot_sample_times,
-        event_type,
-        event_component,
-        event_value,
-        direction,
-        terminal,
-        xtol,
-        gtol,
-        DiagnosticsOptions {
-            return_accel_diagnostics,
-            max_points: diag_max_points,
-        },
-        central_body_spice_id,
-        epoch,
-    )?;
+) -> PyResult<PropagationResult> {
+    let params_map = extract_params(params)?;
+    let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
+    let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
+    let perturbation_configs = extract_perturbation_configs_opt(py, perturbations)?;
+
+    let has_explicit = sun_positions_flat.is_some() || central_body_positions_flat.is_some();
+    let providers = if has_explicit {
+        build_provider_bundle(
+            sun_positions_flat,
+            sun_sample_times,
+            central_body_positions_flat,
+            central_body_sample_times,
+            rot_matrices_flat,
+            rot_sample_times,
+        )?
+    } else if let (Some(cb_id), Some(et)) = (central_body_spice_id, epoch) {
+        if !perturbation_configs.is_empty() && !t_vec.is_empty() {
+            build_provider_bundle_from_spice(cb_id, et, t_vec[0], *t_vec.last().unwrap())?
+        } else {
+            ProviderBundleSpec::default()
+        }
+    } else {
+        ProviderBundleSpec::default()
+    };
+
+    let diagnostics = DiagnosticsOptions {
+        return_accel_diagnostics,
+        max_points: diag_max_points,
+    };
+
+    let request = PropagationRequest::from_model_spec_unvalidated(
+        model_spec,
+        y0_vec,
+        t_vec,
+        integrator.config,
+        perturbation_configs,
+        providers,
+        make_native_event_config(
+            event_type,
+            event_component,
+            event_value,
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        ),
+        diagnostics,
+    )
+    .map_err(to_py_err)?;
     let result = PropagationService::run(request).map_err(to_py_err)?;
-    pack_result_with_diag(py, result.result, result.accel_diagnostics)
+    Ok(PropagationResult::from_integration_result(
+        result.result,
+        result.accel_diagnostics,
+    ))
 }
+
+// ---------------------------------------------------------------------------
+// integrate_jit — returns PropagationResult
+// ---------------------------------------------------------------------------
 
 #[pyfunction]
 #[pyo3(signature = (
@@ -133,13 +218,7 @@ fn integrate_native<'py>(
     constants,
     y0,
     t_eval,
-    method = "dop853",
-    rtol = 1e-9,
-    atol = 1e-9,
-    max_step = 1e300,
-    min_step = 1e-12,
-    max_steps = DEFAULT_MAX_STEPS,
-    order = 4,
+    integrator,
     event_type = None,
     event_component = 0,
     event_value = 0.0,
@@ -149,18 +228,12 @@ fn integrate_native<'py>(
     gtol = 1e-12,
 ))]
 fn integrate_jit<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     equations: Vec<String>,
     constants: &Bound<'py, PyDict>,
     y0: PyReadonlyArray1<'py, f64>,
     t_eval: PyReadonlyArray1<'py, f64>,
-    method: &str,
-    rtol: f64,
-    atol: f64,
-    max_step: f64,
-    min_step: f64,
-    max_steps: usize,
-    order: u8,
+    integrator: &Integrator,
     event_type: Option<&str>,
     event_component: usize,
     event_value: f64,
@@ -168,30 +241,38 @@ fn integrate_jit<'py>(
     terminal: bool,
     xtol: f64,
     gtol: f64,
-) -> PyResult<PyIntegrateReturn<'py>> {
-    let request = parse_jit_request(
-        equations,
-        constants,
-        y0,
-        t_eval,
-        method,
-        rtol,
-        atol,
-        max_step,
-        min_step,
-        max_steps,
-        order,
-        event_type,
-        event_component,
-        event_value,
-        direction,
-        terminal,
-        xtol,
-        gtol,
-    )?;
+) -> PyResult<PropagationResult> {
+    let const_map = extract_params(constants)?;
+    let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
+    let system = jit::JitSystem::compile(&expr_refs, &const_map).map_err(to_py_err)?;
+    let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
+
+    let request = PropagationRequest::from_custom_model_unvalidated(
+        Box::new(system),
+        y0_vec,
+        t_vec,
+        integrator.config,
+        make_native_event_config(
+            event_type,
+            event_component,
+            event_value,
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        ),
+    )
+    .map_err(to_py_err)?;
     let result = PropagationService::run(request).map_err(to_py_err)?;
-    pack_result(py, result.result)
+    Ok(PropagationResult::from_integration_result(
+        result.result,
+        None,
+    ))
 }
+
+// ---------------------------------------------------------------------------
+// integrate_nbody — returns PropagationResult
+// ---------------------------------------------------------------------------
 
 #[pyfunction]
 #[pyo3(signature = (
@@ -201,13 +282,7 @@ fn integrate_jit<'py>(
     n_bodies,
     y0,
     t_eval,
-    method = "dop853",
-    rtol = 1e-9,
-    atol = 1e-9,
-    max_step = 1e300,
-    min_step = 1e-12,
-    max_steps = DEFAULT_MAX_STEPS,
-    order = 4,
+    integrator,
     perturbations = None,
     sun_body_index = None,
     central_body_index = None,
@@ -223,6 +298,7 @@ fn integrate_jit<'py>(
     return_accel_diagnostics = false,
     diag_max_points = DEFAULT_DIAG_MAX_POINTS,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn integrate_nbody<'py>(
     py: Python<'py>,
     body_mus: PyReadonlyArray1<'py, f64>,
@@ -231,14 +307,8 @@ fn integrate_nbody<'py>(
     n_bodies: usize,
     y0: PyReadonlyArray1<'py, f64>,
     t_eval: PyReadonlyArray1<'py, f64>,
-    method: &str,
-    rtol: f64,
-    atol: f64,
-    max_step: f64,
-    min_step: f64,
-    max_steps: usize,
-    order: u8,
-    perturbations: Option<&Bound<'py, PyList>>,
+    integrator: &Integrator,
+    perturbations: Option<Vec<Bound<'py, PyAny>>>,
     sun_body_index: Option<usize>,
     central_body_index: Option<usize>,
     rot_matrices_flat: Option<PyReadonlyArray1<'py, f64>>,
@@ -252,41 +322,84 @@ fn integrate_nbody<'py>(
     gtol: f64,
     return_accel_diagnostics: bool,
     diag_max_points: usize,
-) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
-    let request = parse_nbody_request(
+) -> PyResult<PropagationResult> {
+    let mus = read_vec1_bounded(
+        "body_mus",
         body_mus,
+        true,
+        native_core::propagation::MAX_NBODY_BODIES,
+    )?;
+    let positions = read_vec1_bounded(
+        "body_positions_flat",
         body_positions_flat,
+        true,
+        native_core::propagation::MAX_NBODY_POSITION_SCALARS,
+    )?;
+    let sample_times_vec = read_vec1_bounded(
+        "sample_times",
         sample_times,
+        true,
+        native_core::propagation::MAX_NBODY_SAMPLE_POINTS,
+    )?;
+    if mus.len() != n_bodies {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "body_mus length ({}) != n_bodies ({n_bodies})",
+            mus.len()
+        )));
+    }
+    let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
+    let perturbation_configs = extract_perturbation_configs_opt(py, perturbations)?;
+    let n_samples = sample_times_vec.len();
+    let positions_arc = Arc::<[f64]>::from(positions);
+    let sample_times_arc = Arc::<[f64]>::from(sample_times_vec);
+
+    let providers = build_nbody_provider_bundle(
+        positions_arc.clone(),
+        sample_times_arc.clone(),
+        n_samples,
         n_bodies,
-        y0,
-        t_eval,
-        method,
-        rtol,
-        atol,
-        max_step,
-        min_step,
-        max_steps,
-        order,
-        perturbations,
         sun_body_index,
         central_body_index,
         rot_matrices_flat,
         rot_sample_times,
-        event_type,
-        event_component,
-        event_value,
-        direction,
-        terminal,
-        xtol,
-        gtol,
-        DiagnosticsOptions {
-            return_accel_diagnostics,
-            max_points: diag_max_points,
-        },
     )?;
+
+    let diagnostics = DiagnosticsOptions {
+        return_accel_diagnostics,
+        max_points: diag_max_points,
+    };
+
+    let request = PropagationRequest::from_nbody_inputs_unvalidated(
+        mus,
+        positions_arc,
+        sample_times_arc,
+        y0_vec,
+        t_vec,
+        integrator.config,
+        perturbation_configs,
+        providers,
+        make_native_event_config(
+            event_type,
+            event_component,
+            event_value,
+            direction,
+            terminal,
+            xtol,
+            gtol,
+        ),
+        diagnostics,
+    )
+    .map_err(to_py_err)?;
     let result = PropagationService::run(request).map_err(to_py_err)?;
-    pack_result_with_diag(py, result.result, result.accel_diagnostics)
+    Ok(PropagationResult::from_integration_result(
+        result.result,
+        result.accel_diagnostics,
+    ))
 }
+
+// ---------------------------------------------------------------------------
+// list_models / validate_equations — unchanged
+// ---------------------------------------------------------------------------
 
 #[pyfunction]
 #[pyo3(signature = ())]
@@ -315,6 +428,10 @@ fn validate_equations(equations: Vec<String>, constants: &Bound<'_, PyDict>) -> 
     jit::JitSystem::compile(&expr_refs, &const_map).map_err(to_py_err)?;
     Ok(true)
 }
+
+// ---------------------------------------------------------------------------
+// Burn parsing from dicts (kept for now — will be migrated in a later phase)
+// ---------------------------------------------------------------------------
 
 fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<(Vec<ImpulsiveBurnSpec>, bool)> {
     let mut out = Vec::with_capacity(burns.len());
@@ -515,6 +632,10 @@ fn parse_event_trigger(dict: &Bound<'_, PyDict>) -> PyResult<EventTrigger> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// integrate_native_with_maneuvers — returns ManeuverResult
+// ---------------------------------------------------------------------------
+
 #[pyfunction]
 #[pyo3(signature = (
     model_id,
@@ -522,33 +643,21 @@ fn parse_event_trigger(dict: &Bound<'_, PyDict>) -> PyResult<EventTrigger> {
     y0,
     t_eval,
     burns,
-    method = "dop853",
-    rtol = 1e-9,
-    atol = 1e-9,
-    max_step = 1e300,
-    min_step = 1e-12,
-    max_steps = DEFAULT_MAX_STEPS,
-    order = 4,
+    integrator,
     steps_per_segment = 100,
     body_radii = None,
 ))]
 fn integrate_native_with_maneuvers<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     model_id: &str,
     params: &Bound<'py, PyDict>,
     y0: PyReadonlyArray1<'py, f64>,
     t_eval: PyReadonlyArray1<'py, f64>,
     burns: &Bound<'py, PyList>,
-    method: &str,
-    rtol: f64,
-    atol: f64,
-    max_step: f64,
-    min_step: f64,
-    max_steps: usize,
-    order: u8,
+    integrator: &Integrator,
     steps_per_segment: usize,
     body_radii: Option<Vec<f64>>,
-) -> PyResult<Py<pyo3::types::PyTuple>> {
+) -> PyResult<ManeuverResult> {
     let params_map = extract_params(params)?;
     let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
 
@@ -564,7 +673,7 @@ fn integrate_native_with_maneuvers<'py>(
     }
 
     let model = ModelFactory::build(&model_spec).map_err(to_py_err)?;
-    let y0_vec = read_vec1_bounded("y0", y0, true, 4096)?;
+    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
     let t_vec = read_vec1_bounded("t_eval", t_eval, true, 250_000)?;
 
     if t_vec.len() < 2 {
@@ -581,8 +690,6 @@ fn integrate_native_with_maneuvers<'py>(
     }
 
     let (burn_specs, has_events) = parse_burns(burns)?;
-    let integrator =
-        make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?;
 
     // Build EventContext with mu from the model params
     let mu: f64 = params
@@ -601,7 +708,7 @@ fn integrate_native_with_maneuvers<'py>(
             &y0_vec,
             &burn_specs,
             [t_start, t_end],
-            integrator,
+            integrator.config,
             steps_per_segment.max(2),
             None,
             EventOptions::default(),
@@ -614,7 +721,7 @@ fn integrate_native_with_maneuvers<'py>(
             &y0_vec,
             &burn_specs,
             [t_start, t_end],
-            integrator,
+            integrator.config,
             steps_per_segment.max(2),
             None,
             EventOptions::default(),
@@ -622,50 +729,33 @@ fn integrate_native_with_maneuvers<'py>(
         .map_err(to_py_err)?
     };
 
-    // Build resolved epochs in original input order (not queue/applied order).
-    // For each original burn, find its resolved epoch from the applied burns.
-    let resolved_epochs: Vec<Option<f64>> = burn_specs
+    // Build resolved epochs in original input order.
+    let resolved_epochs: Vec<f64> = burn_specs
         .iter()
         .map(|orig| {
-            // Epoch burns: resolved epoch is always the trigger epoch
             if let BurnTrigger::Epoch(ep) = &orig.trigger {
-                return Some(*ep);
+                return *ep;
             }
-            // Event burns: find the matching applied burn by delta_v and frame
             traj.burns
                 .iter()
                 .find(|ab| {
                     ab.delta_v == orig.delta_v && ab.frame == orig.frame && ab.is_event_trigger()
                 })
                 .and_then(|ab| ab.resolved_epoch)
+                .unwrap_or(f64::NAN)
         })
         .collect();
 
     let result = traj.to_integration_result(model.as_ref());
-    let base = pack_result(py, result)?;
-    // Append resolved_epochs as a 9th element
-    let epochs_list =
-        pyo3::types::PyList::new(py, resolved_epochs.iter().map(|e| e.unwrap_or(f64::NAN)))?;
-    let tup = pyo3::types::PyTuple::new(py, &[base.0.as_any(), base.1.as_any(), base.2.as_any()])?;
-    // Build full result tuple with all fields including resolved epochs
-    let full = pyo3::types::PyTuple::new(
-        py,
-        &[
-            tup.get_item(0)?,
-            tup.get_item(1)?,
-            tup.get_item(2)?,
-            base.3.into_pyobject(py)?.to_owned().into_any(),
-            base.4.into_pyobject(py)?.to_owned().into_any(),
-            base.5.into_pyobject(py)?.to_owned().into_any(),
-            base.6.into_pyobject(py)?.to_owned().into_any(),
-            base.7
-                .map(|v| v.into_any())
-                .unwrap_or_else(|| py.None().into_bound(py)),
-            epochs_list.into_any(),
-        ],
-    )?;
-    Ok(full.unbind())
+    Ok(ManeuverResult {
+        propagation: PropagationResult::from_integration_result(result, None),
+        resolved_maneuver_epochs: resolved_epochs,
+    })
 }
+
+// ---------------------------------------------------------------------------
+// integrate_nbody_with_maneuvers — returns ManeuverResult
+// ---------------------------------------------------------------------------
 
 #[pyfunction]
 #[pyo3(signature = (
@@ -676,20 +766,15 @@ fn integrate_native_with_maneuvers<'py>(
     y0,
     t_eval,
     burns,
-    method = "dop853",
-    rtol = 1e-9,
-    atol = 1e-9,
-    max_step = 1e300,
-    min_step = 1e-12,
-    max_steps = DEFAULT_MAX_STEPS,
-    order = 4,
+    integrator,
     steps_per_segment = 100,
     central_body_index = None,
     soi_radii = None,
     body_radii = None,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn integrate_nbody_with_maneuvers<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     body_mus: PyReadonlyArray1<'py, f64>,
     body_positions_flat: PyReadonlyArray1<'py, f64>,
     sample_times: PyReadonlyArray1<'py, f64>,
@@ -697,18 +782,12 @@ fn integrate_nbody_with_maneuvers<'py>(
     y0: PyReadonlyArray1<'py, f64>,
     t_eval: PyReadonlyArray1<'py, f64>,
     burns: &Bound<'py, PyList>,
-    method: &str,
-    rtol: f64,
-    atol: f64,
-    max_step: f64,
-    min_step: f64,
-    max_steps: usize,
-    order: u8,
+    integrator: &Integrator,
     steps_per_segment: usize,
     central_body_index: Option<usize>,
     soi_radii: Option<Vec<f64>>,
     body_radii: Option<Vec<f64>>,
-) -> PyResult<Py<pyo3::types::PyTuple>> {
+) -> PyResult<ManeuverResult> {
     let mus = read_vec1_bounded(
         "body_mus",
         body_mus,
@@ -734,7 +813,7 @@ fn integrate_nbody_with_maneuvers<'py>(
         )));
     }
 
-    let y0_vec = read_vec1_bounded("y0", y0, true, 4096)?;
+    let y0_vec = read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?;
     let t_vec = read_vec1_bounded("t_eval", t_eval, true, 250_000)?;
 
     if t_vec.len() < 2 {
@@ -750,8 +829,8 @@ fn integrate_nbody_with_maneuvers<'py>(
         ));
     }
 
-    let positions_arc = std::sync::Arc::<[f64]>::from(positions.clone());
-    let sample_times_arc = std::sync::Arc::<[f64]>::from(sample_times_vec.clone());
+    let positions_arc = Arc::<[f64]>::from(positions.clone());
+    let sample_times_arc = Arc::<[f64]>::from(sample_times_vec.clone());
 
     let model_spec =
         dynamics::build_n_body_model_spec(mus.clone(), positions_arc, sample_times_arc)
@@ -760,8 +839,6 @@ fn integrate_nbody_with_maneuvers<'py>(
     let model = dynamics::catalog::ModelFactory::build(&model_spec).map_err(to_py_err)?;
 
     let (burn_specs, has_events) = parse_burns(burns)?;
-    let integrator =
-        make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?;
 
     // Build EventContext for n-body mode with the central body index from Python.
     let event_ctx = if has_events {
@@ -790,7 +867,7 @@ fn integrate_nbody_with_maneuvers<'py>(
             &y0_vec,
             &burn_specs,
             [t_start, t_end],
-            integrator,
+            integrator.config,
             steps_per_segment.max(2),
             None,
             EventOptions::default(),
@@ -803,7 +880,7 @@ fn integrate_nbody_with_maneuvers<'py>(
             &y0_vec,
             &burn_specs,
             [t_start, t_end],
-            integrator,
+            integrator.config,
             steps_per_segment.max(2),
             None,
             EventOptions::default(),
@@ -812,32 +889,22 @@ fn integrate_nbody_with_maneuvers<'py>(
     };
 
     // Extract resolved burn epochs
-    let resolved_epochs: Vec<Option<f64>> = traj.burns.iter().map(|b| b.resolved_epoch).collect();
+    let resolved_epochs: Vec<f64> = traj
+        .burns
+        .iter()
+        .map(|b| b.resolved_epoch.unwrap_or(f64::NAN))
+        .collect();
 
     let result = traj.to_integration_result(model.as_ref());
-    let base = pack_result(py, result)?;
-    let epochs_list =
-        pyo3::types::PyList::new(py, resolved_epochs.iter().map(|e| e.unwrap_or(f64::NAN)))?;
-    let tup = pyo3::types::PyTuple::new(py, &[base.0.as_any(), base.1.as_any(), base.2.as_any()])?;
-    // Build full result tuple with all fields including resolved epochs
-    let full = pyo3::types::PyTuple::new(
-        py,
-        &[
-            tup.get_item(0)?,
-            tup.get_item(1)?,
-            tup.get_item(2)?,
-            base.3.into_pyobject(py)?.to_owned().into_any(),
-            base.4.into_pyobject(py)?.to_owned().into_any(),
-            base.5.into_pyobject(py)?.to_owned().into_any(),
-            base.6.into_pyobject(py)?.to_owned().into_any(),
-            base.7
-                .map(|v| v.into_any())
-                .unwrap_or_else(|| py.None().into_bound(py)),
-            epochs_list.into_any(),
-        ],
-    )?;
-    Ok(full.unbind())
+    Ok(ManeuverResult {
+        propagation: PropagationResult::from_integration_result(result, None),
+        resolved_maneuver_epochs: resolved_epochs,
+    })
 }
+
+// ---------------------------------------------------------------------------
+// resample_trajectory — unchanged
+// ---------------------------------------------------------------------------
 
 #[pyfunction]
 fn resample_trajectory<'py>(
@@ -869,31 +936,17 @@ fn resample_trajectory<'py>(
     flat_to_pyarray2(py, flat, tgt_t.len(), dim)
 }
 
-/// Propagate multiple initial conditions in parallel using a shared dynamics model.
-///
-/// This is the fast path for Monte Carlo, constellation propagation, and debris
-/// tracking: the model spec, integrator config, and time grid are shared across
-/// all items, and only the initial state varies.
-///
-/// Returns a dict with:
-///   - "results": list of per-item dicts (times, states, derivs, metadata)
-///   - "errors": list of per-item error strings (None if successful)
-///   - "wall_time_ms": total wall-clock time
-///   - "success_count": number of successful propagations
-///   - "failure_count": number of failed propagations
+// ---------------------------------------------------------------------------
+// integrate_batch — uses Integrator, keeps dict return
+// ---------------------------------------------------------------------------
+
 #[pyfunction]
 #[pyo3(signature = (
     model_id,
     params,
     y0_batch,
     t_eval,
-    method = "dop853",
-    rtol = 1e-9,
-    atol = 1e-9,
-    max_step = 1e300,
-    min_step = 1e-12,
-    max_steps = DEFAULT_MAX_STEPS,
-    order = 4,
+    integrator,
     max_threads = None,
 ))]
 fn integrate_batch<'py>(
@@ -902,25 +955,20 @@ fn integrate_batch<'py>(
     params: &Bound<'py, PyDict>,
     y0_batch: PyReadonlyArray2<'py, f64>,
     t_eval: PyReadonlyArray1<'py, f64>,
-    method: &str,
-    rtol: f64,
-    atol: f64,
-    max_step: f64,
-    min_step: f64,
-    max_steps: usize,
-    order: u8,
+    integrator: &Integrator,
     max_threads: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    use native_core::dynamics::providers::ProviderBundleSpec;
-    use native_core::propagation::request::{PropagationModel, PropagationRequest};
-    use native_core::propagation::events::EventOptions;
-    use native_core::propagation::diagnostics::DiagnosticsOptions;
+    use native_core::propagation::request::PropagationModel;
 
     let params_map = extract_params(params)?;
     let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
 
-    let t_vec = read_vec1_bounded("t_eval", t_eval, true, native_core::propagation::MAX_T_EVAL_POINTS)?;
-    let integrator = make_integrator_config(method, order, rtol, atol, max_step, min_step, max_steps)?;
+    let t_vec = read_vec1_bounded(
+        "t_eval",
+        t_eval,
+        true,
+        native_core::propagation::MAX_T_EVAL_POINTS,
+    )?;
 
     // Read y0_batch as (N, dim) array
     let arr = y0_batch.as_array();
@@ -953,7 +1001,7 @@ fn integrate_batch<'py>(
                 model: PropagationModel::Spec(model_spec.clone()),
                 y0,
                 t_eval: t_vec.clone(),
-                integrator,
+                integrator: integrator.config,
                 perturbations: Vec::new(),
                 providers: ProviderBundleSpec::default(),
                 event: None,
@@ -964,8 +1012,7 @@ fn integrate_batch<'py>(
         .collect();
 
     let batch_response =
-        BatchPropagationService::run_with_parallelism(requests, max_threads)
-            .map_err(to_py_err)?;
+        BatchPropagationService::run_with_parallelism(requests, max_threads).map_err(to_py_err)?;
 
     // Capture counts before consuming results
     let wall_time_ms = batch_response.wall_time_ms;
@@ -982,8 +1029,14 @@ fn integrate_batch<'py>(
                 let n_pts = resp.result.times.len();
                 let d = PyDict::new(py);
                 d.set_item("times", PyArray1::from_vec(py, resp.result.times))?;
-                d.set_item("states", flat_to_pyarray2(py, resp.result.states_flat, n_pts, dim)?)?;
-                d.set_item("derivatives", flat_to_pyarray2(py, resp.result.derivatives_flat, n_pts, dim)?)?;
+                d.set_item(
+                    "states",
+                    flat_to_pyarray2(py, resp.result.states_flat, n_pts, dim)?,
+                )?;
+                d.set_item(
+                    "derivatives",
+                    flat_to_pyarray2(py, resp.result.derivatives_flat, n_pts, dim)?,
+                )?;
                 d.set_item("accepted_steps", resp.result.accepted_steps)?;
                 d.set_item("rejected_steps", resp.result.rejected_steps)?;
                 d.set_item("event_hit", resp.result.event_hit)?;
@@ -1007,13 +1060,10 @@ fn integrate_batch<'py>(
     Ok(out)
 }
 
-/// Propagate a batch of fully independent requests in parallel.
-///
-/// Each element in `requests` is a dict with the same fields as integrate_native:
-///   model_id, params, y0, t_eval, method, rtol, atol, max_step, min_step,
-///   max_steps, order
-///
-/// Returns the same dict structure as integrate_batch.
+// ---------------------------------------------------------------------------
+// integrate_batch_heterogeneous — unchanged (takes request dicts)
+// ---------------------------------------------------------------------------
+
 #[pyfunction]
 #[pyo3(signature = (requests, max_threads = None))]
 fn integrate_batch_heterogeneous<'py>(
@@ -1021,11 +1071,8 @@ fn integrate_batch_heterogeneous<'py>(
     requests: &Bound<'py, PyList>,
     max_threads: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    use native_core::propagation::request::PropagationRequest;
     use native_core::dynamics::providers::ProviderBundleSpec;
-    use native_core::propagation::request::{PropagationModel, NativeEventConfig};
-    use native_core::propagation::events::EventOptions;
-    use native_core::propagation::diagnostics::DiagnosticsOptions;
+    use native_core::propagation::request::{PropagationModel, PropagationRequest};
 
     let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
 
@@ -1052,7 +1099,7 @@ fn integrate_batch_heterogeneous<'py>(
             .get_item("y0")?
             .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'y0'"))?;
         let y0_arr: PyReadonlyArray1<'py, f64> = y0_any.extract()?;
-        let y0_vec = read_vec1_bounded("y0", y0_arr, true, 4096)?;
+        let y0_vec = read_vec1_bounded("y0", y0_arr, true, MAX_STATE_VECTOR_LEN)?;
 
         let t_any = dict
             .get_item("t_eval")?
@@ -1094,14 +1141,14 @@ fn integrate_batch_heterogeneous<'py>(
             .and_then(|v| v.extract().ok())
             .unwrap_or(4);
 
-        let integrator =
+        let integrator_config =
             make_integrator_config(&method, order, rtol, atol, max_step, min_step, max_steps)?;
 
         rust_requests.push(PropagationRequest {
             model: PropagationModel::Spec(model_spec),
             y0: y0_vec,
             t_eval: t_vec,
-            integrator,
+            integrator: integrator_config,
             perturbations: Vec::new(),
             providers: ProviderBundleSpec::default(),
             event: None,
@@ -1160,6 +1207,10 @@ fn integrate_batch_heterogeneous<'py>(
     out.set_item("failure_count", failure_count)?;
     Ok(out)
 }
+
+// ---------------------------------------------------------------------------
+// Module registration
+// ---------------------------------------------------------------------------
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resample_trajectory, m)?)?;
