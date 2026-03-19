@@ -42,7 +42,7 @@ CORE_KERNELS = [
     ("naif0012.tls", "lsk/naif0012.tls"),
     ("pck00011.tpc", "pck/pck00011.tpc"),
     ("gm_de440.tpc", "pck/gm_de440.tpc"),
-    ("de440s.bsp", "spk/planets/de440s.bsp"),
+    ("de440.bsp", "spk/planets/de440.bsp"),
     ("mar099.bsp", "spk/satellites/mar099.bsp"),
     ("jup365.bsp", "spk/satellites/jup365.bsp"),
     ("jup347.bsp", "spk/satellites/jup347.bsp"),

@@ -25,7 +25,7 @@ CORE_KERNEL_FILES = [
     "naif0012.tls",
     "pck00011.tpc",
     "gm_de440.tpc",
-    "de440s.bsp",
+    "de440.bsp",
     "mar099.bsp",
     "jup365.bsp",
     "jup347.bsp",
