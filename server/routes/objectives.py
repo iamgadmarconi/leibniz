@@ -5,8 +5,9 @@ import logging
 from fastapi import APIRouter
 
 from leibniz.api.elements import KeplerianElements, to_cartesian
+import leibniz._native as _native
+
 from leibniz.core.ephemeris import EphemerisService
-from leibniz.core.native import NativeBackend
 from leibniz.types.requests.maneuvers import ListRecipesRequest, ObjectivePlanRequest
 from leibniz.types.responses.maneuvers import ListRecipesResponse, ObjectivePlanResponse
 from leibniz.types.models.maneuvers import PlannedBurn, RecipeInfo, StepResult
@@ -49,8 +50,6 @@ def _flatten_epochs(obj: object) -> object:
 @router.post("/plan")
 @handle_error
 def objective_plan(req: ObjectivePlanRequest):
-    native = NativeBackend.get()
-
     sv = req.initial_state.state_vector if req.initial_state else None
     if sv is not None and req.state_type == StateType.KEPLERIAN:
         elems = KeplerianElements(
@@ -106,31 +105,29 @@ def objective_plan(req: ObjectivePlanRequest):
     if constraints_dict:
         logger.info("  constraints: %s", constraints_dict)
 
-    result = native.plan_objective(
+    result = _native.plan_objective(
         objective_dict, context, constraints_dict, req.strategy,
     )
 
     logger.info("  result: converged=%s recipe=%s total_dv=%.6f n_burns=%d n_steps=%d",
-                result.get("converged"), result.get("recipe_used"),
-                result.get("total_delta_v", 0.0), len(result.get("burns", [])),
-                len(result.get("steps", [])))
-    for i, b in enumerate(result.get("burns", [])):
+                result.converged, result.recipe_used,
+                result.total_delta_v, len(result.burns),
+                len(result.steps))
+    for i, b in enumerate(result.burns):
         logger.info("  burn[%d]: epoch=%.2f delta_v=%s magnitude=%.6f",
-                     i, b.get("epoch", 0), b.get("delta_v"), b.get("magnitude", 0))
-    for i, s in enumerate(result.get("steps", [])):
+                     i, b.epoch, b.delta_v, b.magnitude)
+    for i, s in enumerate(result.steps):
         logger.info("  step[%d]: label=%s delta_v=%s n_burns=%d",
-                     i, s.get("label"), s.get("delta_v"), s.get("n_burns", 0))
+                     i, s.label, s.delta_v, s.n_burns)
 
-    # Return Rust output directly — frontend expects flat epoch (float),
+    # Convert to dict for JSON serialization — frontend expects flat epoch (float),
     # delta_v (array), and magnitude (float) per burn.
-    return result
+    return result.to_dict()
 
 
 @router.post("/recipes")
 @handle_error
 def objective_recipes(req: ListRecipesRequest):
-    native = NativeBackend.get()
-
     context = {
         "state": req.initial_state.state_vector if req.initial_state else None,
         "state_type": "cartesian",
@@ -143,7 +140,7 @@ def objective_recipes(req: ListRecipesRequest):
         context["central_body_radius"] = req.central_body_radius
 
     objective_dict = req.objective.model_dump()
-    recipes = native.list_available_recipes(objective_dict, context)
+    recipes = _native.list_available_recipes(objective_dict, context)
 
     return ListRecipesResponse(
         recipes=[RecipeInfo(**r) for r in recipes],

@@ -5,7 +5,8 @@ import logging
 import numpy as np
 from fastapi import APIRouter, HTTPException
 
-from leibniz.core.native import NativeBackend
+import leibniz._native as _native
+from leibniz.api.frames import _unpack_frame_ephemeris
 from leibniz.types.requests.reframe import ReframeRequest
 
 from ..deps import state
@@ -22,21 +23,21 @@ def reframe(req: ReframeRequest):
     if snap.body_ephemeris is None:
         raise HTTPException(400, "No cached result to reframe; run a simulation or load ephemeris first.")
 
-    native = NativeBackend.get()
     sample_times = np.asarray(snap.sample_times, dtype=np.float64)
     trajectory_times = np.asarray(snap.trajectory_times, dtype=np.float64)
 
     # Use pre-built native frame bundle if available, else build from arrays
     if snap.native_frame_bundle is not None:
-        result = native.execute_frame_bundle(
-            snap.native_frame_bundle,
-            req.frame_type.value,
-            req.reference_body,
-            req.frame_params or {},
-            181,  # n_curve_points
+        result = _unpack_frame_ephemeris(
+            snap.native_frame_bundle.execute(
+                req.frame_type.value,
+                req.reference_body,
+                req.frame_params or {},
+                181,  # n_curve_points
+            )
         )
     else:
-        result = native.transform_frame_bundle(
+        result = _unpack_frame_ephemeris(_native.transform_frame_bundle(
             snap.body_ephemeris,
             snap.trajectory.states if snap.trajectory else None,
             req.frame_type.value,
@@ -45,7 +46,7 @@ def reframe(req: ReframeRequest):
             trajectory_times=trajectory_times,
             frame_params=req.frame_params or {},
             n_curve_points=181,
-        )
+        ))
 
     body_ephem = result.get("body_ephemeris", snap.body_ephemeris)
 
@@ -82,7 +83,7 @@ def reframe(req: ReframeRequest):
     vectors = None
     if snap.trajectory is not None:
         try:
-            raw = native.compute_frame_vectors(
+            raw = _native.compute_frame_vectors(
                 snap.body_ephemeris,
                 req.frame_type.value,
                 req.reference_body,

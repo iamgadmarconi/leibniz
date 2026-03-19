@@ -6,9 +6,10 @@ from typing import Optional
 
 import numpy as np
 
+import leibniz._native as _native
+
 from ..catalog.bodies import BODY_CATALOG
 from ..core.ephemeris import EphemerisService
-from ..core.native import NativeBackend
 from ..types.configs.mga import (
     MGADSMAlgorithmConfig,
     MGADSMConstraintConfig,
@@ -33,6 +34,21 @@ from ..types.models.mga import (
 )
 from ..types.models.trajectory import Trajectory
 from ._helpers import resolve_body, nullable_grid, safe_float
+
+_EPOCH_KEYS = ("departure_epoch", "arrival_epoch", "dsm_epoch")
+
+
+def _flatten_epoch_fields(d: dict) -> dict:
+    """Convert Epoch dicts to raw float values for the native backend."""
+    for key in _EPOCH_KEYS:
+        val = d.get(key)
+        if val is None:
+            continue
+        if isinstance(val, dict):
+            d[key] = val["value"]
+        elif isinstance(val, (int, float)):
+            d[key] = float(val)
+    return d
 
 
 class Transfer:
@@ -118,7 +134,6 @@ class Transfer:
         dep = self._departure_epoch.value
         arr = self._arrival_epoch.value
         tof = arr - dep
-        native = NativeBackend.get()
         ephemeris = EphemerisService.get()
         mu = float(self._cb_entry.mu)
 
@@ -131,7 +146,7 @@ class Transfer:
             dtype=np.float64,
         )
 
-        raw = native.solve_lambert(
+        raw = _native.solve_lambert(
             dep_state[:3], arr_state[:3], tof, mu,
             revolutions=self._revolutions,
             prograde=(self._direction == LambertDirection.PROGRADE),
@@ -144,15 +159,11 @@ class Transfer:
         transfer_y0 = np.concatenate((dep_state[:3], v1))
         t_eval = np.linspace(0.0, tof, max(n_samples, 2))
 
-        try:
-            from leibniz._native import Integrator as _NativeIntegrator
-        except ImportError:
-            from leibniz._native_dev import Integrator as _NativeIntegrator
-        _integrator = _NativeIntegrator(
+        _integrator = _native.Integrator(
             method="dop853", rtol=1e-10, atol=1e-10,
             max_step=1e300, min_step=1e-12, max_steps=1_000_000, order=8,
         )
-        prop = native.integrate_native(
+        prop = _native.integrate_native(
             "two_body", {"mu": mu}, transfer_y0, t_eval,
             integrator=_integrator,
         )
@@ -218,7 +229,6 @@ class Transfer:
         """Compute a porkchop plot over departure/arrival windows."""
         dep = self._departure_epoch.value
         arr = self._arrival_epoch.value
-        native = NativeBackend.get()
         ephemeris = EphemerisService.get()
         mu = float(self._cb_entry.mu)
 
@@ -236,7 +246,7 @@ class Transfer:
             for et in arrs
         ], dtype=np.float64)
 
-        raw = native.solve_lambert_porkchop(
+        raw = _native.solve_lambert_porkchop(
             dep_states, arr_states, deps, arrs, mu,
             self._revolutions,
             (self._direction == LambertDirection.PROGRADE),
@@ -289,7 +299,7 @@ class Transfer:
         body_key, body_entry = resolve_body(body)
         r_p = periapsis_radius_km or (body_entry.radius_km + body_entry.min_flyby_altitude_km)
 
-        raw = NativeBackend.get().compute_flyby(
+        raw = _native.compute_flyby(
             np.array(v_inf_in, dtype=np.float64), r_p, beta, body_entry.mu,
         )
 
@@ -333,7 +343,7 @@ class Transfer:
                 "color": entry.color,
             })
 
-        raw_grids = NativeBackend.get().compute_tisserand_grids(
+        raw_grids = _native.compute_tisserand_grids(
             body_data, [v_inf_min, v_inf_max], n_contours, n_points,
         )
 
@@ -363,7 +373,7 @@ class Transfer:
         for c in candidates:
             resolve_body(c)
 
-        raw = NativeBackend.get().enumerate_mga_sequences_native(
+        raw = _native.enumerate_mga_sequences_native(
             departure_body=self._dep_key,
             arrival_body=self._arr_key,
             flyby_candidates=[c.strip().lower() for c in candidates],
@@ -408,7 +418,6 @@ class Transfer:
 
         Returns a list of solutions sorted by total delta-V.
         """
-        native = NativeBackend.get()
         ephemeris = EphemerisService.get()
 
         normalized = [s.strip().lower() for s in sequence]
@@ -496,7 +505,7 @@ class Transfer:
             "seed": algo.seed,
         }
 
-        raw = native.solve_mga(
+        raw = _native.solve_mga(
             sequence=normalized,
             ephemeris_tables=tables,
             t0_bounds=[t0_lo, t0_hi],
@@ -529,17 +538,16 @@ class Transfer:
         samples_per_leg: int = 300,
     ) -> MGAPropagation:
         """Propagate an optimized MGA solution as heliocentric two-body arcs."""
-        native = NativeBackend.get()
         ephemeris = EphemerisService.get()
 
         sequence = [self._dep_key] + [
             leg.arrival_body for leg in solution.legs
         ]
         launch = solution.launch_epoch.value
-        legs_raw = [leg.model_dump() for leg in solution.legs]
+        legs_raw = [_flatten_epoch_fields(leg.model_dump()) for leg in solution.legs]
         mu_central = float(self._cb_entry.mu)
 
-        raw = native.propagate_mga(
+        raw = _native.propagate_mga(
             sequence=sequence,
             launch_epoch=launch,
             departure_state=solution.departure_state,
@@ -580,7 +588,7 @@ class Transfer:
         _, dep_entry = resolve_body(self._dep_key)
         transfer = self.lambert()
         orbit_radius = dep_entry.radius_km + altitude_km
-        return NativeBackend.get().compute_departure_delta_v(
+        return _native.compute_departure_delta_v(
             transfer.v_inf_departure_mag, orbit_radius, dep_entry.mu,
         )
 
@@ -589,7 +597,7 @@ class Transfer:
         _, arr_entry = resolve_body(self._arr_key)
         transfer = self.lambert()
         orbit_radius = arr_entry.radius_km + altitude_km
-        return NativeBackend.get().compute_arrival_delta_v(
+        return _native.compute_arrival_delta_v(
             transfer.v_inf_arrival_mag, orbit_radius, arr_entry.mu,
         )
 

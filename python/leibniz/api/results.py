@@ -6,7 +6,8 @@ from typing import Optional
 
 import numpy as np
 
-from ..core.native import NativeBackend
+import leibniz._native as _native
+
 from ..types.models.trajectory import Trajectory
 
 
@@ -137,9 +138,8 @@ class TrajectoryResult:
 
     def resample_at(self, target_times: np.ndarray | list[float]) -> TrajectoryResult:
         """Resample the trajectory at explicit *target_times*."""
-        native = NativeBackend.get()
         target_arr = np.asarray(target_times, dtype=np.float64)
-        resampled_states = native.resample_trajectory(
+        resampled_states = _native.resample_trajectory(
             self.times, self.states, target_arr,
         )
         if hasattr(resampled_states, "tolist"):

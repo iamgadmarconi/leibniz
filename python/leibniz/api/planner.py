@@ -1,7 +1,8 @@
 from typing import Any, Optional
 
+import leibniz._native as _native
+
 from ..core.errors import ValidationError
-from ..core.native import NativeBackend
 from ..types.models.epoch import Epoch, EpochWithFrame
 from ..types.models.frames import ReferenceFrame
 from ..types.models.maneuvers import (
@@ -208,8 +209,6 @@ class Planner:
         if scenario.dynamics is None:
             raise ValidationError("Scenario has no dynamics set.")
 
-        native = NativeBackend.get()
-
         # Build context from scenario + spacecraft
         context = self._build_context(scenario, spacecraft)
 
@@ -225,16 +224,30 @@ class Planner:
         # Build constraints
         constraints_dict = self._constraints.model_dump() if self._constraints else {}
 
-        result = native.plan_objective(
+        result = _native.plan_objective(
             objective_dict, context, constraints_dict, strategy,
         )
 
         return ManeuverPlan(
-            burns=[PlannedBurn(**b) for b in result.get("burns", [])],
-            total_delta_v=result.get("total_delta_v", 0.0),
-            converged=result.get("converged", False),
-            recipe_used=result.get("recipe_used", "unknown"),
-            steps=[StepResult(**s) for s in result.get("steps", [])],
+            burns=[
+                PlannedBurn(
+                    epoch=b.epoch,
+                    delta_v=DeltaV(dvx=b.delta_v[0], dvy=b.delta_v[1], dvz=b.delta_v[2]),
+                    magnitude=b.magnitude,
+                )
+                for b in result.burns
+            ],
+            total_delta_v=result.total_delta_v,
+            converged=result.converged,
+            recipe_used=result.recipe_used,
+            steps=[
+                StepResult(
+                    label=s.label,
+                    delta_v=DeltaV(dvx=0.0, dvy=0.0, dvz=s.delta_v),
+                    n_burns=s.n_burns,
+                )
+                for s in result.steps
+            ],
         )
 
     def list_recipes(
@@ -246,7 +259,6 @@ class Planner:
         if not self._objectives:
             raise ValidationError("No objectives set. Call add_objective() first.")
 
-        native = NativeBackend.get()
         context = self._build_context(scenario, spacecraft)
 
         objective_dict = self._objectives[0].model_dump() if len(self._objectives) == 1 else {
@@ -254,7 +266,7 @@ class Planner:
             "objectives": [o.model_dump() for o in self._objectives],
         }
 
-        result = native.list_available_recipes(objective_dict, context)
+        result = _native.list_available_recipes(objective_dict, context)
         return [RecipeInfo(**r) for r in result]
 
     # -- Context builder -----------------------------------------------------

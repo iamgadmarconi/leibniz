@@ -2,7 +2,8 @@ from typing import Any, Optional
 
 import numpy as np
 
-from ..core.native import NativeBackend
+import leibniz._native as _native
+
 from ..types.configs.cr3bp import (
     CR3BPConnectionSeed,
     CR3BPManifoldConfig,
@@ -121,7 +122,6 @@ class CR3BP:
 
     def __init__(self, system: str = "earth_moon") -> None:
         self._system = system.strip().lower()
-        self._native = NativeBackend.get()
 
     # -- Properties ----------------------------------------------------------
 
@@ -131,17 +131,17 @@ class CR3BP:
 
     @property
     def mu(self) -> float:
-        return self._native.cr3bp_mu_for_system(self._system)
+        return _native.cr3bp_mu_for_system(self._system)
 
     @property
     def system_info(self) -> dict[str, Any]:
-        return dict(self._native.cr3bp_system_info(self._system))
+        return dict(_native.cr3bp_system_info(self._system))
 
     # -- Libration points ----------------------------------------------------
 
     def libration_points(self) -> list[CR3BPLibrationPoint]:
         """Compute all five libration points for this system."""
-        raw = self._native.generate_cr3bp_libration_points(self._system)
+        raw = _native.generate_cr3bp_libration_points(self._system)
         return [CR3BPLibrationPoint(**pt) for pt in raw.get("points", [])]
 
     # -- Initial condition ---------------------------------------------------
@@ -165,7 +165,7 @@ class CR3BP:
             family = CR3BPOrbitType(family)
         if not isinstance(zenith, CR3BPOrbitZenith):
             zenith = CR3BPOrbitZenith(zenith)
-        raw = self._native.generate_cr3bp_initial_condition(
+        raw = _native.generate_cr3bp_initial_condition(
             self._system,
             family.value,
             libration_point,
@@ -207,7 +207,7 @@ class CR3BP:
             amplitude_x, amplitude_y, amplitude_z,
             zenith, target_jacobi,
         )
-        raw = self._native.generate_cr3bp_orbit_family(
+        raw = _native.generate_cr3bp_orbit_family(
             self._system,
             seed,
             target_axis.value, target_parameter,
@@ -246,7 +246,7 @@ class CR3BP:
             zenith, target_jacobi,
         )
         manifold_cfg = _make_manifold_config(cfg)
-        raw = self._native.generate_cr3bp_manifold(
+        raw = _native.generate_cr3bp_manifold(
             self._system,
             seed,
             manifold_cfg,
@@ -272,7 +272,7 @@ class CR3BP:
     ) -> CR3BPCenterManifold:
         """Compute center manifold expansion at a libration point."""
 
-        raw = self._native.generate_cr3bp_center_manifold(
+        raw = _native.generate_cr3bp_center_manifold(
             self._system,
             libration_point,
             degree, energy, section_coord,
@@ -318,7 +318,7 @@ class CR3BP:
         if iterations is not None:
             kwargs["iterations"] = iterations
 
-        raw = self._native.generate_cr3bp_center_manifold_map(**kwargs)
+        raw = _native.generate_cr3bp_center_manifold_map(**kwargs)
         return CR3BPCenterManifoldMap(
             libration_point=libration_point,
             degree=degree,
@@ -344,7 +344,7 @@ class CR3BP:
     ) -> CR3BPLiftPoint:
         """Lift a point from a center manifold map to full state space."""
 
-        raw = self._native.lift_cr3bp_center_manifold_map_point(
+        raw = _native.lift_cr3bp_center_manifold_map_point(
             self._system,
             libration_point,
             degree, energy, section_coord,
@@ -383,32 +383,27 @@ class CR3BP:
         sec = section or CR3BPSectionConfig()
         srch = search or CR3BPSearchConfig()
 
-        raw = self._native.generate_cr3bp_heteroclinic_connections(
+        native_source_seed = _make_orbit_seed(
+            src_seed.family, src_seed.libration_point,
+            src_seed.amplitude_x, None, src_seed.amplitude_z,
+            src_seed.zenith, src_seed.target_jacobi,
+        )
+        native_target_seed = _make_orbit_seed(
+            tgt_seed.family, tgt_seed.libration_point,
+            tgt_seed.amplitude_x, None, tgt_seed.amplitude_z,
+            tgt_seed.zenith, tgt_seed.target_jacobi,
+        )
+        native_config = _make_manifold_config(src_mfld)
+        native_section = _make_section_config(sec, srch)
+
+        raw = _native.generate_cr3bp_heteroclinic_connections(
             self._system,
-            # Source seed
-            src_seed.family.value,
-            src_seed.libration_point,
-            src_seed.amplitude_x, src_seed.amplitude_z,
-            src_seed.zenith.value, src_seed.target_jacobi,
-            # Target seed
-            tgt_seed.family.value,
-            tgt_seed.libration_point,
-            tgt_seed.amplitude_x, tgt_seed.amplitude_z,
-            tgt_seed.zenith.value, tgt_seed.target_jacobi,
-            # Manifold directions
+            native_source_seed,
+            native_target_seed,
             src_mfld.stable, src_mfld.direction.value,
             tgt_mfld.stable, tgt_mfld.direction.value,
-            # Section
-            sec.section_axis.value, sec.section_offset,
-            sec.plane_coords[0].value, sec.plane_coords[1].value,
-            sec.direction,
-            # Integration params (from source manifold)
-            src_mfld.step, src_mfld.integration_fraction,
-            src_mfld.eigenvector_index, src_mfld.displacement,
-            src_mfld.dt, src_mfld.method.value,
-            src_mfld.order, src_mfld.propagation_steps,
-            # Search
-            srch.delta_v_tol, srch.ballistic_tol, srch.eps2d,
+            native_config,
+            native_section,
         )
 
         return CR3BPHeteroclinicConnectionSet(
@@ -430,7 +425,7 @@ class CR3BP:
 
     def state_geometry(self, state: list[float]) -> dict[str, Any]:
         """Compute geometric properties of a state in the rotating frame."""
-        return dict(self._native.cr3bp_state_geometry(
+        return dict(_native.cr3bp_state_geometry(
             self._system,
             np.asarray(state, dtype=np.float64).reshape(-1),
         ))

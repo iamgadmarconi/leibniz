@@ -11,8 +11,9 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Any, Optional
 
+import leibniz._native as _native
+
 from leibniz.core.ephemeris import EphemerisService
-from leibniz.core.native import NativeBackend
 from leibniz.types.models.trajectory import Trajectory
 
 
@@ -148,8 +149,7 @@ class SimulationState:
         trajectory_times: Optional[list[float]],
     ) -> Any:
         """Construct a NativeFrameBundle for fast repeated frame transforms."""
-        native = NativeBackend.get()
-        BundleCls = native.NativeFrameBundle
+        BundleCls = getattr(_native, "NativeFrameBundle", None)
         if BundleCls is None:
             return None
         try:

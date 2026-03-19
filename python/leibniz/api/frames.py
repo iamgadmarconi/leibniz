@@ -6,12 +6,30 @@ from typing import Any, Optional
 
 import numpy as np
 
+import leibniz._native as _native
+
 from ..core.ephemeris import EphemerisService
-from ..core.native import NativeBackend
 from ..types.models.epoch import Epoch
 from ..types.models.frames import ReframeType
 from ..types.models.groundtrack import GroundTrack
 from ..types.models.trajectory import Trajectory
+
+
+def _unpack_frame_ephemeris(result: dict) -> dict:
+    """Reconstruct ``{name: [[x,y,z], ...]}`` from the native array output.
+
+    The native frame functions return ``body_ephemeris`` as a 3-D numpy
+    array alongside a separate ``body_names`` list.  This helper merges
+    them back into the dict the rest of the stack expects.
+    """
+    raw = result.get("body_ephemeris")
+    names = result.get("body_names")
+    if names is not None and raw is not None and hasattr(raw, "__len__"):
+        result["body_ephemeris"] = {
+            name: raw[i].tolist() if hasattr(raw[i], "tolist") else raw[i]
+            for i, name in enumerate(names)
+        }
+    return result
 
 
 class Frames:
@@ -65,7 +83,6 @@ class Frames:
         Returns:
             New Trajectory in the target frame.
         """
-        native = NativeBackend.get()
         times = trajectory.times
         states = trajectory.states
 
@@ -84,7 +101,7 @@ class Frames:
         states_arr = np.asarray(states, dtype=np.float64)
         times_arr = np.asarray(times, dtype=np.float64)
 
-        raw = native.transform_frame_bundle_arrays(
+        raw = _unpack_frame_ephemeris(_native.transform_frame_bundle_arrays(
             body_ephem_dict,
             states_arr,
             times_arr,
@@ -92,7 +109,7 @@ class Frames:
             frame_type.value,
             self._reference_body,
             self._frame_params or {},
-        )
+        ))
 
         transformed_states = raw.get("states", states)
         if hasattr(transformed_states, "tolist"):
@@ -121,8 +138,6 @@ class Frames:
         Returns dict with 'basis' key: ndarray (n_times, 3, 3) where
         basis[i, axis, :] is the axis vector (0=x, 1=y, 2=z) in ECLIPJ2000.
         """
-        native = NativeBackend.get()
-
         epoch_offset = epoch or trajectory.epoch_offset
         times = self._times_to_et(trajectory.times, epoch_offset)
 
@@ -134,7 +149,7 @@ class Frames:
             for name, t in body_ephemeris.items()
         }
 
-        return native.compute_frame_xyz_basis(
+        return _native.compute_frame_xyz_basis(
             body_ephem_dict,
             frame_type.value,
             self._reference_body,
@@ -154,13 +169,12 @@ class Frames:
 
         R = radial (along position), W = cross-track (r x v), S = along-track (W x R).
         """
-        native = NativeBackend.get()
         states_arr = np.asarray(trajectory.states, dtype=np.float64)
 
         epoch_offset = epoch or trajectory.epoch_offset
         times = self._times_to_et(trajectory.times, epoch_offset)
 
-        return native.compute_lvlh_basis(
+        return _native.compute_lvlh_basis(
             states_arr,
             np.asarray(times, dtype=np.float64),
         )
@@ -180,8 +194,6 @@ class Frames:
         Returns geodetic latitudes, longitudes, and the terminator line
         (day/night boundary) if sun ephemeris is available.
         """
-        native = NativeBackend.get()
-
         epoch_offset = epoch or trajectory.epoch_offset
         times = self._times_to_et(trajectory.times, epoch_offset)
 
@@ -193,7 +205,7 @@ class Frames:
             for name, t in body_ephemeris.items()
         }
 
-        raw = native.compute_ground_track_terminator(
+        raw = _native.compute_ground_track_terminator(
             body_ephemeris=body_ephem_dict,
             reference_body=self._reference_body,
             frame_type="body_fixed_rotating",
