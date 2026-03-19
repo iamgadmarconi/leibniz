@@ -142,6 +142,98 @@ impl NativeSpiceBackend {
         let inner = self.inner.lock().unwrap();
         inner.lib.spk_coverage(kernel_paths, spice_id)
     }
+
+    /// Offset a body-centered trajectory to heliocentric by adding the
+    /// central body's SPICE state at each time.
+    ///
+    /// `states` are `[x,y,z,vx,vy,vz]` relative to `central_body`.
+    /// `times_et` are absolute ephemeris times.
+    pub fn offset_to_heliocentric(
+        &self,
+        states: &[[f64; 6]],
+        times_et: &[f64],
+        central_body: &str,
+        frame: &str,
+    ) -> LeibnizResult<Vec<[f64; 6]>> {
+        let cb_states = self.spkezr_batch(central_body, times_et, frame, "NONE", "10")?;
+        let mut out = Vec::with_capacity(states.len());
+        for (st, cb) in states.iter().zip(cb_states.iter()) {
+            out.push([
+                st[0] + cb[0], st[1] + cb[1], st[2] + cb[2],
+                st[3] + cb[3], st[4] + cb[4], st[5] + cb[5],
+            ]);
+        }
+        Ok(out)
+    }
+
+    /// Offset CR3BP barycentric-inertial trajectory to heliocentric.
+    ///
+    /// The system barycenter is at `(1-mu)*primary + mu*secondary`.
+    /// Computes both bodies' SPICE states, derives the barycenter, and
+    /// adds it to each trajectory state.
+    pub fn offset_cr3bp_to_heliocentric(
+        &self,
+        states: &[[f64; 6]],
+        times_et: &[f64],
+        primary: &str,
+        secondary: &str,
+        mu: f64,
+        frame: &str,
+    ) -> LeibnizResult<Vec<[f64; 6]>> {
+        let mu1 = 1.0 - mu;
+        let p_states = self.spkezr_batch(primary, times_et, frame, "NONE", "10")?;
+        let s_states = self.spkezr_batch(secondary, times_et, frame, "NONE", "10")?;
+        let mut out = Vec::with_capacity(states.len());
+        for i in 0..states.len() {
+            let bary = [
+                mu1 * p_states[i][0] + mu * s_states[i][0],
+                mu1 * p_states[i][1] + mu * s_states[i][1],
+                mu1 * p_states[i][2] + mu * s_states[i][2],
+                mu1 * p_states[i][3] + mu * s_states[i][3],
+                mu1 * p_states[i][4] + mu * s_states[i][4],
+                mu1 * p_states[i][5] + mu * s_states[i][5],
+            ];
+            out.push([
+                states[i][0] + bary[0], states[i][1] + bary[1], states[i][2] + bary[2],
+                states[i][3] + bary[3], states[i][4] + bary[4], states[i][5] + bary[5],
+            ]);
+        }
+        Ok(out)
+    }
+
+    /// Batch spkezr: compute [x,y,z,vx,vy,vz] for one target at many ETs
+    /// under a single lock acquisition.  CStrings are allocated once.
+    pub fn spkezr_batch(
+        &self,
+        target: &str,
+        ets: &[f64],
+        frame: &str,
+        abcorr: &str,
+        observer: &str,
+    ) -> LeibnizResult<Vec<[f64; 6]>> {
+        let c_targ = CString::new(target)
+            .map_err(|_| LeibnizError::Runtime("Target name contains null byte".into()))?;
+        let c_ref = CString::new(frame)
+            .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
+        let c_abcorr = CString::new(abcorr)
+            .map_err(|_| LeibnizError::Runtime("Abcorr string contains null byte".into()))?;
+        let c_obs = CString::new(observer)
+            .map_err(|_| LeibnizError::Runtime("Observer name contains null byte".into()))?;
+        let inner = self.inner.lock().unwrap();
+        let mut results = Vec::with_capacity(ets.len());
+        for &et in ets {
+            results.push(unsafe {
+                inner.lib.spkezr_raw(
+                    c_targ.as_ptr(),
+                    et,
+                    c_ref.as_ptr(),
+                    c_abcorr.as_ptr(),
+                    c_obs.as_ptr(),
+                )?
+            });
+        }
+        Ok(results)
+    }
 }
 
 impl SpiceBackend for NativeSpiceBackend {

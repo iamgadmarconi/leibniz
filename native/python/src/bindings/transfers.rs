@@ -147,7 +147,7 @@ struct PyExactStateProvider {
 
 #[derive(Debug, Clone)]
 struct CustomTargetOrbit {
-    epoch_et: f64,
+    epoch: f64,
     keplerian: [f64; 6],
 }
 
@@ -163,7 +163,7 @@ impl CustomTargetOrbit {
         let raan = self.keplerian[3] * DEG2RAD;
         let aop = self.keplerian[4] * DEG2RAD;
         let mean_anomaly_0 = self.keplerian[5] * DEG2RAD;
-        let dt = et - self.epoch_et;
+        let dt = et - self.epoch;
 
         let (r, v) = propagate_keplerian_elements(
             a_km, e, i, raan, aop, mean_anomaly_0, dt, MU_SUN,
@@ -257,7 +257,7 @@ fn decorate_mga_solution<'py>(
     out.set_item("launch_vinf", result.launch_vinf)?;
     out.set_item("c3_departure", result.c3_departure)?;
     out.set_item("v_inf_arrival", result.v_inf_arrival)?;
-    out.set_item("launch_epoch_et", result.t0)?;
+    out.set_item("launch_epoch", result.t0)?;
     out.set_item("tof_days", tof_days.clone())?;
     out.set_item("total_tof_days", tof_days.iter().sum::<f64>())?;
 
@@ -291,16 +291,16 @@ fn decorate_mga_solution<'py>(
             "arrival_body",
             sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
         )?;
-        entry.set_item("departure_epoch_et", leg.departure_epoch)?;
-        entry.set_item("arrival_epoch_et", leg.arrival_epoch)?;
+        entry.set_item("departure_epoch", leg.departure_epoch)?;
+        entry.set_item("arrival_epoch", leg.arrival_epoch)?;
         if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            entry.set_item("dsm_epoch_et", leg.dsm_epoch)?;
+            entry.set_item("dsm_epoch", leg.dsm_epoch)?;
             entry.set_item("alpha", leg.alpha)?;
             entry.set_item("dsm_state_pre", leg.dsm_state_pre.to_vec())?;
             entry.set_item("dsm_state_post", leg.dsm_state_post.to_vec())?;
             entry.set_item("dsm_delta_v", leg.dsm_delta_v.to_vec())?;
         } else {
-            entry.set_item("dsm_epoch_et", py.None())?;
+            entry.set_item("dsm_epoch", py.None())?;
             entry.set_item("alpha", py.None())?;
             entry.set_item("dsm_state_pre", py.None())?;
             entry.set_item("dsm_state_post", py.None())?;
@@ -337,7 +337,7 @@ fn decorate_mga_solution<'py>(
             .map(|body| flyby.periapsis_radius - body.radius_km)
             .unwrap_or(flyby.periapsis_radius);
         entry.set_item("body", body_id)?;
-        entry.set_item("epoch_et", flyby.epoch)?;
+        entry.set_item("epoch", flyby.epoch)?;
         entry.set_item("body_state", flyby.body_state.to_vec())?;
         entry.set_item("v_inf_in", flyby.v_inf_in.to_vec())?;
         entry.set_item("v_inf_out", flyby.v_inf_out.to_vec())?;
@@ -549,9 +549,9 @@ fn parse_custom_target(
         .map(|value| value.extract())
         .transpose()?
         .unwrap_or_else(|| "custom_target".to_string());
-    let epoch_et: f64 = dict
-        .get_item("epoch_et")?
-        .ok_or_else(|| PyValueError::new_err("custom_target missing 'epoch_et'"))?
+    let epoch: f64 = dict
+        .get_item("epoch")?
+        .ok_or_else(|| PyValueError::new_err("custom_target missing 'epoch'"))?
         .extract()?;
     let keplerian_vec: Vec<f64> = dict
         .get_item("keplerian")?
@@ -600,7 +600,7 @@ fn parse_custom_target(
         },
         normalized,
         CustomTargetOrbit {
-            epoch_et,
+            epoch,
             keplerian,
         },
     ))
@@ -1202,7 +1202,7 @@ fn solve_mga<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     sequence,
-    launch_epoch_et,
+    launch_epoch,
     departure_state,
     legs,
     samples_per_leg = 300,
@@ -1211,7 +1211,7 @@ fn solve_mga<'py>(
 fn propagate_mga<'py>(
     py: Python<'py>,
     sequence: Vec<String>,
-    launch_epoch_et: f64,
+    launch_epoch: f64,
     departure_state: Vec<f64>,
     legs: &Bound<'py, PyList>,
     samples_per_leg: usize,
@@ -1240,19 +1240,16 @@ fn propagate_mga<'py>(
         let leg_departure_values = extract_optional_vec_f64(leg, "departure_state")?
             .unwrap_or_else(|| departure_state.clone());
         let leg_departure_state = read_state_vec6("departure_state", &leg_departure_values)?;
-        let departure_epoch_et = extract_optional_f64(leg, "departure_epoch_et")?
-            .or(extract_optional_f64(leg, "departure_epoch")?)
-            .unwrap_or(launch_epoch_et);
-        let arrival_epoch_et = extract_optional_f64(leg, "arrival_epoch_et")?
-            .or(extract_optional_f64(leg, "arrival_epoch")?)
-            .unwrap_or(departure_epoch_et);
-        let dsm_epoch_et = extract_optional_f64(leg, "dsm_epoch_et")?
-            .or(extract_optional_f64(leg, "dsm_epoch")?)
-            .unwrap_or(departure_epoch_et);
+        let departure_epoch = extract_optional_f64(leg, "departure_epoch")?
+            .unwrap_or(launch_epoch);
+        let arrival_epoch = extract_optional_f64(leg, "arrival_epoch")?
+            .unwrap_or(departure_epoch);
+        let dsm_epoch = extract_optional_f64(leg, "dsm_epoch")?
+            .unwrap_or(departure_epoch);
 
-        let pre_dt = (dsm_epoch_et - departure_epoch_et).max(0.0);
-        let post_dt = (arrival_epoch_et - dsm_epoch_et).max(0.0);
-        let total_dt = (arrival_epoch_et - departure_epoch_et).max(0.0);
+        let pre_dt = (dsm_epoch - departure_epoch).max(0.0);
+        let post_dt = (arrival_epoch - dsm_epoch).max(0.0);
+        let total_dt = (arrival_epoch - departure_epoch).max(0.0);
         if let Some(dsm_state_post_values) = extract_optional_vec_f64(leg, "dsm_state_post")? {
             let dsm_state_post = read_state_vec6("dsm_state_post", &dsm_state_post_values)?;
             let pre_samples = if total_dt > 0.0 {
@@ -1262,9 +1259,9 @@ fn propagate_mga<'py>(
             };
             let post_samples = (samples_per_leg - pre_samples + 1).max(2);
 
-            for (state0, dt, segment_start_et, n_samples) in [
-                (leg_departure_state, pre_dt, departure_epoch_et, pre_samples),
-                (dsm_state_post, post_dt, dsm_epoch_et, post_samples),
+            for (state0, dt, segment_start, n_samples) in [
+                (leg_departure_state, pre_dt, departure_epoch, pre_samples),
+                (dsm_state_post, post_dt, dsm_epoch, post_samples),
             ] {
                 if dt <= 0.0 {
                     continue;
@@ -1272,7 +1269,7 @@ fn propagate_mga<'py>(
                 let (times, states) = sample_two_body_segment(state0, dt, mu_central, n_samples)
                     .map_err(to_py_err)?;
                 for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
-                    let absolute_offset = segment_start_et - launch_epoch_et + *t_local;
+                    let absolute_offset = segment_start - launch_epoch + *t_local;
                     if sample_idx == 0
                         && all_times
                             .last()
@@ -1289,7 +1286,7 @@ fn propagate_mga<'py>(
                 sample_two_body_segment(leg_departure_state, total_dt, mu_central, samples_per_leg)
                     .map_err(to_py_err)?;
             for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
-                let absolute_offset = departure_epoch_et - launch_epoch_et + *t_local;
+                let absolute_offset = departure_epoch - launch_epoch + *t_local;
                 if sample_idx == 0
                     && all_times
                         .last()

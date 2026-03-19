@@ -7,11 +7,14 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::bindings::common::{extract_params, to_py_err};
 use crate::bindings::perturbation_inputs::parse_perturbations;
-use crate::bindings::provider_inputs::{build_nbody_provider_bundle, build_provider_bundle};
+use crate::bindings::provider_inputs::{
+    build_nbody_provider_bundle, build_provider_bundle, build_provider_bundle_from_spice,
+};
 use crate::bindings::py_arrays::read_vec1_bounded;
 use native_core::dynamics;
 use native_core::integrators::IntegratorConfig;
 use native_core::jit;
+use native_core::dynamics::providers::ProviderBundleSpec;
 use native_core::propagation::{
     DiagnosticsOptions, EventOptions, MAX_NBODY_BODIES, MAX_NBODY_POSITION_SCALARS,
     MAX_NBODY_SAMPLE_POINTS, MAX_T_EVAL_POINTS, NativeEventConfig, PropagationRequest,
@@ -101,20 +104,36 @@ pub(crate) fn parse_native_request<'py>(
     xtol: f64,
     gtol: f64,
     diagnostics: DiagnosticsOptions,
+    central_body_spice_id: Option<&str>,
+    epoch: Option<f64>,
 ) -> PyResult<PropagationRequest> {
     let params_map = extract_params(params)?;
     let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
     let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
     let perturbation_configs = parse_optional_perturbations(perturbations)?;
 
-    let providers = build_provider_bundle(
-        sun_positions_flat,
-        sun_sample_times,
-        central_body_positions_flat,
-        central_body_sample_times,
-        rot_matrices_flat,
-        rot_sample_times,
-    )?;
+    // If explicit provider arrays are given, use them.
+    // Otherwise, if a central body SPICE ID is provided and perturbations
+    // are active, auto-build providers from SPICE.
+    let has_explicit = sun_positions_flat.is_some() || central_body_positions_flat.is_some();
+    let providers = if has_explicit {
+        build_provider_bundle(
+            sun_positions_flat,
+            sun_sample_times,
+            central_body_positions_flat,
+            central_body_sample_times,
+            rot_matrices_flat,
+            rot_sample_times,
+        )?
+    } else if let (Some(cb_id), Some(et)) = (central_body_spice_id, epoch) {
+        if !perturbation_configs.is_empty() && !t_vec.is_empty() {
+            build_provider_bundle_from_spice(cb_id, et, t_vec[0], *t_vec.last().unwrap())?
+        } else {
+            ProviderBundleSpec::default()
+        }
+    } else {
+        ProviderBundleSpec::default()
+    };
 
     PropagationRequest::from_model_spec_unvalidated(
         model_spec,

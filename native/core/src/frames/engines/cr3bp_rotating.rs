@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::cr3bp::Cr3bpSystemDescriptor;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
     FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rates,
@@ -91,6 +92,20 @@ pub(crate) fn transform(
         ));
     }
 
+    // Compute the mass-weighted barycenter: bary = (1-mu)*primary + mu*secondary
+    // where mu = m2/(m1+m2). Look up mu from the known CR3BP systems registry;
+    // fall back to geometric midpoint (mu=0.5) for unknown body pairs.
+    let mu = Cr3bpSystemDescriptor::find_by_bodies(primary_name, secondary_name)
+        .map(|d| d.mu)
+        .unwrap_or(0.5);
+    let mu1 = 1.0 - mu;
+    let mut bary = vec![[0.0, 0.0, 0.0]; n_points];
+    for i in 0..n_points {
+        bary[i][0] = mu1 * primary_positions[i][0] + mu * secondary_positions[i][0];
+        bary[i][1] = mu1 * primary_positions[i][1] + mu * secondary_positions[i][1];
+        bary[i][2] = mu1 * primary_positions[i][2] + mu * secondary_positions[i][2];
+    }
+
     let mut theta: Vec<f64> = vec![0.0; n_points];
     for i in 0..n_points {
         let dx = secondary_positions[i][0] - primary_positions[i][0];
@@ -105,6 +120,7 @@ pub(crate) fn transform(
     validate_body_length("sample_times_et", sample_times.len(), n_points)?;
     let omega = finite_difference_rates(&theta_unwrapped, &sample_times);
 
+    // Transform body ephemeris: subtract barycenter, then rotate into synodic frame.
     let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
     for body in ctx.body_ephemeris.bodies() {
         let positions = body.positions.as_slice();
@@ -117,13 +133,18 @@ pub(crate) fn transform(
         for i in 0..n_points {
             let c = theta[i].cos();
             let s = theta[i].sin();
-            out[i][0] = c * positions[i][0] + s * positions[i][1];
-            out[i][1] = -s * positions[i][0] + c * positions[i][1];
-            out[i][2] = positions[i][2];
+            // Subtract barycenter, then rotate
+            let dx = positions[i][0] - bary[i][0];
+            let dy = positions[i][1] - bary[i][1];
+            let dz = positions[i][2] - bary[i][2];
+            out[i][0] = c * dx + s * dy;
+            out[i][1] = -s * dx + c * dy;
+            out[i][2] = dz;
         }
         transformed_ephem.push(frame_body(&body.name, out));
     }
 
+    // Transform trajectory states: subtract barycenter, then rotate.
     let transformed_states = if let Some(states) = ctx.trajectory_states {
         let n_traj = states.len();
         let traj_times = if let Some(times) = ctx.trajectory_times_et {
@@ -152,12 +173,20 @@ pub(crate) fn transform(
                 .map(|times| times[i])
                 .unwrap_or(sample_times[i]);
             let theta_i = interp_scalar_at(&theta, &sample_times, t);
+            // Interpolate barycenter at trajectory time
+            let bary_x = interp_scalar_at(
+                &bary.iter().map(|b| b[0]).collect::<Vec<_>>(), &sample_times, t);
+            let bary_y = interp_scalar_at(
+                &bary.iter().map(|b| b[1]).collect::<Vec<_>>(), &sample_times, t);
+            let bary_z = interp_scalar_at(
+                &bary.iter().map(|b| b[2]).collect::<Vec<_>>(), &sample_times, t);
             if new_state.len() >= 3 {
                 let c = theta_i.cos();
                 let sin_t = theta_i.sin();
-                let x = new_state[0];
-                let y = new_state[1];
-                let z = new_state[2];
+                // Subtract barycenter, then rotate
+                let x = new_state[0] - bary_x;
+                let y = new_state[1] - bary_y;
+                let z = new_state[2] - bary_z;
                 new_state[0] = c * x + sin_t * y;
                 new_state[1] = -sin_t * x + c * y;
                 new_state[2] = z;
@@ -166,8 +195,9 @@ pub(crate) fn transform(
                 let c = theta_i.cos();
                 let sin_t = theta_i.sin();
                 let omega_i = interp_scalar_at(&omega, &sample_times, t);
-                let x = state[0];
-                let y = state[1];
+                // Use barycenter-relative positions for Coriolis term
+                let x = state[0] - bary_x;
+                let y = state[1] - bary_y;
                 let vx = state[3];
                 let vy = state[4];
                 let vz = state[5];
