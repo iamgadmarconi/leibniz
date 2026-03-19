@@ -365,7 +365,7 @@ fn generate_cr3bp_orbit_family<'py>(
         step_size,
     );
     spec.max_members = max_members;
-    spec.max_retries_per_step = 4;
+    spec.max_retries_per_step = 20;
     let result = ContinuationService::run(
         ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
             .map_err(to_py_err)?,
