@@ -7,6 +7,7 @@ from fastapi import APIRouter
 
 from leibniz.api.elements import KeplerianElements, to_cartesian
 from leibniz.api.propagator import Propagator
+from leibniz.api.simulation import resample_cr3bp_for_display
 from leibniz.types.requests.simulation import SimulationRequest
 from leibniz.types.responses.diagnostics import DiagnosticsResponse
 
@@ -123,6 +124,24 @@ def simulate(req: SimulationRequest):
         epoch = req.epoch.value
         sample_times = [epoch + t for t in trajectory.times]
 
+    # For CR3BP, resample trajectory to Earth-Moon dimensionalized time so
+    # ephemeris covers a consistent duration across all systems.
+    if sample_times:
+        if isinstance(dynamics, CR3BPDynamics):
+            trajectory = resample_cr3bp_for_display(
+                trajectory, dynamics.system, req.time_span, req.num_points,
+            )
+            sample_times = [epoch + t for t in trajectory.times]
+
+        ephemeris = EphemerisService.get()
+        raw = ephemeris.get_body_positions_at_times(
+            list(BODY_CATALOG.keys()), epoch, trajectory.times,
+        )
+        body_ephem = {
+            name: data["positions"]
+            for name, data in raw["bodies"].items()
+        }
+
     # Log trajectory diagnostics
     if trajectory.states:
         s0 = trajectory.states[0]
@@ -136,26 +155,11 @@ def simulate(req: SimulationRequest):
             r0, r_mid, [round(x, 2) for x in s0[:6]],
         )
 
-    # Build body ephemeris for the full catalog so the frontend scene stays
-    # populated regardless of dynamics mode.
     if sample_times:
-        ephemeris = EphemerisService.get()
-        ephem_epoch = (
-            dynamics.epoch.value if isinstance(dynamics, NBodyDynamics)
-            else (req.epoch.value if req.epoch else 0.0)
-        )
-        ephem_bodies = list(BODY_CATALOG.keys())
         logger.info(
-            "  ephemeris: %d bodies, epoch=%.1f, n_times=%d",
-            len(ephem_bodies), ephem_epoch, len(trajectory.times),
+            "  ephemeris: %d bodies, n_times=%d",
+            len(BODY_CATALOG), len(trajectory.times),
         )
-        ephem_raw = ephemeris.get_body_positions_at_times(
-            ephem_bodies, ephem_epoch, trajectory.times,
-        )
-        body_ephem = {
-            name: data["positions"]
-            for name, data in ephem_raw["bodies"].items()
-        }
 
     # Always cache the result so reframe can work.
     # The propagator returns heliocentric trajectories for all dynamics types.
