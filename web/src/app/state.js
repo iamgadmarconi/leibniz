@@ -77,8 +77,8 @@ export function getFormController() {
 }
 
 /**
- * Read the current simulation form state and return a planning context.
- * Falls back to the store's planningContext if the form controller isn't available.
+ * Read the current simulation form state and return a compositional planning context.
+ * Returns `{ scenario, spacecraft }` matching the new server schema structure.
  */
 export function readFormPlanningContext() {
   const s = store.getState();
@@ -88,8 +88,10 @@ export function readFormPlanningContext() {
   }
 
   const { payload } = ctrl.buildSimulationPayload();
+  const scenario = payload.scenario;
+  const spacecraft = payload.spacecraft[0];
 
-  const state = payload.initial_state;
+  const state = spacecraft?.state;
   if (!Array.isArray(state) || state.length < 6) {
     throw new Error(
       `No initial state in simulation form (got ${JSON.stringify(state)}). ` +
@@ -97,36 +99,21 @@ export function readFormPlanningContext() {
     );
   }
 
-  // Resolve mu: from dynamics params (two-body/CR3BP) or central body catalog (n-body)
-  let mu = payload.dynamics?.params?.mu;
+  // Validate that mu is resolvable from dynamics or catalog
+  const dynamics = scenario?.dynamics;
+  let mu = dynamics?.mu;
   if (mu == null || !Number.isFinite(mu) || mu <= 0) {
-    const cb = (payload.central_body || "earth").toLowerCase();
+    const cb = (scenario?.central_body || "earth").toLowerCase();
     const catalog = s.bodyCatalog || [];
     const entry = catalog.find((b) => (b.id || b.name || "").toLowerCase() === cb);
     mu = entry?.mu;
   }
   if (mu == null || !Number.isFinite(mu) || mu <= 0) {
     throw new Error(
-      `Cannot determine mu for central body "${payload.central_body || "?"}". ` +
+      `Cannot determine mu for central body "${scenario?.central_body || "?"}". ` +
       "Ensure a central body with a known gravitational parameter is selected."
     );
   }
 
-  const dynamicsMode = payload.dynamics?.type === "nbody" ? "n_body"
-    : (payload.dynamics?.model_id === "cr3bp" ? "cr3bp" : "two_body");
-
-  const cb = (payload.central_body || "earth").toLowerCase();
-  const catalog = s.bodyCatalog || [];
-  const bodyEntry = catalog.find((b) => (b.id || b.name || "").toLowerCase() === cb);
-  const radius = bodyEntry?.radius_km ?? null;
-
-  return {
-    initial_state: state,
-    state_type: payload.state_type || "cartesian",
-    epoch: payload.epoch || null,
-    mu,
-    dynamics_mode: dynamicsMode,
-    central_body: cb,
-    central_body_radius: radius,
-  };
+  return { scenario, spacecraft };
 }

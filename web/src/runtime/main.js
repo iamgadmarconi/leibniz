@@ -16,7 +16,29 @@ import { initSimulationHandler } from "./simulation-handler.js";
 import { initSceneLifecycle } from "./scene-lifecycle.js";
 import { CR3BP_SYSTEMS } from "../app/constants.js";
 import { getManeuvers, subscribe as subscribeManeuvers } from "../app/maneuver-state.js";
+import {
+  getSpacecraft,
+  getResolvedActiveSpacecraftId,
+} from "../app/spacecraft-state.js";
 import { isAsteroidBodyId, isGroundStationId, isCometBodyId } from "../features/simulation-form/body-systems.js";
+
+/**
+ * Return maneuvers belonging to a given spacecraft-state id.
+ * Unassigned maneuvers (spacecraft_id=null) are attributed to the active spacecraft.
+ */
+function getManeuversForScId(scId) {
+  const activeId = getResolvedActiveSpacecraftId();
+  return getManeuvers().filter((m) => {
+    const owner = m.spacecraft_id || activeId;
+    return owner === scId;
+  });
+}
+
+/** Map spacecraft name → spacecraft-state id. */
+function scIdByName(name) {
+  const sc = getSpacecraft().find((s) => s.name === name);
+  return sc?.id ?? null;
+}
 
 // ── Shared mutable state bag ────────────────────────────────────────────────
 const sctx = createSceneContext();
@@ -29,11 +51,14 @@ const overlays = initOverlays(sctx, {
   removeFocusOption: bodyManager.removeFocusOption,
 });
 
-const frameManager = initFrameManager(sctx, { bodyManager, getManeuvers, subscribeManeuvers });
+const frameManager = initFrameManager(sctx, {
+  bodyManager, getManeuversForScId, subscribeManeuvers,
+});
 
 const simulationHandler = initSimulationHandler(sctx, {
   bodyManager,
-  getManeuvers,
+  getManeuversForScId,
+  scIdByName,
   bodyClassifiers: { isAsteroidBodyId, isGroundStationId, isCometBodyId },
 });
 

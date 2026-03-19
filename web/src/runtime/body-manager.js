@@ -356,7 +356,7 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     if (sctx.animTimes && sctx.animTimes.length > 0) {
       updateOrbitTrails(sctx.orbitLines, getTimeFraction(sctx.animTime));
     }
-    sctx.trajectoryRenderer.setTime(sctx.animTime);
+    for (const tr of sctx.trajectoryRenderers) tr.setTime(sctx.animTime);
     refreshSunLightPosition(sctx.animTime);
   }
 
@@ -494,7 +494,7 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
       }
     }
 
-    sctx.trajectoryRenderer.scaleToCamera(sctx.camera, sctx.renderer.domElement.height);
+    for (const tr of sctx.trajectoryRenderers) tr.scaleToCamera(sctx.camera, sctx.renderer.domElement.height);
   }
 
   // ── Focus ─────────────────────────────────────────────────────────
@@ -519,7 +519,7 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
       return;
     }
     if (currentFocus === "spacecraft") {
-      if (!sctx.trajectoryRenderer.marker) {
+      if (!sctx.trajectoryRenderers.some((tr) => tr.marker)) {
         focusReferenceBody(referenceBody);
       }
       return;
@@ -532,8 +532,9 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
   function focusOnBody(bodyName, overlays) {
     const id = String(bodyName || "");
     if (id === "spacecraft") {
-      if (!sctx.trajectoryRenderer.marker) return;
-      sctx.cameraController.focusBody("spacecraft", sctx.trajectoryRenderer.marker.position, 100 * SCENE_SCALE);
+      const marker = sctx.trajectoryRenderers[0]?.marker;
+      if (!marker) return;
+      sctx.cameraController.focusBody("spacecraft", marker.position, 100 * SCENE_SCALE);
       return;
     }
 

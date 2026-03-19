@@ -36,7 +36,8 @@ export function createSceneContext() {
     sunLight: null,
     cameraController: null,
     hud: null,
-    trajectoryRenderer: null,
+    /** One TrajectoryRenderer per spacecraft. Always an array, even for 0 or 1. */
+    trajectoryRenderers: [],
     bodyMeshes: {},
     orbitLines: {},
     bodyCatalog: {},
@@ -58,7 +59,6 @@ export function createSceneContext() {
     frameVectorsData: null,
     frameReferenceBody: null,
     vectorsOverlay: null,
-    lastResolvedEpochs: null,
 
     // ── Facade methods ─────────────────────────────────────────────
 
@@ -88,10 +88,6 @@ export function createSceneContext() {
       sctx.frameReferenceBody = referenceBody ?? null;
     },
 
-    /** Store resolved maneuver epochs from the most recent simulation. */
-    setResolvedEpochs(epochs) {
-      sctx.lastResolvedEpochs = epochs ?? null;
-    },
   };
 
   return sctx;

@@ -7,41 +7,72 @@
 
 import { fetchEphemeris } from "../data/api-client.js";
 import { mergeResolvedEpochs } from "../data/normalize.js";
+import { TrajectoryRenderer } from "./scene/trajectory.js";
 import { eclipticToScene, SCENE_SCALE, approxEpochToET } from "./scene-context.js";
 
-export function initSimulationHandler(sctx, { bodyManager, getManeuvers, bodyClassifiers }) {
+function parseColor(css) {
+  if (typeof css !== "string" || !css) return 0x44ffff;
+  const hex = css.replace(/^#/, "");
+  if (/^[0-9a-fA-F]{6}$/.test(hex)) return parseInt(hex, 16);
+  return 0x44ffff;
+}
+
+export function initSimulationHandler(sctx, { bodyManager, getManeuversForScId, scIdByName, bodyClassifiers }) {
 
   const { isAsteroidBodyId, isCometBodyId, isGroundStationId } = bodyClassifiers;
 
-  async function handleSimulationResult(result, epoch, focusBodyId) {
-    const { body_ephemeris, times, states } = result;
+  /** Tear down all current trajectory renderers. */
+  function clearRenderers() {
+    for (const tr of sctx.trajectoryRenderers) {
+      tr.removeFromScene(sctx.scene);
+      tr.dispose();
+    }
+    sctx.trajectoryRenderers = [];
+  }
 
-    sctx.trajectoryRenderer.removeFromScene(sctx.scene);
-    sctx.trajectoryRenderer.dispose();
+  /** Apply burn markers to a single renderer based on its spacecraft's maneuvers. */
+  function applyBurnMarkers(tr) {
+    if (!tr.scId) return;
+    const maneuvers = getManeuversForScId(tr.scId);
+    if (maneuvers.length === 0) return;
+    const merged = mergeResolvedEpochs(maneuvers, tr.resolvedEpochs);
+    tr.setManeuvers(merged, SCENE_SCALE, eclipticToScene);
+  }
+
+  async function handleSimulationResult(result, epoch, focusBodyId) {
+    const { body_ephemeris, trajectories = [] } = result;
+
+    clearRenderers();
     bodyManager.removeFocusOption("spacecraft");
 
+    const firstTimes = trajectories[0]?.times;
+    const firstStates = trajectories[0]?.states;
     sctx.setAnimationState({
-      time: Array.isArray(times) && times.length > 0 ? times[0] : 0,
-      times: Array.isArray(times) && times.length > 0 ? times : null,
+      time: Array.isArray(firstTimes) && firstTimes.length > 0 ? firstTimes[0] : 0,
+      times: Array.isArray(firstTimes) && firstTimes.length > 0 ? firstTimes : null,
       playing: false,
       epochET: approxEpochToET(epoch),
       epochStr: epoch || sctx.epochStr,
     });
-    sctx.setTrajectoryData(states, times);
+    sctx.setTrajectoryData(firstStates, firstTimes);
 
     if (body_ephemeris) {
       await bodyManager.applyBodyEphemeris(body_ephemeris);
     }
 
-    if (times && states && states.length >= 2) {
-      sctx.trajectoryRenderer.setData(times, states, SCENE_SCALE, eclipticToScene);
-      const maneuvers = getManeuvers();
-      if (maneuvers.length > 0) {
-        sctx.setResolvedEpochs(result.resolved_maneuver_epochs);
-        const renderedManeuvers = mergeResolvedEpochs(maneuvers, sctx.lastResolvedEpochs);
-        sctx.trajectoryRenderer.setManeuvers(renderedManeuvers, SCENE_SCALE, eclipticToScene);
-      }
-      sctx.trajectoryRenderer.addToScene(sctx.scene);
+    for (const t of trajectories) {
+      if (!t.times || !t.states || t.states.length < 2) continue;
+
+      const scName = t.name || "spacecraft";
+      const color = parseColor(t.color);
+      const tr = new TrajectoryRenderer();
+      tr.scId = scIdByName(scName);
+      tr.resolvedEpochs = t.resolved_maneuver_epochs ?? null;
+      tr.setData(t.times, t.states, SCENE_SCALE, eclipticToScene, { color, bodyId: scName });
+
+      applyBurnMarkers(tr);
+      tr.addToScene(sctx.scene);
+      sctx.trajectoryRenderers.push(tr);
     }
 
     bodyManager.refreshSceneForCurrentTime();
@@ -52,9 +83,10 @@ export function initSimulationHandler(sctx, { bodyManager, getManeuvers, bodyCla
     }
 
     const target = focusBodyId || "earth";
-    if (target === "spacecraft" && sctx.trajectoryRenderer.marker) {
+    const scMarker = sctx.trajectoryRenderers[0]?.marker;
+    if (target === "spacecraft" && scMarker) {
       if (sctx.cameraController.currentFocus !== "spacecraft") {
-        sctx.cameraController.focusBody("spacecraft", sctx.trajectoryRenderer.marker.position, 100 * SCENE_SCALE);
+        sctx.cameraController.focusBody("spacecraft", scMarker.position, 100 * SCENE_SCALE);
       }
       return;
     }

@@ -1,0 +1,176 @@
+/**
+ * SpacecraftController — manages a list of spacecraft cards with accordion behavior.
+ * Subscribes to spacecraft-state store and reconciles DOM on state changes.
+ */
+
+import {
+  getSpacecraft,
+  getActiveSpacecraftId,
+  setActiveSpacecraft,
+  addSpacecraft as storeAdd,
+  removeSpacecraft as storeRemove,
+  updateSpacecraft,
+  subscribe,
+} from "../../../app/spacecraft-state.js";
+import { createSpacecraftCard, createSpacecraftCardElement } from "./spacecraft-card.js";
+
+export function createSpacecraftController({ root }) {
+  const cards = new Map(); // id → SpacecraftCard controller
+  let listEl = null;
+  let addBtnEl = null;
+
+  function getListEl() {
+    if (!listEl) listEl = root.getElementById("spacecraftCardList") || root.querySelector('[data-role="spacecraftCardList"]');
+    return listEl;
+  }
+
+  function getAddBtn() {
+    if (!addBtnEl) addBtnEl = root.getElementById("scAddBtn") || root.querySelector('[data-role="scAddBtn"]');
+    return addBtnEl;
+  }
+
+  // ── Card list reconciliation ──────────────────────────────────
+
+  function patchCardList() {
+    const container = getListEl();
+    if (!container) return;
+
+    const scList = getSpacecraft();
+    const activeId = getActiveSpacecraftId();
+    const existingIds = new Set(cards.keys());
+    const targetIds = new Set(scList.map((sc) => sc.id));
+
+    // Remove cards no longer in state
+    for (const id of existingIds) {
+      if (!targetIds.has(id)) {
+        const card = cards.get(id);
+        card.container.remove();
+        cards.delete(id);
+      }
+    }
+
+    // Add/update cards
+    for (let i = 0; i < scList.length; i++) {
+      const sc = scList[i];
+      const isExpanded = sc.id === activeId;
+      const isPrimary = i === 0;
+
+      if (cards.has(sc.id)) {
+        // Update existing card
+        const card = cards.get(sc.id);
+        card.container.dataset.expanded = String(isExpanded);
+        const summary = card.container.querySelector(".sc-card-summary");
+        if (summary) summary.textContent = card.getSummaryText();
+      } else {
+        // Create new card
+        const el = createSpacecraftCardElement(root, sc, isPrimary, isExpanded);
+        container.appendChild(el);
+        const cardCtrl = createSpacecraftCard({ container: el, id: sc.id });
+        cards.set(sc.id, cardCtrl);
+        bindCardEvents(el, sc.id);
+      }
+    }
+
+    // Ensure correct DOM order
+    const children = [...container.children];
+    for (let i = 0; i < scList.length; i++) {
+      const card = cards.get(scList[i].id);
+      if (card && children[i] !== card.container) {
+        container.insertBefore(card.container, children[i] || null);
+      }
+    }
+  }
+
+  function bindCardEvents(el, scId) {
+    const header = el.querySelector(".sc-card-header");
+    const removeBtn = el.querySelector(".sc-card-remove");
+    const nameInput = el.querySelector(".sc-card-name");
+
+    // Accordion: click header to expand; click again on the open card to collapse all
+    if (header) {
+      header.addEventListener("click", (e) => {
+        if (e.target === nameInput || e.target === removeBtn) return;
+        if (getActiveSpacecraftId() === scId) setActiveSpacecraft(null);
+        else setActiveSpacecraft(scId);
+      });
+    }
+
+    // Remove
+    if (removeBtn) {
+      removeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        storeRemove(scId);
+      });
+    }
+
+    // Name edit
+    if (nameInput) {
+      nameInput.addEventListener("blur", () => {
+        updateSpacecraft(scId, { name: nameInput.value });
+      });
+      nameInput.addEventListener("click", (e) => e.stopPropagation());
+    }
+  }
+
+  // ── Public API ────────────────────────────────────────────────
+
+  function getActive() {
+    return cards.get(getActiveSpacecraftId()) || cards.values().next().value;
+  }
+
+  function addSpacecraftUI() {
+    storeAdd();
+  }
+
+  function setInitialState(values) {
+    getActive()?.setInitialState(values);
+  }
+
+  function toPayload(isCr3bp, hasObject) {
+    return getActive()?.toPayload(isCr3bp, hasObject !== false);
+  }
+
+  /** Return payload array for all spacecraft cards. */
+  function toPayloadAll(isCr3bp, hasObject) {
+    const scList = getSpacecraft();
+    return scList.map((sc) => {
+      const card = cards.get(sc.id);
+      const payload = card
+        ? card.toPayload(isCr3bp, hasObject !== false)
+        : { state_type: "cartesian", mass_kg: 1000, area_m2: 10, cd: 2.2, cr: 1.2 };
+      return { name: sc.name, color: sc.color, ...payload };
+    });
+  }
+
+  function getState() {
+    return {
+      active: getActiveSpacecraftId(),
+      cards: [...cards.values()].map((c) => ({ id: c.id, ...c.toPayload(false, true) })),
+    };
+  }
+
+  function bindEvents() {
+    const addBtn = getAddBtn();
+    if (addBtn) {
+      addBtn.addEventListener("click", () => addSpacecraftUI());
+    }
+
+    // Subscribe to state changes
+    subscribe(() => patchCardList());
+
+    // Initial render
+    patchCardList();
+  }
+
+  return {
+    getActive,
+    addSpacecraft: addSpacecraftUI,
+    removeSpacecraft: storeRemove,
+    setInitialState,
+    toPayload,
+    toPayloadAll,
+    getState,
+    getActiveSpacecraftId,
+    bindEvents,
+  };
+}

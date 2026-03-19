@@ -1,7 +1,7 @@
 import { vecComponent, componentAxisLabel } from "./utils.js";
 
-function parseAccelerationDiagnostics(result) {
-  const diag = result?.acceleration_diagnostics;
+function parseAccelerationDiagnostics(pctx) {
+  const diag = pctx.selectedTrajectory()?.acceleration_diagnostics;
   if (!diag) return null;
   if (!Array.isArray(diag.sample_times) || !Array.isArray(diag.term_ids)) return null;
   if (!diag.values_by_term || typeof diag.values_by_term !== "object") return null;
@@ -37,9 +37,9 @@ function selectedPerturbationTerms(pctx, diag) {
   return termIds.slice(0, 1);
 }
 
-export function renderPerturbationPlot(pctx, result) {
+export function renderPerturbationPlot(pctx) {
   if (!pctx.hasPerturbationsPanel) return;
-  const diag = parseAccelerationDiagnostics(result);
+  const diag = parseAccelerationDiagnostics(pctx);
   if (!diag) {
     pctx.pertTermSelectEl.innerHTML = "";
     pctx.plotly.react(

@@ -1,0 +1,18 @@
+<fieldset>
+  <legend>Diagnostics</legend>
+  <label class="pert-check">
+    <input type="checkbox" id="accelDiagnosticsEnabled" data-role="accelDiagnosticsEnabled" />
+    Return per-term acceleration diagnostics
+  </label>
+  <div id="accelDiagnosticsParams" data-role="accelDiagnosticsParams" style="display:none;">
+    <label>Diagnostics max points</label>
+    <input
+      id="accelDiagnosticsMaxPoints"
+      data-role="accelDiagnosticsMaxPoints"
+      type="number"
+      min="100"
+      step="100"
+      value="4000"
+    />
+  </div>
+</fieldset>

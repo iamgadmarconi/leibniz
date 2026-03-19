@@ -1,35 +1,4 @@
 <fieldset>
-  <legend>Integrator</legend>
-  <label>Method</label>
-  <select id="method" data-role="method">
-    <option value="dop853" selected>DOP853 (8th order)</option>
-    <option value="rk45">RK45 (adaptive)</option>
-    <option value="rk4">RK4 (fixed)</option>
-    <option value="rk6">RK6 (fixed)</option>
-    <option value="rk8">RK8 (fixed)</option>
-  </select>
-  <div class="row">
-    <div><label>rtol</label><input id="rtol" data-role="rtol" value="1e-12" /></div>
-    <div><label>atol</label><input id="atol" data-role="atol" value="1e-12" /></div>
-  </div>
-  <label class="pert-check" style="margin-top:10px;">
-    <input type="checkbox" id="accelDiagnosticsEnabled" data-role="accelDiagnosticsEnabled" />
-    Return per-term acceleration diagnostics
-  </label>
-  <div id="accelDiagnosticsParams" data-role="accelDiagnosticsParams" style="display:none;">
-    <label>Diagnostics max points</label>
-    <input
-      id="accelDiagnosticsMaxPoints"
-      data-role="accelDiagnosticsMaxPoints"
-      type="number"
-      min="100"
-      step="100"
-      value="4000"
-    />
-  </div>
-</fieldset>
-
-<fieldset>
   <legend>Ephemeris Extras</legend>
   <label class="pert-check">
     <input type="checkbox" id="renderAsteroids" data-role="renderAsteroids" />

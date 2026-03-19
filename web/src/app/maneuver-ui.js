@@ -14,6 +14,11 @@ import {
   subscribe,
   updateManeuver,
 } from "./maneuver-state.js";
+import {
+  getSpacecraft,
+  getResolvedActiveSpacecraftId,
+  subscribe as subscribeSc,
+} from "./spacecraft-state.js";
 import { parseNum, escapeHtml, buildBodySelectOptions } from "./utils.js";
 
 let draggingManeuverId = null;
@@ -232,9 +237,20 @@ function syncNodeFromInputs(nodeEl, id) {
   });
 }
 
+/** Return the spacecraft id selected in the maneuver spacecraft dropdown, or null. */
+function getSelectedManeuverScId() {
+  const sel = document.getElementById("maneuverSpacecraftSelect");
+  return sel?.value || null;
+}
+
 /** Patch existing DOM to match state without destroying focused inputs. */
 function patchList(container, statusEl) {
-  const list = getManeuvers();
+  const filterScId = getSelectedManeuverScId();
+  const all = getManeuvers();
+  // Show maneuvers assigned to the selected spacecraft (or unassigned)
+  const list = filterScId
+    ? all.filter((m) => !m.spacecraft_id || m.spacecraft_id === filterScId)
+    : all;
 
   if (list.length === 0) {
     container.innerHTML = "";
@@ -364,12 +380,36 @@ function patchList(container, statusEl) {
   }
 }
 
+function populateSpacecraftSelector(selectEl) {
+  if (!selectEl) return;
+  const scList = getSpacecraft();
+  const prevValue = selectEl.value;
+  selectEl.innerHTML = scList
+    .map((sc) => `<option value="${sc.id}">${sc.name}</option>`)
+    .join("");
+  // Restore previous selection if still valid
+  if (scList.some((sc) => sc.id === prevValue)) {
+    selectEl.value = prevValue;
+  } else if (scList.length > 0) {
+    selectEl.value = scList[0].id;
+  }
+}
+
 export function initManeuverUI(root = document) {
   const container = root.getElementById("maneuverNodesList");
   const wrap = root.getElementById("workspaceScriptingWrap");
   const statusEl = root.getElementById("maneuversStatus");
+  const scSelect = root.getElementById("maneuverSpacecraftSelect");
 
   if (!container) return;
+
+  // Populate spacecraft selector
+  populateSpacecraftSelector(scSelect);
+
+  // Re-render when spacecraft selector changes
+  if (scSelect) {
+    scSelect.onchange = () => patchList(container, statusEl);
+  }
 
   wrap?.addEventListener("click", (e) => {
     const addBtn = e.target.closest("#maneuverAddBtn, [data-role='maneuverAddBtn']");
@@ -377,7 +417,8 @@ export function initManeuverUI(root = document) {
     if (addBtn) {
       e.preventDefault();
       e.stopPropagation();
-      addManeuver({ epoch: 0, delta_v: [0, 0, 0] });
+      const scId = getSelectedManeuverScId() || getResolvedActiveSpacecraftId();
+      addManeuver({ epoch: 0, delta_v: [0, 0, 0], spacecraft_id: scId });
     } else if (clearBtn) {
       e.preventDefault();
       e.stopPropagation();
@@ -386,7 +427,11 @@ export function initManeuverUI(root = document) {
   });
 
   const unsub = subscribe(() => patchList(container, statusEl));
+  const unsubSc = subscribeSc(() => {
+    populateSpacecraftSelector(scSelect);
+    patchList(container, statusEl);
+  });
   patchList(container, statusEl);
 
-  return () => unsub();
+  return () => { unsub(); unsubSc(); };
 }

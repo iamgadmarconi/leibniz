@@ -1,5 +1,7 @@
 """Transfer analysis routes - Lambert, porkchop, Tisserand, flyby, MGA."""
 
+import logging
+
 from fastapi import APIRouter
 
 from leibniz.api.transfers import Transfer
@@ -16,6 +18,8 @@ from ..deps import state
 from ..errors import handle_error
 
 router = APIRouter(prefix="/api/transfers", tags=["transfers"])
+
+_log = logging.getLogger(__name__)
 
 
 def _transfer_from_lambert_req(req) -> Transfer:
@@ -35,6 +39,13 @@ def _transfer_from_lambert_req(req) -> Transfer:
 @router.post("/lambert")
 @handle_error
 def lambert_transfer(req: LambertTransferRequest):
+    _log.info(
+        "POST /transfers/lambert: %s -> %s | central=%s (Lambert + arc integration use this mu only; "
+        "departure/arrival are endpoints via ephemeris, not extra attractors)",
+        req.departure_body,
+        req.arrival_body,
+        req.central_body,
+    )
     t = _transfer_from_lambert_req(req)
     result = t.lambert(n_samples=req.n_samples)
 
@@ -49,7 +60,7 @@ def lambert_transfer(req: LambertTransferRequest):
         }
         state.cache_result(
             body_ephem,
-            result.trajectory,
+            [result.trajectory] if result.trajectory else [],
             sample_times=traj_times,
             trajectory_times=traj_times,
         )
@@ -161,7 +172,7 @@ def mga_propagate(req: MGAPropagateRequest):
             }
         state.cache_result(
             body_ephem,
-            result.trajectory,
+            [result.trajectory] if result.trajectory else [],
             sample_times=traj_times,
             trajectory_times=traj_times,
         )

@@ -32,8 +32,8 @@ export function populatePhaseAxisSelectors(pctx, dim) {
   pctx.phaseYSelectEl.value = String(Math.min(prevY, dim - 1));
 }
 
-export function renderPhasePlot(pctx, result) {
-  const states = result && result.states;
+export function renderPhasePlot(pctx) {
+  const states = pctx.selectedTrajectory()?.states;
   if (!states || states.length === 0 || !states[0] || states[0].length === 0) return;
 
   const dim = states[0].length;

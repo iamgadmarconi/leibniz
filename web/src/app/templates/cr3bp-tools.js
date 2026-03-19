@@ -14,17 +14,22 @@ export function renderCr3bpTools() {
                     <span class="workflow-artifact-name">Initial Condition</span>
                     <span id="workflowArtifactIcState" class="workflow-artifact-state">Not generated</span>
                   </div>
-                  <div class="workflow-artifact-actions">
-                    <button id="workflowArtifactIcGenerateBtn" type="button" class="subtle-btn">Generate</button>
-                    <button id="workflowArtifactIcRefreshBtn" type="button" class="subtle-btn">Refresh</button>
-                    <button id="workflowArtifactIcClearBtn" type="button" class="subtle-btn">Clear</button>
-                  </div>
-                  <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
+                  <fieldset class="workflow-param-fieldset">
+                    <legend>Controls</legend>
+                    <div class="workflow-artifact-actions">
+                      <button id="workflowArtifactIcGenerateBtn" type="button" class="subtle-btn">Generate</button>
+                      <button id="workflowArtifactIcRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                      <button id="workflowArtifactIcClearBtn" type="button" class="subtle-btn">Clear</button>
+                    </div>
+                    <div id="workflowArtifactIcInputsHost" class="workflow-artifact-inputs-host"></div>
+                  </fieldset>
                 </div>
                 <div class="workflow-tool-block" data-workflow-cr3bp-panel="orbit" hidden>
                   <div class="workflow-tool-heading">
                     <span class="workflow-artifact-name">Orbit Workflows</span>
                   </div>
+                  <fieldset class="workflow-param-fieldset">
+                    <legend>Orbit family</legend>
                   <div class="workflow-param-grid">
                     <div id="workflowOrbitFamilyField">
                       <label>Orbit family</label>
@@ -82,6 +87,7 @@ export function renderCr3bpTools() {
                       <input id="workflowOrbitPsi" type="number" step="any" value="0" />
                     </div>
                   </div>
+                  </fieldset>
                   <div class="workflow-artifact-tabs" data-workflow-menu-group="orbit">
                     <button type="button" class="active" data-workflow-menu-tab="orbit">Orbit</button>
                     <button type="button" data-workflow-menu-tab="family">Orbit Family</button>
@@ -113,11 +119,14 @@ export function renderCr3bpTools() {
                       <button id="workflowArtifactFamilyRefreshBtn" type="button" class="subtle-btn">Refresh</button>
                       <button id="workflowArtifactFamilyClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
-                    <div class="workflow-param-grid">
-                      <div><label>Step size</label><input id="workflowFamilyStepSize" type="number" step="any" value="0.01" /></div>
-                      <div><label>Max members</label><input id="workflowFamilyMaxMembers" type="number" step="1" min="2" value="25" /></div>
-                      <div><label>Propagation steps</label><input id="workflowFamilyPropagationSteps" type="number" step="1" min="100" value="800" /></div>
-                    </div>
+                    <fieldset class="workflow-param-fieldset">
+                      <legend>Continuation</legend>
+                      <div class="workflow-param-grid">
+                        <div><label>Step size</label><input id="workflowFamilyStepSize" type="number" step="any" value="0.01" /></div>
+                        <div><label>Max members</label><input id="workflowFamilyMaxMembers" type="number" step="1" min="2" value="25" /></div>
+                        <div><label>Propagation steps</label><input id="workflowFamilyPropagationSteps" type="number" step="1" min="100" value="800" /></div>
+                      </div>
+                    </fieldset>
                     <div id="workflowArtifactFamilyStatus" class="mini-status"></div>
                   </div>
                   <div class="workflow-submenu-panel" data-workflow-menu-panel="manifold">
@@ -132,15 +141,18 @@ export function renderCr3bpTools() {
                       <button id="workflowArtifactManifoldRefreshBtn" type="button" class="subtle-btn">Refresh</button>
                       <button id="workflowArtifactManifoldClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
-                    <div class="workflow-param-grid">
-                      <div><label>Stable</label><select id="workflowManifoldStable"><option value="true" selected>Stable</option><option value="false">Unstable</option></select></div>
-                      <div><label>Direction</label><select id="workflowManifoldDirection"><option value="positive" selected>Positive</option><option value="negative">Negative</option></select></div>
-                      <div><label>Number of trajectories</label><input id="workflowManifoldNumTrajectories" type="number" step="1" min="2" value="50" title="Step = 1 / this value (e.g. 50 → step 0.02)" /></div>
-                      <div><label>Integration fraction</label><input id="workflowManifoldIntegrationFraction" type="number" step="any" min="0.01" max="10" value="0.75" title="Fraction of orbit period per branch (0.75 = 3/4 period)" /></div>
-                      <div><label>Propagation steps</label><input id="workflowManifoldPropagationSteps" type="number" step="1" min="100" value="2000" /></div>
-                      <div><label>Eigenvector index</label><input id="workflowManifoldEigenvectorIndex" type="number" step="1" min="1" value="1" /></div>
-                      <div><label>Displacement</label><input id="workflowManifoldDisplacement" type="number" step="any" value="0.000001" /></div>
-                    </div>
+                    <fieldset class="workflow-param-fieldset">
+                      <legend>Manifold</legend>
+                      <div class="workflow-param-grid">
+                        <div><label>Stable</label><select id="workflowManifoldStable"><option value="true" selected>Stable</option><option value="false">Unstable</option></select></div>
+                        <div><label>Direction</label><select id="workflowManifoldDirection"><option value="positive" selected>Positive</option><option value="negative">Negative</option></select></div>
+                        <div><label>Number of trajectories</label><input id="workflowManifoldNumTrajectories" type="number" step="1" min="2" value="50" title="Step = 1 / this value (e.g. 50 → step 0.02)" /></div>
+                        <div><label>Integration fraction</label><input id="workflowManifoldIntegrationFraction" type="number" step="any" min="0.01" max="10" value="0.75" title="Fraction of orbit period per branch (0.75 = 3/4 period)" /></div>
+                        <div><label>Propagation steps</label><input id="workflowManifoldPropagationSteps" type="number" step="1" min="100" value="2000" /></div>
+                        <div><label>Eigenvector index</label><input id="workflowManifoldEigenvectorIndex" type="number" step="1" min="1" value="1" /></div>
+                        <div><label>Displacement</label><input id="workflowManifoldDisplacement" type="number" step="any" value="0.000001" /></div>
+                      </div>
+                    </fieldset>
                     <div id="workflowArtifactManifoldStatus" class="mini-status"></div>
                   </div>
                 </div>
@@ -148,12 +160,15 @@ export function renderCr3bpTools() {
                   <div class="workflow-tool-heading">
                     <span class="workflow-artifact-name">Center Manifold Workflows</span>
                   </div>
-                  <div class="workflow-param-grid">
-                    <div><label>Libration point</label><select id="workflowCenterLibrationPoint"><option value="1" selected>L1</option><option value="2">L2</option></select></div>
-                    <div><label>Degree</label><input id="workflowCenterDegree" type="number" step="1" min="2" value="6" /></div>
-                    <div><label>Energy</label><input id="workflowCenterEnergy" type="number" step="any" value="0.7" /></div>
-                    <div><label>Section coordinate</label><select id="workflowCenterSectionCoord"><option value="q3" selected>q3</option><option value="p3">p3</option><option value="q2">q2</option><option value="p2">p2</option></select></div>
-                  </div>
+                  <fieldset class="workflow-param-fieldset">
+                    <legend>Reduced space</legend>
+                    <div class="workflow-param-grid">
+                      <div><label>Libration point</label><select id="workflowCenterLibrationPoint"><option value="1" selected>L1</option><option value="2">L2</option></select></div>
+                      <div><label>Degree</label><input id="workflowCenterDegree" type="number" step="1" min="2" value="6" /></div>
+                      <div><label>Energy</label><input id="workflowCenterEnergy" type="number" step="any" value="0.7" /></div>
+                      <div><label>Section coordinate</label><select id="workflowCenterSectionCoord"><option value="q3" selected>q3</option><option value="p3">p3</option><option value="q2">q2</option><option value="p2">p2</option></select></div>
+                    </div>
+                  </fieldset>
                   <div class="workflow-artifact-tabs" data-workflow-menu-group="center">
                     <button type="button" class="active" data-workflow-menu-tab="center">Center Manifold</button>
                     <button type="button" data-workflow-menu-tab="poincare">Poincare Map</button>
@@ -182,13 +197,16 @@ export function renderCr3bpTools() {
                       <button id="workflowArtifactPoincareRefreshBtn" type="button" class="subtle-btn">Refresh</button>
                       <button id="workflowArtifactPoincareClearBtn" type="button" class="subtle-btn">Clear</button>
                     </div>
-                    <div class="workflow-param-grid">
-                      <div><label>Seeding</label><select id="workflowPoincareSeeding"><option value="axis_aligned" selected>Axis aligned</option><option value="single_axis">Single axis</option><option value="level_sets">Level sets</option><option value="radial">Radial</option><option value="random">Random</option></select></div>
-                      <div><label>Seeds</label><input id="workflowPoincareNSeeds" type="number" min="1" max="10000" step="1" value="20" /></div>
-                      <div><label>Iterations</label><input id="workflowPoincareIterations" type="number" min="1" max="10000" step="1" value="10" /></div>
-                      <div><label>X axis</label><select id="workflowPoincareAxisX"></select></div>
-                      <div><label>Y axis</label><select id="workflowPoincareAxisY"></select></div>
-                    </div>
+                    <fieldset class="workflow-param-fieldset">
+                      <legend>Poincaré map</legend>
+                      <div class="workflow-param-grid">
+                        <div><label>Seeding</label><select id="workflowPoincareSeeding"><option value="axis_aligned" selected>Axis aligned</option><option value="single_axis">Single axis</option><option value="level_sets">Level sets</option><option value="radial">Radial</option><option value="random">Random</option></select></div>
+                        <div><label>Seeds</label><input id="workflowPoincareNSeeds" type="number" min="1" max="10000" step="1" value="20" /></div>
+                        <div><label>Iterations</label><input id="workflowPoincareIterations" type="number" min="1" max="10000" step="1" value="10" /></div>
+                        <div><label>X axis</label><select id="workflowPoincareAxisX"></select></div>
+                        <div><label>Y axis</label><select id="workflowPoincareAxisY"></select></div>
+                      </div>
+                    </fieldset>
                     <div id="workflowArtifactPoincareStatus" class="mini-status"></div>
                   </div>
                 </div>
@@ -204,8 +222,8 @@ export function renderCr3bpTools() {
                     <button id="workflowArtifactHeteroclinicRefreshBtn" type="button" class="subtle-btn">Refresh</button>
                     <button id="workflowArtifactHeteroclinicClearBtn" type="button" class="subtle-btn">Clear</button>
                   </div>
-                  <div class="workflow-subsection">
-                    <div class="workflow-artifact-name">Select manifold artifacts</div>
+                  <fieldset class="workflow-param-fieldset">
+                    <legend>Manifold artifacts</legend>
                     <div class="workflow-param-grid">
                       <div>
                         <label>Source manifold artifact</label>
@@ -217,9 +235,9 @@ export function renderCr3bpTools() {
                       </div>
                     </div>
                     <div class="workflow-shared-note">Uses existing Manifold artifacts from the library.</div>
-                  </div>
-                  <div class="workflow-subsection">
-                    <div class="workflow-artifact-name">Shared section + search</div>
+                  </fieldset>
+                  <fieldset class="workflow-param-fieldset">
+                    <legend>Section &amp; search</legend>
                     <div class="workflow-param-grid">
                       <div><label>Section axis</label><select id="workflowHeteroclinicSectionAxis"><option value="x" selected>x</option><option value="y">y</option><option value="z">z</option></select></div>
                       <div><label>Section offset</label><input id="workflowHeteroclinicSectionOffset" type="number" step="any" placeholder="auto (1-mu)" /></div>
@@ -231,7 +249,7 @@ export function renderCr3bpTools() {
                       <div><label>eps2d</label><input id="workflowHeteroclinicEps2d" type="number" step="any" value="0.1" /></div>
                       <div><label>Workers</label><input id="workflowHeteroclinicWorkers" type="number" step="1" min="1" value="1" /></div>
                     </div>
-                  </div>
+                  </fieldset>
                   <div id="workflowArtifactHeteroclinicStatus" class="mini-status"></div>
                 </div>
                 <div class="workflow-tool-block" data-workflow-cr3bp-panel="libration" hidden>
@@ -239,12 +257,15 @@ export function renderCr3bpTools() {
                     <span class="workflow-artifact-name">Libration Points</span>
                     <span id="workflowArtifactLibrationState" class="workflow-artifact-state">Hidden</span>
                   </div>
-                  <div class="workflow-artifact-actions">
-                    <button id="workflowArtifactLibrationShowBtn" type="button" class="subtle-btn">Show</button>
-                    <button id="workflowArtifactLibrationHideBtn" type="button" class="subtle-btn">Hide</button>
-                    <button id="workflowArtifactLibrationRefreshBtn" type="button" class="subtle-btn">Refresh</button>
-                    <button id="workflowArtifactLibrationClearBtn" type="button" class="subtle-btn">Clear</button>
-                  </div>
+                  <fieldset class="workflow-param-fieldset">
+                    <legend>Scene overlay</legend>
+                    <div class="workflow-artifact-actions">
+                      <button id="workflowArtifactLibrationShowBtn" type="button" class="subtle-btn">Show</button>
+                      <button id="workflowArtifactLibrationHideBtn" type="button" class="subtle-btn">Hide</button>
+                      <button id="workflowArtifactLibrationRefreshBtn" type="button" class="subtle-btn">Refresh</button>
+                      <button id="workflowArtifactLibrationClearBtn" type="button" class="subtle-btn">Clear</button>
+                    </div>
+                  </fieldset>
                 </div>
               </div>
             </section>`;

@@ -20,16 +20,25 @@ def get_bodies():
         result.append({
             "id": name, "name": entry.name, "spice_id": entry.spice_id,
             "mu": entry.mu, "radius_km": entry.radius_km, "color": entry.color,
+            "atmo_rho0": entry.atmo_rho0,
+            "atmo_h0": entry.atmo_h0,
+            "atmo_scale_h": entry.atmo_scale_h,
         })
     for name, entry in ASTEROID_CATALOG.items():
         result.append({
             "id": name, "name": entry.name, "spice_id": entry.spice_id,
             "mu": entry.mu, "radius_km": entry.radius_km, "color": entry.color,
+            "atmo_rho0": entry.atmo_rho0,
+            "atmo_h0": entry.atmo_h0,
+            "atmo_scale_h": entry.atmo_scale_h,
         })
     for name, entry in COMET_CATALOG.items():
         result.append({
             "id": name, "name": entry.name, "spice_id": entry.spice_id,
             "mu": entry.mu, "radius_km": entry.radius_km, "color": entry.color,
+            "atmo_rho0": entry.atmo_rho0,
+            "atmo_h0": entry.atmo_h0,
+            "atmo_scale_h": entry.atmo_scale_h,
         })
     return result
 

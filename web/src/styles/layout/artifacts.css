@@ -141,6 +141,10 @@
   overflow-y: auto;
 }
 
+.workflow-body-selector-host .body-group-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .workflow-sequence-list {
   display: flex;
   flex-direction: column;

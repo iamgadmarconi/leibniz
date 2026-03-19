@@ -21,11 +21,12 @@ function getBodiesFromForm() {
   }
   try {
     const { payload } = ctrl.buildSimulationPayload();
-    const bodies = payload.dynamics?.bodies;
+    const dynamics = payload.scenario?.dynamics;
+    const bodies = dynamics?.bodies;
     if (Array.isArray(bodies) && bodies.length > 0) {
       return bodies.map((b) => String(b || "").toLowerCase().trim()).filter(Boolean);
     }
-    const cb = (payload.central_body || "earth").toLowerCase();
+    const cb = (payload.scenario?.central_body || "earth").toLowerCase();
     return ["sun", cb].filter(Boolean);
   } catch {
     return ["sun", "earth", "moon", "mars", "jupiter", "saturn"];
@@ -80,15 +81,9 @@ export async function executePlan() {
     expandTimeWindows(objective, 0);
 
     const payload = {
+      scenario: formCtx.scenario,
+      spacecraft: formCtx.spacecraft,
       objective,
-      body_names: bodies,
-      initial_state: formCtx.initial_state,
-      state_type: formCtx.state_type,
-      epoch: formCtx.epoch || null,
-      mu: formCtx.mu,
-      dynamics_mode: formCtx.dynamics_mode,
-      central_body: formCtx.central_body || null,
-      central_body_radius: formCtx.central_body_radius || null,
       strategy: getState().strategy,
     };
 

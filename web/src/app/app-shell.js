@@ -1,11 +1,9 @@
 import { renderCr3bpTools } from "./templates/cr3bp-tools.js";
 import { renderInterplanetaryTools } from "./templates/interplanetary-tools.js";
 import { renderArtifactDrawer } from "./templates/artifact-drawer.js";
+import { loadFragments } from "../features/simulation-form/fragments/loader.js";
 
-const TEMPLATE_PATHS = [
-  "../templates/sidebar-setup.html",
-  "../templates/sidebar-perturbations.html",
-  "../templates/sidebar-advanced.html",
+const SCENE_TEMPLATE_PATHS = [
   "../templates/main-scene.html",
   "../templates/main-plots.html",
 ];
@@ -18,10 +16,10 @@ function sanitizeTemplate(templateHtml) {
   return templateHtml.replace(VITE_CLIENT_TAG_RE, "").trim();
 }
 
-async function loadTemplates() {
+async function loadSceneTemplates() {
   if (!cachedTemplatesPromise) {
     cachedTemplatesPromise = Promise.all(
-      TEMPLATE_PATHS.map(async (relativePath) => {
+      SCENE_TEMPLATE_PATHS.map(async (relativePath) => {
         const url = new URL(relativePath, import.meta.url);
         const response = await fetch(url);
         if (!response.ok) {
@@ -34,6 +32,62 @@ async function loadTemplates() {
   return cachedTemplatesPromise;
 }
 
+// -- Sidebar fragment composition -----------------------------------------
+// Each tab is composed from atomic HTML fragments aligned to the domain model.
+
+const SCENARIO_FRAGMENTS = [
+  "dynamics-source",
+  "nbody-selector",
+  "central-body",
+  "epoch",
+  "perturbation-gravity",
+  "perturbation-drag",
+  "perturbation-srp",
+];
+
+// Spacecraft tab is rendered dynamically by SpacecraftController (card list).
+// No static fragments needed.
+
+const PROPAGATOR_FRAGMENTS = [
+  "time-span",
+  "integrator",
+  "diagnostics",
+  "ephemeris-extras",
+];
+
+async function loadSidebarTabs() {
+  const allNames = [...SCENARIO_FRAGMENTS, ...PROPAGATOR_FRAGMENTS];
+  const allHtml = await loadFragments(...allNames);
+
+  const htmlMap = {};
+  allNames.forEach((name, i) => { htmlMap[name] = allHtml[i]; });
+
+  const compose = (names) => names.map((n) => htmlMap[n]).join("\n");
+
+  // Perturbation panels are built dynamically by the perturbations controller.
+  const perturbationContainer = `
+    <fieldset id="perturbationsSection" data-role="perturbationsSection" class="scenario-sidebar-fieldset">
+      <legend>Perturbations</legend>
+      <div id="perturbationsFieldset" data-role="perturbationsFieldset"></div>
+    </fieldset>
+  `;
+  const scenarioCore = [htmlMap["dynamics-source"], htmlMap["nbody-selector"], htmlMap["central-body"], htmlMap["epoch"]].join("\n");
+
+  // Spacecraft tab is a dynamic card list rendered by SpacecraftController.
+  const spacecraftHtml = `
+    <div id="spacecraftCardList" data-role="spacecraftCardList" class="sc-card-list"></div>
+    <div class="sc-add-bar">
+      <button type="button" id="scAddBtn" data-role="scAddBtn" class="subtle-btn sc-add-btn">+ Add Spacecraft</button>
+    </div>
+  `;
+
+  return {
+    scenario: scenarioCore + "\n" + perturbationContainer,
+    spacecraft: spacecraftHtml,
+    propagator: compose(PROPAGATOR_FRAGMENTS),
+  };
+}
+
 export async function renderAppShell(root = document) {
   const mount = root.getElementById("app");
   if (!mount) {
@@ -41,12 +95,9 @@ export async function renderAppShell(root = document) {
   }
 
   const [
-    sidebarSetupTemplate,
-    sidebarPerturbationsTemplate,
-    sidebarAdvancedTemplate,
-    mainSceneTemplate,
-    mainPlotsTemplate,
-  ] = await loadTemplates();
+    [mainSceneTemplate, mainPlotsTemplate],
+    sidebar,
+  ] = await Promise.all([loadSceneTemplates(), loadSidebarTabs()]);
 
   mount.innerHTML = `
     <div
@@ -108,19 +159,19 @@ export async function renderAppShell(root = document) {
 
       <div class="sidebar">
         <div class="sidebar-tabs">
-          <button type="button" class="active" data-tab="sidebarSetup">Setup</button>
-          <button type="button" data-tab="sidebarPerturbations">Perturbations</button>
-          <button type="button" data-tab="sidebarAdvanced">Advanced</button>
+          <button type="button" class="active" data-tab="sidebarScenario">Scenario</button>
+          <button type="button" data-tab="sidebarSpacecraft">Spacecraft</button>
+          <button type="button" data-tab="sidebarPropagator">Propagator</button>
         </div>
         <div class="sidebar-content">
-          <div id="sidebarSetup" class="tab-panel active">
-            ${sidebarSetupTemplate}
+          <div id="sidebarScenario" class="tab-panel active">
+            ${sidebar.scenario}
           </div>
-          <div id="sidebarPerturbations" class="tab-panel">
-            ${sidebarPerturbationsTemplate}
+          <div id="sidebarSpacecraft" class="tab-panel">
+            ${sidebar.spacecraft}
           </div>
-          <div id="sidebarAdvanced" class="tab-panel">
-            ${sidebarAdvancedTemplate}
+          <div id="sidebarPropagator" class="tab-panel">
+            ${sidebar.propagator}
           </div>
         </div>
         <div class="sidebar-run">
@@ -143,6 +194,10 @@ export async function renderAppShell(root = document) {
             <div class="workspace-scripting-wrap" id="workspaceScriptingWrap">
               <fieldset id="maneuversFieldset" data-role="maneuversFieldset" class="scripting-panel-fieldset">
                 <legend>Maneuvers</legend>
+                <div class="maneuver-sc-selector">
+                  <label>Spacecraft</label>
+                  <select id="maneuverSpacecraftSelect" data-role="maneuverSpacecraftSelect"></select>
+                </div>
                 <div id="maneuverNodesList" class="maneuver-nodes-list" data-role="maneuverNodesList"></div>
                 <div class="maneuver-toolbar">
                   <button type="button" id="maneuverAddBtn" data-role="maneuverAddBtn" class="subtle-btn">Add maneuver</button>

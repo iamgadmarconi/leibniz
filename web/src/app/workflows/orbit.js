@@ -103,8 +103,9 @@ export function createOrbitWorkflow(ctx) {
         primary_body: String(systemSpec.primary),
         secondary_body: String(systemSpec.secondary),
       });
-      const states = Array.isArray(reframed?.trajectory_states)
-        ? reframed.trajectory_states
+      const firstReframedStates = reframed?.trajectory_states_list?.[0];
+      const states = Array.isArray(firstReframedStates)
+        ? firstReframedStates
           .map((s) => (Array.isArray(s) ? s.slice(0, 3).map((v) => Number(v)) : null))
           .filter((s) => Array.isArray(s) && s.length === 3 && s.every((v) => Number.isFinite(v)))
         : [];

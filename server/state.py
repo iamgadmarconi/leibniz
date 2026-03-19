@@ -22,7 +22,7 @@ class StateSnapshot:
     """Immutable copy of cached state - eliminates TOCTOU races."""
 
     body_ephemeris: Optional[dict[str, list[list[float]]]]
-    trajectory: Optional[Trajectory]
+    trajectories: list[Trajectory]
     sample_times: Optional[list[float]]
     trajectory_times: Optional[list[float]]
     native_frame_bundle: Any
@@ -40,7 +40,7 @@ class SimulationState:
     def __init__(self) -> None:
         self._lock = RLock()
         self._body_ephemeris: Optional[dict[str, list[list[float]]]] = None
-        self._trajectory: Optional[Trajectory] = None
+        self._trajectories: list[Trajectory] = []
         self._sample_times: Optional[list[float]] = None
         self._trajectory_times: Optional[list[float]] = None
         self._native_frame_bundle: Any = None
@@ -52,7 +52,7 @@ class SimulationState:
         with self._lock:
             return StateSnapshot(
                 body_ephemeris=self._body_ephemeris,
-                trajectory=self._trajectory,
+                trajectories=list(self._trajectories),
                 sample_times=self._sample_times,
                 trajectory_times=self._trajectory_times,
                 native_frame_bundle=self._native_frame_bundle,
@@ -63,20 +63,22 @@ class SimulationState:
     def cache_result(
         self,
         body_ephemeris: dict[str, list[list[float]]],
-        trajectory: Optional[Trajectory] = None,
+        trajectories: Optional[list[Trajectory]] = None,
         *,
         sample_times: Optional[list[float]] = None,
         trajectory_times: Optional[list[float]] = None,
     ) -> None:
         """Cache simulation/ephemeris output and rebuild the native frame bundle."""
+        traj_list = list(trajectories) if trajectories else []
+        first_states = traj_list[0].states if traj_list else None
         with self._lock:
             self._body_ephemeris = body_ephemeris
-            self._trajectory = trajectory
+            self._trajectories = traj_list
             self._sample_times = sample_times
             self._trajectory_times = trajectory_times
             self._native_frame_bundle = self._build_frame_bundle(
                 body_ephemeris,
-                trajectory.states if trajectory else None,
+                first_states,
                 sample_times,
                 trajectory_times,
             )
@@ -114,10 +116,11 @@ class SimulationState:
                 except Exception:
                     pass
 
+            first_states = self._trajectories[0].states if self._trajectories else None
             self._body_ephemeris = cached_ephem
             self._native_frame_bundle = self._build_frame_bundle(
                 cached_ephem,
-                self._trajectory.states if self._trajectory else None,
+                first_states,
                 self._sample_times,
                 self._trajectory_times,
             )
@@ -127,14 +130,14 @@ class SimulationState:
     @property
     def has_trajectory(self) -> bool:
         with self._lock:
-            return self._trajectory is not None
+            return len(self._trajectories) > 0
 
     # -- Clear ---------------------------------------------------------------
 
     def clear(self) -> None:
         with self._lock:
             self._body_ephemeris = None
-            self._trajectory = None
+            self._trajectories = []
             self._sample_times = None
             self._trajectory_times = None
             self._native_frame_bundle = None

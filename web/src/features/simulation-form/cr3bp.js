@@ -168,8 +168,11 @@ export function setCr3bpMode(ctx, enabled) {
     elements.required.cartesianInputs.style.display = "block";
     elements.required.cr3bpHint.style.display = "block";
     if (elements.optional.cr3bpIcSection) elements.optional.cr3bpIcSection.style.display = "block";
-    elements.required.presetBtns.style.display = "none";
-    if (elements.optional.perturbationsFieldset) elements.optional.perturbationsFieldset.style.display = "none";
+    const presetBtns =
+      elements.required.presetBtns || ctx.root.querySelector('[data-role="presetBtns"]');
+    if (presetBtns) presetBtns.style.display = "none";
+    const pertSection = elements.optional.perturbationsSection || elements.optional.perturbationsFieldset;
+    if (pertSection) pertSection.style.display = "none";
     elements.required.y0Input.value = "0.994, 0, 0, 0, -2.0317326295573368, 0";
     elements.required.t0.value = "0";
     elements.required.tf.value = "11.124";
@@ -190,8 +193,11 @@ export function setCr3bpMode(ctx, enabled) {
     elements.required.cartesianStateLabel.textContent = "x, y, z, vx, vy, vz (km, km/s)";
     elements.required.cr3bpHint.style.display = "none";
     if (elements.optional.cr3bpIcSection) elements.optional.cr3bpIcSection.style.display = "none";
-    elements.required.presetBtns.style.display = "";
-    if (elements.optional.perturbationsFieldset) elements.optional.perturbationsFieldset.style.display = "";
+    const presetBtns =
+      elements.required.presetBtns || ctx.root.querySelector('[data-role="presetBtns"]');
+    if (presetBtns) presetBtns.style.display = "";
+    const pertSection = elements.optional.perturbationsSection || elements.optional.perturbationsFieldset;
+    if (pertSection) pertSection.style.display = "";
     setCr3bpIcStatus(ctx, "");
   }
 

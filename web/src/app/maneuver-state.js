@@ -32,6 +32,7 @@ function normalizeManeuver(m, index) {
   const tt = VALID_TRIGGER_TYPES.has(m.trigger_type) ? m.trigger_type : "epoch";
   return {
     id: m.id ?? `m${index}`,
+    spacecraft_id: m.spacecraft_id || null,
     trigger_type: tt,
     epoch: Number(m.epoch ?? 0),
     event_condition: m.event_condition || "periapsis",

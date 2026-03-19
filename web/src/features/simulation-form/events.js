@@ -8,30 +8,13 @@ function bindManeuverScripting(ctx) {
   }
 }
 
-function bindPerturbationToggles(ctx) {
+function bindNonPerturbationToggles(ctx) {
   const optional = ctx.elements.optional;
 
-  function wire(checkbox, panel) {
-    if (!checkbox || !panel) return;
-    checkbox.onchange = () => {
-      panel.style.display = checkbox.checked ? "block" : "none";
-    };
-  }
-
-  wire(optional.gravityEnabled, optional.gravityParams);
-  wire(optional.dragEnabled, optional.dragParams);
-  wire(optional.srpEnabled, optional.srpParams);
-
-  if (optional.dragAtmosphere && optional.dragSpaceWeather) {
-    const syncDragAtmosphere = () => {
-      optional.dragSpaceWeather.style.display =
-        optional.dragAtmosphere.value === "nrlmsis21" ? "block" : "none";
-    };
-    optional.dragAtmosphere.onchange = syncDragAtmosphere;
-    syncDragAtmosphere();
-  }
-
-  if (optional.accelDiagnosticsEnabled && optional.accelDiagnosticsParams) {
+  // Diagnostics toggle — delegated to PropagatorController if available
+  if (ctx.controllers?.propagator) {
+    ctx.controllers.propagator.bindEvents();
+  } else if (optional.accelDiagnosticsEnabled && optional.accelDiagnosticsParams) {
     const syncAccelDiagnostics = () => {
       optional.accelDiagnosticsParams.style.display =
         optional.accelDiagnosticsEnabled.checked ? "block" : "none";
@@ -40,6 +23,8 @@ function bindPerturbationToggles(ctx) {
     syncAccelDiagnostics();
   }
 
+  // Perturbation toggles are now handled per-body in the perturbations controller.
+  // Only ephemeris extras and ground station toggles remain here.
   if (optional.renderAsteroids) {
     optional.renderAsteroids.onchange = () => {
       ctx.setAsteroidTogglePreference?.("render", optional.renderAsteroids.checked);
@@ -72,7 +57,10 @@ function bindPerturbationToggles(ctx) {
 }
 
 function bindPresetButtons(ctx) {
-  const presetContainer = ctx.elements.required.presetBtnContainer;
+  const presetContainer =
+    ctx.elements.required.presetBtnContainer
+    || ctx.root.querySelector('[data-role="presetBtnContainer"]');
+  if (!presetContainer) return;
   presetContainer.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-preset]");
     if (!button) return;
@@ -144,6 +132,6 @@ export function bindSimulationEvents(ctx) {
   };
 
   bindPresetButtons(ctx);
-  bindPerturbationToggles(ctx);
+  bindNonPerturbationToggles(ctx);
   bindManeuverScripting(ctx);
 }

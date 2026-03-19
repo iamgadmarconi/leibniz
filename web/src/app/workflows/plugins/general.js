@@ -4,7 +4,7 @@ export const generalWorkflowPlugin = {
   description: "Flexible sandbox for built-in, custom, and n-body propagation.",
   capabilities: ["Built-in models", "Custom ODEs", "N-body"],
   activate(ctx) {
-    ctx.setVisibleTabs(["sidebarSetup", "sidebarPerturbations", "sidebarAdvanced"], "sidebarSetup");
+    ctx.setVisibleTabs(["sidebarScenario", "sidebarSpacecraft", "sidebarPropagator"], "sidebarScenario");
     ctx.clearWorkflowNotice();
   },
   deactivate() {},

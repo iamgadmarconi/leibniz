@@ -21,8 +21,24 @@
   gap: 6px;
 }
 
+/* Single logical row spanning all columns (e.g. wide body chip grids). */
+.workflow-param-grid > .workflow-param-full-width {
+  grid-column: 1 / -1;
+}
+
 .workflow-param-grid label {
   margin-top: 0;
+}
+
+/*
+ * Same-row alignment: labels wrap to 1–2 lines; without a reserved block, inputs sit at
+ * different vertical positions. Skip full-width cells (e.g. body selectors) — label is
+ * a section title, not a grid column header.
+ */
+.workflow-param-grid > div:not(.workflow-param-full-width) > label:first-of-type {
+  min-height: 2.7em;
+  line-height: 1.35;
+  box-sizing: border-box;
 }
 
 #workflowTransferDepartureRange,

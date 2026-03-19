@@ -10,18 +10,23 @@ import { fetchBodies } from "../data/api-client.js";
 import { createScene, resizeRenderer } from "./scene/scene.js";
 import { CameraController } from "./scene/camera.js";
 import { updateOrbitTrails } from "./scene/orbits.js";
-import { TrajectoryRenderer } from "./scene/trajectory.js";
 import { HUD } from "./scene/hud.js";
 import { createFrameVectorsOverlay } from "./scene/vectors.js";
 import { eclipticToScene, SCENE_SCALE } from "./scene-context.js";
 
 const MAX_FRAME_DELTA_SEC = 0.25;
 
-export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
+function queryFrameAxesToggle() {
+  return document.getElementById("frameAxesToggle")
+    || document.querySelector('[data-role="frameAxesToggle"]');
+}
 
-  // Resolve DOM elements once — avoids per-frame getElementById in the render loop.
-  const frameAxesToggleEl = document.getElementById("frameAxesToggle");
-  const focusSelectEl = document.getElementById("focusSelect");
+function queryFocusSelect() {
+  return document.getElementById("focusSelect")
+    || document.querySelector('[data-role="focusSelect"]');
+}
+
+export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
 
   // ── Animation-state accessors ─────────────────────────────────────
 
@@ -44,7 +49,7 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
   }
 
   function hasTrajectory() {
-    return sctx.trajectoryRenderer.marker != null;
+    return sctx.trajectoryRenderers.some((tr) => tr.marker != null);
   }
 
   function getHUD() {
@@ -66,7 +71,7 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
       }
     }
 
-    sctx.trajectoryRenderer.setTime(sctx.animTime);
+    for (const tr of sctx.trajectoryRenderers) tr.setTime(sctx.animTime);
 
     for (const [id, mesh] of Object.entries(sctx.bodyMeshes)) {
       if (mesh.userData.isStation) continue;
@@ -80,11 +85,19 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
     if (sctx.onScrubberUpdate) sctx.onScrubberUpdate(sctx.animTime);
   }
 
+  function findSpacecraftMarker(focusId) {
+    for (const tr of sctx.trajectoryRenderers) {
+      if (tr.marker?.userData.bodyId === focusId) return tr.marker;
+    }
+    return null;
+  }
+
   function updateCameraTracking() {
     if (!sctx.cameraController.currentFocus) return;
 
-    if (sctx.cameraController.currentFocus === "spacecraft" && sctx.trajectoryRenderer.marker) {
-      sctx.cameraController.trackBody(sctx.trajectoryRenderer.marker.position);
+    const marker = findSpacecraftMarker(sctx.cameraController.currentFocus);
+    if (marker) {
+      sctx.cameraController.trackBody(marker.position);
     } else {
       const focusMesh = sctx.bodyMeshes[sctx.cameraController.currentFocus];
       if (focusMesh) {
@@ -111,9 +124,10 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
       const focusMesh = sctx.bodyMeshes[sctx.cameraController.currentFocus];
       if (focusMesh) {
         hudData.bodyDistances.sun = focusMesh.position.length() / SCENE_SCALE;
-        if (sctx.trajectoryRenderer.marker) {
+        const primaryMarker = sctx.trajectoryRenderers[0]?.marker;
+        if (primaryMarker) {
           hudData.bodyDistances._spacecraft =
-            focusMesh.position.distanceTo(sctx.trajectoryRenderer.marker.position) / SCENE_SCALE;
+            focusMesh.position.distanceTo(primaryMarker.position) / SCENE_SCALE;
         }
       }
     }
@@ -124,7 +138,7 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
       let relVel = [scState[3], scState[4], scState[5]];
 
       const focusedId = sctx.cameraController.currentFocus;
-      if (focusedId && focusedId !== "spacecraft") {
+      if (focusedId && !findSpacecraftMarker(focusedId)) {
         const bodyState = bodyManager.interpolateBodyEclipticState(focusedId, sctx.animTime);
         if (bodyState) {
           relPos = [relPos[0] - bodyState.pos[0], relPos[1] - bodyState.pos[1], relPos[2] - bodyState.pos[2]];
@@ -142,7 +156,9 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
   function updateVectorsOverlay() {
     if (!sctx.vectorsOverlay) return;
 
-    const axesVisible = frameAxesToggleEl?.checked ?? false;
+    // Query each frame: #frameAxesToggle is not in the document when this module loads
+    // (runtime/main.js imports run before renderAppShell mounts main-scene.html).
+    const axesVisible = queryFrameAxesToggle()?.checked ?? false;
     sctx.vectorsOverlay.update(
       sctx.animTime,
       axesVisible ? sctx.frameVectorsData : null,
@@ -209,7 +225,7 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
     container.style.position = "relative";
     sctx.hud = new HUD(container);
 
-    sctx.trajectoryRenderer = new TrajectoryRenderer();
+    // trajectoryRenderers starts empty — populated per simulation
 
     sctx.vectorsOverlay = createFrameVectorsOverlay(eclipticToScene, SCENE_SCALE);
     sctx.scene.add(sctx.vectorsOverlay.group);
@@ -224,19 +240,19 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
       raycaster.setFromCamera(mouse, sctx.camera);
 
       const targets = Object.values(sctx.bodyMeshes);
-      if (sctx.trajectoryRenderer.marker) targets.push(sctx.trajectoryRenderer.marker);
+      for (const tr of sctx.trajectoryRenderers) {
+        if (tr.marker) targets.push(tr.marker);
+      }
       const hits = raycaster.intersectObjects(targets, true);
       if (hits.length > 0) {
         let obj = hits[0].object;
         while (obj && !obj.userData.bodyId && obj.parent) obj = obj.parent;
         const bodyId = obj?.userData?.bodyId || "spacecraft";
         const radius = (obj?.userData?.radiusKm || 100) * SCENE_SCALE;
-        const pos = obj === sctx.trajectoryRenderer.marker
-          ? sctx.trajectoryRenderer.marker.position
-          : obj.position;
-        sctx.cameraController.focusBody(bodyId, pos, radius);
-        if (focusSelectEl && focusSelectEl.querySelector(`option[value="${bodyId}"]`)) {
-          focusSelectEl.value = bodyId;
+        sctx.cameraController.focusBody(bodyId, obj.position, radius);
+        const focusSel = queryFocusSelect();
+        if (focusSel && focusSel.querySelector(`option[value="${bodyId}"]`)) {
+          focusSel.value = bodyId;
         }
       }
     });

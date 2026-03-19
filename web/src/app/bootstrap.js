@@ -158,8 +158,8 @@ async function loadStartupCatalogs({
     mga.setBodyCatalog(bodies);
     mgadsm.setBodyCatalog(bodies);
     simulationController.buildBodyGrid();
-    frameController.populateFrameBodySelect();
     if (!simulationController.isCr3bpMode()) simulationController.populateCentralBodySelect();
+    frameController.populateFrameBodySelect();
     lambert.setBodyCatalog(bodies);
     lambert.setSearchRanges(getDefaultSearchRanges());
     startup.complete("bodies", "Caching 3D textures", "Body catalog ready. Warming mesh and texture caches.");
@@ -180,8 +180,8 @@ async function loadStartupCatalogs({
     startup.complete("initialView", "Startup complete", "Mission control is ready.");
   } else {
     simulationController.buildBodyGridFallback();
-    frameController.populateFrameBodySelect();
     if (!simulationController.isCr3bpMode()) simulationController.populateCentralBodyFallback();
+    frameController.populateFrameBodySelect();
     startup.complete("bodies", "Startup fallback", "Body catalog unavailable; using fallback controls.");
     startup.complete("bodyAssets", "Startup fallback", "Skipping startup cache warmup.");
     await Promise.allSettled([backgroundPreloadPromise, plotAssetPreloadPromise]);
@@ -453,7 +453,7 @@ async function initControllersPhase({
     },
     onRunComplete: async ({ result, context }) => {
       const isCr3bpRun = context?.selectedModel?.id === "cr3bp";
-      const isBodyOnlyNbodyRun = context?.selectedModel?.id === "nbody" && !(Array.isArray(result?.states) && result.states.length >= 2);
+      const isBodyOnlyNbodyRun = context?.selectedModel?.id === "nbody" && !(result?.trajectories?.[0]?.states?.length >= 2);
       if (isCr3bpRun && ctx.form.getFrameType() !== "cr3bp_rotating") {
         ctx.form.setFrameType("cr3bp_rotating");
       } else if (!isCr3bpRun && ctx.form.getFrameType() === "cr3bp_rotating") {
@@ -503,8 +503,17 @@ async function initControllersPhase({
       }
       const prior = getLastResult();
       if (!prior) return;
-      const merged = result && result.trajectory_states && result.trajectory_times
-        ? { ...prior, states: result.trajectory_states, times: result.trajectory_times, ground_track_terminator: result.ground_track_terminator }
+      const reframedStates = result?.trajectory_states_list;
+      const merged = reframedStates?.length > 0 && result.trajectory_times
+        ? {
+            ...prior,
+            trajectories: prior.trajectories.map((t, i) => ({
+              ...t,
+              states: reframedStates[i] ?? t.states,
+              times: result.trajectory_times,
+            })),
+            ground_track_terminator: result.ground_track_terminator,
+          }
         : { ...prior };
       setLastResult(merged);
       plotController.renderResults(merged, { frameType, referenceBody });

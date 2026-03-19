@@ -142,8 +142,9 @@ export function renderGroundTrack(pctx, result, context) {
   const frameType = context?.frameType || pctx.latestFrameType;
   const referenceBody = context?.referenceBody || pctx.latestReferenceBody;
   const currentTime = context?.currentTime;
-  const states = result && result.states;
-  const times = Array.isArray(result?.times) ? result.times : [];
+  const traj = pctx.selectedTrajectory();
+  const states = traj?.states;
+  const times = Array.isArray(traj?.times) ? traj.times : [];
   const terminator = result?.ground_track_terminator;
   const bodyRadiusKm = BODY_RADIUS_KM[(referenceBody || "").toLowerCase()];
   const { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap } = buildGroundTrack(

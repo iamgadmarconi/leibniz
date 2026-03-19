@@ -21,6 +21,10 @@ export class TrajectoryRenderer {
     this.fallback = null;
     this.loadModel();
     this.burnMarkers = null;
+    /** Frontend spacecraft-state id for this renderer. */
+    this.scId = null;
+    /** Per-spacecraft resolved maneuver epochs from the last simulation. */
+    this.resolvedEpochs = null;
   }
 
   loadModel() {
@@ -53,7 +57,7 @@ export class TrajectoryRenderer {
     if (this.fallback) this.fallback.visible = false;
   }
 
-  setData(times, states, sceneScale, toScene) {
+  setData(times, states, sceneScale, toScene, { color = 0x44ffff, bodyId = "spacecraft" } = {}) {
     this.dispose();
 
     this.times = times;
@@ -77,11 +81,11 @@ export class TrajectoryRenderer {
 
     this.line = new Line(
       geometry,
-      new LineBasicMaterial({ color: 0x44ffff, linewidth: 2 }),
+      new LineBasicMaterial({ color, linewidth: 2 }),
     );
 
     this.marker = new Group();
-    this.marker.userData = { bodyId: "spacecraft", radiusKm: 100 };
+    this.marker.userData = { bodyId, radiusKm: 100 };
 
     const hitGeom = new SphereGeometry(SC_BASE_RADIUS * 2.5, 8, 8);
     const hitMat = new MeshBasicMaterial({
@@ -93,13 +97,13 @@ export class TrajectoryRenderer {
 
     this.fallback = new Mesh(
       new OctahedronGeometry(SC_BASE_RADIUS, 1),
-      new MeshBasicMaterial({ color: 0x44ffff }),
+      new MeshBasicMaterial({ color }),
     );
     this.marker.add(this.fallback);
 
     const ringGeom = new RingGeometry(SC_BASE_RADIUS * 1.4, SC_BASE_RADIUS * 1.75, 32);
     const ringMat = new MeshBasicMaterial({
-      color: 0x44ffff,
+      color,
       side: DoubleSide,
       transparent: true,
       opacity: 0.45,

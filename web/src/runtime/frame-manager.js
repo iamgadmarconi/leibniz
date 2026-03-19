@@ -8,23 +8,24 @@ import { fetchReframe } from "../data/api-client.js";
 import { mergeResolvedEpochs } from "../data/normalize.js";
 import { eclipticToScene, SCENE_SCALE, approxEpochToET } from "./scene-context.js";
 
-export function initFrameManager(sctx, { bodyManager, getManeuvers, subscribeManeuvers }) {
+export function initFrameManager(sctx, { bodyManager, getManeuversForScId, subscribeManeuvers }) {
 
   // ── Burn-marker helpers ───────────────────────────────────────────
 
+  function syncBurnMarkersForRenderer(tr) {
+    if (!tr.times || !tr.positions) return;
+    if (tr.burnMarkers) sctx.scene.remove(tr.burnMarkers);
+    const maneuvers = tr.scId ? getManeuversForScId(tr.scId) : [];
+    const merged = mergeResolvedEpochs(maneuvers, tr.resolvedEpochs);
+    tr.setManeuvers(merged, SCENE_SCALE, eclipticToScene);
+    if (tr.burnMarkers) {
+      sctx.scene.add(tr.burnMarkers);
+      if (typeof sctx.animTime === "number") tr.setTime(sctx.animTime);
+    }
+  }
+
   function syncBurnMarkers() {
-    if (!sctx.trajectoryRenderer?.times || !sctx.trajectoryRenderer?.positions) return;
-    if (sctx.trajectoryRenderer.burnMarkers) {
-      sctx.scene.remove(sctx.trajectoryRenderer.burnMarkers);
-    }
-    const maneuvers = mergeResolvedEpochs(getManeuvers(), sctx.lastResolvedEpochs);
-    sctx.trajectoryRenderer.setManeuvers(maneuvers, SCENE_SCALE, eclipticToScene);
-    if (sctx.trajectoryRenderer.burnMarkers) {
-      sctx.scene.add(sctx.trajectoryRenderer.burnMarkers);
-      if (typeof sctx.animTime === "number") {
-        sctx.trajectoryRenderer.setTime(sctx.animTime);
-      }
-    }
+    for (const tr of sctx.trajectoryRenderers) syncBurnMarkersForRenderer(tr);
   }
 
   /** Subscribe to maneuver state changes so burn markers stay in sync. */
@@ -54,24 +55,16 @@ export function initFrameManager(sctx, { bodyManager, getManeuvers, subscribeMan
 
       await bodyManager.applyBodyEphemeris(data.body_ephemeris);
 
-      if (
-        Array.isArray(data.trajectory_states)
-        && data.trajectory_states.length > 0
-        && Array.isArray(data.trajectory_times)
-        && data.trajectory_times.length === data.trajectory_states.length
-      ) {
-        sctx.setTrajectoryData(data.trajectory_states, data.trajectory_times);
+      const allStates = data.trajectory_states_list || [];
+      if (allStates.length > 0 && data.trajectory_times) {
+        sctx.setTrajectoryData(allStates[0], data.trajectory_times);
         sctx.setAnimationState({ epochET: approxEpochToET(sctx.epochStr) });
-        sctx.trajectoryRenderer.rebuildVertices(data.trajectory_states, SCENE_SCALE, eclipticToScene);
-        if (sctx.trajectoryRenderer.burnMarkers) {
-          sctx.scene.remove(sctx.trajectoryRenderer.burnMarkers);
-        }
-        const maneuvers = mergeResolvedEpochs(getManeuvers(), sctx.lastResolvedEpochs);
-        if (maneuvers.length > 0) {
-          sctx.trajectoryRenderer.setManeuvers(maneuvers, SCENE_SCALE, eclipticToScene);
-          if (sctx.trajectoryRenderer.burnMarkers) {
-            sctx.scene.add(sctx.trajectoryRenderer.burnMarkers);
-          }
+
+        for (let i = 0; i < sctx.trajectoryRenderers.length; i++) {
+          const tr = sctx.trajectoryRenderers[i];
+          const states = allStates[i];
+          if (states) tr.rebuildVertices(states, SCENE_SCALE, eclipticToScene);
+          syncBurnMarkersForRenderer(tr);
         }
       } else {
         sctx.setTrajectoryData(null, null);

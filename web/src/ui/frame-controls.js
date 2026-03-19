@@ -113,6 +113,12 @@ export function createFrameControlsController(config) {
     frameHelpEl.title = text || "";
   }
 
+  function getCentralBodyPreference() {
+    const el = root.getElementById("centralBody") || document.getElementById("centralBody");
+    const v = String(el?.value || "").trim();
+    return v || null;
+  }
+
   function populateFrameBodySelect() {
     const previousValue = frameBodyEl.value;
     frameBodyEl.innerHTML = "";
@@ -122,8 +128,23 @@ export function createFrameControlsController(config) {
       option.textContent = toTitleCase(name);
       frameBodyEl.appendChild(option);
     }
+    const central = getCentralBodyPreference();
+    const centralInList = !!(central && frameBodyEl.querySelector(`option[value="${central}"]`));
+    // Scenario tab narrows this list (two-body / n-body). Sync frame reference to central body:
+    // setBodyCatalog() triggers a populate before #centralBody is filled, often leaving "sun"
+    // selected; the next populate must not preserve that stale choice over central.
+    const scenarioFiltered =
+      Array.isArray(availableBodyNames) && availableBodyNames.length > 0;
+
+    if (scenarioFiltered && centralInList) {
+      frameBodyEl.value = central;
+      return;
+    }
+
     if (previousValue && frameBodyEl.querySelector(`option[value="${previousValue}"]`)) {
       frameBodyEl.value = previousValue;
+    } else if (centralInList) {
+      frameBodyEl.value = central;
     } else if (frameBodyEl.querySelector('option[value="earth"]')) {
       frameBodyEl.value = "earth";
     } else if (frameBodyEl.querySelector('option[value="sun"]')) {
