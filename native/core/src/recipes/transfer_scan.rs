@@ -103,10 +103,18 @@ pub(super) fn scan_body_transfer(
 
     // Build arrival grid from body ephemeris (requires PlanningContext)
     let n_arr = 61;
-    let arr_start = (ctx.epoch + hohmann_tof * 0.5)
+    let mut arr_start = (ctx.epoch + hohmann_tof * 0.5)
         .max(window.earliest)
         .max(ctx.epoch + 1.0);
-    let arr_end = (ctx.epoch + hohmann_tof * 2.0).min(window.latest);
+    let mut arr_end = (ctx.epoch + hohmann_tof * 2.0).min(window.latest);
+
+    // If the Hohmann-based range doesn't overlap the user's window (e.g. the
+    // transfer-time estimate is much shorter than the window offset), fall back
+    // to spanning the user's window directly.
+    if arr_end <= arr_start {
+        arr_start = window.earliest.max(ctx.epoch + 1.0);
+        arr_end = window.latest;
+    }
     let arr_dt = (arr_end - arr_start) / (n_arr - 1).max(1) as f64;
 
     let mut arrival_states = Vec::with_capacity(n_arr);
