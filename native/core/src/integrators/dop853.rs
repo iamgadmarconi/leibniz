@@ -9,6 +9,7 @@ use super::utils::{
 use crate::events::{event_crossed, event_satisfied};
 
 use super::coefficients::dop853 as dop853_coeff;
+use super::common::compute_stages_sparse;
 use super::{
     EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
     RhsCallback, validate_steps, validate_tol,
@@ -265,22 +266,15 @@ fn dop853_step(
 ) -> LeibnizResult<()> {
     let dim = y.len();
 
-    for i in 1..S {
-        y_stage.copy_from_slice(y);
-        for &(j, a) in MAIN_STAGE_ROW_TERMS[i] {
-            let ha = h * a;
-            let k_off = j * dim;
-            for d in 0..dim {
-                y_stage[d] += ha * k_flat[k_off + d];
-            }
-        }
-        rhs(
-            t + C_MAIN[i] * h,
-            y_stage,
-            &mut k_flat[i * dim..(i + 1) * dim],
-        )?;
-    }
+    // Stages 1..S via shared sparse-accumulation helper.
+    // MAIN_STAGE_ROW_TERMS[0] is empty (stage 0 = initial eval), so we pass
+    // &MAIN_STAGE_ROW_TERMS[1..] which maps index 0 -> stage 1, etc.
+    compute_stages_sparse(
+        rhs, t, y, h, &C_MAIN, &MAIN_STAGE_ROW_TERMS[1..], k_flat, y_stage,
+    )?;
 
+    // Output accumulation: fused y_high + err5 + err3.  Kept inline because
+    // it merges three accumulators per k-value — see common.rs header for rationale.
     y_high.copy_from_slice(y);
     err5.fill(0.0);
     err3.fill(0.0);

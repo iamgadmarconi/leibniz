@@ -2,6 +2,7 @@ use crate::errors::{LeibnizError, LeibnizResult};
 use crate::propagation::events::EventOptions;
 
 pub(crate) mod coefficients;
+pub(crate) mod common;
 pub mod dop853;
 pub mod fixed;
 pub mod fixed_step;

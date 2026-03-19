@@ -9,17 +9,13 @@
 /// - `center`       – center-manifold partial normalization
 /// - `normal`       – full normal-form reduction
 
-#[expect(dead_code, unused_imports)]
 pub mod center;
-#[expect(dead_code, unused_imports)]
 pub mod construction;
-#[expect(dead_code, unused_imports)]
 pub mod lie;
-#[expect(dead_code, unused_imports)]
+// NOTE: Retained as the full-DOF normal-form counterpart to `center`, pending integration.
+#[allow(dead_code)]
 pub mod normal;
-#[expect(dead_code, unused_imports)]
 pub mod point;
-#[expect(dead_code, unused_imports)]
 pub mod transforms;
 
 pub(super) fn factorial(n: usize) -> f64 {
