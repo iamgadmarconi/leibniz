@@ -6,6 +6,7 @@
 import flatpickr from "flatpickr";
 import { createBodySelector } from "../../ui/body-selector.js";
 import { getBodyDisplayName } from "../../features/simulation-form/body-systems.js";
+import { formatEpoch } from "../../data/epoch-utils.js";
 import { escapeHtml } from "../utils.js";
 import { swallow } from "../errors.js";
 import { setStatus } from "./workflow-ui.js";
@@ -150,7 +151,7 @@ export function createMgaWorkflow(ctx) {
       els.workflowMgaOptimizeBtnEl.disabled = isMgaEnumerating || !mgaSelectedSequence;
     }
     const hasSelectedSolution = Boolean(
-      !isMgaEnumerating && mgaResult && Array.isArray(mgaOptimizeResult?.sequence),
+      !isMgaEnumerating && mgaResult && Array.isArray(mgaOptimizeResult?.request?.sequence),
     );
     if (els.workflowMgaSeedBtnEl) {
       els.workflowMgaSeedBtnEl.disabled = !hasSelectedSolution;
@@ -188,7 +189,7 @@ export function createMgaWorkflow(ctx) {
     const traces = [{
       x: solutions.map((sol) => Number(sol.total_tof_days)),
       y: solutions.map((sol) => Number(sol.total_dv)),
-      customdata: solutions.map((sol, idx) => ([idx, String(sol.launch_epoch_utc || ""), String(formatMissionMode(sol.mission_mode))])),
+      customdata: solutions.map((sol, idx) => ([idx, String(formatEpoch(sol.launch_epoch)), String(formatMissionMode(sol.mission_mode))])),
       type: "scatter",
       mode: "markers",
       name: "Ranked solutions",
@@ -268,7 +269,7 @@ export function createMgaWorkflow(ctx) {
       return;
     }
     const rows = solutions.slice(0, 15).map((sol, idx) => {
-      const launchStr = sol.launch_epoch_utc || sol.launch_epoch_et?.toFixed(0) || "—";
+      const launchStr = formatEpoch(sol.launch_epoch) || "—";
       const tofStr = sol.total_tof_days?.toFixed(0) || "—";
       return `<div class="workflow-sequence-card workflow-solution-card" data-mga-sol-idx="${idx}">
         <strong>#${idx + 1}</strong> J = ${sol.total_dv.toFixed(3)} km/s &middot;
@@ -545,14 +546,15 @@ export function createMgaWorkflow(ctx) {
       const result = await ctx.api.fetchMGAOptimize(body);
       mgaOptimizeResult = { ...result, request: body };
       const nSolutions = result.solutions?.length || 0;
+      const bestDv = nSolutions > 0 ? Math.min(...result.solutions.map(s => s.total_dv)) : 0;
       if (nSolutions > 0) {
         setStatus(
           els.workflowMgaStatusEl,
-          `Best objective = ${result.best_dv.toFixed(3)} km/s (${nSolutions} solutions, ${result.family_assignments_considered} families)`,
+          `Best objective = ${bestDv.toFixed(3)} km/s (${nSolutions} solutions)`,
           "ok",
         );
         ctx.logger.append(
-          `MGA optimization complete: best objective = ${result.best_dv.toFixed(3)} km/s, ${nSolutions} solution(s).`,
+          `MGA optimization complete: best objective = ${bestDv.toFixed(3)} km/s, ${nSolutions} solution(s).`,
         );
         renderMgaOptimizeResults(result);
       } else {
@@ -571,7 +573,7 @@ export function createMgaWorkflow(ctx) {
 
   async function seedMgaSolutionToSimulation() {
     const sol = mgaResult;
-    const sequence = Array.isArray(mgaOptimizeResult?.sequence) ? mgaOptimizeResult.sequence : null;
+    const sequence = Array.isArray(mgaOptimizeResult?.request?.sequence) ? mgaOptimizeResult.request.sequence : null;
     if (!sol || !Array.isArray(sequence)) {
       throw new Error("Optimize an MGA sequence and select a solution first.");
     }
@@ -586,7 +588,7 @@ export function createMgaWorkflow(ctx) {
 
     const epochInputEl = ctx.getSimulationController()?.getEpochInputElement?.() ?? document.getElementById("epochInput");
     if (epochInputEl) {
-      epochInputEl.value = String(sol.launch_epoch_utc || "");
+      epochInputEl.value = String(formatEpoch(sol.launch_epoch));
       epochInputEl.dispatchEvent(new Event("input", { bubbles: true }));
       epochInputEl.dispatchEvent(new Event("change", { bubbles: true }));
     }
@@ -616,14 +618,14 @@ export function createMgaWorkflow(ctx) {
 
     setStatus(els.workflowMgaStatusEl, `Seeded heliocentric patch state for ${formatSequenceLabel(sequence)}.`);
     ctx.logger.append(
-      `MGA seed: ${formatSequenceLabel(sequence)}, launch ${sol.launch_epoch_utc || ""}, TOF ${sol.total_tof_days?.toFixed(0) || "?"} d`,
+      `MGA seed: ${formatSequenceLabel(sequence)}, launch ${formatEpoch(sol.launch_epoch)}, TOF ${sol.total_tof_days?.toFixed(0) || "?"} d`,
     );
     return sol;
   }
 
   async function propagateAndRenderMgaSolution() {
     const sol = mgaResult;
-    const sequence = Array.isArray(mgaOptimizeResult?.sequence) ? mgaOptimizeResult.sequence : null;
+    const sequence = Array.isArray(mgaOptimizeResult?.request?.sequence) ? mgaOptimizeResult.request.sequence : null;
     if (!sol || !Array.isArray(sequence)) {
       throw new Error("Optimize an MGA sequence and select a solution first.");
     }
@@ -632,19 +634,25 @@ export function createMgaWorkflow(ctx) {
     ctx.logger.append(`Propagating MGA trajectory: ${seqLabel}...`);
     const propagateRequest = {
       sequence,
-      launch_epoch_et: sol.launch_epoch_et,
-      launch_epoch_utc: sol.launch_epoch_utc,
-      total_tof_days: sol.total_tof_days,
-      departure_state: sol.departure_state,
-      legs: sol.legs,
+      solution: sol,
       samples_per_leg: 300,
     };
     const result = await ctx.api.fetchMGAPropagate(propagateRequest);
-    await ctx.scene.handleSimulationResult(result, sol.launch_epoch_utc, "sun");
-    const mgaPayload = { ...result, sequence, launch_epoch_utc: sol.launch_epoch_utc, solution: sol };
-    if (result.times && result.times.length > 1) {
-      ctx.scene.setupPlaybackUI(result.times);
-      if (result.states && result.states.length >= 2) ctx.scene.addSpacecraftFocusButton();
+    // Normalize for handleSimulationResult which expects top-level times/states
+    // and body_ephemeris as { name: [[x,y,z], ...] } position arrays
+    const bodyEphem = result.body_ephemeris
+      ? Object.fromEntries(
+          Object.entries(result.body_ephemeris).map(([k, v]) => [k, (v?.states ?? v)?.map?.(s => s.slice(0, 3)) ?? v]),
+        )
+      : null;
+    await ctx.scene.handleSimulationResult(
+      { times: result.trajectory?.times, states: result.trajectory?.states, body_ephemeris: bodyEphem },
+      formatEpoch(sol.launch_epoch), "sun",
+    );
+    const mgaPayload = { ...result, sequence, launch_epoch_utc: formatEpoch(sol.launch_epoch), solution: sol };
+    if (result.trajectory?.times?.length > 1) {
+      ctx.scene.setupPlaybackUI(result.trajectory.times);
+      if (result.trajectory?.states?.length >= 2) ctx.scene.addSpacecraftFocusButton();
     }
     setStatus(
       els.workflowMgaStatusEl,
@@ -666,7 +674,7 @@ export function createMgaWorkflow(ctx) {
       });
       overlayKey = `transfer:${mgaLatestTrajectoryArtifactId}`;
     }
-    if (ctx.scene.setMgadsmTrajectoryArc && result.states?.length >= 2) {
+    if (ctx.scene.setMgadsmTrajectoryArc && result.trajectory?.states?.length >= 2) {
       ctx.scene.setMgadsmTrajectoryArc(mgaPayload, overlayKey);
     }
     return result;

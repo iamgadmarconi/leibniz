@@ -104,7 +104,7 @@ export function createTisserandWorkflow(ctx) {
     const traces = [];
 
     for (const grid of data.grids) {
-      const bodyColor = grid.color || TISSERAND_COLORS[grid.body_id] || "#888888";
+      const bodyColor = grid.color || TISSERAND_COLORS[grid.body] || "#888888";
 
       for (let i = 0; i < (grid.contours || []).length; i++) {
         const contour = grid.contours[i];
@@ -115,16 +115,16 @@ export function createTisserandWorkflow(ctx) {
           y: contour.r_a_au,
           type: "scatter",
           mode: "lines",
-          name: `${grid.body_id} v∞=${contour.v_inf.toFixed(1)}`,
+          name: `${grid.body} v∞=${contour.v_inf.toFixed(1)}`,
           line: {
             color: bodyColor,
             width: i === 0 ? 2 : 1,
             dash: i % 3 === 0 ? "solid" : "dash",
           },
           showlegend: i === 0,
-          legendgroup: grid.body_id,
+          legendgroup: grid.body,
           hovertemplate:
-            `${grid.body_id} v∞=${contour.v_inf.toFixed(1)} km/s<br>` +
+            `${grid.body} v∞=${contour.v_inf.toFixed(1)} km/s<br>` +
             `r_p: %{x:.2f} AU<br>r_a: %{y:.2f} AU<extra></extra>`,
         });
       }

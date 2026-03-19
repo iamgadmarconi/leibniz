@@ -240,8 +240,9 @@ export function buildCr3bpInitialConditionRequest(ctx) {
     body.phi = parseFloat(ctx.elements.optional.cr3bpPhi?.value || "0");
     body.psi = parseFloat(ctx.elements.optional.cr3bpPsi?.value || "0");
   }
-  const targetJacobi = Number(ctx.elements.optional.cr3bpTargetJacobi?.value);
-  if (family !== "lissajous" && Number.isFinite(targetJacobi)) {
+  const targetJacobiRaw = ctx.elements.optional.cr3bpTargetJacobi?.value;
+  const targetJacobi = targetJacobiRaw ? Number(targetJacobiRaw) : NaN;
+  if (family !== "lissajous" && Number.isFinite(targetJacobi) && targetJacobi !== 0) {
     body.target_jacobi = targetJacobi;
   }
   return body;

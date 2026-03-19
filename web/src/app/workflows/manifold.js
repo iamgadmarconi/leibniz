@@ -77,8 +77,7 @@ export function createManifoldWorkflow(ctx) {
       };
       const data = await ctx.api.fetchCr3bpManifold(requestPayload);
       ctx.overlays.setManifoldData(data);
-      ctx.logger.appendMany(data?.logs);
-      if (Array.isArray(data?.trajectories) && data.trajectories.length > 0) {
+      if (Array.isArray(data?.manifold?.trajectories) && data.manifold.trajectories.length > 0) {
         ctx.scene.clearCr3bpManifoldOverlay("active-manifold");
         ctx.artifacts.registerArtifact({
           id: artifactId,
@@ -86,12 +85,12 @@ export function createManifoldWorkflow(ctx) {
           label: `${String(baseSeed.family || "halo").toLowerCase()} L${baseSeed.libration_point ?? 1} ${stable ? "stable" : "unstable"}`,
           params: requestPayload,
           payload: data,
-          summary: `${data.trajectories.length} branches`,
+          summary: `${data.manifold.trajectories.length} branches`,
           visible: true,
         });
         ctx.setMiniStatus(
           ctx.els.workflowArtifactManifoldStatusEl,
-          `Computed ${data.trajectories.length} branches (${Math.round((data.success_rate || 0) * 100)}% success).`,
+          `Computed ${data.manifold.trajectories.length} branches (${Math.round((data.manifold?.success_rate || 0) * 100)}% success).`,
         );
       } else {
         ctx.setMiniStatus(ctx.els.workflowArtifactManifoldStatusEl, "No manifold trajectories returned.", true);

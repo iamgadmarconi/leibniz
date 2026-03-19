@@ -1,6 +1,7 @@
 import flatpickr from "flatpickr";
 import { createBodySelector } from "../../ui/body-selector.js";
 import { getBodyDisplayName } from "../../features/simulation-form/body-systems.js";
+import { formatEpoch } from "../../data/epoch-utils.js";
 import { escapeHtml } from "../utils.js";
 import { swallow } from "../errors.js";
 import { setStatus } from "./workflow-ui.js";
@@ -115,7 +116,7 @@ export function createMgadsmWorkflow(ctx) {
     }
 
     const hasSelectedSolution = Boolean(
-      !isMgadsmEnumerating && mgadsmResult && Array.isArray(optimizeResult?.sequence),
+      !isMgadsmEnumerating && mgadsmResult && Array.isArray(optimizeResult?.request?.sequence),
     );
     if (ctx.els.workflowMgadsmSeedBtnEl) {
       ctx.els.workflowMgadsmSeedBtnEl.disabled = !hasSelectedSolution;
@@ -158,7 +159,7 @@ export function createMgadsmWorkflow(ctx) {
       y: solutions.map((sol) => Number(sol.total_dv)),
       customdata: solutions.map((sol, idx) => ([
         idx,
-        String(sol.launch_epoch_utc || ""),
+        String(formatEpoch(sol.launch_epoch)),
         Number(sol.c3_departure),
         Number(sol.launch_vinf),
         Number(sol.v_inf_arrival),
@@ -202,7 +203,7 @@ export function createMgadsmWorkflow(ctx) {
         y: [Number(selected.total_dv)],
         customdata: [[
           selectedIdx,
-          String(selected.launch_epoch_utc || ""),
+          String(formatEpoch(selected.launch_epoch)),
           Number(selected.c3_departure),
           Number(selected.launch_vinf),
           Number(selected.v_inf_arrival),
@@ -274,7 +275,7 @@ export function createMgadsmWorkflow(ctx) {
       optimizeResult.solutions = [solution];
     }
     const matchedIndex = optimizeResult.solutions.findIndex((item) => item === solution
-      || (item?.launch_epoch_utc === solution?.launch_epoch_utc && item?.total_dv === solution?.total_dv));
+      || (formatEpoch(item?.launch_epoch) === formatEpoch(solution?.launch_epoch) && item?.total_dv === solution?.total_dv));
     selectedSolutionIndex = matchedIndex >= 0 ? matchedIndex : 0;
     renderOptimizeResults(optimizeResult);
     if (selectedSolutionIndex >= 0) {
@@ -319,7 +320,7 @@ export function createMgadsmWorkflow(ctx) {
     }
 
     const rows = solutions.slice(0, 15).map((sol, idx) => {
-      const launchStr = sol.launch_epoch_utc || sol.launch_epoch_et?.toFixed(0) || "\u2014";
+      const launchStr = formatEpoch(sol.launch_epoch) || "\u2014";
       const tofStr = sol.total_tof_days?.toFixed(0) || "\u2014";
       return `<div class="workflow-sequence-card workflow-solution-card" data-sol-idx="${idx}">
         <strong>#${idx + 1}</strong> J = ${sol.total_dv.toFixed(3)} km/s &middot;
@@ -661,16 +662,15 @@ export function createMgadsmWorkflow(ctx) {
       optimizeResult = { ...result, request: body };
 
       const nSolutions = result.solutions?.length || 0;
+      const bestDv = nSolutions > 0 ? Math.min(...result.solutions.map(s => s.total_dv)) : 0;
       if (nSolutions > 0) {
         setStatus(
           ctx.els.workflowMgadsmStatusEl,
-          `Best objective = ${result.best_dv.toFixed(3)} km/s (${nSolutions} solutions, ${result.family_assignments_considered} families)`,
+          `Best objective = ${bestDv.toFixed(3)} km/s (${nSolutions} solutions)`,
           "ok",
         );
         ctx.logger.append(
-          `Optimization complete: best objective = ${result.best_dv.toFixed(3)} km/s, ` +
-          `${nSolutions} solution(s), ${result.f_evals} evaluations, ` +
-          `${result.family_assignments_considered} family assignments.`,
+          `Optimization complete: best objective = ${bestDv.toFixed(3)} km/s, ${nSolutions} solution(s).`,
         );
         renderOptimizeResults(result);
       } else {
@@ -696,7 +696,7 @@ export function createMgadsmWorkflow(ctx) {
 
   async function seedMgadsmSolutionToSimulation({ runAfterSeed = false, solutionOverride = null, sequenceOverride = null } = {}) {
     const sol = solutionOverride || mgadsmResult;
-    const sequence = Array.isArray(sequenceOverride) ? sequenceOverride : optimizeResult?.sequence;
+    const sequence = Array.isArray(sequenceOverride) ? sequenceOverride : optimizeResult?.request?.sequence;
     if (!sol || !Array.isArray(sequence)) {
       throw new Error("Optimize an MGADSM sequence and select a solution first.");
     }
@@ -714,7 +714,7 @@ export function createMgadsmWorkflow(ctx) {
     const epochInputEl = ctx.getSimulationController()?.getEpochInputElement?.() ?? document.getElementById("epochInput");
 
     if (epochInputEl) {
-      epochInputEl.value = String(sol.launch_epoch_utc || "");
+      epochInputEl.value = String(formatEpoch(sol.launch_epoch));
       epochInputEl.dispatchEvent(new Event("input", { bubbles: true }));
       epochInputEl.dispatchEvent(new Event("change", { bubbles: true }));
     }
@@ -748,7 +748,7 @@ export function createMgadsmWorkflow(ctx) {
     const seqLabel = formatSequenceLabel(sequence);
     setStatus(ctx.els.workflowMgadsmStatusEl, `Seeded heliocentric patch state for ${seqLabel}.`);
     ctx.logger.append(
-      `MGADSM seed: ${seqLabel}, launch ${sol.launch_epoch_utc || ""}, ` +
+      `MGADSM seed: ${seqLabel}, launch ${formatEpoch(sol.launch_epoch)}, ` +
       `TOF ${sol.total_tof_days?.toFixed(0) || "?"} d, objective ${sol.total_dv?.toFixed(3)} km/s`,
     );
     return sol;
@@ -761,7 +761,7 @@ export function createMgadsmWorkflow(ctx) {
     sequenceOverride = null,
   } = {}) {
     const sol = solutionOverride || mgadsmResult;
-    const sequence = Array.isArray(sequenceOverride) ? sequenceOverride : optimizeResult?.sequence;
+    const sequence = Array.isArray(sequenceOverride) ? sequenceOverride : optimizeResult?.request?.sequence;
     if (!sol || !Array.isArray(sequence)) {
       throw new Error("Optimize an MGADSM sequence and select a solution first.");
     }
@@ -772,23 +772,29 @@ export function createMgadsmWorkflow(ctx) {
 
     const propagateRequest = requestOverride || {
       sequence,
-      launch_epoch_et: sol.launch_epoch_et,
-      launch_epoch_utc: sol.launch_epoch_utc,
-      total_tof_days: sol.total_tof_days,
-      departure_state: sol.departure_state,
-      legs: sol.legs,
+      solution: sol,
       samples_per_leg: 300,
     };
 
     const result = await ctx.api.fetchMGAPropagate(propagateRequest);
 
-    await ctx.scene.handleSimulationResult(result, sol.launch_epoch_utc, "sun");
+    // Normalize for handleSimulationResult which expects top-level times/states
+    // and body_ephemeris as { name: [[x,y,z], ...] } position arrays
+    const bodyEphem = result.body_ephemeris
+      ? Object.fromEntries(
+          Object.entries(result.body_ephemeris).map(([k, v]) => [k, (v?.states ?? v)?.map?.(s => s.slice(0, 3)) ?? v]),
+        )
+      : null;
+    await ctx.scene.handleSimulationResult(
+      { times: result.trajectory?.times, states: result.trajectory?.states, body_ephemeris: bodyEphem },
+      formatEpoch(sol.launch_epoch), "sun",
+    );
 
-    const mgadsmPayload = { ...result, sequence, launch_epoch_utc: sol.launch_epoch_utc, solution: sol };
+    const mgadsmPayload = { ...result, sequence, launch_epoch_utc: formatEpoch(sol.launch_epoch), solution: sol };
 
-    if (result.times && result.times.length > 1) {
-      ctx.scene.setupPlaybackUI(result.times);
-      if (result.states && result.states.length >= 2) {
+    if (result.trajectory?.times?.length > 1) {
+      ctx.scene.setupPlaybackUI(result.trajectory.times);
+      if (result.trajectory?.states?.length >= 2) {
         ctx.scene.addSpacecraftFocusButton();
       }
     }
@@ -812,7 +818,7 @@ export function createMgadsmWorkflow(ctx) {
       });
       overlayKey = `transfer:${latestMgadsmTrajectoryArtifactId}`;
     }
-    if (ctx.scene.setMgadsmTrajectoryArc && result.states?.length >= 2) {
+    if (ctx.scene.setMgadsmTrajectoryArc && result.trajectory?.states?.length >= 2) {
       ctx.scene.setMgadsmTrajectoryArc(mgadsmPayload, overlayKey);
     }
     return result;

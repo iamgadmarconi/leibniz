@@ -21,14 +21,13 @@ export function createCenterWorkflow(ctx) {
       };
       const data = await ctx.api.fetchCr3bpCenterManifold(requestPayload);
       ctx.overlays.setCenterData(data);
-      ctx.logger.appendMany(data?.logs);
       ctx.setMiniStatus(
         ctx.els.workflowArtifactCenterStatusEl,
-        `Computed degree ${data.degree} center manifold at L${data.libration_point}.`,
+        `Computed degree ${data.center_manifold?.degree ?? degree} center manifold at L${data.center_manifold?.libration_point ?? librationPoint}.`,
       );
       ctx.state.icGenerated = true;
-      if (Array.isArray(data.seed_state) && data.seed_state.length === 6) {
-        ctx.form.setInitialState(data.seed_state.map((v) => Number(v).toPrecision(16)).join(", "));
+      if (Array.isArray(data.center_manifold?.seed_state) && data.center_manifold.seed_state.length === 6) {
+        ctx.form.setInitialState(data.center_manifold.seed_state.map((v) => Number(v).toPrecision(16)).join(", "));
         ctx.setIcStatus("Center manifold seed pushed to initial state.");
       }
       ctx.plot.renderWorkflowPanel({
@@ -36,7 +35,7 @@ export function createCenterWorkflow(ctx) {
         xLabel: "x",
         yLabel: "y",
         points: [],
-        coefficients: data?.coefficients || [],
+        coefficients: data?.center_manifold?.coefficients || [],
       });
       ctx.plot.activateWorkflowTab();
       ctx.overlays.setWorkflowPanelMode("center");

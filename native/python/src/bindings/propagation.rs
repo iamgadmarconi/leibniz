@@ -55,6 +55,8 @@ const DEFAULT_DIAG_MAX_POINTS: usize = native_core::propagation::DEFAULT_ACCEL_D
     gtol = 1e-12,
     return_accel_diagnostics = false,
     diag_max_points = DEFAULT_DIAG_MAX_POINTS,
+    central_body_spice_id = None,
+    epoch = None,
 ))]
 fn integrate_native<'py>(
     py: Python<'py>,
@@ -85,6 +87,8 @@ fn integrate_native<'py>(
     gtol: f64,
     return_accel_diagnostics: bool,
     diag_max_points: usize,
+    central_body_spice_id: Option<&str>,
+    epoch: Option<f64>,
 ) -> PyResult<PyIntegrateReturnWithDiag<'py>> {
     let request = parse_native_request(
         model_id,
@@ -116,6 +120,8 @@ fn integrate_native<'py>(
             return_accel_diagnostics,
             max_points: diag_max_points,
         },
+        central_body_spice_id,
+        epoch,
     )?;
     let result = PropagationService::run(request).map_err(to_py_err)?;
     pack_result_with_diag(py, result.result, result.accel_diagnostics)

@@ -36,9 +36,8 @@ export function createPoincareWorkflow(ctx) {
       };
       const data = await ctx.api.fetchCr3bpCenterManifoldMap(requestPayload);
       ctx.overlays.setPoincareData(data);
-      ctx.logger.appendMany(data?.logs);
-      setPoincareAxisOptions(data?.valid_axes, data?.axis_x, data?.axis_y);
-      if (Array.isArray(data.points) && data.points.length > 0) {
+      setPoincareAxisOptions(data?.manifold_map?.valid_axes, data?.manifold_map?.axis_x, data?.manifold_map?.axis_y);
+      if (Array.isArray(data.manifold_map?.points) && data.manifold_map.points.length > 0) {
         ctx.overlays.showPoincareMapPanel();
         const artifactRef = ctx.artifacts.registerArtifact({
           id: artifactId,
@@ -46,13 +45,13 @@ export function createPoincareWorkflow(ctx) {
           label: `L${librationPoint} (${axisX},${axisY})`,
           params: requestPayload,
           payload: data,
-          summary: `${data.points.length} map points`,
+          summary: `${data.manifold_map.points.length} map points`,
           visible: true,
         });
         ctx.overlays.setVisiblePoincareArtifactId(artifactRef);
         ctx.setMiniStatus(
           ctx.els.workflowArtifactPoincareStatusEl,
-          `Computed ${data.points.length} section points (${axisX}, ${axisY}).`,
+          `Computed ${data.manifold_map.points.length} section points (${axisX}, ${axisY}).`,
         );
       } else {
         ctx.overlays.hidePoincareMapPanel();

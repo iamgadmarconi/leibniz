@@ -1,5 +1,6 @@
 import flatpickr from "flatpickr";
 import { escapeHtml } from "../utils.js";
+import { formatEpoch, formatEpochArray } from "../../data/epoch-utils.js";
 
 const DEFAULT_PORKCHOP_GRID_SIZE = 31;
 const MILLIS_PER_DAY = 86400 * 1000;
@@ -185,18 +186,18 @@ function buildPorkchopRequest(requestPayload, searchRanges) {
 }
 
 function buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges) {
-  const bestDepartureEpoch = porkchopData?.best_departure_epoch
-    ? escapeHtml(porkchopData.best_departure_epoch)
+  const bestDepartureEpoch = formatEpoch(porkchopData?.best_departure_epoch)
+    ? escapeHtml(formatEpoch(porkchopData.best_departure_epoch))
     : "n/a";
-  const bestArrivalEpoch = porkchopData?.best_arrival_epoch
-    ? escapeHtml(porkchopData.best_arrival_epoch)
+  const bestArrivalEpoch = formatEpoch(porkchopData?.best_arrival_epoch)
+    ? escapeHtml(formatEpoch(porkchopData.best_arrival_epoch))
     : "n/a";
   const rows = [
     ["Bodies", `${escapeHtml(lambertData?.departure_body || "")} → ${escapeHtml(lambertData?.arrival_body || "")}`],
     ["Departure range", escapeHtml(formatRangeLabel(searchRanges?.departure_start, searchRanges?.departure_end) || "n/a")],
     ["Arrival range", escapeHtml(formatRangeLabel(searchRanges?.arrival_start, searchRanges?.arrival_end) || "n/a")],
-    ["Selected departure", escapeHtml(lambertData?.departure_epoch || "n/a")],
-    ["Selected arrival", escapeHtml(lambertData?.arrival_epoch || "n/a")],
+    ["Selected departure", escapeHtml(formatEpoch(lambertData?.departure_epoch, "n/a"))],
+    ["Selected arrival", escapeHtml(formatEpoch(lambertData?.arrival_epoch, "n/a"))],
     ["Direction", lambertData?.prograde === false ? "retrograde" : "prograde"],
     ["C3 departure", formatMetric(lambertData?.c3_departure, 3, " km²/s²")],
     ["v∞ arrival", formatMetric(lambertData?.v_inf_arrival_mag, 3, " km/s")],
@@ -426,8 +427,8 @@ function createC3FilledContourTrace(departureEpochs, arrivalEpochs, c3Grid, cust
 }
 
 function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotView) {
-  const departureEpochs = Array.isArray(porkchopData?.departure_epochs) ? porkchopData.departure_epochs : [];
-  const arrivalEpochs = Array.isArray(porkchopData?.arrival_epochs) ? porkchopData.arrival_epochs : [];
+  const departureEpochs = Array.isArray(porkchopData?.departure_epochs) ? formatEpochArray(porkchopData.departure_epochs) : [];
+  const arrivalEpochs = Array.isArray(porkchopData?.arrival_epochs) ? formatEpochArray(porkchopData.arrival_epochs) : [];
   const c3Grid = Array.isArray(porkchopData?.c3_departure_grid) ? porkchopData.c3_departure_grid : [];
   const tofGrid = Array.isArray(porkchopData?.tof_days_grid) ? porkchopData.tof_days_grid : [];
   const arrivalVinfGrid = Array.isArray(porkchopData?.v_inf_arrival_grid) ? porkchopData.v_inf_arrival_grid : [];
@@ -495,9 +496,9 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
     {
       type: "scatter",
       name: "Selected transfer",
-      x: [String(lambertData?.departure_epoch || "")],
-      y: [String(lambertData?.arrival_epoch || "")],
-      customdata: [[lambertData?.departure_epoch || null, lambertData?.arrival_epoch || null, "lambert-selected-transfer"]],
+      x: [formatEpoch(lambertData?.departure_epoch)],
+      y: [formatEpoch(lambertData?.arrival_epoch)],
+      customdata: [[formatEpoch(lambertData?.departure_epoch) || null, formatEpoch(lambertData?.arrival_epoch) || null, "lambert-selected-transfer"]],
       mode: "markers",
       marker: {
         color: "#ffcc66",
@@ -515,13 +516,13 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
     },
   );
 
-  if (porkchopData?.best_departure_epoch && porkchopData?.best_arrival_epoch) {
+  if (formatEpoch(porkchopData?.best_departure_epoch) && formatEpoch(porkchopData?.best_arrival_epoch)) {
     traces.push({
       type: "scatter",
       name: "Best C3",
-      x: [porkchopData.best_departure_epoch],
-      y: [porkchopData.best_arrival_epoch],
-      customdata: [[porkchopData.best_departure_epoch, porkchopData.best_arrival_epoch, "lambert-best-point"]],
+      x: [formatEpoch(porkchopData.best_departure_epoch)],
+      y: [formatEpoch(porkchopData.best_arrival_epoch)],
+      customdata: [[formatEpoch(porkchopData.best_departure_epoch), formatEpoch(porkchopData.best_arrival_epoch), "lambert-best-point"]],
       mode: "markers",
       marker: {
         color: "#ff5f6d",
@@ -887,7 +888,7 @@ export function createLambertWorkflow(ctx) {
     }
 
     const departureEpoch =
-      payload.departure_epoch ??
+      formatEpoch(payload.departure_epoch) ??
       (latestTransferArtifactId && ctx.artifacts.getArtifactById(latestTransferArtifactId)?.params?.departure_epoch) ??
       "";
 
@@ -904,12 +905,12 @@ export function createLambertWorkflow(ctx) {
       stateType: "cartesian",
       t0: "0",
       tf: Number.isFinite(Number(payload.tof_seconds)) ? String(payload.tof_seconds) : undefined,
-      npts: Array.isArray(payload.times) && payload.times.length > 1 ? String(payload.times.length) : undefined,
+      npts: Array.isArray(payload.trajectory?.times) && payload.trajectory.times.length > 1 ? String(payload.trajectory.times.length) : undefined,
       centralBody: "sun",
     });
 
-    if (Array.isArray(payload.states?.[0])) {
-      ctx.form.setInitialState(payload.states[0].map((value) => Number(value).toPrecision(16)).join(", "));
+    if (Array.isArray(payload.trajectory?.states?.[0])) {
+      ctx.form.setInitialState(payload.trajectory.states[0].map((value) => Number(value).toPrecision(16)).join(", "));
     }
 
     simulationController.ensureBodyChipSelected("sun");

@@ -5,11 +5,13 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::bindings::py_arrays::read_vec1_bounded;
+use crate::bindings::py_errors::to_py_err;
 use native_core::dynamics::providers::{
     MAX_PROVIDER_SAMPLE_POINTS, ProviderBundleSpec, ProviderCapability, ProviderDescriptor,
     ProviderKey, ProviderSpec, SampledRotationProviderSpec, SampledVectorProviderSpec,
     supported_provider_descriptors,
 };
+use native_core::spice::global_native_spice;
 
 fn read_provider_series(
     value_label: &str,
@@ -264,5 +266,63 @@ pub(crate) fn build_provider_bundle(
             providers.insert(descriptor.key, spec);
         }
     }
+    Ok(providers)
+}
+
+const SPICE_PROVIDER_SAMPLES: usize = 200;
+
+/// Build sun and central-body vector providers by querying SPICE directly.
+///
+/// The Sun's position is computed relative to `central_body_spice_id` at
+/// uniformly spaced times over `[t0, tf]` (relative to `epoch`).
+/// The central body is at the origin by definition.
+pub(crate) fn build_provider_bundle_from_spice(
+    central_body_spice_id: &str,
+    epoch: f64,
+    t0: f64,
+    tf: f64,
+) -> PyResult<ProviderBundleSpec> {
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let n = SPICE_PROVIDER_SAMPLES;
+
+    let sample_times_rel: Vec<f64> = if n <= 1 {
+        vec![t0]
+    } else {
+        (0..n)
+            .map(|i| t0 + (tf - t0) * (i as f64) / ((n - 1) as f64))
+            .collect()
+    };
+    let sample_times_et: Vec<f64> = sample_times_rel
+        .iter()
+        .map(|&t| epoch + t)
+        .collect();
+
+    // Sun position relative to central body (position only)
+    let sun_states = spice
+        .spkezr_batch("10", &sample_times_et, "ECLIPJ2000", "NONE", central_body_spice_id)
+        .map_err(to_py_err)?;
+    let mut sun_positions_flat = Vec::with_capacity(n * 3);
+    for state in &sun_states {
+        sun_positions_flat.extend_from_slice(&state[..3]);
+    }
+
+    let times_arc = Arc::<[f64]>::from(sample_times_rel);
+
+    let mut providers = ProviderBundleSpec::default();
+    providers.insert(
+        ProviderKey::Sun,
+        ProviderSpec::Vector(SampledVectorProviderSpec::new(
+            Arc::<[f64]>::from(sun_positions_flat),
+            times_arc.clone(),
+        )),
+    );
+    providers.insert(
+        ProviderKey::CentralBody,
+        ProviderSpec::Vector(SampledVectorProviderSpec::new(
+            Arc::<[f64]>::from(vec![0.0f64; n * 3]),
+            times_arc,
+        )),
+    );
+
     Ok(providers)
 }

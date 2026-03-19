@@ -11,30 +11,29 @@ export function createHeteroclinicWorkflow(ctx) {
         : ctx.form.buildHeteroclinicRequest();
       const data = await ctx.api.fetchCr3bpHeteroclinicConnections(requestPayload);
       ctx.overlays.setHeteroclinicData(data);
-      ctx.logger.appendMany(data?.logs);
       ctx.overlays.showHeteroclinicMapPanel(data);
       const sourceLabel = `L${Number(requestPayload.source_seed?.libration_point || 1)}`;
       const targetLabel = `L${Number(requestPayload.target_seed?.libration_point || 1)}`;
-      const planeCoords = Array.isArray(data?.plane_coords) && data.plane_coords.length === 2
-        ? data.plane_coords.join(",")
+      const planeCoords = Array.isArray(data?.connection_set?.plane_coords) && data.connection_set?.plane_coords.length === 2
+        ? data.connection_set?.plane_coords.join(",")
         : String(requestPayload.section?.plane_coords || "y,z");
-      const sectionOffset = Number(data?.section_offset);
+      const sectionOffset = Number(data?.connection_set?.section_offset);
       const sectionSummary = Number.isFinite(sectionOffset)
-        ? `${String(data?.section_axis || requestPayload.section?.section_axis || "x")}=${sectionOffset}`
-        : String(data?.section_axis || requestPayload.section?.section_axis || "x");
+        ? `${String(data?.connection_set?.section_axis || requestPayload.section?.section_axis || "x")}=${sectionOffset}`
+        : String(data?.connection_set?.section_axis || requestPayload.section?.section_axis || "x");
       ctx.artifacts.registerArtifact({
         id: artifactId,
         type: "heteroclinic_map",
         label: `${sourceLabel} -> ${targetLabel} (${planeCoords})`,
         params: requestPayload,
         payload: data,
-        summary: `${Number(data?.points_src?.length || 0)} / ${Number(data?.points_tgt?.length || 0)} section hits on ${sectionSummary}`,
+        summary: `${Number(data?.connection_set?.points_src?.length || 0)} / ${Number(data?.connection_set?.points_tgt?.length || 0)} section hits on ${sectionSummary}`,
         visible: true,
       });
-      const connectionCount = Number(data?.connection_count || 0);
-      const sourceHitCount = Number(data?.points_src?.length || 0);
-      const targetHitCount = Number(data?.points_tgt?.length || 0);
-      const bestDeltaV = Number(data?.best_delta_v);
+      const connectionCount = Number(data?.connection_set?.connection_count || 0);
+      const sourceHitCount = Number(data?.connection_set?.points_src?.length || 0);
+      const targetHitCount = Number(data?.connection_set?.points_tgt?.length || 0);
+      const bestDeltaV = Number(data?.connection_set?.best_delta_v);
       ctx.setMiniStatus(
         ctx.els.workflowArtifactHeteroclinicStatusEl,
         connectionCount > 0
