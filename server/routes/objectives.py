@@ -5,13 +5,17 @@ from fastapi import APIRouter
 from leibniz.api.elements import KeplerianElements, to_cartesian
 import leibniz._native as _native
 
+from leibniz.catalog.bodies import BODY_CATALOG
 from leibniz.core.ephemeris import EphemerisService
 from leibniz.types.requests.maneuvers import ListRecipesRequest, ObjectivePlanRequest
-from leibniz.types.responses.maneuvers import ListRecipesResponse, ObjectivePlanResponse
-from leibniz.types.models.maneuvers import PlannedBurn, RecipeInfo, StepResult
-from leibniz.types.models.state import DeltaV
+from leibniz.types.responses.maneuvers import ListRecipesResponse
+from leibniz.types.models.maneuvers import RecipeInfo
 from leibniz.types.models.epoch import Epoch
 from leibniz.types.models.frames import ReferenceFrame, StateType
+from leibniz.types.models.dynamics import (
+    TwoBodyDynamics, NBodyDynamics, CR3BPDynamics,
+)
+from leibniz.types.specs.simulation import ScenarioSpec, SpacecraftSpec
 
 from ..errors import handle_error
 
@@ -19,6 +23,51 @@ router = APIRouter(prefix="/api/objective", tags=["objectives"])
 
 # Seconds per day, used for default ephemeris time span.
 _SECONDS_PER_DAY = 86_400.0
+
+
+def _build_planning_context(
+    scenario: ScenarioSpec,
+    spacecraft: SpacecraftSpec | None,
+) -> dict:
+    """Extract native planner context dict from compositional specs."""
+    dynamics = scenario.dynamics
+    epoch = scenario.epoch.value if scenario.epoch else 0.0
+
+    ctx: dict = {
+        "dynamics_mode": dynamics.type,
+        "epoch": epoch,
+    }
+
+    if isinstance(dynamics, TwoBodyDynamics):
+        ctx["mu"] = dynamics.mu
+    elif isinstance(dynamics, CR3BPDynamics):
+        if dynamics.mu is not None:
+            ctx["mu_star"] = dynamics.mu
+        else:
+            ctx["mu_star"] = _native.cr3bp_mu_for_system(dynamics.system)
+    elif isinstance(dynamics, NBodyDynamics):
+        ctx["body_names"] = dynamics.bodies
+
+    if scenario.central_body:
+        ctx["central_body"] = scenario.central_body
+        body_entry = BODY_CATALOG.get(scenario.central_body.strip().lower())
+        if body_entry and body_entry.radius_km:
+            ctx["central_body_radius"] = body_entry.radius_km
+
+    if spacecraft and spacecraft.state:
+        sv = spacecraft.state.state_vector
+        if spacecraft.state_type == StateType.KEPLERIAN:
+            mu = ctx.get("mu", 398600.4418)
+            elems = KeplerianElements(
+                a=sv[0], e=sv[1], i_deg=sv[2],
+                raan_deg=sv[3], aop_deg=sv[4], ta_deg=sv[5],
+            )
+            cart = to_cartesian(elems, mu)
+            sv = cart.to_list()
+        ctx["state"] = sv
+        ctx["state_type"] = "cartesian"
+
+    return ctx
 
 
 def _collect_objective_bodies(obj_dict: dict) -> set[str]:
@@ -65,32 +114,8 @@ def _offset_windows(obj: object, epoch_offset: float) -> object:
 @router.post("/plan")
 @handle_error
 def objective_plan(req: ObjectivePlanRequest):
-    sv = req.initial_state.state_vector if req.initial_state else None
-    if sv is not None and req.state_type == StateType.KEPLERIAN:
-        elems = KeplerianElements(
-            a=sv[0], e=sv[1], i_deg=sv[2],
-            raan_deg=sv[3], aop_deg=sv[4], ta_deg=sv[5],
-        )
-        cart = to_cartesian(elems, req.mu)
-        sv = cart.to_list()
-
-    epoch = req.epoch.value if req.epoch else 0.0
-
-    context = {
-        "state": sv,
-        "state_type": "cartesian",
-        "dynamics_mode": req.dynamics_mode,
-        "mu": req.mu,
-        "epoch": epoch,
-    }
-    if req.central_body:
-        context["central_body"] = req.central_body
-    if req.central_body_radius:
-        context["central_body_radius"] = req.central_body_radius
-    if req.body_names:
-        context["body_names"] = req.body_names
-    if req.mu_star is not None:
-        context["mu_star"] = req.mu_star
+    context = _build_planning_context(req.scenario, req.spacecraft)
+    epoch = context["epoch"]
 
     objective_dict = _flatten_epochs(req.objective.model_dump())
     # The frontend sends window times as offsets from simulation start (epoch=0).
@@ -102,14 +127,19 @@ def objective_plan(req: ObjectivePlanRequest):
     # Resolve the spacecraft reference frame so ephemeris tables are queried in
     # the same frame.  StateVector defaults to J2000 when the frontend sends a
     # bare array, so this is safe even without an explicit frame in the request.
-    sc_frame = req.initial_state.frame if req.initial_state else ReferenceFrame.J2000
+    sc_frame = (
+        req.spacecraft.state.frame
+        if req.spacecraft and req.spacecraft.state
+        else ReferenceFrame.J2000
+    )
 
     # Build ephemeris tables for bodies referenced by the objective or context.
-    all_bodies = set(req.body_names or []) | _collect_objective_bodies(objective_dict)
+    body_names = context.get("body_names", [])
+    all_bodies = set(body_names) | _collect_objective_bodies(objective_dict)
     if all_bodies:
         try:
             ephemeris = EphemerisService.get()
-            observer = req.central_body or "sun"
+            observer = req.scenario.central_body or "sun"
             span = 180 * _SECONDS_PER_DAY  # 180 days default coverage
             sample_times = ephemeris.compute_sample_times(epoch, epoch + span)
             tables = ephemeris.build_ephemeris_tables(
@@ -132,16 +162,7 @@ def objective_plan(req: ObjectivePlanRequest):
 @router.post("/recipes")
 @handle_error
 def objective_recipes(req: ListRecipesRequest):
-    context = {
-        "state": req.initial_state.state_vector if req.initial_state else None,
-        "state_type": "cartesian",
-        "dynamics_mode": req.dynamics_mode,
-        "mu": req.mu,
-    }
-    if req.epoch:
-        context["epoch"] = req.epoch.value
-    if req.central_body_radius:
-        context["central_body_radius"] = req.central_body_radius
+    context = _build_planning_context(req.scenario, req.spacecraft)
 
     objective_dict = req.objective.model_dump()
     recipes = _native.list_available_recipes(objective_dict, context)

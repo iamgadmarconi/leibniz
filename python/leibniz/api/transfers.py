@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import numpy as np
@@ -34,6 +35,8 @@ from ..types.models.mga import (
 )
 from ..types.models.trajectory import Trajectory
 from ._helpers import resolve_body, nullable_grid, safe_float
+
+_log = logging.getLogger(__name__)
 
 _EPOCH_KEYS = ("departure_epoch", "arrival_epoch", "dsm_epoch")
 
@@ -136,6 +139,13 @@ class Transfer:
         tof = arr - dep
         ephemeris = EphemerisService.get()
         mu = float(self._cb_entry.mu)
+        _log.info(
+            "Transfer.lambert: positions/velocities from ephemeris relative to observer=%r; "
+            "solver mu from central %r (mu=%.6g km^3/s^2); arc refit uses native two_body with same mu only",
+            self._cb_key,
+            self._cb_key,
+            mu,
+        )
 
         dep_state = np.array(
             ephemeris.get_body_state(self._dep_key, dep, observer=self._cb_key),
@@ -144,6 +154,12 @@ class Transfer:
         arr_state = np.array(
             ephemeris.get_body_state(self._arr_key, arr, observer=self._cb_key),
             dtype=np.float64,
+        )
+        _log.info(
+            "Lambert geometry: |r_dep|=%.6g km |r_arr|=%.6g km tof=%.6g s (same frame as observer)",
+            float(np.linalg.norm(dep_state[:3])),
+            float(np.linalg.norm(arr_state[:3])),
+            float(tof),
         )
 
         raw = _native.solve_lambert(
