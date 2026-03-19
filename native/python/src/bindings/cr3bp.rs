@@ -31,6 +31,8 @@ use native_core::transfers::{
     ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
     ManifoldConnectionsSpec, TransferKind, TransferRequest, TransferService, TransferSpec,
 };
+use native_core::units::GravParam;
+use native_core::validation::Validatable;
 use native_core::{dynamics, integrators};
 
 use crate::bindings::common::to_py_err;
@@ -338,11 +340,11 @@ fn generate_cr3bp_orbit_family<'py>(
     );
     spec.max_members = max_members;
     spec.max_retries_per_step = 20;
-    let result = ContinuationService::run(
+    let continuation_request =
         ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
-            .map_err(to_py_err)?,
-    )
-    .map_err(to_py_err)?;
+            .map_err(to_py_err)?;
+    let validated = Validatable::validate(continuation_request).map_err(to_py_err)?;
+    let result = ContinuationService::run(validated).map_err(to_py_err)?;
     let trajectories = PyList::empty(py);
     for (idx, point) in result.points.iter().enumerate() {
         trajectories.append(trajectory_overlay(
@@ -514,9 +516,9 @@ fn generate_cr3bp_center_manifold_map<'py>(
     if let Some(it) = iterations {
         spec.iterations = it;
     }
-    let result =
-        CenterManifoldService::run(CenterManifoldMapRequest::from_spec(spec).map_err(to_py_err)?)
-            .map_err(to_py_err)?;
+    let cm_request = CenterManifoldMapRequest::from_spec(spec).map_err(to_py_err)?;
+    let validated = Validatable::validate(cm_request).map_err(to_py_err)?;
+    let result = CenterManifoldService::run(validated).map_err(to_py_err)?;
     let valid_axes = valid_axes_for_section(section_coord);
     if !valid_axes.contains(&axis_x.to_string()) || !valid_axes.contains(&axis_y.to_string()) {
         return Err(PyValueError::new_err(format!(
@@ -896,7 +898,7 @@ fn propagate_periodic_orbit(
         .map(|idx| period * idx as f64 / propagation_steps as f64)
         .collect();
     let request = PropagationRequest::from_model_spec(
-        dynamics::ModelSpec::Cr3bp { mu, scaling: None },
+        dynamics::ModelSpec::Cr3bp { mu: GravParam::new(mu), scaling: None },
         PropagationParams {
             y0: initial_state.to_vec(),
             t_eval,
@@ -907,7 +909,8 @@ fn propagate_periodic_orbit(
             diagnostics: DiagnosticsOptions::default(),
         },
     )?;
-    let response = PropagationService::run(request)?;
+    let validated = Validatable::validate(request)?;
+    let response = PropagationService::run(validated)?;
     unpack_states(&response.result.states_flat)
 }
 

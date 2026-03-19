@@ -11,7 +11,7 @@ pub(super) fn terminal_arrival_cost(
 ) -> Option<f64> {
     match problem.mission_mode {
         MgaMissionMode::OrbitInsertion | MgaMissionMode::TotalDvOrbitInsertion => {
-            let rp_target = arrival_body.radius_km + problem.arrival_altitude_km;
+            let rp_target = arrival_body.radius_km + *problem.arrival_altitude_km;
             let e_target = problem.arrival_eccentricity;
             if !rp_target.is_finite()
                 || rp_target <= arrival_body.radius_km
@@ -60,14 +60,14 @@ pub(super) fn infeasible_result(vars: &MgaVariables, problem: &MgaKernelProblem)
         arrival_dv: f64::INFINITY,
         total_dsm_dv: f64::INFINITY,
         total_flyby_dv: f64::INFINITY,
-        launch_vinf: vars.launch_vinf,
+        launch_vinf: vars.launch_vinf.raw(),
         c3_departure: f64::INFINITY,
         v_inf_arrival: f64::INFINITY,
         mission_mode: problem.mission_mode,
         legs: vec![],
         flybys: vec![],
         feasible: false,
-        t0: vars.t0,
+        t0: vars.t0.raw(),
         encounter_epochs: vec![],
         departure_state: [0.0; 6],
         arrival_state: [0.0; 6],

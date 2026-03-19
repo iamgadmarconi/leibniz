@@ -65,7 +65,7 @@ pub(crate) fn build(
     }
     let coeffs = EgmCoefficientService::load(&coeff_path, degree, order.min(degree))
         .map_err(LeibnizError::provider_config)?;
-    let field = Egm2008FieldModel::new(body_mu, body_radius, coeffs)
+    let field = Egm2008FieldModel::new(body_mu.raw(), body_radius.raw(), coeffs)
         .map_err(LeibnizError::provider_config)?;
     let rot = providers.rotation().ok_or_else(|| {
         LeibnizError::ValueError(

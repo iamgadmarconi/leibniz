@@ -5,22 +5,13 @@
  * the initial solar-system view.
  */
 
-import { fetchEphemeris } from "./api.js";
-import { getManeuvers } from "../app/maneuver-state.js";
-import { isAsteroidBodyId, isCometBodyId, isGroundStationId } from "../features/simulation-form/body-systems.js";
+import { fetchEphemeris } from "../data/api-client.js";
+import { mergeResolvedEpochs } from "../data/normalize.js";
 import { eclipticToScene, SCENE_SCALE, approxEpochToET } from "./scene-context.js";
 
-export function initSimulationHandler(sctx, { bodyManager }) {
+export function initSimulationHandler(sctx, { bodyManager, getManeuvers, bodyClassifiers }) {
 
-  function mergeResolvedEpochs(maneuvers, resolvedEpochs) {
-    if (!resolvedEpochs) return maneuvers;
-    return maneuvers.map((m, i) => {
-      if (m.trigger_type === "event" && resolvedEpochs[i] != null && isFinite(resolvedEpochs[i])) {
-        return { ...m, epoch: resolvedEpochs[i] };
-      }
-      return m;
-    });
-  }
+  const { isAsteroidBodyId, isCometBodyId, isGroundStationId } = bodyClassifiers;
 
   async function handleSimulationResult(result, epoch, focusBodyId) {
     const { body_ephemeris, times, states } = result;
@@ -126,7 +117,6 @@ export function initSimulationHandler(sctx, { bodyManager }) {
         sctx.cameraController.focusBody("earth", mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
       }
     } catch (e) {
-      console.warn("Could not load initial solar system view:", e);
     }
   }
 

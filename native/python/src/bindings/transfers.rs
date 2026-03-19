@@ -9,6 +9,7 @@ use pyo3::types::{PyDict, PyList, PyModule};
 
 use native_core::errors::{LeibnizError, LeibnizResult};
 use native_core::math::norm3;
+use native_core::units::AltitudeKm;
 use native_core::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions};
 use native_core::transfers::flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby};
 use native_core::transfers::kepler::{
@@ -244,7 +245,7 @@ fn decorate_mga_solution<'py>(
         .decision
         .tof
         .iter()
-        .map(|tof| *tof / 86_400.0)
+        .map(|tof| tof.raw() / 86_400.0)
         .collect();
 
     out.set_item("trajectory_model", result.trajectory_model.as_str())?;
@@ -263,11 +264,12 @@ fn decorate_mga_solution<'py>(
 
     let decision = PyDict::new(py);
     if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-        decision.set_item("launch_vinf", result.decision.launch_vinf)?;
+        decision.set_item("launch_vinf", result.decision.launch_vinf.raw())?;
         decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
         decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
         decision.set_item("alpha", result.decision.alpha.clone())?;
-        decision.set_item("periapsis_radius_km", result.decision.rp.clone())?;
+        let rp_raw: Vec<f64> = result.decision.rp.iter().map(|v| v.raw()).collect();
+        decision.set_item("periapsis_radius_km", rp_raw)?;
         decision.set_item("gamma_rad", result.decision.gamma.clone())?;
     } else {
         decision.set_item("launch_vinf", py.None())?;
@@ -727,8 +729,8 @@ fn solve_mga_global<'py>(
             MgaOptimizeOptions {
                 trajectory_model,
                 mission_mode,
-                departure_altitude_km,
-                arrival_altitude_km,
+                departure_altitude_km: AltitudeKm::new(departure_altitude_km),
+                arrival_altitude_km: AltitudeKm::new(arrival_altitude_km),
                 arrival_eccentricity,
                 mu_central,
             },
@@ -800,13 +802,14 @@ fn solve_mga_global<'py>(
         d.set_item("arrival_state", result.arrival_state.to_vec())?;
 
         let decision = PyDict::new(py);
-        decision.set_item("t0", result.decision.t0)?;
+        decision.set_item("t0", result.decision.t0.raw())?;
         if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            decision.set_item("launch_vinf", result.decision.launch_vinf)?;
+            decision.set_item("launch_vinf", result.decision.launch_vinf.raw())?;
             decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
             decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
             decision.set_item("alpha", result.decision.alpha.clone())?;
-            decision.set_item("rp", result.decision.rp.clone())?;
+            let rp_raw: Vec<f64> = result.decision.rp.iter().map(|v| v.raw()).collect();
+            decision.set_item("rp", rp_raw)?;
             decision.set_item("gamma", result.decision.gamma.clone())?;
         } else {
             decision.set_item("launch_vinf", py.None())?;
@@ -816,7 +819,8 @@ fn solve_mga_global<'py>(
             decision.set_item("rp", py.None())?;
             decision.set_item("gamma", py.None())?;
         }
-        decision.set_item("tof", result.decision.tof.clone())?;
+        let tof_raw: Vec<f64> = result.decision.tof.iter().map(|v| v.raw()).collect();
+        decision.set_item("tof", tof_raw)?;
         d.set_item("decision", decision)?;
 
         let legs_list = PyList::empty(py);
@@ -1090,8 +1094,8 @@ fn solve_mga<'py>(
             MgaOptimizeOptions {
                 trajectory_model,
                 mission_mode,
-                departure_altitude_km,
-                arrival_altitude_km,
+                departure_altitude_km: AltitudeKm::new(departure_altitude_km),
+                arrival_altitude_km: AltitudeKm::new(arrival_altitude_km),
                 arrival_eccentricity,
                 mu_central,
             },

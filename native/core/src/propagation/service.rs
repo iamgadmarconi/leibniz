@@ -7,6 +7,7 @@ use crate::dynamics::{DynamicsRequest, DynamicsService};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
 use crate::observability::run_observed;
+use crate::validation::{Validatable, Validated};
 
 use super::diagnostics::collect_requested_accel_diagnostics;
 use super::request::PropagationRequest;
@@ -21,11 +22,11 @@ pub struct PropagationResponse {
 pub struct PropagationService;
 
 impl PropagationService {
-    pub fn run(request: PropagationRequest) -> LeibnizResult<PropagationResponse> {
+    pub fn run(validated: Validated<PropagationRequest>) -> LeibnizResult<PropagationResponse> {
         run_observed(
             "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
-                let mut prepared = Self::prepare(request)?;
+                let mut prepared = Self::prepare(validated)?;
                 let result = Self::run_integration(&mut prepared)?;
                 let accel_diagnostics = collect_requested_accel_diagnostics(
                     prepared.diagnostics,
@@ -44,8 +45,10 @@ impl PropagationService {
         )
     }
 
-    pub fn prepare(request: PropagationRequest) -> LeibnizResult<PreparedPropagation> {
-        PreparedPropagation::from_request(request)
+    pub fn prepare(
+        validated: Validated<PropagationRequest>,
+    ) -> LeibnizResult<PreparedPropagation> {
+        PreparedPropagation::from_request(validated)
     }
 
     fn run_integration(prepared: &mut PreparedPropagation) -> LeibnizResult<IntegrationResult> {
@@ -74,8 +77,8 @@ pub struct PreparedPropagation {
 }
 
 impl PreparedPropagation {
-    fn from_request(request: PropagationRequest) -> LeibnizResult<Self> {
-        request.validate()?;
+    fn from_request(validated: Validated<PropagationRequest>) -> LeibnizResult<Self> {
+        let request = validated.into_inner();
         let event = request.build_event_fn()?;
         let super::request::PropagationRequest {
             model,
@@ -90,11 +93,12 @@ impl PreparedPropagation {
         } = request;
         let (model, providers) = match model {
             super::request::PropagationModel::Spec(model_spec) => {
-                let prepared = DynamicsService::prepare(DynamicsRequest::new(
+                let validated_dynamics = Validatable::validate(DynamicsRequest::new(
                     model_spec,
                     providers,
                     perturbations,
                 ))?;
+                let prepared = DynamicsService::prepare(validated_dynamics)?;
                 (prepared.model, prepared.providers)
             }
             super::request::PropagationModel::Custom(model) => {
@@ -126,6 +130,7 @@ mod tests {
     use crate::propagation::request::{
         HamiltonianInputs, PropagationModel, PropagationParams, PropagationRequest,
     };
+    use crate::validation::Validatable;
 
     fn harmonic_oscillator_model() -> HamiltonianModel {
         HamiltonianModel::from_polynomial_system(harmonic_oscillator_system())
@@ -176,7 +181,9 @@ mod tests {
             diagnostics: DiagnosticsOptions::default(),
         };
 
-        let response = PropagationService::run(request)
+        let validated = Validatable::validate(request)
+            .expect("request should validate");
+        let response = PropagationService::run(validated)
             .expect("custom Hamiltonian propagation should succeed");
         let (q0, p0) = final_q0_p0(&response);
 
@@ -188,7 +195,7 @@ mod tests {
     #[test]
     fn spec_hamiltonian_path_matches_custom_path() {
         let system = harmonic_oscillator_system();
-        let custom_response = PropagationService::run(PropagationRequest {
+        let custom_request = PropagationRequest {
             model: PropagationModel::Custom(Box::new(HamiltonianModel::from_polynomial_system(
                 system.clone(),
             ))),
@@ -200,8 +207,11 @@ mod tests {
             event: None,
             event_options: EventOptions::default(),
             diagnostics: DiagnosticsOptions::default(),
-        })
-        .expect("custom Hamiltonian propagation should succeed");
+        };
+        let custom_validated = Validatable::validate(custom_request)
+            .expect("custom request should validate");
+        let custom_response = PropagationService::run(custom_validated)
+            .expect("custom Hamiltonian propagation should succeed");
 
         let spec_request = PropagationRequest::from_hamiltonian_inputs(
             HamiltonianInputs {
@@ -224,7 +234,9 @@ mod tests {
             },
         )
         .expect("descriptor-backed Hamiltonian request should build");
-        let spec_response = PropagationService::run(spec_request)
+        let spec_validated = Validatable::validate(spec_request)
+            .expect("spec request should validate");
+        let spec_response = PropagationService::run(spec_validated)
             .expect("spec Hamiltonian propagation should succeed");
 
         let (custom_q0, custom_p0) = final_q0_p0(&custom_response);

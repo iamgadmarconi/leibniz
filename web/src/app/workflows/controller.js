@@ -41,12 +41,8 @@ export function createWorkflowController({ elements, getWorkspaceController }) {
         elements.modelSelect.dispatchEvent(new Event("change"));
       }
     },
-    setWorkflowNotice(message) {
-      void message;
-    },
-    clearWorkflowNotice() {
-      return;
-    },
+    setWorkflowNotice() {},
+    clearWorkflowNotice() {},
   };
 
   function selectWorkflow(id) {

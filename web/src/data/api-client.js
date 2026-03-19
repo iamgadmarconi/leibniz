@@ -21,3 +21,4 @@ export {
   fetchMGAOptimize,
   fetchMGAPropagate,
 } from "./api-transfers.js";
+export { normalizeBodyEphemeris } from "./normalize.js";

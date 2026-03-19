@@ -1,4 +1,4 @@
-import { parseInteger } from "../workflow-state.js";
+import { parseInteger } from "../utils.js";
 
 export function createCenterWorkflow(ctx) {
   async function computeCenterManifoldArtifact({ requestOverride = null, artifactId = null } = {}) {
@@ -10,7 +10,6 @@ export function createCenterWorkflow(ctx) {
     const sectionCoord = String((requestOverride?.section_coord ?? ctx.els.workflowCenterSectionCoordEl?.value) || "q3");
     try {
       ctx.setMiniStatus(ctx.els.workflowArtifactCenterStatusEl, "Computing center manifold...");
-      ctx.logger.append(`Center Manifold: compute requested for L${librationPoint}`);
       const requestPayload = {
         session_id: ctx.sessionId,
         system: requestOverride?.system || ctx.els.centralBodyEl.value,

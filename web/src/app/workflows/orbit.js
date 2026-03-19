@@ -1,4 +1,4 @@
-import { parsePositiveNumber, parseInteger } from "../workflow-state.js";
+import { parsePositiveNumber, parseInteger } from "../utils.js";
 
 export function createOrbitWorkflow(ctx) {
   async function generateOrbitFamilyArtifact({ requestOverride = null, artifactId = null } = {}) {
@@ -41,7 +41,6 @@ export function createOrbitWorkflow(ctx) {
         propagation_steps: propagationSteps,
       };
       ctx.setMiniStatus(ctx.els.workflowArtifactFamilyStatusEl, "Generating orbit family...");
-      ctx.logger.append("Orbit Family: generation requested");
       const data = await ctx.api.fetchCr3bpOrbitFamily(requestPayload);
       const familyData = data?.orbit_family || data;
       if (Array.isArray(familyData?.trajectories) && familyData.trajectories.length > 0) {
@@ -93,7 +92,6 @@ export function createOrbitWorkflow(ctx) {
           : (Number.isFinite(ctx.state.latestIcPeriodNd) && ctx.state.latestIcPeriodNd > 0 ? ctx.state.latestIcPeriodNd : fallbackTf));
       ctx.form.setTimeOfFlight(periodNd);
       ctx.setMiniStatus(ctx.els.workflowArtifactOrbitStatusEl, "Computing one-period orbit...");
-      ctx.logger.append("Orbit: one-period propagation requested");
       const sim = ctx.getSimulationController();
       await sim.runSim();
       const systemSpec = sim.getCr3bpSystemSpec(orbitSeedReq.system || ctx.els.centralBodyEl.value);

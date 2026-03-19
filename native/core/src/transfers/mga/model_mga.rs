@@ -76,7 +76,7 @@ pub(super) fn evaluate_mga_trajectory(
         Ok(body) => body,
         Err(_) => return infeasible_result(vars, problem),
     };
-    let departure_orbit_radius = dep_body.radius_km + problem.departure_altitude_km;
+    let departure_orbit_radius = dep_body.radius_km + *problem.departure_altitude_km;
     let departure_dv =
         match flyby::departure_delta_v(launch_vinf, departure_orbit_radius, dep_body.mu) {
             Ok(result) => result.delta_v,
@@ -195,7 +195,7 @@ pub(super) fn evaluate_mga_trajectory(
         legs: leg_results.clone(),
         flybys: flyby_results,
         feasible: true,
-        t0: vars.t0,
+        t0: vars.t0.raw(),
         encounter_epochs,
         departure_state: first_leg.departure_state,
         arrival_state: leg_results

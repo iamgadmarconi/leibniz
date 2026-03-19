@@ -1,5 +1,35 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 
+/// A request that has passed validation. Cannot be constructed
+/// without calling `Validatable::validate()`.
+#[derive(Debug, Clone)]
+pub struct Validated<T>(T);
+
+impl<T> Validated<T> {
+    /// Wrap a value that has been validated.
+    ///
+    /// This is `pub(crate)` so only `Validatable` implementations
+    /// within the crate can construct a `Validated` wrapper.
+    pub(crate) fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    /// Access the validated inner value.
+    pub fn inner(&self) -> &T {
+        &self.0
+    }
+
+    /// Consume the wrapper, returning the inner value.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+/// Trait for types that can be validated to produce a `Validated<Self>`.
+pub trait Validatable: Sized {
+    fn validate(self) -> LeibnizResult<Validated<Self>>;
+}
+
 /// Require that a scalar value is finite (not NaN or ±infinity).
 #[inline]
 pub fn require_finite(v: f64, label: &str) -> LeibnizResult<()> {

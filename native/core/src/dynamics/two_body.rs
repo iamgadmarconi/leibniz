@@ -4,6 +4,7 @@ use super::catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec};
 use super::perturbations::AccelTermSample;
 use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::units::GravParam;
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {
@@ -23,19 +24,19 @@ fn parse_scalar_params(params: &HashMap<String, f64>) -> LeibnizResult<ModelSpec
     let mu = *params
         .get("mu")
         .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
-    Ok(ModelSpec::TwoBody { mu })
+    Ok(ModelSpec::TwoBody { mu: GravParam::new(mu) })
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
     let ModelSpec::TwoBody { mu } = spec else {
         unreachable!("two-body descriptor received non-two-body spec")
     };
-    if !mu.is_finite() || *mu <= 0.0 {
+    if !mu.is_finite() || mu.raw() <= 0.0 {
         return Err(LeibnizError::ValueError(
             "mu must be finite and positive".into(),
         ));
     }
-    Ok(Box::new(TwoBody::new(*mu)))
+    Ok(Box::new(TwoBody::new(mu.raw())))
 }
 
 /// Keplerian two-body dynamics.

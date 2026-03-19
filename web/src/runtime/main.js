@@ -14,21 +14,28 @@ import { initBodyManager } from "./body-manager.js";
 import { initFrameManager } from "./frame-manager.js";
 import { initSimulationHandler } from "./simulation-handler.js";
 import { initSceneLifecycle } from "./scene-lifecycle.js";
+import { CR3BP_SYSTEMS } from "../app/constants.js";
+import { getManeuvers, subscribe as subscribeManeuvers } from "../app/maneuver-state.js";
+import { isAsteroidBodyId, isGroundStationId, isCometBodyId } from "../features/simulation-form/body-systems.js";
 
 // ── Shared mutable state bag ────────────────────────────────────────────────
 const sctx = createSceneContext();
 
 // ── Initialise sub-modules (order matters: later modules depend on earlier) ─
-const bodyManager = initBodyManager(sctx);
+const bodyManager = initBodyManager(sctx, { cr3bpSystems: CR3BP_SYSTEMS });
 
 const overlays = initOverlays(sctx, {
   upsertFocusOption: bodyManager.upsertFocusOption,
   removeFocusOption: bodyManager.removeFocusOption,
 });
 
-const frameManager = initFrameManager(sctx, { bodyManager });
+const frameManager = initFrameManager(sctx, { bodyManager, getManeuvers, subscribeManeuvers });
 
-const simulationHandler = initSimulationHandler(sctx, { bodyManager });
+const simulationHandler = initSimulationHandler(sctx, {
+  bodyManager,
+  getManeuvers,
+  bodyClassifiers: { isAsteroidBodyId, isGroundStationId, isCometBodyId },
+});
 
 const sceneLifecycle = initSceneLifecycle(sctx, { bodyManager, frameManager });
 

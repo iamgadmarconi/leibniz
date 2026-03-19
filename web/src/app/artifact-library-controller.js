@@ -1,55 +1,17 @@
 import { createArtifactStore } from "./artifact-store.js";
 import { swallow } from "./errors.js";
+import { ARTIFACT_TYPE_LABELS, ARTIFACT_TYPE_SORT_ORDER, ARTIFACT_CATEGORY_META } from "./types.js";
 
 function typeLabel(type) {
-  const map = {
-    initial_condition: "Initial Condition",
-    orbit: "Orbit",
-    transfer_arc: "Transfer Arc",
-    mgadsm_solution: "MGADSM Solution",
-    mgadsm_trajectory: "MGADSM Trajectory",
-    libration_points: "Libration Points",
-    orbit_family: "Orbit Family",
-    manifold: "Manifold",
-    center_manifold: "Center Manifold",
-    poincare_map: "Poincare Map",
-    heteroclinic_map: "Heteroclinic Map",
-  };
-  return map[type] || type;
+  return ARTIFACT_TYPE_LABELS[type] || type;
 }
 
 function typeSortOrder(type) {
-  const map = {
-    initial_condition: 1,
-    orbit: 2,
-    transfer_arc: 3,
-    mgadsm_trajectory: 4,
-    mgadsm_solution: 5,
-    libration_points: 4,
-    orbit_family: 5,
-    manifold: 6,
-    center_manifold: 7,
-    poincare_map: 8,
-    heteroclinic_map: 9,
-  };
-  return map[type] || 99;
+  return ARTIFACT_TYPE_SORT_ORDER[type] ?? 99;
 }
 
 function categoryMeta(type) {
-  const map = {
-    initial_condition: { id: "seeds", label: "Seeds", order: 1 },
-    libration_points: { id: "geometry", label: "Geometry", order: 2 },
-    orbit: { id: "trajectories", label: "Trajectories", order: 3 },
-    transfer_arc: { id: "trajectories", label: "Trajectories", order: 3 },
-    mgadsm_trajectory: { id: "trajectories", label: "Trajectories", order: 3 },
-    orbit_family: { id: "families", label: "Families", order: 4 },
-    manifold: { id: "manifolds", label: "Manifolds", order: 5 },
-    center_manifold: { id: "analysis", label: "Analysis", order: 6 },
-    mgadsm_solution: { id: "analysis", label: "Analysis", order: 6 },
-    poincare_map: { id: "maps", label: "Maps", order: 7 },
-    heteroclinic_map: { id: "maps", label: "Maps", order: 7 },
-  };
-  return map[type] || { id: "other", label: "Other", order: 99 };
+  return ARTIFACT_CATEGORY_META[type] || { id: "other", label: "Other", order: 99 };
 }
 
 export function createArtifactLibraryController(config) {

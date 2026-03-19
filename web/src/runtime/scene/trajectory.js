@@ -42,11 +42,7 @@ export class TrajectoryRenderer {
         this.attachModel();
       },
       undefined,
-      () => {
-        if (import.meta.env?.DEV) {
-          console.debug("Satellite model not loaded (using placeholder). Add assets/satellite.obj for a custom mesh.");
-        }
-      },
+      undefined,
     );
   }
 

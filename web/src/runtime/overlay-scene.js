@@ -8,15 +8,6 @@
 import { BufferGeometry, Group, Line, LineBasicMaterial, Mesh, MeshBasicMaterial, SphereGeometry, Vector3 } from "three";
 import { eclipticToScene, SCENE_SCALE } from "./scene-context.js";
 
-// ── Module-level overlay state ──────────────────────────────────────────────
-
-let librationPointGroup = null;
-let librationPointIds = [];
-const manifoldGroups = new Map();
-const orbitFamilyGroups = new Map();
-const orbitGroups = new Map();
-const transferArcGroups = new Map();
-
 // ── Internal helpers ────────────────────────────────────────────────────────
 
 function disposeGroup(sctx, group) {
@@ -205,6 +196,14 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
  * added/removed.
  */
 export function initOverlays(sctx, { upsertFocusOption, removeFocusOption }) {
+  // ── Instance-scoped overlay state ────────────────────────────────────
+  let librationPointGroup = null;
+  let librationPointIds = [];
+  const manifoldGroups = new Map();
+  const orbitFamilyGroups = new Map();
+  const orbitGroups = new Map();
+  const transferArcGroups = new Map();
+
   // ── Libration points ────────────────────────────────────────────────
 
   function clearLibrationPoints() {

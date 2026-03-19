@@ -402,6 +402,7 @@ mod tests {
         corrected_initial_condition,
     };
     use crate::errors::LeibnizError;
+    use crate::validation::Validatable;
 
     const MU: f64 = 0.012150585609624;
     const EARTH_MOON_L1_X: f64 = 0.8369151258197125;
@@ -539,7 +540,8 @@ mod tests {
         let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
             .expect("continuation request should validate");
 
-        let result = ContinuationService::run(request).expect("lyapunov continuation should run");
+        let validated = Validatable::validate(request).expect("request should validate");
+        let result = ContinuationService::run(validated).expect("lyapunov continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);
@@ -562,7 +564,8 @@ mod tests {
         let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
             .expect("continuation request should validate");
 
-        let result = ContinuationService::run(request).expect("halo continuation should run");
+        let validated = Validatable::validate(request).expect("request should validate");
+        let result = ContinuationService::run(validated).expect("halo continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);
@@ -599,7 +602,8 @@ mod tests {
             .expect("jacobi continuation request should validate");
 
         let result =
-            ContinuationService::run(request).expect("halo jacobi continuation should run");
+            ContinuationService::run(Validatable::validate(request).expect("request should validate"))
+                .expect("halo jacobi continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] < result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);
@@ -622,7 +626,8 @@ mod tests {
         let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
             .expect("halo PALC request should validate");
 
-        let result = ContinuationService::run(request).expect("halo PALC continuation should run");
+        let validated = Validatable::validate(request).expect("request should validate");
+        let result = ContinuationService::run(validated).expect("halo PALC continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);
@@ -650,7 +655,8 @@ mod tests {
             .expect("lyapunov PALC request should validate");
 
         let result =
-            ContinuationService::run(request).expect("lyapunov PALC continuation should run");
+            ContinuationService::run(Validatable::validate(request).expect("request should validate"))
+                .expect("lyapunov PALC continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);
@@ -688,7 +694,8 @@ mod tests {
             .expect("jacobi PALC request should validate");
 
         let result =
-            ContinuationService::run(request).expect("jacobi PALC continuation should run");
+            ContinuationService::run(Validatable::validate(request).expect("request should validate"))
+                .expect("jacobi PALC continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] < result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);

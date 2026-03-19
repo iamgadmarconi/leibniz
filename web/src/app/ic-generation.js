@@ -59,7 +59,6 @@ export function createIcWorkflow(ctx) {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     ctx.state.poincareLiftInProgress = true;
     setMiniStatus(ctx.els.workflowArtifactPoincareStatusEl, "Lifting map point to synodic IC...");
-    ctx.logger.append(`Poincare Map: clicked point (${x.toPrecision(6)}, ${y.toPrecision(6)})`);
     try {
       const lift = await ctx.api.fetchCr3bpCenterManifoldMapLiftPoint({
         session_id: ctx.sessionId,
@@ -70,7 +69,6 @@ export function createIcWorkflow(ctx) {
         section_coord: String(pd.section_coord || ctx.els.workflowCenterSectionCoordEl?.value || "q3"),
         point: [x, y],
       });
-      ctx.logger.appendMany(lift?.logs);
       const seedState = lift?.lift_point?.seed_state ?? lift?.seed_state;
       if (Array.isArray(seedState) && seedState.length === 6) {
         ctx.form.setInitialState(seedState.map((v) => Number(v).toPrecision(16)).join(", "));
@@ -80,13 +78,11 @@ export function createIcWorkflow(ctx) {
         ctx.updateArtifactStates();
         const simulationController = ctx.getSimulationController();
         await simulationController.runSim();
-        ctx.logger.append("Propagation completed from lifted Poincare point.");
       } else {
         throw new Error("Lift endpoint returned an invalid synodic state.");
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      ctx.logger.append(`Poincare lift error: ${msg}`);
       setMiniStatus(ctx.els.workflowArtifactPoincareStatusEl, msg, true);
     } finally {
       ctx.state.poincareLiftInProgress = false;

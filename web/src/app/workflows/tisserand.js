@@ -73,7 +73,6 @@ export function createTisserandWorkflow(ctx) {
   async function computeTisserandGraph() {
     const params = readTisserandParams();
     setStatus("Computing...");
-    ctx.logger.append(`Computing Tisserand graph for ${params.bodies.join(", ")}...`);
 
     try {
       const data = await ctx.api.fetchTisserandGraph({
@@ -88,12 +87,10 @@ export function createTisserandWorkflow(ctx) {
       renderTisserandPlot(data);
       const bodyCount = data.grids?.length || 0;
       setStatus(`Done (${bodyCount} bodies)`, "ok");
-      ctx.logger.append(`Tisserand graph ready (${bodyCount} bodies).`);
       return data;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       setStatus(`Error: ${msg}`, "error");
-      ctx.logger.append(`Tisserand graph failed: ${msg}`);
       throw error;
     }
   }

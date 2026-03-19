@@ -5,10 +5,9 @@
 import { errorMessage, swallow } from "../errors.js";
 
 export function bindArtifactButtons(ctx, actions) {
-  function catchAndStatus(statusEl, label, promise) {
+  function catchAndStatus(statusEl, _label, promise) {
     return promise.catch((error) => {
       const msg = errorMessage(error);
-      if (label) ctx.logger.append(`${label} error: ${msg}`);
       ctx.setMiniStatus(statusEl, msg, true);
     });
   }
@@ -68,7 +67,6 @@ function bindCenterButtons(ctx, actions) {
   function catchCenter(promise) {
     return promise.catch((error) => {
       const msg = error instanceof Error ? error.message : String(error);
-      ctx.logger.append(`Center Manifold error: ${msg}`);
       ctx.setMiniStatus(statusEl, msg, true);
     });
   }

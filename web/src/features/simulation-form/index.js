@@ -291,7 +291,6 @@ export function createSimulationFormController(config) {
       buildGroundStationGrid(stations);
       config.onGroundStationCatalogLoaded?.(stations);
     } catch (e) {
-      console.warn("Failed to load ground stations:", e);
     }
   };
   ctx.syncGroundStationsTab = () => {

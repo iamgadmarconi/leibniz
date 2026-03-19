@@ -10,7 +10,7 @@ import {
   setPlanResult,
 } from "./objective-state.js";
 import { readFormPlanningContext, getFormController } from "./state.js";
-import { postJson } from "../data/api-base.js";
+import { postJson } from "../data/api-client.js";
 
 const SECONDS_PER_DAY = 86400;
 
@@ -95,7 +95,6 @@ export async function executePlan() {
     const result = await postJson("/objective/plan", payload);
     queueMicrotask(() => setPlanResult(result));
   } catch (err) {
-    console.error("Mission script plan failed:", err);
     queueMicrotask(() => {
       setPlanning(false);
       setPlanResult({

@@ -11,6 +11,7 @@ import { renderGroundTrack, updateGroundTrackMarker } from "./ground-track.js";
 import { renderWorkflowPanel, activateWorkflowTab, bindWorkflowPointClick } from "./workflow-panel.js";
 import { attachMiddleMousePan, bindPhaseAxisHandlers } from "./tab-bindings.js";
 import { loadPlotly } from "./plotly-loader.js";
+import { normalizeDiagnostics } from "../../data/normalize.js";
 
 export { preloadPlotAssets };
 
@@ -119,11 +120,12 @@ export function createPlotController(config) {
     pctx.latestFrameType = context.frameType || pctx.latestFrameType;
     pctx.latestReferenceBody = context.referenceBody || pctx.latestReferenceBody;
 
+    const diag = normalizeDiagnostics(result);
     diagPanelEl.innerHTML = `
-    <span>Accepted: <b>${result.diagnostics.accepted_steps}</b></span>
-    <span>Rejected: <b>${result.diagnostics.rejected_steps}</b></span>
-    <span>Wall time: <b>${result.diagnostics.wall_time_ms.toFixed(2)} ms</b></span>
-    <span>Points: <b>${result.times.length}</b></span>
+    <span>Accepted: <b>${diag.accepted_steps}</b></span>
+    <span>Rejected: <b>${diag.rejected_steps}</b></span>
+    <span>Wall time: <b>${diag.wall_time_ms.toFixed(2)} ms</b></span>
+    <span>Points: <b>${result.times?.length ?? 0}</b></span>
   `;
 
     const states = result.states;

@@ -1,7 +1,5 @@
 """Frame transformation routes."""
 
-import logging
-
 import numpy as np
 from fastapi import APIRouter, HTTPException
 
@@ -12,7 +10,6 @@ from leibniz.types.requests.reframe import ReframeRequest
 from ..deps import state
 from ..errors import handle_error
 
-logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["frames"])
 
 
@@ -52,32 +49,6 @@ def reframe(req: ReframeRequest):
 
     trajectory_states = result.get("trajectory_states")
     ground_track = result.get("ground_track_terminator")
-
-    # -- Diagnostic logging --------------------------------------------------
-    def _r(s):
-        return (s[0]**2 + s[1]**2 + s[2]**2) ** 0.5
-
-    logger.info(
-        "reframe: frame=%s ref=%s bundle=%s",
-        req.frame_type.value, req.reference_body,
-        snap.native_frame_bundle is not None,
-    )
-    # Cached (input) trajectory
-    if snap.trajectory and snap.trajectory.states:
-        s0 = snap.trajectory.states[0]
-        logger.info("  input  traj[0]: r=%.1f km  state=%s", _r(s0), [round(x, 2) for x in s0[:6]])
-    # Reframed (output) trajectory
-    if trajectory_states is not None and len(trajectory_states) > 0:
-        s0 = trajectory_states[0].tolist() if hasattr(trajectory_states[0], 'tolist') else list(trajectory_states[0])
-        logger.info("  output traj[0]: r=%.1f km  state=%s", _r(s0), [round(x, 2) for x in s0[:6]])
-    # Reference body position (input vs output)
-    ref = req.reference_body
-    if snap.body_ephemeris and ref in snap.body_ephemeris:
-        p = snap.body_ephemeris[ref][0]
-        logger.info("  input  %s[0]:  r=%.1f km  pos=%s", ref, _r(p), [round(x, 1) for x in p])
-    if body_ephem and ref in body_ephem:
-        p = body_ephem[ref][0]
-        logger.info("  output %s[0]:  r=%.1f km  pos=%s", ref, _r(p), [round(x, 1) for x in p])
 
     # Compute frame vectors if trajectory is available
     vectors = None

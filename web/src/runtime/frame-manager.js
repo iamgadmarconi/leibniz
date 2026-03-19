@@ -4,23 +4,13 @@
  * Manages reference-frame switching and burn-marker synchronisation.
  */
 
-import { fetchReframe } from "./api.js";
-import { getManeuvers, subscribe as subscribeManeuvers } from "../app/maneuver-state.js";
+import { fetchReframe } from "../data/api-client.js";
+import { mergeResolvedEpochs } from "../data/normalize.js";
 import { eclipticToScene, SCENE_SCALE, approxEpochToET } from "./scene-context.js";
 
-export function initFrameManager(sctx, { bodyManager }) {
+export function initFrameManager(sctx, { bodyManager, getManeuvers, subscribeManeuvers }) {
 
   // ── Burn-marker helpers ───────────────────────────────────────────
-
-  function mergeResolvedEpochs(maneuvers, resolvedEpochs) {
-    if (!resolvedEpochs) return maneuvers;
-    return maneuvers.map((m, i) => {
-      if (m.trigger_type === "event" && resolvedEpochs[i] != null && isFinite(resolvedEpochs[i])) {
-        return { ...m, epoch: resolvedEpochs[i] };
-      }
-      return m;
-    });
-  }
 
   function syncBurnMarkers() {
     if (!sctx.trajectoryRenderer?.times || !sctx.trajectoryRenderer?.positions) return;
@@ -91,7 +81,6 @@ export function initFrameManager(sctx, { bodyManager }) {
       bodyManager.syncFrameFocus(referenceBody);
       return data;
     } catch (e) {
-      console.warn("Failed to switch reference frame:", e);
       return null;
     }
   }

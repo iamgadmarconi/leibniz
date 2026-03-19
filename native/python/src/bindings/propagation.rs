@@ -26,6 +26,7 @@ use native_core::propagation::{
     BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NBodyInputs,
     NativeEventConfig, PropagationParams, PropagationRequest, PropagationService,
 };
+use native_core::validation::Validatable;
 
 const DEFAULT_MAX_STEPS: usize = native_core::propagation::MAX_INTEGRATOR_STEPS;
 const DEFAULT_DIAG_MAX_POINTS: usize = native_core::propagation::DEFAULT_ACCEL_DIAGNOSTIC_POINTS;
@@ -260,7 +261,8 @@ fn integrate_native<'py>(
         },
     )
     .map_err(to_py_err)?;
-    let result = PropagationService::run(request).map_err(to_py_err)?;
+    let validated = Validatable::validate(request).map_err(to_py_err)?;
+    let result = PropagationService::run(validated).map_err(to_py_err)?;
     Ok(PropagationResult::from_integration_result(
         result.result,
         result.accel_diagnostics,
@@ -353,7 +355,8 @@ fn integrate_jit<'py>(
         event.into_native_config(),
     )
     .map_err(to_py_err)?;
-    let result = PropagationService::run(request).map_err(to_py_err)?;
+    let validated = Validatable::validate(request).map_err(to_py_err)?;
+    let result = PropagationService::run(validated).map_err(to_py_err)?;
     Ok(PropagationResult::from_integration_result(
         result.result,
         None,
@@ -485,7 +488,8 @@ fn integrate_nbody<'py>(
         },
     )
     .map_err(to_py_err)?;
-    let result = PropagationService::run(request).map_err(to_py_err)?;
+    let validated = Validatable::validate(request).map_err(to_py_err)?;
+    let result = PropagationService::run(validated).map_err(to_py_err)?;
     Ok(PropagationResult::from_integration_result(
         result.result,
         result.accel_diagnostics,

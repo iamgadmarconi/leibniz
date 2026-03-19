@@ -1,6 +1,7 @@
 import flatpickr from "flatpickr";
 import { escapeHtml } from "../utils.js";
 import { formatEpoch, formatEpochArray } from "../../data/epoch-utils.js";
+import { getBodyDisplayName } from "../../features/simulation-form/body-systems.js";
 
 const DEFAULT_PORKCHOP_GRID_SIZE = 31;
 const MILLIS_PER_DAY = 86400 * 1000;
@@ -641,6 +642,23 @@ export function createLambertWorkflow(ctx) {
     return currentPlotView;
   }
 
+  function setBodyCatalog(bodies) {
+    const selectEls = [workflowTransferDepartureBodyEl, workflowTransferArrivalBodyEl];
+    for (const selectEl of selectEls) {
+      if (!selectEl) continue;
+      selectEl.innerHTML = "";
+      for (const body of bodies) {
+        if (!body?.id) continue;
+        const option = document.createElement("option");
+        option.value = body.id;
+        option.textContent = getBodyDisplayName(body, bodies);
+        selectEl.appendChild(option);
+      }
+    }
+    if (workflowTransferDepartureBodyEl) workflowTransferDepartureBodyEl.value = "earth";
+    if (workflowTransferArrivalBodyEl) workflowTransferArrivalBodyEl.value = "mars";
+  }
+
   function setSearchRanges(searchRanges) {
     if (!searchRanges) return;
     setPickerRange(
@@ -799,9 +817,6 @@ export function createLambertWorkflow(ctx) {
           ? "Resolving Lambert transfer for selected porkchop point..."
           : "Searching ranges and solving Lambert transfer...",
       );
-      ctx.logger.append(
-        `Lambert: ${requestPayload.departure_body} -> ${requestPayload.arrival_body} @ ${requestPayload.departure_epoch} -> ${requestPayload.arrival_epoch}`,
-      );
       const [transferResult, porkchopResult] = await Promise.allSettled([
         ctx.api.fetchLambertTransfer(requestPayload),
         porkchopDataOverride !== undefined
@@ -841,12 +856,6 @@ export function createLambertWorkflow(ctx) {
             : "Lambert transfer solved. Porkchop plot updated.",
         );
       } else {
-        const porkchopError = porkchopResult.status === "rejected"
-          ? (porkchopResult.reason instanceof Error ? porkchopResult.reason.message : String(porkchopResult.reason))
-          : "";
-        if (porkchopError) {
-          ctx.logger.append(`Lambert porkchop preview unavailable: ${porkchopError}`);
-        }
         ctx.setMiniStatus(workflowTransferStatusEl, "Lambert transfer solved.");
       }
       return data;
@@ -892,12 +901,7 @@ export function createLambertWorkflow(ctx) {
       (latestTransferArtifactId && ctx.artifacts.getArtifactById(latestTransferArtifactId)?.params?.departure_epoch) ??
       "";
 
-    const epochInputEl = ctx.getSimulationController()?.getEpochInputElement?.();
-    if (epochInputEl) {
-      epochInputEl.value = String(departureEpoch);
-      epochInputEl.dispatchEvent(new Event("input", { bubbles: true }));
-      epochInputEl.dispatchEvent(new Event("change", { bubbles: true }));
-    }
+    ctx.form.setEpoch(departureEpoch);
 
     ctx.form.setSimulationFields({
       dynType: "builtin",
@@ -950,6 +954,7 @@ export function createLambertWorkflow(ctx) {
       seedLambertTransferToSimulation,
       setSelectedEpochPair,
     },
+    setBodyCatalog,
     setSearchRanges,
   };
 }

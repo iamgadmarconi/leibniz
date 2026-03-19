@@ -33,34 +33,9 @@ pub(super) fn body_elements(
     let state = table.state_at(et);
     let (r, v) = crate::math::split_pos_vel(&state);
 
-    eprintln!(
-        "[BODY-ELEM] body='{}' epoch_ref={:?} et={:.3}",
-        body, epoch_ref, et
-    );
-    eprintln!("[BODY-ELEM]   ephem state: {:?}", state);
-    eprintln!(
-        "[BODY-ELEM]   |r_body|={:.3} km  |v_body|={:.6} km/s",
-        norm3(r),
-        norm3(v)
-    );
-    eprintln!(
-        "[BODY-ELEM]   using mu={:.4} for element conversion (WARNING: must match frame's central body)",
-        ctx.mu
-    );
-
     // Use the Sun's mu for heliocentric body elements (the body orbits the Sun).
     // For now we use ctx.mu which should be set to the parent body's mu.
     let el = ic2par_ta(r, v, ctx.mu);
-
-    eprintln!(
-        "[BODY-ELEM]   elements: a={:.3} e={:.6} i={:.4}° Ω={:.4}° ω={:.4}° ν={:.4}°",
-        el[0],
-        el[1],
-        el[2].to_degrees(),
-        el[3].to_degrees(),
-        el[4].to_degrees(),
-        el[5].to_degrees()
-    );
 
     Ok(el)
 }
@@ -102,35 +77,6 @@ pub(super) fn scan_body_transfer(
 
     let (r, v) = crate::math::split_pos_vel(&ctx.state);
 
-    eprintln!(
-        "[XFER-SCAN] ===== scan_body_transfer(body='{}', include_arrival_dv={}) =====",
-        body, include_arrival_dv
-    );
-    eprintln!("[XFER-SCAN]   SC state: {:?}", ctx.state);
-    eprintln!(
-        "[XFER-SCAN]   SC |r|={:.3} km  |v|={:.6} km/s  epoch={:.3} s",
-        norm3(r),
-        norm3(v),
-        ctx.epoch
-    );
-    eprintln!(
-        "[XFER-SCAN]   mu={:.4} km³/s²  dynamics={:?}",
-        ctx.mu, ctx.dynamics_mode
-    );
-    eprintln!(
-        "[XFER-SCAN]   window: earliest={:.3} latest={:.3} (span={:.1} days)",
-        window.earliest,
-        window.latest,
-        (window.latest - window.earliest) / 86400.0
-    );
-    eprintln!(
-        "[XFER-SCAN]   ephem table '{}': times=[{:.1}..{:.1}] ({} pts)",
-        table.body_id,
-        table.times.first().copied().unwrap_or(0.0),
-        table.times.last().copied().unwrap_or(0.0),
-        table.times.len()
-    );
-
     // Hohmann TOF estimate for arrival grid sizing
     let r1 = norm3(r);
     let body_now = table.state_at(ctx.epoch);
@@ -138,63 +84,23 @@ pub(super) fn scan_body_transfer(
     let a_t = (r1 + r2) / 2.0;
     let hohmann_tof = std::f64::consts::PI * (a_t.powi(3) / ctx.mu).sqrt();
 
-    eprintln!("[XFER-SCAN]   body state@epoch: {:?}", body_now);
-    eprintln!(
-        "[XFER-SCAN]   |r_body|={:.3} km  |v_body|={:.6} km/s",
-        r2,
-        norm3(crate::math::velocity(&body_now))
-    );
-    eprintln!(
-        "[XFER-SCAN]   r1(sc)={:.3}  r2(body)={:.3}  a_transfer={:.3}  hohmann_tof={:.1} s ({:.2} days)",
-        r1,
-        r2,
-        a_t,
-        hohmann_tof,
-        hohmann_tof / 86400.0
-    );
-
     // Departure grid span: ~5% of body's orbital period, clamped to
     // [one spacecraft orbit, remaining window].
     let sc_period = {
         let el = ic2par_ta(r, v, ctx.mu);
-        eprintln!(
-            "[XFER-SCAN]   SC elements: a={:.3} e={:.6} i={:.4}° period={:.1} s",
-            el[0],
-            el[1],
-            el[2].to_degrees(),
-            orbital_period(el[0].abs(), ctx.mu)
-        );
         orbital_period(el[0].abs(), ctx.mu)
     };
     let body_period = {
         let body_el = body_elements(ctx, body, &EpochRef::AtManeuver)?;
-        eprintln!(
-            "[XFER-SCAN]   body period={:.1} s ({:.2} days)",
-            orbital_period(body_el[0].abs(), ctx.mu),
-            orbital_period(body_el[0].abs(), ctx.mu) / 86400.0
-        );
         orbital_period(body_el[0].abs(), ctx.mu)
     };
     let dep_span = (body_period * 0.05)
         .max(sc_period)
         .min(window.latest - ctx.epoch);
 
-    eprintln!(
-        "[XFER-SCAN]   dep_span={:.1} s ({:.2} days)",
-        dep_span,
-        dep_span / 86400.0
-    );
-
     // Build departure grid (pure geometry -- lives in transfers/)
     let (departure_states, departures) =
         build_departure_grid(r, v, ctx.mu, ctx.epoch, dep_span, 61);
-
-    eprintln!(
-        "[XFER-SCAN]   departures: [{:.3}..{:.3}] ({} pts)",
-        departures.first().copied().unwrap_or(0.0),
-        departures.last().copied().unwrap_or(0.0),
-        departures.len()
-    );
 
     // Build arrival grid from body ephemeris (requires PlanningContext)
     let n_arr = 61;
@@ -203,25 +109,14 @@ pub(super) fn scan_body_transfer(
         .max(ctx.epoch + 1.0);
     let mut arr_end = (ctx.epoch + hohmann_tof * 2.0).min(window.latest);
 
-    eprintln!(
-        "[XFER-SCAN]   raw arrival grid: start={:.3} end={:.3}",
-        arr_start, arr_end
-    );
-
     // If the Hohmann-based range doesn't overlap the user's window (e.g. the
     // transfer-time estimate is much shorter than the window offset), fall back
     // to spanning the user's window directly.
     if arr_end <= arr_start {
-        eprintln!("[XFER-SCAN]   WARNING: arr_end <= arr_start, falling back to user window");
         arr_start = window.earliest.max(ctx.epoch + 1.0);
         arr_end = window.latest;
     }
     let arr_dt = (arr_end - arr_start) / (n_arr - 1).max(1) as f64;
-
-    eprintln!(
-        "[XFER-SCAN]   final arrival grid: [{:.3}..{:.3}] dt={:.1} s ({} pts)",
-        arr_start, arr_end, arr_dt, n_arr
-    );
 
     let mut arrival_states = Vec::with_capacity(n_arr);
     let mut arrivals = Vec::with_capacity(n_arr);
@@ -232,20 +127,6 @@ pub(super) fn scan_body_transfer(
             arrival_states.push(state);
             arrivals.push(t);
         }
-    }
-    eprintln!(
-        "[XFER-SCAN]   valid arrival states: {}/{}",
-        arrival_states.len(),
-        n_arr
-    );
-    if let (Some(first), Some(last)) = (arrivals.first(), arrivals.last()) {
-        let s_first = table.state_at(*first);
-        let s_last = table.state_at(*last);
-        eprintln!(
-            "[XFER-SCAN]   body@arr_start: |r|={:.3}  body@arr_end: |r|={:.3}",
-            norm3(position(&s_first)),
-            norm3(position(&s_last))
-        );
     }
 
     if arrival_states.is_empty() {
@@ -276,37 +157,6 @@ pub(super) fn scan_body_transfer(
 
     let target_pos = position(&arr_state);
     let target_vel = crate::math::velocity(&arr_state);
-
-    eprintln!(
-        "[XFER-SCAN]   best cell: dep_idx={} arr_idx={}",
-        best.dep_idx, best.arr_idx
-    );
-    eprintln!(
-        "[XFER-SCAN]   dep_epoch={:.3}  arr_epoch={:.3}  tof={:.1} s ({:.2} days)",
-        departures[best.dep_idx],
-        arrivals[best.arr_idx],
-        best_tof,
-        best_tof / 86400.0
-    );
-    eprintln!(
-        "[XFER-SCAN]   dep_offset={:.1} s  best_c3={:?}",
-        best_dep_t, porkchop.best_c3_departure
-    );
-    eprintln!(
-        "[XFER-SCAN]   target_pos={:?}  |target_pos|={:.3}",
-        target_pos,
-        norm3(target_pos)
-    );
-    eprintln!(
-        "[XFER-SCAN]   target_vel={:?}  |target_vel|={:.6}",
-        target_vel,
-        norm3(target_vel)
-    );
-    eprintln!(
-        "[XFER-SCAN]   SC dep_epoch={:.3}  dep_offset_from_ctx={:.1} s",
-        departures[best.dep_idx], best_dep_t
-    );
-    eprintln!("[XFER-SCAN] ===== end scan =====");
 
     Ok(BodyTransferScan {
         dep_offset: best_dep_t,

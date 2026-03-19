@@ -20,13 +20,12 @@ export function fetchMGAEnumerate(body) {
   return postJson("/transfers/mga/enumerate", body);
 }
 
-export function fetchMGADSMOptimize(body) {
-  return postJson("/transfers/mga/optimize", body);
-}
-
 export function fetchMGAOptimize(body) {
   return postJson("/transfers/mga/optimize", body);
 }
+
+/** Alias — MGA and MGADSM share the same optimize endpoint. */
+export const fetchMGADSMOptimize = fetchMGAOptimize;
 
 export function fetchMGAPropagate(body) {
   return postJson("/transfers/mga/propagate", body);

@@ -16,7 +16,6 @@ import {
   isCometBodyId,
   isGroundStationId,
 } from "../features/simulation-form/body-systems.js";
-import { CR3BP_SYSTEMS } from "../app/constants.js";
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -33,7 +32,7 @@ const _stationLocal = new Vector3();
 
 // ── Public API factory ──────────────────────────────────────────────────────
 
-export function initBodyManager(sctx) {
+export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
   // ── Display name helpers ──────────────────────────────────────────
 
   function getBodyDisplayName(bodyId) {
@@ -503,7 +502,7 @@ export function initBodyManager(sctx) {
   function resolveCr3bpSystemSpecFromUi() {
     const centralBody = document.getElementById("centralBody");
     const systemId = String(centralBody?.value || "").toLowerCase();
-    return CR3BP_SYSTEMS.find((spec) => spec.id === systemId) || null;
+    return cr3bpSystems.find((spec) => spec.id === systemId) || null;
   }
 
   function focusReferenceBody(referenceBody) {

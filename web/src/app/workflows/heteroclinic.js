@@ -4,7 +4,6 @@ export function createHeteroclinicWorkflow(ctx) {
     ctx.updateArtifactStates();
     try {
       ctx.setMiniStatus(ctx.els.workflowArtifactHeteroclinicStatusEl, "Computing heteroclinic connections...");
-      ctx.logger.append("Heteroclinic: compute requested");
       const hasOverride = requestOverride && typeof requestOverride === "object" && Object.keys(requestOverride).length > 0;
       const requestPayload = hasOverride
         ? { ...requestOverride }

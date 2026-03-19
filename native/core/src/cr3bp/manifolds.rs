@@ -10,6 +10,7 @@ use crate::math::{add_scaled6, mul_mat6_vec6, normalize6};
 use crate::propagation::events::EventOptions;
 use crate::propagation::request::{NativeEventConfig, PropagationRequest};
 use crate::propagation::service::PropagationService;
+use crate::validation::Validatable;
 use crate::transfers::manifold::{TrajectoryStateSamples, TrajectoryTimeDirection};
 use crate::{linalg, propagation};
 
@@ -227,7 +228,8 @@ fn propagate_variational_samples(
         integrator_config(request),
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
     )?;
-    let result = PropagationService::run(req)?;
+    let validated = Validatable::validate(req)?;
+    let result = PropagationService::run(validated)?;
     unpack_states::<42>(&result.result.states_flat)
 }
 
@@ -250,7 +252,8 @@ fn propagate_branch(
         integrator_config(request),
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
     )?;
-    let result = PropagationService::run(req)?;
+    let validated = Validatable::validate(req)?;
+    let result = PropagationService::run(validated)?;
     Ok(TrajectoryStateSamples {
         times: result.result.times,
         states: unpack_states::<6>(&result.result.states_flat)?,

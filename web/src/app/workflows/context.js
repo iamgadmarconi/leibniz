@@ -7,7 +7,7 @@ import {
   buildHeteroclinicRequest as buildHeteroRequestFn,
   buildCr3bpSeedRequest as buildCr3bpSeedFn,
 } from "./form-helpers.js";
-import { parsePositiveNumber, parseInteger } from "../workflow-state.js";
+import { parsePositiveNumber, parseInteger } from "../utils.js";
 
 export function createWorkflowContext(config) {
   const {
@@ -15,6 +15,20 @@ export function createWorkflowContext(config) {
     services,
     setMiniStatus,
   } = config;
+
+  // Resolve simulation-form elements once (these live outside the workflow
+  // element bag but are needed by form helpers).
+  const epochInputEl = document.getElementById("epochInput");
+  const y0InputEl = document.getElementById("y0Input");
+  const tfEl = document.getElementById("tf");
+  const methodEl = document.getElementById("method");
+
+  // Map from DOM id → els key for fields used by setSimulationFields.
+  const elsById = {
+    dynType: els.dynTypeEl,
+    modelSelect: els.modelSelectEl,
+    centralBody: els.centralBodyEl,
+  };
 
   // Deferred references — assigned after artifact library & UI sync are created
   let updateArtifactStates = config.updateArtifactStates || (() => {});
@@ -64,6 +78,12 @@ export function createWorkflowContext(config) {
 
   // Form interaction — abstracts simulation form DOM from workflow modules
   const form = {
+    setEpoch(value) {
+      if (!epochInputEl) return;
+      epochInputEl.value = String(value);
+      epochInputEl.dispatchEvent(new Event("input", { bubbles: true }));
+      epochInputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    },
     setCentralBody(bodyId) {
       if (els.centralBodyEl.querySelector(`option[value="${bodyId}"]`) && els.centralBodyEl.value !== bodyId) {
         els.centralBodyEl.value = bodyId;
@@ -92,15 +112,12 @@ export function createWorkflowContext(config) {
     },
     getDynType() { return els.dynTypeEl.value; },
     setInitialState(csvString) {
-      const el = document.getElementById("y0Input");
-      if (el) el.value = csvString;
+      if (y0InputEl) y0InputEl.value = csvString;
     },
     setTimeOfFlight(tf) {
-      const el = document.getElementById("tf");
-      if (el && Number.isFinite(tf) && tf > 0) el.value = Number(tf).toPrecision(12);
+      if (tfEl && Number.isFinite(tf) && tf > 0) tfEl.value = Number(tf).toPrecision(12);
     },
     getIntegratorConfig() {
-      const methodEl = document.getElementById("method");
       const value = String(methodEl?.value || "dop853").toLowerCase();
       const adaptive = ["dop853", "rk45"];
       return {
@@ -110,7 +127,7 @@ export function createWorkflowContext(config) {
     },
     setSimulationFields(fields) {
       for (const [id, value] of Object.entries(fields)) {
-        const el = document.getElementById(id);
+        const el = elsById[id] || document.getElementById(id);
         if (el) {
           el.value = String(value);
           el.dispatchEvent(new Event("input", { bubbles: true }));

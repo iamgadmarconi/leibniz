@@ -1,4 +1,4 @@
-import { parsePositiveNumber, parseInteger } from "../workflow-state.js";
+import { parsePositiveNumber, parseInteger } from "../utils.js";
 
 export function createManifoldWorkflow(ctx) {
   function resolveManifoldSeedRequest(requestOverride, fallbackSeed) {
@@ -55,7 +55,6 @@ export function createManifoldWorkflow(ctx) {
       const method = hasOverride && requestOverride.method != null ? requestOverride.method : sidebarIntegrator.method;
       const order = hasOverride && requestOverride.order != null ? requestOverride.order : sidebarIntegrator.order;
 
-      ctx.logger.append("Manifold: computation requested");
       const requestOverrideExtras = hasOverride && requestOverride && typeof requestOverride === "object"
         ? { ...requestOverride }
         : {};

@@ -1,4 +1,4 @@
-import { parseInteger } from "../workflow-state.js";
+import { parseInteger } from "../utils.js";
 import { setPoincareAxisOptions as setPoincareAxisOptionsFn } from "./form-helpers.js";
 
 export function createPoincareWorkflow(ctx) {
@@ -20,7 +20,6 @@ export function createPoincareWorkflow(ctx) {
     const iterations = parseInteger(requestOverride?.iterations ?? ctx.els.workflowPoincareIterationsEl?.value, 10);
     try {
       ctx.setMiniStatus(ctx.els.workflowArtifactPoincareStatusEl, "Computing Poincare map...");
-      ctx.logger.append(`Poincare Map: compute requested for L${librationPoint}`);
       const requestPayload = {
         session_id: ctx.sessionId,
         system: requestOverride?.system || ctx.els.centralBodyEl.value,
