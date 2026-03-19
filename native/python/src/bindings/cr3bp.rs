@@ -263,6 +263,7 @@ fn generate_cr3bp_initial_condition<'py>(
         family,
         libration_point,
         amplitude_x,
+        amplitude_y: None,
         amplitude_z,
         zenith,
         target_jacobi,
@@ -279,13 +280,14 @@ fn generate_cr3bp_initial_condition<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_z=None, zenith="northern", target_jacobi=None, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
+#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", target_jacobi=None, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
 fn generate_cr3bp_orbit_family<'py>(
     py: Python<'py>,
     system_id: &str,
     family: &str,
     libration_point: usize,
     amplitude_x: Option<f64>,
+    amplitude_y: Option<f64>,
     amplitude_z: Option<f64>,
     zenith: &str,
     target_jacobi: Option<f64>,
@@ -304,6 +306,7 @@ fn generate_cr3bp_orbit_family<'py>(
         family,
         libration_point,
         amplitude_x,
+        amplitude_y,
         amplitude_z,
         zenith,
         target_jacobi,
@@ -339,6 +342,7 @@ fn generate_cr3bp_orbit_family<'py>(
                 family,
                 libration_point,
                 amplitude_x,
+                amplitude_y,
                 amplitude_z,
                 zenith,
                 target_jacobi,
@@ -348,6 +352,7 @@ fn generate_cr3bp_orbit_family<'py>(
                 family,
                 libration_point,
                 amplitude_x,
+                amplitude_y,
                 amplitude_z,
                 zenith,
                 target_jacobi,

@@ -83,6 +83,7 @@ pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpMa
         family: request.family,
         libration_point: request.libration_point,
         amplitude_x: request.amplitude_x,
+        amplitude_y: None,
         amplitude_z: request.amplitude_z,
         zenith: request.zenith,
         target_jacobi: request.target_jacobi,
