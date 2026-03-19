@@ -77,8 +77,8 @@ impl FrameBundle {
 pub struct FrameContext<'a> {
     pub body_ephemeris: &'a FrameBundle,
     pub trajectory_states: Option<&'a [Vec<f64>]>,
-    pub sample_times_et: Option<&'a [f64]>,
-    pub trajectory_times_et: Option<&'a [f64]>,
+    pub sample_times: Option<&'a [f64]>,
+    pub trajectory_times: Option<&'a [f64]>,
 }
 
 #[derive(Clone, Debug)]

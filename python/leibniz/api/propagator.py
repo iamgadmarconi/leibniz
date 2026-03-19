@@ -233,9 +233,9 @@ class Propagator:
 
         ephemeris = EphemerisService.get()
 
-        epoch_et = dynamics.epoch.value
-        sample_times = ephemeris.compute_sample_times_et(
-            epoch_et + time_span[0], epoch_et + time_span[1],
+        epoch = dynamics.epoch.value
+        sample_times = ephemeris.compute_sample_times(
+            epoch + time_span[0], epoch + time_span[1],
         )
         tables = ephemeris.build_ephemeris_tables(dynamics.bodies, sample_times)
 
@@ -244,7 +244,7 @@ class Propagator:
             [p for t in tables for p in t["positions"]], dtype=np.float64
         )
         sample_times_rel = np.asarray(
-            [s - epoch_et for s in sample_times], dtype=np.float64
+            [s - epoch for s in sample_times], dtype=np.float64
         )
 
         result = native.integrate_nbody(
@@ -404,9 +404,9 @@ class Propagator:
 
         ephemeris = EphemerisService.get()
 
-        epoch_et = dynamics.epoch.value
-        sample_times = ephemeris.compute_sample_times_et(
-            epoch_et + time_span[0], epoch_et + time_span[1],
+        epoch = dynamics.epoch.value
+        sample_times = ephemeris.compute_sample_times(
+            epoch + time_span[0], epoch + time_span[1],
         )
         tables = ephemeris.build_ephemeris_tables(dynamics.bodies, sample_times)
         body_names = dynamics.bodies
@@ -416,7 +416,7 @@ class Propagator:
             [p for t in tables for p in t["positions"]], dtype=np.float64
         )
         sample_times_rel = np.asarray(
-            [s - epoch_et for s in sample_times], dtype=np.float64
+            [s - epoch for s in sample_times], dtype=np.float64
         )
 
         # Central body positions for frame origin interpolation
@@ -480,8 +480,8 @@ class Propagator:
             cb = scenario.central_body
             if cb and cb != "sun":
                 ephemeris = EphemerisService.get()
-                epoch_et = dynamics.epoch.value
-                body_state = ephemeris.get_body_state(cb, epoch_et)
+                epoch = dynamics.epoch.value
+                body_state = ephemeris.get_body_state(cb, epoch)
                 for i in range(min(len(y0), 6)):
                     y0[i] += body_state[i]
 
@@ -493,7 +493,7 @@ class Propagator:
     def _offset_to_heliocentric(
         states: list[list[float]],
         times: list[float],
-        epoch_et: float,
+        epoch: float,
         central_body: str,
     ) -> list[list[float]]:
         """Offset body-centered trajectory states to heliocentric.
@@ -504,16 +504,16 @@ class Propagator:
         ephemeris = EphemerisService.get()
         entry = ephemeris.resolve_body(central_body)
         spice_id = str(entry.spice_id) if entry else central_body
-        times_et = [epoch_et + t for t in times]
+        times = [epoch + t for t in times]
         native = NativeBackend.get()
-        result = native.spice_offset_to_heliocentric(states, times_et, spice_id)
+        result = native.spice_offset_to_heliocentric(states, times, spice_id)
         return result.tolist()
 
     @staticmethod
     def _offset_cr3bp_to_heliocentric(
         states: list[list[float]],
         times_s: list[float],
-        epoch_et: float,
+        epoch: float,
         primary: str,
         secondary: str,
         mu_ratio: float,
@@ -528,10 +528,10 @@ class Propagator:
         s_entry = ephemeris.resolve_body(secondary)
         p_id = str(p_entry.spice_id) if p_entry else primary
         s_id = str(s_entry.spice_id) if s_entry else secondary
-        times_et = [epoch_et + t for t in times_s]
+        times = [epoch + t for t in times_s]
         native = NativeBackend.get()
         result = native.spice_offset_cr3bp_to_heliocentric(
-            states, times_et, p_id, s_id, mu_ratio,
+            states, times, p_id, s_id, mu_ratio,
         )
         return result.tolist()
 

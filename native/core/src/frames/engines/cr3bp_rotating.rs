@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use crate::cr3bp::Cr3bpSystemDescriptor;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rates,
-    interp_scalar_at, resolve_body_positions, unwrap_angles,
+    FrameBundle, FrameContext, FrameParamValue, FrameSpec,
+    interp_vector_at, mul_mat3_vec3, resolve_body_positions,
 };
+use crate::math::{cross3, norm3};
 use crate::spice::SpiceBackend;
 
 use super::super::spec::{
@@ -113,11 +114,11 @@ pub(crate) fn transform(
         theta[i] = dy.atan2(dx);
     }
     let theta_unwrapped = unwrap_angles(&theta);
-    let sample_times = ctx.sample_times_et.map_or_else(
+    let sample_times = ctx.sample_times.map_or_else(
         || (0..n_points).map(|i| i as f64).collect(),
         |times: &[f64]| times.to_vec(),
     );
-    validate_body_length("sample_times_et", sample_times.len(), n_points)?;
+    validate_body_length("sample_times", sample_times.len(), n_points)?;
     let omega = finite_difference_rates(&theta_unwrapped, &sample_times);
 
     // Transform body ephemeris: subtract barycenter, then rotate into synodic frame.
@@ -147,8 +148,8 @@ pub(crate) fn transform(
     // Transform trajectory states: subtract barycenter, then rotate.
     let transformed_states = if let Some(states) = ctx.trajectory_states {
         let n_traj = states.len();
-        let traj_times = if let Some(times) = ctx.trajectory_times_et {
-            validate_body_length("trajectory_times_et", times.len(), n_traj)?;
+        let traj_times = if let Some(times) = ctx.trajectory_times {
+            validate_body_length("trajectory_times", times.len(), n_traj)?;
             Some(times.to_vec())
         } else if n_traj == n_points {
             None

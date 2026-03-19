@@ -208,8 +208,8 @@ mod tests {
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: Some(&trajectory_states),
-            sample_times_et: None,
-            trajectory_times_et: None,
+            sample_times: None,
+            trajectory_times: None,
         };
 
         let result =
@@ -234,8 +234,8 @@ mod tests {
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: None,
-            sample_times_et: None,
-            trajectory_times_et: None,
+            sample_times: None,
+            trajectory_times: None,
         };
 
         let result =
@@ -255,13 +255,13 @@ mod tests {
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: None,
-            sample_times_et: None,
-            trajectory_times_et: None,
+            sample_times: None,
+            trajectory_times: None,
         };
 
         let err = FrameService::execute(Some(&MockSpice), &spec, &ctx, 16)
             .expect_err("missing time context should fail");
-        assert!(err.to_string().contains("sample_times_et"));
+        assert!(err.to_string().contains("sample_times"));
     }
 
     #[test]
@@ -302,8 +302,8 @@ mod tests {
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: None,
-            sample_times_et: None,
-            trajectory_times_et: None,
+            sample_times: None,
+            trajectory_times: None,
         };
 
         let result =

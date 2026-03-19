@@ -479,9 +479,9 @@ fn parse_body_ephemeris(dict: &Bound<'_, PyDict>) -> PyResult<BodyEphemerisTable
         mu: get_f64(dict, "mu")?,
         radius_km: get_f64(dict, "radius_km")?,
         min_flyby_altitude_km: get_opt_f64(dict, "min_flyby_altitude_km")?.unwrap_or(200.0),
-        times_et: dict
-            .get_item("times_et")?
-            .ok_or_else(|| PyValueError::new_err("missing 'times_et'"))?
+        times: dict
+            .get_item("times")?
+            .ok_or_else(|| PyValueError::new_err("missing 'times'"))?
             .extract::<Vec<f64>>()?,
         positions: dict
             .get_item("positions")?

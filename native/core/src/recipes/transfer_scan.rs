@@ -98,7 +98,7 @@ pub(super) fn scan_body_transfer(
         .min(window.latest - ctx.epoch);
 
     // Build departure grid (pure geometry -- lives in transfers/)
-    let (departure_states, departure_ets) =
+    let (departure_states, departures) =
         build_departure_grid(r, v, ctx.mu, ctx.epoch, dep_span, 61);
 
     // Build arrival grid from body ephemeris (requires PlanningContext)
@@ -110,13 +110,13 @@ pub(super) fn scan_body_transfer(
     let arr_dt = (arr_end - arr_start) / (n_arr - 1).max(1) as f64;
 
     let mut arrival_states = Vec::with_capacity(n_arr);
-    let mut arrival_ets = Vec::with_capacity(n_arr);
+    let mut arrivals = Vec::with_capacity(n_arr);
     for i in 0..n_arr {
         let t = arr_start + arr_dt * i as f64;
         let state = table.state_at(t);
         if state.iter().all(|x| x.is_finite()) {
             arrival_states.push(state);
-            arrival_ets.push(t);
+            arrivals.push(t);
         }
     }
     if arrival_states.is_empty() {
@@ -129,8 +129,8 @@ pub(super) fn scan_body_transfer(
     let porkchop = solve_porkchop(LambertPorkchopRequest {
         departure_states,
         arrival_states: arrival_states.clone(),
-        departure_ets: departure_ets.clone(),
-        arrival_ets: arrival_ets.clone(),
+        departures: departures.clone(),
+        arrivals: arrivals.clone(),
         mu: ctx.mu,
         revolutions: 0,
         prograde: true,
@@ -141,8 +141,8 @@ pub(super) fn scan_body_transfer(
     // Select optimal cell (pure geometry -- lives in transfers/)
     let best = find_best_cell(&porkchop, include_arrival_dv);
 
-    let best_tof = arrival_ets[best.arr_idx] - departure_ets[best.dep_idx];
-    let best_dep_t = departure_ets[best.dep_idx] - ctx.epoch;
+    let best_tof = arrivals[best.arr_idx] - departures[best.dep_idx];
+    let best_dep_t = departures[best.dep_idx] - ctx.epoch;
     let arr_state = arrival_states[best.arr_idx];
 
     Ok(BodyTransferScan {

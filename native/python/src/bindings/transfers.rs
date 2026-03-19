@@ -184,7 +184,7 @@ impl PyExactStateProvider {
     }
 
     fn has_tabulated_state(body: &BodyEphemerisTable) -> bool {
-        let n = body.times_et.len();
+        let n = body.times.len();
         n > 0 && body.positions.len() == n * 3 && body.velocities.len() == n * 3
     }
 }
@@ -410,8 +410,8 @@ fn solve_lambert<'py>(
 #[pyo3(signature = (
     departure_states,
     arrival_states,
-    departure_ets,
-    arrival_ets,
+    departures,
+    arrivals,
     mu,
     revolutions = 0,
     prograde = true,
@@ -422,8 +422,8 @@ fn solve_lambert_porkchop<'py>(
     py: Python<'py>,
     departure_states: PyReadonlyArray2<'py, f64>,
     arrival_states: PyReadonlyArray2<'py, f64>,
-    departure_ets: PyReadonlyArray1<'py, f64>,
-    arrival_ets: PyReadonlyArray1<'py, f64>,
+    departures: PyReadonlyArray1<'py, f64>,
+    arrivals: PyReadonlyArray1<'py, f64>,
     mu: f64,
     revolutions: usize,
     prograde: bool,
@@ -437,8 +437,8 @@ fn solve_lambert_porkchop<'py>(
     let request = LambertPorkchopRequest {
         departure_states: read_state_samples("departure_states", departure_states)?,
         arrival_states: read_state_samples("arrival_states", arrival_states)?,
-        departure_ets: departure_ets.as_array().iter().copied().collect(),
-        arrival_ets: arrival_ets.as_array().iter().copied().collect(),
+        departures: departures.as_array().iter().copied().collect(),
+        arrivals: arrivals.as_array().iter().copied().collect(),
         mu,
         revolutions,
         prograde,
@@ -488,7 +488,7 @@ fn solve_lambert_porkchop<'py>(
 /// Parse a list of body definition dicts from Python into Rust BodyEphemerisTable.
 ///
 /// Each dict must have: body_id (str), mu (float), radius_km (float),
-/// min_flyby_altitude_km (float). `times_et`, `positions`, and `velocities`
+/// min_flyby_altitude_km (float). `times`, `positions`, and `velocities`
 /// are optional table-sample fields for precomputed body states.
 fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphemerisTable>> {
     let mut tables = Vec::with_capacity(py_list.len());
@@ -512,8 +512,8 @@ fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphem
                 PyValueError::new_err("ephemeris entry missing 'min_flyby_altitude_km'")
             })?
             .extract()?;
-        let times_et: Vec<f64> = d
-            .get_item("times_et")?
+        let times: Vec<f64> = d
+            .get_item("times")?
             .map(|value| value.extract())
             .transpose()?
             .unwrap_or_default();
@@ -533,7 +533,7 @@ fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphem
             mu,
             radius_km,
             min_flyby_altitude_km,
-            times_et,
+            times,
             positions,
             velocities,
         });
@@ -594,7 +594,7 @@ fn parse_custom_target(
             mu,
             radius_km,
             min_flyby_altitude_km,
-            times_et: vec![],
+            times: vec![],
             positions: vec![],
             velocities: vec![],
         },

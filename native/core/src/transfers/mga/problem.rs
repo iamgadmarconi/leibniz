@@ -15,7 +15,7 @@ use super::variables::{MgaVariableLayout, MgaVariables};
 pub struct MgaCustomTargetSpec {
     pub body_id: String,
     pub keplerian: [f64; 6],
-    pub epoch_et: f64,
+    pub epoch: f64,
     pub mu: f64,
     pub radius_km: f64,
     pub min_flyby_altitude_km: f64,

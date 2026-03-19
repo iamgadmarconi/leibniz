@@ -40,9 +40,9 @@ def lambert_transfer(req: LambertTransferRequest):
 
     # Cache trajectory for reframe
     if result.trajectory and result.body_ephemeris:
-        dep_et = req.departure_epoch.value
+        dep = req.departure_epoch.value
         traj_times = result.trajectory.times
-        traj_times_et = [dep_et + tt for tt in traj_times]
+        traj_times = [dep + tt for tt in traj_times]
         body_ephem = {
             name: [s[:3] for s in traj.states] if traj.states else []
             for name, traj in result.body_ephemeris.items()
@@ -50,8 +50,8 @@ def lambert_transfer(req: LambertTransferRequest):
         state.cache_result(
             body_ephem,
             result.trajectory,
-            sample_times_et=traj_times_et,
-            trajectory_times_et=traj_times_et,
+            sample_times=traj_times,
+            trajectory_times=traj_times,
         )
 
     return result.model_dump()
@@ -150,9 +150,9 @@ def mga_propagate(req: MGAPropagateRequest):
 
     # Cache trajectory for reframe
     if result.trajectory:
-        launch_et = req.solution.launch_epoch.value
+        launch = req.solution.launch_epoch.value
         traj_times = result.trajectory.times
-        traj_times_et = [launch_et + tt for tt in traj_times]
+        traj_times = [launch + tt for tt in traj_times]
         body_ephem = {}
         if result.body_ephemeris:
             body_ephem = {
@@ -162,8 +162,8 @@ def mga_propagate(req: MGAPropagateRequest):
         state.cache_result(
             body_ephem,
             result.trajectory,
-            sample_times_et=traj_times_et,
-            trajectory_times_et=traj_times_et,
+            sample_times=traj_times,
+            trajectory_times=traj_times,
         )
 
     return result.model_dump()

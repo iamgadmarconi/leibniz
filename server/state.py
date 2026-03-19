@@ -22,8 +22,8 @@ class StateSnapshot:
 
     body_ephemeris: Optional[dict[str, list[list[float]]]]
     trajectory: Optional[Trajectory]
-    sample_times_et: Optional[list[float]]
-    trajectory_times_et: Optional[list[float]]
+    sample_times: Optional[list[float]]
+    trajectory_times: Optional[list[float]]
     native_frame_bundle: Any
 
 
@@ -40,8 +40,8 @@ class SimulationState:
         self._lock = RLock()
         self._body_ephemeris: Optional[dict[str, list[list[float]]]] = None
         self._trajectory: Optional[Trajectory] = None
-        self._sample_times_et: Optional[list[float]] = None
-        self._trajectory_times_et: Optional[list[float]] = None
+        self._sample_times: Optional[list[float]] = None
+        self._trajectory_times: Optional[list[float]] = None
         self._native_frame_bundle: Any = None
 
     # -- Atomic snapshot -----------------------------------------------------
@@ -52,8 +52,8 @@ class SimulationState:
             return StateSnapshot(
                 body_ephemeris=self._body_ephemeris,
                 trajectory=self._trajectory,
-                sample_times_et=self._sample_times_et,
-                trajectory_times_et=self._trajectory_times_et,
+                sample_times=self._sample_times,
+                trajectory_times=self._trajectory_times,
                 native_frame_bundle=self._native_frame_bundle,
             )
 
@@ -64,20 +64,20 @@ class SimulationState:
         body_ephemeris: dict[str, list[list[float]]],
         trajectory: Optional[Trajectory] = None,
         *,
-        sample_times_et: Optional[list[float]] = None,
-        trajectory_times_et: Optional[list[float]] = None,
+        sample_times: Optional[list[float]] = None,
+        trajectory_times: Optional[list[float]] = None,
     ) -> None:
         """Cache simulation/ephemeris output and rebuild the native frame bundle."""
         with self._lock:
             self._body_ephemeris = body_ephemeris
             self._trajectory = trajectory
-            self._sample_times_et = sample_times_et
-            self._trajectory_times_et = trajectory_times_et
+            self._sample_times = sample_times
+            self._trajectory_times = trajectory_times
             self._native_frame_bundle = self._build_frame_bundle(
                 body_ephemeris,
                 trajectory.states if trajectory else None,
-                sample_times_et,
-                trajectory_times_et,
+                sample_times,
+                trajectory_times,
             )
 
     # -- Ground station update -----------------------------------------------
@@ -85,7 +85,7 @@ class SimulationState:
     def update_ground_stations(
         self,
         station_names: list[str],
-        sample_times_et: Optional[list[float]] = None,
+        sample_times: Optional[list[float]] = None,
     ) -> None:
         """Add or remove ground-station entries while preserving trajectory data."""
         with self._lock:
@@ -100,13 +100,13 @@ class SimulationState:
                 del cached_ephem[k]
 
             # Add requested stations
-            times = sample_times_et or self._sample_times_et
+            times = sample_times or self._sample_times
             if station_names and times:
                 try:
                     ephemeris = EphemerisService.get()
                     gs_raw = ephemeris.get_ground_station_positions(
                         station_names, 0.0, 0.0, 0.0, 0,
-                        sample_times_et=times,
+                        sample_times=times,
                     )
                     for gs_name, gs_data in gs_raw["bodies"].items():
                         cached_ephem[gs_name] = gs_data["positions"]
@@ -117,8 +117,8 @@ class SimulationState:
             self._native_frame_bundle = self._build_frame_bundle(
                 cached_ephem,
                 self._trajectory.states if self._trajectory else None,
-                self._sample_times_et,
-                self._trajectory_times_et,
+                self._sample_times,
+                self._trajectory_times,
             )
 
     # -- Properties ----------------------------------------------------------
@@ -134,8 +134,8 @@ class SimulationState:
         with self._lock:
             self._body_ephemeris = None
             self._trajectory = None
-            self._sample_times_et = None
-            self._trajectory_times_et = None
+            self._sample_times = None
+            self._trajectory_times = None
             self._native_frame_bundle = None
 
     # -- Internal ------------------------------------------------------------
@@ -144,8 +144,8 @@ class SimulationState:
     def _build_frame_bundle(
         body_ephemeris: dict[str, list[list[float]]],
         trajectory_states: Optional[list[list[float]]],
-        sample_times_et: Optional[list[float]],
-        trajectory_times_et: Optional[list[float]],
+        sample_times: Optional[list[float]],
+        trajectory_times: Optional[list[float]],
     ) -> Any:
         """Construct a NativeFrameBundle for fast repeated frame transforms."""
         native = NativeBackend.get()
@@ -158,8 +158,8 @@ class SimulationState:
                 body_names,
                 body_ephemeris,
                 trajectory_states,
-                sample_times_et,
-                trajectory_times_et,
+                sample_times,
+                trajectory_times,
             )
         except Exception:
             return None

@@ -313,18 +313,18 @@ class Simulation:
             return None
 
         ephemeris = EphemerisService.get()
-        epoch_et = dynamics.epoch.value
+        epoch = dynamics.epoch.value
 
-        sample_times_et = ephemeris.compute_sample_times_et(
-            epoch_et + time_span[0],
-            epoch_et + time_span[1],
+        sample_times = ephemeris.compute_sample_times(
+            epoch + time_span[0],
+            epoch + time_span[1],
             min_samples=num_points,
             max_samples=num_points,
         )
-        time_offsets = [t - epoch_et for t in sample_times_et]
+        time_offsets = [t - epoch for t in sample_times]
 
         tables = ephemeris.build_ephemeris_tables(
-            dynamics.bodies, sample_times_et, include_velocities=True,
+            dynamics.bodies, sample_times, include_velocities=True,
         )
 
         result: dict[str, Trajectory] = {}

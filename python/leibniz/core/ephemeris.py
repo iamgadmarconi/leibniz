@@ -155,10 +155,10 @@ class EphemerisService:
         with self._lock:
             return self._native.spice_utc2et(iso_str)
 
-    def et_to_utc(self, epoch_et: float, fmt: str = "ISOC", prec: int = 3) -> str:
+    def et_to_utc(self, epoch: float, fmt: str = "ISOC", prec: int = 3) -> str:
         """Convert SPICE ET → UTC string."""
         with self._lock:
-            return self._native.spice_et2utc(epoch_et, fmt, prec)
+            return self._native.spice_et2utc(epoch, fmt, prec)
 
     # ------------------------------------------------------------------
     # Body resolution
@@ -262,7 +262,7 @@ class EphemerisService:
     def get_body_positions(
         self,
         body_names: list[str],
-        epoch_et: float,
+        epoch: float,
         t0_offset: float,
         tf_offset: float,
         n_samples: int,
@@ -275,7 +275,7 @@ class EphemerisService:
         observer_entry = self.resolve_body(observer)
         observer_id = str(observer_entry.spice_id)
         dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
-        sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
+        sample_times = [epoch + t0_offset + i * dt for i in range(n_samples)]
 
         bodies: dict[str, dict] = {}
         for name in body_names:
@@ -303,10 +303,10 @@ class EphemerisService:
     def get_body_positions_at_times(
         self,
         body_names: list[str],
-        epoch_et: float,
+        epoch: float,
         time_offsets: list[float],
     ) -> dict:
-        """Compute body states at specific time offsets from epoch_et.
+        """Compute body states at specific time offsets from epoch.
 
         Returns ``{"sample_times": [...], "bodies": {name: {"positions": [[x,y,z,vx,vy,vz], ...]}}}``.
 
@@ -319,7 +319,7 @@ class EphemerisService:
             include_asteroids=any(is_asteroid_body_name(n) for n in body_names),
             include_comets=any(is_comet_body_name(n) for n in body_names),
         )
-        sample_times = [epoch_et + t for t in time_offsets]
+        sample_times = [epoch + t for t in time_offsets]
 
         # Build (name, spice_id_str) pairs for the batch call
         targets = []
@@ -344,12 +344,12 @@ class EphemerisService:
     def get_ground_station_positions(
         self,
         station_names: list[str],
-        epoch_et: float,
+        epoch: float,
         t0_offset: float,
         tf_offset: float,
         n_samples: int,
         *,
-        sample_times_et: list[float] | None = None,
+        sample_times: list[float] | None = None,
     ) -> dict:
         """Compute ground station positions in ECLIPJ2000 over a time span.
 
@@ -361,11 +361,11 @@ class EphemerisService:
             {"sample_times": [...], "bodies": {name: {"positions": [[x,y,z], ...]}}}
         """
 
-        if sample_times_et is not None:
-            sample_times = list(sample_times_et)
+        if sample_times is not None:
+            sample_times = list(sample_times)
         else:
             dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
-            sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
+            sample_times = [epoch + t0_offset + i * dt for i in range(n_samples)]
 
         bodies: dict[str, dict] = {}
         for name in station_names:
@@ -397,7 +397,7 @@ class EphemerisService:
     def sample_body_fixed_rotations(
         self,
         body_name: str,
-        epoch_et: float,
+        epoch: float,
         t0_offset: float,
         tf_offset: float,
         n_samples: int,
@@ -409,7 +409,7 @@ class EphemerisService:
         """
         fixed_frame = self.validate_body_fixed_frame(body_name)
         dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
-        sample_times = [epoch_et + t0_offset + i * dt for i in range(n_samples)]
+        sample_times = [epoch + t0_offset + i * dt for i in range(n_samples)]
         rotations_flat: list[float] = []
         for et in sample_times:
             with self._lock:
@@ -423,36 +423,36 @@ class EphemerisService:
     # Bulk ephemeris table builder
     # ------------------------------------------------------------------
 
-    def compute_sample_times_et(
+    def compute_sample_times(
         self,
-        start_et: float,
-        end_et: float,
+        start: float,
+        end: float,
         *,
         min_samples: int = 256,
         max_samples: int = 8192,
         samples_per_day: float = 1.0,
     ) -> list[float]:
-        """Compute linearly spaced sample times in ET between *start_et* and *end_et*."""
+        """Compute linearly spaced sample times in ET between *start* and *end*."""
         import numpy as _np
-        duration_s = max(float(end_et) - float(start_et), 0.0)
+        duration_s = max(float(end) - float(start), 0.0)
         n = int(_np.ceil(duration_s / 86400.0 * samples_per_day)) + 1
         n = max(min_samples, min(n, max_samples))
-        return _np.linspace(float(start_et), float(end_et), n, dtype=_np.float64).tolist()
+        return _np.linspace(float(start), float(end), n, dtype=_np.float64).tolist()
 
     def build_ephemeris_tables(
         self,
         body_names: list[str],
-        sample_times_et: list[float],
+        sample_times: list[float],
         *,
         observer: str = "sun",
         include_velocities: bool = True,
     ) -> list[dict]:
-        """Build tabulated ephemeris for *body_names* at *sample_times_et*.
+        """Build tabulated ephemeris for *body_names* at *sample_times*.
 
         Returns a list of dicts, one per body::
 
             {"body_id", "mu", "radius_km", "min_flyby_altitude_km",
-             "times_et", "positions" (flat), "velocities" (flat)}
+             "times", "positions" (flat), "velocities" (flat)}
         """
 
 
@@ -470,12 +470,12 @@ class EphemerisService:
             }
             positions: list[float] = []
             velocities: list[float] = []
-            for et in sample_times_et:
+            for et in sample_times:
                 state = self.get_body_state(body_id, float(et), observer=observer)
                 positions.extend(state[:3])
                 if include_velocities:
                     velocities.extend(state[3:])
-            table["times_et"] = list(sample_times_et)
+            table["times"] = list(sample_times)
             table["positions"] = positions
             if include_velocities:
                 table["velocities"] = velocities
@@ -516,9 +516,9 @@ def epoch_to_et(iso_str: str) -> float:
     return EphemerisService.get().epoch_to_et(iso_str)
 
 
-def et_to_utc(epoch_et: float, fmt: str = "ISOC", prec: int = 3) -> str:
+def et_to_utc(epoch: float, fmt: str = "ISOC", prec: int = 3) -> str:
     """Convert SPICE ET → UTC string."""
-    return EphemerisService.get().et_to_utc(epoch_et, fmt, prec)
+    return EphemerisService.get().et_to_utc(epoch, fmt, prec)
 
 
 def resolve_body(name: str):
@@ -532,41 +532,41 @@ def get_body_state(body: str, et: float, observer: str = "sun") -> list[float]:
 
 
 def get_body_positions(
-    body_names: list[str], epoch_et: float,
+    body_names: list[str], epoch: float,
     t0_offset: float, tf_offset: float, n_samples: int,
     observer: str = "sun",
 ) -> dict:
     """Compute body positions over a time span."""
     return EphemerisService.get().get_body_positions(
-        body_names, epoch_et, t0_offset, tf_offset, n_samples, observer,
+        body_names, epoch, t0_offset, tf_offset, n_samples, observer,
     )
 
 
 def get_body_positions_at_times(
-    body_names: list[str], epoch_et: float, time_offsets: list[float],
+    body_names: list[str], epoch: float, time_offsets: list[float],
 ) -> dict:
     """Compute body positions at specific time offsets."""
-    return EphemerisService.get().get_body_positions_at_times(body_names, epoch_et, time_offsets)
+    return EphemerisService.get().get_body_positions_at_times(body_names, epoch, time_offsets)
 
 
 def get_ground_station_positions(
-    station_names: list[str], epoch_et: float,
+    station_names: list[str], epoch: float,
     t0_offset: float, tf_offset: float, n_samples: int,
-    *, sample_times_et: list[float] | None = None,
+    *, sample_times: list[float] | None = None,
 ) -> dict:
     """Compute ground station positions in ECLIPJ2000 over a time span."""
     return EphemerisService.get().get_ground_station_positions(
-        station_names, epoch_et, t0_offset, tf_offset, n_samples,
-        sample_times_et=sample_times_et,
+        station_names, epoch, t0_offset, tf_offset, n_samples,
+        sample_times=sample_times,
     )
 
 
 def sample_body_fixed_rotations(
-    body_name: str, epoch_et: float,
+    body_name: str, epoch: float,
     t0_offset: float, tf_offset: float, n_samples: int,
     from_frame: ReferenceFrame = ReferenceFrame.ECLIPJ2000,
 ) -> dict:
     """Sample inertial→body-fixed rotation matrices over a time span."""
     return EphemerisService.get().sample_body_fixed_rotations(
-        body_name, epoch_et, t0_offset, tf_offset, n_samples, from_frame,
+        body_name, epoch, t0_offset, tf_offset, n_samples, from_frame,
     )

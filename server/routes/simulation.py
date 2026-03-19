@@ -114,14 +114,14 @@ def simulate(req: SimulationRequest):
     # -- Cache result for reframe endpoint -----------------------------------
     trajectory = result.trajectory
     body_ephem = None
-    sample_times_et = None
+    sample_times = None
 
     if isinstance(dynamics, NBodyDynamics):
-        epoch_et = dynamics.epoch.value
-        sample_times_et = [epoch_et + t for t in trajectory.times]
+        epoch = dynamics.epoch.value
+        sample_times = [epoch + t for t in trajectory.times]
     elif req.epoch:
-        epoch_et = req.epoch.value
-        sample_times_et = [epoch_et + t for t in trajectory.times]
+        epoch = req.epoch.value
+        sample_times = [epoch + t for t in trajectory.times]
 
     # Log trajectory diagnostics
     if trajectory.states:
@@ -138,7 +138,7 @@ def simulate(req: SimulationRequest):
 
     # Build body ephemeris for the full catalog so the frontend scene stays
     # populated regardless of dynamics mode.
-    if sample_times_et:
+    if sample_times:
         ephemeris = EphemerisService.get()
         ephem_epoch = (
             dynamics.epoch.value if isinstance(dynamics, NBodyDynamics)
@@ -146,7 +146,7 @@ def simulate(req: SimulationRequest):
         )
         ephem_bodies = list(BODY_CATALOG.keys())
         logger.info(
-            "  ephemeris: %d bodies, epoch_et=%.1f, n_times=%d",
+            "  ephemeris: %d bodies, epoch=%.1f, n_times=%d",
             len(ephem_bodies), ephem_epoch, len(trajectory.times),
         )
         ephem_raw = ephemeris.get_body_positions_at_times(
@@ -162,8 +162,8 @@ def simulate(req: SimulationRequest):
     state.cache_result(
         body_ephem or {},
         trajectory,
-        sample_times_et=sample_times_et,
-        trajectory_times_et=sample_times_et,
+        sample_times=sample_times,
+        trajectory_times=sample_times,
     )
 
     return {

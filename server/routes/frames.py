@@ -23,8 +23,8 @@ def reframe(req: ReframeRequest):
         raise HTTPException(400, "No cached result to reframe; run a simulation or load ephemeris first.")
 
     native = NativeBackend.get()
-    sample_times_et = np.asarray(snap.sample_times_et, dtype=np.float64)
-    trajectory_times_et = np.asarray(snap.trajectory_times_et, dtype=np.float64)
+    sample_times = np.asarray(snap.sample_times, dtype=np.float64)
+    trajectory_times = np.asarray(snap.trajectory_times, dtype=np.float64)
 
     # Use pre-built native frame bundle if available, else build from arrays
     if snap.native_frame_bundle is not None:
@@ -41,8 +41,8 @@ def reframe(req: ReframeRequest):
             snap.trajectory.states if snap.trajectory else None,
             req.frame_type.value,
             req.reference_body,
-            sample_times_et=sample_times_et,
-            trajectory_times_et=trajectory_times_et,
+            sample_times=sample_times,
+            trajectory_times=trajectory_times,
             frame_params=req.frame_params or {},
             n_curve_points=181,
         )
@@ -87,8 +87,8 @@ def reframe(req: ReframeRequest):
                 req.frame_type.value,
                 req.reference_body,
                 trajectory_states=snap.trajectory.states,
-                sample_times_et=sample_times_et,
-                trajectory_times_et=trajectory_times_et,
+                sample_times=sample_times,
+                trajectory_times=trajectory_times,
                 frame_params=req.frame_params or {},
             )
 

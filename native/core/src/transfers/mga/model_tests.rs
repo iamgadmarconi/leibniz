@@ -25,7 +25,7 @@ fn circular_table(
     let n_samples = 600usize;
     let t_end = 600.0 * DAY;
     let omega = (MU_SUN / semi_major_axis_km.powi(3)).sqrt();
-    let mut times_et = Vec::with_capacity(n_samples);
+    let mut times = Vec::with_capacity(n_samples);
     let mut positions = Vec::with_capacity(n_samples * 3);
     let mut velocities = Vec::with_capacity(n_samples * 3);
 
@@ -33,7 +33,7 @@ fn circular_table(
         let t = t_end * idx as f64 / (n_samples - 1) as f64;
         let theta = phase_rad + omega * t;
         let v = (MU_SUN / semi_major_axis_km).sqrt();
-        times_et.push(t);
+        times.push(t);
         positions.extend_from_slice(&[
             semi_major_axis_km * theta.cos(),
             semi_major_axis_km * theta.sin(),
@@ -47,7 +47,7 @@ fn circular_table(
         mu: mu_body,
         radius_km,
         min_flyby_altitude_km,
-        times_et,
+        times,
         positions,
         velocities,
     }

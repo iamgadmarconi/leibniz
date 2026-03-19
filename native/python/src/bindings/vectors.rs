@@ -28,7 +28,7 @@ fn basis_to_array3(basis: &[[[f64; 3]; 3]]) -> Array3<f64> {
     body_ephemeris,
     frame_type,
     reference_body,
-    sample_times_et = None,
+    sample_times = None,
     frame_params = None
 ))]
 fn compute_frame_xyz_basis<'py>(
@@ -36,7 +36,7 @@ fn compute_frame_xyz_basis<'py>(
     body_ephemeris: &Bound<'py, PyDict>,
     frame_type: &str,
     reference_body: &str,
-    sample_times_et: Option<PyReadonlyArray1<'py, f64>>,
+    sample_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
@@ -45,13 +45,13 @@ fn compute_frame_xyz_basis<'py>(
         .first()
         .map(|b| b.positions.len())
         .unwrap_or(0);
-    let times: Vec<f64> = sample_times_et
+    let times: Vec<f64> = sample_times
         .map(|a| a.as_slice().unwrap_or_default().to_vec())
         .unwrap_or_else(|| (0..n_times).map(|i| i as f64).collect());
 
     if !times.is_empty() && times.len() != n_times {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "sample_times_et length {} does not match ephemeris length {}",
+            "sample_times length {} does not match ephemeris length {}",
             times.len(),
             n_times
         )));
@@ -60,8 +60,8 @@ fn compute_frame_xyz_basis<'py>(
     let ctx = frames::FrameContext {
         body_ephemeris: &bundle,
         trajectory_states: None,
-        sample_times_et: Some(&times),
-        trajectory_times_et: None,
+        sample_times: Some(&times),
+        trajectory_times: None,
     };
 
     let frame_params_map = extract_frame_params(frame_params)?;
@@ -85,18 +85,18 @@ fn compute_frame_xyz_basis<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     trajectory_states,
-    trajectory_times_et = None,
+    trajectory_times = None,
     ref_positions = None,
     ref_velocities = None,
-    sample_times_et = None
+    sample_times = None
 ))]
 fn compute_lvlh_basis<'py>(
     py: Python<'py>,
     trajectory_states: PyReadonlyArray2<'py, f64>,
-    trajectory_times_et: Option<PyReadonlyArray1<'py, f64>>,
+    trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     ref_positions: Option<PyReadonlyArray2<'py, f64>>,
     ref_velocities: Option<PyReadonlyArray2<'py, f64>>,
-    sample_times_et: Option<PyReadonlyArray1<'py, f64>>,
+    sample_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let arr = trajectory_states.as_array();
     let shape = arr.shape();
@@ -107,7 +107,7 @@ fn compute_lvlh_basis<'py>(
         .map(|i| (0..n_cols).map(|j| states_slice[i * n_cols + j]).collect())
         .collect();
 
-    let traj_times = trajectory_times_et.map(|a| a.as_slice().unwrap_or_default().to_vec());
+    let traj_times = trajectory_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 
     let ref_pos: Option<Vec<[f64; 3]>> = ref_positions.and_then(|a| {
         let arr = a.as_array();
@@ -141,7 +141,7 @@ fn compute_lvlh_basis<'py>(
         )
     });
 
-    let sample_times = sample_times_et.map(|a| a.as_slice().unwrap_or_default().to_vec());
+    let sample_times = sample_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 
     let result = lvlh_basis(
         &states,
@@ -163,8 +163,8 @@ fn compute_lvlh_basis<'py>(
     frame_type,
     reference_body,
     trajectory_states = None,
-    sample_times_et = None,
-    trajectory_times_et = None,
+    sample_times = None,
+    trajectory_times = None,
     frame_params = None
 ))]
 fn compute_frame_vectors<'py>(
@@ -173,8 +173,8 @@ fn compute_frame_vectors<'py>(
     frame_type: &str,
     reference_body: &str,
     trajectory_states: Option<&Bound<'py, pyo3::types::PyList>>,
-    sample_times_et: Option<PyReadonlyArray1<'py, f64>>,
-    trajectory_times_et: Option<PyReadonlyArray1<'py, f64>>,
+    sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
@@ -184,14 +184,14 @@ fn compute_frame_vectors<'py>(
         .first()
         .map(|b| b.positions.len())
         .unwrap_or(0);
-    let times: Vec<f64> = sample_times_et
+    let times: Vec<f64> = sample_times
         .map(|a| a.as_slice().unwrap_or_default().to_vec())
         .unwrap_or_else(|| (0..n_times).map(|i| i as f64).collect());
-    let traj_times = trajectory_times_et.map(|a| a.as_slice().unwrap_or_default().to_vec());
+    let traj_times = trajectory_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 
     if !times.is_empty() && times.len() != n_times {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "sample_times_et length {} does not match ephemeris length {}",
+            "sample_times length {} does not match ephemeris length {}",
             times.len(),
             n_times
         )));
@@ -200,8 +200,8 @@ fn compute_frame_vectors<'py>(
     let request = FrameVectorsRequest {
         body_ephemeris: bundle,
         trajectory_states: states,
-        sample_times_et: Some(times),
-        trajectory_times_et: traj_times,
+        sample_times: Some(times),
+        trajectory_times: traj_times,
     };
 
     let frame_params_map = extract_frame_params(frame_params)?;

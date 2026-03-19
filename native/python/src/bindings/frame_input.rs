@@ -55,28 +55,28 @@ pub(crate) fn parse_frame_bundle_from_arrays(
     body_names: Vec<String>,
     body_ephemeris: PyReadonlyArray3<'_, f64>,
     trajectory_states: Option<PyReadonlyArray2<'_, f64>>,
-    sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
-    trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
+    sample_times: Option<PyReadonlyArray1<'_, f64>>,
+    trajectory_times: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<FrameRequest> {
     build_frame_request(
         array_ephemeris_to_bundle(&body_names, body_ephemeris)?,
         array_states_to_vec(trajectory_states)?,
-        sample_times_et,
-        trajectory_times_et,
+        sample_times,
+        trajectory_times,
     )
 }
 
 pub(crate) fn parse_frame_bundle_from_dict(
     body_ephemeris: &Bound<'_, PyDict>,
     trajectory_states: Option<&Bound<'_, PyList>>,
-    sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
-    trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
+    sample_times: Option<PyReadonlyArray1<'_, f64>>,
+    trajectory_times: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<FrameRequest> {
     build_frame_request(
         py_ephemeris_to_bundle(body_ephemeris)?,
         py_states_to_vec(trajectory_states)?,
-        sample_times_et,
-        trajectory_times_et,
+        sample_times,
+        trajectory_times,
     )
 }
 
@@ -270,16 +270,16 @@ pub(crate) fn py_states_to_vec(
 fn build_frame_request(
     body_ephemeris: frames::FrameBundle,
     trajectory_states: Option<Vec<Vec<f64>>>,
-    sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
-    trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
+    sample_times: Option<PyReadonlyArray1<'_, f64>>,
+    trajectory_times: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<FrameRequest> {
     FrameRequest::new(
         body_ephemeris,
         trajectory_states,
-        read_opt_vec1_bounded("sample_times_et", sample_times_et, MAX_FRAME_TIME_SAMPLES)?,
+        read_opt_vec1_bounded("sample_times", sample_times, MAX_FRAME_TIME_SAMPLES)?,
         read_opt_vec1_bounded(
-            "trajectory_times_et",
-            trajectory_times_et,
+            "trajectory_times",
+            trajectory_times,
             MAX_FRAME_TRAJECTORY_STATES,
         )?,
     )
