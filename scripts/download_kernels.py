@@ -49,6 +49,7 @@ CORE_KERNELS = [
     ("sat441.bsp", "spk/satellites/sat441.bsp"),
     ("ura182.bsp", "spk/satellites/a_old_versions/ura182.bsp"),
     ("nep095.bsp", "spk/satellites/nep095.bsp"),
+    ("nep097.bsp", "spk/satellites/nep097.bsp"),
     ("plu060.bsp", "spk/satellites/plu060.bsp"),
 ]
 ASTEROID_KERNELS = [

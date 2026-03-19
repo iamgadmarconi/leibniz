@@ -32,6 +32,7 @@ CORE_KERNEL_FILES = [
     "sat441.bsp",
     "ura182.bsp",
     "nep095.bsp",
+    "nep097.bsp"
     "plu060.bsp",
 ]
 ASTEROID_KERNEL_FILES = [
