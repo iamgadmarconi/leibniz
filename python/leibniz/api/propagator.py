@@ -20,7 +20,7 @@ from ..types.models.dynamics import (
 from ..types.models.trajectory import Trajectory
 from ..types.specs.burns import BaseBurnSpec
 from ..types.specs.events import EventCondition
-from ..catalog.bodies import resolve_soi_km
+from ..catalog.bodies import resolve_radius_km, resolve_soi_km
 from .scenario import Scenario
 from .spacecraft import Spacecraft
 
@@ -382,7 +382,18 @@ class Propagator:
         raw = native.integrate_native_with_maneuvers(
             model_id, params, y0, t_eval, serialized, **kwargs,
         )
-        return self._maneuver_raw_to_result(native, raw, num_points, scenario)
+        prop_result = self._maneuver_raw_to_result(native, raw, num_points, scenario)
+
+        # Offset body-centered trajectory to heliocentric (matches _propagate_two_body)
+        cb = scenario.central_body
+        if isinstance(dynamics, TwoBodyDynamics) and cb and cb != "sun" and scenario.epoch:
+            prop_result.trajectory.states = self._offset_to_heliocentric(
+                prop_result.trajectory.states,
+                prop_result.trajectory.times,
+                scenario.epoch.value,
+                cb,
+            )
+        return prop_result
 
     # -- N-body with maneuvers -----------------------------------------------
 
@@ -448,6 +459,7 @@ class Propagator:
         if central_idx is not None:
             kwargs["central_body_index"] = central_idx
         kwargs["soi_radii"] = [resolve_soi_km(b) for b in body_names]
+        kwargs["body_radii"] = [resolve_radius_km(b) for b in body_names]
 
         raw = native.integrate_nbody_with_maneuvers(
             body_mus, positions_flat, sample_times_rel,
@@ -720,16 +732,13 @@ class Propagator:
         resolved_epochs = list(raw_parts[8]) if len(raw_parts) > 8 else None
 
         # Resample adaptive results to uniform grid
-        times_list = raw_times.tolist() if hasattr(raw_times, "tolist") else raw_times
-        states_list = raw_states.tolist() if hasattr(raw_states, "tolist") else raw_states
-        resampled = native.resample_trajectory(times_list, states_list, num_points)
+        times_arr = np.asarray(raw_times, dtype=np.float64)
+        states_arr = np.asarray(raw_states, dtype=np.float64)
+        target_times = np.linspace(times_arr[0], times_arr[-1], num_points)
+        resampled = native.resample_trajectory(times_arr, states_arr, target_times)
 
-        times = resampled["times"]
-        states = resampled["states"]
-        if hasattr(times, "tolist"):
-            times = times.tolist()
-        if hasattr(states, "tolist"):
-            states = states.tolist()
+        times = target_times.tolist()
+        states = resampled.tolist()
 
         trajectory = Trajectory(
             times=times,
