@@ -271,14 +271,17 @@ pub(crate) fn transform_ephemeris(
     Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
 }
 
-/// Idealized CR3BP rotating frame: assumes circular orbits with constant
-/// separation.  Primary is placed at `(-μ·d, 0, 0)`, secondary at
-/// `((1-μ)·d, 0, 0)`.  The trajectory is inverse-transformed from
-/// heliocentric back to the CR3BP rotating frame using the mean motion
-/// and mass-weighted barycenter from real ephemeris.
+/// Idealized CR3BP rotating frame.
 ///
-/// Only the primary and secondary bodies are emitted — other planets are
-/// omitted since they have no meaning in the CR3BP model.
+/// Bodies: primary at `(-μ·d, 0, 0)`, secondary at `((1-μ)·d, 0, 0)`,
+/// fixed for all time steps.  No other bodies are emitted.
+///
+/// Trajectory: the forward path (propagator) was
+///   `nondim_rotating →[R(τ)]→ nondim_inertial →[×d]→ dim_inertial →[+bary]→ heliocentric`
+/// where `τ` is the nondimensional time and `R(τ)` is the idealized 2D
+/// rotation by angle `τ`.  We invert this exactly:
+///   `heliocentric →[-bary]→ dim_inertial →[R(-τ)]→ dim_rotating`
+/// using the same idealized `τ = mean_motion × (t - t₀)`.
 fn transform_cr3bp(
     system: &Cr3bpSystemDescriptor,
     primary_name: &str,
@@ -300,25 +303,14 @@ fn transform_cr3bp(
     let d = system.distance_scale_km;
     let mu = system.mu;
     let mu1 = 1.0 - mu;
+    let n = system.mean_motion();  // rad/s
 
     // Primary and secondary at fixed idealized positions for all time steps.
-    let primary_fixed = vec![[-mu * d, 0.0, 0.0]; n_points];
-    let secondary_fixed = vec![[mu1 * d, 0.0, 0.0]; n_points];
-
-    let mut transformed_ephem = vec![
-        frame_body(primary_name, primary_fixed),
-        frame_body(secondary_name, secondary_fixed),
+    let transformed_ephem = vec![
+        frame_body(primary_name, vec![[-mu * d, 0.0, 0.0]; n_points]),
+        frame_body(secondary_name, vec![[mu1 * d, 0.0, 0.0]; n_points]),
     ];
 
-    // Also include sun at origin (barycenter-relative) if present, for lighting
-    if ctx.body_ephemeris.body_positions("sun").is_some() {
-        transformed_ephem.push(frame_body("sun", vec![[0.0, 0.0, 0.0]; n_points]));
-    }
-
-    // Transform trajectory: undo heliocentric offset and dimensionalization.
-    // The forward path was: nondim rotating → dim inertial → heliocentric.
-    // The inverse: heliocentric → subtract barycenter → rotate by -θ → nondim.
-    // But we keep dimensional (km) to match the body positions above.
     let transformed_states = if let Some(states) = ctx.trajectory_states {
         let n_traj = states.len();
         let sample_times = ctx.sample_times.map_or_else(
@@ -342,7 +334,7 @@ fn transform_cr3bp(
             vec![sample_times[0]]
         };
 
-        // Compute mass-weighted barycenter from real ephemeris for offset removal.
+        // Mass-weighted barycenter from real ephemeris (to undo heliocentric offset).
         let mut bary = vec![[0.0, 0.0, 0.0]; n_points];
         for i in 0..n_points {
             bary[i] = [
@@ -352,56 +344,43 @@ fn transform_cr3bp(
             ];
         }
 
-        // Use the 3D rotation matrix from real ephemeris to undo the
-        // heliocentric rotation.  This correctly handles inclination.
-        let primary_velocities = ctx.body_ephemeris.body_velocities(primary_name);
-        let secondary_velocities = ctx.body_ephemeris.body_velocities(secondary_name);
-        let zero3 = [0.0f64; 3];
-        let mut rot = vec![[[0.0; 3]; 3]; n_points];
-        for i in 0..n_points {
-            let pv = primary_velocities.map_or(zero3, |v| v[i]);
-            let sv = secondary_velocities.map_or(zero3, |v| v[i]);
-            rot[i] = synodic_rotation_matrix(
-                primary_positions[i], secondary_positions[i], pv, sv,
-            );
-        }
-
-        let rot_row0: Vec<[f64; 3]> = rot.iter().map(|m| m[0]).collect();
-        let rot_row1: Vec<[f64; 3]> = rot.iter().map(|m| m[1]).collect();
-        let rot_row2: Vec<[f64; 3]> = rot.iter().map(|m| m[2]).collect();
+        // Reference epoch for the idealized rotation: t0 of the trajectory.
+        let t0_et = traj_times[0];
 
         let mut out_states = Vec::with_capacity(n_traj);
         for (i, state) in states.iter().enumerate() {
             let mut new_state = state.clone();
             let t = traj_times[i];
 
+            // Interpolate real barycenter at this time
             let bary_i = interp_vector_at(&bary, &sample_times, t);
-            let r0 = interp_vector_at(&rot_row0, &sample_times, t);
-            let r1 = interp_vector_at(&rot_row1, &sample_times, t);
-            let r2 = interp_vector_at(&rot_row2, &sample_times, t);
-            let rot_i = [
-                [r0[0], r0[1], r0[2]],
-                [r1[0], r1[1], r1[2]],
-                [r2[0], r2[1], r2[2]],
-            ];
+
+            // Idealized rotation angle: τ = n * (t - t0)
+            let tau = n * (t - t0_et);
+            let ct = tau.cos();
+            let st = tau.sin();
 
             if new_state.len() >= 3 {
-                let rel = [
-                    new_state[0] - bary_i[0],
-                    new_state[1] - bary_i[1],
-                    new_state[2] - bary_i[2],
-                ];
-                let rotated = mul_mat3_vec3(rot_i, rel);
-                new_state[0] = rotated[0];
-                new_state[1] = rotated[1];
-                new_state[2] = rotated[2];
+                // Subtract barycenter → apply R(-τ) (inertial_to_rotating)
+                let x = new_state[0] - bary_i[0];
+                let y = new_state[1] - bary_i[1];
+                let z = new_state[2] - bary_i[2];
+                // R(-τ) = [[cos τ, sin τ], [-sin τ, cos τ]]
+                new_state[0] = ct * x + st * y;
+                new_state[1] = -st * x + ct * y;
+                new_state[2] = z;
             }
             if new_state.len() >= 6 {
-                let vel = [state[3], state[4], state[5]];
-                let rotated_vel = mul_mat3_vec3(rot_i, vel);
-                new_state[3] = rotated_vel[0];
-                new_state[4] = rotated_vel[1];
-                new_state[5] = rotated_vel[2];
+                // Velocity: v_rot = R(-τ) · (v_inertial - Ω×r_inertial)
+                // where Ω×r = n * [-y, x, 0] (using barycenter-relative inertial pos)
+                let x = state[0] - bary_i[0];
+                let y = state[1] - bary_i[1];
+                let vx = state[3] - (-n * y);
+                let vy = state[4] - (n * x);
+                let vz = state[5];
+                new_state[3] = ct * vx + st * vy;
+                new_state[4] = -st * vx + ct * vy;
+                new_state[5] = vz;
             }
             out_states.push(new_state);
         }
