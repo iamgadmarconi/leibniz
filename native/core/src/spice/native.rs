@@ -147,15 +147,15 @@ impl NativeSpiceBackend {
     /// central body's SPICE state at each time.
     ///
     /// `states` are `[x,y,z,vx,vy,vz]` relative to `central_body`.
-    /// `times_et` are absolute ephemeris times.
+    /// `times` are absolute ephemeris times.
     pub fn offset_to_heliocentric(
         &self,
         states: &[[f64; 6]],
-        times_et: &[f64],
+        times: &[f64],
         central_body: &str,
         frame: &str,
     ) -> LeibnizResult<Vec<[f64; 6]>> {
-        let cb_states = self.spkezr_batch(central_body, times_et, frame, "NONE", "10")?;
+        let cb_states = self.spkezr_batch(central_body, times, frame, "NONE", "10")?;
         let mut out = Vec::with_capacity(states.len());
         for (st, cb) in states.iter().zip(cb_states.iter()) {
             out.push([
@@ -174,15 +174,15 @@ impl NativeSpiceBackend {
     pub fn offset_cr3bp_to_heliocentric(
         &self,
         states: &[[f64; 6]],
-        times_et: &[f64],
+        times: &[f64],
         primary: &str,
         secondary: &str,
         mu: f64,
         frame: &str,
     ) -> LeibnizResult<Vec<[f64; 6]>> {
         let mu1 = 1.0 - mu;
-        let p_states = self.spkezr_batch(primary, times_et, frame, "NONE", "10")?;
-        let s_states = self.spkezr_batch(secondary, times_et, frame, "NONE", "10")?;
+        let p_states = self.spkezr_batch(primary, times, frame, "NONE", "10")?;
+        let s_states = self.spkezr_batch(secondary, times, frame, "NONE", "10")?;
         let mut out = Vec::with_capacity(states.len());
         for i in 0..states.len() {
             let bary = [

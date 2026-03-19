@@ -15,7 +15,7 @@ fn test_body(body_id: &str, mu: f64, radius_km: f64) -> BodyEphemerisTable {
         mu,
         radius_km,
         min_flyby_altitude_km: 250.0,
-        times_et: vec![0.0, 1.0],
+        times: vec![0.0, 1.0],
         positions: vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         velocities: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
     }

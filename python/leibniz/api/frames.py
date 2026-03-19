@@ -70,11 +70,11 @@ class Frames:
         states = trajectory.states
 
         epoch_offset = epoch or trajectory.epoch_offset
-        times_et = self._times_to_et(times, epoch_offset)
+        times = self._times_to_et(times, epoch_offset)
 
         # Resolve body ephemeris
         if body_ephemeris is None:
-            body_ephemeris = self._fetch_body_ephemeris(times_et)
+            body_ephemeris = self._fetch_body_ephemeris(times)
 
         body_ephem_dict = {
             name: [s[:3] for s in t.states] if t.states else []
@@ -82,13 +82,13 @@ class Frames:
         }
 
         states_arr = np.asarray(states, dtype=np.float64)
-        times_et_arr = np.asarray(times_et, dtype=np.float64)
+        times_arr = np.asarray(times, dtype=np.float64)
 
         raw = native.transform_frame_bundle_arrays(
             body_ephem_dict,
             states_arr,
-            times_et_arr,
-            times_et_arr,
+            times_arr,
+            times_arr,
             frame_type.value,
             self._reference_body,
             self._frame_params or {},
@@ -124,10 +124,10 @@ class Frames:
         native = NativeBackend.get()
 
         epoch_offset = epoch or trajectory.epoch_offset
-        times_et = self._times_to_et(trajectory.times, epoch_offset)
+        times = self._times_to_et(trajectory.times, epoch_offset)
 
         if body_ephemeris is None:
-            body_ephemeris = self._fetch_body_ephemeris(times_et)
+            body_ephemeris = self._fetch_body_ephemeris(times)
 
         body_ephem_dict = {
             name: [s[:3] for s in t.states] if t.states else []
@@ -138,7 +138,7 @@ class Frames:
             body_ephem_dict,
             frame_type.value,
             self._reference_body,
-            np.asarray(times_et, dtype=np.float64),
+            np.asarray(times, dtype=np.float64),
             self._frame_params or {},
         )
 
@@ -158,11 +158,11 @@ class Frames:
         states_arr = np.asarray(trajectory.states, dtype=np.float64)
 
         epoch_offset = epoch or trajectory.epoch_offset
-        times_et = self._times_to_et(trajectory.times, epoch_offset)
+        times = self._times_to_et(trajectory.times, epoch_offset)
 
         return native.compute_lvlh_basis(
             states_arr,
-            np.asarray(times_et, dtype=np.float64),
+            np.asarray(times, dtype=np.float64),
         )
 
     # -- Ground track --------------------------------------------------------
@@ -183,10 +183,10 @@ class Frames:
         native = NativeBackend.get()
 
         epoch_offset = epoch or trajectory.epoch_offset
-        times_et = self._times_to_et(trajectory.times, epoch_offset)
+        times = self._times_to_et(trajectory.times, epoch_offset)
 
         if body_ephemeris is None:
-            body_ephemeris = self._fetch_body_ephemeris(times_et)
+            body_ephemeris = self._fetch_body_ephemeris(times)
 
         body_ephem_dict = {
             name: [s[:3] for s in t.states] if t.states else []
@@ -197,7 +197,7 @@ class Frames:
             body_ephemeris=body_ephem_dict,
             reference_body=self._reference_body,
             frame_type="body_fixed_rotating",
-            n_times=len(times_et),
+            n_times=len(times),
             frame_params=self._frame_params or {},
             n_curve_points=n_curve_points,
         )
@@ -237,14 +237,14 @@ class Frames:
             return [epoch.value + t for t in times]
         return times
 
-    def _fetch_body_ephemeris(self, times_et: list[float]) -> dict[str, Trajectory]:
+    def _fetch_body_ephemeris(self, times: list[float]) -> dict[str, Trajectory]:
         ephemeris = EphemerisService.get()
         positions = ephemeris.get_body_positions_at_times(
-            [self._reference_body], times_et[0], [t - times_et[0] for t in times_et],
+            [self._reference_body], times[0], [t - times[0] for t in times],
         )
         return {
             name: Trajectory(
-                times=list(times_et),
+                times=list(times),
                 states=[[*pos, 0, 0, 0] for pos in data["positions"]],
             )
             for name, data in positions["bodies"].items()

@@ -115,19 +115,19 @@ class Transfer:
 
     def lambert(self, *, n_samples: int = 400) -> LambertTransfer:
         """Solve a single Lambert transfer with the current configuration."""
-        dep_et = self._departure_epoch.value
-        arr_et = self._arrival_epoch.value
-        tof = arr_et - dep_et
+        dep = self._departure_epoch.value
+        arr = self._arrival_epoch.value
+        tof = arr - dep
         native = NativeBackend.get()
         ephemeris = EphemerisService.get()
         mu = float(self._cb_entry.mu)
 
         dep_state = np.array(
-            ephemeris.get_body_state(self._dep_key, dep_et, observer=self._cb_key),
+            ephemeris.get_body_state(self._dep_key, dep, observer=self._cb_key),
             dtype=np.float64,
         )
         arr_state = np.array(
-            ephemeris.get_body_state(self._arr_key, arr_et, observer=self._cb_key),
+            ephemeris.get_body_state(self._arr_key, arr, observer=self._cb_key),
             dtype=np.float64,
         )
 
@@ -160,7 +160,7 @@ class Transfer:
 
         render_bodies = list(dict.fromkeys([self._cb_key, self._dep_key, self._arr_key]))
         ephem = ephemeris.get_body_positions(
-            render_bodies, dep_et, 0.0, tof, len(times), observer=self._cb_key,
+            render_bodies, dep, 0.0, tof, len(times), observer=self._cb_key,
         )
         body_ephemeris = {
             name: Trajectory(
@@ -209,36 +209,36 @@ class Transfer:
         grid_size: int = 31,
     ) -> LambertPorkchop:
         """Compute a porkchop plot over departure/arrival windows."""
-        dep_et = self._departure_epoch.value
-        arr_et = self._arrival_epoch.value
+        dep = self._departure_epoch.value
+        arr = self._arrival_epoch.value
         native = NativeBackend.get()
         ephemeris = EphemerisService.get()
         mu = float(self._cb_entry.mu)
 
         dep_offsets = np.linspace(-departure_window_days, departure_window_days, grid_size) * 86400.0
         arr_offsets = np.linspace(-arrival_window_days, arrival_window_days, grid_size) * 86400.0
-        dep_ets = dep_et + dep_offsets
-        arr_ets = arr_et + arr_offsets
+        deps = dep + dep_offsets
+        arrs = arr + arr_offsets
 
         dep_states = np.array([
             ephemeris.get_body_state(self._dep_key, float(et), observer=self._cb_key)
-            for et in dep_ets
+            for et in deps
         ], dtype=np.float64)
         arr_states = np.array([
             ephemeris.get_body_state(self._arr_key, float(et), observer=self._cb_key)
-            for et in arr_ets
+            for et in arrs
         ], dtype=np.float64)
 
         raw = native.solve_lambert_porkchop(
-            dep_states, arr_states, dep_ets, arr_ets, mu,
+            dep_states, arr_states, deps, arrs, mu,
             self._revolutions,
             (self._direction == LambertDirection.PROGRADE),
             self._path.value,
             self._branch.value,
         )
 
-        dep_epochs = [Epoch(value=float(et), unit=EpochUnit.ET_SECONDS) for et in dep_ets]
-        arr_epochs = [Epoch(value=float(et), unit=EpochUnit.ET_SECONDS) for et in arr_ets]
+        dep_epochs = [Epoch(value=float(et), unit=EpochUnit.ET_SECONDS) for et in deps]
+        arr_epochs = [Epoch(value=float(et), unit=EpochUnit.ET_SECONDS) for et in arrs]
         best_dep_idx = raw.get("best_departure_index")
         best_arr_idx = raw.get("best_arrival_index")
 
@@ -428,7 +428,7 @@ class Transfer:
             tof_upper = c.total_tof_days[1] * 86400.0
 
         unique_bodies = list(dict.fromkeys(b for b in normalized if b != "custom_target"))
-        sample_times = ephemeris.compute_sample_times_et(t0_lo, max(t0_hi, t0_lo) + tof_upper)
+        sample_times = ephemeris.compute_sample_times(t0_lo, max(t0_hi, t0_lo) + tof_upper)
         tables = ephemeris.build_ephemeris_tables(unique_bodies, sample_times)
 
         if custom_target is not None:
@@ -528,13 +528,13 @@ class Transfer:
         sequence = [self._dep_key] + [
             leg.arrival_body for leg in solution.legs
         ]
-        launch_et = solution.launch_epoch.value
+        launch = solution.launch_epoch.value
         legs_raw = [leg.model_dump() for leg in solution.legs]
         mu_central = float(self._cb_entry.mu)
 
         raw = native.propagate_mga(
             sequence=sequence,
-            launch_epoch=launch_et,
+            launch_epoch=launch,
             departure_state=solution.departure_state,
             legs=legs_raw,
             samples_per_leg=max(samples_per_leg, 20),
@@ -549,7 +549,7 @@ class Transfer:
         render_bodies = list(dict.fromkeys(
             ["sun"] + [b for b in sequence if b != "custom_target"]
         ))
-        ephem = ephemeris.get_body_positions_at_times(render_bodies, launch_et, raw_times)
+        ephem = ephemeris.get_body_positions_at_times(render_bodies, launch, raw_times)
         body_ephemeris = {
             name: Trajectory(
                 times=raw_times,

@@ -86,7 +86,7 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
   const states = Array.isArray(payload?.states) ? payload.states : [];
   const times = Array.isArray(payload?.times) ? payload.times : [];
   const legs = Array.isArray(payload?.solution?.legs) ? payload.solution.legs : payload?.legs || [];
-  const launchEpochEt = Number(payload?.solution?.launch_epoch_et ?? payload?.launch_epoch_et ?? 0);
+  const launchEpochEt = Number(payload?.solution?.launch_epoch ?? payload?.launch_epoch ?? 0);
 
   if (states.length < 2) return null;
 
@@ -101,9 +101,9 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
 
   const launchOffset = launchEpochEt;
   const legBoundaries = legs.map((leg) => ({
-    start: Number(leg.departure_epoch_et ?? leg.departure_epoch ?? 0) - launchOffset,
-    dsm: Number(leg.dsm_epoch_et ?? leg.dsm_epoch ?? 0) - launchOffset,
-    end: Number(leg.arrival_epoch_et ?? leg.arrival_epoch ?? 0) - launchOffset,
+    start: Number(leg.departure_epoch ?? 0) - launchOffset,
+    dsm: Number(leg.dsm_epoch ?? 0) - launchOffset,
+    end: Number(leg.arrival_epoch ?? 0) - launchOffset,
   }));
 
   let legIdx = 0;
@@ -153,8 +153,8 @@ function buildMgadsmTrajectoryGroup(payload, overlayId) {
     const leg = legs[i];
     const dsmState = leg.dsm_state_post || leg.dsm_state_pre;
     if (Array.isArray(dsmState) && dsmState.length >= 3) {
-      const dsmEpoch = Number(leg.dsm_epoch_et ?? leg.dsm_epoch ?? 0) - launchOffset;
-      const depEpoch = Number(leg.departure_epoch_et ?? leg.departure_epoch ?? 0) - launchOffset;
+      const dsmEpoch = Number(leg.dsm_epoch ?? 0) - launchOffset;
+      const depEpoch = Number(leg.departure_epoch ?? 0) - launchOffset;
       if (Math.abs(dsmEpoch - depEpoch) > 1) {
         const pt = stateToScenePoint(dsmState);
         if (pt) {

@@ -12,16 +12,16 @@ pub const MAX_GROUND_TRACK_CURVE_POINTS: usize = 721;
 pub struct FrameRequest {
     body_ephemeris: FrameBundle,
     trajectory_states: Option<Vec<Vec<f64>>>,
-    sample_times_et: Option<Vec<f64>>,
-    trajectory_times_et: Option<Vec<f64>>,
+    sample_times: Option<Vec<f64>>,
+    trajectory_times: Option<Vec<f64>>,
 }
 
 impl FrameRequest {
     pub fn new(
         body_ephemeris: FrameBundle,
         trajectory_states: Option<Vec<Vec<f64>>>,
-        sample_times_et: Option<Vec<f64>>,
-        trajectory_times_et: Option<Vec<f64>>,
+        sample_times: Option<Vec<f64>>,
+        trajectory_times: Option<Vec<f64>>,
     ) -> LeibnizResult<Self> {
         let body_names = body_ephemeris.body_names();
         let n_times = body_names
@@ -29,16 +29,16 @@ impl FrameRequest {
             .and_then(|name| body_ephemeris.body_positions(name))
             .map_or(0, |positions| positions.len());
 
-        validate_len_limit("sample_times_et", n_times, MAX_FRAME_TIME_SAMPLES)?;
-        if let Some(sample_times) = sample_times_et.as_ref() {
+        validate_len_limit("sample_times", n_times, MAX_FRAME_TIME_SAMPLES)?;
+        if let Some(sample_times) = sample_times.as_ref() {
             validate_len_limit(
-                "sample_times_et",
+                "sample_times",
                 sample_times.len(),
                 MAX_FRAME_TIME_SAMPLES,
             )?;
             if sample_times.len() != n_times {
                 return Err(LeibnizError::ValueError(format!(
-                    "sample_times_et length {} does not match ephemeris length {}",
+                    "sample_times length {} does not match ephemeris length {}",
                     sample_times.len(),
                     n_times
                 )));
@@ -52,16 +52,16 @@ impl FrameRequest {
             )?;
         }
         if let (Some(states), Some(traj_times)) =
-            (trajectory_states.as_ref(), trajectory_times_et.as_ref())
+            (trajectory_states.as_ref(), trajectory_times.as_ref())
         {
             validate_len_limit(
-                "trajectory_times_et",
+                "trajectory_times",
                 traj_times.len(),
                 MAX_FRAME_TRAJECTORY_STATES,
             )?;
             if traj_times.len() != states.len() {
                 return Err(LeibnizError::ValueError(format!(
-                    "trajectory_times_et length {} does not match trajectory_states length {}",
+                    "trajectory_times length {} does not match trajectory_states length {}",
                     traj_times.len(),
                     states.len()
                 )));
@@ -71,8 +71,8 @@ impl FrameRequest {
         Ok(Self {
             body_ephemeris,
             trajectory_states,
-            sample_times_et,
-            trajectory_times_et,
+            sample_times,
+            trajectory_times,
         })
     }
 
@@ -84,8 +84,8 @@ impl FrameRequest {
         FrameContext {
             body_ephemeris: &self.body_ephemeris,
             trajectory_states: self.trajectory_states.as_deref(),
-            sample_times_et: self.sample_times_et.as_deref(),
-            trajectory_times_et: self.trajectory_times_et.as_deref(),
+            sample_times: self.sample_times.as_deref(),
+            trajectory_times: self.trajectory_times.as_deref(),
         }
     }
 

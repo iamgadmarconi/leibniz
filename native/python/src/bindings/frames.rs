@@ -21,16 +21,16 @@ impl NativeFrameBundle {
         body_names: Vec<String>,
         body_ephemeris: PyReadonlyArray3<'_, f64>,
         trajectory_states: Option<PyReadonlyArray2<'_, f64>>,
-        sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
-        trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
+        sample_times: Option<PyReadonlyArray1<'_, f64>>,
+        trajectory_times: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<Self> {
         Ok(Self {
             input: parse_frame_bundle_from_arrays(
                 body_names,
                 body_ephemeris,
                 trajectory_states,
-                sample_times_et,
-                trajectory_times_et,
+                sample_times,
+                trajectory_times,
             )?,
         })
     }
@@ -60,22 +60,22 @@ impl NativeFrameBundle {
         body_names,
         body_ephemeris,
         trajectory_states = None,
-        sample_times_et = None,
-        trajectory_times_et = None
+        sample_times = None,
+        trajectory_times = None
     ))]
     fn new(
         body_names: Vec<String>,
         body_ephemeris: PyReadonlyArray3<'_, f64>,
         trajectory_states: Option<PyReadonlyArray2<'_, f64>>,
-        sample_times_et: Option<PyReadonlyArray1<'_, f64>>,
-        trajectory_times_et: Option<PyReadonlyArray1<'_, f64>>,
+        sample_times: Option<PyReadonlyArray1<'_, f64>>,
+        trajectory_times: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<Self> {
         Self::from_arrays(
             body_names,
             body_ephemeris,
             trajectory_states,
-            sample_times_et,
-            trajectory_times_et,
+            sample_times,
+            trajectory_times,
         )
     }
 
@@ -103,8 +103,8 @@ impl NativeFrameBundle {
     trajectory_states,
     frame_type,
     reference_body,
-    sample_times_et = None,
-    trajectory_times_et = None,
+    sample_times = None,
+    trajectory_times = None,
     frame_params = None,
     n_curve_points = 181
 ))]
@@ -114,8 +114,8 @@ fn transform_frame_bundle<'py>(
     trajectory_states: Option<&Bound<'py, PyList>>,
     frame_type: &str,
     reference_body: &str,
-    sample_times_et: Option<PyReadonlyArray1<'py, f64>>,
-    trajectory_times_et: Option<PyReadonlyArray1<'py, f64>>,
+    sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
     n_curve_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -123,8 +123,8 @@ fn transform_frame_bundle<'py>(
         input: parse_frame_bundle_from_dict(
             body_ephemeris,
             trajectory_states,
-            sample_times_et,
-            trajectory_times_et,
+            sample_times,
+            trajectory_times,
         )?,
     };
     bundle.execute(py, frame_type, reference_body, frame_params, n_curve_points)
@@ -137,8 +137,8 @@ fn transform_frame_bundle<'py>(
     frame_type,
     reference_body,
     trajectory_states = None,
-    sample_times_et = None,
-    trajectory_times_et = None,
+    sample_times = None,
+    trajectory_times = None,
     frame_params = None,
     n_curve_points = 181
 ))]
@@ -149,8 +149,8 @@ fn transform_frame_bundle_arrays<'py>(
     frame_type: &str,
     reference_body: &str,
     trajectory_states: Option<PyReadonlyArray2<'py, f64>>,
-    sample_times_et: Option<PyReadonlyArray1<'py, f64>>,
-    trajectory_times_et: Option<PyReadonlyArray1<'py, f64>>,
+    sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
     n_curve_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -158,8 +158,8 @@ fn transform_frame_bundle_arrays<'py>(
         body_names,
         body_ephemeris,
         trajectory_states,
-        sample_times_et,
-        trajectory_times_et,
+        sample_times,
+        trajectory_times,
     )?
     .execute(py, frame_type, reference_body, frame_params, n_curve_points)
 }

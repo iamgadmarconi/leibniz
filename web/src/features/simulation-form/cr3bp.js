@@ -262,17 +262,18 @@ export async function generateCr3bpInitialState(ctx, runOptions = {}) {
   try {
     const payload = buildCr3bpInitialConditionRequest(ctx);
     const result = await requestFn(payload);
-    const values = Array.isArray(result.initial_state) ? result.initial_state : [];
+    const ic = result.initial_condition || result;
+    const values = Array.isArray(ic.initial_state) ? ic.initial_state : [];
     if (values.length !== 6 || values.some((v) => !Number.isFinite(v))) {
       throw new Error("Backend returned an invalid CR3BP initial state");
     }
 
     ctx.elements.required.y0Input.value = values.map((v) => Number(v).toPrecision(16)).join(", ");
-    if (Number.isFinite(result.period_nd) && result.period_nd > 0) {
-      ctx.elements.required.tf.value = Number(result.period_nd).toPrecision(12);
-      setCr3bpIcStatus(ctx, `Generated (${result.family.toUpperCase()} L${result.libration_point}) • tf set to period`);
+    if (Number.isFinite(ic.period_nd) && ic.period_nd > 0) {
+      ctx.elements.required.tf.value = Number(ic.period_nd).toPrecision(12);
+      setCr3bpIcStatus(ctx, `Generated (${ic.family.toUpperCase()} L${ic.libration_point}) • tf set to period`);
     } else {
-      setCr3bpIcStatus(ctx, `Generated (${result.family.toUpperCase()} L${result.libration_point})`);
+      setCr3bpIcStatus(ctx, `Generated (${ic.family.toUpperCase()} L${ic.libration_point})`);
     }
     ctx.root.dispatchEvent(new CustomEvent("leibniz:cr3bp-ic-generated", { detail: result }));
     return result;

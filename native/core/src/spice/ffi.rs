@@ -348,7 +348,7 @@ impl CSpiceLibrary {
     }
 
     /// Query SPK coverage for a body across multiple kernel files.
-    /// Returns a list of (start_et, end_et) intervals.
+    /// Returns a list of (start, end) intervals.
     pub fn spk_coverage(
         &self,
         kernel_paths: &[String],

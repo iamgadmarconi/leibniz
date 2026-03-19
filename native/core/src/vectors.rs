@@ -63,13 +63,13 @@ pub fn frame_xyz_basis(
         });
     }
 
-    let sample_times = ctx.sample_times_et.map_or_else(
+    let sample_times = ctx.sample_times.map_or_else(
         || (0..n_points).map(|i| i as f64).collect::<Vec<_>>(),
         |t| t.to_vec(),
     );
     if sample_times.len() != n_points {
         return Err(LeibnizError::ValueError(format!(
-            "sample_times_et length {} does not match ephemeris length {}",
+            "sample_times length {} does not match ephemeris length {}",
             sample_times.len(),
             n_points
         )));
@@ -133,7 +133,7 @@ pub fn frame_xyz_basis(
             let ref_vel = crate::frames::finite_difference_velocity(ref_positions, &sample_times);
             if let Some(states) = ctx.trajectory_states {
                 let traj_times = ctx
-                    .trajectory_times_et
+                    .trajectory_times
                     .map_or_else(|| sample_times.clone(), |t| t.to_vec());
                 let brackets =
                     crate::interpolation::precompute_brackets(&traj_times, &sample_times);
@@ -249,18 +249,18 @@ fn cr3bp_rotating_basis(
 /// If `ref_positions`/`ref_velocities` are provided, r and v are made relative first.
 pub fn lvlh_basis(
     trajectory_states: &[Vec<f64>],
-    trajectory_times_et: Option<&[f64]>,
+    trajectory_times: Option<&[f64]>,
     ref_positions: Option<&[[f64; 3]]>,
     ref_velocities: Option<&[[f64; 3]]>,
-    sample_times_et: Option<&[f64]>,
+    sample_times: Option<&[f64]>,
 ) -> LeibnizResult<LvlhResult> {
     let n = trajectory_states.len();
     if n == 0 {
         return Ok(LvlhResult { basis: vec![] });
     }
 
-    let traj_times = trajectory_times_et.unwrap_or(&[]);
-    let sample_times = sample_times_et.unwrap_or(&[]);
+    let traj_times = trajectory_times.unwrap_or(&[]);
+    let sample_times = sample_times.unwrap_or(&[]);
 
     let mut basis = Vec::with_capacity(n);
     for (i, state) in trajectory_states.iter().enumerate() {
@@ -325,8 +325,8 @@ fn identity_basis() -> Basis3 {
 pub struct FrameVectorsRequest {
     pub body_ephemeris: crate::frames::FrameBundle,
     pub trajectory_states: Option<Vec<Vec<f64>>>,
-    pub sample_times_et: Option<Vec<f64>>,
-    pub trajectory_times_et: Option<Vec<f64>>,
+    pub sample_times: Option<Vec<f64>>,
+    pub trajectory_times: Option<Vec<f64>>,
 }
 
 /// Combined result with frame XYZ and LVLH.
@@ -348,8 +348,8 @@ impl FrameVectorsRequest {
         let ctx = crate::frames::FrameContext {
             body_ephemeris: &self.body_ephemeris,
             trajectory_states: self.trajectory_states.as_deref(),
-            sample_times_et: self.sample_times_et.as_deref(),
-            trajectory_times_et: self.trajectory_times_et.as_deref(),
+            sample_times: self.sample_times.as_deref(),
+            trajectory_times: self.trajectory_times.as_deref(),
         };
 
         let frame_xyz = frame_xyz_basis(spice, frame_type, reference_body, &frame_params, &ctx)?;
@@ -357,7 +357,7 @@ impl FrameVectorsRequest {
         let lvlh = if let Some(ref states) = self.trajectory_states {
             let ref_pos = resolve_body_positions(&self.body_ephemeris, reference_body);
             let ref_vel = ref_pos.and_then(|positions| {
-                let times = self.sample_times_et.as_deref()?;
+                let times = self.sample_times.as_deref()?;
                 if times.len() != positions.len() {
                     return None;
                 }
@@ -365,10 +365,10 @@ impl FrameVectorsRequest {
             });
             Some(lvlh_basis(
                 states,
-                self.trajectory_times_et.as_deref(),
+                self.trajectory_times.as_deref(),
                 ref_pos,
                 ref_vel.as_deref(),
-                self.sample_times_et.as_deref(),
+                self.sample_times.as_deref(),
             )?)
         } else {
             None

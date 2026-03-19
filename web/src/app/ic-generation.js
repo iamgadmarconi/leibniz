@@ -12,9 +12,10 @@ export function createIcWorkflow(ctx) {
       let seedState = [];
       if (hasOverride) {
         const icResult = await ctx.api.fetchCr3bpInitialCondition(requestPayload);
-        ctx.state.latestIcPeriodNd = Number.isFinite(Number(icResult?.period_nd)) ? Number(icResult.period_nd) : ctx.state.latestIcPeriodNd;
-        seedState = Array.isArray(icResult?.initial_state)
-          ? icResult.initial_state.map((v) => Number(v)).filter((v) => Number.isFinite(v))
+        const ic = icResult?.initial_condition || icResult;
+        ctx.state.latestIcPeriodNd = Number.isFinite(Number(ic?.period_nd)) ? Number(ic.period_nd) : ctx.state.latestIcPeriodNd;
+        seedState = Array.isArray(ic?.initial_state)
+          ? ic.initial_state.map((v) => Number(v)).filter((v) => Number.isFinite(v))
           : [];
         if (seedState.length === 6) {
           ctx.form.setInitialState(seedState.map((v) => Number(v).toPrecision(16)).join(", "));
@@ -25,7 +26,8 @@ export function createIcWorkflow(ctx) {
           cr3bpInitialConditionRequest: (payload) =>
             ctx.api.fetchCr3bpInitialCondition({ ...payload, session_id: ctx.sessionId }),
         });
-        ctx.state.latestIcPeriodNd = Number.isFinite(Number(icResult?.period_nd)) ? Number(icResult.period_nd) : ctx.state.latestIcPeriodNd;
+        const ic2 = icResult?.initial_condition || icResult;
+        ctx.state.latestIcPeriodNd = Number.isFinite(Number(ic2?.period_nd)) ? Number(ic2.period_nd) : ctx.state.latestIcPeriodNd;
         const y0El = document.getElementById("y0Input");
         seedState = String(y0El?.value || "")
           .split(",")

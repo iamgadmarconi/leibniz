@@ -223,8 +223,8 @@ class NativeBackend:
     def spice_utc2et(self, iso_str: str) -> float:
         return self._call("spice_utc2et", iso_str)
 
-    def spice_et2utc(self, epoch_et: float, fmt: str = "ISOC", prec: int = 3) -> str:
-        return self._call("spice_et2utc", epoch_et, fmt, prec)
+    def spice_et2utc(self, epoch: float, fmt: str = "ISOC", prec: int = 3) -> str:
+        return self._call("spice_et2utc", epoch, fmt, prec)
 
     def spice_spkezr(
         self,
@@ -260,7 +260,7 @@ class NativeBackend:
     def spice_offset_to_heliocentric(
         self,
         states: list[list[float]],
-        times_et: list[float],
+        times: list[float],
         central_body: str,
         frame: str = "ECLIPJ2000",
     ) -> Any:
@@ -269,13 +269,13 @@ class NativeBackend:
         Returns ndarray(n_times, 6).
         """
         return self._call(
-            "spice_offset_to_heliocentric", states, times_et, central_body, frame,
+            "spice_offset_to_heliocentric", states, times, central_body, frame,
         )
 
     def spice_offset_cr3bp_to_heliocentric(
         self,
         states: list[list[float]],
-        times_et: list[float],
+        times: list[float],
         primary: str,
         secondary: str,
         mu: float,
@@ -287,13 +287,13 @@ class NativeBackend:
         """
         return self._call(
             "spice_offset_cr3bp_to_heliocentric",
-            states, times_et, primary, secondary, mu, frame,
+            states, times, primary, secondary, mu, frame,
         )
 
     def spice_body_states(
         self,
         targets: list[tuple[str, str]],
-        times_et: list[float],
+        times: list[float],
         frame: str = "ECLIPJ2000",
         abcorr: str = "NONE",
         observer: str = "10",
@@ -302,7 +302,7 @@ class NativeBackend:
 
         Returns ``{name: ndarray(n_times, 6)}``.
         """
-        return self._call("spice_body_states", targets, times_et, frame, abcorr, observer)
+        return self._call("spice_body_states", targets, times, frame, abcorr, observer)
 
     def spice_spkcov(
         self,

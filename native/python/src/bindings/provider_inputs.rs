@@ -292,14 +292,14 @@ pub(crate) fn build_provider_bundle_from_spice(
             .map(|i| t0 + (tf - t0) * (i as f64) / ((n - 1) as f64))
             .collect()
     };
-    let sample_times_et: Vec<f64> = sample_times_rel
+    let sample_times: Vec<f64> = sample_times_rel
         .iter()
         .map(|&t| epoch + t)
         .collect();
 
     // Sun position relative to central body (position only)
     let sun_states = spice
-        .spkezr_batch("10", &sample_times_et, "ECLIPJ2000", "NONE", central_body_spice_id)
+        .spkezr_batch("10", &sample_times, "ECLIPJ2000", "NONE", central_body_spice_id)
         .map_err(to_py_err)?;
     let mut sun_positions_flat = Vec::with_capacity(n * 3);
     for state in &sun_states {

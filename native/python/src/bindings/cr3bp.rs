@@ -193,7 +193,7 @@ fn generate_cr3bp_libration_points<'py>(
     let rows = PyList::empty(py);
     for point in points {
         let row = PyDict::new(py);
-        row.set_item("id", point.id.label())?;
+        row.set_item("id", point.id.index())?;
         row.set_item("index", point.id.index())?;
         row.set_item("position_rot_nd", point.position_rot_nd.to_vec())?;
         row.set_item(

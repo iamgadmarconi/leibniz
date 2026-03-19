@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
     FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rotation_rate,
-    mul_mat3_vec3, resolve_trajectory_times_et,
+    mul_mat3_vec3, resolve_trajectory_times,
 };
 use crate::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets};
 use crate::math::{add3, position, sub3, velocity};
@@ -45,9 +45,9 @@ pub(crate) fn transform(
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    let sample_times = ctx.sample_times_et.ok_or_else(|| {
+    let sample_times = ctx.sample_times.ok_or_else(|| {
             LeibnizError::ValueError(
-                "body_fixed_rotating requires cached sample_times_et; rerun simulation/ephemeris with time-context cache"
+                "body_fixed_rotating requires cached sample_times; rerun simulation/ephemeris with time-context cache"
                     .into(),
             )
         })?;
@@ -55,7 +55,7 @@ pub(crate) fn transform(
     let (reference_body, ref_positions) =
         require_reference_positions("body_fixed_rotating", spec, ctx)?;
     let n_points = ref_positions.len();
-    validate_body_length("sample_times_et", sample_times.len(), n_points)?;
+    validate_body_length("sample_times", sample_times.len(), n_points)?;
 
     let spice = spice.ok_or_else(|| {
         LeibnizError::Runtime("body_fixed_rotating requires a SPICE backend".into())
@@ -88,7 +88,7 @@ pub(crate) fn transform(
     let transformed_states = if let Some(states) = ctx.trajectory_states {
         let n_traj = states.len();
         let traj_times =
-            resolve_trajectory_times_et(n_points, n_traj, sample_times, ctx.trajectory_times_et)
+            resolve_trajectory_times(n_points, n_traj, sample_times, ctx.trajectory_times)
                 .map_err(LeibnizError::ValueError)?;
 
         // Precompute rotation rates via finite differences of the rotation matrices.

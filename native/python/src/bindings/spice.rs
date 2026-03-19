@@ -94,17 +94,17 @@ fn spice_spkcov(kernel_paths: Vec<String>, spice_id: i32) -> PyResult<Vec<(f64, 
 /// Batch-compute full [x,y,z,vx,vy,vz] states for multiple SPICE targets
 /// at an array of ET times.  Returns ``{name: ndarray(n_times, 6)}``.
 #[pyfunction]
-#[pyo3(signature = (targets, times_et, frame = "ECLIPJ2000", abcorr = "NONE", observer = "10"))]
+#[pyo3(signature = (targets, times, frame = "ECLIPJ2000", abcorr = "NONE", observer = "10"))]
 fn spice_body_states<'py>(
     py: Python<'py>,
     targets: Vec<(String, String)>,   // [(name, spice_id_str), ...]
-    times_et: Vec<f64>,
+    times: Vec<f64>,
     frame: &str,
     abcorr: &str,
     observer: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spice = global_native_spice().map_err(to_py_err)?;
-    let n_times = times_et.len();
+    let n_times = times.len();
     let out = PyDict::new(py);
 
     for (name, target_id) in &targets {
@@ -116,7 +116,7 @@ fn spice_body_states<'py>(
             continue;
         }
         let states = spice
-            .spkezr_batch(&target_id, &times_et, frame, abcorr, observer)
+            .spkezr_batch(&target_id, &times, frame, abcorr, observer)
             .map_err(to_py_err)?;
         let rows: Vec<Vec<f64>> = states.into_iter().map(|s| s.to_vec()).collect();
         let arr = PyArray2::from_vec2(py, &rows)
@@ -129,11 +129,11 @@ fn spice_body_states<'py>(
 
 /// Offset body-centered trajectory states to heliocentric using SPICE.
 #[pyfunction]
-#[pyo3(signature = (states, times_et, central_body, frame = "ECLIPJ2000"))]
+#[pyo3(signature = (states, times, central_body, frame = "ECLIPJ2000"))]
 fn spice_offset_to_heliocentric<'py>(
     py: Python<'py>,
     states: Vec<Vec<f64>>,
-    times_et: Vec<f64>,
+    times: Vec<f64>,
     central_body: &str,
     frame: &str,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
@@ -147,7 +147,7 @@ fn spice_offset_to_heliocentric<'py>(
         })
         .collect();
     let result = spice
-        .offset_to_heliocentric(&fixed, &times_et, central_body, frame)
+        .offset_to_heliocentric(&fixed, &times, central_body, frame)
         .map_err(to_py_err)?;
     let rows: Vec<Vec<f64>> = result.into_iter().map(|s| s.to_vec()).collect();
     PyArray2::from_vec2(py, &rows)
@@ -156,11 +156,11 @@ fn spice_offset_to_heliocentric<'py>(
 
 /// Offset CR3BP barycentric-inertial trajectory to heliocentric using SPICE.
 #[pyfunction]
-#[pyo3(signature = (states, times_et, primary, secondary, mu, frame = "ECLIPJ2000"))]
+#[pyo3(signature = (states, times, primary, secondary, mu, frame = "ECLIPJ2000"))]
 fn spice_offset_cr3bp_to_heliocentric<'py>(
     py: Python<'py>,
     states: Vec<Vec<f64>>,
-    times_et: Vec<f64>,
+    times: Vec<f64>,
     primary: &str,
     secondary: &str,
     mu: f64,
@@ -176,7 +176,7 @@ fn spice_offset_cr3bp_to_heliocentric<'py>(
         })
         .collect();
     let result = spice
-        .offset_cr3bp_to_heliocentric(&fixed, &times_et, primary, secondary, mu, frame)
+        .offset_cr3bp_to_heliocentric(&fixed, &times, primary, secondary, mu, frame)
         .map_err(to_py_err)?;
     let rows: Vec<Vec<f64>> = result.into_iter().map(|s| s.to_vec()).collect();
     PyArray2::from_vec2(py, &rows)
