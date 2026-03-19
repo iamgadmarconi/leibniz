@@ -113,3 +113,10 @@ def resolve_soi_km(body_name: str) -> float:
     key = (body_name or "").strip().lower()
     entry = BODY_CATALOG.get(key)
     return entry.soi_km if entry else 0.0
+
+
+def resolve_radius_km(body_name: str) -> float:
+    """Mean radius (km) for a body by catalog key. Returns 0.0 for unknown bodies."""
+    key = (body_name or "").strip().lower()
+    entry = BODY_CATALOG.get(key)
+    return entry.radius_km if entry and entry.radius_km else 0.0

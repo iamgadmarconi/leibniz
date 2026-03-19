@@ -228,10 +228,13 @@ function renderResult(result) {
     section.appendChild(burnsList);
 
     const applyBtn = el("button", "script-apply-btn subtle-btn", "Apply Burns to Timeline");
-    applyBtn.addEventListener("click", () => {
+    applyBtn.type = "button";
+    applyBtn.addEventListener("click", (e) => {
+      e.preventDefault();
       for (const burn of result.burns) {
         addManeuver({ trigger_type: "epoch", epoch: burn.epoch, delta_v: burn.delta_v, frame: "inertial" });
       }
+      document.getElementById("maneuverNodesList")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
     section.appendChild(applyBtn);
   }

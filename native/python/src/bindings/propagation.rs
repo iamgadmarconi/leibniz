@@ -530,6 +530,7 @@ fn parse_event_trigger(dict: &Bound<'_, PyDict>) -> PyResult<EventTrigger> {
     max_steps = DEFAULT_MAX_STEPS,
     order = 4,
     steps_per_segment = 100,
+    body_radii = None,
 ))]
 fn integrate_native_with_maneuvers<'py>(
     py: Python<'py>,
@@ -546,6 +547,7 @@ fn integrate_native_with_maneuvers<'py>(
     max_steps: usize,
     order: u8,
     steps_per_segment: usize,
+    body_radii: Option<Vec<f64>>,
 ) -> PyResult<Py<pyo3::types::PyTuple>> {
     let params_map = extract_params(params)?;
     let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
@@ -589,6 +591,7 @@ fn integrate_native_with_maneuvers<'py>(
         .unwrap_or(398_600.4418);
     let event_ctx = EventContext {
         mu,
+        body_radii,
         ..EventContext::default()
     };
 
@@ -683,6 +686,7 @@ fn integrate_native_with_maneuvers<'py>(
     steps_per_segment = 100,
     central_body_index = None,
     soi_radii = None,
+    body_radii = None,
 ))]
 fn integrate_nbody_with_maneuvers<'py>(
     py: Python<'py>,
@@ -703,6 +707,7 @@ fn integrate_nbody_with_maneuvers<'py>(
     steps_per_segment: usize,
     central_body_index: Option<usize>,
     soi_radii: Option<Vec<f64>>,
+    body_radii: Option<Vec<f64>>,
 ) -> PyResult<Py<pyo3::types::PyTuple>> {
     let mus = read_vec1_bounded(
         "body_mus",
@@ -772,7 +777,7 @@ fn integrate_nbody_with_maneuvers<'py>(
             frame_origin: [0.0; 6],
             central_body_index: Some(cb_idx),
             body_positions: Some(bp),
-            body_radii: None,
+            body_radii,
             soi_radii,
         }
     } else {

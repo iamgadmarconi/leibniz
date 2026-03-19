@@ -39,7 +39,19 @@ class StepResult(LeibnizBaseModel):
 
 class ElementTargetingObjective(LeibnizBaseModel):
     """Target a single orbital element value."""
-    type: Literal["element_targeting"] = "element_targeting"
+    type: Literal[
+        "element_targeting",
+        "set_apoapsis",
+        "set_periapsis",
+        "set_semi_major_axis",
+        "set_eccentricity",
+        "set_inclination",
+        "set_raan",
+        "set_arg_periapsis",
+        "set_period",
+        "circularize",
+        "hohmann_transfer",
+    ]
     target_km: Optional[float] = None
     is_altitude: bool = True
     target: Optional[float] = None
@@ -50,15 +62,15 @@ class ElementTargetingObjective(LeibnizBaseModel):
 
 class TargetOrbitObjective(LeibnizBaseModel):
     """Transfer to a target orbit defined by multiple element targets."""
-    type: Literal["target_orbit"] = "target_orbit"
-    targets: list[ElementTarget]
+    type: Literal["target_orbit", "general_transfer"]
+    targets: Optional[list[ElementTarget]] = None
     target_orbit: Optional[list[ElementTarget]] = None
     repr: Optional[str] = None
 
 
 class BiEllipticObjective(LeibnizBaseModel):
     """Bi-elliptic transfer via an intermediate orbit."""
-    type: Literal["bi_elliptic"] = "bi_elliptic"
+    type: Literal["bi_elliptic", "bielliptic_transfer"]
     target_km: float
     is_altitude: bool = True
     intermediate_km: float
@@ -67,29 +79,39 @@ class BiEllipticObjective(LeibnizBaseModel):
 
 class PhasingObjective(LeibnizBaseModel):
     """Phasing maneuver to reach a target phase angle."""
-    type: Literal["phasing"] = "phasing"
+    type: Literal["phasing", "phasing_maneuver"]
     target_phase_deg: float
     n_revs: Optional[int] = None
 
 
 class BodyRelativeObjective(LeibnizBaseModel):
     """Maneuver relative to a celestial body."""
-    type: Literal["body_relative"] = "body_relative"
-    body: str
+    type: Literal[
+        "body_relative",
+        "match_element",
+        "match_plane",
+        "coplanar_transfer",
+        "rendezvous",
+        "flyby",
+        "orbit_insertion",
+    ]
+    body: Optional[str] = None
     element_name: Optional[str] = None
     target: Optional[float] = None
     epoch_ref: Optional[str] = None
     window: Optional[TimeWindow] = None
     periapsis_km: Optional[float] = None
+    target_orbit: Optional[list[ElementTarget]] = None
 
 
 class EscapeObjective(LeibnizBaseModel):
     """Escape from a body's sphere of influence."""
-    type: Literal["escape"] = "escape"
+    type: Literal["escape", "capture"]
     energy_type: Optional[str] = None
     energy_value: Optional[float] = None
     declination_deg: Optional[float] = None
     raan_deg: Optional[float] = None
+    target_orbit: Optional[list[ElementTarget]] = None
 
 
 class WaitForObjective(LeibnizBaseModel):

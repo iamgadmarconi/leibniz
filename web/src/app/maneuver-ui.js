@@ -366,18 +366,23 @@ function patchList(container, statusEl) {
 
 export function initManeuverUI(root = document) {
   const container = root.getElementById("maneuverNodesList");
-  const addBtn = root.getElementById("maneuverAddBtn");
-  const clearBtn = root.getElementById("maneuverClearBtn");
+  const wrap = root.getElementById("workspaceScriptingWrap");
   const statusEl = root.getElementById("maneuversStatus");
 
   if (!container) return;
 
-  addBtn?.addEventListener("click", () => {
-    addManeuver({ epoch: 0, delta_v: [0, 0, 0] });
-  });
-
-  clearBtn?.addEventListener("click", () => {
-    clearManeuvers();
+  wrap?.addEventListener("click", (e) => {
+    const addBtn = e.target.closest("#maneuverAddBtn, [data-role='maneuverAddBtn']");
+    const clearBtn = e.target.closest("#maneuverClearBtn, [data-role='maneuverClearBtn']");
+    if (addBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      addManeuver({ epoch: 0, delta_v: [0, 0, 0] });
+    } else if (clearBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      clearManeuvers();
+    }
   });
 
   const unsub = subscribe(() => patchList(container, statusEl));
