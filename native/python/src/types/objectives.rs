@@ -1,0 +1,196 @@
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+
+use native_core::maneuvers::types::ImpulsiveBurnSpec;
+use native_core::objectives::types::{PlanResult, StepResult as CoreStepResult};
+
+/// Typed result of a single planning step.
+#[pyclass]
+#[derive(Debug, Clone)]
+pub struct ObjectiveStepResult {
+    pub(crate) label: String,
+    pub(crate) delta_v: f64,
+    pub(crate) n_burns: usize,
+}
+
+#[pymethods]
+impl ObjectiveStepResult {
+    #[getter]
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    #[getter]
+    fn delta_v(&self) -> f64 {
+        self.delta_v
+    }
+
+    #[getter]
+    fn n_burns(&self) -> usize {
+        self.n_burns
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("label", &self.label)?;
+        d.set_item("delta_v", self.delta_v)?;
+        d.set_item("n_burns", self.n_burns)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ObjectiveStepResult(label={:?}, delta_v={:.6}, n_burns={})",
+            self.label, self.delta_v, self.n_burns
+        )
+    }
+}
+
+impl ObjectiveStepResult {
+    pub(crate) fn from_core(step: &CoreStepResult) -> Self {
+        Self {
+            label: step.label.clone(),
+            delta_v: step.delta_v,
+            n_burns: step.burns.len(),
+        }
+    }
+}
+
+/// Typed result of a single burn within a plan.
+#[pyclass]
+#[derive(Debug, Clone)]
+pub struct ObjectiveBurnResult {
+    pub(crate) epoch: f64,
+    pub(crate) delta_v: [f64; 3],
+    pub(crate) magnitude: f64,
+}
+
+#[pymethods]
+impl ObjectiveBurnResult {
+    #[getter]
+    fn epoch(&self) -> f64 {
+        self.epoch
+    }
+
+    #[getter]
+    fn delta_v(&self) -> [f64; 3] {
+        self.delta_v
+    }
+
+    #[getter]
+    fn magnitude(&self) -> f64 {
+        self.magnitude
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("epoch", self.epoch)?;
+        d.set_item("delta_v", vec![self.delta_v[0], self.delta_v[1], self.delta_v[2]])?;
+        d.set_item("magnitude", self.magnitude)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ObjectiveBurnResult(epoch={:.2}, magnitude={:.6})",
+            self.epoch, self.magnitude
+        )
+    }
+}
+
+impl ObjectiveBurnResult {
+    pub(crate) fn from_spec(spec: &ImpulsiveBurnSpec) -> Self {
+        Self {
+            epoch: spec.epoch().unwrap_or(0.0),
+            delta_v: spec.delta_v,
+            magnitude: spec.magnitude(),
+        }
+    }
+}
+
+/// Typed result of objective-based maneuver planning.
+#[pyclass]
+#[derive(Debug, Clone)]
+pub struct ObjectivePlanResult {
+    pub(crate) burns: Vec<ObjectiveBurnResult>,
+    pub(crate) total_delta_v: f64,
+    pub(crate) converged: bool,
+    pub(crate) recipe_used: String,
+    pub(crate) steps: Vec<ObjectiveStepResult>,
+}
+
+#[pymethods]
+impl ObjectivePlanResult {
+    #[getter]
+    fn burns(&self) -> Vec<ObjectiveBurnResult> {
+        self.burns.clone()
+    }
+
+    #[getter]
+    fn total_delta_v(&self) -> f64 {
+        self.total_delta_v
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.converged
+    }
+
+    #[getter]
+    fn recipe_used(&self) -> &str {
+        &self.recipe_used
+    }
+
+    #[getter]
+    fn steps(&self) -> Vec<ObjectiveStepResult> {
+        self.steps.clone()
+    }
+
+    /// Escape hatch: convert to a plain dict matching the previous return format.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+
+        let burns_list = PyList::empty(py);
+        for burn in &self.burns {
+            burns_list.append(burn.to_dict(py)?)?;
+        }
+        d.set_item("burns", burns_list)?;
+        d.set_item("total_delta_v", self.total_delta_v)?;
+        d.set_item("converged", self.converged)?;
+        d.set_item("recipe_used", &self.recipe_used)?;
+
+        let steps_list = PyList::empty(py);
+        for step in &self.steps {
+            steps_list.append(step.to_dict(py)?)?;
+        }
+        d.set_item("steps", steps_list)?;
+
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ObjectivePlanResult(converged={}, recipe={:?}, total_dv={:.6}, n_burns={})",
+            self.converged,
+            self.recipe_used,
+            self.total_delta_v,
+            self.burns.len()
+        )
+    }
+}
+
+impl ObjectivePlanResult {
+    pub(crate) fn from_core(result: &PlanResult) -> Self {
+        Self {
+            burns: result.burns.iter().map(ObjectiveBurnResult::from_spec).collect(),
+            total_delta_v: result.total_delta_v,
+            converged: result.converged,
+            recipe_used: result.recipe_used.clone(),
+            steps: result
+                .steps_completed
+                .iter()
+                .map(ObjectiveStepResult::from_core)
+                .collect(),
+        }
+    }
+}
