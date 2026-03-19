@@ -144,15 +144,22 @@ class Transfer:
         transfer_y0 = np.concatenate((dep_state[:3], v1))
         t_eval = np.linspace(0.0, tof, max(n_samples, 2))
 
-        prop = native.integrate_native(
-            "two_body", {"mu": mu}, transfer_y0, t_eval,
+        try:
+            from leibniz._native import Integrator as _NativeIntegrator
+        except ImportError:
+            from leibniz._native_dev import Integrator as _NativeIntegrator
+        _integrator = _NativeIntegrator(
             method="dop853", rtol=1e-10, atol=1e-10,
             max_step=1e300, min_step=1e-12, max_steps=1_000_000, order=8,
         )
+        prop = native.integrate_native(
+            "two_body", {"mu": mu}, transfer_y0, t_eval,
+            integrator=_integrator,
+        )
 
-        # integrate_native returns (times, states, derivs, ...) tuple
-        times = prop[0] if isinstance(prop, tuple) else prop["times"]
-        states = prop[1] if isinstance(prop, tuple) else prop["states"]
+        # integrate_native returns a PropagationResult object
+        times = prop.times
+        states = prop.states
         if hasattr(times, "tolist"):
             times = times.tolist()
         if hasattr(states, "tolist"):

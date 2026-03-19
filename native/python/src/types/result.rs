@@ -16,6 +16,7 @@ pub struct PropagationResult {
     pub(crate) event_hit: bool,
     pub(crate) event_time: Option<f64>,
     pub(crate) event_state: Option<Vec<f64>>,
+    pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
 }
 
 #[pymethods]
@@ -66,6 +67,11 @@ impl PropagationResult {
         self.dim
     }
 
+    #[getter]
+    fn accel_diagnostics(&self) -> Option<AccelerationDiagnostics> {
+        self.accel_diagnostics.clone()
+    }
+
     /// Escape hatch for JSON serialization in server routes.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
@@ -77,6 +83,9 @@ impl PropagationResult {
         d.set_item("event_hit", self.event_hit)?;
         d.set_item("event_time", self.event_time)?;
         d.set_item("event_state", self.event_state(py))?;
+        if let Some(diag) = &self.accel_diagnostics {
+            d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
+        }
         Ok(d)
     }
 
@@ -92,6 +101,7 @@ impl PropagationResult {
 impl PropagationResult {
     pub(crate) fn from_integration_result(
         result: native_core::integrators::IntegrationResult,
+        accel_diagnostics: Option<native_core::dynamics::perturbations::AccelDiagnostics>,
     ) -> Self {
         Self {
             dim: result.dim,
@@ -103,6 +113,7 @@ impl PropagationResult {
             times: result.times,
             states_flat: result.states_flat,
             derivatives_flat: result.derivatives_flat,
+            accel_diagnostics: accel_diagnostics.map(AccelerationDiagnostics::from_core),
         }
     }
 }

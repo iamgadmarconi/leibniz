@@ -151,8 +151,15 @@ class NativeBackend:
         params: dict[str, float],
         y0: Any,
         t_eval: Any,
+        *,
+        integrator: Any = None,
+        perturbations: Any = None,
         **kwargs: Any,
     ) -> Any:
+        if integrator is not None:
+            kwargs["integrator"] = integrator
+        if perturbations is not None:
+            kwargs["perturbations"] = perturbations
         return self._call("integrate_native", model_id, params, y0, t_eval, **kwargs)
 
     def integrate_jit(
@@ -161,8 +168,12 @@ class NativeBackend:
         constants: dict[str, float],
         y0: Any,
         t_eval: Any,
+        *,
+        integrator: Any = None,
         **kwargs: Any,
     ) -> Any:
+        if integrator is not None:
+            kwargs["integrator"] = integrator
         return self._call("integrate_jit", equations, constants, y0, t_eval, **kwargs)
 
     def integrate_nbody(
@@ -173,8 +184,15 @@ class NativeBackend:
         n_bodies: int,
         y0: Any,
         t_eval: Any,
+        *,
+        integrator: Any = None,
+        perturbations: Any = None,
         **kwargs: Any,
     ) -> Any:
+        if integrator is not None:
+            kwargs["integrator"] = integrator
+        if perturbations is not None:
+            kwargs["perturbations"] = perturbations
         return self._call(
             "integrate_nbody",
             body_mus, body_positions_flat, sample_times, n_bodies, y0, t_eval,

@@ -24,6 +24,27 @@ from ..catalog.bodies import resolve_radius_km, resolve_soi_km
 from .scenario import Scenario
 from .spacecraft import Spacecraft
 
+try:
+    from leibniz._native import (
+        Integrator as NativeIntegrator,
+        ZonalHarmonics,
+        AtmosphericDrag,
+        SolarRadiationPressure,
+    )
+except ImportError:
+    try:
+        from leibniz._native_dev import (
+            Integrator as NativeIntegrator,
+            ZonalHarmonics,
+            AtmosphericDrag,
+            SolarRadiationPressure,
+        )
+    except ImportError:
+        NativeIntegrator = None  # type: ignore[assignment,misc]
+        ZonalHarmonics = None  # type: ignore[assignment,misc]
+        AtmosphericDrag = None  # type: ignore[assignment,misc]
+        SolarRadiationPressure = None  # type: ignore[assignment,misc]
+
 
 
 class PropagationResult:
@@ -161,18 +182,19 @@ class Propagator:
         native = NativeBackend.get()
         y0 = self._resolve_initial_state(scenario, spacecraft)
         t_eval = np.linspace(time_span[0], time_span[1], num_points)
-        kwargs = self._integrator_kwargs()
 
+        # Build typed integrator and pass as part of kwargs
         diag_cfg = diagnostics_override or self._diagnostics
+        max_steps = self._config.max_steps
+        if diag_cfg and diag_cfg.enabled:
+            max_steps = min(max_steps, diag_cfg.max_points)
+
+        integrator = self._build_integrator(max_steps_override=max_steps)
+        kwargs: dict[str, Any] = {"integrator": integrator}
+
         if diag_cfg and diag_cfg.enabled:
             kwargs["return_accel_diagnostics"] = True
             kwargs["diag_max_points"] = diag_cfg.max_points
-            # max_points is already capped by the config validator;
-            # limit max_steps so we don't exceed the diagnostic buffer
-            kwargs["max_steps"] = min(
-                kwargs.get("max_steps", self._config.max_steps),
-                diag_cfg.max_points,
-            )
 
         return native, y0, t_eval, kwargs
 
@@ -190,7 +212,9 @@ class Propagator:
         native, y0, t_eval, kwargs = self._prepare(
             scenario, spacecraft, time_span, num_points, diagnostics,
         )
-        kwargs.update(self._perturbation_kwargs(scenario, spacecraft))
+        perturbations = self._build_perturbations(scenario, spacecraft)
+        if perturbations:
+            kwargs["perturbations"] = perturbations
         # Pass SPICE body ID so Rust builds perturbation providers internally
         cb = scenario.central_body
         if cb and scenario.epoch:
@@ -229,7 +253,9 @@ class Propagator:
         native, y0, t_eval, kwargs = self._prepare(
             scenario, spacecraft, time_span, num_points, diagnostics,
         )
-        kwargs.update(self._perturbation_kwargs(scenario, spacecraft))
+        perturbations = self._build_perturbations(scenario, spacecraft)
+        if perturbations:
+            kwargs["perturbations"] = perturbations
 
         ephemeris = EphemerisService.get()
 
@@ -361,7 +387,6 @@ class Propagator:
         if isinstance(dynamics, TwoBodyDynamics):
             model_id = "two_body"
             params: dict[str, Any] = {"mu": dynamics.mu}
-            kwargs.update(self._perturbation_kwargs(scenario, spacecraft))
         else:
             dynamics_cr3bp: CR3BPDynamics = dynamics  # type: ignore[assignment]
             model_id = "cr3bp"
@@ -411,7 +436,6 @@ class Propagator:
         native, y0, t_eval, kwargs = self._prepare(
             scenario, spacecraft, time_span, num_points, diagnostics,
         )
-        kwargs.update(self._perturbation_kwargs(scenario, spacecraft))
 
         ephemeris = EphemerisService.get()
 
@@ -547,31 +571,38 @@ class Propagator:
         )
         return result.tolist()
 
-    # -- Integrator kwargs ---------------------------------------------------
+    # -- Integrator builder ---------------------------------------------------
 
-    def _integrator_kwargs(self) -> dict[str, Any]:
+    def _build_integrator(
+        self,
+        max_steps_override: Optional[int] = None,
+    ) -> "NativeIntegrator":
+        """Build a native Integrator object from the Python config."""
         cfg = self._config
-        return {
-            "method": cfg.method.value,
-            "rtol": cfg.rtol,
-            "atol": cfg.atol,
-            "max_step": cfg.max_step,
-            "min_step": cfg.min_step,
-            "max_steps": cfg.max_steps,
-        }
+        max_steps = max_steps_override if max_steps_override is not None else cfg.max_steps
+        return NativeIntegrator(
+            method=cfg.method.value,
+            rtol=cfg.rtol,
+            atol=cfg.atol,
+            max_step=cfg.max_step,
+            min_step=cfg.min_step,
+            max_steps=max_steps,
+            order=cfg.order,
+        )
 
-    # -- Perturbation kwargs -------------------------------------------------
+    # -- Perturbation builder ------------------------------------------------
 
-    def _perturbation_kwargs(
+    def _build_perturbations(
         self,
         scenario: Scenario,
         spacecraft: Spacecraft,
-    ) -> dict[str, Any]:
+    ) -> list[Any]:
+        """Build a list of typed perturbation objects for the native backend."""
         if not scenario.perturbations:
-            return {}
+            return []
 
         sat = spacecraft.satellite
-        perturbations: list[dict[str, Any]] = []
+        perturbations: list[Any] = []
 
         for body_name, config in scenario.perturbations.items():
             body = scenario.bodies.get(body_name)
@@ -584,14 +615,13 @@ class Propagator:
                 j_coeffs = [body.j2, body.j3, body.j4]
                 degree = max(2, gravity.degree)
                 j_coeffs = j_coeffs[: degree - 1]
-                perturbations.append({
-                    "type": "zonal_harmonics",
-                    "body_mu": body.mu,
-                    "body_radius": body.radius_km,
-                    "j_coeffs": j_coeffs,
-                    "pole_ra": body.pole_ra,
-                    "pole_dec": body.pole_dec,
-                })
+                perturbations.append(ZonalHarmonics(
+                    body_mu=body.mu,
+                    body_radius=body.radius_km,
+                    j_coeffs=j_coeffs,
+                    pole_ra=body.pole_ra,
+                    pole_dec=body.pole_dec,
+                ))
 
             # Atmospheric drag
             drag = config.drag
@@ -604,35 +634,31 @@ class Propagator:
                     omega_mag * math.cos(pole_dec_rad) * math.sin(pole_ra_rad),
                     omega_mag * math.sin(pole_dec_rad),
                 ]
-                perturbations.append({
-                    "type": "drag",
-                    "atmosphere": drag.atmosphere.value,
-                    "cd": sat.cd,
-                    "area_m2": sat.area_m2,
-                    "mass_kg": sat.mass_kg,
-                    "body_radius_km": body.radius_km,
-                    "rho0": body.atmo_rho0 if body.atmo_rho0 > 0 else 1.225,
-                    "h0": body.atmo_h0,
-                    "scale_height": body.atmo_scale_h if body.atmo_scale_h > 0 else 8.5,
-                    "omega": omega_vec,
-                })
+                perturbations.append(AtmosphericDrag(
+                    cd=sat.cd,
+                    area_m2=sat.area_m2,
+                    mass_kg=sat.mass_kg,
+                    body_radius_km=body.radius_km,
+                    omega=omega_vec,
+                    atmosphere=drag.atmosphere.value,
+                    rho0=body.atmo_rho0 if body.atmo_rho0 > 0 else 1.225,
+                    h0=body.atmo_h0,
+                    scale_height=body.atmo_scale_h if body.atmo_scale_h > 0 else 8.5,
+                ))
 
             # Solar radiation pressure
             srp = config.srp
             if srp.enabled:
-                perturbations.append({
-                    "type": "srp",
-                    "eclipse_model": srp.eclipse.value,
-                    "cr": sat.cr,
-                    "area_m2": sat.area_m2,
-                    "mass_kg": sat.mass_kg,
-                    "sun_radius_km": srp.sun_radius_km or 695700.0,
-                    "occulting_body_radius_km": srp.occulting_body_radius_km or (body.radius_km or 0.0),
-                })
+                perturbations.append(SolarRadiationPressure(
+                    cr=sat.cr,
+                    area_m2=sat.area_m2,
+                    mass_kg=sat.mass_kg,
+                    occulting_body_radius_km=srp.occulting_body_radius_km or (body.radius_km or 0.0),
+                    eclipse_model=srp.eclipse.value,
+                    sun_radius_km=srp.sun_radius_km or 695700.0,
+                ))
 
-        if not perturbations:
-            return {}
-        return {"perturbations": perturbations}
+        return perturbations
 
     # -- Maneuver serialization ----------------------------------------------
 
@@ -720,16 +746,15 @@ class Propagator:
         num_points: int,
         scenario: Scenario,
     ) -> PropagationResult:
-        """Convert native maneuver integration result to PropagationResult.
+        """Convert native ManeuverResult to PropagationResult.
 
-        The native maneuver integrators return a tuple:
-        (times, states, derivs, accepted, rejected, event_hit, event_time, event_state[, resolved_epochs])
-        We resample the adaptive results to a uniform grid and extract resolved epochs.
+        The native maneuver integrators now return a ManeuverResult object
+        with .times, .states, .resolved_maneuver_epochs attributes.
+        We resample the adaptive results to a uniform grid.
         """
-        raw_parts = list(raw)
-        raw_times = raw_parts[0]
-        raw_states = raw_parts[1]
-        resolved_epochs = list(raw_parts[8]) if len(raw_parts) > 8 else None
+        raw_times = raw.times
+        raw_states = raw.states
+        resolved_epochs_arr = raw.resolved_maneuver_epochs
 
         # Resample adaptive results to uniform grid
         times_arr = np.asarray(raw_times, dtype=np.float64)
@@ -748,28 +773,25 @@ class Propagator:
             central_body=scenario.central_body,
         )
 
+        resolved_epochs = None
+        if resolved_epochs_arr is not None:
+            resolved_epochs = [float(e) for e in resolved_epochs_arr]
+
         return PropagationResult(
             trajectory=trajectory,
-            resolved_maneuver_epochs=[float(e) for e in resolved_epochs] if resolved_epochs else None,
+            resolved_maneuver_epochs=resolved_epochs,
         )
 
     # -- Result conversion ---------------------------------------------------
 
     def _to_result(self, result: Any, scenario: Scenario) -> PropagationResult:
-        """Convert native backend result to a PropagationResult.
+        """Convert native backend PropagationResult to a Python PropagationResult.
 
-        The native module returns a tuple:
-        (times, states, derivs, accepted_steps, rejected_steps,
-         event_hit, event_time, event_state, [accel_diag])
+        The native module now returns a PropagationResult object with
+        .times, .states, .accel_diagnostics attributes.
         """
-        if isinstance(result, tuple):
-            times = result[0]
-            states = result[1]
-            accel_diag_raw = result[8] if len(result) > 8 else None
-        else:
-            times = result["times"]
-            states = result["states"]
-            accel_diag_raw = result.get("acceleration_diagnostics")
+        times = result.times
+        states = result.states
 
         if hasattr(times, "tolist"):
             times = times.tolist()
@@ -784,6 +806,8 @@ class Propagator:
             central_body=scenario.central_body,
         )
 
+        # Extract acceleration diagnostics from the native result object
+        accel_diag_raw = result.accel_diagnostics
         accel_diag = self._parse_acceleration_diagnostics(accel_diag_raw)
         return PropagationResult(trajectory=trajectory, acceleration_diagnostics=accel_diag)
 
@@ -791,19 +815,27 @@ class Propagator:
 
     @staticmethod
     def _parse_acceleration_diagnostics(raw: Any) -> Optional[AccelerationDiagnostics]:
-        """Parse raw acceleration diagnostics from native result into a typed model."""
-        if raw is None or not isinstance(raw, Mapping):
+        """Parse raw acceleration diagnostics from native result into a typed model.
+
+        Accepts either a native AccelerationDiagnostics object (with .term_ids,
+        .sample_times, .values_flat attributes) or a dict/Mapping.
+        """
+        if raw is None:
             return None
 
-        sample_times_raw = raw.get("sample_times")
-        term_ids_raw = raw.get("term_ids")
-        values_flat_raw = raw.get("values_flat")
+        # Handle native AccelerationDiagnostics object (attribute access)
+        if hasattr(raw, "term_ids") and hasattr(raw, "sample_times") and hasattr(raw, "values_flat"):
+            term_ids_raw = raw.term_ids
+            sample_times_raw = raw.sample_times
+            values_flat_raw = raw.values_flat
+        elif isinstance(raw, Mapping):
+            sample_times_raw = raw.get("sample_times")
+            term_ids_raw = raw.get("term_ids")
+            values_flat_raw = raw.get("values_flat")
+        else:
+            return None
 
-        if not isinstance(sample_times_raw, (list, tuple)):
-            return None
-        if not isinstance(term_ids_raw, (list, tuple)):
-            return None
-        if not isinstance(values_flat_raw, (list, tuple)):
+        if sample_times_raw is None or term_ids_raw is None or values_flat_raw is None:
             return None
 
         sample_times = [float(v) for v in sample_times_raw]
@@ -830,9 +862,9 @@ class Propagator:
                 k += 3
 
         return AccelerationDiagnostics(
-            frame=ReferenceFrame(raw.get("frame", "J2000")),
-            units=str(raw.get("units", "model_acceleration_units")),
-            sample_source=str(raw.get("sample_source", "internal_accepted_steps")),
+            frame=ReferenceFrame("J2000"),
+            units="model_acceleration_units",
+            sample_source="internal_accepted_steps",
             sample_times=sample_times,
             term_ids=term_ids,
             values_by_term=values_by_term,
