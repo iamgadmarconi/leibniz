@@ -144,31 +144,93 @@ impl NativeSpiceBackend {
         inner.lib.spk_coverage(kernel_paths, spice_id)
     }
 
-    /// Offset a body-centered trajectory to heliocentric by adding the
-    /// central body's SPICE state at each time.
+    /// Rotate body-centered states to `output_frame`, then offset to
+    /// heliocentric by adding the central body's SPICE state.
     ///
-    /// `states` are `[x,y,z,vx,vy,vz]` relative to `central_body`.
-    /// `times` are absolute ephemeris times.
+    /// `states` are `[x,y,z,vx,vy,vz]` relative to `central_body` in
+    /// `input_frame`.  If `input_frame != output_frame`, states are rotated
+    /// via `sxform` before the translational offset.  The SPICE position
+    /// lookup uses `output_frame`.
     pub fn offset_to_heliocentric(
         &self,
         states: &[[f64; 6]],
         times: &[f64],
         central_body: &str,
-        frame: &str,
+        input_frame: &str,
+        output_frame: &str,
     ) -> LeibnizResult<Vec<[f64; 6]>> {
-        let cb_states = self.spkezr_batch(central_body, times, frame, "NONE", "10")?;
+        // Rotation matrix (identity when frames match)
+        let needs_rotation = input_frame != output_frame;
+        let rot = if needs_rotation && !times.is_empty() {
+            Some(self.sxform(input_frame, output_frame, times[0])?)
+        } else {
+            None
+        };
+
+        let cb_states = self.spkezr_batch(central_body, times, output_frame, "NONE", "10")?;
         let mut out = Vec::with_capacity(states.len());
         for (st, cb) in states.iter().zip(cb_states.iter()) {
+            let s = if let Some(ref m) = rot {
+                let mut r = [0.0f64; 6];
+                for i in 0..6 {
+                    for j in 0..6 {
+                        r[i] += m[i][j] * st[j];
+                    }
+                }
+                r
+            } else {
+                *st
+            };
             out.push([
-                st[0] + cb[0],
-                st[1] + cb[1],
-                st[2] + cb[2],
-                st[3] + cb[3],
-                st[4] + cb[4],
-                st[5] + cb[5],
+                s[0] + cb[0], s[1] + cb[1], s[2] + cb[2],
+                s[3] + cb[3], s[4] + cb[4], s[5] + cb[5],
             ]);
         }
         Ok(out)
+    }
+
+    /// Rotate state vectors from one SPICE frame to another.
+    ///
+    /// Uses `sxform` to get the 6×6 state transformation matrix at `et`,
+    /// then applies it to each `[x,y,z,vx,vy,vz]` state.  For inertial
+    /// frames the matrix is constant, so a single `et` suffices.
+    pub fn rotate_states(
+        &self,
+        states: &[[f64; 6]],
+        from_frame: &str,
+        to_frame: &str,
+        et: f64,
+    ) -> LeibnizResult<Vec<[f64; 6]>> {
+        let m = self.sxform(from_frame, to_frame, et)?;
+        let mut out = Vec::with_capacity(states.len());
+        for s in states {
+            let mut r = [0.0f64; 6];
+            for i in 0..6 {
+                for j in 0..6 {
+                    r[i] += m[i][j] * s[j];
+                }
+            }
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    /// Rotate a single state vector from one SPICE frame to another.
+    pub fn rotate_state(
+        &self,
+        state: &[f64; 6],
+        from_frame: &str,
+        to_frame: &str,
+        et: f64,
+    ) -> LeibnizResult<[f64; 6]> {
+        let m = self.sxform(from_frame, to_frame, et)?;
+        let mut r = [0.0f64; 6];
+        for i in 0..6 {
+            for j in 0..6 {
+                r[i] += m[i][j] * state[j];
+            }
+        }
+        Ok(r)
     }
 
     /// Offset CR3BP barycentric-inertial trajectory to heliocentric.

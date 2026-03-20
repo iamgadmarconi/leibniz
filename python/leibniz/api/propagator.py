@@ -252,7 +252,43 @@ class Propagator:
         # Burns
         if burns:
             body_names = dynamics.bodies if isinstance(dynamics, NBodyDynamics) else None
-            req["burns"] = [self._serialize_burn(b, body_names) for b in burns]
+            serialized = [self._serialize_burn(b, body_names) for b in burns]
+
+            is_nbody = isinstance(dynamics, NBodyDynamics)
+
+            # N-body propagation operates in ECLIPJ2000.  Burns from the
+            # objective planner are in J2000 (the spacecraft/form frame).
+            # Rotate burn delta-v vectors via the Rust SPICE backend.
+            if is_nbody:
+                epoch_et = dynamics.epoch.value
+                for sb in serialized:
+                    dv = sb.get("delta_v")
+                    if dv is None or len(dv) < 3:
+                        continue
+                    frame = sb.get("frame", "inertial")
+                    ep = sb.get("epoch", "event")
+                    if frame in ("J2000", "inertial"):
+                        rotated = _native.spice_rotate_state(
+                            [0.0, 0.0, 0.0, dv[0], dv[1], dv[2]],
+                            "J2000", "ECLIPJ2000", 0.0,
+                        )
+                        sb["delta_v"] = [rotated[3], rotated[4], rotated[5]]
+                    elif frame.lower() == "vnb":
+                        # VNB burns carry a body reference for lazy frame_origin
+                        # resolution.  Look up the body's Sun-centered ECLIPJ2000
+                        # state via SPICE so the integrator can compute the
+                        # correct relative velocity at burn time.
+                        origin_body = sb.pop("frame_origin_body", None)
+                        if origin_body and isinstance(ep, (int, float)):
+                            try:
+                                body_state = EphemerisService.get().get_body_state(
+                                    origin_body, epoch_et + ep,
+                                )
+                                sb["frame_origin"] = list(body_state[:6])
+                            except Exception:
+                                pass
+
+            req["burns"] = serialized
 
         # Model-specific fields
         if isinstance(dynamics, TwoBodyDynamics):
@@ -373,18 +409,22 @@ class Propagator:
                     states, times, scenario.epoch.value,
                     system_info["primary"], system_info["secondary"], system_info["mu"],
                 )
-        # Two-body / Custom: offset body-centered to heliocentric
+        # Two-body / Custom: rotate to ECLIPJ2000 and offset to heliocentric.
+        # Propagation is body-centered equatorial; rendering expects ecliptic.
         elif isinstance(dynamics, (TwoBodyDynamics, CustomDynamics)):
             cb = scenario.central_body
             if cb and cb != "sun" and scenario.epoch:
-                states = self._offset_to_heliocentric(states, times, scenario.epoch.value, cb)
+                input_frame = scenario.frame.value if scenario.frame else "ECLIPJ2000"
+                states = self._offset_to_heliocentric(
+                    states, times, scenario.epoch.value, cb, input_frame,
+                )
 
-        # N-body states are already heliocentric (sun-centered)
+        # N-body states are already heliocentric ECLIPJ2000 (sun-centered)
 
         trajectory = Trajectory(
             times=times,
             states=states,
-            frame=scenario.frame,
+            frame=ReferenceFrame.ECLIPJ2000,
             epoch_offset=scenario.epoch,
             central_body=scenario.central_body,
         )
@@ -447,12 +487,16 @@ class Propagator:
         if isinstance(dynamics, CR3BPDynamics):
             return y0
 
-        # N-body: offset body-relative state to sun-centered
+        # N-body: rotate J2000→ECLIPJ2000 then offset to sun-centered.
+        # N-body dynamics operates in ECLIPJ2000; spacecraft state is equatorial.
         if isinstance(dynamics, NBodyDynamics):
+            epoch = dynamics.epoch.value
+            if scenario.frame == ReferenceFrame.J2000:
+                ecl = _native.spice_rotate_state(y0.tolist(), "J2000", "ECLIPJ2000", epoch)
+                y0 = np.array(ecl, dtype=np.float64)
             cb = scenario.central_body
             if cb and cb != "sun":
                 ephemeris = EphemerisService.get()
-                epoch = dynamics.epoch.value
                 body_state = ephemeris.get_body_state(cb, epoch)
                 for i in range(min(len(y0), 6)):
                     y0[i] += body_state[i]
@@ -467,17 +511,21 @@ class Propagator:
         times: list[float],
         epoch: float,
         central_body: str,
+        input_frame: str = "ECLIPJ2000",
     ) -> list[list[float]]:
-        """Offset body-centered trajectory states to heliocentric.
+        """Rotate and offset body-centered trajectory states to heliocentric.
 
-        Delegates to the native Rust layer which holds the SPICE lock once
-        and computes the central body's state at each time efficiently.
+        Delegates to the native Rust layer which rotates states from
+        ``input_frame`` to ECLIPJ2000 (if needed) and adds the central
+        body's SPICE position, all in a single pass.
         """
         ephemeris = EphemerisService.get()
         entry = ephemeris.resolve_body(central_body)
         spice_id = str(entry.spice_id) if entry else central_body
         times = [epoch + t for t in times]
-        result = _native.spice_offset_to_heliocentric(states, times, spice_id)
+        result = _native.spice_offset_to_heliocentric(
+            states, times, spice_id, input_frame, "ECLIPJ2000",
+        )
         return result.tolist()
 
     @staticmethod
@@ -611,6 +659,9 @@ class Propagator:
         )
 
         out: dict[str, Any] = {"delta_v": dv, "frame": frame_str}
+
+        if burn.frame_origin_body:
+            out["frame_origin_body"] = burn.frame_origin_body
 
         if burn.trigger is not None:
             trig = burn.trigger

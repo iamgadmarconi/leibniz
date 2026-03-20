@@ -10,7 +10,7 @@
 use std::f64::consts::PI;
 
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::maneuvers::types::ImpulsiveBurnSpec;
+use crate::maneuvers::types::{BurnFrame, ImpulsiveBurnSpec};
 use crate::math::{
     add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3,
     split_pos_vel, sub3,
@@ -100,6 +100,7 @@ pub fn solve_circularize(ctx: &PlanningContext) -> LeibnizResult<StepResult> {
 pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
     let r1 = norm3(r);
+    let v_actual = norm3(v);
     let r2 = target_radius;
     let mu = ctx.mu;
 
@@ -109,13 +110,10 @@ pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult
 
     let a_t = (r1 + r2) / 2.0;
 
-    // Scalar magnitudes from vis-viva
-    let v_c1 = (mu / r1).sqrt();
+    // Vis-viva: speed needed at r1 for the transfer orbit SMA
     let v_t1 = (mu * (2.0 / r1 - 1.0 / a_t)).sqrt();
-    let v_c2 = (mu / r2).sqrt();
-    let v_t2 = (mu * (2.0 / r2 - 1.0 / a_t)).sqrt();
-    let dv1_mag = v_t1 - v_c1; // signed: positive = raise, negative = lower
-    let dv2_mag = v_c2 - v_t2; // circularize at target
+    // Use ACTUAL velocity, not circular assumption (orbit may be elliptical)
+    let dv1_mag = v_t1 - v_actual;
 
     let tof = PI * (a_t.powi(3) / mu).sqrt();
 
@@ -127,7 +125,9 @@ pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult
     let v_after_burn1 = add3(v, dv1);
     let (r2_actual, v2_pre) = propagate_kep(r, v_after_burn1, tof, mu);
 
-    // Burn 2: tangential at arrival
+    // Burn 2: circularize at actual arrival radius using actual arrival speed
+    let v_c2_actual = (mu / norm3(r2_actual)).sqrt();
+    let dv2_mag = v_c2_actual - norm3(v2_pre);
     let dv2 = tangential_burn(v2_pre, dv2_mag);
     let burn2 = ImpulsiveBurnSpec::new(ctx.epoch + tof, dv2);
 
@@ -157,6 +157,7 @@ pub fn solve_bielliptic(
 ) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
     let r1 = norm3(r);
+    let v_actual = norm3(v);
     let r2 = target_radius;
     let r_b = intermediate_radius;
     let mu = ctx.mu;
@@ -170,21 +171,14 @@ pub fn solve_bielliptic(
     let a_1 = (r1 + r_b) / 2.0;
     let a_2 = (r_b + r2) / 2.0;
 
-    let v_c1 = (mu / r1).sqrt();
+    // Vis-viva: speed needed at r1 for the first transfer ellipse
     let v_t1 = (mu * (2.0 / r1 - 1.0 / a_1)).sqrt();
-    let v_t1_b = (mu * (2.0 / r_b - 1.0 / a_1)).sqrt();
-    let v_t2_b = (mu * (2.0 / r_b - 1.0 / a_2)).sqrt();
-    let v_t2_r2 = (mu * (2.0 / r2 - 1.0 / a_2)).sqrt();
-    let v_c2 = (mu / r2).sqrt();
 
     let tof1 = PI * (a_1.powi(3) / mu).sqrt();
     let tof2 = PI * (a_2.powi(3) / mu).sqrt();
 
-    let dv1_mag = v_t1 - v_c1;
-    let dv2_mag = v_t2_b - v_t1_b; // transition at intermediate (note: directions may oppose)
-    let dv3_mag = v_c2 - v_t2_r2;
-
-    // Burn 1
+    // Burn 1: use actual velocity, not circular assumption
+    let dv1_mag = v_t1 - v_actual;
     let dv1 = tangential_burn(v, dv1_mag);
     let burn1 = ImpulsiveBurnSpec::new(ctx.epoch, dv1);
 
@@ -192,8 +186,9 @@ pub fn solve_bielliptic(
     let v_after1 = add3(v, dv1);
     let (r_at_b, v_at_b) = propagate_kep(r, v_after1, tof1, mu);
 
-    // Burn 2: at intermediate radius, the velocity direction reverses (half orbit)
-    // so dv2 is applied along the velocity direction at that point
+    // Burn 2: transition from first to second transfer ellipse at actual state
+    let v_t2_b = (mu * (2.0 / norm3(r_at_b) - 1.0 / a_2)).sqrt();
+    let dv2_mag = v_t2_b - norm3(v_at_b);
     let dv2 = tangential_burn(v_at_b, dv2_mag);
     let burn2 = ImpulsiveBurnSpec::new(ctx.epoch + tof1, dv2);
 
@@ -201,7 +196,9 @@ pub fn solve_bielliptic(
     let v_after2 = add3(v_at_b, dv2);
     let (r_at_r2, v_at_r2) = propagate_kep(r_at_b, v_after2, tof2, mu);
 
-    // Burn 3
+    // Burn 3: circularize at actual arrival radius
+    let v_c2_actual = (mu / norm3(r_at_r2)).sqrt();
+    let dv3_mag = v_c2_actual - norm3(v_at_r2);
     let dv3 = tangential_burn(v_at_r2, dv3_mag);
     let burn3 = ImpulsiveBurnSpec::new(ctx.epoch + tof1 + tof2, dv3);
 
@@ -404,6 +401,104 @@ pub fn solve_lambert_arc(
 // ---------------------------------------------------------------------------
 
 /// Compute escape burn in the actual inertial frame (tangential).
+/// Analytical capture from a hyperbolic approach into a bound transfer orbit.
+///
+/// Applies a retrograde burn at the current position to enter an elliptical
+/// transfer orbit. The transfer orbit is chosen with apoapsis at the current
+/// radius and periapsis derived from the target elements (or a reasonable
+/// default). The caller should follow up with element targeting from the
+/// resulting bound orbit to match remaining constraints.
+pub fn solve_hyperbolic_capture(
+    ctx: &PlanningContext,
+    targets: &[crate::objectives::types::ElementTarget],
+) -> LeibnizResult<StepResult> {
+    use crate::objectives::types::OrbitalElement;
+
+    let (r, v) = split_pos_vel(&ctx.state);
+    let r_mag = norm3(r);
+    let v_mag = norm3(v);
+    let mu = ctx.mu;
+
+    // Derive desired periapsis from target elements
+    let target_sma = targets
+        .iter()
+        .find_map(|t| {
+            if t.element == OrbitalElement::SemiMajorAxis {
+                Some(t.value)
+            } else {
+                None
+            }
+        });
+    let target_ecc = targets
+        .iter()
+        .find_map(|t| {
+            if t.element == OrbitalElement::Eccentricity {
+                Some(t.value)
+            } else {
+                None
+            }
+        });
+
+    // Target periapsis: from explicit elements, or default low orbit
+    let body_radius = ctx.central_body_radius.unwrap_or(0.0);
+    let r_p_target = match (target_sma, target_ecc) {
+        (Some(a), Some(e)) => a * (1.0 - e),
+        (Some(a), None) => {
+            // No eccentricity target — assume we want a reasonable periapsis.
+            // Use the target SMA as a lower bound (circular-ish target).
+            a * 0.8 // Slightly below SMA to allow eccentricity adjustment
+        }
+        _ => body_radius + 200.0, // Default low orbit
+    };
+
+    // Transfer orbit: apoapsis at current radius, periapsis at target
+    // a_transfer = (r_apoapsis + r_periapsis) / 2
+    let r_p_xfer = r_p_target.max(body_radius + 50.0); // Ensure above surface
+    let a_xfer = (r_mag + r_p_xfer) / 2.0;
+
+    // Vis-viva at current radius for the transfer orbit
+    let v_xfer_sq = mu * (2.0 / r_mag - 1.0 / a_xfer);
+    let v_xfer = if v_xfer_sq > 0.0 {
+        v_xfer_sq.sqrt()
+    } else {
+        // Fallback: circularize at current radius
+        (mu / r_mag).sqrt()
+    };
+
+    // Retrograde burn to enter transfer orbit
+    let dv_mag = v_xfer - v_mag; // Negative (retrograde)
+    let dv_inertial = tangential_burn(v, dv_mag);
+    let dv_abs = norm3(dv_inertial);
+
+    // Emit burn in VNB frame: [dv_mag, 0, 0] means pure tangential.
+    // dv_mag < 0 → retrograde. The integrator resolves VNB at propagation
+    // time using the actual spacecraft velocity relative to frame_origin,
+    // so the direction is correct even when the N-body trajectory diverges
+    // from the 2-body plan.  The caller must set frame_origin to the
+    // capture body's state.
+    let burns = if dv_abs > 1.0e-10 {
+        vec![ImpulsiveBurnSpec::with_frame(
+            ctx.epoch,
+            [dv_mag, 0.0, 0.0],
+            BurnFrame::Vnb,
+        )]
+    } else {
+        vec![]
+    };
+
+    // State threading uses inertial dv (correct within 2-body planner)
+    let v_post = add3(v, dv_inertial);
+    let (r_final, v_final) = propagate_kep(r, v_post, 1.0, mu);
+
+    Ok(StepResult {
+        label: format!("Capture burn (Δv {:.3} km/s)", dv_abs),
+        burns,
+        delta_v: dv_abs,
+        final_state: join_state(r_final, v_final),
+        final_epoch: ctx.epoch + 1.0,
+    })
+}
+
 pub fn solve_escape(
     ctx: &PlanningContext,
     c3: f64,

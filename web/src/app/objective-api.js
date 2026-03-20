@@ -89,11 +89,16 @@ export async function executePlan() {
     // The server offsets them by the real ET epoch for ephemeris alignment.
     expandTimeWindows(objective, 0);
 
+    const st = getState();
+    const constraints = {};
+    if (st.primer_refine) constraints.primer_refine = true;
+
     const payload = {
       scenario: formCtx.scenario,
       spacecraft: formCtx.spacecraft,
       objective,
-      strategy: getState().strategy,
+      strategy: st.strategy,
+      constraints,
     };
 
     const result = await postJson("/objective/plan", payload);

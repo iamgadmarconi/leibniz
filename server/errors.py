@@ -1,11 +1,8 @@
 import asyncio
-import logging
 from functools import wraps
 from typing import Callable, TypeVar
 
 from fastapi import HTTPException
-
-_log = logging.getLogger(__name__)
 
 from leibniz.core.errors import (
     EphemerisError,
@@ -36,7 +33,6 @@ def handle_error(fn: Callable[..., T]) -> Callable[..., T]:
         except HTTPException:
             raise
         except Exception as e:
-            _log.exception("Unhandled error in %s", getattr(fn, "__qualname__", repr(fn)))
             raise HTTPException(status_code=500, detail=str(e)) from e
 
     @wraps(fn)
@@ -56,7 +52,6 @@ def handle_error(fn: Callable[..., T]) -> Callable[..., T]:
         except HTTPException:
             raise
         except Exception as e:
-            _log.exception("Unhandled error in %s", getattr(fn, "__qualname__", repr(fn)))
             raise HTTPException(status_code=500, detail=str(e)) from e
 
     if asyncio.iscoroutinefunction(fn):

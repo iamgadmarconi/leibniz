@@ -16,6 +16,7 @@ class BaseBurnSpec(LeibnizBaseModel):
     type: BurnType
     epoch_with_frame: Optional[EpochWithFrame] = None
     trigger: Optional[EventTriggerSpec] = None
+    frame_origin_body: Optional[str] = None
 
 
 class ImpulsiveBurnSpec(BaseBurnSpec):

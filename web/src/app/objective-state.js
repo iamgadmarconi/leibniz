@@ -165,6 +165,7 @@ function nextId() {
 const store = createStore({
   queue: [],
   strategy: "auto",
+  primer_refine: false,
   plan_result: null,
   planning: false,
 });
@@ -248,6 +249,10 @@ export function clearQueue() {
 
 export function setStrategy(strategy) {
   store.setState({ strategy });
+}
+
+export function setPrimerRefine(enabled) {
+  store.setState({ primer_refine: enabled });
 }
 
 export function setPlanResult(result) {

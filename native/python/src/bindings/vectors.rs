@@ -62,6 +62,8 @@ fn compute_frame_xyz_basis<'py>(
         trajectory_states: None,
         sample_times: Some(&times),
         trajectory_times: None,
+        reference_states: None,
+        reference_times: None,
     };
 
     let frame_params_map = extract_frame_params(frame_params)?;

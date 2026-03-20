@@ -350,6 +350,8 @@ impl FrameVectorsRequest {
             trajectory_states: self.trajectory_states.as_deref(),
             sample_times: self.sample_times.as_deref(),
             trajectory_times: self.trajectory_times.as_deref(),
+            reference_states: None,
+            reference_times: None,
         };
 
         let frame_xyz = frame_xyz_basis(spice, frame_type, reference_body, frame_params, &ctx)?;

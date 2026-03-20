@@ -33,8 +33,6 @@ pub(super) fn body_elements(
     let state = table.state_at(et);
     let (r, v) = crate::math::split_pos_vel(&state);
 
-    // Use the Sun's mu for heliocentric body elements (the body orbits the Sun).
-    // For now we use ctx.mu which should be set to the parent body's mu.
     let el = ic2par_ta(r, v, ctx.mu);
 
     Ok(el)
@@ -100,10 +98,10 @@ pub(super) fn scan_body_transfer(
 
     // Build departure grid (pure geometry -- lives in transfers/)
     let (departure_states, departures) =
-        build_departure_grid(r, v, ctx.mu, ctx.epoch, dep_span, 61);
+        build_departure_grid(r, v, ctx.mu, ctx.epoch, dep_span, 181);
 
     // Build arrival grid from body ephemeris (requires PlanningContext)
-    let n_arr = 61;
+    let n_arr = 181;
     let mut arr_start = (ctx.epoch + hohmann_tof * 0.5)
         .max(window.earliest)
         .max(ctx.epoch + 1.0);

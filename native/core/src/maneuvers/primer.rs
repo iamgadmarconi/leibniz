@@ -709,6 +709,62 @@ fn find_max_magnitude(samples: &[PrimerSample]) -> (f64, f64, [f64; 3]) {
 }
 
 // ---------------------------------------------------------------------------
+// Structured burn mutations (for NLP re-solve loop)
+// ---------------------------------------------------------------------------
+
+/// Structured burn plan mutations derived from primer violations.
+///
+/// Unlike the heuristic `improve_trajectory`, these mutations carry only the
+/// structural information (where to add/remove/shift) without applying
+/// heuristic delta-v magnitudes. The NLP re-solve loop uses these to
+/// adjust the burn count and warm-start the optimizer.
+pub struct PrimerMutations {
+    /// Burns to add: (time, primer direction unit vector).
+    pub additions: Vec<(f64, [f64; 3])>,
+    /// Burn indices to remove.
+    pub removals: Vec<usize>,
+    /// Burn time shifts: (burn index, shift in seconds).
+    pub time_shifts: Vec<(usize, f64)>,
+}
+
+/// Extract structured mutations from primer analysis (no heuristic magnitudes).
+pub fn violations_to_burn_mutations(analysis: &PrimerAnalysisResult) -> PrimerMutations {
+    let mut mutations = PrimerMutations {
+        additions: Vec::new(),
+        removals: Vec::new(),
+        time_shifts: Vec::new(),
+    };
+
+    for violation in &analysis.violations {
+        match violation {
+            PrimerViolation::CoastExceedsUnity {
+                time, direction, ..
+            } => {
+                mutations.additions.push((*time, *direction));
+            }
+            PrimerViolation::BurnBelowUnity { burn_index, .. } => {
+                mutations.removals.push(*burn_index);
+            }
+            PrimerViolation::BurnNonStationaryRate {
+                burn_index,
+                magnitude_rate,
+            } => {
+                let shift = -magnitude_rate * 10.0; // heuristic damping
+                mutations.time_shifts.push((*burn_index, shift));
+            }
+            PrimerViolation::BurnMisaligned { .. } => {
+                // Alignment corrected by BVP solver on re-analysis
+            }
+        }
+    }
+
+    mutations.removals.sort_unstable();
+    mutations.removals.dedup();
+
+    mutations
+}
+
+// ---------------------------------------------------------------------------
 // Trajectory improvement
 // ---------------------------------------------------------------------------
 
@@ -805,8 +861,11 @@ pub fn optimize_primer(
         ));
     }
 
+    let initial_dv = initial_plan.total_delta_v;
     let mut current_plan = initial_plan.clone();
-    let mut dv_history = vec![current_plan.total_delta_v];
+    let mut best_plan = initial_plan.clone();
+    let mut best_dv = initial_dv;
+    let mut dv_history = vec![initial_dv];
     let mut converged = false;
     let mut final_analysis = None;
     let mut iterations = 0;
@@ -853,6 +912,17 @@ pub fn optimize_primer(
         let dv_new = new_plan.total_delta_v;
         dv_history.push(dv_new);
 
+        // Track best plan seen
+        if dv_new < best_dv {
+            best_plan = new_plan.clone();
+            best_dv = dv_new;
+        }
+
+        // Abort if delta-v has diverged significantly from the initial plan.
+        if dv_new > initial_dv * 2.0 {
+            break;
+        }
+
         // Check delta-v convergence
         let dv_old = current_plan.total_delta_v;
         if dv_old > 1.0e-15 && ((dv_old - dv_new) / dv_old).abs() < spec.dv_tol {
@@ -875,8 +945,16 @@ pub fn optimize_primer(
             break;
         }
 
+        // Only accept the improved plan if it didn't degrade delta-v.
+        if dv_new <= dv_old + 1e-10 {
+            current_plan = new_plan;
+        } else {
+            // Improvement made things worse; revert to best seen and stop.
+            current_plan = best_plan.clone();
+            break;
+        }
+
         final_analysis = Some(analysis);
-        current_plan = new_plan;
     }
 
     let analysis = final_analysis.unwrap_or(PrimerAnalysisResult {
@@ -886,8 +964,15 @@ pub fn optimize_primer(
         is_optimal: false,
     });
 
+    // Return the best plan seen during optimization.
+    let final_plan = if best_dv <= current_plan.total_delta_v {
+        best_plan
+    } else {
+        current_plan
+    };
+
     Ok(PrimerOptimizationResult {
-        plan: current_plan,
+        plan: final_plan,
         analysis,
         iterations,
         converged,

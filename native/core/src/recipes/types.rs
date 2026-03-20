@@ -138,6 +138,9 @@ pub enum StepKind {
         /// Inbound V-infinity vector. `None` means "computed from prior step".
         v_inf: Option<[f64; 3]>,
         target_elements: Vec<ElementTarget>,
+        /// Target body name for frame/mu switching. When set, the planner
+        /// converts to body-relative coordinates and uses the body's mu.
+        body: Option<String>,
     },
 
     /// Delegate to the MGA optimizer (for multi-body tours).

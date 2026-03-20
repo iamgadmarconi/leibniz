@@ -14,10 +14,10 @@ use crate::objectives::types::{
 use crate::recipes::types::{CoastUntil, RecipeStep, StepKind};
 
 use super::coast::coast_to_event;
-use super::problems::element::solve_element_targeting;
+use super::problems::element::{solve_element_targeting, solve_element_targeting_with_primer_loop};
 use super::problems::transfer::{
-    solve_bielliptic, solve_circularize, solve_escape, solve_hohmann, solve_lambert_arc,
-    solve_match_plane, solve_plane_change, solve_tangential_burn,
+    solve_bielliptic, solve_circularize, solve_escape, solve_hohmann, solve_hyperbolic_capture,
+    solve_lambert_arc, solve_match_plane, solve_plane_change, solve_tangential_burn,
 };
 
 /// Execute a sequence of recipe steps, threading state between them.
@@ -30,7 +30,7 @@ pub fn execute_steps(
     let mut results = Vec::new();
     let mut current_ctx = ctx.clone();
 
-    for (_i, step) in steps.iter().enumerate() {
+    for step in steps {
         let result = execute_step(step, &current_ctx, integrator, strategy)?;
 
         // Thread state: next step starts from this step's final state/epoch
@@ -104,17 +104,127 @@ fn execute_step(
         StepKind::Capture {
             v_inf: _,
             target_elements,
+            body,
         } => {
-            // Capture is essentially element targeting from a hyperbolic state
-            let model = build_dynamics_model(ctx)?;
-            solve_element_targeting(
-                model.as_ref(),
-                ctx,
-                target_elements,
-                2,
-                integrator,
-                strategy,
-            )
+            // When a target body is specified, convert to body-relative
+            // coordinates and switch to the body's mu for capture solving.
+            if let Some(body_name) = body {
+                let body_table = ctx.find_body(body_name).ok_or_else(|| {
+                    LeibnizError::validation(format!(
+                        "Capture body '{}' not found in ephemerides",
+                        body_name
+                    ))
+                })?;
+
+                let body_mu = body_table.mu;
+                let body_radius = body_table.radius_km;
+                let body_state = body_table.state_at(ctx.epoch);
+
+                // Convert spacecraft state to body-relative
+                let rel_state = [
+                    ctx.state[0] - body_state[0],
+                    ctx.state[1] - body_state[1],
+                    ctx.state[2] - body_state[2],
+                    ctx.state[3] - body_state[3],
+                    ctx.state[4] - body_state[4],
+                    ctx.state[5] - body_state[5],
+                ];
+
+                let mut capture_ctx = ctx.clone();
+                capture_ctx.state = rel_state;
+                capture_ctx.mu = body_mu;
+                capture_ctx.dynamics_mode = DynamicsMode::TwoBody { mu: body_mu };
+                capture_ctx.central_body_radius = Some(body_radius);
+
+                // Use analytical capture for hyperbolic approach, NLP for bound orbits
+                let (r_rel, v_rel) = split_pos_vel(&capture_ctx.state);
+                let r_rel_mag = crate::math::norm3(r_rel);
+                let v_rel_mag = crate::math::norm3(v_rel);
+                let energy = v_rel_mag.powi(2) / 2.0 - body_mu / r_rel_mag;
+
+                let mut result = if energy > 0.0 {
+                    // Hyperbolic approach: two-phase capture.
+                    // Phase 1: analytical retrograde burn to enter a bound transfer orbit
+                    let mut capture_result =
+                        solve_hyperbolic_capture(&capture_ctx, target_elements)?;
+
+                    // Tag VNB capture burns with the body's state as frame_origin
+                    // so the integrator can compute the correct retrograde direction
+                    // relative to the actual (N-body) velocity at burn time.
+                    for burn in &mut capture_result.burns {
+                        if burn.frame == crate::maneuvers::types::BurnFrame::Vnb {
+                            burn.frame_origin = body_state;
+                        }
+                    }
+
+                    // Phase 2: NLP element targeting from the bound orbit
+                    let mut phase2_ctx = capture_ctx.clone();
+                    phase2_ctx.state = capture_result.final_state;
+                    phase2_ctx.epoch = capture_result.final_epoch;
+
+                    let model = build_dynamics_model(&phase2_ctx)?;
+                    let refine_result = solve_element_targeting(
+                        model.as_ref(),
+                        &phase2_ctx,
+                        target_elements,
+                        2,
+                        integrator,
+                        strategy,
+                    )?;
+
+                    // Merge both phases into one StepResult
+                    let mut all_burns = capture_result.burns;
+                    all_burns.extend(refine_result.burns);
+                    let total_dv = capture_result.delta_v + refine_result.delta_v;
+
+                    StepResult {
+                        label: format!(
+                            "Capture + orbit adjust ({} burns, Δv {:.3} km/s)",
+                            all_burns.len(),
+                            total_dv,
+                        ),
+                        burns: all_burns,
+                        delta_v: total_dv,
+                        final_state: refine_result.final_state,
+                        final_epoch: refine_result.final_epoch,
+                    }
+                } else {
+                    // Already in bound orbit → NLP element targeting directly
+                    let model = build_dynamics_model(&capture_ctx)?;
+                    solve_element_targeting(
+                        model.as_ref(),
+                        &capture_ctx,
+                        target_elements,
+                        2,
+                        integrator,
+                        strategy,
+                    )?
+                };
+
+                // Convert final state back to heliocentric
+                let body_state_final = body_table.state_at(result.final_epoch);
+                result.final_state = [
+                    result.final_state[0] + body_state_final[0],
+                    result.final_state[1] + body_state_final[1],
+                    result.final_state[2] + body_state_final[2],
+                    result.final_state[3] + body_state_final[3],
+                    result.final_state[4] + body_state_final[4],
+                    result.final_state[5] + body_state_final[5],
+                ];
+
+                Ok(result)
+            } else {
+                // Generic capture (no body switch) — same frame/mu
+                let model = build_dynamics_model(ctx)?;
+                solve_element_targeting(
+                    model.as_ref(),
+                    ctx,
+                    target_elements,
+                    2,
+                    integrator,
+                    strategy,
+                )
+            }
         }
 
         StepKind::MgaTour { .. } => {
@@ -224,5 +334,154 @@ pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> PlanResult {
         recipe_used: recipe_name.to_string(),
         steps_completed: steps,
         diagnostics: None,
+        primer_refined: false,
+        element_targets: None,
+        capture_body: None,
+    }
+}
+
+/// Refine a plan using primer vector theory.
+///
+/// First propagates the trajectory and runs primer analysis to check Lawden
+/// optimality conditions. If the trajectory is already optimal, marks it as
+/// refined (confirmed). If violations exist, runs iterative primer
+/// optimization and accepts the result only if delta-v does not increase.
+///
+/// Returns the original result unchanged when there are fewer than 2 burns
+/// or when primer analysis/optimization fails.
+pub fn refine_with_primer(
+    result: &PlanResult,
+    ctx: &PlanningContext,
+    integrator: IntegratorConfig,
+) -> PlanResult {
+    use crate::maneuvers::primer::{PrimerAnalysisSpec, PrimerOptimizationSpec};
+    use crate::maneuvers::sequence::propagate_with_maneuvers;
+    use crate::maneuvers::types::ManeuverPlan;
+    use crate::propagation::EventOptions;
+
+    if result.burns.len() < 2 {
+        return result.clone();
+    }
+
+    let model = match build_dynamics_model(ctx) {
+        Ok(m) => m,
+        Err(_) => return result.clone(),
+    };
+
+    // Primer-in-the-loop NLP re-solve for element targeting problems.
+    // When element targets are available, re-solve with adjusted burn count
+    // based on primer violations instead of heuristic magnitude tweaking.
+    if let Some(ref targets) = result.element_targets {
+        if !targets.is_empty() && !result.steps_completed.is_empty() {
+            let last_step = result.steps_completed.last().unwrap();
+            match solve_element_targeting_with_primer_loop(
+                model.as_ref(),
+                ctx,
+                targets,
+                last_step,
+                integrator,
+                SolverStrategy::Local,
+                5,
+            ) {
+                Ok(refined_step) => {
+                    if refined_step.delta_v <= result.total_delta_v + 1e-10 {
+                        let mut refined = result.clone();
+                        refined.burns = refined_step.burns;
+                        refined.total_delta_v = refined_step.delta_v;
+                        refined.primer_refined = true;
+                        return refined;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    let plan = ManeuverPlan::from_burns(result.burns.clone());
+
+    // Determine propagation time span from burn epochs.
+    let first_epoch = result
+        .burns
+        .first()
+        .and_then(|b| b.epoch())
+        .unwrap_or(ctx.epoch);
+    let last_epoch = result
+        .burns
+        .last()
+        .and_then(|b| b.epoch())
+        .unwrap_or(ctx.epoch);
+    // Extend slightly past the last burn so the final coast arc is captured.
+    let t_end = last_epoch + (last_epoch - first_epoch).max(1.0) * 0.01 + 1.0;
+    let t_span = [ctx.epoch, t_end];
+
+    let analysis_spec = PrimerAnalysisSpec {
+        mu: Some(ctx.mu),
+        steps_per_arc: 200,
+        integrator,
+        unit_tol: 1e-4,
+        fd_step: 1.0,
+    };
+
+    // Phase 1: propagate and analyze — check if already optimal.
+    let trajectory = match propagate_with_maneuvers(
+        model.as_ref(),
+        &ctx.state,
+        &plan.burns,
+        t_span,
+        integrator,
+        200,
+        None,
+        EventOptions::default(),
+    ) {
+        Ok(t) => t,
+        Err(_) => return result.clone(),
+    };
+
+    let analysis = match crate::maneuvers::primer::analyze_primer(
+        model.as_ref(),
+        &trajectory,
+        &analysis_spec,
+    ) {
+        Ok(a) => a,
+        Err(_) => return result.clone(),
+    };
+
+    if analysis.is_optimal {
+        let mut confirmed = result.clone();
+        confirmed.primer_refined = true;
+        return confirmed;
+    }
+
+    // Phase 2: violations exist — run iterative primer optimization.
+    let opt_spec = PrimerOptimizationSpec {
+        analysis: analysis_spec,
+        max_iterations: 10,
+        dv_tol: 1e-6,
+        magnitude_tol: 1e-3,
+        steps_per_segment: 200,
+    };
+
+    let primer_result = match crate::maneuvers::primer::optimize_primer(
+        model.as_ref(),
+        &ctx.state,
+        &plan,
+        t_span,
+        &opt_spec,
+    ) {
+        Ok(r) => r,
+        Err(_) => return result.clone(),
+    };
+
+    // Accept only if delta-v strictly improved. Accepting "equal delta-v"
+    // with modified burn timing can violate trajectory constraints in
+    // multi-step plans (e.g., Lambert arc + capture).
+    if primer_result.plan.total_delta_v < result.total_delta_v - 1e-6 {
+        let mut refined = result.clone();
+        refined.burns = primer_result.plan.burns;
+        refined.total_delta_v = primer_result.plan.total_delta_v;
+        refined.primer_refined = true;
+        refined
+    } else {
+        result.clone()
     }
 }
