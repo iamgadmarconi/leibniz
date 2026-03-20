@@ -5,52 +5,6 @@ use crate::spice::SpiceBackend;
 use super::request::{GroundTrackRequest, validate_curve_points, validate_len_limit};
 use super::{FrameContext, FrameId, FrameResult, FrameSpec, MAX_GROUND_TRACK_TIMES};
 
-/// Day/night on the ground-track map uses geographic textures. In body-inertial and
-/// orbital-rotating frames the Sun direction in frame coordinates changes very slowly
-/// over a short arc, so scrubbing looks "stuck". For those frames, derive terminator and
-/// subsolar from the same body-fixed rotating ephemeris used for true ground track, while
-/// leaving trajectory states in the user-selected frame.
-fn ground_track_terminator_for_frame(
-    spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
-    ctx: &FrameContext<'_>,
-    body_ephemeris: &super::FrameBundle,
-    n_times: usize,
-    n_curve_points: usize,
-) -> Option<super::groundtrack::GroundTrackTerminator> {
-    let try_geographic = matches!(
-        spec.frame_id(),
-        FrameId::BodyInertial | FrameId::BodyOrbitalRotating
-    ) && spec.reference_body().is_some()
-        && spice.is_some();
-
-    if try_geographic {
-        if let Some(ref_body) = spec.reference_body() {
-            let fixed_spec = FrameSpec::BodyFixedRotating {
-                reference_body: ref_body.to_string(),
-            };
-            if let Ok((fixed_ephem, _)) =
-                super::engines::transform_frame_data(spice, &fixed_spec, ctx)
-            {
-                if let Some(gt) = super::groundtrack::compute_ground_track_terminator(
-                    &fixed_ephem,
-                    &fixed_spec,
-                    n_times,
-                    n_curve_points,
-                ) {
-                    return Some(gt);
-                }
-            }
-        }
-    }
-    super::groundtrack::compute_ground_track_terminator(
-        body_ephemeris,
-        spec,
-        n_times,
-        n_curve_points,
-    )
-}
-
 pub struct FrameService;
 
 impl FrameService {
@@ -64,11 +18,9 @@ impl FrameService {
             let (body_ephemeris, trajectory_states) =
                 super::engines::transform_frame_data(spice, spec, ctx)?;
             let ground_track_terminator = trajectory_states.as_ref().and_then(|states| {
-                ground_track_terminator_for_frame(
-                    spice,
-                    spec,
-                    ctx,
+                super::groundtrack::compute_ground_track_terminator(
                     &body_ephemeris,
+                    spec,
                     states.len(),
                     n_curve_points,
                 )
