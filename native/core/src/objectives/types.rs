@@ -373,6 +373,9 @@ pub struct ObjectiveConstraints {
     pub max_total_dv_km_s: Option<f64>,
     pub time_window: Option<TimeWindow>,
     pub burn_timing: BurnTimingHint,
+    /// Run primer vector refinement on the solution to check and improve
+    /// fuel-optimality. Only applied when the plan has ≥2 burns.
+    pub primer_refine: bool,
 }
 
 impl Default for ObjectiveConstraints {
@@ -382,6 +385,7 @@ impl Default for ObjectiveConstraints {
             max_total_dv_km_s: None,
             time_window: None,
             burn_timing: BurnTimingHint::Free,
+            primer_refine: false,
         }
     }
 }
@@ -445,4 +449,10 @@ pub struct PlanResult {
     pub steps_completed: Vec<StepResult>,
     /// Solver diagnostics (from the final/dominant solve).
     pub diagnostics: Option<SolverDiagnostics>,
+    /// Whether primer vector refinement was applied to this result.
+    pub primer_refined: bool,
+    /// Original element targets, retained for primer-in-the-loop re-optimization.
+    pub element_targets: Option<Vec<ElementTarget>>,
+    /// Body name for VNB capture burns (propagator resolves frame_origin via SPICE).
+    pub capture_body: Option<String>,
 }

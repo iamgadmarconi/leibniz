@@ -106,7 +106,9 @@ impl NativeFrameBundle {
     sample_times = None,
     trajectory_times = None,
     frame_params = None,
-    n_curve_points = 181
+    n_curve_points = 181,
+    reference_states = None,
+    reference_times = None
 ))]
 fn transform_frame_bundle<'py>(
     py: Python<'py>,
@@ -118,6 +120,8 @@ fn transform_frame_bundle<'py>(
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
     n_curve_points: usize,
+    reference_states: Option<&Bound<'py, PyList>>,
+    reference_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let bundle = NativeFrameBundle {
         input: parse_frame_bundle_from_dict(
@@ -125,6 +129,8 @@ fn transform_frame_bundle<'py>(
             trajectory_states,
             sample_times,
             trajectory_times,
+            reference_states,
+            reference_times,
         )?,
     };
     bundle.execute(py, frame_type, reference_body, frame_params, n_curve_points)

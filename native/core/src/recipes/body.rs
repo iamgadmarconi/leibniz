@@ -68,29 +68,43 @@ impl Recipe for MatchElementRecipe {
             }]);
         }
 
-        let value = match element {
-            OrbitalElement::SemiMajorAxis => body_el[0],
-            OrbitalElement::Eccentricity => body_el[1],
-            OrbitalElement::ArgPeriapsis => body_el[4],
-            OrbitalElement::TrueAnomaly => body_el[5],
-            _ => {
-                return Err(LeibnizError::validation(
-                    "equinoctial elements not supported for body matching",
-                ));
+        // Route to the same analytical solvers the dedicated element recipes use.
+        match element {
+            OrbitalElement::SemiMajorAxis => {
+                let target_sma = body_el[0];
+                Ok(vec![RecipeStep {
+                    kind: StepKind::TangentialBurn { target_sma },
+                    label: format!("Match SMA of {body} ({target_sma:.1} km)"),
+                    constraints: StepConstraints::default(),
+                }])
             }
-        };
-
-        Ok(vec![RecipeStep {
-            kind: StepKind::ElementTarget {
-                targets: vec![ElementTarget {
-                    element: *element,
-                    value,
-                }],
-                max_burns: 1,
-            },
-            label: format!("Match {element:?} of {body}"),
-            constraints: StepConstraints::default(),
-        }])
+            OrbitalElement::Eccentricity | OrbitalElement::ArgPeriapsis => {
+                let (r, v) = split_pos_vel(&ctx.state);
+                let current_el = ic2par_ta(r, v, ctx.mu);
+                let value = if *element == OrbitalElement::Eccentricity {
+                    body_el[1]
+                } else {
+                    body_el[4]
+                };
+                // Preserve geometry while changing the target element
+                let mut targets = vec![ElementTarget { element: *element, value }];
+                targets.push(ElementTarget { element: OrbitalElement::SemiMajorAxis, value: current_el[0] });
+                if *element != OrbitalElement::Eccentricity {
+                    targets.push(ElementTarget { element: OrbitalElement::Eccentricity, value: current_el[1] });
+                }
+                targets.push(ElementTarget { element: OrbitalElement::Inclination, value: current_el[2] });
+                Ok(vec![RecipeStep {
+                    kind: StepKind::ElementTarget { targets, max_burns: 2 },
+                    label: format!("Match {element:?} of {body}"),
+                    constraints: StepConstraints::default(),
+                }])
+            }
+            _ => {
+                Err(LeibnizError::validation(
+                    "equinoctial elements not supported for body matching",
+                ))
+            }
+        }
     }
 }
 
@@ -356,6 +370,7 @@ impl Recipe for OrbitInsertionRecipe {
             kind: StepKind::Capture {
                 v_inf: None,
                 target_elements: target_orbit.clone(),
+                body: Some(body.clone()),
             },
             label: format!("Capture into orbit around {body}"),
             constraints: StepConstraints::default(),
