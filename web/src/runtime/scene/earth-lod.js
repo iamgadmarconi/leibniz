@@ -1,4 +1,4 @@
-import * as THREE from "three";
+import { Color, Frustum, Group, Matrix4, Mesh, MeshPhongMaterial, Sphere, Vector3 } from "three";
 import {
   tileCenterDirection,
   tileAngularRadius,
@@ -12,13 +12,13 @@ const MERGE_THRESHOLD = 0.2;   // hysteresis — merge when tile subtends less t
 const TILE_SEGMENTS = 32;
 const NUM_FACES = 6;
 
-const _tileCenter = new THREE.Vector3();
-const _localTileCenter = new THREE.Vector3();
-const _camLocal = new THREE.Vector3();
-const _inverseWorld = new THREE.Matrix4();
-const _frustum = new THREE.Frustum();
-const _projScreenMatrix = new THREE.Matrix4();
-const _sphere = new THREE.Sphere();
+const _tileCenter = new Vector3();
+const _localTileCenter = new Vector3();
+const _camLocal = new Vector3();
+const _inverseWorld = new Matrix4();
+const _frustum = new Frustum();
+const _projScreenMatrix = new Matrix4();
+const _sphere = new Sphere();
 
 class QuadtreeNode {
   constructor(face, level, col, row) {
@@ -60,7 +60,7 @@ class QuadtreeNode {
 export class EarthLOD {
   constructor(sceneRadius) {
     this.sceneRadius = sceneRadius;
-    this.group = new THREE.Group();
+    this.group = new Group();
     this.group.name = "earth-lod";
     this.textureManager = new TileTextureManager();
     this.roots = [];
@@ -283,13 +283,13 @@ export class EarthLOD {
     node.geometry = geometry;
 
     // Fresh material — no equirectangular maps inherited
-    const material = new THREE.MeshPhongMaterial({
+    const material = new MeshPhongMaterial({
       shininess: 18,
-      specular: new THREE.Color(0x5a6672),
+      specular: new Color(0x5a6672),
     });
 
     node.material = material;
-    node.mesh = new THREE.Mesh(geometry, material);
+    node.mesh = new Mesh(geometry, material);
     node.mesh.visible = false;
     node.visible = false;
     node.textureLoaded = false;

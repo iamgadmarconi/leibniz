@@ -31,7 +31,7 @@ pub struct FrameCapabilities {
     pub requires_time_context: bool,
 }
 
-type FrameParseFn = fn(&str, HashMap<String, FrameParamValue>) -> LeibnizResult<FrameSpec>;
+type FrameParseFn = fn(&str, &HashMap<String, FrameParamValue>) -> LeibnizResult<FrameSpec>;
 type FrameTransformFn = fn(
     Option<&dyn SpiceBackend>,
     &FrameSpec,
@@ -134,7 +134,7 @@ impl FrameSpec {
     pub fn parse(
         frame_type: &str,
         reference_body: &str,
-        frame_params: HashMap<String, FrameParamValue>,
+        frame_params: &HashMap<String, FrameParamValue>,
     ) -> LeibnizResult<Self> {
         let frame_id = FrameId::parse(frame_type).ok_or_else(|| {
             let supported = FrameId::supported_ids().join("|");
@@ -221,12 +221,17 @@ pub(crate) fn expect_no_frame_params(
     if frame_params.is_empty() {
         return Ok(());
     }
-    let mut keys = frame_params.keys().cloned().collect::<Vec<_>>();
+    let mut keys = frame_params.keys().collect::<Vec<_>>();
     keys.sort();
+    let keys_str = keys
+        .iter()
+        .map(|k| k.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     Err(LeibnizError::ValueError(format!(
         "frame '{}' does not accept frame_params; unexpected keys: {}",
         frame_id.as_str(),
-        keys.join(", ")
+        keys_str
     )))
 }
 
@@ -242,16 +247,20 @@ pub(crate) fn reject_unknown_params(
                 .iter()
                 .any(|expected| expected == &key.as_str())
         })
-        .cloned()
         .collect::<Vec<_>>();
     unexpected.sort();
     if unexpected.is_empty() {
         return Ok(());
     }
+    let keys_str = unexpected
+        .iter()
+        .map(|k| k.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     Err(LeibnizError::ValueError(format!(
         "frame '{}' does not accept frame_params keys: {}",
         frame_id.as_str(),
-        unexpected.join(", ")
+        keys_str
     )))
 }
 
@@ -269,7 +278,7 @@ mod tests {
         let err = FrameSpec::parse(
             "sun_inertial",
             "earth",
-            HashMap::from([("foo".to_string(), FrameParamValue::Int(1))]),
+            &HashMap::from([("foo".to_string(), FrameParamValue::Int(1))]),
         )
         .expect_err("unexpected params should fail");
         assert!(err.to_string().contains("does not accept frame_params"));
@@ -280,7 +289,7 @@ mod tests {
         let spec = FrameSpec::parse(
             "cr3bp_rotating",
             "",
-            HashMap::from([
+            &HashMap::from([
                 (
                     "primary_body".to_string(),
                     FrameParamValue::String("Earth".to_string()),

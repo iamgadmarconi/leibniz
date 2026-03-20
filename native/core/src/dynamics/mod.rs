@@ -60,7 +60,7 @@ pub trait PropagationDynamics: DynamicsModel + AccelDiagnosticsProvider {}
 
 impl<T> PropagationDynamics for T where T: DynamicsModel + AccelDiagnosticsProvider {}
 
-pub fn list_models() -> Vec<ModelDescriptor> {
+pub fn list_models() -> &'static [ModelDescriptor] {
     ModelFactory::descriptors()
 }
 

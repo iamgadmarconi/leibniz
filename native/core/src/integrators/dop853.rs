@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::propagation::events::EventOptions;
 
 use super::utils::{
     adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
@@ -8,6 +9,7 @@ use super::utils::{
 use crate::events::{event_crossed, event_satisfied};
 
 use super::coefficients::dop853 as dop853_coeff;
+use super::common::compute_stages_sparse;
 use super::{
     EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
     RhsCallback, validate_steps, validate_tol,
@@ -37,10 +39,7 @@ fn dispatch(
     t_eval: &[f64],
     retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
+    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
     validate_tol(config.rtol, config.atol)?;
     validate_steps(config.max_step, config.min_step, config.max_steps)?;
@@ -55,10 +54,10 @@ fn dispatch(
         config.max_steps,
         retain_internal_history,
         event_fn,
-        direction,
-        terminal,
-        xtol,
-        gtol,
+        event_options.direction,
+        event_options.terminal,
+        event_options.xtol,
+        event_options.gtol,
     )
 }
 static C_MAIN: [f64; S] = dop853_coeff::c_main();
@@ -267,22 +266,15 @@ fn dop853_step(
 ) -> LeibnizResult<()> {
     let dim = y.len();
 
-    for i in 1..S {
-        y_stage.copy_from_slice(y);
-        for &(j, a) in MAIN_STAGE_ROW_TERMS[i] {
-            let ha = h * a;
-            let k_off = j * dim;
-            for d in 0..dim {
-                y_stage[d] += ha * k_flat[k_off + d];
-            }
-        }
-        rhs(
-            t + C_MAIN[i] * h,
-            y_stage,
-            &mut k_flat[i * dim..(i + 1) * dim],
-        )?;
-    }
+    // Stages 1..S via shared sparse-accumulation helper.
+    // MAIN_STAGE_ROW_TERMS[0] is empty (stage 0 = initial eval), so we pass
+    // &MAIN_STAGE_ROW_TERMS[1..] which maps index 0 -> stage 1, etc.
+    compute_stages_sparse(
+        rhs, t, y, h, &C_MAIN, &MAIN_STAGE_ROW_TERMS[1..], k_flat, y_stage,
+    )?;
 
+    // Output accumulation: fused y_high + err5 + err3.  Kept inline because
+    // it merges three accumulators per k-value — see common.rs header for rationale.
     y_high.copy_from_slice(y);
     err5.fill(0.0);
     err3.fill(0.0);
@@ -364,23 +356,20 @@ fn dop853_build_dense_cache(
 }
 
 fn dop853_eval_dense(y_old: &[f64], f_cache: &[f64], dim: usize, x: f64, out: &mut [f64]) {
+    let one_minus_x = 1.0 - x;
     for d in 0..dim {
         out[d] = 0.0;
     }
 
     for i in (0..IP).rev() {
         let base = i * dim;
-        for d in 0..dim {
-            out[d] += f_cache[base + d];
-        }
         if (IP - 1 - i) % 2 == 0 {
-            for v in out.iter_mut().take(dim) {
-                *v *= x;
+            for d in 0..dim {
+                out[d] = (out[d] + f_cache[base + d]) * x;
             }
         } else {
-            let one_minus_x = 1.0 - x;
-            for v in out.iter_mut().take(dim) {
-                *v *= one_minus_x;
+            for d in 0..dim {
+                out[d] = (out[d] + f_cache[base + d]) * one_minus_x;
             }
         }
     }
@@ -535,7 +524,7 @@ pub fn integrate_dop853(
         derivatives_flat.extend_from_slice(&k_flat[..dim]);
 
         let mut g_prev = event_cb.eval(t, &y)?;
-        let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
+        let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 8, rtol, atol, min_step, max_step)?;
         let mut err_prev = -1.0;
         let mut accepted = 0usize;
         let mut rejected = 0usize;
@@ -731,7 +720,7 @@ pub fn integrate_dop853(
     derivatives_flat[..dim].copy_from_slice(&k_flat[..dim]);
     let mut eval_idx = 1usize;
 
-    let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
+    let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 8, rtol, atol, min_step, max_step)?;
     let mut err_prev = -1.0;
     let mut accepted = 0usize;
     let mut rejected = 0usize;

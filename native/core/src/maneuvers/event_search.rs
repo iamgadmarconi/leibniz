@@ -2,6 +2,7 @@ use crate::dynamics::DynamicsModel;
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, EventFn, IntegratorConfig};
 use crate::math::{cross3, dot3, norm3};
+use crate::propagation::EventOptions;
 
 use super::event_conditions::{EventContext, build_event_fn};
 use super::segment::{compute_burn_origin, linspace};
@@ -74,6 +75,12 @@ pub(super) fn find_nth_event(
 
     // --- Numerical path: single propagation with internal step history ---
     let t_eval = linspace(t_start, t_end, steps.max(10));
+    let no_event_options = EventOptions {
+        direction: 0,
+        terminal: false,
+        xtol: 1.0e-12,
+        gtol: 1.0e-12,
+    };
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
     let result = integrators::dispatch(
         integrator,
@@ -82,10 +89,7 @@ pub(super) fn find_nth_event(
         &t_eval,
         true, // retain_internal_history
         None,
-        0,
-        false,
-        1.0e-12,
-        1.0e-12,
+        &no_event_options,
     )?;
 
     let dim = model.dim();
@@ -99,7 +103,7 @@ pub(super) fn find_nth_event(
         return Ok(None);
     }
 
-    let built = build_event_fn(condition, ctx);
+    let built = build_event_fn(condition, ctx)?;
     let direction = built.direction;
     let mut func = built.func;
 
@@ -127,7 +131,7 @@ pub(super) fn find_nth_event(
                 let t_step_start = step_times[si - 1];
                 let state_step_start = &step_states[(si - 1) * dim..si * dim];
 
-                let built2 = build_event_fn(condition, ctx);
+                let built2 = build_event_fn(condition, ctx)?;
                 let refine_direction = built2.direction;
                 let mut refine_func = built2.func;
 
@@ -135,6 +139,12 @@ pub(super) fn find_nth_event(
                 let mut event_fn = EventFn::Custom(&mut *refine_func);
                 let mut rhs_cb2 = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
 
+                let refine_event_options = EventOptions {
+                    direction: refine_direction,
+                    terminal: true,
+                    xtol: 1.0e-12,
+                    gtol: 1.0e-12,
+                };
                 let refine_result = integrators::dispatch(
                     integrator,
                     &mut rhs_cb2,
@@ -142,14 +152,11 @@ pub(super) fn find_nth_event(
                     &t_refine,
                     false,
                     Some(&mut event_fn),
-                    refine_direction,
-                    true,
-                    1.0e-12,
-                    1.0e-12,
+                    &refine_event_options,
                 )?;
 
                 if refine_result.event_hit {
-                    let t_event = refine_result.event_time.unwrap();
+                    let t_event = refine_result.event_time.unwrap_or(f64::NAN);
                     let state_event = refine_result.event_state.unwrap_or_else(|| {
                         let n = refine_result.times.len();
                         refine_result.states_flat[(n - 1) * dim..n * dim].to_vec()

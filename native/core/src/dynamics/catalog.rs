@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::errors::LeibnizResult;
+use crate::units::GravParam;
 
 use crate::dynamics::context::Cr3bpScaling;
 use crate::dynamics::{cr3bp, hamiltonian, n_body, two_body};
@@ -69,10 +70,10 @@ impl ModelInputKind {
 #[derive(Debug, Clone)]
 pub enum ModelSpec {
     TwoBody {
-        mu: f64,
+        mu: GravParam,
     },
     Cr3bp {
-        mu: f64,
+        mu: GravParam,
         scaling: Option<Cr3bpScaling>,
     },
     NBody {
@@ -114,8 +115,8 @@ impl ModelFactory {
         &MODEL_DESCRIPTORS
     }
 
-    pub fn descriptors() -> Vec<ModelDescriptor> {
-        Self::registry().to_vec()
+    pub fn descriptors() -> &'static [ModelDescriptor] {
+        Self::registry()
     }
 
     pub fn descriptor(id: ModelId) -> &'static ModelDescriptor {
@@ -147,6 +148,7 @@ mod tests {
     use super::{ModelFactory, ModelId, ModelInputKind, ModelSpec};
     use crate::polynomial::algebra::C64;
     use crate::polynomial::{IndexTables, PolynomialSystem, ops};
+    use crate::units::GravParam;
 
     #[test]
     fn descriptors_cover_all_model_variants() {
@@ -167,7 +169,7 @@ mod tests {
         );
         assert_eq!(
             descriptors
-                .into_iter()
+                .iter()
                 .find(|desc| desc.id == ModelId::Cr3bp)
                 .expect("cr3bp descriptor should exist")
                 .input_kind,
@@ -178,9 +180,9 @@ mod tests {
     #[test]
     fn builds_all_constructible_model_specs() {
         let specs = [
-            ModelSpec::TwoBody { mu: 398600.4418 },
+            ModelSpec::TwoBody { mu: GravParam::new(398600.4418) },
             ModelSpec::Cr3bp {
-                mu: 0.0121505856,
+                mu: GravParam::new(0.0121505856),
                 scaling: None,
             },
             ModelSpec::Hamiltonian {

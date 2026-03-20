@@ -1,6 +1,8 @@
 use std::path::Path;
 
+use numpy::PyArray2;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use crate::bindings::py_errors::to_py_err;
 use native_core::spice::global_native_spice;
@@ -89,6 +91,102 @@ fn spice_spkcov(kernel_paths: Vec<String>, spice_id: i32) -> PyResult<Vec<(f64, 
         .map_err(to_py_err)
 }
 
+/// Batch-compute full [x,y,z,vx,vy,vz] states for multiple SPICE targets
+/// at an array of ET times.  Returns ``{name: ndarray(n_times, 6)}``.
+#[pyfunction]
+#[pyo3(signature = (targets, times, frame = "ECLIPJ2000", abcorr = "NONE", observer = "10"))]
+fn spice_body_states<'py>(
+    py: Python<'py>,
+    targets: Vec<(String, String)>, // [(name, spice_id_str), ...]
+    times: Vec<f64>,
+    frame: &str,
+    abcorr: &str,
+    observer: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let n_times = times.len();
+    let out = PyDict::new(py);
+
+    for (name, target_id) in &targets {
+        if target_id == observer {
+            let zeros: Vec<Vec<f64>> = vec![vec![0.0; 6]; n_times];
+            let arr = PyArray2::from_vec2(py, &zeros)
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+            out.set_item(name, arr)?;
+            continue;
+        }
+        let states = spice
+            .spkezr_batch(&target_id, &times, frame, abcorr, observer)
+            .map_err(to_py_err)?;
+        let rows: Vec<Vec<f64>> = states.into_iter().map(|s| s.to_vec()).collect();
+        let arr = PyArray2::from_vec2(py, &rows)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        out.set_item(name, arr)?;
+    }
+
+    Ok(out)
+}
+
+/// Offset body-centered trajectory states to heliocentric using SPICE.
+#[pyfunction]
+#[pyo3(signature = (states, times, central_body, frame = "ECLIPJ2000"))]
+fn spice_offset_to_heliocentric<'py>(
+    py: Python<'py>,
+    states: Vec<Vec<f64>>,
+    times: Vec<f64>,
+    central_body: &str,
+    frame: &str,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let fixed: Vec<[f64; 6]> = states
+        .iter()
+        .map(|s| {
+            let mut a = [0.0; 6];
+            for (i, v) in s.iter().take(6).enumerate() {
+                a[i] = *v;
+            }
+            a
+        })
+        .collect();
+    let result = spice
+        .offset_to_heliocentric(&fixed, &times, central_body, frame)
+        .map_err(to_py_err)?;
+    let rows: Vec<Vec<f64>> = result.into_iter().map(|s| s.to_vec()).collect();
+    PyArray2::from_vec2(py, &rows)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+/// Offset CR3BP barycentric-inertial trajectory to heliocentric using SPICE.
+#[pyfunction]
+#[pyo3(signature = (states, times, primary, secondary, mu, frame = "ECLIPJ2000"))]
+fn spice_offset_cr3bp_to_heliocentric<'py>(
+    py: Python<'py>,
+    states: Vec<Vec<f64>>,
+    times: Vec<f64>,
+    primary: &str,
+    secondary: &str,
+    mu: f64,
+    frame: &str,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let fixed: Vec<[f64; 6]> = states
+        .iter()
+        .map(|s| {
+            let mut a = [0.0; 6];
+            for (i, v) in s.iter().take(6).enumerate() {
+                a[i] = *v;
+            }
+            a
+        })
+        .collect();
+    let result = spice
+        .offset_cr3bp_to_heliocentric(&fixed, &times, primary, secondary, mu, frame)
+        .map_err(to_py_err)?;
+    let rows: Vec<Vec<f64>> = result.into_iter().map(|s| s.to_vec()).collect();
+    PyArray2::from_vec2(py, &rows)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(init_spice_backend, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_furnsh, m)?)?;
@@ -99,5 +197,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(spice_namfrm, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_pxform, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_spkcov, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_body_states, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_offset_to_heliocentric, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(
+        spice_offset_cr3bp_to_heliocentric,
+        m
+    )?)?;
     Ok(())
 }

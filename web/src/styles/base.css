@@ -19,7 +19,7 @@
   scrollbar-color: var(--border) transparent;
 }
 
-/* Themed scrollbars – Chrome, Safari, Edge */
+/* Themed scrollbars - Chrome, Safari, Edge */
 *::-webkit-scrollbar {
   width: 8px;
   height: 8px;

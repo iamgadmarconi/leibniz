@@ -4,7 +4,7 @@ export const cr3bpWorkflowPlugin = {
   description: "Structured workflow for synodic CR3BP analysis.",
   capabilities: ["IC generation", "Libration points", "Synodic frame"],
   activate(ctx) {
-    ctx.setVisibleTabs(["sidebarSetup", "sidebarAdvanced"], "sidebarSetup");
+    ctx.setVisibleTabs(["sidebarScenario", "sidebarSpacecraft", "sidebarPropagator"], "sidebarScenario");
     ctx.ensureBuiltinCr3bpModel();
     ctx.setWorkflowNotice(
       "CR3BP workflow active: model locked to Circular Restricted Three-Body Problem."

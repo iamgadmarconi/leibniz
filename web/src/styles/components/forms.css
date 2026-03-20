@@ -60,6 +60,13 @@ textarea {
   flex: 1;
 }
 
+/* Align inputs across columns when labels wrap to different line counts */
+.row > div > label:first-of-type {
+  min-height: 2.7em;
+  line-height: 1.35;
+  box-sizing: border-box;
+}
+
 .body-grid {
   display: flex;
   flex-direction: column;
@@ -269,10 +276,23 @@ button.run:disabled {
   display: block;
 }
 
+/* Scenario tab: stacked fieldsets (central body, epoch, perturbations, …) */
+.scenario-sidebar-fieldset {
+  margin-top: 14px;
+}
+
+.scenario-sidebar-fieldset > legend {
+  margin-bottom: 0;
+}
+
 #perturbationsFieldset {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  min-width: 0;
 }
 
 .pert-check {
@@ -286,4 +306,222 @@ button.run:disabled {
 .pert-check input[type="checkbox"] {
   width: auto;
   accent-color: var(--accent);
+}
+
+/* ── Per-body perturbation panels ─────────────────────────────── */
+
+.pert-body-panel {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 2%);
+}
+
+.pert-body-panel[open] {
+  background: rgb(255 255 255 / 3%);
+}
+
+.pert-body-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+.pert-body-summary::-webkit-details-marker { display: none; }
+
+.pert-body-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.pert-body-name {
+  font-weight: 600;
+  color: var(--text);
+  text-transform: capitalize;
+}
+
+.pert-body-badges {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.pert-badge {
+  font-size: 9px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgb(108 140 255 / 12%);
+  color: var(--accent);
+  border: 1px solid rgb(108 140 255 / 25%);
+  white-space: nowrap;
+  font-family: var(--mono);
+}
+
+.pert-body-chevron {
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-top: 5px solid var(--muted);
+  transition: transform 0.15s;
+  flex-shrink: 0;
+}
+
+.pert-body-panel[open] > .pert-body-summary .pert-body-chevron {
+  transform: rotate(180deg);
+}
+
+.pert-body-panel[open] > .pert-body-summary .pert-body-badges {
+  display: none;
+}
+
+.pert-body-content {
+  padding: 0 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* ── Multi-spacecraft cards ───────────────────────────────────── */
+
+.sc-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sc-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgb(18 21 32);
+  transition: border-color 0.15s;
+}
+
+.sc-card[data-expanded="true"] {
+  border-color: var(--accent);
+}
+
+.sc-card-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sc-card-color {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+}
+
+.sc-card-name {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 2px 4px;
+  width: 0;
+  flex: 1 1 auto;
+  min-width: 60px;
+  font-family: inherit;
+}
+
+.sc-card-name:hover { border-color: var(--border); }
+.sc-card-name:focus { border-color: var(--accent); outline: none; background: var(--bg); }
+
+.sc-card-summary {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.sc-card[data-expanded="true"] .sc-card-summary { display: none; }
+
+.sc-card-chevron {
+  font-size: 10px;
+  color: var(--muted);
+  transition: transform 0.15s;
+  flex-shrink: 0;
+}
+
+.sc-card[data-expanded="true"] .sc-card-chevron { transform: rotate(180deg); }
+
+.sc-card-remove {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.sc-card-remove:hover { background: rgb(255 255 255 / 0.08); color: var(--danger); }
+.sc-card[data-primary="true"] .sc-card-remove { display: none; }
+
+.sc-card-body {
+  display: none;
+  padding: 0 10px 10px;
+}
+
+.sc-card[data-expanded="true"] .sc-card-body { display: block; }
+
+.sc-section { margin-top: 10px; }
+.sc-section:first-child { margin-top: 0; }
+
+/* Spacecraft card: vertical rhythm (state type ↔ inputs ↔ COE rows) */
+.sc-card .sc-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sc-card .sc-section label {
+  margin-top: 0;
+  margin-bottom: 6px;
+}
+
+.sc-card [data-role="cartesianInputs"],
+.sc-card [data-role="keplerianInputs"] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sc-add-bar {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.sc-add-btn { flex: 1; }
+
+.constellation-form {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin-top: 6px;
 }

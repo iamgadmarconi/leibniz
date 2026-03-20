@@ -1,0 +1,66 @@
+from typing import Optional
+
+from ..types.models.epoch import Epoch
+from ..types.models.frames import ReferenceFrame
+from ..types.models.satellite import Satellite
+from ..types.models.state import StateVector
+
+
+class Spacecraft:
+    """A physical spacecraft with state and properties.
+
+    The spacecraft is a passive object — it describes *what* is being
+    simulated, not *where* (Scenario) or *how it maneuvers* (Planner).
+
+    Usage::
+
+        sc = Spacecraft("hubble", mass_kg=11110, area_m2=60)
+        sc.set_state([6678, 0, 0, 0, 7.73, 0], epoch=Epoch(value=0.0))
+    """
+
+    def __init__(
+        self,
+        name: str = "spacecraft",
+        *,
+        mass_kg: float = 1000.0,
+        area_m2: float = 10.0,
+        cd: float = 2.2,
+        cr: float = 1.2,
+        color: Optional[str] = None,
+    ) -> None:
+        self._satellite = Satellite(
+            name=name, mass_kg=mass_kg, area_m2=area_m2, cd=cd, cr=cr, color=color,
+        )
+        self._state: Optional[StateVector] = None
+
+    # -- Properties ----------------------------------------------------------
+
+    @property
+    def name(self) -> str:
+        return self._satellite.name
+
+    @property
+    def satellite(self) -> Satellite:
+        return self._satellite
+
+    @property
+    def state(self) -> Optional[StateVector]:
+        return self._state
+
+    # -- State ---------------------------------------------------------------
+
+    def set_state(
+        self,
+        state: list[float],
+        *,
+        frame: ReferenceFrame = ReferenceFrame.J2000,
+        epoch: Optional[Epoch] = None,
+    ) -> Spacecraft:
+        self._state = StateVector(state_vector=state, frame=frame, epoch=epoch)
+        return self
+
+    # -- Introspection -------------------------------------------------------
+
+    def __repr__(self) -> str:
+        state_str = "no state" if self._state is None else "state set"
+        return f"Spacecraft({self.name!r}, {state_str})"

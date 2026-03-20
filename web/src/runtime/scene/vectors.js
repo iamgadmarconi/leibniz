@@ -1,4 +1,4 @@
-import * as THREE from "three";
+import { BufferGeometry, ConeGeometry, Group, Line, LineBasicMaterial, Mesh, MeshBasicMaterial, Vector3 } from "three";
 
 const AXIS_LENGTH_KM = 5000;
 const CONE_HEIGHT_RATIO = 0.08;
@@ -8,36 +8,36 @@ const FRAME_XYZ_COLORS = [0xff4444, 0x44ff44, 0x4444ff];
 const LVLH_COLORS = [0xff8844, 0x44ff88, 0x4488ff];
 
 function createArrow(color, lengthScene) {
-  const group = new THREE.Group();
+  const group = new Group();
   const coneHeight = lengthScene * CONE_HEIGHT_RATIO;
   const coneRadius = lengthScene * CONE_RADIUS_RATIO;
 
   const shaftPoints = [
-    new THREE.Vector3(0, 0, 0),
-    new THREE.Vector3(lengthScene - coneHeight, 0, 0),
+    new Vector3(0, 0, 0),
+    new Vector3(lengthScene - coneHeight, 0, 0),
   ];
-  const shaftGeom = new THREE.BufferGeometry().setFromPoints(shaftPoints);
-  const shaft = new THREE.Line(shaftGeom, new THREE.LineBasicMaterial({ color, linewidth: 2 }));
+  const shaftGeom = new BufferGeometry().setFromPoints(shaftPoints);
+  const shaft = new Line(shaftGeom, new LineBasicMaterial({ color, linewidth: 2 }));
   group.add(shaft);
 
-  const cone = new THREE.ConeGeometry(coneRadius, coneHeight, 24);
+  const cone = new ConeGeometry(coneRadius, coneHeight, 24);
   cone.rotateZ(-Math.PI / 2);
   cone.translate(lengthScene - coneHeight / 2, 0, 0);
-  const coneMesh = new THREE.Mesh(cone, new THREE.MeshBasicMaterial({ color }));
+  const coneMesh = new Mesh(cone, new MeshBasicMaterial({ color }));
   group.add(coneMesh);
 
   return group;
 }
 
 export function createFrameVectorsOverlay(eclipticToScene, scale) {
-  const group = new THREE.Group();
+  const group = new Group();
   group.name = "frameVectors";
   group.visible = false;
 
   const lengthScene = AXIS_LENGTH_KM * scale;
   const lvlhLengthScene = lengthScene * 0.6;
 
-  const frameXyzGroup = new THREE.Group();
+  const frameXyzGroup = new Group();
   frameXyzGroup.name = "frameXyz";
   for (let i = 0; i < 3; i++) {
     const arrow = createArrow(FRAME_XYZ_COLORS[i], lengthScene);
@@ -45,7 +45,7 @@ export function createFrameVectorsOverlay(eclipticToScene, scale) {
   }
   group.add(frameXyzGroup);
 
-  const lvlhGroup = new THREE.Group();
+  const lvlhGroup = new Group();
   lvlhGroup.name = "lvlh";
   for (let i = 0; i < 3; i++) {
     const arrow = createArrow(LVLH_COLORS[i], lvlhLengthScene);
@@ -88,10 +88,10 @@ export function createFrameVectorsOverlay(eclipticToScene, scale) {
             const axis = basis[i];
             if (axis && axis.length >= 3) {
               const [sx, sy, sz] = eclipticToScene(axis[0], axis[1], axis[2], scale);
-              const dir = new THREE.Vector3(sx, sy, sz).normalize();
+              const dir = new Vector3(sx, sy, sz).normalize();
               const arrow = frameXyzGroup.children[i];
               if (arrow && arrow.quaternion) {
-                arrow.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), dir);
+                arrow.quaternion.setFromUnitVectors(new Vector3(1, 0, 0), dir);
               }
             }
           }
@@ -116,10 +116,10 @@ export function createFrameVectorsOverlay(eclipticToScene, scale) {
             const axis = basis[i];
             if (axis && axis.length >= 3) {
               const [dx, dy, dz] = eclipticToScene(axis[0], axis[1], axis[2], 1);
-              const dir = new THREE.Vector3(dx, dy, dz).normalize();
+              const dir = new Vector3(dx, dy, dz).normalize();
               const arrow = lvlhGroup.children[i];
               if (arrow && arrow.quaternion) {
-                arrow.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), dir);
+                arrow.quaternion.setFromUnitVectors(new Vector3(1, 0, 0), dir);
               }
             }
           }

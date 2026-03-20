@@ -25,9 +25,9 @@ pub(crate) const fn descriptor() -> FrameDescriptor {
 
 fn parse_spec(
     _reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
+    frame_params: &HashMap<String, FrameParamValue>,
 ) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::SunInertial, &frame_params)?;
+    expect_no_frame_params(FrameId::SunInertial, frame_params)?;
     Ok(FrameSpec::SunInertial)
 }
 

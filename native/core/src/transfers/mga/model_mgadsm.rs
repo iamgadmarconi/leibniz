@@ -46,7 +46,7 @@ pub(super) fn evaluate_mgadsm_trajectory(
         Ok(body) => body,
         Err(_) => return infeasible_result(vars, problem),
     };
-    let dep_body_state = match provider.state_at(dep_body_idx, vars.t0) {
+    let dep_body_state = match provider.state_at(dep_body_idx, vars.t0.raw()) {
         Ok(state) => state,
         Err(_) => return infeasible_result(vars, problem),
     };
@@ -107,7 +107,7 @@ pub(super) fn evaluate_mgadsm_trajectory(
         total_dsm_dv += leg_result.dsm_dv_mag;
 
         if i < n_flybys {
-            let periapsis_radius = vars.rp[i];
+            let periapsis_radius = vars.rp[i].raw();
             if periapsis_radius < arr_body.minimum_flyby_radius() {
                 return infeasible_result(vars, problem);
             }
@@ -155,9 +155,9 @@ pub(super) fn evaluate_mgadsm_trajectory(
         leg_results.push(leg_result);
     }
 
-    let departure_orbit_radius = dep_body.radius_km + problem.departure_altitude_km;
+    let departure_orbit_radius = dep_body.radius_km + *problem.departure_altitude_km;
     let departure_dv =
-        match flyby::departure_delta_v(vars.launch_vinf, departure_orbit_radius, dep_body.mu) {
+        match flyby::departure_delta_v(vars.launch_vinf.raw(), departure_orbit_radius, dep_body.mu) {
             Ok(result) => result.delta_v,
             Err(_) => return infeasible_result(vars, problem),
         };
@@ -165,7 +165,10 @@ pub(super) fn evaluate_mgadsm_trajectory(
         .last()
         .map(|leg| norm3(leg.v_inf_arr))
         .unwrap_or(f64::INFINITY);
-    let arr_body = match provider.body(*sequence.body_indices.last().unwrap()) {
+    let Some(last_body_idx) = sequence.body_indices.last() else {
+        return infeasible_result(vars, problem);
+    };
+    let arr_body = match provider.body(*last_body_idx) {
         Ok(body) => body,
         Err(_) => return infeasible_result(vars, problem),
     };
@@ -186,7 +189,7 @@ pub(super) fn evaluate_mgadsm_trajectory(
 
     let n_bodies = sequence.body_indices.len();
     let mut dv_breakdown = vec![0.0; n_bodies + 1];
-    dv_breakdown[0] = vars.launch_vinf;
+    dv_breakdown[0] = vars.launch_vinf.raw();
     for (idx, leg_result) in leg_results.iter().enumerate() {
         dv_breakdown[idx + 1] = leg_result.dsm_dv_mag;
     }
@@ -198,7 +201,7 @@ pub(super) fn evaluate_mgadsm_trajectory(
         | MgaMissionMode::Rendezvous
         | MgaMissionMode::AsteroidTarget => onboard_dv,
         MgaMissionMode::TotalDvOrbitInsertion | MgaMissionMode::TotalDvRendezvous => {
-            onboard_dv + vars.launch_vinf
+            onboard_dv + vars.launch_vinf.raw()
         }
         MgaMissionMode::TimeToAus => match evaluate_time_to_aus(
             vars,
@@ -222,14 +225,14 @@ pub(super) fn evaluate_mgadsm_trajectory(
         arrival_dv,
         total_dsm_dv,
         total_flyby_dv: 0.0,
-        launch_vinf: vars.launch_vinf,
-        c3_departure: vars.launch_vinf * vars.launch_vinf,
+        launch_vinf: vars.launch_vinf.raw(),
+        c3_departure: vars.launch_vinf.raw() * vars.launch_vinf.raw(),
         v_inf_arrival,
         mission_mode: problem.mission_mode,
         legs: leg_results,
         flybys: flyby_results,
         feasible: true,
-        t0: vars.t0,
+        t0: vars.t0.raw(),
         encounter_epochs,
         departure_state: launch_state,
         arrival_state: current_state,
@@ -257,7 +260,7 @@ fn evaluate_time_to_aus(
         final_body_state[4],
         final_body_state[5],
     ];
-    let terminal_rp = vars.rp[n_flybys];
+    let terminal_rp = vars.rp[n_flybys].raw();
     if terminal_rp < arrival_body.minimum_flyby_radius() {
         return Err(());
     }
@@ -303,12 +306,12 @@ fn evaluate_time_to_aus(
     if onboard_sum > config.dv_onboard_limit {
         dv_penalty += onboard_sum - config.dv_onboard_limit;
     }
-    let total_tof_days = vars.tof.iter().sum::<f64>() / 86_400.0;
+    let total_tof_days = vars.tof.iter().map(|v| v.raw()).sum::<f64>() / 86_400.0;
     Ok((time_nd * t_scale / 86_400.0 + total_tof_days) / 365.25 + dv_penalty * 100.0)
 }
 
 fn build_launch_vinf(dep_body_state: [f64; 6], vars: &MgaVariables) -> Option<[f64; 3]> {
-    if vars.launch_vinf < 0.0
+    if *vars.launch_vinf < 0.0
         || !vars.launch_vinf.is_finite()
         || !vars.launch_dir_u.is_finite()
         || !vars.launch_dir_v.is_finite()
@@ -338,5 +341,5 @@ fn build_launch_vinf(dep_body_state: [f64; 6], vars: &MgaVariables) -> Option<[f
         ),
         scale3(z_axis, sin_phi),
     );
-    Some(scale3(direction, vars.launch_vinf))
+    Some(scale3(direction, vars.launch_vinf.raw()))
 }

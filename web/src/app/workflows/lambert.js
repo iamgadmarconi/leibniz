@@ -1,5 +1,8 @@
 import flatpickr from "flatpickr";
 import { escapeHtml } from "../utils.js";
+import { formatEpoch, formatEpochArray } from "../../data/epoch-utils.js";
+import { normalizeBodyEphemeris } from "../../data/normalize.js";
+import { getBodyDisplayName, inferLambertCentralBody } from "../../features/simulation-form/body-systems.js";
 
 const DEFAULT_PORKCHOP_GRID_SIZE = 31;
 const MILLIS_PER_DAY = 86400 * 1000;
@@ -185,18 +188,19 @@ function buildPorkchopRequest(requestPayload, searchRanges) {
 }
 
 function buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges) {
-  const bestDepartureEpoch = porkchopData?.best_departure_epoch
-    ? escapeHtml(porkchopData.best_departure_epoch)
+  const bestDepartureEpoch = formatEpoch(porkchopData?.best_departure_epoch)
+    ? escapeHtml(formatEpoch(porkchopData.best_departure_epoch))
     : "n/a";
-  const bestArrivalEpoch = porkchopData?.best_arrival_epoch
-    ? escapeHtml(porkchopData.best_arrival_epoch)
+  const bestArrivalEpoch = formatEpoch(porkchopData?.best_arrival_epoch)
+    ? escapeHtml(formatEpoch(porkchopData.best_arrival_epoch))
     : "n/a";
   const rows = [
     ["Bodies", `${escapeHtml(lambertData?.departure_body || "")} → ${escapeHtml(lambertData?.arrival_body || "")}`],
+    ["Central (Lambert)", escapeHtml(String(lambertData?.central_body || "sun"))],
     ["Departure range", escapeHtml(formatRangeLabel(searchRanges?.departure_start, searchRanges?.departure_end) || "n/a")],
     ["Arrival range", escapeHtml(formatRangeLabel(searchRanges?.arrival_start, searchRanges?.arrival_end) || "n/a")],
-    ["Selected departure", escapeHtml(lambertData?.departure_epoch || "n/a")],
-    ["Selected arrival", escapeHtml(lambertData?.arrival_epoch || "n/a")],
+    ["Selected departure", escapeHtml(formatEpoch(lambertData?.departure_epoch, "n/a"))],
+    ["Selected arrival", escapeHtml(formatEpoch(lambertData?.arrival_epoch, "n/a"))],
     ["Direction", lambertData?.prograde === false ? "retrograde" : "prograde"],
     ["C3 departure", formatMetric(lambertData?.c3_departure, 3, " km²/s²")],
     ["v∞ arrival", formatMetric(lambertData?.v_inf_arrival_mag, 3, " km/s")],
@@ -426,8 +430,8 @@ function createC3FilledContourTrace(departureEpochs, arrivalEpochs, c3Grid, cust
 }
 
 function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotView) {
-  const departureEpochs = Array.isArray(porkchopData?.departure_epochs) ? porkchopData.departure_epochs : [];
-  const arrivalEpochs = Array.isArray(porkchopData?.arrival_epochs) ? porkchopData.arrival_epochs : [];
+  const departureEpochs = Array.isArray(porkchopData?.departure_epochs) ? formatEpochArray(porkchopData.departure_epochs) : [];
+  const arrivalEpochs = Array.isArray(porkchopData?.arrival_epochs) ? formatEpochArray(porkchopData.arrival_epochs) : [];
   const c3Grid = Array.isArray(porkchopData?.c3_departure_grid) ? porkchopData.c3_departure_grid : [];
   const tofGrid = Array.isArray(porkchopData?.tof_days_grid) ? porkchopData.tof_days_grid : [];
   const arrivalVinfGrid = Array.isArray(porkchopData?.v_inf_arrival_grid) ? porkchopData.v_inf_arrival_grid : [];
@@ -495,9 +499,9 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
     {
       type: "scatter",
       name: "Selected transfer",
-      x: [String(lambertData?.departure_epoch || "")],
-      y: [String(lambertData?.arrival_epoch || "")],
-      customdata: [[lambertData?.departure_epoch || null, lambertData?.arrival_epoch || null, "lambert-selected-transfer"]],
+      x: [formatEpoch(lambertData?.departure_epoch)],
+      y: [formatEpoch(lambertData?.arrival_epoch)],
+      customdata: [[formatEpoch(lambertData?.departure_epoch) || null, formatEpoch(lambertData?.arrival_epoch) || null, "lambert-selected-transfer"]],
       mode: "markers",
       marker: {
         color: "#ffcc66",
@@ -515,13 +519,13 @@ function buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, plotV
     },
   );
 
-  if (porkchopData?.best_departure_epoch && porkchopData?.best_arrival_epoch) {
+  if (formatEpoch(porkchopData?.best_departure_epoch) && formatEpoch(porkchopData?.best_arrival_epoch)) {
     traces.push({
       type: "scatter",
       name: "Best C3",
-      x: [porkchopData.best_departure_epoch],
-      y: [porkchopData.best_arrival_epoch],
-      customdata: [[porkchopData.best_departure_epoch, porkchopData.best_arrival_epoch, "lambert-best-point"]],
+      x: [formatEpoch(porkchopData.best_departure_epoch)],
+      y: [formatEpoch(porkchopData.best_arrival_epoch)],
+      customdata: [[formatEpoch(porkchopData.best_departure_epoch), formatEpoch(porkchopData.best_arrival_epoch), "lambert-best-point"]],
       mode: "markers",
       marker: {
         color: "#ff5f6d",
@@ -612,6 +616,7 @@ export function createLambertWorkflow(ctx) {
   let latestSearchRanges = null;
   let selectedEpochPair = null;
   let currentPlotView = normalizeTransferPlotView(workflowTransferPlotViewEl?.value);
+  let lambertBodyCatalog = [];
 
   function setButtonsDisabled(disabled) {
     if (workflowTransferComputeBtn) workflowTransferComputeBtn.disabled = disabled;
@@ -638,6 +643,24 @@ export function createLambertWorkflow(ctx) {
   function getCurrentPlotView() {
     currentPlotView = normalizeTransferPlotView(workflowTransferPlotViewEl?.value || currentPlotView);
     return currentPlotView;
+  }
+
+  function setBodyCatalog(bodies) {
+    lambertBodyCatalog = Array.isArray(bodies) ? [...bodies] : [];
+    const selectEls = [workflowTransferDepartureBodyEl, workflowTransferArrivalBodyEl];
+    for (const selectEl of selectEls) {
+      if (!selectEl) continue;
+      selectEl.innerHTML = "";
+      for (const body of bodies) {
+        if (!body?.id) continue;
+        const option = document.createElement("option");
+        option.value = body.id;
+        option.textContent = getBodyDisplayName(body, bodies);
+        selectEl.appendChild(option);
+      }
+    }
+    if (workflowTransferDepartureBodyEl) workflowTransferDepartureBodyEl.value = "earth";
+    if (workflowTransferArrivalBodyEl) workflowTransferArrivalBodyEl.value = "mars";
   }
 
   function setSearchRanges(searchRanges) {
@@ -716,12 +739,14 @@ export function createLambertWorkflow(ctx) {
 
   function buildRequest(epochPairOverride = null) {
     const epochPair = normalizeEpochPair(epochPairOverride || selectedEpochPair || defaultSelectedEpochPair(buildSearchRanges()));
+    const dep = String(workflowTransferDepartureBodyEl?.value || "").trim().toLowerCase();
+    const arr = String(workflowTransferArrivalBodyEl?.value || "").trim().toLowerCase();
     return {
-      departure_body: String(workflowTransferDepartureBodyEl?.value || "").trim().toLowerCase(),
-      arrival_body: String(workflowTransferArrivalBodyEl?.value || "").trim().toLowerCase(),
+      departure_body: dep,
+      arrival_body: arr,
       departure_epoch: epochPair.departure_epoch,
       arrival_epoch: epochPair.arrival_epoch,
-      central_body: "sun",
+      central_body: inferLambertCentralBody(dep, arr, lambertBodyCatalog),
       prograde: String(workflowTransferProgradeEl?.value || "true").trim().toLowerCase() !== "false",
       path: String(workflowTransferPathEl?.value || "short").trim().toLowerCase(),
       branch: String(workflowTransferBranchEl?.value || "right").trim().toLowerCase(),
@@ -798,9 +823,6 @@ export function createLambertWorkflow(ctx) {
           ? "Resolving Lambert transfer for selected porkchop point..."
           : "Searching ranges and solving Lambert transfer...",
       );
-      ctx.logger.append(
-        `Lambert: ${requestPayload.departure_body} -> ${requestPayload.arrival_body} @ ${requestPayload.departure_epoch} -> ${requestPayload.arrival_epoch}`,
-      );
       const [transferResult, porkchopResult] = await Promise.allSettled([
         ctx.api.fetchLambertTransfer(requestPayload),
         porkchopDataOverride !== undefined
@@ -840,12 +862,6 @@ export function createLambertWorkflow(ctx) {
             : "Lambert transfer solved. Porkchop plot updated.",
         );
       } else {
-        const porkchopError = porkchopResult.status === "rejected"
-          ? (porkchopResult.reason instanceof Error ? porkchopResult.reason.message : String(porkchopResult.reason))
-          : "";
-        if (porkchopError) {
-          ctx.logger.append(`Lambert porkchop preview unavailable: ${porkchopError}`);
-        }
         ctx.setMiniStatus(workflowTransferStatusEl, "Lambert transfer solved.");
       }
       return data;
@@ -887,43 +903,68 @@ export function createLambertWorkflow(ctx) {
     }
 
     const departureEpoch =
-      payload.departure_epoch ??
+      formatEpoch(payload.departure_epoch) ??
       (latestTransferArtifactId && ctx.artifacts.getArtifactById(latestTransferArtifactId)?.params?.departure_epoch) ??
       "";
 
-    const epochInputEl = ctx.getSimulationController()?.getEpochInputElement?.();
-    if (epochInputEl) {
-      epochInputEl.value = String(departureEpoch);
-      epochInputEl.dispatchEvent(new Event("input", { bubbles: true }));
-      epochInputEl.dispatchEvent(new Event("change", { bubbles: true }));
-    }
+    ctx.form.setEpoch(departureEpoch);
 
+    const central = String(payload.central_body || "sun").trim().toLowerCase() || "sun";
+    const tofSec = Number(payload.tof_seconds);
+    const nptsFromArc = Array.isArray(payload.trajectory?.times)
+      ? Math.max(2, payload.trajectory.times.length)
+      : 400;
     ctx.form.setSimulationFields({
       dynType: "builtin",
       modelSelect: "two_body",
       stateType: "cartesian",
       t0: "0",
-      tf: Number.isFinite(Number(payload.tof_seconds)) ? String(payload.tof_seconds) : undefined,
-      npts: Array.isArray(payload.times) && payload.times.length > 1 ? String(payload.times.length) : undefined,
-      centralBody: "sun",
+      tf: Number.isFinite(tofSec) ? String(tofSec) : undefined,
+      npts: String(nptsFromArc),
+      centralBody: central,
     });
 
-    if (Array.isArray(payload.states?.[0])) {
-      ctx.form.setInitialState(payload.states[0].map((value) => Number(value).toPrecision(16)).join(", "));
+    if (Array.isArray(payload.trajectory?.states?.[0])) {
+      ctx.form.setInitialState(payload.trajectory.states[0].map((value) => Number(value).toPrecision(16)).join(", "));
     }
 
-    simulationController.ensureBodyChipSelected("sun");
+    if (central === "sun") {
+      simulationController.ensureBodyChipSelected("sun");
+    }
+    simulationController.ensureBodyChipSelected(central);
     simulationController.ensureBodyChipSelected(String(payload.departure_body || ""));
     simulationController.ensureBodyChipSelected(String(payload.arrival_body || ""));
 
+    const centralLabel = getBodyDisplayName(central, lambertBodyCatalog) || central;
     ctx.setMiniStatus(
       workflowTransferStatusEl,
       runAfterSeed
-        ? "Lambert state seeded. Running Sun-centered two-body propagation..."
-        : "Lambert state seeded into a Sun-centered two-body simulation.",
+        ? `Rendering ${centralLabel}-centered Lambert arc (Kepler samples, same pattern as MGA propagate)...`
+        : `Lambert state seeded into a ${centralLabel}-centered two-body simulation.`,
     );
     if (runAfterSeed) {
-      await simulationController.runSim();
+      const traj = payload.trajectory;
+      if (!Array.isArray(traj?.times) || !Array.isArray(traj?.states) || traj.states.length < 2) {
+        throw new Error("Lambert transfer has no trajectory to render. Recompute the transfer.");
+      }
+      const bodyEphem = normalizeBodyEphemeris(payload.body_ephemeris);
+      const epochStr = formatEpoch(payload.departure_epoch) ?? departureEpoch ?? "";
+      await ctx.scene.handleSimulationResult(
+        {
+          trajectories: [{ times: traj.times, states: traj.states, name: "spacecraft" }],
+          body_ephemeris: bodyEphem,
+        },
+        epochStr,
+        central,
+      );
+      if (traj.times.length > 1) {
+        ctx.scene.setupPlaybackUI(traj.times);
+        ctx.scene.addSpacecraftFocusButton();
+      }
+      ctx.setMiniStatus(
+        workflowTransferStatusEl,
+        `Lambert arc rendered (${centralLabel}-centered Kepler samples).`,
+      );
     }
     return payload;
   }
@@ -949,6 +990,7 @@ export function createLambertWorkflow(ctx) {
       seedLambertTransferToSimulation,
       setSelectedEpochPair,
     },
+    setBodyCatalog,
     setSearchRanges,
   };
 }

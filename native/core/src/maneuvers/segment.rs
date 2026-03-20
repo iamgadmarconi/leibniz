@@ -36,10 +36,7 @@ pub(super) fn propagate_segment(
         &t_eval,
         false,
         event,
-        event_options.direction,
-        event_options.terminal,
-        event_options.xtol,
-        event_options.gtol,
+        event_options,
     )?;
 
     let n_states = result.times.len();
@@ -85,7 +82,12 @@ pub(super) fn compute_burn_origin(
 }
 
 /// Rotate delta-V from the specified burn frame into the inertial frame.
-pub(super) fn resolve_dv(state: &[f64], dv: &[f64; 3], frame: BurnFrame, frame_origin: &[f64; 6]) -> [f64; 3] {
+pub(super) fn resolve_dv(
+    state: &[f64],
+    dv: &[f64; 3],
+    frame: BurnFrame,
+    frame_origin: &[f64; 6],
+) -> [f64; 3] {
     match frame {
         BurnFrame::Inertial => *dv,
         BurnFrame::Lvlh => {

@@ -131,7 +131,8 @@ pub fn power(p: &Poly, k: usize, max_deg: usize, tables: &IndexTables) -> Poly {
         return result;
     }
 
-    let mut base: Poly = p.iter().map(|row| row.clone()).collect();
+    // Clone needed: p is borrowed and base is reassigned during exponentiation.
+    let mut base: Poly = p.to_vec();
     let mut exp = k;
     while exp > 0 {
         if exp % 2 == 1 {

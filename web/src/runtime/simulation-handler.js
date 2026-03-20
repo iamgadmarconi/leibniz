@@ -5,77 +5,74 @@
  * the initial solar-system view.
  */
 
-import { fetchEphemeris } from "./api.js";
-import { getManeuvers } from "../app/maneuver-state.js";
+import { fetchEphemeris } from "../data/api-client.js";
+import { mergeResolvedEpochs } from "../data/normalize.js";
+import { TrajectoryRenderer } from "./scene/trajectory.js";
 import { eclipticToScene, SCENE_SCALE, approxEpochToET } from "./scene-context.js";
 
-export function initSimulationHandler(sctx, { bodyManager }) {
+function parseColor(css) {
+  if (typeof css !== "string" || !css) return 0x44ffff;
+  const hex = css.replace(/^#/, "");
+  if (/^[0-9a-fA-F]{6}$/.test(hex)) return parseInt(hex, 16);
+  return 0x44ffff;
+}
 
-  function isAsteroidBodyId(bodyId) {
-    return /^ast_\d+$/i.test(String(bodyId || ""));
+export function initSimulationHandler(sctx, { bodyManager, getManeuversForScId, scIdByName, bodyClassifiers }) {
+
+  const { isAsteroidBodyId, isCometBodyId, isGroundStationId } = bodyClassifiers;
+
+  /** Tear down all current trajectory renderers. */
+  function clearRenderers() {
+    for (const tr of sctx.trajectoryRenderers) {
+      tr.removeFromScene(sctx.scene);
+      tr.dispose();
+    }
+    sctx.trajectoryRenderers = [];
   }
 
-  function isCometBodyId(bodyId) {
-    return String(bodyId || "").startsWith("comet_");
-  }
-
-  function isGroundStationId(bodyId) {
-    return String(bodyId || "").startsWith("gs_");
-  }
-
-  function removeFocusOption(bodyId) {
-    const focusSelect = document.getElementById("focusSelect");
-    if (!focusSelect || !bodyId) return;
-    const option = focusSelect.querySelector(`option[value="${bodyId}"]`);
-    if (option?.dataset?.cr3bpFocusFixed === "1") return;
-    if (option) option.remove();
-  }
-
-  function mergeResolvedEpochs(maneuvers, resolvedEpochs) {
-    if (!resolvedEpochs) return maneuvers;
-    return maneuvers.map((m, i) => {
-      if (m.trigger_type === "event" && resolvedEpochs[i] != null && isFinite(resolvedEpochs[i])) {
-        return { ...m, epoch: resolvedEpochs[i] };
-      }
-      return m;
-    });
+  /** Apply burn markers to a single renderer based on its spacecraft's maneuvers. */
+  function applyBurnMarkers(tr) {
+    if (!tr.scId) return;
+    const maneuvers = getManeuversForScId(tr.scId);
+    if (maneuvers.length === 0) return;
+    const merged = mergeResolvedEpochs(maneuvers, tr.resolvedEpochs);
+    tr.setManeuvers(merged, SCENE_SCALE, eclipticToScene);
   }
 
   async function handleSimulationResult(result, epoch, focusBodyId) {
-    const { body_ephemeris, times, states } = result;
+    const { body_ephemeris, trajectories = [] } = result;
 
-    sctx.trajectoryRenderer.removeFromScene(sctx.scene);
-    sctx.trajectoryRenderer.dispose();
-    sctx.scStates = null;
-    removeFocusOption("spacecraft");
+    clearRenderers();
+    bodyManager.removeFocusOption("spacecraft");
 
-    if (epoch) sctx.epochStr = epoch;
-    sctx.animEpochET = approxEpochToET(epoch);
-    if (Array.isArray(times) && times.length > 0) {
-      sctx.animTimes = times;
-      sctx.animTime = times[0];
-      sctx.animPlaying = false;
-    } else {
-      sctx.animTimes = null;
-      sctx.animTime = 0;
-      sctx.animPlaying = false;
-    }
-
-    if (Array.isArray(states) && states.length > 0) sctx.scStates = states;
+    const firstTimes = trajectories[0]?.times;
+    const firstStates = trajectories[0]?.states;
+    sctx.setAnimationState({
+      time: Array.isArray(firstTimes) && firstTimes.length > 0 ? firstTimes[0] : 0,
+      times: Array.isArray(firstTimes) && firstTimes.length > 0 ? firstTimes : null,
+      playing: false,
+      epochET: approxEpochToET(epoch),
+      epochStr: epoch || sctx.epochStr,
+    });
+    sctx.setTrajectoryData(firstStates, firstTimes);
 
     if (body_ephemeris) {
       await bodyManager.applyBodyEphemeris(body_ephemeris);
     }
 
-    if (times && states && states.length >= 2) {
-      sctx.trajectoryRenderer.setData(times, states, SCENE_SCALE, eclipticToScene);
-      const maneuvers = getManeuvers();
-      if (maneuvers.length > 0) {
-        sctx.lastResolvedEpochs = result.resolved_maneuver_epochs || null;
-        const renderedManeuvers = mergeResolvedEpochs(maneuvers, sctx.lastResolvedEpochs);
-        sctx.trajectoryRenderer.setManeuvers(renderedManeuvers, SCENE_SCALE, eclipticToScene);
-      }
-      sctx.trajectoryRenderer.addToScene(sctx.scene);
+    for (const t of trajectories) {
+      if (!t.times || !t.states || t.states.length < 2) continue;
+
+      const scName = t.name || "spacecraft";
+      const color = parseColor(t.color);
+      const tr = new TrajectoryRenderer();
+      tr.scId = scIdByName(scName);
+      tr.resolvedEpochs = t.resolved_maneuver_epochs ?? null;
+      tr.setData(t.times, t.states, SCENE_SCALE, eclipticToScene, { color, bodyId: scName });
+
+      applyBurnMarkers(tr);
+      tr.addToScene(sctx.scene);
+      sctx.trajectoryRenderers.push(tr);
     }
 
     bodyManager.refreshSceneForCurrentTime();
@@ -86,9 +83,10 @@ export function initSimulationHandler(sctx, { bodyManager }) {
     }
 
     const target = focusBodyId || "earth";
-    if (target === "spacecraft" && sctx.trajectoryRenderer.marker) {
+    const scMarker = sctx.trajectoryRenderers[0]?.marker;
+    if (target === "spacecraft" && scMarker) {
       if (sctx.cameraController.currentFocus !== "spacecraft") {
-        sctx.cameraController.focusBody("spacecraft", sctx.trajectoryRenderer.marker.position, 100 * SCENE_SCALE);
+        sctx.cameraController.focusBody("spacecraft", scMarker.position, 100 * SCENE_SCALE);
       }
       return;
     }
@@ -106,15 +104,15 @@ export function initSimulationHandler(sctx, { bodyManager }) {
   }
 
   async function previewBodyEphemeris(bodyEphemeris, times, epoch = "") {
-    if (epoch) sctx.epochStr = epoch;
-    sctx.animEpochET = 0; // preview sample_times are absolute ET
+    sctx.setAnimationState({
+      epochStr: epoch || sctx.epochStr,
+      epochET: 0, // preview sample_times are absolute ET
+      ...(Array.isArray(times) && times.length > 0
+        ? { times, time: times[0], playing: false }
+        : {}),
+    });
     if (bodyEphemeris) {
       await bodyManager.applyBodyEphemeris(bodyEphemeris);
-    }
-    if (Array.isArray(times) && times.length > 0) {
-      sctx.animTimes = times;
-      sctx.animTime = times[0];
-      sctx.animPlaying = false;
     }
     bodyManager.refreshSceneForCurrentTime();
   }
@@ -142,9 +140,7 @@ export function initSimulationHandler(sctx, { bodyManager }) {
         bodyEphemeris[name] = data.positions;
       }
 
-      sctx.animTimes = ephem.sample_times;
-      sctx.epochStr = epoch;
-      sctx.animEpochET = 0; // sample_times are absolute ET
+      sctx.setAnimationState({ times: ephem.sample_times, epochStr: epoch, epochET: 0 });
       await bodyManager.applyBodyEphemeris(bodyEphemeris);
       bodyManager.refreshSceneForCurrentTime();
 
@@ -153,7 +149,6 @@ export function initSimulationHandler(sctx, { bodyManager }) {
         sctx.cameraController.focusBody("earth", mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
       }
     } catch (e) {
-      console.warn("Could not load initial solar system view:", e);
     }
   }
 

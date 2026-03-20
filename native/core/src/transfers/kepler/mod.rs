@@ -49,11 +49,7 @@ pub fn propagate_keplerian_elements(
         (-mu / a_km.powi(3)).sqrt()
     };
     let m = mean_anomaly_0 + n * dt;
-    let m_wrapped = if e < 1.0 {
-        m.rem_euclid(2.0 * PI)
-    } else {
-        m
-    };
+    let m_wrapped = if e < 1.0 { m.rem_euclid(2.0 * PI) } else { m };
     let ea = mean_to_eccentric(m_wrapped, e);
     let elements = [a_km, e, i, raan, aop, ea];
     par2ic(elements, mu)

@@ -8,7 +8,9 @@ export function createStore(initialState) {
   return {
     getState: () => state,
     setState: (updater) => {
-      state = typeof updater === "function" ? updater(state) : { ...state, ...updater };
+      state = typeof updater === "function" ? updater(state)
+        : (Array.isArray(updater) || typeof updater !== "object" || updater === null) ? updater
+        : { ...state, ...updater };
       notify();
     },
     subscribe: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },

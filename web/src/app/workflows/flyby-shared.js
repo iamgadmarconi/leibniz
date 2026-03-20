@@ -8,6 +8,7 @@ import {
   getBodyName,
   isAsteroidBodyId,
 } from "../../features/simulation-form/body-systems.js";
+import { formatEpoch } from "../../data/epoch-utils.js";
 import { bodyColors } from "../constants.js";
 import { escapeHtml } from "../utils.js";
 
@@ -67,7 +68,7 @@ export function formatLegFamily(leg) {
 
 export function summarizeMgadsmSolution(result) {
   if (!result) return "No solution";
-  const launch = String(result.launch_epoch_utc || "").trim() || "launch n/a";
+  const launch = formatEpoch(result.launch_epoch, "launch n/a").trim() || "launch n/a";
   const tof = Number.isFinite(Number(result.total_tof_days))
     ? `${Number(result.total_tof_days).toFixed(0)} d`
     : "TOF n/a";
@@ -79,7 +80,7 @@ export function summarizeMgadsmSolution(result) {
 
 export function buildMgadsmSolutionArtifactId(sequence, result) {
   const seq = (Array.isArray(sequence) ? sequence : []).map((part) => String(part || "").toLowerCase()).join("-");
-  const launchKey = String(result?.launch_epoch_utc || "unknown")
+  const launchKey = String(formatEpoch(result?.launch_epoch) || "unknown")
     .toLowerCase()
     .replaceAll(/[^a-z0-9]+/g, "-")
     .replaceAll(/^-+|-+$/g, "");
@@ -175,7 +176,7 @@ export function buildMgadsmResultHtml(result) {
     return '<div class="workflow-meta-empty">No result.</div>';
   }
 
-  const launchStr = result.launch_epoch_utc || "—";
+  const launchStr = formatEpoch(result.launch_epoch, "—");
   const decision = result.decision || {};
   const trajectoryModel = String(result.trajectory_model || "mgadsm").toLowerCase();
   const isMga = trajectoryModel === "mga";
@@ -196,7 +197,7 @@ export function buildMgadsmResultHtml(result) {
       <td>${escapeHtml(formatSequenceLabel([leg.departure_body, leg.arrival_body]))}</td>
       <td>${escapeHtml(formatLegFamily(leg))}</td>
       <td>${leg.tof_days?.toFixed(1) ?? "—"}</td>
-      <td>${escapeHtml(leg.dsm_epoch_utc || "—")}</td>
+      <td>${escapeHtml(formatEpoch(leg.dsm_epoch, "—"))}</td>
       <td>${dsmCell}</td>
       <td>${leg.v_inf_dep_mag?.toFixed(3) ?? "—"}</td>
       <td>${leg.v_inf_arr_mag?.toFixed(3) ?? "—"}</td>
@@ -208,7 +209,7 @@ export function buildMgadsmResultHtml(result) {
       return `<tr>
         <td>${i + 1}</td>
         <td>${escapeHtml(getBodyDisplayName(flyby.body))}</td>
-        <td>${escapeHtml(flyby.epoch_utc || "—")}</td>
+        <td>${escapeHtml(formatEpoch(flyby.epoch, "—"))}</td>
         <td>${flyby.periapsis_radius_km?.toFixed(0) ?? "—"}</td>
         <td>${flyby.periapsis_altitude_km?.toFixed(0) ?? "—"}</td>
         <td>${Number(flyby.delta_v ?? 0).toFixed(3)}</td>
@@ -220,7 +221,7 @@ export function buildMgadsmResultHtml(result) {
     return `<tr>
       <td>${i + 1}</td>
       <td>${escapeHtml(getBodyDisplayName(flyby.body))}</td>
-      <td>${escapeHtml(flyby.epoch_utc || "—")}</td>
+      <td>${escapeHtml(formatEpoch(flyby.epoch, "—"))}</td>
       <td>${flyby.periapsis_radius_km?.toFixed(0) ?? "—"}</td>
       <td>${flyby.periapsis_altitude_km?.toFixed(0) ?? "—"}</td>
       <td>${flyby.turning_angle_deg?.toFixed(2) ?? "—"}</td>

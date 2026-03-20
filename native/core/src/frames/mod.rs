@@ -16,8 +16,8 @@ pub use spec::{FrameId, FrameParamValue, FrameSpec, normalize_frame_type};
 pub use types::{FrameBody, FrameBundle, FrameContext, FrameResult};
 
 pub(crate) use math::{
-    finite_difference_rates, finite_difference_rotation_rate, finite_difference_velocity,
-    interp_scalar_at, interp_vector_at, mul_mat3_vec3, resolve_trajectory_times_et, unwrap_angles,
+    finite_difference_rotation_rate, finite_difference_velocity, interp_scalar_at,
+    interp_vector_at, mul_mat3_vec3, resolve_trajectory_times,
 };
 pub(crate) use types::resolve_body_positions;
 

@@ -2,6 +2,7 @@ import {
   DEFAULT_PLOT_LAYOUT,
   DEFAULT_PLOT_CONFIG,
   DEFAULT_BASE_STATE_NAMES,
+  PLOT_SC_SELECT_ALL,
 } from "./constants.js";
 import { getRequiredElement, getOptionalElement, getStateLabels } from "./utils.js";
 import { preloadPlotAssets } from "./assets.js";
@@ -10,8 +11,10 @@ import { renderPerturbationPlot } from "./perturbation-plot.js";
 import { renderGroundTrack, updateGroundTrackMarker } from "./ground-track.js";
 import { renderWorkflowPanel, activateWorkflowTab, bindWorkflowPointClick } from "./workflow-panel.js";
 import { attachMiddleMousePan, bindPhaseAxisHandlers } from "./tab-bindings.js";
+import { loadPlotly } from "./plotly-loader.js";
+import { normalizeDiagnostics } from "../../data/normalize.js";
 
-export { preloadPlotAssets };
+export { preloadPlotAssets, PLOT_SC_SELECT_ALL };
 
 export function createPlotController(config) {
   const {
@@ -24,9 +27,6 @@ export function createPlotController(config) {
 
   if (!root) {
     throw new Error("createPlotController requires a root document");
-  }
-  if (!plotly) {
-    throw new Error("createPlotController requires Plotly");
   }
 
   const timeseriesEl = getRequiredElement(root, "timeseries");
@@ -46,6 +46,8 @@ export function createPlotController(config) {
   const hasPerturbationsPanel = Boolean(
     perturbationsPlotEl && pertTermSelectEl && pertComponentSelectEl && perturbationAxisControlsEl,
   );
+  const plotScSelectorEl = getOptionalElement(root, "plotScSelector");
+  const plotScSelectEl = getOptionalElement(root, "plotScSelect");
   const diagPanelEl = getRequiredElement(root, "diagPanel");
   const phaseXSelectEl = getRequiredElement(root, "phaseXSelect");
   const phaseYSelectEl = getRequiredElement(root, "phaseYSelect");
@@ -66,6 +68,8 @@ export function createPlotController(config) {
     workflowPanelMetaEl,
     workflowAxisControlsEl,
     workflowTransferPlotViewEl,
+    plotScSelectorEl,
+    plotScSelectEl,
     perturbationsPlotEl,
     pertTermSelectEl,
     pertComponentSelectEl,
@@ -97,6 +101,20 @@ export function createPlotController(config) {
     workflowPointClickHandler: null,
     workflowPointClickListener: null,
     activeSecondaryTab: "timeseries",
+
+    /**
+     * Trajectory for time series / phase / diagnostics.
+     * When "All spacecraft (overlay)" is selected, uses the first trajectory so those plots stay defined.
+     */
+    selectedTrajectory() {
+      const raw = plotScSelectEl?.value ?? "0";
+      if (raw === PLOT_SC_SELECT_ALL) {
+        return pctx.latestResult?.trajectories?.[0] ?? null;
+      }
+      const idx = parseInt(raw, 10);
+      const i = Number.isFinite(idx) && idx >= 0 ? idx : 0;
+      return pctx.latestResult?.trajectories?.[i] ?? null;
+    },
   };
 
   if (!hasPerturbationsPanel) {
@@ -105,21 +123,49 @@ export function createPlotController(config) {
     });
   }
 
-  attachMiddleMousePan(root, plotly);
+  /** Populate the shared spacecraft selector from result.trajectories. */
+  function syncScSelector(result) {
+    if (!plotScSelectEl || !plotScSelectorEl) return;
+    const trajectories = result?.trajectories ?? [];
+    if (trajectories.length <= 1) {
+      plotScSelectorEl.style.display = "none";
+      plotScSelectEl.innerHTML = "";
+      return;
+    }
+    plotScSelectorEl.style.display = "";
+    const prev = plotScSelectEl.value;
+    plotScSelectEl.innerHTML = [
+      `<option value="${PLOT_SC_SELECT_ALL}">All spacecraft (overlay)</option>`,
+      ...trajectories.map(
+        (t, i) => `<option value="${i}">${t.name || `Spacecraft ${i + 1}`}</option>`,
+      ),
+    ].join("");
+    const prevAll = prev === PLOT_SC_SELECT_ALL;
+    const prevIdx = parseInt(prev, 10);
+    const prevIdxOk = prev !== "" && Number.isFinite(prevIdx) && prevIdx >= 0 && prevIdx < trajectories.length;
+    plotScSelectEl.value = prevAll || prevIdxOk ? prev : "0";
+  }
 
-  function renderResults(result, context = {}) {
-    pctx.latestResult = result;
-    pctx.latestFrameType = context.frameType || pctx.latestFrameType;
-    pctx.latestReferenceBody = context.referenceBody || pctx.latestReferenceBody;
+  async function ensurePlotly() {
+    if (pctx.plotly) return pctx.plotly;
+    pctx.plotly = await loadPlotly();
+    return pctx.plotly;
+  }
 
-    diagPanelEl.innerHTML = `
-    <span>Accepted: <b>${result.diagnostics.accepted_steps}</b></span>
-    <span>Rejected: <b>${result.diagnostics.rejected_steps}</b></span>
-    <span>Wall time: <b>${result.diagnostics.wall_time_ms.toFixed(2)} ms</b></span>
-    <span>Points: <b>${result.times.length}</b></span>
-  `;
+  // Attach middle-mouse pan — needs plotly, so we lazily resolve it.
+  ensurePlotly().then((pl) => attachMiddleMousePan(root, pl));
 
-    const states = result.states;
+  /** Re-render timeseries for the current selection (async — needs plotly). */
+  pctx.rerenderTimeseries = async () => {
+    const pl = await ensurePlotly();
+    renderTimeseries(pl);
+  };
+
+  /** Render timeseries plot for the currently selected trajectory. */
+  function renderTimeseries(plotly) {
+    const traj = pctx.selectedTrajectory();
+    const states = traj?.states;
+    const times = traj?.times;
     const hasStateRows = Array.isArray(states) && states.length > 0 && Array.isArray(states[0]);
     const dim = hasStateRows ? states[0].length : 0;
     const cols = (idx) => states.map((row) => row[idx]);
@@ -128,7 +174,7 @@ export function createPlotController(config) {
     if (hasStateRows) {
       for (let idx = 0; idx < Math.min(dim, 6); idx += 1) {
         traces.push({
-          x: result.times,
+          x: times,
           y: cols(idx),
           name: stateLabels[idx],
           mode: "lines",
@@ -148,22 +194,43 @@ export function createPlotController(config) {
       },
       plotConfig,
     );
+    return dim;
+  }
 
+  async function renderResults(result, context = {}) {
+    const plotly = await ensurePlotly();
+
+    pctx.latestResult = result;
+    pctx.latestFrameType = context.frameType || pctx.latestFrameType;
+    pctx.latestReferenceBody = context.referenceBody || pctx.latestReferenceBody;
+
+    syncScSelector(result);
+
+    const diag = normalizeDiagnostics(result);
+    const traj = pctx.selectedTrajectory();
+    diagPanelEl.innerHTML = `
+    <span>Accepted: <b>${diag.accepted_steps}</b></span>
+    <span>Rejected: <b>${diag.rejected_steps}</b></span>
+    <span>Wall time: <b>${diag.wall_time_ms.toFixed(2)} ms</b></span>
+    <span>Points: <b>${traj?.times?.length ?? 0}</b></span>
+  `;
+
+    const dim = renderTimeseries(plotly);
     populatePhaseAxisSelectors(pctx, dim);
-    renderPhasePlot(pctx, result);
+    renderPhasePlot(pctx);
     if (hasPerturbationsPanel) {
-      renderPerturbationPlot(pctx, result);
+      renderPerturbationPlot(pctx);
     }
     renderGroundTrack(pctx, result, {
       frameType: pctx.latestFrameType,
       referenceBody: pctx.latestReferenceBody,
-      currentTime: result.times && result.times.length > 0 ? result.times[0] : null,
+      currentTime: traj?.times?.[0] ?? null,
     });
   }
 
   return {
     renderResults,
-    renderPhasePlot: (result) => renderPhasePlot(pctx, result),
+    renderPhasePlot: () => renderPhasePlot(pctx),
     renderGroundTrack: (result, context) => renderGroundTrack(pctx, result, context),
     updateGroundTrackMarker: (t) => updateGroundTrackMarker(pctx, t),
     populatePhaseAxisSelectors: (dim) => populatePhaseAxisSelectors(pctx, dim),

@@ -58,7 +58,7 @@ pub(super) fn propagate_with_events(
     while !queue.is_empty() {
         let is_start_epoch = match &queue[0] {
             QueueEntry::Epoch(burn) => {
-                let ep = burn.epoch().unwrap();
+                let ep = burn.epoch().unwrap_or(f64::NAN);
                 (ep - t_start).abs() < 1.0e-12
             }
             _ => false,
@@ -96,7 +96,7 @@ pub(super) fn propagate_with_events(
 
         match entry {
             QueueEntry::Epoch(burn) => {
-                let ep = burn.epoch().unwrap();
+                let ep = burn.epoch().unwrap_or(f64::NAN);
                 // Propagate to the epoch
                 if ep - current_time > 1.0e-14 {
                     let leg = propagate_segment(

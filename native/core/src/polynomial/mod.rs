@@ -2,9 +2,9 @@
 ///
 /// # Module structure
 ///
-/// - `base`    – index tables (psi/clmo/encode), pack/decode/encode, make_poly
-/// - `algebra` – per-homogeneous-degree kernels (mul, diff, Poisson, evaluate …)
-/// - `ops`     – full polynomial list operations (multiply, power, substitute …)
+/// - `base`    - index tables (psi/clmo/encode), pack/decode/encode, make_poly
+/// - `algebra` - per-homogeneous-degree kernels (mul, diff, Poisson, evaluate …)
+/// - `ops`     - full polynomial list operations (multiply, power, substitute …)
 ///
 /// The public re-exports below expose the most commonly needed types and
 /// helpers at the `polynomial::` path.
@@ -15,22 +15,17 @@
 /// integrator's FFI path and operates on pre-computed real `f64` gradient data.
 use crate::errors::{LeibnizError, LeibnizResult};
 
-#[allow(dead_code, unused_imports)]
 pub mod algebra;
-#[allow(dead_code, unused_imports)]
 pub mod base;
-#[allow(dead_code, unused_imports)]
 pub mod ops;
 
-#[allow(unused_imports)]
 pub use base::IndexTables;
-#[allow(unused_imports)]
 pub use ops::Poly;
 
 use algebra::C64;
 
 // ---------------------------------------------------------------------------
-// PolynomialSystem – pre-existing real-valued evaluation for the symplectic
+// PolynomialSystem - pre-existing real-valued evaluation for the symplectic
 // integrator.  Everything below is unchanged from the original mod.rs.
 // ---------------------------------------------------------------------------
 

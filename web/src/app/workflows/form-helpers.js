@@ -166,7 +166,8 @@ export function buildOrbitSeedRequest(config) {
   const amplitudeX = parsePositiveNumber(workflowOrbitAmplitudeXEl?.value, null);
   const amplitudeY = parsePositiveNumber(workflowOrbitAmplitudeYEl?.value, null);
   const amplitudeZ = parsePositiveNumber(workflowOrbitAmplitudeZEl?.value, null);
-  const targetJacobi = Number(workflowOrbitTargetJacobiEl?.value);
+  const targetJacobiRaw = workflowOrbitTargetJacobiEl?.value;
+  const targetJacobi = targetJacobiRaw ? Number(targetJacobiRaw) : NaN;
   const targetParameter = String(workflowFamilyTargetParameterEl?.value || "amplitude").toLowerCase();
   if (amplitudeX != null) req.amplitude_x = amplitudeX;
   if (amplitudeY != null) req.amplitude_y = amplitudeY;
@@ -174,7 +175,7 @@ export function buildOrbitSeedRequest(config) {
   if (
     family.toLowerCase() !== "lissajous"
     && (targetParameter === "jacobi" || targetParameter === "advanced")
-    && Number.isFinite(targetJacobi)
+    && Number.isFinite(targetJacobi) && targetJacobi !== 0
   ) req.target_jacobi = targetJacobi;
   if (family.toLowerCase() === "lissajous") {
     const phi = Number(workflowOrbitPhiEl?.value ?? 0);

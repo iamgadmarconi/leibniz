@@ -74,6 +74,7 @@ header span {
   padding: 14px 14px 0;
   overflow: hidden;
   min-height: 0;
+  content-visibility: auto;
 }
 
 .workflow-drawer.open {
@@ -182,6 +183,33 @@ header span {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+/* Categorized parameter groups (aligned with scenario sidebar fieldsets) */
+.workflow-section .workflow-param-fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 2%);
+}
+
+.workflow-section .workflow-param-fieldset > legend {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--muted);
+  padding: 0 6px;
+}
+
+.workflow-section .workflow-param-fieldset .workflow-param-grid {
+  margin-top: 0;
+}
+
+.workflow-section .workflow-param-fieldset label:first-of-type {
+  margin-top: 0;
 }
 
 /* Ensure workflow panel visibility toggles driven by the `hidden` attribute always win. */

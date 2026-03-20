@@ -1,4 +1,4 @@
-import { parsePositiveNumber, parseInteger } from "../workflow-state.js";
+import { parsePositiveNumber, parseInteger } from "../utils.js";
 
 export function createManifoldWorkflow(ctx) {
   function resolveManifoldSeedRequest(requestOverride, fallbackSeed) {
@@ -55,7 +55,6 @@ export function createManifoldWorkflow(ctx) {
       const method = hasOverride && requestOverride.method != null ? requestOverride.method : sidebarIntegrator.method;
       const order = hasOverride && requestOverride.order != null ? requestOverride.order : sidebarIntegrator.order;
 
-      ctx.logger.append("Manifold: computation requested");
       const requestOverrideExtras = hasOverride && requestOverride && typeof requestOverride === "object"
         ? { ...requestOverride }
         : {};
@@ -76,22 +75,22 @@ export function createManifoldWorkflow(ctx) {
         propagation_steps: propagationSteps,
       };
       const data = await ctx.api.fetchCr3bpManifold(requestPayload);
-      ctx.overlays.setManifoldData(data);
-      ctx.logger.appendMany(data?.logs);
-      if (Array.isArray(data?.trajectories) && data.trajectories.length > 0) {
-        ctx.scene.clearCr3bpManifoldOverlay("active-manifold");
+      const manifoldData = data?.manifold || data;
+      ctx.overlays.setManifoldData(manifoldData);
+      if (Array.isArray(manifoldData?.trajectories) && manifoldData.trajectories.length > 0) {
+        ctx.overlays.showManifoldOverlay();
         ctx.artifacts.registerArtifact({
           id: artifactId,
           type: "manifold",
           label: `${String(baseSeed.family || "halo").toLowerCase()} L${baseSeed.libration_point ?? 1} ${stable ? "stable" : "unstable"}`,
           params: requestPayload,
-          payload: data,
-          summary: `${data.trajectories.length} branches`,
+          payload: manifoldData,
+          summary: `${manifoldData.trajectories.length} branches`,
           visible: true,
         });
         ctx.setMiniStatus(
           ctx.els.workflowArtifactManifoldStatusEl,
-          `Computed ${data.trajectories.length} branches (${Math.round((data.success_rate || 0) * 100)}% success).`,
+          `Computed ${manifoldData.trajectories.length} branches (${Math.round((manifoldData?.success_rate || 0) * 100)}% success).`,
         );
       } else {
         ctx.setMiniStatus(ctx.els.workflowArtifactManifoldStatusEl, "No manifold trajectories returned.", true);

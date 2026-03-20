@@ -1,5 +1,10 @@
 /// Convert CR3BP synodic non-dimensional state to inertial dimensional (km, km/s).
-pub(super) fn synodic_to_inertial(y: &[f64], tau: f64, l_star: f64, t_star: f64) -> ([f64; 3], [f64; 3]) {
+pub(super) fn synodic_to_inertial(
+    y: &[f64],
+    tau: f64,
+    l_star: f64,
+    t_star: f64,
+) -> ([f64; 3], [f64; 3]) {
     let cos_t = tau.cos();
     let sin_t = tau.sin();
 

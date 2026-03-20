@@ -23,7 +23,7 @@ pub(crate) fn descriptor_for(config: &AtmosphereConfig) -> Option<&'static Atmos
         .find(|descriptor| (descriptor.matches)(config))
 }
 
-pub(crate) fn build(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String> {
+pub fn build_atmosphere(config: AtmosphereConfig) -> Result<Box<dyn AtmosphereModel>, String> {
     let descriptor = descriptor_for(&config).ok_or_else(|| {
         format!(
             "no registered atmosphere descriptor matched config: {config:?}; registered ids: {}",

@@ -19,8 +19,8 @@ use super::types::{MultiRevBranch, TransferPath};
 pub struct LambertPorkchopRequest {
     pub departure_states: Vec<[f64; 6]>,
     pub arrival_states: Vec<[f64; 6]>,
-    pub departure_ets: Vec<f64>,
-    pub arrival_ets: Vec<f64>,
+    pub departures: Vec<f64>,
+    pub arrivals: Vec<f64>,
     pub mu: f64,
     pub revolutions: usize,
     pub prograde: bool,
@@ -55,17 +55,17 @@ impl LambertPorkchopRequest {
 
         validate_states("departure_states", &self.departure_states)?;
         validate_states("arrival_states", &self.arrival_states)?;
-        validate_times("departure_ets", &self.departure_ets)?;
-        validate_times("arrival_ets", &self.arrival_ets)?;
+        validate_times("departures", &self.departures)?;
+        validate_times("arrivals", &self.arrivals)?;
 
-        if self.departure_states.len() != self.departure_ets.len() {
+        if self.departure_states.len() != self.departures.len() {
             return Err(LeibnizError::validation(
-                "departure_states and departure_ets must have the same length",
+                "departure_states and departures must have the same length",
             ));
         }
-        if self.arrival_states.len() != self.arrival_ets.len() {
+        if self.arrival_states.len() != self.arrivals.len() {
             return Err(LeibnizError::validation(
-                "arrival_states and arrival_ets must have the same length",
+                "arrival_states and arrivals must have the same length",
             ));
         }
         require_positive_finite(self.mu, "Lambert gravitational parameter")?;
@@ -112,8 +112,8 @@ pub fn solve_porkchop(request: LambertPorkchopRequest) -> LeibnizResult<LambertP
     let mut best_v_inf_arrival = f64::NAN;
     let mut best_tof_days = f64::NAN;
 
-    for (arrival_idx, (arrival_et, arrival_state)) in request
-        .arrival_ets
+    for (arrival_idx, (arrival, arrival_state)) in request
+        .arrivals
         .iter()
         .zip(request.arrival_states.iter())
         .enumerate()
@@ -121,14 +121,14 @@ pub fn solve_porkchop(request: LambertPorkchopRequest) -> LeibnizResult<LambertP
         let arrival_position = position(arrival_state);
         let arrival_velocity_body = velocity(arrival_state);
 
-        for (departure_idx, (departure_et, departure_state)) in request
-            .departure_ets
+        for (departure_idx, (departure, departure_state)) in request
+            .departures
             .iter()
             .zip(request.departure_states.iter())
             .enumerate()
         {
             let flat_idx = arrival_idx * n_departures + departure_idx;
-            let tof_seconds = *arrival_et - *departure_et;
+            let tof_seconds = *arrival - *departure;
             if !tof_seconds.is_finite() || tof_seconds <= 0.0 {
                 continue;
             }
@@ -378,8 +378,8 @@ mod tests {
         let request = LambertPorkchopRequest {
             departure_states,
             arrival_states,
-            departure_ets: vec![0.0],
-            arrival_ets: vec![3600.0],
+            departures: vec![0.0],
+            arrivals: vec![3600.0],
             mu: 398600.4418,
             revolutions: 0,
             prograde: true,

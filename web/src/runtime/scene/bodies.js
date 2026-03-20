@@ -1,4 +1,4 @@
-import * as THREE from "three";
+import { Box3, BufferAttribute, CanvasTexture, ClampToEdgeWrapping, Color, ConeGeometry, CylinderGeometry, DoubleSide, FrontSide, Group, MathUtils, Mesh, MeshBasicMaterial, MeshPhongMaterial, MeshStandardMaterial, RepeatWrapping, RingGeometry, SphereGeometry, SRGBColorSpace, Texture, TextureLoader, Vector3 } from "three";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { createEarthSurfaceMaterial, setupEarthLOD, loadEarthDetailTextures } from "./earth-renderer.js";
 import { swallow } from "../../app/errors.js";
@@ -210,7 +210,7 @@ function loadAsteroidSpinAndApply(spinPath, mesh) {
     .then((parsed) => {
       if (!parsed || !mesh.userData) return;
       mesh.userData.rotationPeriodSec = parsed.rotationPeriodDays * 86400;
-      mesh.userData.obliquityRad = THREE.MathUtils.degToRad(parsed.obliquityDeg);
+      mesh.userData.obliquityRad = MathUtils.degToRad(parsed.obliquityDeg);
       mesh.rotation.x = mesh.userData.obliquityRad;
     })
     .catch(swallow);
@@ -219,7 +219,7 @@ function loadAsteroidSpinAndApply(spinPath, mesh) {
 const TEX_SIZE = 128;
 const BODY_SPHERE_SEGMENTS = 256;
 const textureCache = {};
-const sharedSphereGeometry = new THREE.SphereGeometry(1, BODY_SPHERE_SEGMENTS, BODY_SPHERE_SEGMENTS);
+const sharedSphereGeometry = new SphereGeometry(1, BODY_SPHERE_SEGMENTS, BODY_SPHERE_SEGMENTS);
 sharedSphereGeometry.userData.shared = true;
 
 function seededRandom(seed) {
@@ -241,7 +241,7 @@ function generateProceduralTexture(bodyId) {
   if (!defaults) {
     ctx.fillStyle = "#888888";
     ctx.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
-    const tex = new THREE.CanvasTexture(canvas);
+    const tex = new CanvasTexture(canvas);
     textureCache[bodyId] = tex;
     return tex;
   }
@@ -260,8 +260,8 @@ function generateProceduralTexture(bodyId) {
     drawBanded(ctx, br, bg, bb, ar, ag, ab, rng);
   }
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
   textureCache[bodyId] = tex;
   return tex;
 }
@@ -406,7 +406,7 @@ function clamp(v) {
   return Math.max(0, Math.min(255, v | 0));
 }
 
-const textureLoader = new THREE.TextureLoader();
+const textureLoader = new TextureLoader();
 const realTextureCache = {};
 const surfaceDetailTextureCache = {};
 const atmosphereTextureCache = {};
@@ -429,7 +429,7 @@ function getTexturePromiseKey(cache, cacheKey) {
  * This matches Saturn ring textures where horizontal = radial, vertical = angular.
  */
 function createRingGeometryWithPolarUVs(innerRadius, outerRadius, thetaSegments, phiSegments) {
-  const geom = new THREE.RingGeometry(innerRadius, outerRadius, thetaSegments, phiSegments);
+  const geom = new RingGeometry(innerRadius, outerRadius, thetaSegments, phiSegments);
   const pos = geom.attributes.position;
   const uvs = new Float32Array(pos.count * 2);
   const radiusSpan = outerRadius - innerRadius;
@@ -444,7 +444,7 @@ function createRingGeometryWithPolarUVs(innerRadius, outerRadius, thetaSegments,
     uvs[i * 2] = u;
     uvs[i * 2 + 1] = v;
   }
-  geom.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+  geom.setAttribute("uv", new BufferAttribute(uvs, 2));
   return geom;
 }
 
@@ -497,9 +497,9 @@ function generateRingProfileTexture(bodyId) {
   }
 
   ctx.putImageData(image, 0, 0);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
+  const tex = new CanvasTexture(canvas);
+  tex.wrapS = ClampToEdgeWrapping;
+  tex.wrapT = RepeatWrapping;
   tex.needsUpdate = true;
   ringProfileTextureCache[bodyId] = tex;
   return tex;
@@ -508,12 +508,12 @@ function generateRingProfileTexture(bodyId) {
 function createBodySurfaceMaterial(bodyId, texture) {
   const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
   if (defaults?.emissive) {
-    return new THREE.MeshBasicMaterial({ map: texture });
+    return new MeshBasicMaterial({ map: texture });
   }
   if (bodyId === "earth") {
     return createEarthSurfaceMaterial(texture);
   }
-  return new THREE.MeshStandardMaterial({
+  return new MeshStandardMaterial({
     map: texture,
     roughness: 0.85,
     metalness: 0.05,
@@ -523,8 +523,8 @@ function createBodySurfaceMaterial(bodyId, texture) {
 function createTriplanarBodyMaterial(bodyId, texture, projectionScale = 1) {
   const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
   const material = defaults?.emissive
-    ? new THREE.MeshBasicMaterial()
-    : new THREE.MeshStandardMaterial({
+    ? new MeshBasicMaterial()
+    : new MeshStandardMaterial({
       roughness: 0.85,
       metalness: 0.05,
     });
@@ -608,7 +608,7 @@ function setTriplanarProjectionScale(material, projectionScale) {
 
 function getLoadedTexture(cache, cacheKey) {
   const cached = cache[cacheKey];
-  return cached instanceof THREE.Texture ? cached : null;
+  return cached instanceof Texture ? cached : null;
 }
 
 function loadRealTexture(bodyId) {
@@ -618,14 +618,14 @@ function loadRealTexture(bodyId) {
   const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
   if (!defaults?.texture) return null;
 
-  loadTextureWithFallback(defaults.texture, realTextureCache, bodyId, { colorSpace: THREE.SRGBColorSpace });
+  loadTextureWithFallback(defaults.texture, realTextureCache, bodyId, { colorSpace: SRGBColorSpace });
   return null;
 }
 
 function loadAtmosphereTexture(bodyId, onLoaded) {
   const defaults = BODY_DEFAULTS[bodyId];
   if (!defaults?.atmosphereTexture) return;
-  const colorSpace = defaults.atmosphereMode === "clouds" ? undefined : THREE.SRGBColorSpace;
+  const colorSpace = defaults.atmosphereMode === "clouds" ? undefined : SRGBColorSpace;
   loadTextureWithFallback(defaults.atmosphereTexture, atmosphereTextureCache, bodyId, {
     colorSpace,
     onLoaded,
@@ -636,7 +636,7 @@ function loadRingTexture(bodyId, onLoaded) {
   const defaults = BODY_DEFAULTS[bodyId];
   if (!defaults?.ringTexture) return;
   loadTextureWithFallback(defaults.ringTexture, ringTextureCache, bodyId, {
-    colorSpace: THREE.SRGBColorSpace,
+    colorSpace: SRGBColorSpace,
     onLoaded,
   });
 }
@@ -658,7 +658,7 @@ function ensureTextureLoaded(paths, cache, cacheKey, options = {}) {
   const { colorSpace } = options;
   const cached = cache[cacheKey];
   const pendingKey = getTexturePromiseKey(cache, cacheKey);
-  if (cached instanceof THREE.Texture) return Promise.resolve(cached);
+  if (cached instanceof Texture) return Promise.resolve(cached);
   if (cached === false) return Promise.resolve(false);
   if (textureLoadPromises.has(pendingKey)) return textureLoadPromises.get(pendingKey);
 
@@ -692,7 +692,7 @@ function ensureTextureLoaded(paths, cache, cacheKey, options = {}) {
 function loadTextureWithFallback(paths, cache, cacheKey, options = {}) {
   const { onLoaded } = options;
   const cached = cache[cacheKey];
-  if (cached instanceof THREE.Texture) {
+  if (cached instanceof Texture) {
     onLoaded?.(cached);
     return cached;
   }
@@ -700,7 +700,7 @@ function loadTextureWithFallback(paths, cache, cacheKey, options = {}) {
     return false;
   }
   void ensureTextureLoaded(paths, cache, cacheKey, options).then((tex) => {
-    if (tex instanceof THREE.Texture) {
+    if (tex instanceof Texture) {
       onLoaded?.(tex);
     }
   });
@@ -713,8 +713,8 @@ const modelCache = new Map();
 const modelLoadPromises = new Map();
 
 function finalizeModelTemplate(obj) {
-  const box = new THREE.Box3().setFromObject(obj);
-  const size = box.getSize(new THREE.Vector3());
+  const box = new Box3().setFromObject(obj);
+  const size = box.getSize(new Vector3());
   const maxDim = Math.max(size.x, size.y, size.z) || 1;
 
   obj.traverse((child) => {
@@ -794,7 +794,7 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
         seenKeys,
         `surface:${bodyId}`,
         `${bodyId} surface`,
-        () => ensureTextureLoaded(defaults.texture, realTextureCache, bodyId, { colorSpace: THREE.SRGBColorSpace }),
+        () => ensureTextureLoaded(defaults.texture, realTextureCache, bodyId, { colorSpace: SRGBColorSpace }),
       );
     }
     if (defaults.atmosphereTexture) {
@@ -804,7 +804,7 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
         `atmosphere:${bodyId}`,
         `${bodyId} atmosphere`,
         () => ensureTextureLoaded(defaults.atmosphereTexture, atmosphereTextureCache, bodyId, {
-          colorSpace: defaults.atmosphereMode === "clouds" ? undefined : THREE.SRGBColorSpace,
+          colorSpace: defaults.atmosphereMode === "clouds" ? undefined : SRGBColorSpace,
         }),
       );
     }
@@ -832,7 +832,7 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
         seenKeys,
         `rings:${bodyId}`,
         `${bodyId} rings`,
-        () => ensureTextureLoaded(defaults.ringTexture, ringTextureCache, bodyId, { colorSpace: THREE.SRGBColorSpace }),
+        () => ensureTextureLoaded(defaults.ringTexture, ringTextureCache, bodyId, { colorSpace: SRGBColorSpace }),
       );
     }
     if (BODY_MODELS[bodyId]) {
@@ -898,13 +898,13 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
 
   const defaults = BODY_DEFAULTS[bodyId] ?? getAsteroidDefaults(bodyId) ?? getCometDefaults(bodyId) ?? getGroundStationDefaults(bodyId);
   const realTexture = loadRealTexture(bodyId);
-  const baseTexture = realTexture instanceof THREE.Texture ? realTexture : generateProceduralTexture(bodyId);
+  const baseTexture = realTexture instanceof Texture ? realTexture : generateProceduralTexture(bodyId);
   const surfaceMaterial = createBodySurfaceMaterial(bodyId, baseTexture);
 
-  const mesh = new THREE.Group();
+  const mesh = new Group();
   const rotPeriodSec = (defaults?.rotationPeriod ?? 1) * 86400;
   const primeMeridianRad = (defaults?.primeMeridianDeg ?? 0) * (Math.PI / 180);
-  const obliquityRad = defaults?.obliquity != null ? THREE.MathUtils.degToRad(defaults.obliquity) : 0;
+  const obliquityRad = defaults?.obliquity != null ? MathUtils.degToRad(defaults.obliquity) : 0;
   mesh.userData = { bodyId, radiusKm, baseScale: 1, rotationPeriodSec: rotPeriodSec, primeMeridianRad, obliquityRad };
   mesh.rotation.x = obliquityRad;
 
@@ -912,20 +912,20 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   // The marker is built pointing along +Y; orientation is applied in main.js
   // by looking up the parent body position and aligning to the surface normal.
   if (defaults?.style === "station") {
-    const markerColor = new THREE.Color(
+    const markerColor = new Color(
       (defaults.baseColor[0] / 255),
       (defaults.baseColor[1] / 255),
       (defaults.baseColor[2] / 255),
     );
-    const markerMat = new THREE.MeshBasicMaterial({ color: markerColor });
+    const markerMat = new MeshBasicMaterial({ color: markerColor });
     // Size relative to Earth radius (~6378 km) so markers are visible at planetary scale.
     const ms = 6378.0 * sceneScale * 0.06;
-    const coneGeom = new THREE.ConeGeometry(ms * 0.3, ms * 0.8, 6);
-    const cone = new THREE.Mesh(coneGeom, markerMat);
+    const coneGeom = new ConeGeometry(ms * 0.3, ms * 0.8, 6);
+    const cone = new Mesh(coneGeom, markerMat);
     cone.position.y = ms * 0.6;
     mesh.add(cone);
-    const baseGeom = new THREE.CylinderGeometry(ms * 0.1, ms * 0.15, ms * 0.2, 6);
-    const base = new THREE.Mesh(baseGeom, markerMat);
+    const baseGeom = new CylinderGeometry(ms * 0.1, ms * 0.15, ms * 0.2, 6);
+    const base = new Mesh(baseGeom, markerMat);
     base.position.y = ms * 0.1;
     mesh.add(base);
     mesh.userData.isStation = true;
@@ -944,7 +944,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   if (modelPath) {
     placeholderMaterial = surfaceMaterial.clone();
     modelMaterial = createTriplanarBodyMaterial(bodyId, baseTexture);
-    const spherePlaceholder = new THREE.Mesh(sharedSphereGeometry, placeholderMaterial);
+    const spherePlaceholder = new Mesh(sharedSphereGeometry, placeholderMaterial);
     spherePlaceholder.scale.setScalar(sceneRadius);
     mesh.add(spherePlaceholder);
 
@@ -957,7 +957,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
   } else if (bodyId === "earth") {
     setupEarthLOD(mesh, sceneRadius, surfaceMaterial, sharedSphereGeometry);
   } else {
-    const bodySurfaceMesh = new THREE.Mesh(sharedSphereGeometry, surfaceMaterial);
+    const bodySurfaceMesh = new Mesh(sharedSphereGeometry, surfaceMaterial);
     bodySurfaceMesh.scale.setScalar(sceneRadius);
     mesh.add(bodySurfaceMesh);
   }
@@ -982,7 +982,7 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
       requestAnimationFrame(checkTexture);
     }
   };
-  if (!(realTexture instanceof THREE.Texture)) {
+  if (!(realTexture instanceof Texture)) {
     requestAnimationFrame(checkTexture);
   }
 
@@ -994,16 +994,16 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     const atmosphereRadius = sceneRadius * 1.02;
     const atmosphereOpacity = defaults.atmosphereOpacity ?? 0.35;
     const isCloudLayer = defaults.atmosphereMode === "clouds";
-    const atmMat = new THREE.MeshStandardMaterial({
+    const atmMat = new MeshStandardMaterial({
       color: 0xffffff,
       transparent: true,
       opacity: atmosphereOpacity,
       depthWrite: false,
       roughness: 1.0,
       metalness: 0.0,
-      side: THREE.FrontSide,
+      side: FrontSide,
     });
-    const atmMesh = new THREE.Mesh(sharedSphereGeometry, atmMat);
+    const atmMesh = new Mesh(sharedSphereGeometry, atmMat);
     atmMesh.scale.setScalar(atmosphereRadius);
     if (isCloudLayer) atmMesh.userData.isCloudLayer = true;
     mesh.add(atmMesh);
@@ -1022,24 +1022,24 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
     const outerRadius = (defaults.ringOuterRadiusKm ?? radiusKm * (defaults.ringOuterRadius ?? 2.3)) * sceneScale;
     const ringProfile = generateRingProfileTexture(bodyId);
     const ringGeom = createRingGeometryWithPolarUVs(innerRadius, outerRadius, 128, 64);
-    const ringMat = new THREE.MeshStandardMaterial({
+    const ringMat = new MeshStandardMaterial({
       color: 0xf0dfc2,
       transparent: true,
       opacity: defaults.ringOpacity ?? 0.9,
-      side: THREE.DoubleSide,
+      side: DoubleSide,
       depthWrite: false,
       roughness: 1.0,
       metalness: 0.0,
       alphaTest: 0.05,
       alphaMap: ringProfile,
     });
-    const ringMesh = new THREE.Mesh(ringGeom, ringMat);
+    const ringMesh = new Mesh(ringGeom, ringMat);
     ringMesh.rotation.x = Math.PI / 2;
     mesh.add(ringMesh);
     loadRingTexture(bodyId, (tex) => {
       if (tex) {
-        tex.wrapS = THREE.ClampToEdgeWrapping;
-        tex.wrapT = THREE.RepeatWrapping;
+        tex.wrapS = ClampToEdgeWrapping;
+        tex.wrapT = RepeatWrapping;
       }
       ringMat.map = tex;
       ringMat.needsUpdate = true;

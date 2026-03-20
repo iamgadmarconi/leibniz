@@ -280,10 +280,10 @@ pub fn restrict_to_center_manifold(
     tables: &IndexTables,
 ) -> Poly {
     if point.is_triangular() {
-        return poly_h.iter().map(|row| row.clone()).collect();
+        return poly_h.to_vec();
     }
 
-    let mut restricted: Poly = poly_h.iter().map(|row| row.clone()).collect();
+    let mut restricted: Poly = poly_h.to_vec();
     for (deg, coeffs) in restricted.iter_mut().enumerate() {
         if coeffs.is_empty() || deg > tables.max_deg {
             continue;

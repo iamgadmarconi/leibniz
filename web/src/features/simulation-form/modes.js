@@ -49,9 +49,13 @@ export function populateCentralBodyFallback(ctx) {
 
 export function toggleStateType(ctx) {
   const { elements } = ctx;
-  const stateType = elements.required.stateType.value;
-  elements.required.cartesianInputs.style.display = stateType === "cartesian" ? "block" : "none";
-  elements.required.keplerianInputs.style.display = stateType === "keplerian" ? "block" : "none";
+  const stateTypeEl = elements.required.stateType;
+  const cartesian = elements.required.cartesianInputs;
+  const keplerian = elements.required.keplerianInputs;
+  if (!stateTypeEl || !cartesian || !keplerian) return;
+  const stateType = stateTypeEl.value;
+  cartesian.style.display = stateType === "cartesian" ? "block" : "none";
+  keplerian.style.display = stateType === "keplerian" ? "block" : "none";
 }
 
 export function applyPreset(ctx, key) {
@@ -115,7 +119,8 @@ export function onModelChange(ctx) {
     elements.required.paramInputs.appendChild(input);
   }
 
-  elements.required.y0Input.value = "7000, 0, 0, 0, 7.546, 0";
+  const y0 = elements.required.y0Input;
+  if (y0) y0.value = "7000, 0, 0, 0, 7.546, 0";
   elements.required.tf.value = "5400";
   elements.required.npts.value = "2000";
 }

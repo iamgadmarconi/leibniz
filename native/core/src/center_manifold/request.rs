@@ -1,5 +1,7 @@
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::validation::{require_finite, require_finite_gt, require_positive_finite};
+use crate::validation::{
+    Validatable, Validated, require_finite, require_finite_gt, require_positive_finite,
+};
 
 use super::types::{
     CenterEnergySolveOptions, CenterManifoldMapSpec, CenterManifoldSeedingOptions,
@@ -31,12 +33,12 @@ impl CenterManifoldMapRequest {
             seeding_strategy: resolve_seeding_strategy(spec.section_coord, &spec.seeding),
             spec,
         };
-        request.validate()?;
+        Self::validate(&request)?;
         Ok(request)
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
-        validate_seeding(self.spec.seeding.clone())?;
+        validate_seeding(&self.spec.seeding)?;
         validate_integration(
             self.spec.integration.method,
             self.spec.integration.dt,
@@ -55,6 +57,13 @@ impl CenterManifoldMapRequest {
 
     pub(crate) fn plane_labels(&self) -> [&'static str; 2] {
         self.spec.section_coord.plane_labels()
+    }
+}
+
+impl Validatable for CenterManifoldMapRequest {
+    fn validate(self) -> LeibnizResult<Validated<Self>> {
+        CenterManifoldMapRequest::validate(&self)?;
+        Ok(Validated::new(self))
     }
 }
 
@@ -82,7 +91,7 @@ fn resolve_seeding_strategy(
     }
 }
 
-fn validate_seeding(seeding: CenterManifoldSeedingOptions) -> LeibnizResult<()> {
+fn validate_seeding(seeding: &CenterManifoldSeedingOptions) -> LeibnizResult<()> {
     if seeding.n_seeds == 0 || seeding.n_seeds > MAX_CENTER_MANIFOLD_SEEDS {
         return Err(LeibnizError::validation(format!(
             "seeding.n_seeds must be in 1..={MAX_CENTER_MANIFOLD_SEEDS}"

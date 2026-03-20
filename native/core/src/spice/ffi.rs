@@ -297,6 +297,25 @@ impl CSpiceLibrary {
         Ok((state, lt))
     }
 
+    pub unsafe fn spkezr_raw(
+        &self,
+        targ_ptr: *const c_char,
+        et: f64,
+        ref_ptr: *const c_char,
+        abcorr_ptr: *const c_char,
+        obs_ptr: *const c_char,
+    ) -> LeibnizResult<[f64; 6]> {
+        let mut state = [0.0f64; 6];
+        let mut lt: f64 = 0.0;
+        unsafe {
+            (self.spkezr_c)(
+                targ_ptr, et, ref_ptr, abcorr_ptr, obs_ptr, &mut state, &mut lt,
+            )
+        };
+        self.check_error()?;
+        Ok(state)
+    }
+
     pub fn spkpos(
         &self,
         target: &str,
@@ -331,7 +350,7 @@ impl CSpiceLibrary {
     }
 
     /// Query SPK coverage for a body across multiple kernel files.
-    /// Returns a list of (start_et, end_et) intervals.
+    /// Returns a list of (start, end) intervals.
     pub fn spk_coverage(
         &self,
         kernel_paths: &[String],

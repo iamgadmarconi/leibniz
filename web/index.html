@@ -6,15 +6,8 @@
   <title>Leibniz Astrodynamics Toolkit</title>
   <link rel="icon" href="/assets/orbit.ico" type="image/x-icon" />
   <link rel="stylesheet" href="/src/styles/main.css" />
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-  <script type="importmap">
-    {
-      "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.183.2/build/three.module.js",
-        "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.183.2/examples/jsm/"
-      }
-    }
-  </script>
+  <!-- Three.js is bundled via Vite from node_modules (see package.json) -->
+  <!-- Plotly is lazy-loaded on demand via src/ui/plots/plotly-loader.js -->
 </head>
 <body>
   <div id="app"></div>

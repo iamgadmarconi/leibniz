@@ -20,15 +20,24 @@ export function approxEpochToET(epoch) {
   return (ms - J2000_UNIX_MS) / 1000;
 }
 
+/**
+ * Create the shared scene context with typed accessor methods.
+ *
+ * Raw field access (`sctx.animTime`, `sctx.bodyMeshes`, etc.) is still
+ * supported for backward-compatibility with the render loop and other
+ * hot-path code.  The facade methods below provide validated, intention-
+ * revealing writes for the primary mutation paths.
+ */
 export function createSceneContext() {
-  return {
+  const sctx = {
     renderer: null,
     scene: null,
     camera: null,
     sunLight: null,
     cameraController: null,
     hud: null,
-    trajectoryRenderer: null,
+    /** One TrajectoryRenderer per spacecraft. Always an array, even for 0 or 1. */
+    trajectoryRenderers: [],
     bodyMeshes: {},
     orbitLines: {},
     bodyCatalog: {},
@@ -50,6 +59,36 @@ export function createSceneContext() {
     frameVectorsData: null,
     frameReferenceBody: null,
     vectorsOverlay: null,
-    lastResolvedEpochs: null,
+
+    // ── Facade methods ─────────────────────────────────────────────
+
+    /** Set animation timeline state in one call (prevents partial updates). */
+    setAnimationState({ time, times, playing, speed, epochET, epochStr: epoch }) {
+      if (time !== undefined) sctx.animTime = time;
+      if (times !== undefined) sctx.animTimes = times;
+      if (playing !== undefined) sctx.animPlaying = playing;
+      if (speed !== undefined) sctx.animSpeed = speed;
+      if (epochET !== undefined) sctx.animEpochET = epochET;
+      if (epoch !== undefined) sctx.epochStr = epoch;
+      sctx.lastFrameTimestampMs = null;
+    },
+
+    /** Set trajectory data (spacecraft states + times). */
+    setTrajectoryData(states, times) {
+      sctx.scStates = Array.isArray(states) && states.length > 0 ? states : null;
+      if (Array.isArray(times) && times.length > 0) {
+        sctx.animTimes = times;
+        sctx.animTime = times[0];
+      }
+    },
+
+    /** Set reference frame context. */
+    setFrameContext(vectorsData, referenceBody) {
+      sctx.frameVectorsData = vectorsData ?? null;
+      sctx.frameReferenceBody = referenceBody ?? null;
+    },
+
   };
+
+  return sctx;
 }

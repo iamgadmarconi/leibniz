@@ -65,31 +65,32 @@ mod tests {
     use crate::dynamics::perturbations::PerturbationConfig;
     use crate::dynamics::perturbations::srp::EclipseModel;
     use crate::dynamics::providers::ProviderKey;
+    use crate::units::{AreaM2, BodyRadiusKm, GravParam, MassKg};
 
     #[test]
     fn required_providers_deduplicates_keys_across_configs() {
         let configs = vec![
             PerturbationConfig::Srp {
                 cr: 1.0,
-                area_m2: 1.0,
-                mass_kg: 1.0,
-                occulting_body_radius_km: 6378.0,
-                sun_radius_km: 695700.0,
+                area_m2: AreaM2::new(1.0),
+                mass_kg: MassKg::new(1.0),
+                occulting_body_radius_km: BodyRadiusKm::new(6378.0),
+                sun_radius_km: BodyRadiusKm::new(695700.0),
                 eclipse_model: EclipseModel::Conical,
             },
             PerturbationConfig::Egm2008 {
-                body_mu: 398600.0,
-                body_radius: 6378.0,
+                body_mu: GravParam::new(398600.0),
+                body_radius: BodyRadiusKm::new(6378.0),
                 coeff_path: "earth.egm".into(),
                 degree: 2,
                 order: 2,
             },
             PerturbationConfig::Srp {
                 cr: 1.0,
-                area_m2: 2.0,
-                mass_kg: 3.0,
-                occulting_body_radius_km: 6378.0,
-                sun_radius_km: 695700.0,
+                area_m2: AreaM2::new(2.0),
+                mass_kg: MassKg::new(3.0),
+                occulting_body_radius_km: BodyRadiusKm::new(6378.0),
+                sun_radius_km: BodyRadiusKm::new(695700.0),
                 eclipse_model: EclipseModel::Conical,
             },
         ];

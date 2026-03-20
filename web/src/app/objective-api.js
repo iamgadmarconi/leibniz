@@ -9,22 +9,25 @@ import {
   setPlanning,
   setPlanResult,
 } from "./objective-state.js";
-import { readFormPlanningContext, appState } from "./state.js";
+import { readFormPlanningContext, getFormController } from "./state.js";
+import { getSpacecraft } from "./spacecraft-state.js";
+import { postJson } from "../data/api-client.js";
 
 const SECONDS_PER_DAY = 86400;
 
 function getBodiesFromForm() {
-  const ctrl = appState.formController;
+  const ctrl = getFormController();
   if (!ctrl?.buildSimulationPayload) {
     return ["sun", "earth", "moon", "mars", "jupiter", "saturn"];
   }
   try {
     const { payload } = ctrl.buildSimulationPayload();
-    const bodies = payload.dynamics?.bodies;
+    const dynamics = payload.scenario?.dynamics;
+    const bodies = dynamics?.bodies;
     if (Array.isArray(bodies) && bodies.length > 0) {
       return bodies.map((b) => String(b || "").toLowerCase().trim()).filter(Boolean);
     }
-    const cb = (payload.central_body || "earth").toLowerCase();
+    const cb = (payload.scenario?.central_body || "earth").toLowerCase();
     return ["sun", cb].filter(Boolean);
   } catch {
     return ["sun", "earth", "moon", "mars", "jupiter", "saturn"];
@@ -70,37 +73,34 @@ function expandTimeWindows(obj, epoch) {
 export async function executePlan() {
   setPlanning(true);
   try {
-    const formCtx = readFormPlanningContext();
+    // Determine which spacecraft the plan targets from the scripting dropdown
+    const scSelect = document.getElementById("maneuverSpacecraftSelect");
+    const selectedScId = scSelect?.value || null;
+    const scList = getSpacecraft();
+    const scIndex = selectedScId
+      ? scList.findIndex((sc) => sc.id === selectedScId)
+      : 0;
+
+    const formCtx = readFormPlanningContext(Math.max(0, scIndex));
     let objective = buildSequencePayload();
     const bodies = getBodiesFromForm();
     resolveBodyToIndex(objective, bodies);
-    expandTimeWindows(objective, formCtx.epoch || 0);
+    // Windows are computed as offsets from mission start (epoch=0 locally).
+    // The server offsets them by the real ET epoch for ephemeris alignment.
+    expandTimeWindows(objective, 0);
 
     const payload = {
+      scenario: formCtx.scenario,
+      spacecraft: formCtx.spacecraft,
       objective,
-      body_names: bodies,
-      initial_state: formCtx.initial_state,
-      state_type: formCtx.state_type,
-      epoch: formCtx.epoch || 0,
-      epoch_iso: formCtx.epoch_iso || null,
-      mu: formCtx.mu,
-      dynamics_mode: formCtx.dynamics_mode,
-      central_body: formCtx.central_body || null,
-      central_body_radius: formCtx.central_body_radius || null,
       strategy: getState().strategy,
     };
 
-    const resp = await fetch("/api/objective/plan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-
-    if (!resp.ok) throw new Error(await resp.text());
-    const result = await resp.json();
+    const result = await postJson("/objective/plan", payload);
+    // Tag the result with the spacecraft it was planned for
+    result._spacecraft_id = selectedScId || scList[0]?.id || null;
     queueMicrotask(() => setPlanResult(result));
   } catch (err) {
-    console.error("Mission script plan failed:", err);
     queueMicrotask(() => {
       setPlanning(false);
       setPlanResult({

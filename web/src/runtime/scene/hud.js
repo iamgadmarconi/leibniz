@@ -1,4 +1,4 @@
-import * as THREE from "three";
+import { Vector3 } from "three";
 
 const HUD_STYLES = {
   panel: `
@@ -31,7 +31,7 @@ export class HUD {
   constructor(container) {
     this.container = container;
     this.labels = {};
-    this.projVec = new THREE.Vector3();
+    this.projVec = new Vector3();
 
     this.timePanel = this.createPanel("top: 10px; right: 10px;");
     this.bodyPanel = this.createPanel("bottom: 10px; left: 10px;");

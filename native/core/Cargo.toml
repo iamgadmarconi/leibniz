@@ -13,6 +13,7 @@ nalgebra = "0.33"
 num-complex = "0.4"
 libloading = "0.8"
 rayon = "1.10"
+thiserror = "2"
 
 [dev-dependencies]
 criterion = "0.8.2"
@@ -29,3 +30,6 @@ path = "../../_debug/mga/profile_mga.rs"
 [[example]]
 name = "profile_frames"
 path = "../../_debug/examples/profile_frames.rs"
+
+[lints]
+workspace = true

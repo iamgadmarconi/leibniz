@@ -1,4 +1,5 @@
 use crate::errors::LeibnizResult;
+use crate::validation::Validated;
 
 use super::cr3bp::trace_periodic_orbit_family;
 use super::request::ContinuationRequest;
@@ -7,13 +8,15 @@ use super::types::ContinuationResult;
 pub struct ContinuationService;
 
 impl ContinuationService {
-    pub fn run(request: ContinuationRequest) -> LeibnizResult<ContinuationResult> {
-        let prepared = Self::prepare(request)?;
+    pub fn run(validated: Validated<ContinuationRequest>) -> LeibnizResult<ContinuationResult> {
+        let prepared = Self::prepare(validated)?;
         prepared.run()
     }
 
-    pub fn prepare(request: ContinuationRequest) -> LeibnizResult<PreparedContinuation> {
-        request.validate()?;
+    pub fn prepare(
+        validated: Validated<ContinuationRequest>,
+    ) -> LeibnizResult<PreparedContinuation> {
+        let request = validated.into_inner();
         Ok(PreparedContinuation { request })
     }
 }

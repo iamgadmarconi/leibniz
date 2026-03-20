@@ -1,4 +1,4 @@
-/// ObjectiveService: single entry point for objective-based maneuver planning.
+/// ObjectivePlanner: stateful entry point for objective-based maneuver planning.
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::recipes::RecipeRegistry;
 use crate::recipes::types::RecipeInfo;
@@ -8,11 +8,11 @@ use super::types::{
     ManeuverObjective, ObjectiveConstraints, PlanResult, PlanningContext, SolverStrategy,
 };
 
-pub struct ObjectiveService {
+pub struct ObjectivePlanner {
     registry: RecipeRegistry,
 }
 
-impl ObjectiveService {
+impl ObjectivePlanner {
     pub fn new() -> Self {
         Self {
             registry: RecipeRegistry::new(),
@@ -88,7 +88,7 @@ impl ObjectiveService {
         let mut current_ctx = context.clone();
         let mut recipe_names = Vec::new();
 
-        for sub_objective in objectives {
+        for sub_objective in objectives.iter() {
             let sub_result = self.plan(sub_objective, constraints, strategy, &current_ctx)?;
 
             // Update context for next sub-objective
@@ -128,7 +128,7 @@ impl ObjectiveService {
     }
 }
 
-impl Default for ObjectiveService {
+impl Default for ObjectivePlanner {
     fn default() -> Self {
         Self::new()
     }

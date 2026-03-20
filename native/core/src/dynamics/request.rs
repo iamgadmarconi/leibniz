@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::validation::{Validatable, Validated};
 
 use super::catalog::{ModelFactory, ModelId, ModelSpec};
 use super::hamiltonian;
@@ -79,6 +80,21 @@ impl DynamicsRequest {
             }
         }
         Ok(())
+    }
+}
+
+impl Validatable for DynamicsRequest {
+    fn validate(self) -> LeibnizResult<Validated<Self>> {
+        self.providers.validate()?;
+        for key in required_providers(&self.perturbations) {
+            if !self.providers.contains(key) {
+                return Err(LeibnizError::validation(format!(
+                    "perturbations require '{}' provider",
+                    key.as_str()
+                )));
+            }
+        }
+        Ok(Validated::new(self))
     }
 }
 

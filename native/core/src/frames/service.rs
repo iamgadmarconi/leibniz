@@ -89,7 +89,7 @@ impl FrameService {
             )));
         }
         Ok(frame_id.descriptor().flat_transform.expect(
-            "flat transform capability requires a flat transform implementation",
+            "BUG: flat transform capability requires a flat transform implementation",
         )(positions_flat, ref_positions_flat, n_points))
     }
 }
@@ -132,7 +132,7 @@ mod tests {
                 positions: vec![[0.0, 0.0, 0.0]],
             }])
             .expect("bundle should be valid"),
-            spec: FrameSpec::parse("sun_inertial", "", HashMap::new()).expect("spec should parse"),
+            spec: FrameSpec::parse("sun_inertial", "", &HashMap::new()).expect("spec should parse"),
             n_times: 1,
             n_curve_points: 181,
         };
@@ -204,12 +204,12 @@ mod tests {
     fn execute_body_inertial_offsets_ephemeris_and_states() {
         let body_ephemeris = sample_ephemeris();
         let trajectory_states = vec![vec![2.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
-        let spec = FrameSpec::parse("body_inertial", "earth", HashMap::new()).unwrap();
+        let spec = FrameSpec::parse("body_inertial", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: Some(&trajectory_states),
-            sample_times_et: None,
-            trajectory_times_et: None,
+            sample_times: None,
+            trajectory_times: None,
         };
 
         let result =
@@ -230,12 +230,12 @@ mod tests {
     #[test]
     fn execute_body_orbital_rotating_rotates_into_reference_frame() {
         let body_ephemeris = sample_ephemeris();
-        let spec = FrameSpec::parse("body_orbital_rotating", "earth", HashMap::new()).unwrap();
+        let spec = FrameSpec::parse("body_orbital_rotating", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: None,
-            sample_times_et: None,
-            trajectory_times_et: None,
+            sample_times: None,
+            trajectory_times: None,
         };
 
         let result =
@@ -251,17 +251,17 @@ mod tests {
     #[test]
     fn body_fixed_requires_time_context() {
         let body_ephemeris = sample_ephemeris();
-        let spec = FrameSpec::parse("body_fixed_rotating", "earth", HashMap::new()).unwrap();
+        let spec = FrameSpec::parse("body_fixed_rotating", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: None,
-            sample_times_et: None,
-            trajectory_times_et: None,
+            sample_times: None,
+            trajectory_times: None,
         };
 
         let err = FrameService::execute(Some(&MockSpice), &spec, &ctx, 16)
             .expect_err("missing time context should fail");
-        assert!(err.to_string().contains("sample_times_et"));
+        assert!(err.to_string().contains("sample_times"));
     }
 
     #[test]
@@ -287,7 +287,7 @@ mod tests {
         let spec = FrameSpec::parse(
             "cr3bp_rotating",
             "",
-            HashMap::from([
+            &HashMap::from([
                 (
                     "primary_body".to_string(),
                     FrameParamValue::String("earth".to_string()),
@@ -302,8 +302,8 @@ mod tests {
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: None,
-            sample_times_et: None,
-            trajectory_times_et: None,
+            sample_times: None,
+            trajectory_times: None,
         };
 
         let result =

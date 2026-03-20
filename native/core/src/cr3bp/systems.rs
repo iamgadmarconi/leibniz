@@ -70,6 +70,19 @@ pub struct Cr3bpSystemDescriptor {
 }
 
 impl Cr3bpSystemDescriptor {
+    /// Look up a known CR3BP system by primary and secondary body names.
+    /// Returns `None` if the pair doesn't match any registered system.
+    pub fn find_by_bodies(
+        primary: &str,
+        secondary: &str,
+    ) -> Option<&'static Cr3bpSystemDescriptor> {
+        let p = primary.trim().to_ascii_lowercase();
+        let s = secondary.trim().to_ascii_lowercase();
+        Cr3bpSystemRegistry::registry()
+            .iter()
+            .find(|d| d.primary == p && d.secondary == s)
+    }
+
     pub fn mu_total(self) -> f64 {
         self.mu_primary + self.mu_secondary
     }

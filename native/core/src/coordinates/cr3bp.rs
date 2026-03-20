@@ -123,7 +123,7 @@ pub fn inertial_to_rotating(state: &[f64; 6], t: f64) -> [f64; 6] {
 /// Also returns the dimensionless mass parameter μ.
 ///
 /// Nondimensionalisation:
-/// - Length unit: `d` (primary–secondary distance)
+/// - Length unit: `d` (primary-secondary distance)
 /// - Time unit: `1/n` (mean motion period / 2π)
 /// - Velocity unit: `d · n`
 pub fn to_crtbp_units(state_si: &[f64; 6], m1: f64, m2: f64, distance: f64) -> ([f64; 6], f64) {
@@ -229,6 +229,40 @@ pub fn energy_to_jacobi(energy: f64) -> f64 {
 #[inline]
 pub fn jacobi_to_energy(c: f64) -> f64 {
     -c / 2.0
+}
+
+/// Convert a CR3BP trajectory from nondimensional rotating-frame coordinates
+/// to dimensional barycentric inertial coordinates (km, km/s, seconds).
+///
+/// Each state is first rotated to the nondimensional inertial frame via
+/// [`rotating_to_inertial`], then scaled by the system's characteristic
+/// length and velocity.  Times are rescaled from nondimensional to seconds.
+///
+/// Returns `(dimensional_states, dimensional_times)`.
+pub fn dimensionalize_trajectory(
+    states: &[[f64; 6]],
+    times: &[f64],
+    distance_km: f64,
+    velocity_km_s: f64,
+    time_scale_s: f64,
+) -> (Vec<[f64; 6]>, Vec<f64>) {
+    let mut out_states = Vec::with_capacity(states.len());
+    let mut out_times = Vec::with_capacity(times.len());
+
+    for (state, &t) in states.iter().zip(times.iter()) {
+        let inertial = rotating_to_inertial(state, t);
+        out_states.push([
+            inertial[0] * distance_km,
+            inertial[1] * distance_km,
+            inertial[2] * distance_km,
+            inertial[3] * velocity_km_s,
+            inertial[4] * velocity_km_s,
+            inertial[5] * velocity_km_s,
+        ]);
+        out_times.push(t * time_scale_s);
+    }
+
+    (out_states, out_times)
 }
 
 /// Maximum relative deviation of the Jacobi constant along a trajectory.

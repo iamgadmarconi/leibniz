@@ -9,7 +9,6 @@ async function main() {
     await initApp({ loading });
     await loading.finish();
   } catch (error) {
-    console.error("Failed to initialize app:", error);
     loading.fail(
       "Startup failed",
       error instanceof Error ? error.message : "Unexpected error during initialization.",

@@ -58,8 +58,8 @@ pub(crate) fn build_zonal_harmonics(
         unreachable!("zonal harmonics descriptor received non-zonal config")
     };
 
-    let field = Box::new(ZonalFieldModel::new(body_mu, body_radius, j_coeffs));
-    let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(pole_ra, pole_dec));
+    let field = Box::new(ZonalFieldModel::new(body_mu.raw(), body_radius.raw(), j_coeffs));
+    let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(pole_ra.raw(), pole_dec.raw()));
     Ok(Box::new(GravityModelPerturbation::new(
         field,
         providers.vector(ProviderKey::CentralBody),

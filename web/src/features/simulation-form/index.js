@@ -1,5 +1,6 @@
 import { createDomMap } from "./dom-map.js";
-import { createSimulationFormApi } from "./api.js";
+import { runSimulation as centralRunSimulation, fetchEphemeris as centralFetchEphemeris, fetchGroundStations } from "../../data/api-core.js";
+import { fetchCr3bpInitialCondition as centralFetchCr3bpIc } from "../../data/api-cr3bp.js";
 import {
   populateModelSelect,
   populateCentralBodySelect,
@@ -34,22 +35,23 @@ import {
   generateCr3bpInitialState,
 } from "./cr3bp.js";
 
+// Composable controllers
+import { createPropagatorController } from "./controllers/propagator.js";
+import { createSpacecraftController } from "./controllers/spacecraft.js";
+import { createPlannerController } from "./controllers/planner.js";
+import { createSceneController } from "./controllers/scene.js";
+import { createScenarioController } from "./controllers/scenario.js";
+
 export function createSimulationFormController(config) {
   const {
     root,
-    fetchImpl = typeof fetch === "function" ? fetch.bind(globalThis) : null,
-    apiBaseUrl = "/api",
     focusOnBody = () => {},
     renderResults = () => {},
     handleSimulationResult = () => {},
     previewBodyEphemeris = async () => {},
     onPlaybackReady = () => {},
     addSpacecraftFocusButton = () => {},
-    onSimulationError = ({ error }) => {
-      if (typeof window !== "undefined" && typeof window.alert === "function") {
-        window.alert(`Simulation failed: ${error.message}`);
-      }
-    },
+    onSimulationError = () => {},
     onRunComplete = null,
     bodyColors = {},
     bodyMuFallback = {},
@@ -69,15 +71,11 @@ export function createSimulationFormController(config) {
   if (!root) {
     throw new Error("createSimulationFormController requires a root document");
   }
-  if (!fetchImpl) {
-    throw new Error("createSimulationFormController requires fetchImpl");
-  }
 
-  const api = createSimulationFormApi({ fetchImpl, apiBaseUrl });
-  const defaultSimulateRequest = simulateRequest || api.simulateRequest;
-  const defaultEphemerisRequest = api.ephemerisRequest;
+  const defaultSimulateRequest = simulateRequest || centralRunSimulation;
+  const defaultEphemerisRequest = centralFetchEphemeris;
   const defaultCr3bpInitialConditionRequest =
-    cr3bpInitialConditionRequest || api.cr3bpInitialConditionRequest;
+    cr3bpInitialConditionRequest || centralFetchCr3bpIc;
 
   const elements = createDomMap(root);
   const state = {
@@ -101,6 +99,42 @@ export function createSimulationFormController(config) {
     groundStationCatalog: [],
     selectedGroundStations: new Set(),
   };
+  // Strategy objects — implementations injected by modes.js, nbody-ui.js, cr3bp.js.
+  // Grouping related methods makes ownership clear and prevents "half-initialized" reads.
+  const noopModes = {
+    populateModelSelect: () => {},
+    populateCentralBodySelect: () => {},
+    populateCentralBodyFallback: () => {},
+    toggleStateType: () => {},
+    onModelChange: () => {},
+    toggleDynType: () => {},
+    applyPreset: () => {},
+    onCentralBodyChange: () => {},
+  };
+  const noopNbody = {
+    buildBodyGrid: () => {},
+    buildBodyGridFallback: () => {},
+    getSelectedBodies: () => [],
+    ensureBodyChipSelected: () => {},
+    setNbodyFilter: () => {},
+    selectAllBodies: () => {},
+    deselectAllBodies: () => {},
+    applyNbodyPreset: () => {},
+    onSelectedBodiesChange: () => {},
+    syncFrameBodyOptions: () => {},
+  };
+  const noopCr3bp = {
+    isCr3bpMode: () => false,
+    setCr3bpMode: () => {},
+    syncCr3bpIcControls: () => {},
+    setCr3bpIcStatus: () => {},
+    populateCentralBodyAsSystems: () => {},
+    syncCr3bpFocusTargets: () => {},
+    getCr3bpSystemSpec: () => null,
+    computeCr3bpMu: () => NaN,
+    updateCr3bpMuDisplay: () => {},
+  };
+
   const ctx = {
     root,
     elements,
@@ -114,40 +148,34 @@ export function createSimulationFormController(config) {
     onObjectivePanelRender,
     onObjectiveStateSubscribe,
     focusOnBody,
-    populateModelSelect: () => {},
-    populateCentralBodySelect: () => {},
-    populateCentralBodyFallback: () => {},
-    toggleStateType: () => {},
-    onModelChange: () => {},
-    toggleDynType: () => {},
-    applyPreset: () => {},
-    buildBodyGrid: () => {},
-    buildBodyGridFallback: () => {},
-    getSelectedBodies: () => [],
-    ensureBodyChipSelected: () => {},
-    setNbodyFilter: () => {},
-    selectAllBodies: () => {},
-    deselectAllBodies: () => {},
-    applyNbodyPreset: () => {},
-    isCr3bpMode: () => false,
-    setCr3bpMode: () => {},
-    syncCr3bpIcControls: () => {},
-    setCr3bpIcStatus: () => {},
-    populateCentralBodyAsSystems: () => {},
-    syncCr3bpFocusTargets: () => {},
-    getCr3bpSystemSpec: () => null,
-    computeCr3bpMu: () => NaN,
-    updateCr3bpMuDisplay: () => {},
-    onSelectedBodiesChange: () => {},
-    syncFrameBodyOptions: () => {},
+    // Strategy groups — replaced wholesale by modes.js, nbody-ui.js, cr3bp.js
+    ...noopModes,
+    ...noopNbody,
+    ...noopCr3bp,
+    // Core operations
     buildSimulationPayload: () => ({ payload: {}, context: {} }),
     generateCr3bpInitialState: async () => null,
     refreshEphemerisPreview: async () => null,
     runSim: async () => null,
-    onCentralBodyChange: () => {},
     bindEvents: () => {},
     cr3bpInitialConditionRequest: defaultCr3bpInitialConditionRequest,
   };
+
+  // -- Composable controllers -----------------------------------------------
+  const propagatorCtrl = createPropagatorController({ root });
+  const spacecraftCtrl = createSpacecraftController({ root });
+  const plannerCtrl = createPlannerController({ getManeuvers });
+  const sceneCtrl = createSceneController({ root });
+  const scenarioCtrl = createScenarioController({ root, ctx, bodyColors });
+
+  ctx.controllers = {
+    propagator: propagatorCtrl,
+    spacecraft: spacecraftCtrl,
+    planner: plannerCtrl,
+    scene: sceneCtrl,
+    scenario: scenarioCtrl,
+  };
+
   ctx.setAsteroidTogglePreference = (key, value) => {
     if (key === "render") {
       state.asteroidToggles.render = !!value;
@@ -282,16 +310,10 @@ export function createSimulationFormController(config) {
   ctx.getSelectedGroundStations = () => [...state.selectedGroundStations];
   ctx.loadGroundStationCatalog = async () => {
     try {
-      const resp = await fetch("/api/ground-stations");
-      if (!resp.ok) {
-        console.warn("Failed to load ground stations:", resp.status);
-        return;
-      }
-      const stations = await resp.json();
+      const stations = await fetchGroundStations();
       buildGroundStationGrid(stations);
       config.onGroundStationCatalogLoaded?.(stations);
     } catch (e) {
-      console.warn("Failed to load ground stations:", e);
     }
   };
   ctx.syncGroundStationsTab = () => {
@@ -380,10 +402,20 @@ export function createSimulationFormController(config) {
   ctx.populateCentralBodySelect = () => {
     populateCentralBodySelect(ctx);
     ctx.syncFrameBodyOptions();
+    if (!ctx.isCr3bpMode()) {
+      const cb = elements.required.centralBody.value;
+      const bodies = ctx.isNbodyMode() ? ctx.getSelectedBodies() : [];
+      void ctx.controllers.scenario.perturbations.syncBodies(bodies, cb, state.bodyCatalog);
+    }
   };
   ctx.populateCentralBodyFallback = () => {
     populateCentralBodyFallback(ctx);
     ctx.syncFrameBodyOptions();
+    if (!ctx.isCr3bpMode()) {
+      const cb = elements.required.centralBody.value;
+      const bodies = ctx.isNbodyMode() ? ctx.getSelectedBodies() : [];
+      void ctx.controllers.scenario.perturbations.syncBodies(bodies, cb, state.bodyCatalog);
+    }
   };
   ctx.toggleStateType = () => toggleStateType(ctx);
   ctx.applyPreset = (key) => {
@@ -399,12 +431,18 @@ export function createSimulationFormController(config) {
     ctx.syncAsteroidOptionAvailability();
     ctx.syncInitialStateVisibility?.();
     ctx.syncFrameBodyOptions();
+    const cb = elements.required.centralBody.value;
+    const bodies = ctx.isNbodyMode() ? ctx.getSelectedBodies() : [];
+    void ctx.controllers.scenario.perturbations.syncBodies(bodies, cb, state.bodyCatalog);
   };
   ctx.toggleDynType = () => {
     toggleDynType(ctx);
     ctx.syncAsteroidOptionAvailability();
     ctx.syncInitialStateVisibility?.();
     ctx.syncFrameBodyOptions();
+    const cb = elements.required.centralBody.value;
+    const bodies = ctx.isNbodyMode() ? ctx.getSelectedBodies() : [];
+    void ctx.controllers.scenario.perturbations.syncBodies(bodies, cb, state.bodyCatalog);
   };
   ctx.buildBodyGrid = () => {
     buildBodyGrid(ctx);
@@ -430,7 +468,12 @@ export function createSimulationFormController(config) {
   ctx.getCr3bpSystemSpec = (systemId) => getCr3bpSystemSpecForCurrent(ctx, systemId);
   ctx.computeCr3bpMu = (systemId) => computeCr3bpMuForCurrent(ctx, systemId);
   ctx.updateCr3bpMuDisplay = () => updateCr3bpMuDisplay(ctx);
-  ctx.onSelectedBodiesChange = () => ctx.syncFrameBodyOptions();
+  ctx.onSelectedBodiesChange = () => {
+    ctx.syncFrameBodyOptions();
+    const cb = elements.required.centralBody.value;
+    const bodies = ctx.isNbodyMode() ? ctx.getSelectedBodies() : [];
+    void ctx.controllers.scenario.perturbations.syncBodies(bodies, cb, state.bodyCatalog);
+  };
   ctx.syncFrameBodyOptions = () => onFrameBodyOptionsChange(getDerivedFrameBodyOptions());
   ctx.buildSimulationPayload = () => buildSimulationPayload(ctx);
   ctx.generateCr3bpInitialState = (runOptions) => generateCr3bpInitialState(ctx, runOptions);
@@ -464,17 +507,23 @@ export function createSimulationFormController(config) {
   ctx.syncInitialStateVisibility = () => {
     const addSection = elements.optional.addObjectSection;
     const formEl = elements.optional.initialStateForm;
-    if (!addSection || !formEl) return;
-    if (!state.hasObjectAdded) {
-      addSection.style.display = "block";
-      formEl.style.display = "none";
-    } else {
-      addSection.style.display = "none";
-      formEl.style.display = "";
+    if (addSection && formEl) {
+      if (!state.hasObjectAdded) {
+        addSection.style.display = "block";
+        formEl.style.display = "none";
+      } else {
+        addSection.style.display = "none";
+        formEl.style.display = "";
+      }
     }
+    // Run button must always sync (do not return early when add-object UI is absent from shell).
     const runBtn = elements.required.runBtn;
     if (runBtn) {
-      runBtn.disabled = !ctx.isNbodyMode() && !state.hasObjectAdded;
+      const legacyObjectGate =
+        !!(elements.optional.addObjectSection && elements.optional.initialStateForm);
+      // Legacy layout: two-body / non-nbody required "Add object" before run. Current shell uses
+      // spacecraft cards only — no gate (otherwise the button stays disabled after every run).
+      runBtn.disabled = legacyObjectGate && !ctx.isNbodyMode() && !state.hasObjectAdded;
     }
   };
 
@@ -511,6 +560,8 @@ export function createSimulationFormController(config) {
       ctx.ensureBodyChipSelected(value);
     }
     ctx.syncFrameBodyOptions();
+    const bodies = ctx.isNbodyMode() ? ctx.getSelectedBodies() : [];
+    void ctx.controllers.scenario.perturbations.syncBodies(bodies, value, state.bodyCatalog);
   };
 
   ctx.runSim = async (runOptions = {}) => {
@@ -526,15 +577,19 @@ export function createSimulationFormController(config) {
 
       renderResults(result, context);
 
+      const hasTrajectories = result.trajectories?.length > 0;
+      const firstTraj = result.trajectories?.[0];
+      const hasStates = firstTraj?.states?.length >= 2;
+
       const focusTarget = context.selectedModel && context.selectedModel.id === "cr3bp"
-        ? (result.states && result.states.length >= 2 ? "spacecraft" : ctx.getCr3bpSystemSpec(context.centralBody).primary)
-        : (context.selectedModel?.id === "nbody" && (!result.states || result.states.length < 2) ? null : context.centralBody);
+        ? (hasStates ? "spacecraft" : ctx.getCr3bpSystemSpec(context.centralBody).primary)
+        : (context.selectedModel?.id === "nbody" && !hasStates ? null : context.centralBody);
 
-      await handleSimulationResult(result, payload.epoch, focusTarget, context);
+      await handleSimulationResult(result, payload.scenario.epoch, focusTarget, context);
 
-      if (result.times && result.times.length > 1) {
-        onPlaybackReady(result.times, result, context);
-        if (result.states && result.states.length >= 2) {
+      if (hasTrajectories && firstTraj.times.length > 1) {
+        onPlaybackReady(firstTraj.times, result, context);
+        if (hasStates) {
           addSpacecraftFocusButton();
         }
       }
@@ -553,7 +608,17 @@ export function createSimulationFormController(config) {
     }
   };
 
-  ctx.bindEvents = () => bindSimulationEvents(ctx);
+  ctx.bindEvents = () => {
+    // Spacecraft controller renders cards and wires add/remove/accordion
+    spacecraftCtrl.bindEvents();
+    bindSimulationEvents(ctx);
+    // Initial perturbation panel sync for the default model
+    if (!ctx.isCr3bpMode()) {
+      const cb = elements.required.centralBody.value;
+      const bodies = ctx.isNbodyMode() ? ctx.getSelectedBodies() : [];
+      void ctx.controllers.scenario.perturbations.syncBodies(bodies, cb, state.bodyCatalog);
+    }
+  };
 
   return {
     populateModelSelect: ctx.populateModelSelect,

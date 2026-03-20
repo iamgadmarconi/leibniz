@@ -5,12 +5,7 @@ import {
   BACKDROP_BLEND_HEIGHT,
   TWILIGHT_HALF_BAND_DEG,
 } from "./constants.js";
-import {
-  getBackdropSourceCandidates,
-  getAssetLabel,
-  angularDistanceDeg,
-  smoothstep,
-} from "./utils.js";
+import { getBackdropSourceCandidates, getAssetLabel, smoothstep } from "./utils.js";
 
 export const textureImagePromiseCache = new Map();
 export const blendedBackdropPromiseCache = new Map();
@@ -22,6 +17,9 @@ if (blendCanvas) {
   blendCanvas.width = BACKDROP_BLEND_WIDTH;
   blendCanvas.height = BACKDROP_BLEND_HEIGHT;
 }
+
+/** Reused output buffer to avoid allocating 2M+ RGBA bytes per blend. */
+let blendOutputScratch = null;
 
 export function loadTextureImage(source) {
   if (!source) return Promise.resolve(null);
@@ -49,7 +47,7 @@ export async function loadTextureImageWithFallback(sources) {
   return null;
 }
 
-export async function buildBlendedBackdropSource(referenceBody, idx, subsolarLon, subsolarLat) {
+export async function buildBlendedBackdropSource(referenceBody, backdropCacheKey, subsolarLon, subsolarLat) {
   if (!blendCanvas || !blendCtx) return "";
   const dayCandidates = getBackdropSourceCandidates(GROUND_TRACK_TEXTURES[referenceBody]);
   const nightCandidates = getBackdropSourceCandidates(GROUND_TRACK_NIGHT_TEXTURES[referenceBody]);
@@ -69,23 +67,47 @@ export async function buildBlendedBackdropSource(referenceBody, idx, subsolarLon
   blendCtx.drawImage(nightImg, 0, 0, w, h);
   const nightData = blendCtx.getImageData(0, 0, w, h);
 
-  const out = blendCtx.createImageData(w, h);
+  if (!blendOutputScratch || blendOutputScratch.width !== w || blendOutputScratch.height !== h) {
+    blendOutputScratch = blendCtx.createImageData(w, h);
+  }
+  const out = blendOutputScratch;
+  const outU8 = out.data;
+  const dayU8 = dayData.data;
+  const nightU8 = nightData.data;
+
+  const RAD = Math.PI / 180;
+  const subsolarLonRad = subsolarLon * RAD;
+  const sslat = Math.sin(subsolarLat * RAD);
+  const cslat = Math.cos(subsolarLat * RAD);
+  const invHm1 = h > 1 ? 1 / (h - 1) : 1;
+  const invWm1 = w > 1 ? 1 / (w - 1) : 1;
+  const twLo = 90 - TWILIGHT_HALF_BAND_DEG;
+  const twHi = 90 + TWILIGHT_HALF_BAND_DEG;
+
   for (let y = 0; y < h; y += 1) {
-    const lat = 90 - (y / (h - 1)) * 180;
+    const lat = 90 - y * invHm1 * 180;
+    const latRad = lat * RAD;
+    const slat = Math.sin(latRad);
+    const clat = Math.cos(latRad);
+    const rowOff = y * w * 4;
     for (let x = 0; x < w; x += 1) {
-      const lon = (x / (w - 1)) * 360 - 180;
-      const gamma = angularDistanceDeg(lon, lat, subsolarLon, subsolarLat);
-      const nightMix = smoothstep(90 - TWILIGHT_HALF_BAND_DEG, 90 + TWILIGHT_HALF_BAND_DEG, gamma);
-      const i = (y * w + x) * 4;
-      out.data[i] = Math.round(dayData.data[i] * (1 - nightMix) + nightData.data[i] * nightMix);
-      out.data[i + 1] = Math.round(dayData.data[i + 1] * (1 - nightMix) + nightData.data[i + 1] * nightMix);
-      out.data[i + 2] = Math.round(dayData.data[i + 2] * (1 - nightMix) + nightData.data[i + 2] * nightMix);
-      out.data[i + 3] = 255;
+      const lon = x * invWm1 * 360 - 180;
+      const dlon = lon * RAD - subsolarLonRad;
+      const cosSep = slat * sslat + clat * cslat * Math.cos(dlon);
+      const c = cosSep <= -1 ? -1 : cosSep >= 1 ? 1 : cosSep;
+      const gammaDeg = (Math.acos(c) * 180) / Math.PI;
+      const nightMix = smoothstep(twLo, twHi, gammaDeg);
+      const om = 1 - nightMix;
+      const i = rowOff + x * 4;
+      outU8[i] = Math.round(dayU8[i] * om + nightU8[i] * nightMix);
+      outU8[i + 1] = Math.round(dayU8[i + 1] * om + nightU8[i + 1] * nightMix);
+      outU8[i + 2] = Math.round(dayU8[i + 2] * om + nightU8[i + 2] * nightMix);
+      outU8[i + 3] = 255;
     }
   }
   blendCtx.putImageData(out, 0, 0);
   const dataUrl = blendCanvas.toDataURL("image/jpeg", 0.9);
-  blendedBackdropSourceCache.set(`${referenceBody}:${idx}`, dataUrl);
+  blendedBackdropSourceCache.set(backdropCacheKey, dataUrl);
   return dataUrl;
 }
 

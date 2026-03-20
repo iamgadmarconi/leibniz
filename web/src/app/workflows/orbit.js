@@ -1,4 +1,4 @@
-import { parsePositiveNumber, parseInteger } from "../workflow-state.js";
+import { parsePositiveNumber, parseInteger } from "../utils.js";
 
 export function createOrbitWorkflow(ctx) {
   async function generateOrbitFamilyArtifact({ requestOverride = null, artifactId = null } = {}) {
@@ -24,8 +24,9 @@ export function createOrbitWorkflow(ctx) {
         ? String(requestOverride.target_axis)
         : (continuationMode === "amplitude" ? "auto" : "jacobi");
       const explicitTarget = Number(requestOverride?.target_parameter ?? ctx.els.workflowOrbitTargetJacobiEl?.value);
+      const seedJacobi = ctx.overlays.getOrbitData()?.jacobi;
       const target = targetAxis === "jacobi"
-        ? (Number.isFinite(explicitTarget) ? explicitTarget : undefined)
+        ? (Number.isFinite(explicitTarget) && Math.abs(explicitTarget - (seedJacobi ?? explicitTarget)) > 1e-6 ? explicitTarget : undefined)
         : (Number.isFinite(familyForTarget) ? Number(familyForTarget) + 0.2 : undefined);
       const stepSize = parsePositiveNumber(requestOverride?.step_size ?? ctx.els.workflowFamilyStepSizeEl?.value, 0.01);
       const maxMembers = parseInteger(requestOverride?.max_members ?? ctx.els.workflowFamilyMaxMembersEl?.value, 25);
@@ -40,23 +41,23 @@ export function createOrbitWorkflow(ctx) {
         propagation_steps: propagationSteps,
       };
       ctx.setMiniStatus(ctx.els.workflowArtifactFamilyStatusEl, "Generating orbit family...");
-      ctx.logger.append("Orbit Family: generation requested");
       const data = await ctx.api.fetchCr3bpOrbitFamily(requestPayload);
-      ctx.logger.appendMany(data?.logs);
-      if (Array.isArray(data?.trajectories) && data.trajectories.length > 0) {
-        ctx.scene.clearCr3bpOrbitFamilyOverlay("active-family");
+      const familyData = data?.orbit_family || data;
+      if (Array.isArray(familyData?.trajectories) && familyData.trajectories.length > 0) {
+        ctx.overlays.setOrbitFamilyData(familyData);
+        ctx.overlays.showOrbitFamilyOverlay();
         ctx.artifacts.registerArtifact({
           id: artifactId,
           type: "orbit_family",
           label: `${String(baseSeed.family || "halo").toLowerCase()} L${baseSeed.libration_point ?? 1}`,
           params: requestPayload,
-          payload: data,
-          summary: `${data.trajectories.length} members`,
+          payload: familyData,
+          summary: `${familyData.trajectories.length} members`,
           visible: true,
         });
         ctx.setMiniStatus(
           ctx.els.workflowArtifactFamilyStatusEl,
-          `Generated ${data.trajectories.length} members (${Math.round((data.success_rate || 0) * 100)}% success).`,
+          `Generated ${familyData.trajectories.length} members (${Math.round((familyData?.success_rate || 0) * 100)}% success).`,
         );
         return data;
       }
@@ -77,34 +78,34 @@ export function createOrbitWorkflow(ctx) {
         ...(requestOverride?.seed_request && typeof requestOverride.seed_request === "object" ? requestOverride.seed_request : {}),
       };
       const ic = await ctx.api.fetchCr3bpInitialCondition(orbitSeedReq);
-      if (!Array.isArray(ic?.initial_state) || ic.initial_state.length !== 6) {
+      if (!Array.isArray(ic?.initial_condition?.initial_state) || ic.initial_condition.initial_state.length !== 6) {
         throw new Error("Orbit seed generation failed for selected orbit parameters.");
       }
-      const csvString = ic.initial_state.map((v) => Number(v).toPrecision(16)).join(", ");
+      const csvString = ic.initial_condition.initial_state.map((v) => Number(v).toPrecision(16)).join(", ");
       ctx.form.setInitialState(csvString);
       const explicitPeriod = Number(requestOverride?.period_nd);
       const fallbackTf = Number(document.getElementById("tf")?.value);
       const periodNd = Number.isFinite(explicitPeriod) && explicitPeriod > 0
         ? explicitPeriod
-        : (Number.isFinite(Number(ic.period_nd)) && Number(ic.period_nd) > 0
-          ? Number(ic.period_nd)
+        : (Number.isFinite(Number(ic.initial_condition?.period_nd)) && Number(ic.initial_condition?.period_nd) > 0
+          ? Number(ic.initial_condition?.period_nd)
           : (Number.isFinite(ctx.state.latestIcPeriodNd) && ctx.state.latestIcPeriodNd > 0 ? ctx.state.latestIcPeriodNd : fallbackTf));
       ctx.form.setTimeOfFlight(periodNd);
       ctx.setMiniStatus(ctx.els.workflowArtifactOrbitStatusEl, "Computing one-period orbit...");
-      ctx.logger.append("Orbit: one-period propagation requested");
       const sim = ctx.getSimulationController();
       await sim.runSim();
       const systemSpec = sim.getCr3bpSystemSpec(orbitSeedReq.system || ctx.els.centralBodyEl.value);
       if (!systemSpec?.primary || !systemSpec?.secondary) {
         throw new Error("Orbit artifact reframe requires a valid CR3BP primary/secondary system.");
       }
-      const rotatingReferenceBody = String(systemSpec?.primary || ctx.state.currentReferenceBody || "earth");
+      const rotatingReferenceBody = String(systemSpec?.primary || ctx.form.getFrameBody() || "earth");
       const reframed = await ctx.api.fetchReframe("cr3bp_rotating", rotatingReferenceBody, {
         primary_body: String(systemSpec.primary),
         secondary_body: String(systemSpec.secondary),
       });
-      const states = Array.isArray(reframed?.trajectory_states)
-        ? reframed.trajectory_states
+      const firstReframedStates = reframed?.trajectory_states_list?.[0];
+      const states = Array.isArray(firstReframedStates)
+        ? firstReframedStates
           .map((s) => (Array.isArray(s) ? s.slice(0, 3).map((v) => Number(v)) : null))
           .filter((s) => Array.isArray(s) && s.length === 3 && s.every((v) => Number.isFinite(v)))
         : [];

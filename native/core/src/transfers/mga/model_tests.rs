@@ -4,6 +4,7 @@ use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
 use crate::transfers::mga::{
     LambertFamily, MgaOptimizeOptions, MgaTrajectoryModel, SequenceSpec, TableStateProvider,
 };
+use crate::units::{EpochS, PeriapsisRadiusKm, TimeOfFlightS, VelocityKmS};
 
 use super::super::domain::MgaMissionMode;
 use super::super::ephemeris::BodyEphemerisTable;
@@ -25,7 +26,7 @@ fn circular_table(
     let n_samples = 600usize;
     let t_end = 600.0 * DAY;
     let omega = (MU_SUN / semi_major_axis_km.powi(3)).sqrt();
-    let mut times_et = Vec::with_capacity(n_samples);
+    let mut times = Vec::with_capacity(n_samples);
     let mut positions = Vec::with_capacity(n_samples * 3);
     let mut velocities = Vec::with_capacity(n_samples * 3);
 
@@ -33,7 +34,7 @@ fn circular_table(
         let t = t_end * idx as f64 / (n_samples - 1) as f64;
         let theta = phase_rad + omega * t;
         let v = (MU_SUN / semi_major_axis_km).sqrt();
-        times_et.push(t);
+        times.push(t);
         positions.extend_from_slice(&[
             semi_major_axis_km * theta.cos(),
             semi_major_axis_km * theta.sin(),
@@ -47,7 +48,7 @@ fn circular_table(
         mu: mu_body,
         radius_km,
         min_flyby_altitude_km,
-        times_et,
+        times,
         positions,
         velocities,
     }
@@ -76,13 +77,13 @@ fn unpowered_flyby_preserves_vinf_in_full_model() {
         body_indices: vec![0, 1, 2],
     };
     let vars = MgaVariables {
-        t0: 20.0 * DAY,
-        launch_vinf: 3.5,
+        t0: EpochS::new(20.0 * DAY),
+        launch_vinf: VelocityKmS::new(3.5),
         launch_dir_u: 0.25,
         launch_dir_v: 0.65,
-        tof: vec![130.0 * DAY, 240.0 * DAY],
+        tof: vec![TimeOfFlightS::new(130.0 * DAY), TimeOfFlightS::new(240.0 * DAY)],
         alpha: vec![0.35, 0.5],
-        rp: vec![7_500.0],
+        rp: vec![PeriapsisRadiusKm::new(7_500.0)],
         gamma: vec![0.45],
     };
     let kernel = MgaKernelProblem {
@@ -128,11 +129,11 @@ fn total_mode_adds_launch_vinf_to_objective() {
         body_indices: vec![0, 2],
     };
     let vars = MgaVariables {
-        t0: 15.0 * DAY,
-        launch_vinf: 2.8,
+        t0: EpochS::new(15.0 * DAY),
+        launch_vinf: VelocityKmS::new(2.8),
         launch_dir_u: 0.15,
         launch_dir_v: 0.55,
-        tof: vec![250.0 * DAY],
+        tof: vec![TimeOfFlightS::new(250.0 * DAY)],
         alpha: vec![0.45],
         rp: vec![],
         gamma: vec![],
@@ -184,7 +185,7 @@ fn total_mode_adds_launch_vinf_to_objective() {
         "both mission modes should evaluate"
     );
     assert!(
-        ((total.total_dv - insertion.total_dv) - vars.launch_vinf).abs() < 1.0e-8,
+        ((total.total_dv - insertion.total_dv) - vars.launch_vinf.raw()).abs() < 1.0e-8,
         "expected total-mode objective to add launch v_inf",
     );
     assert!((total.onboard_dv - insertion.onboard_dv).abs() < 1.0e-8);
@@ -206,11 +207,11 @@ fn asteroid_target_mode_uses_rendezvous_arrival_cost() {
         body_indices: vec![0, 3],
     };
     let vars = MgaVariables {
-        t0: 18.0 * DAY,
-        launch_vinf: 2.2,
+        t0: EpochS::new(18.0 * DAY),
+        launch_vinf: VelocityKmS::new(2.2),
         launch_dir_u: 0.2,
         launch_dir_v: 0.4,
-        tof: vec![280.0 * DAY],
+        tof: vec![TimeOfFlightS::new(280.0 * DAY)],
         alpha: vec![0.55],
         rp: vec![],
         gamma: vec![],
@@ -251,13 +252,13 @@ fn dv_breakdown_starts_with_launch_vinf() {
         body_indices: vec![0, 1, 2],
     };
     let vars = MgaVariables {
-        t0: 20.0 * DAY,
-        launch_vinf: 3.1,
+        t0: EpochS::new(20.0 * DAY),
+        launch_vinf: VelocityKmS::new(3.1),
         launch_dir_u: 0.2,
         launch_dir_v: 0.6,
-        tof: vec![110.0 * DAY, 210.0 * DAY],
+        tof: vec![TimeOfFlightS::new(110.0 * DAY), TimeOfFlightS::new(210.0 * DAY)],
         alpha: vec![0.3, 0.4],
-        rp: vec![7_500.0],
+        rp: vec![PeriapsisRadiusKm::new(7_500.0)],
         gamma: vec![0.25],
     };
     let problem = MgaKernelProblem {
@@ -286,7 +287,7 @@ fn dv_breakdown_starts_with_launch_vinf() {
     let result = evaluate(&vars, &problem, &provider, &mut workspace, None);
     assert!(result.feasible);
     assert_eq!(result.dv_breakdown.len(), sequence.body_indices.len() + 1);
-    assert!((result.dv_breakdown[0] - vars.launch_vinf).abs() < 1.0e-12);
+    assert!((result.dv_breakdown[0] - vars.launch_vinf.raw()).abs() < 1.0e-12);
 }
 
 #[test]
@@ -297,13 +298,13 @@ fn workspace_tracks_vrelin_per_flyby() {
         body_indices: vec![0, 1, 2],
     };
     let vars = MgaVariables {
-        t0: 20.0 * DAY,
-        launch_vinf: 3.4,
+        t0: EpochS::new(20.0 * DAY),
+        launch_vinf: VelocityKmS::new(3.4),
         launch_dir_u: 0.22,
         launch_dir_v: 0.62,
-        tof: vec![120.0 * DAY, 220.0 * DAY],
+        tof: vec![TimeOfFlightS::new(120.0 * DAY), TimeOfFlightS::new(220.0 * DAY)],
         alpha: vec![0.33, 0.44],
-        rp: vec![8_000.0],
+        rp: vec![PeriapsisRadiusKm::new(8_000.0)],
         gamma: vec![0.3],
     };
     let problem = MgaKernelProblem {
@@ -351,13 +352,13 @@ fn time2aus_mode_evaluates_with_terminal_flyby_variables() {
         body_indices: vec![0, 0, 3],
     };
     let vars = MgaVariables {
-        t0: 12.0 * DAY,
-        launch_vinf: 2.5,
+        t0: EpochS::new(12.0 * DAY),
+        launch_vinf: VelocityKmS::new(2.5),
         launch_dir_u: 0.2,
         launch_dir_v: 0.55,
-        tof: vec![160.0 * DAY, 320.0 * DAY],
+        tof: vec![TimeOfFlightS::new(160.0 * DAY), TimeOfFlightS::new(320.0 * DAY)],
         alpha: vec![0.35, 0.45],
-        rp: vec![7_200.0, 80_000.0],
+        rp: vec![PeriapsisRadiusKm::new(7_200.0), PeriapsisRadiusKm::new(80_000.0)],
         gamma: vec![0.2, 0.1],
     };
     let problem = MgaKernelProblem {
@@ -401,11 +402,11 @@ fn plain_mga_evaluates_without_dsm_variables() {
         body_indices: vec![0, 1, 2],
     };
     let vars = MgaVariables {
-        t0: 20.0 * DAY,
-        launch_vinf: 0.0,
+        t0: EpochS::new(20.0 * DAY),
+        launch_vinf: VelocityKmS::new(0.0),
         launch_dir_u: 0.0,
         launch_dir_v: 0.0,
-        tof: vec![120.0 * DAY, 220.0 * DAY],
+        tof: vec![TimeOfFlightS::new(120.0 * DAY), TimeOfFlightS::new(220.0 * DAY)],
         alpha: vec![],
         rp: vec![],
         gamma: vec![],

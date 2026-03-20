@@ -5,13 +5,17 @@
  * rotation updates, ground stations, and focus logic.
  */
 
-import * as THREE from "three";
+import { MathUtils, Quaternion, Vector3 } from "three";
 import { createBodyMesh, MIN_PIXEL_SIZE } from "./scene/bodies.js";
 import { createOrbitLine, clearOrbitLines, updateOrbitTrails } from "./scene/orbits.js";
 import { sceneBodyColors } from "./scene/colors.js";
 import { eclipticToScene, SCENE_SCALE } from "./scene-context.js";
-import { getBodyDisplayName as getSharedBodyDisplayName } from "../features/simulation-form/body-systems.js";
-import { CR3BP_SYSTEMS } from "../app/constants.js";
+import {
+  getBodyDisplayName as getSharedBodyDisplayName,
+  isAsteroidBodyId,
+  isCometBodyId,
+  isGroundStationId,
+} from "../features/simulation-form/body-systems.js";
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -21,28 +25,14 @@ const CLOUD_SPEED_FACTOR = 1.1;
 
 // ── Reusable THREE objects (avoid per-frame allocation) ─────────────────────
 
-const _upVec = new THREE.Vector3(0, 1, 0);
-const _dirVec = new THREE.Vector3();
-const _quatAlign = new THREE.Quaternion();
-const _stationLocal = new THREE.Vector3();
-
-// ── Helpers (body classification) ───────────────────────────────────────────
-
-function isAsteroidBodyId(bodyId) {
-  return /^ast_\d+$/i.test(String(bodyId || ""));
-}
-
-function isCometBodyId(bodyId) {
-  return String(bodyId || "").startsWith("comet_");
-}
-
-function isGroundStationId(bodyId) {
-  return String(bodyId || "").startsWith("gs_");
-}
+const _upVec = new Vector3(0, 1, 0);
+const _dirVec = new Vector3();
+const _quatAlign = new Quaternion();
+const _stationLocal = new Vector3();
 
 // ── Public API factory ──────────────────────────────────────────────────────
 
-export function initBodyManager(sctx) {
+export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
   // ── Display name helpers ──────────────────────────────────────────
 
   function getBodyDisplayName(bodyId) {
@@ -366,7 +356,7 @@ export function initBodyManager(sctx) {
     if (sctx.animTimes && sctx.animTimes.length > 0) {
       updateOrbitTrails(sctx.orbitLines, getTimeFraction(sctx.animTime));
     }
-    sctx.trajectoryRenderer.setTime(sctx.animTime);
+    for (const tr of sctx.trajectoryRenderers) tr.setTime(sctx.animTime);
     refreshSunLightPosition(sctx.animTime);
   }
 
@@ -487,7 +477,7 @@ export function initBodyManager(sctx) {
   // ── Min-pixel-size enforcement ────────────────────────────────────
 
   function enforceMinPixelSize() {
-    const halfHeight = Math.tan(THREE.MathUtils.degToRad(sctx.camera.fov / 2));
+    const halfHeight = Math.tan(MathUtils.degToRad(sctx.camera.fov / 2));
     const canvasHeight = sctx.renderer.domElement.height;
 
     for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
@@ -504,7 +494,7 @@ export function initBodyManager(sctx) {
       }
     }
 
-    sctx.trajectoryRenderer.scaleToCamera(sctx.camera, sctx.renderer.domElement.height);
+    for (const tr of sctx.trajectoryRenderers) tr.scaleToCamera(sctx.camera, sctx.renderer.domElement.height);
   }
 
   // ── Focus ─────────────────────────────────────────────────────────
@@ -512,7 +502,7 @@ export function initBodyManager(sctx) {
   function resolveCr3bpSystemSpecFromUi() {
     const centralBody = document.getElementById("centralBody");
     const systemId = String(centralBody?.value || "").toLowerCase();
-    return CR3BP_SYSTEMS.find((spec) => spec.id === systemId) || null;
+    return cr3bpSystems.find((spec) => spec.id === systemId) || null;
   }
 
   function focusReferenceBody(referenceBody) {
@@ -529,7 +519,7 @@ export function initBodyManager(sctx) {
       return;
     }
     if (currentFocus === "spacecraft") {
-      if (!sctx.trajectoryRenderer.marker) {
+      if (!sctx.trajectoryRenderers.some((tr) => tr.marker)) {
         focusReferenceBody(referenceBody);
       }
       return;
@@ -542,13 +532,14 @@ export function initBodyManager(sctx) {
   function focusOnBody(bodyName, overlays) {
     const id = String(bodyName || "");
     if (id === "spacecraft") {
-      if (!sctx.trajectoryRenderer.marker) return;
-      sctx.cameraController.focusBody("spacecraft", sctx.trajectoryRenderer.marker.position, 100 * SCENE_SCALE);
+      const marker = sctx.trajectoryRenderers[0]?.marker;
+      if (!marker) return;
+      sctx.cameraController.focusBody("spacecraft", marker.position, 100 * SCENE_SCALE);
       return;
     }
 
     if (id === "barycenter") {
-      sctx.cameraController.focusBody("barycenter", new THREE.Vector3(0, 0, 0), 200 * SCENE_SCALE);
+      sctx.cameraController.focusBody("barycenter", new Vector3(0, 0, 0), 200 * SCENE_SCALE);
       return;
     }
 

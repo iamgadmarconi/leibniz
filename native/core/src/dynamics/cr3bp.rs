@@ -7,6 +7,7 @@ use super::{
     VariationalDynamics, propagate_stm,
 };
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::units::GravParam;
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {
@@ -35,20 +36,20 @@ fn parse_scalar_params(params: &HashMap<String, f64>) -> LeibnizResult<ModelSpec
             ));
         }
     };
-    Ok(ModelSpec::Cr3bp { mu, scaling })
+    Ok(ModelSpec::Cr3bp { mu: GravParam::new(mu), scaling })
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
     let ModelSpec::Cr3bp { mu, scaling } = spec else {
         unreachable!("cr3bp descriptor received non-cr3bp spec")
     };
-    if !mu.is_finite() || *mu <= 0.0 || *mu >= 1.0 {
+    if !mu.is_finite() || mu.raw() <= 0.0 || mu.raw() >= 1.0 {
         return Err(LeibnizError::ValueError(
             "mu must be in the open interval (0, 1)".into(),
         ));
     }
     let scaling = scaling.map(Cr3bpScaling::validate).transpose()?;
-    Ok(Box::new(Cr3bp::new(*mu, scaling)))
+    Ok(Box::new(Cr3bp::new(mu.raw(), scaling)))
 }
 
 // ---------------------------------------------------------------------------

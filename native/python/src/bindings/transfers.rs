@@ -9,7 +9,12 @@ use pyo3::types::{PyDict, PyList, PyModule};
 
 use native_core::errors::{LeibnizError, LeibnizResult};
 use native_core::math::norm3;
+use native_core::units::AltitudeKm;
 use native_core::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions};
+use native_core::transfers::flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby};
+use native_core::transfers::kepler::{
+    ic2par_ta, par2ic, propagate_keplerian_elements, true_anomaly_to_eccentric_anomaly,
+};
 use native_core::transfers::mga::propagation::sample_two_body_segment;
 use native_core::transfers::mga::{
     BodyEphemerisTable, EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions,
@@ -17,11 +22,7 @@ use native_core::transfers::mga::{
     MgaProblemDefinition, MgaResult, MgaStateProvider, MgaTrajectoryModel, MgaVariableBounds,
     SequenceSpec, SharedStateProvider, enumerate_sequences, optimize_problem_with_provider,
 };
-use native_core::transfers::flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby};
-use native_core::transfers::kepler::{
-    ic2par_ta, par2ic, propagate_keplerian_elements, true_anomaly_to_eccentric_anomaly,
-};
-use native_core::transfers::tisserand::{compute_multi_body_grids, TisserandBodySpec};
+use native_core::transfers::tisserand::{TisserandBodySpec, compute_multi_body_grids};
 use native_core::transfers::{
     LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
     TransferPath,
@@ -29,6 +30,7 @@ use native_core::transfers::{
 
 use crate::bindings::common::to_py_err;
 use crate::bindings::py_arrays::flat_to_pyarray2;
+use crate::types::transfer::{DeltaVResult, FlybyResult, LambertSolution};
 
 fn read_vec3(label: &str, values: PyReadonlyArray1<'_, f64>) -> PyResult<[f64; 3]> {
     let slice = values.as_slice()?;
@@ -147,7 +149,7 @@ struct PyExactStateProvider {
 
 #[derive(Debug, Clone)]
 struct CustomTargetOrbit {
-    epoch_et: f64,
+    epoch: f64,
     keplerian: [f64; 6],
 }
 
@@ -163,11 +165,10 @@ impl CustomTargetOrbit {
         let raan = self.keplerian[3] * DEG2RAD;
         let aop = self.keplerian[4] * DEG2RAD;
         let mean_anomaly_0 = self.keplerian[5] * DEG2RAD;
-        let dt = et - self.epoch_et;
+        let dt = et - self.epoch;
 
-        let (r, v) = propagate_keplerian_elements(
-            a_km, e, i, raan, aop, mean_anomaly_0, dt, MU_SUN,
-        );
+        let (r, v) =
+            propagate_keplerian_elements(a_km, e, i, raan, aop, mean_anomaly_0, dt, MU_SUN);
         [r[0], r[1], r[2], v[0], v[1], v[2]]
     }
 }
@@ -184,7 +185,7 @@ impl PyExactStateProvider {
     }
 
     fn has_tabulated_state(body: &BodyEphemerisTable) -> bool {
-        let n = body.times_et.len();
+        let n = body.times.len();
         n > 0 && body.positions.len() == n * 3 && body.velocities.len() == n * 3
     }
 }
@@ -244,7 +245,7 @@ fn decorate_mga_solution<'py>(
         .decision
         .tof
         .iter()
-        .map(|tof| *tof / 86_400.0)
+        .map(|tof| tof.raw() / 86_400.0)
         .collect();
 
     out.set_item("trajectory_model", result.trajectory_model.as_str())?;
@@ -257,17 +258,18 @@ fn decorate_mga_solution<'py>(
     out.set_item("launch_vinf", result.launch_vinf)?;
     out.set_item("c3_departure", result.c3_departure)?;
     out.set_item("v_inf_arrival", result.v_inf_arrival)?;
-    out.set_item("launch_epoch_et", result.t0)?;
+    out.set_item("launch_epoch", result.t0)?;
     out.set_item("tof_days", tof_days.clone())?;
     out.set_item("total_tof_days", tof_days.iter().sum::<f64>())?;
 
     let decision = PyDict::new(py);
     if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-        decision.set_item("launch_vinf", result.decision.launch_vinf)?;
+        decision.set_item("launch_vinf", result.decision.launch_vinf.raw())?;
         decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
         decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
         decision.set_item("alpha", result.decision.alpha.clone())?;
-        decision.set_item("periapsis_radius_km", result.decision.rp.clone())?;
+        let rp_raw: Vec<f64> = result.decision.rp.iter().map(|v| v.raw()).collect();
+        decision.set_item("periapsis_radius_km", rp_raw)?;
         decision.set_item("gamma_rad", result.decision.gamma.clone())?;
     } else {
         decision.set_item("launch_vinf", py.None())?;
@@ -291,16 +293,16 @@ fn decorate_mga_solution<'py>(
             "arrival_body",
             sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
         )?;
-        entry.set_item("departure_epoch_et", leg.departure_epoch)?;
-        entry.set_item("arrival_epoch_et", leg.arrival_epoch)?;
+        entry.set_item("departure_epoch", leg.departure_epoch)?;
+        entry.set_item("arrival_epoch", leg.arrival_epoch)?;
         if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            entry.set_item("dsm_epoch_et", leg.dsm_epoch)?;
+            entry.set_item("dsm_epoch", leg.dsm_epoch)?;
             entry.set_item("alpha", leg.alpha)?;
             entry.set_item("dsm_state_pre", leg.dsm_state_pre.to_vec())?;
             entry.set_item("dsm_state_post", leg.dsm_state_post.to_vec())?;
             entry.set_item("dsm_delta_v", leg.dsm_delta_v.to_vec())?;
         } else {
-            entry.set_item("dsm_epoch_et", py.None())?;
+            entry.set_item("dsm_epoch", py.None())?;
             entry.set_item("alpha", py.None())?;
             entry.set_item("dsm_state_pre", py.None())?;
             entry.set_item("dsm_state_post", py.None())?;
@@ -337,7 +339,7 @@ fn decorate_mga_solution<'py>(
             .map(|body| flyby.periapsis_radius - body.radius_km)
             .unwrap_or(flyby.periapsis_radius);
         entry.set_item("body", body_id)?;
-        entry.set_item("epoch_et", flyby.epoch)?;
+        entry.set_item("epoch", flyby.epoch)?;
         entry.set_item("body_state", flyby.body_state.to_vec())?;
         entry.set_item("v_inf_in", flyby.v_inf_in.to_vec())?;
         entry.set_item("v_inf_out", flyby.v_inf_out.to_vec())?;
@@ -367,7 +369,7 @@ fn decorate_mga_solution<'py>(
 #[pyfunction]
 #[pyo3(signature = (r1, r2, tof_seconds, mu, revolutions = 0, prograde = true, path = "short", branch = "right"))]
 fn solve_lambert<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     r1: PyReadonlyArray1<'py, f64>,
     r2: PyReadonlyArray1<'py, f64>,
     tof_seconds: f64,
@@ -376,7 +378,7 @@ fn solve_lambert<'py>(
     prograde: bool,
     path: &str,
     branch: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<LambertSolution> {
     let path = TransferPath::parse(path)
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
@@ -394,24 +396,24 @@ fn solve_lambert<'py>(
     .map_err(to_py_err)?;
     let solution = LambertService::solve(request).map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("v1", solution.v1.to_vec())?;
-    out.set_item("v2", solution.v2.to_vec())?;
-    out.set_item("extremal_distances", solution.extremal_distances.to_vec())?;
-    out.set_item("solver", solution.solver.as_str())?;
-    out.set_item("prograde", prograde)?;
-    out.set_item("path", path.as_str())?;
-    out.set_item("branch", branch.as_str())?;
-    out.set_item("revolutions", revolutions)?;
-    Ok(out)
+    Ok(LambertSolution {
+        v1: solution.v1,
+        v2: solution.v2,
+        extremal_distances: solution.extremal_distances,
+        solver: solution.solver.as_str().to_owned(),
+        prograde,
+        path: path.as_str().to_owned(),
+        branch: branch.as_str().to_owned(),
+        revolutions,
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (
     departure_states,
     arrival_states,
-    departure_ets,
-    arrival_ets,
+    departures,
+    arrivals,
     mu,
     revolutions = 0,
     prograde = true,
@@ -422,8 +424,8 @@ fn solve_lambert_porkchop<'py>(
     py: Python<'py>,
     departure_states: PyReadonlyArray2<'py, f64>,
     arrival_states: PyReadonlyArray2<'py, f64>,
-    departure_ets: PyReadonlyArray1<'py, f64>,
-    arrival_ets: PyReadonlyArray1<'py, f64>,
+    departures: PyReadonlyArray1<'py, f64>,
+    arrivals: PyReadonlyArray1<'py, f64>,
     mu: f64,
     revolutions: usize,
     prograde: bool,
@@ -437,8 +439,8 @@ fn solve_lambert_porkchop<'py>(
     let request = LambertPorkchopRequest {
         departure_states: read_state_samples("departure_states", departure_states)?,
         arrival_states: read_state_samples("arrival_states", arrival_states)?,
-        departure_ets: departure_ets.as_array().iter().copied().collect(),
-        arrival_ets: arrival_ets.as_array().iter().copied().collect(),
+        departures: departures.as_array().iter().copied().collect(),
+        arrivals: arrivals.as_array().iter().copied().collect(),
         mu,
         revolutions,
         prograde,
@@ -488,7 +490,7 @@ fn solve_lambert_porkchop<'py>(
 /// Parse a list of body definition dicts from Python into Rust BodyEphemerisTable.
 ///
 /// Each dict must have: body_id (str), mu (float), radius_km (float),
-/// min_flyby_altitude_km (float). `times_et`, `positions`, and `velocities`
+/// min_flyby_altitude_km (float). `times`, `positions`, and `velocities`
 /// are optional table-sample fields for precomputed body states.
 fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphemerisTable>> {
     let mut tables = Vec::with_capacity(py_list.len());
@@ -512,8 +514,8 @@ fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphem
                 PyValueError::new_err("ephemeris entry missing 'min_flyby_altitude_km'")
             })?
             .extract()?;
-        let times_et: Vec<f64> = d
-            .get_item("times_et")?
+        let times: Vec<f64> = d
+            .get_item("times")?
             .map(|value| value.extract())
             .transpose()?
             .unwrap_or_default();
@@ -533,7 +535,7 @@ fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphem
             mu,
             radius_km,
             min_flyby_altitude_km,
-            times_et,
+            times,
             positions,
             velocities,
         });
@@ -549,9 +551,9 @@ fn parse_custom_target(
         .map(|value| value.extract())
         .transpose()?
         .unwrap_or_else(|| "custom_target".to_string());
-    let epoch_et: f64 = dict
-        .get_item("epoch_et")?
-        .ok_or_else(|| PyValueError::new_err("custom_target missing 'epoch_et'"))?
+    let epoch: f64 = dict
+        .get_item("epoch")?
+        .ok_or_else(|| PyValueError::new_err("custom_target missing 'epoch'"))?
         .extract()?;
     let keplerian_vec: Vec<f64> = dict
         .get_item("keplerian")?
@@ -594,15 +596,12 @@ fn parse_custom_target(
             mu,
             radius_km,
             min_flyby_altitude_km,
-            times_et: vec![],
+            times: vec![],
             positions: vec![],
             velocities: vec![],
         },
         normalized,
-        CustomTargetOrbit {
-            epoch_et,
-            keplerian,
-        },
+        CustomTargetOrbit { epoch, keplerian },
     ))
 }
 
@@ -730,8 +729,8 @@ fn solve_mga_global<'py>(
             MgaOptimizeOptions {
                 trajectory_model,
                 mission_mode,
-                departure_altitude_km,
-                arrival_altitude_km,
+                departure_altitude_km: AltitudeKm::new(departure_altitude_km),
+                arrival_altitude_km: AltitudeKm::new(arrival_altitude_km),
                 arrival_eccentricity,
                 mu_central,
             },
@@ -803,13 +802,14 @@ fn solve_mga_global<'py>(
         d.set_item("arrival_state", result.arrival_state.to_vec())?;
 
         let decision = PyDict::new(py);
-        decision.set_item("t0", result.decision.t0)?;
+        decision.set_item("t0", result.decision.t0.raw())?;
         if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            decision.set_item("launch_vinf", result.decision.launch_vinf)?;
+            decision.set_item("launch_vinf", result.decision.launch_vinf.raw())?;
             decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
             decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
             decision.set_item("alpha", result.decision.alpha.clone())?;
-            decision.set_item("rp", result.decision.rp.clone())?;
+            let rp_raw: Vec<f64> = result.decision.rp.iter().map(|v| v.raw()).collect();
+            decision.set_item("rp", rp_raw)?;
             decision.set_item("gamma", result.decision.gamma.clone())?;
         } else {
             decision.set_item("launch_vinf", py.None())?;
@@ -819,7 +819,8 @@ fn solve_mga_global<'py>(
             decision.set_item("rp", py.None())?;
             decision.set_item("gamma", py.None())?;
         }
-        decision.set_item("tof", result.decision.tof.clone())?;
+        let tof_raw: Vec<f64> = result.decision.tof.iter().map(|v| v.raw()).collect();
+        decision.set_item("tof", tof_raw)?;
         d.set_item("decision", decision)?;
 
         let legs_list = PyList::empty(py);
@@ -1093,8 +1094,8 @@ fn solve_mga<'py>(
             MgaOptimizeOptions {
                 trajectory_model,
                 mission_mode,
-                departure_altitude_km,
-                arrival_altitude_km,
+                departure_altitude_km: AltitudeKm::new(departure_altitude_km),
+                arrival_altitude_km: AltitudeKm::new(arrival_altitude_km),
                 arrival_eccentricity,
                 mu_central,
             },
@@ -1202,7 +1203,7 @@ fn solve_mga<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     sequence,
-    launch_epoch_et,
+    launch_epoch,
     departure_state,
     legs,
     samples_per_leg = 300,
@@ -1211,7 +1212,7 @@ fn solve_mga<'py>(
 fn propagate_mga<'py>(
     py: Python<'py>,
     sequence: Vec<String>,
-    launch_epoch_et: f64,
+    launch_epoch: f64,
     departure_state: Vec<f64>,
     legs: &Bound<'py, PyList>,
     samples_per_leg: usize,
@@ -1240,19 +1241,13 @@ fn propagate_mga<'py>(
         let leg_departure_values = extract_optional_vec_f64(leg, "departure_state")?
             .unwrap_or_else(|| departure_state.clone());
         let leg_departure_state = read_state_vec6("departure_state", &leg_departure_values)?;
-        let departure_epoch_et = extract_optional_f64(leg, "departure_epoch_et")?
-            .or(extract_optional_f64(leg, "departure_epoch")?)
-            .unwrap_or(launch_epoch_et);
-        let arrival_epoch_et = extract_optional_f64(leg, "arrival_epoch_et")?
-            .or(extract_optional_f64(leg, "arrival_epoch")?)
-            .unwrap_or(departure_epoch_et);
-        let dsm_epoch_et = extract_optional_f64(leg, "dsm_epoch_et")?
-            .or(extract_optional_f64(leg, "dsm_epoch")?)
-            .unwrap_or(departure_epoch_et);
+        let departure_epoch = extract_optional_f64(leg, "departure_epoch")?.unwrap_or(launch_epoch);
+        let arrival_epoch = extract_optional_f64(leg, "arrival_epoch")?.unwrap_or(departure_epoch);
+        let dsm_epoch = extract_optional_f64(leg, "dsm_epoch")?.unwrap_or(departure_epoch);
 
-        let pre_dt = (dsm_epoch_et - departure_epoch_et).max(0.0);
-        let post_dt = (arrival_epoch_et - dsm_epoch_et).max(0.0);
-        let total_dt = (arrival_epoch_et - departure_epoch_et).max(0.0);
+        let pre_dt = (dsm_epoch - departure_epoch).max(0.0);
+        let post_dt = (arrival_epoch - dsm_epoch).max(0.0);
+        let total_dt = (arrival_epoch - departure_epoch).max(0.0);
         if let Some(dsm_state_post_values) = extract_optional_vec_f64(leg, "dsm_state_post")? {
             let dsm_state_post = read_state_vec6("dsm_state_post", &dsm_state_post_values)?;
             let pre_samples = if total_dt > 0.0 {
@@ -1262,9 +1257,9 @@ fn propagate_mga<'py>(
             };
             let post_samples = (samples_per_leg - pre_samples + 1).max(2);
 
-            for (state0, dt, segment_start_et, n_samples) in [
-                (leg_departure_state, pre_dt, departure_epoch_et, pre_samples),
-                (dsm_state_post, post_dt, dsm_epoch_et, post_samples),
+            for (state0, dt, segment_start, n_samples) in [
+                (leg_departure_state, pre_dt, departure_epoch, pre_samples),
+                (dsm_state_post, post_dt, dsm_epoch, post_samples),
             ] {
                 if dt <= 0.0 {
                     continue;
@@ -1272,7 +1267,7 @@ fn propagate_mga<'py>(
                 let (times, states) = sample_two_body_segment(state0, dt, mu_central, n_samples)
                     .map_err(to_py_err)?;
                 for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
-                    let absolute_offset = segment_start_et - launch_epoch_et + *t_local;
+                    let absolute_offset = segment_start - launch_epoch + *t_local;
                     if sample_idx == 0
                         && all_times
                             .last()
@@ -1289,7 +1284,7 @@ fn propagate_mga<'py>(
                 sample_two_body_segment(leg_departure_state, total_dt, mu_central, samples_per_leg)
                     .map_err(to_py_err)?;
             for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
-                let absolute_offset = departure_epoch_et - launch_epoch_et + *t_local;
+                let absolute_offset = departure_epoch - launch_epoch + *t_local;
                 if sample_idx == 0
                     && all_times
                         .last()
@@ -1314,64 +1309,57 @@ fn propagate_mga<'py>(
 #[pyfunction]
 #[pyo3(signature = (v_inf_in, r_p, beta, mu))]
 fn compute_flyby<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     v_inf_in: PyReadonlyArray1<'py, f64>,
     r_p: f64,
     beta: f64,
     mu: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<FlybyResult> {
     let v_inf = read_vec3("v_inf_in", v_inf_in)?;
     let result = unpowered_flyby(v_inf, r_p, beta, mu).map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("v_inf_mag", norm3(v_inf))?;
-    out.set_item("v_inf_out", result.v_inf_out.to_vec())?;
-    out.set_item("turning_angle_rad", result.turning_angle)?;
-    out.set_item("turning_angle_deg", result.turning_angle.to_degrees())?;
-    out.set_item("eccentricity", result.eccentricity)?;
-    out.set_item("semi_major_axis_km", result.semi_major_axis)?;
-    out.set_item("periapsis_radius_km", result.periapsis_radius)?;
-    out.set_item("impact_parameter_km", result.impact_parameter)?;
-    Ok(out)
+    Ok(FlybyResult {
+        v_inf_mag: norm3(v_inf),
+        v_inf_out: result.v_inf_out,
+        turning_angle_rad: result.turning_angle,
+        turning_angle_deg: result.turning_angle.to_degrees(),
+        eccentricity: result.eccentricity,
+        semi_major_axis_km: result.semi_major_axis,
+        periapsis_radius_km: result.periapsis_radius,
+        impact_parameter_km: result.impact_parameter,
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (v_inf, orbit_radius, mu))]
-fn compute_departure_delta_v<'py>(
-    py: Python<'py>,
-    v_inf: f64,
-    orbit_radius: f64,
-    mu: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+fn compute_departure_delta_v(v_inf: f64, orbit_radius: f64, mu: f64) -> PyResult<DeltaVResult> {
     let result = departure_delta_v(v_inf, orbit_radius, mu).map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("delta_v", result.delta_v)?;
-    out.set_item("v_inf", result.v_inf)?;
-    out.set_item("c3", result.c3)?;
-    out.set_item("v_circular", result.v_circular)?;
-    out.set_item("v_escape", result.v_escape)?;
-    out.set_item("orbit_radius_km", result.orbit_radius)?;
-    Ok(out)
+    Ok(DeltaVResult {
+        delta_v: result.delta_v,
+        v_inf: result.v_inf,
+        c3: Some(result.c3),
+        v_circular: result.v_circular,
+        v_escape: Some(result.v_escape),
+        v_approach: None,
+        orbit_radius_km: result.orbit_radius,
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (v_inf, orbit_radius, mu))]
-fn compute_arrival_delta_v<'py>(
-    py: Python<'py>,
-    v_inf: f64,
-    orbit_radius: f64,
-    mu: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+fn compute_arrival_delta_v(v_inf: f64, orbit_radius: f64, mu: f64) -> PyResult<DeltaVResult> {
     let result = arrival_delta_v(v_inf, orbit_radius, mu).map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("delta_v", result.delta_v)?;
-    out.set_item("v_inf", result.v_inf)?;
-    out.set_item("v_circular", result.v_circular)?;
-    out.set_item("v_approach", result.v_approach)?;
-    out.set_item("orbit_radius_km", result.orbit_radius)?;
-    Ok(out)
+    Ok(DeltaVResult {
+        delta_v: result.delta_v,
+        v_inf: result.v_inf,
+        c3: None,
+        v_circular: result.v_circular,
+        v_escape: None,
+        v_approach: Some(result.v_approach),
+        orbit_radius_km: result.orbit_radius,
+    })
 }
 
 #[pyfunction]
@@ -1488,6 +1476,29 @@ fn compute_tisserand_grids<'py>(
     Ok(out)
 }
 
+/// Uniform-time samples along an unperturbed two-body arc (Kepler propagation).
+/// Same kernel as MGA `propagate_mga` leg sampling; matches Lambert conic after `solve_lambert`.
+#[pyfunction]
+#[pyo3(signature = (state0, dt_seconds, mu, n_samples))]
+fn sample_two_body_kepler_arc<'py>(
+    py: Python<'py>,
+    state0: PyReadonlyArray1<'py, f64>,
+    dt_seconds: f64,
+    mu: f64,
+    n_samples: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s0 = read_state_vec6("state0", state0.as_slice()?)?;
+    let (times, states) =
+        sample_two_body_segment(s0, dt_seconds, mu, n_samples).map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("times", times)?;
+    out.set_item(
+        "states",
+        states.iter().map(|row| row.to_vec()).collect::<Vec<Vec<f64>>>(),
+    )?;
+    Ok(out)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_lambert, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_porkchop, m)?)?;
@@ -1501,5 +1512,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(enumerate_mga_sequences_native, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_mga, m)?)?;
+    m.add_function(wrap_pyfunction!(sample_two_body_kepler_arc, m)?)?;
     Ok(())
 }

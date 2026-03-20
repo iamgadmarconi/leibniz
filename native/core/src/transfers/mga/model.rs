@@ -28,13 +28,13 @@ pub fn evaluate(
 
 pub(super) fn build_encounter_epochs(vars: &MgaVariables) -> Option<Vec<f64>> {
     let mut encounter_epochs = Vec::with_capacity(vars.tof.len() + 1);
-    encounter_epochs.push(vars.t0);
-    let mut epoch = vars.t0;
-    for &tof in &vars.tof {
-        if !tof.is_finite() || tof <= 0.0 {
+    encounter_epochs.push(vars.t0.raw());
+    let mut epoch = vars.t0.raw();
+    for tof in &vars.tof {
+        if !tof.is_finite() || **tof <= 0.0 {
             return None;
         }
-        epoch += tof;
+        epoch += tof.raw();
         encounter_epochs.push(epoch);
     }
     Some(encounter_epochs)

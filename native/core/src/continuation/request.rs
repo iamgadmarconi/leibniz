@@ -3,7 +3,9 @@ use crate::correctors::cr3bp_operator::{TARGET_JACOBI_INDEX, family_definition};
 use crate::correctors::request::CorrectionRequest;
 use crate::correctors::types::CorrectionSpec;
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::validation::{require_all_finite, require_in_open_interval, require_positive_finite};
+use crate::validation::{
+    Validatable, Validated, require_all_finite, require_in_open_interval, require_positive_finite,
+};
 
 use super::types::{
     ContinuationDiagnosticsOptions, ContinuationParameterSelector, ContinuationPredictor,
@@ -38,7 +40,7 @@ impl ContinuationRequest {
                 Self::Cr3bpPeriodicOrbit(Cr3bpPeriodicOrbitContinuationRequest::from_spec(spec)?)
             }
         };
-        request.validate()?;
+        Self::validate(&request)?;
         Ok(request)
     }
 
@@ -46,6 +48,13 @@ impl ContinuationRequest {
         match self {
             Self::Cr3bpPeriodicOrbit(request) => request.validate(),
         }
+    }
+}
+
+impl Validatable for ContinuationRequest {
+    fn validate(self) -> LeibnizResult<Validated<Self>> {
+        ContinuationRequest::validate(&self)?;
+        Ok(Validated::new(self))
     }
 }
 

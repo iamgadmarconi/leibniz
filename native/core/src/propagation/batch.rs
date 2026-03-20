@@ -5,6 +5,7 @@ use rayon::prelude::*;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::observability::run_observed;
+use crate::validation::Validatable;
 
 use super::request::PropagationRequest;
 use super::service::{PropagationResponse, PropagationService};
@@ -113,15 +114,21 @@ impl BatchPropagationService {
         run_observed("propagation.batch", || -> LeibnizResult<_> {
             let started = Instant::now();
 
+            let run_one = |req: PropagationRequest| -> BatchItemResult {
+                match Validatable::validate(req)
+                    .and_then(PropagationService::run)
+                {
+                    Ok(resp) => BatchItemResult::Ok(resp),
+                    Err(e) => BatchItemResult::Err(e),
+                }
+            };
+
             let results: Vec<BatchItemResult> = match max_threads {
                 Some(1) => {
                     // Sequential fallback — useful for debugging
                     requests
                         .into_iter()
-                        .map(|req| match PropagationService::run(req) {
-                            Ok(resp) => BatchItemResult::Ok(resp),
-                            Err(e) => BatchItemResult::Err(e),
-                        })
+                        .map(run_one)
                         .collect()
                 }
                 Some(n) => {
@@ -130,17 +137,12 @@ impl BatchPropagationService {
                         .num_threads(n)
                         .build()
                         .map_err(|e| {
-                            LeibnizError::Runtime(format!(
-                                "failed to create thread pool: {e}"
-                            ))
+                            LeibnizError::Runtime(format!("failed to create thread pool: {e}"))
                         })?;
                     pool.install(|| {
                         requests
                             .into_par_iter()
-                            .map(|req| match PropagationService::run(req) {
-                                Ok(resp) => BatchItemResult::Ok(resp),
-                                Err(e) => BatchItemResult::Err(e),
-                            })
+                            .map(run_one)
                             .collect()
                     })
                 }
@@ -148,10 +150,7 @@ impl BatchPropagationService {
                     // Use the global rayon pool
                     requests
                         .into_par_iter()
-                        .map(|req| match PropagationService::run(req) {
-                            Ok(resp) => BatchItemResult::Ok(resp),
-                            Err(e) => BatchItemResult::Err(e),
-                        })
+                        .map(run_one)
                         .collect()
                 }
             };
@@ -174,10 +173,11 @@ mod tests {
     use crate::propagation::diagnostics::DiagnosticsOptions;
     use crate::propagation::events::EventOptions;
     use crate::propagation::request::{PropagationModel, PropagationRequest};
+    use crate::units::GravParam;
 
     fn two_body_request(x0: f64) -> PropagationRequest {
         PropagationRequest {
-            model: PropagationModel::Spec(ModelSpec::TwoBody { mu: 398600.4418 }),
+            model: PropagationModel::Spec(ModelSpec::TwoBody { mu: GravParam::new(398600.4418) }),
             y0: vec![x0, 0.0, 0.0, 0.0, 7.67, 0.0],
             t_eval: vec![0.0, 100.0, 200.0],
             integrator: IntegratorConfig {
@@ -194,6 +194,8 @@ mod tests {
             event: None,
             event_options: EventOptions::default(),
             diagnostics: DiagnosticsOptions::default(),
+            burns: Vec::new(),
+            event_context: crate::maneuvers::event_conditions::EventContext::default(),
         }
     }
 
@@ -245,8 +247,7 @@ mod tests {
         let requests: Vec<_> = (0..MAX_BATCH_SIZE + 1)
             .map(|_| two_body_request(6778.0))
             .collect();
-        let err =
-            BatchPropagationService::run(requests).expect_err("oversized batch should fail");
+        let err = BatchPropagationService::run(requests).expect_err("oversized batch should fail");
         assert!(err.to_string().contains("supported limit"));
     }
 
@@ -296,12 +297,7 @@ mod tests {
                 _ => panic!("parallel item failed"),
             };
             assert_eq!(s.result.times.len(), p.result.times.len());
-            for (sv, pv) in s
-                .result
-                .states_flat
-                .iter()
-                .zip(p.result.states_flat.iter())
-            {
+            for (sv, pv) in s.result.states_flat.iter().zip(p.result.states_flat.iter()) {
                 assert!(
                     (sv - pv).abs() < 1e-10,
                     "state mismatch: sequential={sv}, parallel={pv}"

@@ -1,4 +1,4 @@
-import { parseInteger } from "../workflow-state.js";
+import { parseInteger } from "../utils.js";
 import { setPoincareAxisOptions as setPoincareAxisOptionsFn } from "./form-helpers.js";
 
 export function createPoincareWorkflow(ctx) {
@@ -20,7 +20,6 @@ export function createPoincareWorkflow(ctx) {
     const iterations = parseInteger(requestOverride?.iterations ?? ctx.els.workflowPoincareIterationsEl?.value, 10);
     try {
       ctx.setMiniStatus(ctx.els.workflowArtifactPoincareStatusEl, "Computing Poincare map...");
-      ctx.logger.append(`Poincare Map: compute requested for L${librationPoint}`);
       const requestPayload = {
         session_id: ctx.sessionId,
         system: requestOverride?.system || ctx.els.centralBodyEl.value,
@@ -35,24 +34,24 @@ export function createPoincareWorkflow(ctx) {
         iterations,
       };
       const data = await ctx.api.fetchCr3bpCenterManifoldMap(requestPayload);
-      ctx.overlays.setPoincareData(data);
-      ctx.logger.appendMany(data?.logs);
-      setPoincareAxisOptions(data?.valid_axes, data?.axis_x, data?.axis_y);
-      if (Array.isArray(data.points) && data.points.length > 0) {
+      const mapData = data?.manifold_map || data;
+      ctx.overlays.setPoincareData(mapData);
+      setPoincareAxisOptions(mapData?.valid_axes, mapData?.axis_x, mapData?.axis_y);
+      if (Array.isArray(mapData?.points) && mapData.points.length > 0) {
         ctx.overlays.showPoincareMapPanel();
         const artifactRef = ctx.artifacts.registerArtifact({
           id: artifactId,
           type: "poincare_map",
           label: `L${librationPoint} (${axisX},${axisY})`,
           params: requestPayload,
-          payload: data,
-          summary: `${data.points.length} map points`,
+          payload: mapData,
+          summary: `${mapData.points.length} map points`,
           visible: true,
         });
         ctx.overlays.setVisiblePoincareArtifactId(artifactRef);
         ctx.setMiniStatus(
           ctx.els.workflowArtifactPoincareStatusEl,
-          `Computed ${data.points.length} section points (${axisX}, ${axisY}).`,
+          `Computed ${mapData.points.length} section points (${axisX}, ${axisY}).`,
         );
       } else {
         ctx.overlays.hidePoincareMapPanel();

@@ -17,15 +17,13 @@ export function createArtifactDrawerToggle(els, state) {
   };
 }
 
-export function createWorkflowArtifactPanelOpener(els, { getWorkflowController, getWorkflowPanelController }) {
+export function createWorkflowArtifactPanelOpener(form, { getWorkflowController, getWorkflowPanelController }) {
   return function openWorkflowArtifactPanel({ menuGroup, tabId }) {
-    if (els.dynTypeEl.value !== "builtin") {
-      els.dynTypeEl.value = "builtin";
-      els.dynTypeEl.dispatchEvent(new Event("change"));
+    if (form.getDynType() !== "builtin") {
+      form.setDynType("builtin");
     }
-    if (els.modelSelectEl.value !== "cr3bp" && els.modelSelectEl.querySelector('option[value="cr3bp"]')) {
-      els.modelSelectEl.value = "cr3bp";
-      els.modelSelectEl.dispatchEvent(new Event("change"));
+    if (form.getModel() !== "cr3bp") {
+      form.setModel("cr3bp");
     }
     getWorkflowController()?.openDrawer();
     const cr3bpPanel = menuGroup === "orbit" ? "orbit" : menuGroup === "center" ? "center" : null;

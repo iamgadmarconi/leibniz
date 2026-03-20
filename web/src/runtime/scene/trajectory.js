@@ -1,4 +1,4 @@
-import * as THREE from "three";
+import { Box3, BufferAttribute, BufferGeometry, ConeGeometry, DoubleSide, DynamicDrawUsage, Group, Line, LineBasicMaterial, MathUtils, Mesh, MeshBasicMaterial, OctahedronGeometry, RingGeometry, SphereGeometry, Vector3 } from "three";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 
 const SATELLITE_PATH = "assets/satellite.obj";
@@ -6,8 +6,8 @@ const SC_BASE_RADIUS = 0.001;
 const SC_TARGET_PX = 12;
 
 let modelTemplate = null;
-const dir = new THREE.Vector3();
-const forward = new THREE.Vector3(0, 0, 1);
+const dir = new Vector3();
+const forward = new Vector3(0, 0, 1);
 
 export class TrajectoryRenderer {
   constructor() {
@@ -21,6 +21,12 @@ export class TrajectoryRenderer {
     this.fallback = null;
     this.loadModel();
     this.burnMarkers = null;
+    /** Line / S/C marker color (hex), also used for burn cones in the creator. */
+    this.trajectoryColor = 0x44ffff;
+    /** Frontend spacecraft-state id for this renderer. */
+    this.scId = null;
+    /** Per-spacecraft resolved maneuver epochs from the last simulation. */
+    this.resolvedEpochs = null;
   }
 
   loadModel() {
@@ -28,13 +34,13 @@ export class TrajectoryRenderer {
     new OBJLoader().load(
       SATELLITE_PATH,
       (obj) => {
-        const box = new THREE.Box3().setFromObject(obj);
-        const center = box.getCenter(new THREE.Vector3());
-        const size = box.getSize(new THREE.Vector3());
+        const box = new Box3().setFromObject(obj);
+        const center = box.getCenter(new Vector3());
+        const size = box.getSize(new Vector3());
         const maxDim = Math.max(size.x, size.y, size.z) || 1;
 
         obj.position.sub(center);
-        const wrapper = new THREE.Group();
+        const wrapper = new Group();
         wrapper.add(obj);
         wrapper.scale.setScalar(SC_BASE_RADIUS / maxDim);
 
@@ -42,11 +48,7 @@ export class TrajectoryRenderer {
         this.attachModel();
       },
       undefined,
-      () => {
-        if (import.meta.env?.DEV) {
-          console.debug("Satellite model not loaded (using placeholder). Add assets/satellite.obj for a custom mesh.");
-        }
-      },
+      undefined,
     );
   }
 
@@ -57,9 +59,10 @@ export class TrajectoryRenderer {
     if (this.fallback) this.fallback.visible = false;
   }
 
-  setData(times, states, sceneScale, toScene) {
+  setData(times, states, sceneScale, toScene, { color = 0x44ffff, bodyId = "spacecraft" } = {}) {
     this.dispose();
 
+    this.trajectoryColor = color;
     this.times = times;
     this.positions = states.map((s) => toScene(s[0], s[1], s[2], sceneScale));
 
@@ -71,44 +74,44 @@ export class TrajectoryRenderer {
       vertices[i * 3 + 2] = this.positions[i][2];
     }
 
-    const geometry = new THREE.BufferGeometry();
-    const attr = new THREE.BufferAttribute(vertices, 3);
-    attr.setUsage(THREE.DynamicDrawUsage);
+    const geometry = new BufferGeometry();
+    const attr = new BufferAttribute(vertices, 3);
+    attr.setUsage(DynamicDrawUsage);
     geometry.setAttribute("position", attr);
     geometry.setDrawRange(0, 0);
     this.posAttr = attr;
     this.lastOverwriteIdx = -1;
 
-    this.line = new THREE.Line(
+    this.line = new Line(
       geometry,
-      new THREE.LineBasicMaterial({ color: 0x44ffff, linewidth: 2 }),
+      new LineBasicMaterial({ color, linewidth: 2 }),
     );
 
-    this.marker = new THREE.Group();
-    this.marker.userData = { bodyId: "spacecraft", radiusKm: 100 };
+    this.marker = new Group();
+    this.marker.userData = { bodyId, radiusKm: 100 };
 
-    const hitGeom = new THREE.SphereGeometry(SC_BASE_RADIUS * 2.5, 8, 8);
-    const hitMat = new THREE.MeshBasicMaterial({
+    const hitGeom = new SphereGeometry(SC_BASE_RADIUS * 2.5, 8, 8);
+    const hitMat = new MeshBasicMaterial({
       transparent: true,
       opacity: 0,
       depthWrite: false,
     });
-    this.marker.add(new THREE.Mesh(hitGeom, hitMat));
+    this.marker.add(new Mesh(hitGeom, hitMat));
 
-    this.fallback = new THREE.Mesh(
-      new THREE.OctahedronGeometry(SC_BASE_RADIUS, 1),
-      new THREE.MeshBasicMaterial({ color: 0x44ffff }),
+    this.fallback = new Mesh(
+      new OctahedronGeometry(SC_BASE_RADIUS, 1),
+      new MeshBasicMaterial({ color }),
     );
     this.marker.add(this.fallback);
 
-    const ringGeom = new THREE.RingGeometry(SC_BASE_RADIUS * 1.4, SC_BASE_RADIUS * 1.75, 32);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x44ffff,
-      side: THREE.DoubleSide,
+    const ringGeom = new RingGeometry(SC_BASE_RADIUS * 1.4, SC_BASE_RADIUS * 1.75, 32);
+    const ringMat = new MeshBasicMaterial({
+      color,
+      side: DoubleSide,
       transparent: true,
       opacity: 0.45,
     });
-    this.ring = new THREE.Mesh(ringGeom, ringMat);
+    this.ring = new Mesh(ringGeom, ringMat);
     this.ring.lookAt(0, 0, 1);
     this.marker.add(this.ring);
 
@@ -120,9 +123,10 @@ export class TrajectoryRenderer {
     this.disposeBurnMarkers();
     if (!maneuvers || maneuvers.length === 0 || !this.times || !this.positions) return;
 
-    this.burnMarkers = new THREE.Group();
-    const coneGeom = new THREE.ConeGeometry(SC_BASE_RADIUS * 0.8, SC_BASE_RADIUS * 2.5, 8);
+    this.burnMarkers = new Group();
+    const coneGeom = new ConeGeometry(SC_BASE_RADIUS * 0.8, SC_BASE_RADIUS * 2.5, 8);
     coneGeom.rotateX(Math.PI / 2);
+    const burnColor = this.trajectoryColor ?? 0x44ffff;
 
     for (const m of maneuvers) {
       const fidx = this.getTimeFraction(m.epoch);
@@ -137,34 +141,34 @@ export class TrajectoryRenderer {
       const py = a[1] + (b[1] - a[1]) * frac;
       const pz = a[2] + (b[2] - a[2]) * frac;
 
-      const marker = new THREE.Group();
+      const marker = new Group();
       marker.position.set(px, py, pz);
       marker.userData.burnEpoch = m.epoch;
       marker.visible = false;
 
-      const cone = new THREE.Mesh(
+      const cone = new Mesh(
         coneGeom,
-        new THREE.MeshBasicMaterial({ color: 0xff8800 }),
+        new MeshBasicMaterial({ color: burnColor }),
       );
 
       // Orient cone along trajectory tangent (velocity direction) at burn epoch.
       // This is frame-independent — always points prograde regardless of how
       // the delta-v was specified (inertial, LVLH, VNB).
-      const tangent = new THREE.Vector3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      const tangent = new Vector3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
       if (tangent.lengthSq() > 1e-20) {
         tangent.normalize();
         cone.quaternion.setFromUnitVectors(forward, tangent);
       }
       marker.add(cone);
 
-      const ringGeom = new THREE.RingGeometry(SC_BASE_RADIUS * 1.2, SC_BASE_RADIUS * 1.5, 16);
-      const ring = new THREE.Mesh(ringGeom, new THREE.MeshBasicMaterial({
-        color: 0xff8800,
-        side: THREE.DoubleSide,
+      const ringGeom = new RingGeometry(SC_BASE_RADIUS * 1.2, SC_BASE_RADIUS * 1.5, 16);
+      const ring = new Mesh(ringGeom, new MeshBasicMaterial({
+        color: burnColor,
+        side: DoubleSide,
         transparent: true,
         opacity: 0.4,
       }));
-      ring.lookAt(tangent.lengthSq() > 1e-20 ? tangent : new THREE.Vector3(0, 0, 1));
+      ring.lookAt(tangent.lengthSq() > 1e-20 ? tangent : new Vector3(0, 0, 1));
       marker.add(ring);
 
       this.burnMarkers.add(marker);
@@ -234,7 +238,7 @@ export class TrajectoryRenderer {
     if (!this.marker) return;
     const dist = camera.position.distanceTo(this.marker.position);
     if (dist < 1e-10) return;
-    const halfH = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+    const halfH = Math.tan(MathUtils.degToRad(camera.fov / 2));
     const pixelsPerUnit = canvasHeight / (2 * dist * halfH);
     const desiredWorld = SC_TARGET_PX / pixelsPerUnit;
     this.marker.scale.setScalar(desiredWorld / SC_BASE_RADIUS);

@@ -44,7 +44,7 @@ impl MgaConstraintDefinition {
             }
         }
         if let Some([tof_lo, tof_hi]) = self.total_tof_bounds {
-            let total_tof = result.decision.tof.iter().sum::<f64>();
+            let total_tof = result.decision.tof.iter().map(|v| v.raw()).sum::<f64>();
             if tof_lo.is_finite() && total_tof < tof_lo {
                 cost += 1000.0 * (tof_lo - total_tof);
             }
@@ -64,7 +64,7 @@ impl MgaConstraintDefinition {
             constraints.push(result.v_inf_arrival - vinf_max);
         }
         if let Some([tof_lo, tof_hi]) = self.total_tof_bounds {
-            let total_tof = result.decision.tof.iter().sum::<f64>();
+            let total_tof = result.decision.tof.iter().map(|v| v.raw()).sum::<f64>();
             if tof_lo.is_finite() {
                 constraints.push(tof_lo - total_tof);
             }

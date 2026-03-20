@@ -1,0 +1,38 @@
+<fieldset class="pert-fieldset">
+  <legend>Atmospheric drag</legend>
+  <label class="pert-check"><input type="checkbox" id="dragEnabled" data-role="dragEnabled" /> Enable</label>
+  <div id="dragParams" data-role="dragParams" style="display:none">
+    <label>Atmosphere Model</label>
+    <select id="dragAtmosphere" data-role="dragAtmosphere">
+      <option value="exponential" selected>Exponential</option>
+      <option value="nrlmsis21">NRLMSIS2.1</option>
+    </select>
+    <div id="dragSpaceWeather" data-role="dragSpaceWeather" style="display:none">
+      <div class="row">
+        <div><label>F10.7</label><input id="dragF107" data-role="dragF107" type="number" value="150" step="any" /></div>
+        <div><label>F10.7a</label><input id="dragF107a" data-role="dragF107a" type="number" value="150" step="any" /></div>
+      </div>
+      <label>Ap</label>
+      <input id="dragAp" data-role="dragAp" type="number" value="4" step="any" />
+      <label>Ap[1..7] (optional CSV)</label>
+      <input id="dragApHistory" data-role="dragApHistory" type="text" placeholder="4,4,4,4,4,4,4" />
+      <label>Weather sample times in seconds (optional CSV)</label>
+      <input id="dragWeatherTimes" data-role="dragWeatherTimes" type="text" placeholder="0,3600,7200" />
+      <label>F10.7 series (optional CSV)</label>
+      <input id="dragF107Series" data-role="dragF107Series" type="text" placeholder="150,152,149" />
+      <label>F10.7a series (optional CSV)</label>
+      <input id="dragF107aSeries" data-role="dragF107aSeries" type="text" placeholder="150,150,151" />
+      <label>Ap series flat (7*N optional CSV)</label>
+      <textarea
+        id="dragApSeriesFlat"
+        data-role="dragApSeriesFlat"
+        rows="2"
+        placeholder="4,4,4,4,4,4,4,5,5,5,5,5,5,5"
+      ></textarea>
+      <label class="pert-check">
+        <input type="checkbox" id="dragAllowFallback" data-role="dragAllowFallback" />
+        Allow exponential fallback if NRLMSIS fails
+      </label>
+    </div>
+  </div>
+</fieldset>

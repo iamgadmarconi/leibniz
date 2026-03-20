@@ -1,15 +1,16 @@
 /// PyO3 bindings for objective-based maneuver planning.
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList, PyModule};
+use pyo3::types::{PyDict, PyList, PyModule};
 
 use native_core::integrators::{IntegratorConfig, IntegratorMethod};
 use native_core::maneuvers::{CrossingDirection, EventCondition, ImpulsiveBurnSpec};
-use native_core::objectives::ObjectiveService;
+use native_core::objectives::ObjectivePlanner;
 use native_core::objectives::types::*;
 use native_core::transfers::mga::BodyEphemerisTable;
 
 use crate::bindings::py_errors::to_py_err;
+use crate::types::objectives::ObjectivePlanResult;
 
 // ---------------------------------------------------------------------------
 // Parsing helpers
@@ -432,7 +433,7 @@ fn parse_context(dict: &Bound<'_, PyDict>) -> PyResult<PlanningContext> {
         "cr3bp" => DynamicsMode::Cr3bp {
             mu_star: get_opt_f64(dict, "mu_star")?.unwrap_or(0.0),
         },
-        "n_body" => DynamicsMode::NBody,
+        "n_body" | "nbody" => DynamicsMode::NBody,
         _ => DynamicsMode::TwoBody { mu },
     };
 
@@ -479,9 +480,9 @@ fn parse_body_ephemeris(dict: &Bound<'_, PyDict>) -> PyResult<BodyEphemerisTable
         mu: get_f64(dict, "mu")?,
         radius_km: get_f64(dict, "radius_km")?,
         min_flyby_altitude_km: get_opt_f64(dict, "min_flyby_altitude_km")?.unwrap_or(200.0),
-        times_et: dict
-            .get_item("times_et")?
-            .ok_or_else(|| PyValueError::new_err("missing 'times_et'"))?
+        times: dict
+            .get_item("times")?
+            .ok_or_else(|| PyValueError::new_err("missing 'times'"))?
             .extract::<Vec<f64>>()?,
         positions: dict
             .get_item("positions")?
@@ -551,12 +552,11 @@ fn parse_prior_burns(context: &Bound<'_, PyDict>) -> PyResult<Vec<ImpulsiveBurnS
 
 #[pyfunction]
 fn plan_objective(
-    py: Python<'_>,
     objective: &Bound<'_, PyDict>,
     context: &Bound<'_, PyDict>,
     constraints: &Bound<'_, PyDict>,
     strategy: &str,
-) -> PyResult<Py<PyAny>> {
+) -> PyResult<ObjectivePlanResult> {
     let obj = parse_objective(objective)?;
     let mut ctx = parse_context(context)?;
     let cons = parse_constraints(constraints)?;
@@ -568,38 +568,10 @@ fn plan_objective(
         ctx.advance_through_burns(&prior_burns);
     }
 
-    let service = ObjectiveService::new();
+    let service = ObjectivePlanner::new();
     let result = service.plan(&obj, &cons, strat, &ctx).map_err(to_py_err)?;
 
-    // Convert result to Python dict
-    let out = PyDict::new(py);
-    let burns_list = PyList::empty(py);
-    for burn in &result.burns {
-        let burn_dict = PyDict::new(py);
-        burn_dict.set_item("epoch", burn.epoch().unwrap_or(0.0))?;
-        burn_dict.set_item(
-            "delta_v",
-            vec![burn.delta_v[0], burn.delta_v[1], burn.delta_v[2]],
-        )?;
-        burn_dict.set_item("magnitude", burn.magnitude())?;
-        burns_list.append(burn_dict)?;
-    }
-    out.set_item("burns", burns_list)?;
-    out.set_item("total_delta_v", result.total_delta_v)?;
-    out.set_item("converged", result.converged)?;
-    out.set_item("recipe_used", &result.recipe_used)?;
-
-    let steps_list = PyList::empty(py);
-    for step in &result.steps_completed {
-        let step_dict = PyDict::new(py);
-        step_dict.set_item("label", &step.label)?;
-        step_dict.set_item("delta_v", step.delta_v)?;
-        step_dict.set_item("n_burns", step.burns.len())?;
-        steps_list.append(step_dict)?;
-    }
-    out.set_item("steps", steps_list)?;
-
-    Ok(out.into())
+    Ok(ObjectivePlanResult::from_core(&result))
 }
 
 #[pyfunction]
@@ -611,7 +583,7 @@ fn list_available_recipes(
     let obj = parse_objective(objective)?;
     let ctx = parse_context(context)?;
 
-    let service = ObjectiveService::new();
+    let service = ObjectivePlanner::new();
     let recipes = service.list_available(&obj, &ctx);
 
     let out = PyList::empty(py);

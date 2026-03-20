@@ -1,4 +1,4 @@
-import * as THREE from "three";
+import { BufferAttribute, BufferGeometry, SRGBColorSpace, TextureLoader } from "three";
 
 // Face indices: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
 // Standard OpenGL cubemap convention. direction = n + t*u + b*v
@@ -179,11 +179,11 @@ export function createTilePatchGeometry(face, level, col, row, radius, segments 
   for (let j = 0; j <= seg; j++) rightEdge.push(j * segPlus + seg);
   addSkirtEdge(rightEdge);
 
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
-  geometry.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
-  geometry.setIndex(new THREE.BufferAttribute(indices.slice(0, triIdx), 1));
+  const geometry = new BufferGeometry();
+  geometry.setAttribute("position", new BufferAttribute(positions, 3));
+  geometry.setAttribute("normal", new BufferAttribute(normals, 3));
+  geometry.setAttribute("uv", new BufferAttribute(uvs, 2));
+  geometry.setIndex(new BufferAttribute(indices.slice(0, triIdx), 1));
 
   return geometry;
 }
@@ -194,13 +194,13 @@ const TILE_BASE_PATH = "assets/earth/tiles";
 const MAX_CONCURRENT_LOADS = 4;
 const MAX_CACHED_TEXTURES = 128;
 
-const textureLoader = new THREE.TextureLoader();
+const textureLoader = new TextureLoader();
 
 export class TileTextureManager {
   constructor() {
-    /** @type {Map<string, THREE.Texture>} */
+    /** @type {Map<string, Texture>} */
     this.cache = new Map();
-    /** @type {Map<string, Promise<THREE.Texture|null>>} */
+    /** @type {Map<string, Promise<Texture|null>>} */
     this.pending = new Map();
     /** @type {string[]} LRU order — most recently used at the end */
     this.lruOrder = [];
@@ -282,7 +282,7 @@ export class TileTextureManager {
         textureLoader.load(
           path,
           (tex) => {
-            tex.colorSpace = THREE.SRGBColorSpace;
+            tex.colorSpace = SRGBColorSpace;
             this.cache.set(key, tex);
             this._touchLru(key);
             this._evictIfNeeded();

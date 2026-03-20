@@ -1,3 +1,5 @@
+use crate::units::AltitudeKm;
+
 /// Mission-mode objective definitions aligned with the GTOP reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MgaMissionMode {
@@ -70,9 +72,9 @@ pub struct MgaOptimizeOptions {
     /// Mission objective definition.
     pub mission_mode: MgaMissionMode,
     /// Departure parking orbit altitude (km), used for reporting.
-    pub departure_altitude_km: f64,
+    pub departure_altitude_km: AltitudeKm,
     /// Arrival capture orbit altitude above the surface (km).
-    pub arrival_altitude_km: f64,
+    pub arrival_altitude_km: AltitudeKm,
     /// Arrival capture-orbit eccentricity for insertion modes.
     pub arrival_eccentricity: f64,
     /// Gravitational parameter of the central body (km^3/s^2).
@@ -84,8 +86,8 @@ impl Default for MgaOptimizeOptions {
         Self {
             trajectory_model: MgaTrajectoryModel::Mgadsm,
             mission_mode: MgaMissionMode::TotalDvOrbitInsertion,
-            departure_altitude_km: 200.0,
-            arrival_altitude_km: 300.0,
+            departure_altitude_km: AltitudeKm::new(200.0),
+            arrival_altitude_km: AltitudeKm::new(300.0),
             arrival_eccentricity: 0.0,
             mu_central: 132_712_440_041.94,
         }

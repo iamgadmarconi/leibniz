@@ -80,21 +80,36 @@ export function bindPhaseAxisHandlers(pctx, getLastResult) {
   }
 
   pctx.phaseXSelectEl.onchange = () => {
-    const result = getLastResult();
-    if (result) renderPhasePlot(pctx, result);
+    if (getLastResult()) renderPhasePlot(pctx);
   };
   pctx.phaseYSelectEl.onchange = () => {
-    const result = getLastResult();
-    if (result) renderPhasePlot(pctx, result);
+    if (getLastResult()) renderPhasePlot(pctx);
   };
   if (pctx.hasPerturbationsPanel) {
     pctx.pertTermSelectEl.onchange = () => {
-      const result = getLastResult();
-      if (result) renderPerturbationPlot(pctx, result);
+      if (getLastResult()) renderPerturbationPlot(pctx);
     };
     pctx.pertComponentSelectEl.onchange = () => {
+      if (getLastResult()) renderPerturbationPlot(pctx);
+    };
+  }
+
+  // Shared spacecraft selector — re-render active tab on change
+  if (pctx.plotScSelectEl) {
+    pctx.plotScSelectEl.onchange = () => {
       const result = getLastResult();
-      if (result) renderPerturbationPlot(pctx, result);
+      if (!result) return;
+      const tab = pctx.activeSecondaryTab;
+      if (tab === "timeseries") pctx.rerenderTimeseries();
+      if (tab === "phase") renderPhasePlot(pctx);
+      if (tab === "perturbations" && pctx.hasPerturbationsPanel) renderPerturbationPlot(pctx);
+      if (tab === "groundtrack") {
+        renderGroundTrack(pctx, result, {
+          frameType: pctx.latestFrameType,
+          referenceBody: pctx.latestReferenceBody,
+          currentTime: pctx.latestCurrentTime,
+        });
+      }
     };
   }
 
@@ -122,8 +137,8 @@ export function bindPhaseAxisHandlers(pctx, getLastResult) {
 
       const result = getLastResult();
       if (result) {
-        if (tab === "phase") renderPhasePlot(pctx, result);
-        if (tab === "perturbations" && pctx.hasPerturbationsPanel) renderPerturbationPlot(pctx, result);
+        if (tab === "phase") renderPhasePlot(pctx);
+        if (tab === "perturbations" && pctx.hasPerturbationsPanel) renderPerturbationPlot(pctx);
         if (tab === "workflowpanel" && pctx.latestWorkflowPlot) renderWorkflowPanel(pctx, pctx.latestWorkflowPlot);
         if (tab === "groundtrack") {
           renderGroundTrack(pctx, result, {
