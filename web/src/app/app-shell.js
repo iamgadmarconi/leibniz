@@ -78,6 +78,23 @@ async function loadSidebarTabs() {
     <div id="spacecraftCardList" data-role="spacecraftCardList" class="sc-card-list"></div>
     <div class="sc-add-bar">
       <button type="button" id="scAddBtn" data-role="scAddBtn" class="subtle-btn sc-add-btn">+ Add Spacecraft</button>
+      <button type="button" data-role="scConstellationBtn" class="subtle-btn sc-add-btn">+ Constellation</button>
+    </div>
+    <div data-role="constellationForm" class="constellation-form" style="display:none">
+      <label style="font-size:11px; text-transform:uppercase; letter-spacing:0.5px; color:var(--muted);">Walker Constellation (i: T/P/F)</label>
+      <div class="row">
+        <div><label>i (&deg;)</label><input data-role="walkerInc" type="number" value="55" step="any" /></div>
+        <div><label>T (satellites)</label><input data-role="walkerT" type="number" value="24" step="1" min="1" /></div>
+      </div>
+      <div class="row">
+        <div><label>P (planes)</label><input data-role="walkerP" type="number" value="6" step="1" min="1" /></div>
+        <div><label>F (phasing)</label><input data-role="walkerF" type="number" value="1" step="1" min="0" /></div>
+      </div>
+      <div class="row">
+        <div><label>a (km)</label><input data-role="walkerA" type="number" value="6778" step="any" min="0" /></div>
+        <div><label>e</label><input data-role="walkerE" type="number" value="0" step="0.0001" min="0" /></div>
+      </div>
+      <button type="button" data-role="walkerGenerate" class="subtle-btn" style="margin-top:8px">Generate</button>
     </div>
   `;
 

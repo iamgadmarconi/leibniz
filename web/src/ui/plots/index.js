@@ -2,6 +2,7 @@ import {
   DEFAULT_PLOT_LAYOUT,
   DEFAULT_PLOT_CONFIG,
   DEFAULT_BASE_STATE_NAMES,
+  PLOT_SC_SELECT_ALL,
 } from "./constants.js";
 import { getRequiredElement, getOptionalElement, getStateLabels } from "./utils.js";
 import { preloadPlotAssets } from "./assets.js";
@@ -13,7 +14,7 @@ import { attachMiddleMousePan, bindPhaseAxisHandlers } from "./tab-bindings.js";
 import { loadPlotly } from "./plotly-loader.js";
 import { normalizeDiagnostics } from "../../data/normalize.js";
 
-export { preloadPlotAssets };
+export { preloadPlotAssets, PLOT_SC_SELECT_ALL };
 
 export function createPlotController(config) {
   const {
@@ -101,10 +102,18 @@ export function createPlotController(config) {
     workflowPointClickListener: null,
     activeSecondaryTab: "timeseries",
 
-    /** Return the trajectory selected by the shared spacecraft dropdown. */
+    /**
+     * Trajectory for time series / phase / diagnostics.
+     * When "All spacecraft (overlay)" is selected, uses the first trajectory so those plots stay defined.
+     */
     selectedTrajectory() {
-      const idx = parseInt(plotScSelectEl?.value ?? "0", 10) || 0;
-      return pctx.latestResult?.trajectories?.[idx] ?? null;
+      const raw = plotScSelectEl?.value ?? "0";
+      if (raw === PLOT_SC_SELECT_ALL) {
+        return pctx.latestResult?.trajectories?.[0] ?? null;
+      }
+      const idx = parseInt(raw, 10);
+      const i = Number.isFinite(idx) && idx >= 0 ? idx : 0;
+      return pctx.latestResult?.trajectories?.[i] ?? null;
     },
   };
 
@@ -125,12 +134,16 @@ export function createPlotController(config) {
     }
     plotScSelectorEl.style.display = "";
     const prev = plotScSelectEl.value;
-    plotScSelectEl.innerHTML = trajectories
-      .map((t, i) => `<option value="${i}">${t.name || `Spacecraft ${i + 1}`}</option>`)
-      .join("");
-    if (prev && parseInt(prev, 10) < trajectories.length) {
-      plotScSelectEl.value = prev;
-    }
+    plotScSelectEl.innerHTML = [
+      `<option value="${PLOT_SC_SELECT_ALL}">All spacecraft (overlay)</option>`,
+      ...trajectories.map(
+        (t, i) => `<option value="${i}">${t.name || `Spacecraft ${i + 1}`}</option>`,
+      ),
+    ].join("");
+    const prevAll = prev === PLOT_SC_SELECT_ALL;
+    const prevIdx = parseInt(prev, 10);
+    const prevIdxOk = prev !== "" && Number.isFinite(prevIdx) && prevIdx >= 0 && prevIdx < trajectories.length;
+    plotScSelectEl.value = prevAll || prevIdxOk ? prev : "0";
   }
 
   async function ensurePlotly() {

@@ -80,6 +80,23 @@ export function smoothstep(edge0, edge1, x) {
   return t * t * (3 - 2 * t);
 }
 
+/**
+ * Night blend factor [0 = day … 1 = night] from dot product `cosSep` of unit directions
+ * (same as cos(angular separation)). Edges are cos((90±twilight)°); precompute once per blend.
+ */
+export function nightMixFromCosSepEdges(cosSep, edgeCosNightward, edgeCosDayward) {
+  const c = cosSep <= -1 ? -1 : cosSep >= 1 ? 1 : cosSep;
+  return 1 - smoothstep(edgeCosNightward, edgeCosDayward, c);
+}
+
+/** Convenience when edges are not hoisted (e.g. tests). */
+export function nightMixFromCosSep(cosSep, twilightHalfBandDeg) {
+  const RAD = Math.PI / 180;
+  const edgeCosNightward = Math.cos((90 + twilightHalfBandDeg) * RAD);
+  const edgeCosDayward = Math.cos((90 - twilightHalfBandDeg) * RAD);
+  return nightMixFromCosSepEdges(cosSep, edgeCosNightward, edgeCosDayward);
+}
+
 export function angularDistanceDeg(lonA, latA, lonB, latB) {
   const r = Math.PI / 180;
   const p1 = latA * r;

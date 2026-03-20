@@ -518,3 +518,10 @@ button.run:disabled {
 }
 
 .sc-add-btn { flex: 1; }
+
+.constellation-form {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin-top: 6px;
+}

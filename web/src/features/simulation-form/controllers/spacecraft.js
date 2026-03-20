@@ -149,11 +149,54 @@ export function createSpacecraftController({ root }) {
     };
   }
 
+  function bindConstellationForm() {
+    const constellationBtn = root.querySelector('[data-role="scConstellationBtn"]');
+    const form = root.querySelector('[data-role="constellationForm"]');
+    const generateBtn = root.querySelector('[data-role="walkerGenerate"]');
+
+    if (constellationBtn && form) {
+      constellationBtn.addEventListener("click", () => {
+        form.style.display = form.style.display === "none" ? "" : "none";
+      });
+    }
+
+    if (generateBtn) {
+      generateBtn.addEventListener("click", () => {
+        const val = (role) => parseFloat(root.querySelector(`[data-role="${role}"]`)?.value);
+        const inc = val("walkerInc");
+        const T = Math.round(val("walkerT"));
+        const P = Math.round(val("walkerP"));
+        const F = Math.round(val("walkerF"));
+        const a = val("walkerA");
+        const e = val("walkerE");
+
+        if (!T || !P || T < 1 || P < 1 || T % P !== 0) return;
+        const S = T / P; // satellites per plane
+
+        for (let p = 0; p < P; p++) {
+          const raan = (360 / P) * p;
+          for (let s = 0; s < S; s++) {
+            const ta = ((360 / S) * s + (360 / T) * F * p) % 360;
+            storeAdd({
+              stateType: "keplerian",
+              coe: { a, e, i: inc, raan, aop: 0, ta },
+            });
+          }
+        }
+
+        // Collapse the form after generation
+        if (form) form.style.display = "none";
+      });
+    }
+  }
+
   function bindEvents() {
     const addBtn = getAddBtn();
     if (addBtn) {
       addBtn.addEventListener("click", () => addSpacecraftUI());
     }
+
+    bindConstellationForm();
 
     // Subscribe to state changes
     subscribe(() => patchCardList());

@@ -9,6 +9,9 @@ export const DEFAULT_PLOT_LAYOUT = {
 };
 
 export const DEFAULT_PLOT_CONFIG = { responsive: true, displayModeBar: false, scrollZoom: true };
+
+/** Shared plot spacecraft `<select>` value: draw all trajectories on the ground-track map. */
+export const PLOT_SC_SELECT_ALL = "all";
 export const DEFAULT_BASE_STATE_NAMES = ["x", "y", "z", "vx", "vy", "vz"];
 
 export const GROUND_TRACK_TEXTURES = {
@@ -29,8 +32,9 @@ export const GROUND_TRACK_NIGHT_TEXTURES = {
   earth: "assets/earth/earth_nightmap.jpg",
 };
 
-export const BACKDROP_BLEND_WIDTH = 512;
-export const BACKDROP_BLEND_HEIGHT = 256;
+/** Equirectangular 2:1 canvas for Earth day/night blend (higher = sharper map, more CPU/RAM). */
+export const BACKDROP_BLEND_WIDTH = 2048;
+export const BACKDROP_BLEND_HEIGHT = 1024;
 export const TWILIGHT_HALF_BAND_DEG = 8;
 
 export const BODY_RADIUS_KM = {
