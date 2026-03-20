@@ -21,6 +21,8 @@ export class TrajectoryRenderer {
     this.fallback = null;
     this.loadModel();
     this.burnMarkers = null;
+    /** Line / S/C marker color (hex), also used for burn cones in the creator. */
+    this.trajectoryColor = 0x44ffff;
     /** Frontend spacecraft-state id for this renderer. */
     this.scId = null;
     /** Per-spacecraft resolved maneuver epochs from the last simulation. */
@@ -60,6 +62,7 @@ export class TrajectoryRenderer {
   setData(times, states, sceneScale, toScene, { color = 0x44ffff, bodyId = "spacecraft" } = {}) {
     this.dispose();
 
+    this.trajectoryColor = color;
     this.times = times;
     this.positions = states.map((s) => toScene(s[0], s[1], s[2], sceneScale));
 
@@ -123,6 +126,7 @@ export class TrajectoryRenderer {
     this.burnMarkers = new Group();
     const coneGeom = new ConeGeometry(SC_BASE_RADIUS * 0.8, SC_BASE_RADIUS * 2.5, 8);
     coneGeom.rotateX(Math.PI / 2);
+    const burnColor = this.trajectoryColor ?? 0x44ffff;
 
     for (const m of maneuvers) {
       const fidx = this.getTimeFraction(m.epoch);
@@ -144,7 +148,7 @@ export class TrajectoryRenderer {
 
       const cone = new Mesh(
         coneGeom,
-        new MeshBasicMaterial({ color: 0xff8800 }),
+        new MeshBasicMaterial({ color: burnColor }),
       );
 
       // Orient cone along trajectory tangent (velocity direction) at burn epoch.
@@ -159,7 +163,7 @@ export class TrajectoryRenderer {
 
       const ringGeom = new RingGeometry(SC_BASE_RADIUS * 1.2, SC_BASE_RADIUS * 1.5, 16);
       const ring = new Mesh(ringGeom, new MeshBasicMaterial({
-        color: 0xff8800,
+        color: burnColor,
         side: DoubleSide,
         transparent: true,
         opacity: 0.4,

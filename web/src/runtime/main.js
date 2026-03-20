@@ -16,22 +16,12 @@ import { initSimulationHandler } from "./simulation-handler.js";
 import { initSceneLifecycle } from "./scene-lifecycle.js";
 import { CR3BP_SYSTEMS } from "../app/constants.js";
 import { getManeuvers, subscribe as subscribeManeuvers } from "../app/maneuver-state.js";
-import {
-  getSpacecraft,
-  getResolvedActiveSpacecraftId,
-} from "../app/spacecraft-state.js";
+import { getSpacecraft } from "../app/spacecraft-state.js";
 import { isAsteroidBodyId, isGroundStationId, isCometBodyId } from "../features/simulation-form/body-systems.js";
 
-/**
- * Return maneuvers belonging to a given spacecraft-state id.
- * Unassigned maneuvers (spacecraft_id=null) are attributed to the active spacecraft.
- */
+/** Return maneuvers belonging to a given spacecraft-state id. */
 function getManeuversForScId(scId) {
-  const activeId = getResolvedActiveSpacecraftId();
-  return getManeuvers().filter((m) => {
-    const owner = m.spacecraft_id || activeId;
-    return owner === scId;
-  });
+  return getManeuvers().filter((m) => m.spacecraft_id === scId);
 }
 
 /** Map spacecraft name → spacecraft-state id. */

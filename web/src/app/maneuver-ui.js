@@ -6,7 +6,7 @@
 import { getBodyCatalog } from "./state.js";
 import {
   addManeuver,
-  clearManeuvers,
+  clearManeuversForSpacecraft,
   EVENT_CONDITIONS,
   getManeuvers,
   removeManeuver,
@@ -16,7 +16,6 @@ import {
 } from "./maneuver-state.js";
 import {
   getSpacecraft,
-  getResolvedActiveSpacecraftId,
   subscribe as subscribeSc,
 } from "./spacecraft-state.js";
 import { parseNum, escapeHtml, buildBodySelectOptions } from "./utils.js";
@@ -247,9 +246,8 @@ function getSelectedManeuverScId() {
 function patchList(container, statusEl) {
   const filterScId = getSelectedManeuverScId();
   const all = getManeuvers();
-  // Show maneuvers assigned to the selected spacecraft (or unassigned)
   const list = filterScId
-    ? all.filter((m) => !m.spacecraft_id || m.spacecraft_id === filterScId)
+    ? all.filter((m) => m.spacecraft_id === filterScId)
     : all;
 
   if (list.length === 0) {
@@ -417,12 +415,14 @@ export function initManeuverUI(root = document) {
     if (addBtn) {
       e.preventDefault();
       e.stopPropagation();
-      const scId = getSelectedManeuverScId() || getResolvedActiveSpacecraftId();
-      addManeuver({ epoch: 0, delta_v: [0, 0, 0], spacecraft_id: scId });
+      addManeuver({ epoch: 0, delta_v: [0, 0, 0], spacecraft_id: getSelectedManeuverScId() });
     } else if (clearBtn) {
       e.preventDefault();
       e.stopPropagation();
-      clearManeuvers();
+      const scId = getSelectedManeuverScId();
+      if (scId) {
+        clearManeuversForSpacecraft(scId);
+      }
     }
   });
 

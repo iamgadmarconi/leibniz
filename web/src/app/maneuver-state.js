@@ -97,6 +97,10 @@ export function clearManeuvers() {
   store.setState([]);
 }
 
+export function clearManeuversForSpacecraft(spacecraftId) {
+  store.setState((prev) => prev.filter((m) => m.spacecraft_id !== spacecraftId));
+}
+
 export function subscribe(callback) {
   return store.subscribe(() => callback());
 }

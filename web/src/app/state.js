@@ -80,7 +80,7 @@ export function getFormController() {
  * Read the current simulation form state and return a compositional planning context.
  * Returns `{ scenario, spacecraft }` matching the new server schema structure.
  */
-export function readFormPlanningContext() {
+export function readFormPlanningContext(spacecraftIndex = 0) {
   const s = store.getState();
   const ctrl = s.formController;
   if (!ctrl?.buildSimulationPayload) {
@@ -89,7 +89,7 @@ export function readFormPlanningContext() {
 
   const { payload } = ctrl.buildSimulationPayload();
   const scenario = payload.scenario;
-  const spacecraft = payload.spacecraft[0];
+  const spacecraft = payload.spacecraft[spacecraftIndex] ?? payload.spacecraft[0];
 
   const state = spacecraft?.state;
   if (!Array.isArray(state) || state.length < 6) {

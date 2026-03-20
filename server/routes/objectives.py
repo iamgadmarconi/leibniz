@@ -166,7 +166,17 @@ def objective_plan(req: ObjectivePlanRequest):
 
     # Convert to dict for JSON serialization — frontend expects flat epoch (float),
     # delta_v (array), and magnitude (float) per burn.
-    return result.to_dict()
+    out = result.to_dict()
+
+    # The planner works in absolute ET.  Shift burn epochs back to offsets
+    # from simulation start so the frontend can store them directly in the
+    # maneuver timeline (which uses relative time matching t_eval).
+    if epoch != 0.0 and isinstance(out.get("burns"), list):
+        for burn in out["burns"]:
+            if isinstance(burn, dict) and isinstance(burn.get("epoch"), (int, float)):
+                burn["epoch"] -= epoch
+
+    return out
 
 
 @router.post("/recipes")

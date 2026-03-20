@@ -40,14 +40,22 @@ function nextDefaultSpacecraftName() {
   return `Spacecraft ${n}`;
 }
 
+/** First palette color not already used; if all are taken, cycle by list length. */
+function nextDefaultColor() {
+  const used = new Set(spacecraft.map((sc) => sc.color));
+  for (const c of SC_COLORS) {
+    if (!used.has(c)) return c;
+  }
+  return SC_COLORS[spacecraft.length % SC_COLORS.length];
+}
+
 function createEntry(opts = {}) {
   const id = opts.id || `spacecraft-${nextIndex++}`;
-  const colorSlot = spacecraft.length % SC_COLORS.length;
   return {
     id,
     type: opts.type || "spacecraft",
     name: opts.name ?? nextDefaultSpacecraftName(),
-    color: opts.color ?? SC_COLORS[colorSlot],
+    color: opts.color ?? nextDefaultColor(),
     stateType: opts.stateType ?? leoDefault.stateType,
     y0: opts.y0 ?? leoDefault.y0,
     coe: opts.coe ?? { ...leoDefault.coe },

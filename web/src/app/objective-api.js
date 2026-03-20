@@ -10,6 +10,7 @@ import {
   setPlanResult,
 } from "./objective-state.js";
 import { readFormPlanningContext, getFormController } from "./state.js";
+import { getSpacecraft } from "./spacecraft-state.js";
 import { postJson } from "../data/api-client.js";
 
 const SECONDS_PER_DAY = 86400;
@@ -72,7 +73,15 @@ function expandTimeWindows(obj, epoch) {
 export async function executePlan() {
   setPlanning(true);
   try {
-    const formCtx = readFormPlanningContext();
+    // Determine which spacecraft the plan targets from the scripting dropdown
+    const scSelect = document.getElementById("maneuverSpacecraftSelect");
+    const selectedScId = scSelect?.value || null;
+    const scList = getSpacecraft();
+    const scIndex = selectedScId
+      ? scList.findIndex((sc) => sc.id === selectedScId)
+      : 0;
+
+    const formCtx = readFormPlanningContext(Math.max(0, scIndex));
     let objective = buildSequencePayload();
     const bodies = getBodiesFromForm();
     resolveBodyToIndex(objective, bodies);
@@ -88,6 +97,8 @@ export async function executePlan() {
     };
 
     const result = await postJson("/objective/plan", payload);
+    // Tag the result with the spacecraft it was planned for
+    result._spacecraft_id = selectedScId || scList[0]?.id || null;
     queueMicrotask(() => setPlanResult(result));
   } catch (err) {
     queueMicrotask(() => {

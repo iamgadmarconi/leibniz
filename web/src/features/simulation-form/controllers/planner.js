@@ -2,10 +2,7 @@
  * PlannerController — wraps maneuver-state to produce PlannerSpec payloads.
  */
 
-import {
-  getSpacecraft,
-  getResolvedActiveSpacecraftId,
-} from "../../../app/spacecraft-state.js";
+import { getSpacecraft } from "../../../app/spacecraft-state.js";
 
 export function createPlannerController({ getManeuvers }) {
   const frameToRef = { lvlh: "LVLH", rsw: "LVLH", vnb: "VNB", inertial: "J2000" };
@@ -42,14 +39,13 @@ export function createPlannerController({ getManeuvers }) {
     const maneuverList = getManeuvers?.() ?? [];
     if (maneuverList.length === 0) return null;
 
-    const scList = getSpacecraft();
-    const nameById = Object.fromEntries(scList.map((sc) => [sc.id, sc.name]));
-    const activeId = getResolvedActiveSpacecraftId();
+    const nameById = Object.fromEntries(getSpacecraft().map((sc) => [sc.id, sc.name]));
 
     const grouped = {};
     for (const m of maneuverList) {
-      const scId = m.spacecraft_id || activeId;
-      const scName = nameById[scId] || nameById[activeId] || "Spacecraft 1";
+      if (!m.spacecraft_id) continue;
+      const scName = nameById[m.spacecraft_id];
+      if (!scName) continue;
       if (!grouped[scName]) grouped[scName] = { burns: [] };
       grouped[scName].burns.push(serializeBurn(m));
     }

@@ -231,8 +231,9 @@ function renderResult(result) {
     applyBtn.type = "button";
     applyBtn.addEventListener("click", (e) => {
       e.preventDefault();
+      const scId = result._spacecraft_id || null;
       for (const burn of result.burns) {
-        addManeuver({ trigger_type: "epoch", epoch: burn.epoch, delta_v: burn.delta_v, frame: "inertial" });
+        addManeuver({ trigger_type: "epoch", epoch: burn.epoch, delta_v: burn.delta_v, frame: "inertial", spacecraft_id: scId });
       }
       document.getElementById("maneuverNodesList")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
