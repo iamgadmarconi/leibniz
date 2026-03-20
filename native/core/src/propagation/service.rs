@@ -6,7 +6,11 @@ use crate::dynamics::providers::{ProviderCacheStats, ProviderRuntimeSet};
 use crate::dynamics::{DynamicsRequest, DynamicsService};
 use crate::errors::LeibnizResult;
 use crate::integrators::{self, IntegrationResult};
+use crate::maneuvers::event_conditions::EventContext;
+use crate::maneuvers::sequence::propagate_with_maneuvers_ctx;
+use crate::maneuvers::types::ImpulsiveBurnSpec;
 use crate::observability::run_observed;
+use crate::validation::{Validatable, Validated};
 
 use super::diagnostics::collect_requested_accel_diagnostics;
 use super::request::PropagationRequest;
@@ -14,6 +18,7 @@ use super::request::PropagationRequest;
 pub struct PropagationResponse {
     pub result: IntegrationResult,
     pub accel_diagnostics: Option<AccelDiagnostics>,
+    pub resolved_maneuver_epochs: Vec<f64>,
     pub provider_cache_stats: ProviderCacheStats,
     pub egm_cache_stats: CacheStats,
 }
@@ -21,47 +26,99 @@ pub struct PropagationResponse {
 pub struct PropagationService;
 
 impl PropagationService {
-    pub fn run(request: PropagationRequest) -> LeibnizResult<PropagationResponse> {
+    pub fn run(validated: Validated<PropagationRequest>) -> LeibnizResult<PropagationResponse> {
         run_observed(
             "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
-                let mut prepared = Self::prepare(request)?;
-                let result = Self::run_integration(&mut prepared)?;
-                let accel_diagnostics = collect_requested_accel_diagnostics(
-                    prepared.diagnostics,
-                    &result,
-                    prepared.model.as_ref(),
-                );
-                let provider_cache_stats = prepared.providers.cache_stats();
-                let egm_cache_stats = egm_cache_snapshot().stats;
-                Ok(PropagationResponse {
-                    result,
-                    accel_diagnostics,
-                    provider_cache_stats,
-                    egm_cache_stats,
-                })
+                let prepared = Self::prepare(validated)?;
+
+                if prepared.burns.is_empty() {
+                    Self::run_continuous(prepared)
+                } else {
+                    Self::run_with_maneuvers(prepared)
+                }
             },
         )
     }
 
-    pub fn prepare(request: PropagationRequest) -> LeibnizResult<PreparedPropagation> {
-        PreparedPropagation::from_request(request)
+    pub fn prepare(
+        validated: Validated<PropagationRequest>,
+    ) -> LeibnizResult<PreparedPropagation> {
+        PreparedPropagation::from_request(validated)
     }
 
-    fn run_integration(prepared: &mut PreparedPropagation) -> LeibnizResult<IntegrationResult> {
+    fn run_continuous(mut prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
         let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
-        integrators::dispatch(
+        let result = integrators::dispatch(
             prepared.integrator,
             &mut rhs_cb,
             &prepared.y0,
             &prepared.t_eval,
             prepared.diagnostics.return_accel_diagnostics,
             prepared.event.as_mut(),
-            prepared.event_options.direction,
-            prepared.event_options.terminal,
-            prepared.event_options.xtol,
-            prepared.event_options.gtol,
-        )
+            &prepared.event_options,
+        )?;
+        let accel_diagnostics = collect_requested_accel_diagnostics(
+            prepared.diagnostics,
+            &result,
+            prepared.model.as_ref(),
+        );
+        let provider_cache_stats = prepared.providers.cache_stats();
+        let egm_cache_stats = egm_cache_snapshot().stats;
+        Ok(PropagationResponse {
+            result,
+            accel_diagnostics,
+            resolved_maneuver_epochs: Vec::new(),
+            provider_cache_stats,
+            egm_cache_stats,
+        })
+    }
+
+    fn run_with_maneuvers(prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
+        let t_start = prepared.t_eval[0];
+        let t_end = prepared.t_eval[prepared.t_eval.len() - 1];
+        let steps_per_segment = prepared.t_eval.len().max(2);
+
+        let traj = propagate_with_maneuvers_ctx(
+            prepared.model.as_ref(),
+            &prepared.y0,
+            &prepared.burns,
+            [t_start, t_end],
+            prepared.integrator,
+            steps_per_segment,
+            prepared.event,
+            prepared.event_options,
+            &prepared.event_context,
+        )?;
+
+        // Build resolved epoch list matching original burn order
+        let resolved_maneuver_epochs: Vec<f64> = prepared.burns.iter().map(|orig| {
+            use crate::maneuvers::types::BurnTrigger;
+            if let BurnTrigger::Epoch(ep) = &orig.trigger {
+                return *ep;
+            }
+            traj.burns
+                .iter()
+                .find(|ab| ab.delta_v == orig.delta_v && ab.frame == orig.frame && ab.is_event_trigger())
+                .and_then(|ab| ab.resolved_epoch)
+                .unwrap_or(f64::NAN)
+        }).collect();
+
+        let result = traj.to_integration_result(prepared.model.as_ref());
+        let accel_diagnostics = collect_requested_accel_diagnostics(
+            prepared.diagnostics,
+            &result,
+            prepared.model.as_ref(),
+        );
+        let provider_cache_stats = prepared.providers.cache_stats();
+        let egm_cache_stats = egm_cache_snapshot().stats;
+        Ok(PropagationResponse {
+            result,
+            accel_diagnostics,
+            resolved_maneuver_epochs,
+            provider_cache_stats,
+            egm_cache_stats,
+        })
     }
 }
 
@@ -74,11 +131,13 @@ pub struct PreparedPropagation {
     model: Box<dyn PropagationDynamics>,
     diagnostics: super::diagnostics::DiagnosticsOptions,
     providers: ProviderRuntimeSet,
+    burns: Vec<ImpulsiveBurnSpec>,
+    event_context: EventContext,
 }
 
 impl PreparedPropagation {
-    fn from_request(request: PropagationRequest) -> LeibnizResult<Self> {
-        request.validate()?;
+    fn from_request(validated: Validated<PropagationRequest>) -> LeibnizResult<Self> {
+        let request = validated.into_inner();
         let event = request.build_event_fn()?;
         let super::request::PropagationRequest {
             model,
@@ -90,14 +149,17 @@ impl PreparedPropagation {
             event: _,
             event_options,
             diagnostics,
+            burns,
+            event_context,
         } = request;
         let (model, providers) = match model {
             super::request::PropagationModel::Spec(model_spec) => {
-                let prepared = DynamicsService::prepare(DynamicsRequest::new(
+                let validated_dynamics = Validatable::validate(DynamicsRequest::new(
                     model_spec,
                     providers,
                     perturbations,
                 ))?;
+                let prepared = DynamicsService::prepare(validated_dynamics)?;
                 (prepared.model, prepared.providers)
             }
             super::request::PropagationModel::Custom(model) => {
@@ -113,6 +175,8 @@ impl PreparedPropagation {
             model,
             diagnostics,
             providers,
+            burns,
+            event_context,
         })
     }
 }
@@ -126,7 +190,10 @@ mod tests {
     use crate::polynomial::{IndexTables, PolynomialSystem, ops};
     use crate::propagation::diagnostics::DiagnosticsOptions;
     use crate::propagation::events::EventOptions;
-    use crate::propagation::request::{PropagationModel, PropagationRequest};
+    use crate::propagation::request::{
+        HamiltonianInputs, PropagationModel, PropagationParams, PropagationRequest,
+    };
+    use crate::validation::Validatable;
 
     fn harmonic_oscillator_model() -> HamiltonianModel {
         HamiltonianModel::from_polynomial_system(harmonic_oscillator_system())
@@ -175,9 +242,13 @@ mod tests {
             event: None,
             event_options: EventOptions::default(),
             diagnostics: DiagnosticsOptions::default(),
+            burns: Vec::new(),
+            event_context: crate::maneuvers::event_conditions::EventContext::default(),
         };
 
-        let response = PropagationService::run(request)
+        let validated = Validatable::validate(request)
+            .expect("request should validate");
+        let response = PropagationService::run(validated)
             .expect("custom Hamiltonian propagation should succeed");
         let (q0, p0) = final_q0_p0(&response);
 
@@ -189,7 +260,7 @@ mod tests {
     #[test]
     fn spec_hamiltonian_path_matches_custom_path() {
         let system = harmonic_oscillator_system();
-        let custom_response = PropagationService::run(PropagationRequest {
+        let custom_request = PropagationRequest {
             model: PropagationModel::Custom(Box::new(HamiltonianModel::from_polynomial_system(
                 system.clone(),
             ))),
@@ -201,27 +272,40 @@ mod tests {
             event: None,
             event_options: EventOptions::default(),
             diagnostics: DiagnosticsOptions::default(),
-        })
-        .expect("custom Hamiltonian propagation should succeed");
+            burns: Vec::new(),
+            event_context: crate::maneuvers::event_conditions::EventContext::default(),
+        };
+        let custom_validated = Validatable::validate(custom_request)
+            .expect("custom request should validate");
+        let custom_response = PropagationService::run(custom_validated)
+            .expect("custom Hamiltonian propagation should succeed");
 
         let spec_request = PropagationRequest::from_hamiltonian_inputs(
-            system.jac_h,
-            system.clmo,
-            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            vec![0.0, 0.1],
-            integrator_config(),
-            Vec::new(),
-            crate::dynamics::providers::ProviderBundleSpec::default(),
-            crate::propagation::request::NativeEventConfig::from_parts(
-                None,
-                0,
-                0.0,
-                EventOptions::default(),
-            ),
-            DiagnosticsOptions::default(),
+            HamiltonianInputs {
+                jac_h: system.jac_h,
+                clmo: system.clmo,
+            },
+            PropagationParams {
+                y0: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                t_eval: vec![0.0, 0.1],
+                integrator: integrator_config(),
+                perturbations: Vec::new(),
+                providers: crate::dynamics::providers::ProviderBundleSpec::default(),
+                event: crate::propagation::request::NativeEventConfig::from_parts(
+                    None,
+                    0,
+                    0.0,
+                    EventOptions::default(),
+                ),
+                diagnostics: DiagnosticsOptions::default(),
+                burns: Vec::new(),
+                event_context: crate::maneuvers::event_conditions::EventContext::default(),
+            },
         )
         .expect("descriptor-backed Hamiltonian request should build");
-        let spec_response = PropagationService::run(spec_request)
+        let spec_validated = Validatable::validate(spec_request)
+            .expect("spec request should validate");
+        let spec_response = PropagationService::run(spec_validated)
             .expect("spec Hamiltonian propagation should succeed");
 
         let (custom_q0, custom_p0) = final_q0_p0(&custom_response);

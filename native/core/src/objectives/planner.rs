@@ -30,7 +30,7 @@ pub fn execute_steps(
     let mut results = Vec::new();
     let mut current_ctx = ctx.clone();
 
-    for step in steps.iter() {
+    for (_i, step) in steps.iter().enumerate() {
         let result = execute_step(step, &current_ctx, integrator, strategy)?;
 
         // Thread state: next step starts from this step's final state/epoch

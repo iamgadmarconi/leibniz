@@ -84,10 +84,12 @@ fn build_initial_guess(
 
     if has_inc && has_raan && n_burns >= 2 {
         // 2-burn plane change: inclination seed at t=0, RAAN correction at T/2
-        let inc_target = targets
+        let Some(inc_target) = targets
             .iter()
             .find(|t| t.element == OrbitalElement::Inclination)
-            .unwrap();
+        else {
+            return x0;
+        };
         let seed = seed_element_target(ctx, inc_target);
         x0[1] = seed[0];
         x0[2] = seed[1];
@@ -95,10 +97,12 @@ fn build_initial_guess(
         x0[4] = period * 0.5;
     } else if has_inc && has_raan {
         // Single-burn fallback: seed from inclination only
-        let inc_target = targets
+        let Some(inc_target) = targets
             .iter()
             .find(|t| t.element == OrbitalElement::Inclination)
-            .unwrap();
+        else {
+            return x0;
+        };
         let seed = seed_element_target(ctx, inc_target);
         x0[1] = seed[0];
         x0[2] = seed[1];

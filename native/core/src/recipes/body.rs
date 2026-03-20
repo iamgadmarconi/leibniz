@@ -1,9 +1,7 @@
 /// Recipes for Tier 3 objectives: body-relative maneuvers.
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::math::{orbit_normal, split_pos_vel};
-use crate::objectives::types::{
-    ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext,
-};
+use crate::objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext};
 use crate::transfers::kepler::ic2par_ta;
 
 use super::transfer_scan::{body_elements, scan_body_transfer};
@@ -213,6 +211,7 @@ impl Recipe for RendezvousRecipe {
         };
 
         let scan = scan_body_transfer(ctx, body, window, true)?;
+
         let mut steps = Vec::new();
 
         if scan.dep_offset > 1.0 {
@@ -263,7 +262,7 @@ impl Recipe for FlybyRecipe {
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Flyby {
             body,
-            periapsis_km: _,
+            periapsis_km,
             window,
         } = obj
         else {
@@ -272,6 +271,7 @@ impl Recipe for FlybyRecipe {
 
         // Flyby: minimize departure C3 only (no arrival velocity matching)
         let scan = scan_body_transfer(ctx, body, window, false)?;
+
         let mut steps = Vec::new();
 
         if scan.dep_offset > 1.0 {
@@ -331,6 +331,7 @@ impl Recipe for OrbitInsertionRecipe {
 
         // Include arrival dv in metric: lower v_inf → cheaper capture
         let scan = scan_body_transfer(ctx, body, window, true)?;
+
         let mut steps = Vec::new();
 
         if scan.dep_offset > 1.0 {

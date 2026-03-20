@@ -11,7 +11,10 @@ use std::f64::consts::PI;
 
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::maneuvers::types::ImpulsiveBurnSpec;
-use crate::math::{add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3, split_pos_vel, sub3};
+use crate::math::{
+    add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3,
+    split_pos_vel, sub3,
+};
 use crate::objectives::types::{PlanningContext, StepResult};
 use crate::transfers::kepler::propagate_kep;
 use crate::transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath};

@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::validation::Validated;
 
 use super::map::{lift_plane_to_center_manifold, plane_points_from_states, poincare_map};
 use super::request::CenterManifoldMapRequest;
@@ -8,13 +9,17 @@ use super::types::{CenterManifoldMapPoint, CenterManifoldMapResult};
 pub struct CenterManifoldService;
 
 impl CenterManifoldService {
-    pub fn run(request: CenterManifoldMapRequest) -> LeibnizResult<CenterManifoldMapResult> {
-        let prepared = Self::prepare(request)?;
+    pub fn run(
+        validated: Validated<CenterManifoldMapRequest>,
+    ) -> LeibnizResult<CenterManifoldMapResult> {
+        let prepared = Self::prepare(validated)?;
         prepared.run()
     }
 
-    pub fn prepare(request: CenterManifoldMapRequest) -> LeibnizResult<PreparedCenterManifoldMap> {
-        request.validate()?;
+    pub fn prepare(
+        validated: Validated<CenterManifoldMapRequest>,
+    ) -> LeibnizResult<PreparedCenterManifoldMap> {
+        let request = validated.into_inner();
         let plane_seeds = generate_plane_seeds(&request)?;
         let initial_states = lift_plane_seeds(&request, &plane_seeds);
         if initial_states.is_empty() {
@@ -120,6 +125,7 @@ mod tests {
     };
     use crate::polynomial::algebra::C64;
     use crate::polynomial::{IndexTables, ops};
+    use crate::validation::Validatable;
 
     fn harmonic_runtime() -> PreparedCenterManifold {
         let tables = IndexTables::new(2);
@@ -146,7 +152,8 @@ mod tests {
             n_seeds: 6,
         };
         let request = CenterManifoldMapRequest::from_spec(spec).unwrap();
-        let result = CenterManifoldService::run(request).unwrap();
+        let validated = Validatable::validate(request).unwrap();
+        let result = CenterManifoldService::run(validated).unwrap();
 
         assert_eq!(result.labels, ["q2".to_string(), "p2".to_string()]);
         assert!(result.seed_count > 0);

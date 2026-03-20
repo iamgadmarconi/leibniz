@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::propagation::events::EventOptions;
 
 use super::utils::{
     adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
@@ -8,6 +9,7 @@ use super::utils::{
 use crate::events::{event_crossed, event_satisfied};
 
 use super::coefficients::rk45;
+use super::common::{compute_stages_sparse, rk_error_norm};
 use super::{
     EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
     RhsCallback, validate_steps, validate_tol,
@@ -64,10 +66,7 @@ fn dispatch(
     t_eval: &[f64],
     retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
+    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
     validate_tol(config.rtol, config.atol)?;
     validate_steps(config.max_step, config.min_step, config.max_steps)?;
@@ -82,10 +81,10 @@ fn dispatch(
         config.max_steps,
         retain_internal_history,
         event_fn,
-        direction,
-        terminal,
-        xtol,
-        gtol,
+        event_options.direction,
+        event_options.terminal,
+        event_options.xtol,
+        event_options.gtol,
     )
 }
 
@@ -101,22 +100,13 @@ fn rk45_step(
 ) -> LeibnizResult<()> {
     let dim = y.len();
 
-    for i in 1..S {
-        y_stage.copy_from_slice(y);
-        for &(j, a) in STAGE_ROW_TERMS[i] {
-            let ha = h * a;
-            let k_off = j * dim;
-            for d in 0..dim {
-                y_stage[d] += ha * k_flat[k_off + d];
-            }
-        }
-        rhs(
-            t + rk45::C[i] * h,
-            y_stage,
-            &mut k_flat[i * dim..(i + 1) * dim],
-        )?;
-    }
+    // Stages 1..S via shared sparse-accumulation helper.
+    // STAGE_ROW_TERMS[0] is empty (stage 0 = initial eval), so we pass
+    // &STAGE_ROW_TERMS[1..] which maps index 0 -> stage 1, etc.
+    compute_stages_sparse(rhs, t, y, h, &rk45::C, &STAGE_ROW_TERMS[1..], k_flat, y_stage)?;
 
+    // Output accumulation: fused y_high + err_vec.  Kept inline because
+    // it merges two accumulators per k-value — see common.rs header for rationale.
     y_high.copy_from_slice(y);
     err_vec.fill(0.0);
     for &(j, bj, ej) in OUTPUT_TERMS {
@@ -192,15 +182,8 @@ fn rk45_eval_dense_pair(
     }
 }
 
-fn rk45_error_norm(y: &[f64], y_trial: &[f64], err_vec: &[f64], rtol: f64, atol: f64) -> f64 {
-    let mut err_norm_2 = 0.0;
-    for i in 0..y.len() {
-        let scale = atol + rtol * y[i].abs().max(y_trial[i].abs());
-        let scaled = err_vec[i] / scale;
-        err_norm_2 += scaled * scaled;
-    }
-    (err_norm_2 / y.len() as f64).sqrt()
-}
+// Error norm: delegates to shared `rk_error_norm` in common.rs.
+// DOP853 has a qualitatively different dual-norm and keeps its own implementation.
 
 #[cfg(test)]
 fn rk45_eval_dense_deriv_flat(q_cache: &[f64], x: f64, dim: usize, out: &mut [f64]) {
@@ -284,7 +267,7 @@ pub fn integrate_rk45(
         derivatives_flat.extend_from_slice(&k_flat[..dim]);
 
         let mut g_prev = event_cb.eval(t, &y)?;
-        let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
+        let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 5, rtol, atol, min_step, max_step)?;
         let mut err_prev = -1.0;
         let mut accepted = 0usize;
         let mut rejected = 0usize;
@@ -344,7 +327,7 @@ pub fn integrate_rk45(
                 ensure_finite_vec(&err_vec_buf, "RK45 produced a non-finite error estimate")?;
             }
 
-            let err_norm = rk45_error_norm(&y, &y_high_buf, &err_vec_buf, rtol, atol);
+            let err_norm = rk_error_norm(&y, &y_high_buf, &err_vec_buf, rtol, atol);
             ensure_finite_scalar(err_norm, "RK45 produced a non-finite error norm")?;
 
             if err_norm <= 1.0 {
@@ -468,7 +451,7 @@ pub fn integrate_rk45(
     derivatives_flat[..dim].copy_from_slice(&k_flat[..dim]);
     let mut eval_idx = 1usize;
 
-    let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
+    let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 5, rtol, atol, min_step, max_step)?;
     let mut err_prev = -1.0;
     let mut accepted = 0usize;
     let mut rejected = 0usize;
@@ -500,7 +483,7 @@ pub fn integrate_rk45(
             ensure_finite_vec(&err_vec_buf, "RK45 produced a non-finite error estimate")?;
         }
 
-        let err_norm = rk45_error_norm(&y, &y_high_buf, &err_vec_buf, rtol, atol);
+        let err_norm = rk_error_norm(&y, &y_high_buf, &err_vec_buf, rtol, atol);
         ensure_finite_scalar(err_norm, "RK45 produced a non-finite error norm")?;
 
         if err_norm <= 1.0 {

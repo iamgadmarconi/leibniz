@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
     FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rotation_rate,
-    mul_mat3_vec3, resolve_trajectory_times_et,
+    mul_mat3_vec3, resolve_trajectory_times,
 };
 use crate::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets};
 use crate::math::{add3, cross3, norm3, scale3, sub3};
@@ -35,9 +35,9 @@ pub(crate) const fn descriptor() -> FrameDescriptor {
 
 fn parse_spec(
     reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
+    frame_params: &HashMap<String, FrameParamValue>,
 ) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::Lvlh, &frame_params)?;
+    expect_no_frame_params(FrameId::Lvlh, frame_params)?;
     Ok(FrameSpec::Lvlh {
         reference_body: normalize_body_name(reference_body, "reference_body")?,
     })
@@ -126,8 +126,8 @@ fn transform(
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     let sample_times = ctx
-        .sample_times_et
-        .ok_or_else(|| LeibnizError::ValueError("lvlh requires cached sample_times_et".into()))?;
+        .sample_times
+        .ok_or_else(|| LeibnizError::ValueError("lvlh requires cached sample_times".into()))?;
 
     let trajectory_states = ctx.trajectory_states.ok_or_else(|| {
         LeibnizError::ValueError("lvlh requires trajectory_states to define the RSW basis".into())
@@ -135,14 +135,13 @@ fn transform(
 
     let (reference_body, ref_positions) = require_reference_positions("lvlh", spec, ctx)?;
     let n_points = ref_positions.len();
-    validate_body_length("sample_times_et", sample_times.len(), n_points)?;
+    validate_body_length("sample_times", sample_times.len(), n_points)?;
 
     let ref_vel = resolve_reference_velocities(ctx, reference_body, ref_positions, sample_times);
 
     let n_traj = trajectory_states.len();
-    let traj_times =
-        resolve_trajectory_times_et(n_points, n_traj, sample_times, ctx.trajectory_times_et)
-            .map_err(LeibnizError::ValueError)?;
+    let traj_times = resolve_trajectory_times(n_points, n_traj, sample_times, ctx.trajectory_times)
+        .map_err(LeibnizError::ValueError)?;
 
     // Compute RSW basis + spacecraft inertial positions at sample times.
     let (sample_rsw, sc_positions) = compute_rsw_at_sample_times(
@@ -241,7 +240,9 @@ fn transform(
             };
             let sc_vel_i = lerp_vec3(&sc_vel_lo, &sc_vel_hi, f);
             let rel_vel_sc = sub3([state[3], state[4], state[5]], sc_vel_i);
-            let rates = rsw_rates.as_ref().unwrap();
+            let rates = rsw_rates
+                .as_ref()
+                .ok_or_else(|| LeibnizError::Runtime("lvlh: rotation rates not computed".into()))?;
             let rdot = lerp_mat3(&rates[lo], &rates[hi], f);
             let out_vel = add3(
                 mul_mat3_vec3(rdot, rel_pos_sc),
@@ -318,11 +319,11 @@ mod tests {
         let ctx = FrameContext {
             body_ephemeris: &bundle,
             trajectory_states: Some(&states),
-            sample_times_et: Some(&times),
-            trajectory_times_et: Some(&times),
+            sample_times: Some(&times),
+            trajectory_times: Some(&times),
         };
 
-        let spec = FrameSpec::parse("lvlh", "earth", HashMap::new()).unwrap();
+        let spec = FrameSpec::parse("lvlh", "earth", &HashMap::new()).unwrap();
         let (result_bundle, result_states) = transform(None, &spec, &ctx).unwrap();
 
         // 1. Trajectory ≈ [0, 0, 0] — spacecraft is the origin

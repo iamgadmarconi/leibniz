@@ -1,17 +1,15 @@
-pub use crate::math::{mul_mat3_vec3, mul_mat6_vec6_2d as mul_mat6_vec6};
+pub use crate::math::mul_mat3_vec3;
 
 // Re-export interpolation helpers so existing call sites in the frames module keep working.
-pub use crate::interpolation::{
-    interp_matrix3_at, interp_scalar_at, interp_scalars, interp_vector_at, interp_vectors,
-};
+pub use crate::interpolation::{interp_scalar_at, interp_vector_at};
 
-pub fn finite_difference_velocity(positions: &[[f64; 3]], times_et: &[f64]) -> Vec<[f64; 3]> {
+pub fn finite_difference_velocity(positions: &[[f64; 3]], times: &[f64]) -> Vec<[f64; 3]> {
     let n = positions.len();
     let mut out = vec![[0.0, 0.0, 0.0]; n];
     for i in 0..n {
         let i0 = i.saturating_sub(1);
         let i1 = (i + 1).min(n.saturating_sub(1));
-        let dt = times_et[i1] - times_et[i0];
+        let dt = times[i1] - times[i0];
         if dt != 0.0 {
             out[i][0] = (positions[i1][0] - positions[i0][0]) / dt;
             out[i][1] = (positions[i1][1] - positions[i0][1]) / dt;
@@ -25,14 +23,14 @@ pub fn finite_difference_velocity(positions: &[[f64; 3]], times_et: &[f64]) -> V
 /// Returns dR/dt at each sample point.
 pub fn finite_difference_rotation_rate(
     rotations: &[[[f64; 3]; 3]],
-    times_et: &[f64],
+    times: &[f64],
 ) -> Vec<[[f64; 3]; 3]> {
     let n = rotations.len();
     let mut out = vec![[[0.0; 3]; 3]; n];
     for i in 0..n {
         let i0 = i.saturating_sub(1);
         let i1 = (i + 1).min(n.saturating_sub(1));
-        let dt = times_et[i1] - times_et[i0];
+        let dt = times[i1] - times[i0];
         if dt != 0.0 {
             let inv_dt = 1.0 / dt;
             for r in 0..3 {
@@ -72,16 +70,16 @@ pub fn interpolate_ref_positions(ref_positions: &[[f64; 3]], n_traj: usize) -> V
     out
 }
 
-pub fn resolve_trajectory_times_et(
+pub fn resolve_trajectory_times(
     n_points: usize,
     n_traj: usize,
-    sample_times_et: &[f64],
-    trajectory_times_et: Option<&[f64]>,
+    sample_times: &[f64],
+    trajectory_times: Option<&[f64]>,
 ) -> Result<Vec<f64>, String> {
-    if let Some(times) = trajectory_times_et {
+    if let Some(times) = trajectory_times {
         if times.len() != n_traj {
             return Err(format!(
-                "trajectory_times_et length {} does not match trajectory_states length {}",
+                "trajectory_times length {} does not match trajectory_states length {}",
                 times.len(),
                 n_traj
             ));
@@ -89,13 +87,13 @@ pub fn resolve_trajectory_times_et(
         return Ok(times.to_vec());
     }
     if n_traj == n_points {
-        return Ok(sample_times_et.to_vec());
+        return Ok(sample_times.to_vec());
     }
     if n_traj <= 1 {
-        return Ok(vec![sample_times_et[0]]);
+        return Ok(vec![sample_times[0]]);
     }
-    let start = sample_times_et[0];
-    let end = sample_times_et[sample_times_et.len() - 1];
+    let start = sample_times[0];
+    let end = sample_times[sample_times.len() - 1];
     let mut out = vec![0.0; n_traj];
     let denom = (n_traj - 1) as f64;
     for (i, slot) in out.iter_mut().enumerate() {

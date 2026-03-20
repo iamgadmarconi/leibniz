@@ -64,7 +64,8 @@ pub fn lie_transform_center(
     let (lam, om1, om2) = point.linear_modes();
     let eta = [C64::new(lam, 0.0), C64::new(0.0, om1), C64::new(0.0, om2)];
 
-    let mut poly_trans: Poly = poly_init.iter().map(|r| r.clone()).collect();
+    // Clone needed: poly_init is borrowed and poly_trans is mutated in the loop.
+    let mut poly_trans: Poly = poly_init.to_vec();
     let mut poly_g_total = ops::zero_list(degree, tables);
     let mut poly_elim_total = ops::zero_list(degree, tables);
 
@@ -141,7 +142,8 @@ pub fn apply_coord_transform(
         1
     };
 
-    let mut bracket: Poly = poly_x.iter().map(|r| r.clone()).collect();
+    // Clone needed: poly_x is borrowed and bracket is reassigned each iteration.
+    let mut bracket: Poly = poly_x.to_vec();
 
     for k in 1..=k_max {
         bracket = ops::poisson_bracket(&bracket, poly_g, n_max, tables);

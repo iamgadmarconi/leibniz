@@ -1,5 +1,5 @@
 use crate::atmosphere::nrlmsis21::constants::{
-    H_GAMMA, KB, LNP0, MAXNBF, MBAR_G0_DIV_KB, NL, NSPEC, RP_MISSING_DENSITY, ZETA_B, ZETA_F,
+    H_GAMMA, KB, LNP0, MAXNBF, MBAR_G0_DIV_KB, NSPEC, RP_MISSING_DENSITY, ZETA_B, ZETA_F,
     ZETA_GAMMA,
 };
 use crate::atmosphere::nrlmsis21::dfn::{DnProfile, dfnparm, dfnx};

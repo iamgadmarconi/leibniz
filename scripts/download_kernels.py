@@ -42,13 +42,14 @@ CORE_KERNELS = [
     ("naif0012.tls", "lsk/naif0012.tls"),
     ("pck00011.tpc", "pck/pck00011.tpc"),
     ("gm_de440.tpc", "pck/gm_de440.tpc"),
-    ("de440s.bsp", "spk/planets/de440s.bsp"),
+    ("de440.bsp", "spk/planets/de440.bsp"),
     ("mar099.bsp", "spk/satellites/mar099.bsp"),
     ("jup365.bsp", "spk/satellites/jup365.bsp"),
     ("jup347.bsp", "spk/satellites/jup347.bsp"),
     ("sat441.bsp", "spk/satellites/sat441.bsp"),
     ("ura182.bsp", "spk/satellites/a_old_versions/ura182.bsp"),
     ("nep095.bsp", "spk/satellites/nep095.bsp"),
+    ("nep097.bsp", "spk/satellites/nep097.bsp"),
     ("plu060.bsp", "spk/satellites/plu060.bsp"),
 ]
 ASTEROID_KERNELS = [

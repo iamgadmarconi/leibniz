@@ -51,10 +51,14 @@ fn dispatch_integrator(
     let config =
         IntegratorConfig::from_method_str(method, order, rtol, atol, max_step, min_step, max_steps)
             .map_err(to_py_err)?;
-    integrators::dispatch(
-        config, rhs, y0, t_vec, false, event_fn, direction, terminal, xtol, gtol,
-    )
-    .map_err(to_py_err)
+    let event_options = propagation::EventOptions {
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    };
+    integrators::dispatch(config, rhs, y0, t_vec, false, event_fn, &event_options)
+        .map_err(to_py_err)
 }
 
 fn extract_jac_h(obj: &Bound<'_, PyList>) -> PyResult<Vec<Vec<Vec<f64>>>> {

@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 
+use crate::cr3bp::Cr3bpSystemDescriptor;
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::{
-    FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rates,
-    interp_scalar_at, resolve_body_positions, unwrap_angles,
+    FrameBundle, FrameContext, FrameParamValue, FrameSpec, interp_vector_at, mul_mat3_vec3,
+    resolve_body_positions,
 };
+use crate::math::{cross3, norm3};
 use crate::spice::SpiceBackend;
 
 use super::super::spec::{
@@ -30,13 +32,12 @@ pub(crate) const fn descriptor() -> FrameDescriptor {
 
 fn parse_spec(
     _reference_body: &str,
-    frame_params: HashMap<String, FrameParamValue>,
+    frame_params: &HashMap<String, FrameParamValue>,
 ) -> LeibnizResult<FrameSpec> {
-    let primary_body =
-        required_string_param(FrameId::Cr3bpRotating, &frame_params, "primary_body")?;
+    let primary_body = required_string_param(FrameId::Cr3bpRotating, frame_params, "primary_body")?;
     let secondary_body =
-        required_string_param(FrameId::Cr3bpRotating, &frame_params, "secondary_body")?;
-    reject_unknown_params(FrameId::Cr3bpRotating, &frame_params)?;
+        required_string_param(FrameId::Cr3bpRotating, frame_params, "secondary_body")?;
+    reject_unknown_params(FrameId::Cr3bpRotating, frame_params)?;
     if primary_body == secondary_body {
         return Err(LeibnizError::ValueError(
             "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
@@ -53,10 +54,70 @@ fn transform_with_spice(
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    transform(spec, ctx)
+    let (primary_name, secondary_name) = spec.cr3bp_bodies().ok_or_else(|| {
+        LeibnizError::ValueError(
+            "cr3bp_rotating requires explicit 'primary_body' and 'secondary_body'".into(),
+        )
+    })?;
+    // Use the idealized CR3BP transform for known systems (Earth-Moon, etc.)
+    // to avoid artifacts from real ephemeris eccentricity and inclination.
+    // Fall back to the real-ephemeris transform for unknown body pairs.
+    if let Some(system) = Cr3bpSystemDescriptor::find_by_bodies(primary_name, secondary_name) {
+        transform_cr3bp(system, primary_name, secondary_name, ctx)
+    } else {
+        transform_ephemeris(spec, ctx)
+    }
 }
 
-pub(crate) fn transform(
+/// Build a 3D rotation matrix that maps the synodic frame axes to inertial.
+///
+/// - ê_x = unit(secondary - primary)        (along the line of bodies)
+/// - ê_z = unit(separation × velocity_diff)  (normal to the orbital plane)
+/// - ê_y = ê_z × ê_x                        (completes the triad)
+///
+/// Returns `R` such that `r_rotating = R^T · r_inertial`.  The rows of
+/// `R` are ê_x, ê_y, ê_z, so `R^T · v` projects `v` onto the synodic axes.
+fn synodic_rotation_matrix(
+    p_pos: [f64; 3],
+    s_pos: [f64; 3],
+    p_vel: [f64; 3],
+    s_vel: [f64; 3],
+) -> [[f64; 3]; 3] {
+    let sep = [
+        s_pos[0] - p_pos[0],
+        s_pos[1] - p_pos[1],
+        s_pos[2] - p_pos[2],
+    ];
+    let vel_diff = [
+        s_vel[0] - p_vel[0],
+        s_vel[1] - p_vel[1],
+        s_vel[2] - p_vel[2],
+    ];
+    let d = norm3(sep);
+    let ex = if d > 0.0 {
+        [sep[0] / d, sep[1] / d, sep[2] / d]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+
+    let h = cross3(sep, vel_diff);
+    let h_mag = norm3(h);
+    let ez = if h_mag > 0.0 {
+        [h[0] / h_mag, h[1] / h_mag, h[2] / h_mag]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+
+    let ey = cross3(ez, ex);
+
+    // Rows of R: projection onto synodic axes  →  R^T · v_inertial = v_rotating
+    [ex, ey, ez]
+}
+
+/// Real-ephemeris rotating frame: derives rotation from actual body positions
+/// and velocities.  Suitable for N-body or non-CR3BP use cases where the
+/// bodies don't follow idealized circular orbits.
+pub(crate) fn transform_ephemeris(
     spec: &FrameSpec,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
@@ -78,6 +139,9 @@ pub(crate) fn transform(
         .ok_or_else(|| {
             LeibnizError::ValueError("missing secondary body ephemeris for cr3bp_rotating".into())
         })?;
+    let primary_velocities = ctx.body_ephemeris.body_velocities(primary_name);
+    let secondary_velocities = ctx.body_ephemeris.body_velocities(secondary_name);
+
     let n_points = primary_positions.len();
     validate_body_length(
         "secondary body ephemeris",
@@ -91,20 +155,37 @@ pub(crate) fn transform(
         ));
     }
 
-    let mut theta: Vec<f64> = vec![0.0; n_points];
+    // Mass-weighted barycenter
+    let mu = Cr3bpSystemDescriptor::find_by_bodies(primary_name, secondary_name)
+        .map(|d| d.mu)
+        .unwrap_or(0.5);
+    let mu1 = 1.0 - mu;
+
+    let zero3 = [0.0f64; 3];
+
+    // Precompute barycenter and rotation matrix at each sample time.
+    let mut bary = vec![[0.0, 0.0, 0.0]; n_points];
+    let mut rot = vec![[[0.0; 3]; 3]; n_points];
     for i in 0..n_points {
-        let dx = secondary_positions[i][0] - primary_positions[i][0];
-        let dy = secondary_positions[i][1] - primary_positions[i][1];
-        theta[i] = dy.atan2(dx);
+        let pp = primary_positions[i];
+        let sp = secondary_positions[i];
+        bary[i] = [
+            mu1 * pp[0] + mu * sp[0],
+            mu1 * pp[1] + mu * sp[1],
+            mu1 * pp[2] + mu * sp[2],
+        ];
+        let pv = primary_velocities.map_or(zero3, |v| v[i]);
+        let sv = secondary_velocities.map_or(zero3, |v| v[i]);
+        rot[i] = synodic_rotation_matrix(pp, sp, pv, sv);
     }
-    let theta_unwrapped = unwrap_angles(&theta);
-    let sample_times = ctx.sample_times_et.map_or_else(
+
+    let sample_times = ctx.sample_times.map_or_else(
         || (0..n_points).map(|i| i as f64).collect(),
         |times: &[f64]| times.to_vec(),
     );
-    validate_body_length("sample_times_et", sample_times.len(), n_points)?;
-    let omega = finite_difference_rates(&theta_unwrapped, &sample_times);
+    validate_body_length("sample_times", sample_times.len(), n_points)?;
 
+    // Transform body ephemeris: subtract barycenter, rotate into synodic frame.
     let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
     for body in ctx.body_ephemeris.bodies() {
         let positions = body.positions.as_slice();
@@ -115,19 +196,21 @@ pub(crate) fn transform(
         )?;
         let mut out = vec![[0.0, 0.0, 0.0]; n_points];
         for i in 0..n_points {
-            let c = theta[i].cos();
-            let s = theta[i].sin();
-            out[i][0] = c * positions[i][0] + s * positions[i][1];
-            out[i][1] = -s * positions[i][0] + c * positions[i][1];
-            out[i][2] = positions[i][2];
+            let rel = [
+                positions[i][0] - bary[i][0],
+                positions[i][1] - bary[i][1],
+                positions[i][2] - bary[i][2],
+            ];
+            out[i] = mul_mat3_vec3(rot[i], rel);
         }
         transformed_ephem.push(frame_body(&body.name, out));
     }
 
+    // Transform trajectory states.
     let transformed_states = if let Some(states) = ctx.trajectory_states {
         let n_traj = states.len();
-        let traj_times = if let Some(times) = ctx.trajectory_times_et {
-            validate_body_length("trajectory_times_et", times.len(), n_traj)?;
+        let traj_times = if let Some(times) = ctx.trajectory_times {
+            validate_body_length("trajectory_times", times.len(), n_traj)?;
             Some(times.to_vec())
         } else if n_traj == n_points {
             None
@@ -144,6 +227,11 @@ pub(crate) fn transform(
             Some(vec![sample_times[0]])
         };
 
+        // Precompute rotation rows as [f64; 3] arrays for interpolation.
+        let rot_row0: Vec<[f64; 3]> = rot.iter().map(|m| m[0]).collect();
+        let rot_row1: Vec<[f64; 3]> = rot.iter().map(|m| m[1]).collect();
+        let rot_row2: Vec<[f64; 3]> = rot.iter().map(|m| m[2]).collect();
+
         let mut out_states = Vec::with_capacity(n_traj);
         for (i, state) in states.iter().enumerate() {
             let mut new_state = state.clone();
@@ -151,32 +239,160 @@ pub(crate) fn transform(
                 .as_ref()
                 .map(|times| times[i])
                 .unwrap_or(sample_times[i]);
-            let theta_i = interp_scalar_at(&theta, &sample_times, t);
+
+            let bary_i = interp_vector_at(&bary, &sample_times, t);
+            let r0 = interp_vector_at(&rot_row0, &sample_times, t);
+            let r1 = interp_vector_at(&rot_row1, &sample_times, t);
+            let r2 = interp_vector_at(&rot_row2, &sample_times, t);
+            let rot_i = [
+                [r0[0], r0[1], r0[2]],
+                [r1[0], r1[1], r1[2]],
+                [r2[0], r2[1], r2[2]],
+            ];
+
             if new_state.len() >= 3 {
-                let c = theta_i.cos();
-                let sin_t = theta_i.sin();
-                let x = new_state[0];
-                let y = new_state[1];
-                let z = new_state[2];
-                new_state[0] = c * x + sin_t * y;
-                new_state[1] = -sin_t * x + c * y;
+                let rel = [
+                    new_state[0] - bary_i[0],
+                    new_state[1] - bary_i[1],
+                    new_state[2] - bary_i[2],
+                ];
+                let rotated = mul_mat3_vec3(rot_i, rel);
+                new_state[0] = rotated[0];
+                new_state[1] = rotated[1];
+                new_state[2] = rotated[2];
+            }
+            if new_state.len() >= 6 {
+                let vel = [state[3], state[4], state[5]];
+                let rotated_vel = mul_mat3_vec3(rot_i, vel);
+                new_state[3] = rotated_vel[0];
+                new_state[4] = rotated_vel[1];
+                new_state[5] = rotated_vel[2];
+            }
+            out_states.push(new_state);
+        }
+        Some(out_states)
+    } else {
+        None
+    };
+
+    Ok((FrameBundle::new(transformed_ephem)?, transformed_states))
+}
+
+/// Idealized CR3BP rotating frame.
+///
+/// Bodies: primary at `(-μ·d, 0, 0)`, secondary at `((1-μ)·d, 0, 0)`,
+/// fixed for all time steps.  No other bodies are emitted.
+///
+/// Trajectory: the forward path (propagator) was
+///   `nondim_rotating →[R(τ)]→ nondim_inertial →[×d]→ dim_inertial →[+bary]→ heliocentric`
+/// where `τ` is the nondimensional time and `R(τ)` is the idealized 2D
+/// rotation by angle `τ`.  We invert this exactly:
+///   `heliocentric →[-bary]→ dim_inertial →[R(-τ)]→ dim_rotating`
+/// using the same idealized `τ = mean_motion × (t - t₀)`.
+fn transform_cr3bp(
+    system: &Cr3bpSystemDescriptor,
+    primary_name: &str,
+    secondary_name: &str,
+    ctx: &FrameContext<'_>,
+) -> LeibnizResult<FrameTransformResult> {
+    let primary_positions =
+        resolve_body_positions(ctx.body_ephemeris, primary_name).ok_or_else(|| {
+            LeibnizError::ValueError("missing primary body ephemeris for cr3bp_rotating".into())
+        })?;
+    let secondary_positions = resolve_body_positions(ctx.body_ephemeris, secondary_name)
+        .ok_or_else(|| {
+            LeibnizError::ValueError("missing secondary body ephemeris for cr3bp_rotating".into())
+        })?;
+
+    let n_points = primary_positions.len();
+    validate_body_length(
+        "secondary body ephemeris",
+        secondary_positions.len(),
+        n_points,
+    )?;
+
+    let d = system.distance_scale_km;
+    let mu = system.mu;
+    let mu1 = 1.0 - mu;
+    let n = system.mean_motion(); // rad/s
+
+    // Primary and secondary at fixed idealized positions for all time steps.
+    let transformed_ephem = vec![
+        frame_body(primary_name, vec![[-mu * d, 0.0, 0.0]; n_points]),
+        frame_body(secondary_name, vec![[mu1 * d, 0.0, 0.0]; n_points]),
+    ];
+
+    let transformed_states = if let Some(states) = ctx.trajectory_states {
+        let n_traj = states.len();
+        let sample_times = ctx.sample_times.map_or_else(
+            || (0..n_points).map(|i| i as f64).collect::<Vec<_>>(),
+            |t| t.to_vec(),
+        );
+
+        let traj_times = if let Some(times) = ctx.trajectory_times {
+            validate_body_length("trajectory_times", times.len(), n_traj)?;
+            times.to_vec()
+        } else if n_traj == n_points {
+            sample_times.clone()
+        } else if n_traj > 1 {
+            let t0 = sample_times[0];
+            let tf = *sample_times.last().ok_or_else(|| {
+                LeibnizError::Runtime("cr3bp_rotating: empty sample times".into())
+            })?;
+            let denom = (n_traj - 1) as f64;
+            (0..n_traj)
+                .map(|i| t0 + (tf - t0) * (i as f64) / denom)
+                .collect()
+        } else {
+            vec![sample_times[0]]
+        };
+
+        // Mass-weighted barycenter from real ephemeris (to undo heliocentric offset).
+        let mut bary = vec![[0.0, 0.0, 0.0]; n_points];
+        for i in 0..n_points {
+            bary[i] = [
+                mu1 * primary_positions[i][0] + mu * secondary_positions[i][0],
+                mu1 * primary_positions[i][1] + mu * secondary_positions[i][1],
+                mu1 * primary_positions[i][2] + mu * secondary_positions[i][2],
+            ];
+        }
+
+        // Reference epoch for the idealized rotation: t0 of the trajectory.
+        let t0_et = traj_times[0];
+
+        let mut out_states = Vec::with_capacity(n_traj);
+        for (i, state) in states.iter().enumerate() {
+            let mut new_state = state.clone();
+            let t = traj_times[i];
+
+            // Interpolate real barycenter at this time
+            let bary_i = interp_vector_at(&bary, &sample_times, t);
+
+            // Idealized rotation angle: τ = n * (t - t0)
+            let tau = n * (t - t0_et);
+            let ct = tau.cos();
+            let st = tau.sin();
+
+            if new_state.len() >= 3 {
+                // Subtract barycenter → apply R(-τ) (inertial_to_rotating)
+                let x = new_state[0] - bary_i[0];
+                let y = new_state[1] - bary_i[1];
+                let z = new_state[2] - bary_i[2];
+                // R(-τ) = [[cos τ, sin τ], [-sin τ, cos τ]]
+                new_state[0] = ct * x + st * y;
+                new_state[1] = -st * x + ct * y;
                 new_state[2] = z;
             }
             if new_state.len() >= 6 {
-                let c = theta_i.cos();
-                let sin_t = theta_i.sin();
-                let omega_i = interp_scalar_at(&omega, &sample_times, t);
-                let x = state[0];
-                let y = state[1];
-                let vx = state[3];
-                let vy = state[4];
+                // Velocity: v_rot = R(-τ) · (v_inertial - Ω×r_inertial)
+                // where Ω×r = n * [-y, x, 0] (using barycenter-relative inertial pos)
+                let x = state[0] - bary_i[0];
+                let y = state[1] - bary_i[1];
+                let vx = state[3] - (-n * y);
+                let vy = state[4] - (n * x);
                 let vz = state[5];
-                let oxr_x = -omega_i * y;
-                let oxr_y = omega_i * x;
-                let u = vx - oxr_x;
-                let v = vy - oxr_y;
-                new_state[3] = c * u - sin_t * v;
-                new_state[4] = sin_t * u + c * v;
+                new_state[3] = ct * vx + st * vy;
+                new_state[4] = -st * vx + ct * vy;
                 new_state[5] = vz;
             }
             out_states.push(new_state);

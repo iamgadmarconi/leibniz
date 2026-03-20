@@ -29,7 +29,7 @@ pub(super) fn propagate_epoch_only(
 
     // Apply burns at t_start immediately
     for burn in sorted_burns {
-        let ep = burn.epoch().unwrap();
+        let Some(ep) = burn.epoch() else { continue };
         if (ep - t_start).abs() < 1.0e-12 {
             let dv = resolve_dv(
                 &current_state,
@@ -44,7 +44,7 @@ pub(super) fn propagate_epoch_only(
     // Collect interior burn epochs
     let mut interior_epochs: Vec<f64> = Vec::new();
     for burn in sorted_burns {
-        let ep = burn.epoch().unwrap();
+        let Some(ep) = burn.epoch() else { continue };
         if ep > t_start + 1.0e-12 && ep < t_end - 1.0e-12 {
             if interior_epochs.is_empty() || ep > *interior_epochs.last().unwrap() + 1.0e-12 {
                 interior_epochs.push(ep);
@@ -76,10 +76,7 @@ pub(super) fn propagate_epoch_only(
             &t_eval,
             false,
             event.as_mut(),
-            event_options.direction,
-            event_options.terminal,
-            event_options.xtol,
-            event_options.gtol,
+            &event_options,
         )?;
 
         if result.event_hit {
@@ -113,7 +110,7 @@ pub(super) fn propagate_epoch_only(
 
         // Apply burns at this segment boundary
         for burn in sorted_burns {
-            let ep = burn.epoch().unwrap();
+            let Some(ep) = burn.epoch() else { continue };
             if (ep - seg_end).abs() < 1.0e-12 && (ep - t_start).abs() > 1.0e-12 {
                 let dv = resolve_dv(
                     &current_state,

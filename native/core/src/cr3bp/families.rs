@@ -65,6 +65,7 @@ pub struct OrbitFamilySeedRequest {
     pub family: Cr3bpPeriodicOrbitFamily,
     pub libration_point: Cr3bpLibrationPointId,
     pub amplitude_x: Option<f64>,
+    pub amplitude_y: Option<f64>,
     pub amplitude_z: Option<f64>,
     pub zenith: Cr3bpZenith,
     pub target_jacobi: Option<f64>,

@@ -89,7 +89,8 @@ pub fn apply_poly_transform(
     };
 
     // Iterated Poisson brackets
-    let mut bracket: Poly = poly_h.iter().map(|r| r.clone()).collect();
+    // Clone needed: poly_h is borrowed and bracket is reassigned each iteration.
+    let mut bracket: Poly = poly_h.to_vec();
 
     for k in 1..=k_max {
         bracket = ops::poisson_bracket(&bracket, &poly_g, n_max, tables);

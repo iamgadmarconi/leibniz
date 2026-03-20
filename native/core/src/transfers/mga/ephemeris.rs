@@ -14,7 +14,7 @@ pub struct BodyEphemerisTable {
     /// Minimum safe flyby altitude (km).
     pub min_flyby_altitude_km: f64,
     /// Epoch times (ET seconds) at which positions/velocities are tabulated.
-    pub times_et: Vec<f64>,
+    pub times: Vec<f64>,
     /// Positions (km), flattened [x0,y0,z0, x1,y1,z1, ...].
     pub positions: Vec<f64>,
     /// Velocities (km/s), flattened [vx0,vy0,vz0, vx1,vy1,vz1, ...].
@@ -24,11 +24,11 @@ pub struct BodyEphemerisTable {
 impl BodyEphemerisTable {
     /// Linearly interpolate position and velocity at a given ET.
     pub fn state_at(&self, et: f64) -> [f64; 6] {
-        let n = self.times_et.len();
+        let n = self.times.len();
         if n == 0 {
             return [0.0; 6];
         }
-        if n == 1 || et <= self.times_et[0] {
+        if n == 1 || et <= self.times[0] {
             return [
                 self.positions[0],
                 self.positions[1],
@@ -38,7 +38,7 @@ impl BodyEphemerisTable {
                 self.velocities[2],
             ];
         }
-        if et >= self.times_et[n - 1] {
+        if et >= self.times[n - 1] {
             let k = (n - 1) * 3;
             return [
                 self.positions[k],
@@ -54,15 +54,15 @@ impl BodyEphemerisTable {
         let mut hi = n - 1;
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
-            if self.times_et[mid] <= et {
+            if self.times[mid] <= et {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
 
-        let t0 = self.times_et[lo];
-        let t1 = self.times_et[hi];
+        let t0 = self.times[lo];
+        let t1 = self.times[hi];
         let dt = t1 - t0;
         if dt.abs() < 1.0e-15 {
             let k = lo * 3;

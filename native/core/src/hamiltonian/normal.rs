@@ -74,7 +74,8 @@ pub fn lie_transform_normal(
 
     let eta = [C64::new(lam, 0.0), C64::new(0.0, om1), C64::new(0.0, om2)];
 
-    let mut poly_trans: Poly = poly_init.iter().map(|r| r.clone()).collect();
+    // Clone needed: poly_init is borrowed and poly_trans is mutated in the loop.
+    let mut poly_trans: Poly = poly_init.to_vec();
     let mut poly_g_total = ops::zero_list(degree, tables);
     let mut poly_elim_total = ops::zero_list(degree, tables);
 

@@ -11,9 +11,9 @@ use super::primer;
 use super::sequence;
 use super::types::{ManeuverPlan, ManeuverTrajectory};
 
-pub struct ManeuverService;
+pub struct ManeuverOrchestrator;
 
-impl ManeuverService {
+impl ManeuverOrchestrator {
     /// Plan a Hohmann transfer between two coplanar circular orbits.
     pub fn plan_hohmann(r1: f64, r2: f64, mu: f64) -> LeibnizResult<ManeuverPlan> {
         impulsive::hohmann_transfer(r1, r2, mu)

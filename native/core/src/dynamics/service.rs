@@ -1,5 +1,6 @@
 use crate::errors::LeibnizResult;
 use crate::observability::run_observed;
+use crate::validation::Validated;
 
 use super::PropagationDynamics;
 use super::catalog::{ModelFactory, ModelSpec};
@@ -15,9 +16,13 @@ pub struct PreparedDynamics {
 }
 
 impl DynamicsService {
-    pub fn prepare(request: DynamicsRequest) -> LeibnizResult<PreparedDynamics> {
+    pub fn run(validated: Validated<DynamicsRequest>) -> LeibnizResult<PreparedDynamics> {
+        Self::prepare(validated)
+    }
+
+    pub fn prepare(validated: Validated<DynamicsRequest>) -> LeibnizResult<PreparedDynamics> {
         run_observed("dynamics.prepare", || {
-            request.validate()?;
+            let request = validated.into_inner();
             let providers = ProviderRuntimeSet::from_bundle(&request.providers)?;
             let base = Self::build_model(&request.model)?;
             let perturbations = build_many(&request.perturbations, &providers)?;
