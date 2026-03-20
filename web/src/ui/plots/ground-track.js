@@ -134,6 +134,15 @@ function getSubsolarAtIndex(pctx, idx) {
   return { lon, lat };
 }
 
+/** Quantize subsolar so backdrop cache is stable when time index jitters between adjacent samples. */
+function subsolarBackdropCacheKey(bodyKey, lon, lat) {
+  return `${bodyKey}:ss:${Math.round(lon * 4)}:${Math.round(lat * 4)}`;
+}
+
+function subsolarQuant(lon, lat) {
+  return { lonQ: Math.round(lon * 4), latQ: Math.round(lat * 4) };
+}
+
 function updateGroundTrackBackdrop(pctx, referenceBody, idx, force = false) {
   const bodyKey = typeof referenceBody === "string" ? referenceBody.toLowerCase() : "";
   if (!GROUND_TRACK_NIGHT_TEXTURES[bodyKey]) return;
@@ -144,7 +153,7 @@ function updateGroundTrackBackdrop(pctx, referenceBody, idx, force = false) {
   if (!force && now - pctx.lastBackdropUpdateMs < 140) return;
   pctx.lastBackdropUpdateMs = now;
 
-  const cacheKey = `${bodyKey}:${idx}`;
+  const cacheKey = subsolarBackdropCacheKey(bodyKey, subsolar.lon, subsolar.lat);
   const cachedSource = blendedBackdropSourceCache.get(cacheKey);
   if (cachedSource) {
     pctx.plotly.relayout(pctx.groundTrackPlotEl.id, {
@@ -154,7 +163,8 @@ function updateGroundTrackBackdrop(pctx, referenceBody, idx, force = false) {
   }
 
   if (blendedBackdropPromiseCache.has(cacheKey)) return;
-  const promise = buildBlendedBackdropSource(bodyKey, idx, subsolar.lon, subsolar.lat)
+  const { lonQ, latQ } = subsolarQuant(subsolar.lon, subsolar.lat);
+  const promise = buildBlendedBackdropSource(bodyKey, cacheKey, subsolar.lon, subsolar.lat)
     .then((source) => {
       blendedBackdropPromiseCache.delete(cacheKey);
       if (!source) return;
@@ -162,7 +172,10 @@ function updateGroundTrackBackdrop(pctx, referenceBody, idx, force = false) {
       if (currentTimes.length === 0) return;
       const activeTime = pctx.latestCurrentTime == null ? currentTimes[0] : pctx.latestCurrentTime;
       const currentIdx = findNearestTimeIndex(currentTimes, activeTime);
-      if (currentIdx !== idx) return;
+      const cur = getSubsolarAtIndex(pctx, currentIdx);
+      if (!cur) return;
+      const curQ = subsolarQuant(cur.lon, cur.lat);
+      if (curQ.lonQ !== lonQ || curQ.latQ !== latQ) return;
       pctx.plotly.relayout(pctx.groundTrackPlotEl.id, {
         images: getGroundTrackBackdropImage(bodyKey, source),
       });
