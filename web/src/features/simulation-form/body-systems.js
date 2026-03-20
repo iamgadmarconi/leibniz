@@ -77,3 +77,30 @@ export function computeCr3bpMu(systemId, bodyCatalog, bodyMuFallback, cr3bpSyste
   const muSecondary = getBodyMu(spec.secondary, bodyCatalog, bodyMuFallback);
   return muSecondary / (muPrimary + muSecondary);
 }
+
+/**
+ * Patched-conics central body for Lambert (matches server `infer_central_body`).
+ * Uses `orbital_parent_key` from the body catalog when present; otherwise "sun".
+ */
+export function inferLambertCentralBody(departureId, arrivalId, bodyCatalog = []) {
+  const dep = String(departureId || "").trim().toLowerCase();
+  const arr = String(arrivalId || "").trim().toLowerCase();
+  if (!dep || !arr || dep === arr) return "sun";
+  if (dep === "sun" || arr === "sun") return "sun";
+
+  const find = (id) =>
+    Array.isArray(bodyCatalog) ? bodyCatalog.find((b) => getBodyName(b) === id) : null;
+  const d = find(dep);
+  const a = find(arr);
+  if (!d || !a) return "sun";
+
+  const p = (b) => (b && b.orbital_parent_key ? String(b.orbital_parent_key).trim().toLowerCase() : null);
+  const pD = p(d);
+  const pA = p(a);
+
+  if (pA === dep) return dep;
+  if (pD === arr) return arr;
+  if (pD && pA && pD === pA && pD !== "sun") return pD;
+  if (pD === "sun" && pA === "sun") return "sun";
+  return "sun";
+}

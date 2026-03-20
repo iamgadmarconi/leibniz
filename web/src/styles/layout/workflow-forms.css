@@ -31,7 +31,7 @@
 }
 
 /*
- * Same-row alignment: labels wrap to 1–2 lines; without a reserved block, inputs sit at
+ * Same-row alignment: labels wrap to 1-2 lines; without a reserved block, inputs sit at
  * different vertical positions. Skip full-width cells (e.g. body selectors) — label is
  * a section title, not a grid column header.
  */

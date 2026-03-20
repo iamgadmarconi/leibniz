@@ -250,7 +250,7 @@
   width: 38%;
 }
 
-/* Ground stations panel – scrollable content */
+/* Ground stations panel - scrollable content */
 #groundstations {
   display: flex;
   flex-direction: column;

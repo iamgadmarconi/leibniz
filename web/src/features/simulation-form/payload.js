@@ -118,7 +118,6 @@ function resolveDynamics(ctx) {
 export function buildSimulationPayload(ctx) {
   const { controllers } = ctx;
   const { dynamics, selectedModel, selectedBodies } = resolveDynamics(ctx);
-  const isNbodyNoObject = ctx.isNbodyMode?.() && !ctx.hasObjectAdded?.();
   const isCr3bp = ctx.isCr3bpMode();
 
   // Scenario: dynamics + epoch + central body + perturbations (via controller)
@@ -127,12 +126,12 @@ export function buildSimulationPayload(ctx) {
   const scenario = {
     dynamics,
     epoch: ctx.elements.required.epochInput.value,
-    central_body: isNbodyNoObject ? "sun" : centralBody,
+    central_body: centralBody,
     ...(perturbPayload ? { perturbations: perturbPayload } : {}),
   };
 
   // Spacecraft, propagator, planner, scene — all via controllers
-  const spacecraft = controllers.spacecraft.toPayloadAll(isCr3bp, !isNbodyNoObject);
+  const spacecraft = controllers.spacecraft.toPayloadAll(isCr3bp);
   const propagator = controllers.propagator.toPayload();
   const planner = controllers.planner.toPayloadBySpacecraft();
   const { render, scene } = controllers.scene.toPayload(ctx.isNbodyMode?.());

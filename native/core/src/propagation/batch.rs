@@ -194,6 +194,8 @@ mod tests {
             event: None,
             event_options: EventOptions::default(),
             diagnostics: DiagnosticsOptions::default(),
+            burns: Vec::new(),
+            event_context: crate::maneuvers::event_conditions::EventContext::default(),
         }
     }
 

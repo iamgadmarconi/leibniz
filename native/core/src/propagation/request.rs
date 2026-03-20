@@ -8,6 +8,8 @@ use crate::dynamics::{
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
+use crate::maneuvers::event_conditions::EventContext;
+use crate::maneuvers::types::ImpulsiveBurnSpec;
 use crate::validation::{Validatable, Validated, require_all_finite, require_strictly_increasing};
 
 use super::diagnostics::{DiagnosticsOptions, validate_history_budget};
@@ -103,6 +105,10 @@ pub struct PropagationParams {
     pub providers: ProviderBundleSpec,
     pub event: NativeEventConfig,
     pub diagnostics: DiagnosticsOptions,
+    /// Impulsive burns to apply during propagation. Empty = no maneuvers.
+    pub burns: Vec<ImpulsiveBurnSpec>,
+    /// Context for event-triggered burns (mu, body radii, SOI radii).
+    pub event_context: EventContext,
 }
 
 pub struct PropagationRequest {
@@ -115,6 +121,10 @@ pub struct PropagationRequest {
     pub event: Option<EventLocator>,
     pub event_options: EventOptions,
     pub diagnostics: DiagnosticsOptions,
+    /// Impulsive burns to apply during propagation. Empty = continuous propagation.
+    pub burns: Vec<ImpulsiveBurnSpec>,
+    /// Context for event-triggered burns (mu, body radii, SOI radii).
+    pub event_context: EventContext,
 }
 
 impl PropagationRequest {
@@ -137,6 +147,8 @@ impl PropagationRequest {
             )?,
             event_options: params.event.options,
             diagnostics: params.diagnostics,
+            burns: params.burns,
+            event_context: params.event_context,
         };
         Ok(request)
     }
@@ -176,6 +188,8 @@ impl PropagationRequest {
                 providers: ProviderBundleSpec::default(),
                 event,
                 diagnostics: DiagnosticsOptions::default(),
+                burns: Vec::new(),
+                event_context: EventContext::default(),
             },
         )
     }
@@ -330,6 +344,8 @@ mod tests {
             event: None,
             event_options: EventOptions::default(),
             diagnostics: DiagnosticsOptions::default(),
+            burns: Vec::new(),
+            event_context: crate::maneuvers::event_conditions::EventContext::default(),
         }
     }
 
@@ -397,6 +413,8 @@ mod tests {
                 providers: ProviderBundleSpec::default(),
                 event: NativeEventConfig::from_parts(Some("plane_crossing"), 6, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
+                burns: Vec::new(),
+                event_context: EventContext::default(),
             },
         ) {
             Ok(_) => panic!("out-of-range event component should fail"),
@@ -452,6 +470,8 @@ mod tests {
                 providers: ProviderBundleSpec::default(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
+                burns: Vec::new(),
+                event_context: EventContext::default(),
             },
         ) {
             Ok(_) => panic!("dimension mismatch should fail"),
@@ -481,6 +501,8 @@ mod tests {
                 providers: ProviderBundleSpec::default(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
+                burns: Vec::new(),
+                event_context: EventContext::default(),
             },
         )
         .expect("hamiltonian request should build");
@@ -511,6 +533,8 @@ mod tests {
                 providers: ProviderBundleSpec::default(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
+                burns: Vec::new(),
+                event_context: EventContext::default(),
             },
         ) {
             Ok(_) => panic!("malformed Hamiltonian payload should fail"),

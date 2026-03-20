@@ -492,6 +492,25 @@ button.run:disabled {
 .sc-section { margin-top: 10px; }
 .sc-section:first-child { margin-top: 0; }
 
+/* Spacecraft card: vertical rhythm (state type ↔ inputs ↔ COE rows) */
+.sc-card .sc-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sc-card .sc-section label {
+  margin-top: 0;
+  margin-bottom: 6px;
+}
+
+.sc-card [data-role="cartesianInputs"],
+.sc-card [data-role="keplerianInputs"] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .sc-add-bar {
   display: flex;
   gap: 6px;

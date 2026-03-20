@@ -1,7 +1,7 @@
 import flatpickr from "flatpickr";
 import { escapeHtml } from "../utils.js";
 import { formatEpoch, formatEpochArray } from "../../data/epoch-utils.js";
-import { getBodyDisplayName } from "../../features/simulation-form/body-systems.js";
+import { getBodyDisplayName, inferLambertCentralBody } from "../../features/simulation-form/body-systems.js";
 
 const DEFAULT_PORKCHOP_GRID_SIZE = 31;
 const MILLIS_PER_DAY = 86400 * 1000;
@@ -165,6 +165,18 @@ function getDefaultSearchRanges() {
 
 export { getDefaultSearchRanges };
 
+/** Output samples for /simulate after Lambert seed — independent of Lambert's n_samples (often 400). */
+const PROP_NPTS_MIN = 2000;
+const PROP_NPTS_MAX = 20000;
+const PROP_NPTS_TARGET_SPACING_S = 900; // ~one sample per 15 minutes of flight
+
+function suggestedPropagationNumPoints(tofSeconds) {
+  const tof = Number(tofSeconds);
+  if (!Number.isFinite(tof) || tof <= 0) return PROP_NPTS_MIN;
+  const fromSpan = Math.ceil(tof / PROP_NPTS_TARGET_SPACING_S);
+  return Math.min(PROP_NPTS_MAX, Math.max(PROP_NPTS_MIN, fromSpan));
+}
+
 function buildPorkchopRequest(requestPayload, searchRanges) {
   const depStartMs = parseUtcMillis(searchRanges.departure_start);
   const depEndMs = parseUtcMillis(searchRanges.departure_end);
@@ -195,6 +207,7 @@ function buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges) {
     : "n/a";
   const rows = [
     ["Bodies", `${escapeHtml(lambertData?.departure_body || "")} → ${escapeHtml(lambertData?.arrival_body || "")}`],
+    ["Central (Lambert)", escapeHtml(String(lambertData?.central_body || "sun"))],
     ["Departure range", escapeHtml(formatRangeLabel(searchRanges?.departure_start, searchRanges?.departure_end) || "n/a")],
     ["Arrival range", escapeHtml(formatRangeLabel(searchRanges?.arrival_start, searchRanges?.arrival_end) || "n/a")],
     ["Selected departure", escapeHtml(formatEpoch(lambertData?.departure_epoch, "n/a"))],
@@ -614,6 +627,7 @@ export function createLambertWorkflow(ctx) {
   let latestSearchRanges = null;
   let selectedEpochPair = null;
   let currentPlotView = normalizeTransferPlotView(workflowTransferPlotViewEl?.value);
+  let lambertBodyCatalog = [];
 
   function setButtonsDisabled(disabled) {
     if (workflowTransferComputeBtn) workflowTransferComputeBtn.disabled = disabled;
@@ -643,6 +657,7 @@ export function createLambertWorkflow(ctx) {
   }
 
   function setBodyCatalog(bodies) {
+    lambertBodyCatalog = Array.isArray(bodies) ? [...bodies] : [];
     const selectEls = [workflowTransferDepartureBodyEl, workflowTransferArrivalBodyEl];
     for (const selectEl of selectEls) {
       if (!selectEl) continue;
@@ -735,12 +750,14 @@ export function createLambertWorkflow(ctx) {
 
   function buildRequest(epochPairOverride = null) {
     const epochPair = normalizeEpochPair(epochPairOverride || selectedEpochPair || defaultSelectedEpochPair(buildSearchRanges()));
+    const dep = String(workflowTransferDepartureBodyEl?.value || "").trim().toLowerCase();
+    const arr = String(workflowTransferArrivalBodyEl?.value || "").trim().toLowerCase();
     return {
-      departure_body: String(workflowTransferDepartureBodyEl?.value || "").trim().toLowerCase(),
-      arrival_body: String(workflowTransferArrivalBodyEl?.value || "").trim().toLowerCase(),
+      departure_body: dep,
+      arrival_body: arr,
       departure_epoch: epochPair.departure_epoch,
       arrival_epoch: epochPair.arrival_epoch,
-      central_body: "sun",
+      central_body: inferLambertCentralBody(dep, arr, lambertBodyCatalog),
       prograde: String(workflowTransferProgradeEl?.value || "true").trim().toLowerCase() !== "false",
       path: String(workflowTransferPathEl?.value || "short").trim().toLowerCase(),
       branch: String(workflowTransferBranchEl?.value || "right").trim().toLowerCase(),
@@ -903,29 +920,35 @@ export function createLambertWorkflow(ctx) {
 
     ctx.form.setEpoch(departureEpoch);
 
+    const central = String(payload.central_body || "sun").trim().toLowerCase() || "sun";
+    const tofSec = Number(payload.tof_seconds);
     ctx.form.setSimulationFields({
       dynType: "builtin",
       modelSelect: "two_body",
       stateType: "cartesian",
       t0: "0",
-      tf: Number.isFinite(Number(payload.tof_seconds)) ? String(payload.tof_seconds) : undefined,
-      npts: Array.isArray(payload.trajectory?.times) && payload.trajectory.times.length > 1 ? String(payload.trajectory.times.length) : undefined,
-      centralBody: "sun",
+      tf: Number.isFinite(tofSec) ? String(tofSec) : undefined,
+      npts: String(suggestedPropagationNumPoints(tofSec)),
+      centralBody: central,
     });
 
     if (Array.isArray(payload.trajectory?.states?.[0])) {
       ctx.form.setInitialState(payload.trajectory.states[0].map((value) => Number(value).toPrecision(16)).join(", "));
     }
 
-    simulationController.ensureBodyChipSelected("sun");
+    if (central === "sun") {
+      simulationController.ensureBodyChipSelected("sun");
+    }
+    simulationController.ensureBodyChipSelected(central);
     simulationController.ensureBodyChipSelected(String(payload.departure_body || ""));
     simulationController.ensureBodyChipSelected(String(payload.arrival_body || ""));
 
+    const centralLabel = getBodyDisplayName(central, lambertBodyCatalog) || central;
     ctx.setMiniStatus(
       workflowTransferStatusEl,
       runAfterSeed
-        ? "Lambert state seeded. Running Sun-centered two-body propagation..."
-        : "Lambert state seeded into a Sun-centered two-body simulation.",
+        ? `Lambert state seeded. Running ${centralLabel}-centered two-body propagation...`
+        : `Lambert state seeded into a ${centralLabel}-centered two-body simulation.`,
     );
     if (runAfterSeed) {
       await simulationController.runSim();

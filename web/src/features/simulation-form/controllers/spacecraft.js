@@ -131,12 +131,12 @@ export function createSpacecraftController({ root }) {
   }
 
   /** Return payload array for all spacecraft cards. */
-  function toPayloadAll(isCr3bp, hasObject) {
+  function toPayloadAll(isCr3bp) {
     const scList = getSpacecraft();
     return scList.map((sc) => {
       const card = cards.get(sc.id);
       const payload = card
-        ? card.toPayload(isCr3bp, hasObject !== false)
+        ? card.toPayload(isCr3bp, true)
         : { state_type: "cartesian", mass_kg: 1000, area_m2: 10, cd: 2.2, cr: 1.2 };
       return { name: sc.name, color: sc.color, ...payload };
     });

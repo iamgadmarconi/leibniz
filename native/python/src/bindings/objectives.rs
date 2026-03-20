@@ -433,7 +433,7 @@ fn parse_context(dict: &Bound<'_, PyDict>) -> PyResult<PlanningContext> {
         "cr3bp" => DynamicsMode::Cr3bp {
             mu_star: get_opt_f64(dict, "mu_star")?.unwrap_or(0.0),
         },
-        "n_body" => DynamicsMode::NBody,
+        "n_body" | "nbody" => DynamicsMode::NBody,
         _ => DynamicsMode::TwoBody { mu },
     };
 

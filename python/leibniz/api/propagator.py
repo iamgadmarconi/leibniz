@@ -21,7 +21,7 @@ from ..types.models.dynamics import (
 from ..types.models.trajectory import Trajectory
 from ..types.specs.burns import BaseBurnSpec
 from ..types.specs.events import EventCondition
-from ..catalog.bodies import resolve_radius_km, resolve_soi_km
+from ..catalog.bodies import resolve_soi_km
 from .scenario import Scenario
 from .spacecraft import Spacecraft
 
@@ -133,210 +133,259 @@ class Propagator:
         burns: Optional[list[BaseBurnSpec]] = None,
         diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> PropagationResult:
-        """Propagate a spacecraft through a scenario over the given time span.
+        """Propagate a single spacecraft. Equivalent to propagate_batch with one item."""
+        results = self.propagate_batch(
+            scenario, [spacecraft], time_span, num_points,
+            burns_per_spacecraft=[burns] if burns else None,
+            diagnostics=diagnostics,
+        )
+        return results[0]
 
-        Returns a PropagationResult with trajectory and optional acceleration diagnostics.
-        Pass burns to propagate with mid-flight maneuvers applied at specified epochs or events.
-        Pass diagnostics config here to override the propagator-level setting.
+    def propagate_batch(
+        self,
+        scenario: Scenario,
+        spacecraft_list: list[Spacecraft],
+        time_span: tuple[float, float],
+        num_points: int = 1000,
+        *,
+        burns_per_spacecraft: Optional[list[Optional[list[BaseBurnSpec]]]] = None,
+        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
+    ) -> list[PropagationResult]:
+        """Propagate multiple spacecraft through the same scenario in parallel.
+
+        ``burns_per_spacecraft`` is a list aligned with ``spacecraft_list``;
+        each entry is the burn list for that spacecraft (or None for no burns).
         """
-        dynamics = scenario.dynamics
+        if not spacecraft_list:
+            return []
 
-        if burns:
-            if isinstance(dynamics, (TwoBodyDynamics, CR3BPDynamics)):
-                return self._propagate_builtin_with_maneuvers(
-                    scenario, spacecraft, time_span, num_points, burns, diagnostics,
-                )
-            elif isinstance(dynamics, NBodyDynamics):
-                return self._propagate_nbody_with_maneuvers(
-                    scenario, spacecraft, time_span, num_points, burns, diagnostics,
-                )
-            else:
-                raise ValidationError("Maneuvers not supported for custom dynamics")
+        burns_list = burns_per_spacecraft or [None] * len(spacecraft_list)
+        if len(burns_list) != len(spacecraft_list):
+            raise ValidationError(
+                f"burns_per_spacecraft length ({len(burns_list)}) "
+                f"!= spacecraft_list length ({len(spacecraft_list)})"
+            )
 
-        if isinstance(dynamics, TwoBodyDynamics):
-            return self._propagate_two_body(scenario, spacecraft, time_span, num_points, diagnostics)
-        elif isinstance(dynamics, NBodyDynamics):
-            return self._propagate_nbody(scenario, spacecraft, time_span, num_points, diagnostics)
-        elif isinstance(dynamics, CR3BPDynamics):
-            return self._propagate_cr3bp(scenario, spacecraft, time_span, num_points, diagnostics)
-        elif isinstance(dynamics, CustomDynamics):
-            return self._propagate_custom(scenario, spacecraft, time_span, num_points, diagnostics)
-        else:
-            raise ValidationError(f"Unsupported dynamics type: {type(dynamics).__name__}")
+        # Custom ODE dynamics cannot use the batch path (uses integrate_jit)
+        if isinstance(scenario.dynamics, CustomDynamics):
+            return [
+                self._propagate_custom(scenario, sc, time_span, num_points, diagnostics)
+                for sc in spacecraft_list
+            ]
 
-    # -- Common setup --------------------------------------------------------
+        # Build shared ephemeris tables for n-body (computed once, shared across all requests)
+        shared_nbody = self._build_shared_nbody(scenario, time_span) if isinstance(scenario.dynamics, NBodyDynamics) else None
 
-    def _prepare(
+        request_dicts = []
+        for sc, sc_burns in zip(spacecraft_list, burns_list):
+            req = self._build_request(scenario, sc, time_span, num_points, sc_burns, diagnostics, shared_nbody)
+            request_dicts.append(req)
+
+        batch_result = _native.integrate_batch_heterogeneous(request_dicts)
+
+        results = []
+        for i, (sc, native_result) in enumerate(zip(spacecraft_list, batch_result["results"])):
+            if native_result is None:
+                error_msg = batch_result["errors"][i]
+                raise ValidationError(f"Propagation failed for '{sc.name}': {error_msg}")
+            results.append(self._postprocess(native_result, scenario, num_points))
+        return results
+
+    # -- Request building (common for single and batch) ----------------------
+
+    def _build_request(
         self,
         scenario: Scenario,
         spacecraft: Spacecraft,
         time_span: tuple[float, float],
         num_points: int,
-        diagnostics_override: Optional[AccelerationDiagnosticsConfig] = None,
-    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-        """Validate inputs and return (y0, t_eval, kwargs)."""
-        if scenario.dynamics is None:
-            raise ValidationError("Scenario has no dynamics set. Call set_two_body(), set_nbody(), etc.")
+        burns: Optional[list[BaseBurnSpec]],
+        diagnostics_override: Optional[AccelerationDiagnosticsConfig],
+        shared_nbody: Optional[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Build a request dict for integrate_batch_heterogeneous."""
+        dynamics = scenario.dynamics
+        if dynamics is None:
+            raise ValidationError("Scenario has no dynamics set.")
         if spacecraft.state is None:
             raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state. Call set_state() first.")
 
         y0 = self._resolve_initial_state(scenario, spacecraft)
         t_eval = np.linspace(time_span[0], time_span[1], num_points)
 
-        # Build typed integrator and pass as part of kwargs
         diag_cfg = diagnostics_override or self._diagnostics
         max_steps = self._config.max_steps
         if diag_cfg and diag_cfg.enabled:
             max_steps = min(max_steps, diag_cfg.max_points)
 
-        integrator = self._build_integrator(max_steps_override=max_steps)
-        kwargs: dict[str, Any] = {"integrator": integrator}
+        req: dict[str, Any] = {
+            "y0": y0,
+            "t_eval": t_eval,
+            "method": self._config.method.value,
+            "rtol": self._config.rtol,
+            "atol": self._config.atol,
+            "max_step": self._config.max_step,
+            "min_step": self._config.min_step,
+            "max_steps": max_steps,
+            "order": self._config.order,
+        }
 
+        # Diagnostics
         if diag_cfg and diag_cfg.enabled:
-            kwargs["return_accel_diagnostics"] = True
-            kwargs["diag_max_points"] = diag_cfg.max_points
+            req["return_accel_diagnostics"] = True
+            req["diag_max_points"] = diag_cfg.max_points
 
-        return y0, t_eval, kwargs
-
-    # -- Two-body ------------------------------------------------------------
-
-    def _propagate_two_body(
-        self,
-        scenario: Scenario,
-        spacecraft: Spacecraft,
-        time_span: tuple[float, float],
-        num_points: int,
-        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
-    ) -> PropagationResult:
-        dynamics: TwoBodyDynamics = scenario.dynamics  # type: ignore[assignment]
-        y0, t_eval, kwargs = self._prepare(
-            scenario, spacecraft, time_span, num_points, diagnostics,
-        )
+        # Perturbations
         perturbations = self._build_perturbations(scenario, spacecraft)
         if perturbations:
-            kwargs["perturbations"] = perturbations
-        # Pass SPICE body ID so Rust builds perturbation providers internally
-        cb = scenario.central_body
-        if cb and scenario.epoch:
-            ephemeris = EphemerisService.get()
-            entry = ephemeris.resolve_body(cb)
-            kwargs["central_body_spice_id"] = str(entry.spice_id)
-            kwargs["epoch"] = scenario.epoch.value
+            req["perturbations"] = perturbations
 
-        result = _native.integrate_native(
-            "two_body", {"mu": dynamics.mu}, y0, t_eval, **kwargs,
-        )
-        prop_result = self._to_result(result, scenario)
+        # Burns
+        if burns:
+            body_names = dynamics.bodies if isinstance(dynamics, NBodyDynamics) else None
+            req["burns"] = [self._serialize_burn(b, body_names) for b in burns]
 
-        # Offset body-centered trajectory to heliocentric
-        cb = scenario.central_body
-        if cb and cb != "sun" and scenario.epoch:
-            prop_result.trajectory.states = self._offset_to_heliocentric(
-                prop_result.trajectory.states,
-                prop_result.trajectory.times,
-                scenario.epoch.value,
-                cb,
-            )
-        return prop_result
+        # Model-specific fields
+        if isinstance(dynamics, TwoBodyDynamics):
+            req["model_id"] = "two_body"
+            req["params"] = {"mu": dynamics.mu}
+            cb = scenario.central_body
+            if cb and scenario.epoch:
+                ephemeris = EphemerisService.get()
+                entry = ephemeris.resolve_body(cb)
+                req["central_body_spice_id"] = str(entry.spice_id)
+                req["epoch"] = scenario.epoch.value
 
-    # -- N-body --------------------------------------------------------------
+        elif isinstance(dynamics, NBodyDynamics):
+            if shared_nbody is None:
+                raise ValidationError("N-body shared data not built")
+            req["nbody_mus"] = shared_nbody["body_mus"]
+            req["nbody_positions_flat"] = shared_nbody["positions_flat"]
+            req["nbody_sample_times"] = shared_nbody["sample_times_rel"]
+            req["nbody_n_bodies"] = shared_nbody["n_bodies"]
+            if shared_nbody.get("sun_body_index") is not None:
+                req["sun_body_index"] = shared_nbody["sun_body_index"]
+            if shared_nbody.get("central_body_index") is not None:
+                req["central_body_index"] = shared_nbody["central_body_index"]
 
-    def _propagate_nbody(
+        elif isinstance(dynamics, CR3BPDynamics):
+            mu = dynamics.mu if dynamics.mu is not None else _native.cr3bp_mu_for_system(dynamics.system)
+            req["model_id"] = "cr3bp"
+            req["params"] = {"mu": mu}
+
+        else:
+            raise ValidationError(f"Unsupported dynamics type: {type(dynamics).__name__}")
+
+        return req
+
+    def _build_shared_nbody(
         self,
         scenario: Scenario,
-        spacecraft: Spacecraft,
         time_span: tuple[float, float],
-        num_points: int,
-        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
-    ) -> PropagationResult:
+    ) -> dict[str, Any]:
+        """Pre-compute n-body ephemeris tables shared across all spacecraft."""
         dynamics: NBodyDynamics = scenario.dynamics  # type: ignore[assignment]
-        y0, t_eval, kwargs = self._prepare(
-            scenario, spacecraft, time_span, num_points, diagnostics,
-        )
-        perturbations = self._build_perturbations(scenario, spacecraft)
-        if perturbations:
-            kwargs["perturbations"] = perturbations
-
         ephemeris = EphemerisService.get()
-
         epoch = dynamics.epoch.value
         sample_times = ephemeris.compute_sample_times(
             epoch + time_span[0], epoch + time_span[1],
         )
         tables = ephemeris.build_ephemeris_tables(dynamics.bodies, sample_times)
+        body_names = dynamics.bodies
 
-        body_mus = np.asarray([t["mu"] for t in tables], dtype=np.float64)
-        positions_flat = np.asarray(
-            [p for t in tables for p in t["positions"]], dtype=np.float64
-        )
-        sample_times_rel = np.asarray(
-            [s - epoch for s in sample_times], dtype=np.float64
-        )
+        sun_idx = next((i for i, b in enumerate(body_names) if b.strip().lower() == "sun"), None)
+        central = scenario.central_body
+        central_idx = next(
+            (i for i, b in enumerate(body_names) if b.strip().lower() == central),
+            None,
+        ) if central else None
 
-        result = _native.integrate_nbody(
-            body_mus, positions_flat, sample_times_rel,
-            len(tables), y0, t_eval, **kwargs,
-        )
-        return self._to_result(result, scenario)
+        return {
+            "body_mus": np.asarray([t["mu"] for t in tables], dtype=np.float64),
+            "positions_flat": np.asarray(
+                [p for t in tables for p in t["positions"]], dtype=np.float64,
+            ),
+            "sample_times_rel": np.asarray([s - epoch for s in sample_times], dtype=np.float64),
+            "n_bodies": len(tables),
+            "sun_body_index": sun_idx,
+            "central_body_index": central_idx,
+        }
 
-    # -- CR3BP ---------------------------------------------------------------
+    # -- Postprocessing (common for single and batch) ------------------------
 
-    def _propagate_cr3bp(
+    def _postprocess(
         self,
+        native_result: Any,
         scenario: Scenario,
-        spacecraft: Spacecraft,
-        time_span: tuple[float, float],
         num_points: int,
-        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> PropagationResult:
-        dynamics: CR3BPDynamics = scenario.dynamics  # type: ignore[assignment]
-        y0, t_eval, kwargs = self._prepare(
-            scenario, spacecraft, time_span, num_points, diagnostics,
-        )
+        """Convert a native PropagationResult into a Python PropagationResult.
 
-        mu = dynamics.mu
-        if mu is None:
-            mu = _native.cr3bp_mu_for_system(dynamics.system)
+        Handles heliocentric offset, CR3BP dimensionalization, diagnostics parsing,
+        and maneuver result resampling uniformly.
+        """
+        dynamics = scenario.dynamics
+        times = native_result.times
+        states = native_result.states
 
-        result = _native.integrate_native(
-            "cr3bp", {"mu": mu}, y0, t_eval, **kwargs,
-        )
-        raw = self._to_result(result, scenario)
+        if hasattr(times, "tolist"):
+            times = times.tolist()
+        if hasattr(states, "tolist"):
+            states = states.tolist()
 
-        # Dimensionalize: nondimensional rotating → dimensional barycentric
-        # inertial (km, km/s, seconds) using the native convert function.
-        converted = _native.convert_cr3bp_output(
-            dynamics.system,
-            raw.trajectory.times,
-            raw.trajectory.states,
-        )
+        # Extract resolved maneuver epochs
+        resolved_epochs = None
+        raw_epochs = native_result.resolved_maneuver_epochs
+        if hasattr(raw_epochs, "tolist"):
+            raw_epochs = raw_epochs.tolist()
+        if raw_epochs and len(raw_epochs) > 0:
+            resolved_epochs = [float(e) for e in raw_epochs]
 
-        # Offset from barycentric to heliocentric using the system barycenter's
-        # SPICE state, so the trajectory is in the same frame as body ephemeris.
-        dim_times = converted["times"]
-        dim_states = converted["states"]
-        if scenario.epoch is not None:
-            system_info = _native.cr3bp_system_info(dynamics.system)
-            primary = system_info["primary"]
-            secondary = system_info["secondary"]
-            dim_states = self._offset_cr3bp_to_heliocentric(
-                dim_states, dim_times, scenario.epoch.value,
-                primary, secondary, system_info["mu"],
-            )
+        # Resample if maneuver path produced adaptive output
+        if resolved_epochs and len(times) != num_points:
+            times_arr = np.asarray(times, dtype=np.float64)
+            states_arr = np.asarray(states, dtype=np.float64)
+            target_times = np.linspace(times_arr[0], times_arr[-1], num_points)
+            resampled = _native.resample_trajectory(times_arr, states_arr, target_times)
+            times = target_times.tolist()
+            states = resampled.tolist()
+
+        # Parse acceleration diagnostics
+        accel_diag = self._parse_acceleration_diagnostics(native_result.accel_diagnostics)
+
+        # CR3BP: dimensionalize and offset to heliocentric
+        if isinstance(dynamics, CR3BPDynamics):
+            converted = _native.convert_cr3bp_output(dynamics.system, times, states)
+            times = converted["times"]
+            states = converted["states"]
+            if scenario.epoch is not None:
+                system_info = _native.cr3bp_system_info(dynamics.system)
+                states = self._offset_cr3bp_to_heliocentric(
+                    states, times, scenario.epoch.value,
+                    system_info["primary"], system_info["secondary"], system_info["mu"],
+                )
+        # Two-body / Custom: offset body-centered to heliocentric
+        elif isinstance(dynamics, (TwoBodyDynamics, CustomDynamics)):
+            cb = scenario.central_body
+            if cb and cb != "sun" and scenario.epoch:
+                states = self._offset_to_heliocentric(states, times, scenario.epoch.value, cb)
+
+        # N-body states are already heliocentric (sun-centered)
 
         trajectory = Trajectory(
-            times=dim_times,
-            states=dim_states,
-            frame=raw.trajectory.frame,
-            epoch_offset=raw.trajectory.epoch_offset,
-            central_body=raw.trajectory.central_body,
+            times=times,
+            states=states,
+            frame=scenario.frame,
+            epoch_offset=scenario.epoch,
+            central_body=scenario.central_body,
         )
         return PropagationResult(
             trajectory=trajectory,
-            acceleration_diagnostics=raw.acceleration_diagnostics,
+            acceleration_diagnostics=accel_diag,
+            resolved_maneuver_epochs=resolved_epochs,
         )
 
-    # -- Custom ODE ----------------------------------------------------------
+    # -- Custom ODE (cannot batch — uses integrate_jit) ----------------------
 
     def _propagate_custom(
         self,
@@ -347,149 +396,27 @@ class Propagator:
         diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> PropagationResult:
         dynamics: CustomDynamics = scenario.dynamics  # type: ignore[assignment]
-        y0, t_eval, kwargs = self._prepare(
-            scenario, spacecraft, time_span, num_points, diagnostics,
-        )
+        if spacecraft.state is None:
+            raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state.")
+
+        y0 = self._resolve_initial_state(scenario, spacecraft)
+        t_eval = np.linspace(time_span[0], time_span[1], num_points)
+
+        diag_cfg = diagnostics or self._diagnostics
+        max_steps = self._config.max_steps
+        if diag_cfg and diag_cfg.enabled:
+            max_steps = min(max_steps, diag_cfg.max_points)
+
+        integrator = self._build_integrator(max_steps_override=max_steps)
+        kwargs: dict[str, Any] = {"integrator": integrator}
+        if diag_cfg and diag_cfg.enabled:
+            kwargs["return_accel_diagnostics"] = True
+            kwargs["diag_max_points"] = diag_cfg.max_points
 
         result = _native.integrate_jit(
             dynamics.equations, dynamics.constants, y0, t_eval, **kwargs,
         )
-        prop_result = self._to_result(result, scenario)
-
-        # Offset body-centered trajectory to heliocentric
-        cb = scenario.central_body
-        if cb and cb != "sun" and scenario.epoch:
-            prop_result.trajectory.states = self._offset_to_heliocentric(
-                prop_result.trajectory.states,
-                prop_result.trajectory.times,
-                scenario.epoch.value,
-                cb,
-            )
-        return prop_result
-
-    # -- Builtin with maneuvers ----------------------------------------------
-
-    def _propagate_builtin_with_maneuvers(
-        self,
-        scenario: Scenario,
-        spacecraft: Spacecraft,
-        time_span: tuple[float, float],
-        num_points: int,
-        burns: list[BaseBurnSpec],
-        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
-    ) -> PropagationResult:
-        """Propagate two-body or CR3BP dynamics with mid-flight burns."""
-        dynamics = scenario.dynamics
-        y0, t_eval, kwargs = self._prepare(
-            scenario, spacecraft, time_span, num_points, diagnostics,
-        )
-
-        if isinstance(dynamics, TwoBodyDynamics):
-            model_id = "two_body"
-            params: dict[str, Any] = {"mu": dynamics.mu}
-        else:
-            dynamics_cr3bp: CR3BPDynamics = dynamics  # type: ignore[assignment]
-            model_id = "cr3bp"
-            mu = dynamics_cr3bp.mu
-            if mu is None:
-                mu = _native.cr3bp_mu_for_system(dynamics_cr3bp.system)
-            params = {"mu": mu}
-
-        for burn in burns:
-            if burn.trigger and burn.trigger.condition.requires_nbody:
-                raise ValidationError(
-                    f"Event condition '{burn.trigger.condition.value}' requires n-body dynamics"
-                )
-
-        serialized = [self._serialize_burn(b) for b in burns]
-        kwargs["steps_per_segment"] = max(2, num_points // max(1, len(burns) + 1))
-
-        raw = _native.integrate_native_with_maneuvers(
-            model_id, params, y0, t_eval, serialized, **kwargs,
-        )
-        prop_result = self._maneuver_raw_to_result(raw, num_points, scenario)
-
-        # Offset body-centered trajectory to heliocentric (matches _propagate_two_body)
-        cb = scenario.central_body
-        if isinstance(dynamics, TwoBodyDynamics) and cb and cb != "sun" and scenario.epoch:
-            prop_result.trajectory.states = self._offset_to_heliocentric(
-                prop_result.trajectory.states,
-                prop_result.trajectory.times,
-                scenario.epoch.value,
-                cb,
-            )
-        return prop_result
-
-    # -- N-body with maneuvers -----------------------------------------------
-
-    def _propagate_nbody_with_maneuvers(
-        self,
-        scenario: Scenario,
-        spacecraft: Spacecraft,
-        time_span: tuple[float, float],
-        num_points: int,
-        burns: list[BaseBurnSpec],
-        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
-    ) -> PropagationResult:
-        """Propagate n-body dynamics with mid-flight burns."""
-        dynamics: NBodyDynamics = scenario.dynamics  # type: ignore[assignment]
-        y0, t_eval, kwargs = self._prepare(
-            scenario, spacecraft, time_span, num_points, diagnostics,
-        )
-
-        ephemeris = EphemerisService.get()
-
-        epoch = dynamics.epoch.value
-        sample_times = ephemeris.compute_sample_times(
-            epoch + time_span[0], epoch + time_span[1],
-        )
-        tables = ephemeris.build_ephemeris_tables(dynamics.bodies, sample_times)
-        body_names = dynamics.bodies
-
-        body_mus = np.asarray([t["mu"] for t in tables], dtype=np.float64)
-        positions_flat = np.asarray(
-            [p for t in tables for p in t["positions"]], dtype=np.float64
-        )
-        sample_times_rel = np.asarray(
-            [s - epoch for s in sample_times], dtype=np.float64
-        )
-
-        # Central body positions for frame origin interpolation
-        central = scenario.central_body
-        central_idx: Optional[int] = None
-        central_positions: Optional[np.ndarray] = None
-        if central:
-            central_idx = next(
-                (i for i, b in enumerate(body_names) if b.strip().lower() == central),
-                None,
-            )
-            if central_idx is not None:
-                central_positions = np.array(
-                    tables[central_idx]["positions"], dtype=np.float64,
-                )
-
-        serialized = []
-        for burn in burns:
-            b = self._serialize_burn(burn, body_names)
-            b_epoch = b.get("epoch")
-            b_frame = b.get("frame", "inertial")
-            if b_epoch is not None and b_frame != "inertial" and central_positions is not None:
-                b["frame_origin"] = self._interpolate_frame_origin(
-                    b_epoch, sample_times_rel, central_positions,
-                )
-            serialized.append(b)
-
-        kwargs["steps_per_segment"] = max(2, num_points // max(1, len(burns) + 1))
-        if central_idx is not None:
-            kwargs["central_body_index"] = central_idx
-        kwargs["soi_radii"] = [resolve_soi_km(b) for b in body_names]
-        kwargs["body_radii"] = [resolve_radius_km(b) for b in body_names]
-
-        raw = _native.integrate_nbody_with_maneuvers(
-            body_mus, positions_flat, sample_times_rel,
-            len(body_names), y0, t_eval, serialized, **kwargs,
-        )
-        return self._maneuver_raw_to_result(raw, num_points, scenario)
+        return self._postprocess(result, scenario, num_points)
 
     # -- Initial state resolution --------------------------------------------
 
@@ -722,91 +649,6 @@ class Propagator:
             out["epoch"] = 0.0
 
         return out
-
-    @staticmethod
-    def _interpolate_frame_origin(
-        epoch: float,
-        sample_times: np.ndarray,
-        positions: np.ndarray,
-    ) -> list[float]:
-        """Interpolate central body state at a burn epoch for frame origin."""
-        pos = [float(np.interp(epoch, sample_times, positions[:, k])) for k in range(3)]
-        dt = 1.0
-        pos_fwd = [float(np.interp(epoch + dt, sample_times, positions[:, k])) for k in range(3)]
-        pos_bwd = [float(np.interp(epoch - dt, sample_times, positions[:, k])) for k in range(3)]
-        vel = [(pos_fwd[k] - pos_bwd[k]) / (2.0 * dt) for k in range(3)]
-        return pos + vel
-
-    def _maneuver_raw_to_result(
-        self,
-        raw: Any,
-        num_points: int,
-        scenario: Scenario,
-    ) -> PropagationResult:
-        """Convert native ManeuverResult to PropagationResult.
-
-        The native maneuver integrators now return a ManeuverResult object
-        with .times, .states, .resolved_maneuver_epochs attributes.
-        We resample the adaptive results to a uniform grid.
-        """
-        raw_times = raw.times
-        raw_states = raw.states
-        resolved_epochs_arr = raw.resolved_maneuver_epochs
-
-        # Resample adaptive results to uniform grid
-        times_arr = np.asarray(raw_times, dtype=np.float64)
-        states_arr = np.asarray(raw_states, dtype=np.float64)
-        target_times = np.linspace(times_arr[0], times_arr[-1], num_points)
-        resampled = _native.resample_trajectory(times_arr, states_arr, target_times)
-
-        times = target_times.tolist()
-        states = resampled.tolist()
-
-        trajectory = Trajectory(
-            times=times,
-            states=states,
-            frame=scenario.frame,
-            epoch_offset=scenario.epoch,
-            central_body=scenario.central_body,
-        )
-
-        resolved_epochs = None
-        if resolved_epochs_arr is not None:
-            resolved_epochs = [float(e) for e in resolved_epochs_arr]
-
-        return PropagationResult(
-            trajectory=trajectory,
-            resolved_maneuver_epochs=resolved_epochs,
-        )
-
-    # -- Result conversion ---------------------------------------------------
-
-    def _to_result(self, result: Any, scenario: Scenario) -> PropagationResult:
-        """Convert native backend PropagationResult to a Python PropagationResult.
-
-        The native module now returns a PropagationResult object with
-        .times, .states, .accel_diagnostics attributes.
-        """
-        times = result.times
-        states = result.states
-
-        if hasattr(times, "tolist"):
-            times = times.tolist()
-        if hasattr(states, "tolist"):
-            states = states.tolist()
-
-        trajectory = Trajectory(
-            times=times,
-            states=states,
-            frame=scenario.frame,
-            epoch_offset=scenario.epoch,
-            central_body=scenario.central_body,
-        )
-
-        # Extract acceleration diagnostics from the native result object
-        accel_diag_raw = result.accel_diagnostics
-        accel_diag = self._parse_acceleration_diagnostics(accel_diag_raw)
-        return PropagationResult(trajectory=trajectory, acceleration_diagnostics=accel_diag)
 
     # -- Diagnostics parsing -------------------------------------------------
 

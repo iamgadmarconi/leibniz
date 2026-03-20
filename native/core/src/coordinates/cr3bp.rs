@@ -123,7 +123,7 @@ pub fn inertial_to_rotating(state: &[f64; 6], t: f64) -> [f64; 6] {
 /// Also returns the dimensionless mass parameter μ.
 ///
 /// Nondimensionalisation:
-/// - Length unit: `d` (primary–secondary distance)
+/// - Length unit: `d` (primary-secondary distance)
 /// - Time unit: `1/n` (mean motion period / 2π)
 /// - Velocity unit: `d · n`
 pub fn to_crtbp_units(state_si: &[f64; 6], m1: f64, m2: f64, distance: f64) -> ([f64; 6], f64) {
