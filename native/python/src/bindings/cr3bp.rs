@@ -907,6 +907,8 @@ fn propagate_periodic_orbit(
             providers: dynamics::providers::ProviderBundleSpec::default(),
             event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
             diagnostics: DiagnosticsOptions::default(),
+            burns: Vec::new(),
+            event_context: native_core::maneuvers::event_conditions::EventContext::default(),
         },
     )?;
     let validated = Validatable::validate(request)?;

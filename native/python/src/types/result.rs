@@ -17,6 +17,7 @@ pub struct PropagationResult {
     pub(crate) event_time: Option<f64>,
     pub(crate) event_state: Option<Vec<f64>>,
     pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
+    pub(crate) resolved_maneuver_epochs: Vec<f64>,
 }
 
 #[pymethods]
@@ -72,6 +73,11 @@ impl PropagationResult {
         self.accel_diagnostics.clone()
     }
 
+    #[getter]
+    fn resolved_maneuver_epochs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.resolved_maneuver_epochs.clone())
+    }
+
     /// Escape hatch for JSON serialization in server routes.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
@@ -86,6 +92,9 @@ impl PropagationResult {
         if let Some(diag) = &self.accel_diagnostics {
             d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
         }
+        if !self.resolved_maneuver_epochs.is_empty() {
+            d.set_item("resolved_maneuver_epochs", self.resolved_maneuver_epochs(py))?;
+        }
         Ok(d)
     }
 
@@ -99,6 +108,24 @@ impl PropagationResult {
 }
 
 impl PropagationResult {
+    pub(crate) fn from_response(
+        resp: native_core::propagation::service::PropagationResponse,
+    ) -> Self {
+        Self {
+            dim: resp.result.dim,
+            accepted_steps: resp.result.accepted_steps,
+            rejected_steps: resp.result.rejected_steps,
+            event_hit: resp.result.event_hit,
+            event_time: resp.result.event_time,
+            event_state: resp.result.event_state,
+            times: resp.result.times,
+            states_flat: resp.result.states_flat,
+            derivatives_flat: resp.result.derivatives_flat,
+            accel_diagnostics: resp.accel_diagnostics.map(AccelerationDiagnostics::from_core),
+            resolved_maneuver_epochs: resp.resolved_maneuver_epochs,
+        }
+    }
+
     pub(crate) fn from_integration_result(
         result: native_core::integrators::IntegrationResult,
         accel_diagnostics: Option<native_core::dynamics::perturbations::AccelDiagnostics>,
@@ -114,6 +141,7 @@ impl PropagationResult {
             states_flat: result.states_flat,
             derivatives_flat: result.derivatives_flat,
             accel_diagnostics: accel_diagnostics.map(AccelerationDiagnostics::from_core),
+            resolved_maneuver_epochs: Vec::new(),
         }
     }
 }

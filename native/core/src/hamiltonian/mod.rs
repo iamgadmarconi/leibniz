@@ -2,12 +2,12 @@
 ///
 /// # Module structure
 ///
-/// - `point`        – libration point data types (collinear, triangular)
-/// - `construction` – build polynomial Hamiltonians (T/R/A recurrences, potential, kinetic, Coriolis)
-/// - `transforms`   – coordinate system changes (complexification, local/modal/synodic)
-/// - `lie`          – core Lie series operations (homological equation, exp(L_G))
-/// - `center`       – center-manifold partial normalization
-/// - `normal`       – full normal-form reduction
+/// - `point`        - libration point data types (collinear, triangular)
+/// - `construction` - build polynomial Hamiltonians (T/R/A recurrences, potential, kinetic, Coriolis)
+/// - `transforms`   - coordinate system changes (complexification, local/modal/synodic)
+/// - `lie`          - core Lie series operations (homological equation, exp(L_G))
+/// - `center`       - center-manifold partial normalization
+/// - `normal`       - full normal-form reduction
 
 pub mod center;
 pub mod construction;

@@ -48,6 +48,16 @@ def _build_planning_context(
     elif isinstance(dynamics, NBodyDynamics):
         ctx["body_names"] = dynamics.bodies
 
+    # The native planner always requires ``mu`` (central-body GM) for Keplerian
+    # coasts and two-body fallbacks, even when the scenario is n-body or CR3BP.
+    if "mu" not in ctx:
+        body_key = (scenario.central_body or "earth").strip().lower()
+        body_entry = BODY_CATALOG.get(body_key)
+        if body_entry and body_entry.mu:
+            ctx["mu"] = body_entry.mu
+        else:
+            ctx["mu"] = 398600.4418
+
     if scenario.central_body:
         ctx["central_body"] = scenario.central_body
         body_entry = BODY_CATALOG.get(scenario.central_body.strip().lower())

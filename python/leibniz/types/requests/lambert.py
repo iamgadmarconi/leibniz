@@ -3,6 +3,7 @@ from __future__ import annotations
 from pydantic import Field, field_validator, model_validator
 
 from ..base import LeibnizBaseModel
+from ...catalog.bodies import infer_central_body
 from ...core.errors import ValidationError
 from ..models.epoch import Epoch
 from ..models.lambert import LambertBranch, LambertDirection, LambertPath
@@ -13,7 +14,10 @@ class BaseLambertRequest(LeibnizBaseModel):
     arrival_body: str
     departure_epoch: Epoch
     arrival_epoch: Epoch
-    central_body: str = "sun"
+    central_body: str = Field(
+        default="sun",
+        description="Overwritten after validation: inferred from departure/arrival (e.g. Earth-Moon → earth, Io-Europa → jupiter).",
+    )
     direction: LambertDirection = LambertDirection.PROGRADE
     path: LambertPath = LambertPath.SHORT
     branch: LambertBranch = LambertBranch.RIGHT
@@ -30,6 +34,9 @@ class BaseLambertRequest(LeibnizBaseModel):
             raise ValidationError("departure_body and arrival_body must be different")
         if self.arrival_epoch.value <= self.departure_epoch.value:
             raise ValidationError("arrival_epoch must be later than departure_epoch")
+        self.central_body = infer_central_body(
+            self.departure_body, self.arrival_body
+        )
         return self
 
 

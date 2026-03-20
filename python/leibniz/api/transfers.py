@@ -9,7 +9,7 @@ import numpy as np
 
 import leibniz._native as _native
 
-from ..catalog.bodies import BODY_CATALOG
+from ..catalog.bodies import BODY_CATALOG, infer_central_body
 from ..core.ephemeris import EphemerisService
 from ..types.configs.mga import (
     MGADSMAlgorithmConfig,
@@ -87,11 +87,16 @@ class Transfer:
         from_body: str,
         to_body: str,
         *,
-        central_body: str = "sun",
+        central_body: Optional[str] = None,
     ) -> None:
         dep_key, dep_entry = resolve_body(from_body)
         arr_key, arr_entry = resolve_body(to_body)
-        cb_key, cb_entry = resolve_body(central_body)
+        cb_raw = (
+            str(central_body).strip().lower()
+            if central_body is not None and str(central_body).strip()
+            else infer_central_body(dep_key, arr_key)
+        )
+        cb_key, cb_entry = resolve_body(cb_raw)
 
         self._dep_key = dep_key
         self._arr_key = arr_key
@@ -141,7 +146,7 @@ class Transfer:
         mu = float(self._cb_entry.mu)
         _log.info(
             "Transfer.lambert: positions/velocities from ephemeris relative to observer=%r; "
-            "solver mu from central %r (mu=%.6g km^3/s^2); arc refit uses native two_body with same mu only",
+            "solver mu from central %r (mu=%.6g km^3/s^2); arc sampled via Kepler (same as MGA legs)",
             self._cb_key,
             self._cb_key,
             mu,
@@ -173,20 +178,10 @@ class Transfer:
         v1 = np.array(raw.v1, dtype=np.float64)
         v2 = np.array(raw.v2, dtype=np.float64)
         transfer_y0 = np.concatenate((dep_state[:3], v1))
-        t_eval = np.linspace(0.0, tof, max(n_samples, 2))
-
-        _integrator = _native.Integrator(
-            method="dop853", rtol=1e-10, atol=1e-10,
-            max_step=1e300, min_step=1e-12, max_steps=1_000_000, order=8,
-        )
-        prop = _native.integrate_native(
-            "two_body", {"mu": mu}, transfer_y0, t_eval,
-            integrator=_integrator,
-        )
-
-        # integrate_native returns a PropagationResult object
-        times = prop.times
-        states = prop.states
+        n_samp = max(int(n_samples), 2)
+        kepler = _native.sample_two_body_kepler_arc(transfer_y0, float(tof), mu, n_samp)
+        times = kepler["times"]
+        states = kepler["states"]
         if hasattr(times, "tolist"):
             times = times.tolist()
         if hasattr(states, "tolist"):

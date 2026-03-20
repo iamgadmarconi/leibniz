@@ -356,23 +356,20 @@ fn dop853_build_dense_cache(
 }
 
 fn dop853_eval_dense(y_old: &[f64], f_cache: &[f64], dim: usize, x: f64, out: &mut [f64]) {
+    let one_minus_x = 1.0 - x;
     for d in 0..dim {
         out[d] = 0.0;
     }
 
     for i in (0..IP).rev() {
         let base = i * dim;
-        for d in 0..dim {
-            out[d] += f_cache[base + d];
-        }
         if (IP - 1 - i) % 2 == 0 {
-            for v in out.iter_mut().take(dim) {
-                *v *= x;
+            for d in 0..dim {
+                out[d] = (out[d] + f_cache[base + d]) * x;
             }
         } else {
-            let one_minus_x = 1.0 - x;
-            for v in out.iter_mut().take(dim) {
-                *v *= one_minus_x;
+            for d in 0..dim {
+                out[d] = (out[d] + f_cache[base + d]) * one_minus_x;
             }
         }
     }
@@ -527,7 +524,7 @@ pub fn integrate_dop853(
         derivatives_flat.extend_from_slice(&k_flat[..dim]);
 
         let mut g_prev = event_cb.eval(t, &y)?;
-        let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
+        let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 8, rtol, atol, min_step, max_step)?;
         let mut err_prev = -1.0;
         let mut accepted = 0usize;
         let mut rejected = 0usize;
@@ -723,7 +720,7 @@ pub fn integrate_dop853(
     derivatives_flat[..dim].copy_from_slice(&k_flat[..dim]);
     let mut eval_idx = 1usize;
 
-    let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
+    let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 8, rtol, atol, min_step, max_step)?;
     let mut err_prev = -1.0;
     let mut accepted = 0usize;
     let mut rejected = 0usize;

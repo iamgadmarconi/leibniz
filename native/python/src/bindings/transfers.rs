@@ -1476,6 +1476,29 @@ fn compute_tisserand_grids<'py>(
     Ok(out)
 }
 
+/// Uniform-time samples along an unperturbed two-body arc (Kepler propagation).
+/// Same kernel as MGA `propagate_mga` leg sampling; matches Lambert conic after `solve_lambert`.
+#[pyfunction]
+#[pyo3(signature = (state0, dt_seconds, mu, n_samples))]
+fn sample_two_body_kepler_arc<'py>(
+    py: Python<'py>,
+    state0: PyReadonlyArray1<'py, f64>,
+    dt_seconds: f64,
+    mu: f64,
+    n_samples: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s0 = read_state_vec6("state0", state0.as_slice()?)?;
+    let (times, states) =
+        sample_two_body_segment(s0, dt_seconds, mu, n_samples).map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("times", times)?;
+    out.set_item(
+        "states",
+        states.iter().map(|row| row.to_vec()).collect::<Vec<Vec<f64>>>(),
+    )?;
+    Ok(out)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_lambert, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_porkchop, m)?)?;
@@ -1489,5 +1512,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(enumerate_mga_sequences_native, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_mga, m)?)?;
+    m.add_function(wrap_pyfunction!(sample_two_body_kepler_arc, m)?)?;
     Ok(())
 }

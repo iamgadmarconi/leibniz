@@ -86,6 +86,15 @@ def simulate(req: SimulationRequest):
         scenario.add_body(req.scenario.central_body, central=True)
         scenario.set_custom(dynamics.equations, dynamics.constants)
 
+    # Perturbations may name bodies not yet in the scenario (e.g. Earth drag/SRP
+    # while two-body central is Sun after a Lambert seed). Register those bodies
+    # as non-central attractors / configs only — dynamics stay two-body/n-body/CR3BP.
+    if req.scenario.perturbations:
+        for body_name in req.scenario.perturbations:
+            key = body_name.strip().lower()
+            if key not in scenario.bodies:
+                scenario.add_body(body_name, central=False)
+
     # -- Perturbations (per-body dict) ------------------------------------------
     if req.scenario.perturbations:
         for body_name, p in req.scenario.perturbations.items():
@@ -96,17 +105,14 @@ def simulate(req: SimulationRequest):
             if p.srp.enabled:
                 scenario.add_perturbation(body_name, srp=p.srp)
 
-    # -- Build Propagator -------------------------------------------------------
+    # -- Build spacecraft and propagate in batch ---------------------------------
     prop = Propagator(
         config=req.propagator.integrator,
         diagnostics=req.propagator.diagnostics,
     )
 
-    # -- Propagate each spacecraft ---------------------------------------------
-    trajectories = []
-    all_trajectory_objects = []  # raw Trajectory objects for state cache
-    first_trajectory = None
-
+    spacecraft_objects = []
+    burns_per_spacecraft = []
     for sc_spec in req.spacecraft:
         sc = Spacecraft(
             sc_spec.name,
@@ -129,23 +135,24 @@ def simulate(req: SimulationRequest):
                 )
                 cart = to_cartesian(elems, mu)
                 sv = cart.to_list()
-            sc.set_state(
-                sv,
-                frame=sc_spec.state.frame,
-                epoch=sc_spec.state.epoch,
-            )
+            sc.set_state(sv, frame=sc_spec.state.frame, epoch=sc_spec.state.epoch)
+        spacecraft_objects.append(sc)
 
         planner_spec = (req.planner or {}).get(sc_spec.name)
-        burns = planner_spec.burns if planner_spec and planner_spec.burns else None
-        result = prop.propagate(
-            scenario, sc, req.time_span, req.num_points, burns=burns,
+        burns_per_spacecraft.append(
+            planner_spec.burns if planner_spec and planner_spec.burns else None,
         )
 
+    results = prop.propagate_batch(
+        scenario, spacecraft_objects, req.time_span, req.num_points,
+        burns_per_spacecraft=burns_per_spacecraft,
+    )
+
+    trajectories = []
+    all_trajectory_objects = []
+    for sc_spec, result in zip(req.spacecraft, results):
         trajectory = result.trajectory
         all_trajectory_objects.append(trajectory)
-        if first_trajectory is None:
-            first_trajectory = trajectory
-
         trajectories.append({
             "name": sc_spec.name,
             "color": sc_spec.color,
@@ -165,7 +172,7 @@ def simulate(req: SimulationRequest):
     sample_times = None
 
     if all_trajectory_objects:
-        ref_traj = first_trajectory
+        ref_traj = all_trajectory_objects[0]
         if isinstance(dynamics, NBodyDynamics):
             epoch = dynamics.epoch.value
             sample_times = [epoch + t for t in ref_traj.times]

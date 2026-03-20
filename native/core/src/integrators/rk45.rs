@@ -267,7 +267,7 @@ pub fn integrate_rk45(
         derivatives_flat.extend_from_slice(&k_flat[..dim]);
 
         let mut g_prev = event_cb.eval(t, &y)?;
-        let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
+        let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 5, rtol, atol, min_step, max_step)?;
         let mut err_prev = -1.0;
         let mut accepted = 0usize;
         let mut rejected = 0usize;
@@ -451,7 +451,7 @@ pub fn integrate_rk45(
     derivatives_flat[..dim].copy_from_slice(&k_flat[..dim]);
     let mut eval_idx = 1usize;
 
-    let mut h = compute_initial_step(&y, &k_flat[..dim], rtol, atol, min_step, max_step);
+    let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 5, rtol, atol, min_step, max_step)?;
     let mut err_prev = -1.0;
     let mut accepted = 0usize;
     let mut rejected = 0usize;

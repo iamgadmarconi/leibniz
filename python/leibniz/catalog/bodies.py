@@ -108,6 +108,41 @@ def _build_body_catalog() -> dict[str, LeibnizBody]:
 BODY_CATALOG: dict[str, LeibnizBody] = _build_body_catalog()
 
 
+def infer_central_body(departure_key: str, arrival_key: str) -> str:
+    """Central body for a single conic Lambert arc (patched-conics style).
+
+    - Planets orbiting the Sun use heliocentric ``sun``.
+    - A planet and its natural satellite use the planet (e.g. Earth-Moon → ``earth``).
+    - Co-orbiting satellites share the same parent (e.g. Io-Europa → ``jupiter``).
+    - If either endpoint is the Sun, the arc is heliocentric about ``sun``.
+    - Unknown catalog keys fall back to ``sun``.
+    """
+    dep = departure_key.strip().lower()
+    arr = arrival_key.strip().lower()
+    if dep == arr:
+        return "sun"
+    if dep == "sun" or arr == "sun":
+        return "sun"
+
+    d = BODY_CATALOG.get(dep)
+    a = BODY_CATALOG.get(arr)
+    if not d or not a:
+        return "sun"
+
+    if a.orbital_parent_key == dep:
+        return dep
+    if d.orbital_parent_key == arr:
+        return arr
+
+    p_d = d.orbital_parent_key
+    p_a = a.orbital_parent_key
+    if p_d and p_a and p_d == p_a and p_d != "sun":
+        return p_d
+    if p_d == "sun" and p_a == "sun":
+        return "sun"
+    return "sun"
+
+
 def resolve_soi_km(body_name: str) -> float:
     """SOI radius (km) for a body by catalog key. Returns 0.0 for unknown bodies."""
     key = (body_name or "").strip().lower()

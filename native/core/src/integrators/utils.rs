@@ -1,5 +1,6 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::interpolation::hermite_basis;
+use super::RhsCallback;
 
 pub const SAFETY: f64 = 0.9;
 pub const MIN_FACTOR: f64 = 0.2;
@@ -52,24 +53,70 @@ pub fn select_initial_step(d0: f64, d1: f64, min_step: f64, max_step: f64) -> f6
     h
 }
 
+/// Compute an initial step size using Hairer's two-phase heuristic.
+///
+/// Phase 1 estimates `h0 = 0.01 * ||y||/||dy||` (both RMS-scaled).
+/// Phase 2 takes an explicit Euler step to estimate the second derivative,
+/// then refines: `h1 = (0.01 / max(d1, d2))^(1/order)`.
+///
+/// Returns `min(100·h0, h1)` clamped to `[min_step, max_step]`.
 pub fn compute_initial_step(
+    rhs: &mut RhsCallback<'_>,
+    t0: f64,
     y: &[f64],
     dy: &[f64],
+    order: u8,
     rtol: f64,
     atol: f64,
     min_step: f64,
     max_step: f64,
-) -> f64 {
-    let mut y_scaled = vec![0.0; y.len()];
-    let mut dy_scaled = vec![0.0; y.len()];
-    for i in 0..y.len() {
+) -> LeibnizResult<f64> {
+    let dim = y.len();
+    let n = dim as f64;
+
+    // Phase 1: h0 = 0.01 * ||y||_s / ||dy||_s
+    let mut d0_sq = 0.0;
+    let mut d1_sq = 0.0;
+    for i in 0..dim {
         let scale = atol + rtol * y[i].abs();
-        y_scaled[i] = y[i] / scale;
-        dy_scaled[i] = dy[i] / scale;
+        let ys = y[i] / scale;
+        let ds = dy[i] / scale;
+        d0_sq += ys * ys;
+        d1_sq += ds * ds;
     }
-    let d0 = rms_norm(&y_scaled);
-    let d1 = rms_norm(&dy_scaled);
-    select_initial_step(d0, d1, min_step, max_step)
+    let d0 = (d0_sq / n).sqrt();
+    let d1 = (d1_sq / n).sqrt();
+
+    let h0 = if d0 < 1e-5 || d1 < 1e-5 {
+        1e-6
+    } else {
+        0.01 * d0 / d1
+    }
+    .min(max_step);
+
+    // Phase 2: explicit Euler step to estimate second derivative
+    let mut y1 = vec![0.0; dim];
+    let mut f1 = vec![0.0; dim];
+    for i in 0..dim {
+        y1[i] = y[i] + h0 * dy[i];
+    }
+    rhs(t0 + h0, &y1, &mut f1)?;
+
+    let mut d2_sq = 0.0;
+    for i in 0..dim {
+        let scale = atol + rtol * y[i].abs();
+        let diff = (f1[i] - dy[i]) / scale;
+        d2_sq += diff * diff;
+    }
+    let d2 = (d2_sq / n).sqrt() / h0;
+
+    let h1 = if d1 <= 1e-15 && d2 <= 1e-15 {
+        (1e-6_f64).max(h0 * 1e-3)
+    } else {
+        (0.01 / d1.max(d2)).powf(1.0 / f64::from(order))
+    };
+
+    Ok((100.0 * h0).min(h1).clamp(min_step, max_step))
 }
 
 pub fn clamp_step(mut h: f64, max_step: f64, min_step: f64) -> f64 {
