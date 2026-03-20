@@ -156,24 +156,37 @@ export function setCr3bpMode(ctx, enabled) {
   const elements = ctx.elements;
   ctx.state.cr3bpMode = !!enabled;
 
+  // These resolve from the active spacecraft card; absent if no `.sc-card` yet.
+  const scStateTypeLabel = elements.required.stateTypeLabel;
+  const scStateType = elements.required.stateType;
+  const scCartesianLabel = elements.required.cartesianStateLabel;
+  const scKeplerian = elements.required.keplerianInputs;
+  const scCartesian = elements.required.cartesianInputs;
+  const scCr3bpHint = elements.required.cr3bpHint;
+  const scY0 = elements.required.y0Input;
+
   if (ctx.state.cr3bpMode) {
     populateCentralBodyAsSystems(ctx);
     syncCr3bpFocusTargets(ctx);
     elements.required.centralBodyLabel.textContent = "System";
-    elements.required.stateTypeLabel.textContent = "State Type";
-    elements.required.stateType.innerHTML = '<option value="cartesian">Non-dimensional</option>';
-    elements.required.stateType.value = "cartesian";
-    elements.required.cartesianStateLabel.textContent = "x, y, z, vx, vy, vz (non-dimensional, rotating frame)";
-    elements.required.keplerianInputs.style.display = "none";
-    elements.required.cartesianInputs.style.display = "block";
-    elements.required.cr3bpHint.style.display = "block";
+    if (scStateTypeLabel) scStateTypeLabel.textContent = "State Type";
+    if (scStateType) {
+      scStateType.innerHTML = '<option value="cartesian">Non-dimensional</option>';
+      scStateType.value = "cartesian";
+    }
+    if (scCartesianLabel) {
+      scCartesianLabel.textContent = "x, y, z, vx, vy, vz (non-dimensional, rotating frame)";
+    }
+    if (scKeplerian) scKeplerian.style.display = "none";
+    if (scCartesian) scCartesian.style.display = "block";
+    if (scCr3bpHint) scCr3bpHint.style.display = "block";
     if (elements.optional.cr3bpIcSection) elements.optional.cr3bpIcSection.style.display = "block";
     const presetBtns =
       elements.required.presetBtns || ctx.root.querySelector('[data-role="presetBtns"]');
     if (presetBtns) presetBtns.style.display = "none";
     const pertSection = elements.optional.perturbationsSection || elements.optional.perturbationsFieldset;
     if (pertSection) pertSection.style.display = "none";
-    elements.required.y0Input.value = "0.994, 0, 0, 0, -2.0317326295573368, 0";
+    if (scY0) scY0.value = "0.994, 0, 0, 0, -2.0317326295573368, 0";
     elements.required.t0.value = "0";
     elements.required.tf.value = "11.124";
     elements.required.npts.value = "3000";
@@ -184,14 +197,16 @@ export function setCr3bpMode(ctx, enabled) {
     if (ctx.state.bodyCatalog.length) ctx.populateCentralBodySelect();
     else ctx.populateCentralBodyFallback();
     elements.required.centralBodyLabel.textContent = "Central Body";
-    elements.required.stateTypeLabel.textContent = "State Type";
-    elements.required.stateType.innerHTML = [
-      '<option value="cartesian">Cartesian</option>',
-      '<option value="keplerian">Keplerian (COE)</option>',
-    ].join("");
-    elements.required.stateType.value = "cartesian";
-    elements.required.cartesianStateLabel.textContent = "x, y, z, vx, vy, vz (km, km/s)";
-    elements.required.cr3bpHint.style.display = "none";
+    if (scStateTypeLabel) scStateTypeLabel.textContent = "State Type";
+    if (scStateType) {
+      scStateType.innerHTML = [
+        '<option value="cartesian">Cartesian</option>',
+        '<option value="keplerian">Keplerian (COE)</option>',
+      ].join("");
+      scStateType.value = "cartesian";
+    }
+    if (scCartesianLabel) scCartesianLabel.textContent = "x, y, z, vx, vy, vz (km, km/s)";
+    if (scCr3bpHint) scCr3bpHint.style.display = "none";
     if (elements.optional.cr3bpIcSection) elements.optional.cr3bpIcSection.style.display = "none";
     const presetBtns =
       elements.required.presetBtns || ctx.root.querySelector('[data-role="presetBtns"]');
@@ -201,7 +216,7 @@ export function setCr3bpMode(ctx, enabled) {
     setCr3bpIcStatus(ctx, "");
   }
 
-  ctx.toggleStateType();
+  if (scStateType) ctx.toggleStateType();
 }
 
 export function getCr3bpSystemSpecForCurrent(ctx, systemId) {

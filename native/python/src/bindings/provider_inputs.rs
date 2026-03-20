@@ -282,7 +282,6 @@ pub(crate) fn build_provider_bundle_from_spice(
     t0: f64,
     tf: f64,
 ) -> PyResult<ProviderBundleSpec> {
-    let spice = global_native_spice().map_err(to_py_err)?;
     let n = SPICE_PROVIDER_SAMPLES;
 
     let sample_times_rel: Vec<f64> = if n <= 1 {
@@ -293,6 +292,32 @@ pub(crate) fn build_provider_bundle_from_spice(
             .collect()
     };
     let sample_times: Vec<f64> = sample_times_rel.iter().map(|&t| epoch + t).collect();
+    let times_arc = Arc::<[f64]>::from(sample_times_rel);
+
+    // Heliocentric frame: central body is the Sun. SPICE cannot compute the Sun
+    // state with respect to the Sun; the Sun is at the origin of this frame.
+    let id = central_body_spice_id.trim();
+    if id == "10" || id.eq_ignore_ascii_case("sun") {
+        let zeros = vec![0.0f64; n * 3];
+        let mut providers = ProviderBundleSpec::default();
+        providers.insert(
+            ProviderKey::Sun,
+            ProviderSpec::Vector(SampledVectorProviderSpec::new(
+                Arc::<[f64]>::from(zeros.clone()),
+                times_arc.clone(),
+            )),
+        );
+        providers.insert(
+            ProviderKey::CentralBody,
+            ProviderSpec::Vector(SampledVectorProviderSpec::new(
+                Arc::<[f64]>::from(zeros),
+                times_arc,
+            )),
+        );
+        return Ok(providers);
+    }
+
+    let spice = global_native_spice().map_err(to_py_err)?;
 
     // Sun position relative to central body (position only)
     let sun_states = spice
@@ -308,8 +333,6 @@ pub(crate) fn build_provider_bundle_from_spice(
     for state in &sun_states {
         sun_positions_flat.extend_from_slice(&state[..3]);
     }
-
-    let times_arc = Arc::<[f64]>::from(sample_times_rel);
 
     let mut providers = ProviderBundleSpec::default();
     providers.insert(

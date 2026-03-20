@@ -73,7 +73,8 @@ class Propagator:
     The Propagator is the sole bridge between the Python API and the Rust
     native backend. It takes a Scenario, Spacecraft, and time span, then
     produces a Trajectory. It holds no mutable state between calls — only
-    an IntegratorConfig that controls numerical integration.
+    an IntegratorConfig that controls numerical integration when an ODE is
+    actually run.
 
     Usage::
 
@@ -176,20 +177,28 @@ class Propagator:
         # Build shared ephemeris tables for n-body (computed once, shared across all requests)
         shared_nbody = self._build_shared_nbody(scenario, time_span) if isinstance(scenario.dynamics, NBodyDynamics) else None
 
-        request_dicts = []
-        for sc, sc_burns in zip(spacecraft_list, burns_list):
-            req = self._build_request(scenario, sc, time_span, num_points, sc_burns, diagnostics, shared_nbody)
+        request_dicts: list[dict[str, Any]] = []
+        batch_row_to_sc_index: list[int] = []
+        results: list[Optional[PropagationResult]] = [None] * len(spacecraft_list)
+
+        for idx, (sc, sc_burns) in enumerate(zip(spacecraft_list, burns_list)):
+            req = self._build_request(
+                scenario, sc, time_span, num_points, sc_burns, diagnostics, shared_nbody,
+            )
             request_dicts.append(req)
+            batch_row_to_sc_index.append(idx)
 
-        batch_result = _native.integrate_batch_heterogeneous(request_dicts)
+        if request_dicts:
+            batch_result = _native.integrate_batch_heterogeneous(request_dicts)
+            for row, sc_idx in enumerate(batch_row_to_sc_index):
+                sc = spacecraft_list[sc_idx]
+                native_result = batch_result["results"][row]
+                if native_result is None:
+                    error_msg = batch_result["errors"][row]
+                    raise ValidationError(f"Propagation failed for '{sc.name}': {error_msg}")
+                results[sc_idx] = self._postprocess(native_result, scenario, num_points)
 
-        results = []
-        for i, (sc, native_result) in enumerate(zip(spacecraft_list, batch_result["results"])):
-            if native_result is None:
-                error_msg = batch_result["errors"][i]
-                raise ValidationError(f"Propagation failed for '{sc.name}': {error_msg}")
-            results.append(self._postprocess(native_result, scenario, num_points))
-        return results
+        return [r for r in results if r is not None]
 
     # -- Request building (common for single and batch) ----------------------
 

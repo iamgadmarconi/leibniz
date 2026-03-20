@@ -1,6 +1,7 @@
 import flatpickr from "flatpickr";
 import { escapeHtml } from "../utils.js";
 import { formatEpoch, formatEpochArray } from "../../data/epoch-utils.js";
+import { normalizeBodyEphemeris } from "../../data/normalize.js";
 import { getBodyDisplayName, inferLambertCentralBody } from "../../features/simulation-form/body-systems.js";
 
 const DEFAULT_PORKCHOP_GRID_SIZE = 31;
@@ -164,18 +165,6 @@ function getDefaultSearchRanges() {
 }
 
 export { getDefaultSearchRanges };
-
-/** Output samples for /simulate after Lambert seed — independent of Lambert's n_samples (often 400). */
-const PROP_NPTS_MIN = 2000;
-const PROP_NPTS_MAX = 20000;
-const PROP_NPTS_TARGET_SPACING_S = 900; // ~one sample per 15 minutes of flight
-
-function suggestedPropagationNumPoints(tofSeconds) {
-  const tof = Number(tofSeconds);
-  if (!Number.isFinite(tof) || tof <= 0) return PROP_NPTS_MIN;
-  const fromSpan = Math.ceil(tof / PROP_NPTS_TARGET_SPACING_S);
-  return Math.min(PROP_NPTS_MAX, Math.max(PROP_NPTS_MIN, fromSpan));
-}
 
 function buildPorkchopRequest(requestPayload, searchRanges) {
   const depStartMs = parseUtcMillis(searchRanges.departure_start);
@@ -922,13 +911,16 @@ export function createLambertWorkflow(ctx) {
 
     const central = String(payload.central_body || "sun").trim().toLowerCase() || "sun";
     const tofSec = Number(payload.tof_seconds);
+    const nptsFromArc = Array.isArray(payload.trajectory?.times)
+      ? Math.max(2, payload.trajectory.times.length)
+      : 400;
     ctx.form.setSimulationFields({
       dynType: "builtin",
       modelSelect: "two_body",
       stateType: "cartesian",
       t0: "0",
       tf: Number.isFinite(tofSec) ? String(tofSec) : undefined,
-      npts: String(suggestedPropagationNumPoints(tofSec)),
+      npts: String(nptsFromArc),
       centralBody: central,
     });
 
@@ -947,11 +939,32 @@ export function createLambertWorkflow(ctx) {
     ctx.setMiniStatus(
       workflowTransferStatusEl,
       runAfterSeed
-        ? `Lambert state seeded. Running ${centralLabel}-centered two-body propagation...`
+        ? `Rendering ${centralLabel}-centered Lambert arc (Kepler samples, same pattern as MGA propagate)...`
         : `Lambert state seeded into a ${centralLabel}-centered two-body simulation.`,
     );
     if (runAfterSeed) {
-      await simulationController.runSim();
+      const traj = payload.trajectory;
+      if (!Array.isArray(traj?.times) || !Array.isArray(traj?.states) || traj.states.length < 2) {
+        throw new Error("Lambert transfer has no trajectory to render. Recompute the transfer.");
+      }
+      const bodyEphem = normalizeBodyEphemeris(payload.body_ephemeris);
+      const epochStr = formatEpoch(payload.departure_epoch) ?? departureEpoch ?? "";
+      await ctx.scene.handleSimulationResult(
+        {
+          trajectories: [{ times: traj.times, states: traj.states, name: "spacecraft" }],
+          body_ephemeris: bodyEphem,
+        },
+        epochStr,
+        central,
+      );
+      if (traj.times.length > 1) {
+        ctx.scene.setupPlaybackUI(traj.times);
+        ctx.scene.addSpacecraftFocusButton();
+      }
+      ctx.setMiniStatus(
+        workflowTransferStatusEl,
+        `Lambert arc rendered (${centralLabel}-centered Kepler samples).`,
+      );
     }
     return payload;
   }
