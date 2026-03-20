@@ -1,22 +1,28 @@
 header {
   grid-column: 1 / -1;
-  padding: 14px 24px;
+  padding: 12px 24px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
 }
 
 header h1 {
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: 0.5px;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 2.5px;
+  text-transform: uppercase;
+  color: var(--text);
 }
 
 header span {
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0.3px;
+  opacity: 0.7;
 }
 
 .sidebar {
@@ -33,13 +39,16 @@ header span {
   margin-left: auto;
   border: 1px solid var(--border);
   background: var(--bg);
-  color: var(--text);
+  color: var(--text-secondary);
   border-radius: 6px;
   padding: 6px 12px;
   cursor: pointer;
   font-size: 11px;
-  font-family: var(--mono);
-  transition: border-color 0.15s, opacity 0.15s;
+  font-family: var(--font-body);
+  font-weight: 500;
+  transition: border-color var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out),
+              opacity var(--duration-normal) var(--ease-out);
 }
 
 #artifactDrawerOpen {
@@ -63,18 +72,21 @@ header span {
   bottom: 0;
   width: 320px;
   max-width: calc(100vw - 420px);
-  background: rgb(26 29 39 / 96%);
+  background: rgb(20 23 33 / 96%);
   border-left: 1px solid var(--border);
   transform: translateX(100%);
-  transition: transform 0.2s ease, right 0.2s ease;
+  transition: transform var(--duration-slow) var(--ease-out),
+              right var(--duration-slow) var(--ease-out);
   z-index: 14;
   display: flex;
   flex-direction: column;
   gap: 0;
-  padding: 14px 14px 0;
+  padding: var(--sp-4) var(--sp-4) 0;
   overflow: hidden;
   min-height: 0;
   content-visibility: auto;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
 }
 
 .workflow-drawer.open {
@@ -161,21 +173,29 @@ header span {
   background: var(--bg);
   color: var(--muted);
   border-radius: 6px;
-  padding: 6px 12px;
+  padding: 6px 14px;
+  font-family: var(--font-body);
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.15s, background 0.15s, color 0.15s;
+  transition: border-color var(--duration-fast) var(--ease-out),
+              background var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out),
+              transform var(--duration-fast) var(--ease-out);
 }
 
 .workflow-tool-nav-item:hover {
   color: var(--text);
-  border-color: rgb(255 255 255 / 25%);
+  border-color: rgb(255 255 255 / 20%);
+  transform: translateY(-1px);
 }
 
 .workflow-tool-nav-item.active {
   color: var(--text);
+  font-weight: 600;
   border-color: var(--accent);
-  background: rgb(108 140 255 / 10%);
+  background: var(--accent-glow);
+  box-shadow: 0 0 0 1px var(--accent-glow);
 }
 
 .workflow-tool-block {
@@ -285,16 +305,18 @@ header span {
 
 .workflow-artifact-state {
   font-size: 10px;
+  font-weight: 500;
   color: var(--muted);
   border: 1px solid var(--border);
   border-radius: 999px;
   padding: 2px 8px;
+  letter-spacing: 0.2px;
 }
 
 .workflow-artifact-state.active {
   color: var(--success);
-  border-color: rgb(76 223 139 / 45%);
-  background: rgb(76 223 139 / 10%);
+  border-color: rgb(67 217 140 / 35%);
+  background: var(--success-glow);
 }
 
 .workflow-artifact-actions {
