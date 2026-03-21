@@ -465,15 +465,14 @@ pub fn solve_hyperbolic_capture(
     let (r, v) = split_pos_vel(&ctx.state);
     let mu = ctx.mu;
 
-    // 1. Locate periapsis on the hyperbola
     let el = ic2par_ta(r, v, mu);
+    // 1. Locate periapsis on the hyperbola
     let dt_to_peri = signed_time_to_periapsis(&el, mu);
 
     // 2. Coast to periapsis (dt can be negative for outbound leg)
     let (r_peri, v_peri) = propagate_kep(r, v, dt_to_peri, mu);
     let peri_epoch = ctx.epoch + dt_to_peri;
     let r_peri_mag = norm3(r_peri);
-    let v_peri_mag = norm3(v_peri);
 
     if r_peri_mag < 1.0e-10 {
         return Err(LeibnizError::validation(format!(
@@ -492,7 +491,7 @@ pub fn solve_hyperbolic_capture(
     let v_capture = v_capture_sq.sqrt();
 
     // 4. At periapsis velocity is tangential — burn is purely along-track
-    let dv_mag = v_capture - v_peri_mag;
+    let dv_mag = v_capture - norm3(v_peri);
     let dv = tangential_burn(v_peri, dv_mag);
     let dv_abs = norm3(dv);
 
