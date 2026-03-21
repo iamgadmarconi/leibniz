@@ -402,8 +402,7 @@ fn substitute_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::super::base::IndexTables;
-    use super::*;
+    use super::{super::base::IndexTables, *};
 
     fn tables() -> IndexTables {
         IndexTables::new(8)

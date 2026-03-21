@@ -1,3 +1,8 @@
+use super::{
+    segment::linspace,
+    sequence::propagate_with_maneuvers,
+    types::{ImpulsiveBurnSpec, ManeuverPlan, ManeuverTrajectory},
+};
 /// Primer vector theory for fuel-optimal impulsive trajectory analysis.
 ///
 /// The primer vector p(t) is the costate associated with velocity in the
@@ -13,15 +18,13 @@
 /// add burns where |p| > 1 on coasts, remove burns where |p| < 1, or
 /// shift burn times where d|p|/dt != 0.
 use crate::dynamics::DynamicsModel;
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators::{self, IntegratorConfig};
-use crate::linalg;
-use crate::math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3};
-use crate::propagation::EventOptions;
-
-use super::segment::linspace;
-use super::sequence::propagate_with_maneuvers;
-use super::types::{ImpulsiveBurnSpec, ManeuverPlan, ManeuverTrajectory};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    integrators::{self, IntegratorConfig},
+    linalg,
+    math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3},
+    propagation::EventOptions,
+};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -986,12 +989,14 @@ pub fn optimize_primer(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::dynamics::two_body::TwoBody;
-    use crate::integrators::{IntegratorConfig, IntegratorMethod};
-    use crate::maneuvers::impulsive;
-    use crate::maneuvers::sequence::propagate_with_maneuvers;
     use std::f64::consts::PI;
+
+    use super::*;
+    use crate::{
+        dynamics::two_body::TwoBody,
+        integrators::{IntegratorConfig, IntegratorMethod},
+        maneuvers::{impulsive, sequence::propagate_with_maneuvers},
+    };
 
     const MU_EARTH: f64 = 398_600.4418;
 

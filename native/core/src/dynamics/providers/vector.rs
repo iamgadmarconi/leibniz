@@ -1,12 +1,17 @@
 use std::sync::Arc;
 
-use crate::dynamics::cache::{CachePolicy, CacheScope};
-use crate::dynamics::perturbations::ephemeris::EphemerisProvider;
-use crate::errors::LeibnizResult;
-
-use super::registry::{ProviderCapability, ProviderDescriptor, ProviderKey};
-use super::runtime::RuntimeProvider;
-use super::spec::{ProviderSpec, SampledVectorProviderSpec};
+use super::{
+    registry::{ProviderCapability, ProviderDescriptor, ProviderKey},
+    runtime::RuntimeProvider,
+    spec::{ProviderSpec, SampledVectorProviderSpec},
+};
+use crate::{
+    dynamics::{
+        cache::{CachePolicy, CacheScope},
+        perturbations::ephemeris::EphemerisProvider,
+    },
+    errors::LeibnizResult,
+};
 
 pub(super) const fn sun_descriptor() -> ProviderDescriptor {
     descriptor(ProviderKey::Sun, "sun", "cache.providers.sun")

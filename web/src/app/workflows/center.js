@@ -23,13 +23,14 @@ export function createCenterWorkflow(ctx) {
       ctx.setMiniStatus(
         ctx.els.workflowArtifactCenterStatusEl,
         `Computed degree ${data.center_manifold?.degree ?? degree} center manifold at L${data.center_manifold?.libration_point ?? librationPoint}.`,
+        "ok",
       );
       ctx.state.icGenerated = true;
       if (Array.isArray(data.center_manifold?.seed_state) && data.center_manifold.seed_state.length === 6) {
         ctx.form.setInitialState(data.center_manifold.seed_state.map((v) => Number(v).toPrecision(16)).join(", "));
         ctx.setIcStatus("Center manifold seed pushed to initial state.");
       }
-      ctx.plot.renderWorkflowPanel({
+      await ctx.plot.renderWorkflowPanel({
         title: `Center manifold coefficients (L${librationPoint})`,
         xLabel: "x",
         yLabel: "y",

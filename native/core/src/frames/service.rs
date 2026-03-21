@@ -1,9 +1,12 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::observability::run_observed;
-use crate::spice::SpiceBackend;
-
-use super::request::{GroundTrackRequest, validate_curve_points, validate_len_limit};
-use super::{FrameContext, FrameId, FrameResult, FrameSpec, MAX_GROUND_TRACK_TIMES};
+use super::{
+    FrameContext, FrameId, FrameResult, FrameSpec, MAX_GROUND_TRACK_TIMES,
+    request::{GroundTrackRequest, validate_curve_points, validate_len_limit},
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    observability::run_observed,
+    spice::SpiceBackend,
+};
 
 pub struct FrameService;
 
@@ -108,9 +111,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{FrameService, GroundTrackRequest, transform_positions_flat};
-    use crate::errors::LeibnizResult;
-    use crate::frames::{FrameBody, FrameBundle, FrameContext, FrameParamValue, FrameSpec};
-    use crate::spice::SpiceBackend;
+    use crate::{
+        errors::LeibnizResult,
+        frames::{FrameBody, FrameBundle, FrameContext, FrameParamValue, FrameSpec},
+        spice::SpiceBackend,
+    };
 
     #[test]
     fn flat_transform_rejects_frames_without_flat_capability() {

@@ -1,17 +1,20 @@
-use crate::correctors::cr3bp_operator::Cr3bpPeriodicOrbitOperator;
-use crate::correctors::request::CorrectionRequest;
-use crate::correctors::service::CorrectionService;
-use crate::correctors::types::CorrectionResult;
-use crate::errors::LeibnizResult;
-
-use super::diagnostics::compute_cr3bp_diagnostics;
-use super::palc::{PalcProblem, run_palc};
-use super::predictor::{
-    SecantSupport, StepProposal, accept_step, natural_predict, reject_step, secant_predict,
-    seed_secant_tangent,
+use super::{
+    diagnostics::compute_cr3bp_diagnostics,
+    palc::{PalcProblem, run_palc},
+    predictor::{
+        SecantSupport, StepProposal, accept_step, natural_predict, reject_step, secant_predict,
+        seed_secant_tangent,
+    },
+    request::Cr3bpPeriodicOrbitContinuationRequest,
+    types::{ContinuationPoint, ContinuationPredictor, ContinuationResult},
 };
-use super::request::Cr3bpPeriodicOrbitContinuationRequest;
-use super::types::{ContinuationPoint, ContinuationPredictor, ContinuationResult};
+use crate::{
+    correctors::{
+        cr3bp_operator::Cr3bpPeriodicOrbitOperator, request::CorrectionRequest,
+        service::CorrectionService, types::CorrectionResult,
+    },
+    errors::LeibnizResult,
+};
 
 pub(crate) fn trace_periodic_orbit_family(
     request: &Cr3bpPeriodicOrbitContinuationRequest,
@@ -90,32 +93,27 @@ where
     // active predictor strategy (natural or secant).  Extracted to avoid
     // duplicating the predictor dispatch between the Predict phase and the
     // retry path inside Evaluate.
-    let make_proposal =
-        |family: &[Vec<f64>],
-         step: &[f64],
-         secant_support: &Option<SecantSupport>|
-         -> LeibnizResult<StepProposal> {
-            let last = family.last().ok_or_else(|| {
-                crate::errors::LeibnizError::Runtime(
-                    "continuation family unexpectedly empty".into(),
-                )
-            })?;
-            match request.spec.predictor {
-                ContinuationPredictor::Natural => {
-                    natural_predict(last, step, request.parameter_indices.as_deref())
-                }
-                ContinuationPredictor::Secant => Ok(secant_predict(
-                    last,
-                    step,
-                    secant_support.as_ref().and_then(SecantSupport::tangent),
-                )),
-                ContinuationPredictor::PseudoArclength => {
-                    unreachable!(
-                        "pseudo-arclength continuation bypasses the legacy predictor loop"
-                    )
-                }
+    let make_proposal = |family: &[Vec<f64>],
+                         step: &[f64],
+                         secant_support: &Option<SecantSupport>|
+     -> LeibnizResult<StepProposal> {
+        let last = family.last().ok_or_else(|| {
+            crate::errors::LeibnizError::Runtime("continuation family unexpectedly empty".into())
+        })?;
+        match request.spec.predictor {
+            ContinuationPredictor::Natural => {
+                natural_predict(last, step, request.parameter_indices.as_deref())
             }
-        };
+            ContinuationPredictor::Secant => Ok(secant_predict(
+                last,
+                step,
+                secant_support.as_ref().and_then(SecantSupport::tangent),
+            )),
+            ContinuationPredictor::PseudoArclength => {
+                unreachable!("pseudo-arclength continuation bypasses the legacy predictor loop")
+            }
+        }
+    };
 
     let mut phase = ContinuationPhase::Predict;
     loop {
@@ -390,19 +388,23 @@ impl PalcProblem for Cr3bpPalcProblem<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::continuation::request::ContinuationRequest;
-    use crate::continuation::service::ContinuationService;
-    use crate::continuation::types::{
-        ContinuationDiagnosticsOptions, ContinuationParameterSelector, ContinuationPredictor,
-        ContinuationSpec, Cr3bpPeriodicOrbitContinuationSpec,
+    use crate::{
+        continuation::{
+            request::ContinuationRequest,
+            service::ContinuationService,
+            types::{
+                ContinuationDiagnosticsOptions, ContinuationParameterSelector,
+                ContinuationPredictor, ContinuationSpec, Cr3bpPeriodicOrbitContinuationSpec,
+            },
+        },
+        correctors::types::{CorrectionResult, Cr3bpPeriodicOrbitCorrectionSpec},
+        cr3bp::{
+            Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
+            corrected_initial_condition,
+        },
+        errors::LeibnizError,
+        validation::Validatable,
     };
-    use crate::correctors::types::{CorrectionResult, Cr3bpPeriodicOrbitCorrectionSpec};
-    use crate::cr3bp::{
-        Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
-        corrected_initial_condition,
-    };
-    use crate::errors::LeibnizError;
-    use crate::validation::Validatable;
 
     const MU: f64 = 0.012150585609624;
     const EARTH_MOON_L1_X: f64 = 0.8369151258197125;
@@ -601,9 +603,10 @@ mod tests {
         let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
             .expect("jacobi continuation request should validate");
 
-        let result =
-            ContinuationService::run(Validatable::validate(request).expect("request should validate"))
-                .expect("halo jacobi continuation should run");
+        let result = ContinuationService::run(
+            Validatable::validate(request).expect("request should validate"),
+        )
+        .expect("halo jacobi continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] < result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);
@@ -627,7 +630,8 @@ mod tests {
             .expect("halo PALC request should validate");
 
         let validated = Validatable::validate(request).expect("request should validate");
-        let result = ContinuationService::run(validated).expect("halo PALC continuation should run");
+        let result =
+            ContinuationService::run(validated).expect("halo PALC continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);
@@ -654,9 +658,10 @@ mod tests {
         let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
             .expect("lyapunov PALC request should validate");
 
-        let result =
-            ContinuationService::run(Validatable::validate(request).expect("request should validate"))
-                .expect("lyapunov PALC continuation should run");
+        let result = ContinuationService::run(
+            Validatable::validate(request).expect("request should validate"),
+        )
+        .expect("lyapunov PALC continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] > result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);
@@ -693,9 +698,10 @@ mod tests {
         let request = ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
             .expect("jacobi PALC request should validate");
 
-        let result =
-            ContinuationService::run(Validatable::validate(request).expect("request should validate"))
-                .expect("jacobi PALC continuation should run");
+        let result = ContinuationService::run(
+            Validatable::validate(request).expect("request should validate"),
+        )
+        .expect("jacobi PALC continuation should run");
         assert!(result.accepted_count >= 3);
         assert!(result.points[1].parameter_values[0] < result.points[0].parameter_values[0]);
         assert!(!result.terminated_by_failure);

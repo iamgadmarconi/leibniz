@@ -40,14 +40,18 @@ export function renderMetaTable(rows) {
   return `<table class="workflow-coeff-table" style="width:100%;font-size:0.82em;"><tbody>${body}</tbody></table>`;
 }
 
+/** Status-type icon map for mini-status cards. */
+const STATUS_ICONS = { ok: "✓", error: "✗", info: "ℹ" };
+
 /**
  * Set status text and type on a mini-status element.
  * @param {HTMLElement} el
  * @param {string} text
- * @param {string} [type=""]
+ * @param {string} [type=""]  - "ok" | "error" | "info" | ""
  */
 export function setStatus(el, text, type = "") {
   if (!el) return;
-  el.textContent = text;
+  const icon = STATUS_ICONS[type] || "";
+  el.textContent = icon ? `${icon}  ${text}` : text;
   el.className = "mini-status" + (type ? ` mini-status--${type}` : "");
 }

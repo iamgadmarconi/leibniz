@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 
-use super::catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec};
-use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::polynomial::{IndexTables, Poly, PolynomialSystem};
+use super::{
+    AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics,
+    catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    polynomial::{IndexTables, Poly, PolynomialSystem},
+};
 
 const N_DOF: usize = 3;
 const STATE_DIM: usize = 2 * N_DOF;
@@ -171,8 +175,7 @@ impl AccelDiagnosticsProvider for HamiltonianModel {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::polynomial::algebra::C64;
-    use crate::polynomial::ops;
+    use crate::polynomial::{algebra::C64, ops};
 
     fn harmonic_oscillator_model() -> HamiltonianModel {
         let tables = IndexTables::new(2);

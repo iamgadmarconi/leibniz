@@ -24,7 +24,9 @@ export function createTisserandWorkflow(ctx) {
   function setStatus(text, type = "") {
     const el = ctx.els.workflowTisserandStatusEl;
     if (!el) return;
-    el.textContent = text;
+    const icons = { ok: "✓", error: "✗", info: "ℹ" };
+    const icon = icons[type] || "";
+    el.textContent = icon ? `${icon}  ${text}` : text;
     el.className = "mini-status" + (type ? ` mini-status--${type}` : "");
   }
 
@@ -84,7 +86,7 @@ export function createTisserandWorkflow(ctx) {
       });
 
       tisserandData = data;
-      renderTisserandPlot(data);
+      await renderTisserandPlot(data);
       const bodyCount = data.grids?.length || 0;
       setStatus(`Done (${bodyCount} bodies)`, "ok");
       return data;
@@ -95,7 +97,7 @@ export function createTisserandWorkflow(ctx) {
     }
   }
 
-  function renderTisserandPlot(data) {
+  async function renderTisserandPlot(data) {
     if (!ctx.plot || !data?.grids?.length) return;
 
     const traces = [];
@@ -127,7 +129,7 @@ export function createTisserandWorkflow(ctx) {
       }
     }
 
-    ctx.plot.renderWorkflowPanel({
+    await ctx.plot.renderWorkflowPanel({
       traces,
       title: "Tisserand Graph",
       xLabel: "Periapsis Distance (AU)",

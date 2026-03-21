@@ -1,3 +1,7 @@
+use super::{
+    lie::{apply_poly_transform, solve_homological_equation},
+    point::LibrationPoint,
+};
 /// Full normal-form reduction via Lie series.
 ///
 /// Ports `hiten.algorithms.hamiltonian.normal._lie`:
@@ -8,11 +12,10 @@
 /// terms are detected via the full frequency vector omega rather than
 /// the simple k[0]==k[3] test.
 use crate::polynomial::algebra::C64;
-use crate::polynomial::base::{IndexTables, decode_multiindex};
-use crate::polynomial::ops::{self, Poly};
-
-use super::lie::{apply_poly_transform, solve_homological_equation};
-use super::point::LibrationPoint;
+use crate::polynomial::{
+    base::{IndexTables, decode_multiindex},
+    ops::{self, Poly},
+};
 
 // ---------------------------------------------------------------------------
 // Term selection

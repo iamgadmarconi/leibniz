@@ -1,9 +1,12 @@
-use crate::dynamics::providers::ProviderKey;
-use crate::dynamics::providers::ProviderRuntimeSet;
-use crate::errors::LeibnizResult;
-
-use super::config::{PerturbationConfig, PerturbationKind};
-use super::{Perturbation, drag, gravity, gravity_egm2008, srp};
+use super::{
+    Perturbation,
+    config::{PerturbationConfig, PerturbationKind},
+    drag, gravity, gravity_egm2008, srp,
+};
+use crate::{
+    dynamics::providers::{ProviderKey, ProviderRuntimeSet},
+    errors::LeibnizResult,
+};
 
 pub(crate) struct PerturbationDescriptor {
     pub kind: PerturbationKind,
@@ -62,10 +65,13 @@ pub(crate) fn required_providers(
 #[cfg(test)]
 mod tests {
     use super::{descriptors, required_providers, supported_ids};
-    use crate::dynamics::perturbations::PerturbationConfig;
-    use crate::dynamics::perturbations::srp::EclipseModel;
-    use crate::dynamics::providers::ProviderKey;
-    use crate::units::{AreaM2, BodyRadiusKm, GravParam, MassKg};
+    use crate::{
+        dynamics::{
+            perturbations::{PerturbationConfig, srp::EclipseModel},
+            providers::ProviderKey,
+        },
+        units::{AreaM2, BodyRadiusKm, GravParam, MassKg},
+    };
 
     #[test]
     fn required_providers_deduplicates_keys_across_configs() {

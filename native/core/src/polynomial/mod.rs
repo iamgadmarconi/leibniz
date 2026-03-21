@@ -19,10 +19,9 @@ pub mod algebra;
 pub mod base;
 pub mod ops;
 
+use algebra::C64;
 pub use base::IndexTables;
 pub use ops::Poly;
-
-use algebra::C64;
 
 // ---------------------------------------------------------------------------
 // PolynomialSystem - pre-existing real-valued evaluation for the symplectic

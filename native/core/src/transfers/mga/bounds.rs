@@ -1,12 +1,13 @@
 use std::f64::consts::PI;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::optimization::Bounds;
-
-use super::domain::MgaTrajectoryModel;
-use super::ephemeris::BodyEphemerisTable;
-use super::sequence::SequenceSpec;
-use super::variables::MgaVariableLayout;
+use super::{
+    domain::MgaTrajectoryModel, ephemeris::BodyEphemerisTable, sequence::SequenceSpec,
+    variables::MgaVariableLayout,
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    optimization::Bounds,
+};
 
 #[derive(Debug, Clone)]
 pub struct MgaVariableBounds {

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import Field, field_validator, model_validator
 
 from ..base import LeibnizBaseModel
@@ -47,4 +49,20 @@ class LambertTransferRequest(BaseLambertRequest):
 class LambertPorkchopRequest(BaseLambertRequest):
     departure_window_days: float = Field(default=120.0, gt=0)
     arrival_window_days: float = Field(default=120.0, gt=0)
-    grid_size: int = Field(default=31, ge=5, le=81)
+    departure_grid_size: int = Field(default=31, ge=5, le=81)
+    arrival_grid_size: int = Field(default=31, ge=5, le=81)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_grid_size(cls, data: Any) -> Any:
+        """Accept legacy ``grid_size`` when the new fields are omitted."""
+        if not isinstance(data, dict):
+            return data
+        merged = dict(data)
+        if "grid_size" in merged:
+            gs = merged["grid_size"]
+            if "departure_grid_size" not in merged:
+                merged["departure_grid_size"] = gs
+            if "arrival_grid_size" not in merged:
+                merged["arrival_grid_size"] = gs
+        return merged

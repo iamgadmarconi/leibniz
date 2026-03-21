@@ -1,15 +1,18 @@
+use super::{
+    service::LambertService,
+    types::{MultiRevBranch, TransferPath},
+};
 /// Porkchop scan: request/response types, grid evaluation, departure grid
 /// construction, and best-cell selection.
 ///
 /// The grid builder and cell selector are pure orbital-geometry utilities
 /// with no dependency on the application-layer `PlanningContext`.
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::math::{cross3, dot3, norm3, normalize3, position, rodrigues_rotation, sub3, velocity};
-use crate::transfers::kepler::ic2par_ta;
-use crate::validation::{require_all_finite, require_positive_finite, require_strictly_increasing};
-
-use super::service::LambertService;
-use super::types::{MultiRevBranch, TransferPath};
+use crate::{
+    math::{cross3, dot3, norm3, normalize3, position, rodrigues_rotation, sub3, velocity},
+    transfers::kepler::ic2par_ta,
+    validation::{require_all_finite, require_positive_finite, require_strictly_increasing},
+};
 
 // ---------------------------------------------------------------------------
 // Request / Response

@@ -8,7 +8,6 @@
 /// - `lie`          - core Lie series operations (homological equation, exp(L_G))
 /// - `center`       - center-manifold partial normalization
 /// - `normal`       - full normal-form reduction
-
 pub mod center;
 pub mod construction;
 pub mod lie;

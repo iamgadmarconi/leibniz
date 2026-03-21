@@ -1,12 +1,15 @@
-use crate::dynamics::DynamicsModel;
-use crate::errors::LeibnizResult;
-use crate::integrators::{self, EventFn, IntegratorConfig};
-use crate::math::{cross3, dot3, norm3};
-use crate::propagation::EventOptions;
-
-use super::event_conditions::{EventContext, build_event_fn};
-use super::segment::{compute_burn_origin, linspace};
-use super::types::EventCondition;
+use super::{
+    event_conditions::{EventContext, build_event_fn},
+    segment::{compute_burn_origin, linspace},
+    types::EventCondition,
+};
+use crate::{
+    dynamics::DynamicsModel,
+    errors::LeibnizResult,
+    integrators::{self, EventFn, IntegratorConfig},
+    math::{cross3, dot3, norm3},
+    propagation::EventOptions,
+};
 
 /// Find the Nth occurrence of an event condition in `[t_start, t_end]`.
 ///

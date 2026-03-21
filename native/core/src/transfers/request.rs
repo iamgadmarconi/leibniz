@@ -1,7 +1,8 @@
+use super::{
+    manifold::{ManifoldConnectionsRequest, ManifoldConnectionsSpec},
+    types::{TransferSpec, TransferStrategySpec},
+};
 use crate::errors::LeibnizResult;
-
-use super::manifold::{ManifoldConnectionsRequest, ManifoldConnectionsSpec};
-use super::types::{TransferSpec, TransferStrategySpec};
 
 #[derive(Debug, Clone)]
 pub struct TransferRequest {

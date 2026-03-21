@@ -1,15 +1,21 @@
-use numpy::PyReadonlyArray1;
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyList, PyModule};
-
-use crate::bindings::common::{
-    PyIntegrateReturn, call_event, call_rhs, make_native_event, pack_result, to_py_err,
-    validate_callable, validate_time_array,
+use native_core::{
+    integrators::{self, IntegratorConfig},
+    polynomial, propagation,
 };
-use crate::bindings::py_arrays::read_vec1_bounded;
-use native_core::integrators::{self, IntegratorConfig};
-use native_core::{polynomial, propagation};
+use numpy::PyReadonlyArray1;
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyAny, PyList, PyModule},
+};
+
+use crate::bindings::{
+    common::{
+        PyIntegrateReturn, call_event, call_rhs, make_native_event, pack_result, to_py_err,
+        validate_callable, validate_time_array,
+    },
+    py_arrays::read_vec1_bounded,
+};
 
 const MAX_STATE_VECTOR_LEN: usize = 4096;
 
@@ -486,8 +492,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::dispatch_integrator;
     use pyo3::Python;
+
+    use super::dispatch_integrator;
 
     fn zero_rhs(_t: f64, y: &[f64], out: &mut [f64]) -> native_core::errors::LeibnizResult<()> {
         for (dst, src) in out.iter_mut().zip(y.iter().copied()) {

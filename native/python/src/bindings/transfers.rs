@@ -1,36 +1,38 @@
-use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
+use native_core::{
+    errors::{LeibnizError, LeibnizResult},
+    math::norm3,
+    optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
+    transfers::{
+        LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
+        TransferPath,
+        flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby},
+        kepler::{
+            ic2par_ta, par2ic, propagate_keplerian_elements, true_anomaly_to_eccentric_anomaly,
+        },
+        mga::{
+            BodyEphemerisTable, EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions,
+            MgaConstraintDefinition, MgaFamilySearchOptions, MgaMissionMode, MgaOptimizeOptions,
+            MgaProblemDefinition, MgaResult, MgaStateProvider, MgaTrajectoryModel,
+            MgaVariableBounds, SequenceSpec, SharedStateProvider, enumerate_sequences,
+            optimize_problem_with_provider, propagation::sample_two_body_segment,
+        },
+        tisserand::{TisserandBodySpec, compute_multi_body_grids},
+    },
+    units::AltitudeKm,
+};
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyModule};
-
-use native_core::errors::{LeibnizError, LeibnizResult};
-use native_core::math::norm3;
-use native_core::units::AltitudeKm;
-use native_core::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions};
-use native_core::transfers::flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby};
-use native_core::transfers::kepler::{
-    ic2par_ta, par2ic, propagate_keplerian_elements, true_anomaly_to_eccentric_anomaly,
-};
-use native_core::transfers::mga::propagation::sample_two_body_segment;
-use native_core::transfers::mga::{
-    BodyEphemerisTable, EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions,
-    MgaConstraintDefinition, MgaFamilySearchOptions, MgaMissionMode, MgaOptimizeOptions,
-    MgaProblemDefinition, MgaResult, MgaStateProvider, MgaTrajectoryModel, MgaVariableBounds,
-    SequenceSpec, SharedStateProvider, enumerate_sequences, optimize_problem_with_provider,
-};
-use native_core::transfers::tisserand::{TisserandBodySpec, compute_multi_body_grids};
-use native_core::transfers::{
-    LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
-    TransferPath,
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyDict, PyList, PyModule},
 };
 
-use crate::bindings::common::to_py_err;
-use crate::bindings::py_arrays::flat_to_pyarray2;
-use crate::types::transfer::{DeltaVResult, FlybyResult, LambertSolution};
+use crate::{
+    bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
+    types::transfer::{DeltaVResult, FlybyResult, LambertSolution},
+};
 
 fn read_vec3(label: &str, values: PyReadonlyArray1<'_, f64>) -> PyResult<[f64; 3]> {
     let slice = values.as_slice()?;
@@ -1494,7 +1496,10 @@ fn sample_two_body_kepler_arc<'py>(
     out.set_item("times", times)?;
     out.set_item(
         "states",
-        states.iter().map(|row| row.to_vec()).collect::<Vec<Vec<f64>>>(),
+        states
+            .iter()
+            .map(|row| row.to_vec())
+            .collect::<Vec<Vec<f64>>>(),
     )?;
     Ok(out)
 }

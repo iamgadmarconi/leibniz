@@ -1,14 +1,17 @@
 use std::sync::Arc;
 
-use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
-use crate::errors::LeibnizResult;
-use crate::math::sub3;
-
-use super::config::{PerturbationConfig, PerturbationKind};
-use super::ephemeris::EphemerisProvider;
-use super::registry::PerturbationDescriptor;
-use super::rotation::RotationProvider;
-use super::{Perturbation, PerturbationStepContext};
+use super::{
+    Perturbation, PerturbationStepContext,
+    config::{PerturbationConfig, PerturbationKind},
+    ephemeris::EphemerisProvider,
+    registry::PerturbationDescriptor,
+    rotation::RotationProvider,
+};
+use crate::{
+    dynamics::providers::{ProviderKey, ProviderRuntimeSet},
+    errors::LeibnizResult,
+    math::sub3,
+};
 
 pub trait GravityFieldModel: Send + Sync {
     /// Add gravitational correction acceleration in body-fixed coordinates.
@@ -58,8 +61,15 @@ pub(crate) fn build_zonal_harmonics(
         unreachable!("zonal harmonics descriptor received non-zonal config")
     };
 
-    let field = Box::new(ZonalFieldModel::new(body_mu.raw(), body_radius.raw(), j_coeffs));
-    let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(pole_ra.raw(), pole_dec.raw()));
+    let field = Box::new(ZonalFieldModel::new(
+        body_mu.raw(),
+        body_radius.raw(),
+        j_coeffs,
+    ));
+    let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(
+        pole_ra.raw(),
+        pole_dec.raw(),
+    ));
     Ok(Box::new(GravityModelPerturbation::new(
         field,
         providers.vector(ProviderKey::CentralBody),

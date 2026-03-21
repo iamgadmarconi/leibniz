@@ -1,19 +1,20 @@
-use crate::dynamics::PropagationDynamics;
-use crate::dynamics::cache::CacheStats;
-use crate::dynamics::perturbations::AccelDiagnostics;
-use crate::dynamics::perturbations::egm_service::egm_cache_snapshot;
-use crate::dynamics::providers::{ProviderCacheStats, ProviderRuntimeSet};
-use crate::dynamics::{DynamicsRequest, DynamicsService};
-use crate::errors::LeibnizResult;
-use crate::integrators::{self, IntegrationResult};
-use crate::maneuvers::event_conditions::EventContext;
-use crate::maneuvers::sequence::propagate_with_maneuvers_ctx;
-use crate::maneuvers::types::ImpulsiveBurnSpec;
-use crate::observability::run_observed;
-use crate::validation::{Validatable, Validated};
-
-use super::diagnostics::collect_requested_accel_diagnostics;
-use super::request::PropagationRequest;
+use super::{diagnostics::collect_requested_accel_diagnostics, request::PropagationRequest};
+use crate::{
+    dynamics::{
+        DynamicsRequest, DynamicsService, PropagationDynamics,
+        cache::CacheStats,
+        perturbations::{AccelDiagnostics, egm_service::egm_cache_snapshot},
+        providers::{ProviderCacheStats, ProviderRuntimeSet},
+    },
+    errors::LeibnizResult,
+    integrators::{self, IntegrationResult},
+    maneuvers::{
+        event_conditions::EventContext, sequence::propagate_with_maneuvers_ctx,
+        types::ImpulsiveBurnSpec,
+    },
+    observability::run_observed,
+    validation::{Validatable, Validated},
+};
 
 pub struct PropagationResponse {
     pub result: IntegrationResult,
@@ -41,9 +42,7 @@ impl PropagationService {
         )
     }
 
-    pub fn prepare(
-        validated: Validated<PropagationRequest>,
-    ) -> LeibnizResult<PreparedPropagation> {
+    pub fn prepare(validated: Validated<PropagationRequest>) -> LeibnizResult<PreparedPropagation> {
         PreparedPropagation::from_request(validated)
     }
 
@@ -92,17 +91,25 @@ impl PropagationService {
         )?;
 
         // Build resolved epoch list matching original burn order
-        let resolved_maneuver_epochs: Vec<f64> = prepared.burns.iter().map(|orig| {
-            use crate::maneuvers::types::BurnTrigger;
-            if let BurnTrigger::Epoch(ep) = &orig.trigger {
-                return *ep;
-            }
-            traj.burns
-                .iter()
-                .find(|ab| ab.delta_v == orig.delta_v && ab.frame == orig.frame && ab.is_event_trigger())
-                .and_then(|ab| ab.resolved_epoch)
-                .unwrap_or(f64::NAN)
-        }).collect();
+        let resolved_maneuver_epochs: Vec<f64> = prepared
+            .burns
+            .iter()
+            .map(|orig| {
+                use crate::maneuvers::types::BurnTrigger;
+                if let BurnTrigger::Epoch(ep) = &orig.trigger {
+                    return *ep;
+                }
+                traj.burns
+                    .iter()
+                    .find(|ab| {
+                        ab.delta_v == orig.delta_v
+                            && ab.frame == orig.frame
+                            && ab.is_event_trigger()
+                    })
+                    .and_then(|ab| ab.resolved_epoch)
+                    .unwrap_or(f64::NAN)
+            })
+            .collect();
 
         let result = traj.to_integration_result(prepared.model.as_ref());
         let accel_diagnostics = collect_requested_accel_diagnostics(
@@ -184,16 +191,17 @@ impl PreparedPropagation {
 #[cfg(test)]
 mod tests {
     use super::PropagationService;
-    use crate::dynamics::HamiltonianModel;
-    use crate::integrators::{IntegratorConfig, IntegratorMethod};
-    use crate::polynomial::algebra::C64;
-    use crate::polynomial::{IndexTables, PolynomialSystem, ops};
-    use crate::propagation::diagnostics::DiagnosticsOptions;
-    use crate::propagation::events::EventOptions;
-    use crate::propagation::request::{
-        HamiltonianInputs, PropagationModel, PropagationParams, PropagationRequest,
+    use crate::{
+        dynamics::HamiltonianModel,
+        integrators::{IntegratorConfig, IntegratorMethod},
+        polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
+        propagation::{
+            diagnostics::DiagnosticsOptions,
+            events::EventOptions,
+            request::{HamiltonianInputs, PropagationModel, PropagationParams, PropagationRequest},
+        },
+        validation::Validatable,
     };
-    use crate::validation::Validatable;
 
     fn harmonic_oscillator_model() -> HamiltonianModel {
         HamiltonianModel::from_polynomial_system(harmonic_oscillator_system())
@@ -246,8 +254,7 @@ mod tests {
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
         };
 
-        let validated = Validatable::validate(request)
-            .expect("request should validate");
+        let validated = Validatable::validate(request).expect("request should validate");
         let response = PropagationService::run(validated)
             .expect("custom Hamiltonian propagation should succeed");
         let (q0, p0) = final_q0_p0(&response);
@@ -275,8 +282,8 @@ mod tests {
             burns: Vec::new(),
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
         };
-        let custom_validated = Validatable::validate(custom_request)
-            .expect("custom request should validate");
+        let custom_validated =
+            Validatable::validate(custom_request).expect("custom request should validate");
         let custom_response = PropagationService::run(custom_validated)
             .expect("custom Hamiltonian propagation should succeed");
 
@@ -303,8 +310,8 @@ mod tests {
             },
         )
         .expect("descriptor-backed Hamiltonian request should build");
-        let spec_validated = Validatable::validate(spec_request)
-            .expect("spec request should validate");
+        let spec_validated =
+            Validatable::validate(spec_request).expect("spec request should validate");
         let spec_response = PropagationService::run(spec_validated)
             .expect("spec Hamiltonian propagation should succeed");
 

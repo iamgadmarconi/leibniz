@@ -1,5 +1,7 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::propagation::events::EventOptions;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    propagation::events::EventOptions,
+};
 
 pub(crate) mod coefficients;
 pub(crate) mod common;

@@ -1,12 +1,15 @@
-use std::collections::HashSet;
-use std::ffi::CString;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::spice::SpiceBackend;
+use std::{
+    collections::HashSet,
+    ffi::CString,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 
 use super::ffi::CSpiceLibrary;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    spice::SpiceBackend,
+};
 
 const CORE_KERNEL_FILES: &[&str] = &[
     "naif0012.tls",
@@ -182,8 +185,12 @@ impl NativeSpiceBackend {
                 *st
             };
             out.push([
-                s[0] + cb[0], s[1] + cb[1], s[2] + cb[2],
-                s[3] + cb[3], s[4] + cb[4], s[5] + cb[5],
+                s[0] + cb[0],
+                s[1] + cb[1],
+                s[2] + cb[2],
+                s[3] + cb[3],
+                s[4] + cb[4],
+                s[5] + cb[5],
             ]);
         }
         Ok(out)

@@ -1,18 +1,21 @@
 use std::collections::HashMap;
 
-use crate::cr3bp::Cr3bpSystemDescriptor;
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::frames::{
-    FrameBundle, FrameContext, FrameParamValue, FrameSpec, interp_vector_at, mul_mat3_vec3,
-    resolve_body_positions,
+use super::{
+    super::spec::{
+        FrameCapabilities, FrameDescriptor, FrameId, reject_unknown_params, required_string_param,
+    },
+    FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length,
 };
-use crate::math::{cross3, norm3};
-use crate::spice::SpiceBackend;
-
-use super::super::spec::{
-    FrameCapabilities, FrameDescriptor, FrameId, reject_unknown_params, required_string_param,
+use crate::{
+    cr3bp::Cr3bpSystemDescriptor,
+    errors::{LeibnizError, LeibnizResult},
+    frames::{
+        FrameBundle, FrameContext, FrameParamValue, FrameSpec, interp_vector_at, mul_mat3_vec3,
+        resolve_body_positions,
+    },
+    math::{cross3, norm3},
+    spice::SpiceBackend,
 };
-use super::{FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length};
 
 pub(crate) const fn descriptor() -> FrameDescriptor {
     FrameDescriptor {

@@ -24,16 +24,16 @@ export function bindArtifactButtons(ctx, actions) {
       computeBtn.addEventListener("click", () => void catchAndStatus(statusEl, null, compute()));
     }
     if (showBtn && show) {
-      showBtn.addEventListener("click", () => ctx.overlays[show]());
+      showBtn.addEventListener("click", () => void ctx.overlays[show]());
     }
     if (hideBtn && hide) {
-      hideBtn.addEventListener("click", () => ctx.overlays[hide]());
+      hideBtn.addEventListener("click", () => void ctx.overlays[hide]());
     }
     if (refreshBtn && compute) {
       refreshBtn.addEventListener("click", () => void catchAndStatus(statusEl, null, compute()));
     }
     if (clearBtn && clear) {
-      clearBtn.addEventListener("click", () => ctx.overlays[clear]());
+      clearBtn.addEventListener("click", () => void ctx.overlays[clear]());
     }
   }
 

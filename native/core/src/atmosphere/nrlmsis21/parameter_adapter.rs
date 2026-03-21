@@ -1,7 +1,9 @@
-use std::env;
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::{
+    env,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 pub(crate) struct Nrlmsis21ParameterFileAdapter;
 

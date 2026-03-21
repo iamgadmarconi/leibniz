@@ -1,8 +1,9 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::math::norm3;
-use crate::validation::{require_all_finite, require_positive_finite};
-
 use super::types::{LambertSpec, MultiRevBranch, TransferPath};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    math::norm3,
+    validation::{require_all_finite, require_positive_finite},
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LambertRequest {

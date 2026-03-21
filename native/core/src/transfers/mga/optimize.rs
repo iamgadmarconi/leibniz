@@ -1,17 +1,18 @@
+use super::{
+    ephemeris::BodyEphemerisTable,
+    family::{
+        MgaFamilySearchOptions, MgaLambertMode, enumerate_family_assignments,
+        enumerate_leg_families,
+    },
+    problem::MgaProblemDefinition,
+    provider::{SharedStateProvider, TableStateProvider},
+    results::MgaResult,
+};
 /// Core MGA-family optimizer orchestration.
 use crate::optimization::de::DeOptions;
-use crate::optimization::mbh::MbhOptions;
 use crate::optimization::{
-    SqpOptions, SqpSolver, solve_problem_de, solve_problem_mbh, solve_problem_sqp,
+    SqpOptions, SqpSolver, mbh::MbhOptions, solve_problem_de, solve_problem_mbh, solve_problem_sqp,
 };
-
-use super::ephemeris::BodyEphemerisTable;
-use super::family::{
-    MgaFamilySearchOptions, MgaLambertMode, enumerate_family_assignments, enumerate_leg_families,
-};
-use super::problem::MgaProblemDefinition;
-use super::provider::{SharedStateProvider, TableStateProvider};
-use super::results::MgaResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MgaAlgorithmKind {

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::manifold::ManifoldConnectionsSpec;
-use super::registry::TransferStrategyId;
+use super::{manifold::ManifoldConnectionsSpec, registry::TransferStrategyId};
 
 #[derive(Debug, Clone)]
 pub struct TransferSpec {

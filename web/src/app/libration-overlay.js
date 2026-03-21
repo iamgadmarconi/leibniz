@@ -46,8 +46,11 @@ export function createLibrationOverlayController(config) {
 
   function setStatus(text, isError = false) {
     if (!statusEl) return;
-    statusEl.textContent = text || "";
-    statusEl.style.color = isError ? "var(--danger)" : "var(--muted)";
+    const type = isError ? "error" : "";
+    const icon = isError ? "✗" : "";
+    statusEl.textContent = icon ? `${icon}  ${text}` : (text || "");
+    statusEl.className = "mini-status" + (type ? ` mini-status--${type}` : "");
+    statusEl.style.color = "";
   }
 
   function setVisible(nextVisible) {

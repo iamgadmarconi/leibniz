@@ -58,6 +58,7 @@ export function createOrbitWorkflow(ctx) {
         ctx.setMiniStatus(
           ctx.els.workflowArtifactFamilyStatusEl,
           `Generated ${familyData.trajectories.length} members (${Math.round((familyData?.success_rate || 0) * 100)}% success).`,
+          "ok",
         );
         return data;
       }
@@ -126,7 +127,7 @@ export function createOrbitWorkflow(ctx) {
       });
       ctx.state.latestIcPeriodNd = Number.isFinite(periodNd) ? periodNd : ctx.state.latestIcPeriodNd;
       ctx.setIcStatus(`Computed one-period ${String(ctx.els.workflowOrbitFamilyEl?.value || "orbit")} seed.`);
-      ctx.setMiniStatus(ctx.els.workflowArtifactOrbitStatusEl, `Computed one-period orbit (${states.length} states).`);
+      ctx.setMiniStatus(ctx.els.workflowArtifactOrbitStatusEl, `Computed one-period orbit (${states.length} states).`, "ok");
       return orbitData;
     } finally {
       ctx.state.orbitComputing = false;

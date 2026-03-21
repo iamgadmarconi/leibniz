@@ -8,8 +8,10 @@
 ///      (using feasibility-first comparison for constrained problems).
 ///   4. Stop after `stop` consecutive non-improvements.
 use super::solver::LocalSolver;
-use super::sqp::NlpProblem;
-use super::types::{OptimizationResult, TerminationReason};
+use super::{
+    sqp::NlpProblem,
+    types::{OptimizationResult, TerminationReason},
+};
 
 /// Configuration for Monotonic Basin Hopping.
 #[derive(Debug, Clone)]
@@ -207,8 +209,10 @@ pub fn solve_mbh(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optimization::solver::SqpSolver;
-    use crate::optimization::types::{Bounds, SqpOptions};
+    use crate::optimization::{
+        solver::SqpSolver,
+        types::{Bounds, SqpOptions},
+    };
 
     #[test]
     fn mbh_sphere_function() {

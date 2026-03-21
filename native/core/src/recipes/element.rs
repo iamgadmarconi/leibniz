@@ -1,14 +1,15 @@
 /// Recipes for Tier 1 objectives: single and multi-element targeting.
 use std::f64::consts::PI;
 
-use crate::errors::LeibnizResult;
-use crate::math::{orbit_normal, split_pos_vel};
-use crate::objectives::types::{
-    CircularizeLocation, ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext,
-};
-use crate::transfers::kepler::ic2par_ta;
-
 use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
+use crate::{
+    errors::LeibnizResult,
+    math::{orbit_normal, split_pos_vel},
+    objectives::types::{
+        CircularizeLocation, ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext,
+    },
+    transfers::kepler::ic2par_ta,
+};
 
 // ---------------------------------------------------------------------------
 // Degenerate constraint filtering
@@ -296,10 +297,22 @@ impl Recipe for SetRaanRecipe {
         // Lock orbit geometry (a, e, i) at current values so the optimizer
         // only rotates the plane without distorting the orbit shape.
         let targets = vec![
-            ElementTarget { element: OrbitalElement::Raan, value: target_deg.to_radians() },
-            ElementTarget { element: OrbitalElement::SemiMajorAxis, value: el[0] },
-            ElementTarget { element: OrbitalElement::Eccentricity, value: el[1] },
-            ElementTarget { element: OrbitalElement::Inclination, value: el[2] },
+            ElementTarget {
+                element: OrbitalElement::Raan,
+                value: target_deg.to_radians(),
+            },
+            ElementTarget {
+                element: OrbitalElement::SemiMajorAxis,
+                value: el[0],
+            },
+            ElementTarget {
+                element: OrbitalElement::Eccentricity,
+                value: el[1],
+            },
+            ElementTarget {
+                element: OrbitalElement::Inclination,
+                value: el[2],
+            },
         ];
 
         Ok(vec![RecipeStep {
@@ -345,11 +358,26 @@ impl Recipe for SetArgPeriapsisRecipe {
         // Lock orbit geometry (a, e, i, RAAN) at current values so the
         // optimizer only rotates the line of apsides.
         let targets = vec![
-            ElementTarget { element: OrbitalElement::ArgPeriapsis, value: target_deg.to_radians() },
-            ElementTarget { element: OrbitalElement::SemiMajorAxis, value: el[0] },
-            ElementTarget { element: OrbitalElement::Eccentricity, value: el[1] },
-            ElementTarget { element: OrbitalElement::Inclination, value: el[2] },
-            ElementTarget { element: OrbitalElement::Raan, value: el[3] },
+            ElementTarget {
+                element: OrbitalElement::ArgPeriapsis,
+                value: target_deg.to_radians(),
+            },
+            ElementTarget {
+                element: OrbitalElement::SemiMajorAxis,
+                value: el[0],
+            },
+            ElementTarget {
+                element: OrbitalElement::Eccentricity,
+                value: el[1],
+            },
+            ElementTarget {
+                element: OrbitalElement::Inclination,
+                value: el[2],
+            },
+            ElementTarget {
+                element: OrbitalElement::Raan,
+                value: el[3],
+            },
         ];
 
         Ok(vec![RecipeStep {

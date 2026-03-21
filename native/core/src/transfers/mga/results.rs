@@ -1,6 +1,8 @@
-use super::domain::{MgaMissionMode, MgaTrajectoryModel};
-use super::family::LambertFamily;
-use super::variables::MgaVariables;
+use super::{
+    domain::{MgaMissionMode, MgaTrajectoryModel},
+    family::LambertFamily,
+    variables::MgaVariables,
+};
 
 /// Result of a single leg in the patched-conic MGA event chain.
 #[derive(Debug, Clone)]

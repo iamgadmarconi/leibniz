@@ -1,3 +1,6 @@
+use nalgebra::{DMatrix, DVector, Matrix6};
+use num_complex::Complex;
+
 /// Linear algebra utilities for dynamical-systems analysis.
 ///
 /// Provides eigenvalue decomposition, subspace classification, and Floquet
@@ -6,9 +9,6 @@
 ///
 /// All matrices are supplied as row-major flat `[f64; 36]` arrays.
 use crate::errors::{LeibnizError, LeibnizResult};
-use num_complex::Complex;
-
-use nalgebra::{DMatrix, DVector, Matrix6};
 
 // ---------------------------------------------------------------------------
 // Types

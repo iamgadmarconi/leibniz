@@ -1,18 +1,19 @@
 use std::sync::Arc;
 
-use crate::atmosphere::AtmosphereModel;
-use crate::atmosphere::{AtmosphereConfig, build_atmosphere};
-use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::units::{AreaM2, BodyRadiusKm, MassKg};
-
-use crate::math::{cross3, norm3, scale3, sub3};
-
-use super::config::{PerturbationConfig, PerturbationKind};
-use super::ephemeris::EphemerisProvider;
-use super::registry::PerturbationDescriptor;
-use super::rotation::RotationProvider;
-use super::{Perturbation, PerturbationStepContext};
+use super::{
+    Perturbation, PerturbationStepContext,
+    config::{PerturbationConfig, PerturbationKind},
+    ephemeris::EphemerisProvider,
+    registry::PerturbationDescriptor,
+    rotation::RotationProvider,
+};
+use crate::{
+    atmosphere::{AtmosphereConfig, AtmosphereModel, build_atmosphere},
+    dynamics::providers::{ProviderKey, ProviderRuntimeSet},
+    errors::{LeibnizError, LeibnizResult},
+    math::{cross3, norm3, scale3, sub3},
+    units::{AreaM2, BodyRadiusKm, MassKg},
+};
 
 /// Atmospheric drag perturbation backed by a pluggable atmosphere model.
 ///
@@ -193,9 +194,11 @@ impl Perturbation for DragWithAtmosphereModel {
 #[cfg(test)]
 mod tests {
     use super::{DragParameters, DragWithAtmosphereModel};
-    use crate::atmosphere::AtmosphereModel;
-    use crate::dynamics::perturbations::Perturbation;
-    use crate::units::{AreaM2, BodyRadiusKm, MassKg};
+    use crate::{
+        atmosphere::AtmosphereModel,
+        dynamics::perturbations::Perturbation,
+        units::{AreaM2, BodyRadiusKm, MassKg},
+    };
 
     struct FixedAtmosphere(f64);
 

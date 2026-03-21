@@ -1,5 +1,7 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::math::{cross3, dot3, norm3, scale3, sub3};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    math::{cross3, dot3, norm3, scale3, sub3},
+};
 
 fn orbital_elements_from_state(
     r: [f64; 3],

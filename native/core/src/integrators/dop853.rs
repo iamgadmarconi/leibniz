@@ -1,18 +1,19 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::propagation::events::EventOptions;
-
-use super::utils::{
-    adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
-    ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
-    pi_reject_factor,
-};
-use crate::events::{event_crossed, event_satisfied};
-
-use super::coefficients::dop853 as dop853_coeff;
-use super::common::compute_stages_sparse;
 use super::{
     EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
-    RhsCallback, validate_steps, validate_tol,
+    RhsCallback,
+    coefficients::dop853 as dop853_coeff,
+    common::compute_stages_sparse,
+    utils::{
+        adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
+        ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
+        pi_reject_factor,
+    },
+    validate_steps, validate_tol,
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    events::{event_crossed, event_satisfied},
+    propagation::events::EventOptions,
 };
 
 const S: usize = dop853_coeff::N_STAGES; // 12
@@ -270,7 +271,14 @@ fn dop853_step(
     // MAIN_STAGE_ROW_TERMS[0] is empty (stage 0 = initial eval), so we pass
     // &MAIN_STAGE_ROW_TERMS[1..] which maps index 0 -> stage 1, etc.
     compute_stages_sparse(
-        rhs, t, y, h, &C_MAIN, &MAIN_STAGE_ROW_TERMS[1..], k_flat, y_stage,
+        rhs,
+        t,
+        y,
+        h,
+        &C_MAIN,
+        &MAIN_STAGE_ROW_TERMS[1..],
+        k_flat,
+        y_stage,
     )?;
 
     // Output accumulation: fused y_high + err5 + err3.  Kept inline because
@@ -524,7 +532,17 @@ pub fn integrate_dop853(
         derivatives_flat.extend_from_slice(&k_flat[..dim]);
 
         let mut g_prev = event_cb.eval(t, &y)?;
-        let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 8, rtol, atol, min_step, max_step)?;
+        let mut h = compute_initial_step(
+            rhs,
+            t,
+            &y,
+            &k_flat[..dim],
+            8,
+            rtol,
+            atol,
+            min_step,
+            max_step,
+        )?;
         let mut err_prev = -1.0;
         let mut accepted = 0usize;
         let mut rejected = 0usize;
@@ -720,7 +738,17 @@ pub fn integrate_dop853(
     derivatives_flat[..dim].copy_from_slice(&k_flat[..dim]);
     let mut eval_idx = 1usize;
 
-    let mut h = compute_initial_step(rhs, t, &y, &k_flat[..dim], 8, rtol, atol, min_step, max_step)?;
+    let mut h = compute_initial_step(
+        rhs,
+        t,
+        &y,
+        &k_flat[..dim],
+        8,
+        rtol,
+        atol,
+        min_step,
+        max_step,
+    )?;
     let mut err_prev = -1.0;
     let mut accepted = 0usize;
     let mut rejected = 0usize;

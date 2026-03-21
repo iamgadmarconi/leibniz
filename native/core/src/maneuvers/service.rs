@@ -1,15 +1,15 @@
+use super::{
+    impulsive, optimizer, primer, sequence,
+    types::{ManeuverPlan, ManeuverTrajectory},
+};
 /// Orchestration entry point for the maneuvers module.
 use crate::dynamics::DynamicsModel;
-use crate::errors::LeibnizResult;
-use crate::integrators::{EventFn, IntegratorConfig};
-use crate::optimization::LocalSolver;
-use crate::propagation::EventOptions;
-
-use super::impulsive;
-use super::optimizer;
-use super::primer;
-use super::sequence;
-use super::types::{ManeuverPlan, ManeuverTrajectory};
+use crate::{
+    errors::LeibnizResult,
+    integrators::{EventFn, IntegratorConfig},
+    optimization::LocalSolver,
+    propagation::EventOptions,
+};
 
 pub struct ManeuverOrchestrator;
 

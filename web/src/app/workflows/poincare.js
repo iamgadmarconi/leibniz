@@ -38,7 +38,7 @@ export function createPoincareWorkflow(ctx) {
       ctx.overlays.setPoincareData(mapData);
       setPoincareAxisOptions(mapData?.valid_axes, mapData?.axis_x, mapData?.axis_y);
       if (Array.isArray(mapData?.points) && mapData.points.length > 0) {
-        ctx.overlays.showPoincareMapPanel();
+        await ctx.overlays.showPoincareMapPanel();
         const artifactRef = ctx.artifacts.registerArtifact({
           id: artifactId,
           type: "poincare_map",
@@ -52,9 +52,10 @@ export function createPoincareWorkflow(ctx) {
         ctx.setMiniStatus(
           ctx.els.workflowArtifactPoincareStatusEl,
           `Computed ${mapData.points.length} section points (${axisX}, ${axisY}).`,
+          "ok",
         );
       } else {
-        ctx.overlays.hidePoincareMapPanel();
+        await ctx.overlays.hidePoincareMapPanel();
         ctx.setMiniStatus(ctx.els.workflowArtifactPoincareStatusEl, "No Poincare points returned.", true);
       }
       return data;

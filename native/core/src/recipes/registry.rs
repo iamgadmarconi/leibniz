@@ -1,22 +1,24 @@
+use super::{
+    body::{
+        CoplanarTransferRecipe, FlybyRecipe, MatchElementRecipe, MatchPlaneRecipe,
+        OrbitInsertionRecipe, RendezvousRecipe,
+    },
+    composite::{MultiBodyTourRecipe, SequenceRecipe},
+    element::{
+        CircularizeRecipe, SetApoapsisRecipe, SetArgPeriapsisRecipe, SetEccentricityRecipe,
+        SetInclinationRecipe, SetPeriapsisRecipe, SetPeriodRecipe, SetRaanRecipe,
+        SetSemiMajorAxisRecipe, TargetOrbitRecipe,
+    },
+    escape_capture::{CaptureRecipe, EscapeRecipe},
+    transfer::{
+        BiEllipticTransferRecipe, GeneralTransferRecipe, HohmannTransferRecipe,
+        PhasingManeuverRecipe,
+    },
+    types::{Recipe, RecipeInfo},
+    wait::WaitForRecipe,
+};
 /// Recipe registry: stores, matches, and ranks recipes for objectives.
 use crate::objectives::types::{ManeuverObjective, PlanningContext};
-
-use super::body::{
-    CoplanarTransferRecipe, FlybyRecipe, MatchElementRecipe, MatchPlaneRecipe,
-    OrbitInsertionRecipe, RendezvousRecipe,
-};
-use super::composite::{MultiBodyTourRecipe, SequenceRecipe};
-use super::element::{
-    CircularizeRecipe, SetApoapsisRecipe, SetArgPeriapsisRecipe, SetEccentricityRecipe,
-    SetInclinationRecipe, SetPeriapsisRecipe, SetPeriodRecipe, SetRaanRecipe,
-    SetSemiMajorAxisRecipe, TargetOrbitRecipe,
-};
-use super::escape_capture::{CaptureRecipe, EscapeRecipe};
-use super::transfer::{
-    BiEllipticTransferRecipe, GeneralTransferRecipe, HohmannTransferRecipe, PhasingManeuverRecipe,
-};
-use super::types::{Recipe, RecipeInfo};
-use super::wait::WaitForRecipe;
 
 /// Extension surface for mission-planning recipes.
 pub struct RecipeRegistry {

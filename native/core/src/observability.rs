@@ -1,8 +1,12 @@
-use std::collections::HashMap;
-use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use metrics::{
     Counter, CounterFn, Gauge, GaugeFn, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder,
@@ -290,11 +294,12 @@ impl Recorder for InMemoryMetricsRecorder {
 
 #[cfg(test)]
 mod tests {
+    use metrics::with_local_recorder;
+
     use super::{
         CACHE_ENTRIES, CACHE_HITS_TOTAL, InMemoryMetricsRecorder, InitOutcome,
         ObservabilityRuntimeOptions, init_runtime, record_cache_entries, record_cache_hit,
     };
-    use metrics::with_local_recorder;
 
     fn metric_labels(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs

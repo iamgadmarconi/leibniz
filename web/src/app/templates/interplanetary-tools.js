@@ -88,6 +88,30 @@ export function renderInterplanetaryTools() {
                         <label>Samples</label>
                         <input id="workflowTransferSamples" type="number" min="50" step="1" value="400" />
                       </div>
+                      <div>
+                        <label>Porkchop dep. grid</label>
+                        <input
+                          id="workflowTransferPorkchopDepGrid"
+                          type="number"
+                          min="5"
+                          max="81"
+                          step="1"
+                          value="31"
+                          title="Lambert porkchop: number of departure epoch samples"
+                        />
+                      </div>
+                      <div>
+                        <label>Porkchop arr. grid</label>
+                        <input
+                          id="workflowTransferPorkchopArrGrid"
+                          type="number"
+                          min="5"
+                          max="81"
+                          step="1"
+                          value="31"
+                          title="Lambert porkchop: number of arrival epoch samples"
+                        />
+                      </div>
                     </div>
                   </fieldset>
                   <div class="workflow-artifact-actions">

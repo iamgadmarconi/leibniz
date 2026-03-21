@@ -11,7 +11,7 @@ export function createHeteroclinicWorkflow(ctx) {
       const data = await ctx.api.fetchCr3bpHeteroclinicConnections(requestPayload);
       const connData = data?.connection_set || data;
       ctx.overlays.setHeteroclinicData(connData);
-      ctx.overlays.showHeteroclinicMapPanel(connData);
+      await ctx.overlays.showHeteroclinicMapPanel(connData);
       const sourceLabel = `L${Number(requestPayload.source_seed?.libration_point || 1)}`;
       const targetLabel = `L${Number(requestPayload.target_seed?.libration_point || 1)}`;
       const planeCoords = Array.isArray(connData?.plane_coords) && connData.plane_coords.length === 2
@@ -39,6 +39,7 @@ export function createHeteroclinicWorkflow(ctx) {
         connectionCount > 0
           ? `Found ${connectionCount} connections (best delta-v ${Number.isFinite(bestDeltaV) ? bestDeltaV.toExponential(3) : "n/a"}).`
           : `No connections found; plotted ${sourceHitCount} source and ${targetHitCount} target section hits for inspection.`,
+        connectionCount > 0 ? "ok" : "info",
       );
       return data;
     } finally {

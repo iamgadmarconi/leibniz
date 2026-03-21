@@ -4,8 +4,10 @@ pub mod vm;
 
 use std::collections::HashMap;
 
-use crate::dynamics::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
-use crate::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    dynamics::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel},
+    errors::{LeibnizError, LeibnizResult},
+};
 
 /// A system of ODEs compiled from user-provided string expressions.
 pub struct JitSystem {
@@ -83,8 +85,9 @@ impl AccelDiagnosticsProvider for JitSystem {}
 
 #[cfg(test)]
 mod tests {
-    use super::JitSystem;
     use std::collections::HashMap;
+
+    use super::JitSystem;
 
     #[test]
     fn compile_rejects_out_of_bounds_state_indices() {

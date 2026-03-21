@@ -1,3 +1,8 @@
+use super::{
+    bfgs::BfgsHessian,
+    finite_diff, line_search, qp,
+    types::{Bounds, OptimizationResult, SqpOptions, TerminationReason},
+};
 /// Sequential Quadratic Programming (SQP) solver.
 ///
 /// Solves:  min  f(x)
@@ -8,12 +13,6 @@
 /// Uses a damped BFGS Hessian approximation, L1 exact penalty merit function,
 /// and backtracking line search.
 use crate::math::norm;
-
-use super::{
-    bfgs::BfgsHessian,
-    finite_diff, line_search, qp,
-    types::{Bounds, OptimizationResult, SqpOptions, TerminationReason},
-};
 
 /// Nonlinear optimization problem definition.
 pub struct NlpProblem<'a> {

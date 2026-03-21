@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
-use super::parser::{Ast, BinOp, Func};
-use super::vm::Op;
+use super::{
+    parser::{Ast, BinOp, Func},
+    vm::Op,
+};
 
 /// Compile an AST into a flat bytecode sequence, resolving named constants.
 pub fn compile(ast: &Ast, constants: &HashMap<String, f64>) -> Result<Vec<Op>, String> {

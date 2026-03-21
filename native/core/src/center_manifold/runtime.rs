@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use crate::dynamics::HamiltonianModel;
-use crate::errors::LeibnizResult;
-use crate::polynomial::{IndexTables, Poly, PolynomialSystem};
+use crate::{
+    dynamics::HamiltonianModel,
+    errors::LeibnizResult,
+    polynomial::{IndexTables, Poly, PolynomialSystem},
+};
 
 #[derive(Debug, Clone)]
 pub struct PreparedCenterManifold {

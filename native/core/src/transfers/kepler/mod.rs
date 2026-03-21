@@ -1,7 +1,10 @@
-use crate::errors::LeibnizResult;
-use crate::math::{cross3, norm2, norm3, rodrigues_rotation, scale3};
-use crate::rootfinding::{amsterdam, brent};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+use crate::{
+    errors::LeibnizResult,
+    math::{cross3, norm2, norm3, rodrigues_rotation, scale3},
+    rootfinding::{amsterdam, brent},
+};
 
 // ---------------------------------------------------------------------------
 // Mean anomaly → Eccentric anomaly (elliptic) or Gudermannian (hyperbolic).
@@ -93,7 +96,68 @@ pub fn time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
     let dm = (std::f64::consts::TAU - m_current).rem_euclid(std::f64::consts::TAU);
     let dt = dm / n;
     // If essentially at periapsis already, return one full period
-    if dt < 1.0 { dt + std::f64::consts::TAU / n } else { dt }
+    if dt < 1.0 {
+        dt + std::f64::consts::TAU / n
+    } else {
+        dt
+    }
+}
+
+/// Signed time from the current true anomaly to periapsis.
+///
+/// Positive → periapsis is ahead (coast forward to reach it).
+/// Negative → periapsis is behind (need to coast backward).
+///
+/// Works for both elliptic (e < 1) and hyperbolic (e ≥ 1) orbits.
+/// For elliptic orbits returns the forward time to the next periapsis
+/// (always positive). For hyperbolic orbits the sign distinguishes the
+/// inbound leg (positive, approaching periapsis) from the outbound leg
+/// (negative, receding from periapsis).
+pub fn signed_time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
+    let a = el[0];
+    let e = el[1];
+    let nu = el[5];
+
+    if a.abs() < 1.0e-15 || mu <= 0.0 {
+        return 0.0;
+    }
+
+    if e < 1.0 {
+        // Elliptic: forward time to next periapsis (always positive).
+        let a_abs = a.abs();
+        let n = (mu / a_abs.powi(3)).sqrt();
+        let ea = true_anomaly_to_eccentric_anomaly(nu, e);
+        let m_current = ea - e * ea.sin();
+        let dm = (std::f64::consts::TAU - m_current).rem_euclid(std::f64::consts::TAU);
+        let dt = dm / n;
+        if dt < 1.0 {
+            dt + std::f64::consts::TAU / n
+        } else {
+            dt
+        }
+    } else {
+        // Hyperbolic: signed time using Gudermannian parameterization
+        // (consistent with propagate_kep's hyperbolic mean anomaly).
+        let a_abs = a.abs();
+        let n = (mu / a_abs.powi(3)).sqrt();
+
+        // ic2par_ta normalises ν to [0, 2π).  Map back to signed range:
+        // ν ∈ (π, 2π) → inbound leg (approaching periapsis, ν_signed < 0).
+        // ν ∈ (0, π)  → outbound leg (receding from periapsis, ν_signed > 0).
+        let nu_signed = if nu > PI {
+            nu - std::f64::consts::TAU
+        } else {
+            nu
+        };
+
+        let g = true_anomaly_to_eccentric_anomaly(nu_signed, e);
+        // Gudermannian mean anomaly: M = e·tan(G) − ln(tan(G/2 + π/4))
+        let m_hyp = e * g.tan() - (0.5 * g + FRAC_PI_4).tan().ln();
+
+        // m_hyp > 0 on outbound (past periapsis), < 0 on inbound (before).
+        // Negate so the return value is positive when periapsis is ahead.
+        -m_hyp / n
+    }
 }
 
 // ---------------------------------------------------------------------------

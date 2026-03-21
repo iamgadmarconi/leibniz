@@ -1,42 +1,50 @@
+use native_core::{
+    center_manifold::{
+        map::lift_plane_to_center_manifold,
+        request::CenterManifoldMapRequest,
+        service::CenterManifoldService,
+        types::{CenterManifoldMapSpec, CenterManifoldSeedingStrategy, CenterSectionCoord},
+    },
+    continuation::{
+        ContinuationParameterSelector, ContinuationRequest, ContinuationService, ContinuationSpec,
+        Cr3bpPeriodicOrbitContinuationSpec,
+    },
+    coordinates::cr3bp::{
+        crtbp_energy, energy_to_jacobi, primary_distance, rotating_to_inertial, secondary_distance,
+    },
+    cr3bp::{
+        Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpManifoldRequest,
+        Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest, generate_manifold,
+        libration_points, list_named_systems, named_system, prepare_center_manifold_runtime,
+    },
+    dynamics,
+    errors::LeibnizResult,
+    events::SurfaceEvent,
+    integrators,
+    propagation::{
+        diagnostics::DiagnosticsOptions,
+        events::EventOptions,
+        request::{NativeEventConfig, PropagationParams, PropagationRequest},
+        service::PropagationService,
+    },
+    transfers::{
+        ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
+        ManifoldConnectionsSpec, TransferKind, TransferRequest, TransferService, TransferSpec,
+    },
+    units::GravParam,
+    validation::Validatable,
+};
 use numpy::PyReadonlyArray1;
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyModule};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyDict, PyList, PyModule},
+};
 
-use native_core::center_manifold::map::lift_plane_to_center_manifold;
-use native_core::center_manifold::request::CenterManifoldMapRequest;
-use native_core::center_manifold::service::CenterManifoldService;
-use native_core::center_manifold::types::{
-    CenterManifoldMapSpec, CenterManifoldSeedingStrategy, CenterSectionCoord,
+use crate::{
+    bindings::common::to_py_err,
+    types::cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed},
 };
-use native_core::continuation::{
-    ContinuationParameterSelector, ContinuationRequest, ContinuationService, ContinuationSpec,
-    Cr3bpPeriodicOrbitContinuationSpec,
-};
-use native_core::coordinates::cr3bp::{
-    crtbp_energy, energy_to_jacobi, primary_distance, rotating_to_inertial, secondary_distance,
-};
-use native_core::cr3bp::{
-    Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpManifoldRequest, Cr3bpPeriodicOrbitFamily,
-    Cr3bpZenith, OrbitFamilySeedRequest, generate_manifold, libration_points, list_named_systems,
-    named_system, prepare_center_manifold_runtime,
-};
-use native_core::errors::LeibnizResult;
-use native_core::events::SurfaceEvent;
-use native_core::propagation::diagnostics::DiagnosticsOptions;
-use native_core::propagation::events::EventOptions;
-use native_core::propagation::request::{NativeEventConfig, PropagationParams, PropagationRequest};
-use native_core::propagation::service::PropagationService;
-use native_core::transfers::{
-    ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
-    ManifoldConnectionsSpec, TransferKind, TransferRequest, TransferService, TransferSpec,
-};
-use native_core::units::GravParam;
-use native_core::validation::Validatable;
-use native_core::{dynamics, integrators};
-
-use crate::bindings::common::to_py_err;
-use crate::types::cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed};
 
 #[pyfunction]
 fn cr3bp_mu_for_system(system_id: &str) -> PyResult<f64> {
@@ -898,7 +906,10 @@ fn propagate_periodic_orbit(
         .map(|idx| period * idx as f64 / propagation_steps as f64)
         .collect();
     let request = PropagationRequest::from_model_spec(
-        dynamics::ModelSpec::Cr3bp { mu: GravParam::new(mu), scaling: None },
+        dynamics::ModelSpec::Cr3bp {
+            mu: GravParam::new(mu),
+            scaling: None,
+        },
         PropagationParams {
             y0: initial_state.to_vec(),
             t_eval,

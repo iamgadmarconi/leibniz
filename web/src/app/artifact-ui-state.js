@@ -1,7 +1,19 @@
-export function setMiniStatus(el, text, isError = false) {
+/**
+ * Set status on a mini-status element.
+ * @param {HTMLElement} el
+ * @param {string} text
+ * @param {boolean|string} typeOrError - true/"error", "ok", "info", or false/""
+ */
+export function setMiniStatus(el, text, typeOrError = false) {
   if (!el) return;
-  el.textContent = text || "";
-  el.style.color = isError ? "var(--danger)" : "var(--muted)";
+  const type = typeOrError === true ? "error"
+    : typeOrError === false ? ""
+    : String(typeOrError);
+  const icons = { ok: "✓", error: "✗", info: "ℹ" };
+  const icon = icons[type] || "";
+  el.textContent = icon ? `${icon}  ${text}` : (text || "");
+  el.className = "mini-status" + (type ? ` mini-status--${type}` : "");
+  el.style.color = "";
 }
 
 function setArtifactState(el, text, isActive = false) {

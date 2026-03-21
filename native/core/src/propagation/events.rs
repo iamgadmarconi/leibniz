@@ -1,6 +1,8 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::events::SurfaceEvent;
-use crate::integrators::EventFn;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    events::SurfaceEvent,
+    integrators::EventFn,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct NativeEventDescriptor {

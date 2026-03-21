@@ -1,19 +1,20 @@
 use std::sync::Arc;
 
-use crate::dynamics::perturbations::PerturbationConfig;
-use crate::dynamics::providers::ProviderBundleSpec;
-use crate::dynamics::{
-    DynamicsRequest, DynamicsService, ModelSpec, PropagationDynamics, build_hamiltonian_model_spec,
-    build_n_body_model_spec,
+use super::{
+    diagnostics::{DiagnosticsOptions, validate_history_budget},
+    events::{EventLocator, EventOptions},
 };
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators::{EventFn, IntegratorConfig, IntegratorMethod};
-use crate::maneuvers::event_conditions::EventContext;
-use crate::maneuvers::types::ImpulsiveBurnSpec;
-use crate::validation::{Validatable, Validated, require_all_finite, require_strictly_increasing};
-
-use super::diagnostics::{DiagnosticsOptions, validate_history_budget};
-use super::events::{EventLocator, EventOptions};
+use crate::{
+    dynamics::{
+        DynamicsRequest, DynamicsService, ModelSpec, PropagationDynamics,
+        build_hamiltonian_model_spec, build_n_body_model_spec, perturbations::PerturbationConfig,
+        providers::ProviderBundleSpec,
+    },
+    errors::{LeibnizError, LeibnizResult},
+    integrators::{EventFn, IntegratorConfig, IntegratorMethod},
+    maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
+    validation::{Validatable, Validated, require_all_finite, require_strictly_increasing},
+};
 
 pub const MAX_T_EVAL_POINTS: usize = 250_000;
 pub const MAX_INTEGRATOR_STEPS: usize = 10_000_000;
@@ -161,10 +162,7 @@ impl PropagationRequest {
         Self::from_parts_unvalidated(PropagationModel::Spec(model), params)
     }
 
-    pub fn from_model_spec(
-        model: ModelSpec,
-        params: PropagationParams,
-    ) -> LeibnizResult<Self> {
+    pub fn from_model_spec(model: ModelSpec, params: PropagationParams) -> LeibnizResult<Self> {
         let request = Self::from_model_spec_unvalidated(model, params)?;
         Self::validate(&request)?;
         Ok(request)
@@ -315,19 +313,22 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::dynamics::ModelSpec;
-    use crate::dynamics::perturbations::PerturbationConfig;
-    use crate::dynamics::providers::{
-        ProviderKey, SampledRotationProviderSpec, SampledVectorProviderSpec,
+    use crate::{
+        dynamics::{
+            ModelSpec,
+            perturbations::PerturbationConfig,
+            providers::{ProviderKey, SampledRotationProviderSpec, SampledVectorProviderSpec},
+        },
+        integrators::{IntegratorConfig, IntegratorMethod},
+        polynomial::{IndexTables, algebra::C64, ops},
+        units::{AreaM2, BodyRadiusKm, GravParam, MassKg},
     };
-    use crate::integrators::{IntegratorConfig, IntegratorMethod};
-    use crate::polynomial::algebra::C64;
-    use crate::polynomial::{IndexTables, ops};
-    use crate::units::{AreaM2, BodyRadiusKm, GravParam, MassKg};
 
     fn base_request() -> PropagationRequest {
         PropagationRequest {
-            model: PropagationModel::Spec(ModelSpec::TwoBody { mu: GravParam::new(1.0) }),
+            model: PropagationModel::Spec(ModelSpec::TwoBody {
+                mu: GravParam::new(1.0),
+            }),
             y0: vec![1.0; 6],
             t_eval: vec![0.0, 1.0],
             integrator: IntegratorConfig {
@@ -369,8 +370,8 @@ mod tests {
     fn rejects_invalid_event_direction() {
         let mut request = base_request();
         request.event_options.direction = 2;
-        let err = PropagationRequest::validate(&request)
-            .expect_err("invalid direction should fail");
+        let err =
+            PropagationRequest::validate(&request).expect_err("invalid direction should fail");
         assert!(err.to_string().contains("direction must be -1, 0, or 1"));
     }
 
@@ -396,7 +397,9 @@ mod tests {
     #[test]
     fn rejects_event_component_out_of_range() {
         let err = match PropagationRequest::from_model_spec(
-            ModelSpec::TwoBody { mu: GravParam::new(1.0) },
+            ModelSpec::TwoBody {
+                mu: GravParam::new(1.0),
+            },
             PropagationParams {
                 y0: vec![1.0; 6],
                 t_eval: vec![0.0, 1.0],
@@ -411,7 +414,12 @@ mod tests {
                 },
                 perturbations: Vec::new(),
                 providers: ProviderBundleSpec::default(),
-                event: NativeEventConfig::from_parts(Some("plane_crossing"), 6, 0.0, EventOptions::default()),
+                event: NativeEventConfig::from_parts(
+                    Some("plane_crossing"),
+                    6,
+                    0.0,
+                    EventOptions::default(),
+                ),
                 diagnostics: DiagnosticsOptions::default(),
                 burns: Vec::new(),
                 event_context: EventContext::default(),
@@ -453,7 +461,9 @@ mod tests {
     #[test]
     fn builder_rejects_state_dimension_mismatch() {
         let err = match PropagationRequest::from_model_spec(
-            ModelSpec::TwoBody { mu: GravParam::new(1.0) },
+            ModelSpec::TwoBody {
+                mu: GravParam::new(1.0),
+            },
             PropagationParams {
                 y0: vec![1.0; 5],
                 t_eval: vec![0.0, 1.0],
@@ -506,8 +516,7 @@ mod tests {
             },
         )
         .expect("hamiltonian request should build");
-        PropagationRequest::validate(&request)
-            .expect("hamiltonian request should validate");
+        PropagationRequest::validate(&request).expect("hamiltonian request should validate");
     }
 
     #[test]
@@ -547,8 +556,7 @@ mod tests {
     fn rejects_oversized_t_eval() {
         let mut request = base_request();
         request.t_eval = (0..=MAX_T_EVAL_POINTS).map(|i| i as f64).collect();
-        let err = PropagationRequest::validate(&request)
-            .expect_err("oversized t_eval should fail");
+        let err = PropagationRequest::validate(&request).expect_err("oversized t_eval should fail");
         assert!(err.to_string().contains("supported limit"));
     }
 
@@ -556,8 +564,8 @@ mod tests {
     fn rejects_excessive_max_steps() {
         let mut request = base_request();
         request.integrator.max_steps = MAX_INTEGRATOR_STEPS + 1;
-        let err = PropagationRequest::validate(&request)
-            .expect_err("oversized max_steps should fail");
+        let err =
+            PropagationRequest::validate(&request).expect_err("oversized max_steps should fail");
         assert!(err.to_string().contains("max_steps must be"));
     }
 

@@ -1,4 +1,3 @@
-use super::base::{IndexTables, N_VARS, decode_multiindex, encode_multiindex};
 /// Per-homogeneous-degree algebraic kernels.
 ///
 /// Each function operates on a **single** homogeneous coefficient slice
@@ -9,6 +8,8 @@ use super::base::{IndexTables, N_VARS, decode_multiindex, encode_multiindex};
 /// Position variables are indices 0..2, momenta are indices 3..5.
 /// The Poisson bracket sums over the 3 conjugate pairs (qi, pi).
 use num_complex::Complex;
+
+use super::base::{IndexTables, N_VARS, decode_multiindex, encode_multiindex};
 
 pub type C64 = Complex<f64>;
 
@@ -294,8 +295,7 @@ pub fn poly_evaluate(p: &[C64], degree: usize, point: &[C64; N_VARS], tables: &I
 
 #[cfg(test)]
 mod tests {
-    use super::super::base::IndexTables;
-    use super::*;
+    use super::{super::base::IndexTables, *};
 
     fn tables() -> IndexTables {
         IndexTables::new(8)

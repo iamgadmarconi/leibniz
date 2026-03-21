@@ -4,8 +4,10 @@
 ///  - `_solve_homological_equation`  →  `solve_homological_equation`
 ///  - `_apply_poly_transform`        →  `apply_poly_transform`
 use crate::polynomial::algebra::C64;
-use crate::polynomial::base::{IndexTables, decode_multiindex, make_poly};
-use crate::polynomial::ops::{self, Poly};
+use crate::polynomial::{
+    base::{IndexTables, decode_multiindex, make_poly},
+    ops::{self, Poly},
+};
 
 // ---------------------------------------------------------------------------
 // Homological equation
@@ -123,8 +125,7 @@ pub fn apply_poly_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::polynomial::base::IndexTables;
-    use crate::polynomial::ops;
+    use crate::polynomial::{base::IndexTables, ops};
 
     #[test]
     fn homological_skips_small_divisor() {

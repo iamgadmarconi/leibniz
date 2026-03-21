@@ -1,13 +1,16 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use crate::dynamics::cache::{CacheRegistry, CacheSnapshot, CacheStats};
-use crate::errors::LeibnizResult;
-
-use super::registry::{ProviderKey, supported_provider_descriptors};
-use super::spec::ProviderBundleSpec;
-use crate::dynamics::perturbations::ephemeris::EphemerisProvider;
-use crate::dynamics::perturbations::rotation::RotationProvider;
-use std::sync::Arc;
+use super::{
+    registry::{ProviderKey, supported_provider_descriptors},
+    spec::ProviderBundleSpec,
+};
+use crate::{
+    dynamics::{
+        cache::{CacheRegistry, CacheSnapshot, CacheStats},
+        perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
+    },
+    errors::LeibnizResult,
+};
 
 /// Concrete providers shared across perturbations within a single propagation.
 #[derive(Clone)]

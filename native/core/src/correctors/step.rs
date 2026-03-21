@@ -1,6 +1,5 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-
 use super::types::LineSearchOptions;
+use crate::errors::{LeibnizError, LeibnizResult};
 
 pub(crate) fn infinity_norm(values: &[f64]) -> f64 {
     values

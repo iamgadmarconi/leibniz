@@ -1,11 +1,10 @@
 use std::path::Path;
 
+use native_core::spice::global_native_spice;
 use numpy::PyArray2;
-use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::{prelude::*, types::PyDict};
 
 use crate::bindings::py_errors::to_py_err;
-use native_core::spice::global_native_spice;
 
 #[pyfunction]
 fn init_spice_backend(dll_path: &str) -> PyResult<()> {
