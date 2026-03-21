@@ -137,7 +137,10 @@ fn execute_step(
                 let mut capture_ctx = ctx.clone();
                 capture_ctx.state = rel_state;
                 capture_ctx.mu = body_mu;
-                capture_ctx.dynamics_mode = DynamicsMode::TwoBody { mu: body_mu };
+                capture_ctx.dynamics_mode = match ctx.dynamics_mode {
+                    DynamicsMode::NBody => DynamicsMode::NBody,
+                    _ => DynamicsMode::TwoBody { mu: body_mu },
+                };
                 capture_ctx.central_body_radius = Some(body_radius);
 
                 // Use analytical capture for hyperbolic approach, NLP for bound orbits
