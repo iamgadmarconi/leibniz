@@ -1,9 +1,11 @@
-use crate::atmosphere::nrlmsis21::constants::{
-    AMAXN, AMAXS, CMAG, CSFX, CSFXMOD, CUT, DEG2RAD, DOY2RAD, LST2RAD, MAXN, MAXNBF, MBF, NMAG,
-    NSFX, NSFXMOD, NUT, PMAXM, PMAXN, PMAXS, TMAXL, TMAXN, TMAXS,
+use crate::atmosphere::nrlmsis21::{
+    constants::{
+        AMAXN, AMAXS, CMAG, CSFX, CSFXMOD, CUT, DEG2RAD, DOY2RAD, LST2RAD, MAXN, MAXNBF, MBF, NMAG,
+        NSFX, NSFXMOD, NUT, PMAXM, PMAXN, PMAXS, TMAXL, TMAXN, TMAXS,
+    },
+    params::BasisSubset,
+    state::MsisState,
 };
-use crate::atmosphere::nrlmsis21::params::BasisSubset;
-use crate::atmosphere::nrlmsis21::state::MsisState;
 
 #[derive(Clone)]
 pub struct GfnCache {

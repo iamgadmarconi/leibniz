@@ -1,7 +1,8 @@
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
-
 use native_core::errors::LeibnizError;
+use pyo3::{
+    exceptions::{PyRuntimeError, PyValueError},
+    prelude::*,
+};
 
 pub(crate) fn to_py_err(e: LeibnizError) -> PyErr {
     match e {

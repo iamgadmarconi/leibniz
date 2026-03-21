@@ -1,3 +1,4 @@
+use super::point::{CollinearPointData, TriangularPointData};
 /// Polynomial Hamiltonian construction for CR3BP equilibrium points.
 ///
 /// Ports `hiten.algorithms.hamiltonian.hamiltonian` — Chebyshev/Legendre
@@ -5,10 +6,10 @@
 /// the full rotating-frame Hamiltonian for collinear (L1-L3) and
 /// triangular (L4-L5) libration points.
 use crate::polynomial::algebra::C64;
-use crate::polynomial::base::IndexTables;
-use crate::polynomial::ops::{self, Poly};
-
-use super::point::{CollinearPointData, TriangularPointData};
+use crate::polynomial::{
+    base::IndexTables,
+    ops::{self, Poly},
+};
 
 // ---------------------------------------------------------------------------
 // Chebyshev T_n for collinear inverse-distance expansions

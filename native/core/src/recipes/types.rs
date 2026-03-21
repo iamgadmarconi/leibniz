@@ -5,9 +5,9 @@
 /// `RecipeStep`s, each of which the planner translates into a concrete
 /// optimization sub-problem.
 use crate::errors::LeibnizResult;
-use crate::maneuvers::types::EventCondition;
-use crate::objectives::types::{
-    ElementTarget, ManeuverObjective, PlanningContext, TimeWindow, TourLeg,
+use crate::{
+    maneuvers::types::EventCondition,
+    objectives::types::{ElementTarget, ManeuverObjective, PlanningContext, TimeWindow, TourLeg},
 };
 
 // ---------------------------------------------------------------------------

@@ -1,13 +1,13 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::propagation::events::EventOptions;
-
-use super::utils::{ensure_finite_vec, ensure_positive_finite_step};
-use crate::events::{event_crossed, event_satisfied};
-
-use super::coefficients::{rk4, rk6, rk8};
 use super::{
     EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
     RhsCallback,
+    coefficients::{rk4, rk6, rk8},
+    utils::{ensure_finite_vec, ensure_positive_finite_step},
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    events::{event_crossed, event_satisfied},
+    propagation::events::EventOptions,
 };
 
 pub(crate) const fn fixed_descriptor() -> IntegratorDescriptor {

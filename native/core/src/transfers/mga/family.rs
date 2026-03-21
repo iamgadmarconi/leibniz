@@ -1,6 +1,7 @@
-use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
-
-use crate::math::cross3;
+use crate::{
+    math::cross3,
+    transfers::lambert::types::{MultiRevBranch, TransferPath},
+};
 
 /// Discrete Lambert-family choice for a leg.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,13 +1,10 @@
+use super::{EventFn, IntegrationResult};
 /// High-order explicit symplectic integrator for polynomial Hamiltonian systems.
 ///
 /// Direct port of hiten's `symplectic.py` -- Tao recursive operator-splitting
 /// in the extended phase space [Q, P, X, Y] with 3 DOF (hardcoded).
 use crate::errors::LeibnizResult;
-
-use crate::events::event_crossed;
-use crate::polynomial::PolynomialSystem;
-
-use super::{EventFn, IntegrationResult};
+use crate::{events::event_crossed, polynomial::PolynomialSystem};
 
 /// Fixed to 3 degrees of freedom (position + momentum in 3D).
 /// Generalising to N-DOF would require const-generic refactoring of the

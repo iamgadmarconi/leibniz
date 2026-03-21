@@ -14,7 +14,6 @@ pub mod variational;
 
 use std::collections::HashMap;
 
-use crate::errors::LeibnizResult;
 pub use catalog::{ModelDescriptor, ModelFactory, ModelId, ModelInputKind, ModelSpec};
 pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLayout};
 pub use hamiltonian::HamiltonianModel;
@@ -26,6 +25,8 @@ pub use service::{DynamicsService, PreparedDynamics};
 pub use variational::{
     StmPropagationOptions, StmPropagationResult, VariationalDynamics, propagate_stm,
 };
+
+use crate::errors::LeibnizResult;
 
 pub trait DynamicsModel: Send {
     fn name(&self) -> &'static str;

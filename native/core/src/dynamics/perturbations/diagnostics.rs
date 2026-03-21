@@ -117,8 +117,10 @@ pub fn collect_accel_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
-    use crate::errors::LeibnizResult;
+    use crate::{
+        dynamics::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel},
+        errors::LeibnizResult,
+    };
 
     struct DummyBase {
         context: DynamicsContext,

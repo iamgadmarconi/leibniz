@@ -1,8 +1,7 @@
-use super::domain::MgaMissionMode;
-use super::ephemeris::BodyEphemerisTable;
-use super::problem::MgaKernelProblem;
-use super::results::MgaResult;
-use super::variables::MgaVariables;
+use super::{
+    domain::MgaMissionMode, ephemeris::BodyEphemerisTable, problem::MgaKernelProblem,
+    results::MgaResult, variables::MgaVariables,
+};
 
 pub(super) fn terminal_arrival_cost(
     v_inf_arrival: f64,

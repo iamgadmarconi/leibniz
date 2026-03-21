@@ -1,8 +1,5 @@
+use super::{cr3bp::correct_periodic_orbit, request::CorrectionRequest, types::CorrectionResult};
 use crate::errors::LeibnizResult;
-
-use super::cr3bp::correct_periodic_orbit;
-use super::request::CorrectionRequest;
-use super::types::CorrectionResult;
 
 pub struct CorrectionService;
 

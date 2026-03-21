@@ -1,7 +1,6 @@
+use super::types::Bounds;
 /// Backtracking line search with Armijo condition on an L1 merit function.
 use crate::math::dot;
-
-use super::types::Bounds;
 
 /// L1 exact penalty merit function:
 ///   phi(x, sigma) = f(x) + sigma * sum(|c_eq_i(x)|) + sigma * sum(max(0, c_ineq_i(x)))

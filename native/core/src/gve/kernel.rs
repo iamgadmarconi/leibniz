@@ -63,11 +63,7 @@ fn gve_matrix_coe(state: &[f64; 6], mu: f64) -> Option<[[f64; 3]; 6]> {
 
     Some([
         // da: [2a²e·sin(ν)/h, 2a²p/(hr), 0]
-        [
-            2.0 * a2 * e * sin_nu * inv_h,
-            2.0 * a2 * p * inv_h / r,
-            0.0,
-        ],
+        [2.0 * a2 * e * sin_nu * inv_h, 2.0 * a2 * p * inv_h / r, 0.0],
         // de: [p·sin(ν)/h, (p/h)(cos(ν)+cos(E)), 0]
         [p_inv_h * sin_nu, p_inv_h * (cos_nu + cos_e_anom), 0.0],
         // di: [0, 0, r·cos(u)/h]

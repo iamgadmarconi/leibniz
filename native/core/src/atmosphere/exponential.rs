@@ -1,5 +1,7 @@
-use super::models::{AtmosphereConfig, AtmosphereModel, ExponentialAtmosphereConfig};
-use super::registry::AtmosphereDescriptor;
+use super::{
+    models::{AtmosphereConfig, AtmosphereModel, ExponentialAtmosphereConfig},
+    registry::AtmosphereDescriptor,
+};
 
 pub struct ExponentialAtmosphere {
     config: ExponentialAtmosphereConfig,

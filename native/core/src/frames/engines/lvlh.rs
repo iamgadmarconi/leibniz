@@ -1,20 +1,21 @@
 use std::collections::HashMap;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::frames::{
-    FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rotation_rate,
-    mul_mat3_vec3, resolve_trajectory_times,
-};
-use crate::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets};
-use crate::math::{add3, cross3, norm3, scale3, sub3};
-use crate::spice::SpiceBackend;
-
-use super::super::spec::{
-    FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
-};
 use super::{
+    super::spec::{
+        FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
+    },
     FrameTransformResult, frame_body, require_reference_positions, resolve_reference_velocities,
     validate_body_length,
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    frames::{
+        FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rotation_rate,
+        mul_mat3_vec3, resolve_trajectory_times,
+    },
+    interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
+    math::{add3, cross3, norm3, scale3, sub3},
+    spice::SpiceBackend,
 };
 
 pub(crate) const fn descriptor() -> FrameDescriptor {
@@ -129,9 +130,9 @@ fn transform(
         .sample_times
         .ok_or_else(|| LeibnizError::ValueError("lvlh requires cached sample_times".into()))?;
 
-    let trajectory_states = ctx.trajectory_states.ok_or_else(|| {
-        LeibnizError::ValueError("lvlh requires trajectory_states".into())
-    })?;
+    let trajectory_states = ctx
+        .trajectory_states
+        .ok_or_else(|| LeibnizError::ValueError("lvlh requires trajectory_states".into()))?;
 
     // The frame-defining trajectory determines the RSW basis and origin.
     // When reference_states is set (multi-spacecraft), the frame is defined
@@ -147,10 +148,9 @@ fn transform(
     let ref_vel = resolve_reference_velocities(ctx, reference_body, ref_positions, sample_times);
 
     let n_frame = frame_states.len();
-    let frame_times = resolve_trajectory_times(
-        n_points, n_frame, sample_times, ctx.frame_defining_times(),
-    )
-    .map_err(LeibnizError::ValueError)?;
+    let frame_times =
+        resolve_trajectory_times(n_points, n_frame, sample_times, ctx.frame_defining_times())
+            .map_err(LeibnizError::ValueError)?;
 
     // Compute RSW basis + frame-defining spacecraft positions at sample times.
     let (sample_rsw, sc_positions) = compute_rsw_at_sample_times(
@@ -219,8 +219,16 @@ fn transform(
         let fhi = (flo + 1).min(n_frame.saturating_sub(1));
 
         let frame_pos = lerp_vec3(
-            &[frame_states[flo][0], frame_states[flo][1], frame_states[flo][2]],
-            &[frame_states[fhi][0], frame_states[fhi][1], frame_states[fhi][2]],
+            &[
+                frame_states[flo][0],
+                frame_states[flo][1],
+                frame_states[flo][2],
+            ],
+            &[
+                frame_states[fhi][0],
+                frame_states[fhi][1],
+                frame_states[fhi][2],
+            ],
             ff,
         );
         let ref_pos_i = lerp_vec3(&ref_positions[slo], &ref_positions[shi], sf);
@@ -230,8 +238,16 @@ fn transform(
         let frame_has_vel = frame_states[flo].len() >= 6 && frame_states[fhi].len() >= 6;
         let rel_vel_for_basis = if frame_has_vel {
             let frame_vel = lerp_vec3(
-                &[frame_states[flo][3], frame_states[flo][4], frame_states[flo][5]],
-                &[frame_states[fhi][3], frame_states[fhi][4], frame_states[fhi][5]],
+                &[
+                    frame_states[flo][3],
+                    frame_states[flo][4],
+                    frame_states[flo][5],
+                ],
+                &[
+                    frame_states[fhi][3],
+                    frame_states[fhi][4],
+                    frame_states[fhi][5],
+                ],
                 ff,
             );
             sub3(frame_vel, ref_vel_i)
@@ -248,12 +264,20 @@ fn transform(
         if state.len() >= 6 {
             // Velocity of the frame-defining s/c (for centering)
             let sc_vel_lo = if frame_states[flo].len() >= 6 {
-                [frame_states[flo][3], frame_states[flo][4], frame_states[flo][5]]
+                [
+                    frame_states[flo][3],
+                    frame_states[flo][4],
+                    frame_states[flo][5],
+                ]
             } else {
                 [0.0; 3]
             };
             let sc_vel_hi = if frame_states[fhi].len() >= 6 {
-                [frame_states[fhi][3], frame_states[fhi][4], frame_states[fhi][5]]
+                [
+                    frame_states[fhi][3],
+                    frame_states[fhi][4],
+                    frame_states[fhi][5],
+                ]
             } else {
                 [0.0; 3]
             };
@@ -280,10 +304,10 @@ fn transform(
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashMap, f64::consts::PI};
+
     use super::*;
     use crate::frames::{FrameBody, FrameBundle, FrameContext, FrameSpec};
-    use std::collections::HashMap;
-    use std::f64::consts::PI;
 
     const MU: f64 = 398_600.4418;
 
@@ -428,12 +452,20 @@ mod tests {
             let theta2 = v2 * t / r2;
             times.push(t);
             sc1_states.push(vec![
-                r1 * theta1.cos(), r1 * theta1.sin(), 0.0,
-                -v1 * theta1.sin(), v1 * theta1.cos(), 0.0,
+                r1 * theta1.cos(),
+                r1 * theta1.sin(),
+                0.0,
+                -v1 * theta1.sin(),
+                v1 * theta1.cos(),
+                0.0,
             ]);
             sc2_states.push(vec![
-                r2 * theta2.cos(), r2 * theta2.sin(), 0.0,
-                -v2 * theta2.sin(), v2 * theta2.cos(), 0.0,
+                r2 * theta2.cos(),
+                r2 * theta2.sin(),
+                0.0,
+                -v2 * theta2.sin(),
+                v2 * theta2.cos(),
+                0.0,
             ]);
         }
 

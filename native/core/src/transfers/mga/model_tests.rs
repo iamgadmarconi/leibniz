@@ -1,16 +1,23 @@
-use super::*;
-use crate::math::norm3;
-use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
-use crate::transfers::mga::{
-    LambertFamily, MgaOptimizeOptions, MgaTrajectoryModel, SequenceSpec, TableStateProvider,
+use super::{
+    super::{
+        domain::MgaMissionMode,
+        ephemeris::BodyEphemerisTable,
+        family::MgaLambertMode,
+        problem::{MgaEvaluationWorkspace, MgaKernelProblem},
+        variables::MgaVariables,
+    },
+    *,
 };
-use crate::units::{EpochS, PeriapsisRadiusKm, TimeOfFlightS, VelocityKmS};
-
-use super::super::domain::MgaMissionMode;
-use super::super::ephemeris::BodyEphemerisTable;
-use super::super::family::MgaLambertMode;
-use super::super::problem::{MgaEvaluationWorkspace, MgaKernelProblem};
-use super::super::variables::MgaVariables;
+use crate::{
+    math::norm3,
+    transfers::{
+        lambert::types::{MultiRevBranch, TransferPath},
+        mga::{
+            LambertFamily, MgaOptimizeOptions, MgaTrajectoryModel, SequenceSpec, TableStateProvider,
+        },
+    },
+    units::{EpochS, PeriapsisRadiusKm, TimeOfFlightS, VelocityKmS},
+};
 
 const DAY: f64 = 86_400.0;
 const MU_SUN: f64 = 132_712_440_041.94;
@@ -81,7 +88,10 @@ fn unpowered_flyby_preserves_vinf_in_full_model() {
         launch_vinf: VelocityKmS::new(3.5),
         launch_dir_u: 0.25,
         launch_dir_v: 0.65,
-        tof: vec![TimeOfFlightS::new(130.0 * DAY), TimeOfFlightS::new(240.0 * DAY)],
+        tof: vec![
+            TimeOfFlightS::new(130.0 * DAY),
+            TimeOfFlightS::new(240.0 * DAY),
+        ],
         alpha: vec![0.35, 0.5],
         rp: vec![PeriapsisRadiusKm::new(7_500.0)],
         gamma: vec![0.45],
@@ -256,7 +266,10 @@ fn dv_breakdown_starts_with_launch_vinf() {
         launch_vinf: VelocityKmS::new(3.1),
         launch_dir_u: 0.2,
         launch_dir_v: 0.6,
-        tof: vec![TimeOfFlightS::new(110.0 * DAY), TimeOfFlightS::new(210.0 * DAY)],
+        tof: vec![
+            TimeOfFlightS::new(110.0 * DAY),
+            TimeOfFlightS::new(210.0 * DAY),
+        ],
         alpha: vec![0.3, 0.4],
         rp: vec![PeriapsisRadiusKm::new(7_500.0)],
         gamma: vec![0.25],
@@ -302,7 +315,10 @@ fn workspace_tracks_vrelin_per_flyby() {
         launch_vinf: VelocityKmS::new(3.4),
         launch_dir_u: 0.22,
         launch_dir_v: 0.62,
-        tof: vec![TimeOfFlightS::new(120.0 * DAY), TimeOfFlightS::new(220.0 * DAY)],
+        tof: vec![
+            TimeOfFlightS::new(120.0 * DAY),
+            TimeOfFlightS::new(220.0 * DAY),
+        ],
         alpha: vec![0.33, 0.44],
         rp: vec![PeriapsisRadiusKm::new(8_000.0)],
         gamma: vec![0.3],
@@ -356,9 +372,15 @@ fn time2aus_mode_evaluates_with_terminal_flyby_variables() {
         launch_vinf: VelocityKmS::new(2.5),
         launch_dir_u: 0.2,
         launch_dir_v: 0.55,
-        tof: vec![TimeOfFlightS::new(160.0 * DAY), TimeOfFlightS::new(320.0 * DAY)],
+        tof: vec![
+            TimeOfFlightS::new(160.0 * DAY),
+            TimeOfFlightS::new(320.0 * DAY),
+        ],
         alpha: vec![0.35, 0.45],
-        rp: vec![PeriapsisRadiusKm::new(7_200.0), PeriapsisRadiusKm::new(80_000.0)],
+        rp: vec![
+            PeriapsisRadiusKm::new(7_200.0),
+            PeriapsisRadiusKm::new(80_000.0),
+        ],
         gamma: vec![0.2, 0.1],
     };
     let problem = MgaKernelProblem {
@@ -406,7 +428,10 @@ fn plain_mga_evaluates_without_dsm_variables() {
         launch_vinf: VelocityKmS::new(0.0),
         launch_dir_u: 0.0,
         launch_dir_v: 0.0,
-        tof: vec![TimeOfFlightS::new(120.0 * DAY), TimeOfFlightS::new(220.0 * DAY)],
+        tof: vec![
+            TimeOfFlightS::new(120.0 * DAY),
+            TimeOfFlightS::new(220.0 * DAY),
+        ],
         alpha: vec![],
         rp: vec![],
         gamma: vec![],

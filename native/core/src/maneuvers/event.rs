@@ -1,12 +1,15 @@
-use crate::dynamics::DynamicsModel;
-use crate::errors::LeibnizResult;
-use crate::integrators::{EventFn, IntegratorConfig};
-use crate::propagation::EventOptions;
-
-use super::event_conditions::EventContext;
-use super::event_search::find_nth_event;
-use super::segment::{apply_dv, compute_burn_origin, propagate_segment, resolve_dv};
-use super::types::{BurnTrigger, ImpulsiveBurnSpec, ManeuverLeg, ManeuverTrajectory};
+use super::{
+    event_conditions::EventContext,
+    event_search::find_nth_event,
+    segment::{apply_dv, compute_burn_origin, propagate_segment, resolve_dv},
+    types::{BurnTrigger, ImpulsiveBurnSpec, ManeuverLeg, ManeuverTrajectory},
+};
+use crate::{
+    dynamics::DynamicsModel,
+    errors::LeibnizResult,
+    integrators::{EventFn, IntegratorConfig},
+    propagation::EventOptions,
+};
 
 /// Propagate with a mix of epoch-triggered and event-triggered burns.
 ///

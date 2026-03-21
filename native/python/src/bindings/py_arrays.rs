@@ -1,10 +1,8 @@
-use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1};
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
+use native_core::propagation;
+use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, ndarray::Array2};
+use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::bindings::py_errors::to_py_err;
-use native_core::propagation;
 
 pub(crate) fn validate_len_limit(name: &str, len: usize, max_len: usize) -> PyResult<()> {
     if len > max_len {

@@ -1,8 +1,5 @@
-use crate::dynamics::cr3bp::compute_monodromy;
-use crate::errors::LeibnizResult;
-use crate::linalg::stability_indices;
-
 use super::types::{ContinuationDiagnosticsOptions, ContinuationPointDiagnostics};
+use crate::{dynamics::cr3bp::compute_monodromy, errors::LeibnizResult, linalg::stability_indices};
 
 pub(crate) fn compute_cr3bp_diagnostics(
     initial_state: &[f64; 6],

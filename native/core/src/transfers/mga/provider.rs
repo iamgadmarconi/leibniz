@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-
 use super::ephemeris::BodyEphemerisTable;
+use crate::errors::{LeibnizError, LeibnizResult};
 
 pub trait MgaStateProvider: Send + Sync {
     fn body(&self, idx: usize) -> LeibnizResult<&BodyEphemerisTable>;

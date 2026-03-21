@@ -1,9 +1,10 @@
-pub use crate::atmosphere::{AtmosphereConfig, normalize_atmosphere_name, validate_weather_series};
-use crate::dynamics::providers::ProviderKey;
-use crate::units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg};
-
 pub use super::drag::DragParameters as DragConfig;
 use super::srp::EclipseModel;
+pub use crate::atmosphere::{AtmosphereConfig, normalize_atmosphere_name, validate_weather_series};
+use crate::{
+    dynamics::providers::ProviderKey,
+    units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PerturbationKind {
@@ -75,9 +76,8 @@ impl PerturbationConfig {
 
 #[cfg(test)]
 mod tests {
-    use crate::atmosphere::WEATHER_AP_STRIDE;
-
     use super::{PerturbationKind, normalize_atmosphere_name, validate_weather_series};
+    use crate::atmosphere::WEATHER_AP_STRIDE;
 
     #[test]
     fn supported_ids_cover_all_registry_kinds() {

@@ -1,14 +1,18 @@
-use crate::center_manifold::runtime::PreparedCenterManifold;
-use crate::errors::LeibnizResult;
-use crate::hamiltonian::center::{lie_expansion, lie_transform_center};
-use crate::hamiltonian::construction::{build_hamiltonian_collinear, build_hamiltonian_triangular};
-use crate::hamiltonian::point::LibrationPoint;
-use crate::hamiltonian::transforms::{
-    poly_local_to_real_modal, restrict_to_center_manifold, substitute_complex, substitute_real,
-};
-use crate::polynomial::{IndexTables, Poly};
-
 use super::equilibria::{Cr3bpLibrationPointId, point_data};
+use crate::{
+    center_manifold::runtime::PreparedCenterManifold,
+    errors::LeibnizResult,
+    hamiltonian::{
+        center::{lie_expansion, lie_transform_center},
+        construction::{build_hamiltonian_collinear, build_hamiltonian_triangular},
+        point::LibrationPoint,
+        transforms::{
+            poly_local_to_real_modal, restrict_to_center_manifold, substitute_complex,
+            substitute_real,
+        },
+    },
+    polynomial::{IndexTables, Poly},
+};
 
 #[derive(Debug, Clone)]
 pub struct PreparedCr3bpCenterManifold {

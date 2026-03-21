@@ -1,9 +1,7 @@
-use crate::errors::LeibnizResult;
-use crate::validation::Validated;
-
-use super::cr3bp::trace_periodic_orbit_family;
-use super::request::ContinuationRequest;
-use super::types::ContinuationResult;
+use super::{
+    cr3bp::trace_periodic_orbit_family, request::ContinuationRequest, types::ContinuationResult,
+};
+use crate::{errors::LeibnizResult, validation::Validated};
 
 pub struct ContinuationService;
 

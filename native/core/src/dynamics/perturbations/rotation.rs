@@ -1,20 +1,23 @@
 use std::sync::Arc;
 
+use super::PerturbationStepContext;
 /// Time-dependent inertial <-> body-fixed rotation provider.
 ///
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.
 use crate::dynamics::cache::TimeSampleCache;
-use crate::dynamics::cache::{CachePolicy, CacheScope, CacheSnapshot, CacheStats};
-use crate::dynamics::providers::SampledRotationProviderSpec;
-use crate::dynamics::sampled::{
-    interpolate_array, interpolation_segment, validate_sampled_series_len,
-    validate_strictly_increasing_times,
+use crate::{
+    dynamics::{
+        cache::{CachePolicy, CacheScope, CacheSnapshot, CacheStats},
+        providers::SampledRotationProviderSpec,
+        sampled::{
+            interpolate_array, interpolation_segment, validate_sampled_series_len,
+            validate_strictly_increasing_times,
+        },
+    },
+    errors::LeibnizResult,
+    math::{cross3, mul_mat3_vec3, normalize3, orthonormalize_rows, transpose3},
 };
-use crate::errors::LeibnizResult;
-use crate::math::{cross3, mul_mat3_vec3, normalize3, orthonormalize_rows, transpose3};
-
-use super::PerturbationStepContext;
 
 pub struct RotationProvider {
     kind: RotationProviderKind,

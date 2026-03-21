@@ -1,9 +1,12 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::linalg::{DenseSolveOptions, solve_dense_update};
-
-use super::operators::{CorrectionOperator, DenseJacobian};
-use super::step::{armijo_step, infinity_norm, plain_step};
-use super::types::{ConvergenceOptions, LineSearchOptions};
+use super::{
+    operators::{CorrectionOperator, DenseJacobian},
+    step::{armijo_step, infinity_norm, plain_step},
+    types::{ConvergenceOptions, LineSearchOptions},
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    linalg::{DenseSolveOptions, solve_dense_update},
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct NewtonSolveResult {
@@ -110,8 +113,7 @@ fn finite_difference_jacobian<O: CorrectionOperator>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::correctors::operators::CorrectionOperator;
-    use crate::events::SectionHit;
+    use crate::{correctors::operators::CorrectionOperator, events::SectionHit};
 
     struct LinearProblem;
 

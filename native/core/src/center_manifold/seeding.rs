@@ -1,10 +1,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::{
+    map::{find_turning_point, lift_plane_to_center_manifold},
+    request::{CenterManifoldMapRequest, ResolvedSeedingStrategy},
+    types::CenterSectionCoord,
+};
 use crate::errors::{LeibnizError, LeibnizResult};
-
-use super::map::{find_turning_point, lift_plane_to_center_manifold};
-use super::request::{CenterManifoldMapRequest, ResolvedSeedingStrategy};
-use super::types::CenterSectionCoord;
 
 pub(crate) fn generate_plane_seeds(
     request: &CenterManifoldMapRequest,
@@ -263,12 +264,15 @@ impl SimpleRng {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::center_manifold::runtime::PreparedCenterManifold;
-    use crate::center_manifold::types::{
-        CenterManifoldMapSpec, CenterManifoldSeedingOptions, CenterManifoldSeedingStrategy,
+    use crate::{
+        center_manifold::{
+            runtime::PreparedCenterManifold,
+            types::{
+                CenterManifoldMapSpec, CenterManifoldSeedingOptions, CenterManifoldSeedingStrategy,
+            },
+        },
+        polynomial::{IndexTables, algebra::C64, ops},
     };
-    use crate::polynomial::algebra::C64;
-    use crate::polynomial::{IndexTables, ops};
 
     fn harmonic_runtime() -> PreparedCenterManifold {
         let tables = IndexTables::new(2);

@@ -1,5 +1,7 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::math::{norm, normalize};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    math::{norm, normalize},
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct StepProposal {

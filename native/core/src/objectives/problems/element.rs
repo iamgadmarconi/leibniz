@@ -4,22 +4,25 @@
 /// orbital elements match their target values.
 use std::f64::consts::{PI, TAU};
 
-use crate::dynamics::DynamicsModel;
-use crate::errors::LeibnizResult;
-use crate::integrators::IntegratorConfig;
-use crate::maneuvers::sequence::propagate_with_maneuvers;
-use crate::maneuvers::types::ImpulsiveBurnSpec;
-use crate::math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity};
-use crate::objectives::seeds::{seed_element_target, seed_multi_element_gve, seed_element_target_gve};
-use crate::objectives::types::{
-    ElementTarget, OrbitalElement, PlanningContext, SolverStrategy, StepResult,
+use crate::{
+    dynamics::DynamicsModel,
+    errors::LeibnizResult,
+    integrators::IntegratorConfig,
+    maneuvers::{sequence::propagate_with_maneuvers, types::ImpulsiveBurnSpec},
+    math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity},
+    objectives::{
+        seeds::{seed_element_target, seed_element_target_gve, seed_multi_element_gve},
+        types::{ElementTarget, OrbitalElement, PlanningContext, SolverStrategy, StepResult},
+    },
+    optimization::{
+        LocalSolver, MbhSolver, NlpProblem, SqpSolver,
+        de::{DeOptions, solve_de},
+        mbh::MbhOptions,
+        types::{Bounds, OptimizationResult, SqpOptions},
+    },
+    propagation::EventOptions,
+    transfers::kepler::ic2par_ta,
 };
-use crate::optimization::de::{DeOptions, solve_de};
-use crate::optimization::mbh::MbhOptions;
-use crate::optimization::types::{Bounds, OptimizationResult, SqpOptions};
-use crate::optimization::{LocalSolver, MbhSolver, NlpProblem, SqpSolver};
-use crate::propagation::EventOptions;
-use crate::transfers::kepler::ic2par_ta;
 
 const PROPAGATION_STEPS: usize = 100;
 const INFEASIBLE_PENALTY: f64 = 1.0e10;
@@ -83,13 +86,11 @@ fn build_initial_guess(
 
     let (r_ig, v_ig) = split_pos_vel(&ctx.state);
     let el_ig = ic2par_ta(r_ig, v_ig, ctx.mu);
-    let primary = targets
-        .iter()
-        .max_by(|a, b| {
-            let da = (element_value(&el_ig, a) - a.value).abs();
-            let db = (element_value(&el_ig, b) - b.value).abs();
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        });
+    let primary = targets.iter().max_by(|a, b| {
+        let da = (element_value(&el_ig, a) - a.value).abs();
+        let db = (element_value(&el_ig, b) - b.value).abs();
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     // Try GVE seed for burn timing
     let gve_result = seed_multi_element_gve(ctx, targets)
@@ -133,11 +134,7 @@ fn build_initial_guess(
 /// Build the box bounds for the NLP.
 ///
 /// `burn_time_window`: optional (center, half_width) to narrow burn 0's epoch bounds.
-fn build_bounds(
-    n_burns: usize,
-    t_end: f64,
-    burn_time_window: Option<(f64, f64)>,
-) -> Vec<Bounds> {
+fn build_bounds(n_burns: usize, t_end: f64, burn_time_window: Option<(f64, f64)>) -> Vec<Bounds> {
     let mut bounds = Vec::with_capacity(4 * n_burns);
     for i in 0..n_burns {
         if i == 0 {
@@ -175,28 +172,22 @@ fn generate_multistart_candidates(
     let el = ic2par_ta(r, v, ctx.mu);
     let mut candidates = Vec::new();
 
-    let primary = targets
-        .iter()
-        .max_by(|a, b| {
-            let da = (element_value(&el, a) - a.value).abs();
-            let db = (element_value(&el, b) - b.value).abs();
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        });
+    let primary = targets.iter().max_by(|a, b| {
+        let da = (element_value(&el, a) - a.value).abs();
+        let db = (element_value(&el, b) - b.value).abs();
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     match primary.map(|t| t.element) {
         Some(OrbitalElement::Inclination) | Some(OrbitalElement::Raan) => {
             // Ascending node seed (u=0 → ν = -ω mod 2π)
             let nu_asc = (-el[4]).rem_euclid(TAU);
-            if let Some(c) =
-                make_candidate_at_nu(&el, ctx, targets, n_burns, period, nu_asc)
-            {
+            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, nu_asc) {
                 candidates.push(c);
             }
             // Descending node seed (u=π → ν = π-ω mod 2π)
             let nu_desc = (PI - el[4]).rem_euclid(TAU);
-            if let Some(c) =
-                make_candidate_at_nu(&el, ctx, targets, n_burns, period, nu_desc)
-            {
+            if let Some(c) = make_candidate_at_nu(&el, ctx, targets, n_burns, period, nu_desc) {
                 candidates.push(c);
             }
         }
@@ -679,7 +670,9 @@ pub fn solve_element_targeting(
 
     let result = match strategy {
         SolverStrategy::Local | SolverStrategy::Auto => {
-            let sqp = SqpSolver { options: element_sqp_options() };
+            let sqp = SqpSolver {
+                options: element_sqp_options(),
+            };
             let mut all: Vec<&[f64]> = multistart.iter().map(|c| c.as_slice()).collect();
             all.push(&x0);
             if all.len() > 1 {
@@ -709,7 +702,9 @@ pub fn solve_element_targeting(
                     ..DeOptions::default()
                 },
             );
-            let sqp = SqpSolver { options: element_sqp_options() };
+            let sqp = SqpSolver {
+                options: element_sqp_options(),
+            };
             let x0_vec = x0.to_vec();
             let mut candidates: Vec<&[f64]> = de_result
                 .population
@@ -724,7 +719,9 @@ pub fn solve_element_targeting(
             best_of_candidates(&sqp, &mut problem, &candidates)
         }
         SolverStrategy::Hybrid => {
-            let sqp = SqpSolver { options: element_sqp_options() };
+            let sqp = SqpSolver {
+                options: element_sqp_options(),
+            };
             let mbh = MbhSolver {
                 options: MbhOptions {
                     stop: 5,
@@ -737,7 +734,9 @@ pub fn solve_element_targeting(
             mbh.solve_local(&mut problem, &x0)
         }
         _ => {
-            let sqp = SqpSolver { options: element_sqp_options() };
+            let sqp = SqpSolver {
+                options: element_sqp_options(),
+            };
             sqp.solve_local(&mut problem, &x0)
         }
     };
@@ -765,10 +764,10 @@ pub fn solve_element_targeting_with_primer_loop(
     strategy: SolverStrategy,
     max_primer_iterations: usize,
 ) -> LeibnizResult<StepResult> {
-    use crate::maneuvers::primer::{
-        analyze_primer, violations_to_burn_mutations, PrimerAnalysisSpec,
+    use crate::maneuvers::{
+        primer::{PrimerAnalysisSpec, analyze_primer, violations_to_burn_mutations},
+        sequence::propagate_with_maneuvers,
     };
-    use crate::maneuvers::sequence::propagate_with_maneuvers;
 
     let mut best = initial_result.clone();
     let initial_dv = initial_result.delta_v;
@@ -880,7 +879,14 @@ pub fn solve_element_targeting_with_primer_loop(
         // Build and solve new NLP
         let bounds = build_bounds(n_burns, t_end, None);
         let mut problem = build_nlp(
-            model, &ctx.state, targets, n_burns, t_end, ctx.mu, integrator, bounds.clone(),
+            model,
+            &ctx.state,
+            targets,
+            n_burns,
+            t_end,
+            ctx.mu,
+            integrator,
+            bounds.clone(),
         );
 
         let result = dispatch_solver(strategy, &mut problem, &warm_x0, &bounds);

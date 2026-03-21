@@ -1,11 +1,13 @@
 use nalgebra::Matrix6;
 
-use crate::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::hamiltonian::point::{CollinearPointData, LibrationPoint, TriangularPointData};
-use crate::linalg::eigenvalue_decomposition;
-use crate::polynomial::algebra::C64;
-use crate::rootfinding::{brent, expand_bracket};
+use crate::{
+    coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
+    errors::{LeibnizError, LeibnizResult},
+    hamiltonian::point::{CollinearPointData, LibrationPoint, TriangularPointData},
+    linalg::eigenvalue_decomposition,
+    polynomial::algebra::C64,
+    rootfinding::{brent, expand_bracket},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cr3bpLibrationPointId {

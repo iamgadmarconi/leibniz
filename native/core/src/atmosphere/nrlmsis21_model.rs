@@ -1,8 +1,9 @@
+use super::{
+    exponential::ExponentialAtmosphere,
+    models::{AtmosphereConfig, AtmosphereModel, Nrlmsis21Config},
+    registry::AtmosphereDescriptor,
+};
 use crate::atmosphere::nrlmsis21_ffi::Nrlmsis21Backend;
-
-use super::exponential::ExponentialAtmosphere;
-use super::models::{AtmosphereConfig, AtmosphereModel, Nrlmsis21Config};
-use super::registry::AtmosphereDescriptor;
 
 pub(crate) const fn descriptor() -> AtmosphereDescriptor {
     AtmosphereDescriptor {

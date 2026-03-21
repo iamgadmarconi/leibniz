@@ -1,6 +1,5 @@
-use crate::units::{EpochS, PeriapsisRadiusKm, TimeOfFlightS, VelocityKmS};
-
 use super::domain::MgaTrajectoryModel;
+use crate::units::{EpochS, PeriapsisRadiusKm, TimeOfFlightS, VelocityKmS};
 
 /// Continuous decision variables shared across MGA-family trajectory models.
 ///

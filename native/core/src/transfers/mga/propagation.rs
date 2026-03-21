@@ -1,6 +1,8 @@
-use crate::errors::LeibnizResult;
-use crate::math::{add3, cross3, norm3, normalize3, scale3};
-use crate::transfers::kepler::propagate_kep;
+use crate::{
+    errors::LeibnizResult,
+    math::{add3, cross3, norm3, normalize3, scale3},
+    transfers::kepler::propagate_kep,
+};
 
 #[inline]
 pub fn position_of(state: [f64; 6]) -> [f64; 3] {

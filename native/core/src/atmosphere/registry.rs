@@ -1,5 +1,8 @@
-use super::models::{AtmosphereConfig, AtmosphereModel};
-use super::{exponential, nrlmsis21_model};
+use super::{
+    exponential,
+    models::{AtmosphereConfig, AtmosphereModel},
+    nrlmsis21_model,
+};
 
 pub(crate) struct AtmosphereDescriptor {
     pub id: &'static str,

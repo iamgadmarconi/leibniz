@@ -1,10 +1,12 @@
-use crate::errors::LeibnizResult;
-use crate::transfers::registry::TransferStrategyId;
-use crate::transfers::types::TransferResult;
-
-use super::adapter::extract_sections;
-use super::backend::{ManifoldConnectionsBackendRequest, run_backend};
-use super::types::ManifoldConnectionsRequest;
+use super::{
+    adapter::extract_sections,
+    backend::{ManifoldConnectionsBackendRequest, run_backend},
+    types::ManifoldConnectionsRequest,
+};
+use crate::{
+    errors::LeibnizResult,
+    transfers::{registry::TransferStrategyId, types::TransferResult},
+};
 
 pub(crate) fn run_manifold_connections(
     request: &ManifoldConnectionsRequest,
@@ -37,14 +39,18 @@ pub(crate) fn run_manifold_connections(
 #[cfg(test)]
 mod tests {
     use super::run_manifold_connections;
-    use crate::events::SurfaceEvent;
-    use crate::poincare::synodic::SynodicDetectionSpec;
-    use crate::transfers::manifold::types::{
-        ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsRequest,
-        ManifoldConnectionsSectionSpec, ManifoldConnectionsSpec, TrajectoryStateSamples,
-        TrajectoryTimeDirection,
+    use crate::{
+        events::SurfaceEvent,
+        poincare::synodic::SynodicDetectionSpec,
+        transfers::{
+            manifold::types::{
+                ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
+                ManifoldConnectionsRequest, ManifoldConnectionsSectionSpec,
+                ManifoldConnectionsSpec, TrajectoryStateSamples, TrajectoryTimeDirection,
+            },
+            types::TransferKind,
+        },
     };
-    use crate::transfers::types::TransferKind;
 
     fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> TrajectoryStateSamples {
         TrajectoryStateSamples {

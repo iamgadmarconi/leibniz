@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 
-use crate::atmosphere::nrlmsis21::constants::{
-    CMAG, CSFX, CSFXMOD, CSPW, CTIDE, CUT, GWHT, H_GAMMA, IZFMX, MAXNBF, MBAR_G0_DIV_KB, MBF, NDNO,
-    NDO1, NL, NODES_NO, NODES_O1, NODES_TN, NSFX, NSFXMOD, NSPEC, NUT, SPECMASS, ZETA_GAMMA,
-    ZETA_REF_NO, ZETA_REF_O1,
+use crate::atmosphere::nrlmsis21::{
+    constants::{
+        CMAG, CSFX, CSFXMOD, CSPW, CTIDE, CUT, GWHT, H_GAMMA, IZFMX, MAXNBF, MBAR_G0_DIV_KB, MBF,
+        NDNO, NDO1, NL, NODES_NO, NODES_O1, NODES_TN, NSFX, NSFXMOD, NSPEC, NUT, SPECMASS,
+        ZETA_GAMMA, ZETA_REF_NO, ZETA_REF_O1,
+    },
+    parameter_adapter::Nrlmsis21ParameterFileAdapter,
+    params::MsisParams,
 };
-use crate::atmosphere::nrlmsis21::parameter_adapter::Nrlmsis21ParameterFileAdapter;
-use crate::atmosphere::nrlmsis21::params::MsisParams;
 
 #[derive(Clone, Default)]
 pub struct MsisInitOptions {

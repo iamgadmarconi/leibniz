@@ -1,13 +1,19 @@
-use crate::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi};
-use crate::dynamics::cr3bp::{Cr3bp, Cr3bpVariational};
-use crate::dynamics::{Cr3bpScaling, DynamicsModel, propagate_stm};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::events::{SectionHit, SurfaceEvent};
-use crate::poincare::singlehit::find_crossing_with_guess;
-
-use super::operators::DenseJacobian;
-use super::request::Cr3bpPeriodicOrbitCorrectionRequest;
-use super::types::{CorrectionResult, Cr3bpPeriodicOrbitFamily};
+use super::{
+    operators::DenseJacobian,
+    request::Cr3bpPeriodicOrbitCorrectionRequest,
+    types::{CorrectionResult, Cr3bpPeriodicOrbitFamily},
+};
+use crate::{
+    coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
+    dynamics::{
+        Cr3bpScaling, DynamicsModel,
+        cr3bp::{Cr3bp, Cr3bpVariational},
+        propagate_stm,
+    },
+    errors::{LeibnizError, LeibnizResult},
+    events::{SectionHit, SurfaceEvent},
+    poincare::singlehit::find_crossing_with_guess,
+};
 
 pub(crate) const X: usize = 0;
 pub(crate) const Y: usize = 1;

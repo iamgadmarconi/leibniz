@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-
 use super::groundtrack;
+use crate::errors::{LeibnizError, LeibnizResult};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameBody {

@@ -1,8 +1,8 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::spice::SpiceBackend;
-
-use super::service::FrameService;
-use super::{FrameBundle, FrameContext, FrameResult, FrameSpec};
+use super::{FrameBundle, FrameContext, FrameResult, FrameSpec, service::FrameService};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    spice::SpiceBackend,
+};
 
 pub const MAX_FRAME_TIME_SAMPLES: usize = 250_000;
 pub const MAX_FRAME_TRAJECTORY_STATES: usize = 250_000;

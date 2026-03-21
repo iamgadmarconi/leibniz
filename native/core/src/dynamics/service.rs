@@ -1,12 +1,11 @@
-use crate::errors::LeibnizResult;
-use crate::observability::run_observed;
-use crate::validation::Validated;
-
-use super::PropagationDynamics;
-use super::catalog::{ModelFactory, ModelSpec};
-use super::perturbations::{build_many, compose_dynamics};
-use super::providers::ProviderRuntimeSet;
-use super::request::DynamicsRequest;
+use super::{
+    PropagationDynamics,
+    catalog::{ModelFactory, ModelSpec},
+    perturbations::{build_many, compose_dynamics},
+    providers::ProviderRuntimeSet,
+    request::DynamicsRequest,
+};
+use crate::{errors::LeibnizResult, observability::run_observed, validation::Validated};
 
 pub struct DynamicsService;
 

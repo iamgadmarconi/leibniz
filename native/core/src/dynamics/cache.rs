@@ -1,6 +1,7 @@
-use std::sync::Arc;
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use crate::observability::{
     record_cache_entries, record_cache_eviction, record_cache_hit, record_cache_miss,
@@ -85,14 +86,22 @@ impl CacheStats {
     /// Returns `0.0` when no lookups have occurred.
     pub fn hit_rate(&self) -> f64 {
         let total = self.total_lookups();
-        if total == 0 { 0.0 } else { self.hits as f64 / total as f64 }
+        if total == 0 {
+            0.0
+        } else {
+            self.hits as f64 / total as f64
+        }
     }
 
     /// Miss rate as a fraction in `[0.0, 1.0]`.
     /// Returns `0.0` when no lookups have occurred.
     pub fn miss_rate(&self) -> f64 {
         let total = self.total_lookups();
-        if total == 0 { 0.0 } else { self.misses as f64 / total as f64 }
+        if total == 0 {
+            0.0
+        } else {
+            self.misses as f64 / total as f64
+        }
     }
 
     /// Whether any lookups have occurred.
@@ -353,7 +362,12 @@ mod tests {
 
     #[test]
     fn cache_stats_hit_rate_with_lookups() {
-        let stats = CacheStats { hits: 3, misses: 1, evictions: 0, entries: 1 };
+        let stats = CacheStats {
+            hits: 3,
+            misses: 1,
+            evictions: 0,
+            entries: 1,
+        };
         assert_eq!(stats.total_lookups(), 4);
         assert!((stats.hit_rate() - 0.75).abs() < f64::EPSILON);
         assert!((stats.miss_rate() - 0.25).abs() < f64::EPSILON);

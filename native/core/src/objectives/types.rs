@@ -4,11 +4,12 @@
 /// (e.g., "raise apoapsis to 42 164 km"). The planning system decomposes it into
 /// concrete impulsive burns via recipes and solvers.
 use crate::integrators::IntegratorConfig;
-use crate::maneuvers::types::{EventCondition, ImpulsiveBurnSpec};
-use crate::math::{add3, join_state, split_pos_vel};
-use crate::optimization::types::TerminationReason;
-use crate::transfers::kepler::propagate_kep;
-use crate::transfers::mga::BodyEphemerisTable;
+use crate::{
+    maneuvers::types::{EventCondition, ImpulsiveBurnSpec},
+    math::{add3, join_state, split_pos_vel},
+    optimization::types::TerminationReason,
+    transfers::{kepler::propagate_kep, mga::BodyEphemerisTable},
+};
 
 // ---------------------------------------------------------------------------
 // Supporting enums and structs

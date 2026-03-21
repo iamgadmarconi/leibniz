@@ -1,6 +1,5 @@
 pub use crate::cr3bp::families::Cr3bpPeriodicOrbitFamily;
-use crate::dynamics::StmPropagationOptions;
-use crate::poincare::singlehit::SingleHitSearchSpec;
+use crate::{dynamics::StmPropagationOptions, poincare::singlehit::SingleHitSearchSpec};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConvergenceOptions {

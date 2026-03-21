@@ -1,8 +1,7 @@
+use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
 /// Recipe for WaitFor objectives: produces a Coast step.
 use crate::errors::LeibnizResult;
 use crate::objectives::types::{ManeuverObjective, PlanningContext, WaitCondition};
-
-use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
 
 pub struct WaitForRecipe;
 

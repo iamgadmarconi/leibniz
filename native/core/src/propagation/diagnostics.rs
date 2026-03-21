@@ -1,5 +1,7 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators::IntegrationResult;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    integrators::IntegrationResult,
+};
 
 pub const DEFAULT_ACCEL_DIAGNOSTIC_POINTS: usize = 4_000;
 pub const MAX_ACCEL_DIAGNOSTIC_POINTS: usize = 50_000;

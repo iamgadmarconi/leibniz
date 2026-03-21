@@ -1,18 +1,21 @@
 use std::collections::HashMap;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::frames::{
-    FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rotation_rate,
-    mul_mat3_vec3, resolve_trajectory_times,
+use super::{
+    super::spec::{
+        FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
+    },
+    FrameTransformResult, frame_body, require_reference_positions, validate_body_length,
 };
-use crate::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets};
-use crate::math::{add3, position, sub3, velocity};
-use crate::spice::SpiceBackend;
-
-use super::super::spec::{
-    FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    frames::{
+        FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rotation_rate,
+        mul_mat3_vec3, resolve_trajectory_times,
+    },
+    interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
+    math::{add3, position, sub3, velocity},
+    spice::SpiceBackend,
 };
-use super::{FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
 
 pub(crate) const fn descriptor() -> FrameDescriptor {
     FrameDescriptor {

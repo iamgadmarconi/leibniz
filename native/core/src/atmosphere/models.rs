@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::validation::require_strictly_increasing;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    validation::require_strictly_increasing,
+};
 pub trait AtmosphereModel: Send + Sync {
     fn density_kg_m3(&self, t: f64, altitude_km: f64, lat_rad: f64, lon_rad: f64) -> f64;
 }

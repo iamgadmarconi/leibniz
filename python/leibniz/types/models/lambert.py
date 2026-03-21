@@ -80,7 +80,8 @@ class LambertPorkchop(LeibnizBaseModel):
     revolutions: int
     departure_window_days: float
     arrival_window_days: float
-    grid_size: int
+    departure_grid_size: int
+    arrival_grid_size: int
     departure_epochs: list[Epoch]
     arrival_epochs: list[Epoch]
     c3_departure_grid: list[list[Optional[float]]]
