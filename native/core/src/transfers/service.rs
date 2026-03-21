@@ -1,8 +1,9 @@
+use super::{
+    manifold::run_manifold_connections,
+    request::{PreparedTransferRequest, TransferRequest},
+    types::TransferResult,
+};
 use crate::errors::LeibnizResult;
-
-use super::manifold::run_manifold_connections;
-use super::request::{PreparedTransferRequest, TransferRequest};
-use super::types::TransferResult;
 
 pub struct TransferService;
 
@@ -35,14 +36,17 @@ impl PreparedTransfer {
 #[cfg(test)]
 mod tests {
     use super::TransferService;
-    use crate::events::SurfaceEvent;
-    use crate::poincare::synodic::SynodicDetectionSpec;
-    use crate::transfers::registry::TransferStrategyId;
-    use crate::transfers::request::TransferRequest;
-    use crate::transfers::types::{TransferKind, TransferSpec};
-    use crate::transfers::{
-        ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
-        ManifoldConnectionsSpec, TrajectoryStateSamples, TrajectoryTimeDirection,
+    use crate::{
+        events::SurfaceEvent,
+        poincare::synodic::SynodicDetectionSpec,
+        transfers::{
+            ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
+            ManifoldConnectionsSectionSpec, ManifoldConnectionsSpec, TrajectoryStateSamples,
+            TrajectoryTimeDirection,
+            registry::TransferStrategyId,
+            request::TransferRequest,
+            types::{TransferKind, TransferSpec},
+        },
     };
 
     fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> TrajectoryStateSamples {

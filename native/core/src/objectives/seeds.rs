@@ -5,9 +5,11 @@
 /// optimizer then refines.
 use std::f64::consts::PI;
 
-use crate::math::{cross3, norm3, normalize3, position, scale3, split_pos_vel};
-use crate::objectives::types::{ElementTarget, OrbitalElement, PlanningContext};
-use crate::transfers::kepler::ic2par_ta;
+use crate::{
+    math::{cross3, norm3, normalize3, position, scale3, split_pos_vel},
+    objectives::types::{ElementTarget, OrbitalElement, PlanningContext},
+    transfers::kepler::ic2par_ta,
+};
 
 fn is_angular_idx(idx: usize) -> bool {
     matches!(idx, 2 | 3 | 4 | 5)
@@ -45,8 +47,12 @@ pub fn seed_element_target_gve(
     let el = ic2par_ta(r, v, ctx.mu);
 
     // Degeneracy checks
-    if idx == 4 && el[1] < 1e-4 { return None; } // AoP undefined for near-circular
-    if idx == 3 && el[2].sin() < 1e-4 { return None; } // RAAN undefined for near-equatorial
+    if idx == 4 && el[1] < 1e-4 {
+        return None;
+    } // AoP undefined for near-circular
+    if idx == 3 && el[2].sin() < 1e-4 {
+        return None;
+    } // RAAN undefined for near-equatorial
 
     let current_value = el[idx];
     let delta = if is_angular_idx(idx) {
@@ -173,8 +179,7 @@ pub fn seed_element_target(ctx: &PlanningContext, target: &ElementTarget) -> [f6
             // Seed with an out-of-plane burn scaled by θ.
             let d_raan = target.value - el[3]; // radians
             let inc = el[2];
-            let cos_theta = inc.cos() * inc.cos()
-                + inc.sin() * inc.sin() * d_raan.cos();
+            let cos_theta = inc.cos() * inc.cos() + inc.sin() * inc.sin() * d_raan.cos();
             let theta = cos_theta.clamp(-1.0, 1.0).acos();
             let dv_mag = 2.0 * v_mag * (theta / 2.0).sin();
             let h = cross3(r, v);

@@ -1,13 +1,14 @@
+use super::point::{CollinearPointData, LibrationPoint, TriangularPointData};
 /// Coordinate transformations for CR3BP normal-form computations.
 ///
 /// Ports `hiten.algorithms.hamiltonian.transforms` — complexification
 /// matrices, real/complex polynomial substitution, local/modal/synodic
 /// coordinate transforms, and center-manifold polynomial restriction.
 use crate::polynomial::algebra::C64;
-use crate::polynomial::base::{IndexTables, N_VARS, decode_multiindex};
-use crate::polynomial::ops::{self, Poly};
-
-use super::point::{CollinearPointData, LibrationPoint, TriangularPointData};
+use crate::polynomial::{
+    base::{IndexTables, N_VARS, decode_multiindex},
+    ops::{self, Poly},
+};
 
 // ---------------------------------------------------------------------------
 // Complexification matrices

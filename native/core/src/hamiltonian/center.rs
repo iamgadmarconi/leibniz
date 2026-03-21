@@ -1,3 +1,7 @@
+use super::{
+    lie::{apply_poly_transform, solve_homological_equation},
+    point::LibrationPoint,
+};
 /// Center-manifold Lie normalization for polynomial Hamiltonians.
 ///
 /// Ports `hiten.algorithms.hamiltonian.center._lie`:
@@ -9,11 +13,10 @@
 ///  - `_evaluate_transform`            →  `evaluate_transform`
 ///  - `_zero_q1p1`                     →  `zero_q1p1`
 use crate::polynomial::algebra::C64;
-use crate::polynomial::base::{IndexTables, N_VARS, decode_multiindex, make_poly};
-use crate::polynomial::ops::{self, Poly};
-
-use super::lie::{apply_poly_transform, solve_homological_equation};
-use super::point::LibrationPoint;
+use crate::polynomial::{
+    base::{IndexTables, N_VARS, decode_multiindex, make_poly},
+    ops::{self, Poly},
+};
 
 // ---------------------------------------------------------------------------
 // Term selection
@@ -278,8 +281,7 @@ pub fn zero_q1p1(expansions: &mut Vec<Poly>, tol: f64, tables: &IndexTables) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::polynomial::base::IndexTables;
-    use crate::polynomial::ops;
+    use crate::polynomial::{base::IndexTables, ops};
 
     #[test]
     fn select_terms_keeps_resonant() {

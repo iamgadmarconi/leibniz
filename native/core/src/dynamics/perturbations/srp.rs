@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
-use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::math::{dot3, norm3, scale3, sub3};
-
-use super::config::{PerturbationConfig, PerturbationKind};
-use super::ephemeris::EphemerisProvider;
-use super::registry::PerturbationDescriptor;
-use super::{Perturbation, PerturbationStepContext};
+use super::{
+    Perturbation, PerturbationStepContext,
+    config::{PerturbationConfig, PerturbationKind},
+    ephemeris::EphemerisProvider,
+    registry::PerturbationDescriptor,
+};
+use crate::{
+    dynamics::providers::{ProviderKey, ProviderRuntimeSet},
+    errors::{LeibnizError, LeibnizResult},
+    math::{dot3, norm3, scale3, sub3},
+};
 
 /// Solar radiation pressure with selectable eclipse models.
 ///

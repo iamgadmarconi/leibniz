@@ -2,13 +2,13 @@
 ///
 /// These functions use the GVE kernel to find optimal burn locations and
 /// compute initial guesses for element-targeting optimization.
-
 use std::f64::consts::TAU;
 
-use crate::math::{cross3, normalize3};
-use crate::transfers::kepler::{par2ic, true_anomaly_to_eccentric_anomaly};
-
 use super::kernel::{ElementSet, gve_matrix};
+use crate::{
+    math::{cross3, normalize3},
+    transfers::kepler::{par2ic, true_anomaly_to_eccentric_anomaly},
+};
 
 /// Result of finding the optimal burn location for a target element.
 #[derive(Debug, Clone)]
@@ -141,8 +141,7 @@ pub fn multi_element_burn_seed(
                 continue;
             }
             let row = b[idx];
-            let row_norm_sq =
-                row[0] * row[0] + row[1] * row[1] + row[2] * row[2];
+            let row_norm_sq = row[0] * row[0] + row[1] * row[1] + row[2] * row[2];
             if row_norm_sq > 1e-30 {
                 let scale = delta / row_norm_sq;
                 dv_rtn[0] += row[0] * scale;

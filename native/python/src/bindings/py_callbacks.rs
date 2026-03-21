@@ -1,11 +1,10 @@
-use pyo3::exceptions::PyTypeError;
-use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use native_core::{
+    errors::{LeibnizError, LeibnizResult},
+    integrators, propagation,
+};
+use pyo3::{exceptions::PyTypeError, prelude::*, types::PyAny};
 
 use crate::bindings::py_errors::{to_leibniz_error, to_py_err};
-use native_core::errors::{LeibnizError, LeibnizResult};
-use native_core::integrators;
-use native_core::propagation;
 
 pub(crate) fn validate_callable(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<()> {
     if !obj.is_callable() {

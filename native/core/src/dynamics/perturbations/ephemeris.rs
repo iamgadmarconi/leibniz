@@ -1,20 +1,23 @@
 use std::sync::Arc;
 
+use super::PerturbationStepContext;
 /// Pre-sampled body positions with linear interpolation.
 ///
 /// Stores a flat `[x, y, z, x, y, z, ...]` array and a matching time grid.
 /// Provides O(log n) lookup via binary search + lerp, identical to the
 /// scheme used in `n_body.rs`.
 use crate::dynamics::cache::TimeSampleCache;
-use crate::dynamics::cache::{CachePolicy, CacheSnapshot, CacheStats};
-use crate::dynamics::providers::SampledVectorProviderSpec;
-use crate::dynamics::sampled::{
-    interpolate_array, interpolation_segment, validate_sampled_series_len,
-    validate_strictly_increasing_times,
+use crate::{
+    dynamics::{
+        cache::{CachePolicy, CacheSnapshot, CacheStats},
+        providers::SampledVectorProviderSpec,
+        sampled::{
+            interpolate_array, interpolation_segment, validate_sampled_series_len,
+            validate_strictly_increasing_times,
+        },
+    },
+    errors::LeibnizResult,
 };
-use crate::errors::LeibnizResult;
-
-use super::PerturbationStepContext;
 
 pub struct EphemerisProvider {
     positions: Arc<[f64]>,

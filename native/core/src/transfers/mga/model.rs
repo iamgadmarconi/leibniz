@@ -1,11 +1,13 @@
-use super::domain::MgaTrajectoryModel;
-use super::family::{LambertFamily, MgaLambertMode};
-use super::model_mga::evaluate_mga_trajectory;
-use super::model_mgadsm::evaluate_mgadsm_trajectory;
-use super::problem::{MgaEvaluationWorkspace, MgaKernelProblem};
-use super::provider::MgaStateProvider;
-use super::results::MgaResult;
-use super::variables::MgaVariables;
+use super::{
+    domain::MgaTrajectoryModel,
+    family::{LambertFamily, MgaLambertMode},
+    model_mga::evaluate_mga_trajectory,
+    model_mgadsm::evaluate_mgadsm_trajectory,
+    problem::{MgaEvaluationWorkspace, MgaKernelProblem},
+    provider::MgaStateProvider,
+    results::MgaResult,
+    variables::MgaVariables,
+};
 
 /// Evaluate a full MGA-family trajectory for the given continuous variables
 /// and kernel problem definition.

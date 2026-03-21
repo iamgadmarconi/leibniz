@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 
-use super::catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec};
-use super::perturbations::AccelTermSample;
-use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::units::GravParam;
+use super::{
+    AccelDiagnosticsProvider, DynamicsContext, DynamicsModel,
+    catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
+    perturbations::AccelTermSample,
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    units::GravParam,
+};
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {
@@ -24,7 +28,9 @@ fn parse_scalar_params(params: &HashMap<String, f64>) -> LeibnizResult<ModelSpec
     let mu = *params
         .get("mu")
         .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
-    Ok(ModelSpec::TwoBody { mu: GravParam::new(mu) })
+    Ok(ModelSpec::TwoBody {
+        mu: GravParam::new(mu),
+    })
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {

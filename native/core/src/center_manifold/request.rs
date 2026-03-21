@@ -1,11 +1,12 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::validation::{
-    Validatable, Validated, require_finite, require_finite_gt, require_positive_finite,
-};
-
 use super::types::{
     CenterEnergySolveOptions, CenterManifoldMapSpec, CenterManifoldSeedingOptions,
     CenterManifoldSeedingStrategy, CenterSectionCoord, CenterStepMethod,
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    validation::{
+        Validatable, Validated, require_finite, require_finite_gt, require_positive_finite,
+    },
 };
 
 pub const MAX_CENTER_MANIFOLD_SEEDS: usize = 100_000;
@@ -133,9 +134,10 @@ fn validate_energy_solve(options: CenterEnergySolveOptions) -> LeibnizResult<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::center_manifold::runtime::PreparedCenterManifold;
-    use crate::polynomial::algebra::C64;
-    use crate::polynomial::{IndexTables, ops};
+    use crate::{
+        center_manifold::runtime::PreparedCenterManifold,
+        polynomial::{IndexTables, algebra::C64, ops},
+    };
 
     fn sample_runtime() -> PreparedCenterManifold {
         let tables = IndexTables::new(2);

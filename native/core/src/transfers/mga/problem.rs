@@ -1,16 +1,19 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::optimization::{Bounds, OptimizationProblem};
-use crate::units::AltitudeKm;
-
-use super::bounds::MgaVariableBounds;
-use super::constraints::{MgaConstraintDefinition, validate_constraints_for_mission};
-use super::domain::{MgaMissionMode, MgaOptimizeOptions, MgaTrajectoryModel};
-use super::family::MgaLambertMode;
-use super::model;
-use super::provider::SharedStateProvider;
-use super::results::MgaResult;
-use super::sequence::SequenceSpec;
-use super::variables::{MgaVariableLayout, MgaVariables};
+use super::{
+    bounds::MgaVariableBounds,
+    constraints::{MgaConstraintDefinition, validate_constraints_for_mission},
+    domain::{MgaMissionMode, MgaOptimizeOptions, MgaTrajectoryModel},
+    family::MgaLambertMode,
+    model,
+    provider::SharedStateProvider,
+    results::MgaResult,
+    sequence::SequenceSpec,
+    variables::{MgaVariableLayout, MgaVariables},
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    optimization::{Bounds, OptimizationProblem},
+    units::AltitudeKm,
+};
 
 #[derive(Debug, Clone)]
 pub struct MgaCustomTargetSpec {

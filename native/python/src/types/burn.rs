@@ -1,10 +1,8 @@
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-
 use native_core::maneuvers::types::{
     BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection,
     EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, ImpulsiveBurnSpec,
 };
+use pyo3::{exceptions::PyValueError, prelude::*};
 
 #[pyclass(eq, eq_int)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

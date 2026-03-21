@@ -1,8 +1,5 @@
+use super::{rotation, runtime::RuntimeProvider, spec::ProviderSpec, vector};
 use crate::errors::{LeibnizError, LeibnizResult};
-
-use super::runtime::RuntimeProvider;
-use super::spec::ProviderSpec;
-use super::{rotation, vector};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderCapability {

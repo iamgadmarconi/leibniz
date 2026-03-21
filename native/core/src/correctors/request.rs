@@ -1,12 +1,13 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators::fixed_step::FixedStepMethod;
-use crate::propagation::validate_event_tolerances;
-use crate::validation::{
-    require_all_finite, require_in_open_interval, require_optional_finite,
-    require_optional_positive_finite, require_positive_finite,
-};
-
 use super::types::{CorrectionSpec, Cr3bpPeriodicOrbitCorrectionSpec, LineSearchOptions};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    integrators::fixed_step::FixedStepMethod,
+    propagation::validate_event_tolerances,
+    validation::{
+        require_all_finite, require_in_open_interval, require_optional_finite,
+        require_optional_positive_finite, require_positive_finite,
+    },
+};
 
 pub const MAX_CORRECTION_ATTEMPTS: usize = 256;
 pub const MAX_STM_STEPS: usize = 200_000;

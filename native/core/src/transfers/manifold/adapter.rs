@@ -1,10 +1,11 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::events::{SectionHit, SurfaceEvent};
-use crate::poincare::synodic::{TrajectorySamples, detect_trajectories};
-
 use super::types::{
     ManifoldConnectionsBranchSpec, ManifoldConnectionsRequest, ManifoldConnectionsSectionSpec,
     TrajectoryTimeDirection,
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    events::{SectionHit, SurfaceEvent},
+    poincare::synodic::{TrajectorySamples, detect_trajectories},
 };
 
 #[derive(Debug, Clone)]

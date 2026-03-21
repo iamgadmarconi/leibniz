@@ -33,8 +33,10 @@ pub use results::{MgaFlybyResult, MgaLegResult, MgaResult};
 pub use sequence::{EnumerationConfig, SequenceSpec, enumerate_sequences};
 
 pub mod advanced {
-    pub use super::family::MgaLambertMode;
-    pub use super::model::evaluate;
-    pub use super::problem::{MgaEvaluationWorkspace, MgaKernelProblem};
-    pub use super::variables::{MgaVariableLayout, MgaVariables};
+    pub use super::{
+        family::MgaLambertMode,
+        model::evaluate,
+        problem::{MgaEvaluationWorkspace, MgaKernelProblem},
+        variables::{MgaVariableLayout, MgaVariables},
+    };
 }

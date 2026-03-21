@@ -1,18 +1,21 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use crate::math::{add3, cross3, norm3, normalize3, scale3};
-use crate::transfers::flyby;
-
-use super::domain::MgaMissionMode;
-use super::leg;
-use super::model::{build_encounter_epochs, has_valid_assigned_families, leg_family_for};
-use super::objective::{infeasible_result, is_asteroid_body_id, terminal_arrival_cost};
-use super::problem::{MgaEvaluationWorkspace, MgaKernelProblem};
-use super::propagation::state_from_parts;
-use super::provider::MgaStateProvider;
-use super::results::{MgaFlybyResult, MgaResult};
-use super::time_to_distance::time_to_distance;
-use super::variables::MgaVariables;
+use super::{
+    domain::MgaMissionMode,
+    leg,
+    model::{build_encounter_epochs, has_valid_assigned_families, leg_family_for},
+    objective::{infeasible_result, is_asteroid_body_id, terminal_arrival_cost},
+    problem::{MgaEvaluationWorkspace, MgaKernelProblem},
+    propagation::state_from_parts,
+    provider::MgaStateProvider,
+    results::{MgaFlybyResult, MgaResult},
+    time_to_distance::time_to_distance,
+    variables::MgaVariables,
+};
+use crate::{
+    math::{add3, cross3, norm3, normalize3, scale3},
+    transfers::flyby,
+};
 
 pub(super) fn evaluate_mgadsm_trajectory(
     vars: &MgaVariables,
@@ -157,7 +160,8 @@ pub(super) fn evaluate_mgadsm_trajectory(
 
     let departure_orbit_radius = dep_body.radius_km + *problem.departure_altitude_km;
     let departure_dv =
-        match flyby::departure_delta_v(vars.launch_vinf.raw(), departure_orbit_radius, dep_body.mu) {
+        match flyby::departure_delta_v(vars.launch_vinf.raw(), departure_orbit_radius, dep_body.mu)
+        {
             Ok(result) => result.delta_v,
             Err(_) => return infeasible_result(vars, problem),
         };

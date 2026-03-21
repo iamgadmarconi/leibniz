@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::spice::SpiceBackend;
-
-use super::FrameContext;
-use super::engines::FrameTransformResult;
+use super::{FrameContext, engines::FrameTransformResult};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    spice::SpiceBackend,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrameParamValue {
@@ -270,8 +270,9 @@ pub fn normalize_frame_type(frame_type: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameId, FrameParamValue, FrameSpec, descriptors};
     use std::collections::HashMap;
+
+    use super::{FrameId, FrameParamValue, FrameSpec, descriptors};
 
     #[test]
     fn rejects_unexpected_frame_params() {

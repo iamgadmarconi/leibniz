@@ -1,8 +1,10 @@
 use std::f64::consts::PI;
 
-use super::helpers::{clamp_unit, izzo_transfer_angle, lambert_geometry, minmax_distances};
-use super::request::LambertRequest;
-use super::types::{LambertSolution, LambertSolveError, LambertSolverKind, TransferPath};
+use super::{
+    helpers::{clamp_unit, izzo_transfer_angle, lambert_geometry, minmax_distances},
+    request::LambertRequest,
+    types::{LambertSolution, LambertSolveError, LambertSolverKind, TransferPath},
+};
 use crate::math::{add3, cross3, scale3};
 
 const MAX_ITERATIONS: usize = 35;

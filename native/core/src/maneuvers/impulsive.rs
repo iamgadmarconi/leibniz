@@ -2,10 +2,11 @@
 /// and Lambert-based two-impulse transfers.
 use std::f64::consts::PI;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath};
-
 use super::types::{ImpulsiveBurnSpec, ManeuverPlan};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath},
+};
 
 // ---------------------------------------------------------------------------
 // Validation helper

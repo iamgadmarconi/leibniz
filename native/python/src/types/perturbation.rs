@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-
-use native_core::atmosphere::{
-    AtmosphereConfig, ExponentialAtmosphereConfig, WEATHER_AP_STRIDE, normalize_atmosphere_name,
+use native_core::{
+    atmosphere::{
+        AtmosphereConfig, ExponentialAtmosphereConfig, WEATHER_AP_STRIDE, normalize_atmosphere_name,
+    },
+    dynamics::{
+        perturbations::{DragConfig, PerturbationConfig, srp::EclipseModel as CoreEclipseModel},
+        providers::MAX_PROVIDER_SAMPLE_POINTS,
+    },
+    units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
 };
-use native_core::dynamics::perturbations::srp::EclipseModel as CoreEclipseModel;
-use native_core::dynamics::perturbations::{DragConfig, PerturbationConfig};
-use native_core::dynamics::providers::MAX_PROVIDER_SAMPLE_POINTS;
-use native_core::units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg};
+use pyo3::{exceptions::PyValueError, prelude::*};
 
 #[pyclass(eq, eq_int)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

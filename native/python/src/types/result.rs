@@ -1,6 +1,5 @@
 use numpy::{PyArray1, PyArray2};
-use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::{prelude::*, types::PyDict};
 
 use crate::bindings::py_arrays::flat_to_pyarray2;
 
@@ -93,7 +92,10 @@ impl PropagationResult {
             d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
         }
         if !self.resolved_maneuver_epochs.is_empty() {
-            d.set_item("resolved_maneuver_epochs", self.resolved_maneuver_epochs(py))?;
+            d.set_item(
+                "resolved_maneuver_epochs",
+                self.resolved_maneuver_epochs(py),
+            )?;
         }
         Ok(d)
     }
@@ -121,7 +123,9 @@ impl PropagationResult {
             times: resp.result.times,
             states_flat: resp.result.states_flat,
             derivatives_flat: resp.result.derivatives_flat,
-            accel_diagnostics: resp.accel_diagnostics.map(AccelerationDiagnostics::from_core),
+            accel_diagnostics: resp
+                .accel_diagnostics
+                .map(AccelerationDiagnostics::from_core),
             resolved_maneuver_epochs: resp.resolved_maneuver_epochs,
         }
     }

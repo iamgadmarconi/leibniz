@@ -1,13 +1,18 @@
-use super::*;
-use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
-use crate::transfers::mga::{MgaConstraintDefinition, MgaProblemDefinition, MgaTrajectoryModel};
-
-use super::super::bounds::MgaVariableBounds;
-use super::super::domain::MgaOptimizeOptions;
-use super::super::ephemeris::BodyEphemerisTable;
-use super::super::family::{LambertFamily, enumerate_family_assignments, enumerate_leg_families};
-use super::super::provider::{SharedStateProvider, TableStateProvider};
-use super::super::sequence::SequenceSpec;
+use super::{
+    super::{
+        bounds::MgaVariableBounds,
+        domain::MgaOptimizeOptions,
+        ephemeris::BodyEphemerisTable,
+        family::{LambertFamily, enumerate_family_assignments, enumerate_leg_families},
+        provider::{SharedStateProvider, TableStateProvider},
+        sequence::SequenceSpec,
+    },
+    *,
+};
+use crate::transfers::{
+    lambert::types::{MultiRevBranch, TransferPath},
+    mga::{MgaConstraintDefinition, MgaProblemDefinition, MgaTrajectoryModel},
+};
 
 fn test_body(body_id: &str, mu: f64, radius_km: f64) -> BodyEphemerisTable {
     BodyEphemerisTable {

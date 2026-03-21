@@ -1,13 +1,15 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators::fixed::advance_fixed_step;
-use crate::integrators::symplectic::integrate_symplectic;
-use crate::interpolation::hermite_scalar;
-use crate::polynomial::algebra::C64;
-use crate::polynomial::ops::{self, Poly};
-use crate::polynomial::{IndexTables, PolynomialSystem};
-use crate::rootfinding::{brent, expand_bracket};
-
 use super::types::{CenterSectionCoord, CenterStepMethod};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    integrators::{fixed::advance_fixed_step, symplectic::integrate_symplectic},
+    interpolation::hermite_scalar,
+    polynomial::{
+        IndexTables, PolynomialSystem,
+        algebra::C64,
+        ops::{self, Poly},
+    },
+    rootfinding::{brent, expand_bracket},
+};
 
 #[inline]
 pub fn hamiltonian_rhs(state: &[f64; 6], sys: &PolynomialSystem) -> [f64; 6] {
@@ -359,8 +361,7 @@ pub fn reduced_state_from_full(state: &[f64; 6]) -> [f64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::polynomial::base::IndexTables;
-    use crate::polynomial::ops;
+    use crate::polynomial::{base::IndexTables, ops};
 
     fn harmonic_hamiltonian(max_deg: usize, tables: &IndexTables) -> Poly {
         let vars: Vec<Poly> = (0..6)

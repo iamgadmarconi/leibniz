@@ -1,4 +1,3 @@
-use num_complex::Complex;
 /// Multi-index tables and encoding/decoding for 6-variable polynomial systems.
 ///
 /// Ports `hiten.algorithms.polynomial.base` exactly:
@@ -7,6 +6,8 @@ use num_complex::Complex;
 ///   - The packing scheme stores k1..k5 in 6-bit fields; k0 is implicit.
 ///   - All coefficient arrays use `Complex<f64>` to match Python's complex128.
 use std::collections::HashMap;
+
+use num_complex::Complex;
 
 pub const N_VARS: usize = 6;
 

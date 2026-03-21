@@ -1,11 +1,16 @@
-use crate::correctors::operators::DenseJacobian;
-use crate::correctors::step::{infinity_norm, plain_step};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::linalg::{DenseSolveOptions, solve_dense_update};
-use crate::math::normalize;
-
-use super::predictor::{StepProposal, accept_step, reject_step};
-use super::types::{ContinuationPoint, ContinuationResult, PseudoArclengthOptions};
+use super::{
+    predictor::{StepProposal, accept_step, reject_step},
+    types::{ContinuationPoint, ContinuationResult, PseudoArclengthOptions},
+};
+use crate::{
+    correctors::{
+        operators::DenseJacobian,
+        step::{infinity_norm, plain_step},
+    },
+    errors::{LeibnizError, LeibnizResult},
+    linalg::{DenseSolveOptions, solve_dense_update},
+    math::normalize,
+};
 
 pub(crate) trait PalcProblem {
     type Correction;

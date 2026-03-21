@@ -1,12 +1,13 @@
-use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
-
-use crate::dynamics::cache::{CacheHandle, CachePolicy, CacheScope, CacheSnapshot};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::File,
+    io::{BufRead, BufReader},
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use super::egm_coefficients::EgmCoefficients;
+use crate::dynamics::cache::{CacheHandle, CachePolicy, CacheScope, CacheSnapshot};
 
 const MAX_EGM_CACHE_ENTRIES: usize = 8;
 

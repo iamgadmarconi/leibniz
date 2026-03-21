@@ -20,8 +20,8 @@
 //! (dual err5/err3 with a blended denominator), so `dop853_error_norm` stays
 //! local to `dop853.rs`.
 
-use crate::errors::LeibnizResult;
 use super::RhsCallback;
+use crate::errors::LeibnizResult;
 
 /// Compute Runge-Kutta stages 1..n_stages using **sparse** coefficient rows.
 ///

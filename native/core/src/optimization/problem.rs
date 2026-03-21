@@ -1,8 +1,10 @@
-use super::de::{DeOptions, DeResult, solve_de};
-use super::mbh::{MbhOptions, MbhResult, solve_mbh};
-use super::solver::LocalSolver;
-use super::sqp::{NlpProblem, solve};
-use super::types::{Bounds, OptimizationResult, SqpOptions};
+use super::{
+    de::{DeOptions, DeResult, solve_de},
+    mbh::{MbhOptions, MbhResult, solve_mbh},
+    solver::LocalSolver,
+    sqp::{NlpProblem, solve},
+    types::{Bounds, OptimizationResult, SqpOptions},
+};
 
 pub trait OptimizationProblem: Clone + Send + Sync + 'static {
     fn dimension(&self) -> usize;

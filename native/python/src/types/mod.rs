@@ -7,8 +7,7 @@ pub mod perturbation;
 pub mod result;
 pub mod transfer;
 
-use pyo3::prelude::*;
-use pyo3::types::PyModule;
+use pyo3::{prelude::*, types::PyModule};
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Integrator types

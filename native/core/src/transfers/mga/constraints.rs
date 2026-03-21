@@ -1,8 +1,9 @@
+use super::{
+    domain::{MgaMissionMode, MgaTrajectoryModel},
+    problem::MgaKernelProblem,
+    results::MgaResult,
+};
 use crate::errors::{LeibnizError, LeibnizResult};
-
-use super::domain::{MgaMissionMode, MgaTrajectoryModel};
-use super::problem::MgaKernelProblem;
-use super::results::MgaResult;
 
 #[derive(Debug, Clone, Default)]
 pub struct MgaConstraintDefinition {

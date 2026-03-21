@@ -1,13 +1,15 @@
-use crate::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi};
-use crate::correctors::types::{CorrectionSpec, Cr3bpPeriodicOrbitCorrectionSpec};
-use crate::correctors::{CorrectionRequest, CorrectionService};
-use crate::dynamics::cr3bp::Cr3bp;
-use crate::dynamics::{Cr3bpScaling, DynamicsModel};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::events::SurfaceEvent;
-use crate::poincare::singlehit::{SingleHitSearchSpec, find_crossing_in_window};
-
 use super::equilibria::{Cr3bpLibrationPointId, collinear_point_data, collinear_won_primary};
+use crate::{
+    coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
+    correctors::{
+        CorrectionRequest, CorrectionService,
+        types::{CorrectionSpec, Cr3bpPeriodicOrbitCorrectionSpec},
+    },
+    dynamics::{Cr3bpScaling, DynamicsModel, cr3bp::Cr3bp},
+    errors::{LeibnizError, LeibnizResult},
+    events::SurfaceEvent,
+    poincare::singlehit::{SingleHitSearchSpec, find_crossing_in_window},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cr3bpPeriodicOrbitFamily {

@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 
-use super::catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec};
-use super::perturbations::AccelTermSample;
 use super::{
     AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, StmPropagationOptions,
-    VariationalDynamics, propagate_stm,
+    VariationalDynamics,
+    catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
+    perturbations::AccelTermSample,
+    propagate_stm,
 };
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::units::GravParam;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    units::GravParam,
+};
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {
@@ -36,7 +39,10 @@ fn parse_scalar_params(params: &HashMap<String, f64>) -> LeibnizResult<ModelSpec
             ));
         }
     };
-    Ok(ModelSpec::Cr3bp { mu: GravParam::new(mu), scaling })
+    Ok(ModelSpec::Cr3bp {
+        mu: GravParam::new(mu),
+        scaling,
+    })
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {

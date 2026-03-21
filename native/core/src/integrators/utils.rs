@@ -1,6 +1,8 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::interpolation::hermite_basis;
 use super::RhsCallback;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    interpolation::hermite_basis,
+};
 
 pub const SAFETY: f64 = 0.9;
 pub const MIN_FACTOR: f64 = 0.2;

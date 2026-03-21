@@ -1,8 +1,10 @@
 use std::f64::consts::PI;
 
-use super::helpers::{lambert_geometry, lancaster_transfer_angle, minmax_distances};
-use super::request::LambertRequest;
-use super::types::{LambertSolution, LambertSolveError, LambertSolverKind, MultiRevBranch};
+use super::{
+    helpers::{lambert_geometry, lancaster_transfer_angle, minmax_distances},
+    request::LambertRequest,
+    types::{LambertSolution, LambertSolveError, LambertSolverKind, MultiRevBranch},
+};
 use crate::math::{add3, cross3, scale3};
 
 const SIGMA_FACTORS: [f64; 25] = [
@@ -239,9 +241,13 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
 #[cfg(test)]
 mod tests {
     use super::solve;
-    use crate::math::{cross3, dot3};
-    use crate::transfers::lambert::request::LambertRequest;
-    use crate::transfers::lambert::types::{MultiRevBranch, TransferPath};
+    use crate::{
+        math::{cross3, dot3},
+        transfers::lambert::{
+            request::LambertRequest,
+            types::{MultiRevBranch, TransferPath},
+        },
+    };
 
     #[test]
     fn matches_reference_short_way_prograde_solution() {

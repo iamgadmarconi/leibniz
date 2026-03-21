@@ -1,11 +1,10 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use crate::errors::LeibnizResult;
-
-use super::registry::{ProviderCapability, ProviderKey};
-use super::runtime::{ProviderRuntimeSet, build_runtime_set};
-use crate::dynamics::sampled::SampledSeries;
+use super::{
+    registry::{ProviderCapability, ProviderKey},
+    runtime::{ProviderRuntimeSet, build_runtime_set},
+};
+use crate::{dynamics::sampled::SampledSeries, errors::LeibnizResult};
 
 pub const MAX_PROVIDER_SAMPLE_POINTS: usize = 250_000;
 

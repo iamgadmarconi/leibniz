@@ -1,8 +1,10 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::events::SurfaceEvent;
-use crate::poincare::synodic::SynodicDetectionSpec;
-use crate::validation::{
-    require_all_finite, require_finite, require_positive_finite, require_strictly_increasing,
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    events::SurfaceEvent,
+    poincare::synodic::SynodicDetectionSpec,
+    validation::{
+        require_all_finite, require_finite, require_positive_finite, require_strictly_increasing,
+    },
 };
 
 const STATE_DIM: usize = 6;

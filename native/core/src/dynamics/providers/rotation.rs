@@ -1,12 +1,17 @@
 use std::sync::Arc;
 
-use crate::dynamics::cache::{CachePolicy, CacheScope};
-use crate::dynamics::perturbations::rotation::RotationProvider;
-use crate::errors::LeibnizResult;
-
-use super::registry::{ProviderCapability, ProviderDescriptor, ProviderKey};
-use super::runtime::RuntimeProvider;
-use super::spec::{ProviderSpec, SampledRotationProviderSpec};
+use super::{
+    registry::{ProviderCapability, ProviderDescriptor, ProviderKey},
+    runtime::RuntimeProvider,
+    spec::{ProviderSpec, SampledRotationProviderSpec},
+};
+use crate::{
+    dynamics::{
+        cache::{CachePolicy, CacheScope},
+        perturbations::rotation::RotationProvider,
+    },
+    errors::LeibnizResult,
+};
 
 pub(super) const fn descriptor() -> ProviderDescriptor {
     ProviderDescriptor {

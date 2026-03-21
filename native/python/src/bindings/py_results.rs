@@ -1,10 +1,8 @@
+use native_core::{dynamics::perturbations::AccelDiagnostics, integrators::IntegrationResult};
 use numpy::{PyArray1, PyArray2};
-use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::{prelude::*, types::PyDict};
 
 use crate::bindings::py_arrays::flat_to_pyarray2;
-use native_core::dynamics::perturbations::AccelDiagnostics;
-use native_core::integrators::IntegrationResult;
 
 pub(crate) type PyIntegrateReturn<'py> = (
     Bound<'py, PyArray1<f64>>,
