@@ -127,15 +127,20 @@ fn spice_body_states<'py>(
     Ok(out)
 }
 
-/// Offset body-centered trajectory states to heliocentric using SPICE.
+/// Rotate body-centered states and offset to heliocentric using SPICE.
+///
+/// `input_frame`: frame the states are currently in (e.g. "J2000").
+/// `output_frame`: frame for the SPICE lookup and final output (e.g. "ECLIPJ2000").
+/// States are rotated if frames differ, then the central body's position is added.
 #[pyfunction]
-#[pyo3(signature = (states, times, central_body, frame = "ECLIPJ2000"))]
+#[pyo3(signature = (states, times, central_body, input_frame = "ECLIPJ2000", output_frame = "ECLIPJ2000"))]
 fn spice_offset_to_heliocentric<'py>(
     py: Python<'py>,
     states: Vec<Vec<f64>>,
     times: Vec<f64>,
     central_body: &str,
-    frame: &str,
+    input_frame: &str,
+    output_frame: &str,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let spice = global_native_spice().map_err(to_py_err)?;
     let fixed: Vec<[f64; 6]> = states
@@ -149,11 +154,58 @@ fn spice_offset_to_heliocentric<'py>(
         })
         .collect();
     let result = spice
-        .offset_to_heliocentric(&fixed, &times, central_body, frame)
+        .offset_to_heliocentric(&fixed, &times, central_body, input_frame, output_frame)
         .map_err(to_py_err)?;
     let rows: Vec<Vec<f64>> = result.into_iter().map(|s| s.to_vec()).collect();
     PyArray2::from_vec2(py, &rows)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+/// Rotate state vectors from one SPICE frame to another.
+#[pyfunction]
+fn spice_rotate_states<'py>(
+    py: Python<'py>,
+    states: Vec<Vec<f64>>,
+    from_frame: &str,
+    to_frame: &str,
+    et: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let fixed: Vec<[f64; 6]> = states
+        .iter()
+        .map(|s| {
+            let mut a = [0.0; 6];
+            for (i, v) in s.iter().take(6).enumerate() {
+                a[i] = *v;
+            }
+            a
+        })
+        .collect();
+    let result = spice
+        .rotate_states(&fixed, from_frame, to_frame, et)
+        .map_err(to_py_err)?;
+    let rows: Vec<Vec<f64>> = result.into_iter().map(|s| s.to_vec()).collect();
+    PyArray2::from_vec2(py, &rows)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+/// Rotate a single state vector from one SPICE frame to another.
+#[pyfunction]
+fn spice_rotate_state(
+    state: Vec<f64>,
+    from_frame: &str,
+    to_frame: &str,
+    et: f64,
+) -> PyResult<Vec<f64>> {
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let mut a = [0.0; 6];
+    for (i, v) in state.iter().take(6).enumerate() {
+        a[i] = *v;
+    }
+    let result = spice
+        .rotate_state(&a, from_frame, to_frame, et)
+        .map_err(to_py_err)?;
+    Ok(result.to_vec())
 }
 
 /// Offset CR3BP barycentric-inertial trajectory to heliocentric using SPICE.
@@ -199,6 +251,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(spice_spkcov, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_body_states, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_offset_to_heliocentric, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_rotate_states, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_rotate_state, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(
         spice_offset_cr3bp_to_heliocentric,
         m

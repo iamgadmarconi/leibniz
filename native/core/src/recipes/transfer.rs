@@ -181,18 +181,21 @@ impl Recipe for GeneralTransferRecipe {
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        _ctx: &PlanningContext,
+        ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::GeneralTransfer { target_orbit } = obj else {
             unreachable!()
         };
-        let max_burns = if target_orbit.len() <= 3 { 2 } else { 3 };
+        let (r, v) = split_pos_vel(&ctx.state);
+        let el = ic2par_ta(r, v, ctx.mu);
+        let filtered = crate::recipes::element::filter_degenerate_targets(target_orbit, &el);
+        let max_burns = if filtered.len() <= 3 { 2 } else { 3 };
         Ok(vec![RecipeStep {
             kind: StepKind::ElementTarget {
-                targets: target_orbit.clone(),
+                targets: filtered.clone(),
                 max_burns,
             },
-            label: format!("General transfer ({} element targets)", target_orbit.len()),
+            label: format!("General transfer ({} element targets)", filtered.len()),
             constraints: StepConstraints::default(),
         }])
     }

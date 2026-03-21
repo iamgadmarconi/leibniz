@@ -18,6 +18,7 @@ class ObjectiveConstraints(LeibnizBaseModel):
     max_burns: Optional[int] = None
     max_total_dv_km_s: Optional[float] = None
     time_window: Optional[TimeWindow] = None
+    primer_refine: bool = False
 
 
 class PriorBurn(LeibnizBaseModel):

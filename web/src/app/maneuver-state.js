@@ -26,6 +26,13 @@ export const EVENT_CONDITIONS = [
 
 const store = createStore([]);
 
+let _idCounter = 0;
+function nextManeuverID() {
+  return (typeof crypto !== "undefined" && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `m-${Date.now().toString(36)}-${(++_idCounter).toString(36)}`;
+}
+
 const VALID_TRIGGER_TYPES = new Set(["epoch", "event"]);
 
 function normalizeManeuver(m, index) {
@@ -44,6 +51,7 @@ function normalizeManeuver(m, index) {
     event_soi_radius: m.event_soi_radius != null ? Number(m.event_soi_radius) : null,
     delta_v: Array.isArray(m.delta_v) ? m.delta_v.map(Number) : [0, 0, 0],
     frame: m.frame || "inertial",
+    frame_origin_body: m.frame_origin_body || null,
   };
 }
 
@@ -57,7 +65,7 @@ export function setManeuvers(list) {
 }
 
 export function addManeuver(m) {
-  const id = m.id ?? `m${Date.now()}`;
+  const id = m.id ?? nextManeuverID();
   store.setState((prev) => [...prev, normalizeManeuver({ ...m, id }, prev.length)]);
   return id;
 }

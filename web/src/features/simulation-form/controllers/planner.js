@@ -18,6 +18,7 @@ export function createPlannerController({ getManeuvers }) {
         frame: frameToRef[frameRaw] || "J2000",
       },
     };
+    if (m.frame_origin_body) burn.frame_origin_body = m.frame_origin_body;
     if (m.trigger_type === "event") {
       burn.trigger = {
         condition: m.event_condition || "periapsis",

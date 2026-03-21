@@ -130,7 +130,14 @@ fn transform(
         .ok_or_else(|| LeibnizError::ValueError("lvlh requires cached sample_times".into()))?;
 
     let trajectory_states = ctx.trajectory_states.ok_or_else(|| {
-        LeibnizError::ValueError("lvlh requires trajectory_states to define the RSW basis".into())
+        LeibnizError::ValueError("lvlh requires trajectory_states".into())
+    })?;
+
+    // The frame-defining trajectory determines the RSW basis and origin.
+    // When reference_states is set (multi-spacecraft), the frame is defined
+    // by the reference spacecraft while trajectory_states is transformed.
+    let frame_states = ctx.frame_defining_states().ok_or_else(|| {
+        LeibnizError::ValueError("lvlh requires trajectory data to define the RSW basis".into())
     })?;
 
     let (reference_body, ref_positions) = require_reference_positions("lvlh", spec, ctx)?;
@@ -139,27 +146,25 @@ fn transform(
 
     let ref_vel = resolve_reference_velocities(ctx, reference_body, ref_positions, sample_times);
 
-    let n_traj = trajectory_states.len();
-    let traj_times = resolve_trajectory_times(n_points, n_traj, sample_times, ctx.trajectory_times)
-        .map_err(LeibnizError::ValueError)?;
+    let n_frame = frame_states.len();
+    let frame_times = resolve_trajectory_times(
+        n_points, n_frame, sample_times, ctx.frame_defining_times(),
+    )
+    .map_err(LeibnizError::ValueError)?;
 
-    // Compute RSW basis + spacecraft inertial positions at sample times.
+    // Compute RSW basis + frame-defining spacecraft positions at sample times.
     let (sample_rsw, sc_positions) = compute_rsw_at_sample_times(
-        trajectory_states,
-        &traj_times,
+        frame_states,
+        &frame_times,
         ref_positions,
         &ref_vel,
         sample_times,
     );
 
     // -----------------------------------------------------------------------
-    // Spacecraft-centered LVLH: origin moves with the satellite.
+    // Spacecraft-centered LVLH: origin moves with the frame-defining s/c.
     // Body ephemeris: RSW * (body_pos - sc_pos)
-    // Trajectory:     RSW * (traj_pos - sc_pos)   (≈ [0,0,0] for the s/c)
-    //
-    // This means Earth physically orbits the spacecraft in the output,
-    // so the 3D renderer's sidereal texture rotation produces the correct
-    // apparent rotation without any JS-side frame-offset hack.
+    // Trajectory:     RSW * (traj_pos - sc_pos)
     // -----------------------------------------------------------------------
 
     let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
@@ -179,16 +184,24 @@ fn transform(
         transformed_ephem.push(frame_body(&body.name, out));
     }
 
-    // Compute RSW rate (dRSW/dt) via finite differences for velocity transform
-    let has_velocity_states = trajectory_states.iter().any(|s| s.len() >= 6);
+    // Compute RSW rate (dRSW/dt) via finite differences for velocity transform.
+    // Use the frame-defining trajectory to decide whether velocities are present.
+    let has_velocity_states = frame_states.iter().any(|s| s.len() >= 6);
     let rsw_rates = if has_velocity_states {
         Some(finite_difference_rotation_rate(&sample_rsw, sample_times))
     } else {
         None
     };
 
-    // Transform trajectory states at trajectory times (also spacecraft-centered)
-    let brackets_traj = precompute_brackets(sample_times, &traj_times);
+    // Transform trajectory states at trajectory times (also spacecraft-centered).
+    let n_traj = trajectory_states.len();
+    let traj_times = resolve_trajectory_times(n_points, n_traj, sample_times, ctx.trajectory_times)
+        .map_err(LeibnizError::ValueError)?;
+
+    // Pre-interpolate the frame-defining trajectory at trajectory times so we
+    // can compute the RSW basis and origin for each target trajectory point.
+    let brackets_frame = precompute_brackets(&frame_times, &traj_times);
+    let brackets_sample = precompute_brackets(sample_times, &traj_times);
     let mut out_states = Vec::with_capacity(n_traj);
 
     for (i, state) in trajectory_states.iter().enumerate() {
@@ -197,53 +210,59 @@ fn transform(
             continue;
         }
 
-        let (lo, f) = brackets_traj[i];
-        let hi = (lo + 1).min(n_points.saturating_sub(1));
+        let (slo, sf) = brackets_sample[i];
+        let shi = (slo + 1).min(n_points.saturating_sub(1));
 
-        // Relative to reference body (for RSW basis computation)
-        let ref_pos_i = lerp_vec3(&ref_positions[lo], &ref_positions[hi], f);
-        let rel_pos_ref = sub3([state[0], state[1], state[2]], ref_pos_i);
+        // Interpolate the frame-defining s/c at this trajectory time to get
+        // the RSW basis and origin.
+        let (flo, ff) = brackets_frame[i];
+        let fhi = (flo + 1).min(n_frame.saturating_sub(1));
 
-        let ref_vel_i = lerp_vec3(&ref_vel[lo], &ref_vel[hi], f);
-        let rel_vel_for_basis = if state.len() >= 6 {
-            sub3([state[3], state[4], state[5]], ref_vel_i)
+        let frame_pos = lerp_vec3(
+            &[frame_states[flo][0], frame_states[flo][1], frame_states[flo][2]],
+            &[frame_states[fhi][0], frame_states[fhi][1], frame_states[fhi][2]],
+            ff,
+        );
+        let ref_pos_i = lerp_vec3(&ref_positions[slo], &ref_positions[shi], sf);
+        let rel_pos_ref = sub3(frame_pos, ref_pos_i);
+
+        let ref_vel_i = lerp_vec3(&ref_vel[slo], &ref_vel[shi], sf);
+        let frame_has_vel = frame_states[flo].len() >= 6 && frame_states[fhi].len() >= 6;
+        let rel_vel_for_basis = if frame_has_vel {
+            let frame_vel = lerp_vec3(
+                &[frame_states[flo][3], frame_states[flo][4], frame_states[flo][5]],
+                &[frame_states[fhi][3], frame_states[fhi][4], frame_states[fhi][5]],
+                ff,
+            );
+            sub3(frame_vel, ref_vel_i)
         } else {
             [0.0, 0.0, 0.0]
         };
         let rsw = rsw_basis_from_rv(rel_pos_ref, rel_vel_for_basis);
 
-        // Interpolate spacecraft position at this trajectory time for centering.
-        // For the spacecraft's own trajectory this gives ≈ [0,0,0].
-        let sc_pos_i = lerp_vec3(&sc_positions[lo], &sc_positions[hi], f);
+        // Origin = frame-defining s/c position (interpolated at sample times)
+        let sc_pos_i = lerp_vec3(&sc_positions[slo], &sc_positions[shi], sf);
         let rel_pos_sc = sub3([state[0], state[1], state[2]], sc_pos_i);
         let out_pos = mul_mat3_vec3(rsw, rel_pos_sc);
 
         if state.len() >= 6 {
-            // Velocity relative to spacecraft (≈ 0 for the s/c itself)
-            let sc_vel_lo = if trajectory_states[lo.min(n_traj - 1)].len() >= 6 {
-                [
-                    trajectory_states[lo.min(n_traj - 1)][3],
-                    trajectory_states[lo.min(n_traj - 1)][4],
-                    trajectory_states[lo.min(n_traj - 1)][5],
-                ]
+            // Velocity of the frame-defining s/c (for centering)
+            let sc_vel_lo = if frame_states[flo].len() >= 6 {
+                [frame_states[flo][3], frame_states[flo][4], frame_states[flo][5]]
             } else {
                 [0.0; 3]
             };
-            let sc_vel_hi = if trajectory_states[hi.min(n_traj - 1)].len() >= 6 {
-                [
-                    trajectory_states[hi.min(n_traj - 1)][3],
-                    trajectory_states[hi.min(n_traj - 1)][4],
-                    trajectory_states[hi.min(n_traj - 1)][5],
-                ]
+            let sc_vel_hi = if frame_states[fhi].len() >= 6 {
+                [frame_states[fhi][3], frame_states[fhi][4], frame_states[fhi][5]]
             } else {
                 [0.0; 3]
             };
-            let sc_vel_i = lerp_vec3(&sc_vel_lo, &sc_vel_hi, f);
+            let sc_vel_i = lerp_vec3(&sc_vel_lo, &sc_vel_hi, ff);
             let rel_vel_sc = sub3([state[3], state[4], state[5]], sc_vel_i);
             let rates = rsw_rates
                 .as_ref()
                 .ok_or_else(|| LeibnizError::Runtime("lvlh: rotation rates not computed".into()))?;
-            let rdot = lerp_mat3(&rates[lo], &rates[hi], f);
+            let rdot = lerp_mat3(&rates[slo], &rates[shi], sf);
             let out_vel = add3(
                 mul_mat3_vec3(rdot, rel_pos_sc),
                 mul_mat3_vec3(rsw, rel_vel_sc),
@@ -321,6 +340,8 @@ mod tests {
             trajectory_states: Some(&states),
             sample_times: Some(&times),
             trajectory_times: Some(&times),
+            reference_states: None,
+            reference_times: None,
         };
 
         let spec = FrameSpec::parse("lvlh", "earth", &HashMap::new()).unwrap();
@@ -384,5 +405,85 @@ mod tests {
             "Sun at t=T/2 should be along -R, got {:?}",
             sun_lvlh[half]
         );
+    }
+
+    /// Two spacecraft: sc1 in a circular orbit, sc2 offset by +100 km radially.
+    /// Transform sc2's trajectory using sc1's LVLH (via reference_states).
+    /// sc2 should appear at roughly [+100, 0, 0] in sc1's LVLH (radially above).
+    #[test]
+    fn lvlh_multi_spacecraft_reference_states() {
+        let r1 = 7000.0;
+        let r2 = 7100.0; // 100 km higher
+        let v1 = (MU / r1).sqrt();
+        let v2 = (MU / r2).sqrt();
+        let period = 2.0 * PI * (r1.powi(3) / MU).sqrt();
+        let n = 50;
+
+        let mut sc1_states = Vec::with_capacity(n);
+        let mut sc2_states = Vec::with_capacity(n);
+        let mut times = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = (i as f64) / ((n - 1) as f64) * period * 0.25;
+            let theta1 = v1 * t / r1;
+            let theta2 = v2 * t / r2;
+            times.push(t);
+            sc1_states.push(vec![
+                r1 * theta1.cos(), r1 * theta1.sin(), 0.0,
+                -v1 * theta1.sin(), v1 * theta1.cos(), 0.0,
+            ]);
+            sc2_states.push(vec![
+                r2 * theta2.cos(), r2 * theta2.sin(), 0.0,
+                -v2 * theta2.sin(), v2 * theta2.cos(), 0.0,
+            ]);
+        }
+
+        let earth_pos: Vec<[f64; 3]> = (0..n).map(|_| [0.0, 0.0, 0.0]).collect();
+        let bundle = FrameBundle::new(vec![FrameBody {
+            name: "earth".into(),
+            positions: earth_pos,
+            velocities: None,
+        }])
+        .unwrap();
+
+        // Transform sc2 in sc1's LVLH
+        let ctx = FrameContext {
+            body_ephemeris: &bundle,
+            trajectory_states: Some(&sc2_states),
+            sample_times: Some(&times),
+            trajectory_times: Some(&times),
+            reference_states: Some(&sc1_states),
+            reference_times: Some(&times),
+        };
+
+        let spec = FrameSpec::parse("lvlh", "earth", &HashMap::new()).unwrap();
+        let (_result_bundle, result_states) = transform(None, &spec, &ctx).unwrap();
+        let traj = result_states.unwrap();
+
+        // At t=0 both s/c are along +x, sc2 is 100 km further out.
+        // In sc1's LVLH, sc2 should be near [+100, 0, 0] (radially outward).
+        assert!(
+            (traj[0][0] - 100.0).abs() < 5.0,
+            "sc2 at t=0 should be ~+100 km radial, got R={}",
+            traj[0][0]
+        );
+        assert!(
+            traj[0][1].abs() < 5.0,
+            "sc2 at t=0 S should be ~0, got S={}",
+            traj[0][1]
+        );
+        assert!(
+            traj[0][2].abs() < 1.0,
+            "sc2 at t=0 W should be ~0, got W={}",
+            traj[0][2]
+        );
+
+        // sc2 should NOT be at the origin (the old bug would put it at ~[0,0,0])
+        for (i, s) in traj.iter().enumerate() {
+            let dist = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+            assert!(
+                dist > 50.0,
+                "sc2[{i}] should not be near origin (old bug), dist={dist}"
+            );
+        }
     }
 }

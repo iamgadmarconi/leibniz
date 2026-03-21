@@ -71,6 +71,7 @@ import {
 } from "../data/api-client.js";
 import { CR3BP_SYSTEMS, bodyColors, bodyMuFallback, presets } from "./constants.js";
 import { getManeuvers } from "./maneuver-state.js";
+import { getSpacecraft, subscribe as subscribeSpacecraft } from "./spacecraft-state.js";
 import { initManeuverUI } from "./maneuver-ui.js";
 import { renderObjectivePanel } from "./objective-ui.js";
 import { subscribe as subscribeObjective } from "./objective-state.js";
@@ -523,6 +524,11 @@ async function initControllersPhase({
 
   simulationController.bindEvents();
   frameController.bindEvents();
+
+  // Keep the LVLH spacecraft selector in sync with the spacecraft list.
+  const syncScNames = () => frameController.setSpacecraftNames(getSpacecraft().map((s) => s.name));
+  syncScNames();
+  subscribeSpacecraft(syncScNames);
 
   const workspaceController = setupWorkspaceTabs();
   const workflowController = createWorkflowController({

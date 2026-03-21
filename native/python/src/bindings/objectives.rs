@@ -94,6 +94,14 @@ fn parse_element_target(dict: &Bound<'_, PyDict>) -> PyResult<ElementTarget> {
     let elem_str = get_str(dict, "element")?;
     let element = parse_orbital_element(&elem_str)?;
     let value = get_f64(dict, "value")?;
+    // Frontend sends angular elements in degrees; domain expects radians.
+    let value = match element {
+        OrbitalElement::Inclination
+        | OrbitalElement::Raan
+        | OrbitalElement::ArgPeriapsis
+        | OrbitalElement::TrueAnomaly => value.to_radians(),
+        _ => value,
+    };
     Ok(ElementTarget { element, value })
 }
 
@@ -496,6 +504,10 @@ fn parse_body_ephemeris(dict: &Bound<'_, PyDict>) -> PyResult<BodyEphemerisTable
 }
 
 fn parse_constraints(dict: &Bound<'_, PyDict>) -> PyResult<ObjectiveConstraints> {
+    let primer_refine = match dict.get_item("primer_refine")? {
+        Some(v) if !v.is_none() => v.extract::<bool>().unwrap_or(false),
+        _ => false,
+    };
     Ok(ObjectiveConstraints {
         max_burns: get_opt_u32(dict, "max_burns")?,
         max_total_dv_km_s: get_opt_f64(dict, "max_total_dv_km_s")?,
@@ -504,6 +516,7 @@ fn parse_constraints(dict: &Bound<'_, PyDict>) -> PyResult<ObjectiveConstraints>
             _ => None,
         },
         burn_timing: BurnTimingHint::Free,
+        primer_refine,
     })
 }
 

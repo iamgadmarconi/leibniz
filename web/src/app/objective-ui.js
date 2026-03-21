@@ -17,6 +17,7 @@ import {
   updateItemParam,
   clearQueue,
   setStrategy,
+  setPrimerRefine,
   subscribe,
 } from "./objective-state.js";
 import { addManeuver } from "./maneuver-state.js";
@@ -83,6 +84,18 @@ export function renderObjectivePanel(container) {
     }
     stratSelect.addEventListener("change", (e) => setStrategy(e.target.value));
     actionRow.appendChild(stratSelect);
+
+    const primerLabel = document.createElement("label");
+    primerLabel.className = "frame-axes-toggle";
+    const primerCb = document.createElement("input");
+    primerCb.type = "checkbox";
+    primerCb.checked = state.primer_refine;
+    primerCb.addEventListener("change", (e) => setPrimerRefine(e.target.checked));
+    primerLabel.appendChild(primerCb);
+    const primerSpan = document.createElement("span");
+    primerSpan.textContent = "Primer Refine";
+    primerLabel.appendChild(primerSpan);
+    actionRow.appendChild(primerLabel);
 
     const planBtn = el("button", "script-plan-btn", state.planning ? "Planning..." : "Plan All");
     planBtn.disabled = state.planning;
@@ -214,6 +227,9 @@ function renderResult(result) {
   );
   const dv = typeof result.total_delta_v === "number" ? result.total_delta_v.toFixed(4) : "?";
   header.appendChild(el("span", "", ` | Total \u0394v: ${dv} km/s`));
+  if (result.primer_refined) {
+    header.appendChild(el("span", "script-primer-tag", " | Primer Refined"));
+  }
   section.appendChild(header);
 
   if (result.burns?.length > 0) {
@@ -233,7 +249,14 @@ function renderResult(result) {
       e.preventDefault();
       const scId = result._spacecraft_id || null;
       for (const burn of result.burns) {
-        addManeuver({ trigger_type: "epoch", epoch: burn.epoch, delta_v: burn.delta_v, frame: "inertial", spacecraft_id: scId });
+        addManeuver({
+          trigger_type: "epoch",
+          epoch: burn.epoch,
+          delta_v: burn.delta_v,
+          frame: burn.frame || "inertial",
+          frame_origin_body: burn.frame_origin_body || null,
+          spacecraft_id: scId,
+        });
       }
       document.getElementById("maneuverNodesList")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });

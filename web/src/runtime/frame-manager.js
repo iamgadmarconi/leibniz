@@ -35,18 +35,16 @@ export function initFrameManager(sctx, { bodyManager, getManeuversForScId, subsc
 
   // ── Reference-frame switching ─────────────────────────────────────
 
-  async function setReferenceFrame(frameType, referenceBody) {
+  async function setReferenceFrame(frameType, referenceBody, extraParams = {}) {
     try {
-      let frameParams = {};
+      let frameParams = { ...extraParams };
       if (frameType === "cr3bp_rotating") {
         const systemSpec = bodyManager.resolveCr3bpSystemSpecFromUi();
         if (!systemSpec?.primary || !systemSpec?.secondary) {
           throw new Error("CR3BP rotating frame requires a valid primary/secondary system selection.");
         }
-        frameParams = {
-          primary_body: systemSpec.primary,
-          secondary_body: systemSpec.secondary,
-        };
+        frameParams.primary_body = systemSpec.primary;
+        frameParams.secondary_body = systemSpec.secondary;
       }
       const data = await fetchReframe(frameType, referenceBody, frameParams);
       if (!data || !data.body_ephemeris) return null;
@@ -57,7 +55,8 @@ export function initFrameManager(sctx, { bodyManager, getManeuversForScId, subsc
 
       const allStates = data.trajectory_states_list || [];
       if (allStates.length > 0 && data.trajectory_times) {
-        sctx.setTrajectoryData(allStates[0], data.trajectory_times);
+        const refIdx = data.lvlh_reference_index ?? 0;
+        sctx.setTrajectoryData(allStates[refIdx] ?? allStates[0], data.trajectory_times);
         sctx.setAnimationState({ epochET: approxEpochToET(sctx.epochStr) });
 
         for (let i = 0; i < sctx.trajectoryRenderers.length; i++) {

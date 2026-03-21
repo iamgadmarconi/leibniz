@@ -20,6 +20,7 @@
 }
 
 .scripting-panel-fieldset legend {
+  font-family: var(--font-body);
   font-weight: 600;
   padding: 0 8px;
 }
@@ -264,6 +265,16 @@
   display: flex;
   gap: 8px;
   margin-bottom: 8px;
+}
+
+.maneuver-toolbar #maneuverClearBtn {
+  color: var(--muted);
+}
+
+.maneuver-toolbar #maneuverClearBtn:hover {
+  border-color: var(--danger);
+  background: var(--danger-glow);
+  color: var(--danger);
 }
 
 /* Objective trigger type */

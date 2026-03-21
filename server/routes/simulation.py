@@ -1,6 +1,5 @@
 """Simulation, model listing, and equation validation routes."""
 
-import logging
 import time
 
 from fastapi import APIRouter
@@ -25,27 +24,6 @@ from leibniz.types.models.frames import StateType
 
 router = APIRouter(prefix="/api", tags=["simulation"])
 
-_log = logging.getLogger(__name__)
-
-
-def _simulate_dynamics_summary(req: SimulationRequest) -> str:
-    """Human-readable physics mode for logs (clarifies two-body vs n-body)."""
-    sc = req.scenario
-    d = sc.dynamics
-    cb = sc.central_body
-    if isinstance(d, TwoBodyDynamics):
-        return (
-            f"two_body mu={d.mu:.6g} km^3/s^2 central_body={cb!r} "
-            f"(single attractor; scene bodies are not extra point masses unless model is nbody)"
-        )
-    if isinstance(d, NBodyDynamics):
-        return f"nbody grav_bodies={d.bodies!r} central_body={cb!r} epoch={d.epoch.value}"
-    if isinstance(d, CR3BPDynamics):
-        return f"cr3bp system={d.system!r} central_body={cb!r}"
-    if isinstance(d, CustomDynamics):
-        return f"custom equations={len(d.equations)} central_body={cb!r}"
-    return f"unknown dynamics {type(d).__name__}"
-
 
 @router.get("/models")
 @handle_error
@@ -60,14 +38,6 @@ def simulate(req: SimulationRequest):
     t0 = time.perf_counter()
 
     dynamics = req.scenario.dynamics
-    _log.info(
-        "POST /simulate: %s | sc=%s time_span=%s num_points=%s scenario.epoch=%s",
-        _simulate_dynamics_summary(req),
-        [s.name for s in req.spacecraft],
-        req.time_span,
-        req.num_points,
-        req.scenario.epoch,
-    )
 
     # -- Build Scenario from request -------------------------------------------
     scenario = Scenario(epoch=req.scenario.epoch)
@@ -179,11 +149,6 @@ def simulate(req: SimulationRequest):
         elif req.scenario.epoch:
             epoch = req.scenario.epoch.value
             sample_times = [epoch + t for t in ref_traj.times]
-        elif not isinstance(dynamics, NBodyDynamics):
-            _log.warning(
-                "simulate: have trajectory but scenario.epoch is unset; "
-                "skipping body ephemeris cache (reframe/groundtrack may be stale)"
-            )
 
         if sample_times:
             if isinstance(dynamics, CR3BPDynamics):
@@ -193,12 +158,6 @@ def simulate(req: SimulationRequest):
                 sample_times = [epoch + t for t in ref_traj.times]
 
             ephemeris = EphemerisService.get()
-            _log.info(
-                "simulate: SPICE body_states for visualization — %d catalog bodies, n_samples=%d, epoch_et=%.3f",
-                len(BODY_CATALOG),
-                len(ref_traj.times),
-                float(epoch),
-            )
             raw = ephemeris.get_body_positions_at_times(
                 list(BODY_CATALOG.keys()), epoch, ref_traj.times,
             )

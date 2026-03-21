@@ -79,6 +79,25 @@ pub struct FrameContext<'a> {
     pub trajectory_states: Option<&'a [Vec<f64>]>,
     pub sample_times: Option<&'a [f64]>,
     pub trajectory_times: Option<&'a [f64]>,
+    /// When set, the LVLH engine uses these states (and `reference_times`) to
+    /// define the RSW basis and origin instead of `trajectory_states`.  This
+    /// allows a secondary spacecraft's trajectory to be transformed into the
+    /// primary spacecraft's LVLH frame.
+    pub reference_states: Option<&'a [Vec<f64>]>,
+    pub reference_times: Option<&'a [f64]>,
+}
+
+impl<'a> FrameContext<'a> {
+    /// Returns the trajectory that defines the frame orientation.
+    /// Falls back to `trajectory_states` when no explicit reference is set.
+    pub fn frame_defining_states(&self) -> Option<&'a [Vec<f64>]> {
+        self.reference_states.or(self.trajectory_states)
+    }
+
+    /// Returns the time array for the frame-defining trajectory.
+    pub fn frame_defining_times(&self) -> Option<&'a [f64]> {
+        self.reference_times.or(self.trajectory_times)
+    }
 }
 
 #[derive(Clone, Debug)]

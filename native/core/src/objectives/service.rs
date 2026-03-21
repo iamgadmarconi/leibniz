@@ -3,7 +3,9 @@ use crate::errors::{LeibnizError, LeibnizResult};
 use crate::recipes::RecipeRegistry;
 use crate::recipes::types::RecipeInfo;
 
-use super::planner::{execute_steps, merge_steps};
+use crate::recipes::types::StepKind;
+
+use super::planner::{execute_steps, merge_steps, refine_with_primer};
 use super::types::{
     ManeuverObjective, ObjectiveConstraints, PlanResult, PlanningContext, SolverStrategy,
 };
@@ -49,6 +51,9 @@ impl ObjectivePlanner {
                 recipe_used: recipe_name,
                 steps_completed: vec![],
                 diagnostics: None,
+                primer_refined: false,
+                element_targets: None,
+                capture_body: None,
             });
         }
 
@@ -57,6 +62,36 @@ impl ObjectivePlanner {
 
         // Merge into final result
         let mut result = merge_steps(step_results, &recipe_name);
+
+        // Extract capture body name from recipe steps for VNB frame resolution
+        result.capture_body = steps.iter().find_map(|s| {
+            if let StepKind::Capture { body: Some(b), .. } = &s.kind {
+                Some(b.clone())
+            } else {
+                None
+            }
+        });
+
+        // Attach element targets for primer-in-the-loop re-optimization
+        let element_targets: Vec<_> = steps
+            .iter()
+            .filter_map(|step| {
+                if let StepKind::ElementTarget { targets, .. } = &step.kind {
+                    Some(targets.clone())
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .collect();
+        if !element_targets.is_empty() {
+            result.element_targets = Some(element_targets);
+        }
+
+        // Primer vector refinement (optional, requires ≥2 burns)
+        if constraints.primer_refine {
+            result = refine_with_primer(&result, context, context.integrator);
+        }
 
         // Apply constraints: filter out burns exceeding budget
         if let Some(max_dv) = constraints.max_total_dv_km_s {
@@ -88,7 +123,7 @@ impl ObjectivePlanner {
         let mut current_ctx = context.clone();
         let mut recipe_names = Vec::new();
 
-        for sub_objective in objectives.iter() {
+        for sub_objective in objectives {
             let sub_result = self.plan(sub_objective, constraints, strategy, &current_ctx)?;
 
             // Update context for next sub-objective
@@ -103,14 +138,24 @@ impl ObjectivePlanner {
             all_step_results.extend(sub_result.steps_completed);
         }
 
-        Ok(PlanResult {
+        let mut result = PlanResult {
             burns: all_burns,
             total_delta_v: total_dv,
             converged: true,
             recipe_used: format!("Sequence({})", recipe_names.join(", ")),
             steps_completed: all_step_results,
             diagnostics: None,
-        })
+            primer_refined: false,
+            element_targets: None,
+            capture_body: None,
+        };
+
+        // Primer vector refinement on the merged sequence result.
+        if constraints.primer_refine {
+            result = refine_with_primer(&result, context, context.integrator);
+        }
+
+        Ok(result)
     }
 
     /// List all recipes applicable to the given objective and context.

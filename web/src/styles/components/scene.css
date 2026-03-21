@@ -1,40 +1,51 @@
+/* ── Scene container ──────────────────────────────────── */
 .scene-container {
   position: relative;
   overflow: hidden;
   min-height: 0;
 }
 
+/* ── Camera overlay (Focus Camera) ───────────────────── */
 .canvas-overlay {
   position: absolute;
-  top: 12px;
-  left: 12px;
+  top: var(--sp-3);
+  left: var(--sp-3);
   z-index: 5;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  background: rgb(15 17 23 / 78%);
-  border: 1px solid var(--border);
+  gap: var(--sp-2);
+  padding: 7px 12px;
+  background: rgb(12 14 20 / 72%);
+  border: 1px solid rgb(255 255 255 / 6%);
   border-radius: 8px;
-  backdrop-filter: blur(3px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
 
 .canvas-overlay label {
   margin: 0;
-  font-size: 11px;
+  font-size: 10px;
+  font-weight: 500;
   color: var(--muted);
   white-space: nowrap;
+  letter-spacing: 0.3px;
 }
 
 .canvas-overlay select {
   width: 150px;
   min-width: 150px;
-  background: rgb(15 17 23 / 95%);
-  border: 1px solid var(--border);
+  background: rgb(12 14 20 / 85%);
+  border: 1px solid rgb(255 255 255 / 8%);
   color: var(--text);
-  padding: 6px 8px;
+  padding: 5px 8px;
   border-radius: 6px;
   font-size: 12px;
+  font-family: var(--font-body);
+  transition: border-color var(--duration-fast) var(--ease-out);
+}
+
+.canvas-overlay select:focus {
+  border-color: var(--accent);
 }
 
 .scene-container canvas {
@@ -43,14 +54,15 @@
   display: block;
 }
 
+/* ── Frame bar ───────────────────────────────────────── */
 .frame-bar {
-  padding: 6px 16px;
+  padding: 6px var(--sp-4);
   background: var(--surface);
   border-top: 1px solid var(--border);
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-family: var(--mono);
+  gap: 10px;
+  font-family: var(--font-body);
   font-size: 12px;
   color: var(--muted);
 }
@@ -62,30 +74,41 @@
   padding: 3px 8px;
   border-radius: 4px;
   font-size: 11px;
-  height: 24px;
+  font-family: var(--font-body);
+  height: 26px;
   box-sizing: border-box;
+  transition: border-color var(--duration-fast) var(--ease-out);
+}
+
+.frame-bar select:focus {
+  border-color: var(--accent);
 }
 
 .frame-bar-label,
 .frame-bar .frame-axes-toggle {
-  line-height: 24px;
+  line-height: 26px;
 }
 
 .frame-bar-label {
-  font-size: 11px;
+  font-size: 10px;
+  font-weight: 500;
   color: var(--muted);
-  margin: 0 6px 0 0;
+  margin: 0 4px 0 0;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
 }
 
+/* ── Checkbox toggle (Axes, etc.) ────────────────────── */
 .frame-axes-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   margin: 0 0 0 8px;
   cursor: pointer;
   font-size: 11px;
-  height: 24px;
+  height: 26px;
   color: var(--muted);
+  font-weight: 500;
 }
 
 .frame-axes-toggle input {
@@ -101,7 +124,8 @@
   flex-shrink: 0;
   display: grid;
   place-content: center;
-  transition: border-color 0.15s, background-color 0.15s;
+  transition: border-color var(--duration-fast) var(--ease-out),
+              background-color var(--duration-fast) var(--ease-out);
 }
 
 .frame-axes-toggle input:hover {
@@ -123,22 +147,24 @@
 }
 
 .frame-help {
-  margin-left: 8px;
+  margin-left: auto;
   color: var(--muted);
   font-size: 11px;
-  opacity: 0.9;
+  opacity: 0.75;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  max-width: 280px;
 }
 
+/* ── Playback bar ────────────────────────────────────── */
 .playback-bar {
-  padding: 8px 16px;
+  padding: 8px var(--sp-4);
   background: var(--surface);
   border-top: 1px solid var(--border);
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--sp-3);
   font-family: var(--mono);
   font-size: 12px;
   color: var(--muted);
@@ -155,15 +181,19 @@
 .playback-bar button {
   background: transparent;
   border: 1px solid var(--border);
-  color: var(--text);
+  color: var(--text-secondary);
   padding: 4px 12px;
   border-radius: 4px;
   cursor: pointer;
   font-size: 12px;
+  font-family: var(--font-body);
+  transition: border-color var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out);
 }
 
 .playback-bar button:hover {
   border-color: var(--accent);
+  color: var(--text);
 }
 
 .playback-bar select {
@@ -178,20 +208,22 @@
   font-size: 11px;
 }
 
+/* ── Diagnostics bar ─────────────────────────────────── */
 .diag {
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 11px;
   color: var(--muted);
   background: var(--surface);
   border-top: 1px solid var(--border);
-  padding: 8px 16px;
+  padding: 6px var(--sp-4);
   display: flex;
-  gap: 24px;
+  gap: var(--sp-6);
   flex-wrap: wrap;
 }
 
 .diag b {
   color: var(--text);
+  font-weight: 500;
 }
 
 .diag:empty {

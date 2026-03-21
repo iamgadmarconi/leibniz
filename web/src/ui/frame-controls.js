@@ -73,9 +73,11 @@ export function createFrameControlsController(config) {
 
   const frameSelectEl = getRequiredElement(root, "frameSelect");
   const frameBodyEl = getRequiredElement(root, "frameBody");
+  const frameLvlhScEl = getRequiredElement(root, "frameLvlhSc");
   const frameHelpEl = getRequiredElement(root, "frameHelp");
   let bodyCatalog = Array.isArray(initialBodyCatalog) ? [...initialBodyCatalog] : [];
   let availableBodyNames = null;
+  let spacecraftNames = [];
 
   function setBodyCatalog(nextBodyCatalog) {
     bodyCatalog = Array.isArray(nextBodyCatalog) ? [...nextBodyCatalog] : [];
@@ -164,8 +166,35 @@ export function createFrameControlsController(config) {
     )];
   }
 
+  function setSpacecraftNames(names) {
+    spacecraftNames = Array.isArray(names) ? [...names] : [];
+    populateLvlhScSelect();
+  }
+
+  function populateLvlhScSelect() {
+    const prev = frameLvlhScEl.value;
+    frameLvlhScEl.innerHTML = "";
+    for (const name of spacecraftNames) {
+      const opt = root.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      frameLvlhScEl.appendChild(opt);
+    }
+    if (prev && frameLvlhScEl.querySelector(`option[value="${prev}"]`)) {
+      frameLvlhScEl.value = prev;
+    }
+  }
+
+  function getLvlhSpacecraftParam() {
+    if (frameSelectEl.value !== "lvlh") return {};
+    const idx = frameLvlhScEl.selectedIndex;
+    return idx >= 0 ? { lvlh_spacecraft: idx } : {};
+  }
+
   function applyFrameUiState(frameDef) {
     frameBodyEl.style.display = frameDef.requiresReferenceBody ? "" : "none";
+    const showLvlhSc = frameDef.apiKey === "lvlh" && spacecraftNames.length > 1;
+    frameLvlhScEl.style.display = showLvlhSc ? "" : "none";
     setFrameHelpText(frameDef.description);
   }
 
@@ -187,7 +216,7 @@ export function createFrameControlsController(config) {
     if (adjusted) {
       setFrameHelpText(`${frameDef.description} Reference adjusted to ${toTitleCase(referenceBody)}.`);
     }
-    const result = await setReferenceFrame(frameDef.apiKey, referenceBody);
+    const result = await setReferenceFrame(frameDef.apiKey, referenceBody, getLvlhSpacecraftParam());
     if (typeof onFrameApplied === "function") {
       await onFrameApplied({
         frameType: frameDef.apiKey,
@@ -205,7 +234,7 @@ export function createFrameControlsController(config) {
     if (adjusted) {
       setFrameHelpText(`${frameDef.description} Reference adjusted to ${toTitleCase(referenceBody)}.`);
     }
-    const result = await setReferenceFrame(frameDef.apiKey, referenceBody);
+    const result = await setReferenceFrame(frameDef.apiKey, referenceBody, getLvlhSpacecraftParam());
     if (typeof onFrameApplied === "function") {
       await onFrameApplied({
         frameType: frameDef.apiKey,
@@ -223,6 +252,10 @@ export function createFrameControlsController(config) {
     frameBodyEl.onchange = () => {
       void handleFrameBodyChange();
     };
+    frameLvlhScEl.onchange = () => {
+      // Changing the LVLH spacecraft triggers a reframe
+      void handleFrameSelectChange();
+    };
   }
 
   applyFrameUiState(resolveFrameDefinition(frameSelectEl.value));
@@ -230,6 +263,7 @@ export function createFrameControlsController(config) {
   return {
     setBodyCatalog,
     setAvailableBodyNames,
+    setSpacecraftNames,
     getBodyCatalog,
     populateFrameBodySelect,
     handleFrameSelectChange,

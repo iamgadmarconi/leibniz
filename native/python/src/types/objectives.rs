@@ -1,7 +1,7 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use native_core::maneuvers::types::ImpulsiveBurnSpec;
+use native_core::maneuvers::types::{BurnFrame, ImpulsiveBurnSpec};
 use native_core::objectives::types::{PlanResult, StepResult as CoreStepResult};
 
 /// Typed result of a single planning step.
@@ -63,6 +63,11 @@ pub struct ObjectiveBurnResult {
     pub(crate) epoch: f64,
     pub(crate) delta_v: [f64; 3],
     pub(crate) magnitude: f64,
+    pub(crate) frame: String,
+    /// Body name for lazy frame_origin resolution in the propagator.
+    /// When set, the propagator looks up this body's state via SPICE at
+    /// the burn epoch and uses it as the VNB/LVLH frame origin.
+    pub(crate) frame_origin_body: Option<String>,
 }
 
 #[pymethods]
@@ -90,6 +95,10 @@ impl ObjectiveBurnResult {
             vec![self.delta_v[0], self.delta_v[1], self.delta_v[2]],
         )?;
         d.set_item("magnitude", self.magnitude)?;
+        d.set_item("frame", &self.frame)?;
+        if let Some(ref body) = self.frame_origin_body {
+            d.set_item("frame_origin_body", body)?;
+        }
         Ok(d)
     }
 
@@ -103,11 +112,23 @@ impl ObjectiveBurnResult {
 
 impl ObjectiveBurnResult {
     pub(crate) fn from_spec(spec: &ImpulsiveBurnSpec) -> Self {
+        let frame = match spec.frame {
+            BurnFrame::Inertial => "inertial",
+            BurnFrame::Lvlh => "lvlh",
+            BurnFrame::Vnb => "vnb",
+        };
         Self {
             epoch: spec.epoch().unwrap_or(0.0),
             delta_v: spec.delta_v,
             magnitude: spec.magnitude(),
+            frame: frame.to_string(),
+            frame_origin_body: None,
         }
+    }
+
+    pub(crate) fn with_frame_origin_body(mut self, body: Option<String>) -> Self {
+        self.frame_origin_body = body;
+        self
     }
 }
 
@@ -120,6 +141,7 @@ pub struct ObjectivePlanResult {
     pub(crate) converged: bool,
     pub(crate) recipe_used: String,
     pub(crate) steps: Vec<ObjectiveStepResult>,
+    pub(crate) primer_refined: bool,
 }
 
 #[pymethods]
@@ -149,6 +171,11 @@ impl ObjectivePlanResult {
         self.steps.clone()
     }
 
+    #[getter]
+    fn primer_refined(&self) -> bool {
+        self.primer_refined
+    }
+
     /// Escape hatch: convert to a plain dict matching the previous return format.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
@@ -161,6 +188,7 @@ impl ObjectivePlanResult {
         d.set_item("total_delta_v", self.total_delta_v)?;
         d.set_item("converged", self.converged)?;
         d.set_item("recipe_used", &self.recipe_used)?;
+        d.set_item("primer_refined", self.primer_refined)?;
 
         let steps_list = PyList::empty(py);
         for step in &self.steps {
@@ -173,22 +201,32 @@ impl ObjectivePlanResult {
 
     fn __repr__(&self) -> String {
         format!(
-            "ObjectivePlanResult(converged={}, recipe={:?}, total_dv={:.6}, n_burns={})",
+            "ObjectivePlanResult(converged={}, recipe={:?}, total_dv={:.6}, n_burns={}, primer_refined={})",
             self.converged,
             self.recipe_used,
             self.total_delta_v,
-            self.burns.len()
+            self.burns.len(),
+            self.primer_refined,
         )
     }
 }
 
 impl ObjectivePlanResult {
     pub(crate) fn from_core(result: &PlanResult) -> Self {
+        let capture_body = result.capture_body.clone();
         Self {
             burns: result
                 .burns
                 .iter()
-                .map(ObjectiveBurnResult::from_spec)
+                .map(|spec| {
+                    let mut burn = ObjectiveBurnResult::from_spec(spec);
+                    // Tag VNB burns with the capture body for lazy frame_origin
+                    // resolution in the propagator.
+                    if spec.frame == BurnFrame::Vnb {
+                        burn = burn.with_frame_origin_body(capture_body.clone());
+                    }
+                    burn
+                })
                 .collect(),
             total_delta_v: result.total_delta_v,
             converged: result.converged,
@@ -198,6 +236,7 @@ impl ObjectivePlanResult {
                 .iter()
                 .map(ObjectiveStepResult::from_core)
                 .collect(),
+            primer_refined: result.primer_refined,
         }
     }
 }

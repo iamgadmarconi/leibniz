@@ -1,30 +1,36 @@
+/* ── Fieldsets ────────────────────────────────────────── */
 fieldset {
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 14px;
+  border-radius: 10px;
+  padding: var(--sp-4);
 }
 
 legend {
-  font-size: 11px;
+  font-family: var(--font-body);
+  font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 1px;
+  letter-spacing: 1.5px;
   color: var(--muted);
-  padding: 0 6px;
+  padding: 0 8px;
 }
 
+/* ── Labels ──────────────────────────────────────────── */
 label {
   display: block;
-  font-size: 12px;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--muted);
-  margin-bottom: 4px;
+  margin-bottom: var(--sp-1);
   margin-top: 10px;
+  letter-spacing: 0.2px;
 }
 
 label:first-of-type {
   margin-top: 0;
 }
 
+/* ── Inputs ──────────────────────────────────────────── */
 select,
 input,
 textarea {
@@ -37,13 +43,21 @@ textarea {
   font-size: 13px;
   font-family: var(--mono);
   outline: none;
-  transition: border-color 0.15s;
+  transition: border-color var(--duration-fast) var(--ease-out),
+              box-shadow var(--duration-fast) var(--ease-out);
 }
 
 select:focus,
 input:focus,
 textarea:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+select:hover:not(:focus),
+input:hover:not(:focus),
+textarea:hover:not(:focus) {
+  border-color: #353a4e;
 }
 
 textarea {
@@ -51,6 +65,7 @@ textarea {
   min-height: 100px;
 }
 
+/* ── Row layout ──────────────────────────────────────── */
 .row {
   display: flex;
   gap: 10px;
@@ -67,21 +82,22 @@ textarea {
   box-sizing: border-box;
 }
 
+/* ── N-body selector grid ────────────────────────────── */
 .body-grid {
   display: flex;
   flex-direction: column;
-  margin-top: 8px;
-  gap: 8px;
+  margin-top: var(--sp-2);
+  gap: var(--sp-2);
   max-height: 420px;
   overflow-y: auto;
-  padding-right: 4px;
+  padding-right: var(--sp-1);
 }
 
 .nbody-toolbar {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
 }
 
 .nbody-toolbar input[type="search"] {
@@ -98,29 +114,38 @@ textarea {
 .nbody-meta {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
 }
 
 .nbody-action-btn {
   background: var(--bg);
   border: 1px solid var(--border);
-  color: var(--text);
+  color: var(--text-secondary);
   padding: 6px 10px;
   border-radius: 6px;
   cursor: pointer;
   font-size: 11px;
   font-family: var(--mono);
+  transition: border-color var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out);
 }
 
 .nbody-action-btn:hover {
   border-color: var(--accent);
+  color: var(--text);
 }
 
+/* ── Body groups (collapsible) ───────────────────────── */
 .body-group {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: rgb(255 255 255 / 2%);
+  transition: background var(--duration-fast) var(--ease-out);
+}
+
+.body-group:hover {
+  background: rgb(255 255 255 / 3%);
 }
 
 .body-group-summary {
@@ -154,6 +179,7 @@ textarea {
   padding: 0 8px 8px;
 }
 
+/* ── Body chips ──────────────────────────────────────── */
 .body-chip {
   display: flex;
   align-items: center;
@@ -166,13 +192,20 @@ textarea {
   font-size: 11px;
   color: #fff;
   cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
+  transition: border-color var(--duration-fast) var(--ease-out),
+              background var(--duration-fast) var(--ease-out),
+              transform var(--duration-fast) var(--ease-out);
   text-align: left;
+}
+
+.body-chip:hover {
+  transform: translateY(-1px);
+  border-color: #353a4e;
 }
 
 .body-chip.selected {
   border-color: var(--accent);
-  background: rgb(108 140 255 / 10%);
+  background: var(--accent-subtle);
 }
 
 .body-chip .dot {
@@ -189,84 +222,117 @@ textarea {
 
 .nbody-empty-state {
   margin: 0;
-  padding: 12px;
+  padding: var(--sp-3);
   border: 1px dashed var(--border);
   border-radius: 8px;
   color: var(--muted);
   font-size: 11px;
 }
 
+/* ── Focus buttons ───────────────────────────────────── */
 .focus-btns {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: var(--sp-1);
   margin-top: 6px;
 }
 
 .focus-btns button {
   background: var(--bg);
   border: 1px solid var(--border);
-  color: var(--text);
+  color: var(--text-secondary);
   padding: 4px 10px;
   border-radius: 4px;
   font-size: 11px;
   cursor: pointer;
+  transition: border-color var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out);
 }
 
 .focus-btns button:hover {
   border-color: var(--accent);
+  color: var(--text);
 }
 
+/* ── Subtle button (secondary actions) ───────────────── */
 .subtle-btn {
   width: 100%;
-  margin-top: 8px;
+  margin-top: var(--sp-2);
   background: var(--bg);
   border: 1px solid var(--border);
-  color: var(--text);
+  color: var(--text-secondary);
   padding: 8px 10px;
   border-radius: 6px;
   cursor: pointer;
   font-size: 12px;
-  font-family: var(--mono);
+  font-family: var(--font-body);
+  font-weight: 500;
+  transition: border-color var(--duration-fast) var(--ease-out),
+              background var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out);
 }
 
 .subtle-btn:hover {
   border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--text);
 }
 
 .subtle-btn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.mini-status {
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-button.run {
-  width: 100%;
-  padding: 12px;
-  background: var(--accent);
-  color: #fff;
-  border: none;
-  border-radius: 8px;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 0.15s;
-}
-
-button.run:hover {
-  background: var(--accent-hover);
-}
-
-button.run:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
+/* ── Danger button variant ───────────────────────────── */
+.subtle-btn[data-action="clear"],
+.subtle-btn.danger {
+  color: var(--muted);
+}
+
+.subtle-btn[data-action="clear"]:hover,
+.subtle-btn.danger:hover {
+  border-color: var(--danger);
+  background: var(--danger-glow);
+  color: var(--danger);
+}
+
+/* ── Run Simulation button (primary CTA) ─────────────── */
+button.run {
+  width: 100%;
+  padding: var(--sp-3);
+  background: linear-gradient(135deg, var(--accent), #4a72d4);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  cursor: pointer;
+  transition: transform var(--duration-fast) var(--ease-out),
+              box-shadow var(--duration-fast) var(--ease-out),
+              filter var(--duration-fast) var(--ease-out);
+  position: relative;
+  overflow: hidden;
+}
+
+button.run:hover {
+  filter: brightness(1.12);
+}
+
+button.run:active {
+  filter: brightness(0.95);
+}
+
+button.run:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+  filter: none;
+}
+
+/* ── Dynamics source sections ────────────────────────── */
 #customSection,
 #nbodySection {
   display: none;
@@ -276,19 +342,20 @@ button.run:disabled {
   display: block;
 }
 
-/* Scenario tab: stacked fieldsets (central body, epoch, perturbations, …) */
+/* ── Scenario sidebar fieldsets ──────────────────────── */
 .scenario-sidebar-fieldset {
-  margin-top: 14px;
+  margin-top: var(--sp-4);
 }
 
 .scenario-sidebar-fieldset > legend {
   margin-bottom: 0;
 }
 
+/* ── Perturbations ───────────────────────────────────── */
 #perturbationsFieldset {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: var(--sp-5);
   margin: 0;
   padding: 0;
   border: none;
@@ -298,22 +365,51 @@ button.run:disabled {
 .pert-check {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   cursor: pointer;
   margin: 0;
 }
 
 .pert-check input[type="checkbox"] {
-  width: auto;
-  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+  display: grid;
+  place-content: center;
+  flex-shrink: 0;
+  transition: border-color var(--duration-fast) var(--ease-out),
+              background-color var(--duration-fast) var(--ease-out);
 }
 
-/* ── Per-body perturbation panels ─────────────────────────────── */
+.pert-check input[type="checkbox"]:hover {
+  border-color: var(--muted);
+}
 
+.pert-check input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.pert-check input[type="checkbox"]:checked::before {
+  content: "";
+  width: 3.5px;
+  height: 7px;
+  border: solid var(--bg);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) translate(1px, -1px);
+}
+
+/* ── Per-body perturbation panels ────────────────────── */
 .pert-body-panel {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: rgb(255 255 255 / 2%);
+  transition: background var(--duration-fast) var(--ease-out);
 }
 
 .pert-body-panel[open] {
@@ -354,13 +450,14 @@ button.run:disabled {
 
 .pert-badge {
   font-size: 9px;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 999px;
-  background: rgb(108 140 255 / 12%);
+  background: var(--accent-glow);
   color: var(--accent);
-  border: 1px solid rgb(108 140 255 / 25%);
+  border: 1px solid rgb(91 138 245 / 20%);
   white-space: nowrap;
   font-family: var(--mono);
+  font-weight: 500;
 }
 
 .pert-body-chevron {
@@ -369,7 +466,7 @@ button.run:disabled {
   border-left: 4px solid transparent;
   border-right: 4px solid transparent;
   border-top: 5px solid var(--muted);
-  transition: transform 0.15s;
+  transition: transform var(--duration-normal) var(--ease-out);
   flex-shrink: 0;
 }
 
@@ -385,11 +482,10 @@ button.run:disabled {
   padding: 0 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--sp-3);
 }
 
-/* ── Multi-spacecraft cards ───────────────────────────────────── */
-
+/* ── Multi-spacecraft cards ──────────────────────────── */
 .sc-card-list {
   display: flex;
   flex-direction: column;
@@ -398,13 +494,15 @@ button.run:disabled {
 
 .sc-card {
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: rgb(18 21 32);
-  transition: border-color 0.15s;
+  border-radius: 10px;
+  background: var(--surface-elevated);
+  transition: border-color var(--duration-normal) var(--ease-out),
+              box-shadow var(--duration-normal) var(--ease-out);
 }
 
 .sc-card[data-expanded="true"] {
   border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-glow);
 }
 
 .sc-card-header {
@@ -436,11 +534,11 @@ button.run:disabled {
   width: 0;
   flex: 1 1 auto;
   min-width: 60px;
-  font-family: inherit;
+  font-family: var(--font-body);
 }
 
 .sc-card-name:hover { border-color: var(--border); }
-.sc-card-name:focus { border-color: var(--accent); outline: none; background: var(--bg); }
+.sc-card-name:focus { border-color: var(--accent); outline: none; background: var(--bg); box-shadow: 0 0 0 3px var(--accent-glow); }
 
 .sc-card-summary {
   font-size: 11px;
@@ -457,7 +555,7 @@ button.run:disabled {
 .sc-card-chevron {
   font-size: 10px;
   color: var(--muted);
-  transition: transform 0.15s;
+  transition: transform var(--duration-normal) var(--ease-out);
   flex-shrink: 0;
 }
 
@@ -477,9 +575,11 @@ button.run:disabled {
   display: grid;
   place-items: center;
   flex-shrink: 0;
+  transition: background var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out);
 }
 
-.sc-card-remove:hover { background: rgb(255 255 255 / 0.08); color: var(--danger); }
+.sc-card-remove:hover { background: var(--danger-glow); color: var(--danger); }
 .sc-card[data-primary="true"] .sc-card-remove { display: none; }
 
 .sc-card-body {
@@ -492,11 +592,11 @@ button.run:disabled {
 .sc-section { margin-top: 10px; }
 .sc-section:first-child { margin-top: 0; }
 
-/* Spacecraft card: vertical rhythm (state type ↔ inputs ↔ COE rows) */
+/* Spacecraft card: vertical rhythm */
 .sc-card .sc-section {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--sp-3);
 }
 
 .sc-card .sc-section label {
@@ -508,13 +608,13 @@ button.run:disabled {
 .sc-card [data-role="keplerianInputs"] {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--sp-3);
 }
 
 .sc-add-bar {
   display: flex;
   gap: 6px;
-  margin-top: 4px;
+  margin-top: var(--sp-1);
 }
 
 .sc-add-btn { flex: 1; }
@@ -522,6 +622,6 @@ button.run:disabled {
 .constellation-form {
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 12px;
+  padding: var(--sp-3);
   margin-top: 6px;
 }
