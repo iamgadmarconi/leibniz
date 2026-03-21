@@ -102,10 +102,10 @@ pub(super) fn scan_body_transfer(
 
     // Build departure grid (pure geometry -- lives in transfers/)
     let (departure_states, departures) =
-        build_departure_grid(r, v, ctx.mu, ctx.epoch, dep_span, 181);
+        build_departure_grid(r, v, ctx.mu, ctx.epoch, dep_span, 501);
 
     // Build arrival grid from body ephemeris (requires PlanningContext)
-    let n_arr = 181;
+    let n_arr = 501;
     let mut arr_start = (ctx.epoch + hohmann_tof * 0.5)
         .max(window.earliest)
         .max(ctx.epoch + 1.0);
