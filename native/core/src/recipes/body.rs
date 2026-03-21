@@ -1,11 +1,14 @@
+use super::{
+    transfer_scan::{body_elements, scan_body_transfer},
+    types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind},
+};
 /// Recipes for Tier 3 objectives: body-relative maneuvers.
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::math::{orbit_normal, split_pos_vel};
-use crate::objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext};
-use crate::transfers::kepler::ic2par_ta;
-
-use super::transfer_scan::{body_elements, scan_body_transfer};
-use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
+use crate::{
+    math::{orbit_normal, split_pos_vel},
+    objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext},
+    transfers::kepler::ic2par_ta,
+};
 
 // ---------------------------------------------------------------------------
 // MatchElement
@@ -87,23 +90,36 @@ impl Recipe for MatchElementRecipe {
                     body_el[4]
                 };
                 // Preserve geometry while changing the target element
-                let mut targets = vec![ElementTarget { element: *element, value }];
-                targets.push(ElementTarget { element: OrbitalElement::SemiMajorAxis, value: current_el[0] });
+                let mut targets = vec![ElementTarget {
+                    element: *element,
+                    value,
+                }];
+                targets.push(ElementTarget {
+                    element: OrbitalElement::SemiMajorAxis,
+                    value: current_el[0],
+                });
                 if *element != OrbitalElement::Eccentricity {
-                    targets.push(ElementTarget { element: OrbitalElement::Eccentricity, value: current_el[1] });
+                    targets.push(ElementTarget {
+                        element: OrbitalElement::Eccentricity,
+                        value: current_el[1],
+                    });
                 }
-                targets.push(ElementTarget { element: OrbitalElement::Inclination, value: current_el[2] });
+                targets.push(ElementTarget {
+                    element: OrbitalElement::Inclination,
+                    value: current_el[2],
+                });
                 Ok(vec![RecipeStep {
-                    kind: StepKind::ElementTarget { targets, max_burns: 2 },
+                    kind: StepKind::ElementTarget {
+                        targets,
+                        max_burns: 2,
+                    },
                     label: format!("Match {element:?} of {body}"),
                     constraints: StepConstraints::default(),
                 }])
             }
-            _ => {
-                Err(LeibnizError::validation(
-                    "equinoctial elements not supported for body matching",
-                ))
-            }
+            _ => Err(LeibnizError::validation(
+                "equinoctial elements not supported for body matching",
+            )),
         }
     }
 }

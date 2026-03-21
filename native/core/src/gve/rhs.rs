@@ -2,7 +2,6 @@
 ///
 /// Combines Keplerian drift with perturbation accelerations through the B matrix:
 ///   dœ/dt = f(œ) + B(œ) · Σ u_i
-
 use super::kernel::{ElementSet, gve_matrix, keplerian_drift};
 use super::perturbation::Perturbation;
 

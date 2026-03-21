@@ -22,7 +22,7 @@ export function catchToStatus(statusEl, opts = {}) {
     const msg = errorMessage(error);
     if (label && log) log(`${label} error: ${msg}`);
     if (statusEl) {
-      statusEl.textContent = msg;
+      statusEl.textContent = `✗  ${msg}`;
       statusEl.className = "mini-status mini-status--error";
     }
   };

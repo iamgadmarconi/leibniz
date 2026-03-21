@@ -1,8 +1,7 @@
+use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
 /// Recipes for Tier 5 objectives: composite/sequence and multi-body tours.
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::objectives::types::{ManeuverObjective, PlanningContext};
-
-use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
 
 // ---------------------------------------------------------------------------
 // Sequence

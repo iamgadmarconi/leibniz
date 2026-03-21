@@ -182,14 +182,14 @@ export function createFlybyWorkflow(ctx, spec) {
 
   // ── Trade plot ─────────────────────────────────────────────────────
 
-  function renderTradePlot(result, selectedIdx = 0) {
+  async function renderTradePlot(result, selectedIdx = 0) {
     if (!ctx.plot) return;
     const solutions = Array.isArray(result?.solutions) ? result.solutions : [];
     const selected = Number.isInteger(selectedIdx) && selectedIdx >= 0 && selectedIdx < solutions.length
       ? solutions[selectedIdx] : null;
 
     if (solutions.length === 0) {
-      ctx.plot.renderWorkflowPanel({
+      await ctx.plot.renderWorkflowPanel({
         traces: [],
         title: `${spec.label} Trade Space`,
         xLabel: "Total TOF (days)",
@@ -202,7 +202,7 @@ export function createFlybyWorkflow(ctx, spec) {
     }
 
     const { traces, title } = spec.buildTradeTraces(solutions, selected, selectedIdx);
-    ctx.plot.renderWorkflowPanel({
+    await ctx.plot.renderWorkflowPanel({
       traces, title,
       xLabel: "Total TOF (days)",
       yLabel: "Objective J (km/s)",
@@ -221,7 +221,7 @@ export function createFlybyWorkflow(ctx, spec) {
     s.selectedSolutionIndex = idx;
     s.result = solutions[idx];
     setSelectedSolutionCard(idx);
-    renderTradePlot(s.optimizeResult, idx);
+    void renderTradePlot(s.optimizeResult, idx);
     spec.onSolutionSelected?.(s.result, idx, s);
     syncActionState();
     return true;
@@ -236,7 +236,7 @@ export function createFlybyWorkflow(ctx, spec) {
       s.result = null;
       s.selectedSolutionIndex = -1;
       resultEl.innerHTML = '<div class="workflow-meta-empty">Optimize a resolved chain to see ranked solutions.</div>';
-      renderTradePlot(null, -1);
+      void renderTradePlot(null, -1);
       syncActionState();
       return;
     }
@@ -245,7 +245,7 @@ export function createFlybyWorkflow(ctx, spec) {
       s.result = null;
       s.selectedSolutionIndex = -1;
       resultEl.innerHTML = '<div class="workflow-meta-empty">No feasible solutions.</div>';
-      renderTradePlot(result, -1);
+      void renderTradePlot(result, -1);
       syncActionState();
       return;
     }
@@ -559,7 +559,7 @@ export function createFlybyWorkflow(ctx, spec) {
     if (nptsEl) nptsEl.value = "2000";
 
     const seqLabel = formatSequenceLabel(sequence);
-    setStatus(el("StatusEl"), `Seeded heliocentric patch state for ${seqLabel}.`);
+    setStatus(el("StatusEl"), `Seeded heliocentric patch state for ${seqLabel}.`, "ok");
     return sol;
   }
 

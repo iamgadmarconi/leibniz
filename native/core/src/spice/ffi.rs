@@ -1,5 +1,7 @@
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::Path;
+use std::{
+    ffi::{CStr, CString, c_char, c_int, c_void},
+    path::Path,
+};
 
 use libloading::Library;
 

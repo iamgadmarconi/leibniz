@@ -125,9 +125,9 @@ export function createOverlayManager(config) {
     return `${axisLabel} (${planeLabel})`;
   }
 
-  function showPoincareMapPanel() {
+  async function showPoincareMapPanel() {
     if (!poincareData?.points?.length) return;
-    plotController.renderWorkflowPanel({
+    await plotController.renderWorkflowPanel({
       title: `Poincare Map (${poincareData.section_coord})`,
       xLabel: poincareData.axis_x,
       yLabel: poincareData.axis_y,
@@ -140,9 +140,9 @@ export function createOverlayManager(config) {
     onStateChange();
   }
 
-  function hidePoincareMapPanel() {
+  async function hidePoincareMapPanel() {
     if (workflowPanelMode === "poincare") {
-      plotController.renderWorkflowPanel({
+      await plotController.renderWorkflowPanel({
         title: "Workflow plot",
         xLabel: "x",
         yLabel: "y",
@@ -154,15 +154,15 @@ export function createOverlayManager(config) {
     onStateChange();
   }
 
-  function clearPoincareMapData() {
+  async function clearPoincareMapData() {
     poincareData = null;
-    hidePoincareMapPanel();
+    await hidePoincareMapPanel();
     setMiniStatus(poincareStatusEl, "");
   }
 
   // --- Heteroclinic (panel overlay) ---
 
-  function showHeteroclinicMapPanel(data = heteroclinicData) {
+  async function showHeteroclinicMapPanel(data = heteroclinicData) {
     if (!data) return;
     const sourcePoints = Array.isArray(data.points_src) ? data.points_src : [];
     const targetPoints = Array.isArray(data.points_tgt) ? data.points_tgt : [];
@@ -188,7 +188,7 @@ export function createOverlayManager(config) {
         Best &Delta;v: ${Number.isFinite(bestDeltaV) ? bestDeltaV.toExponential(3) : "n/a"}
       </div>
     `;
-    plotController.renderWorkflowPanel({
+    await plotController.renderWorkflowPanel({
       title: `Synodic Section Map (${sectionDescriptor})`,
       xLabel,
       yLabel,
@@ -206,9 +206,9 @@ export function createOverlayManager(config) {
     onStateChange();
   }
 
-  function hideHeteroclinicMapPanel() {
+  async function hideHeteroclinicMapPanel() {
     if (workflowPanelMode === "heteroclinic") {
-      plotController.renderWorkflowPanel({
+      await plotController.renderWorkflowPanel({
         title: "Workflow plot",
         xLabel: "x",
         yLabel: "y",
@@ -220,9 +220,9 @@ export function createOverlayManager(config) {
     onStateChange();
   }
 
-  function clearHeteroclinicData() {
+  async function clearHeteroclinicData() {
     heteroclinicData = null;
-    hideHeteroclinicMapPanel();
+    await hideHeteroclinicMapPanel();
     setMiniStatus(heteroclinicStatusEl, "");
   }
 

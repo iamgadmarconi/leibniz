@@ -1,24 +1,27 @@
+use super::{
+    coast::coast_to_event,
+    problems::{
+        element::{solve_element_targeting, solve_element_targeting_with_primer_loop},
+        transfer::{
+            solve_bielliptic, solve_capture_and_circularize, solve_circularize, solve_escape,
+            solve_hohmann, solve_hyperbolic_capture, solve_lambert_arc, solve_match_plane,
+            solve_plane_change, solve_tangential_burn,
+        },
+    },
+};
 /// Recipe step walker: converts decomposed steps into concrete solutions.
 ///
 /// The planner iterates over `RecipeStep`s from a recipe, dispatching each
 /// to the appropriate problem solver. State is threaded from one step to
 /// the next so that each sub-problem starts from the output of the prior one.
 use crate::dynamics::DynamicsModel;
-use crate::dynamics::two_body::TwoBody;
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators::IntegratorConfig;
-use crate::math::{join_state, position, split_pos_vel};
-use crate::objectives::types::{
-    DynamicsMode, PlanResult, PlanningContext, SolverStrategy, StepResult,
-};
-use crate::recipes::types::{CoastUntil, RecipeStep, StepKind};
-
-use super::coast::coast_to_event;
-use super::problems::element::{solve_element_targeting, solve_element_targeting_with_primer_loop};
-use super::problems::transfer::{
-    solve_bielliptic, solve_capture_and_circularize, solve_circularize, solve_escape,
-    solve_hohmann, solve_hyperbolic_capture, solve_lambert_arc, solve_match_plane,
-    solve_plane_change, solve_tangential_burn,
+use crate::{
+    dynamics::two_body::TwoBody,
+    errors::{LeibnizError, LeibnizResult},
+    integrators::IntegratorConfig,
+    math::{join_state, position, split_pos_vel},
+    objectives::types::{DynamicsMode, PlanResult, PlanningContext, SolverStrategy, StepResult},
+    recipes::types::{CoastUntil, RecipeStep, StepKind},
 };
 
 /// Execute a sequence of recipe steps, threading state between them.
@@ -169,7 +172,9 @@ fn execute_step(
                     // NLP only for remaining angular targets (if any)
                     let angular_targets: Vec<_> = target_elements
                         .iter()
-                        .filter(|t| t.element != crate::objectives::types::OrbitalElement::SemiMajorAxis)
+                        .filter(|t| {
+                            t.element != crate::objectives::types::OrbitalElement::SemiMajorAxis
+                        })
                         .copied()
                         .collect();
 
@@ -179,8 +184,12 @@ fn execute_step(
                         phase2_ctx.epoch = capture_result.final_epoch;
                         let model = build_dynamics_model(&phase2_ctx)?;
                         let refine = solve_element_targeting(
-                            model.as_ref(), &phase2_ctx, &angular_targets,
-                            2, integrator, strategy,
+                            model.as_ref(),
+                            &phase2_ctx,
+                            &angular_targets,
+                            2,
+                            integrator,
+                            strategy,
                         )?;
                         capture_result.burns.extend(refine.burns);
                         capture_result.delta_v += refine.delta_v;
@@ -188,7 +197,8 @@ fn execute_step(
                         capture_result.final_epoch = refine.final_epoch;
                         capture_result.label = format!(
                             "Capture + orbit adjust ({} burns, Δv {:.3} km/s)",
-                            capture_result.burns.len(), capture_result.delta_v,
+                            capture_result.burns.len(),
+                            capture_result.delta_v,
                         );
                     }
 
@@ -359,10 +369,14 @@ pub fn refine_with_primer(
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
 ) -> PlanResult {
-    use crate::maneuvers::primer::{PrimerAnalysisSpec, PrimerOptimizationSpec};
-    use crate::maneuvers::sequence::propagate_with_maneuvers;
-    use crate::maneuvers::types::ManeuverPlan;
-    use crate::propagation::EventOptions;
+    use crate::{
+        maneuvers::{
+            primer::{PrimerAnalysisSpec, PrimerOptimizationSpec},
+            sequence::propagate_with_maneuvers,
+            types::ManeuverPlan,
+        },
+        propagation::EventOptions,
+    };
 
     if result.burns.len() < 2 {
         return result.clone();
@@ -442,14 +456,12 @@ pub fn refine_with_primer(
         Err(_) => return result.clone(),
     };
 
-    let analysis = match crate::maneuvers::primer::analyze_primer(
-        model.as_ref(),
-        &trajectory,
-        &analysis_spec,
-    ) {
-        Ok(a) => a,
-        Err(_) => return result.clone(),
-    };
+    let analysis =
+        match crate::maneuvers::primer::analyze_primer(model.as_ref(), &trajectory, &analysis_spec)
+        {
+            Ok(a) => a,
+            Err(_) => return result.clone(),
+        };
 
     if analysis.is_optimal {
         let mut confirmed = result.clone();

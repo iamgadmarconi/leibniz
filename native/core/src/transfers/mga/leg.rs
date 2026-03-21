@@ -1,11 +1,12 @@
-use crate::transfers::LambertService;
-use crate::transfers::lambert::request::LambertRequest;
-
-use super::family::{LambertFamily, default_lambert_family, geometry_derived_family};
-use crate::math::{norm3, sub3};
-
-use super::propagation::{position_of, propagate_two_body_state, state_from_parts, velocity_of};
-use super::results::MgaLegResult;
+use super::{
+    family::{LambertFamily, default_lambert_family, geometry_derived_family},
+    propagation::{position_of, propagate_two_body_state, state_from_parts, velocity_of},
+    results::MgaLegResult,
+};
+use crate::{
+    math::{norm3, sub3},
+    transfers::{LambertService, lambert::request::LambertRequest},
+};
 
 /// Evaluate a GTOP-style leg:
 /// 1. Propagate from the encounter patch point to the DSM point.

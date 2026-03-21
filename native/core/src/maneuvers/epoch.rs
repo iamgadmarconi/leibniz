@@ -1,10 +1,13 @@
-use crate::dynamics::DynamicsModel;
-use crate::errors::LeibnizResult;
-use crate::integrators::{self, EventFn, IntegratorConfig};
-use crate::propagation::EventOptions;
-
-use super::segment::{apply_dv, linspace, resolve_dv};
-use super::types::{ImpulsiveBurnSpec, ManeuverLeg, ManeuverTrajectory};
+use super::{
+    segment::{apply_dv, linspace, resolve_dv},
+    types::{ImpulsiveBurnSpec, ManeuverLeg, ManeuverTrajectory},
+};
+use crate::{
+    dynamics::DynamicsModel,
+    errors::LeibnizResult,
+    integrators::{self, EventFn, IntegratorConfig},
+    propagation::EventOptions,
+};
 
 /// Fast path: epoch-triggered burns only (original algorithm).
 pub(super) fn propagate_epoch_only(

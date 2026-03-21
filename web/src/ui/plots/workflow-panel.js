@@ -17,9 +17,10 @@ export function syncWorkflowAxisControls(pctx, payload) {
 }
 
 export function renderWorkflowPanel(pctx, payload) {
-  if (!pctx.workflowPanelPlotEl || !pctx.plotly) return;
+  if (!pctx.workflowPanelPlotEl) return;
   pctx.latestWorkflowPlot = payload || null;
   syncWorkflowAxisControls(pctx, payload);
+  if (!pctx.plotly) return;
   const xLabel = String(payload?.xLabel || "x");
   const yLabel = String(payload?.yLabel || "y");
   const title = String(payload?.title || "Workflow plot");

@@ -1,11 +1,16 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
-use crate::atmosphere::nrlmsis21::calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc};
-use crate::atmosphere::nrlmsis21::gfn::GfnCache;
-use crate::atmosphere::nrlmsis21::state::{MsisInitOptions, MsisState};
-use crate::dynamics::cache::{CacheSnapshot, CacheStats};
-use crate::dynamics::sampled::{interpolate_array, interpolate_scalar, interpolation_segment};
+use crate::{
+    atmosphere::nrlmsis21::{
+        calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc},
+        gfn::GfnCache,
+        state::{MsisInitOptions, MsisState},
+    },
+    dynamics::{
+        cache::{CacheSnapshot, CacheStats},
+        sampled::{interpolate_array, interpolate_scalar, interpolation_segment},
+    },
+};
 
 #[derive(Clone)]
 pub enum SpaceWeather {

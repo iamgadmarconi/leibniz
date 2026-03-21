@@ -74,6 +74,8 @@ export function resolveWorkflowElements() {
     workflowTransferBranchEl: document.getElementById("workflowTransferBranch"),
     workflowTransferRevolutionsEl: document.getElementById("workflowTransferRevolutions"),
     workflowTransferSamplesEl: document.getElementById("workflowTransferSamples"),
+    workflowTransferPorkchopDepGridEl: document.getElementById("workflowTransferPorkchopDepGrid"),
+    workflowTransferPorkchopArrGridEl: document.getElementById("workflowTransferPorkchopArrGrid"),
     workflowTransferComputeBtn: document.getElementById("workflowTransferComputeBtn"),
     workflowTransferSeedBtn: document.getElementById("workflowTransferSeedBtn"),
     workflowTransferRunBtn: document.getElementById("workflowTransferRunBtn"),

@@ -1,10 +1,8 @@
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-
 use native_core::cr3bp::{
     Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
     OrbitFamilySeedRequest,
 };
+use pyo3::{exceptions::PyValueError, prelude::*};
 
 #[pyclass(eq, eq_int)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

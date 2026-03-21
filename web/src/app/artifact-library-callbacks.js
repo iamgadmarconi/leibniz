@@ -113,21 +113,21 @@ export function buildArtifactLibraryCallbacks(ctx) {
       ctx.librationController.setStatus(`Displayed ${systemId || item.label} L1-L5 overlay.`);
       return { exclusiveType: T.LIBRATION_POINTS };
     },
-    [T.POINCARE_MAP](item, payload) {
+    async [T.POINCARE_MAP](item, payload) {
       ctx.overlays.setPoincareData(payload);
-      ctx.overlays.showPoincareMapPanel();
+      await ctx.overlays.showPoincareMapPanel();
       ctx.overlays.setVisiblePoincareArtifactId(item.id);
       return { exclusiveType: T.POINCARE_MAP };
     },
-    [T.HETEROCLINIC_MAP](_item, payload) {
+    async [T.HETEROCLINIC_MAP](_item, payload) {
       ctx.overlays.setHeteroclinicData(payload);
-      ctx.overlays.showHeteroclinicMapPanel();
+      await ctx.overlays.showHeteroclinicMapPanel();
       return { exclusiveType: T.HETEROCLINIC_MAP };
     },
-    [T.CENTER_MANIFOLD](_item, payload) {
+    async [T.CENTER_MANIFOLD](_item, payload) {
       const cm = payload?.center_manifold || payload;
       ctx.overlays.setCenterData(payload);
-      ctx.plot.renderWorkflowPanel({
+      await ctx.plot.renderWorkflowPanel({
         title: `Center manifold coefficients (L${cm.libration_point})`,
         xLabel: "x", yLabel: "y",
         points: [],
@@ -156,13 +156,13 @@ export function buildArtifactLibraryCallbacks(ctx) {
     [T.LIBRATION_POINTS]() { ctx.librationController.clearOverlay(); },
     [T.POINCARE_MAP](item) {
       if (ctx.overlays.getVisiblePoincareArtifactId() === item.id) {
-        ctx.overlays.hidePoincareMapPanel();
+        void ctx.overlays.hidePoincareMapPanel();
         ctx.overlays.setVisiblePoincareArtifactId(null);
       }
     },
-    [T.HETEROCLINIC_MAP]() { ctx.overlays.hideHeteroclinicMapPanel(); },
+    [T.HETEROCLINIC_MAP]() { void ctx.overlays.hideHeteroclinicMapPanel(); },
     [T.CENTER_MANIFOLD]() {
-      ctx.plot.renderWorkflowPanel({ title: "Workflow plot", xLabel: "x", yLabel: "y", points: [] });
+      void ctx.plot.renderWorkflowPanel({ title: "Workflow plot", xLabel: "x", yLabel: "y", points: [] });
     },
   };
 

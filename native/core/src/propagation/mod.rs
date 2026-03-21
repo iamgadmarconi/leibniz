@@ -12,7 +12,7 @@ pub use diagnostics::{
 pub use events::{EventLocator, EventOptions, validate_direction, validate_event_tolerances};
 pub use request::{
     HamiltonianInputs, MAX_INTEGRATOR_STEPS, MAX_NBODY_BODIES, MAX_NBODY_POSITION_SCALARS,
-    MAX_NBODY_SAMPLE_POINTS, MAX_T_EVAL_POINTS, NBodyInputs, NativeEventConfig,
-    PropagationParams, PropagationRequest, validate_t_eval,
+    MAX_NBODY_SAMPLE_POINTS, MAX_T_EVAL_POINTS, NBodyInputs, NativeEventConfig, PropagationParams,
+    PropagationRequest, validate_t_eval,
 };
 pub use service::PropagationService;

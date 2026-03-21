@@ -1,8 +1,12 @@
 use std::sync::Mutex;
 
-use crate::atmosphere::models::Nrlmsis21Config;
-use crate::atmosphere::nrlmsis21::{MsisModel, SpaceWeather};
-use crate::dynamics::cache::{CacheSnapshot, CacheStats};
+use crate::{
+    atmosphere::{
+        models::Nrlmsis21Config,
+        nrlmsis21::{MsisModel, SpaceWeather},
+    },
+    dynamics::cache::{CacheSnapshot, CacheStats},
+};
 
 pub struct Nrlmsis21Backend {
     model: Mutex<MsisModel>,

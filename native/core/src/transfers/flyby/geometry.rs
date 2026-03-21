@@ -1,7 +1,6 @@
+use super::types::{BPlane, FlybyResult, PoweredFlybyResult, PoweredSwingbyInverseResult};
 /// Core flyby geometry: turning angle, v-infinity rotation, B-plane mapping.
 use crate::errors::{LeibnizError, LeibnizResult};
-
-use super::types::{BPlane, FlybyResult, PoweredFlybyResult, PoweredSwingbyInverseResult};
 use crate::math::{cross3, norm3, scale3};
 
 // ---------------------------------------------------------------------------
@@ -451,9 +450,10 @@ pub fn soi_radius(a_body: f64, mu_body: f64, mu_sun: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::*;
     use crate::math::dot3;
-    use std::f64::consts::PI;
     const MU_EARTH: f64 = 398_600.435507;
     const MU_JUPITER: f64 = 126_686_531.9003704;
     const MU_SUN: f64 = 132_712_440_041.94;

@@ -1,32 +1,45 @@
 use std::sync::Arc;
 
+use native_core::{
+    dynamics,
+    dynamics::providers::ProviderBundleSpec,
+    integrators::IntegratorConfig,
+    interpolation::resample_matrix,
+    jit,
+    maneuvers::{
+        event_conditions::EventContext,
+        sequence::{propagate_with_maneuvers, propagate_with_maneuvers_ctx},
+        types::{
+            BurnFrame, BurnTrigger, CrossingDirection, EventCondition, EventTrigger,
+            ImpulsiveBurnSpec,
+        },
+    },
+    propagation::{
+        BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NBodyInputs,
+        NativeEventConfig, PropagationParams, PropagationRequest, PropagationService,
+    },
+    validation::Validatable,
+};
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyModule};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyList, PyModule},
+};
 
-use crate::bindings::common::{extract_params, to_py_err};
-use crate::bindings::provider_inputs::{
-    build_nbody_provider_bundle, build_provider_bundle, build_provider_bundle_from_spice,
+use crate::{
+    bindings::{
+        common::{extract_params, to_py_err},
+        provider_inputs::{
+            build_nbody_provider_bundle, build_provider_bundle, build_provider_bundle_from_spice,
+        },
+        py_arrays::{flat_to_pyarray2, read_vec1_bounded},
+    },
+    types::{
+        integrator::Integrator,
+        perturbation::extract_perturbation_configs,
+        result::{ManeuverResult, PropagationResult},
+    },
 };
-use crate::bindings::py_arrays::{flat_to_pyarray2, read_vec1_bounded};
-use crate::types::integrator::Integrator;
-use crate::types::perturbation::extract_perturbation_configs;
-use crate::types::result::{ManeuverResult, PropagationResult};
-use native_core::dynamics;
-use native_core::dynamics::providers::ProviderBundleSpec;
-use native_core::integrators::IntegratorConfig;
-use native_core::interpolation::resample_matrix;
-use native_core::jit;
-use native_core::maneuvers::event_conditions::EventContext;
-use native_core::maneuvers::sequence::{propagate_with_maneuvers, propagate_with_maneuvers_ctx};
-use native_core::maneuvers::types::{
-    BurnFrame, BurnTrigger, CrossingDirection, EventCondition, EventTrigger, ImpulsiveBurnSpec,
-};
-use native_core::propagation::{
-    BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NBodyInputs,
-    NativeEventConfig, PropagationParams, PropagationRequest, PropagationService,
-};
-use native_core::validation::Validatable;
 
 const DEFAULT_MAX_STEPS: usize = native_core::propagation::MAX_INTEGRATOR_STEPS;
 const DEFAULT_DIAG_MAX_POINTS: usize = native_core::propagation::DEFAULT_ACCEL_DIAGNOSTIC_POINTS;
@@ -278,8 +291,8 @@ fn resolve_providers(
     perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
     t_vec: &[f64],
 ) -> PyResult<ProviderBundleSpec> {
-    let has_explicit = arrays.sun_positions_flat.is_some()
-        || arrays.central_body_positions_flat.is_some();
+    let has_explicit =
+        arrays.sun_positions_flat.is_some() || arrays.central_body_positions_flat.is_some();
     if has_explicit {
         build_provider_bundle(
             arrays.sun_positions_flat,
@@ -1215,13 +1228,32 @@ fn parse_batch_request<'py>(
         .get_item("method")?
         .and_then(|v| v.extract().ok())
         .unwrap_or_else(|| "dop853".to_string());
-    let rtol: f64 = dict.get_item("rtol")?.and_then(|v| v.extract().ok()).unwrap_or(1e-9);
-    let atol: f64 = dict.get_item("atol")?.and_then(|v| v.extract().ok()).unwrap_or(1e-9);
-    let max_step: f64 = dict.get_item("max_step")?.and_then(|v| v.extract().ok()).unwrap_or(1e300);
-    let min_step: f64 = dict.get_item("min_step")?.and_then(|v| v.extract().ok()).unwrap_or(1e-12);
-    let max_steps: usize = dict.get_item("max_steps")?.and_then(|v| v.extract().ok()).unwrap_or(DEFAULT_MAX_STEPS);
-    let order: u8 = dict.get_item("order")?.and_then(|v| v.extract().ok()).unwrap_or(4);
-    let integrator_config = make_integrator_config(&method, order, rtol, atol, max_step, min_step, max_steps)?;
+    let rtol: f64 = dict
+        .get_item("rtol")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(1e-9);
+    let atol: f64 = dict
+        .get_item("atol")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(1e-9);
+    let max_step: f64 = dict
+        .get_item("max_step")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(1e300);
+    let min_step: f64 = dict
+        .get_item("min_step")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(1e-12);
+    let max_steps: usize = dict
+        .get_item("max_steps")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(DEFAULT_MAX_STEPS);
+    let order: u8 = dict
+        .get_item("order")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(4);
+    let integrator_config =
+        make_integrator_config(&method, order, rtol, atol, max_step, min_step, max_steps)?;
 
     // -- Perturbations (common) ----------------------------------------------
     let perturbation_configs = match dict.get_item("perturbations")? {
@@ -1245,7 +1277,8 @@ fn parse_batch_request<'py>(
     // -- Burns (common) ------------------------------------------------------
     let (burn_specs, _has_event_burns) = match dict.get_item("burns")? {
         Some(v) => {
-            let list = v.downcast::<PyList>()
+            let list = v
+                .downcast::<PyList>()
                 .map_err(|_| pyo3::exceptions::PyValueError::new_err("'burns' must be a list"))?;
             parse_burns(list)?
         }
@@ -1253,7 +1286,8 @@ fn parse_batch_request<'py>(
     };
 
     // -- Event context for event-triggered burns -----------------------------
-    let mu_for_events: f64 = dict.get_item("event_context_mu")?
+    let mu_for_events: f64 = dict
+        .get_item("event_context_mu")?
         .and_then(|v| v.extract().ok())
         .unwrap_or(398_600.4418);
     let burn_event_context = EventContext {
@@ -1268,25 +1302,44 @@ fn parse_batch_request<'py>(
         // ---- N-body path ----
         let mus_any = dict.get_item("nbody_mus")?.unwrap();
         let mus_arr: PyReadonlyArray1<'py, f64> = mus_any.extract()?;
-        let mus = read_vec1_bounded("nbody_mus", mus_arr, true, native_core::propagation::MAX_NBODY_BODIES)?;
+        let mus = read_vec1_bounded(
+            "nbody_mus",
+            mus_arr,
+            true,
+            native_core::propagation::MAX_NBODY_BODIES,
+        )?;
 
-        let pos_any = dict.get_item("nbody_positions_flat")?
-            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'nbody_positions_flat'"))?;
+        let pos_any = dict.get_item("nbody_positions_flat")?.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("missing 'nbody_positions_flat'")
+        })?;
         let pos_arr: PyReadonlyArray1<'py, f64> = pos_any.extract()?;
-        let positions = read_vec1_bounded("nbody_positions_flat", pos_arr, true, native_core::propagation::MAX_NBODY_POSITION_SCALARS)?;
+        let positions = read_vec1_bounded(
+            "nbody_positions_flat",
+            pos_arr,
+            true,
+            native_core::propagation::MAX_NBODY_POSITION_SCALARS,
+        )?;
 
-        let st_any = dict.get_item("nbody_sample_times")?
-            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'nbody_sample_times'"))?;
+        let st_any = dict.get_item("nbody_sample_times")?.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("missing 'nbody_sample_times'")
+        })?;
         let st_arr: PyReadonlyArray1<'py, f64> = st_any.extract()?;
-        let sample_times_vec = read_vec1_bounded("nbody_sample_times", st_arr, true, native_core::propagation::MAX_NBODY_SAMPLE_POINTS)?;
+        let sample_times_vec = read_vec1_bounded(
+            "nbody_sample_times",
+            st_arr,
+            true,
+            native_core::propagation::MAX_NBODY_SAMPLE_POINTS,
+        )?;
 
-        let n_bodies: usize = dict.get_item("nbody_n_bodies")?
+        let n_bodies: usize = dict
+            .get_item("nbody_n_bodies")?
             .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'nbody_n_bodies'"))?
             .extract()?;
 
         if mus.len() != n_bodies {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "nbody_mus length ({}) != nbody_n_bodies ({n_bodies})", mus.len()
+                "nbody_mus length ({}) != nbody_n_bodies ({n_bodies})",
+                mus.len()
             )));
         }
 
@@ -1294,13 +1347,22 @@ fn parse_batch_request<'py>(
         let positions_arc = Arc::<[f64]>::from(positions);
         let sample_times_arc = Arc::<[f64]>::from(sample_times_vec);
 
-        let sun_body_index: Option<usize> = dict.get_item("sun_body_index")?.and_then(|v| v.extract().ok());
-        let central_body_index: Option<usize> = dict.get_item("central_body_index")?.and_then(|v| v.extract().ok());
+        let sun_body_index: Option<usize> = dict
+            .get_item("sun_body_index")?
+            .and_then(|v| v.extract().ok());
+        let central_body_index: Option<usize> = dict
+            .get_item("central_body_index")?
+            .and_then(|v| v.extract().ok());
 
         let providers = build_nbody_provider_bundle(
-            positions_arc.clone(), sample_times_arc.clone(),
-            n_samples, n_bodies, sun_body_index, central_body_index,
-            None, None, // rotation matrices not yet supported in batch
+            positions_arc.clone(),
+            sample_times_arc.clone(),
+            n_samples,
+            n_bodies,
+            sun_body_index,
+            central_body_index,
+            None,
+            None, // rotation matrices not yet supported in batch
         )?;
 
         PropagationRequest::from_nbody_inputs_unvalidated(
@@ -1316,7 +1378,10 @@ fn parse_batch_request<'py>(
                 perturbations: perturbation_configs,
                 providers,
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-                diagnostics: DiagnosticsOptions { return_accel_diagnostics, max_points: diag_max_points },
+                diagnostics: DiagnosticsOptions {
+                    return_accel_diagnostics,
+                    max_points: diag_max_points,
+                },
                 burns: burn_specs,
                 event_context: burn_event_context,
             },
@@ -1338,7 +1403,9 @@ fn parse_batch_request<'py>(
         let model_spec = dynamics::parse_model_spec(&model_id, &params_map).map_err(to_py_err)?;
 
         // Providers via SPICE fallback
-        let cb_spice_id: Option<String> = dict.get_item("central_body_spice_id")?.and_then(|v| v.extract().ok());
+        let cb_spice_id: Option<String> = dict
+            .get_item("central_body_spice_id")?
+            .and_then(|v| v.extract().ok());
         let epoch: Option<f64> = dict.get_item("epoch")?.and_then(|v| v.extract().ok());
 
         let providers = if let (Some(cb_id), Some(et)) = (cb_spice_id.as_deref(), epoch) {
@@ -1360,7 +1427,10 @@ fn parse_batch_request<'py>(
                 perturbations: perturbation_configs,
                 providers,
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-                diagnostics: DiagnosticsOptions { return_accel_diagnostics, max_points: diag_max_points },
+                diagnostics: DiagnosticsOptions {
+                    return_accel_diagnostics,
+                    max_points: diag_max_points,
+                },
                 burns: burn_specs,
                 event_context: burn_event_context,
             },

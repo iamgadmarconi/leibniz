@@ -1,6 +1,5 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-
 use super::{RhsCallback, fixed};
+use crate::errors::{LeibnizError, LeibnizResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixedStepMethod {

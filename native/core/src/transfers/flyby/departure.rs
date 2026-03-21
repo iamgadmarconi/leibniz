@@ -1,7 +1,6 @@
+use super::types::DepartureResult;
 /// Departure maneuver from a circular parking orbit onto a hyperbolic escape.
 use crate::errors::{LeibnizError, LeibnizResult};
-
-use super::types::DepartureResult;
 
 /// Compute the delta-V for a tangential departure burn from a circular
 /// parking orbit to achieve a given hyperbolic excess velocity.

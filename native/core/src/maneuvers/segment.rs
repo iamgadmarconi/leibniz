@@ -1,10 +1,11 @@
-use crate::dynamics::DynamicsModel;
-use crate::errors::LeibnizResult;
-use crate::integrators::{self, EventFn, IntegratorConfig};
-use crate::math::{cross3, mul_mat3_vec3, normalize3};
-use crate::propagation::EventOptions;
-
 use super::types::BurnFrame;
+use crate::{
+    dynamics::DynamicsModel,
+    errors::LeibnizResult,
+    integrators::{self, EventFn, IntegratorConfig},
+    math::{cross3, mul_mat3_vec3, normalize3},
+    propagation::EventOptions,
+};
 
 pub(super) struct SegmentResult {
     pub(super) times: Vec<f64>,

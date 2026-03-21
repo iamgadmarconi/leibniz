@@ -1,23 +1,29 @@
 use std::f64::consts::PI;
 
-use crate::dynamics::cr3bp::{Cr3bp, Cr3bpVariational};
-use crate::dynamics::{
-    AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics,
+use super::{
+    equilibria::Cr3bpLibrationPointId,
+    families::{
+        CorrectedInitialCondition, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
+        corrected_initial_condition,
+    },
 };
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators::{IntegratorConfig, IntegratorMethod};
-use crate::math::{add_scaled6, mul_mat6_vec6, normalize6};
-use crate::propagation::events::EventOptions;
-use crate::propagation::request::{NativeEventConfig, PropagationRequest};
-use crate::propagation::service::PropagationService;
-use crate::validation::Validatable;
-use crate::transfers::manifold::{TrajectoryStateSamples, TrajectoryTimeDirection};
-use crate::{linalg, propagation};
-
-use super::equilibria::Cr3bpLibrationPointId;
-use super::families::{
-    CorrectedInitialCondition, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
-    corrected_initial_condition,
+use crate::{
+    dynamics::{
+        AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics,
+        cr3bp::{Cr3bp, Cr3bpVariational},
+    },
+    errors::{LeibnizError, LeibnizResult},
+    integrators::{IntegratorConfig, IntegratorMethod},
+    linalg,
+    math::{add_scaled6, mul_mat6_vec6, normalize6},
+    propagation,
+    propagation::{
+        events::EventOptions,
+        request::{NativeEventConfig, PropagationRequest},
+        service::PropagationService,
+    },
+    transfers::manifold::{TrajectoryStateSamples, TrajectoryTimeDirection},
+    validation::Validatable,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

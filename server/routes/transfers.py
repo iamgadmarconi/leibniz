@@ -64,7 +64,8 @@ def lambert_porkchop(req: LambertPorkchopRequest):
     result = t.porkchop(
         departure_window_days=req.departure_window_days,
         arrival_window_days=req.arrival_window_days,
-        grid_size=req.grid_size,
+        departure_grid_size=req.departure_grid_size,
+        arrival_grid_size=req.arrival_grid_size,
     )
     return result.model_dump()
 

@@ -1,14 +1,16 @@
-use std::fmt;
-use std::time::Instant;
+use std::{fmt, time::Instant};
 
 use rayon::prelude::*;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::observability::run_observed;
-use crate::validation::Validatable;
-
-use super::request::PropagationRequest;
-use super::service::{PropagationResponse, PropagationService};
+use super::{
+    request::PropagationRequest,
+    service::{PropagationResponse, PropagationService},
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    observability::run_observed,
+    validation::Validatable,
+};
 
 /// Maximum number of items in a single batch.
 pub const MAX_BATCH_SIZE: usize = 100_000;
@@ -115,9 +117,7 @@ impl BatchPropagationService {
             let started = Instant::now();
 
             let run_one = |req: PropagationRequest| -> BatchItemResult {
-                match Validatable::validate(req)
-                    .and_then(PropagationService::run)
-                {
+                match Validatable::validate(req).and_then(PropagationService::run) {
                     Ok(resp) => BatchItemResult::Ok(resp),
                     Err(e) => BatchItemResult::Err(e),
                 }
@@ -126,10 +126,7 @@ impl BatchPropagationService {
             let results: Vec<BatchItemResult> = match max_threads {
                 Some(1) => {
                     // Sequential fallback — useful for debugging
-                    requests
-                        .into_iter()
-                        .map(run_one)
-                        .collect()
+                    requests.into_iter().map(run_one).collect()
                 }
                 Some(n) => {
                     // Build a scoped thread pool with a capped thread count
@@ -139,19 +136,11 @@ impl BatchPropagationService {
                         .map_err(|e| {
                             LeibnizError::Runtime(format!("failed to create thread pool: {e}"))
                         })?;
-                    pool.install(|| {
-                        requests
-                            .into_par_iter()
-                            .map(run_one)
-                            .collect()
-                    })
+                    pool.install(|| requests.into_par_iter().map(run_one).collect())
                 }
                 None => {
                     // Use the global rayon pool
-                    requests
-                        .into_par_iter()
-                        .map(run_one)
-                        .collect()
+                    requests.into_par_iter().map(run_one).collect()
                 }
             };
 
@@ -167,17 +156,22 @@ impl BatchPropagationService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::ModelSpec;
-    use crate::dynamics::providers::ProviderBundleSpec;
-    use crate::integrators::{IntegratorConfig, IntegratorMethod};
-    use crate::propagation::diagnostics::DiagnosticsOptions;
-    use crate::propagation::events::EventOptions;
-    use crate::propagation::request::{PropagationModel, PropagationRequest};
-    use crate::units::GravParam;
+    use crate::{
+        dynamics::{ModelSpec, providers::ProviderBundleSpec},
+        integrators::{IntegratorConfig, IntegratorMethod},
+        propagation::{
+            diagnostics::DiagnosticsOptions,
+            events::EventOptions,
+            request::{PropagationModel, PropagationRequest},
+        },
+        units::GravParam,
+    };
 
     fn two_body_request(x0: f64) -> PropagationRequest {
         PropagationRequest {
-            model: PropagationModel::Spec(ModelSpec::TwoBody { mu: GravParam::new(398600.4418) }),
+            model: PropagationModel::Spec(ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            }),
             y0: vec![x0, 0.0, 0.0, 0.0, 7.67, 0.0],
             t_eval: vec![0.0, 100.0, 200.0],
             integrator: IntegratorConfig {

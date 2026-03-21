@@ -1,13 +1,17 @@
-use crate::atmosphere::nrlmsis21::constants::{
-    H_GAMMA, KB, LNP0, MAXNBF, MBAR_G0_DIV_KB, NSPEC, RP_MISSING_DENSITY, ZETA_B, ZETA_F,
-    ZETA_GAMMA,
+use crate::{
+    atmosphere::nrlmsis21::{
+        constants::{
+            H_GAMMA, KB, LNP0, MAXNBF, MBAR_G0_DIV_KB, NSPEC, RP_MISSING_DENSITY, ZETA_B, ZETA_F,
+            ZETA_GAMMA,
+        },
+        dfn::{DnProfile, dfnparm, dfnx},
+        gfn::{GfnCache, globe},
+        state::{MsisInitOptions, MsisState},
+        tfn::{TnProfile, tfnparm, tfnx},
+        utils::{SplineTable, alt2gph, bspline, dilog, s_get},
+    },
+    dynamics::cache::{CacheHandle, CachePolicy, CacheSnapshot, CacheStats},
 };
-use crate::atmosphere::nrlmsis21::dfn::{DnProfile, dfnparm, dfnx};
-use crate::atmosphere::nrlmsis21::gfn::{GfnCache, globe};
-use crate::atmosphere::nrlmsis21::state::{MsisInitOptions, MsisState};
-use crate::atmosphere::nrlmsis21::tfn::{TnProfile, tfnparm, tfnx};
-use crate::atmosphere::nrlmsis21::utils::{SplineTable, alt2gph, bspline, dilog, s_get};
-use crate::dynamics::cache::{CacheHandle, CachePolicy, CacheSnapshot, CacheStats};
 
 #[derive(Clone, Copy)]
 pub struct MsisCalcInput {

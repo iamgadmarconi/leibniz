@@ -3,25 +3,39 @@ import { escapeHtml } from "../utils.js";
 import { formatEpoch, formatEpochArray } from "../../data/epoch-utils.js";
 import { normalizeBodyEphemeris } from "../../data/normalize.js";
 import { getBodyDisplayName, inferLambertCentralBody } from "../../features/simulation-form/body-systems.js";
+import {
+  N_TOF_LEVELS,
+  N_VINF_LEVELS,
+  PORKCHOP_LEVELS,
+  RANGE_DELIMITER,
+  TOF_MARGIN_FRAC,
+  TRANSFER_PLOT_VIEWS,
+  VINF_MARGIN_FRAC,
+} from "./lambert-workflow-constants.js";
 
-const DEFAULT_PORKCHOP_GRID_SIZE = 31;
+const DEFAULT_PORKCHOP_DEPARTURE_GRID_SIZE = 31;
+const DEFAULT_PORKCHOP_ARRIVAL_GRID_SIZE = 31;
+const PORKCHOP_GRID_MIN = 5;
+const PORKCHOP_GRID_MAX = 181;
 const MILLIS_PER_DAY = 86400 * 1000;
-const RANGE_DELIMITER = " to ";
-const TRANSFER_PLOT_VIEWS = {
-  C3_GRADIENT: "c3_gradient",
-  C3_HEATMAP_TOF: "c3_heatmap_tof_contours",
-  C3_CONTOURS_TOF: "c3_contours_tof_contours",
-  C3_CONTOURS_VINF: "c3_contours_vinf_contours",
-};
 
-const PORKCHOP_LEVELS = {
-  c3: { start: 0, end: 45, size: 45 / 29 },
-};
+function clampPorkchopGridSize(value, fallback) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(PORKCHOP_GRID_MAX, Math.max(PORKCHOP_GRID_MIN, n));
+}
 
-const TOF_MARGIN_FRAC = 0.05;
-const VINF_MARGIN_FRAC = 0.05;
-const N_TOF_LEVELS = 5;
-const N_VINF_LEVELS = 5;
+/** Total porkchop cells; supports legacy responses that only had `grid_size`. */
+function porkchopTotalCells(porkchopData) {
+  const nd = Number(porkchopData?.departure_grid_size);
+  const na = Number(porkchopData?.arrival_grid_size);
+  if (Number.isFinite(nd) && Number.isFinite(na) && nd > 0 && na > 0) {
+    return nd * na;
+  }
+  const legacy = Number(porkchopData?.grid_size);
+  if (Number.isFinite(legacy) && legacy > 0) return legacy * legacy;
+  return 0;
+}
 
 /** Compute contour levels from grid: min - margin to max + margin */
 function computeDataLevels(grid, nLevels, marginFrac, floor = 0) {
@@ -183,7 +197,14 @@ function buildPorkchopRequest(requestPayload, searchRanges) {
     revolutions: requestPayload.revolutions,
     departure_window_days: Math.max(0, (depEndMs - depStartMs) / (2 * MILLIS_PER_DAY)),
     arrival_window_days: Math.max(0, (arrEndMs - arrStartMs) / (2 * MILLIS_PER_DAY)),
-    grid_size: DEFAULT_PORKCHOP_GRID_SIZE,
+    departure_grid_size: clampPorkchopGridSize(
+      requestPayload.departure_grid_size,
+      DEFAULT_PORKCHOP_DEPARTURE_GRID_SIZE,
+    ),
+    arrival_grid_size: clampPorkchopGridSize(
+      requestPayload.arrival_grid_size,
+      DEFAULT_PORKCHOP_ARRIVAL_GRID_SIZE,
+    ),
   };
 }
 
@@ -204,7 +225,10 @@ function buildPorkchopMetaHtml(porkchopData, lambertData, searchRanges) {
     ["Direction", lambertData?.prograde === false ? "retrograde" : "prograde"],
     ["C3 departure", formatMetric(lambertData?.c3_departure, 3, " km²/s²")],
     ["v∞ arrival", formatMetric(lambertData?.v_inf_arrival_mag, 3, " km/s")],
-    ["Feasible points", `${Number(porkchopData?.feasible_count || 0)} / ${(Number(porkchopData?.grid_size || 0) || 0) ** 2}`],
+    [
+      "Feasible points",
+      `${Number(porkchopData?.feasible_count || 0)} / ${porkchopTotalCells(porkchopData)}`,
+    ],
     ["Best C3", formatMetric(porkchopData?.best_c3_departure, 3, " km²/s²")],
     ["Best departure", bestDepartureEpoch],
     ["Best arrival", bestArrivalEpoch],
@@ -581,6 +605,8 @@ export function createLambertWorkflow(ctx) {
   const workflowTransferBranchEl = ctx.els.workflowTransferBranchEl;
   const workflowTransferRevolutionsEl = ctx.els.workflowTransferRevolutionsEl;
   const workflowTransferSamplesEl = ctx.els.workflowTransferSamplesEl;
+  const workflowTransferPorkchopDepGridEl = ctx.els.workflowTransferPorkchopDepGridEl;
+  const workflowTransferPorkchopArrGridEl = ctx.els.workflowTransferPorkchopArrGridEl;
   const workflowTransferStatusEl = ctx.els.workflowTransferStatusEl;
   const workflowTransferSummaryEl = ctx.els.workflowTransferSummaryEl;
   const workflowTransferComputeBtn = ctx.els.workflowTransferComputeBtn;
@@ -611,6 +637,8 @@ export function createLambertWorkflow(ctx) {
     defaults.arrival_end,
   );
   let transferComputing = false;
+  // Monotonic generation — prevents overlapping computes from clobbering UI.
+  let computeTransferGeneration = 0;
   let latestTransferArtifactId = null;
   let latestPorkchopData = null;
   let latestSearchRanges = null;
@@ -688,12 +716,14 @@ export function createLambertWorkflow(ctx) {
     workflowTransferSummaryEl.textContent = summarizeTransfer(data);
   }
 
-  function renderCurrentWorkflowPlot(lambertData, porkchopData = latestPorkchopData, searchRanges = latestSearchRanges) {
+  async function renderCurrentWorkflowPlot(lambertData, porkchopData = latestPorkchopData, searchRanges = latestSearchRanges) {
     if (!ctx.plot || !porkchopData || !lambertData || !searchRanges) return;
-    ctx.plot.renderWorkflowPanel(
-      buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, getCurrentPlotView()),
-    );
+    const payload = buildPorkchopPlotPayload(porkchopData, lambertData, searchRanges, getCurrentPlotView());
+    await ctx.plot.renderWorkflowPanel(payload);
     ctx.plot.activateWorkflowTab();
+    if (typeof ctx.plot.resizeWorkflowPanel === "function") {
+      await ctx.plot.resizeWorkflowPanel();
+    }
   }
 
   function buildSearchRanges() {
@@ -752,6 +782,14 @@ export function createLambertWorkflow(ctx) {
       branch: String(workflowTransferBranchEl?.value || "right").trim().toLowerCase(),
       revolutions: Math.max(0, Number.parseInt(String(workflowTransferRevolutionsEl?.value || "0"), 10) || 0),
       n_samples: Math.max(50, Number.parseInt(String(workflowTransferSamplesEl?.value || "400"), 10) || 400),
+      departure_grid_size: clampPorkchopGridSize(
+        workflowTransferPorkchopDepGridEl?.value,
+        DEFAULT_PORKCHOP_DEPARTURE_GRID_SIZE,
+      ),
+      arrival_grid_size: clampPorkchopGridSize(
+        workflowTransferPorkchopArrGridEl?.value,
+        DEFAULT_PORKCHOP_ARRIVAL_GRID_SIZE,
+      ),
     };
   }
 
@@ -789,6 +827,7 @@ export function createLambertWorkflow(ctx) {
     porkchopDataOverride = undefined,
     searchRangesOverride = null,
   } = {}) {
+    const startedAt = ++computeTransferGeneration;
     transferComputing = true;
     setButtonsDisabled(true);
     try {
@@ -834,6 +873,7 @@ export function createLambertWorkflow(ctx) {
       if (transferResult.status !== "fulfilled") {
         throw transferResult.reason;
       }
+      if (startedAt !== computeTransferGeneration) return transferResult.value;
       const data = {
         ...transferResult.value,
         search_ranges: searchRanges,
@@ -854,20 +894,23 @@ export function createLambertWorkflow(ctx) {
       });
       renderSummary(data);
       if (porkchopData && ctx.plot) {
-        renderCurrentWorkflowPlot(data, porkchopData, searchRanges);
+        await renderCurrentWorkflowPlot(data, porkchopData, searchRanges);
         ctx.setMiniStatus(
           workflowTransferStatusEl,
           reusingPorkchop
             ? "Lambert transfer updated from clicked porkchop point."
             : "Lambert transfer solved. Porkchop plot updated.",
+          "ok",
         );
       } else {
-        ctx.setMiniStatus(workflowTransferStatusEl, "Lambert transfer solved.");
+        ctx.setMiniStatus(workflowTransferStatusEl, "Lambert transfer solved.", "ok");
       }
       return data;
     } finally {
-      transferComputing = false;
-      setButtonsDisabled(false);
+      if (startedAt === computeTransferGeneration) {
+        transferComputing = false;
+        setButtonsDisabled(false);
+      }
     }
   }
 
@@ -941,6 +984,7 @@ export function createLambertWorkflow(ctx) {
       runAfterSeed
         ? `Rendering ${centralLabel}-centered Lambert arc (Kepler samples, same pattern as MGA propagate)...`
         : `Lambert state seeded into a ${centralLabel}-centered two-body simulation.`,
+      runAfterSeed ? false : "ok",
     );
     if (runAfterSeed) {
       const traj = payload.trajectory;
@@ -964,6 +1008,7 @@ export function createLambertWorkflow(ctx) {
       ctx.setMiniStatus(
         workflowTransferStatusEl,
         `Lambert arc rendered (${centralLabel}-centered Kepler samples).`,
+        "ok",
       );
     }
     return payload;
@@ -974,7 +1019,7 @@ export function createLambertWorkflow(ctx) {
     currentPlotView = normalizeTransferPlotView(workflowTransferPlotViewEl.value);
     const payload = getLatestTransferPayload();
     if (payload) {
-      renderCurrentWorkflowPlot(payload, payload?.porkchop, payload?.search_ranges);
+      void renderCurrentWorkflowPlot(payload, payload?.porkchop, payload?.search_ranges);
     }
   });
 

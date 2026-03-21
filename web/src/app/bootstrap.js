@@ -492,15 +492,15 @@ async function initControllersPhase({
         overlays.clearOrbitOverlay();
         overlays.clearOrbitFamilyOverlay();
         overlays.clearManifoldOverlay();
-        overlays.hidePoincareMapPanel();
-        overlays.hideHeteroclinicMapPanel();
+        await overlays.hidePoincareMapPanel();
+        await overlays.hideHeteroclinicMapPanel();
       } else if (librationController.isVisible()) {
         void librationController.showCurrentSystem({ artifactIdForSystem: services.get("artifactLibrary").librationArtifactId }).catch(swallow);
         if (overlays.getOrbitData()?.states?.length) overlays.showOrbitOverlay();
         if (overlays.getOrbitFamilyData()?.trajectories?.length) overlays.showOrbitFamilyOverlay();
         if (overlays.getManifoldData()?.trajectories?.length) overlays.showManifoldOverlay();
-        if (overlays.getPoincareData()?.points?.length) overlays.showPoincareMapPanel();
-        if (overlays.getHeteroclinicData()) overlays.showHeteroclinicMapPanel();
+        if (overlays.getPoincareData()?.points?.length) await overlays.showPoincareMapPanel();
+        if (overlays.getHeteroclinicData()) await overlays.showHeteroclinicMapPanel();
       }
       const prior = getLastResult();
       if (!prior) return;
@@ -554,12 +554,12 @@ async function initControllersPhase({
   if (els.artifactDrawerCloseBtn) els.artifactDrawerCloseBtn.addEventListener("click", () => setArtifactDrawerOpen(false));
 
   artifactLibraryController.bindEvents({
-    onClearAll: () => {
+    onClearAll: async () => {
       clearCr3bpOrbit(); clearCr3bpOrbitFamily(); clearCr3bpManifold();
       clearTransferArcs(); clearLibrationPoints();
       overlays.setVisiblePoincareArtifactId(null);
-      overlays.hidePoincareMapPanel();
-      overlays.clearHeteroclinicData();
+      await overlays.hidePoincareMapPanel();
+      await overlays.clearHeteroclinicData();
       refreshOverlayFlagsFromLibrary();
       ctx.updateArtifactStates();
     },

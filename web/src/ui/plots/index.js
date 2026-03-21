@@ -152,6 +152,19 @@ export function createPlotController(config) {
     return pctx.plotly;
   }
 
+  pctx.ensurePlotly = ensurePlotly;
+
+  async function renderWorkflowPanelAsync(payload) {
+    await ensurePlotly();
+    renderWorkflowPanel(pctx, payload);
+  }
+
+  async function resizeWorkflowPanel() {
+    const pl = await ensurePlotly();
+    if (!pctx.workflowPanelPlotEl) return;
+    requestAnimationFrame(() => pl.Plots.resize(pctx.workflowPanelPlotEl));
+  }
+
   // Attach middle-mouse pan — needs plotly, so we lazily resolve it.
   ensurePlotly().then((pl) => attachMiddleMousePan(root, pl));
 
@@ -235,8 +248,9 @@ export function createPlotController(config) {
     updateGroundTrackMarker: (t) => updateGroundTrackMarker(pctx, t),
     populatePhaseAxisSelectors: (dim) => populatePhaseAxisSelectors(pctx, dim),
     bindPhaseAxisHandlers: (getLastResult) => bindPhaseAxisHandlers(pctx, getLastResult),
-    renderWorkflowPanel: (payload) => renderWorkflowPanel(pctx, payload),
+    renderWorkflowPanel: renderWorkflowPanelAsync,
     activateWorkflowTab: () => activateWorkflowTab(pctx),
+    resizeWorkflowPanel,
     bindWorkflowPointClick: (handler) => bindWorkflowPointClick(pctx, handler),
   };
 }

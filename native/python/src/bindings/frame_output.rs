@@ -1,11 +1,9 @@
-use numpy::ndarray::{Array2, Array3};
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3};
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use pyo3::types::PyDict;
-
-use native_core::frames;
-use native_core::frames::groundtrack::GroundTrackTerminator;
+use native_core::{frames, frames::groundtrack::GroundTrackTerminator};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyArray3,
+    ndarray::{Array2, Array3},
+};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
 fn rows_to_pyarray2<'py>(
     py: Python<'py>,

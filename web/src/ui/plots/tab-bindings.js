@@ -136,10 +136,12 @@ export function bindPhaseAxisHandlers(pctx, getLastResult) {
       }
 
       const result = getLastResult();
+      if (tab === "workflowpanel" && pctx.latestWorkflowPlot) {
+        void pctx.ensurePlotly().then(() => renderWorkflowPanel(pctx, pctx.latestWorkflowPlot));
+      }
       if (result) {
         if (tab === "phase") renderPhasePlot(pctx);
         if (tab === "perturbations" && pctx.hasPerturbationsPanel) renderPerturbationPlot(pctx);
-        if (tab === "workflowpanel" && pctx.latestWorkflowPlot) renderWorkflowPanel(pctx, pctx.latestWorkflowPlot);
         if (tab === "groundtrack") {
           renderGroundTrack(pctx, result, {
             frameType: pctx.latestFrameType,
@@ -147,18 +149,20 @@ export function bindPhaseAxisHandlers(pctx, getLastResult) {
             currentTime: pctx.latestCurrentTime,
           });
         }
-        const target = tab === "perturbations" && pctx.hasPerturbationsPanel
-          ? pctx.perturbationsPlotEl
-          : tab === "workflowpanel"
-            ? pctx.workflowPanelPlotEl
-            : tab === "groundtrack"
-              ? pctx.groundTrackPlotEl
-              : pctx.root.getElementById(tab);
-        if (target) {
+      }
+      const target = tab === "perturbations" && pctx.hasPerturbationsPanel
+        ? pctx.perturbationsPlotEl
+        : tab === "workflowpanel"
+          ? pctx.workflowPanelPlotEl
+          : tab === "groundtrack"
+            ? pctx.groundTrackPlotEl
+            : pctx.root.getElementById(tab);
+      if (target) {
+        void pctx.ensurePlotly().then((pl) => {
           requestAnimationFrame(() => {
-            pctx.plotly.Plots.resize(target);
+            pl.Plots.resize(target);
           });
-        }
+        });
       }
     };
   });

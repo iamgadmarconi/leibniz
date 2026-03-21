@@ -625,3 +625,43 @@ button.run:disabled {
   padding: var(--sp-3);
   margin-top: 6px;
 }
+
+/* ── Mini-status feedback ───────────────────────────── */
+.mini-status {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--muted);
+  padding: 0;
+  margin-top: var(--sp-2);
+  border-radius: 6px;
+  line-height: 1.5;
+  transition: color var(--duration-fast) var(--ease-out),
+              background var(--duration-fast) var(--ease-out),
+              border-color var(--duration-fast) var(--ease-out),
+              padding var(--duration-fast) var(--ease-out);
+}
+
+.mini-status:empty {
+  display: none;
+}
+
+.mini-status--ok {
+  color: var(--success);
+  background: var(--success-glow);
+  border: 1px solid rgb(67 217 140 / 22%);
+  padding: 8px 10px;
+}
+
+.mini-status--error {
+  color: var(--danger);
+  background: var(--danger-glow);
+  border: 1px solid rgb(239 83 80 / 22%);
+  padding: 8px 10px;
+}
+
+.mini-status--info {
+  color: var(--accent);
+  background: var(--accent-subtle);
+  border: 1px solid rgb(91 138 245 / 18%);
+  padding: 8px 10px;
+}

@@ -91,6 +91,7 @@ export function createManifoldWorkflow(ctx) {
         ctx.setMiniStatus(
           ctx.els.workflowArtifactManifoldStatusEl,
           `Computed ${manifoldData.trajectories.length} branches (${Math.round((manifoldData?.success_rate || 0) * 100)}% success).`,
+          "ok",
         );
       } else {
         ctx.setMiniStatus(ctx.els.workflowArtifactManifoldStatusEl, "No manifold trajectories returned.", true);

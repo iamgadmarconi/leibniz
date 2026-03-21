@@ -1,14 +1,18 @@
 use std::sync::Arc;
 
-use super::catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec};
-use super::perturbations::AccelTermSample;
-use super::sampled::{
-    InterpolationSegment, interpolate_series_array, interpolation_segment,
-    validate_sampled_series_len, validate_strictly_increasing_times,
+use super::{
+    AccelDiagnosticsProvider, DynamicsContext, DynamicsModel,
+    catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
+    perturbations::AccelTermSample,
+    sampled::{
+        InterpolationSegment, interpolate_series_array, interpolation_segment,
+        validate_sampled_series_len, validate_strictly_increasing_times,
+    },
 };
-use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::math::{norm3, scale3, sub3};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    math::{norm3, scale3, sub3},
+};
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {

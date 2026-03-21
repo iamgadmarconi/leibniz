@@ -1,12 +1,13 @@
 /// Recipes for Tier 2 objectives: standard orbital transfers.
 use std::f64::consts::PI;
 
-use crate::errors::LeibnizResult;
-use crate::math::{orbital_period, split_pos_vel};
-use crate::objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext};
-use crate::transfers::kepler::ic2par_ta;
-
 use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
+use crate::{
+    errors::LeibnizResult,
+    math::{orbital_period, split_pos_vel},
+    objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext},
+    transfers::kepler::ic2par_ta,
+};
 
 // ---------------------------------------------------------------------------
 // Hohmann Transfer

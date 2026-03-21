@@ -1,16 +1,17 @@
+use native_core::{
+    integrators::{IntegratorConfig, IntegratorMethod},
+    maneuvers::{CrossingDirection, EventCondition, ImpulsiveBurnSpec},
+    objectives::{ObjectivePlanner, types::*},
+    transfers::mga::BodyEphemerisTable,
+};
 /// PyO3 bindings for objective-based maneuver planning.
 use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyModule};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyList, PyModule},
+};
 
-use native_core::integrators::{IntegratorConfig, IntegratorMethod};
-use native_core::maneuvers::{CrossingDirection, EventCondition, ImpulsiveBurnSpec};
-use native_core::objectives::ObjectivePlanner;
-use native_core::objectives::types::*;
-use native_core::transfers::mga::BodyEphemerisTable;
-
-use crate::bindings::py_errors::to_py_err;
-use crate::types::objectives::ObjectivePlanResult;
+use crate::{bindings::py_errors::to_py_err, types::objectives::ObjectivePlanResult};
 
 // ---------------------------------------------------------------------------
 // Parsing helpers

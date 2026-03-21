@@ -1,5 +1,7 @@
-use crate::errors::LeibnizResult;
-use crate::integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed};
+use crate::{
+    errors::LeibnizResult,
+    integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StmPropagationOptions {

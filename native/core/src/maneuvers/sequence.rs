@@ -1,15 +1,18 @@
+use super::{
+    event_conditions::EventContext,
+    types::{BurnTrigger, ImpulsiveBurnSpec, ManeuverTrajectory},
+};
 /// Segment-based trajectory propagation with impulsive burns.
 ///
 /// Supports both epoch-triggered and event-triggered burns. Epoch-triggered burns
 /// use the original segment-partitioning approach. Event-triggered burns are resolved
 /// via forward-marching propagation: propagate → detect Nth event → apply burn → repeat.
 use crate::dynamics::DynamicsModel;
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators::{EventFn, IntegratorConfig};
-use crate::propagation::EventOptions;
-
-use super::event_conditions::EventContext;
-use super::types::{BurnTrigger, ImpulsiveBurnSpec, ManeuverTrajectory};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    integrators::{EventFn, IntegratorConfig},
+    propagation::EventOptions,
+};
 
 /// Propagate a trajectory with impulsive burns applied at specified epochs or events.
 ///
@@ -141,11 +144,13 @@ pub fn propagate_with_maneuvers_ctx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::two_body::TwoBody;
-    use crate::events::SurfaceEvent;
-    use crate::integrators::{IntegratorConfig, IntegratorMethod};
-    use crate::maneuvers::types::{BurnFrame, BurnTrigger, EventCondition, EventTrigger};
-    use crate::math::norm3;
+    use crate::{
+        dynamics::two_body::TwoBody,
+        events::SurfaceEvent,
+        integrators::{IntegratorConfig, IntegratorMethod},
+        maneuvers::types::{BurnFrame, BurnTrigger, EventCondition, EventTrigger},
+        math::norm3,
+    };
 
     const MU_EARTH: f64 = 398_600.4418;
 

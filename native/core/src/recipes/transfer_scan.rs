@@ -4,13 +4,17 @@
 /// epoch) and `scan_body_transfer` (porkchop-grid search for the optimal
 /// departure / arrival combination to a target body).
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::math::{norm3, orbital_period, position};
-use crate::objectives::types::{EpochRef, PlanningContext, TimeWindow};
-use crate::transfers::kepler::ic2par_ta;
-use crate::transfers::lambert::porkchop::{
-    LambertPorkchopRequest, build_departure_grid, find_best_cell, solve_porkchop,
+use crate::{
+    math::{norm3, orbital_period, position},
+    objectives::types::{EpochRef, PlanningContext, TimeWindow},
+    transfers::{
+        MultiRevBranch, TransferPath,
+        kepler::ic2par_ta,
+        lambert::porkchop::{
+            LambertPorkchopRequest, build_departure_grid, find_best_cell, solve_porkchop,
+        },
+    },
 };
-use crate::transfers::{MultiRevBranch, TransferPath};
 
 // ---------------------------------------------------------------------------
 // Helper: resolve body elements at a given epoch reference

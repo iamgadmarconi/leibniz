@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
-use crate::dynamics::providers::{ProviderKey, ProviderRuntimeSet};
-use crate::errors::{LeibnizError, LeibnizResult};
-
-use super::config::{PerturbationConfig, PerturbationKind};
-use super::egm_coefficients::EgmCoefficients;
-use super::egm_service::EgmCoefficientService;
-use super::gravity::{GravityFieldModel, GravityModelPerturbation};
-use super::registry::PerturbationDescriptor;
+use super::{
+    config::{PerturbationConfig, PerturbationKind},
+    egm_coefficients::EgmCoefficients,
+    egm_service::EgmCoefficientService,
+    gravity::{GravityFieldModel, GravityModelPerturbation},
+    registry::PerturbationDescriptor,
+};
+use crate::{
+    dynamics::providers::{ProviderKey, ProviderRuntimeSet},
+    errors::{LeibnizError, LeibnizResult},
+};
 
 pub struct Egm2008FieldModel {
     mu: f64,

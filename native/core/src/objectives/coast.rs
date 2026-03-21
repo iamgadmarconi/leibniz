@@ -1,13 +1,16 @@
+use std::f64::consts::PI;
+
 /// Coast-to-event logic extracted from the planner.
 ///
 /// Provides `coast_to_event` which propagates a spacecraft until the Nth
 /// occurrence of an orbital event, using sampling + bisection root-finding.
 use crate::errors::LeibnizResult;
-use crate::maneuvers::EventCondition;
-use crate::math::{dot3, join_state, norm3, sub3};
-use crate::objectives::types::{PlanningContext, StepResult};
-use crate::transfers::kepler::{ic2par_ta, propagate_kep};
-use std::f64::consts::PI;
+use crate::{
+    maneuvers::EventCondition,
+    math::{dot3, join_state, norm3, sub3},
+    objectives::types::{PlanningContext, StepResult},
+    transfers::kepler::{ic2par_ta, propagate_kep},
+};
 
 /// Coast to the Nth occurrence of an orbital event via sampling + bisection.
 ///

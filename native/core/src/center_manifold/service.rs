@@ -1,10 +1,13 @@
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::validation::Validated;
-
-use super::map::{lift_plane_to_center_manifold, plane_points_from_states, poincare_map};
-use super::request::CenterManifoldMapRequest;
-use super::seeding::generate_plane_seeds;
-use super::types::{CenterManifoldMapPoint, CenterManifoldMapResult};
+use super::{
+    map::{lift_plane_to_center_manifold, plane_points_from_states, poincare_map},
+    request::CenterManifoldMapRequest,
+    seeding::generate_plane_seeds,
+    types::{CenterManifoldMapPoint, CenterManifoldMapResult},
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    validation::Validated,
+};
 
 pub struct CenterManifoldService;
 
@@ -118,14 +121,17 @@ fn lift_plane_seeds(request: &CenterManifoldMapRequest, plane_seeds: &[[f64; 2]]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::center_manifold::runtime::PreparedCenterManifold;
-    use crate::center_manifold::types::{
-        CenterManifoldMapSpec, CenterManifoldSeedingOptions, CenterManifoldSeedingStrategy,
-        CenterSectionCoord,
+    use crate::{
+        center_manifold::{
+            runtime::PreparedCenterManifold,
+            types::{
+                CenterManifoldMapSpec, CenterManifoldSeedingOptions, CenterManifoldSeedingStrategy,
+                CenterSectionCoord,
+            },
+        },
+        polynomial::{IndexTables, algebra::C64, ops},
+        validation::Validatable,
     };
-    use crate::polynomial::algebra::C64;
-    use crate::polynomial::{IndexTables, ops};
-    use crate::validation::Validatable;
 
     fn harmonic_runtime() -> PreparedCenterManifold {
         let tables = IndexTables::new(2);

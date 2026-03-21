@@ -1,3 +1,4 @@
+use super::types::{CrossingDirection, EventCondition};
 /// Event condition functions for event-triggered burns.
 ///
 /// Each `EventCondition` maps to a scalar function g(t, y) whose zero-crossings
@@ -5,8 +6,6 @@
 /// these crossings.
 use crate::errors::LeibnizResult;
 use crate::math::{cross3, dot3, norm3};
-
-use super::types::{CrossingDirection, EventCondition};
 
 /// A built event function: the closure g(t, y) -> f64 and the integrator direction.
 pub struct BuiltEventFn {

@@ -5,10 +5,12 @@
 
 use std::collections::HashMap;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::frames::{FrameContext, FrameParamValue, FrameSpec, resolve_body_positions};
-use crate::math::{cross3, norm3, position, scale3, velocity};
-use crate::spice::SpiceBackend;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    frames::{FrameContext, FrameParamValue, FrameSpec, resolve_body_positions},
+    math::{cross3, norm3, position, scale3, velocity},
+    spice::SpiceBackend,
+};
 
 // ---------------------------------------------------------------------------
 // Types

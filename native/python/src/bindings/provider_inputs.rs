@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
-use numpy::PyReadonlyArray1;
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-
-use crate::bindings::py_arrays::read_vec1_bounded;
-use crate::bindings::py_errors::to_py_err;
-use native_core::dynamics::providers::{
-    MAX_PROVIDER_SAMPLE_POINTS, ProviderBundleSpec, ProviderCapability, ProviderDescriptor,
-    ProviderKey, ProviderSpec, SampledRotationProviderSpec, SampledVectorProviderSpec,
-    supported_provider_descriptors,
+use native_core::{
+    dynamics::providers::{
+        MAX_PROVIDER_SAMPLE_POINTS, ProviderBundleSpec, ProviderCapability, ProviderDescriptor,
+        ProviderKey, ProviderSpec, SampledRotationProviderSpec, SampledVectorProviderSpec,
+        supported_provider_descriptors,
+    },
+    spice::global_native_spice,
 };
-use native_core::spice::global_native_spice;
+use numpy::PyReadonlyArray1;
+use pyo3::{exceptions::PyValueError, prelude::*};
+
+use crate::bindings::{py_arrays::read_vec1_bounded, py_errors::to_py_err};
 
 fn read_provider_series(
     value_label: &str,

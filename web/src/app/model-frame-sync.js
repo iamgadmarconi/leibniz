@@ -17,8 +17,8 @@ export function createModelFrameSync(ctx) {
       ctx.overlays.clearOrbitOverlay();
       ctx.overlays.clearOrbitFamilyOverlay();
       ctx.overlays.clearManifoldOverlay();
-      ctx.overlays.hidePoincareMapPanel();
-      ctx.overlays.hideHeteroclinicMapPanel();
+      void ctx.overlays.hidePoincareMapPanel();
+      void ctx.overlays.hideHeteroclinicMapPanel();
     }
   }
 
@@ -51,7 +51,7 @@ export function createModelFrameSync(ctx) {
     if (ctx.els.workflowEmptyStateEl) ctx.els.workflowEmptyStateEl.hidden = isCr3bpWorkflow || isInterplanetaryWorkflow;
     if (!isCr3bpWorkflow) {
       ctx.librationController.setStatus("");
-      ctx.overlays.hideHeteroclinicMapPanel();
+      void ctx.overlays.hideHeteroclinicMapPanel();
     }
     ctx.updateArtifactStates();
   }

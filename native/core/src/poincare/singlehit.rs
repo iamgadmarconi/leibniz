@@ -1,7 +1,8 @@
-use crate::errors::LeibnizResult;
-use crate::events::SectionHit;
-use crate::events::SurfaceEvent;
-use crate::integrators::{EventFn, RhsCallback, dop853::integrate_dop853};
+use crate::{
+    errors::LeibnizResult,
+    events::{SectionHit, SurfaceEvent},
+    integrators::{EventFn, RhsCallback, dop853::integrate_dop853},
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SingleHitSearchSpec {

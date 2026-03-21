@@ -1,12 +1,14 @@
-use crate::atmosphere::nrlmsis21::constants::{
-    C1NO, C1NO_ADJ, C1O1, C1O1_ADJ, CMAG, CUT, G0_DIV_KB, H_OA, MAXNBF, MBAR, MBF, NDNO, NDO1,
-    NMAG, NODES_NO, NODES_O1, NODES_TN, NSPLNO, NSPLO1, NUT, SPECMASS, TANH1, ZETA_A, ZETA_B,
-    ZETA_F, ZETA_REF_NO, ZETA_REF_O1, ZETA_REF_OA, lnvmr,
+use crate::atmosphere::nrlmsis21::{
+    constants::{
+        C1NO, C1NO_ADJ, C1O1, C1O1_ADJ, CMAG, CUT, G0_DIV_KB, H_OA, MAXNBF, MBAR, MBF, NDNO, NDO1,
+        NMAG, NODES_NO, NODES_O1, NODES_TN, NSPLNO, NSPLO1, NUT, SPECMASS, TANH1, ZETA_A, ZETA_B,
+        ZETA_F, ZETA_REF_NO, ZETA_REF_O1, ZETA_REF_OA, lnvmr,
+    },
+    gfn::{geomag, sfluxmod, utdep},
+    state::MsisState,
+    tfn::TnProfile,
+    utils::{bspline, dilog, s_get},
 };
-use crate::atmosphere::nrlmsis21::gfn::{geomag, sfluxmod, utdep};
-use crate::atmosphere::nrlmsis21::state::MsisState;
-use crate::atmosphere::nrlmsis21::tfn::TnProfile;
-use crate::atmosphere::nrlmsis21::utils::{bspline, dilog, s_get};
 
 #[derive(Clone)]
 pub struct DnProfile {

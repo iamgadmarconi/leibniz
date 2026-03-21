@@ -70,7 +70,7 @@ class Transfer:
         result.c3_departure
         result.trajectory
 
-        pc = t.porkchop(departure_window_days=120, grid_size=41)
+        pc = t.porkchop(departure_window_days=120, departure_grid_size=41, arrival_grid_size=41)
         pc.best_c3_departure
 
         fb = t.flyby("earth", v_inf_in=[5.0, 0.0, 0.0])
@@ -219,7 +219,8 @@ class Transfer:
         *,
         departure_window_days: float = 120.0,
         arrival_window_days: float = 120.0,
-        grid_size: int = 31,
+        departure_grid_size: int = 31,
+        arrival_grid_size: int = 31,
     ) -> LambertPorkchop:
         """Compute a porkchop plot over departure/arrival windows."""
         dep = self._departure_epoch.value
@@ -227,8 +228,13 @@ class Transfer:
         ephemeris = EphemerisService.get()
         mu = float(self._cb_entry.mu)
 
-        dep_offsets = np.linspace(-departure_window_days, departure_window_days, grid_size) * 86400.0
-        arr_offsets = np.linspace(-arrival_window_days, arrival_window_days, grid_size) * 86400.0
+        dep_offsets = (
+            np.linspace(-departure_window_days, departure_window_days, departure_grid_size)
+            * 86400.0
+        )
+        arr_offsets = (
+            np.linspace(-arrival_window_days, arrival_window_days, arrival_grid_size) * 86400.0
+        )
         deps = dep + dep_offsets
         arrs = arr + arr_offsets
 
@@ -266,7 +272,8 @@ class Transfer:
             revolutions=self._revolutions,
             departure_window_days=departure_window_days,
             arrival_window_days=arrival_window_days,
-            grid_size=grid_size,
+            departure_grid_size=departure_grid_size,
+            arrival_grid_size=arrival_grid_size,
             departure_epochs=dep_epochs,
             arrival_epochs=arr_epochs,
             c3_departure_grid=nullable_grid(raw["c3_departure_grid"]),

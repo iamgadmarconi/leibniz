@@ -5,9 +5,11 @@
 /// global (DE), or a meta-algorithm (MBH). This mirrors PaGMO's single
 /// `evolve(population)` interface for all UDAs.
 use super::de::{self, DeOptions};
-use super::mbh::{self, MbhOptions};
-use super::sqp::{self, NlpProblem};
-use super::types::{OptimizationResult, SqpOptions, TerminationReason};
+use super::{
+    mbh::{self, MbhOptions},
+    sqp::{self, NlpProblem},
+    types::{OptimizationResult, SqpOptions, TerminationReason},
+};
 
 /// Unified optimization algorithm interface (PaGMO UDA equivalent).
 ///

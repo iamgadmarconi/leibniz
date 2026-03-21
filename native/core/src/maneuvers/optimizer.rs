@@ -1,3 +1,7 @@
+use super::{
+    sequence::propagate_with_maneuvers,
+    types::{ImpulsiveBurnSpec, ManeuverPlan},
+};
 /// Trajectory optimization: find optimal impulsive burn parameters to reach
 /// a target state while minimizing total delta-V.
 ///
@@ -5,14 +9,13 @@
 /// gradients. Decision variables are `[t_1, dvx_1, dvy_1, dvz_1, ...]` for
 /// each burn.
 use crate::dynamics::DynamicsModel;
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::integrators::IntegratorConfig;
-use crate::math::norm3;
-use crate::optimization::{Bounds, LocalSolver, NlpProblem};
-use crate::propagation::EventOptions;
-
-use super::sequence::propagate_with_maneuvers;
-use super::types::{ImpulsiveBurnSpec, ManeuverPlan};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    integrators::IntegratorConfig,
+    math::norm3,
+    optimization::{Bounds, LocalSolver, NlpProblem},
+    propagation::EventOptions,
+};
 
 const PROPAGATION_STEPS: usize = 100;
 const INFEASIBLE_PENALTY: f64 = 1.0e10;
@@ -151,9 +154,11 @@ pub fn optimize_maneuvers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::two_body::TwoBody;
-    use crate::integrators::{IntegratorConfig, IntegratorMethod};
-    use crate::optimization::{SqpOptions, SqpSolver};
+    use crate::{
+        dynamics::two_body::TwoBody,
+        integrators::{IntegratorConfig, IntegratorMethod},
+        optimization::{SqpOptions, SqpSolver},
+    };
 
     const MU_EARTH: f64 = 398_600.4418;
 

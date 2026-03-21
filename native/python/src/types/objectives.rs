@@ -1,8 +1,11 @@
-use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
-
-use native_core::maneuvers::types::{BurnFrame, ImpulsiveBurnSpec};
-use native_core::objectives::types::{PlanResult, StepResult as CoreStepResult};
+use native_core::{
+    maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
+    objectives::types::{PlanResult, StepResult as CoreStepResult},
+};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyList},
+};
 
 /// Typed result of a single planning step.
 #[pyclass]

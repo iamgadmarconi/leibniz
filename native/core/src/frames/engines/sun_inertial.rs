@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 
-use crate::errors::LeibnizResult;
-use crate::frames::{FrameContext, FrameParamValue, FrameSpec};
-use crate::spice::SpiceBackend;
-
-use super::super::spec::{FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params};
-use super::{FrameTransformResult, clone_trajectory_states};
+use super::{
+    super::spec::{FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params},
+    FrameTransformResult, clone_trajectory_states,
+};
+use crate::{
+    errors::LeibnizResult,
+    frames::{FrameContext, FrameParamValue, FrameSpec},
+    spice::SpiceBackend,
+};
 
 pub(crate) const fn descriptor() -> FrameDescriptor {
     FrameDescriptor {

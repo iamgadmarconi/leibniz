@@ -1,7 +1,6 @@
+use super::types::ArrivalResult;
 /// Arrival / capture maneuver from a hyperbolic approach into a circular orbit.
 use crate::errors::{LeibnizError, LeibnizResult};
-
-use super::types::ArrivalResult;
 
 /// Compute the delta-V for a tangential capture burn from a hyperbolic
 /// approach trajectory into a circular orbit.

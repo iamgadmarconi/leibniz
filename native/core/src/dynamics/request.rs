@@ -1,14 +1,15 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::validation::{Validatable, Validated};
-
-use super::catalog::{ModelFactory, ModelId, ModelSpec};
-use super::hamiltonian;
-use super::n_body;
-use super::perturbations::{PerturbationConfig, required_providers};
-use super::providers::ProviderBundleSpec;
+use super::{
+    catalog::{ModelFactory, ModelId, ModelSpec},
+    hamiltonian, n_body,
+    perturbations::{PerturbationConfig, required_providers},
+    providers::ProviderBundleSpec,
+};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    validation::{Validatable, Validated},
+};
 
 pub struct DynamicsRequest {
     pub model: ModelSpec,

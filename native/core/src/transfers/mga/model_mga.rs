@@ -1,16 +1,19 @@
-use crate::transfers::flyby;
-
-use super::domain::MgaMissionMode;
-use super::leg;
-use super::model::{build_encounter_epochs, has_valid_assigned_families, leg_family_for};
-use super::objective::{
-    flyby_penalty_coefficient, infeasible_result, is_asteroid_body_id, terminal_arrival_cost,
+use super::{
+    domain::MgaMissionMode,
+    leg,
+    model::{build_encounter_epochs, has_valid_assigned_families, leg_family_for},
+    objective::{
+        flyby_penalty_coefficient, infeasible_result, is_asteroid_body_id, terminal_arrival_cost,
+    },
+    problem::{MgaEvaluationWorkspace, MgaKernelProblem},
+    provider::MgaStateProvider,
+    results::{MgaFlybyResult, MgaResult},
+    variables::MgaVariables,
 };
-use super::problem::{MgaEvaluationWorkspace, MgaKernelProblem};
-use super::provider::MgaStateProvider;
-use super::results::{MgaFlybyResult, MgaResult};
-use super::variables::MgaVariables;
-use crate::math::{dot3, norm3};
+use crate::{
+    math::{dot3, norm3},
+    transfers::flyby,
+};
 
 pub(super) fn evaluate_mga_trajectory(
     vars: &MgaVariables,
