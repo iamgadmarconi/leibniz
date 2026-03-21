@@ -11,6 +11,43 @@ use crate::transfers::kepler::ic2par_ta;
 use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
 
 // ---------------------------------------------------------------------------
+// Degenerate constraint filtering
+// ---------------------------------------------------------------------------
+
+/// Filter out element targets that are singular for the current orbit geometry.
+///
+/// Keplerian elements have well-known singularities:
+/// - **Circular** (e ≈ 0): AoP and TA are undefined (only arg. of latitude u = ω+ν is defined)
+/// - **Equatorial** (i ≈ 0 or i ≈ π): RAAN is undefined (only longitude of periapsis ϖ = Ω+ω is defined)
+///
+/// Constraining undefined elements causes NaN in the NLP Jacobian, so we drop them.
+pub fn filter_degenerate_targets(targets: &[ElementTarget], el: &[f64; 6]) -> Vec<ElementTarget> {
+    let e = el[1];
+    let i = el[2];
+    let near_circular = e < 1.0e-4;
+    let near_equatorial = i.abs() < 1.0e-6 || (i - std::f64::consts::PI).abs() < 1.0e-6;
+
+    targets
+        .iter()
+        .filter(|t| {
+            if near_circular
+                && matches!(
+                    t.element,
+                    OrbitalElement::ArgPeriapsis | OrbitalElement::TrueAnomaly
+                )
+            {
+                return false;
+            }
+            if near_equatorial && matches!(t.element, OrbitalElement::Raan) {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Helper: compute Keplerian elements from PlanningContext
 // ---------------------------------------------------------------------------
 
@@ -238,7 +275,7 @@ impl Recipe for SetRaanRecipe {
         "Set RAAN"
     }
     fn description(&self) -> &'static str {
-        "Analytical plane-change burn to change the right ascension of ascending node"
+        "Optimized burn(s) to change the right ascension of ascending node"
     }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetRaan { .. })
@@ -255,10 +292,21 @@ impl Recipe for SetRaanRecipe {
             unreachable!()
         };
         let el = keplerian(ctx);
-        let target_h_hat = orbit_normal(el[2], target_deg.to_radians());
+
+        // Lock orbit geometry (a, e, i) at current values so the optimizer
+        // only rotates the plane without distorting the orbit shape.
+        let targets = vec![
+            ElementTarget { element: OrbitalElement::Raan, value: target_deg.to_radians() },
+            ElementTarget { element: OrbitalElement::SemiMajorAxis, value: el[0] },
+            ElementTarget { element: OrbitalElement::Eccentricity, value: el[1] },
+            ElementTarget { element: OrbitalElement::Inclination, value: el[2] },
+        ];
 
         Ok(vec![RecipeStep {
-            kind: StepKind::MatchPlane { target_h_hat },
+            kind: StepKind::ElementTarget {
+                targets,
+                max_burns: 2,
+            },
             label: format!("Set RAAN to {target_deg:.2}°"),
             constraints: StepConstraints::default(),
         }])
@@ -287,17 +335,26 @@ impl Recipe for SetArgPeriapsisRecipe {
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        _ctx: &PlanningContext,
+        ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetArgPeriapsis { target_deg } = obj else {
             unreachable!()
         };
+        let el = keplerian(ctx);
+
+        // Lock orbit geometry (a, e, i, RAAN) at current values so the
+        // optimizer only rotates the line of apsides.
+        let targets = vec![
+            ElementTarget { element: OrbitalElement::ArgPeriapsis, value: target_deg.to_radians() },
+            ElementTarget { element: OrbitalElement::SemiMajorAxis, value: el[0] },
+            ElementTarget { element: OrbitalElement::Eccentricity, value: el[1] },
+            ElementTarget { element: OrbitalElement::Inclination, value: el[2] },
+            ElementTarget { element: OrbitalElement::Raan, value: el[3] },
+        ];
+
         Ok(vec![RecipeStep {
             kind: StepKind::ElementTarget {
-                targets: vec![ElementTarget {
-                    element: OrbitalElement::ArgPeriapsis,
-                    value: target_deg.to_radians(),
-                }],
+                targets,
                 max_burns: 2,
             },
             label: format!("Set arg. periapsis to {target_deg:.2}°"),
@@ -412,20 +469,24 @@ impl Recipe for TargetOrbitRecipe {
     fn decompose(
         &self,
         obj: &ManeuverObjective,
-        _ctx: &PlanningContext,
+        ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::TargetOrbit { targets, .. } = obj else {
             unreachable!()
         };
-        // Determine burn count from number of constraints
-        let max_burns = if targets.len() <= 2 { 1 } else { 2 };
+
+        let (r, v) = split_pos_vel(&ctx.state);
+        let el = ic2par_ta(r, v, ctx.mu);
+        let filtered = filter_degenerate_targets(targets, &el);
+
+        let max_burns = if filtered.len() <= 2 { 1 } else { 2 };
 
         Ok(vec![RecipeStep {
             kind: StepKind::ElementTarget {
-                targets: targets.clone(),
+                targets: filtered.clone(),
                 max_burns,
             },
-            label: format!("Target orbit ({} element constraints)", targets.len()),
+            label: format!("Target orbit ({} element constraints)", filtered.len()),
             constraints: StepConstraints::default(),
         }])
     }

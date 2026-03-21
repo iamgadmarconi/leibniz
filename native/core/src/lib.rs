@@ -8,6 +8,7 @@ pub mod dynamics;
 pub mod errors;
 pub mod events;
 pub mod frames;
+pub mod gve;
 pub mod hamiltonian;
 pub mod integrators;
 pub mod interpolation;

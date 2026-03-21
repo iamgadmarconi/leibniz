@@ -14,6 +14,8 @@ pub struct FrameRequest {
     trajectory_states: Option<Vec<Vec<f64>>>,
     sample_times: Option<Vec<f64>>,
     trajectory_times: Option<Vec<f64>>,
+    reference_states: Option<Vec<Vec<f64>>>,
+    reference_times: Option<Vec<f64>>,
 }
 
 impl FrameRequest {
@@ -69,7 +71,20 @@ impl FrameRequest {
             trajectory_states,
             sample_times,
             trajectory_times,
+            reference_states: None,
+            reference_times: None,
         })
+    }
+
+    /// Set a separate reference trajectory for frame definition (e.g. LVLH).
+    pub fn with_reference(
+        mut self,
+        states: Option<Vec<Vec<f64>>>,
+        times: Option<Vec<f64>>,
+    ) -> Self {
+        self.reference_states = states;
+        self.reference_times = times;
+        self
     }
 
     pub fn body_names(&self) -> Vec<String> {
@@ -82,6 +97,8 @@ impl FrameRequest {
             trajectory_states: self.trajectory_states.as_deref(),
             sample_times: self.sample_times.as_deref(),
             trajectory_times: self.trajectory_times.as_deref(),
+            reference_states: self.reference_states.as_deref(),
+            reference_times: self.reference_times.as_deref(),
         }
     }
 

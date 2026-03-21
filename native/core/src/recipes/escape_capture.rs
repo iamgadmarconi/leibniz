@@ -82,6 +82,7 @@ impl Recipe for CaptureRecipe {
             kind: StepKind::Capture {
                 v_inf: None, // Will be computed from current state
                 target_elements: target_orbit.clone(),
+                body: None,
             },
             label: "Capture into target orbit".into(),
             constraints: StepConstraints::default(),

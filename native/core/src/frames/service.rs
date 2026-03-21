@@ -210,6 +210,8 @@ mod tests {
             trajectory_states: Some(&trajectory_states),
             sample_times: None,
             trajectory_times: None,
+            reference_states: None,
+            reference_times: None,
         };
 
         let result =
@@ -236,6 +238,8 @@ mod tests {
             trajectory_states: None,
             sample_times: None,
             trajectory_times: None,
+            reference_states: None,
+            reference_times: None,
         };
 
         let result =
@@ -257,6 +261,8 @@ mod tests {
             trajectory_states: None,
             sample_times: None,
             trajectory_times: None,
+            reference_states: None,
+            reference_times: None,
         };
 
         let err = FrameService::execute(Some(&MockSpice), &spec, &ctx, 16)
@@ -304,6 +310,8 @@ mod tests {
             trajectory_states: None,
             sample_times: None,
             trajectory_times: None,
+            reference_states: None,
+            reference_times: None,
         };
 
         let result =
