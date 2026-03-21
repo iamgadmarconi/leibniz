@@ -16,9 +16,10 @@ use crate::{
         add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3,
         split_pos_vel, sub3,
     },
-    objectives::types::{PlanningContext, StepResult},
+    objectives::types::{OrbitalElement, PlanningContext, StepResult},
     transfers::{
-        LambertRequest, LambertService, MultiRevBranch, TransferPath, kepler::propagate_kep,
+        LambertRequest, LambertService, MultiRevBranch, TransferPath,
+        kepler::{ic2par_ta, propagate_kep, signed_time_to_periapsis},
     },
 };
 
@@ -403,56 +404,12 @@ pub fn solve_lambert_arc(
 // Escape
 // ---------------------------------------------------------------------------
 
-/// Derive the target capture orbit SMA from element targets.
-///
-/// Uses explicit SMA/eccentricity targets when available, otherwise falls
-/// back to a reasonable default based on periapsis radius and body size.
-fn derive_capture_sma(
-    targets: &[crate::objectives::types::ElementTarget],
-    r_periapsis: f64,
-    body_radius: Option<f64>,
-) -> f64 {
-    use crate::objectives::types::OrbitalElement;
-
-    let target_sma = targets.iter().find_map(|t| {
-        if t.element == OrbitalElement::SemiMajorAxis {
-            Some(t.value)
-        } else {
-            None
-        }
-    });
-    let target_ecc = targets.iter().find_map(|t| {
-        if t.element == OrbitalElement::Eccentricity {
-            Some(t.value)
-        } else {
-            None
-        }
-    });
-
-    let r_body = body_radius.unwrap_or(0.0);
-
-    match (target_sma, target_ecc) {
-        (Some(a), Some(e)) => {
-            // Use target periapsis r_p = a(1-e) as the periapsis, compute SMA
-            // for an orbit with this periapsis at the actual periapsis radius.
-            let r_p = (a * (1.0 - e)).max(r_body + 50.0);
-            (r_periapsis + r_p) / 2.0
-        }
-        (Some(a), None) => a,
-        _ => {
-            // Default: capture into orbit with periapsis at body + 200 km
-            let r_p = r_body + 200.0;
-            (r_periapsis + r_p.max(r_body + 50.0)) / 2.0
-        }
-    }
-}
-
 /// Analytical capture from a hyperbolic approach into a bound orbit.
 ///
-/// Coasts along the hyperbola to periapsis (closest approach), then applies
-/// a retrograde burn to enter an elliptical capture orbit. Burning at
-/// periapsis is both physically correct (Oberth effect) and simplifies the
-/// geometry: velocity is purely tangential at any apsis.
+/// Coasts along the body-relative hyperbola to periapsis (closest approach),
+/// then applies a retrograde burn to enter an elliptical capture orbit.
+/// Burning at periapsis is both physically correct (Oberth effect) and
+/// simplifies the geometry: velocity is purely tangential at any apsis.
 ///
 /// The coast may be backward in time (negative dt) when the Lambert arc
 /// delivers the spacecraft past periapsis on the outbound leg.
@@ -460,19 +417,18 @@ pub fn solve_hyperbolic_capture(
     ctx: &PlanningContext,
     targets: &[crate::objectives::types::ElementTarget],
 ) -> LeibnizResult<StepResult> {
-    use crate::transfers::kepler::{ic2par_ta, signed_time_to_periapsis};
-
     let (r, v) = split_pos_vel(&ctx.state);
     let mu = ctx.mu;
 
-    let el = ic2par_ta(r, v, mu);
     // 1. Locate periapsis on the hyperbola
+    let el = ic2par_ta(r, v, mu);
     let dt_to_peri = signed_time_to_periapsis(&el, mu);
 
     // 2. Coast to periapsis (dt can be negative for outbound leg)
     let (r_peri, v_peri) = propagate_kep(r, v, dt_to_peri, mu);
     let peri_epoch = ctx.epoch + dt_to_peri;
     let r_peri_mag = norm3(r_peri);
+    let v_peri_mag = norm3(v_peri);
 
     if r_peri_mag < 1.0e-10 {
         return Err(LeibnizError::validation(format!(
@@ -480,8 +436,20 @@ pub fn solve_hyperbolic_capture(
         )));
     }
 
-    // 3. Design the capture orbit
-    let a_capture = derive_capture_sma(targets, r_peri_mag, ctx.central_body_radius);
+    // 3. Design the capture orbit from target elements.
+    //    A tangential burn at periapsis only changes the SMA (and thus apoapsis),
+    //    the periapsis radius is preserved.
+    let target_sma = targets.iter().find_map(|t| {
+        if t.element == OrbitalElement::SemiMajorAxis {
+            Some(t.value)
+        } else {
+            None
+        }
+    });
+    // Default capture: circular orbit at the natural hyperbolic periapsis.
+    // solve_capture_and_circularize will adjust SMA further if needed.
+    let a_capture = target_sma.unwrap_or(r_peri_mag);
+
     let v_capture_sq = mu * (2.0 / r_peri_mag - 1.0 / a_capture);
     if v_capture_sq < 0.0 {
         return Err(LeibnizError::validation(format!(
@@ -491,7 +459,7 @@ pub fn solve_hyperbolic_capture(
     let v_capture = v_capture_sq.sqrt();
 
     // 4. At periapsis velocity is tangential — burn is purely along-track
-    let dv_mag = v_capture - norm3(v_peri);
+    let dv_mag = v_capture - v_peri_mag;
     let dv = tangential_burn(v_peri, dv_mag);
     let dv_abs = norm3(dv);
 
@@ -516,16 +484,14 @@ pub fn solve_hyperbolic_capture(
 ///
 /// Combines `solve_hyperbolic_capture` (coast to periapsis + retrograde burn)
 /// with an analytical vis-viva burn to match `target_sma`. Both burns fire
-/// at periapsis where tangential burns are most efficient.
+/// at periapsis where the Oberth effect maximizes efficiency.
 pub fn solve_capture_and_circularize(
     ctx: &PlanningContext,
     targets: &[crate::objectives::types::ElementTarget],
     target_sma: f64,
 ) -> LeibnizResult<StepResult> {
-    // Capture burn already fires at periapsis
     let capture = solve_hyperbolic_capture(ctx, targets)?;
 
-    // SMA adjustment at the same point
     let peri_ctx = PlanningContext {
         state: capture.final_state,
         epoch: capture.final_epoch,
