@@ -13,10 +13,10 @@ import {
   VINF_MARGIN_FRAC,
 } from "./lambert-workflow-constants.js";
 
-const DEFAULT_PORKCHOP_DEPARTURE_GRID_SIZE = 31;
-const DEFAULT_PORKCHOP_ARRIVAL_GRID_SIZE = 31;
-const PORKCHOP_GRID_MIN = 5;
-const PORKCHOP_GRID_MAX = 181;
+const DEFAULT_PORKCHOP_DEPARTURE_GRID_SIZE = 501;
+const DEFAULT_PORKCHOP_ARRIVAL_GRID_SIZE = 501;
+const PORKCHOP_GRID_MIN = 61;
+const PORKCHOP_GRID_MAX = 501;
 const MILLIS_PER_DAY = 86400 * 1000;
 
 function clampPorkchopGridSize(value, fallback) {
