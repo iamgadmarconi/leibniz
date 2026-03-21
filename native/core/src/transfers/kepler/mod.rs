@@ -73,6 +73,29 @@ pub fn true_anomaly_to_eccentric_anomaly(ta_rad: f64, e: f64) -> f64 {
     }
 }
 
+/// Forward coast time from the current true anomaly to the next periapsis.
+///
+/// `el`: Keplerian elements `[a, e, i, Ω, ω, ν]` (angles in radians).
+/// Returns seconds until the next periapsis passage (always positive).
+pub fn time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
+    let a = el[0].abs();
+    let e = el[1];
+    let nu = el[5];
+
+    if a <= 0.0 || e >= 1.0 || mu <= 0.0 {
+        return 0.0;
+    }
+
+    let n = (mu / a.powi(3)).sqrt();
+    let ea = true_anomaly_to_eccentric_anomaly(nu, e);
+    let m_current = ea - e * ea.sin();
+    // Mean anomaly at periapsis is 0; forward delta is (2π - m_current) mod 2π
+    let dm = (std::f64::consts::TAU - m_current).rem_euclid(std::f64::consts::TAU);
+    let dt = dm / n;
+    // If essentially at periapsis already, return one full period
+    if dt < 1.0 { dt + std::f64::consts::TAU / n } else { dt }
+}
+
 // ---------------------------------------------------------------------------
 // IC2par: state vector → Keplerian elements [a, e, i, OM, om, EA].
 //
