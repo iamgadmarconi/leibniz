@@ -16,8 +16,9 @@ use crate::recipes::types::{CoastUntil, RecipeStep, StepKind};
 use super::coast::coast_to_event;
 use super::problems::element::{solve_element_targeting, solve_element_targeting_with_primer_loop};
 use super::problems::transfer::{
-    solve_bielliptic, solve_circularize, solve_escape, solve_hohmann, solve_hyperbolic_capture,
-    solve_lambert_arc, solve_match_plane, solve_plane_change, solve_tangential_burn,
+    solve_bielliptic, solve_capture_and_circularize, solve_circularize, solve_escape,
+    solve_hohmann, solve_hyperbolic_capture, solve_lambert_arc, solve_match_plane,
+    solve_plane_change, solve_tangential_burn,
 };
 
 /// Execute a sequence of recipe steps, threading state between them.
@@ -142,52 +143,56 @@ fn execute_step(
                 let v_rel_mag = crate::math::norm3(v_rel);
                 let energy = v_rel_mag.powi(2) / 2.0 - body_mu / r_rel_mag;
 
+                let sma_target = target_elements.iter().find_map(|t| {
+                    if t.element == crate::objectives::types::OrbitalElement::SemiMajorAxis {
+                        Some(t.value)
+                    } else {
+                        None
+                    }
+                });
+
                 let mut result = if energy > 0.0 {
-                    // Hyperbolic approach: two-phase capture.
-                    // Phase 1: analytical retrograde burn to enter a bound transfer orbit
-                    let mut capture_result =
-                        solve_hyperbolic_capture(&capture_ctx, target_elements)?;
+                    // Hyperbolic approach: analytical capture + periapsis SMA burn
+                    let mut capture_result = if let Some(a_target) = sma_target {
+                        solve_capture_and_circularize(&capture_ctx, target_elements, a_target)?
+                    } else {
+                        solve_hyperbolic_capture(&capture_ctx, target_elements)?
+                    };
 
                     // Tag VNB capture burns with the body's state as frame_origin
-                    // so the integrator can compute the correct retrograde direction
-                    // relative to the actual (N-body) velocity at burn time.
                     for burn in &mut capture_result.burns {
                         if burn.frame == crate::maneuvers::types::BurnFrame::Vnb {
                             burn.frame_origin = body_state;
                         }
                     }
 
-                    // Phase 2: NLP element targeting from the bound orbit
-                    let mut phase2_ctx = capture_ctx.clone();
-                    phase2_ctx.state = capture_result.final_state;
-                    phase2_ctx.epoch = capture_result.final_epoch;
+                    // NLP only for remaining angular targets (if any)
+                    let angular_targets: Vec<_> = target_elements
+                        .iter()
+                        .filter(|t| t.element != crate::objectives::types::OrbitalElement::SemiMajorAxis)
+                        .copied()
+                        .collect();
 
-                    let model = build_dynamics_model(&phase2_ctx)?;
-                    let refine_result = solve_element_targeting(
-                        model.as_ref(),
-                        &phase2_ctx,
-                        target_elements,
-                        2,
-                        integrator,
-                        strategy,
-                    )?;
-
-                    // Merge both phases into one StepResult
-                    let mut all_burns = capture_result.burns;
-                    all_burns.extend(refine_result.burns);
-                    let total_dv = capture_result.delta_v + refine_result.delta_v;
-
-                    StepResult {
-                        label: format!(
+                    if !angular_targets.is_empty() {
+                        let mut phase2_ctx = capture_ctx.clone();
+                        phase2_ctx.state = capture_result.final_state;
+                        phase2_ctx.epoch = capture_result.final_epoch;
+                        let model = build_dynamics_model(&phase2_ctx)?;
+                        let refine = solve_element_targeting(
+                            model.as_ref(), &phase2_ctx, &angular_targets,
+                            2, integrator, strategy,
+                        )?;
+                        capture_result.burns.extend(refine.burns);
+                        capture_result.delta_v += refine.delta_v;
+                        capture_result.final_state = refine.final_state;
+                        capture_result.final_epoch = refine.final_epoch;
+                        capture_result.label = format!(
                             "Capture + orbit adjust ({} burns, Δv {:.3} km/s)",
-                            all_burns.len(),
-                            total_dv,
-                        ),
-                        burns: all_burns,
-                        delta_v: total_dv,
-                        final_state: refine_result.final_state,
-                        final_epoch: refine_result.final_epoch,
+                            capture_result.burns.len(), capture_result.delta_v,
+                        );
                     }
+
+                    capture_result
                 } else {
                     // Already in bound orbit → NLP element targeting directly
                     let model = build_dynamics_model(&capture_ctx)?;

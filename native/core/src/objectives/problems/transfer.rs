@@ -416,7 +416,6 @@ pub fn solve_hyperbolic_capture(
 
     let (r, v) = split_pos_vel(&ctx.state);
     let r_mag = norm3(r);
-    let v_mag = norm3(v);
     let mu = ctx.mu;
 
     // Derive desired periapsis from target elements
@@ -465,28 +464,39 @@ pub fn solve_hyperbolic_capture(
         (mu / r_mag).sqrt()
     };
 
-    // Retrograde burn to enter transfer orbit
-    let dv_mag = v_xfer - v_mag; // Negative (retrograde)
-    let dv_inertial = tangential_burn(v, dv_mag);
+    // Compute the velocity for the target capture ellipse at the current
+    // position.  At apoapsis of the capture orbit the velocity is purely
+    // tangential (perpendicular to the radius vector, in the orbital plane).
+    // This ensures the orbit has the designed periapsis, unlike a simple
+    // tangential burn which preserves the radial velocity component and
+    // produces an unintended orbit shape.
+    let h = cross3(r, v);
+    let h_hat = normalize3(h).unwrap_or([0.0, 0.0, 1.0]);
+    let t_hat = normalize3(cross3(h_hat, r)).unwrap_or_else(|| {
+        // Fallback: velocity direction if r and h are degenerate
+        normalize3(v).unwrap_or([1.0, 0.0, 0.0])
+    });
+    let v_desired = scale3(t_hat, v_xfer);
+    let dv_inertial = sub3(v_desired, v);
     let dv_abs = norm3(dv_inertial);
 
-    // Emit burn in VNB frame: [dv_mag, 0, 0] means pure tangential.
-    // dv_mag < 0 → retrograde. The integrator resolves VNB at propagation
-    // time using the actual spacecraft velocity relative to frame_origin,
-    // so the direction is correct even when the N-body trajectory diverges
-    // from the 2-body plan.  The caller must set frame_origin to the
-    // capture body's state.
+    // Decompose into VNB so the integrator can resolve the burn direction
+    // against the actual N-body state at burn time.
+    let v_hat = normalize3(v).unwrap_or([1.0, 0.0, 0.0]);
+    let n_hat = normalize3(cross3(r, v)).unwrap_or([0.0, 0.0, 1.0]);
+    let b_hat = cross3(v_hat, n_hat);
+    let dv_vnb = [
+        dot3(dv_inertial, v_hat),
+        dot3(dv_inertial, n_hat),
+        dot3(dv_inertial, b_hat),
+    ];
+
     let burns = if dv_abs > 1.0e-10 {
-        vec![ImpulsiveBurnSpec::with_frame(
-            ctx.epoch,
-            [dv_mag, 0.0, 0.0],
-            BurnFrame::Vnb,
-        )]
+        vec![ImpulsiveBurnSpec::with_frame(ctx.epoch, dv_vnb, BurnFrame::Vnb)]
     } else {
         vec![]
     };
 
-    // State threading uses inertial dv (correct within 2-body planner)
     let v_post = add3(v, dv_inertial);
     let (r_final, v_final) = propagate_kep(r, v_post, 1.0, mu);
 
@@ -496,6 +506,57 @@ pub fn solve_hyperbolic_capture(
         delta_v: dv_abs,
         final_state: join_state(r_final, v_final),
         final_epoch: ctx.epoch + 1.0,
+    })
+}
+
+/// Capture from hyperbolic approach and adjust SMA at periapsis.
+///
+/// Combines `solve_hyperbolic_capture` (retrograde burn to enter a bound orbit)
+/// with an analytical vis-viva burn at periapsis to match `target_sma`.
+/// This avoids NLP for SMA changes, which is ill-conditioned at apoapsis
+/// where the capture burn fires.
+pub fn solve_capture_and_circularize(
+    ctx: &PlanningContext,
+    targets: &[crate::objectives::types::ElementTarget],
+    target_sma: f64,
+) -> LeibnizResult<StepResult> {
+    use crate::transfers::kepler::{ic2par_ta, time_to_periapsis};
+
+    let mut capture = solve_hyperbolic_capture(ctx, targets)?;
+    let mut all_burns = std::mem::take(&mut capture.burns);
+    let mut total_dv = capture.delta_v;
+    let mut state = capture.final_state;
+    let mut epoch = capture.final_epoch;
+
+    // Coast to periapsis where SMA burns are most efficient
+    let (r, v) = split_pos_vel(&state);
+    let el = ic2par_ta(r, v, ctx.mu);
+    let dt = time_to_periapsis(&el, ctx.mu);
+    let period = crate::math::orbital_period(el[0].abs(), ctx.mu);
+
+    if dt > 1.0 && dt < period {
+        let (r_p, v_p) = propagate_kep(r, v, dt, ctx.mu);
+        state = join_state(r_p, v_p);
+        epoch += dt;
+    }
+
+    // Analytical tangential burn at periapsis to match target SMA
+    let peri_ctx = PlanningContext { state, epoch, mu: ctx.mu, ..ctx.clone() };
+    let sma_burn = solve_tangential_burn(&peri_ctx, target_sma)?;
+    all_burns.extend(sma_burn.burns);
+    total_dv += sma_burn.delta_v;
+    state = sma_burn.final_state;
+    epoch = sma_burn.final_epoch;
+
+    Ok(StepResult {
+        label: format!(
+            "Capture + circularize ({} burns, Δv {:.3} km/s)",
+            all_burns.len(), total_dv,
+        ),
+        burns: all_burns,
+        delta_v: total_dv,
+        final_state: state,
+        final_epoch: epoch,
     })
 }
 
