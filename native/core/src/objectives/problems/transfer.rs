@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    maneuvers::types::ImpulsiveBurnSpec,
+    maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
     math::{
         add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3,
         split_pos_vel, sub3,
@@ -458,18 +458,26 @@ pub fn solve_hyperbolic_capture(
     }
     let v_capture = v_capture_sq.sqrt();
 
-    // 4. At periapsis velocity is tangential — burn is purely along-track
+    // 4. At periapsis velocity is tangential — burn is purely along-track.
+    //    Express in VNB so the N-body integrator resolves the direction from
+    //    the actual spacecraft state at burn time, not the two-body prediction.
     let dv_mag = v_capture - v_peri_mag;
-    let dv = tangential_burn(v_peri, dv_mag);
-    let dv_abs = norm3(dv);
+    let dv_vnb = [dv_mag, 0.0, 0.0]; // purely along velocity
+    let dv_abs = dv_mag.abs();
 
     let burns = if dv_abs > 1.0e-10 {
-        vec![ImpulsiveBurnSpec::new(peri_epoch, dv)]
+        vec![ImpulsiveBurnSpec::with_frame(
+            peri_epoch,
+            dv_vnb,
+            BurnFrame::Vnb,
+        )]
     } else {
         vec![]
     };
 
-    let v_post = add3(v_peri, dv);
+    // Two-body post-burn state for the planner (next step sees this)
+    let dv_inertial = tangential_burn(v_peri, dv_mag);
+    let v_post = add3(v_peri, dv_inertial);
 
     Ok(StepResult {
         label: format!("Capture burn at periapsis (Δv {:.3} km/s)", dv_abs),
