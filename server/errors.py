@@ -1,8 +1,11 @@
 import asyncio
+import logging
 from functools import wraps
 from typing import Callable, TypeVar
 
 from fastapi import HTTPException
+
+logger = logging.getLogger(__name__)
 
 from leibniz.core.errors import (
     EphemerisError,
@@ -27,12 +30,15 @@ def handle_error(fn: Callable[..., T]) -> Callable[..., T]:
         except EphemerisUnavailableError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         except EphemerisError as e:
+            logger.exception("ephemeris error in %s", fn.__qualname__)
             raise HTTPException(status_code=500, detail=str(e)) from e
         except NativeError as e:
+            logger.exception("native error in %s", fn.__qualname__)
             raise HTTPException(status_code=500, detail=str(e)) from e
         except HTTPException:
             raise
         except Exception as e:
+            logger.exception("unhandled error in %s", fn.__qualname__)
             raise HTTPException(status_code=500, detail=str(e)) from e
 
     @wraps(fn)
@@ -46,12 +52,15 @@ def handle_error(fn: Callable[..., T]) -> Callable[..., T]:
         except EphemerisUnavailableError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         except EphemerisError as e:
+            logger.exception("ephemeris error in %s", fn.__qualname__)
             raise HTTPException(status_code=500, detail=str(e)) from e
         except NativeError as e:
+            logger.exception("native error in %s", fn.__qualname__)
             raise HTTPException(status_code=500, detail=str(e)) from e
         except HTTPException:
             raise
         except Exception as e:
+            logger.exception("unhandled error in %s", fn.__qualname__)
             raise HTTPException(status_code=500, detail=str(e)) from e
 
     if asyncio.iscoroutinefunction(fn):

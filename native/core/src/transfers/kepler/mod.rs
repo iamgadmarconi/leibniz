@@ -263,7 +263,9 @@ pub fn ic2par_ta(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
         let cos_ta = (ea.cos() - ecc) / (1.0 - ecc * ea.cos());
         sin_ta.atan2(cos_ta)
     } else {
-        let tan_half = ((ecc + 1.0) / (ecc - 1.0)).sqrt() * ea.tan();
+        // Inverse of ic2par's Gudermannian: g = 2·atan(√((e−1)/(e+1))·tan(ν/2))
+        // ⇒ tan(ν/2) = √((e+1)/(e−1))·tan(g/2)
+        let tan_half = ((ecc + 1.0) / (ecc - 1.0)).sqrt() * (ea / 2.0).tan();
         2.0 * tan_half.atan()
     };
     el[5] = if ta < 0.0 { ta + 2.0 * PI } else { ta };
