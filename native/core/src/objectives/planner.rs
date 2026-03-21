@@ -162,10 +162,11 @@ fn execute_step(
                         solve_hyperbolic_capture(&capture_ctx, target_elements)?
                     };
 
-                    // Tag VNB capture burns with the body's state as frame_origin
+                    // Tag VNB capture burns with the body's state at each burn's epoch
                     for burn in &mut capture_result.burns {
                         if burn.frame == crate::maneuvers::types::BurnFrame::Vnb {
-                            burn.frame_origin = body_state;
+                            let burn_epoch = burn.epoch().unwrap_or(ctx.epoch);
+                            burn.frame_origin = body_table.state_at(burn_epoch);
                         }
                     }
 
