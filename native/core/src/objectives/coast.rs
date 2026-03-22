@@ -57,6 +57,7 @@ pub(super) fn coast_to_event(
         delta_v: 0.0,
         final_state: join_state(r_f, v_f),
         final_epoch: ctx.epoch + dt,
+        metadata: None,
     })
 }
 

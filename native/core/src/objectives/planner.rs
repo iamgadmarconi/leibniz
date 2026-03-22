@@ -5,7 +5,7 @@ use super::{
         transfer::{
             solve_bielliptic, solve_capture_and_circularize, solve_circularize, solve_escape,
             solve_hohmann, solve_hyperbolic_capture, solve_lambert_arc, solve_match_plane,
-            solve_plane_change, solve_tangential_burn,
+            solve_multi_burn_insertion, solve_plane_change, solve_tangential_burn,
         },
     },
 };
@@ -90,6 +90,8 @@ fn execute_step(
             target_position,
             target_velocity,
             tof_bounds,
+            max_revolutions,
+            prograde,
         } => {
             let target_pos = target_position.ok_or_else(|| {
                 LeibnizError::validation("Lambert arc requires a target position")
@@ -100,10 +102,39 @@ fn execute_step(
             let a_t = (r1 + r2) / 2.0;
             let hohmann_tof = std::f64::consts::PI * (a_t.powi(3) / ctx.mu).sqrt();
             let tof = hohmann_tof.clamp(tof_bounds[0], tof_bounds[1]);
-            solve_lambert_arc(ctx, target_pos, *target_velocity, tof)
+            solve_lambert_arc(
+                ctx,
+                target_pos,
+                *target_velocity,
+                tof,
+                *max_revolutions,
+                *prograde,
+            )
         }
 
-        StepKind::Escape { c3, direction } => solve_escape(ctx, *c3, *direction),
+        StepKind::Escape {
+            c3,
+            direction,
+            body,
+        } => {
+            let mut result = solve_escape(ctx, *c3, *direction)?;
+
+            // Tag VNB escape burns with the departure body's state (for n-body
+            // frame resolution), mirroring the capture pattern at lines 168-174.
+            if let Some(body_name) = body {
+                if let Some(body_table) = ctx.find_body(body_name) {
+                    for burn in &mut result.burns {
+                        if burn.frame == crate::maneuvers::types::BurnFrame::Vnb {
+                            let burn_epoch = burn.epoch().unwrap_or(ctx.epoch);
+                            burn.frame_origin = body_table.state_at(burn_epoch);
+                            burn.frame_body = Some(body_name.to_string());
+                        }
+                    }
+                }
+            }
+
+            Ok(result)
+        }
 
         StepKind::Capture {
             v_inf: _,
@@ -158,8 +189,14 @@ fn execute_step(
                 });
 
                 let mut result = if energy > 0.0 {
-                    // Hyperbolic approach: analytical capture + periapsis SMA burn
-                    let mut capture_result = if let Some(a_target) = sma_target {
+                    // Hyperbolic approach: select insertion strategy based on targets.
+                    let has_ecc = target_elements.iter().any(|t| {
+                        t.element == crate::objectives::types::OrbitalElement::Eccentricity
+                    });
+                    let mut capture_result = if has_ecc && sma_target.is_some() {
+                        // Full multi-burn insertion when both SMA and eccentricity are targeted
+                        solve_multi_burn_insertion(&capture_ctx, target_elements)?
+                    } else if let Some(a_target) = sma_target {
                         solve_capture_and_circularize(&capture_ctx, target_elements, a_target)?
                     } else {
                         solve_hyperbolic_capture(&capture_ctx, target_elements)?
@@ -170,6 +207,7 @@ fn execute_step(
                         if burn.frame == crate::maneuvers::types::BurnFrame::Vnb {
                             let burn_epoch = burn.epoch().unwrap_or(ctx.epoch);
                             burn.frame_origin = body_table.state_at(burn_epoch);
+                            burn.frame_body = Some(body_name.to_string());
                         }
                     }
 
@@ -269,6 +307,7 @@ fn execute_step(
                 delta_v: 0.0,
                 final_state: ctx.state,
                 final_epoch: ctx.epoch,
+                metadata: None,
             })
         }
     }
@@ -276,10 +315,14 @@ fn execute_step(
 
 /// Propagate (coast) until a condition is met. Returns the state at the
 /// condition without adding any burns.
+///
+/// In n-body mode, duration and epoch coasts use the n-body model from
+/// ephemerides. Event coasts delegate to `coast_to_event` which handles
+/// its own dynamics dispatch.
 fn execute_coast(
     until: &CoastUntil,
     ctx: &PlanningContext,
-    _integrator: IntegratorConfig,
+    integrator: IntegratorConfig,
 ) -> LeibnizResult<StepResult> {
     use crate::transfers::kepler::propagate_kep;
 
@@ -287,13 +330,14 @@ fn execute_coast(
 
     match until {
         CoastUntil::Duration(dt) => {
-            let (r_f, v_f) = propagate_kep(r, v, *dt, ctx.mu);
+            let (r_f, v_f) = coast_propagate(r, v, *dt, ctx, integrator)?;
             Ok(StepResult {
                 label: format!("Coast {dt:.1} s"),
                 burns: vec![],
                 delta_v: 0.0,
                 final_state: join_state(r_f, v_f),
                 final_epoch: ctx.epoch + dt,
+                metadata: None,
             })
         }
         CoastUntil::Epoch(t) => {
@@ -301,18 +345,74 @@ fn execute_coast(
             if dt < 0.0 {
                 return Err(LeibnizError::validation("coast epoch is in the past"));
             }
-            let (r_f, v_f) = propagate_kep(r, v, dt, ctx.mu);
+            let (r_f, v_f) = coast_propagate(r, v, dt, ctx, integrator)?;
             Ok(StepResult {
                 label: format!("Coast to epoch {t:.1} s"),
                 burns: vec![],
                 delta_v: 0.0,
                 final_state: join_state(r_f, v_f),
                 final_epoch: *t,
+                metadata: None,
             })
         }
-        CoastUntil::Event(event, occurrence) => {
-            return coast_to_event(r, v, ctx, event, *occurrence);
+        CoastUntil::Event(event, occurrence) => coast_to_event(r, v, ctx, event, *occurrence),
+    }
+}
+
+/// Propagate a coast arc using the appropriate dynamics model.
+///
+/// In n-body mode, builds an NBody model from ephemerides and propagates
+/// via the adaptive integrator. In two-body/CR3BP mode, uses analytical
+/// Kepler propagation.
+fn coast_propagate(
+    r: [f64; 3],
+    v: [f64; 3],
+    dt: f64,
+    ctx: &PlanningContext,
+    integrator: IntegratorConfig,
+) -> LeibnizResult<([f64; 3], [f64; 3])> {
+    use crate::transfers::kepler::propagate_kep;
+
+    match ctx.dynamics_mode {
+        DynamicsMode::NBody => {
+            if let Some(ephem) = ctx.body_ephemerides.as_deref() {
+                let model = super::problems::transfer::build_nbody_from_ephemerides(
+                    ephem,
+                    ctx.epoch,
+                    ctx.epoch + dt,
+                )?;
+                let y0 = join_state(r, v);
+                let t_eval = [0.0, dt];
+                let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+                let result = crate::integrators::dispatch(
+                    integrator,
+                    &mut rhs,
+                    &y0,
+                    &t_eval,
+                    false,
+                    None,
+                    &crate::propagation::EventOptions::default(),
+                )?;
+                let n = result.times.len();
+                let dim = 6;
+                let idx = (n - 1) * dim;
+                Ok((
+                    [
+                        result.states_flat[idx],
+                        result.states_flat[idx + 1],
+                        result.states_flat[idx + 2],
+                    ],
+                    [
+                        result.states_flat[idx + 3],
+                        result.states_flat[idx + 4],
+                        result.states_flat[idx + 5],
+                    ],
+                ))
+            } else {
+                Ok(propagate_kep(r, v, dt, ctx.mu))
+            }
         }
+        _ => Ok(propagate_kep(r, v, dt, ctx.mu)),
     }
 }
 
@@ -326,10 +426,21 @@ fn build_dynamics_model(ctx: &PlanningContext) -> LeibnizResult<Box<dyn Dynamics
             Ok(Box::new(TwoBody::new(ctx.mu)))
         }
         DynamicsMode::NBody => {
-            // N-body requires the Python service layer to set up the full model.
-            // Use two-body as the optimization model (the Python layer will
-            // re-propagate in n-body once burns are determined).
-            Ok(Box::new(TwoBody::new(ctx.mu)))
+            // Build a real NBody model from body ephemerides when available.
+            if let Some(ephem) = ctx.body_ephemerides.as_deref() {
+                let t_end = ephem
+                    .iter()
+                    .filter_map(|t| t.times.last().copied())
+                    .fold(f64::MAX, f64::min);
+                match super::problems::transfer::build_nbody_from_ephemerides(
+                    ephem, ctx.epoch, t_end,
+                ) {
+                    Ok(model) => Ok(Box::new(model) as Box<dyn DynamicsModel>),
+                    Err(_) => Ok(Box::new(TwoBody::new(ctx.mu))),
+                }
+            } else {
+                Ok(Box::new(TwoBody::new(ctx.mu)))
+            }
         }
     }
 }

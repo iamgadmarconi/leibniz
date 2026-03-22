@@ -1,4 +1,4 @@
-import { Color, Frustum, Group, Matrix4, Mesh, MeshPhongMaterial, Sphere, Vector3 } from "three";
+import { Color, Frustum, Group, Matrix4, Mesh, MeshPhongMaterial, NoColorSpace, Sphere, Vector2, Vector3 } from "three";
 import {
   tileCenterDirection,
   tileAngularRadius,
@@ -19,6 +19,7 @@ const _inverseWorld = new Matrix4();
 const _frustum = new Frustum();
 const _projScreenMatrix = new Matrix4();
 const _sphere = new Sphere();
+const _normalScale = new Vector2(0.85, 0.85);
 
 class QuadtreeNode {
   constructor(face, level, col, row) {
@@ -32,6 +33,7 @@ class QuadtreeNode {
     this.material = null;
     this.visible = false;
     this.textureLoaded = false;
+    this.normalLoaded = false;
     this.centerDir = tileCenterDirection(face, level, col, row);
     this.angularRadius = tileAngularRadius(level);
   }
@@ -50,6 +52,7 @@ class QuadtreeNode {
     }
     this.mesh = null;
     this.textureLoaded = false;
+    this.normalLoaded = false;
     if (this.children) {
       for (const child of this.children) child.dispose();
       this.children = null;
@@ -63,8 +66,15 @@ export class EarthLOD {
     this.group = new Group();
     this.group.name = "earth-lod";
     this.textureManager = new TileTextureManager();
+    this.normalManager = new TileTextureManager({
+      prefix: "n_",
+      extension: "png",
+      colorSpace: NoColorSpace,
+      maxCached: 96,
+    });
     this.roots = [];
     this.enabled = false;
+    this.normalsEnabled = false;
     this.fallbackMesh = null;
     this._probed = false;
     this._level0Ready = false;
@@ -97,9 +107,16 @@ export class EarthLOD {
       this.textureManager.probe().then((available) => {
         this.enabled = available;
         if (available) {
-          // Pre-request all 6 level-0 tiles immediately
           for (let f = 0; f < NUM_FACES; f++) {
             this.textureManager.request(f, 0, 0, 0);
+          }
+        }
+      });
+      this.normalManager.probe().then((available) => {
+        this.normalsEnabled = available;
+        if (available) {
+          for (let f = 0; f < NUM_FACES; f++) {
+            this.normalManager.request(f, 0, 0, 0);
           }
         }
       });
@@ -159,9 +176,10 @@ export class EarthLOD {
 
     if (screenSize > SPLIT_THRESHOLD && node.level < MAX_LEVEL) {
       this._ensureChildren(node);
-      // Pre-request all children textures
+      // Pre-request all children textures (color + normal)
       for (const child of node.children) {
         this.textureManager.request(child.face, child.level, child.col, child.row);
+        if (this.normalsEnabled) this.normalManager.request(child.face, child.level, child.col, child.row);
       }
       // Only hide parent once ALL children have their textures ready
       const allChildrenReady = node.children.every(
@@ -225,6 +243,17 @@ export class EarthLOD {
 
     if (!node.mesh) {
       this._createNodeMesh(node);
+    }
+
+    // Apply normal map if available (non-blocking — tiles show without normals while loading)
+    if (this.normalsEnabled) {
+      const normalTex = this.normalManager.request(node.face, node.level, node.col, node.row);
+      if (normalTex && !node.normalLoaded) {
+        node.material.normalMap = normalTex;
+        node.material.normalScale = _normalScale;
+        node.material.needsUpdate = true;
+        node.normalLoaded = true;
+      }
     }
 
     if (tex) {
@@ -293,6 +322,7 @@ export class EarthLOD {
     node.mesh.visible = false;
     node.visible = false;
     node.textureLoaded = false;
+    node.normalLoaded = false;
     this.group.add(node.mesh);
   }
 
@@ -302,6 +332,7 @@ export class EarthLOD {
       root.dispose();
     }
     this.textureManager.dispose();
+    this.normalManager.dispose();
     if (this.group.parent) {
       this.group.parent.remove(this.group);
     }

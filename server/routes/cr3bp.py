@@ -3,12 +3,14 @@
 from fastapi import APIRouter
 
 from leibniz.api.cr3bp import CR3BP
+from leibniz.catalog.cr3bp import CR3BP_SYSTEMS
 from leibniz.types.requests.cr3bp import (
     CR3BPCenterManifoldMapLiftPointRequest,
     CR3BPCenterManifoldMapRequest,
     CR3BPCenterManifoldRequest,
     CR3BPHeteroclinicConnectionsRequest,
     CR3BPInitialConditionRequest,
+    CR3BPLibrationPointsBulkRequest,
     CR3BPLibrationPointsRequest,
     CR3BPManifoldRequest,
     CR3BPOrbitFamilyRequest,
@@ -19,6 +21,7 @@ from leibniz.types.responses.cr3bp import (
     CR3BPCenterManifoldResponse,
     CR3BPHeteroclinicConnectionsResponse,
     CR3BPInitialConditionResponse,
+    CR3BPLibrationPointsBulkResponse,
     CR3BPLibrationPointsResponse,
     CR3BPManifoldResponse,
     CR3BPOrbitFamilyResponse,
@@ -42,6 +45,29 @@ def cr3bp_libration_points(req: CR3BPLibrationPointsRequest):
         mu=cr3bp.mu,
         points=points,
     )
+
+
+@router.post("/libration-points/bulk")
+@handle_error
+def cr3bp_libration_points_bulk(req: CR3BPLibrationPointsBulkRequest):
+    """Compute L1-L5 for many systems in one round-trip (used for artifact preload)."""
+    requested = [s.strip().lower() for s in req.systems if s and str(s).strip()]
+    system_ids = list(dict.fromkeys(requested)) if requested else list(CR3BP_SYSTEMS.keys())
+    results: list[CR3BPLibrationPointsResponse] = []
+    for sid in system_ids:
+        cr3bp = CR3BP(sid)
+        info = cr3bp.system_info
+        points = cr3bp.libration_points()
+        results.append(
+            CR3BPLibrationPointsResponse(
+                system=sid,
+                primary=info.get("primary", ""),
+                secondary=info.get("secondary", ""),
+                mu=cr3bp.mu,
+                points=points,
+            )
+        )
+    return CR3BPLibrationPointsBulkResponse(results=results)
 
 
 @router.post("/initial-conditions")

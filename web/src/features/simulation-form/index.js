@@ -280,7 +280,7 @@ export function createSimulationFormController(config) {
       details.className = "gs-card-details";
       details.innerHTML =
         `<span>Code: <strong>${gs.code}</strong></span>` +
-        `<span>Complex: <strong>${gs.complex}</strong></span>` +
+        `<span>Complex: <strong>${gs.station_complex}</strong></span>` +
         `<span>SPICE ID: <strong>${gs.spice_id}</strong></span>` +
         `<span>Network: <strong>${gs.network}</strong></span>`;
 

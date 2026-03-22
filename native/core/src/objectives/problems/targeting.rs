@@ -17,10 +17,7 @@ use crate::{
     integrators::{self, IntegratorConfig},
     math::{cross3, dot3, join_state, norm3, normalize3, scale3},
     propagation::EventOptions,
-    transfers::flyby::{
-        bplane_frame,
-        types::BPlane,
-    },
+    transfers::flyby::{bplane_frame, types::BPlane},
 };
 
 // ---------------------------------------------------------------------------
@@ -31,9 +28,9 @@ use crate::{
 pub(crate) fn shooting_convergence() -> ConvergenceOptions {
     ConvergenceOptions {
         max_attempts: 30,
-        tol: 1.0e-3,
-        max_delta: Some(0.1),
-        fd_step: 1.0e-7,
+        tol: 1.0,             // 1 km position — GMAT/STK standard for preliminary design
+        max_delta: Some(1.0), // 1 km/s per iteration
+        fd_step: 1.0e-5,      // ~10 m/s perturbation — stable FD signal
     }
 }
 
@@ -51,9 +48,9 @@ pub(crate) fn shooting_line_search() -> LineSearchOptions {
 pub(crate) fn bplane_convergence() -> ConvergenceOptions {
     ConvergenceOptions {
         max_attempts: 20,
-        tol: 1.0,
-        max_delta: Some(0.05),
-        fd_step: 1.0e-6,
+        tol: 1.0,             // 1 km B-plane
+        max_delta: Some(0.5), // 500 m/s per iteration
+        fd_step: 1.0e-5,      // ~10 m/s perturbation — consistent with shooting
     }
 }
 
@@ -79,7 +76,9 @@ pub(crate) fn bplane_from_state(
     let v_mag = norm3(v);
 
     if r_mag < 1.0e-10 {
-        return Err(LeibnizError::validation("radius too small for B-plane computation"));
+        return Err(LeibnizError::validation(
+            "radius too small for B-plane computation",
+        ));
     }
 
     // Specific orbital energy
@@ -114,8 +113,8 @@ pub(crate) fn bplane_from_state(
         )));
     }
 
-    let e_hat = normalize3(e_vec)
-        .ok_or_else(|| LeibnizError::validation("zero eccentricity vector"))?;
+    let e_hat =
+        normalize3(e_vec).ok_or_else(|| LeibnizError::validation("zero eccentricity vector"))?;
 
     // In-plane perpendicular: p̂ = ĥ × ê
     let p_hat = cross3(h_hat, e_hat);
@@ -163,7 +162,15 @@ pub(crate) fn bplane_from_state(
         "B-magnitude inconsistency: {b_mag} vs {b_mag_check}"
     );
 
-    Ok((BPlane { b_t, b_r, b_mag, beta }, v_inf_in))
+    Ok((
+        BPlane {
+            b_t,
+            b_r,
+            b_mag,
+            beta,
+        },
+        v_inf_in,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -231,8 +238,7 @@ impl CorrectionOperator for TransferShootingOperator<'_> {
 
     fn reconstruct_state(&self, params: &[f64]) -> Vec<f64> {
         vec![
-            self.r0[0], self.r0[1], self.r0[2],
-            params[0], params[1], params[2],
+            self.r0[0], self.r0[1], self.r0[2], params[0], params[1], params[2],
         ]
     }
 
@@ -257,7 +263,12 @@ impl CorrectionOperator for TransferShootingOperator<'_> {
 ///
 /// The 2×3 underdetermined system is solved via pseudo-inverse (minimum-norm
 /// correction), matching the standard B-plane targeting formulation.
-pub(crate) struct BPlaneTargetingOperator {
+///
+/// The operator propagates the approach trajectory under the provided dynamics
+/// model before evaluating the B-plane from the osculating orbit at the
+/// propagated state. This follows the GMAT `DifferentialCorrector` pattern:
+/// perturb departure velocity → re-propagate full arc → evaluate B-plane.
+pub(crate) struct BPlaneTargetingOperator<'a> {
     /// Current position relative to body (km).
     pub r0: [f64; 3],
     /// Initial guess for body-relative velocity (km/s).
@@ -266,37 +277,67 @@ pub(crate) struct BPlaneTargetingOperator {
     pub b_target: BPlane,
     /// Body gravitational parameter (km³/s²).
     pub mu_body: f64,
+    /// Dynamics model for propagating the approach arc.
+    pub model: &'a dyn DynamicsModel,
+    /// Integrator configuration.
+    pub integrator: IntegratorConfig,
+    /// Time to propagate (seconds) — typically the Kepler estimate of
+    /// time-to-periapsis from the initial state.
+    pub propagation_time: f64,
 }
 
-impl CorrectionOperator for BPlaneTargetingOperator {
+impl CorrectionOperator for BPlaneTargetingOperator<'_> {
     fn initial_guess(&self) -> Vec<f64> {
         self.v0_guess.to_vec()
     }
 
     fn residual(&self, params: &[f64]) -> LeibnizResult<Vec<f64>> {
         let v0 = [params[0], params[1], params[2]];
+        let y0 = join_state(self.r0, v0);
 
-        // Compute B-plane from the current state. For the near-body hyperbolic
-        // approach, the B-plane is well-defined from the osculating orbit at the
-        // current position without needing to propagate to periapsis.
-        let (bp, _) = bplane_from_state(self.r0, v0, self.mu_body)?;
+        // Propagate the approach arc under the provided dynamics model.
+        let t_eval = [0.0, self.propagation_time];
+        let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| self.model.rhs(t, y, out);
+        let result = integrators::dispatch(
+            self.integrator,
+            &mut rhs,
+            &y0,
+            &t_eval,
+            false,
+            None,
+            &EventOptions::default(),
+        )?;
 
-        Ok(vec![
-            bp.b_t - self.b_target.b_t,
-            bp.b_r - self.b_target.b_r,
-        ])
+        // Extract the propagated state and compute B-plane from the
+        // osculating hyperbolic orbit there.
+        let n = result.times.len();
+        let dim = self.model.dim();
+        let idx = (n - 1) * dim;
+        let r_f = [
+            result.states_flat[idx],
+            result.states_flat[idx + 1],
+            result.states_flat[idx + 2],
+        ];
+        let v_f = [
+            result.states_flat[idx + 3],
+            result.states_flat[idx + 4],
+            result.states_flat[idx + 5],
+        ];
+
+        let (bp, _) = bplane_from_state(r_f, v_f, self.mu_body)?;
+
+        Ok(vec![bp.b_t - self.b_target.b_t, bp.b_r - self.b_target.b_r])
     }
 
     fn reconstruct_state(&self, params: &[f64]) -> Vec<f64> {
         vec![
-            self.r0[0], self.r0[1], self.r0[2],
-            params[0], params[1], params[2],
+            self.r0[0], self.r0[1], self.r0[2], params[0], params[1], params[2],
         ]
     }
 
     fn event_hit(&self, params: &[f64]) -> LeibnizResult<SectionHit> {
         Ok(SectionHit {
-            time: 0.0,
+            time: self.propagation_time,
             state: self.reconstruct_state(params),
             point2d: [0.0, 0.0],
             trajectory_index: 0,
@@ -344,7 +385,12 @@ mod tests {
 
     /// Build a body-relative state on a hyperbolic approach by starting at
     /// periapsis and propagating backward.
-    fn hyperbolic_state(v_inf_mag: f64, r_p: f64, mu: f64, coast_back: f64) -> ([f64; 3], [f64; 3]) {
+    fn hyperbolic_state(
+        v_inf_mag: f64,
+        r_p: f64,
+        mu: f64,
+        coast_back: f64,
+    ) -> ([f64; 3], [f64; 3]) {
         let v_p = (v_inf_mag * v_inf_mag + 2.0 * mu / r_p).sqrt();
         let r_peri = [r_p, 0.0, 0.0];
         let v_peri = [0.0, v_p, 0.0];
@@ -370,7 +416,8 @@ mod tests {
         assert!(
             (bp_computed.b_mag - b_expected).abs() < 1.0,
             "B magnitude mismatch: computed={:.3}, expected={:.3}",
-            bp_computed.b_mag, b_expected,
+            bp_computed.b_mag,
+            b_expected,
         );
     }
 
@@ -385,8 +432,7 @@ mod tests {
         let (bp, _) = bplane_from_state(r, v, mu).unwrap();
 
         // Recover r_p from B-plane coordinates
-        let (r_p_recovered, _) =
-            rp_beta_from_bplane(bp.b_t, bp.b_r, v_inf_mag, mu).unwrap();
+        let (r_p_recovered, _) = rp_beta_from_bplane(bp.b_t, bp.b_r, v_inf_mag, mu).unwrap();
 
         assert!(
             (r_p_recovered - r_p).abs() < 1.0,
@@ -438,12 +484,8 @@ mod tests {
             integrator: test_integrator(),
         };
 
-        let result = newton::solve(
-            &operator,
-            shooting_convergence(),
-            shooting_line_search(),
-        )
-        .unwrap();
+        let result =
+            newton::solve(&operator, shooting_convergence(), shooting_line_search()).unwrap();
 
         // Should converge immediately (exact initial guess)
         assert!(
@@ -493,12 +535,8 @@ mod tests {
             integrator: test_integrator(),
         };
 
-        let result = newton::solve(
-            &operator,
-            shooting_convergence(),
-            shooting_line_search(),
-        )
-        .unwrap();
+        let result =
+            newton::solve(&operator, shooting_convergence(), shooting_line_search()).unwrap();
 
         assert!(
             result.residual_norm < 1.0e-3,
@@ -527,9 +565,10 @@ mod tests {
         let v_inf_mag = 3.0;
         let r_p = 3_600.0;
         let mu = MU_MARS;
+        let coast_back = 50_000.0;
 
         // Build state on incoming leg
-        let (r, v) = hyperbolic_state(v_inf_mag, r_p, mu, 50_000.0);
+        let (r, v) = hyperbolic_state(v_inf_mag, r_p, mu, coast_back);
 
         // Compute the current B-plane, then target a slightly different one
         let (bp_current, _) = bplane_from_state(r, v, mu).unwrap();
@@ -540,18 +579,22 @@ mod tests {
             beta: 0.0,
         };
 
+        let twobody = TwoBody::new(mu);
         let operator = BPlaneTargetingOperator {
             r0: r,
             v0_guess: v,
             b_target,
             mu_body: mu,
+            model: &twobody,
+            integrator: test_integrator(),
+            propagation_time: coast_back,
         };
 
         let conv = ConvergenceOptions {
             max_attempts: 20,
             tol: 0.1,
-            max_delta: Some(0.1),
-            fd_step: 1.0e-6,
+            max_delta: Some(0.5),
+            fd_step: 1.0e-5,
         };
 
         let result = newton::solve(&operator, conv, shooting_line_search()).unwrap();

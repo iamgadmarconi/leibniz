@@ -3,6 +3,7 @@ export { API_BASE, request, postJson, cachedGet, createAbortable } from "./api-b
 export { fetchModels, fetchBodies, runSimulation, fetchEphemeris, fetchReframe, fetchGroundStations, fetchObjectivePlan } from "./api-core.js";
 export {
   fetchCr3bpLibrationPoints,
+  fetchCr3bpLibrationPointsBulk,
   fetchCr3bpInitialCondition,
   fetchCr3bpOrbitFamily,
   fetchCr3bpManifold,

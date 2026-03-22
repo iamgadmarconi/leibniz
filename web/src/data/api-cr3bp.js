@@ -4,6 +4,11 @@ export function fetchCr3bpLibrationPoints(system) {
   return postJson("/cr3bp/libration-points", typeof system === "string" ? { system } : system);
 }
 
+/** Libration points for many systems in one request (artifact preload). */
+export function fetchCr3bpLibrationPointsBulk(body) {
+  return postJson("/cr3bp/libration-points/bulk", body);
+}
+
 export function fetchCr3bpInitialCondition(body) {
   return postJson("/cr3bp/initial-conditions", body);
 }

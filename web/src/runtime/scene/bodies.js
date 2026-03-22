@@ -1,4 +1,4 @@
-import { Box3, BufferAttribute, CanvasTexture, ClampToEdgeWrapping, Color, ConeGeometry, CylinderGeometry, DoubleSide, FrontSide, Group, MathUtils, Mesh, MeshBasicMaterial, MeshPhongMaterial, MeshStandardMaterial, RepeatWrapping, RingGeometry, SphereGeometry, SRGBColorSpace, Texture, TextureLoader, Vector3 } from "three";
+import { Box3, BufferAttribute, CanvasTexture, ClampToEdgeWrapping, Color, ConeGeometry, CylinderGeometry, DoubleSide, FrontSide, Group, MathUtils, Mesh, MeshBasicMaterial, MeshPhongMaterial, MeshStandardMaterial, NoColorSpace, RepeatWrapping, RingGeometry, SphereGeometry, SRGBColorSpace, Texture, TextureLoader, Vector3 } from "three";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { createEarthSurfaceMaterial, setupEarthLOD, loadEarthDetailTextures } from "./earth-renderer.js";
 import { swallow } from "../../app/errors.js";
@@ -42,7 +42,7 @@ export const BODY_DEFAULTS = {
   venus: { texture: "assets/venus/venus_surface.jpg", atmosphereTexture: "assets/venus/venus_atmosphere.jpg", atmosphereOpacity: 0.55, baseColor: [232, 205, 160], accent: [200, 170, 120], emissive: false, style: "banded", obliquity: 177.36, rotationPeriod: 243.023, primeMeridianDeg: 160.20 },
   earth: {
     texture: "assets/earth/earth_daymap.jpg",
-    bumpTexture: "assets/earth/earth_bump.jpg",
+    normalTexture: "assets/earth/earth_normal.png",
     specularTexture: "assets/earth/earth_spec.jpg",
     atmosphereTexture: "assets/earth/earth_clouds.jpg",
     atmosphereMode: "clouds",
@@ -641,11 +641,11 @@ function loadRingTexture(bodyId, onLoaded) {
   });
 }
 
-function loadSurfaceDetailTexture(bodyId, key, onLoaded) {
+function loadSurfaceDetailTexture(bodyId, key, onLoaded, options = {}) {
   const defaults = BODY_DEFAULTS[bodyId];
   const texturePath = defaults?.[key];
   if (!texturePath) return;
-  loadTextureWithFallback(texturePath, surfaceDetailTextureCache, `${bodyId}:${key}`, { onLoaded });
+  loadTextureWithFallback(texturePath, surfaceDetailTextureCache, `${bodyId}:${key}`, { onLoaded, ...options });
 }
 
 function loadTextureCandidate(path) {
@@ -815,6 +815,18 @@ export async function preloadBodyAssets({ bodyIds = Object.keys(BODY_DEFAULTS), 
         `detail:${bodyId}:bump`,
         `${bodyId} bump map`,
         () => ensureTextureLoaded(defaults.bumpTexture, surfaceDetailTextureCache, `${bodyId}:bumpTexture`),
+      );
+    }
+    if (defaults.normalTexture) {
+      enqueueAssetTask(
+        tasks,
+        seenKeys,
+        `detail:${bodyId}:normal`,
+        `${bodyId} normal map`,
+        () =>
+          ensureTextureLoaded(defaults.normalTexture, surfaceDetailTextureCache, `${bodyId}:normalTexture`, {
+            colorSpace: NoColorSpace,
+          }),
       );
     }
     if (defaults.specularTexture) {

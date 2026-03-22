@@ -2,7 +2,7 @@ import { Vector3 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 export class CameraController {
-  constructor(camera, domElement, scene) {
+  constructor(camera, domElement, scene, { onFocusChange } = {}) {
     this.camera = camera;
     this.scene = scene;
     this.controls = new OrbitControls(camera, domElement);
@@ -11,6 +11,7 @@ export class CameraController {
     this.controls.minDistance = 0.0001;
     this.controls.maxDistance = 80000;
 
+    this._onFocusChange = onFocusChange || null;
     this.currentFocus = null;
     this._transitioning = false;
     this._transitionStart = 0;
@@ -22,8 +23,10 @@ export class CameraController {
   }
 
   focusBody(bodyName, position, radius) {
+    const changed = this.currentFocus !== bodyName;
     this.currentFocus = bodyName;
     this._transitioning = true;
+    if (changed && this._onFocusChange) this._onFocusChange(bodyName);
     this._transitionStart = performance.now() / 1000;
 
     this._startTarget.copy(this.controls.target);
@@ -41,8 +44,10 @@ export class CameraController {
   }
 
   clearFocus() {
+    const changed = this.currentFocus !== null;
     this.currentFocus = null;
     this._transitioning = false;
+    if (changed && this._onFocusChange) this._onFocusChange(null);
   }
 
   trackBody(position) {

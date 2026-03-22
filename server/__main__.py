@@ -17,5 +17,5 @@ if __name__ == "__main__":
         port=9000,
         reload=True,
         log_level="info",
-        access_log=False,
+        access_log=True,
     )

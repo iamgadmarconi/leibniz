@@ -55,6 +55,7 @@ import {
   fetchReframe,
   fetchCr3bpInitialCondition,
   fetchCr3bpLibrationPoints,
+  fetchCr3bpLibrationPointsBulk,
   fetchCr3bpManifold,
   fetchCr3bpOrbitFamily,
   fetchCr3bpCenterManifold,
@@ -341,7 +342,8 @@ function initServicesPhase({ sessionId, els, logger, startup }) {
       workflowHeteroclinicTargetArtifactEl: els.workflowHeteroclinicTargetArtifactEl,
     },
     appendWorkflowLog: () => {},
-    preloadLibrationArtifact: ({ systemId }) => fetchCr3bpLibrationPoints({ system: systemId, session_id: sessionId }),
+    preloadLibrationArtifacts: ({ systemIds }) =>
+      fetchCr3bpLibrationPointsBulk({ systems: systemIds, session_id: sessionId }),
     getArtifactActionSpecs,
     onArtifactAction,
     ...artLibCallbacks,

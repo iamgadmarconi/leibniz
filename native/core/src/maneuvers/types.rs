@@ -157,6 +157,10 @@ pub struct ImpulsiveBurnSpec {
     /// burn epoch. Used to compute relative state for LVLH/VNB in n-body mode.
     /// Defaults to zero (correct when the integration frame is body-centered).
     pub frame_origin: [f64; 6],
+    /// Body name for deferred VNB/LVLH frame resolution. When set, the
+    /// propagator can look up the body state at execution time instead of
+    /// relying on the pre-baked `frame_origin`.
+    pub frame_body: Option<String>,
     /// Epoch resolved during propagation (filled for event-triggered burns).
     pub resolved_epoch: Option<f64>,
 }
@@ -169,6 +173,7 @@ impl ImpulsiveBurnSpec {
             delta_v,
             frame: BurnFrame::Inertial,
             frame_origin: [0.0; 6],
+            frame_body: None,
             resolved_epoch: Some(epoch),
         }
     }
@@ -180,6 +185,7 @@ impl ImpulsiveBurnSpec {
             delta_v,
             frame,
             frame_origin: [0.0; 6],
+            frame_body: None,
             resolved_epoch: Some(epoch),
         }
     }
@@ -191,6 +197,7 @@ impl ImpulsiveBurnSpec {
             delta_v,
             frame,
             frame_origin: [0.0; 6],
+            frame_body: None,
             resolved_epoch: None,
         }
     }
