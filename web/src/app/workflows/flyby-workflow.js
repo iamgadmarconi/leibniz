@@ -584,7 +584,10 @@ export function createFlybyWorkflow(ctx, spec) {
 
     const bodyEphem = normalizeBodyEphemeris(result.body_ephemeris);
     await ctx.scene.handleSimulationResult(
-      { times: result.trajectory?.times, states: result.trajectory?.states, body_ephemeris: bodyEphem },
+      {
+        trajectories: [{ times: result.trajectory?.times, states: result.trajectory?.states, name: "spacecraft" }],
+        body_ephemeris: bodyEphem,
+      },
       formatEpoch(sol.launch_epoch), "sun",
     );
     const payload = { ...result, sequence, launch_epoch_utc: formatEpoch(sol.launch_epoch), solution: sol };
