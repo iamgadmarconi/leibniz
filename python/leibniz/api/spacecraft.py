@@ -1,21 +1,26 @@
+from __future__ import annotations
+
 from typing import Optional
 
 from ..types.models.epoch import Epoch
 from ..types.models.frames import ReferenceFrame
 from ..types.models.satellite import Satellite
 from ..types.models.state import StateVector
+from .instruments.instrument import Instrument
 
 
 class Spacecraft:
-    """A physical spacecraft with state and properties.
+    """A physical spacecraft with state, properties, and instruments.
 
     The spacecraft is a passive object — it describes *what* is being
     simulated, not *where* (Scenario) or *how it maneuvers* (Planner).
+    Instruments are composable layers that can be added and removed at will.
 
     Usage::
 
         sc = Spacecraft("hubble", mass_kg=11110, area_m2=60)
         sc.set_state([6678, 0, 0, 0, 7.73, 0], epoch=Epoch(value=0.0))
+        sc.add_instrument(Instrument.circular("wfpc2", half_angle_deg=2.5))
     """
 
     def __init__(
@@ -32,6 +37,7 @@ class Spacecraft:
             name=name, mass_kg=mass_kg, area_m2=area_m2, cd=cd, cr=cr, color=color,
         )
         self._state: Optional[StateVector] = None
+        self._instruments: dict[str, Instrument] = {}
 
     # -- Properties ----------------------------------------------------------
 
@@ -47,6 +53,10 @@ class Spacecraft:
     def state(self) -> Optional[StateVector]:
         return self._state
 
+    @property
+    def instruments(self) -> dict[str, Instrument]:
+        return dict(self._instruments)
+
     # -- State ---------------------------------------------------------------
 
     def set_state(
@@ -59,8 +69,33 @@ class Spacecraft:
         self._state = StateVector(state_vector=state, frame=frame, epoch=epoch)
         return self
 
+    # -- Instruments ---------------------------------------------------------
+
+    def add_instrument(self, instrument: Instrument) -> Spacecraft:
+        self._instruments[instrument.name] = instrument
+        return self
+
+    def remove_instrument(self, name: str) -> Spacecraft:
+        self._instruments.pop(name, None)
+        return self
+
+    def instrument(self, name: str | None = None) -> Instrument:
+        if name is None:
+            if len(self._instruments) == 1:
+                return next(iter(self._instruments.values()))
+            raise ValueError(
+                f"spacecraft has {len(self._instruments)} instruments; specify name"
+            )
+        if name not in self._instruments:
+            raise KeyError(
+                f"no instrument '{name}' on spacecraft '{self.name}'"
+            )
+        return self._instruments[name]
+
     # -- Introspection -------------------------------------------------------
 
     def __repr__(self) -> str:
         state_str = "no state" if self._state is None else "state set"
-        return f"Spacecraft({self.name!r}, {state_str})"
+        n_inst = len(self._instruments)
+        inst_str = f", {n_inst} instrument{'s' if n_inst != 1 else ''}" if n_inst else ""
+        return f"Spacecraft({self.name!r}, {state_str}{inst_str})"

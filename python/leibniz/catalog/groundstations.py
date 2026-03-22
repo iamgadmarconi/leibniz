@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from typing import Any
 from .base import LeibnizObject
 
+from leibniz._native import GroundStation as NativeGroundStation
+
 
 @dataclass
 class GroundStation(LeibnizObject):
@@ -15,6 +17,18 @@ class GroundStation(LeibnizObject):
     network: str = ""  # e.g. "DSN", "ESTRACK"
     lat_deg: float = 0.0  # geodetic latitude (degrees)
     lon_deg: float = 0.0  # geodetic longitude (degrees east)
+    alt_km: float = 0.0  # altitude above reference sphere (km)
+    min_elevation_deg: float = 5.0  # minimum elevation mask (degrees)
+
+    def to_native(self):
+
+        return NativeGroundStation(
+            id=self.code or self.name,
+            lat_deg=self.lat_deg,
+            lon_deg=self.lon_deg,
+            min_elevation_deg=self.min_elevation_deg,
+            alt_km=self.alt_km,
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -52,6 +52,7 @@ def get_ground_stations():
             "id": gs_id, "name": gs.name, "code": gs.code,
             "spice_id": gs.spice_id, "station_complex": gs.station_complex,
             "network": gs.network, "lat_deg": gs.lat_deg, "lon_deg": gs.lon_deg,
+            "alt_km": gs.alt_km, "min_elevation_deg": gs.min_elevation_deg,
         }
         for gs_id, gs in GROUND_STATION_CATALOG.items()
     ]

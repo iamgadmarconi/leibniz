@@ -3,6 +3,7 @@ pub mod center_manifold;
 pub mod continuation;
 pub mod coordinates;
 pub mod correctors;
+pub mod coverage;
 pub mod cr3bp;
 pub mod dynamics;
 pub mod errors;
