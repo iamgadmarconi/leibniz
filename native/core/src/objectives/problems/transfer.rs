@@ -116,9 +116,10 @@ pub(crate) fn build_nbody_from_ephemerides(
 
 /// Propagate to periapsis under arbitrary dynamics via event detection.
 ///
-/// Detects the next `r · v = 0` zero-crossing (ascending direction =
-/// periapsis) using the integrator's built-in event location. Falls back
-/// to an error if no periapsis is found within `max_dt`.
+/// Detects the next ascending zero-crossing of `r · v` (negative → positive,
+/// i.e. inbound-to-outbound transition at periapsis). **Requires an inbound
+/// state** (`r · v ≤ 0`); outbound states are rejected immediately — callers
+/// should fall back to Kepler propagation (which supports negative coast times).
 fn propagate_to_periapsis_nbody(
     r: [f64; 3],
     v: [f64; 3],
@@ -126,17 +127,26 @@ fn propagate_to_periapsis_nbody(
     integrator: IntegratorConfig,
     max_dt: f64,
 ) -> LeibnizResult<([f64; 3], [f64; 3], f64)> {
+    // Reject outbound states: for hyperbolic orbits r·v > 0 means periapsis
+    // is behind us and no future ascending crossing exists. For elliptic
+    // outbound states the Kepler fallback is more efficient (signed coast).
+    let rdot_initial = dot3(r, v);
+    if rdot_initial > 0.0 {
+        return Err(LeibnizError::validation(
+            "outbound state (r·v > 0): n-body periapsis finder requires inbound trajectory",
+        ));
+    }
+
     let y0 = join_state(r, v);
     let t_eval = [0.0, max_dt];
 
-    // Event: r · v = 0, ascending (periapsis).
-    let mut rdot = |_t: f64, y: &[f64]| -> LeibnizResult<f64> {
-        Ok(y[0] * y[3] + y[1] * y[4] + y[2] * y[5]) // r · v
-    };
+    // Event: r · v = 0, ascending (r·v crosses from negative to positive = periapsis).
+    let mut rdot =
+        |_t: f64, y: &[f64]| -> LeibnizResult<f64> { Ok(y[0] * y[3] + y[1] * y[4] + y[2] * y[5]) };
     let mut event_fn = integrators::EventFn::Custom(&mut rdot);
 
     let event_options = EventOptions {
-        direction: 1, // ascending: negative → positive
+        direction: 1, // ascending: r·v goes negative → positive at periapsis
         terminal: true,
         xtol: 1.0e-10,
         gtol: 1.0e-12,
@@ -163,9 +173,6 @@ fn propagate_to_periapsis_nbody(
         }
     }
 
-    // No event found — propagate full arc and take the final state as fallback.
-    // This handles edge cases where the orbit doesn't have a periapsis within
-    // the search window (e.g., near-rectilinear or escape trajectories).
     Err(LeibnizError::validation(format!(
         "no periapsis found within {max_dt:.0} s search window"
     )))
@@ -607,11 +614,11 @@ fn solve_lambert_arc_nbody(
     let correction = newton::solve(&operator, shooting_convergence(), shooting_line_search());
 
     // Use corrected velocity if converged, otherwise fall back to Lambert.
-    let v1_transfer = match correction {
+    let (v1_transfer, correction_applied) = match correction {
         Ok(result) if result.residual_norm < 1.0 => {
-            [result.params[0], result.params[1], result.params[2]]
+            ([result.params[0], result.params[1], result.params[2]], true)
         }
-        _ => lambert.v1,
+        _ => (lambert.v1, false),
     };
 
     // Step 4: Propagate the corrected arc under n-body to get arrival velocity.
@@ -650,8 +657,13 @@ fn solve_lambert_arc_nbody(
 
     let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
 
+    let tag = if correction_applied {
+        "n-body corrected"
+    } else {
+        "two-body fallback"
+    };
     Ok(StepResult {
-        label: "Lambert arc [n-body corrected]".into(),
+        label: format!("Lambert arc [{tag}]"),
         burns,
         delta_v: total_dv,
         final_state: join_state(target_position, v2_arrival),
@@ -728,6 +740,7 @@ fn solve_hyperbolic_capture_twobody(
     let dv_vnb = [dv_mag, 0.0, 0.0];
     let dv_abs = dv_mag.abs();
 
+    // frame_origin/frame_body are set by the planner post-solve (planner.rs:197-201).
     let burns = if dv_abs > 1.0e-10 {
         vec![ImpulsiveBurnSpec::with_frame(
             peri_epoch,
@@ -825,35 +838,22 @@ fn solve_hyperbolic_capture_nbody(
     let r_corrected = r;
 
     // Re-derive the capture burn from the (possibly corrected) state.
-    // Use n-body periapsis finder if ephemerides are available, else Kepler.
+    // Reuse the n-body model built above for B-plane targeting — its time span
+    // (1.5× margin + 3600s buffer) covers the post-correction periapsis.
     let el_corrected = ic2par_ta(r_corrected, v_corrected, mu);
     let dt_kepler = signed_time_to_periapsis(&el_corrected, mu);
-
-    let (r_peri_c, v_peri_c, dt_peri) = if let Some(ephem) = ctx.body_ephemerides.as_deref() {
-        let max_dt = dt_kepler.abs() * 1.5 + 3600.0;
-        match build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + max_dt) {
-            Ok(nbody_model) => {
-                propagate_to_periapsis_nbody(
-                    r_corrected,
-                    v_corrected,
-                    &nbody_model,
-                    ctx.integrator,
-                    max_dt,
-                )
-                .unwrap_or_else(|_| {
-                    // Fallback to Kepler if n-body periapsis finder fails
-                    let (rp, vp) = propagate_kep(r_corrected, v_corrected, dt_kepler, mu);
-                    (rp, vp, dt_kepler)
-                })
-            }
-            Err(_) => {
-                let (rp, vp) = propagate_kep(r_corrected, v_corrected, dt_kepler, mu);
-                (rp, vp, dt_kepler)
-            }
-        }
-    } else {
+    let kepler_fallback = || {
         let (rp, vp) = propagate_kep(r_corrected, v_corrected, dt_kepler, mu);
         (rp, vp, dt_kepler)
+    };
+
+    let (r_peri_c, v_peri_c, dt_peri) = match nbody_model {
+        Some(ref m) => {
+            let max_dt = dt_kepler.abs() * 1.5 + 3600.0;
+            propagate_to_periapsis_nbody(r_corrected, v_corrected, m, ctx.integrator, max_dt)
+                .unwrap_or_else(|_| kepler_fallback())
+        }
+        None => kepler_fallback(),
     };
 
     let peri_epoch = ctx.epoch + dt_peri;
@@ -885,6 +885,7 @@ fn solve_hyperbolic_capture_nbody(
     let dv_mag = v_capture - v_peri_c_mag;
     let dv_abs = dv_mag.abs();
 
+    // frame_origin/frame_body are set by the planner post-solve (planner.rs:197-201).
     let burns = if dv_abs > 1.0e-10 {
         vec![ImpulsiveBurnSpec::with_frame(
             peri_epoch,
@@ -1061,9 +1062,11 @@ pub fn solve_multi_burn_insertion(
                                         [state[3], state[4], state[5]],
                                     )
                                 } else {
+                                    current_epoch += half_period;
                                     propagate_kep(r_cap, v_cap, half_period, mu)
                                 }
                             } else {
+                                current_epoch += half_period;
                                 propagate_kep(r_cap, v_cap, half_period, mu)
                             }
                         }
@@ -1099,6 +1102,7 @@ pub fn solve_multi_burn_insertion(
 
             if dv2_abs > 1.0e-10 {
                 let dv2 = tangential_burn(v_apo, dv2_mag);
+                // frame_origin/frame_body set by planner post-solve (planner.rs:197-201).
                 all_burns.push(ImpulsiveBurnSpec::with_frame(
                     current_epoch,
                     [dv2_mag, 0.0, 0.0],
@@ -1164,6 +1168,7 @@ pub fn solve_multi_burn_insertion(
                 let dv3_abs = dv3_mag.abs();
 
                 if dv3_abs > 1.0e-10 {
+                    // frame_origin/frame_body set by planner post-solve (planner.rs:197-201).
                     all_burns.push(ImpulsiveBurnSpec::with_frame(
                         current_epoch,
                         [dv3_mag, 0.0, 0.0],
@@ -1324,6 +1329,7 @@ pub fn solve_escape(
         dot3(dv_inertial, b_hat),
     ];
 
+    // frame_origin/frame_body set by planner post-solve (planner.rs:117-121).
     let burns = vec![ImpulsiveBurnSpec::with_frame(
         peri_epoch,
         dv_vnb,
