@@ -252,6 +252,36 @@ export function createSimulationFormController(config) {
     state.groundStationCatalog = stations;
     const grid = elements.optional.gsStationGrid || root.getElementById("gsStationGrid") || root.querySelector('[data-role="gsStationGrid"]');
     if (!grid) return;
+    const panel =
+      elements.optional.groundStationsPanelContent
+      || root.getElementById("groundStationsPanelContent")
+      || root.querySelector('[data-role="groundStationsPanelContent"]');
+    const showAllBtn = panel?.querySelector?.('[data-role="gsShowAllBtn"]');
+    if (showAllBtn) {
+      showAllBtn.onclick = () => {
+        for (const s of stations) {
+          state.selectedGroundStations.add(s.id);
+        }
+        for (const card of grid.querySelectorAll(".gs-card")) {
+          card.classList.add("selected");
+          const cb = card.querySelector(".gs-card-toggle");
+          if (cb) cb.checked = true;
+        }
+        ctx.notifyGroundStationsChanged?.();
+      };
+    }
+    const hideAllBtn = panel?.querySelector?.('[data-role="gsHideAllBtn"]');
+    if (hideAllBtn) {
+      hideAllBtn.onclick = () => {
+        state.selectedGroundStations.clear();
+        for (const card of grid.querySelectorAll(".gs-card")) {
+          card.classList.remove("selected");
+          const cb = card.querySelector(".gs-card-toggle");
+          if (cb) cb.checked = false;
+        }
+        ctx.notifyGroundStationsChanged?.();
+      };
+    }
     grid.innerHTML = "";
     for (const gs of stations) {
       const card = document.createElement("div");

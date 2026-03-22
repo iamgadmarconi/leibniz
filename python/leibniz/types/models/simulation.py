@@ -13,5 +13,5 @@ class SimulationResult(LeibnizBaseModel):
     trajectory: Trajectory
     derivatives: list[list[float]]
     body_ephemeris: Optional[dict[str, Trajectory]] = None
-    ground_track_terminator: Optional[GroundTrack] = None
+    ground_track: Optional[GroundTrack] = None
     resolved_maneuver_epochs: Optional[list[Epoch]] = None

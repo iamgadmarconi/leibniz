@@ -5,7 +5,7 @@
  * rotation updates, ground stations, and focus logic.
  */
 
-import { MathUtils, Quaternion, Vector3 } from "three";
+import { MathUtils, Matrix4, Quaternion, Vector3 } from "three";
 import { createBodyMesh, MIN_PIXEL_SIZE } from "./scene/bodies.js";
 import { createOrbitLine, clearOrbitLines, updateOrbitTrails } from "./scene/orbits.js";
 import { sceneBodyColors } from "./scene/colors.js";
@@ -324,14 +324,19 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
 
   function syncGroundStationMeshes(stationIds) {
     const nextIds = new Set(stationIds);
+    const removedStationIds = [];
 
     // Remove deselected stations
     for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
       if (!isGroundStationId(bodyId)) continue;
       if (nextIds.has(bodyId)) continue;
+      removedStationIds.push(bodyId);
       sctx.scene.remove(mesh);
       disposeMesh(mesh);
       delete sctx.bodyMeshes[bodyId];
+    }
+    if (removedStationIds.length > 0) {
+      sctx.hud.removeLabels(removedStationIds);
     }
 
     // Create newly-selected stations (initial position is irrelevant;
@@ -457,9 +462,73 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     return Math.atan2(xY, xX);
   }
 
+  // Re-usable temporaries for quaternion body orientation.
+  const _poleEcl = new Vector3();
+  const _poleDisp = new Vector3();
+  const _poleScene = new Vector3();
+  const _refScene = new Vector3();
+  const _bodyX = new Vector3();
+  const _bodyZ = new Vector3();
+  const _tmpV = new Vector3();
+  const _orientMat = new Matrix4();
+
+  /**
+   * Compute the body mesh quaternion from its pole direction in the
+   * current display frame and the spin angle.
+   *
+   * This replaces the old Euler approach (`rotation.x = -obliquity`,
+   * `rotation.y = spin`) which assumed the scene X axis was always the
+   * vernal equinox — incorrect for rotating frames (orbital-rotating, LVLH).
+   */
+  function orientBodyQuaternion(mesh, obliquity, poleRARad, theta, basis) {
+    const sinObl = Math.sin(obliquity);
+    const cosObl = Math.cos(obliquity);
+    const sinRA = Math.sin(poleRARad);
+    const cosRA = Math.cos(poleRARad);
+
+    // Pole direction in ecliptic: at ecliptic lon (poleRA + 90°), lat (90° - obl)
+    _poleEcl.set(-sinObl * sinRA, sinObl * cosRA, cosObl);
+
+    // Transform pole and vernal equinox to display frame via basis vectors.
+    // basis[j] = frame's j-th axis expressed in ECLIPJ2000.
+    // v_display[j] = dot(basis[j], v_ecl).
+    if (basis) {
+      const bx = basis[0], by = basis[1], bz = basis[2];
+      _poleDisp.set(
+        bx[0] * _poleEcl.x + bx[1] * _poleEcl.y + bx[2] * _poleEcl.z,
+        by[0] * _poleEcl.x + by[1] * _poleEcl.y + by[2] * _poleEcl.z,
+        bz[0] * _poleEcl.x + bz[1] * _poleEcl.y + bz[2] * _poleEcl.z,
+      );
+      // Vernal equinox (1,0,0) in display frame = column 0 of basis^T
+      _refScene.set(bx[0], by[0], bz[0]);
+    } else {
+      _poleDisp.copy(_poleEcl);
+      _refScene.set(1, 0, 0);
+    }
+
+    // Convert display-frame directions to scene coords (eclipticToScene: x, z, -y)
+    _poleScene.set(_poleDisp.x, _poleDisp.z, -_poleDisp.y).normalize();
+    const rx = _refScene.x, ry = _refScene.y, rz = _refScene.z;
+    _refScene.set(rx, rz, -ry);
+
+    // Project vernal ref onto equatorial plane (perpendicular to pole)
+    _tmpV.copy(_poleScene).multiplyScalar(_refScene.dot(_poleScene));
+    _refScene.sub(_tmpV).normalize();
+
+    // Rotate ref by theta around pole → body X (prime meridian direction)
+    _bodyX.copy(_refScene).applyAxisAngle(_poleScene, theta);
+
+    // Body Z = X × Y (where Y = pole)
+    _bodyZ.crossVectors(_bodyX, _poleScene);
+
+    // Set mesh orientation from basis columns (X, Y=pole, Z)
+    _orientMat.makeBasis(_bodyX, _poleScene, _bodyZ);
+    mesh.quaternion.setFromRotationMatrix(_orientMat);
+  }
+
   function updateBodyRotations() {
     const isBodyFixed = sctx.frameVectorsData?.frame_type === "body_fixed_rotating";
-    const frameRotOffset = getFrameRotationOffset();
+    const frameXyz = sctx.frameVectorsData?.frame_xyz;
     for (const mesh of Object.values(sctx.bodyMeshes)) {
       if (mesh.userData.isStation) continue;
       const period = mesh.userData.rotationPeriodSec;
@@ -476,19 +545,44 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
         continue;
       }
 
-      if (mesh.userData.obliquityRad != null) {
-        mesh.rotation.x = mesh.userData.obliquityRad;
-      }
-
       const w0 = mesh.userData.primeMeridianRad || 0;
+      const nodeOffset = mesh.userData.nodeOffsetRad || 0;
+      const obliquity = mesh.userData.obliquityRad || 0;
+      const poleRA = mesh.userData.poleRARad || 0;
+
       let theta;
       if (sctx.animTimes && sctx.animTimes.length > 0) {
         const currentET = sctx.animEpochET + sctx.animTime;
-        theta = w0 + (currentET / period) * TWO_PI - frameRotOffset;
+        theta = w0 + nodeOffset + (currentET / period) * TWO_PI;
       } else {
         theta = (performance.now() / 1000 / IDLE_ROTATION_PERIOD) * TWO_PI;
       }
-      mesh.rotation.y = theta;
+
+      // Interpolate frame basis at current time (if available)
+      let basis = null;
+      if (frameXyz && frameXyz.length >= 2 && sctx.animTimes && sctx.animTimes.length >= 2) {
+        let lo = 0;
+        for (let i = 1; i < sctx.animTimes.length; i++) {
+          if (sctx.animTimes[i] > sctx.animTime) break;
+          lo = i;
+        }
+        const loC = Math.min(lo, frameXyz.length - 1);
+        const hiC = Math.min(lo + 1, frameXyz.length - 1);
+        const loT = Math.min(lo, sctx.animTimes.length - 1);
+        const hiT = Math.min(lo + 1, sctx.animTimes.length - 1);
+        const dt = sctx.animTimes[hiT] - sctx.animTimes[loT];
+        const f = dt > 0 ? Math.max(0, Math.min(1, (sctx.animTime - sctx.animTimes[loT]) / dt)) : 0;
+        const bLo = frameXyz[loC];
+        const bHi = frameXyz[hiC];
+        if (bLo && bHi && bLo.length >= 3 && bHi.length >= 3) {
+          basis = bLo.map((row, j) =>
+            row.map((v, k) => v * (1 - f) + bHi[j][k] * f),
+          );
+        }
+      }
+
+      orientBodyQuaternion(mesh, obliquity, poleRA, theta, basis);
+
       for (const child of mesh.children) {
         if (child.userData?.isCloudLayer) {
           child.rotation.y = theta * (CLOUD_SPEED_FACTOR - 1);

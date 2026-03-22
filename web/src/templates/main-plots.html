@@ -73,8 +73,14 @@
       <div id="coverageMeta" data-role="coverageMeta"></div>
     </div>
     <div id="groundstations" data-role="groundstations" style="display:none">
-      <div id="groundStationsPanelContent" data-role="groundStationsPanelContent" style="padding:12px;overflow-y:auto;">
-        <div id="gsStationGrid" data-role="gsStationGrid" class="gs-card-grid"></div>
+      <div id="groundStationsPanelContent" data-role="groundStationsPanelContent" class="gs-panel-inner">
+        <div class="gs-panel-toolbar">
+          <button type="button" class="gs-panel-toolbar-btn" data-role="gsShowAllBtn">Show all</button>
+          <button type="button" class="gs-panel-toolbar-btn" data-role="gsHideAllBtn">Hide all</button>
+        </div>
+        <div class="gs-card-grid-scroll">
+          <div id="gsStationGrid" data-role="gsStationGrid" class="gs-card-grid"></div>
+        </div>
       </div>
     </div>
   </div>

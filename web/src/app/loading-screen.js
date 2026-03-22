@@ -31,7 +31,7 @@ export function createLoadingScreenController(root = document) {
     overlayEl.classList.add("is-error");
     setState({
       status: status || "Startup failed",
-      detail: detail || "Check the console for more details.",
+      detail: detail || "See the message above for details.",
     });
   }
 

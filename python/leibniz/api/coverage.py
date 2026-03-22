@@ -126,10 +126,13 @@ class CoverageAnalyzer:
 
         cfg = config or AccessAnalysisConfig()
         native_stations = [s.to_native() for s in stations]
+        pos_arr = np.ascontiguousarray(positions_bf, dtype=np.float64)
+        t_arr = np.asarray(times, dtype=np.float64)
+
         results = compute_access_windows(
             stations=native_stations,
-            positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
-            times=np.asarray(times, dtype=np.float64),
+            positions=pos_arr,
+            times=t_arr,
             body_radius_km=self._body_radius_km,
             brent_tol_s=cfg.brent_tol_s,
             tca_tol_s=cfg.tca_tol_s,
