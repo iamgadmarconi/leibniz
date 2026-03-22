@@ -1,4 +1,5 @@
 pub mod common;
+pub mod coverage;
 pub mod cr3bp;
 pub mod frame_input;
 pub mod frame_output;

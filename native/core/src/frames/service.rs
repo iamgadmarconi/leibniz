@@ -20,18 +20,31 @@ impl FrameService {
         run_observed("frames.execute", || -> LeibnizResult<FrameResult> {
             let (body_ephemeris, trajectory_states) =
                 super::engines::transform_frame_data(spice, spec, ctx)?;
-            let ground_track_terminator = trajectory_states.as_ref().and_then(|states| {
-                super::groundtrack::compute_ground_track_terminator(
+
+            let ground_track = if spec.frame_id() == FrameId::BodyFixedRotating {
+                // Display frame is body-fixed — use transformed data directly.
+                super::groundtrack::compute_ground_track_from_body_fixed(
                     &body_ephemeris,
-                    spec,
-                    states.len(),
+                    trajectory_states.as_deref(),
                     n_curve_points,
                 )
-            });
+            } else {
+                // Rotate original ECLIPJ2000 data to body-fixed via SPICE.
+                super::groundtrack::compute_ground_track(
+                    spice,
+                    ctx.body_ephemeris,
+                    spec,
+                    ctx.trajectory_states,
+                    ctx.sample_times,
+                    ctx.trajectory_times,
+                    n_curve_points,
+                )
+            };
+
             Ok(FrameResult {
                 body_ephemeris,
                 trajectory_states,
-                ground_track_terminator,
+                ground_track,
             })
         })
     }

@@ -27,32 +27,34 @@ function bindNonPerturbationToggles(ctx) {
   // Only ephemeris extras and ground station toggles remain here.
   if (optional.renderAsteroids) {
     optional.renderAsteroids.onchange = () => {
-      ctx.setAsteroidTogglePreference?.("render", optional.renderAsteroids.checked);
+      ctx.setExtraToggleState?.("render", optional.renderAsteroids.checked);
       void ctx.refreshEphemerisPreview?.();
     };
   }
   if (optional.renderComets) {
     optional.renderComets.onchange = () => {
-      ctx.setAsteroidTogglePreference?.("renderComets", optional.renderComets.checked);
+      ctx.setExtraToggleState?.("renderComets", optional.renderComets.checked);
       void ctx.refreshEphemerisPreview?.();
     };
   }
   if (optional.includeAsteroidPhysics) {
     optional.includeAsteroidPhysics.onchange = () => {
-      ctx.setAsteroidTogglePreference?.("includePhysics", optional.includeAsteroidPhysics.checked);
+      ctx.setExtraToggleState?.("includePhysics", optional.includeAsteroidPhysics.checked);
     };
   }
   if (optional.includeCometPhysics) {
     optional.includeCometPhysics.onchange = () => {
-      ctx.setAsteroidTogglePreference?.("includeCometPhysics", optional.includeCometPhysics.checked);
+      ctx.setExtraToggleState?.("includeCometPhysics", optional.includeCometPhysics.checked);
     };
   }
   if (optional.groundStationsEnabled) {
     optional.groundStationsEnabled.onchange = () => {
-      ctx.setAsteroidTogglePreference?.("groundStations", optional.groundStationsEnabled.checked);
+      ctx.setExtraToggleState?.("groundStations", optional.groundStationsEnabled.checked);
       ctx.syncGroundStationsTab?.();
-      void ctx.refreshEphemerisPreview?.();
+      ctx.notifyGroundStationsChanged?.();
     };
+    ctx.setExtraToggleState?.("groundStations", optional.groundStationsEnabled.checked);
+    ctx.syncGroundStationsTab?.({ activateTab: false });
   }
 }
 

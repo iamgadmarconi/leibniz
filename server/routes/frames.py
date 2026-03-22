@@ -101,7 +101,7 @@ def _reframe_body(req: ReframeRequest, snap):
         )
         if i == ref_index:
             body_ephem = result.get("body_ephemeris", snap.body_ephemeris)
-            ground_track = result.get("ground_track_terminator")
+            ground_track = result.get("ground_track")
         all_trajectory_states.append(result.get("trajectory_states"))
 
     # If no trajectories were cached, still transform body ephemeris
@@ -138,7 +138,7 @@ def _reframe_body(req: ReframeRequest, snap):
         "body_ephemeris": body_ephem,
         "trajectory_states_list": all_trajectory_states,
         "trajectory_times": ref_traj.times if ref_traj else None,
-        "ground_track_terminator": ground_track,
+        "ground_track": ground_track,
         "frame_vectors": vectors,
         "lvlh_reference_index": ref_index if frame_type == "lvlh" else None,
     }

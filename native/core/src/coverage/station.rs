@@ -1,0 +1,215 @@
+use std::f64::consts::FRAC_PI_2;
+
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    validation::{Validatable, Validated, require_finite, require_in_open_interval},
+};
+
+/// Ground station specification for access and visibility analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundStationSpec {
+    pub id: String,
+    /// Geodetic latitude in radians.
+    pub lat_rad: f64,
+    /// Geodetic longitude in radians (east-positive).
+    pub lon_rad: f64,
+    /// Altitude above the reference sphere in km.
+    pub alt_km: f64,
+    /// Minimum elevation angle above the local horizon for visibility.
+    pub min_elevation_rad: f64,
+}
+
+impl GroundStationSpec {
+    /// Create a ground station from geodetic coordinates in degrees.
+    ///
+    /// Defaults: altitude = 0 km, minimum elevation = 5°.
+    pub fn new(id: impl Into<String>, lat_deg: f64, lon_deg: f64) -> Self {
+        Self {
+            id: id.into(),
+            lat_rad: lat_deg.to_radians(),
+            lon_rad: lon_deg.to_radians(),
+            alt_km: 0.0,
+            min_elevation_rad: 5.0_f64.to_radians(),
+        }
+    }
+
+    /// Set the altitude above the reference sphere.
+    pub fn with_altitude(mut self, alt_km: f64) -> Self {
+        self.alt_km = alt_km;
+        self
+    }
+
+    /// Set the minimum elevation mask in degrees.
+    pub fn with_min_elevation_deg(mut self, deg: f64) -> Self {
+        self.min_elevation_rad = deg.to_radians();
+        self
+    }
+}
+
+impl Validatable for GroundStationSpec {
+    fn validate(self) -> LeibnizResult<Validated<Self>> {
+        // Latitude: closed interval [-PI/2, PI/2] (poles are valid locations)
+        if !self.lat_rad.is_finite() || self.lat_rad < -FRAC_PI_2 || self.lat_rad > FRAC_PI_2 {
+            return Err(LeibnizError::validation(
+                "lat_rad must be finite and in [-PI/2, PI/2]",
+            ));
+        }
+        require_finite(self.lon_rad, "lon_rad")?;
+        if !self.alt_km.is_finite() || self.alt_km < 0.0 {
+            return Err(LeibnizError::validation("alt_km must be finite and >= 0"));
+        }
+        require_in_open_interval(
+            self.min_elevation_rad,
+            -FRAC_PI_2,
+            FRAC_PI_2,
+            "min_elevation_rad",
+        )?;
+        Ok(Validated::new(self))
+    }
+}
+
+/// Compute ECEF position from geodetic coordinates on a spherical body.
+///
+/// Returns `[x, y, z]` in the same unit as `body_radius_km` and `alt_km`.
+pub fn geodetic_to_ecef_spherical(
+    lat_rad: f64,
+    lon_rad: f64,
+    alt_km: f64,
+    body_radius_km: f64,
+) -> [f64; 3] {
+    let r = body_radius_km + alt_km;
+    let (slat, clat) = lat_rad.sin_cos();
+    let (slon, clon) = lon_rad.sin_cos();
+    [r * clat * clon, r * clat * slon, r * slat]
+}
+
+/// Unit outward surface normal at a geodetic point on a sphere.
+///
+/// Equivalent to the normalised ECEF position vector (altitude-independent).
+pub fn surface_normal_spherical(lat_rad: f64, lon_rad: f64) -> [f64; 3] {
+    let (slat, clat) = lat_rad.sin_cos();
+    let (slon, clon) = lon_rad.sin_cos();
+    [clat * clon, clat * slon, slat]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::*;
+
+    const TOL: f64 = 1e-10;
+    const EARTH_R: f64 = 6378.137;
+
+    #[test]
+    fn new_converts_degrees_to_radians() {
+        let gs = GroundStationSpec::new("test", 35.0, -117.0);
+        assert!((gs.lat_rad - 35.0_f64.to_radians()).abs() < TOL);
+        assert!((gs.lon_rad - (-117.0_f64).to_radians()).abs() < TOL);
+    }
+
+    #[test]
+    fn default_elevation_is_five_degrees() {
+        let gs = GroundStationSpec::new("test", 0.0, 0.0);
+        assert!((gs.min_elevation_rad - 5.0_f64.to_radians()).abs() < TOL);
+    }
+
+    #[test]
+    fn with_altitude_sets_alt() {
+        let gs = GroundStationSpec::new("test", 0.0, 0.0).with_altitude(1.0);
+        assert!((gs.alt_km - 1.0).abs() < TOL);
+    }
+
+    #[test]
+    fn with_min_elevation_sets_radians() {
+        let gs = GroundStationSpec::new("test", 0.0, 0.0).with_min_elevation_deg(10.0);
+        assert!((gs.min_elevation_rad - 10.0_f64.to_radians()).abs() < TOL);
+    }
+
+    #[test]
+    fn validates_valid_station() {
+        let gs = GroundStationSpec::new("DSS-14", 35.426, -116.890);
+        assert!(gs.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_latitude_out_of_range() {
+        let gs = GroundStationSpec::new("bad", 100.0, 0.0);
+        assert!(gs.validate().is_err());
+    }
+
+    #[test]
+    fn accepts_pole_latitude() {
+        let gs = GroundStationSpec::new("south-pole", 90.0, 0.0);
+        assert!(gs.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_negative_altitude() {
+        let gs = GroundStationSpec::new("test", 0.0, 0.0).with_altitude(-1.0);
+        assert!(gs.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_nan_longitude() {
+        let mut gs = GroundStationSpec::new("test", 0.0, 0.0);
+        gs.lon_rad = f64::NAN;
+        assert!(gs.validate().is_err());
+    }
+
+    #[test]
+    fn geodetic_to_ecef_equator_zero_longitude() {
+        let pos = geodetic_to_ecef_spherical(0.0, 0.0, 0.0, EARTH_R);
+        assert!((pos[0] - EARTH_R).abs() < TOL);
+        assert!(pos[1].abs() < TOL);
+        assert!(pos[2].abs() < TOL);
+    }
+
+    #[test]
+    fn geodetic_to_ecef_north_pole() {
+        let pos = geodetic_to_ecef_spherical(FRAC_PI_2, 0.0, 0.0, EARTH_R);
+        assert!(pos[0].abs() < TOL);
+        assert!(pos[1].abs() < TOL);
+        assert!((pos[2] - EARTH_R).abs() < TOL);
+    }
+
+    #[test]
+    fn geodetic_to_ecef_with_altitude() {
+        let pos = geodetic_to_ecef_spherical(0.0, 0.0, 100.0, EARTH_R);
+        assert!((pos[0] - (EARTH_R + 100.0)).abs() < TOL);
+        assert!(pos[1].abs() < TOL);
+        assert!(pos[2].abs() < TOL);
+    }
+
+    #[test]
+    fn geodetic_to_ecef_south_pole() {
+        let pos = geodetic_to_ecef_spherical(-FRAC_PI_2, 0.0, 0.0, EARTH_R);
+        assert!(pos[0].abs() < TOL);
+        assert!(pos[1].abs() < TOL);
+        assert!((pos[2] - (-EARTH_R)).abs() < TOL);
+    }
+
+    #[test]
+    fn geodetic_to_ecef_longitude_90() {
+        let pos = geodetic_to_ecef_spherical(0.0, PI / 2.0, 0.0, EARTH_R);
+        assert!(pos[0].abs() < TOL);
+        assert!((pos[1] - EARTH_R).abs() < TOL);
+        assert!(pos[2].abs() < TOL);
+    }
+
+    #[test]
+    fn surface_normal_equator() {
+        let n = surface_normal_spherical(0.0, 0.0);
+        assert!((n[0] - 1.0).abs() < TOL);
+        assert!(n[1].abs() < TOL);
+        assert!(n[2].abs() < TOL);
+    }
+
+    #[test]
+    fn surface_normal_north_pole() {
+        let n = surface_normal_spherical(FRAC_PI_2, 0.0);
+        assert!(n[0].abs() < TOL);
+        assert!(n[1].abs() < TOL);
+        assert!((n[2] - 1.0).abs() < TOL);
+    }
+}

@@ -70,6 +70,38 @@ function buildGroundTrack(states, bodyRadiusKm) {
   return { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap };
 }
 
+/** Build ground track from pre-computed body-fixed lat/lon/r (from backend). */
+function buildGroundTrackFromBodyFixed(scLat, scLon, scR, bodyRadiusKm) {
+  const markerLon = [];
+  const markerLat = [];
+  const markerAlt = [];
+  const lineLon = [];
+  const lineLat = [];
+  const lineIndexMap = [];
+  const R = typeof bodyRadiusKm === "number" && bodyRadiusKm > 0 ? bodyRadiusKm : null;
+  const n = Math.min(scLat.length, scLon.length);
+
+  let prevLon = null;
+  for (let i = 0; i < n; i++) {
+    const lon = clampAngleDeg(scLon[i]);
+    const lat = scLat[i];
+    markerLon.push(lon);
+    markerLat.push(lat);
+    if (R != null && scR.length > i) {
+      markerAlt.push(scR[i] - R);
+    }
+    if (prevLon != null && Math.abs(lon - prevLon) > 180) {
+      lineLon.push(null);
+      lineLat.push(null);
+    }
+    lineLon.push(lon);
+    lineLat.push(lat);
+    lineIndexMap.push(lineLon.length - 1);
+    prevLon = lon;
+  }
+  return { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap };
+}
+
 /** Visible polyline + marker position for one built track at sample index `idx`. */
 function segmentAtTimeIndex(track, idx) {
   const { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap } = track;
@@ -203,7 +235,8 @@ export function renderGroundTrack(pctx, result, context) {
   const frameType = context?.frameType || pctx.latestFrameType;
   const referenceBody = context?.referenceBody || pctx.latestReferenceBody;
   const currentTime = context?.currentTime;
-  const terminator = result?.ground_track_terminator;
+  const groundTrack = result?.ground_track;
+  const terminator = groundTrack;
   const bodyRadiusKm = BODY_RADIUS_KM[(referenceBody || "").toLowerCase()];
   const trajectories = result?.trajectories ?? [];
   const isOverlay =
@@ -247,8 +280,11 @@ export function renderGroundTrack(pctx, result, context) {
   const baseMargin = pctx.plotLayout.margin || { l: 50, r: 20, t: 10, b: 40 };
 
   if (isOverlay) {
+    const hasBodyFixed = Array.isArray(groundTrack?.sc_lat) && groundTrack.sc_lat.length > 0;
     const overlay = trajectories.map((t, i) => {
-      const built = buildGroundTrack(t?.states, bodyRadiusKm);
+      const built = (i === 0 && hasBodyFixed)
+        ? buildGroundTrackFromBodyFixed(groundTrack.sc_lat, groundTrack.sc_lon, groundTrack.sc_r || [], bodyRadiusKm)
+        : buildGroundTrack(t?.states, bodyRadiusKm);
       return {
         ...built,
         times: Array.isArray(t?.times) ? t.times : [],
@@ -376,10 +412,10 @@ export function renderGroundTrack(pctx, result, context) {
   const scColor = groundTrackColorFromTrajectory(traj);
   const states = traj?.states;
   const times = Array.isArray(traj?.times) ? traj.times : [];
-  const { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap } = buildGroundTrack(
-    states,
-    bodyRadiusKm,
-  );
+  const hasBodyFixed = Array.isArray(groundTrack?.sc_lat) && groundTrack.sc_lat.length > 0;
+  const { markerLon, markerLat, markerAlt, lineLon, lineLat, lineIndexMap } = hasBodyFixed
+    ? buildGroundTrackFromBodyFixed(groundTrack.sc_lat, groundTrack.sc_lon, groundTrack.sc_r || [], bodyRadiusKm)
+    : buildGroundTrack(states, bodyRadiusKm);
 
   pctx.latestTrack = {
     mode: "single",

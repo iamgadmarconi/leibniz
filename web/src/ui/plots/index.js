@@ -10,6 +10,7 @@ import { populatePhaseAxisSelectors, renderPhasePlot } from "./phase-plot.js";
 import { renderPerturbationPlot } from "./perturbation-plot.js";
 import { renderGroundTrack, updateGroundTrackMarker } from "./ground-track.js";
 import { renderWorkflowPanel, activateWorkflowTab, bindWorkflowPointClick } from "./workflow-panel.js";
+import { initCoverage, renderCoverage, updateCoverageMarker } from "./coverage/index.js";
 import { attachMiddleMousePan, bindPhaseAxisHandlers } from "./tab-bindings.js";
 import { loadPlotly } from "./plotly-loader.js";
 import { normalizeDiagnostics } from "../../data/normalize.js";
@@ -46,6 +47,9 @@ export function createPlotController(config) {
   const hasPerturbationsPanel = Boolean(
     perturbationsPlotEl && pertTermSelectEl && pertComponentSelectEl && perturbationAxisControlsEl,
   );
+  const coveragePlotEl = getOptionalElement(root, "coveragePlot");
+  const coverageMetaEl = getOptionalElement(root, "coverageMeta");
+  const coverageControlsEl = getOptionalElement(root, "coverageAxisControls");
   const plotScSelectorEl = getOptionalElement(root, "plotScSelector");
   const plotScSelectEl = getOptionalElement(root, "plotScSelect");
   const diagPanelEl = getRequiredElement(root, "diagPanel");
@@ -75,6 +79,9 @@ export function createPlotController(config) {
     pertComponentSelectEl,
     perturbationAxisControlsEl,
     hasPerturbationsPanel,
+    coveragePlotEl,
+    coverageMetaEl,
+    coverageControlsEl,
     diagPanelEl,
     phaseXSelectEl,
     phaseYSelectEl,
@@ -122,6 +129,8 @@ export function createPlotController(config) {
       btn.style.display = "none";
     });
   }
+
+  initCoverage(pctx);
 
   /** Populate the shared spacecraft selector from result.trajectories. */
   function syncScSelector(result) {
@@ -239,6 +248,9 @@ export function createPlotController(config) {
       referenceBody: pctx.latestReferenceBody,
       currentTime: traj?.times?.[0] ?? null,
     });
+
+    const coverageTabBtn = root.getElementById("coverageTabBtn");
+    if (coverageTabBtn) coverageTabBtn.style.display = "";
   }
 
   return {
@@ -252,5 +264,7 @@ export function createPlotController(config) {
     activateWorkflowTab: () => activateWorkflowTab(pctx),
     resizeWorkflowPanel,
     bindWorkflowPointClick: (handler) => bindWorkflowPointClick(pctx, handler),
+    renderCoverage: () => renderCoverage(pctx),
+    updateCoverageMarker: (t) => updateCoverageMarker(pctx, t),
   };
 }

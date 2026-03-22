@@ -1,4 +1,22 @@
-use crate::math::{cross3, norm3, normalize3, sub3};
+use crate::{
+    interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
+    math::{cross3, mul_mat3_vec3, norm3, normalize3, position, sub3},
+    spice::SpiceBackend,
+};
+
+/// Complete body-fixed ground track: spacecraft lat/lon and day/night terminator.
+/// All coordinates are geographic (body-fixed) regardless of the display frame.
+#[derive(Clone, Debug)]
+pub struct GroundTrack {
+    /// Geographic latitude per trajectory point \[deg\].
+    pub sc_lat: Vec<f64>,
+    /// Geographic longitude per trajectory point \[deg\].
+    pub sc_lon: Vec<f64>,
+    /// Radial distance from body center per trajectory point \[km\].
+    pub sc_r: Vec<f64>,
+    /// Day/night terminator curves and subsolar point.
+    pub terminator: Option<GroundTrackTerminator>,
+}
 
 #[derive(Clone, Debug)]
 pub struct GroundTrackTerminator {
@@ -140,5 +158,211 @@ pub fn compute_ground_track_terminator(
         lat: lat_series,
         subsolar_lon,
         subsolar_lat,
+    })
+}
+
+// ── Body-fixed ground track computation ─────────────────────────────
+
+/// Convert body-fixed Cartesian states to geographic lat/lon/r.
+fn positions_to_ground_track(states: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut lats = Vec::with_capacity(states.len());
+    let mut lons = Vec::with_capacity(states.len());
+    let mut radii = Vec::with_capacity(states.len());
+    for state in states {
+        if state.len() < 3 {
+            lats.push(0.0);
+            lons.push(0.0);
+            radii.push(0.0);
+            continue;
+        }
+        let (x, y, z) = (state[0], state[1], state[2]);
+        let rho = (x * x + y * y).sqrt();
+        lats.push(z.atan2(rho).to_degrees());
+        lons.push(clamp_lon_deg(y.atan2(x).to_degrees()));
+        radii.push((x * x + y * y + z * z).sqrt());
+    }
+    (lats, lons, radii)
+}
+
+/// Compute terminator from body-fixed sun positions (relative to body center).
+fn terminator_from_sun_positions(
+    sun_bf: &[[f64; 3]],
+    n_curve_points: usize,
+) -> GroundTrackTerminator {
+    let n_times = sun_bf.len();
+    let mut lon_series = Vec::with_capacity(n_times);
+    let mut lat_series = Vec::with_capacity(n_times);
+    let mut subsolar_lon = Vec::with_capacity(n_times);
+    let mut subsolar_lat = Vec::with_capacity(n_times);
+
+    for vec in sun_bf {
+        let v_norm = norm3(*vec);
+        if v_norm > 0.0 && v_norm.is_finite() {
+            let ux = vec[0] / v_norm;
+            let uy = vec[1] / v_norm;
+            let uz = vec[2] / v_norm;
+            subsolar_lon.push(clamp_lon_deg(uy.atan2(ux).to_degrees()));
+            subsolar_lat.push(uz.atan2(norm3([ux, uy, 0.0])).to_degrees());
+        } else {
+            subsolar_lon.push(0.0);
+            subsolar_lat.push(0.0);
+        }
+        let (lon, lat) = build_terminator_curve_from_sun_vector(*vec, n_curve_points);
+        lon_series.push(lon);
+        lat_series.push(lat);
+    }
+
+    GroundTrackTerminator {
+        lon: lon_series,
+        lat: lat_series,
+        subsolar_lon,
+        subsolar_lat,
+    }
+}
+
+/// Compute ground track when the display frame is already body-fixed rotating.
+/// No additional SPICE call needed — the data is already in the correct frame.
+pub fn compute_ground_track_from_body_fixed(
+    body_ephemeris: &super::FrameBundle,
+    trajectory_states: Option<&[Vec<f64>]>,
+    n_curve_points: usize,
+) -> Option<GroundTrack> {
+    let states = trajectory_states?;
+    if states.is_empty() {
+        return None;
+    }
+
+    let (sc_lat, sc_lon, sc_r) = positions_to_ground_track(states);
+
+    // Sun positions are already body-fixed in this frame
+    let terminator = super::resolve_body_positions(body_ephemeris, "sun").map(|sun_pos| {
+        let sun_arr = resample_positions(sun_pos, states.len());
+        terminator_from_sun_positions(&sun_arr, n_curve_points)
+    });
+
+    Some(GroundTrack {
+        sc_lat,
+        sc_lon,
+        sc_r,
+        terminator,
+    })
+}
+
+/// Compute body-fixed ground track for any display frame by rotating
+/// the original ECLIPJ2000 data to the reference body's IAU fixed frame
+/// via SPICE `pxform_batch`.
+pub fn compute_ground_track(
+    spice: Option<&dyn SpiceBackend>,
+    original_ephemeris: &super::FrameBundle,
+    spec: &super::FrameSpec,
+    original_states: Option<&[Vec<f64>]>,
+    sample_times: Option<&[f64]>,
+    trajectory_times: Option<&[f64]>,
+    n_curve_points: usize,
+) -> Option<GroundTrack> {
+    let ref_body = match spec.reference_body() {
+        Some(b) => b,
+        None => {
+            return None;
+        }
+    };
+    let spice = match spice {
+        Some(s) => s,
+        None => {
+            return None;
+        }
+    };
+    let sample_times = match sample_times {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            return None;
+        }
+    };
+
+    let ref_positions = match super::resolve_body_positions(original_ephemeris, ref_body) {
+        Some(p) => p,
+        None => {
+            return None;
+        }
+    };
+    let n_samples = ref_positions.len();
+    if n_samples != sample_times.len() {
+        return None;
+    }
+
+    // Get SPICE rotation matrices: ECLIPJ2000 → IAU_<BODY>
+    if let Err(e) = spice.load_kernels() {
+        return None;
+    }
+    let fixed_frame = match spice.validate_body_fixed_frame(ref_body) {
+        Ok(f) => f,
+        Err(e) => {
+            return None;
+        }
+    };
+    let rotations = match spice.pxform_batch("ECLIPJ2000", &fixed_frame, sample_times) {
+        Ok(r) => r,
+        Err(e) => {
+            return None;
+        }
+    };
+
+    // Rotate sun positions to body-fixed for the terminator
+    let terminator = super::resolve_body_positions(original_ephemeris, "sun").map(|sun_pos| {
+        let sun_arr = resample_positions(sun_pos, n_samples);
+        let ref_arr = resample_positions(ref_positions, n_samples);
+        let sun_bf: Vec<[f64; 3]> = sun_arr
+            .iter()
+            .zip(ref_arr.iter())
+            .zip(rotations.iter())
+            .map(|((s, r), rot)| mul_mat3_vec3(*rot, sub3(*s, *r)))
+            .collect();
+        terminator_from_sun_positions(&sun_bf, n_curve_points)
+    });
+
+    // Rotate trajectory states to body-fixed for sc lat/lon
+    let states = match original_states {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            return Some(GroundTrack {
+                sc_lat: Vec::new(),
+                sc_lon: Vec::new(),
+                sc_r: Vec::new(),
+                terminator,
+            });
+        }
+    };
+
+    let n_traj = states.len();
+    let traj_times = match super::resolve_trajectory_times(n_samples, n_traj, sample_times, trajectory_times) {
+        Ok(t) => t,
+        Err(e) => {
+            return None;
+        }
+    };
+    let brackets = precompute_brackets(sample_times, &traj_times);
+
+    let mut bf_states = Vec::with_capacity(n_traj);
+    for (i, state) in states.iter().enumerate() {
+        if state.len() < 3 {
+            bf_states.push(state.clone());
+            continue;
+        }
+        let (lo, f) = brackets[i];
+        let hi = (lo + 1).min(n_samples - 1);
+        let ref_pos = lerp_vec3(&ref_positions[lo], &ref_positions[hi], f);
+        let rel_pos = sub3(position(state), ref_pos);
+        let r = lerp_mat3(&rotations[lo], &rotations[hi], f);
+        let out_pos = mul_mat3_vec3(r, rel_pos);
+        bf_states.push(vec![out_pos[0], out_pos[1], out_pos[2]]);
+    }
+
+    let (sc_lat, sc_lon, sc_r) = positions_to_ground_track(&bf_states);
+
+    Some(GroundTrack {
+        sc_lat,
+        sc_lon,
+        sc_r,
+        terminator,
     })
 }

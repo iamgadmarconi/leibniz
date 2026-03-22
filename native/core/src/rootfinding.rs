@@ -1,10 +1,11 @@
-/// Scalar root-finding utilities shared across algorithms.
-///
-/// Provides bracket expansion, Amsterdam (IQI + bisection), and Brent's method
-/// for scalar functions. These are higher-level root-finders for use by the
-/// corrector, Poincaré-map, and libration-point algorithms.  They are *not*
-/// the integrator-coupled bisection helpers that live in `events/`; those
-/// refine crossing times within a dense-output step loop.
+// Scalar root-finding and bounded-optimisation utilities shared across algorithms.
+//
+// Provides bracket expansion, Amsterdam (IQI + bisection), Brent's method,
+// and golden-section search for scalar functions.  These are higher-level
+// solvers for use by the corrector, Poincaré-map, libration-point, and
+// coverage algorithms.  They are *not* the integrator-coupled bisection
+// helpers that live in `events/`; those refine crossing times within a
+// dense-output step loop.
 
 // ---------------------------------------------------------------------------
 // Bracket expansion
@@ -381,4 +382,51 @@ pub fn brent(
         max_iter,
     )
     .expect("BUG: infallible closure returned Err")
+}
+
+// ---------------------------------------------------------------------------
+// Golden section search — bounded scalar maximisation
+// ---------------------------------------------------------------------------
+
+/// Find the argument that maximises `f` on `[a, b]` using golden section search.
+///
+/// Returns the `x` value at which `f(x)` is maximal, assuming `f` is unimodal
+/// on the interval.  Convergence is guaranteed within `max_iter` iterations to
+/// a bracket width of `tol`.
+///
+/// To **minimise** a function, pass `|x| -f(x)`.
+pub fn golden_section_max(
+    f: &mut impl FnMut(f64) -> f64,
+    mut a: f64,
+    mut b: f64,
+    tol: f64,
+    max_iter: usize,
+) -> f64 {
+    const PHI_INV: f64 = 0.618_033_988_749_895; // 1 / φ
+
+    let mut x1 = b - PHI_INV * (b - a);
+    let mut x2 = a + PHI_INV * (b - a);
+    let mut f1 = f(x1);
+    let mut f2 = f(x2);
+
+    for _ in 0..max_iter {
+        if (b - a).abs() < tol {
+            break;
+        }
+        if f1 < f2 {
+            a = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = a + PHI_INV * (b - a);
+            f2 = f(x2);
+        } else {
+            b = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = b - PHI_INV * (b - a);
+            f1 = f(x1);
+        }
+    }
+
+    0.5 * (a + b)
 }

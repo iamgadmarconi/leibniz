@@ -44,6 +44,7 @@ import {
   previewBodyEphemeris,
   setSceneBodyCatalog,
   setGroundStationGeodata,
+  syncGroundStationMeshes,
   setReferenceFrame,
 } from "../runtime/main.js";
 import { preloadSceneBackground } from "../runtime/scene/scene.js";
@@ -247,7 +248,10 @@ function initServicesPhase({ sessionId, els, logger, startup }) {
       setTransferArc, clearTransferArcOverlay,
       setMgadsmTrajectoryArc, setLibrationPoints,
       previewBodyEphemeris, handleSimulationResult,
-      setupPlaybackUI: (times) => setupPlaybackUI(times, (t) => ctx.plot.updateGroundTrackMarker(t)),
+      setupPlaybackUI: (times) => setupPlaybackUI(times, (t) => {
+        ctx.plot.updateGroundTrackMarker(t);
+        ctx.plot.updateCoverageMarker(t);
+      }),
       addSpacecraftFocusButton,
     },
     api: {
@@ -438,7 +442,10 @@ async function initControllersPhase({
         try { await setReferenceFrame(ctx.form.getFrameType(), ctx.form.getFrameBody()); } catch { /* non-critical */ }
       }
     },
-    onPlaybackReady: (times) => setupPlaybackUI(times, (t) => plotController.updateGroundTrackMarker(t)),
+    onPlaybackReady: (times) => setupPlaybackUI(times, (t) => {
+      plotController.updateGroundTrackMarker(t);
+      plotController.updateCoverageMarker(t);
+    }),
     addSpacecraftFocusButton,
     bodyColors, bodyMuFallback,
     cr3bpSystems: CR3BP_SYSTEMS, presets,
@@ -476,6 +483,7 @@ async function initControllersPhase({
       }
     },
     onGroundStationCatalogLoaded: (stations) => setGroundStationGeodata(stations),
+    onGroundStationsChanged: (stationIds) => syncGroundStationMeshes(stationIds),
     onSimulationError: ({ error }) => {
       const msg = error instanceof Error ? error.message : String(error);
       setMiniStatus(els.workflowArtifactOrbitStatusEl, `Simulation failed: ${msg}`, true);
@@ -515,7 +523,7 @@ async function initControllersPhase({
               states: reframedStates[i] ?? t.states,
               times: result.trajectory_times,
             })),
-            ground_track_terminator: result.ground_track_terminator,
+            ground_track: result.ground_track,
           }
         : { ...prior };
       setLastResult(merged);

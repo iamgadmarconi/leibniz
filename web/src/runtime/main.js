@@ -64,6 +64,7 @@ export { setGroundStationGeodata };
 
 // body-manager
 export const setSceneBodyCatalog = bodyManager.setSceneBodyCatalog;
+export const syncGroundStationMeshes = bodyManager.syncGroundStationMeshes;
 export function focusOnBody(bodyName) {
   return bodyManager.focusOnBody(bodyName, overlays);
 }
