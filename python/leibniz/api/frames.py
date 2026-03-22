@@ -217,8 +217,8 @@ class Frames:
         if raw is None:
             return GroundTrack(latitudes=[], longitudes=[])
 
-        latitudes = raw.get("latitudes", [])
-        longitudes = raw.get("longitudes", [])
+        latitudes = raw.get("lat", [])
+        longitudes = raw.get("lon", [])
         altitudes = raw.get("altitudes")
         terminator_raw = raw.get("terminator")
 
