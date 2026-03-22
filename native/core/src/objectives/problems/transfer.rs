@@ -24,10 +24,12 @@ use crate::{
         add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3,
         split_pos_vel, sub3,
     },
-    objectives::types::{DynamicsMode, OrbitalElement, PlanningContext, StepResult},
+    objectives::types::{
+        BPlaneInfo, DynamicsMode, OrbitalElement, PlanningContext, StepResult, TransferMetadata,
+    },
     propagation::EventOptions,
     transfers::{
-        LambertRequest, LambertService, MultiRevBranch, TransferPath,
+        LambertRequest, LambertService, LambertSolution, MultiRevBranch, TransferPath,
         flyby::bplane_from_rp_beta,
         kepler::{ic2par_ta, propagate_kep, signed_time_to_periapsis},
         mga::BodyEphemerisTable,
@@ -179,6 +181,66 @@ fn propagate_to_periapsis_nbody(
 }
 
 // ---------------------------------------------------------------------------
+// Helpers: dynamics-aware coast propagation
+// ---------------------------------------------------------------------------
+
+/// Propagate a coast arc using the appropriate dynamics for the context.
+///
+/// Two-body/CR3BP mode: analytical Kepler propagation (exact, fast).
+/// N-body mode: numerical integration via the context's integrator config.
+/// Falls back to Kepler if n-body construction or integration fails.
+fn propagate_coast(
+    r: [f64; 3],
+    v: [f64; 3],
+    dt: f64,
+    ctx: &PlanningContext,
+    epoch: f64,
+) -> ([f64; 3], [f64; 3]) {
+    match ctx.dynamics_mode {
+        DynamicsMode::NBody => {
+            let Some(ephem) = ctx.body_ephemerides.as_deref() else {
+                return propagate_kep(r, v, dt, ctx.mu);
+            };
+            let Ok(model) = build_nbody_from_ephemerides(ephem, epoch, epoch + dt) else {
+                return propagate_kep(r, v, dt, ctx.mu);
+            };
+
+            let y0 = join_state(r, v);
+            let t_eval = [0.0, dt];
+            let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+
+            let Ok(result) = integrators::dispatch(
+                ctx.integrator,
+                &mut rhs,
+                &y0,
+                &t_eval,
+                false,
+                None,
+                &EventOptions::default(),
+            ) else {
+                return propagate_kep(r, v, dt, ctx.mu);
+            };
+
+            let n = result.times.len();
+            let idx = (n - 1) * 6;
+            (
+                [
+                    result.states_flat[idx],
+                    result.states_flat[idx + 1],
+                    result.states_flat[idx + 2],
+                ],
+                [
+                    result.states_flat[idx + 3],
+                    result.states_flat[idx + 4],
+                    result.states_flat[idx + 5],
+                ],
+            )
+        }
+        _ => propagate_kep(r, v, dt, ctx.mu),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers: velocity-direction burn construction
 // ---------------------------------------------------------------------------
 
@@ -191,6 +253,182 @@ fn tangential_burn(v: [f64; 3], dv_mag: f64) -> [f64; 3] {
     }
     let inv = dv_mag / v_norm;
     [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: capture orbit geometry
+// ---------------------------------------------------------------------------
+
+/// Extract capture SMA from element targets, falling back to a default radius.
+///
+/// Looks for `SemiMajorAxis` first; if absent, derives SMA from `Eccentricity`
+/// via `a = r_peri / (1 - e)`. Returns `r_peri_default` (circular at periapsis)
+/// when neither is specified.
+fn capture_sma_from_targets(
+    targets: &[crate::objectives::types::ElementTarget],
+    r_peri: f64,
+) -> LeibnizResult<f64> {
+    let target_sma = targets
+        .iter()
+        .find_map(|t| (t.element == OrbitalElement::SemiMajorAxis).then_some(t.value));
+    let target_ecc = targets
+        .iter()
+        .find_map(|t| (t.element == OrbitalElement::Eccentricity).then_some(t.value));
+
+    match (target_sma, target_ecc) {
+        (Some(a), _) => Ok(a),
+        (None, Some(e)) => {
+            if e >= 1.0 {
+                return Err(LeibnizError::validation(
+                    "capture eccentricity must be < 1.0 for a bound orbit",
+                ));
+            }
+            Ok(r_peri / (1.0 - e))
+        }
+        _ => Ok(r_peri),
+    }
+}
+
+/// Compute the capture burn (vis-viva) and VNB burn spec at periapsis.
+///
+/// Returns `(burns, dv_magnitude, v_post_burn)` where burns is empty if
+/// the required Δv is negligible.
+fn build_capture_burn(
+    r_peri: [f64; 3],
+    v_peri: [f64; 3],
+    peri_epoch: f64,
+    a_capture: f64,
+    mu: f64,
+) -> LeibnizResult<(Vec<ImpulsiveBurnSpec>, f64, [f64; 3])> {
+    let r_peri_mag = norm3(r_peri);
+    let v_peri_mag = norm3(v_peri);
+
+    let v_capture_sq = mu * (2.0 / r_peri_mag - 1.0 / a_capture);
+    if v_capture_sq < 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "capture SMA {a_capture:.1} km unreachable at periapsis r = {r_peri_mag:.1} km"
+        )));
+    }
+    let v_capture = v_capture_sq.sqrt();
+    let dv_mag = v_capture - v_peri_mag;
+    let dv_abs = dv_mag.abs();
+
+    let burns = if dv_abs > 1.0e-10 {
+        vec![ImpulsiveBurnSpec::with_frame(
+            peri_epoch,
+            [dv_mag, 0.0, 0.0],
+            BurnFrame::Vnb,
+        )]
+    } else {
+        vec![]
+    };
+
+    let dv_inertial = tangential_burn(v_peri, dv_mag);
+    let v_post = add3(v_peri, dv_inertial);
+
+    Ok((burns, dv_abs, v_post))
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: transfer metadata construction
+// ---------------------------------------------------------------------------
+
+/// Compute DLA and RLA from a v-infinity vector.
+fn dla_rla(v_inf: [f64; 3]) -> (Option<f64>, Option<f64>) {
+    let mag = norm3(v_inf);
+    if mag > 1.0e-12 {
+        (
+            Some((v_inf[2] / mag).clamp(-1.0, 1.0).asin()),
+            Some(v_inf[1].atan2(v_inf[0])),
+        )
+    } else {
+        (None, None)
+    }
+}
+
+/// Build departure metadata for a Lambert arc.
+fn lambert_departure_metadata(
+    v_inf_dep: [f64; 3],
+    v_inf_arr: Option<[f64; 3]>,
+) -> TransferMetadata {
+    let v_inf_dep_mag = norm3(v_inf_dep);
+    let (dla, rla) = dla_rla(v_inf_dep);
+    TransferMetadata {
+        v_inf_departure: Some(v_inf_dep),
+        v_inf_arrival: v_inf_arr,
+        c3_departure: Some(v_inf_dep_mag * v_inf_dep_mag),
+        v_inf_arrival_mag: v_inf_arr.map(norm3),
+        dla,
+        rla,
+        ..Default::default()
+    }
+}
+
+/// Build arrival metadata from a hyperbolic approach state.
+///
+/// Returns `None` if the orbit is not hyperbolic (energy <= 0).
+fn arrival_metadata(r: [f64; 3], v: [f64; 3], mu: f64) -> Option<TransferMetadata> {
+    let energy = norm3(v).powi(2) / 2.0 - mu / norm3(r);
+    if energy <= 0.0 {
+        return None;
+    }
+    let v_inf_mag = (2.0 * energy).sqrt();
+    let v_inf_hat = normalize3(v).unwrap_or([1.0, 0.0, 0.0]);
+    let v_inf_arr = scale3(v_inf_hat, v_inf_mag);
+    let bp = bplane_from_state(r, v, mu).ok().map(|(bp, _)| BPlaneInfo {
+        b_t: bp.b_t,
+        b_r: bp.b_r,
+        b_mag: bp.b_mag,
+        theta: bp.beta,
+    });
+    Some(TransferMetadata {
+        v_inf_arrival: Some(v_inf_arr),
+        v_inf_arrival_mag: Some(v_inf_mag),
+        b_plane: bp,
+        ..Default::default()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: n-body periapsis coast with fallback
+// ---------------------------------------------------------------------------
+
+/// Coast to periapsis using the best available dynamics.
+///
+/// In n-body mode, attempts event-based periapsis detection; falls back to
+/// Kepler if ephemerides are unavailable or integration fails.
+fn coast_to_periapsis(
+    r: [f64; 3],
+    v: [f64; 3],
+    ctx: &PlanningContext,
+) -> ([f64; 3], [f64; 3], f64) {
+    let el = ic2par_ta(r, v, ctx.mu);
+    let dt_kepler = signed_time_to_periapsis(&el, ctx.mu);
+
+    match ctx.dynamics_mode {
+        DynamicsMode::NBody => {
+            let max_dt = dt_kepler.abs() * 1.5 + 3600.0;
+            let Some(ephem) = ctx.body_ephemerides.as_deref() else {
+                let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
+                return (rp, vp, dt_kepler);
+            };
+            let Ok(model) = build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + max_dt)
+            else {
+                let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
+                return (rp, vp, dt_kepler);
+            };
+            propagate_to_periapsis_nbody(r, v, &model, ctx.integrator, max_dt).unwrap_or_else(
+                |_| {
+                    let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
+                    (rp, vp, dt_kepler)
+                },
+            )
+        }
+        _ => {
+            let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
+            (rp, vp, dt_kepler)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -226,7 +464,11 @@ pub fn solve_tangential_burn(ctx: &PlanningContext, target_sma: f64) -> LeibnizR
     let dv_mag = v_needed - v_mag;
 
     let dv = tangential_burn(v, dv_mag);
-    let burns = vec![ImpulsiveBurnSpec::new(ctx.epoch, dv)];
+    let burns = vec![ImpulsiveBurnSpec::with_frame(
+        ctx.epoch,
+        [dv_mag, 0.0, 0.0],
+        BurnFrame::Vnb,
+    )];
 
     let v_final = add3(v, dv);
 
@@ -236,6 +478,7 @@ pub fn solve_tangential_burn(ctx: &PlanningContext, target_sma: f64) -> LeibnizR
         delta_v: dv_mag.abs(),
         final_state: join_state(r, v_final),
         final_epoch: ctx.epoch,
+        metadata: None,
     })
 }
 
@@ -278,17 +521,17 @@ pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult
 
     // Burn 1: tangential at current state
     let dv1 = tangential_burn(v, dv1_mag);
-    let burn1 = ImpulsiveBurnSpec::new(ctx.epoch, dv1);
+    let burn1 = ImpulsiveBurnSpec::with_frame(ctx.epoch, [dv1_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     // Propagate to burn 2 epoch (on the transfer orbit, so add dv1 first)
     let v_after_burn1 = add3(v, dv1);
-    let (r2_actual, v2_pre) = propagate_kep(r, v_after_burn1, tof, mu);
+    let (r2_actual, v2_pre) = propagate_coast(r, v_after_burn1, tof, ctx, ctx.epoch);
 
     // Burn 2: circularize at actual arrival radius using actual arrival speed
     let v_c2_actual = (mu / norm3(r2_actual)).sqrt();
     let dv2_mag = v_c2_actual - norm3(v2_pre);
     let dv2 = tangential_burn(v2_pre, dv2_mag);
-    let burn2 = ImpulsiveBurnSpec::new(ctx.epoch + tof, dv2);
+    let burn2 = ImpulsiveBurnSpec::with_frame(ctx.epoch + tof, [dv2_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     let burns = vec![burn1, burn2];
     let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
@@ -301,6 +544,7 @@ pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult
         delta_v: total_dv,
         final_state: join_state(r2_actual, v_final),
         final_epoch: ctx.epoch + tof,
+        metadata: None,
     })
 }
 
@@ -339,27 +583,29 @@ pub fn solve_bielliptic(
     // Burn 1: use actual velocity, not circular assumption
     let dv1_mag = v_t1 - v_actual;
     let dv1 = tangential_burn(v, dv1_mag);
-    let burn1 = ImpulsiveBurnSpec::new(ctx.epoch, dv1);
+    let burn1 = ImpulsiveBurnSpec::with_frame(ctx.epoch, [dv1_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     // Propagate to burn 2
     let v_after1 = add3(v, dv1);
-    let (r_at_b, v_at_b) = propagate_kep(r, v_after1, tof1, mu);
+    let (r_at_b, v_at_b) = propagate_coast(r, v_after1, tof1, ctx, ctx.epoch);
 
     // Burn 2: transition from first to second transfer ellipse at actual state
     let v_t2_b = (mu * (2.0 / norm3(r_at_b) - 1.0 / a_2)).sqrt();
     let dv2_mag = v_t2_b - norm3(v_at_b);
     let dv2 = tangential_burn(v_at_b, dv2_mag);
-    let burn2 = ImpulsiveBurnSpec::new(ctx.epoch + tof1, dv2);
+    let burn2 =
+        ImpulsiveBurnSpec::with_frame(ctx.epoch + tof1, [dv2_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     // Propagate to burn 3
     let v_after2 = add3(v_at_b, dv2);
-    let (r_at_r2, v_at_r2) = propagate_kep(r_at_b, v_after2, tof2, mu);
+    let (r_at_r2, v_at_r2) = propagate_coast(r_at_b, v_after2, tof2, ctx, ctx.epoch + tof1);
 
     // Burn 3: circularize at actual arrival radius
     let v_c2_actual = (mu / norm3(r_at_r2)).sqrt();
     let dv3_mag = v_c2_actual - norm3(v_at_r2);
     let dv3 = tangential_burn(v_at_r2, dv3_mag);
-    let burn3 = ImpulsiveBurnSpec::new(ctx.epoch + tof1 + tof2, dv3);
+    let burn3 =
+        ImpulsiveBurnSpec::with_frame(ctx.epoch + tof1 + tof2, [dv3_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     let v_final = add3(v_at_r2, dv3);
 
@@ -372,6 +618,7 @@ pub fn solve_bielliptic(
         delta_v: total_dv,
         final_state: join_state(r_at_r2, v_final),
         final_epoch: ctx.epoch + tof1 + tof2,
+        metadata: None,
     })
 }
 
@@ -415,7 +662,11 @@ pub fn solve_plane_change(ctx: &PlanningContext, delta_inc_rad: f64) -> LeibnizR
         dv_along * v_hat[2] + dv_normal * h_hat[2],
     ];
 
-    let burns = vec![ImpulsiveBurnSpec::new(ctx.epoch, dv)];
+    let burns = vec![ImpulsiveBurnSpec::with_frame(
+        ctx.epoch,
+        [dv_along, dv_normal, 0.0],
+        BurnFrame::Vnb,
+    )];
     let total_dv = norm3(dv);
 
     let v_final = add3(v, dv);
@@ -426,6 +677,7 @@ pub fn solve_plane_change(ctx: &PlanningContext, delta_inc_rad: f64) -> LeibnizR
         delta_v: total_dv,
         final_state: join_state(r, v_final),
         final_epoch: ctx.epoch,
+        metadata: None,
     })
 }
 
@@ -473,10 +725,15 @@ pub fn solve_match_plane(
             let v_final = add3(v, dv);
             return Ok(StepResult {
                 label: "Plane change 180°".to_string(),
-                burns: vec![ImpulsiveBurnSpec::new(ctx.epoch, dv)],
+                burns: vec![ImpulsiveBurnSpec::with_frame(
+                    ctx.epoch,
+                    [-dv_mag, 0.0, 0.0],
+                    BurnFrame::Vnb,
+                )],
                 delta_v: dv_mag,
                 final_state: join_state(r, v_final),
                 final_epoch: ctx.epoch,
+                metadata: None,
             });
         }
         return Ok(StepResult {
@@ -485,6 +742,7 @@ pub fn solve_match_plane(
             delta_v: 0.0,
             final_state: ctx.state,
             final_epoch: ctx.epoch,
+            metadata: None,
         });
     }
 
@@ -499,12 +757,22 @@ pub fn solve_match_plane(
     let dv = sub3(v_new, v);
     let total_dv = norm3(dv);
 
+    // Decompose dv into VNB components
+    let v_hat_vnb = scale3(v, 1.0 / v_mag);
+    let b_hat_vnb = cross3(v_hat_vnb, h1);
+    let dv_vnb = [dot3(dv, v_hat_vnb), dot3(dv, h1), dot3(dv, b_hat_vnb)];
+
     Ok(StepResult {
         label: format!("Match orbital plane (Δθ = {:.2}°)", theta.to_degrees()),
-        burns: vec![ImpulsiveBurnSpec::new(ctx.epoch, dv)],
+        burns: vec![ImpulsiveBurnSpec::with_frame(
+            ctx.epoch,
+            dv_vnb,
+            BurnFrame::Vnb,
+        )],
         delta_v: total_dv,
         final_state: join_state(r, v_new),
         final_epoch: ctx.epoch,
+        metadata: None,
     })
 }
 
@@ -512,23 +780,104 @@ pub fn solve_match_plane(
 // Lambert arc
 // ---------------------------------------------------------------------------
 
+/// Try all feasible Lambert solutions and return the lowest departure-Δv one.
+///
+/// Enumerates revolutions 0..=max_rev, both ShortWay/LongWay paths, and
+/// Left/Right branches (for multi-rev). Selects the solution with minimum
+/// `|v1_lambert - v1_current|`.
+fn solve_lambert_best(
+    r1: [f64; 3],
+    r2: [f64; 3],
+    tof: f64,
+    mu: f64,
+    v1_current: [f64; 3],
+    max_revolutions: usize,
+    prograde: bool,
+) -> LeibnizResult<LambertSolution> {
+    let max_rev = if max_revolutions == 0 {
+        10
+    } else {
+        max_revolutions
+    };
+    let paths = [TransferPath::ShortWay, TransferPath::LongWay];
+
+    let mut best: Option<(LambertSolution, f64)> = None;
+
+    for rev in 0..=max_rev {
+        let branches: &[MultiRevBranch] = if rev == 0 {
+            &[MultiRevBranch::Right]
+        } else {
+            &[MultiRevBranch::Right, MultiRevBranch::Left]
+        };
+
+        let mut found_any_this_rev = false;
+
+        for &path in &paths {
+            for &branch in branches {
+                let request = LambertRequest {
+                    r1,
+                    r2,
+                    tof_seconds: tof,
+                    revolutions: rev,
+                    mu,
+                    prograde,
+                    path,
+                    branch,
+                };
+                if let Ok(sol) = LambertService::solve(request) {
+                    found_any_this_rev = true;
+                    let dv = norm3(sub3(sol.v1, v1_current));
+                    if best.as_ref().is_none_or(|(_, best_dv)| dv < *best_dv) {
+                        best = Some((sol, dv));
+                    }
+                }
+            }
+        }
+
+        // T_min increases monotonically — if no solution at this rev, stop.
+        if rev > 0 && !found_any_this_rev {
+            break;
+        }
+    }
+
+    best.map(|(sol, _)| sol)
+        .ok_or_else(|| LeibnizError::validation("no feasible Lambert solution found"))
+}
+
 /// Solve a Lambert arc to a target position, optionally matching arrival velocity.
 ///
 /// In two-body mode, uses the Lambert solver directly (exact solution).
 /// In n-body mode, uses the Lambert solution as initial guess and refines
 /// via single-shooting differential correction to match arrival position
 /// under multi-body dynamics.
+///
+/// When `max_revolutions > 0` (or `0` for auto-detect), enumerates multi-rev
+/// solutions and both ShortWay/LongWay paths, selecting the lowest departure Δv.
 pub fn solve_lambert_arc(
     ctx: &PlanningContext,
     target_position: [f64; 3],
     target_velocity: Option<[f64; 3]>,
     tof: f64,
+    max_revolutions: usize,
+    prograde: bool,
 ) -> LeibnizResult<StepResult> {
     match ctx.dynamics_mode {
-        DynamicsMode::TwoBody { .. } | DynamicsMode::Cr3bp { .. } => {
-            solve_lambert_arc_twobody(ctx, target_position, target_velocity, tof)
-        }
-        DynamicsMode::NBody => solve_lambert_arc_nbody(ctx, target_position, target_velocity, tof),
+        DynamicsMode::TwoBody { .. } | DynamicsMode::Cr3bp { .. } => solve_lambert_arc_twobody(
+            ctx,
+            target_position,
+            target_velocity,
+            tof,
+            max_revolutions,
+            prograde,
+        ),
+        DynamicsMode::NBody => solve_lambert_arc_nbody(
+            ctx,
+            target_position,
+            target_velocity,
+            tof,
+            max_revolutions,
+            prograde,
+        ),
     }
 }
 
@@ -538,24 +887,25 @@ fn solve_lambert_arc_twobody(
     target_position: [f64; 3],
     target_velocity: Option<[f64; 3]>,
     tof: f64,
+    max_revolutions: usize,
+    prograde: bool,
 ) -> LeibnizResult<StepResult> {
     let (r1, v1) = split_pos_vel(&ctx.state);
 
-    let request = LambertRequest {
+    let solution = solve_lambert_best(
         r1,
-        r2: target_position,
-        tof_seconds: tof,
-        revolutions: 0,
-        mu: ctx.mu,
-        prograde: true,
-        path: TransferPath::ShortWay,
-        branch: MultiRevBranch::Right,
-    };
-
-    let solution = LambertService::solve(request)?;
+        target_position,
+        tof,
+        ctx.mu,
+        v1,
+        max_revolutions,
+        prograde,
+    )?;
 
     let dv1 = sub3(solution.v1, v1);
     let mut burns = vec![ImpulsiveBurnSpec::new(ctx.epoch, dv1)];
+
+    let v_inf_arr = target_velocity.map(|vt| sub3(solution.v2, vt));
 
     if let Some(v_target) = target_velocity {
         let dv2 = sub3(v_target, solution.v2);
@@ -570,6 +920,7 @@ fn solve_lambert_arc_twobody(
         delta_v: total_dv,
         final_state: join_state(target_position, solution.v2),
         final_epoch: ctx.epoch + tof,
+        metadata: Some(lambert_departure_metadata(dv1, v_inf_arr)),
     })
 }
 
@@ -579,21 +930,21 @@ fn solve_lambert_arc_nbody(
     target_position: [f64; 3],
     target_velocity: Option<[f64; 3]>,
     tof: f64,
+    max_revolutions: usize,
+    prograde: bool,
 ) -> LeibnizResult<StepResult> {
     let (r1, v1) = split_pos_vel(&ctx.state);
 
-    // Step 1: Two-body Lambert solution as initial guess.
-    let request = LambertRequest {
+    // Step 1: Two-body Lambert solution as initial guess (best multi-rev).
+    let lambert = solve_lambert_best(
         r1,
-        r2: target_position,
-        tof_seconds: tof,
-        revolutions: 0,
-        mu: ctx.mu,
-        prograde: true,
-        path: TransferPath::ShortWay,
-        branch: MultiRevBranch::Right,
-    };
-    let lambert = LambertService::solve(request)?;
+        target_position,
+        tof,
+        ctx.mu,
+        v1,
+        max_revolutions,
+        prograde,
+    )?;
 
     // Step 2: Build the n-body dynamics model from ephemerides.
     let ephem = ctx.body_ephemerides.as_deref().ok_or_else(|| {
@@ -649,6 +1000,8 @@ fn solve_lambert_arc_nbody(
     let dv1 = sub3(v1_transfer, v1);
     let mut burns = vec![ImpulsiveBurnSpec::new(ctx.epoch, dv1)];
 
+    let v_inf_arr = target_velocity.map(|vt| sub3(v2_arrival, vt));
+
     // Arrival matching burn
     if let Some(v_target) = target_velocity {
         let dv2 = sub3(v_target, v2_arrival);
@@ -668,6 +1021,7 @@ fn solve_lambert_arc_nbody(
         delta_v: total_dv,
         final_state: join_state(target_position, v2_arrival),
         final_epoch: ctx.epoch + tof,
+        metadata: Some(lambert_departure_metadata(dv1, v_inf_arr)),
     })
 }
 
@@ -709,7 +1063,6 @@ fn solve_hyperbolic_capture_twobody(
     let (r_peri, v_peri) = propagate_kep(r, v, dt_to_peri, mu);
     let peri_epoch = ctx.epoch + dt_to_peri;
     let r_peri_mag = norm3(r_peri);
-    let v_peri_mag = norm3(v_peri);
 
     if r_peri_mag < 1.0e-10 {
         return Err(LeibnizError::validation(format!(
@@ -717,42 +1070,9 @@ fn solve_hyperbolic_capture_twobody(
         )));
     }
 
-    // 3. Design the capture orbit from target elements.
-    let target_sma = targets.iter().find_map(|t| {
-        if t.element == OrbitalElement::SemiMajorAxis {
-            Some(t.value)
-        } else {
-            None
-        }
-    });
-    let a_capture = target_sma.unwrap_or(r_peri_mag);
-
-    let v_capture_sq = mu * (2.0 / r_peri_mag - 1.0 / a_capture);
-    if v_capture_sq < 0.0 {
-        return Err(LeibnizError::validation(format!(
-            "capture SMA {a_capture:.1} km unreachable at periapsis r = {r_peri_mag:.1} km"
-        )));
-    }
-    let v_capture = v_capture_sq.sqrt();
-
-    // 4. Burn in VNB (along-track at periapsis).
-    let dv_mag = v_capture - v_peri_mag;
-    let dv_vnb = [dv_mag, 0.0, 0.0];
-    let dv_abs = dv_mag.abs();
-
-    // frame_origin/frame_body are set by the planner post-solve (planner.rs:197-201).
-    let burns = if dv_abs > 1.0e-10 {
-        vec![ImpulsiveBurnSpec::with_frame(
-            peri_epoch,
-            dv_vnb,
-            BurnFrame::Vnb,
-        )]
-    } else {
-        vec![]
-    };
-
-    let dv_inertial = tangential_burn(v_peri, dv_mag);
-    let v_post = add3(v_peri, dv_inertial);
+    // 3. Design the capture orbit and compute the capture burn.
+    let a_capture = capture_sma_from_targets(targets, r_peri_mag)?;
+    let (burns, dv_abs, v_post) = build_capture_burn(r_peri, v_peri, peri_epoch, a_capture, mu)?;
 
     Ok(StepResult {
         label: format!("Capture burn at periapsis (Δv {:.3} km/s)", dv_abs),
@@ -760,6 +1080,7 @@ fn solve_hyperbolic_capture_twobody(
         delta_v: dv_abs,
         final_state: join_state(r_peri, v_post),
         final_epoch: peri_epoch,
+        metadata: arrival_metadata(r, v, mu),
     })
 }
 
@@ -858,7 +1179,6 @@ fn solve_hyperbolic_capture_nbody(
 
     let peri_epoch = ctx.epoch + dt_peri;
     let r_peri_c_mag = norm3(r_peri_c);
-    let v_peri_c_mag = norm3(v_peri_c);
 
     if r_peri_c_mag < 1.0e-10 {
         return Err(LeibnizError::validation(format!(
@@ -866,38 +1186,9 @@ fn solve_hyperbolic_capture_nbody(
         )));
     }
 
-    let target_sma = targets.iter().find_map(|t| {
-        if t.element == OrbitalElement::SemiMajorAxis {
-            Some(t.value)
-        } else {
-            None
-        }
-    });
-    let a_capture = target_sma.unwrap_or(r_peri_c_mag);
-
-    let v_capture_sq = mu * (2.0 / r_peri_c_mag - 1.0 / a_capture);
-    if v_capture_sq < 0.0 {
-        return Err(LeibnizError::validation(format!(
-            "capture SMA {a_capture:.1} km unreachable at periapsis r = {r_peri_c_mag:.1} km"
-        )));
-    }
-    let v_capture = v_capture_sq.sqrt();
-    let dv_mag = v_capture - v_peri_c_mag;
-    let dv_abs = dv_mag.abs();
-
-    // frame_origin/frame_body are set by the planner post-solve (planner.rs:197-201).
-    let burns = if dv_abs > 1.0e-10 {
-        vec![ImpulsiveBurnSpec::with_frame(
-            peri_epoch,
-            [dv_mag, 0.0, 0.0],
-            BurnFrame::Vnb,
-        )]
-    } else {
-        vec![]
-    };
-
-    let dv_inertial = tangential_burn(v_peri_c, dv_mag);
-    let v_post = add3(v_peri_c, dv_inertial);
+    let a_capture = capture_sma_from_targets(targets, r_peri_c_mag)?;
+    let (burns, dv_abs, v_post) =
+        build_capture_burn(r_peri_c, v_peri_c, peri_epoch, a_capture, mu)?;
 
     let tag = if correction_applied {
         "n-body corrected"
@@ -905,11 +1196,12 @@ fn solve_hyperbolic_capture_nbody(
         "two-body fallback"
     };
     Ok(StepResult {
-        label: format!("Capture burn at periapsis [{tag}] (Δv {dv_abs:.3} km/s)",),
+        label: format!("Capture burn at periapsis [{tag}] (Δv {dv_abs:.3} km/s)"),
         burns,
         delta_v: dv_abs,
         final_state: join_state(r_peri_c, v_post),
         final_epoch: peri_epoch,
+        metadata: arrival_metadata(r, v_corrected, mu),
     })
 }
 
@@ -947,6 +1239,7 @@ pub fn solve_capture_and_circularize(
         delta_v: total_dv,
         final_state: sma_burn.final_state,
         final_epoch: sma_burn.final_epoch,
+        metadata: None,
     })
 }
 
@@ -1196,6 +1489,7 @@ pub fn solve_multi_burn_insertion(
         delta_v: total_dv,
         final_state: current_state,
         final_epoch: current_epoch,
+        metadata: None,
     })
 }
 
@@ -1224,40 +1518,7 @@ pub fn solve_escape(
     let (r_peri, v_peri, dt_to_peri) = if at_periapsis {
         (r, v, 0.0)
     } else {
-        match ctx.dynamics_mode {
-            DynamicsMode::NBody => {
-                // N-body periapsis finding via event detection
-                let el = ic2par_ta(r, v, mu);
-                let dt_estimate = signed_time_to_periapsis(&el, mu);
-                let max_dt = dt_estimate.abs() * 1.5 + 3600.0;
-
-                if let Some(ephem) = ctx.body_ephemerides.as_deref() {
-                    match build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + max_dt) {
-                        Ok(nbody_model) => {
-                            propagate_to_periapsis_nbody(r, v, &nbody_model, ctx.integrator, max_dt)
-                                .unwrap_or_else(|_| {
-                                    let (rp, vp) = propagate_kep(r, v, dt_estimate, mu);
-                                    (rp, vp, dt_estimate)
-                                })
-                        }
-                        Err(_) => {
-                            let (rp, vp) = propagate_kep(r, v, dt_estimate, mu);
-                            (rp, vp, dt_estimate)
-                        }
-                    }
-                } else {
-                    let (rp, vp) = propagate_kep(r, v, dt_estimate, mu);
-                    (rp, vp, dt_estimate)
-                }
-            }
-            _ => {
-                // Two-body: analytical coast to periapsis
-                let el = ic2par_ta(r, v, mu);
-                let dt = signed_time_to_periapsis(&el, mu);
-                let (rp, vp) = propagate_kep(r, v, dt, mu);
-                (rp, vp, dt)
-            }
-        }
+        coast_to_periapsis(r, v, ctx)
     };
 
     let peri_epoch = ctx.epoch + dt_to_peri;
@@ -1273,6 +1534,7 @@ pub fn solve_escape(
             delta_v: 0.0,
             final_state: ctx.state,
             final_epoch: ctx.epoch,
+            metadata: None,
         });
     }
 
@@ -1338,12 +1600,32 @@ pub fn solve_escape(
     let total_dv = norm3(dv_inertial);
     let v_post = add3(v_peri, dv_inertial);
 
+    // Build departure metadata.
+    let v_inf_mag = c3.max(0.0).sqrt();
+    let v_inf_dep = asymptote_direction
+        .and_then(normalize3)
+        .map(|d| scale3(d, v_inf_mag));
+    let e_dep = if r_peri_mag > 0.0 && v_inf_mag > 0.0 {
+        Some(1.0 + r_peri_mag * c3.max(0.0) / mu)
+    } else {
+        None
+    };
+    let (dla, rla) = v_inf_dep.map(dla_rla).unwrap_or((None, None));
+
     Ok(StepResult {
         label: format!("Escape burn at periapsis (C3 = {c3:.2} km²/s²)"),
         burns,
         delta_v: total_dv,
         final_state: join_state(r_peri, v_post),
         final_epoch: peri_epoch,
+        metadata: Some(TransferMetadata {
+            c3_departure: Some(c3),
+            v_inf_departure: v_inf_dep,
+            dla,
+            rla,
+            e_departure: e_dep,
+            ..Default::default()
+        }),
     })
 }
 
@@ -1500,7 +1782,7 @@ mod tests {
         let target_pos = [0.0, 2.0e8, 0.0]; // ~1.5 AU, 90° away
         let tof = 1.5e7; // ~174 days
 
-        let result = solve_lambert_arc(&ctx, target_pos, None, tof).unwrap();
+        let result = solve_lambert_arc(&ctx, target_pos, None, tof, 0, true).unwrap();
         assert!(!result.burns.is_empty());
 
         // Apply departure burn and propagate — should reach target_pos

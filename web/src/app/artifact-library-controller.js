@@ -21,7 +21,7 @@ export function createArtifactLibraryController(config) {
     sessionId,
     elements = {},
     appendWorkflowLog = () => {},
-    preloadLibrationArtifact,
+    preloadLibrationArtifacts,
     onShowArtifact,
     onHideArtifact,
     onRefreshArtifact,
@@ -33,8 +33,8 @@ export function createArtifactLibraryController(config) {
   if (!storageKey) {
     throw new Error("createArtifactLibraryController requires storageKey");
   }
-  if (typeof preloadLibrationArtifact !== "function") {
-    throw new Error("createArtifactLibraryController requires preloadLibrationArtifact");
+  if (typeof preloadLibrationArtifacts !== "function") {
+    throw new Error("createArtifactLibraryController requires preloadLibrationArtifacts");
   }
   if (typeof onShowArtifact !== "function") {
     throw new Error("createArtifactLibraryController requires onShowArtifact");
@@ -193,14 +193,19 @@ export function createArtifactLibraryController(config) {
         visible: false,
       });
     }
-    for (const systemId of systemIds) {
-      const artifactId = librationArtifactId(systemId);
-      try {
-        const data = await preloadLibrationArtifact({
-          systemId,
-          artifactId,
-          sessionId,
-        });
+    try {
+      const bulk = await preloadLibrationArtifacts({ systemIds, sessionId });
+      const results = Array.isArray(bulk?.results) ? bulk.results : [];
+      const bySystem = new Map(
+        results.map((r) => [String(r?.system || "").toLowerCase(), r]),
+      );
+      for (const systemId of systemIds) {
+        const artifactId = librationArtifactId(systemId);
+        const data = bySystem.get(systemId.toLowerCase());
+        if (!data) {
+          appendWorkflowLog(`Libration preload missing for ${systemId}`);
+          continue;
+        }
         const points = Array.isArray(data?.points) ? data.points : [];
         registerArtifact({
           id: artifactId,
@@ -211,10 +216,10 @@ export function createArtifactLibraryController(config) {
           summary: `${points.length} points`,
           visible: false,
         });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        appendWorkflowLog(`Libration preload failed for ${systemId}: ${msg}`);
       }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      appendWorkflowLog(`Libration bulk preload failed: ${msg}`);
     }
   }
 

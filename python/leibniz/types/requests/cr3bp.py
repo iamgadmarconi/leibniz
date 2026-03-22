@@ -45,6 +45,12 @@ class CR3BPLibrationPointsRequest(LeibnizBaseModel):
     system: str = "earth_moon"
 
 
+class CR3BPLibrationPointsBulkRequest(LeibnizBaseModel):
+    """If ``systems`` is empty, the server fills it with every catalog CR3BP system."""
+
+    systems: list[str] = Field(default_factory=list)
+
+
 class CR3BPInitialConditionRequest(LeibnizBaseModel):
     orbit: CR3BPOrbitSelection = Field(default_factory=CR3BPOrbitSelection)
     phi: float = 0.0

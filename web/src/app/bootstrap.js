@@ -55,6 +55,7 @@ import {
   fetchReframe,
   fetchCr3bpInitialCondition,
   fetchCr3bpLibrationPoints,
+  fetchCr3bpLibrationPointsBulk,
   fetchCr3bpManifold,
   fetchCr3bpOrbitFamily,
   fetchCr3bpCenterManifold,
@@ -178,11 +179,6 @@ async function loadStartupCatalogs({
     ]);
     startup.update("initialView", 0.2, "Building initial scene", "Fetching ephemeris and placing bodies.");
     await loadInitialView();
-    try {
-      await frameController.handleFrameSelectChange();
-    } catch {
-      /* non-critical: frame axes overlay needs reframe data; startup should not block */
-    }
     startup.complete("initialView", "Startup complete", "Mission control is ready.");
   } else {
     simulationController.buildBodyGridFallback();
@@ -346,7 +342,8 @@ function initServicesPhase({ sessionId, els, logger, startup }) {
       workflowHeteroclinicTargetArtifactEl: els.workflowHeteroclinicTargetArtifactEl,
     },
     appendWorkflowLog: () => {},
-    preloadLibrationArtifact: ({ systemId }) => fetchCr3bpLibrationPoints({ system: systemId, session_id: sessionId }),
+    preloadLibrationArtifacts: ({ systemIds }) =>
+      fetchCr3bpLibrationPointsBulk({ systems: systemIds, session_id: sessionId }),
     getArtifactActionSpecs,
     onArtifactAction,
     ...artLibCallbacks,

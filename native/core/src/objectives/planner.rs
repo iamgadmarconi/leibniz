@@ -90,6 +90,8 @@ fn execute_step(
             target_position,
             target_velocity,
             tof_bounds,
+            max_revolutions,
+            prograde,
         } => {
             let target_pos = target_position.ok_or_else(|| {
                 LeibnizError::validation("Lambert arc requires a target position")
@@ -100,7 +102,14 @@ fn execute_step(
             let a_t = (r1 + r2) / 2.0;
             let hohmann_tof = std::f64::consts::PI * (a_t.powi(3) / ctx.mu).sqrt();
             let tof = hohmann_tof.clamp(tof_bounds[0], tof_bounds[1]);
-            solve_lambert_arc(ctx, target_pos, *target_velocity, tof)
+            solve_lambert_arc(
+                ctx,
+                target_pos,
+                *target_velocity,
+                tof,
+                *max_revolutions,
+                *prograde,
+            )
         }
 
         StepKind::Escape {
@@ -298,6 +307,7 @@ fn execute_step(
                 delta_v: 0.0,
                 final_state: ctx.state,
                 final_epoch: ctx.epoch,
+                metadata: None,
             })
         }
     }
@@ -327,6 +337,7 @@ fn execute_coast(
                 delta_v: 0.0,
                 final_state: join_state(r_f, v_f),
                 final_epoch: ctx.epoch + dt,
+                metadata: None,
             })
         }
         CoastUntil::Epoch(t) => {
@@ -341,6 +352,7 @@ fn execute_coast(
                 delta_v: 0.0,
                 final_state: join_state(r_f, v_f),
                 final_epoch: *t,
+                metadata: None,
             })
         }
         CoastUntil::Event(event, occurrence) => coast_to_event(r, v, ctx, event, *occurrence),

@@ -425,6 +425,45 @@ pub struct SolverDiagnostics {
     pub constraint_violation: f64,
 }
 
+/// Structured output from transfer solvers — departure/arrival characterization.
+///
+/// Populated by escape, Lambert, and capture solvers. Other solvers leave it `None`.
+#[derive(Debug, Clone, Default)]
+pub struct TransferMetadata {
+    /// Departure v-infinity vector (km/s), body-relative.
+    pub v_inf_departure: Option<[f64; 3]>,
+    /// Arrival v-infinity vector (km/s), body-relative.
+    pub v_inf_arrival: Option<[f64; 3]>,
+    /// Departure C3 (km²/s²).
+    pub c3_departure: Option<f64>,
+    /// Arrival v-infinity magnitude (km/s).
+    pub v_inf_arrival_mag: Option<f64>,
+    /// Declination of launch asymptote (radians).
+    pub dla: Option<f64>,
+    /// Right ascension of launch asymptote (radians).
+    pub rla: Option<f64>,
+    /// Departure hyperbola eccentricity.
+    pub e_departure: Option<f64>,
+    /// Arrival B-plane coordinates.
+    pub b_plane: Option<BPlaneInfo>,
+}
+
+/// B-plane coordinates for transfer metadata output.
+///
+/// Separate from `flyby::BPlane` to avoid coupling transfer output types
+/// to the internal flyby geometry module. Fields are identical by design.
+#[derive(Debug, Clone, Copy)]
+pub struct BPlaneInfo {
+    /// B dot T component (km).
+    pub b_t: f64,
+    /// B dot R component (km).
+    pub b_r: f64,
+    /// Impact parameter magnitude (km).
+    pub b_mag: f64,
+    /// B-plane angle (radians), atan2(b_r, b_t).
+    pub theta: f64,
+}
+
 /// Result of completing a single recipe step.
 #[derive(Debug, Clone)]
 pub struct StepResult {
@@ -433,6 +472,9 @@ pub struct StepResult {
     pub delta_v: f64,
     pub final_state: [f64; 6],
     pub final_epoch: f64,
+    /// Transfer characterization data (C3, DLA, RLA, v_inf, B-plane).
+    /// Populated by escape, Lambert, and capture solvers; `None` otherwise.
+    pub metadata: Option<TransferMetadata>,
 }
 
 /// Complete result of objective planning.

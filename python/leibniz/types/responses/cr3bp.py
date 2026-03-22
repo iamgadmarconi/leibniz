@@ -21,6 +21,10 @@ class CR3BPLibrationPointsResponse(LeibnizBaseModel):
     points: list[CR3BPLibrationPoint]
 
 
+class CR3BPLibrationPointsBulkResponse(LeibnizBaseModel):
+    results: list[CR3BPLibrationPointsResponse]
+
+
 class CR3BPInitialConditionResponse(LeibnizBaseModel):
     system: str
     mu: float
