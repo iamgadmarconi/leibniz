@@ -1,4 +1,7 @@
-use native_core::{frames, frames::groundtrack::GroundTrackTerminator};
+use native_core::{
+    frames,
+    frames::groundtrack::{GroundTrack, GroundTrackTerminator},
+};
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3,
     ndarray::{Array2, Array3},
@@ -81,18 +84,18 @@ pub(crate) fn groundtrack_to_pydict<'py>(
     Ok(out)
 }
 
-fn groundtrack_to_pydict_arrays<'py>(
+fn terminator_to_pydict_arrays<'py>(
     py: Python<'py>,
     gt: &GroundTrackTerminator,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item(
         "lon",
-        rows_to_pyarray2(py, &gt.lon, "ground_track_terminator['lon']")?,
+        rows_to_pyarray2(py, &gt.lon, "ground_track['lon']")?,
     )?;
     out.set_item(
         "lat",
-        rows_to_pyarray2(py, &gt.lat, "ground_track_terminator['lat']")?,
+        rows_to_pyarray2(py, &gt.lat, "ground_track['lat']")?,
     )?;
     out.set_item(
         "subsolar_lon",
@@ -102,6 +105,36 @@ fn groundtrack_to_pydict_arrays<'py>(
         "subsolar_lat",
         PyArray1::from_vec(py, gt.subsolar_lat.clone()),
     )?;
+    Ok(out)
+}
+
+fn ground_track_to_pydict_arrays<'py>(
+    py: Python<'py>,
+    gt: &GroundTrack,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("sc_lat", PyArray1::from_vec(py, gt.sc_lat.clone()))?;
+    out.set_item("sc_lon", PyArray1::from_vec(py, gt.sc_lon.clone()))?;
+    out.set_item("sc_r", PyArray1::from_vec(py, gt.sc_r.clone()))?;
+    match &gt.terminator {
+        Some(term) => {
+            let term_dict = terminator_to_pydict_arrays(py, term)?;
+            // Flatten terminator keys into the top-level dict for frontend compatibility
+            for key in ["lon", "lat", "subsolar_lon", "subsolar_lat"] {
+                if let Ok(val) = term_dict.get_item(key) {
+                    if let Some(v) = val {
+                        out.set_item(key, v)?;
+                    }
+                }
+            }
+        }
+        None => {
+            out.set_item("lon", py.None())?;
+            out.set_item("lat", py.None())?;
+            out.set_item("subsolar_lon", py.None())?;
+            out.set_item("subsolar_lat", py.None())?;
+        }
+    }
     Ok(out)
 }
 
@@ -121,12 +154,12 @@ pub(crate) fn pack_frame_result_arrays<'py>(
         )?,
         None => out.set_item("trajectory_states", py.None())?,
     }
-    match result.ground_track_terminator.as_ref() {
+    match result.ground_track.as_ref() {
         Some(gt) => out.set_item(
-            "ground_track_terminator",
-            groundtrack_to_pydict_arrays(py, gt)?,
+            "ground_track",
+            ground_track_to_pydict_arrays(py, gt)?,
         )?,
-        None => out.set_item("ground_track_terminator", py.None())?,
+        None => out.set_item("ground_track", py.None())?,
     }
 
     Ok(out)
