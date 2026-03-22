@@ -44,7 +44,11 @@ impl Recipe for EscapeRecipe {
         });
 
         Ok(vec![RecipeStep {
-            kind: StepKind::Escape { c3, direction: dir },
+            kind: StepKind::Escape {
+                c3,
+                direction: dir,
+                body: None, // set by planner from context if body is known
+            },
             label: format!("Escape burn (C3 = {c3:.2} km²/s²)"),
             constraints: StepConstraints::default(),
         }])

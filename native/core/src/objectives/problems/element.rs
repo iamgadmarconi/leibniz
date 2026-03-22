@@ -626,6 +626,7 @@ fn extract_result(
         delta_v: total_dv,
         final_state,
         final_epoch: ctx.epoch + t_end,
+        metadata: None,
     }
 }
 

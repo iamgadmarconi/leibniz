@@ -74,6 +74,8 @@ impl RecipeStep {
                 target_position,
                 target_velocity,
                 tof_bounds,
+                max_revolutions: 0,
+                prograde: true,
             },
             label: label.into(),
             constraints: StepConstraints::default(),
@@ -101,6 +103,10 @@ pub enum StepKind {
         target_velocity: Option<[f64; 3]>,
         /// Bounds on time-of-flight (seconds).
         tof_bounds: [f64; 2],
+        /// Maximum number of complete revolutions to search. `0` = auto-detect.
+        max_revolutions: usize,
+        /// Prograde transfer direction.
+        prograde: bool,
     },
 
     /// Analytical Hohmann transfer (delegates to `maneuvers::impulsive`).
@@ -131,6 +137,8 @@ pub enum StepKind {
     Escape {
         c3: f64,
         direction: Option<[f64; 3]>,
+        /// Departure body name for VNB frame_origin resolution.
+        body: Option<String>,
     },
 
     /// Capture/insertion burn(s).
