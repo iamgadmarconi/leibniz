@@ -131,6 +131,8 @@ pub enum StepKind {
     Escape {
         c3: f64,
         direction: Option<[f64; 3]>,
+        /// Departure body name for VNB frame_origin resolution.
+        body: Option<String>,
     },
 
     /// Capture/insertion burn(s).
