@@ -1,4 +1,5 @@
 pub mod burn;
+pub mod coverage;
 pub mod cr3bp;
 pub mod frames;
 pub mod integrator;
@@ -53,6 +54,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<result::PropagationResult>()?;
     m.add_class::<result::ManeuverResult>()?;
     m.add_class::<result::AccelerationDiagnostics>()?;
+
+    // Coverage types
+    m.add_class::<coverage::Sensor>()?;
+    m.add_class::<coverage::GroundStation>()?;
+    m.add_class::<coverage::CoverageGrid>()?;
 
     Ok(())
 }
