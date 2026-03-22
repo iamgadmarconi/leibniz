@@ -263,6 +263,144 @@
   width: 38%;
 }
 
+/* ── Coverage panel ─────────────────────────────────── */
+#coverage {
+  display: grid;
+  grid-template-columns: 1fr 280px;
+  gap: 0;
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+}
+
+#coveragePlot {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+#coverageMeta {
+  border-left: 1px solid var(--border);
+  padding: var(--sp-2);
+  font-size: 11px;
+  color: var(--muted);
+  overflow-y: auto;
+}
+
+.coverage-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 10px;
+}
+
+.coverage-controls label {
+  margin: 0;
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  font-weight: 500;
+}
+
+.coverage-controls select {
+  width: 140px;
+  min-width: 100px;
+  padding: 2px 6px;
+  font-size: 10px;
+  border-radius: 4px;
+}
+
+.coverage-meta-section {
+  margin-bottom: var(--sp-3);
+}
+
+.coverage-meta-title {
+  margin-bottom: 6px;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.coverage-meta-fieldset {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 8px;
+  align-items: center;
+}
+
+.coverage-meta-fieldset label {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.coverage-meta-fieldset input,
+.coverage-meta-fieldset select {
+  width: 100%;
+  padding: 3px 6px;
+  font-size: 10px;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.coverage-run-btn {
+  width: 100%;
+  margin-top: var(--sp-2);
+  padding: 6px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--bg);
+  border: none;
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out);
+}
+
+.coverage-run-btn:hover {
+  background: var(--accent-hover);
+}
+
+.coverage-run-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.coverage-stat-hero {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text);
+  font-family: var(--mono);
+  letter-spacing: -0.5px;
+}
+
+.coverage-station-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.coverage-station-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.coverage-station-item input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 /* ── Ground stations panel ───────────────────────────── */
 #groundstations {
   display: flex;

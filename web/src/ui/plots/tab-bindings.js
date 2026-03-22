@@ -3,6 +3,7 @@ import { renderPhasePlot } from "./phase-plot.js";
 import { renderPerturbationPlot } from "./perturbation-plot.js";
 import { renderGroundTrack } from "./ground-track.js";
 import { renderWorkflowPanel, syncWorkflowAxisControls } from "./workflow-panel.js";
+import { renderCoverage } from "./coverage/index.js";
 
 export function attachMiddleMousePan(root, plotly) {
   const plotArea = root.querySelector(".secondary-panel .plot-area");
@@ -110,6 +111,9 @@ export function bindPhaseAxisHandlers(pctx, getLastResult) {
           currentTime: pctx.latestCurrentTime,
         });
       }
+      if (tab === "coverage") {
+        void pctx.ensurePlotly().then(() => renderCoverage(pctx));
+      }
     };
   }
 
@@ -134,6 +138,9 @@ export function bindPhaseAxisHandlers(pctx, getLastResult) {
       if (pctx.hasPerturbationsPanel) {
         pctx.perturbationAxisControlsEl.style.display = tab === "perturbations" ? "flex" : "none";
       }
+      if (pctx.coverageControlsEl) {
+        pctx.coverageControlsEl.style.display = tab === "coverage" ? "flex" : "none";
+      }
 
       const result = getLastResult();
       if (tab === "workflowpanel" && pctx.latestWorkflowPlot) {
@@ -149,6 +156,9 @@ export function bindPhaseAxisHandlers(pctx, getLastResult) {
             currentTime: pctx.latestCurrentTime,
           });
         }
+        if (tab === "coverage") {
+          void pctx.ensurePlotly().then(() => renderCoverage(pctx));
+        }
       }
       const target = tab === "perturbations" && pctx.hasPerturbationsPanel
         ? pctx.perturbationsPlotEl
@@ -156,7 +166,9 @@ export function bindPhaseAxisHandlers(pctx, getLastResult) {
           ? pctx.workflowPanelPlotEl
           : tab === "groundtrack"
             ? pctx.groundTrackPlotEl
-            : pctx.root.getElementById(tab);
+            : tab === "coverage"
+              ? pctx.coveragePlotEl
+              : pctx.root.getElementById(tab);
       if (target) {
         void pctx.ensurePlotly().then((pl) => {
           requestAnimationFrame(() => {

@@ -25,21 +25,11 @@ def get_ephemeris(req: EphemerisRequest):
         body_names, epoch, req.t0_offset, req.tf_offset, req.n_samples,
     )
 
-    # Merge ground station positions if requested
-    if req.ground_stations:
-        gs_raw = ephemeris.get_ground_station_positions(
-            req.ground_stations, epoch, req.t0_offset, req.tf_offset, req.n_samples,
-        )
-        for gs_name, gs_data in gs_raw["bodies"].items():
-            raw["bodies"][gs_name] = gs_data
-
     body_ephem = {name: data["positions"] for name, data in raw["bodies"].items()}
     sample_times = list(raw.get("sample_times", []))
 
-    # Cache for reframe - update ground stations if trajectory cached, else full cache
-    if state.has_trajectory:
-        state.update_ground_stations(req.ground_stations or [], sample_times or None)
-    else:
+    # Cache for reframe (only when no trajectory is active)
+    if not state.has_trajectory:
         state.cache_result(body_ephem, sample_times=sample_times)
 
     return raw

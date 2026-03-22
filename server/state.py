@@ -13,7 +13,6 @@ from typing import Any, Optional
 
 import leibniz._native as _native
 
-from leibniz.core.ephemeris import EphemerisService
 from leibniz.types.models.trajectory import Trajectory
 
 
@@ -81,48 +80,6 @@ class SimulationState:
                 first_states,
                 sample_times,
                 trajectory_times,
-            )
-
-    # -- Ground station update -----------------------------------------------
-
-    def update_ground_stations(
-        self,
-        station_names: list[str],
-        sample_times: Optional[list[float]] = None,
-    ) -> None:
-        """Add or remove ground-station entries while preserving trajectory data."""
-        with self._lock:
-            if self._body_ephemeris is None:
-                return
-
-            cached_ephem = dict(self._body_ephemeris)
-
-            # Remove existing ground-station entries
-            gs_keys = [k for k in cached_ephem if k.startswith("gs_")]
-            for k in gs_keys:
-                del cached_ephem[k]
-
-            # Add requested stations
-            times = sample_times or self._sample_times
-            if station_names and times:
-                try:
-                    ephemeris = EphemerisService.get()
-                    gs_raw = ephemeris.get_ground_station_positions(
-                        station_names, 0.0, 0.0, 0.0, 0,
-                        sample_times=times,
-                    )
-                    for gs_name, gs_data in gs_raw["bodies"].items():
-                        cached_ephem[gs_name] = gs_data["positions"]
-                except Exception:
-                    pass
-
-            first_states = self._trajectories[0].states if self._trajectories else None
-            self._body_ephemeris = cached_ephem
-            self._native_frame_bundle = self._build_frame_bundle(
-                cached_ephem,
-                first_states,
-                self._sample_times,
-                self._trajectory_times,
             )
 
     # -- Properties ----------------------------------------------------------

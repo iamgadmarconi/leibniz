@@ -95,7 +95,7 @@ export function createSimulationFormController(config) {
       includeCometPhysics: !!elements.optional.includeCometPhysics?.checked,
     },
     asteroidTogglesForcedOff: false,
-    groundStationsEnabled: false,
+    groundStationsEnabled: !!elements.optional.groundStationsEnabled?.checked,
     groundStationCatalog: [],
     selectedGroundStations: new Set(),
   };
@@ -176,7 +176,7 @@ export function createSimulationFormController(config) {
     scenario: scenarioCtrl,
   };
 
-  ctx.setAsteroidTogglePreference = (key, value) => {
+  ctx.setExtraToggleState = (key, value) => {
     if (key === "render") {
       state.asteroidToggles.render = !!value;
       return;
@@ -295,7 +295,7 @@ export function createSimulationFormController(config) {
           state.selectedGroundStations.delete(gs.id);
           card.classList.remove("selected");
         }
-        void ctx.refreshEphemerisPreview?.();
+        ctx.notifyGroundStationsChanged?.();
       };
       toggle.onchange = syncSelection;
       card.onclick = (e) => {
@@ -308,6 +308,10 @@ export function createSimulationFormController(config) {
   }
 
   ctx.getSelectedGroundStations = () => [...state.selectedGroundStations];
+  ctx.notifyGroundStationsChanged = () => {
+    const gsIds = state.groundStationsEnabled ? ctx.getSelectedGroundStations() : [];
+    config.onGroundStationsChanged?.(gsIds);
+  };
   ctx.loadGroundStationCatalog = async () => {
     try {
       const stations = await fetchGroundStations();
@@ -316,15 +320,15 @@ export function createSimulationFormController(config) {
     } catch (e) {
     }
   };
-  ctx.syncGroundStationsTab = () => {
+  ctx.syncGroundStationsTab = (opts = {}) => {
+    const { activateTab = true } = opts;
     const tabBtn = elements.optional.groundStationsTabBtn
       || root.getElementById("groundStationsTabBtn");
     if (!tabBtn) return;
     const enabled = state.groundStationsEnabled;
     tabBtn.style.display = enabled ? "" : "none";
     if (enabled) {
-      // Switch to the ground stations tab
-      tabBtn.click();
+      if (activateTab) tabBtn.click();
     } else {
       // If ground stations tab is active, switch back to timeseries
       if (tabBtn.classList.contains("active")) {
@@ -490,10 +494,6 @@ export function createSimulationFormController(config) {
       render_asteroids: ctx.isNbodyMode() && !!elements.optional.renderAsteroids?.checked,
       render_comets: ctx.isNbodyMode() && !!elements.optional.renderComets?.checked,
     };
-    const gsIds = state.groundStationsEnabled ? ctx.getSelectedGroundStations() : [];
-    if (gsIds.length > 0) {
-      payload.ground_stations = gsIds;
-    }
     const ephem = await defaultEphemerisRequest(payload);
     if (requestSeq !== state.previewRequestSeq) return ephem;
     if (!ephem || !ephem.bodies) return ephem;

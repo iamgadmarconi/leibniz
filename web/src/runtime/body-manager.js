@@ -322,6 +322,28 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     }
   }
 
+  function syncGroundStationMeshes(stationIds) {
+    const nextIds = new Set(stationIds);
+
+    // Remove deselected stations
+    for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+      if (!isGroundStationId(bodyId)) continue;
+      if (nextIds.has(bodyId)) continue;
+      sctx.scene.remove(mesh);
+      disposeMesh(mesh);
+      delete sctx.bodyMeshes[bodyId];
+    }
+
+    // Create newly-selected stations (initial position is irrelevant;
+    // positionStationsOnSurface() places them on Earth each frame).
+    for (const id of stationIds) {
+      if (sctx.bodyMeshes[id]) continue;
+      syncBodyMesh(id, [[0, 0, 0]]);
+    }
+
+    positionStationsOnSurface();
+  }
+
   // ── Body positions ────────────────────────────────────────────────
 
   function applyBodyPositionsAtTime(t) {
@@ -375,6 +397,7 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     const removedBodyIds = [];
     for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
       if (nextBodyIds.has(bodyId)) continue;
+      if (isGroundStationId(bodyId)) continue; // stations managed separately
       sctx.scene.remove(mesh);
       disposeMesh(mesh);
       delete sctx.bodyMeshes[bodyId];
@@ -587,6 +610,7 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     interpolateSpacecraftState,
     // Mesh lifecycle
     applyBodyEphemeris,
+    syncGroundStationMeshes,
     refreshSceneForCurrentTime,
     // Rotation & sizing
     updateBodyRotations,
