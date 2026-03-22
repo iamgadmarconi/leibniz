@@ -219,7 +219,17 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
     sctx.camera = sceneData.camera;
     sctx.sunLight = sceneData.sunLight;
 
-    sctx.cameraController = new CameraController(sctx.camera, sctx.renderer.domElement, sctx.scene);
+    sctx.cameraController = new CameraController(sctx.camera, sctx.renderer.domElement, sctx.scene, {
+      onFocusChange(bodyId) {
+        const sel = queryFocusSelect();
+        if (!sel) return;
+        if (bodyId && sel.querySelector(`option[value="${bodyId}"]`)) {
+          sel.value = bodyId;
+        } else if (!bodyId) {
+          sel.value = "";
+        }
+      },
+    });
 
     const container = canvas.parentElement;
     container.style.position = "relative";
@@ -250,10 +260,6 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
         const bodyId = obj?.userData?.bodyId || "spacecraft";
         const radius = (obj?.userData?.radiusKm || 100) * SCENE_SCALE;
         sctx.cameraController.focusBody(bodyId, obj.position, radius);
-        const focusSel = queryFocusSelect();
-        if (focusSel && focusSel.querySelector(`option[value="${bodyId}"]`)) {
-          focusSel.value = bodyId;
-        }
       }
     });
 

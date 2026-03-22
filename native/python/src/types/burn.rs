@@ -139,34 +139,38 @@ pub struct ImpulsiveBurn {
 impl ImpulsiveBurn {
     /// Create an epoch-triggered burn.
     #[staticmethod]
-    #[pyo3(signature = (epoch, dv, frame=BurnFrame::Inertial, frame_origin=None))]
+    #[pyo3(signature = (epoch, dv, frame=BurnFrame::Inertial, frame_origin=None, frame_body=None))]
     fn at_epoch(
         epoch: f64,
         dv: [f64; 3],
         frame: BurnFrame,
         frame_origin: Option<[f64; 6]>,
+        frame_body: Option<String>,
     ) -> Self {
         let mut spec = ImpulsiveBurnSpec::with_frame(epoch, dv, frame.to_core());
         if let Some(origin) = frame_origin {
             spec.frame_origin = origin;
         }
+        spec.frame_body = frame_body;
         Self { spec }
     }
 
     /// Create an event-triggered burn.
     #[staticmethod]
-    #[pyo3(signature = (trigger, dv, frame=BurnFrame::Inertial, frame_origin=None))]
+    #[pyo3(signature = (trigger, dv, frame=BurnFrame::Inertial, frame_origin=None, frame_body=None))]
     fn on_event(
         trigger: &EventTrigger,
         dv: [f64; 3],
         frame: BurnFrame,
         frame_origin: Option<[f64; 6]>,
+        frame_body: Option<String>,
     ) -> Self {
         let mut spec =
             ImpulsiveBurnSpec::event_triggered(trigger.trigger.clone(), dv, frame.to_core());
         if let Some(origin) = frame_origin {
             spec.frame_origin = origin;
         }
+        spec.frame_body = frame_body;
         Self { spec }
     }
 

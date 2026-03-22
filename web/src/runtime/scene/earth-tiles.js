@@ -197,7 +197,16 @@ const MAX_CACHED_TEXTURES = 128;
 const textureLoader = new TextureLoader();
 
 export class TileTextureManager {
-  constructor() {
+  constructor({
+    prefix = "",
+    extension = "jpg",
+    colorSpace = SRGBColorSpace,
+    maxCached = MAX_CACHED_TEXTURES,
+  } = {}) {
+    this.prefix = prefix;
+    this.extension = extension;
+    this.colorSpace = colorSpace;
+    this.maxCached = maxCached;
     /** @type {Map<string, Texture>} */
     this.cache = new Map();
     /** @type {Map<string, Promise<Texture|null>>} */
@@ -215,7 +224,7 @@ export class TileTextureManager {
   async probe() {
     if (this.available !== null) return this.available;
     try {
-      const resp = await fetch(`${TILE_BASE_PATH}/0_0_0_0.jpg`, { method: "HEAD" });
+      const resp = await fetch(this.tilePath(0, 0, 0, 0), { method: "HEAD" });
       this.available = resp.ok;
     } catch {
       this.available = false;
@@ -232,7 +241,7 @@ export class TileTextureManager {
   }
 
   tilePath(face, level, col, row) {
-    return `${TILE_BASE_PATH}/${face}_${level}_${col}_${row}.jpg`;
+    return `${TILE_BASE_PATH}/${this.prefix}${face}_${level}_${col}_${row}.${this.extension}`;
   }
 
   /** Get a cached texture or null. Marks it as recently used. */
@@ -282,7 +291,7 @@ export class TileTextureManager {
         textureLoader.load(
           path,
           (tex) => {
-            tex.colorSpace = SRGBColorSpace;
+            tex.colorSpace = this.colorSpace;
             this.cache.set(key, tex);
             this._touchLru(key);
             this._evictIfNeeded();
@@ -320,7 +329,7 @@ export class TileTextureManager {
   }
 
   _evictIfNeeded() {
-    while (this.cache.size > MAX_CACHED_TEXTURES && this.lruOrder.length > 0) {
+    while (this.cache.size > this.maxCached && this.lruOrder.length > 0) {
       const oldKey = this.lruOrder.shift();
       const tex = this.cache.get(oldKey);
       if (tex) {

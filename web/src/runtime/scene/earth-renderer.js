@@ -2,7 +2,7 @@
  * Earth-specific rendering: LOD tile setup, Phong material, bump/specular maps.
  * Extracted from bodies.js to isolate the heaviest single-body rendering path.
  */
-import { Color, Mesh, MeshPhongMaterial } from "three";
+import { Color, Mesh, MeshPhongMaterial, NoColorSpace, Vector2 } from "three";
 import { EarthLOD } from "./earth-lod.js";
 
 /**
@@ -35,22 +35,32 @@ export function setupEarthLOD(mesh, sceneRadius, surfaceMaterial, sharedSphereGe
 }
 
 /**
- * Load earth-specific bump and specular detail textures onto the surface material.
+ * Load earth-specific normal/bump and specular detail textures onto the surface material.
  * @param {MeshPhongMaterial} surfaceMaterial
  * @param {MeshPhongMaterial|null} placeholderMaterial
  * @param {function} loadSurfaceDetailTexture - Texture loader from bodies.js.
+ *
+ * Equirect normal/specular apply to the fallback sphere material only. Earth LOD tiles
+ * receive per-tile normal maps (n_* files) via a separate TileTextureManager in EarthLOD.
  */
+const _earthNormalScale = new Vector2(0.85, 0.85);
+
 export function loadEarthDetailTextures(surfaceMaterial, placeholderMaterial, loadSurfaceDetailTexture) {
-  loadSurfaceDetailTexture("earth", "bumpTexture", (tex) => {
-    surfaceMaterial.bumpMap = tex;
-    surfaceMaterial.bumpScale = 0.03;
-    surfaceMaterial.needsUpdate = true;
-    if (placeholderMaterial?.isMeshPhongMaterial) {
-      placeholderMaterial.bumpMap = tex;
-      placeholderMaterial.bumpScale = 0.03;
-      placeholderMaterial.needsUpdate = true;
-    }
-  });
+  loadSurfaceDetailTexture(
+    "earth",
+    "normalTexture",
+    (tex) => {
+      surfaceMaterial.normalMap = tex;
+      surfaceMaterial.normalScale = _earthNormalScale;
+      surfaceMaterial.needsUpdate = true;
+      if (placeholderMaterial?.isMeshPhongMaterial) {
+        placeholderMaterial.normalMap = tex;
+        placeholderMaterial.normalScale = _earthNormalScale;
+        placeholderMaterial.needsUpdate = true;
+      }
+    },
+    { colorSpace: NoColorSpace },
+  );
 
   loadSurfaceDetailTexture("earth", "specularTexture", (tex) => {
     surfaceMaterial.specularMap = tex;

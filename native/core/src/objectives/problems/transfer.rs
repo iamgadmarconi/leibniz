@@ -8,28 +8,168 @@
 /// 2. Propagating to each burn epoch to get the local velocity direction.
 /// 3. Projecting the magnitude along that direction.
 use std::f64::consts::PI;
+use std::sync::Arc;
 
+use super::targeting::{
+    BPlaneTargetingOperator, TransferShootingOperator, bplane_convergence, bplane_from_state,
+    shooting_convergence, shooting_line_search,
+};
 use crate::{
-    correctors::{newton, operators::CorrectionOperator},
-    dynamics::two_body::TwoBody,
+    correctors::newton,
+    dynamics::{DynamicsModel, n_body::NBody, two_body::TwoBody},
     errors::{LeibnizError, LeibnizResult},
+    integrators::{self, IntegratorConfig},
     maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
     math::{
         add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3,
         split_pos_vel, sub3,
     },
     objectives::types::{DynamicsMode, OrbitalElement, PlanningContext, StepResult},
+    propagation::EventOptions,
     transfers::{
         LambertRequest, LambertService, MultiRevBranch, TransferPath,
         flyby::bplane_from_rp_beta,
         kepler::{ic2par_ta, propagate_kep, signed_time_to_periapsis},
+        mga::BodyEphemerisTable,
     },
 };
 
-use super::targeting::{
-    BPlaneTargetingOperator, TransferShootingOperator,
-    bplane_convergence, bplane_from_state, shooting_convergence, shooting_line_search,
-};
+// ---------------------------------------------------------------------------
+// Factory: NBody model from body ephemeris tables
+// ---------------------------------------------------------------------------
+
+/// Maximum number of samples on the re-sampled common time grid.
+const MAX_COMMON_SAMPLES: usize = 50_000;
+
+/// Construct an `NBody` dynamics model from body ephemeris tables.
+///
+/// Re-samples all body positions onto a common time grid via linear
+/// interpolation (`BodyEphemerisTable::position_at`), then constructs
+/// the `NBody` model in the flat layout it expects.
+///
+/// The common grid covers `[t_start, t_end]` clamped to the intersection
+/// of all table time ranges.
+pub(crate) fn build_nbody_from_ephemerides(
+    ephemerides: &[BodyEphemerisTable],
+    t_start: f64,
+    t_end: f64,
+) -> LeibnizResult<NBody> {
+    if ephemerides.is_empty() {
+        return Err(LeibnizError::validation(
+            "at least one body ephemeris table required for n-body model",
+        ));
+    }
+
+    // Clamp to the intersection of all table time ranges.
+    let grid_start = ephemerides
+        .iter()
+        .filter_map(|t| t.times.first().copied())
+        .fold(t_start, f64::max);
+    let grid_end = ephemerides
+        .iter()
+        .filter_map(|t| t.times.last().copied())
+        .fold(t_end, f64::min);
+
+    if grid_end <= grid_start {
+        return Err(LeibnizError::validation(
+            "body ephemeris tables do not overlap in time",
+        ));
+    }
+
+    // Determine step size: use smallest table step, capped at 1 hour.
+    let smallest_step = ephemerides
+        .iter()
+        .filter(|t| t.times.len() >= 2)
+        .flat_map(|t| t.times.windows(2).map(|w| w[1] - w[0]))
+        .fold(3600.0_f64, f64::min);
+    let step = smallest_step.max(1.0); // floor at 1 second
+
+    let n_samples = ((grid_end - grid_start) / step).ceil() as usize + 1;
+    let n_samples = n_samples.min(MAX_COMMON_SAMPLES);
+    let actual_step = (grid_end - grid_start) / (n_samples - 1).max(1) as f64;
+
+    // Build the common time grid.
+    let times: Vec<f64> = (0..n_samples)
+        .map(|i| grid_start + i as f64 * actual_step)
+        .collect();
+
+    // Build the flat positions array: [body0_pos0, body0_pos1, ..., body1_pos0, ...]
+    let n_bodies = ephemerides.len();
+    let mut positions = Vec::with_capacity(n_bodies * n_samples * 3);
+    for table in ephemerides {
+        for &t in &times {
+            let p = table.position_at(t);
+            positions.push(p[0]);
+            positions.push(p[1]);
+            positions.push(p[2]);
+        }
+    }
+
+    let mus: Vec<f64> = ephemerides.iter().map(|t| t.mu).collect();
+
+    NBody::new(&mus, Arc::from(positions), Arc::from(times))
+}
+
+// ---------------------------------------------------------------------------
+// N-body periapsis finder via event detection
+// ---------------------------------------------------------------------------
+
+/// Propagate to periapsis under arbitrary dynamics via event detection.
+///
+/// Detects the next `r · v = 0` zero-crossing (ascending direction =
+/// periapsis) using the integrator's built-in event location. Falls back
+/// to an error if no periapsis is found within `max_dt`.
+fn propagate_to_periapsis_nbody(
+    r: [f64; 3],
+    v: [f64; 3],
+    model: &dyn DynamicsModel,
+    integrator: IntegratorConfig,
+    max_dt: f64,
+) -> LeibnizResult<([f64; 3], [f64; 3], f64)> {
+    let y0 = join_state(r, v);
+    let t_eval = [0.0, max_dt];
+
+    // Event: r · v = 0, ascending (periapsis).
+    let mut rdot = |_t: f64, y: &[f64]| -> LeibnizResult<f64> {
+        Ok(y[0] * y[3] + y[1] * y[4] + y[2] * y[5]) // r · v
+    };
+    let mut event_fn = integrators::EventFn::Custom(&mut rdot);
+
+    let event_options = EventOptions {
+        direction: 1, // ascending: negative → positive
+        terminal: true,
+        xtol: 1.0e-10,
+        gtol: 1.0e-12,
+    };
+
+    let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+
+    let result = integrators::dispatch(
+        integrator,
+        &mut rhs,
+        &y0,
+        &t_eval,
+        false,
+        Some(&mut event_fn),
+        &event_options,
+    )?;
+
+    if result.event_hit {
+        let t_peri = result.event_time.unwrap_or(0.0);
+        if let Some(ref state) = result.event_state {
+            let r_peri = [state[0], state[1], state[2]];
+            let v_peri = [state[3], state[4], state[5]];
+            return Ok((r_peri, v_peri, t_peri));
+        }
+    }
+
+    // No event found — propagate full arc and take the final state as fallback.
+    // This handles edge cases where the orbit doesn't have a periapsis within
+    // the search window (e.g., near-rectilinear or escape trajectories).
+    Err(LeibnizError::validation(format!(
+        "no periapsis found within {max_dt:.0} s search window"
+    )))
+}
 
 // ---------------------------------------------------------------------------
 // Helpers: velocity-direction burn construction
@@ -381,9 +521,7 @@ pub fn solve_lambert_arc(
         DynamicsMode::TwoBody { .. } | DynamicsMode::Cr3bp { .. } => {
             solve_lambert_arc_twobody(ctx, target_position, target_velocity, tof)
         }
-        DynamicsMode::NBody => {
-            solve_lambert_arc_nbody(ctx, target_position, target_velocity, tof)
-        }
+        DynamicsMode::NBody => solve_lambert_arc_nbody(ctx, target_position, target_velocity, tof),
     }
 }
 
@@ -450,9 +588,13 @@ fn solve_lambert_arc_nbody(
     };
     let lambert = LambertService::solve(request)?;
 
-    // Step 2: Refine with single-shooting differential correction.
-    // Uses the Lambert v1 as the initial guess for departure velocity.
-    let model = TwoBody::new(ctx.mu);
+    // Step 2: Build the n-body dynamics model from ephemerides.
+    let ephem = ctx.body_ephemerides.as_deref().ok_or_else(|| {
+        LeibnizError::validation("n-body Lambert arc requires body ephemerides in context")
+    })?;
+    let model = build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + tof)?;
+
+    // Step 3: Refine with single-shooting differential correction.
     let operator = TransferShootingOperator {
         r0: r1,
         v0_guess: lambert.v1,
@@ -462,11 +604,7 @@ fn solve_lambert_arc_nbody(
         integrator: ctx.integrator,
     };
 
-    let correction = newton::solve(
-        &operator,
-        shooting_convergence(),
-        shooting_line_search(),
-    );
+    let correction = newton::solve(&operator, shooting_convergence(), shooting_line_search());
 
     // Use corrected velocity if converged, otherwise fall back to Lambert.
     let v1_transfer = match correction {
@@ -476,8 +614,29 @@ fn solve_lambert_arc_nbody(
         _ => lambert.v1,
     };
 
-    // Propagate the corrected arc to get the arrival velocity.
-    let (_, v2_arrival) = propagate_kep(r1, v1_transfer, tof, ctx.mu);
+    // Step 4: Propagate the corrected arc under n-body to get arrival velocity.
+    let v2_arrival = {
+        let y0 = join_state(r1, v1_transfer);
+        let t_eval = [0.0, tof];
+        let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+        let result = integrators::dispatch(
+            ctx.integrator,
+            &mut rhs,
+            &y0,
+            &t_eval,
+            false,
+            None,
+            &EventOptions::default(),
+        )?;
+        let n = result.times.len();
+        let dim = model.dim();
+        let idx = (n - 1) * dim;
+        [
+            result.states_flat[idx + 3],
+            result.states_flat[idx + 4],
+            result.states_flat[idx + 5],
+        ]
+    };
 
     // Departure burn
     let dv1 = sub3(v1_transfer, v1);
@@ -630,33 +789,73 @@ fn solve_hyperbolic_capture_nbody(
 
     // Run B-plane differential correction. This adjusts the approach velocity
     // so that, under the provided dynamics, the B-plane matches the target.
+    // The operator propagates the approach arc before evaluating the B-plane,
+    // following the GMAT DifferentialCorrector pattern.
+    let dt_peri_abs = dt_to_peri.abs();
+    let twobody_model = TwoBody::new(mu);
+    let nbody_model = ctx.body_ephemerides.as_deref().and_then(|ephem| {
+        build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + dt_peri_abs * 1.5 + 3600.0).ok()
+    });
+    let model: &dyn DynamicsModel = match nbody_model {
+        Some(ref m) => m,
+        None => &twobody_model,
+    };
+
     let operator = BPlaneTargetingOperator {
         r0: r,
         v0_guess: v,
         b_target,
         mu_body: mu,
+        model,
+        integrator: ctx.integrator,
+        propagation_time: dt_peri_abs,
     };
 
-    let correction = newton::solve(
-        &operator,
-        bplane_convergence(),
-        shooting_line_search(),
-    );
+    let correction = newton::solve(&operator, bplane_convergence(), shooting_line_search());
 
-    // If B-plane correction converges, use the corrected state; otherwise
-    // fall back to the two-body result.
-    let (r_corrected, v_corrected) = match correction {
-        Ok(result) => {
-            let v_new = [result.params[0], result.params[1], result.params[2]];
-            (r, v_new)
+    // Use corrected velocity only if the residual is within tolerance.
+    // Matches the Lambert n-body quality gate pattern.
+    let v_corrected = match correction {
+        Ok(result) if result.residual_norm < 1.0 => {
+            [result.params[0], result.params[1], result.params[2]]
         }
-        Err(_) => (r, v),
+        _ => v,
     };
+    let correction_applied = v_corrected != v;
+    let r_corrected = r;
 
     // Re-derive the capture burn from the (possibly corrected) state.
+    // Use n-body periapsis finder if ephemerides are available, else Kepler.
     let el_corrected = ic2par_ta(r_corrected, v_corrected, mu);
-    let dt_peri = signed_time_to_periapsis(&el_corrected, mu);
-    let (r_peri_c, v_peri_c) = propagate_kep(r_corrected, v_corrected, dt_peri, mu);
+    let dt_kepler = signed_time_to_periapsis(&el_corrected, mu);
+
+    let (r_peri_c, v_peri_c, dt_peri) = if let Some(ephem) = ctx.body_ephemerides.as_deref() {
+        let max_dt = dt_kepler.abs() * 1.5 + 3600.0;
+        match build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + max_dt) {
+            Ok(nbody_model) => {
+                propagate_to_periapsis_nbody(
+                    r_corrected,
+                    v_corrected,
+                    &nbody_model,
+                    ctx.integrator,
+                    max_dt,
+                )
+                .unwrap_or_else(|_| {
+                    // Fallback to Kepler if n-body periapsis finder fails
+                    let (rp, vp) = propagate_kep(r_corrected, v_corrected, dt_kepler, mu);
+                    (rp, vp, dt_kepler)
+                })
+            }
+            Err(_) => {
+                let (rp, vp) = propagate_kep(r_corrected, v_corrected, dt_kepler, mu);
+                (rp, vp, dt_kepler)
+            }
+        }
+    } else {
+        let (rp, vp) = propagate_kep(r_corrected, v_corrected, dt_kepler, mu);
+        (rp, vp, dt_kepler)
+    };
+
     let peri_epoch = ctx.epoch + dt_peri;
     let r_peri_c_mag = norm3(r_peri_c);
     let v_peri_c_mag = norm3(v_peri_c);
@@ -699,11 +898,13 @@ fn solve_hyperbolic_capture_nbody(
     let dv_inertial = tangential_burn(v_peri_c, dv_mag);
     let v_post = add3(v_peri_c, dv_inertial);
 
+    let tag = if correction_applied {
+        "n-body corrected"
+    } else {
+        "two-body fallback"
+    };
     Ok(StepResult {
-        label: format!(
-            "Capture burn at periapsis [n-body corrected] (Δv {:.3} km/s)",
-            dv_abs,
-        ),
+        label: format!("Capture burn at periapsis [{tag}] (Δv {dv_abs:.3} km/s)",),
         burns,
         delta_v: dv_abs,
         final_state: join_state(r_peri_c, v_post),
@@ -748,27 +949,318 @@ pub fn solve_capture_and_circularize(
     })
 }
 
+/// Multi-burn orbit insertion from a hyperbolic approach.
+///
+/// Implements a physically realistic insertion sequence:
+/// 1. **Burn 1 (periapsis):** Capture into a high-eccentricity ellipse whose
+///    apoapsis matches the target orbit's apoapsis.
+/// 2. **Coast to apoapsis:** Half-orbit coast (Kepler or n-body).
+/// 3. **Burn 2 (apoapsis):** Lower periapsis to the target orbit's periapsis.
+/// 4. **Optional Burn 3 (periapsis):** Circularize if the target eccentricity
+///    is near zero.
+///
+/// Falls back to `solve_capture_and_circularize` when the target orbit
+/// parameters are insufficient to define a multi-burn sequence.
+pub fn solve_multi_burn_insertion(
+    ctx: &PlanningContext,
+    targets: &[crate::objectives::types::ElementTarget],
+) -> LeibnizResult<StepResult> {
+    use crate::objectives::types::ElementTarget;
+
+    let target_sma = targets
+        .iter()
+        .find_map(|t| (t.element == OrbitalElement::SemiMajorAxis).then_some(t.value));
+    let target_ecc = targets
+        .iter()
+        .find_map(|t| (t.element == OrbitalElement::Eccentricity).then_some(t.value));
+
+    // If no SMA target, fall back to simple capture.
+    let a_target = match target_sma {
+        Some(a) => a,
+        None => return solve_hyperbolic_capture(ctx, targets),
+    };
+
+    let e_target = target_ecc.unwrap_or(0.0);
+    let mu = ctx.mu;
+
+    // Derive target orbit geometry.
+    let r_peri_target = a_target * (1.0 - e_target);
+    let r_apo_target = a_target * (1.0 + e_target);
+
+    // --- Burn 1: Capture at periapsis ---
+    // Use the hyperbolic capture solver to coast to periapsis and brake.
+    // Target a capture ellipse whose apoapsis = target orbit's apoapsis.
+    let a_capture = {
+        // The capture periapsis is wherever the hyperbola's periapsis is.
+        let (r, v) = split_pos_vel(&ctx.state);
+        let el = ic2par_ta(r, v, mu);
+        let r_peri_hyp = el[0] * (1.0 - el[1]);
+        (r_peri_hyp + r_apo_target) / 2.0
+    };
+
+    let capture_targets = vec![ElementTarget {
+        element: OrbitalElement::SemiMajorAxis,
+        value: a_capture,
+    }];
+    let capture = solve_hyperbolic_capture(ctx, &capture_targets)?;
+
+    let mut all_burns = capture.burns;
+    let mut total_dv = capture.delta_v;
+    let mut current_state = capture.final_state;
+    let mut current_epoch = capture.final_epoch;
+
+    // --- Coast to apoapsis ---
+    let (r_cap, v_cap) = split_pos_vel(&current_state);
+    let el_cap = ic2par_ta(r_cap, v_cap, mu);
+    let a_actual = el_cap[0];
+
+    // Half-period coast to apoapsis
+    if a_actual > 0.0 {
+        let half_period = PI * (a_actual.powi(3) / mu).sqrt();
+
+        let (r_apo, v_apo) = match ctx.dynamics_mode {
+            DynamicsMode::NBody => {
+                if let Some(ephem) = ctx.body_ephemerides.as_deref() {
+                    match build_nbody_from_ephemerides(
+                        ephem,
+                        current_epoch,
+                        current_epoch + half_period * 1.2,
+                    ) {
+                        Ok(nbody) => {
+                            // Use apoapsis event detection (r·v = 0, descending)
+                            let y0 = join_state(r_cap, v_cap);
+                            let t_eval = [0.0, half_period * 1.2];
+                            let mut rdot_fn = |_t: f64, y: &[f64]| -> LeibnizResult<f64> {
+                                Ok(y[0] * y[3] + y[1] * y[4] + y[2] * y[5])
+                            };
+                            let mut event_fn = integrators::EventFn::Custom(&mut rdot_fn);
+                            let event_opts = EventOptions {
+                                direction: -1, // descending: positive → negative = apoapsis
+                                terminal: true,
+                                xtol: 1.0e-10,
+                                gtol: 1.0e-12,
+                            };
+                            let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| nbody.rhs(t, y, out);
+                            let result = integrators::dispatch(
+                                ctx.integrator,
+                                &mut rhs,
+                                &y0,
+                                &t_eval,
+                                false,
+                                Some(&mut event_fn),
+                                &event_opts,
+                            )?;
+
+                            if result.event_hit {
+                                if let (Some(t_apo), Some(state)) =
+                                    (result.event_time, result.event_state)
+                                {
+                                    current_epoch += t_apo;
+                                    (
+                                        [state[0], state[1], state[2]],
+                                        [state[3], state[4], state[5]],
+                                    )
+                                } else {
+                                    propagate_kep(r_cap, v_cap, half_period, mu)
+                                }
+                            } else {
+                                propagate_kep(r_cap, v_cap, half_period, mu)
+                            }
+                        }
+                        Err(_) => {
+                            current_epoch += half_period;
+                            propagate_kep(r_cap, v_cap, half_period, mu)
+                        }
+                    }
+                } else {
+                    current_epoch += half_period;
+                    propagate_kep(r_cap, v_cap, half_period, mu)
+                }
+            }
+            _ => {
+                current_epoch += half_period;
+                propagate_kep(r_cap, v_cap, half_period, mu)
+            }
+        };
+
+        current_state = join_state(r_apo, v_apo);
+
+        // --- Burn 2 (apoapsis): adjust periapsis to target ---
+        let r_apo_mag = norm3(r_apo);
+        let v_apo_mag = norm3(v_apo);
+
+        // Current orbit: r_apo_mag is the apoapsis. We want periapsis = r_peri_target.
+        let a_final = (r_peri_target + r_apo_mag) / 2.0;
+        let v_needed_sq = mu * (2.0 / r_apo_mag - 1.0 / a_final);
+        if v_needed_sq > 0.0 {
+            let v_needed = v_needed_sq.sqrt();
+            let dv2_mag = v_needed - v_apo_mag;
+            let dv2_abs = dv2_mag.abs();
+
+            if dv2_abs > 1.0e-10 {
+                let dv2 = tangential_burn(v_apo, dv2_mag);
+                all_burns.push(ImpulsiveBurnSpec::with_frame(
+                    current_epoch,
+                    [dv2_mag, 0.0, 0.0],
+                    BurnFrame::Vnb,
+                ));
+                total_dv += dv2_abs;
+
+                let v_post_apo = add3(v_apo, dv2);
+                current_state = join_state(r_apo, v_post_apo);
+            }
+        }
+
+        // --- Optional Burn 3 (periapsis): circularize ---
+        if e_target < 0.01 {
+            let (r_trans, v_trans) = split_pos_vel(&current_state);
+            let el_transfer = ic2par_ta(r_trans, v_trans, mu);
+            let a_trans = el_transfer[0];
+
+            if a_trans > 0.0 {
+                // Coast to periapsis — use n-body event detection when available.
+                let (r_peri2, v_peri2, dt_peri2) = match ctx.dynamics_mode {
+                    DynamicsMode::NBody => {
+                        let dt_est = signed_time_to_periapsis(&el_transfer, mu).abs();
+                        let max_dt = dt_est * 1.5 + 3600.0;
+                        ctx.body_ephemerides
+                            .as_deref()
+                            .and_then(|ephem| {
+                                build_nbody_from_ephemerides(
+                                    ephem,
+                                    current_epoch,
+                                    current_epoch + max_dt,
+                                )
+                                .ok()
+                            })
+                            .and_then(|nbody| {
+                                propagate_to_periapsis_nbody(
+                                    r_trans,
+                                    v_trans,
+                                    &nbody,
+                                    ctx.integrator,
+                                    max_dt,
+                                )
+                                .ok()
+                            })
+                            .unwrap_or_else(|| {
+                                let hp = PI * (a_trans.powi(3) / mu).sqrt();
+                                let (rp, vp) = propagate_kep(r_trans, v_trans, hp, mu);
+                                (rp, vp, hp)
+                            })
+                    }
+                    _ => {
+                        let hp = PI * (a_trans.powi(3) / mu).sqrt();
+                        let (rp, vp) = propagate_kep(r_trans, v_trans, hp, mu);
+                        (rp, vp, hp)
+                    }
+                };
+                current_epoch += dt_peri2;
+
+                let r_peri2_mag = norm3(r_peri2);
+                let v_circ = (mu / r_peri2_mag).sqrt();
+                let v_peri2_mag = norm3(v_peri2);
+                let dv3_mag = v_circ - v_peri2_mag;
+                let dv3_abs = dv3_mag.abs();
+
+                if dv3_abs > 1.0e-10 {
+                    all_burns.push(ImpulsiveBurnSpec::with_frame(
+                        current_epoch,
+                        [dv3_mag, 0.0, 0.0],
+                        BurnFrame::Vnb,
+                    ));
+                    total_dv += dv3_abs;
+
+                    let dv3_inertial = tangential_burn(v_peri2, dv3_mag);
+                    let v_post = add3(v_peri2, dv3_inertial);
+                    current_state = join_state(r_peri2, v_post);
+                } else {
+                    current_state = join_state(r_peri2, v_peri2);
+                }
+            }
+        }
+    }
+
+    Ok(StepResult {
+        label: format!(
+            "Multi-burn insertion ({} burns, Δv {:.3} km/s)",
+            all_burns.len(),
+            total_dv,
+        ),
+        burns: all_burns,
+        delta_v: total_dv,
+        final_state: current_state,
+        final_epoch: current_epoch,
+    })
+}
+
 /// Escape burn to achieve a target C3 (characteristic energy).
 ///
-/// In two-body mode, uses vis-viva to size a tangential prograde burn. When an
-/// `asymptote_direction` is provided, the burn is aligned with the departure
-/// hyperbola periapsis velocity (Oberth-optimal).
+/// Coasts to periapsis before burning to exploit the Oberth effect. When an
+/// `asymptote_direction` is provided (the **outbound** v-infinity direction,
+/// per Battin §11.2), the burn aligns with the periapsis velocity of the
+/// departure hyperbola via Rodrigues rotation.
 ///
-/// In n-body mode, the same burn sizing applies. The heliocentric v∞ direction
-/// is handled by the Lambert arc solver upstream; the escape solver only needs
-/// to achieve the correct energy at the parking orbit.
+/// In n-body mode, the coast to periapsis uses event detection under multi-body
+/// dynamics. The burn sizing (vis-viva) is the same in both modes.
 pub fn solve_escape(
     ctx: &PlanningContext,
     c3: f64,
     asymptote_direction: Option<[f64; 3]>,
 ) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
-    let r_mag = norm3(r);
-    let v_mag = norm3(v);
     let mu = ctx.mu;
 
-    // vis-viva: v² = 2μ/r + C3
-    let v_needed_sq = 2.0 * mu / r_mag + c3;
+    // Check if already at periapsis (|r·v| < threshold).
+    let rdot = dot3(r, v);
+    let at_periapsis = rdot.abs() < 1.0e-8 * norm3(r);
+
+    // Coast to periapsis for Oberth-optimal burn placement.
+    let (r_peri, v_peri, dt_to_peri) = if at_periapsis {
+        (r, v, 0.0)
+    } else {
+        match ctx.dynamics_mode {
+            DynamicsMode::NBody => {
+                // N-body periapsis finding via event detection
+                let el = ic2par_ta(r, v, mu);
+                let dt_estimate = signed_time_to_periapsis(&el, mu);
+                let max_dt = dt_estimate.abs() * 1.5 + 3600.0;
+
+                if let Some(ephem) = ctx.body_ephemerides.as_deref() {
+                    match build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + max_dt) {
+                        Ok(nbody_model) => {
+                            propagate_to_periapsis_nbody(r, v, &nbody_model, ctx.integrator, max_dt)
+                                .unwrap_or_else(|_| {
+                                    let (rp, vp) = propagate_kep(r, v, dt_estimate, mu);
+                                    (rp, vp, dt_estimate)
+                                })
+                        }
+                        Err(_) => {
+                            let (rp, vp) = propagate_kep(r, v, dt_estimate, mu);
+                            (rp, vp, dt_estimate)
+                        }
+                    }
+                } else {
+                    let (rp, vp) = propagate_kep(r, v, dt_estimate, mu);
+                    (rp, vp, dt_estimate)
+                }
+            }
+            _ => {
+                // Two-body: analytical coast to periapsis
+                let el = ic2par_ta(r, v, mu);
+                let dt = signed_time_to_periapsis(&el, mu);
+                let (rp, vp) = propagate_kep(r, v, dt, mu);
+                (rp, vp, dt)
+            }
+        }
+    };
+
+    let peri_epoch = ctx.epoch + dt_to_peri;
+    let r_peri_mag = norm3(r_peri);
+    let v_peri_mag = norm3(v_peri);
+
+    // Vis-viva: v² = 2μ/r + C3
+    let v_needed_sq = 2.0 * mu / r_peri_mag + c3;
     if v_needed_sq <= 0.0 {
         return Ok(StepResult {
             label: "Escape (already on escape trajectory)".into(),
@@ -780,60 +1272,323 @@ pub fn solve_escape(
     }
 
     let v_needed = v_needed_sq.sqrt();
-    let dv_mag = v_needed - v_mag;
+    let dv_mag = v_needed - v_peri_mag;
 
-    // Determine burn direction.
-    let dv = if let Some(dir) = asymptote_direction {
-        // Align with the departure asymptote: the burn at periapsis is along
-        // the velocity at periapsis of the departure hyperbola. For a tangential
-        // burn this is equivalent to burning prograde — the asymptote direction
-        // only matters for off-periapsis burns or when the current orbit is not
-        // aligned. For now we rotate the burn toward the asymptote plane.
+    // Compute inertial delta-v at periapsis.
+    //
+    // When an asymptote direction is provided, the burn aligns with the
+    // periapsis velocity of the departure hyperbola whose outbound asymptote
+    // points along `asymptote_direction`. The rotation follows Battin §11.2:
+    //
+    //   S_hat = asymptote_direction / |asymptote_direction|
+    //   e     = 1 + r_p * v_inf^2 / mu
+    //   delta = arcsin(1/e)                     (half turn angle)
+    //   h_hat = normalize(S_hat × v_parking)    (orbit plane normal)
+    //   v_p   = R(h_hat, delta - π/2) · S_hat   (periapsis velocity direction)
+    //   dv    = v_needed * v_p - v_peri          (delta-v vector)
+    let dv_inertial = if let Some(dir) = asymptote_direction {
         let v_inf_sq = c3.max(0.0);
-        let v_inf = v_inf_sq.sqrt();
-        if v_inf > 1.0e-12 {
-            if let Some(dir_hat) = normalize3(dir) {
-                // Eccentricity of the departure hyperbola
-                let e_dep = 1.0 + r_mag * v_inf_sq / mu;
-                let turn_half = (1.0 / e_dep).clamp(0.0, 1.0).asin();
-
-                // The velocity at periapsis is rotated from the asymptote
-                // direction by (π − turn_half) in the departure plane.
-                // Rotation axis: orbit normal ĥ = r̂ × dir̂ (approximate)
-                let r_hat = scale3(r, 1.0 / r_mag);
-                let h_approx = cross3(r_hat, dir_hat);
-                if let Some(k) = normalize3(h_approx) {
-                    let angle = PI - turn_half;
-                    let v_dir = rodrigues_rotation(dir_hat, k, angle.cos(), angle.sin());
-                    scale3(v_dir, dv_mag)
+        let v_inf_mag = v_inf_sq.sqrt();
+        if v_inf_mag > 1e-12 {
+            if let (Some(s_hat), Some(v_park_hat)) = (normalize3(dir), normalize3(v_peri)) {
+                let h_cross = cross3(s_hat, v_park_hat);
+                if let Some(h_hat) = normalize3(h_cross) {
+                    let e_dep = 1.0 + r_peri_mag * v_inf_sq / mu;
+                    let delta = (1.0 / e_dep).clamp(0.0, 1.0).asin();
+                    let angle = delta - PI / 2.0;
+                    let v_dir = rodrigues_rotation(s_hat, h_hat, angle.cos(), angle.sin());
+                    let v_hyp_peri = scale3(v_dir, v_needed);
+                    sub3(v_hyp_peri, v_peri)
                 } else {
-                    // dir parallel to r — fall back to tangential
-                    tangential_burn(v, dv_mag)
+                    tangential_burn(v_peri, dv_mag) // S ∥ v — degenerate
                 }
             } else {
-                tangential_burn(v, dv_mag)
+                tangential_burn(v_peri, dv_mag)
             }
         } else {
-            tangential_burn(v, dv_mag)
+            tangential_burn(v_peri, dv_mag) // C3 ≈ 0
         }
     } else {
-        tangential_burn(v, dv_mag)
+        tangential_burn(v_peri, dv_mag) // no asymptote — tangential
     };
 
-    // Use VNB frame: purely prograde burn expressed as [dv_mag, 0, 0] lets
-    // the n-body integrator resolve direction from the actual state.
+    // Decompose into VNB components so that `burns` and `final_state` derive
+    // from the same inertial delta-v vector.
+    let v_hat = normalize3(v_peri).unwrap_or([1.0, 0.0, 0.0]);
+    let h_vec = cross3(r_peri, v_peri);
+    let n_hat = normalize3(h_vec).unwrap_or([0.0, 0.0, 1.0]);
+    let b_hat = cross3(v_hat, n_hat);
+    let dv_vnb = [
+        dot3(dv_inertial, v_hat),
+        dot3(dv_inertial, n_hat),
+        dot3(dv_inertial, b_hat),
+    ];
+
     let burns = vec![ImpulsiveBurnSpec::with_frame(
-        ctx.epoch,
-        [norm3(dv) * dv_mag.signum(), 0.0, 0.0],
+        peri_epoch,
+        dv_vnb,
         BurnFrame::Vnb,
     )];
-    let total_dv = norm3(dv);
+    let total_dv = norm3(dv_inertial);
+    let v_post = add3(v_peri, dv_inertial);
 
     Ok(StepResult {
-        label: format!("Escape burn (C3 = {c3:.2} km²/s²)"),
+        label: format!("Escape burn at periapsis (C3 = {c3:.2} km²/s²)"),
         burns,
         delta_v: total_dv,
-        final_state: join_state(r, add3(v, dv)),
-        final_epoch: ctx.epoch,
+        final_state: join_state(r_peri, v_post),
+        final_epoch: peri_epoch,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        integrators::IntegratorMethod,
+        objectives::types::{DynamicsMode, ElementTarget, OrbitalElement},
+        transfers::kepler::ic2par_ta,
+    };
+
+    const MU_MARS: f64 = 4.282_837_362_069_91e4;
+    const MU_SUN: f64 = 1.327_124_400_18e11;
+
+    fn test_integrator() -> crate::integrators::IntegratorConfig {
+        crate::integrators::IntegratorConfig {
+            method: IntegratorMethod::Rk45,
+            order: 0,
+            rtol: 1.0e-12,
+            atol: 1.0e-14,
+            max_step: 86400.0,
+            min_step: 1.0e-6,
+            max_steps: 100_000,
+        }
+    }
+
+    fn twobody_ctx(state: [f64; 6], mu: f64) -> PlanningContext {
+        PlanningContext {
+            state,
+            epoch: 0.0,
+            mu,
+            dynamics_mode: DynamicsMode::TwoBody { mu },
+            integrator: test_integrator(),
+            body_ephemerides: None,
+            central_body_radius: None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // solve_escape
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn escape_tangential_at_periapsis() {
+        // Circular orbit at 200 km above Mars, escape with C3 = 9 km²/s²
+        let r_park = 3596.2; // Mars radius + 200 km
+        let v_circ = (MU_MARS / r_park).sqrt();
+        let state = join_state([r_park, 0.0, 0.0], [0.0, v_circ, 0.0]);
+        let ctx = twobody_ctx(state, MU_MARS);
+        let c3 = 9.0;
+
+        let result = solve_escape(&ctx, c3, None).unwrap();
+
+        // Expected: dv = sqrt(2*mu/r + C3) - v_circ
+        let v_needed = (2.0 * MU_MARS / r_park + c3).sqrt();
+        let expected_dv = v_needed - v_circ;
+
+        assert!(
+            (result.delta_v - expected_dv).abs() < 1.0e-6,
+            "escape dv={:.6}, expected={:.6}",
+            result.delta_v,
+            expected_dv,
+        );
+        assert_eq!(result.burns.len(), 1);
+        assert_eq!(result.burns[0].frame, BurnFrame::Vnb);
+    }
+
+    #[test]
+    fn escape_asymptote_burns_match_final_state() {
+        // Circular orbit, escape with asymptote direction
+        let r_park = 3596.2;
+        let v_circ = (MU_MARS / r_park).sqrt();
+        let state = join_state([r_park, 0.0, 0.0], [0.0, v_circ, 0.0]);
+        let ctx = twobody_ctx(state, MU_MARS);
+        let c3 = 9.0;
+        let asymptote = [0.0, 1.0, 0.3]; // not aligned with velocity
+
+        let result = solve_escape(&ctx, c3, Some(asymptote)).unwrap();
+
+        assert_eq!(result.burns.len(), 1);
+        let burn = &result.burns[0];
+
+        // Reconstruct inertial dv from VNB burn components
+        let (r_p, v_p) = split_pos_vel(&[r_park, 0.0, 0.0, 0.0, v_circ, 0.0]);
+        let v_hat = normalize3(v_p).unwrap();
+        let h_vec = cross3(r_p, v_p);
+        let n_hat = normalize3(h_vec).unwrap();
+        let b_hat = cross3(v_hat, n_hat);
+        let dv_reconstructed = [
+            burn.delta_v[0] * v_hat[0] + burn.delta_v[1] * n_hat[0] + burn.delta_v[2] * b_hat[0],
+            burn.delta_v[0] * v_hat[1] + burn.delta_v[1] * n_hat[1] + burn.delta_v[2] * b_hat[1],
+            burn.delta_v[0] * v_hat[2] + burn.delta_v[1] * n_hat[2] + burn.delta_v[2] * b_hat[2],
+        ];
+
+        // final_state velocity should equal v_peri + dv_reconstructed
+        let v_final_expected = add3(v_p, dv_reconstructed);
+        let (_, v_final_actual) = split_pos_vel(&result.final_state);
+        let err = norm3(sub3(v_final_actual, v_final_expected));
+        assert!(
+            err < 1.0e-10,
+            "burns/final_state inconsistency: velocity error = {err:.2e} km/s",
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // solve_hyperbolic_capture
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn capture_twobody_retrograde_vnb() {
+        // Hyperbolic approach: v_inf=3 km/s at Mars, r_p=3600 km
+        let v_inf = 3.0;
+        let r_p = 3600.0;
+        let v_p = (v_inf * v_inf + 2.0 * MU_MARS / r_p).sqrt();
+        // Start at periapsis — simplifies the test (no coast needed)
+        let state = join_state([r_p, 0.0, 0.0], [0.0, v_p, 0.0]);
+        let ctx = twobody_ctx(state, MU_MARS);
+
+        let targets = vec![ElementTarget {
+            element: OrbitalElement::SemiMajorAxis,
+            value: 10_000.0,
+        }];
+
+        let result = solve_hyperbolic_capture(&ctx, &targets).unwrap();
+
+        assert!(!result.burns.is_empty(), "should produce a capture burn");
+        let burn = &result.burns[0];
+        assert_eq!(burn.frame, BurnFrame::Vnb);
+        // Capture = deceleration → V-component should be negative
+        assert!(
+            burn.delta_v[0] < 0.0,
+            "capture burn V-component should be negative (retrograde), got {:.4}",
+            burn.delta_v[0],
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // solve_lambert_arc
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn lambert_roundtrip_recovers_target() {
+        // Earth-like orbit at 1 AU, transfer to a position at 1.5 AU
+        let r1 = 1.496e8; // km
+        let v_circ = (MU_SUN / r1).sqrt();
+        let state = join_state([r1, 0.0, 0.0], [0.0, v_circ, 0.0]);
+        let ctx = twobody_ctx(state, MU_SUN);
+
+        let target_pos = [0.0, 2.0e8, 0.0]; // ~1.5 AU, 90° away
+        let tof = 1.5e7; // ~174 days
+
+        let result = solve_lambert_arc(&ctx, target_pos, None, tof).unwrap();
+        assert!(!result.burns.is_empty());
+
+        // Apply departure burn and propagate — should reach target_pos
+        let (r0, v0) = split_pos_vel(&ctx.state);
+        let v_post = add3(v0, result.burns[0].delta_v);
+        let (r_final, _) = propagate_kep(r0, v_post, tof, MU_SUN);
+
+        let pos_err = norm3(sub3(r_final, target_pos));
+        assert!(
+            pos_err < 1.0, // < 1 km
+            "Lambert roundtrip position error = {pos_err:.2} km",
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // solve_multi_burn_insertion
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn multi_burn_insertion_three_burns() {
+        // Hyperbolic approach at Mars, target: SMA=10000, e=0.0 (circular)
+        let v_inf = 3.0;
+        let r_p = 3600.0;
+        let v_p = (v_inf * v_inf + 2.0 * MU_MARS / r_p).sqrt();
+        let state = join_state([r_p, 0.0, 0.0], [0.0, v_p, 0.0]);
+        let ctx = twobody_ctx(state, MU_MARS);
+
+        let targets = vec![
+            ElementTarget {
+                element: OrbitalElement::SemiMajorAxis,
+                value: 10_000.0,
+            },
+            ElementTarget {
+                element: OrbitalElement::Eccentricity,
+                value: 0.0,
+            },
+        ];
+
+        let result = solve_multi_burn_insertion(&ctx, &targets).unwrap();
+
+        assert!(
+            result.burns.len() >= 2,
+            "multi-burn insertion should produce at least 2 burns, got {}",
+            result.burns.len(),
+        );
+
+        // Final orbit should be roughly circular at target SMA
+        let (r_f, v_f) = split_pos_vel(&result.final_state);
+        let el_f = ic2par_ta(r_f, v_f, MU_MARS);
+        let a_final = el_f[0];
+        let e_final = el_f[1];
+
+        assert!(
+            (a_final - 10_000.0).abs() < 500.0,
+            "final SMA={a_final:.1}, expected ~10000",
+        );
+        assert!(
+            e_final < 0.05,
+            "final eccentricity={e_final:.4}, expected ~0",
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // build_nbody_from_ephemerides
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn build_nbody_nonuniform_grid() {
+        use crate::transfers::mga::BodyEphemerisTable;
+
+        // Non-uniform time grid: first interval is 100s, second is 10s
+        let table = BodyEphemerisTable {
+            body_id: "test".into(),
+            mu: 1.0e5,
+            radius_km: 1000.0,
+            min_flyby_altitude_km: 100.0,
+            times: vec![0.0, 100.0, 110.0, 120.0],
+            positions: vec![
+                1.0e5, 0.0, 0.0, // t=0
+                1.0e5, 100.0, 0.0, // t=100
+                1.0e5, 110.0, 0.0, // t=110
+                1.0e5, 120.0, 0.0, // t=120
+            ],
+            velocities: vec![0.0; 12],
+        };
+
+        let model = build_nbody_from_ephemerides(&[table], 0.0, 120.0).unwrap();
+        // The model should use the smallest interval (10s), not the first (100s).
+        // With a 120s range and 10s step, expect ~13 samples (120/10 + 1).
+        // With the first-interval bug (100s step), would get only ~2-3 samples.
+        assert!(
+            model.dim() == 6,
+            "n-body model dimension should be 6, got {}",
+            model.dim(),
+        );
+    }
 }

@@ -2,11 +2,13 @@
 Generate cube-face tile pyramid from a high-resolution equirectangular Earth texture.
 
 Usage:
-    python generate-earth-tiles.py <source_image> [--output-dir assets/earth/tiles] [--max-level 4]
+    python generate_earth_tiles.py <source_image> [--output-dir assets/earth/tiles] [--max-level 4]
+    python generate_earth_tiles.py <source_image> --normal-source earth_normal.png
 
 Requires: Pillow (pip install Pillow)
 
-Tile naming: {face}_{level}_{col}_{row}.jpg
+Tile naming: {face}_{level}_{col}_{row}.jpg          (color)
+             n_{face}_{level}_{col}_{row}.png         (normal, when --normal-source given)
 Face indices: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
 """
 
@@ -116,18 +118,34 @@ def generate_tile(source: np.ndarray, face: int, level: int, col: int, row: int,
 
 def main():
     parser = argparse.ArgumentParser(description="Generate Earth tile pyramid from equirectangular source.")
-    parser.add_argument("source", help="Path to equirectangular source image")
+    parser.add_argument("source", nargs="?", default=None, help="Path to equirectangular source image (required unless --normal-only)")
     parser.add_argument("--output-dir", default="assets/earth/tiles", help="Output directory for tiles")
     parser.add_argument("--max-level", type=int, default=4, help="Maximum tile subdivision level (0-6)")
     parser.add_argument("--tile-size-l0", type=int, default=512, help="Tile size at level 0")
     parser.add_argument("--tile-size", type=int, default=1024, help="Tile size at levels 1+")
     parser.add_argument("--quality", type=int, default=85, help="JPEG quality (1-100)")
+    parser.add_argument("--normal-source", default=None, help="Path to equirectangular normal map PNG (generates n_* tiles)")
+    parser.add_argument("--normal-only", action="store_true", help="Only generate normal tiles (skip color tiles, requires --normal-source)")
     args = parser.parse_args()
 
-    print(f"Loading source image: {args.source}")
-    source_img = Image.open(args.source).convert("RGB")
-    source = np.array(source_img)
-    print(f"Source dimensions: {source.shape[1]}x{source.shape[0]}")
+    if args.normal_only and not args.normal_source:
+        parser.error("--normal-only requires --normal-source")
+    if not args.normal_only and not args.source:
+        parser.error("source image is required unless --normal-only is used")
+
+    source = None
+    if not args.normal_only:
+        print(f"Loading source image: {args.source}")
+        source_img = Image.open(args.source).convert("RGB")
+        source = np.array(source_img)
+        print(f"Source dimensions: {source.shape[1]}x{source.shape[0]}")
+
+    normal_source = None
+    if args.normal_source:
+        print(f"Loading normal map: {args.normal_source}")
+        normal_img = Image.open(args.normal_source).convert("RGB")
+        normal_source = np.array(normal_img)
+        print(f"Normal map dimensions: {normal_source.shape[1]}x{normal_source.shape[0]}")
 
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -141,17 +159,27 @@ def main():
         for face in range(6):
             for row in range(tiles_per_side):
                 for col in range(tiles_per_side):
-                    tile_data = generate_tile(source, face, level, col, row, tile_size)
-                    tile_img = Image.fromarray(tile_data, "RGB")
                     filename = f"{face}_{level}_{col}_{row}.jpg"
-                    filepath = os.path.join(args.output_dir, filename)
-                    tile_img.save(filepath, "JPEG", quality=args.quality)
+                    if not args.normal_only:
+                        tile_data = generate_tile(source, face, level, col, row, tile_size)
+                        tile_img = Image.fromarray(tile_data, "RGB")
+                        filepath = os.path.join(args.output_dir, filename)
+                        tile_img.save(filepath, "JPEG", quality=args.quality)
+
+                    if normal_source is not None:
+                        n_data = generate_tile(normal_source, face, level, col, row, tile_size)
+                        n_img = Image.fromarray(n_data, "RGB")
+                        n_filename = f"n_{face}_{level}_{col}_{row}.png"
+                        n_filepath = os.path.join(args.output_dir, n_filename)
+                        n_img.save(n_filepath, "PNG")
 
                     generated += 1
                     if generated % 50 == 0 or generated == total_tiles:
                         print(f"  [{generated}/{total_tiles}] Generated {filename}")
 
     print(f"Done. {generated} tiles written to {args.output_dir}/")
+    if normal_source is not None:
+        print(f"  (includes n_* normal map tiles)")
 
 
 if __name__ == "__main__":
