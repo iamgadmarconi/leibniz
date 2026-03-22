@@ -103,7 +103,7 @@ impl<'a> FrameContext<'a> {
 pub struct FrameResult {
     pub body_ephemeris: FrameBundle,
     pub trajectory_states: Option<Vec<Vec<f64>>>,
-    pub ground_track_terminator: Option<groundtrack::GroundTrackTerminator>,
+    pub ground_track: Option<groundtrack::GroundTrack>,
 }
 
 pub(crate) fn resolve_body_positions<'a>(
