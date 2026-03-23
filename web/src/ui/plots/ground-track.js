@@ -298,7 +298,7 @@ export function renderGroundTrack(pctx, result, context) {
       traces,
       {
         ...pctx.plotLayout,
-        margin: { ...baseMargin, b: Math.max(baseMargin.b ?? 40, 52) },
+        margin: { ...baseMargin, b: Math.max(baseMargin.b ?? 40, 96) },
         xaxis: {
           ...pctx.plotLayout.xaxis,
           title: "Longitude (deg)",
@@ -320,7 +320,7 @@ export function renderGroundTrack(pctx, result, context) {
           font: { color: "#8b8fa3", size: 10 },
           orientation: "h",
           yanchor: "top",
-          y: -0.12,
+          y: -0.26,
           x: 0.5,
           xanchor: "center",
         },
