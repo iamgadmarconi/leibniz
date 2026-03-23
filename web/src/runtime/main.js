@@ -11,6 +11,7 @@ import { setGroundStationGeodata } from "./scene/bodies.js";
 import { createSceneContext, eclipticToScene, SCENE_SCALE } from "./scene-context.js";
 import { initOverlays } from "./overlay-scene.js";
 import { initCoverageOverlay } from "./coverage-overlay.js";
+import { initSensorView, setSensorViewPlotConfig } from "./scene/sensor-view.js";
 import { initBodyManager } from "./body-manager.js";
 import { initFrameManager } from "./frame-manager.js";
 import { initSimulationHandler } from "./simulation-handler.js";
@@ -55,7 +56,9 @@ const simulationHandler = initSimulationHandler(sctx, {
 
 const coverageOverlay = initCoverageOverlay(sctx, { bodyManager });
 
-const sceneLifecycle = initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOverlay });
+const sensorView = initSensorView(sctx, bodyManager);
+
+const sceneLifecycle = initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOverlay, sensorView });
 
 // ── Re-exports ──────────────────────────────────────────────────────────────
 
@@ -96,6 +99,9 @@ export const setCoverageHeatmapData = coverageOverlay.setCoverageHeatmapData;
 export const setCoverageHeatmapMetric = coverageOverlay.setCoverageHeatmapMetric;
 export const setCoverageHeatmapVisible = coverageOverlay.setCoverageHeatmapVisible;
 export const getCoverageHeatmapLegend = coverageOverlay.getCoverageHeatmapLegend;
+
+// sensor view (second viewport in Sensor tab)
+export { setSensorViewPlotConfig };
 
 // frame-manager
 export const setReferenceFrame = frameManager.setReferenceFrame;

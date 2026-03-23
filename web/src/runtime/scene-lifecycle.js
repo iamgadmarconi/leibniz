@@ -26,7 +26,7 @@ function queryFocusSelect() {
     || document.querySelector('[data-role="focusSelect"]');
 }
 
-export function initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOverlay }) {
+export function initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOverlay, sensorView }) {
 
   // ── Animation-state accessors ─────────────────────────────────────
 
@@ -200,6 +200,7 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOv
     updateVectorsOverlay();
 
     sctx.renderer.render(sctx.scene, sctx.camera);
+    if (sensorView?.render) sensorView.render();
   }
 
   // ── Scene initialisation ──────────────────────────────────────────
