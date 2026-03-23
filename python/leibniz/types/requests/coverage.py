@@ -20,6 +20,7 @@ class AccessAnalysisRequest(LeibnizBaseModel):
     stations: list[str]
     trajectory_index: int = 0
     body_radius_km: float = 6378.137
+    reference_body: str = "earth"
     config: AccessAnalysisConfig = AccessAnalysisConfig()
 
 
@@ -28,12 +29,14 @@ class FootprintRequest(LeibnizBaseModel):
     trajectory_index: int = 0
     index: int = 0
     body_radius_km: float = 6378.137
+    reference_body: str = "earth"
 
 
 class SwathRequest(LeibnizBaseModel):
     instrument: InstrumentSpec = InstrumentSpec()
     trajectory_index: int = 0
     body_radius_km: float = 6378.137
+    reference_body: str = "earth"
 
 
 class FootprintSeriesRequest(LeibnizBaseModel):
@@ -42,6 +45,7 @@ class FootprintSeriesRequest(LeibnizBaseModel):
     stride: int = 10
     n_boundary: int = 32
     body_radius_km: float = 6378.137
+    reference_body: str = "earth"
 
 
 class CoverageAnalysisRequest(LeibnizBaseModel):
@@ -49,6 +53,7 @@ class CoverageAnalysisRequest(LeibnizBaseModel):
     trajectory_index: int = 0
     grid: CoverageGridConfig = CoverageGridConfig()
     body_radius_km: float = 6378.137
+    reference_body: str = "earth"
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +78,7 @@ class SensorBatchRequest(LeibnizBaseModel):
 
     items: list[SensorCoverageItem]
     body_radius_km: float = 6378.137
+    reference_body: str = "earth"
     footprint: FootprintBatchConfig = FootprintBatchConfig()
     grid: Optional[CoverageGridConfig] = None
 
@@ -83,4 +89,5 @@ class AccessBatchRequest(LeibnizBaseModel):
     trajectory_indices: list[int]
     stations: list[str]
     body_radius_km: float = 6378.137
+    reference_body: str = "earth"
     config: AccessAnalysisConfig = AccessAnalysisConfig()

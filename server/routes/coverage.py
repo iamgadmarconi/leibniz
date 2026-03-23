@@ -63,6 +63,7 @@ def compute_access_windows(req: AccessAnalysisRequest):
 
     analyzer = CoverageAnalyzer(
         body_radius_km=req.body_radius_km,
+        reference_body=req.reference_body,
     )
 
     traj = snap.trajectories[0]
@@ -83,7 +84,7 @@ def compute_footprint(req: FootprintRequest):
     snap = _require_trajectory(state.snapshot())
     instrument = _instrument_from_spec(req.instrument)
 
-    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km)
+    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km, reference_body=req.reference_body)
     traj = snap.trajectories[0]
 
     result = analyzer.footprint(
@@ -105,7 +106,7 @@ def compute_footprint_series(req: FootprintSeriesRequest):
     snap = _require_trajectory(state.snapshot())
     instrument = _instrument_from_spec(req.instrument)
 
-    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km)
+    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km, reference_body=req.reference_body)
     traj = snap.trajectories[0]
 
     result = analyzer.footprint_series(
@@ -126,7 +127,7 @@ def compute_swath(req: SwathRequest):
     snap = _require_trajectory(state.snapshot())
     instrument = _instrument_from_spec(req.instrument)
 
-    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km)
+    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km, reference_body=req.reference_body)
     traj = snap.trajectories[0]
 
     result = analyzer.swath(
@@ -145,7 +146,7 @@ def compute_coverage_grid(req: CoverageAnalysisRequest):
     snap = _require_trajectory(state.snapshot())
     instrument = _instrument_from_spec(req.instrument)
 
-    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km)
+    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km, reference_body=req.reference_body)
     traj = snap.trajectories[0]
 
     result = analyzer.coverage_grid(
@@ -187,7 +188,7 @@ def sensor_batch(req: SensorBatchRequest):
     instruments = [_instrument_from_spec(item.instrument) for item in req.items]
     trajectory_indices = [item.trajectory_index for item in req.items]
 
-    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km)
+    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km, reference_body=req.reference_body)
     raw_results = analyzer.sensor_batch(
         trajectories=snap.trajectories,
         instruments=instruments,
@@ -240,7 +241,7 @@ def access_batch(req: AccessBatchRequest):
             raise HTTPException(400, f"Unknown ground station: {name}")
         stations.append(GROUND_STATION_CATALOG[key])
 
-    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km)
+    analyzer = CoverageAnalyzer(body_radius_km=req.body_radius_km, reference_body=req.reference_body)
     batch_results = analyzer.access_batch(
         trajectories=snap.trajectories,
         trajectory_indices=req.trajectory_indices,
