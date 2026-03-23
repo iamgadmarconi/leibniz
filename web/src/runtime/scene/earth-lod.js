@@ -19,7 +19,7 @@ const _inverseWorld = new Matrix4();
 const _frustum = new Frustum();
 const _projScreenMatrix = new Matrix4();
 const _sphere = new Sphere();
-const _normalScale = new Vector2(0.85, 0.85);
+const _normalScale = new Vector2(1, 1);
 
 class QuadtreeNode {
   constructor(face, level, col, row) {

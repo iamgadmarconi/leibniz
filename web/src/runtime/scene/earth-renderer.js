@@ -43,7 +43,7 @@ export function setupEarthLOD(mesh, sceneRadius, surfaceMaterial, sharedSphereGe
  * Equirect normal/specular apply to the fallback sphere material only. Earth LOD tiles
  * receive per-tile normal maps (n_* files) via a separate TileTextureManager in EarthLOD.
  */
-const _earthNormalScale = new Vector2(0.85, 0.85);
+const _earthNormalScale = new Vector2(1, 1);
 
 export function loadEarthDetailTextures(surfaceMaterial, placeholderMaterial, loadSurfaceDetailTexture) {
   loadSurfaceDetailTexture(
@@ -70,4 +70,24 @@ export function loadEarthDetailTextures(surfaceMaterial, placeholderMaterial, lo
       placeholderMaterial.needsUpdate = true;
     }
   });
+}
+
+/** Equirect normal on MeshStandardMaterial (Moon, etc.). LDEM-derived maps pair with moon.jpg. */
+const _moonNormalScale = new Vector2(1, 1);
+
+/**
+ * @param {import("three").MeshStandardMaterial} surfaceMaterial
+ * @param {function} loadSurfaceDetailTexture - from bodies.js
+ */
+export function loadMoonDetailTextures(surfaceMaterial, loadSurfaceDetailTexture) {
+  loadSurfaceDetailTexture(
+    "moon",
+    "normalTexture",
+    (tex) => {
+      surfaceMaterial.normalMap = tex;
+      surfaceMaterial.normalScale = _moonNormalScale;
+      surfaceMaterial.needsUpdate = true;
+    },
+    { colorSpace: NoColorSpace },
+  );
 }
