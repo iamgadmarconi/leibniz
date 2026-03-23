@@ -2,8 +2,8 @@
  * coverage-footprint.js
  *
  * Renders a translucent sensor footprint polygon on a celestial body's surface
- * in the 3D scene.  Pre-computes geometries from a footprint series and swaps
- * between them as animation time changes.
+ * in the 3D scene.  Stores per-timestep boundary vertices and interpolates
+ * between them every frame for smooth animation at any playback speed.
  *
  * Footprint boundaries arrive as body-centred ecliptic coordinates from the
  * backend (inertial orientation, origin at body centre).  The group tracks the
@@ -27,94 +27,17 @@ import {
 import { eclipticToScene, SCENE_SCALE } from "../scene-context.js";
 
 /**
- * Build a triangle-fan BufferGeometry from a closed boundary polygon.
- * Points are pre-computed [x, y, z] arrays.
- */
-function buildFanGeometryFromPoints(center, boundary) {
-  const n = boundary.length;
-  if (n < 3) return null;
-
-  const positions = new Float32Array(n * 3 * 3);
-
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    const a = boundary[i];
-    const b = boundary[j];
-    const base = i * 9;
-    positions[base] = center[0];
-    positions[base + 1] = center[1];
-    positions[base + 2] = center[2];
-    positions[base + 3] = a[0];
-    positions[base + 4] = a[1];
-    positions[base + 5] = a[2];
-    positions[base + 6] = b[0];
-    positions[base + 7] = b[1];
-    positions[base + 8] = b[2];
-  }
-
-  const geom = new BufferGeometry();
-  geom.setAttribute("position", new BufferAttribute(positions, 3));
-  geom.computeVertexNormals();
-  return geom;
-}
-
-/**
- * Build a line-loop geometry from pre-computed points.
- */
-function buildLineGeometryFromPoints(boundary) {
-  const n = boundary.length;
-  if (n < 3) return null;
-
-  const positions = new Float32Array((n + 1) * 3);
-  for (let i = 0; i <= n; i++) {
-    const p = boundary[i % n];
-    positions[i * 3] = p[0];
-    positions[i * 3 + 1] = p[1];
-    positions[i * 3 + 2] = p[2];
-  }
-
-  const geom = new BufferGeometry();
-  geom.setAttribute("position", new BufferAttribute(positions, 3));
-  return geom;
-}
-
-/**
- * Build geometries from body-centred ecliptic coordinates.
- *
- * Coordinates are in ecliptic (inertial) orientation centred on the body.
- * The caller positions the group at the body mesh each frame.
- */
-function buildFromEcliptic(series) {
-  const ecl = series.boundaries_ecl_km;
-  const n = ecl.length;
-  const fans = new Array(n);
-  const lines = new Array(n);
-
-  for (let i = 0; i < n; i++) {
-    const boundary = ecl[i].map((pt) => {
-      const [sx, sy, sz] = eclipticToScene(pt[0], pt[1], pt[2], SCENE_SCALE);
-      return [sx, sy, sz];
-    });
-
-    // Compute center as centroid of boundary points
-    let cx = 0, cy = 0, cz = 0;
-    for (const p of boundary) { cx += p[0]; cy += p[1]; cz += p[2]; }
-    const center = [cx / boundary.length, cy / boundary.length, cz / boundary.length];
-
-    fans[i] = buildFanGeometryFromPoints(center, boundary);
-    lines[i] = buildLineGeometryFromPoints(boundary);
-  }
-
-  return { fans, lines };
-}
-
-/**
  * Create a footprint overlay.
  *
  * The overlay lives in scene space (not parented to the body mesh) so it can
  * receive an independent quaternion derived from the display-frame basis.
  * Each frame it tracks the body mesh position and rotates its ecliptic-space
  * geometry into the current reference frame.
+ *
+ * Boundary vertices are stored as flat Float32Arrays in scene coordinates.
+ * On each call to setTime the two bracketing timesteps are linearly
+ * interpolated and written into a single reusable BufferGeometry, giving
+ * smooth motion regardless of the backend stride.
  *
  * @param {THREE.Scene} scene - Scene root
  * @param {THREE.Object3D} bodyMesh - The target body mesh to follow
@@ -146,62 +69,137 @@ export function createFootprintOverlay(scene, bodyMesh, sctx) {
 
   let fillMesh = null;
   let lineObj = null;
-  let fanGeometries = [];
-  let lineGeometries = [];
+  let fanGeom = null;
+  let lineGeom = null;
+  let fanPositions = null;   // Float32Array — mutable vertex buffer for fan
+  let linePositions = null;  // Float32Array — mutable vertex buffer for outline
+
   let epochs = [];
-  let currentIndex = -1;
+  let boundaries = [];  // Array<Float32Array> — scene-space boundary points per timestep
+  let nBoundary = 0;    // number of boundary points per footprint
   let visible = true;
 
-  function clearGeometries() {
-    if (fillMesh) fillMesh.visible = false;
-    if (lineObj) lineObj.visible = false;
-    for (const g of fanGeometries) if (g) g.dispose();
-    for (const g of lineGeometries) if (g) g.dispose();
-    fanGeometries = [];
-    lineGeometries = [];
+  // ── Geometry lifecycle ──────────────────────────────────────────────
+
+  function clear() {
+    if (fillMesh) { group.remove(fillMesh); fillMesh = null; }
+    if (lineObj) { group.remove(lineObj); lineObj = null; }
+    if (fanGeom) { fanGeom.dispose(); fanGeom = null; }
+    if (lineGeom) { lineGeom.dispose(); lineGeom = null; }
+    fanPositions = null;
+    linePositions = null;
+    boundaries = [];
     epochs = [];
-    currentIndex = -1;
+    nBoundary = 0;
   }
 
-  function showIndex(idx) {
-    if (idx === currentIndex) return;
-    currentIndex = idx;
+  /** Allocate the single reusable pair of geometries for nBoundary points. */
+  function allocateGeometries() {
+    fanPositions = new Float32Array(nBoundary * 9);   // nBoundary tris × 3 verts × 3 coords
+    linePositions = new Float32Array((nBoundary + 1) * 3);
 
-    if (idx < 0 || idx >= fanGeometries.length) {
-      if (fillMesh) fillMesh.visible = false;
-      if (lineObj) lineObj.visible = false;
-      return;
-    }
+    fanGeom = new BufferGeometry();
+    fanGeom.setAttribute("position", new BufferAttribute(fanPositions, 3));
 
-    const fanGeom = fanGeometries[idx];
-    const lineGeom = lineGeometries[idx];
+    lineGeom = new BufferGeometry();
+    lineGeom.setAttribute("position", new BufferAttribute(linePositions, 3));
 
-    if (fanGeom) {
-      if (!fillMesh) {
-        fillMesh = new Mesh(fanGeom, fillMaterial);
-        fillMesh.renderOrder = 1;
-        group.add(fillMesh);
-      } else {
-        fillMesh.geometry = fanGeom;
-      }
-      fillMesh.visible = true;
-    } else if (fillMesh) {
-      fillMesh.visible = false;
-    }
+    fillMesh = new Mesh(fanGeom, fillMaterial);
+    fillMesh.renderOrder = 1;
+    fillMesh.frustumCulled = false;
+    group.add(fillMesh);
 
-    if (lineGeom) {
-      if (!lineObj) {
-        lineObj = new Line(lineGeom, lineMaterial);
-        lineObj.renderOrder = 2;
-        group.add(lineObj);
-      } else {
-        lineObj.geometry = lineGeom;
-      }
-      lineObj.visible = true;
-    } else if (lineObj) {
-      lineObj.visible = false;
-    }
+    lineObj = new Line(lineGeom, lineMaterial);
+    lineObj.renderOrder = 2;
+    lineObj.frustumCulled = false;
+    group.add(lineObj);
   }
+
+  // ── Per-frame vertex update ─────────────────────────────────────────
+
+  /** Write a single boundary snapshot into the vertex buffers. */
+  function writeBoundary(flat) {
+    let cx = 0, cy = 0, cz = 0;
+    for (let j = 0; j < nBoundary; j++) {
+      cx += flat[j * 3];
+      cy += flat[j * 3 + 1];
+      cz += flat[j * 3 + 2];
+    }
+    cx /= nBoundary;
+    cy /= nBoundary;
+    cz /= nBoundary;
+
+    for (let i = 0; i < nBoundary; i++) {
+      const ni = (i + 1) % nBoundary;
+      const base = i * 9;
+      fanPositions[base]     = cx;
+      fanPositions[base + 1] = cy;
+      fanPositions[base + 2] = cz;
+      fanPositions[base + 3] = flat[i * 3];
+      fanPositions[base + 4] = flat[i * 3 + 1];
+      fanPositions[base + 5] = flat[i * 3 + 2];
+      fanPositions[base + 6] = flat[ni * 3];
+      fanPositions[base + 7] = flat[ni * 3 + 1];
+      fanPositions[base + 8] = flat[ni * 3 + 2];
+
+      linePositions[i * 3]     = flat[i * 3];
+      linePositions[i * 3 + 1] = flat[i * 3 + 1];
+      linePositions[i * 3 + 2] = flat[i * 3 + 2];
+    }
+    // Close the line loop
+    linePositions[nBoundary * 3]     = linePositions[0];
+    linePositions[nBoundary * 3 + 1] = linePositions[1];
+    linePositions[nBoundary * 3 + 2] = linePositions[2];
+
+    fanGeom.attributes.position.needsUpdate = true;
+    lineGeom.attributes.position.needsUpdate = true;
+  }
+
+  /** Lerp two boundary snapshots and write the result into the vertex buffers. */
+  function writeLerped(a, b, f) {
+    const g = 1 - f;
+    let cx = 0, cy = 0, cz = 0;
+
+    for (let i = 0; i < nBoundary; i++) {
+      const i3 = i * 3;
+      const x = a[i3] * g + b[i3] * f;
+      const y = a[i3 + 1] * g + b[i3 + 1] * f;
+      const z = a[i3 + 2] * g + b[i3 + 2] * f;
+      cx += x; cy += y; cz += z;
+
+      linePositions[i3]     = x;
+      linePositions[i3 + 1] = y;
+      linePositions[i3 + 2] = z;
+    }
+    cx /= nBoundary;
+    cy /= nBoundary;
+    cz /= nBoundary;
+
+    // Close the line loop
+    linePositions[nBoundary * 3]     = linePositions[0];
+    linePositions[nBoundary * 3 + 1] = linePositions[1];
+    linePositions[nBoundary * 3 + 2] = linePositions[2];
+
+    // Build triangle fan from linePositions (boundary already written there)
+    for (let i = 0; i < nBoundary; i++) {
+      const ni = (i + 1) % nBoundary;
+      const base = i * 9;
+      fanPositions[base]     = cx;
+      fanPositions[base + 1] = cy;
+      fanPositions[base + 2] = cz;
+      fanPositions[base + 3] = linePositions[i * 3];
+      fanPositions[base + 4] = linePositions[i * 3 + 1];
+      fanPositions[base + 5] = linePositions[i * 3 + 2];
+      fanPositions[base + 6] = linePositions[ni * 3];
+      fanPositions[base + 7] = linePositions[ni * 3 + 1];
+      fanPositions[base + 8] = linePositions[ni * 3 + 2];
+    }
+
+    fanGeom.attributes.position.needsUpdate = true;
+    lineGeom.attributes.position.needsUpdate = true;
+  }
+
+  // ── Position & frame rotation ───────────────────────────────────────
 
   function syncGroupPosition() {
     if (bodyMesh) {
@@ -275,46 +273,78 @@ export function createFootprintOverlay(scene, bodyMesh, sctx) {
     group.quaternion.setFromRotationMatrix(_frameMat);
   }
 
-  function setData(series) {
-    clearGeometries();
-    if (!series || !series.epochs || series.epochs.length === 0) return;
+  // ── Public API ──────────────────────────────────────────────────────
 
-    // Detach from previous parent
-    if (group.parent) group.parent.remove(group);
+  function setData(series) {
+    clear();
+    if (!series?.epochs?.length) return;
 
     const n = series.epochs.length;
     if (!series.boundaries_ecl_km || series.boundaries_ecl_km.length !== n) return;
 
+    if (group.parent) group.parent.remove(group);
+
+    nBoundary = series.boundaries_ecl_km[0]?.length || 0;
+    if (nBoundary < 3) return;
+
     epochs = series.epochs;
-    const built = buildFromEcliptic(series);
-    fanGeometries = built.fans;
-    lineGeometries = built.lines;
+
+    // Convert ecliptic boundaries to flat scene-space arrays for fast lerp
+    boundaries = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const pts = series.boundaries_ecl_km[i];
+      const flat = new Float32Array(nBoundary * 3);
+      for (let j = 0; j < nBoundary; j++) {
+        const [sx, sy, sz] = eclipticToScene(pts[j][0], pts[j][1], pts[j][2], SCENE_SCALE);
+        flat[j * 3]     = sx;
+        flat[j * 3 + 1] = sy;
+        flat[j * 3 + 2] = sz;
+      }
+      boundaries[i] = flat;
+    }
+
+    allocateGeometries();
     scene.add(group);
     syncGroupPosition();
     applyFrameRotation(sctx?.animTime ?? 0);
 
-    if (visible) showIndex(0);
+    if (visible) {
+      writeBoundary(boundaries[0]);
+      fillMesh.visible = true;
+      lineObj.visible = true;
+    }
   }
 
   function setTime(t) {
     syncGroupPosition();
     applyFrameRotation(t);
 
-    if (!visible || epochs.length === 0) return;
+    if (!visible || epochs.length === 0 || !fanGeom) return;
 
+    if (fillMesh) fillMesh.visible = true;
+    if (lineObj) lineObj.visible = true;
+
+    const last = epochs.length - 1;
+    if (t <= epochs[0])    { writeBoundary(boundaries[0]);    return; }
+    if (t >= epochs[last]) { writeBoundary(boundaries[last]); return; }
+
+    // Binary search for bracketing interval
     let lo = 0;
-    let hi = epochs.length - 1;
-    if (t <= epochs[lo]) { showIndex(0); return; }
-    if (t >= epochs[hi]) { showIndex(hi); return; }
-
+    let hi = last;
     while (hi - lo > 1) {
       const mid = (lo + hi) >> 1;
       if (epochs[mid] <= t) lo = mid;
       else hi = mid;
     }
 
-    const idx = (t - epochs[lo]) <= (epochs[hi] - t) ? lo : hi;
-    showIndex(idx);
+    const dt = epochs[hi] - epochs[lo];
+    if (dt <= 0) { writeBoundary(boundaries[lo]); return; }
+
+    const f = (t - epochs[lo]) / dt;
+    if (f < 1e-4) { writeBoundary(boundaries[lo]); return; }
+    if (f > 1 - 1e-4) { writeBoundary(boundaries[hi]); return; }
+
+    writeLerped(boundaries[lo], boundaries[hi], f);
   }
 
   function setVisible(v) {
@@ -323,19 +353,18 @@ export function createFootprintOverlay(scene, bodyMesh, sctx) {
     if (!v) {
       if (fillMesh) fillMesh.visible = false;
       if (lineObj) lineObj.visible = false;
-      currentIndex = -1;
-    } else if (currentIndex < 0 && epochs.length > 0) {
-      showIndex(0);
+    } else if (fanGeom && epochs.length > 0) {
+      writeBoundary(boundaries[0]);
+      if (fillMesh) fillMesh.visible = true;
+      if (lineObj) lineObj.visible = true;
     }
   }
 
   function dispose() {
     if (group.parent) group.parent.remove(group);
-    clearGeometries();
+    clear();
     fillMaterial.dispose();
     lineMaterial.dispose();
-    fillMesh = null;
-    lineObj = null;
   }
 
   return { setData, setTime, setVisible, dispose };
