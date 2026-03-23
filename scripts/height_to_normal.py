@@ -7,6 +7,8 @@ Uses spherical equirectangular spacing (meters per pixel varies with latitude fo
 Example:
   python scripts/height_to_normal.py C:/path/etopo_resized.tif -o web/assets/earth/earth_normal.png
   python scripts/height_to_normal.py dem.tif -o out.png --strength 2.5
+  python scripts/height_to_normal.py web/assets/earth/satellites/ldem_16.tif \\
+    -o web/assets/earth/satellites/moon_normal.png --radius-m 1737400 --height-units km
 
 Requires: pip install rasterio numpy Pillow
 """
@@ -49,6 +51,12 @@ def main() -> int:
         default=EARTH_RADIUS_M,
         help=f"Planet radius in meters for pixel scale (default {EARTH_RADIUS_M}).",
     )
+    parser.add_argument(
+        "--height-units",
+        choices=("m", "km"),
+        default="m",
+        help="Vertical units in the GeoTIFF: m (e.g. ETOPO) or km (e.g. NASA CGI Moon Kit LDEM).",
+    )
     args = parser.parse_args()
 
     in_path = os.path.abspath(args.input)
@@ -68,6 +76,9 @@ def main() -> int:
 
     med = np.nanmedian(h)
     h = np.nan_to_num(h, nan=med)
+
+    if args.height_units == "km":
+        h = h * 1000.0
 
     H, W = h.shape
     R = float(args.radius_m)
