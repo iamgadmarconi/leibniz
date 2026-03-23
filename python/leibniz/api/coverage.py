@@ -365,20 +365,29 @@ class CoverageAnalyzer:
                 )
             else:
                 times_et = np.asarray(traj0.times, dtype=np.float64)
+        import logging
+        _log = logging.getLogger(__name__)
         try:
             fb = _native.compute_frame_xyz_basis(
                 body_ephemeris, "body_fixed_rotating",
                 self._reference_body, sample_times=times_et,
             )
             frame_basis = np.asarray(fb["basis"], dtype=np.float64)
-        except Exception:
-            pass
+            _log.info("sensor_batch: frame_basis computed, shape=%s", frame_basis.shape)
+        except Exception as exc:
+            _log.warning("sensor_batch: frame_basis computation failed: %s", exc, exc_info=True)
         ref_ephem = body_ephemeris.get(self._reference_body)
         if ref_ephem is not None:
             if hasattr(ref_ephem, "positions"):
                 body_center_ecl = np.array(ref_ephem.positions, dtype=np.float64)[:, :3]
             else:
                 body_center_ecl = np.array(ref_ephem, dtype=np.float64)[:, :3]
+            _log.info("sensor_batch: body_center_ecl extracted, shape=%s", body_center_ecl.shape)
+        else:
+            _log.warning(
+                "sensor_batch: no ephemeris for ref=%r, available keys=%s",
+                self._reference_body, list(body_ephemeris.keys()),
+            )
 
         # Build native batch items from pre-computed body-fixed data
         batch_items = []
@@ -590,6 +599,8 @@ class CoverageAnalyzer:
         frame_basis = None
         body_center_ecl = None
         if include_frame_basis:
+            import logging
+            _log = logging.getLogger(__name__)
             try:
                 fb = _native.compute_frame_xyz_basis(
                     body_ephemeris,
@@ -598,8 +609,9 @@ class CoverageAnalyzer:
                     sample_times=times_et,
                 )
                 frame_basis = np.asarray(fb["basis"], dtype=np.float64)
-            except Exception:
-                pass
+                _log.info("_to_body_fixed: frame_basis computed, shape=%s", frame_basis.shape)
+            except Exception as exc:
+                _log.warning("_to_body_fixed: frame_basis failed: %s", exc, exc_info=True)
 
             # Extract body center ecliptic positions
             ref = self._reference_body
@@ -609,5 +621,11 @@ class CoverageAnalyzer:
                     body_center_ecl = np.array(ephem_raw.positions, dtype=np.float64)[:, :3]
                 else:
                     body_center_ecl = np.array(ephem_raw, dtype=np.float64)[:, :3]
+                _log.info("_to_body_fixed: body_center_ecl shape=%s", body_center_ecl.shape)
+            else:
+                _log.warning(
+                    "_to_body_fixed: no ephemeris for ref=%r, keys=%s",
+                    ref, list(body_ephemeris.keys()),
+                )
 
         return positions, velocities, times, frame_basis, body_center_ecl
