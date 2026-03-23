@@ -2,8 +2,9 @@
  * coverage-overlay.js
  *
  * Manages coverage overlays in the 3D scene: sensor footprint (animated) and
- * heatmap (static).  Both are parented to the target body mesh so they rotate
- * with the body automatically.
+ * heatmap (static).  The footprint lives in scene space and uses the display-
+ * frame basis to orient itself; the heatmap is parented to the body mesh so
+ * it rotates with the body automatically.
  *
  * Follows the same factory pattern as overlay-scene.js.
  */
@@ -39,7 +40,7 @@ export function initCoverageOverlay(sctx, { bodyManager }) {
     }
 
     if (!footprint) {
-      footprint = createFootprintOverlay(sctx.scene, body.mesh);
+      footprint = createFootprintOverlay(sctx.scene, body.mesh, sctx);
       footprintBodyId = body.id;
     }
 

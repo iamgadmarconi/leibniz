@@ -7,8 +7,9 @@
  *
  * Footprint boundaries arrive as body-centred ecliptic coordinates from the
  * backend (inertial orientation, origin at body centre).  The group tracks the
- * body mesh position each frame so it stays aligned in any reference frame,
- * while preserving inertial orientation (no rotation drift).
+ * body mesh position each frame, and its quaternion is set from the current
+ * display-frame basis so the ecliptic geometry appears correctly oriented in
+ * any reference frame (inertial, body-fixed, LVLH, orbital-rotating, etc.).
  */
 
 import {
@@ -18,6 +19,7 @@ import {
   Group,
   Line,
   LineBasicMaterial,
+  Matrix4,
   Mesh,
   MeshBasicMaterial,
   Vector3,
@@ -109,18 +111,21 @@ function buildFromEcliptic(series) {
 /**
  * Create a footprint overlay.
  *
- * The overlay lives in scene space (not parented to the body mesh) so it keeps
- * its inertial orientation, but it tracks the body mesh position each frame so
- * it stays centred on the body in any reference frame.
+ * The overlay lives in scene space (not parented to the body mesh) so it can
+ * receive an independent quaternion derived from the display-frame basis.
+ * Each frame it tracks the body mesh position and rotates its ecliptic-space
+ * geometry into the current reference frame.
  *
  * @param {THREE.Scene} scene - Scene root
  * @param {THREE.Object3D} bodyMesh - The target body mesh to follow
+ * @param {object} sctx - Scene context (provides frameVectorsData, animTimes)
  * @returns {{ setData, setTime, setVisible, dispose }}
  */
-export function createFootprintOverlay(scene, bodyMesh) {
+export function createFootprintOverlay(scene, bodyMesh, sctx) {
   const group = new Group();
   group.name = "coverage-footprint";
   const _worldPos = new Vector3();
+  const _frameMat = new Matrix4();
 
   const fillMaterial = new MeshBasicMaterial({
     color: 0x00ccff,
@@ -205,6 +210,71 @@ export function createFootprintOverlay(scene, bodyMesh) {
     }
   }
 
+  /**
+   * Rotate the footprint group from ecliptic orientation into the current
+   * display frame.  The geometry vertices are baked in ecliptic-scene coords;
+   * this quaternion applies the ecliptic→frame rotation in scene space.
+   *
+   * Scene axis swap S: [x, y, z]_ecl → [x, z, -y]_scene.
+   * Frame basis R (rows = frame axes in ecliptic): R·v_ecl = v_frame.
+   * Scene-space rotation Q = S·R·S^T.
+   */
+  function applyFrameRotation(t) {
+    const frameXyz = sctx?.frameVectorsData?.frame_xyz;
+    const animTimes = sctx?.animTimes;
+
+    if (!frameXyz || frameXyz.length < 1 || !animTimes || animTimes.length < 1) {
+      group.quaternion.identity();
+      return;
+    }
+
+    // Interpolate frame basis at time t (same logic as body-manager)
+    let basis;
+    if (frameXyz.length < 2 || animTimes.length < 2) {
+      basis = frameXyz[0];
+    } else {
+      let lo = 0;
+      let hi = animTimes.length - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (animTimes[mid] <= t) lo = mid;
+        else hi = mid;
+      }
+      const loC = Math.min(lo, frameXyz.length - 1);
+      const hiC = Math.min(lo + 1, frameXyz.length - 1);
+      const loT = Math.min(lo, animTimes.length - 1);
+      const hiT = Math.min(lo + 1, animTimes.length - 1);
+      const dt = animTimes[hiT] - animTimes[loT];
+      const f = dt > 0 ? Math.max(0, Math.min(1, (t - animTimes[loT]) / dt)) : 0;
+      const bLo = frameXyz[loC];
+      const bHi = frameXyz[hiC];
+      if (!bLo || !bHi || bLo.length < 3 || bHi.length < 3) {
+        group.quaternion.identity();
+        return;
+      }
+      basis = [
+        [bLo[0][0] * (1 - f) + bHi[0][0] * f, bLo[0][1] * (1 - f) + bHi[0][1] * f, bLo[0][2] * (1 - f) + bHi[0][2] * f],
+        [bLo[1][0] * (1 - f) + bHi[1][0] * f, bLo[1][1] * (1 - f) + bHi[1][1] * f, bLo[1][2] * (1 - f) + bHi[1][2] * f],
+        [bLo[2][0] * (1 - f) + bHi[2][0] * f, bLo[2][1] * (1 - f) + bHi[2][1] * f, bLo[2][2] * (1 - f) + bHi[2][2] * f],
+      ];
+    }
+
+    if (!basis || basis.length < 3) {
+      group.quaternion.identity();
+      return;
+    }
+
+    // Q_scene = S · R · S^T  where R[i][j] = basis[i][j]
+    const r = basis;
+    _frameMat.set(
+       r[0][0],  r[0][2], -r[0][1], 0,
+       r[2][0],  r[2][2], -r[2][1], 0,
+      -r[1][0], -r[1][2],  r[1][1], 0,
+       0,        0,         0,       1,
+    );
+    group.quaternion.setFromRotationMatrix(_frameMat);
+  }
+
   function setData(series) {
     clearGeometries();
     if (!series || !series.epochs || series.epochs.length === 0) return;
@@ -221,13 +291,14 @@ export function createFootprintOverlay(scene, bodyMesh) {
     lineGeometries = built.lines;
     scene.add(group);
     syncGroupPosition();
+    applyFrameRotation(sctx?.animTime ?? 0);
 
     if (visible) showIndex(0);
   }
 
   function setTime(t) {
-    // Track body mesh position so the footprint follows the body in any frame
     syncGroupPosition();
+    applyFrameRotation(t);
 
     if (!visible || epochs.length === 0) return;
 
