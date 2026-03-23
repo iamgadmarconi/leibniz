@@ -1,6 +1,7 @@
 import { renderCr3bpTools } from "./templates/cr3bp-tools.js";
 import { renderInterplanetaryTools } from "./templates/interplanetary-tools.js";
 import { renderArtifactDrawer } from "./templates/artifact-drawer.js";
+import { renderInstrumentsDrawer } from "../ui/instruments/drawer.js";
 import { loadFragments } from "../features/simulation-form/fragments/loader.js";
 
 const SCENE_TEMPLATE_PATHS = [
@@ -247,6 +248,7 @@ ${renderInterplanetaryTools()}
         </div>
         ${mainPlotsTemplate}
 ${renderArtifactDrawer()}
+${renderInstrumentsDrawer()}
       </div>
     </div>
   `;

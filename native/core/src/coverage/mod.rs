@@ -14,6 +14,7 @@
 //! - [`types`] — Output types for access windows, footprints, and swath strips.
 
 pub mod access;
+pub mod batch;
 pub mod footprint;
 pub mod grid;
 pub mod sensor;
@@ -24,7 +25,14 @@ pub use access::{
     AccessConfig, AccessSummary, compute_elevation_series, find_access_windows,
     find_access_windows_multi, summarise_access,
 };
-pub use footprint::{FootprintConfig, compute_footprint, compute_swath};
+pub use batch::{
+    CoverageBatchItem, CoverageBatchItemResult, CoverageBatchResponse, CoverageBatchService,
+    CoverageItemResponse,
+};
+pub use footprint::{
+    FootprintConfig, compute_footprint, compute_footprint_series, compute_footprint_series_ecl,
+    compute_swath,
+};
 pub use grid::{
     CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary, SatelliteEntry,
     compute_coverage_grid, compute_coverage_grid_multi,
@@ -33,4 +41,4 @@ pub use sensor::{
     FovGeometry, IlluminationRequirement, ObservationConstraints, PointingMode, SensorSpec,
 };
 pub use station::{GroundStationSpec, geodetic_to_ecef_spherical, surface_normal_spherical};
-pub use types::{AccessWindow, Footprint, SurfacePoint, SwathStrip};
+pub use types::{AccessWindow, Footprint, FootprintSeries, SurfacePoint, SwathStrip};

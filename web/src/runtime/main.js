@@ -10,6 +10,7 @@
 import { setGroundStationGeodata } from "./scene/bodies.js";
 import { createSceneContext, eclipticToScene, SCENE_SCALE } from "./scene-context.js";
 import { initOverlays } from "./overlay-scene.js";
+import { initCoverageOverlay } from "./coverage-overlay.js";
 import { initBodyManager } from "./body-manager.js";
 import { initFrameManager } from "./frame-manager.js";
 import { initSimulationHandler } from "./simulation-handler.js";
@@ -52,7 +53,9 @@ const simulationHandler = initSimulationHandler(sctx, {
   bodyClassifiers: { isAsteroidBodyId, isGroundStationId, isCometBodyId },
 });
 
-const sceneLifecycle = initSceneLifecycle(sctx, { bodyManager, frameManager });
+const coverageOverlay = initCoverageOverlay(sctx, { bodyManager });
+
+const sceneLifecycle = initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOverlay });
 
 // ── Re-exports ──────────────────────────────────────────────────────────────
 
@@ -85,6 +88,14 @@ export const setTransferArc = overlays.setTransferArc;
 export const clearTransferArcs = overlays.clearTransferArcs;
 export const clearTransferArcOverlay = overlays.clearTransferArcOverlay;
 export const setMgadsmTrajectoryArc = overlays.setMgadsmTrajectoryArc;
+
+// coverage-overlay
+export const setCoverageFootprintData = coverageOverlay.setCoverageFootprintData;
+export const setCoverageFootprintVisible = coverageOverlay.setCoverageFootprintVisible;
+export const setCoverageHeatmapData = coverageOverlay.setCoverageHeatmapData;
+export const setCoverageHeatmapMetric = coverageOverlay.setCoverageHeatmapMetric;
+export const setCoverageHeatmapVisible = coverageOverlay.setCoverageHeatmapVisible;
+export const getCoverageHeatmapLegend = coverageOverlay.getCoverageHeatmapLegend;
 
 // frame-manager
 export const setReferenceFrame = frameManager.setReferenceFrame;

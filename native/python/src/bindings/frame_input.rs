@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use native_core::{
     frames,
     frames::{
-        FrameRequest, GroundTrackRequest, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES,
-        MAX_GROUND_TRACK_TIMES,
+        BatchFrameItem, FrameRequest, GroundTrackRequest, MAX_FRAME_TIME_SAMPLES,
+        MAX_FRAME_TRAJECTORY_STATES, MAX_GROUND_TRACK_TIMES,
     },
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
@@ -279,6 +279,46 @@ pub(crate) fn py_states_to_vec(
         validate_finite_slice("trajectory_states", row)?;
     }
     Ok(Some(rows))
+}
+
+pub(crate) fn parse_batch_frame_items(
+    trajectory_states_list: &Bound<'_, PyList>,
+    trajectory_times_list: &Bound<'_, PyList>,
+) -> PyResult<Vec<BatchFrameItem>> {
+    let n = trajectory_states_list.len();
+    let n_times = trajectory_times_list.len();
+    if n_times != n {
+        return Err(PyValueError::new_err(format!(
+            "trajectory_states_list length ({n}) does not match trajectory_times_list length ({n_times})"
+        )));
+    }
+
+    let mut items = Vec::with_capacity(n);
+    for i in 0..n {
+        let states_obj = trajectory_states_list.get_item(i)?;
+        let states_list: Bound<'_, PyList> = states_obj.extract()?;
+        let states = py_states_to_vec(Some(&states_list))?.ok_or_else(|| {
+            PyValueError::new_err(format!("trajectory_states_list[{i}] is empty"))
+        })?;
+
+        let times_obj = trajectory_times_list.get_item(i)?;
+        let trajectory_times = if times_obj.is_none() {
+            None
+        } else {
+            let arr: PyReadonlyArray1<'_, f64> = times_obj.extract()?;
+            read_opt_vec1_bounded(
+                &format!("trajectory_times_list[{i}]"),
+                Some(arr),
+                MAX_FRAME_TRAJECTORY_STATES,
+            )?
+        };
+
+        items.push(BatchFrameItem {
+            trajectory_states: states,
+            trajectory_times,
+        });
+    }
+    Ok(items)
 }
 
 fn build_frame_request(

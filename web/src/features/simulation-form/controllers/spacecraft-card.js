@@ -27,6 +27,9 @@ export function createSpacecraftCardElement(doc, sc, isPrimary, isExpanded) {
       <span class="sc-card-color" style="background:${sc.color}" title="Spacecraft color"></span>
       <input class="sc-card-name" type="text" value="${sc.name}" spellcheck="false" />
       <span class="sc-card-summary">${sc.stateType} · ${sc.mass_kg} kg</span>
+      <button type="button" class="sc-card-instruments-badge" data-role="instrBadge" title="Configure instruments">
+        <span data-role="instrCount">${(sc.instruments || []).length}</span> instr
+      </button>
       <span class="sc-card-chevron">&#9662;</span>
       <button type="button" class="sc-card-remove" aria-label="Remove spacecraft">&times;</button>
     </div>

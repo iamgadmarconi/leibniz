@@ -1,10 +1,11 @@
 use native_core::coverage::{
     access::{self as core_access, AccessConfig},
+    batch::{CoverageBatchItem, CoverageBatchItemResult, CoverageBatchService},
     footprint::{self as core_footprint, FootprintConfig},
-    grid::{self as core_grid},
+    grid::{self as core_grid, CoverageGridSpec},
     types::AccessWindow,
 };
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -155,6 +156,126 @@ fn compute_footprint<'py>(
     Ok(Some(d))
 }
 
+/// Compute sensor footprints at regular stride intervals over a trajectory.
+///
+/// When `frame_basis` (N×3×3) and `body_center_ecl` (N×3) are provided,
+/// the result includes `boundaries_ecl_km` — boundary vertices transformed
+/// to ecliptic (inertial) Cartesian coordinates.
+#[pyfunction]
+#[pyo3(signature = (sensor, positions, velocities, times, body_radius_km, stride = 10, n_boundary = 32, frame_basis = None, body_center_ecl = None))]
+fn compute_footprint_series<'py>(
+    py: Python<'py>,
+    sensor: Sensor,
+    positions: PyReadonlyArray2<'py, f64>,
+    velocities: PyReadonlyArray2<'py, f64>,
+    times: PyReadonlyArray1<'py, f64>,
+    body_radius_km: f64,
+    stride: usize,
+    n_boundary: usize,
+    frame_basis: Option<PyReadonlyArray3<'py, f64>>,
+    body_center_ecl: Option<PyReadonlyArray2<'py, f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let pos = read_positions_2d("positions", &positions)?;
+    let vel = read_positions_2d("velocities", &velocities)?;
+    let t = read_times(&times)?;
+
+    let config = FootprintConfig {
+        n_circular_boundary: n_boundary,
+        n_rect_edge: n_boundary / 4,
+    };
+
+    // Parse optional frame basis (N, 3, 3) → Vec<[[f64; 3]; 3]>
+    let basis_vec: Option<Vec<[[f64; 3]; 3]>> = frame_basis.as_ref().map(|arr| {
+        let view = arr.as_array();
+        let n = view.shape()[0];
+        (0..n)
+            .map(|i| {
+                [
+                    [view[[i, 0, 0]], view[[i, 0, 1]], view[[i, 0, 2]]],
+                    [view[[i, 1, 0]], view[[i, 1, 1]], view[[i, 1, 2]]],
+                    [view[[i, 2, 0]], view[[i, 2, 1]], view[[i, 2, 2]]],
+                ]
+            })
+            .collect()
+    });
+
+    // Parse optional body center (N, 3) → Vec<[f64; 3]>
+    let center_vec: Option<Vec<[f64; 3]>> = body_center_ecl.as_ref().and_then(|arr| {
+        let view = arr.as_array();
+        let shape = view.shape();
+        if shape.len() != 2 || shape[1] < 3 {
+            return None;
+        }
+        let slice = view.as_slice()?;
+        Some(
+            (0..shape[0])
+                .map(|i| {
+                    let b = i * shape[1];
+                    [slice[b], slice[b + 1], slice[b + 2]]
+                })
+                .collect(),
+        )
+    });
+
+    let series = core_footprint::compute_footprint_series_ecl(
+        &sensor.spec,
+        &pos,
+        &vel,
+        &t,
+        body_radius_km,
+        stride,
+        &config,
+        basis_vec.as_deref(),
+        center_vec.as_deref(),
+    );
+
+    let d = PyDict::new(py);
+    d.set_item("epochs", PyArray1::from_vec(py, series.epochs))?;
+    d.set_item(
+        "centers_lat_deg",
+        PyArray1::from_vec(py, series.centers_lat_deg),
+    )?;
+    d.set_item(
+        "centers_lon_deg",
+        PyArray1::from_vec(py, series.centers_lon_deg),
+    )?;
+    d.set_item("areas_km2", PyArray1::from_vec(py, series.areas_km2))?;
+
+    let boundaries_lat = PyList::empty(py);
+    let boundaries_lon = PyList::empty(py);
+    for blat in &series.boundaries_lat_deg {
+        boundaries_lat.append(PyArray1::from_vec(py, blat.clone()))?;
+    }
+    for blon in &series.boundaries_lon_deg {
+        boundaries_lon.append(PyArray1::from_vec(py, blon.clone()))?;
+    }
+    d.set_item("boundaries_lat_deg", boundaries_lat)?;
+    d.set_item("boundaries_lon_deg", boundaries_lon)?;
+
+    // Ecliptic boundaries (if computed)
+    match series.boundaries_ecl_km {
+        Some(ref ecl) => {
+            let ecl_list = PyList::empty(py);
+            for pts in ecl {
+                let flat: Vec<f64> = pts.iter().flat_map(|p| p.iter().copied()).collect();
+                let n_pts = pts.len();
+                let arr = numpy::PyArray2::from_vec2(
+                    py,
+                    &pts.iter().map(|p| p.to_vec()).collect::<Vec<_>>(),
+                )
+                .map_err(|e| PyValueError::new_err(format!("ecl array: {e}")))?;
+                ecl_list.append(arr)?;
+            }
+            d.set_item("boundaries_ecl_km", ecl_list)?;
+        }
+        None => {
+            d.set_item("boundaries_ecl_km", py.None())?;
+        }
+    }
+
+    Ok(d)
+}
+
 /// Compute sensor swath strip over a trajectory.
 #[pyfunction]
 fn compute_swath<'py>(
@@ -270,12 +391,252 @@ fn to_degrees_vec(radians: Vec<f64>) -> Vec<f64> {
     radians.into_iter().map(f64::to_degrees).collect()
 }
 
+// ---------------------------------------------------------------------------
+// Batch sensor coverage
+// ---------------------------------------------------------------------------
+
+/// Parse a single batch item dict into a `CoverageBatchItem`.
+fn parse_batch_item(py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<CoverageBatchItem> {
+    let positions: PyReadonlyArray2<'_, f64> = dict
+        .get_item("positions")?
+        .ok_or_else(|| PyValueError::new_err("batch item missing 'positions'"))?
+        .extract()?;
+    let velocities: PyReadonlyArray2<'_, f64> = dict
+        .get_item("velocities")?
+        .ok_or_else(|| PyValueError::new_err("batch item missing 'velocities'"))?
+        .extract()?;
+    let times: PyReadonlyArray1<'_, f64> = dict
+        .get_item("times")?
+        .ok_or_else(|| PyValueError::new_err("batch item missing 'times'"))?
+        .extract()?;
+    let sensor: Sensor = dict
+        .get_item("sensor")?
+        .ok_or_else(|| PyValueError::new_err("batch item missing 'sensor'"))?
+        .extract()?;
+    let body_radius_km: f64 = dict
+        .get_item("body_radius_km")?
+        .ok_or_else(|| PyValueError::new_err("batch item missing 'body_radius_km'"))?
+        .extract()?;
+
+    let footprint_stride: usize = dict
+        .get_item("footprint_stride")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(10);
+    let n_boundary: usize = dict
+        .get_item("n_boundary")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(32);
+
+    let grid_spec: Option<CoverageGridSpec> = dict
+        .get_item("grid")?
+        .and_then(|v| v.extract::<CoverageGrid>().ok())
+        .map(|g| g.spec);
+
+    // Optional ecliptic frame data
+    let frame_basis: Option<Vec<[[f64; 3]; 3]>> = dict
+        .get_item("frame_basis")?
+        .and_then(|v| v.extract::<PyReadonlyArray3<'_, f64>>().ok())
+        .map(|arr| {
+            let view = arr.as_array();
+            let n = view.shape()[0];
+            (0..n)
+                .map(|i| {
+                    [
+                        [view[[i, 0, 0]], view[[i, 0, 1]], view[[i, 0, 2]]],
+                        [view[[i, 1, 0]], view[[i, 1, 1]], view[[i, 1, 2]]],
+                        [view[[i, 2, 0]], view[[i, 2, 1]], view[[i, 2, 2]]],
+                    ]
+                })
+                .collect()
+        });
+
+    let body_center_ecl: Option<Vec<[f64; 3]>> = dict
+        .get_item("body_center_ecl")?
+        .and_then(|v| v.extract::<PyReadonlyArray2<'_, f64>>().ok())
+        .and_then(|arr| {
+            let view = arr.as_array();
+            let shape = view.shape();
+            if shape.len() != 2 || shape[1] < 3 {
+                return None;
+            }
+            let slice = view.as_slice()?;
+            Some(
+                (0..shape[0])
+                    .map(|i| {
+                        let b = i * shape[1];
+                        [slice[b], slice[b + 1], slice[b + 2]]
+                    })
+                    .collect(),
+            )
+        });
+
+    Ok(CoverageBatchItem {
+        positions_bf: read_positions_2d("positions", &positions)?,
+        velocities_bf: read_positions_2d("velocities", &velocities)?,
+        times: read_times(&times)?,
+        sensor: sensor.spec,
+        body_radius_km,
+        footprint_stride,
+        footprint_config: FootprintConfig {
+            n_circular_boundary: n_boundary,
+            n_rect_edge: n_boundary / 4,
+        },
+        grid_spec,
+        frame_basis,
+        body_center_ecl,
+    })
+}
+
+/// Batch sensor coverage analysis for N spacecraft.
+///
+/// Each item in the input list is a dict with keys:
+///   positions (N×3), velocities (N×3), times (N,), sensor (Sensor),
+///   body_radius_km (float), footprint_stride (int), n_boundary (int),
+///   grid (CoverageGrid|None), frame_basis (N×3×3|None), body_center_ecl (N×3|None)
+///
+/// Returns a dict with:
+///   results: list[dict|None] — per-item results (parallel to input)
+///   errors: list[None|str]   — per-item errors
+///   wall_time_ms: float
+///   success_count: int
+///   failure_count: int
+#[pyfunction]
+#[pyo3(signature = (items, max_threads = None))]
+fn compute_sensor_coverage_batch<'py>(
+    py: Python<'py>,
+    items: &Bound<'py, PyList>,
+    max_threads: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut batch_items: Vec<CoverageBatchItem> = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        let dict = item.downcast::<PyDict>()?;
+        batch_items.push(parse_batch_item(py, dict)?);
+    }
+
+    let response = CoverageBatchService::run_with_parallelism(batch_items, max_threads)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let results_list = PyList::empty(py);
+    let errors_list = PyList::empty(py);
+
+    for item_result in &response.results {
+        match item_result {
+            CoverageBatchItemResult::Ok(resp) => {
+                let d = PyDict::new(py);
+
+                // Footprint series
+                let fp = &resp.footprint_series;
+                let fp_dict = PyDict::new(py);
+                fp_dict.set_item("epochs", PyArray1::from_vec(py, fp.epochs.clone()))?;
+                fp_dict.set_item(
+                    "centers_lat_deg",
+                    PyArray1::from_vec(py, fp.centers_lat_deg.clone()),
+                )?;
+                fp_dict.set_item(
+                    "centers_lon_deg",
+                    PyArray1::from_vec(py, fp.centers_lon_deg.clone()),
+                )?;
+                fp_dict.set_item("areas_km2", PyArray1::from_vec(py, fp.areas_km2.clone()))?;
+
+                let blat_list = PyList::empty(py);
+                let blon_list = PyList::empty(py);
+                for blat in &fp.boundaries_lat_deg {
+                    blat_list.append(PyArray1::from_vec(py, blat.clone()))?;
+                }
+                for blon in &fp.boundaries_lon_deg {
+                    blon_list.append(PyArray1::from_vec(py, blon.clone()))?;
+                }
+                fp_dict.set_item("boundaries_lat_deg", blat_list)?;
+                fp_dict.set_item("boundaries_lon_deg", blon_list)?;
+
+                match &fp.boundaries_ecl_km {
+                    Some(ecl) => {
+                        let ecl_list = PyList::empty(py);
+                        for pts in ecl {
+                            let arr = numpy::PyArray2::from_vec2(
+                                py,
+                                &pts.iter().map(|p| p.to_vec()).collect::<Vec<_>>(),
+                            )
+                            .map_err(|e| PyValueError::new_err(format!("ecl array: {e}")))?;
+                            ecl_list.append(arr)?;
+                        }
+                        fp_dict.set_item("boundaries_ecl_km", ecl_list)?;
+                    }
+                    None => {
+                        fp_dict.set_item("boundaries_ecl_km", py.None())?;
+                    }
+                }
+
+                d.set_item("footprint_series", fp_dict)?;
+
+                // Grid (optional)
+                if let Some(grid) = &resp.grid {
+                    let g = PyDict::new(py);
+                    let n = grid.cells.len();
+                    let mut lat = Vec::with_capacity(n);
+                    let mut lon = Vec::with_capacity(n);
+                    let mut passes = Vec::with_capacity(n);
+                    let mut dwell = Vec::with_capacity(n);
+                    let mut revisit = Vec::with_capacity(n);
+                    let mut gap = Vec::with_capacity(n);
+                    for cell in &grid.cells {
+                        lat.push(cell.lat_deg);
+                        lon.push(cell.lon_deg);
+                        passes.push(cell.num_passes);
+                        dwell.push(cell.total_dwell_s);
+                        revisit.push(cell.mean_revisit_s);
+                        gap.push(cell.max_gap_s);
+                    }
+                    g.set_item("n_lat", grid.n_lat)?;
+                    g.set_item("n_lon", grid.n_lon)?;
+                    g.set_item("lat_deg", PyArray1::from_vec(py, lat))?;
+                    g.set_item("lon_deg", PyArray1::from_vec(py, lon))?;
+                    g.set_item("num_passes", PyArray1::from_vec(py, passes))?;
+                    g.set_item("total_dwell_s", PyArray1::from_vec(py, dwell))?;
+                    g.set_item("mean_revisit_s", PyArray1::from_vec(py, revisit))?;
+                    g.set_item("max_gap_s", PyArray1::from_vec(py, gap))?;
+
+                    let summary = PyDict::new(py);
+                    summary.set_item("coverage_fraction", grid.summary.coverage_fraction)?;
+                    summary.set_item("mean_revisit_s", grid.summary.mean_revisit_s)?;
+                    summary.set_item("max_gap_s", grid.summary.max_gap_s)?;
+                    summary.set_item("total_passes", grid.summary.total_passes)?;
+                    summary.set_item("n_cells", grid.summary.n_cells)?;
+                    summary.set_item("n_covered_cells", grid.summary.n_covered_cells)?;
+                    g.set_item("summary", summary)?;
+
+                    d.set_item("grid", g)?;
+                } else {
+                    d.set_item("grid", py.None())?;
+                }
+
+                results_list.append(d)?;
+                errors_list.append(py.None())?;
+            }
+            CoverageBatchItemResult::Err(e) => {
+                results_list.append(py.None())?;
+                errors_list.append(e.to_string())?;
+            }
+        }
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("results", results_list)?;
+    out.set_item("errors", errors_list)?;
+    out.set_item("wall_time_ms", response.wall_time_ms)?;
+    out.set_item("success_count", response.success_count())?;
+    out.set_item("failure_count", response.failure_count())?;
+    Ok(out)
+}
+
 /// Register coverage binding functions on the Python module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_access_windows, m)?)?;
     m.add_function(wrap_pyfunction!(compute_elevation_series, m)?)?;
     m.add_function(wrap_pyfunction!(compute_footprint, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_footprint_series, m)?)?;
     m.add_function(wrap_pyfunction!(compute_swath, m)?)?;
     m.add_function(wrap_pyfunction!(compute_coverage_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_sensor_coverage_batch, m)?)?;
     Ok(())
 }

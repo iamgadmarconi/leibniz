@@ -6,18 +6,21 @@
 import {
   getSpacecraft,
   getActiveSpacecraftId,
+  getResolvedActiveSpacecraftId,
   setActiveSpacecraft,
   addSpacecraft as storeAdd,
   removeSpacecraft as storeRemove,
   updateSpacecraft,
   subscribe,
 } from "../../../app/spacecraft-state.js";
+import { createInstrument } from "../../../app/instruments.js";
 import { createSpacecraftCard, createSpacecraftCardElement } from "./spacecraft-card.js";
 
 export function createSpacecraftController({ root }) {
   const cards = new Map(); // id → SpacecraftCard controller
   let listEl = null;
   let addBtnEl = null;
+  let _onInstrumentsBadgeClick = null;
 
   function getListEl() {
     if (!listEl) listEl = root.getElementById("spacecraftCardList") || root.querySelector('[data-role="spacecraftCardList"]');
@@ -61,6 +64,9 @@ export function createSpacecraftController({ root }) {
         card.container.dataset.expanded = String(isExpanded);
         const summary = card.container.querySelector(".sc-card-summary");
         if (summary) summary.textContent = card.getSummaryText();
+        // Update instruments badge count
+        const instrCount = card.container.querySelector('[data-role="instrCount"]');
+        if (instrCount) instrCount.textContent = String((sc.instruments || []).length);
       } else {
         // Create new card
         const el = createSpacecraftCardElement(root, sc, isPrimary, isExpanded);
@@ -85,13 +91,23 @@ export function createSpacecraftController({ root }) {
     const header = el.querySelector(".sc-card-header");
     const removeBtn = el.querySelector(".sc-card-remove");
     const nameInput = el.querySelector(".sc-card-name");
+    const instrBadge = el.querySelector(".sc-card-instruments-badge");
 
     // Accordion: click header to expand; click again on the open card to collapse all
     if (header) {
       header.addEventListener("click", (e) => {
         if (e.target === nameInput || e.target === removeBtn) return;
+        if (instrBadge && (e.target === instrBadge || instrBadge.contains(e.target))) return;
         if (getActiveSpacecraftId() === scId) setActiveSpacecraft(null);
         else setActiveSpacecraft(scId);
+      });
+    }
+
+    // Instruments badge → open drawer
+    if (instrBadge) {
+      instrBadge.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (_onInstrumentsBadgeClick) _onInstrumentsBadgeClick(scId);
       });
     }
 
@@ -173,13 +189,23 @@ export function createSpacecraftController({ root }) {
         if (!T || !P || T < 1 || P < 1 || T % P !== 0) return;
         const S = T / P; // satellites per plane
 
+        // Clone instruments from the active (or first) spacecraft
+        const sourceId = getResolvedActiveSpacecraftId();
+        const sourceSc = getSpacecraft().find((sc) => sc.id === sourceId);
+        const sourceInstruments = sourceSc?.instruments || [];
+
         for (let p = 0; p < P; p++) {
           const raan = (360 / P) * p;
           for (let s = 0; s < S; s++) {
             const ta = ((360 / S) * s + (360 / T) * F * p) % 360;
+            // Deep-copy instruments with fresh IDs
+            const clonedInstruments = sourceInstruments.map((instr) =>
+              createInstrument(instr.type, { name: instr.name, config: { ...instr.config } }),
+            );
             storeAdd({
               stateType: "keplerian",
               coe: { a, e, i: inc, raan, aop: 0, ta },
+              instruments: clonedInstruments,
             });
           }
         }
@@ -215,5 +241,9 @@ export function createSpacecraftController({ root }) {
     getState,
     getActiveSpacecraftId,
     bindEvents,
+    /** Register a callback for when the instruments badge is clicked. */
+    setOnInstrumentsBadgeClick(handler) {
+      _onInstrumentsBadgeClick = handler;
+    },
   };
 }

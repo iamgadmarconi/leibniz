@@ -263,10 +263,10 @@
   width: 38%;
 }
 
-/* ── Coverage panel ─────────────────────────────────── */
-#coverage {
+/* ── Coverage panels ────────────────────────────────── */
+#sensorCoverage,
+#commsAccess {
   display: grid;
-  grid-template-columns: 1fr 280px;
   grid-template-rows: minmax(0, 1fr);
   gap: 0;
   position: relative;
@@ -276,11 +276,20 @@
   overflow: hidden;
 }
 
-#coverage > * {
+#sensorCoverage {
+  grid-template-columns: 1fr;
+}
+
+#commsAccess {
+  grid-template-columns: 1fr 280px;
+}
+
+#sensorCoverage > *,
+#commsAccess > * {
   min-height: 0;
 }
 
-#coveragePlot {
+#commsAccessPlot {
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -290,7 +299,7 @@
   z-index: 0;
 }
 
-#coverageMeta {
+#commsAccessMeta {
   border-left: 1px solid var(--border);
   padding: var(--sp-2);
   font-size: 11px;
@@ -312,15 +321,68 @@
   -webkit-overflow-scrolling: touch;
 }
 
-#coverageMeta .coverage-meta-section {
+/* Sensor tab: overlay controls left, summary + heatmap legend right (cf. ground track / workflow meta) */
+#sensorCoverageMeta {
+  border-left: 1px solid var(--border);
+  padding: var(--sp-2);
+  font-size: 11px;
+  color: var(--muted);
+  overflow-x: hidden;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 380px);
+  align-items: stretch;
+  column-gap: 0;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  max-height: 100%;
+  align-self: stretch;
+  background: var(--surface);
+  position: relative;
+  z-index: 1;
+  isolation: isolate;
+  -webkit-overflow-scrolling: touch;
+}
+
+#sensorCoverageMeta > .coverage-meta-section:first-child {
+  padding-right: var(--sp-3);
+}
+
+#sensorCoverageMeta > .coverage-meta-section--sensor-summary {
+  border-left: 1px solid var(--border);
+  padding-left: var(--sp-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+  min-width: 0;
+}
+
+.coverage-sensor-summary-body {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+#sensorCoverageMeta .coverage-meta-section--sensor-summary .coverage-legend-container {
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+#sensorCoverageMeta .coverage-meta-section,
+#commsAccessMeta .coverage-meta-section {
   margin-bottom: 0;
 }
 
-#coverageMeta > .coverage-meta-section:not(.coverage-meta-section--stations) {
+#sensorCoverageMeta > .coverage-meta-section:not(.coverage-meta-section--stations),
+#commsAccessMeta > .coverage-meta-section:not(.coverage-meta-section--stations) {
   flex-shrink: 0;
+  min-width: 0;
 }
 
-#coverageMeta > .coverage-run-btn {
+#sensorCoverageMeta > .coverage-run-btn,
+#commsAccessMeta > .coverage-run-btn {
   flex-shrink: 0;
 }
 
@@ -359,11 +421,38 @@
   font-weight: 600;
 }
 
+.coverage-overlay-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.coverage-overlay-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.coverage-overlay-subtitle {
+  margin: 0;
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
 .coverage-meta-fieldset {
   display: grid;
   grid-template-columns: auto 1fr;
   gap: 4px 8px;
   align-items: center;
+}
+
+.coverage-meta-fieldset > .pert-check {
+  grid-column: 1 / -1;
 }
 
 .coverage-meta-fieldset label {
@@ -372,7 +461,7 @@
   white-space: nowrap;
 }
 
-.coverage-meta-fieldset input,
+.coverage-meta-fieldset input:not([type="checkbox"]),
 .coverage-meta-fieldset select {
   width: 100%;
   padding: 3px 6px;
@@ -381,6 +470,12 @@
   background: var(--bg);
   border: 1px solid var(--border);
   color: var(--text);
+}
+
+.coverage-meta-fieldset select:disabled,
+.coverage-meta-fieldset input[type="number"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .coverage-run-btn {
@@ -404,14 +499,6 @@
 .coverage-run-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.coverage-stat-hero {
-  font-size: 20px;
-  font-weight: 700;
-  color: var(--text);
-  font-family: var(--mono);
-  letter-spacing: -0.5px;
 }
 
 /* Do not shrink below a usable list height — when space is tight, #coverageMeta scrolls */
@@ -547,6 +634,14 @@
 .coverage-station-meta {
   font-size: 9px;
   color: var(--muted);
+}
+
+.coverage-legend-container {
+  min-height: 0;
+}
+
+.coverage-legend-container canvas {
+  border-radius: 3px;
 }
 
 /* ── Ground stations panel ───────────────────────────── */

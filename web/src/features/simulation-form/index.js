@@ -41,6 +41,7 @@ import { createSpacecraftController } from "./controllers/spacecraft.js";
 import { createPlannerController } from "./controllers/planner.js";
 import { createSceneController } from "./controllers/scene.js";
 import { createScenarioController } from "./controllers/scenario.js";
+import { initInstrumentsDrawer } from "../../ui/instruments/index.js";
 
 export function createSimulationFormController(config) {
   const {
@@ -164,6 +165,8 @@ export function createSimulationFormController(config) {
   // -- Composable controllers -----------------------------------------------
   const propagatorCtrl = createPropagatorController({ root });
   const spacecraftCtrl = createSpacecraftController({ root });
+  const instrDrawer = initInstrumentsDrawer(root);
+  spacecraftCtrl.setOnInstrumentsBadgeClick((scId) => instrDrawer.openForSpacecraft(scId));
   const plannerCtrl = createPlannerController({ getManeuvers });
   const sceneCtrl = createSceneController({ root });
   const scenarioCtrl = createScenarioController({ root, ctx, bodyColors });

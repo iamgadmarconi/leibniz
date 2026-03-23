@@ -26,13 +26,14 @@ function queryFocusSelect() {
     || document.querySelector('[data-role="focusSelect"]');
 }
 
-export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
+export function initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOverlay }) {
 
   // ── Animation-state accessors ─────────────────────────────────────
 
   function setAnimationTime(t) {
     sctx.animTime = t;
     bodyManager.refreshSceneForCurrentTime();
+    if (coverageOverlay) coverageOverlay.updateFootprintTime(t);
   }
 
   function setAnimationPlaying(playing) {
@@ -187,6 +188,7 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager }) {
     sctx.lastFrameTimestampMs = frameTimestampMs;
 
     advanceAnimation(frameDeltaSec);
+    if (coverageOverlay) coverageOverlay.updateFootprintTime(sctx.animTime);
     updateCameraTracking();
     sctx.cameraController.update();
 
