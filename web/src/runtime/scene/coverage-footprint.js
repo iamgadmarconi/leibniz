@@ -5,9 +5,10 @@
  * in the 3D scene.  Pre-computes geometries from a footprint series and swaps
  * between them as animation time changes.
  *
- * Footprint boundaries come from ecliptic (inertial) coordinates from the backend;
- * geometry is rendered in scene space (not parented to the body mesh), avoiding
- * drift from the simplified body rotation model.
+ * Footprint boundaries arrive as body-centred ecliptic coordinates from the
+ * backend (inertial orientation, origin at body centre).  The group tracks the
+ * body mesh position each frame so it stays aligned in any reference frame,
+ * while preserving inertial orientation (no rotation drift).
  */
 
 import {
@@ -19,6 +20,7 @@ import {
   LineBasicMaterial,
   Mesh,
   MeshBasicMaterial,
+  Vector3,
 } from "three";
 import { eclipticToScene, SCENE_SCALE } from "../scene-context.js";
 
@@ -75,8 +77,10 @@ function buildLineGeometryFromPoints(boundary) {
 }
 
 /**
- * Build geometries from ecliptic Cartesian coordinates (scene-space mode).
- * Returns points in scene coordinates.
+ * Build geometries from body-centred ecliptic coordinates.
+ *
+ * Coordinates are in ecliptic (inertial) orientation centred on the body.
+ * The caller positions the group at the body mesh each frame.
  */
 function buildFromEcliptic(series) {
   const ecl = series.boundaries_ecl_km;
@@ -105,18 +109,25 @@ function buildFromEcliptic(series) {
 /**
  * Create a footprint overlay.
  *
- * @param {THREE.Scene} scene - Scene root for scene-space footprint geometry
+ * The overlay lives in scene space (not parented to the body mesh) so it keeps
+ * its inertial orientation, but it tracks the body mesh position each frame so
+ * it stays centred on the body in any reference frame.
+ *
+ * @param {THREE.Scene} scene - Scene root
+ * @param {THREE.Object3D} bodyMesh - The target body mesh to follow
  * @returns {{ setData, setTime, setVisible, dispose }}
  */
-export function createFootprintOverlay(scene) {
+export function createFootprintOverlay(scene, bodyMesh) {
   const group = new Group();
   group.name = "coverage-footprint";
+  const _worldPos = new Vector3();
 
   const fillMaterial = new MeshBasicMaterial({
     color: 0x00ccff,
     transparent: true,
     opacity: 0.25,
     depthWrite: false,
+    depthTest: false,
     side: DoubleSide,
   });
 
@@ -124,6 +135,8 @@ export function createFootprintOverlay(scene) {
     color: 0x00eeff,
     transparent: true,
     opacity: 0.8,
+    depthWrite: false,
+    depthTest: false,
   });
 
   let fillMesh = null;
@@ -167,6 +180,13 @@ export function createFootprintOverlay(scene) {
     }
   }
 
+  function syncGroupPosition() {
+    if (bodyMesh) {
+      bodyMesh.getWorldPosition(_worldPos);
+      group.position.copy(_worldPos);
+    }
+  }
+
   function setData(series) {
     clearGeometries();
     if (!series || !series.epochs || series.epochs.length === 0) return;
@@ -182,12 +202,15 @@ export function createFootprintOverlay(scene) {
     fanGeometries = built.fans;
     lineGeometries = built.lines;
     scene.add(group);
-    group.position.set(0, 0, 0);
+    syncGroupPosition();
 
     if (visible) showIndex(0);
   }
 
   function setTime(t) {
+    // Track body mesh position so the footprint follows the body in any frame
+    syncGroupPosition();
+
     if (!visible || epochs.length === 0) return;
 
     let lo = 0;

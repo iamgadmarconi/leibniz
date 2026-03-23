@@ -3,7 +3,7 @@ import { renderPhasePlot } from "./phase-plot.js";
 import { renderPerturbationPlot } from "./perturbation-plot.js";
 import { renderGroundTrack } from "./ground-track.js";
 import { renderWorkflowPanel, syncWorkflowAxisControls } from "./workflow-panel.js";
-import { renderSensorCoverage, renderCommsAccess } from "./coverage/index.js";
+import { renderSensorCoverage, renderCommsAccess, applySensorOverlays } from "./coverage/index.js";
 
 export function attachMiddleMousePan(root, plotly) {
   const plotArea = root.querySelector(".secondary-panel .plot-area");
@@ -112,6 +112,7 @@ export function bindPhaseAxisHandlers(pctx, getLastResult) {
         });
       }
       if (tab === "sensorCoverage") {
+        applySensorOverlays(pctx);
         void renderSensorCoverage(pctx);
       }
       if (tab === "commsAccess") {

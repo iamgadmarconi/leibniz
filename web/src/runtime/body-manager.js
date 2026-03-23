@@ -535,8 +535,11 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
       if (!period) continue;
 
       if (isBodyFixed && mesh.userData.bodyId === sctx.frameReferenceBody) {
-        mesh.rotation.x = 0;
-        mesh.rotation.y = 0;
+        // In body-fixed frame, the reference body doesn't rotate — reset fully.
+        // Must clear both quaternion AND all Euler components to avoid stale state
+        // from previous frames that used quaternion-based orientation.
+        mesh.quaternion.identity();
+        mesh.rotation.set(0, 0, 0);
         for (const child of mesh.children) {
           if (child.userData?.isCloudLayer) {
             child.rotation.y = 0;

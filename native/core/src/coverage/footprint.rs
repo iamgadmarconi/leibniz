@@ -424,17 +424,14 @@ fn surface_point_to_cartesian(sp: &SurfacePoint, radius: f64) -> [f64; 3] {
     [radius * clat * clon, radius * clat * slon, radius * slat]
 }
 
-/// Transform a body-fixed Cartesian point to ecliptic using frame basis + body center.
+/// Rotate a body-fixed Cartesian point to ecliptic (inertial) orientation.
 ///
-/// `basis` rows are the body-fixed frame axes expressed in ecliptic (i.e. the rotation
-/// matrix from ecliptic to body-fixed).  The inverse (body-fixed → ecliptic) is the
-/// transpose: `ecl_rel[j] = sum_k basis[k][j] * bf[k]`.
-fn bf_to_ecliptic(bf: [f64; 3], basis: &[[f64; 3]; 3], body_center: [f64; 3]) -> [f64; 3] {
-    [
-        basis[0][0] * bf[0] + basis[1][0] * bf[1] + basis[2][0] * bf[2] + body_center[0],
-        basis[0][1] * bf[0] + basis[1][1] * bf[1] + basis[2][1] * bf[2] + body_center[1],
-        basis[0][2] * bf[0] + basis[1][2] * bf[1] + basis[2][2] * bf[2] + body_center[2],
-    ]
+/// The result is body-centred ecliptic: same orientation as ECLIPJ2000 but with the
+/// origin at the body centre.  The frontend positions the footprint group at the
+/// body mesh's world position, so this stays aligned in any reference frame.
+#[inline]
+fn bf_to_ecliptic_centered(bf: [f64; 3], basis: &[[f64; 3]; 3]) -> [f64; 3] {
+    mul_mat3_vec3(transpose3(*basis), bf)
 }
 
 /// Compute footprint series with optional ecliptic coordinate transform.
@@ -497,14 +494,14 @@ pub fn compute_footprint_series_ecl(
             .push(fp.boundary.iter().map(|p| p.lon_rad.to_degrees()).collect());
         series.source_indices.push(i);
 
-        if let (Some(basis_arr), Some(center_arr)) = (frame_basis, body_center_ecl) {
-            if i < basis_arr.len() && i < center_arr.len() {
+        if let (Some(basis_arr), Some(_center_arr)) = (frame_basis, body_center_ecl) {
+            if i < basis_arr.len() {
                 let ecl_pts: Vec<[f64; 3]> = fp
                     .boundary
                     .iter()
                     .map(|sp| {
                         let bf = surface_point_to_cartesian(sp, body_radius_km);
-                        bf_to_ecliptic(bf, &basis_arr[i], center_arr[i])
+                        bf_to_ecliptic_centered(bf, &basis_arr[i])
                     })
                     .collect();
                 series.boundaries_ecl_km.as_mut().unwrap().push(ecl_pts);

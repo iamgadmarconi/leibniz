@@ -39,7 +39,7 @@ export function initCoverageOverlay(sctx, { bodyManager }) {
     }
 
     if (!footprint) {
-      footprint = createFootprintOverlay(sctx.scene);
+      footprint = createFootprintOverlay(sctx.scene, body.mesh);
       footprintBodyId = body.id;
     }
 
