@@ -74,7 +74,8 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOv
 
     for (const tr of sctx.trajectoryRenderers) tr.setTime(sctx.animTime);
 
-    for (const [id, mesh] of Object.entries(sctx.bodyMeshes)) {
+    for (const id in sctx.bodyMeshes) {
+      const mesh = sctx.bodyMeshes[id];
       if (mesh.userData.isStation) continue;
       const pos = bodyManager.interpolateBodyPosition(id, sctx.animTime);
       if (pos) mesh.position.set(pos[0], pos[1], pos[2]);
@@ -108,11 +109,7 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOv
   }
 
   function buildHudData() {
-    const bodyPositions = {};
-    for (const [id, mesh] of Object.entries(sctx.bodyMeshes)) {
-      bodyPositions[id] = mesh.position;
-    }
-    sctx.hud.updateLabels(bodyPositions, sctx.camera, sctx.renderer, { getDisplayName: bodyManager.getBodyDisplayName });
+    sctx.hud.updateLabels(sctx.bodyMeshes, sctx.camera, sctx.renderer, { getDisplayName: bodyManager.getBodyDisplayName });
 
     const hudData = {
       epoch: sctx.epochStr,
@@ -165,9 +162,7 @@ export function initSceneLifecycle(sctx, { bodyManager, frameManager, coverageOv
       axesVisible ? sctx.frameVectorsData : null,
       sctx.animTimes,
       sctx.scStates,
-      sctx.bodyMeshes ? Object.fromEntries(
-        Object.entries(sctx.bodyMeshes).map(([id, m]) => [id, m.position])
-      ) : {},
+      null, // bodyPositions — unused by vectors overlay
       sctx.frameReferenceBody,
       (id) => bodyManager.getBodyRadiusKm(id),
       SCENE_SCALE,

@@ -7,6 +7,10 @@ const CONE_RADIUS_RATIO = 0.04;
 const FRAME_XYZ_COLORS = [0xff4444, 0x44ff44, 0x4444ff];
 const LVLH_COLORS = [0xff8844, 0x44ff88, 0x4488ff];
 
+// Reusable objects — avoid per-frame allocation
+const _dir = new Vector3();
+const _xAxis = new Vector3(1, 0, 0);
+
 function createArrow(color, lengthScene) {
   const group = new Group();
   const coneHeight = lengthScene * CONE_HEIGHT_RATIO;
@@ -87,11 +91,10 @@ export function createFrameVectorsOverlay(eclipticToScene, scale) {
           for (let i = 0; i < 3; i++) {
             const axis = basis[i];
             if (axis && axis.length >= 3) {
-              const [sx, sy, sz] = eclipticToScene(axis[0], axis[1], axis[2], scale);
-              const dir = new Vector3(sx, sy, sz).normalize();
+              _dir.set(axis[0] * scale, axis[2] * scale, -axis[1] * scale).normalize();
               const arrow = frameXyzGroup.children[i];
               if (arrow && arrow.quaternion) {
-                arrow.quaternion.setFromUnitVectors(new Vector3(1, 0, 0), dir);
+                arrow.quaternion.setFromUnitVectors(_xAxis, _dir);
               }
             }
           }
@@ -110,16 +113,14 @@ export function createFrameVectorsOverlay(eclipticToScene, scale) {
         const state = scStates[idx];
         const basis = lvlh[idx];
         if (state && state.length >= 3 && basis && basis.length >= 3) {
-          const [sx, sy, sz] = eclipticToScene(state[0], state[1], state[2], scale);
-          lvlhGroup.position.set(sx, sy, sz);
+          lvlhGroup.position.set(state[0] * scale, state[2] * scale, -state[1] * scale);
           for (let i = 0; i < 3; i++) {
             const axis = basis[i];
             if (axis && axis.length >= 3) {
-              const [dx, dy, dz] = eclipticToScene(axis[0], axis[1], axis[2], 1);
-              const dir = new Vector3(dx, dy, dz).normalize();
+              _dir.set(axis[0], axis[2], -axis[1]).normalize();
               const arrow = lvlhGroup.children[i];
               if (arrow && arrow.quaternion) {
-                arrow.quaternion.setFromUnitVectors(new Vector3(1, 0, 0), dir);
+                arrow.quaternion.setFromUnitVectors(_xAxis, _dir);
               }
             }
           }
