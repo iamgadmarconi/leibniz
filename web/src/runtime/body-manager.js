@@ -9,7 +9,7 @@ import { MathUtils, Matrix4, Quaternion, Vector3 } from "three";
 import { createBodyMesh, MIN_PIXEL_SIZE } from "./scene/bodies.js";
 import { createOrbitLine, clearOrbitLines, updateOrbitTrails } from "./scene/orbits.js";
 import { sceneBodyColors } from "./scene/colors.js";
-import { eclipticToScene, SCENE_SCALE } from "./scene-context.js";
+import { eclipticToScene, eclipticToSceneInto, SCENE_SCALE } from "./scene-context.js";
 import {
   getBodyDisplayName as getSharedBodyDisplayName,
   isAsteroidBodyId,
@@ -29,6 +29,8 @@ const _upVec = new Vector3(0, 1, 0);
 const _dirVec = new Vector3();
 const _quatAlign = new Quaternion();
 const _stationLocal = new Vector3();
+const _interpPos = [0, 0, 0];
+const _interpBasis = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
 
 // ── Public API factory ──────────────────────────────────────────────────────
 
@@ -203,11 +205,11 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
 
     if (t <= times[0]) {
       const p = positions[0];
-      return eclipticToScene(p[0], p[1], p[2], SCENE_SCALE);
+      return eclipticToSceneInto(p[0], p[1], p[2], SCENE_SCALE, _interpPos);
     }
     if (t >= times[times.length - 1]) {
       const p = positions[positions.length - 1];
-      return eclipticToScene(p[0], p[1], p[2], SCENE_SCALE);
+      return eclipticToSceneInto(p[0], p[1], p[2], SCENE_SCALE, _interpPos);
     }
 
     let lo = 0;
@@ -224,7 +226,7 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     const x = a[0] + (b[0] - a[0]) * frac;
     const y = a[1] + (b[1] - a[1]) * frac;
     const z = a[2] + (b[2] - a[2]) * frac;
-    return eclipticToScene(x, y, z, SCENE_SCALE);
+    return eclipticToSceneInto(x, y, z, SCENE_SCALE, _interpPos);
   }
 
   function interpolateBodyEclipticState(bodyId, t) {
@@ -293,7 +295,9 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
   // ── Ground stations ───────────────────────────────────────────────
 
   function positionStationsOnSurface() {
-    for (const [, mesh] of Object.entries(sctx.bodyMeshes)) {
+    let lastUpdatedParent = null;
+    for (const id in sctx.bodyMeshes) {
+      const mesh = sctx.bodyMeshes[id];
       if (!mesh.userData.isStation) continue;
       const parentMesh = sctx.bodyMeshes[mesh.userData.parentBody];
       if (!parentMesh) continue;
@@ -312,7 +316,10 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
 
       const R = parentMesh.userData.radiusKm * SCENE_SCALE;
       _stationLocal.multiplyScalar(R);
-      parentMesh.updateMatrixWorld(true);
+      if (lastUpdatedParent !== parentMesh) {
+        parentMesh.updateMatrixWorld(true);
+        lastUpdatedParent = parentMesh;
+      }
       _stationLocal.applyMatrix4(parentMesh.matrixWorld);
       mesh.position.copy(_stationLocal);
 
@@ -327,9 +334,10 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     const removedStationIds = [];
 
     // Remove deselected stations
-    for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+    for (const bodyId in sctx.bodyMeshes) {
       if (!isGroundStationId(bodyId)) continue;
       if (nextIds.has(bodyId)) continue;
+      const mesh = sctx.bodyMeshes[bodyId];
       removedStationIds.push(bodyId);
       sctx.scene.remove(mesh);
       disposeMesh(mesh);
@@ -355,7 +363,8 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     if (!sctx.bodyEphemerisData) return;
 
     if (!sctx.animTimes || sctx.animTimes.length === 0) {
-      for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+      for (const bodyId in sctx.bodyMeshes) {
+        const mesh = sctx.bodyMeshes[bodyId];
         if (mesh.userData.isStation) continue;
         setMeshPositionFromPositions(mesh, sctx.bodyEphemerisData[bodyId], 0);
       }
@@ -363,7 +372,8 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
       return;
     }
 
-    for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+    for (const bodyId in sctx.bodyMeshes) {
+      const mesh = sctx.bodyMeshes[bodyId];
       if (mesh.userData.isStation) continue;
       const pos = interpolateBodyPosition(bodyId, t);
       if (pos) mesh.position.set(pos[0], pos[1], pos[2]);
@@ -400,9 +410,10 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     sctx.bodyEphemerisData = bodyEphemeris;
     const nextBodyIds = new Set(Object.keys(bodyEphemeris));
     const removedBodyIds = [];
-    for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+    for (const bodyId in sctx.bodyMeshes) {
       if (nextBodyIds.has(bodyId)) continue;
-      if (isGroundStationId(bodyId)) continue; // stations managed separately
+      if (isGroundStationId(bodyId)) continue;
+      const mesh = sctx.bodyMeshes[bodyId];
       sctx.scene.remove(mesh);
       disposeMesh(mesh);
       delete sctx.bodyMeshes[bodyId];
@@ -444,9 +455,11 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     const xyz = sctx.frameVectorsData.frame_xyz;
     if (!xyz || xyz.length < 2) return 0;
     let lo = 0;
-    for (let i = 1; i < sctx.animTimes.length; i++) {
-      if (sctx.animTimes[i] > sctx.animTime) break;
-      lo = i;
+    let hi = sctx.animTimes.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (sctx.animTimes[mid] <= sctx.animTime) lo = mid;
+      else hi = mid;
     }
     const loC = Math.min(lo, xyz.length - 1);
     const hiC = Math.min(lo + 1, xyz.length - 1);
@@ -529,12 +542,13 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
   function updateBodyRotations() {
     const isBodyFixed = sctx.frameVectorsData?.frame_type === "body_fixed_rotating";
     const frameXyz = sctx.frameVectorsData?.frame_xyz;
-    for (const mesh of Object.values(sctx.bodyMeshes)) {
+    for (const bodyId in sctx.bodyMeshes) {
+      const mesh = sctx.bodyMeshes[bodyId];
       if (mesh.userData.isStation) continue;
       const period = mesh.userData.rotationPeriodSec;
       if (!period) continue;
 
-      if (isBodyFixed && mesh.userData.bodyId === sctx.frameReferenceBody) {
+      if (isBodyFixed && bodyId === sctx.frameReferenceBody) {
         // In body-fixed frame, the reference body doesn't rotate — reset fully.
         // Must clear both quaternion AND all Euler components to avoid stale state
         // from previous frames that used quaternion-based orientation.
@@ -565,9 +579,11 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
       let basis = null;
       if (frameXyz && frameXyz.length >= 2 && sctx.animTimes && sctx.animTimes.length >= 2) {
         let lo = 0;
-        for (let i = 1; i < sctx.animTimes.length; i++) {
-          if (sctx.animTimes[i] > sctx.animTime) break;
-          lo = i;
+        let hi = sctx.animTimes.length - 1;
+        while (hi - lo > 1) {
+          const mid = (lo + hi) >> 1;
+          if (sctx.animTimes[mid] <= sctx.animTime) lo = mid;
+          else hi = mid;
         }
         const loC = Math.min(lo, frameXyz.length - 1);
         const hiC = Math.min(lo + 1, frameXyz.length - 1);
@@ -578,9 +594,12 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
         const bLo = frameXyz[loC];
         const bHi = frameXyz[hiC];
         if (bLo && bHi && bLo.length >= 3 && bHi.length >= 3) {
-          basis = bLo.map((row, j) =>
-            row.map((v, k) => v * (1 - f) + bHi[j][k] * f),
-          );
+          for (let j = 0; j < 3; j++) {
+            for (let k = 0; k < 3; k++) {
+              _interpBasis[j][k] = bLo[j][k] * (1 - f) + bHi[j][k] * f;
+            }
+          }
+          basis = _interpBasis;
         }
       }
 
@@ -600,7 +619,8 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     const halfHeight = Math.tan(MathUtils.degToRad(sctx.camera.fov / 2));
     const canvasHeight = sctx.renderer.domElement.height;
 
-    for (const [bodyId, mesh] of Object.entries(sctx.bodyMeshes)) {
+    for (const bodyId in sctx.bodyMeshes) {
+      const mesh = sctx.bodyMeshes[bodyId];
       const dist = sctx.camera.position.distanceTo(mesh.position);
       const worldRadius = mesh.userData.radiusKm * SCENE_SCALE;
       const screenPixels = (worldRadius / (dist * halfHeight)) * canvasHeight;

@@ -32,6 +32,9 @@ export class HUD {
     this.container = container;
     this.labels = {};
     this.projVec = new Vector3();
+    this._lastTimeHtml = "";
+    this._lastBodyHtml = "";
+    this._lastTelemetryHtml = "";
 
     this.timePanel = this.createPanel("top: 10px; right: 10px;");
     this.bodyPanel = this.createPanel("bottom: 10px; left: 10px;");
@@ -58,28 +61,39 @@ export class HUD {
       bodyDistances = {},
     } = data;
 
-    this.timePanel.innerHTML = [
+    const timeHtml = [
       `<span style="color:#8b8fa3">EPOCH</span> ${epoch}`,
       `<span style="color:#8b8fa3">T+</span> ${elapsed.toFixed(1)} s`,
     ].join("<br>");
+    if (timeHtml !== this._lastTimeHtml) {
+      this.timePanel.innerHTML = timeHtml;
+      this._lastTimeHtml = timeHtml;
+    }
 
     const sunDist = bodyDistances.sun != null ? bodyDistances.sun.toFixed(1) : "—";
     const scDist = bodyDistances._spacecraft != null ? bodyDistances._spacecraft.toFixed(1) : "—";
-    this.bodyPanel.innerHTML = [
+    const bodyHtml = [
       `<span style="color:#6c8cff">${focusedBody.toUpperCase()}</span>`,
       `<span style="color:#8b8fa3">Sun dist</span> ${sunDist} km`,
       `<span style="color:#8b8fa3">SC dist</span> ${scDist} km`,
     ].join("<br>");
+    if (bodyHtml !== this._lastBodyHtml) {
+      this.bodyPanel.innerHTML = bodyHtml;
+      this._lastBodyHtml = bodyHtml;
+    }
 
+    let telemetryHtml = "";
     if (scPosition && scVelocity) {
       const posMag = Math.sqrt(scPosition[0] ** 2 + scPosition[1] ** 2 + scPosition[2] ** 2);
       const velMag = Math.sqrt(scVelocity[0] ** 2 + scVelocity[1] ** 2 + scVelocity[2] ** 2);
-      this.telemetryPanel.innerHTML = [
+      telemetryHtml = [
         `<span style="color:#8b8fa3">|r|</span> ${posMag.toFixed(2)} km`,
         `<span style="color:#8b8fa3">|v|</span> ${velMag.toFixed(4)} km/s`,
       ].join("<br>");
-    } else {
-      this.telemetryPanel.innerHTML = "";
+    }
+    if (telemetryHtml !== this._lastTelemetryHtml) {
+      this.telemetryPanel.innerHTML = telemetryHtml;
+      this._lastTelemetryHtml = telemetryHtml;
     }
   }
 
@@ -92,11 +106,12 @@ export class HUD {
     return el;
   }
 
-  updateLabels(bodyPositions, camera, renderer, options = {}) {
+  updateLabels(bodyMeshes, camera, renderer, options = {}) {
     const { getDisplayName } = options;
     const { clientWidth: width, clientHeight: height } = renderer.domElement;
 
-    for (const [name, pos] of Object.entries(bodyPositions)) {
+    for (const name in bodyMeshes) {
+      const pos = bodyMeshes[name].position;
       let el = this.labels[name];
       if (!el) el = this.createLabel(name, getDisplayName ? getDisplayName(name) : name);
 
@@ -113,7 +128,6 @@ export class HUD {
         el.style.left = `${sx}px`;
         el.style.top = `${sy - 10}px`;
       }
-      if (getDisplayName) el.textContent = getDisplayName(name);
     }
   }
 

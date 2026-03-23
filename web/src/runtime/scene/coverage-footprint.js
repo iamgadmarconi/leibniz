@@ -148,6 +148,8 @@ export function createFootprintOverlay(scene, bodyMesh) {
   let visible = true;
 
   function clearGeometries() {
+    if (fillMesh) fillMesh.visible = false;
+    if (lineObj) lineObj.visible = false;
     for (const g of fanGeometries) if (g) g.dispose();
     for (const g of lineGeometries) if (g) g.dispose();
     fanGeometries = [];
@@ -160,23 +162,39 @@ export function createFootprintOverlay(scene, bodyMesh) {
     if (idx === currentIndex) return;
     currentIndex = idx;
 
-    if (fillMesh) { group.remove(fillMesh); fillMesh = null; }
-    if (lineObj) { group.remove(lineObj); lineObj = null; }
-
-    if (idx < 0 || idx >= fanGeometries.length) return;
+    if (idx < 0 || idx >= fanGeometries.length) {
+      if (fillMesh) fillMesh.visible = false;
+      if (lineObj) lineObj.visible = false;
+      return;
+    }
 
     const fanGeom = fanGeometries[idx];
     const lineGeom = lineGeometries[idx];
 
     if (fanGeom) {
-      fillMesh = new Mesh(fanGeom, fillMaterial);
-      fillMesh.renderOrder = 1;
-      group.add(fillMesh);
+      if (!fillMesh) {
+        fillMesh = new Mesh(fanGeom, fillMaterial);
+        fillMesh.renderOrder = 1;
+        group.add(fillMesh);
+      } else {
+        fillMesh.geometry = fanGeom;
+      }
+      fillMesh.visible = true;
+    } else if (fillMesh) {
+      fillMesh.visible = false;
     }
+
     if (lineGeom) {
-      lineObj = new Line(lineGeom, lineMaterial);
-      lineObj.renderOrder = 2;
-      group.add(lineObj);
+      if (!lineObj) {
+        lineObj = new Line(lineGeom, lineMaterial);
+        lineObj.renderOrder = 2;
+        group.add(lineObj);
+      } else {
+        lineObj.geometry = lineGeom;
+      }
+      lineObj.visible = true;
+    } else if (lineObj) {
+      lineObj.visible = false;
     }
   }
 
@@ -232,8 +250,8 @@ export function createFootprintOverlay(scene, bodyMesh) {
     visible = v;
     group.visible = v;
     if (!v) {
-      if (fillMesh) { group.remove(fillMesh); fillMesh = null; }
-      if (lineObj) { group.remove(lineObj); lineObj = null; }
+      if (fillMesh) fillMesh.visible = false;
+      if (lineObj) lineObj.visible = false;
       currentIndex = -1;
     } else if (currentIndex < 0 && epochs.length > 0) {
       showIndex(0);
@@ -245,6 +263,8 @@ export function createFootprintOverlay(scene, bodyMesh) {
     clearGeometries();
     fillMaterial.dispose();
     lineMaterial.dispose();
+    fillMesh = null;
+    lineObj = null;
   }
 
   return { setData, setTime, setVisible, dispose };

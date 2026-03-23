@@ -11,6 +11,14 @@ export function eclipticToScene(x, y, z, scale) {
   return [x * scale, z * scale, -y * scale];
 }
 
+/** Write ecliptic→scene conversion into `out` to avoid per-call array allocation. */
+export function eclipticToSceneInto(x, y, z, scale, out) {
+  out[0] = x * scale;
+  out[1] = z * scale;
+  out[2] = -y * scale;
+  return out;
+}
+
 const J2000_UNIX_MS = Date.UTC(2000, 0, 1, 12, 0, 0);
 
 export function approxEpochToET(epoch) {
