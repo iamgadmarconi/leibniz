@@ -334,12 +334,13 @@ pub fn compute_ground_track(
     };
 
     let n_traj = states.len();
-    let traj_times = match super::resolve_trajectory_times(n_samples, n_traj, sample_times, trajectory_times) {
-        Ok(t) => t,
-        Err(e) => {
-            return None;
-        }
-    };
+    let traj_times =
+        match super::resolve_trajectory_times(n_samples, n_traj, sample_times, trajectory_times) {
+            Ok(t) => t,
+            Err(e) => {
+                return None;
+            }
+        };
     let brackets = precompute_brackets(sample_times, &traj_times);
 
     let mut bf_states = Vec::with_capacity(n_traj);

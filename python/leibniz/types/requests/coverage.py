@@ -18,22 +18,69 @@ class InstrumentSpec(LeibnizBaseModel):
 
 class AccessAnalysisRequest(LeibnizBaseModel):
     stations: list[str]
+    trajectory_index: int = 0
     body_radius_km: float = 6378.137
     config: AccessAnalysisConfig = AccessAnalysisConfig()
 
 
 class FootprintRequest(LeibnizBaseModel):
     instrument: InstrumentSpec = InstrumentSpec()
+    trajectory_index: int = 0
     index: int = 0
     body_radius_km: float = 6378.137
 
 
 class SwathRequest(LeibnizBaseModel):
     instrument: InstrumentSpec = InstrumentSpec()
+    trajectory_index: int = 0
+    body_radius_km: float = 6378.137
+
+
+class FootprintSeriesRequest(LeibnizBaseModel):
+    instrument: InstrumentSpec = InstrumentSpec()
+    trajectory_index: int = 0
+    stride: int = 10
+    n_boundary: int = 32
     body_radius_km: float = 6378.137
 
 
 class CoverageAnalysisRequest(LeibnizBaseModel):
     instrument: InstrumentSpec = InstrumentSpec()
+    trajectory_index: int = 0
     grid: CoverageGridConfig = CoverageGridConfig()
     body_radius_km: float = 6378.137
+
+
+# ---------------------------------------------------------------------------
+# Batch request schemas (array-first)
+# ---------------------------------------------------------------------------
+
+
+class FootprintBatchConfig(LeibnizBaseModel):
+    stride: int = 10
+    n_boundary: int = 32
+
+
+class SensorCoverageItem(LeibnizBaseModel):
+    """One spacecraft's sensor coverage request within a batch."""
+
+    trajectory_index: int
+    instrument: InstrumentSpec
+
+
+class SensorBatchRequest(LeibnizBaseModel):
+    """Batch sensor coverage for N spacecraft."""
+
+    items: list[SensorCoverageItem]
+    body_radius_km: float = 6378.137
+    footprint: FootprintBatchConfig = FootprintBatchConfig()
+    grid: Optional[CoverageGridConfig] = None
+
+
+class AccessBatchRequest(LeibnizBaseModel):
+    """Batch ground station access for N spacecraft."""
+
+    trajectory_indices: list[int]
+    stations: list[str]
+    body_radius_km: float = 6378.137
+    config: AccessAnalysisConfig = AccessAnalysisConfig()

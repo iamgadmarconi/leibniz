@@ -1,6 +1,9 @@
 use native_core::{
     frames,
-    frames::groundtrack::{GroundTrack, GroundTrackTerminator},
+    frames::{
+        BatchFrameItemResult, BatchFrameResponse,
+        groundtrack::{GroundTrack, GroundTrackTerminator},
+    },
 };
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3,
@@ -89,14 +92,8 @@ fn terminator_to_pydict_arrays<'py>(
     gt: &GroundTrackTerminator,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item(
-        "lon",
-        rows_to_pyarray2(py, &gt.lon, "ground_track['lon']")?,
-    )?;
-    out.set_item(
-        "lat",
-        rows_to_pyarray2(py, &gt.lat, "ground_track['lat']")?,
-    )?;
+    out.set_item("lon", rows_to_pyarray2(py, &gt.lon, "ground_track['lon']")?)?;
+    out.set_item("lat", rows_to_pyarray2(py, &gt.lat, "ground_track['lat']")?)?;
     out.set_item(
         "subsolar_lon",
         PyArray1::from_vec(py, gt.subsolar_lon.clone()),
@@ -155,12 +152,53 @@ pub(crate) fn pack_frame_result_arrays<'py>(
         None => out.set_item("trajectory_states", py.None())?,
     }
     match result.ground_track.as_ref() {
-        Some(gt) => out.set_item(
-            "ground_track",
-            ground_track_to_pydict_arrays(py, gt)?,
-        )?,
+        Some(gt) => out.set_item("ground_track", ground_track_to_pydict_arrays(py, gt)?)?,
         None => out.set_item("ground_track", py.None())?,
     }
+
+    Ok(out)
+}
+
+pub(crate) fn pack_batch_frame_result<'py>(
+    py: Python<'py>,
+    response: BatchFrameResponse,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (body_names, body_ephemeris) = ephemeris_bundle_to_pyarray3(py, &response.body_ephemeris)?;
+
+    let out = PyDict::new(py);
+    out.set_item("body_names", body_names)?;
+    out.set_item("body_ephemeris", body_ephemeris)?;
+
+    // Pack per-trajectory results as a list of (ndarray | None)
+    let traj_list = pyo3::types::PyList::empty(py);
+    let mut errors = pyo3::types::PyList::empty(py);
+    for item in &response.trajectory_results {
+        match item {
+            BatchFrameItemResult::Ok(Some(states)) => {
+                traj_list.append(rows_to_pyarray2(py, states, "trajectory_states")?)?;
+                errors.append(py.None())?;
+            }
+            BatchFrameItemResult::Ok(None) => {
+                traj_list.append(py.None())?;
+                errors.append(py.None())?;
+            }
+            BatchFrameItemResult::Err(e) => {
+                traj_list.append(py.None())?;
+                errors.append(e.to_string())?;
+            }
+        }
+    }
+    out.set_item("trajectory_states_list", traj_list)?;
+    out.set_item("errors", errors)?;
+
+    match &response.ground_track {
+        Some(gt) => out.set_item("ground_track", ground_track_to_pydict_arrays(py, gt)?)?,
+        None => out.set_item("ground_track", py.None())?,
+    }
+
+    out.set_item("wall_time_ms", response.wall_time_ms)?;
+    out.set_item("success_count", response.success_count())?;
+    out.set_item("failure_count", response.failure_count())?;
 
     Ok(out)
 }

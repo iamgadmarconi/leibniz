@@ -67,51 +67,37 @@ def _reframe_body(req: ReframeRequest, snap):
 
     ref_traj = snap.trajectories[ref_index] if snap.trajectories else None
 
-    # Transform body ephemeris + every cached trajectory uniformly.
-    # For LVLH with multiple spacecraft, non-reference trajectories receive
-    # the reference spacecraft's states so the RSW basis is consistent.
-    body_ephem = snap.body_ephemeris
-    ground_track = None
-    all_trajectory_states = []
+    if snap.trajectories:
+        # Batch transform: all trajectories in a single Rust call with rayon
+        all_states = [traj.states for traj in snap.trajectories]
+        all_times = [trajectory_times for _ in snap.trajectories]
 
-    for i, traj in enumerate(snap.trajectories):
-        # The native bundle is only valid for the trajectory it was built
-        # with (trajectory 0).  Use it when the current trajectory IS
-        # trajectory 0 AND is also the LVLH reference (or frame is not LVLH).
-        use_bundle = (
-            i == 0
-            and snap.native_frame_bundle is not None
-            and (frame_type != "lvlh" or ref_index == 0)
+        batch_result = _unpack_frame_ephemeris(
+            _native.batch_transform_frame_bundle(
+                snap.body_ephemeris,
+                all_states,
+                frame_type,
+                reference_body,
+                sample_times,
+                all_times,
+                frame_params=frame_params or None,
+                n_curve_points=181,
+                reference_index=ref_index,
+            )
         )
-
-        # For LVLH, non-reference trajectories need the reference s/c's
-        # states to define the frame consistently.
-        needs_ref = (
-            frame_type == "lvlh"
-            and i != ref_index
-            and ref_traj is not None
-        )
-
-        result = _transform(
-            snap.body_ephemeris, traj.states, frame_type, reference_body,
-            sample_times, trajectory_times, frame_params,
-            native_bundle=snap.native_frame_bundle if use_bundle else None,
-            reference_states=ref_traj.states if needs_ref else None,
-            reference_times=trajectory_times if needs_ref else None,
-        )
-        if i == ref_index:
-            body_ephem = result.get("body_ephemeris", snap.body_ephemeris)
-            ground_track = result.get("ground_track")
-        all_trajectory_states.append(result.get("trajectory_states"))
-
-    # If no trajectories were cached, still transform body ephemeris
-    if not snap.trajectories:
+        body_ephem = batch_result.get("body_ephemeris", snap.body_ephemeris)
+        ground_track = batch_result.get("ground_track")
+        all_trajectory_states = batch_result.get("trajectory_states_list", [])
+    else:
+        # No trajectories — just transform body ephemeris
         result = _transform(
             snap.body_ephemeris, None, frame_type, reference_body,
             sample_times, trajectory_times, frame_params,
             native_bundle=snap.native_frame_bundle,
         )
         body_ephem = result.get("body_ephemeris", snap.body_ephemeris)
+        ground_track = None
+        all_trajectory_states = []
 
     # Compute frame vectors from the LVLH-reference trajectory
     vectors = None
