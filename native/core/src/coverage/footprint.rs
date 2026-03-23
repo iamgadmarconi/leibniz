@@ -3,7 +3,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use crate::{
     coverage::{
         sensor::{FovGeometry, PointingMode, SensorSpec},
-        types::{Footprint, SurfacePoint, SwathStrip},
+        types::{Footprint, FootprintSeries, SurfacePoint, SwathStrip},
     },
     math::{cross3, dot3, mul_mat3_vec3, norm3, scale3, sub3, transpose3},
 };
@@ -379,6 +379,140 @@ pub fn compute_footprint(
             })
         }
     }
+}
+
+/// Compute sensor footprints at regular intervals over a trajectory.
+///
+/// Returns all valid footprints as a batch result.  Timesteps where the
+/// boresight misses the body surface are silently skipped.
+pub fn compute_footprint_series(
+    sensor: &SensorSpec,
+    positions_bf: &[[f64; 3]],
+    velocities_bf: &[[f64; 3]],
+    times: &[f64],
+    body_radius_km: f64,
+    stride: usize,
+    config: &FootprintConfig,
+) -> Vec<Footprint> {
+    let n = positions_bf.len().min(velocities_bf.len()).min(times.len());
+    let stride = stride.max(1);
+    let cap = (n + stride - 1) / stride;
+    let mut results = Vec::with_capacity(cap);
+
+    for i in (0..n).step_by(stride) {
+        if let Some(fp) = compute_footprint(
+            sensor,
+            positions_bf[i],
+            velocities_bf[i],
+            body_radius_km,
+            times[i],
+            config,
+        ) {
+            results.push(fp);
+        }
+    }
+
+    results
+}
+
+/// Convert a `SurfacePoint` (lat/lon radians) to body-fixed Cartesian on a sphere.
+///
+/// Convention: x = cos(lat)cos(lon), y = cos(lat)sin(lon), z = sin(lat).
+fn surface_point_to_cartesian(sp: &SurfacePoint, radius: f64) -> [f64; 3] {
+    let (slat, clat) = sp.lat_rad.sin_cos();
+    let (slon, clon) = sp.lon_rad.sin_cos();
+    [radius * clat * clon, radius * clat * slon, radius * slat]
+}
+
+/// Transform a body-fixed Cartesian point to ecliptic using frame basis + body center.
+///
+/// `basis` rows are the body-fixed frame axes expressed in ecliptic (i.e. the rotation
+/// matrix from ecliptic to body-fixed).  The inverse (body-fixed → ecliptic) is the
+/// transpose: `ecl_rel[j] = sum_k basis[k][j] * bf[k]`.
+fn bf_to_ecliptic(bf: [f64; 3], basis: &[[f64; 3]; 3], body_center: [f64; 3]) -> [f64; 3] {
+    [
+        basis[0][0] * bf[0] + basis[1][0] * bf[1] + basis[2][0] * bf[2] + body_center[0],
+        basis[0][1] * bf[0] + basis[1][1] * bf[1] + basis[2][1] * bf[2] + body_center[1],
+        basis[0][2] * bf[0] + basis[1][2] * bf[1] + basis[2][2] * bf[2] + body_center[2],
+    ]
+}
+
+/// Compute footprint series with optional ecliptic coordinate transform.
+///
+/// When `frame_basis` and `body_center_ecl` are provided (one entry per trajectory
+/// sample, same length as `positions_bf`), the returned [`FootprintSeries`] includes
+/// `boundaries_ecl_km` — boundary vertices in ecliptic Cartesian coordinates.
+pub fn compute_footprint_series_ecl(
+    sensor: &SensorSpec,
+    positions_bf: &[[f64; 3]],
+    velocities_bf: &[[f64; 3]],
+    times: &[f64],
+    body_radius_km: f64,
+    stride: usize,
+    config: &FootprintConfig,
+    frame_basis: Option<&[[[f64; 3]; 3]]>,
+    body_center_ecl: Option<&[[f64; 3]]>,
+) -> FootprintSeries {
+    let n = positions_bf.len().min(velocities_bf.len()).min(times.len());
+    let stride = stride.max(1);
+    let cap = (n + stride - 1) / stride;
+    let has_ecl = frame_basis.is_some() && body_center_ecl.is_some();
+
+    let mut series = FootprintSeries {
+        epochs: Vec::with_capacity(cap),
+        centers_lat_deg: Vec::with_capacity(cap),
+        centers_lon_deg: Vec::with_capacity(cap),
+        areas_km2: Vec::with_capacity(cap),
+        boundaries_lat_deg: Vec::with_capacity(cap),
+        boundaries_lon_deg: Vec::with_capacity(cap),
+        boundaries_ecl_km: if has_ecl {
+            Some(Vec::with_capacity(cap))
+        } else {
+            None
+        },
+        source_indices: Vec::with_capacity(cap),
+    };
+
+    for i in (0..n).step_by(stride) {
+        let Some(fp) = compute_footprint(
+            sensor,
+            positions_bf[i],
+            velocities_bf[i],
+            body_radius_km,
+            times[i],
+            config,
+        ) else {
+            continue;
+        };
+
+        series.epochs.push(fp.epoch_s);
+        series.centers_lat_deg.push(fp.center.lat_rad.to_degrees());
+        series.centers_lon_deg.push(fp.center.lon_rad.to_degrees());
+        series.areas_km2.push(fp.area_km2);
+        series
+            .boundaries_lat_deg
+            .push(fp.boundary.iter().map(|p| p.lat_rad.to_degrees()).collect());
+        series
+            .boundaries_lon_deg
+            .push(fp.boundary.iter().map(|p| p.lon_rad.to_degrees()).collect());
+        series.source_indices.push(i);
+
+        if let (Some(basis_arr), Some(center_arr)) = (frame_basis, body_center_ecl) {
+            if i < basis_arr.len() && i < center_arr.len() {
+                let ecl_pts: Vec<[f64; 3]> = fp
+                    .boundary
+                    .iter()
+                    .map(|sp| {
+                        let bf = surface_point_to_cartesian(sp, body_radius_km);
+                        bf_to_ecliptic(bf, &basis_arr[i], center_arr[i])
+                    })
+                    .collect();
+                series.boundaries_ecl_km.as_mut().unwrap().push(ecl_pts);
+            }
+        }
+    }
+
+    series
 }
 
 /// Compute the sensor swath strip over a trajectory time series.

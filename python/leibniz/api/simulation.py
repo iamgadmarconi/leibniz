@@ -316,15 +316,22 @@ class Simulation:
         if not self._spacecraft:
             raise ValidationError("No spacecraft in simulation. Call add_spacecraft() first.")
 
+        names = list(self._spacecraft.keys())
+        spacecraft_list = list(self._spacecraft.values())
+        burns_per_sc = [
+            planner.burns if (planner := self._planners.get(n)) and planner.has_burns else None
+            for n in names
+        ]
+
+        prop_results = self._propagator.propagate_batch(
+            self._scenario, spacecraft_list, time_span, num_points,
+            burns_per_spacecraft=burns_per_sc,
+        )
+
         trajectories: dict[str, Trajectory] = {}
         accel_diagnostics: dict[str, AccelerationDiagnostics] = {}
         resolved_epochs: dict[str, list[float]] = {}
-        for name, sc in self._spacecraft.items():
-            planner = self._planners.get(name)
-            burns = planner.burns if planner and planner.has_burns else None
-            prop_result = self._propagator.propagate(
-                self._scenario, sc, time_span, num_points, burns=burns,
-            )
+        for name, prop_result in zip(names, prop_results):
             trajectories[name] = prop_result.trajectory
             if prop_result.acceleration_diagnostics is not None:
                 accel_diagnostics[name] = prop_result.acceleration_diagnostics

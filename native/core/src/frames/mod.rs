@@ -1,3 +1,4 @@
+pub mod batch;
 mod engines;
 pub mod groundtrack;
 mod math;
@@ -6,6 +7,10 @@ pub mod service;
 pub mod spec;
 mod types;
 
+pub use batch::{
+    BatchFrameItem, BatchFrameItemResult, BatchFrameRequest, BatchFrameResponse, BatchFrameService,
+    MAX_BATCH_FRAME_SIZE,
+};
 pub(crate) use math::{
     finite_difference_rotation_rate, finite_difference_velocity, interp_scalar_at,
     interp_vector_at, mul_mat3_vec3, resolve_trajectory_times,

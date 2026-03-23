@@ -1,3 +1,5 @@
+from typing import Optional
+
 from ..base import LeibnizBaseModel
 
 
@@ -40,6 +42,16 @@ class SwathResult(LeibnizBaseModel):
     swath_width_km: list[float]
 
 
+class FootprintSeriesResult(LeibnizBaseModel):
+    epochs: list[float]
+    centers_lat_deg: list[float]
+    centers_lon_deg: list[float]
+    boundaries_lat_deg: list[list[float]]
+    boundaries_lon_deg: list[list[float]]
+    areas_km2: list[float]
+    boundaries_ecl_km: Optional[list[list[list[float]]]] = None
+
+
 class CoverageSummaryResult(LeibnizBaseModel):
     coverage_fraction: float
     mean_revisit_s: float
@@ -59,3 +71,37 @@ class CoverageGridResult(LeibnizBaseModel):
     mean_revisit_s: list[float]
     max_gap_s: list[float]
     summary: CoverageSummaryResult
+
+
+# ---------------------------------------------------------------------------
+# Batch response schemas
+# ---------------------------------------------------------------------------
+
+
+class SensorCoverageResultItem(LeibnizBaseModel):
+    """One spacecraft's sensor coverage result within a batch."""
+
+    trajectory_index: int
+    footprint_series: Optional[dict] = None
+    grid: Optional[dict] = None
+    error: Optional[str] = None
+
+
+class SensorBatchResponse(LeibnizBaseModel):
+    """Response from batch sensor coverage analysis."""
+
+    results: list[SensorCoverageResultItem]
+    wall_time_ms: Optional[float] = None
+
+
+class AccessResultItem(LeibnizBaseModel):
+    """One spacecraft's access windows within a batch."""
+
+    trajectory_index: int
+    access_windows: list[AccessWindowResult]
+
+
+class AccessBatchResponse(LeibnizBaseModel):
+    """Response from batch ground station access analysis."""
+
+    results: list[AccessResultItem]

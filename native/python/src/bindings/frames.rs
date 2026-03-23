@@ -1,5 +1,8 @@
 use native_core::{
-    frames::{FrameRequest, transform_positions_flat},
+    frames::{
+        BatchFrameItemResult, BatchFrameRequest, BatchFrameService, FrameRequest,
+        transform_positions_flat,
+    },
     spice::global_native_spice,
 };
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
@@ -10,10 +13,10 @@ use pyo3::{
 
 use crate::bindings::{
     frame_input::{
-        parse_frame_bundle_from_arrays, parse_frame_bundle_from_dict, parse_frame_spec,
-        parse_ground_track_request,
+        parse_batch_frame_items, parse_frame_bundle_from_arrays, parse_frame_bundle_from_dict,
+        parse_frame_spec, parse_ground_track_request, py_ephemeris_to_bundle,
     },
-    frame_output::{groundtrack_to_pydict, pack_frame_result_arrays},
+    frame_output::{groundtrack_to_pydict, pack_batch_frame_result, pack_frame_result_arrays},
     py_errors::to_py_err,
 };
 
@@ -220,11 +223,57 @@ fn transform_frame_positions_flat<'py>(
     Ok(PyArray1::from_vec(py, result))
 }
 
+#[pyfunction]
+#[pyo3(signature = (
+    body_ephemeris,
+    trajectory_states_list,
+    frame_type,
+    reference_body,
+    sample_times,
+    trajectory_times_list,
+    frame_params = None,
+    n_curve_points = 181,
+    reference_index = 0,
+    max_threads = None
+))]
+fn batch_transform_frame_bundle<'py>(
+    py: Python<'py>,
+    body_ephemeris: &Bound<'py, PyDict>,
+    trajectory_states_list: &Bound<'py, PyList>,
+    frame_type: &str,
+    reference_body: &str,
+    sample_times: PyReadonlyArray1<'py, f64>,
+    trajectory_times_list: &Bound<'py, PyList>,
+    frame_params: Option<&Bound<'py, PyDict>>,
+    n_curve_points: usize,
+    reference_index: usize,
+    max_threads: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
+    let spec = parse_frame_spec(frame_type, reference_body, frame_params)?;
+    let items = parse_batch_frame_items(trajectory_states_list, trajectory_times_list)?;
+    let times: Vec<f64> = sample_times.as_slice()?.to_vec();
+
+    let request = BatchFrameRequest {
+        body_ephemeris: ephem,
+        sample_times: times,
+        spec,
+        items,
+        n_curve_points,
+        reference_index,
+    };
+
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let response = BatchFrameService::run(Some(spice), request, max_threads).map_err(to_py_err)?;
+    pack_batch_frame_result(py, response)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transform_frame_positions_flat, m)?)?;
     m.add_function(wrap_pyfunction!(transform_frame_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(transform_frame_bundle_arrays, m)?)?;
     m.add_function(wrap_pyfunction!(compute_ground_track_terminator, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_transform_frame_bundle, m)?)?;
     m.add(
         "transform_frame",
         m.getattr("transform_frame_positions_flat")?,
