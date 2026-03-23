@@ -248,6 +248,40 @@ pub fn compute_ground_track_from_body_fixed(
     })
 }
 
+/// Dispatch ground track computation based on the frame spec.
+///
+/// Body-fixed frames use the already-transformed data directly. All other
+/// frames rotate the original ECLIPJ2000 data to body-fixed via SPICE.
+pub fn compute_ground_track_for_spec(
+    spice: Option<&dyn SpiceBackend>,
+    spec: &super::FrameSpec,
+    original_ephemeris: &super::FrameBundle,
+    original_states: Option<&[Vec<f64>]>,
+    transformed_ephemeris: &super::FrameBundle,
+    transformed_states: Option<&[Vec<f64>]>,
+    sample_times: Option<&[f64]>,
+    trajectory_times: Option<&[f64]>,
+    n_curve_points: usize,
+) -> Option<GroundTrack> {
+    if spec.frame_id() == super::spec::FrameId::BodyFixedRotating {
+        compute_ground_track_from_body_fixed(
+            transformed_ephemeris,
+            transformed_states,
+            n_curve_points,
+        )
+    } else {
+        compute_ground_track(
+            spice,
+            original_ephemeris,
+            spec,
+            original_states,
+            sample_times,
+            trajectory_times,
+            n_curve_points,
+        )
+    }
+}
+
 /// Compute body-fixed ground track for any display frame by rotating
 /// the original ECLIPJ2000 data to the reference body's IAU fixed frame
 /// via SPICE `pxform_batch`.
