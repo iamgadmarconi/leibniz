@@ -248,10 +248,15 @@ function initServicesPhase({ sessionId, els, logger, startup }) {
       setTransferArc, clearTransferArcOverlay,
       setMgadsmTrajectoryArc, setLibrationPoints,
       previewBodyEphemeris, handleSimulationResult,
-      setupPlaybackUI: (times) => setupPlaybackUI(times, (t) => {
-        ctx.plot.updateGroundTrackMarker(t);
-        ctx.plot.updateCoverageMarker(t);
-      }),
+      setupPlaybackUI: (times) => {
+        setupPlaybackUI(times, (t) => {
+          ctx.plot.updateGroundTrackMarker(t);
+          ctx.plot.updateCoverageMarker(t);
+        });
+        ctx.plot.runSensorCoverage().catch((err) => {
+          if (err?.name !== "AbortError") console.warn("Sensor coverage:", err?.message || err);
+        });
+      },
       addSpacecraftFocusButton,
     },
     api: {
@@ -442,10 +447,16 @@ async function initControllersPhase({
         try { await setReferenceFrame(ctx.form.getFrameType(), ctx.form.getFrameBody()); } catch { /* non-critical */ }
       }
     },
-    onPlaybackReady: (times) => setupPlaybackUI(times, (t) => {
-      plotController.updateGroundTrackMarker(t);
-      plotController.updateCoverageMarker(t);
-    }),
+    onPlaybackReady: (times) => {
+      setupPlaybackUI(times, (t) => {
+        plotController.updateGroundTrackMarker(t);
+        plotController.updateCoverageMarker(t);
+      });
+      // Sensor coverage auto-runs for all sensor-equipped spacecraft
+      plotController.runSensorCoverage().catch((err) => {
+        if (err?.name !== "AbortError") console.warn("Sensor coverage:", err?.message || err);
+      });
+    },
     addSpacecraftFocusButton,
     bodyColors, bodyMuFallback,
     cr3bpSystems: CR3BP_SYSTEMS, presets,

@@ -600,6 +600,28 @@ button.run:disabled {
 .sc-card-remove:hover { background: var(--danger-glow); color: var(--danger); }
 .sc-card[data-primary="true"] .sc-card-remove { display: none; }
 
+.sc-card-instruments-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  font-size: 10px;
+  font-weight: 500;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: border-color var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out);
+}
+
+.sc-card-instruments-badge:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
 .sc-card-body {
   display: none;
   padding: 0 10px 10px;
@@ -682,4 +704,126 @@ button.run:disabled {
   background: var(--accent-subtle);
   border: 1px solid rgb(91 138 245 / 18%);
   padding: 8px 10px;
+}
+
+/* ── Instruments drawer ────────────────────────────── */
+.instruments-drawer {
+  width: 380px;
+  z-index: 15;
+}
+
+.instruments-drawer-footer {
+  flex-shrink: 0;
+  padding: 0 0 var(--sp-4);
+}
+
+.instruments-add-btn {
+  width: 100%;
+}
+
+.instruments-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.instr-empty {
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+  padding: 20px 0;
+}
+
+/* ── Instrument cards ──────────────────────────────── */
+.instr-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 10px;
+}
+
+.instr-card-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.instr-card-name {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--text);
+  padding: 2px 4px;
+  font-family: var(--font-body);
+}
+
+.instr-card-name:hover { border-color: var(--border); }
+.instr-card-name:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+.instr-card-remove {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.instr-card-remove:hover {
+  background: var(--danger-glow);
+  color: var(--danger);
+}
+
+.instr-card-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.instr-field-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 8px;
+  align-items: center;
+}
+
+.instr-field-row label {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.instr-field-row input,
+.instr-field-row select {
+  width: 100%;
+  padding: 3px 6px;
+  font-size: 10px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-family: var(--font-body);
+}
+
+.instr-field-row input:focus,
+.instr-field-row select:focus {
+  border-color: var(--accent);
+  outline: none;
 }

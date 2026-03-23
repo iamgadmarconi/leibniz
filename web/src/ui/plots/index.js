@@ -10,7 +10,7 @@ import { populatePhaseAxisSelectors, renderPhasePlot } from "./phase-plot.js";
 import { renderPerturbationPlot } from "./perturbation-plot.js";
 import { renderGroundTrack, updateGroundTrackMarker } from "./ground-track.js";
 import { renderWorkflowPanel, activateWorkflowTab, bindWorkflowPointClick } from "./workflow-panel.js";
-import { initCoverage, renderCoverage, updateCoverageMarker } from "./coverage/index.js";
+import { initCoverage, runSensorCoverage, renderSensorCoverage, renderCommsAccess, updateCoverageMarker } from "./coverage/index.js";
 import { attachMiddleMousePan, bindPhaseAxisHandlers } from "./tab-bindings.js";
 import { loadPlotly } from "./plotly-loader.js";
 import { normalizeDiagnostics } from "../../data/normalize.js";
@@ -47,9 +47,9 @@ export function createPlotController(config) {
   const hasPerturbationsPanel = Boolean(
     perturbationsPlotEl && pertTermSelectEl && pertComponentSelectEl && perturbationAxisControlsEl,
   );
-  const coveragePlotEl = getOptionalElement(root, "coveragePlot");
-  const coverageMetaEl = getOptionalElement(root, "coverageMeta");
-  const coverageControlsEl = getOptionalElement(root, "coverageAxisControls");
+  const sensorCoverageMetaEl = getOptionalElement(root, "sensorCoverageMeta");
+  const commsAccessPlotEl = getOptionalElement(root, "commsAccessPlot");
+  const commsAccessMetaEl = getOptionalElement(root, "commsAccessMeta");
   const plotScSelectorEl = getOptionalElement(root, "plotScSelector");
   const plotScSelectEl = getOptionalElement(root, "plotScSelect");
   const diagPanelEl = getRequiredElement(root, "diagPanel");
@@ -79,9 +79,11 @@ export function createPlotController(config) {
     pertComponentSelectEl,
     perturbationAxisControlsEl,
     hasPerturbationsPanel,
-    coveragePlotEl,
-    coverageMetaEl,
-    coverageControlsEl,
+    sensorCoverageMetaEl,
+    commsAccessPlotEl,
+    commsAccessMetaEl,
+    // Comms access uses the plot element for the Plotly timeline
+    get coveragePlotEl() { return commsAccessPlotEl; },
     diagPanelEl,
     phaseXSelectEl,
     phaseYSelectEl,
@@ -249,8 +251,10 @@ export function createPlotController(config) {
       currentTime: traj?.times?.[0] ?? null,
     });
 
-    const coverageTabBtn = root.getElementById("coverageTabBtn");
-    if (coverageTabBtn) coverageTabBtn.style.display = "";
+    const sensorCoverageTabBtn = root.getElementById("sensorCoverageTabBtn");
+    if (sensorCoverageTabBtn) sensorCoverageTabBtn.style.display = "";
+    const commsAccessTabBtn = root.getElementById("commsAccessTabBtn");
+    if (commsAccessTabBtn) commsAccessTabBtn.style.display = "";
   }
 
   return {
@@ -264,7 +268,9 @@ export function createPlotController(config) {
     activateWorkflowTab: () => activateWorkflowTab(pctx),
     resizeWorkflowPanel,
     bindWorkflowPointClick: (handler) => bindWorkflowPointClick(pctx, handler),
-    renderCoverage: () => renderCoverage(pctx),
+    renderSensorCoverage: () => renderSensorCoverage(pctx),
+    renderCommsAccess: () => renderCommsAccess(pctx),
     updateCoverageMarker: (t) => updateCoverageMarker(pctx, t),
+    runSensorCoverage: () => runSensorCoverage(pctx),
   };
 }

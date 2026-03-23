@@ -63,6 +63,7 @@ function createEntry(opts = {}) {
     area_m2: opts.area_m2 ?? 10,
     cd: opts.cd ?? 2.2,
     cr: opts.cr ?? 1.2,
+    instruments: opts.instruments || [],
   };
 }
 
@@ -117,6 +118,50 @@ export function removeSpacecraft(id) {
 export function subscribe(cb) {
   subscribers.add(cb);
   return () => subscribers.delete(cb);
+}
+
+// ---------------------------------------------------------------------------
+// Instrument CRUD (thin wrappers — all mutations go through updateSpacecraft)
+// ---------------------------------------------------------------------------
+
+/** Add an instrument to a spacecraft. */
+export function addInstrument(spacecraftId, instrument) {
+  const sc = spacecraft.find((s) => s.id === spacecraftId);
+  if (!sc) return;
+  updateSpacecraft(spacecraftId, {
+    instruments: [...(sc.instruments || []), instrument],
+  });
+}
+
+/** Remove an instrument from a spacecraft by instrument ID. */
+export function removeInstrument(spacecraftId, instrumentId) {
+  const sc = spacecraft.find((s) => s.id === spacecraftId);
+  if (!sc) return;
+  updateSpacecraft(spacecraftId, {
+    instruments: (sc.instruments || []).filter((i) => i.id !== instrumentId),
+  });
+}
+
+/** Update an instrument's fields (immutable merge). */
+export function updateInstrument(spacecraftId, instrumentId, patch) {
+  const sc = spacecraft.find((s) => s.id === spacecraftId);
+  if (!sc) return;
+  updateSpacecraft(spacecraftId, {
+    instruments: (sc.instruments || []).map((i) =>
+      i.id === instrumentId ? { ...i, ...patch } : i,
+    ),
+  });
+}
+
+/** Get instruments for a spacecraft (derived read). */
+export function getInstruments(spacecraftId) {
+  const sc = spacecraft.find((s) => s.id === spacecraftId);
+  return sc?.instruments || [];
+}
+
+/** Get only sensor-type instruments for a spacecraft (derived read). */
+export function getSensors(spacecraftId) {
+  return getInstruments(spacecraftId).filter((i) => i.type === "sensor");
 }
 
 export { SC_COLORS };

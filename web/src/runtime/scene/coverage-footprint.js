@@ -1,0 +1,228 @@
+/**
+ * coverage-footprint.js
+ *
+ * Renders a translucent sensor footprint polygon on a celestial body's surface
+ * in the 3D scene.  Pre-computes geometries from a footprint series and swaps
+ * between them as animation time changes.
+ *
+ * Footprint boundaries come from ecliptic (inertial) coordinates from the backend;
+ * geometry is rendered in scene space (not parented to the body mesh), avoiding
+ * drift from the simplified body rotation model.
+ */
+
+import {
+  BufferAttribute,
+  BufferGeometry,
+  DoubleSide,
+  Group,
+  Line,
+  LineBasicMaterial,
+  Mesh,
+  MeshBasicMaterial,
+} from "three";
+import { eclipticToScene, SCENE_SCALE } from "../scene-context.js";
+
+/**
+ * Build a triangle-fan BufferGeometry from a closed boundary polygon.
+ * Points are pre-computed [x, y, z] arrays.
+ */
+function buildFanGeometryFromPoints(center, boundary) {
+  const n = boundary.length;
+  if (n < 3) return null;
+
+  const positions = new Float32Array(n * 3 * 3);
+
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const a = boundary[i];
+    const b = boundary[j];
+    const base = i * 9;
+    positions[base] = center[0];
+    positions[base + 1] = center[1];
+    positions[base + 2] = center[2];
+    positions[base + 3] = a[0];
+    positions[base + 4] = a[1];
+    positions[base + 5] = a[2];
+    positions[base + 6] = b[0];
+    positions[base + 7] = b[1];
+    positions[base + 8] = b[2];
+  }
+
+  const geom = new BufferGeometry();
+  geom.setAttribute("position", new BufferAttribute(positions, 3));
+  geom.computeVertexNormals();
+  return geom;
+}
+
+/**
+ * Build a line-loop geometry from pre-computed points.
+ */
+function buildLineGeometryFromPoints(boundary) {
+  const n = boundary.length;
+  if (n < 3) return null;
+
+  const positions = new Float32Array((n + 1) * 3);
+  for (let i = 0; i <= n; i++) {
+    const p = boundary[i % n];
+    positions[i * 3] = p[0];
+    positions[i * 3 + 1] = p[1];
+    positions[i * 3 + 2] = p[2];
+  }
+
+  const geom = new BufferGeometry();
+  geom.setAttribute("position", new BufferAttribute(positions, 3));
+  return geom;
+}
+
+/**
+ * Build geometries from ecliptic Cartesian coordinates (scene-space mode).
+ * Returns points in scene coordinates.
+ */
+function buildFromEcliptic(series) {
+  const ecl = series.boundaries_ecl_km;
+  const n = ecl.length;
+  const fans = new Array(n);
+  const lines = new Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const boundary = ecl[i].map((pt) => {
+      const [sx, sy, sz] = eclipticToScene(pt[0], pt[1], pt[2], SCENE_SCALE);
+      return [sx, sy, sz];
+    });
+
+    // Compute center as centroid of boundary points
+    let cx = 0, cy = 0, cz = 0;
+    for (const p of boundary) { cx += p[0]; cy += p[1]; cz += p[2]; }
+    const center = [cx / boundary.length, cy / boundary.length, cz / boundary.length];
+
+    fans[i] = buildFanGeometryFromPoints(center, boundary);
+    lines[i] = buildLineGeometryFromPoints(boundary);
+  }
+
+  return { fans, lines };
+}
+
+/**
+ * Create a footprint overlay.
+ *
+ * @param {THREE.Scene} scene - Scene root for scene-space footprint geometry
+ * @returns {{ setData, setTime, setVisible, dispose }}
+ */
+export function createFootprintOverlay(scene) {
+  const group = new Group();
+  group.name = "coverage-footprint";
+
+  const fillMaterial = new MeshBasicMaterial({
+    color: 0x00ccff,
+    transparent: true,
+    opacity: 0.25,
+    depthWrite: false,
+    side: DoubleSide,
+  });
+
+  const lineMaterial = new LineBasicMaterial({
+    color: 0x00eeff,
+    transparent: true,
+    opacity: 0.8,
+  });
+
+  let fillMesh = null;
+  let lineObj = null;
+  let fanGeometries = [];
+  let lineGeometries = [];
+  let epochs = [];
+  let currentIndex = -1;
+  let visible = true;
+
+  function clearGeometries() {
+    for (const g of fanGeometries) if (g) g.dispose();
+    for (const g of lineGeometries) if (g) g.dispose();
+    fanGeometries = [];
+    lineGeometries = [];
+    epochs = [];
+    currentIndex = -1;
+  }
+
+  function showIndex(idx) {
+    if (idx === currentIndex) return;
+    currentIndex = idx;
+
+    if (fillMesh) { group.remove(fillMesh); fillMesh = null; }
+    if (lineObj) { group.remove(lineObj); lineObj = null; }
+
+    if (idx < 0 || idx >= fanGeometries.length) return;
+
+    const fanGeom = fanGeometries[idx];
+    const lineGeom = lineGeometries[idx];
+
+    if (fanGeom) {
+      fillMesh = new Mesh(fanGeom, fillMaterial);
+      fillMesh.renderOrder = 1;
+      group.add(fillMesh);
+    }
+    if (lineGeom) {
+      lineObj = new Line(lineGeom, lineMaterial);
+      lineObj.renderOrder = 2;
+      group.add(lineObj);
+    }
+  }
+
+  function setData(series) {
+    clearGeometries();
+    if (!series || !series.epochs || series.epochs.length === 0) return;
+
+    // Detach from previous parent
+    if (group.parent) group.parent.remove(group);
+
+    const n = series.epochs.length;
+    if (!series.boundaries_ecl_km || series.boundaries_ecl_km.length !== n) return;
+
+    epochs = series.epochs;
+    const built = buildFromEcliptic(series);
+    fanGeometries = built.fans;
+    lineGeometries = built.lines;
+    scene.add(group);
+    group.position.set(0, 0, 0);
+
+    if (visible) showIndex(0);
+  }
+
+  function setTime(t) {
+    if (!visible || epochs.length === 0) return;
+
+    let lo = 0;
+    let hi = epochs.length - 1;
+    if (t <= epochs[lo]) { showIndex(0); return; }
+    if (t >= epochs[hi]) { showIndex(hi); return; }
+
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (epochs[mid] <= t) lo = mid;
+      else hi = mid;
+    }
+
+    const idx = (t - epochs[lo]) <= (epochs[hi] - t) ? lo : hi;
+    showIndex(idx);
+  }
+
+  function setVisible(v) {
+    visible = v;
+    group.visible = v;
+    if (!v) {
+      if (fillMesh) { group.remove(fillMesh); fillMesh = null; }
+      if (lineObj) { group.remove(lineObj); lineObj = null; }
+      currentIndex = -1;
+    } else if (currentIndex < 0 && epochs.length > 0) {
+      showIndex(0);
+    }
+  }
+
+  function dispose() {
+    if (group.parent) group.parent.remove(group);
+    clearGeometries();
+    fillMaterial.dispose();
+    lineMaterial.dispose();
+  }
+
+  return { setData, setTime, setVisible, dispose };
+}

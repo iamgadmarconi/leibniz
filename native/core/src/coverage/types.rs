@@ -61,6 +61,26 @@ pub struct SwathStrip {
     pub swath_width_km: Vec<f64>,
 }
 
+/// Columnar result from a footprint series computation.
+///
+/// Each index `i` corresponds to one valid footprint.  Ecliptic boundary
+/// coordinates are optionally populated when a frame basis is supplied.
+#[derive(Debug, Clone)]
+pub struct FootprintSeries {
+    pub epochs: Vec<f64>,
+    pub centers_lat_deg: Vec<f64>,
+    pub centers_lon_deg: Vec<f64>,
+    pub areas_km2: Vec<f64>,
+    /// Per-footprint boundary in body-fixed lat/lon (degrees).
+    pub boundaries_lat_deg: Vec<Vec<f64>>,
+    pub boundaries_lon_deg: Vec<Vec<f64>>,
+    /// Per-footprint boundary in ecliptic (inertial) Cartesian km.
+    /// Absent when no frame basis was provided.
+    pub boundaries_ecl_km: Option<Vec<Vec<[f64; 3]>>>,
+    /// Original trajectory indices for each footprint (for frame basis lookup).
+    pub source_indices: Vec<usize>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

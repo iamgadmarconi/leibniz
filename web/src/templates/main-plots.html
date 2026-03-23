@@ -6,7 +6,8 @@
     <button data-tab="workflowpanel" type="button">Workflow</button>
     <button data-tab="perturbations" type="button">Perturbations</button>
     <button data-tab="groundstations" type="button" id="groundStationsTabBtn" style="display:none;">Ground Stations</button>
-    <button data-tab="coverage" type="button" id="coverageTabBtn" style="display:none;">Coverage</button>
+    <button data-tab="sensorCoverage" type="button" id="sensorCoverageTabBtn" style="display:none;">Sensor</button>
+    <button data-tab="commsAccess" type="button" id="commsAccessTabBtn" style="display:none;">Access</button>
     <div class="plot-sc-selector" id="plotScSelector" data-role="plotScSelector" style="display:none;">
       <select id="plotScSelect" data-role="plotScSelect" aria-label="Spacecraft for plots"></select>
     </div>
@@ -46,12 +47,6 @@
         <option value="c3_contours_vinf_contours">C3 contours + v_inf,arr</option>
       </select>
     </div>
-    <div class="coverage-controls" id="coverageAxisControls" data-role="coverageAxisControls" style="display:none;">
-      <label for="coverageViewSelect">View</label>
-      <select id="coverageViewSelect" data-role="coverageViewSelect" aria-label="Coverage view">
-        <option value="access" selected>Access Timeline</option>
-      </select>
-    </div>
     <button class="toggle-btn" id="panelToggle" data-role="panelToggle" type="button">&#9650;</button>
   </div>
   <div class="plot-area">
@@ -68,9 +63,12 @@
     <div id="perturbations" data-role="perturbations" style="display:none">
       <div id="perturbationsPlot" data-role="perturbationsPlot"></div>
     </div>
-    <div id="coverage" data-role="coverage" style="display:none">
-      <div id="coveragePlot" data-role="coveragePlot"></div>
-      <div id="coverageMeta" data-role="coverageMeta"></div>
+    <div id="sensorCoverage" data-role="sensorCoverage" style="display:none">
+      <div id="sensorCoverageMeta" data-role="sensorCoverageMeta"></div>
+    </div>
+    <div id="commsAccess" data-role="commsAccess" style="display:none">
+      <div id="commsAccessPlot" data-role="commsAccessPlot"></div>
+      <div id="commsAccessMeta" data-role="commsAccessMeta"></div>
     </div>
     <div id="groundstations" data-role="groundstations" style="display:none">
       <div id="groundStationsPanelContent" data-role="groundStationsPanelContent" class="gs-panel-inner">
