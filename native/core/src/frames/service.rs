@@ -21,25 +21,17 @@ impl FrameService {
             let (body_ephemeris, trajectory_states) =
                 super::engines::transform_frame_data(spice, spec, ctx)?;
 
-            let ground_track = if spec.frame_id() == FrameId::BodyFixedRotating {
-                // Display frame is body-fixed — use transformed data directly.
-                super::groundtrack::compute_ground_track_from_body_fixed(
-                    &body_ephemeris,
-                    trajectory_states.as_deref(),
-                    n_curve_points,
-                )
-            } else {
-                // Rotate original ECLIPJ2000 data to body-fixed via SPICE.
-                super::groundtrack::compute_ground_track(
-                    spice,
-                    ctx.body_ephemeris,
-                    spec,
-                    ctx.trajectory_states,
-                    ctx.sample_times,
-                    ctx.trajectory_times,
-                    n_curve_points,
-                )
-            };
+            let ground_track = super::groundtrack::compute_ground_track_for_spec(
+                spice,
+                spec,
+                ctx.body_ephemeris,
+                ctx.trajectory_states,
+                &body_ephemeris,
+                trajectory_states.as_deref(),
+                ctx.sample_times,
+                ctx.trajectory_times,
+                n_curve_points,
+            );
 
             Ok(FrameResult {
                 body_ephemeris,

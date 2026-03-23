@@ -534,7 +534,7 @@ async function initControllersPhase({
               states: reframedStates[i] ?? t.states,
               times: result.trajectory_times,
             })),
-            ground_track: result.ground_track,
+            ground_tracks: result.ground_tracks,
           }
         : { ...prior };
       setLastResult(merged);
