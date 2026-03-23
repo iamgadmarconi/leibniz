@@ -201,7 +201,7 @@ function formatValue(v, metric) {
  */
 export function createHeatmapOverlay(bodyMesh, bodyRadiusKm, sceneScale) {
   // Sphere slightly above surface (above footprint overlay at 1.001)
-  const R = bodyRadiusKm * sceneScale * 1.002;
+  const R = bodyRadiusKm * sceneScale * 1.005;
   const geometry = new SphereGeometry(R, 128, 64);
   const material = new MeshBasicMaterial({
     transparent: true,
