@@ -91,6 +91,7 @@ export function createPlotController(config) {
     latestResult: null,
     latestFrameType: "body_inertial",
     latestReferenceBody: "earth",
+    latestCentralBody: null,
     latestTrack: {
       times: [],
       markerLon: [],
@@ -227,6 +228,7 @@ export function createPlotController(config) {
     pctx.latestResult = result;
     pctx.latestFrameType = context.frameType || pctx.latestFrameType;
     pctx.latestReferenceBody = context.referenceBody || pctx.latestReferenceBody;
+    pctx.latestCentralBody = context.centralBody || pctx.latestCentralBody;
 
     syncScSelector(result);
 
