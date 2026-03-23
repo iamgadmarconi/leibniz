@@ -396,10 +396,14 @@ pub fn compute_footprint_series(
 ) -> Vec<Footprint> {
     let n = positions_bf.len().min(velocities_bf.len()).min(times.len());
     let stride = stride.max(1);
-    let cap = (n + stride - 1) / stride;
+    let last = n.saturating_sub(1);
+    let cap = (n + stride - 1) / stride + 1;
     let mut results = Vec::with_capacity(cap);
 
-    for i in (0..n).step_by(stride) {
+    for i in (0..n)
+        .step_by(stride)
+        .chain((last % stride != 0 && n > 0).then_some(last))
+    {
         if let Some(fp) = compute_footprint(
             sensor,
             positions_bf[i],
@@ -452,7 +456,8 @@ pub fn compute_footprint_series_ecl(
 ) -> FootprintSeries {
     let n = positions_bf.len().min(velocities_bf.len()).min(times.len());
     let stride = stride.max(1);
-    let cap = (n + stride - 1) / stride;
+    let last = n.saturating_sub(1);
+    let cap = (n + stride - 1) / stride + 1;
     let has_ecl = frame_basis.is_some() && body_center_ecl.is_some();
 
     let mut series = FootprintSeries {
@@ -470,7 +475,10 @@ pub fn compute_footprint_series_ecl(
         source_indices: Vec::with_capacity(cap),
     };
 
-    for i in (0..n).step_by(stride) {
+    for i in (0..n)
+        .step_by(stride)
+        .chain((last % stride != 0 && n > 0).then_some(last))
+    {
         let Some(fp) = compute_footprint(
             sensor,
             positions_bf[i],

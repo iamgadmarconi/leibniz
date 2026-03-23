@@ -26,6 +26,9 @@ import {
 } from "three";
 import { eclipticToScene, SCENE_SCALE } from "../scene-context.js";
 
+/** Expand footprint slightly past the body sphere so depth-tested pixels win vs z-fighting (see coverage-heatmap ~1.005). */
+const SURFACE_DEPTH_BIAS = 1.005;
+
 /**
  * Create a footprint overlay.
  *
@@ -55,7 +58,7 @@ export function createFootprintOverlay(scene, bodyMesh, sctx) {
     transparent: true,
     opacity: 0.25,
     depthWrite: false,
-    depthTest: false,
+    depthTest: true,
     side: DoubleSide,
   });
 
@@ -64,7 +67,7 @@ export function createFootprintOverlay(scene, bodyMesh, sctx) {
     transparent: true,
     opacity: 0.8,
     depthWrite: false,
-    depthTest: false,
+    depthTest: true,
   });
 
   let fillMesh = null;
@@ -120,10 +123,11 @@ export function createFootprintOverlay(scene, bodyMesh, sctx) {
   /** Write a single boundary snapshot into the vertex buffers. */
   function writeBoundary(flat) {
     let cx = 0, cy = 0, cz = 0;
+    const b = SURFACE_DEPTH_BIAS;
     for (let j = 0; j < nBoundary; j++) {
-      cx += flat[j * 3];
-      cy += flat[j * 3 + 1];
-      cz += flat[j * 3 + 2];
+      cx += flat[j * 3] * b;
+      cy += flat[j * 3 + 1] * b;
+      cz += flat[j * 3 + 2] * b;
     }
     cx /= nBoundary;
     cy /= nBoundary;
@@ -135,16 +139,16 @@ export function createFootprintOverlay(scene, bodyMesh, sctx) {
       fanPositions[base]     = cx;
       fanPositions[base + 1] = cy;
       fanPositions[base + 2] = cz;
-      fanPositions[base + 3] = flat[i * 3];
-      fanPositions[base + 4] = flat[i * 3 + 1];
-      fanPositions[base + 5] = flat[i * 3 + 2];
-      fanPositions[base + 6] = flat[ni * 3];
-      fanPositions[base + 7] = flat[ni * 3 + 1];
-      fanPositions[base + 8] = flat[ni * 3 + 2];
+      fanPositions[base + 3] = flat[i * 3] * b;
+      fanPositions[base + 4] = flat[i * 3 + 1] * b;
+      fanPositions[base + 5] = flat[i * 3 + 2] * b;
+      fanPositions[base + 6] = flat[ni * 3] * b;
+      fanPositions[base + 7] = flat[ni * 3 + 1] * b;
+      fanPositions[base + 8] = flat[ni * 3 + 2] * b;
 
-      linePositions[i * 3]     = flat[i * 3];
-      linePositions[i * 3 + 1] = flat[i * 3 + 1];
-      linePositions[i * 3 + 2] = flat[i * 3 + 2];
+      linePositions[i * 3]     = flat[i * 3] * b;
+      linePositions[i * 3 + 1] = flat[i * 3 + 1] * b;
+      linePositions[i * 3 + 2] = flat[i * 3 + 2] * b;
     }
     // Close the line loop
     linePositions[nBoundary * 3]     = linePositions[0];
@@ -158,13 +162,14 @@ export function createFootprintOverlay(scene, bodyMesh, sctx) {
   /** Lerp two boundary snapshots and write the result into the vertex buffers. */
   function writeLerped(a, b, f) {
     const g = 1 - f;
+    const bias = SURFACE_DEPTH_BIAS;
     let cx = 0, cy = 0, cz = 0;
 
     for (let i = 0; i < nBoundary; i++) {
       const i3 = i * 3;
-      const x = a[i3] * g + b[i3] * f;
-      const y = a[i3 + 1] * g + b[i3 + 1] * f;
-      const z = a[i3 + 2] * g + b[i3 + 2] * f;
+      const x = (a[i3] * g + b[i3] * f) * bias;
+      const y = (a[i3 + 1] * g + b[i3 + 1] * f) * bias;
+      const z = (a[i3 + 2] * g + b[i3 + 2] * f) * bias;
       cx += x; cy += y; cz += z;
 
       linePositions[i3]     = x;
