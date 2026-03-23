@@ -421,6 +421,29 @@
   font-weight: 600;
 }
 
+.coverage-overlay-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.coverage-overlay-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.coverage-overlay-subtitle {
+  margin: 0;
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
 .coverage-meta-fieldset {
   display: grid;
   grid-template-columns: auto 1fr;
