@@ -438,7 +438,7 @@ async function initControllersPhase({
         ctx.form.setFrameBody(nextCentralBody);
       }
       setLastResult(result);
-      plotController.renderResults(result, { frameType: ctx.form.getFrameType(), referenceBody: ctx.form.getFrameBody() });
+      plotController.renderResults(result, { frameType: ctx.form.getFrameType(), referenceBody: ctx.form.getFrameBody(), centralBody: nextCentralBody });
     },
     handleSimulationResult,
     previewBodyEphemeris: async (bodyEphemeris, times, epoch) => {

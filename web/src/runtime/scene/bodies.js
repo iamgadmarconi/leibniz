@@ -1,6 +1,6 @@
 import { Box3, BufferAttribute, CanvasTexture, ClampToEdgeWrapping, Color, ConeGeometry, CylinderGeometry, DoubleSide, FrontSide, Group, MathUtils, Mesh, MeshBasicMaterial, MeshPhongMaterial, MeshStandardMaterial, NoColorSpace, RepeatWrapping, RingGeometry, SphereGeometry, SRGBColorSpace, Texture, TextureLoader, Vector3 } from "three";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
-import { createEarthSurfaceMaterial, setupEarthLOD, loadEarthDetailTextures } from "./earth-renderer.js";
+import { createEarthSurfaceMaterial, setupEarthLOD, loadEarthDetailTextures, loadMoonDetailTextures } from "./earth-renderer.js";
 import { swallow } from "../../app/errors.js";
 
 export const MIN_PIXEL_SIZE = 6;
@@ -16,7 +16,8 @@ const COMET_ASSET_KEYS = ["67p", "halley", "tempel1", "wild2"];
 
 /** Bodies with custom OBJ models (path relative to project root). */
 export const BODY_MODELS = {
-  moon: "assets/earth/satellites/moon.obj",
+  // Moon uses the shared sphere + equirectangular moon.jpg so the map aligns with IAU spin.
+  // Triplanar texturing on the OBJ does not match a globe texture.
   phobos: "assets/mars/satellites/phobos.obj",
   deimos: "assets/mars/satellites/deimos.obj",
   io: "assets/jupiter/satellites/io.obj",
@@ -56,7 +57,18 @@ export const BODY_DEFAULTS = {
     primeMeridianDeg: 190.147,
     poleRA: 0.00,
   },
-  moon: { texture: "assets/earth/satellites/moon.jpg", baseColor: [180, 180, 180], accent: [120, 120, 120], emissive: false, style: "cratered", obliquity: 6.68, rotationPeriod: 27.322, primeMeridianDeg: 38.3213, poleRA: 269.9949 },
+  moon: {
+    texture: "assets/earth/satellites/moon.jpg",
+    normalTexture: "assets/earth/satellites/moon_normal.png",
+    baseColor: [180, 180, 180],
+    accent: [120, 120, 120],
+    emissive: false,
+    style: "cratered",
+    obliquity: 6.68,
+    rotationPeriod: 27.322,
+    primeMeridianDeg: 38.3213,
+    poleRA: 269.9949,
+  },
   mars: { texture: "assets/mars/mars.jpg", baseColor: [193, 68, 14], accent: [160, 50, 10], emissive: false, style: "banded", obliquity: 25.19, rotationPeriod: 1.02596, primeMeridianDeg: 176.630, poleRA: 317.269 },
   phobos: { texture: "assets/mars/satellites/phobos.jpg", baseColor: [184, 115, 51], accent: [139, 90, 43], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 0.31891 },
   deimos: { texture: "assets/mars/satellites/deimos.jpg", baseColor: [139, 115, 85], accent: [100, 85, 65], emissive: false, style: "cratered", obliquity: 0, rotationPeriod: 1.26244 },
@@ -763,7 +775,7 @@ function loadBodyModel(bodyId, modelPath, sceneRadius, material, onLoaded) {
         child.material = material;
       }
     });
-    const scale = sceneRadius / cached.maxDim;
+    const scale = (2 * sceneRadius) / cached.maxDim;
     clone.scale.setScalar(scale);
     onLoaded(clone);
   };
@@ -1007,6 +1019,8 @@ export function createBodyMesh(bodyId, radiusKm, color, sceneScale) {
 
   if (bodyId === "earth" && surfaceMaterial.isMeshPhongMaterial) {
     loadEarthDetailTextures(surfaceMaterial, placeholderMaterial, loadSurfaceDetailTexture);
+  } else if (bodyId === "moon" && surfaceMaterial.isMeshStandardMaterial) {
+    loadMoonDetailTextures(surfaceMaterial, loadSurfaceDetailTexture);
   }
 
   if (defaults?.atmosphereTexture) {
