@@ -86,7 +86,7 @@ def _reframe_body(req: ReframeRequest, snap):
             )
         )
         body_ephem = batch_result.get("body_ephemeris", snap.body_ephemeris)
-        ground_track = batch_result.get("ground_track")
+        ground_tracks = batch_result.get("ground_tracks", [])
         all_trajectory_states = batch_result.get("trajectory_states_list", [])
     else:
         # No trajectories — just transform body ephemeris
@@ -96,7 +96,7 @@ def _reframe_body(req: ReframeRequest, snap):
             native_bundle=snap.native_frame_bundle,
         )
         body_ephem = result.get("body_ephemeris", snap.body_ephemeris)
-        ground_track = None
+        ground_tracks = []
         all_trajectory_states = []
 
     # Compute frame vectors from the LVLH-reference trajectory
@@ -124,7 +124,7 @@ def _reframe_body(req: ReframeRequest, snap):
         "body_ephemeris": body_ephem,
         "trajectory_states_list": all_trajectory_states,
         "trajectory_times": ref_traj.times if ref_traj else None,
-        "ground_track": ground_track,
+        "ground_tracks": ground_tracks,
         "frame_vectors": vectors,
         "lvlh_reference_index": ref_index if frame_type == "lvlh" else None,
     }

@@ -27,13 +27,13 @@ pub struct BatchFrameItem {
 
 /// Result for a single item within a batch frame transform.
 pub enum BatchFrameItemResult {
-    Ok(Option<Vec<Vec<f64>>>),
+    Ok(Option<Vec<Vec<f64>>>, Option<GroundTrack>),
     Err(LeibnizError),
 }
 
 impl BatchFrameItemResult {
     pub fn is_ok(&self) -> bool {
-        matches!(self, Self::Ok(_))
+        matches!(self, Self::Ok(..))
     }
 
     pub fn is_err(&self) -> bool {
@@ -69,8 +69,8 @@ pub struct BatchFrameResponse {
     pub body_ephemeris: FrameBundle,
     /// Per-trajectory results in the same order as input items.
     pub trajectory_results: Vec<BatchFrameItemResult>,
-    /// Ground track computed from the reference trajectory.
-    pub ground_track: Option<GroundTrack>,
+    /// Per-trajectory ground tracks in the same order as input items.
+    pub ground_tracks: Vec<Option<GroundTrack>>,
     /// Wall-clock time for the entire batch in milliseconds.
     pub wall_time_ms: u64,
 }
@@ -104,9 +104,8 @@ impl BatchFrameResponse {
 /// Batch frame transform service.
 ///
 /// Transforms N trajectories from one frame to another in parallel using rayon.
-/// Body ephemeris is transformed once (from the reference trajectory), and
-/// ground track is computed once. Per-trajectory state transforms run in
-/// parallel.
+/// Body ephemeris is transformed once (from the reference trajectory).
+/// Per-trajectory state transforms and ground tracks run in parallel.
 pub struct BatchFrameService;
 
 impl BatchFrameService {
@@ -121,7 +120,7 @@ impl BatchFrameService {
             return Ok(BatchFrameResponse {
                 body_ephemeris: request.body_ephemeris,
                 trajectory_results: Vec::new(),
-                ground_track: None,
+                ground_tracks: Vec::new(),
                 wall_time_ms: 0,
             });
         }
@@ -153,6 +152,7 @@ impl BatchFrameService {
         let n_items = request.items.len();
         let ref_idx = request.reference_index;
         let is_lvlh = request.spec.frame_id() == super::spec::FrameId::Lvlh;
+        let n_curve_points = request.n_curve_points;
 
         // -- Phase 1: Transform reference trajectory (sequential) -----------
         let ref_item = &request.items[ref_idx];
@@ -168,8 +168,8 @@ impl BatchFrameService {
         let FrameResult {
             body_ephemeris: transformed_ephemeris,
             trajectory_states: ref_transformed_states,
-            ground_track,
-        } = FrameService::execute(spice, &request.spec, &ref_ctx, request.n_curve_points)?;
+            ground_track: ref_ground_track,
+        } = FrameService::execute(spice, &request.spec, &ref_ctx, n_curve_points)?;
 
         // -- Phase 2: Transform remaining trajectories (parallel) -----------
         // Collect indices that need parallel processing
@@ -195,7 +195,20 @@ impl BatchFrameService {
             };
 
             match super::engines::transform_frame_data(spice, spec_ref, &ctx) {
-                Ok((_ephem, states)) => (idx, BatchFrameItemResult::Ok(states)),
+                Ok((ephem, states)) => {
+                    let gt = super::groundtrack::compute_ground_track_for_spec(
+                        spice,
+                        spec_ref,
+                        body_ephem_ref,
+                        Some(&item.trajectory_states),
+                        &ephem,
+                        states.as_deref(),
+                        Some(sample_times_ref),
+                        item.trajectory_times.as_deref(),
+                        n_curve_points,
+                    );
+                    (idx, BatchFrameItemResult::Ok(states, gt))
+                }
                 Err(e) => (idx, BatchFrameItemResult::Err(e)),
             }
         };
@@ -216,19 +229,35 @@ impl BatchFrameService {
 
         // -- Reassemble results in original order ---------------------------
         let mut results: Vec<Option<BatchFrameItemResult>> = (0..n_items).map(|_| None).collect();
-        results[ref_idx] = Some(BatchFrameItemResult::Ok(ref_transformed_states));
+        results[ref_idx] = Some(BatchFrameItemResult::Ok(
+            ref_transformed_states,
+            ref_ground_track,
+        ));
         for (idx, result) in parallel_results {
             results[idx] = Some(result);
         }
-        let trajectory_results: Vec<BatchFrameItemResult> =
-            results.into_iter().map(|r| r.unwrap()).collect();
+
+        let mut trajectory_results = Vec::with_capacity(n_items);
+        let mut ground_tracks = Vec::with_capacity(n_items);
+        for r in results {
+            match r.unwrap() {
+                BatchFrameItemResult::Ok(states, gt) => {
+                    ground_tracks.push(gt);
+                    trajectory_results.push(BatchFrameItemResult::Ok(states, None));
+                }
+                err @ BatchFrameItemResult::Err(_) => {
+                    ground_tracks.push(None);
+                    trajectory_results.push(err);
+                }
+            }
+        }
 
         let wall_time_ms = started.elapsed().as_millis() as u64;
 
         Ok(BatchFrameResponse {
             body_ephemeris: transformed_ephemeris,
             trajectory_results,
-            ground_track,
+            ground_tracks,
             wall_time_ms,
         })
     }
@@ -323,7 +352,7 @@ mod tests {
 
         assert_eq!(batch.trajectory_results.len(), 1);
         let batch_states = match &batch.trajectory_results[0] {
-            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("batch item failed: {e}"),
         };
         let single_states = single.trajectory_states.as_ref().unwrap();
@@ -350,7 +379,7 @@ mod tests {
         // Verify each trajectory was offset by earth's position (body_inertial subtracts ref)
         for (i, result) in response.trajectory_results.iter().enumerate() {
             let states = match result {
-                BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
+                BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
                 BatchFrameItemResult::Err(e) => panic!("item {i} failed: {e}"),
             };
             // x0 was (2 + i), earth position at t=0 is [1,0,0], so result x = (2+i) - 1
@@ -454,11 +483,11 @@ mod tests {
             .enumerate()
         {
             let s_states = match s {
-                BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
+                BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
                 _ => panic!("sequential item {i} failed"),
             };
             let p_states = match p {
-                BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
+                BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
                 _ => panic!("parallel item {i} failed"),
             };
             for (sv, pv) in s_states.iter().zip(p_states.iter()) {
@@ -521,7 +550,7 @@ mod tests {
 
         // SC0 (reference) should be at origin in its own LVLH frame
         let sc0 = match &response.trajectory_results[0] {
-            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("sc0 failed: {e}"),
         };
         assert!(
@@ -532,7 +561,7 @@ mod tests {
 
         // SC1 should be offset in the radial (+R) direction by ~100 km
         let sc1 = match &response.trajectory_results[1] {
-            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("sc1 failed: {e}"),
         };
         assert!(
@@ -584,7 +613,7 @@ mod tests {
 
         // SC1 (reference, index=1) should be at origin
         let sc1 = match &response.trajectory_results[1] {
-            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("sc1 failed: {e}"),
         };
         assert!(
@@ -595,7 +624,7 @@ mod tests {
 
         // SC0 should be offset ~100 km in the -R direction
         let sc0 = match &response.trajectory_results[0] {
-            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("sc0 failed: {e}"),
         };
         assert!(

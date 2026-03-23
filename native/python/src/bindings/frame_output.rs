@@ -174,11 +174,11 @@ pub(crate) fn pack_batch_frame_result<'py>(
     let mut errors = pyo3::types::PyList::empty(py);
     for item in &response.trajectory_results {
         match item {
-            BatchFrameItemResult::Ok(Some(states)) => {
+            BatchFrameItemResult::Ok(Some(states), _) => {
                 traj_list.append(rows_to_pyarray2(py, states, "trajectory_states")?)?;
                 errors.append(py.None())?;
             }
-            BatchFrameItemResult::Ok(None) => {
+            BatchFrameItemResult::Ok(None, _) => {
                 traj_list.append(py.None())?;
                 errors.append(py.None())?;
             }
@@ -191,10 +191,15 @@ pub(crate) fn pack_batch_frame_result<'py>(
     out.set_item("trajectory_states_list", traj_list)?;
     out.set_item("errors", errors)?;
 
-    match &response.ground_track {
-        Some(gt) => out.set_item("ground_track", ground_track_to_pydict_arrays(py, gt)?)?,
-        None => out.set_item("ground_track", py.None())?,
+    // Pack per-trajectory ground tracks
+    let gt_list = pyo3::types::PyList::empty(py);
+    for gt in &response.ground_tracks {
+        match gt {
+            Some(g) => gt_list.append(ground_track_to_pydict_arrays(py, g)?)?,
+            None => gt_list.append(py.None())?,
+        }
     }
+    out.set_item("ground_tracks", gt_list)?;
 
     out.set_item("wall_time_ms", response.wall_time_ms)?;
     out.set_item("success_count", response.success_count())?;
