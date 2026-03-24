@@ -95,7 +95,7 @@ fn reframe_accel_diagnostics_py<'py>(
             if item.is_none() {
                 return Ok(None);
             }
-            let dict: Bound<'py, PyDict> = item.downcast_into().map_err(|_| {
+            let dict: Bound<'py, PyDict> = item.cast_into().map_err(|_| {
                 pyo3::exceptions::PyTypeError::new_err(format!(
                     "diagnostics_list[{i}] must be a dict or None"
                 ))

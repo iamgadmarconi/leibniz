@@ -40,14 +40,6 @@ pub(crate) fn validate_strictly_increasing(name: &str, values: &[f64]) -> PyResu
     Ok(())
 }
 
-pub(crate) fn read_vec1(
-    name: &str,
-    arr: PyReadonlyArray1<'_, f64>,
-    require_non_empty: bool,
-) -> PyResult<Vec<f64>> {
-    read_vec1_impl(name, arr, require_non_empty, None)
-}
-
 pub(crate) fn read_vec1_bounded(
     name: &str,
     arr: PyReadonlyArray1<'_, f64>,
@@ -83,13 +75,6 @@ fn read_vec1_impl(
     }
     validate_finite_slice(name, &vec)?;
     Ok(vec)
-}
-
-pub(crate) fn read_opt_vec1(
-    name: &str,
-    values: Option<PyReadonlyArray1<'_, f64>>,
-) -> PyResult<Option<Vec<f64>>> {
-    values.map(|arr| read_vec1(name, arr, false)).transpose()
 }
 
 pub(crate) fn validate_time_array(t: &[f64], name: &str) -> PyResult<()> {

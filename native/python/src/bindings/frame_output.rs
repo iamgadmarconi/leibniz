@@ -171,7 +171,7 @@ pub(crate) fn pack_batch_frame_result<'py>(
 
     // Pack per-trajectory results as a list of (ndarray | None)
     let traj_list = pyo3::types::PyList::empty(py);
-    let mut errors = pyo3::types::PyList::empty(py);
+    let errors = pyo3::types::PyList::empty(py);
     for item in &response.trajectory_results {
         match item {
             BatchFrameItemResult::Ok(Some(states), _) => {
