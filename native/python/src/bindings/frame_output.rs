@@ -1,9 +1,8 @@
 use native_core::{
     frames,
-    frames::{
-        BatchFrameItemResult, BatchFrameResponse,
-        groundtrack::{GroundTrack, GroundTrackTerminator},
-    },
+    frames::{BatchFrameItemResult, BatchFrameResponse},
+    groundtrack::GroundTrack,
+    terminator::Terminator,
 };
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3,
@@ -75,21 +74,9 @@ fn ephemeris_bundle_to_pyarray3<'py>(
     Ok((body_names, arr.into_pyarray(py)))
 }
 
-pub(crate) fn groundtrack_to_pydict<'py>(
+pub(crate) fn terminator_to_pydict_arrays<'py>(
     py: Python<'py>,
-    gt: &GroundTrackTerminator,
-) -> PyResult<Bound<'py, PyDict>> {
-    let out = PyDict::new(py);
-    out.set_item("lon", gt.lon.clone())?;
-    out.set_item("lat", gt.lat.clone())?;
-    out.set_item("subsolar_lon", gt.subsolar_lon.clone())?;
-    out.set_item("subsolar_lat", gt.subsolar_lat.clone())?;
-    Ok(out)
-}
-
-fn terminator_to_pydict_arrays<'py>(
-    py: Python<'py>,
-    gt: &GroundTrackTerminator,
+    gt: &Terminator,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("lon", rows_to_pyarray2(py, &gt.lon, "ground_track['lon']")?)?;
@@ -105,7 +92,7 @@ fn terminator_to_pydict_arrays<'py>(
     Ok(out)
 }
 
-fn ground_track_to_pydict_arrays<'py>(
+pub(crate) fn ground_track_to_pydict_arrays<'py>(
     py: Python<'py>,
     gt: &GroundTrack,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -113,25 +100,6 @@ fn ground_track_to_pydict_arrays<'py>(
     out.set_item("sc_lat", PyArray1::from_vec(py, gt.sc_lat.clone()))?;
     out.set_item("sc_lon", PyArray1::from_vec(py, gt.sc_lon.clone()))?;
     out.set_item("sc_r", PyArray1::from_vec(py, gt.sc_r.clone()))?;
-    match &gt.terminator {
-        Some(term) => {
-            let term_dict = terminator_to_pydict_arrays(py, term)?;
-            // Flatten terminator keys into the top-level dict for frontend compatibility
-            for key in ["lon", "lat", "subsolar_lon", "subsolar_lat"] {
-                if let Ok(val) = term_dict.get_item(key) {
-                    if let Some(v) = val {
-                        out.set_item(key, v)?;
-                    }
-                }
-            }
-        }
-        None => {
-            out.set_item("lon", py.None())?;
-            out.set_item("lat", py.None())?;
-            out.set_item("subsolar_lon", py.None())?;
-            out.set_item("subsolar_lat", py.None())?;
-        }
-    }
     Ok(out)
 }
 
@@ -150,10 +118,6 @@ pub(crate) fn pack_frame_result_arrays<'py>(
             rows_to_pyarray2(py, states, "trajectory_states")?,
         )?,
         None => out.set_item("trajectory_states", py.None())?,
-    }
-    match result.ground_track.as_ref() {
-        Some(gt) => out.set_item("ground_track", ground_track_to_pydict_arrays(py, gt)?)?,
-        None => out.set_item("ground_track", py.None())?,
     }
 
     Ok(out)
@@ -174,11 +138,11 @@ pub(crate) fn pack_batch_frame_result<'py>(
     let errors = pyo3::types::PyList::empty(py);
     for item in &response.trajectory_results {
         match item {
-            BatchFrameItemResult::Ok(Some(states), _) => {
+            BatchFrameItemResult::Ok(Some(states)) => {
                 traj_list.append(rows_to_pyarray2(py, states, "trajectory_states")?)?;
                 errors.append(py.None())?;
             }
-            BatchFrameItemResult::Ok(None, _) => {
+            BatchFrameItemResult::Ok(None) => {
                 traj_list.append(py.None())?;
                 errors.append(py.None())?;
             }
@@ -190,16 +154,6 @@ pub(crate) fn pack_batch_frame_result<'py>(
     }
     out.set_item("trajectory_states_list", traj_list)?;
     out.set_item("errors", errors)?;
-
-    // Pack per-trajectory ground tracks
-    let gt_list = pyo3::types::PyList::empty(py);
-    for gt in &response.ground_tracks {
-        match gt {
-            Some(g) => gt_list.append(ground_track_to_pydict_arrays(py, g)?)?,
-            None => gt_list.append(py.None())?,
-        }
-    }
-    out.set_item("ground_tracks", gt_list)?;
 
     out.set_item("wall_time_ms", response.wall_time_ms)?;
     out.set_item("success_count", response.success_count())?;

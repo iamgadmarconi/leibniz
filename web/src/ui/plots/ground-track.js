@@ -191,7 +191,7 @@ export function renderGroundTrack(pctx, result, context) {
   const referenceBody = context?.referenceBody || pctx.latestReferenceBody;
   const currentTime = context?.currentTime;
   const groundTracks = result?.ground_tracks ?? [];
-  const terminator = groundTracks[0];
+  const terminator = result?.terminator ?? null;
   const bodyRadiusKm = BODY_RADIUS_KM[(referenceBody || "").toLowerCase()];
   const trajectories = result?.trajectories ?? [];
   const isOverlay =

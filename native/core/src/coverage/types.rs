@@ -48,7 +48,7 @@ pub struct Footprint {
 /// Compact swath representation over a time series.
 ///
 /// Uses a columnar (struct-of-arrays) layout for cache-friendly access
-/// and efficient serialisation, matching the `GroundTrackTerminator` pattern.
+/// and efficient serialisation, matching the `Terminator` pattern.
 #[derive(Debug, Clone)]
 pub struct SwathStrip {
     pub epochs: Vec<f64>,

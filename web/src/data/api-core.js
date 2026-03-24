@@ -1,4 +1,5 @@
-import { request, postJson, cachedGet } from "./api-base.js";
+import { postJson, postBinary, cachedGet } from "./api-base.js";
+import { decodeBinaryResponse } from "./binary-envelope.js";
 
 export function fetchModels() {
   return cachedGet("/models");
@@ -8,19 +9,38 @@ export function fetchBodies() {
   return cachedGet("/bodies");
 }
 
+async function binaryPost(path, body) {
+  const result = await postBinary(path, body);
+  if (result && result.binary) {
+    return decodeBinaryResponse(result.arrayBuffer);
+  }
+  return result;
+}
+
 export function runSimulation(body) {
-  return postJson("/simulate", body);
+  return binaryPost("/simulate", body);
 }
 
 export function fetchEphemeris(body) {
-  return postJson("/ephemeris", body);
+  return binaryPost("/ephemeris", body);
 }
 
 export function fetchReframe(frameType, referenceBody, frameParams = {}) {
-  return postJson("/reframe", {
+  return binaryPost("/reframe", {
     frame_type: frameType,
     reference_body: referenceBody,
     frame_params: frameParams,
+  });
+}
+
+export function fetchGroundTracks(referenceBody) {
+  return binaryPost("/ground-tracks", { reference_body: referenceBody });
+}
+
+export function fetchTerminator(referenceBody, nCurvePoints = 181) {
+  return binaryPost("/terminator", {
+    reference_body: referenceBody,
+    n_curve_points: nCurvePoints,
   });
 }
 

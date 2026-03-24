@@ -27,7 +27,6 @@ pub enum FrameId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameCapabilities {
     pub flat_transform: bool,
-    pub ground_track: bool,
     pub requires_time_context: bool,
 }
 

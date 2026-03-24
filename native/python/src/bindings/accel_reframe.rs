@@ -139,11 +139,38 @@ fn reframe_accel_diagnostics_py<'py>(
     Ok(out)
 }
 
+/// Rotate acceleration diagnostics using a constant SPICE frame rotation.
+///
+/// Computes the rotation matrix from ``from_frame`` to ``to_frame`` at
+/// ``epoch`` once, then applies it to every sample.  Use this for
+/// fixed-orientation frame pairs such as J2000 → ECLIPJ2000.
+#[pyfunction]
+fn reframe_accel_spice_constant_py<'py>(
+    py: Python<'py>,
+    diagnostics: &Bound<'py, PyDict>,
+    from_frame: &str,
+    to_frame: &str,
+    epoch: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let diag = parse_accel_dict(diagnostics)?;
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let result = native_core::accel_reframe::reframe_accel_spice_constant(
+        spice, &diag, from_frame, to_frame, epoch,
+    )
+    .map_err(to_py_err)?;
+    pack_accel_dict(py, &result)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reframe_accel_diagnostics_py, m)?)?;
     m.add(
         "reframe_accel_diagnostics",
         m.getattr("reframe_accel_diagnostics_py")?,
+    )?;
+    m.add_function(wrap_pyfunction!(reframe_accel_spice_constant_py, m)?)?;
+    m.add(
+        "reframe_accel_spice_constant",
+        m.getattr("reframe_accel_spice_constant_py")?,
     )?;
     Ok(())
 }

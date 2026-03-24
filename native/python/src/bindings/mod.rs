@@ -5,6 +5,7 @@ pub mod cr3bp;
 pub mod frame_input;
 pub mod frame_output;
 pub mod frames;
+pub mod groundtrack;
 pub mod integrators;
 pub mod objectives;
 pub mod propagation;

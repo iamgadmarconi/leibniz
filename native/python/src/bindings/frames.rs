@@ -11,9 +11,9 @@ use pyo3::{
 use crate::bindings::{
     frame_input::{
         parse_batch_frame_items, parse_frame_bundle_from_arrays, parse_frame_bundle_from_dict,
-        parse_frame_spec, parse_ground_track_request, py_ephemeris_to_bundle,
+        parse_frame_spec, py_ephemeris_to_bundle,
     },
-    frame_output::{groundtrack_to_pydict, pack_batch_frame_result, pack_frame_result_arrays},
+    frame_output::{pack_batch_frame_result, pack_frame_result_arrays},
     py_errors::to_py_err,
 };
 
@@ -47,14 +47,10 @@ impl NativeFrameBundle {
         frame_type: &str,
         reference_body: &str,
         frame_params: Option<&Bound<'py, PyDict>>,
-        n_curve_points: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let spec = parse_frame_spec(frame_type, reference_body, frame_params)?;
         let spice = global_native_spice().map_err(to_py_err)?;
-        let result = self
-            .input
-            .execute(Some(spice), &spec, n_curve_points)
-            .map_err(to_py_err)?;
+        let result = self.input.execute(Some(spice), &spec).map_err(to_py_err)?;
         pack_frame_result_arrays(py, result)
     }
 }
@@ -90,16 +86,15 @@ impl NativeFrameBundle {
         self.input.body_names()
     }
 
-    #[pyo3(signature = (frame_type, reference_body, frame_params = None, n_curve_points = 181))]
+    #[pyo3(signature = (frame_type, reference_body, frame_params = None))]
     fn transform<'py>(
         &self,
         py: Python<'py>,
         frame_type: &str,
         reference_body: &str,
         frame_params: Option<&Bound<'py, PyDict>>,
-        n_curve_points: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        self.execute(py, frame_type, reference_body, frame_params, n_curve_points)
+        self.execute(py, frame_type, reference_body, frame_params)
     }
 }
 
@@ -112,7 +107,6 @@ impl NativeFrameBundle {
     sample_times = None,
     trajectory_times = None,
     frame_params = None,
-    n_curve_points = 181,
     reference_states = None,
     reference_times = None
 ))]
@@ -125,7 +119,6 @@ fn transform_frame_bundle<'py>(
     sample_times: Option<PyReadonlyArray1<'py, f64>>,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
-    n_curve_points: usize,
     reference_states: Option<&Bound<'py, PyList>>,
     reference_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -139,7 +132,7 @@ fn transform_frame_bundle<'py>(
             reference_times,
         )?,
     };
-    bundle.execute(py, frame_type, reference_body, frame_params, n_curve_points)
+    bundle.execute(py, frame_type, reference_body, frame_params)
 }
 
 #[pyfunction]
@@ -151,8 +144,7 @@ fn transform_frame_bundle<'py>(
     trajectory_states = None,
     sample_times = None,
     trajectory_times = None,
-    frame_params = None,
-    n_curve_points = 181
+    frame_params = None
 ))]
 fn transform_frame_bundle_arrays<'py>(
     py: Python<'py>,
@@ -164,7 +156,6 @@ fn transform_frame_bundle_arrays<'py>(
     sample_times: Option<PyReadonlyArray1<'py, f64>>,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
-    n_curve_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     NativeFrameBundle::from_arrays(
         body_names,
@@ -173,32 +164,7 @@ fn transform_frame_bundle_arrays<'py>(
         sample_times,
         trajectory_times,
     )?
-    .execute(py, frame_type, reference_body, frame_params, n_curve_points)
-}
-
-#[pyfunction]
-#[pyo3(signature = (body_ephemeris, reference_body, frame_type, n_times, frame_params = None, n_curve_points = 181))]
-fn compute_ground_track_terminator<'py>(
-    py: Python<'py>,
-    body_ephemeris: &Bound<'py, PyDict>,
-    reference_body: &str,
-    frame_type: &str,
-    n_times: usize,
-    frame_params: Option<&Bound<'py, PyDict>>,
-    n_curve_points: usize,
-) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let command = parse_ground_track_request(
-        body_ephemeris,
-        reference_body,
-        frame_type,
-        frame_params,
-        n_times,
-        n_curve_points,
-    )?;
-    match command.execute().map_err(to_py_err)? {
-        Some(v) => Ok(Some(groundtrack_to_pydict(py, &v)?)),
-        None => Ok(None),
-    }
+    .execute(py, frame_type, reference_body, frame_params)
 }
 
 #[pyfunction]
@@ -229,7 +195,6 @@ fn transform_frame_positions_flat<'py>(
     sample_times,
     trajectory_times_list,
     frame_params = None,
-    n_curve_points = 181,
     reference_index = 0,
     max_threads = None
 ))]
@@ -242,7 +207,6 @@ fn batch_transform_frame_bundle<'py>(
     sample_times: PyReadonlyArray1<'py, f64>,
     trajectory_times_list: &Bound<'py, PyList>,
     frame_params: Option<&Bound<'py, PyDict>>,
-    n_curve_points: usize,
     reference_index: usize,
     max_threads: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -256,7 +220,6 @@ fn batch_transform_frame_bundle<'py>(
         sample_times: times,
         spec,
         items,
-        n_curve_points,
         reference_index,
     };
 
@@ -269,15 +232,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transform_frame_positions_flat, m)?)?;
     m.add_function(wrap_pyfunction!(transform_frame_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(transform_frame_bundle_arrays, m)?)?;
-    m.add_function(wrap_pyfunction!(compute_ground_track_terminator, m)?)?;
     m.add_function(wrap_pyfunction!(batch_transform_frame_bundle, m)?)?;
     m.add(
         "transform_frame",
         m.getattr("transform_frame_positions_flat")?,
-    )?;
-    m.add(
-        "compute_ground_track_terminator_native",
-        m.getattr("compute_ground_track_terminator")?,
     )?;
     m.add_class::<NativeFrameBundle>()?;
     Ok(())

@@ -1,7 +1,4 @@
-use super::{
-    FrameContext, FrameId, FrameResult, FrameSpec, MAX_GROUND_TRACK_TIMES,
-    request::{GroundTrackRequest, validate_curve_points, validate_len_limit},
-};
+use super::{FrameContext, FrameId, FrameResult, FrameSpec};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
@@ -11,57 +8,22 @@ use crate::{
 pub struct FrameService;
 
 impl FrameService {
+    /// Execute a frame transformation (pure coordinate transform, no ground
+    /// track or terminator computation).
     pub fn execute(
         spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
-        n_curve_points: usize,
     ) -> LeibnizResult<FrameResult> {
         run_observed("frames.execute", || -> LeibnizResult<FrameResult> {
             let (body_ephemeris, trajectory_states) =
                 super::engines::transform_frame_data(spice, spec, ctx)?;
 
-            let ground_track = super::groundtrack::compute_ground_track_for_spec(
-                spice,
-                spec,
-                ctx.body_ephemeris,
-                ctx.trajectory_states,
-                &body_ephemeris,
-                trajectory_states.as_deref(),
-                ctx.sample_times,
-                ctx.trajectory_times,
-                n_curve_points,
-            );
-
             Ok(FrameResult {
                 body_ephemeris,
                 trajectory_states,
-                ground_track,
             })
         })
-    }
-
-    pub fn compute_ground_track(
-        request: GroundTrackRequest,
-    ) -> LeibnizResult<Option<super::groundtrack::GroundTrackTerminator>> {
-        validate_len_limit(
-            "ground-track n_times",
-            request.n_times,
-            MAX_GROUND_TRACK_TIMES,
-        )?;
-        validate_curve_points(request.n_curve_points)?;
-        if !request.spec.capabilities().ground_track {
-            return Err(LeibnizError::ValueError(format!(
-                "frame '{}' does not support ground-track computation",
-                request.spec.frame_type()
-            )));
-        }
-        Ok(super::groundtrack::compute_ground_track_terminator(
-            &request.body_ephemeris,
-            &request.spec,
-            request.n_times,
-            request.n_curve_points,
-        ))
     }
 
     pub fn transform_positions_flat(
@@ -115,7 +77,7 @@ pub fn transform_positions_flat(
 mod tests {
     use std::collections::HashMap;
 
-    use super::{FrameService, GroundTrackRequest, transform_positions_flat};
+    use super::{FrameService, transform_positions_flat};
     use crate::{
         errors::LeibnizResult,
         frames::{FrameBody, FrameBundle, FrameContext, FrameParamValue, FrameSpec},
@@ -131,25 +93,6 @@ mod tests {
             err.to_string()
                 .contains("does not support flat position transforms")
         );
-    }
-
-    #[test]
-    fn ground_track_request_rejects_frames_without_ground_track_capability() {
-        let request = GroundTrackRequest {
-            body_ephemeris: FrameBundle::new(vec![FrameBody {
-                velocities: None,
-                name: "sun".to_string(),
-                positions: vec![[0.0, 0.0, 0.0]],
-            }])
-            .expect("bundle should be valid"),
-            spec: FrameSpec::parse("sun_inertial", "", &HashMap::new()).expect("spec should parse"),
-            n_times: 1,
-            n_curve_points: 181,
-        };
-        let err = request
-            .execute()
-            .expect_err("sun_inertial should not expose ground-track computation");
-        assert!(err.to_string().contains("does not support ground-track"));
     }
 
     struct MockSpice;
@@ -224,8 +167,7 @@ mod tests {
             reference_times: None,
         };
 
-        let result =
-            FrameService::execute(None, &spec, &ctx, 16).expect("frame transform should work");
+        let result = FrameService::execute(None, &spec, &ctx).expect("frame transform should work");
         assert_eq!(
             result
                 .body_ephemeris
@@ -252,8 +194,7 @@ mod tests {
             reference_times: None,
         };
 
-        let result =
-            FrameService::execute(None, &spec, &ctx, 16).expect("frame transform should work");
+        let result = FrameService::execute(None, &spec, &ctx).expect("frame transform should work");
         let moon_positions = result
             .body_ephemeris
             .body_positions("moon")
@@ -275,7 +216,7 @@ mod tests {
             reference_times: None,
         };
 
-        let err = FrameService::execute(Some(&MockSpice), &spec, &ctx, 16)
+        let err = FrameService::execute(Some(&MockSpice), &spec, &ctx)
             .expect_err("missing time context should fail");
         assert!(err.to_string().contains("sample_times"));
     }
@@ -324,8 +265,7 @@ mod tests {
             reference_times: None,
         };
 
-        let result =
-            FrameService::execute(None, &spec, &ctx, 16).expect("frame transform should work");
+        let result = FrameService::execute(None, &spec, &ctx).expect("frame transform should work");
         let moon_positions = result
             .body_ephemeris
             .body_positions("moon")
