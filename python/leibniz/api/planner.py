@@ -56,6 +56,19 @@ class ManeuverPlan:
     def steps(self) -> list[StepResult]:
         return list(self._steps)
 
+    def to_burn_specs(self) -> list[BaseBurnSpec]:
+        """Convert planned burns back to BaseBurnSpec list for re-propagation."""
+        return [
+            ImpulsiveBurnSpec(
+                delta_v=burn.delta_v,
+                epoch_with_frame=EpochWithFrame(
+                    epoch=burn.epoch,
+                    frame=ReferenceFrame.ECLIPJ2000,
+                ),
+            )
+            for burn in self._burns
+        ]
+
     def __repr__(self) -> str:
         status = "converged" if self._converged else "not converged"
         return (

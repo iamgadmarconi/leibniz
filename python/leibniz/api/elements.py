@@ -135,7 +135,20 @@ def to_keplerian_series(
     mu: float,
 ) -> list[KeplerianElements]:
     """Convert a trajectory (list of Cartesian states) to Keplerian elements."""
-    return [to_keplerian(e, mu) for e in elements]
+    if not elements:
+        return []
+    states = np.array([e.to_list() for e in elements], dtype=np.float64)
+    raw = _native.batch_cartesian_to_coe(states, mu)  # (N, 6), angles in radians
+    return [
+        KeplerianElements(
+            a=float(row[0]), e=float(row[1]),
+            i_deg=float(np.degrees(row[2])),
+            raan_deg=float(np.degrees(row[3])),
+            aop_deg=float(np.degrees(row[4])),
+            ta_deg=float(np.degrees(row[5])),
+        )
+        for row in raw
+    ]
 
 
 def to_cartesian_series(
@@ -143,4 +156,8 @@ def to_cartesian_series(
     mu: float,
 ) -> list[CartesianElements]:
     """Convert a list of Keplerian elements to a list of Cartesian states."""
-    return [to_cartesian(e, mu) for e in elements]
+    if not elements:
+        return []
+    coes = np.array([e.to_list() for e in elements], dtype=np.float64)
+    raw = _native.batch_coe_to_cartesian(coes, mu)  # (N, 6)
+    return [CartesianElements.from_list(row.tolist()) for row in raw]

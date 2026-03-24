@@ -290,26 +290,30 @@ class EphemerisService:
         dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
         sample_times = [epoch + t0_offset + i * dt for i in range(n_samples)]
 
-        bodies: dict[str, dict] = {}
+        # Build targets for batch call, separating observer==target bodies
+        targets = []
+        zero_bodies = []
         for name in body_names:
             entry = self.resolve_body(name)
             if entry.spice_id == observer_entry.spice_id:
-                bodies[name] = {"positions": [[0.0, 0.0, 0.0]] * n_samples}
-                continue
-            positions = []
-            for et in sample_times:
-                self._assert_coverage(name, entry.spice_id, et)
-                with self._lock:
-                    try:
-                        pos, _ = _native.spice_spkpos(
-                            str(entry.spice_id), et, ReferenceFrame.ECLIPJ2000.value, "NONE", observer_id,
-                        )
-                        positions.append([pos[0], pos[1], pos[2]])
-                    except Exception as exc:
-                        raise EphemerisError(
-                            f"SPICE lookup failed for {name} at ET {float(et):.6f}: {exc}"
-                        ) from exc
-            bodies[name] = {"positions": positions}
+                zero_bodies.append(name)
+            else:
+                self._assert_coverage(name, entry.spice_id, sample_times[0])
+                self._assert_coverage(name, entry.spice_id, sample_times[-1])
+                targets.append((name, str(entry.spice_id)))
+
+        bodies: dict[str, dict] = {}
+        for name in zero_bodies:
+            bodies[name] = {"positions": [[0.0, 0.0, 0.0]] * n_samples}
+
+        if targets:
+            raw = _native.spice_body_states(
+                targets, sample_times,
+                ReferenceFrame.ECLIPJ2000.value, "NONE", observer_id,
+            )
+            for name, _ in targets:
+                arr = raw[name]
+                bodies[name] = {"positions": arr[:, :3].tolist()}
 
         return {"sample_times": sample_times, "bodies": bodies}
 
@@ -380,7 +384,8 @@ class EphemerisService:
             dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
             sample_times = [epoch + t0_offset + i * dt for i in range(n_samples)]
 
-        bodies: dict[str, dict] = {}
+        # Resolve stations and build targets for batch call
+        targets = []
         for name in station_names:
             key = str(name).strip().lower()
             station = GROUND_STATION_CATALOG.get(key)
@@ -388,22 +393,17 @@ class EphemerisService:
                 raise EphemerisError(f"Unknown ground station: {name}")
             if station.spice_id == 0:
                 continue  # no SPICE kernel; station is positioned via lat/lon only
+            targets.append((name, str(station.spice_id)))
 
-            positions: list[list[float]] = []
-            for et in sample_times:
-                with self._lock:
-                    try:
-                        pos, _ = _native.spice_spkpos(
-                            str(station.spice_id), et,
-                            ReferenceFrame.ECLIPJ2000.value, "NONE", "10",
-                        )
-                        positions.append([pos[0], pos[1], pos[2]])
-                    except Exception as exc:
-                        raise EphemerisError(
-                            f"SPICE lookup failed for station {name} "
-                            f"(ID {station.spice_id}) at ET {float(et):.6f}: {exc}"
-                        ) from exc
-            bodies[name] = {"positions": positions}
+        bodies: dict[str, dict] = {}
+        if targets:
+            raw = _native.spice_body_states(
+                targets, sample_times,
+                ReferenceFrame.ECLIPJ2000.value, "NONE", "10",
+            )
+            for name, _ in targets:
+                arr = raw[name]
+                bodies[name] = {"positions": arr[:, :3].tolist()}
 
         return {"sample_times": sample_times, "bodies": bodies}
 
@@ -423,13 +423,12 @@ class EphemerisService:
         fixed_frame = self.validate_body_fixed_frame(body_name)
         dt = (tf_offset - t0_offset) / max(n_samples - 1, 1)
         sample_times = [epoch + t0_offset + i * dt for i in range(n_samples)]
+        rotations = _native.spice_pxform_batch(from_frame.value, fixed_frame, sample_times)
         rotations_flat: list[float] = []
-        for et in sample_times:
-            with self._lock:
-                rot = _native.spice_pxform(from_frame.value, fixed_frame, et)
-            rotations_flat.extend(
-                float(rot[r][c]) for r in range(3) for c in range(3)
-            )
+        for rot in rotations:
+            for r in range(3):
+                for c in range(3):
+                    rotations_flat.append(float(rot[r][c]))
         return {"sample_times": sample_times, "rotations_flat": rotations_flat}
 
     # ------------------------------------------------------------------
@@ -470,29 +469,52 @@ class EphemerisService:
         """
 
 
-        tables: list[dict] = []
+        # Resolve bodies and build metadata
+        resolved = []
         for body_id in body_names:
             try:
                 entry = self.resolve_body(body_id)
             except KeyError:
                 continue
+            resolved.append((body_id, entry))
+
+        if not resolved:
+            return []
+
+        # Batch SPICE query for all bodies at once
+        observer_entry = self.resolve_body(observer)
+        observer_id = str(observer_entry.spice_id)
+        targets = [
+            (body_id, str(entry.spice_id))
+            for body_id, entry in resolved
+            if entry.spice_id != observer_entry.spice_id
+        ]
+        raw = {}
+        if targets:
+            raw = _native.spice_body_states(
+                targets, sample_times, frame.value, "NONE", observer_id,
+            )
+
+        tables: list[dict] = []
+        for body_id, entry in resolved:
             table = {
                 "body_id": body_id,
                 "mu": float(entry.mu),
                 "radius_km": float(entry.radius_km),
                 "min_flyby_altitude_km": float(getattr(entry, "min_flyby_altitude_km", 200.0)),
+                "times": list(sample_times),
             }
-            positions: list[float] = []
-            velocities: list[float] = []
-            for et in sample_times:
-                state = self.get_body_state(body_id, float(et), observer=observer, frame=frame)
-                positions.extend(state[:3])
+            if body_id in raw:
+                arr = raw[body_id]
+                table["positions"] = arr[:, :3].ravel().tolist()
                 if include_velocities:
-                    velocities.extend(state[3:])
-            table["times"] = list(sample_times)
-            table["positions"] = positions
-            if include_velocities:
-                table["velocities"] = velocities
+                    table["velocities"] = arr[:, 3:].ravel().tolist()
+            else:
+                # Observer == target: zero states
+                n = len(sample_times)
+                table["positions"] = [0.0] * (n * 3)
+                if include_velocities:
+                    table["velocities"] = [0.0] * (n * 3)
             tables.append(table)
         return tables
 

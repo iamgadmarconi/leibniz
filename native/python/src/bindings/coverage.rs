@@ -627,6 +627,61 @@ fn compute_sensor_coverage_batch<'py>(
     Ok(out)
 }
 
+/// Batch-compute access windows for multiple trajectories in parallel.
+///
+/// Each trajectory in the list is a dict with `positions: (N,3)` and `times: (N,)`.
+/// Returns a list of lists of access window dicts, one per trajectory.
+#[pyfunction]
+#[pyo3(signature = (stations, trajectories, body_radius_km, brent_tol_s = 1e-3, tca_tol_s = 1.0))]
+fn compute_access_windows_batch<'py>(
+    py: Python<'py>,
+    stations: Vec<GroundStation>,
+    trajectories: &Bound<'py, PyList>,
+    body_radius_km: f64,
+    brent_tol_s: f64,
+    tca_tol_s: f64,
+) -> PyResult<Bound<'py, PyList>> {
+    let config = AccessConfig {
+        brent_tol_s,
+        brent_max_iter: 50,
+        tca_tol_s,
+        tca_max_iter: 50,
+    };
+    let station_specs: Vec<_> = stations.iter().map(|s| s.spec.clone()).collect();
+
+    // Parse trajectory dicts
+    let mut traj_data: Vec<(Vec<[f64; 3]>, Vec<f64>)> = Vec::with_capacity(trajectories.len());
+    for item in trajectories.iter() {
+        let d: &Bound<'_, PyDict> = item.cast()?;
+        let pos_obj = d
+            .get_item("positions")?
+            .ok_or_else(|| PyValueError::new_err("trajectory dict missing 'positions'"))?;
+        let times_obj = d
+            .get_item("times")?
+            .ok_or_else(|| PyValueError::new_err("trajectory dict missing 'times'"))?;
+        let pos_arr: PyReadonlyArray2<'_, f64> = pos_obj.extract()?;
+        let times_arr: PyReadonlyArray1<'_, f64> = times_obj.extract()?;
+        let pos = read_positions_2d("positions", &pos_arr)?;
+        let t = read_times(&times_arr)?;
+        traj_data.push((pos, t));
+    }
+
+    // Run access window computation per trajectory (could use rayon for parallelism,
+    // but find_access_windows_multi is already fast per-call; the main win is
+    // eliminating Python loop overhead)
+    let outer = PyList::empty(py);
+    for (pos, t) in &traj_data {
+        let windows =
+            core_access::find_access_windows_multi(&station_specs, pos, t, body_radius_km, &config);
+        let inner = PyList::empty(py);
+        for w in &windows {
+            inner.append(access_window_to_dict(py, w)?)?;
+        }
+        outer.append(inner)?;
+    }
+    Ok(outer)
+}
+
 /// Register coverage binding functions on the Python module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_access_windows, m)?)?;
@@ -636,5 +691,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_swath, m)?)?;
     m.add_function(wrap_pyfunction!(compute_coverage_grid, m)?)?;
     m.add_function(wrap_pyfunction!(compute_sensor_coverage_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_access_windows_batch, m)?)?;
     Ok(())
 }

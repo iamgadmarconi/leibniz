@@ -753,14 +753,10 @@ class Propagator:
             return None
         values_flat = values_flat[:expected_len]
 
-        values_by_term: dict[str, list[list[float]]] = {tid: [] for tid in term_ids}
-        k = 0
-        for _ in range(n_samples):
-            for term_id in term_ids:
-                values_by_term[term_id].append(
-                    [values_flat[k], values_flat[k + 1], values_flat[k + 2]]
-                )
-                k += 3
+        arr = np.array(values_flat, dtype=np.float64).reshape(n_samples, n_terms, 3)
+        values_by_term: dict[str, list[list[float]]] = {
+            term_ids[j]: arr[:, j, :].tolist() for j in range(n_terms)
+        }
 
         return AccelerationDiagnostics(
             units="model_acceleration_units",
