@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from typing import Optional
+
 from ..base import LeibnizBaseModel
 from .frames import ReferenceFrame
 
 
 class AccelerationDiagnostics(LeibnizBaseModel):
     """Acceleration breakdown by perturbation term over time."""
-    frame: ReferenceFrame
+    frame: Optional[ReferenceFrame] = None
     units: str
     sample_source: str
     sample_times: list[float]

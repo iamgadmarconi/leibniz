@@ -54,7 +54,6 @@ fn accel_diagnostics_to_pydict<'py>(
     diag: &AccelDiagnostics,
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("frame", "J2000")?;
     d.set_item("units", "model_acceleration_units")?;
     d.set_item("sample_source", "internal_accepted_steps")?;
     d.set_item("sample_times", diag.sample_times.clone())?;
