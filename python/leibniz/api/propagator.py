@@ -395,8 +395,10 @@ class Propagator:
             times = target_times.tolist()
             states = resampled.tolist()
 
-        # Parse acceleration diagnostics
+        # Parse acceleration diagnostics and transform to ECLIPJ2000
         accel_diag = self._parse_acceleration_diagnostics(native_result.accel_diagnostics)
+        if accel_diag is not None:
+            accel_diag = self._transform_accel_diagnostics(accel_diag, scenario)
 
         # CR3BP: dimensionalize and offset to heliocentric
         if isinstance(dynamics, CR3BPDynamics):
@@ -761,13 +763,56 @@ class Propagator:
                 k += 3
 
         return AccelerationDiagnostics(
-            frame=ReferenceFrame("J2000"),
             units="model_acceleration_units",
             sample_source="internal_accepted_steps",
             sample_times=sample_times,
             term_ids=term_ids,
             values_by_term=values_by_term,
         )
+
+    # -- Diagnostics frame transform -----------------------------------------
+
+    @staticmethod
+    def _transform_accel_diagnostics(
+        diag: AccelerationDiagnostics,
+        scenario: Scenario,
+    ) -> AccelerationDiagnostics:
+        """Transform acceleration diagnostics to ECLIPJ2000 to match trajectory frame.
+
+        - N-Body: already in ECLIPJ2000 — label only.
+        - CR3BP: nondimensional rotating frame — no standard SPICE frame applies.
+        - Two-Body/Custom: rotate vectors from scenario frame to ECLIPJ2000.
+        """
+        dynamics = scenario.dynamics
+
+        if isinstance(dynamics, NBodyDynamics):
+            return diag.model_copy(update={"frame": ReferenceFrame.ECLIPJ2000})
+
+        if isinstance(dynamics, CR3BPDynamics):
+            return diag  # frame stays None — nondimensional rotating
+
+        # Two-Body / Custom: propagation frame is the scenario frame
+        input_frame = scenario.frame.value if scenario.frame else "J2000"
+        if input_frame == "ECLIPJ2000":
+            return diag.model_copy(update={"frame": ReferenceFrame.ECLIPJ2000})
+
+        # Build 3x3 rotation matrix from SPICE by rotating basis vectors
+        epoch = scenario.epoch.value if scenario.epoch else 0.0
+        cols = []
+        for basis in ([1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0]):
+            rotated = _native.spice_rotate_state(basis, input_frame, "ECLIPJ2000", epoch)
+            cols.append(rotated[:3])
+        rot = np.column_stack(cols)  # 3x3
+
+        rotated_values: dict[str, list[list[float]]] = {}
+        for term_id, vecs in diag.values_by_term.items():
+            arr = np.asarray(vecs, dtype=np.float64)  # (n_samples, 3)
+            rotated_values[term_id] = (arr @ rot.T).tolist()
+
+        return diag.model_copy(update={
+            "frame": ReferenceFrame.ECLIPJ2000,
+            "values_by_term": rotated_values,
+        })
 
     # -- Introspection -------------------------------------------------------
 
