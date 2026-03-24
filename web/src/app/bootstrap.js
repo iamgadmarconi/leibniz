@@ -54,6 +54,8 @@ import {
   fetchLambertPorkchop,
   fetchLambertTransfer,
   fetchReframe,
+  fetchGroundTracks,
+  fetchTerminator,
   fetchCr3bpInitialCondition,
   fetchCr3bpLibrationPoints,
   fetchCr3bpLibrationPointsBulk,
@@ -274,9 +276,7 @@ function initServicesPhase({ sessionId, els, logger, startup }) {
           ctx.plot.updateGroundTrackMarker(t);
           ctx.plot.updateCoverageMarker(t);
         });
-        ctx.plot.runSensorCoverage().catch((err) => {
-          if (err?.name !== "AbortError") console.warn("Sensor coverage:", err?.message || err);
-        });
+        ctx.plot.runSensorCoverage().catch(() => {});
       },
       addSpacecraftFocusButton,
     },
@@ -474,9 +474,7 @@ async function initControllersPhase({
         plotController.updateCoverageMarker(t);
       });
       // Sensor coverage auto-runs for all sensor-equipped spacecraft
-      plotController.runSensorCoverage().catch((err) => {
-        if (err?.name !== "AbortError") console.warn("Sensor coverage:", err?.message || err);
-      });
+      plotController.runSensorCoverage().catch(() => {});
     },
     addSpacecraftFocusButton,
     bodyColors, bodyMuFallback,
@@ -559,9 +557,23 @@ async function initControllersPhase({
                 reframedDiagList?.[i], t.acceleration_diagnostics,
               ),
             })),
-            ground_tracks: result.ground_tracks,
+            ground_tracks: prior.ground_tracks,
+            terminator: prior.terminator,
           }
         : { ...prior };
+
+      // Ground tracks / terminator only change when the reference body changes.
+      const prevRef = prior._groundTrackRefBody;
+      if (referenceBody !== prevRef) {
+        const [gtResult, termResult] = await Promise.all([
+          fetchGroundTracks(referenceBody),
+          fetchTerminator(referenceBody),
+        ]);
+        merged.ground_tracks = gtResult?.ground_tracks ?? [];
+        merged.terminator = termResult?.terminator ?? null;
+        merged._groundTrackRefBody = referenceBody;
+      }
+
       setLastResult(merged);
       plotController.renderResults(merged, { frameType, referenceBody });
     },

@@ -109,6 +109,43 @@ export function postJson(path, body, { signal } = {}) {
 }
 
 /**
+ * POST JSON body, accept binary (LBE) or JSON response.
+ * Returns { binary: true, arrayBuffer } for LBE responses,
+ * or the parsed JSON object for JSON responses.
+ */
+export async function postBinary(path, body, { signal } = {}) {
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/x-leibniz-binary, application/json",
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Network error while requesting ${path}: ${message}`);
+  }
+
+  if (!response.ok) {
+    const status = `${response.status} ${response.statusText}`.trim();
+    const detail = await readErrorDetail(response);
+    const suffix = detail ? `: ${detail}` : "";
+    throw new Error(`Request failed for ${path} (${status})${suffix}`);
+  }
+
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("x-leibniz-binary")) {
+    return { binary: true, arrayBuffer: await response.arrayBuffer() };
+  }
+  return parseResponseJson(response, path);
+}
+
+/**
  * GET with session-level caching. Avoids re-fetching stable data
  * (e.g. model catalog, body catalog) within the same session.
  */

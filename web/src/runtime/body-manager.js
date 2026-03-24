@@ -405,7 +405,7 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     });
   }
 
-  async function applyBodyEphemeris(bodyEphemeris) {
+  async function applyBodyEphemeris(bodyEphemeris, { immediate = false } = {}) {
     if (!bodyEphemeris) return;
     sctx.bodyEphemerisData = bodyEphemeris;
     const nextBodyIds = new Set(Object.keys(bodyEphemeris));
@@ -422,26 +422,18 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     if (removedBodyIds.length > 0) sctx.hud.removeLabels(removedBodyIds);
 
     const entries = Object.entries(bodyEphemeris);
-    const BODY_BATCH = 1;
-    for (let i = 0; i < entries.length; i += BODY_BATCH) {
-      const batch = entries.slice(i, i + BODY_BATCH);
-      for (const [bodyId, positions] of batch) {
-        syncBodyMesh(bodyId, positions);
-      }
-      await nextFrame();
+    for (const [bodyId, positions] of entries) {
+      syncBodyMesh(bodyId, positions);
     }
+    if (!immediate) await nextFrame();
 
     clearOrbitLines(sctx.scene, sctx.orbitLines);
     sctx.orbitLines = {};
-    const ORBIT_BATCH = 1;
-    for (let i = 0; i < entries.length; i += ORBIT_BATCH) {
-      const batch = entries.slice(i, i + ORBIT_BATCH);
-      for (const [bodyId, positions] of batch) {
-        const line = createOrbitLine(sctx.scene, bodyId, positions, SCENE_SCALE, eclipticToScene);
-        if (line) sctx.orbitLines[bodyId] = line;
-      }
-      await nextFrame();
+    for (const [bodyId, positions] of entries) {
+      const line = createOrbitLine(sctx.scene, bodyId, positions, SCENE_SCALE, eclipticToScene);
+      if (line) sctx.orbitLines[bodyId] = line;
     }
+    if (!immediate) await nextFrame();
   }
 
   // ── Rotation ──────────────────────────────────────────────────────

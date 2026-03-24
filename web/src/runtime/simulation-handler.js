@@ -57,7 +57,7 @@ export function initSimulationHandler(sctx, { bodyManager, getManeuversForScId, 
     sctx.setTrajectoryData(firstStates, firstTimes);
 
     if (body_ephemeris) {
-      await bodyManager.applyBodyEphemeris(body_ephemeris);
+      await bodyManager.applyBodyEphemeris(body_ephemeris, { immediate: true });
     }
 
     for (const t of trajectories) {
@@ -112,7 +112,7 @@ export function initSimulationHandler(sctx, { bodyManager, getManeuversForScId, 
         : {}),
     });
     if (bodyEphemeris) {
-      await bodyManager.applyBodyEphemeris(bodyEphemeris);
+      await bodyManager.applyBodyEphemeris(bodyEphemeris, { immediate: true });
     }
     bodyManager.refreshSceneForCurrentTime();
   }

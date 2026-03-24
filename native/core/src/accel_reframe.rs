@@ -110,6 +110,34 @@ pub fn batch_reframe_accel_diagnostics(
 }
 
 // ---------------------------------------------------------------------------
+// Constant SPICE frame rotation (single pxform call)
+// ---------------------------------------------------------------------------
+
+/// Rotate all acceleration vectors using a constant SPICE rotation matrix.
+///
+/// Computes the 3×3 rotation from `from_frame` to `to_frame` at `epoch_et`
+/// once, then applies it to every sample in the diagnostics.  This is the
+/// right tool for fixed-orientation frame pairs (e.g. J2000 → ECLIPJ2000).
+pub fn reframe_accel_spice_constant(
+    spice: &dyn SpiceBackend,
+    diagnostics: &AccelDiagnostics,
+    from_frame: &str,
+    to_frame: &str,
+    epoch_et: f64,
+) -> LeibnizResult<AccelDiagnostics> {
+    if diagnostics.sample_times.is_empty()
+        || diagnostics.term_ids.is_empty()
+        || diagnostics.values_flat.is_empty()
+    {
+        return Ok(diagnostics.clone());
+    }
+    let rot = spice.pxform(from_frame, to_frame, epoch_et)?;
+    let n_samples = diagnostics.sample_times.len();
+    let rotations = vec![rot; n_samples];
+    Ok(apply_rotations(diagnostics, &rotations))
+}
+
+// ---------------------------------------------------------------------------
 // Single-trajectory entry point (thin wrapper)
 // ---------------------------------------------------------------------------
 
@@ -550,5 +578,54 @@ mod tests {
         let identity = vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]];
         let result = apply_rotations(&diag, &identity);
         assert_eq!(result.values_flat, diag.values_flat);
+    }
+
+    #[test]
+    fn spice_constant_rotates_all_samples() {
+        use crate::errors::LeibnizResult;
+
+        struct MockSpice;
+        impl SpiceBackend for MockSpice {
+            fn load_kernels(&self) -> LeibnizResult<()> {
+                Ok(())
+            }
+            fn validate_body_fixed_frame(&self, _body: &str) -> LeibnizResult<String> {
+                Ok(String::new())
+            }
+            fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+                // 90° rotation about Z
+                Ok([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+            }
+            fn pxform_batch(
+                &self,
+                _from: &str,
+                _to: &str,
+                _ets: &[f64],
+            ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+                unimplemented!()
+            }
+            fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+                unimplemented!()
+            }
+        }
+
+        let diag = make_diagnostics(
+            vec![0.0, 1.0],
+            vec!["total".into()],
+            vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        );
+
+        let result =
+            reframe_accel_spice_constant(&MockSpice, &diag, "J2000", "ECLIPJ2000", 0.0).unwrap();
+
+        // [1,0,0] rotated 90° about Z => [0,1,0]
+        assert!((result.values_flat[0]).abs() < 1e-12);
+        assert!((result.values_flat[1] - 1.0).abs() < 1e-12);
+        assert!((result.values_flat[2]).abs() < 1e-12);
+
+        // [0,1,0] rotated 90° about Z => [-1,0,0]
+        assert!((result.values_flat[3] + 1.0).abs() < 1e-12);
+        assert!((result.values_flat[4]).abs() < 1e-12);
+        assert!((result.values_flat[5]).abs() < 1e-12);
     }
 }

@@ -46,12 +46,13 @@ export function initFrameManager(sctx, { bodyManager, getManeuversForScId, subsc
         frameParams.primary_body = systemSpec.primary;
         frameParams.secondary_body = systemSpec.secondary;
       }
+
       const data = await fetchReframe(frameType, referenceBody, frameParams);
       if (!data || !data.body_ephemeris) return null;
 
       sctx.setFrameContext(data.frame_vectors, referenceBody);
 
-      await bodyManager.applyBodyEphemeris(data.body_ephemeris);
+      await bodyManager.applyBodyEphemeris(data.body_ephemeris, { immediate: true });
 
       const allStates = data.trajectory_states_list || [];
       if (allStates.length > 0 && data.trajectory_times) {
@@ -70,7 +71,9 @@ export function initFrameManager(sctx, { bodyManager, getManeuversForScId, subsc
       }
 
       bodyManager.refreshSceneForCurrentTime();
+
       bodyManager.syncFrameFocus(referenceBody);
+
       return data;
     } catch (e) {
       return null;

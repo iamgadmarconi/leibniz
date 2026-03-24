@@ -2,10 +2,7 @@ use std::{fmt, time::Instant};
 
 use rayon::prelude::*;
 
-use super::{
-    FrameBundle, FrameContext, FrameResult, FrameSpec, groundtrack::GroundTrack,
-    service::FrameService,
-};
+use super::{FrameBundle, FrameContext, FrameResult, FrameSpec, service::FrameService};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
@@ -27,7 +24,7 @@ pub struct BatchFrameItem {
 
 /// Result for a single item within a batch frame transform.
 pub enum BatchFrameItemResult {
-    Ok(Option<Vec<Vec<f64>>>, Option<GroundTrack>),
+    Ok(Option<Vec<Vec<f64>>>),
     Err(LeibnizError),
 }
 
@@ -55,11 +52,9 @@ pub struct BatchFrameRequest {
     pub spec: FrameSpec,
     /// Per-trajectory items.
     pub items: Vec<BatchFrameItem>,
-    /// Number of curve points for ground-track computation.
-    pub n_curve_points: usize,
     /// Index of the trajectory that defines the frame (LVLH reference).
     /// For non-LVLH frames, this trajectory is used for body ephemeris
-    /// transformation and ground-track computation.
+    /// transformation.
     pub reference_index: usize,
 }
 
@@ -69,8 +64,6 @@ pub struct BatchFrameResponse {
     pub body_ephemeris: FrameBundle,
     /// Per-trajectory results in the same order as input items.
     pub trajectory_results: Vec<BatchFrameItemResult>,
-    /// Per-trajectory ground tracks in the same order as input items.
-    pub ground_tracks: Vec<Option<GroundTrack>>,
     /// Wall-clock time for the entire batch in milliseconds.
     pub wall_time_ms: u64,
 }
@@ -120,7 +113,6 @@ impl BatchFrameService {
             return Ok(BatchFrameResponse {
                 body_ephemeris: request.body_ephemeris,
                 trajectory_results: Vec::new(),
-                ground_tracks: Vec::new(),
                 wall_time_ms: 0,
             });
         }
@@ -152,7 +144,6 @@ impl BatchFrameService {
         let n_items = request.items.len();
         let ref_idx = request.reference_index;
         let is_lvlh = request.spec.frame_id() == super::spec::FrameId::Lvlh;
-        let n_curve_points = request.n_curve_points;
 
         // -- Phase 1: Transform reference trajectory (sequential) -----------
         let ref_item = &request.items[ref_idx];
@@ -168,14 +159,11 @@ impl BatchFrameService {
         let FrameResult {
             body_ephemeris: transformed_ephemeris,
             trajectory_states: ref_transformed_states,
-            ground_track: ref_ground_track,
-        } = FrameService::execute(spice, &request.spec, &ref_ctx, n_curve_points)?;
+        } = FrameService::execute(spice, &request.spec, &ref_ctx)?;
 
         // -- Phase 2: Transform remaining trajectories (parallel) -----------
-        // Collect indices that need parallel processing
         let non_ref_indices: Vec<usize> = (0..n_items).filter(|&i| i != ref_idx).collect();
 
-        // Shared references for closures
         let body_ephem_ref = &request.body_ephemeris;
         let sample_times_ref = &request.sample_times;
         let spec_ref = &request.spec;
@@ -195,20 +183,7 @@ impl BatchFrameService {
             };
 
             match super::engines::transform_frame_data(spice, spec_ref, &ctx) {
-                Ok((ephem, states)) => {
-                    let gt = super::groundtrack::compute_ground_track_for_spec(
-                        spice,
-                        spec_ref,
-                        body_ephem_ref,
-                        Some(&item.trajectory_states),
-                        &ephem,
-                        states.as_deref(),
-                        Some(sample_times_ref),
-                        item.trajectory_times.as_deref(),
-                        n_curve_points,
-                    );
-                    (idx, BatchFrameItemResult::Ok(states, gt))
-                }
+                Ok((_ephem, states)) => (idx, BatchFrameItemResult::Ok(states)),
                 Err(e) => (idx, BatchFrameItemResult::Err(e)),
             }
         };
@@ -229,35 +204,19 @@ impl BatchFrameService {
 
         // -- Reassemble results in original order ---------------------------
         let mut results: Vec<Option<BatchFrameItemResult>> = (0..n_items).map(|_| None).collect();
-        results[ref_idx] = Some(BatchFrameItemResult::Ok(
-            ref_transformed_states,
-            ref_ground_track,
-        ));
+        results[ref_idx] = Some(BatchFrameItemResult::Ok(ref_transformed_states));
         for (idx, result) in parallel_results {
             results[idx] = Some(result);
         }
 
-        let mut trajectory_results = Vec::with_capacity(n_items);
-        let mut ground_tracks = Vec::with_capacity(n_items);
-        for r in results {
-            match r.unwrap() {
-                BatchFrameItemResult::Ok(states, gt) => {
-                    ground_tracks.push(gt);
-                    trajectory_results.push(BatchFrameItemResult::Ok(states, None));
-                }
-                err @ BatchFrameItemResult::Err(_) => {
-                    ground_tracks.push(None);
-                    trajectory_results.push(err);
-                }
-            }
-        }
+        let trajectory_results: Vec<BatchFrameItemResult> =
+            results.into_iter().map(Option::unwrap).collect();
 
         let wall_time_ms = started.elapsed().as_millis() as u64;
 
         Ok(BatchFrameResponse {
             body_ephemeris: transformed_ephemeris,
             trajectory_results,
-            ground_tracks,
             wall_time_ms,
         })
     }
@@ -309,7 +268,7 @@ mod tests {
             sample_times: vec![0.0, 100.0],
             spec: body_inertial_spec(),
             items: vec![],
-            n_curve_points: 16,
+
             reference_index: 0,
         };
         let response =
@@ -333,7 +292,7 @@ mod tests {
             reference_states: None,
             reference_times: None,
         };
-        let single = FrameService::execute(None, &spec, &ctx, 16).unwrap();
+        let single = FrameService::execute(None, &spec, &ctx).unwrap();
 
         // Batch transform (one item)
         let request = BatchFrameRequest {
@@ -344,7 +303,7 @@ mod tests {
                 trajectory_states: states,
                 trajectory_times: None,
             }],
-            n_curve_points: 16,
+
             reference_index: 0,
         };
         let batch =
@@ -352,7 +311,7 @@ mod tests {
 
         assert_eq!(batch.trajectory_results.len(), 1);
         let batch_states = match &batch.trajectory_results[0] {
-            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("batch item failed: {e}"),
         };
         let single_states = single.trajectory_states.as_ref().unwrap();
@@ -367,7 +326,7 @@ mod tests {
             sample_times: vec![0.0, 100.0],
             spec: body_inertial_spec(),
             items,
-            n_curve_points: 16,
+
             reference_index: 0,
         };
         let response = BatchFrameService::run(None, request, None).expect("batch should succeed");
@@ -379,7 +338,7 @@ mod tests {
         // Verify each trajectory was offset by earth's position (body_inertial subtracts ref)
         for (i, result) in response.trajectory_results.iter().enumerate() {
             let states = match result {
-                BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
+                BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
                 BatchFrameItemResult::Err(e) => panic!("item {i} failed: {e}"),
             };
             // x0 was (2 + i), earth position at t=0 is [1,0,0], so result x = (2+i) - 1
@@ -405,7 +364,7 @@ mod tests {
             sample_times: vec![0.0, 100.0],
             spec,
             items: vec![good],
-            n_curve_points: 16,
+
             reference_index: 0,
         };
         // Without SPICE loaded, body_fixed_rotating should fail for the reference trajectory.
@@ -424,7 +383,7 @@ mod tests {
             sample_times: vec![0.0, 100.0],
             spec: body_inertial_spec(),
             items,
-            n_curve_points: 16,
+
             reference_index: 0,
         };
         let err =
@@ -439,7 +398,7 @@ mod tests {
             sample_times: vec![0.0, 100.0],
             spec: body_inertial_spec(),
             items: vec![make_trajectory(2.0)],
-            n_curve_points: 16,
+
             reference_index: 5,
         };
         let err = BatchFrameService::run(None, request, None)
@@ -460,7 +419,7 @@ mod tests {
             sample_times: vec![0.0, 100.0],
             spec: body_inertial_spec(),
             items: make_items(),
-            n_curve_points: 16,
+
             reference_index: 0,
         };
         let par_request = BatchFrameRequest {
@@ -468,7 +427,7 @@ mod tests {
             sample_times: vec![0.0, 100.0],
             spec: body_inertial_spec(),
             items: make_items(),
-            n_curve_points: 16,
+
             reference_index: 0,
         };
 
@@ -483,11 +442,11 @@ mod tests {
             .enumerate()
         {
             let s_states = match s {
-                BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
+                BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
                 _ => panic!("sequential item {i} failed"),
             };
             let p_states = match p {
-                BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
+                BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
                 _ => panic!("parallel item {i} failed"),
             };
             for (sv, pv) in s_states.iter().zip(p_states.iter()) {
@@ -538,7 +497,7 @@ mod tests {
                     trajectory_times: Some(vec![0.0]),
                 },
             ],
-            n_curve_points: 16,
+
             reference_index: 0,
         };
 
@@ -550,7 +509,7 @@ mod tests {
 
         // SC0 (reference) should be at origin in its own LVLH frame
         let sc0 = match &response.trajectory_results[0] {
-            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("sc0 failed: {e}"),
         };
         assert!(
@@ -561,7 +520,7 @@ mod tests {
 
         // SC1 should be offset in the radial (+R) direction by ~100 km
         let sc1 = match &response.trajectory_results[1] {
-            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("sc1 failed: {e}"),
         };
         assert!(
@@ -604,7 +563,7 @@ mod tests {
                     trajectory_times: Some(vec![0.0]),
                 },
             ],
-            n_curve_points: 16,
+
             reference_index: 1,
         };
 
@@ -613,7 +572,7 @@ mod tests {
 
         // SC1 (reference, index=1) should be at origin
         let sc1 = match &response.trajectory_results[1] {
-            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("sc1 failed: {e}"),
         };
         assert!(
@@ -624,7 +583,7 @@ mod tests {
 
         // SC0 should be offset ~100 km in the -R direction
         let sc0 = match &response.trajectory_results[0] {
-            BatchFrameItemResult::Ok(s, _gt) => s.as_ref().unwrap(),
+            BatchFrameItemResult::Ok(s) => s.as_ref().unwrap(),
             BatchFrameItemResult::Err(e) => panic!("sc0 failed: {e}"),
         };
         assert!(
@@ -649,7 +608,7 @@ mod tests {
             reference_states: None,
             reference_times: None,
         };
-        let single = FrameService::execute(None, &spec, &ctx, 16).unwrap();
+        let single = FrameService::execute(None, &spec, &ctx).unwrap();
 
         let request = BatchFrameRequest {
             body_ephemeris: ephem,
@@ -663,7 +622,7 @@ mod tests {
                 make_trajectory(3.0),
                 make_trajectory(4.0),
             ],
-            n_curve_points: 16,
+
             reference_index: 0,
         };
         let batch = BatchFrameService::run(None, request, None).unwrap();

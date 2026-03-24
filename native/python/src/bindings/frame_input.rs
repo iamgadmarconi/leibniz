@@ -2,10 +2,7 @@ use std::collections::HashMap;
 
 use native_core::{
     frames,
-    frames::{
-        BatchFrameItem, FrameRequest, GroundTrackRequest, MAX_FRAME_TIME_SAMPLES,
-        MAX_FRAME_TRAJECTORY_STATES, MAX_GROUND_TRACK_TIMES,
-    },
+    frames::{BatchFrameItem, FrameRequest, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES},
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::{
@@ -92,23 +89,6 @@ pub(crate) fn parse_frame_bundle_from_dict(
             MAX_FRAME_TRAJECTORY_STATES,
         )?,
     )
-}
-
-pub(crate) fn parse_ground_track_request(
-    body_ephemeris: &Bound<'_, PyDict>,
-    reference_body: &str,
-    frame_type: &str,
-    frame_params: Option<&Bound<'_, PyDict>>,
-    n_times: usize,
-    n_curve_points: usize,
-) -> PyResult<GroundTrackRequest> {
-    validate_len_limit("ground-track n_times", n_times, MAX_GROUND_TRACK_TIMES)?;
-    Ok(GroundTrackRequest {
-        body_ephemeris: py_ephemeris_to_bundle(body_ephemeris)?,
-        spec: parse_frame_spec(frame_type, reference_body, frame_params)?,
-        n_times,
-        n_curve_points,
-    })
 }
 
 fn array_ephemeris_to_bundle(

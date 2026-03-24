@@ -1,4 +1,3 @@
-import math
 from collections.abc import Mapping
 from typing import Any, Optional
 
@@ -24,28 +23,12 @@ from ..types.specs.events import EventCondition
 from ..catalog.bodies import resolve_soi_km
 from .scenario import Scenario
 from .spacecraft import Spacecraft
-
-try:
-    from leibniz._native import (
-        Integrator as NativeIntegrator,
-        ZonalHarmonics,
-        AtmosphericDrag,
-        SolarRadiationPressure,
-    )
-except ImportError:
-    try:
-        from leibniz._native_dev import (
-            Integrator as NativeIntegrator,
-            ZonalHarmonics,
-            AtmosphericDrag,
-            SolarRadiationPressure,
-        )
-    except ImportError:
-        NativeIntegrator = None  # type: ignore[assignment,misc]
-        ZonalHarmonics = None  # type: ignore[assignment,misc]
-        AtmosphericDrag = None  # type: ignore[assignment,misc]
-        SolarRadiationPressure = None  # type: ignore[assignment,misc]
-
+from leibniz._native import (
+    Integrator as NativeIntegrator,
+    ZonalHarmonics,
+    AtmosphericDrag,
+    SolarRadiationPressure,
+)
 
 
 class PropagationResult:
@@ -610,20 +593,14 @@ class Propagator:
             # Atmospheric drag
             drag = config.drag
             if drag.enabled and body.radius_km:
-                omega_mag = body.rotation_rate
-                pole_ra_rad = math.radians(body.pole_ra)
-                pole_dec_rad = math.radians(body.pole_dec)
-                omega_vec = [
-                    omega_mag * math.cos(pole_dec_rad) * math.cos(pole_ra_rad),
-                    omega_mag * math.cos(pole_dec_rad) * math.sin(pole_ra_rad),
-                    omega_mag * math.sin(pole_dec_rad),
-                ]
-                perturbations.append(AtmosphericDrag(
+                perturbations.append(AtmosphericDrag.from_pole(
                     cd=sat.cd,
                     area_m2=sat.area_m2,
                     mass_kg=sat.mass_kg,
                     body_radius_km=body.radius_km,
-                    omega=omega_vec,
+                    pole_ra_deg=body.pole_ra,
+                    pole_dec_deg=body.pole_dec,
+                    rotation_rate=body.rotation_rate,
                     atmosphere=drag.atmosphere.value,
                     rho0=body.atmo_rho0 if body.atmo_rho0 > 0 else 1.225,
                     h0=body.atmo_h0,
@@ -792,18 +769,31 @@ class Propagator:
         if input_frame == "ECLIPJ2000":
             return diag.model_copy(update={"frame": ReferenceFrame.ECLIPJ2000})
 
-        # Build 3x3 rotation matrix from SPICE by rotating basis vectors
+        # Rotate via native constant-SPICE-rotation (single pxform call)
         epoch = scenario.epoch.value if scenario.epoch else 0.0
-        cols = []
-        for basis in ([1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0]):
-            rotated = _native.spice_rotate_state(basis, input_frame, "ECLIPJ2000", epoch)
-            cols.append(rotated[:3])
-        rot = np.column_stack(cols)  # 3x3
+        n_terms = len(diag.term_ids)
+        n_samples = len(diag.sample_times)
 
-        rotated_values: dict[str, list[list[float]]] = {}
-        for term_id, vecs in diag.values_by_term.items():
-            arr = np.asarray(vecs, dtype=np.float64)  # (n_samples, 3)
-            rotated_values[term_id] = (arr @ rot.T).tolist()
+        # Convert values_by_term (term-major) to flat (sample-major)
+        arr = np.stack(
+            [np.asarray(diag.values_by_term[tid], dtype=np.float64) for tid in diag.term_ids],
+            axis=1,
+        )  # (n_samples, n_terms, 3)
+        values_flat = arr.ravel().tolist()
+
+        raw_dict = {
+            "sample_times": diag.sample_times,
+            "term_ids": diag.term_ids,
+            "values_flat": values_flat,
+        }
+        result = _native.reframe_accel_spice_constant(raw_dict, input_frame, "ECLIPJ2000", epoch)
+
+        # Unpack flat result back to values_by_term
+        result_flat = list(result["values_flat"])
+        result_arr = np.array(result_flat, dtype=np.float64).reshape(n_samples, n_terms, 3)
+        rotated_values: dict[str, list[list[float]]] = {
+            diag.term_ids[j]: result_arr[:, j, :].tolist() for j in range(n_terms)
+        }
 
         return diag.model_copy(update={
             "frame": ReferenceFrame.ECLIPJ2000,

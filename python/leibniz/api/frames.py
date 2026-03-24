@@ -204,12 +204,12 @@ class Frames:
             for name, t in body_ephemeris.items()
         }
 
-        raw = _native.compute_ground_track_terminator(
+        sample_times = np.asarray(times, dtype=np.float64)
+
+        raw = _native.compute_terminator(
             body_ephemeris=body_ephem_dict,
             reference_body=self._reference_body,
-            frame_type="body_fixed_rotating",
-            n_times=len(times),
-            frame_params=self._frame_params or {},
+            sample_times=sample_times,
             n_curve_points=n_curve_points,
         )
 
@@ -218,27 +218,15 @@ class Frames:
 
         latitudes = raw.get("lat", [])
         longitudes = raw.get("lon", [])
-        altitudes = raw.get("altitudes")
-        terminator_raw = raw.get("terminator")
 
         if hasattr(latitudes, "tolist"):
             latitudes = latitudes.tolist()
         if hasattr(longitudes, "tolist"):
             longitudes = longitudes.tolist()
-        if altitudes is not None and hasattr(altitudes, "tolist"):
-            altitudes = altitudes.tolist()
-
-        terminator = None
-        if terminator_raw is not None:
-            if hasattr(terminator_raw, "tolist"):
-                terminator_raw = terminator_raw.tolist()
-            terminator = [[float(v) for v in pt] for pt in terminator_raw] if terminator_raw else None
 
         return GroundTrack(
             latitudes=latitudes,
             longitudes=longitudes,
-            altitudes=altitudes,
-            terminator=terminator,
         )
 
     # -- Internal helpers ----------------------------------------------------

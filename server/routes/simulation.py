@@ -2,7 +2,8 @@
 
 import time
 
-from fastapi import APIRouter
+import numpy as np
+from fastapi import APIRouter, Request
 
 from leibniz.api.elements import KeplerianElements, to_cartesian
 from leibniz.api.propagator import Propagator
@@ -10,6 +11,7 @@ from leibniz.api.simulation import resample_cr3bp_for_display
 from leibniz.types.requests.simulation import SimulationRequest, ValidateEquationsRequest
 from leibniz.types.responses.diagnostics import DiagnosticsResponse
 
+from ..binary import binary_response
 from ..deps import state
 from ..errors import handle_error
 
@@ -33,7 +35,8 @@ def get_models():
 
 @router.post("/simulate")
 @handle_error
-def simulate(req: SimulationRequest):
+@binary_response
+def simulate(req: SimulationRequest, request: Request):
 
     t0 = time.perf_counter()
 
@@ -124,11 +127,20 @@ def simulate(req: SimulationRequest):
     for sc_spec, result in zip(req.spacecraft, results):
         trajectory = result.trajectory
         all_trajectory_objects.append(trajectory)
+
+        # Convert states/times to numpy so the decorator can pack them as binary.
+        states = trajectory.states
+        times = trajectory.times
+        if isinstance(states, list) and len(states) > 0:
+            states = np.array(states, dtype=np.float64)
+        if isinstance(times, list) and len(times) > 0:
+            times = np.array(times, dtype=np.float64)
+
         trajectories.append({
             "name": sc_spec.name,
             "color": sc_spec.color,
-            "times": trajectory.times,
-            "states": trajectory.states,
+            "times": times,
+            "states": states,
             "acceleration_diagnostics": (
                 result.acceleration_diagnostics.model_dump()
                 if result.acceleration_diagnostics else None

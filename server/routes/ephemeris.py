@@ -1,10 +1,12 @@
 """Ephemeris computation routes."""
 
-from fastapi import APIRouter
+import numpy as np
+from fastapi import APIRouter, Request
 
 from leibniz.core.ephemeris import EphemerisService
 from leibniz.types.requests.ephemeris import EphemerisRequest
 
+from ..binary import binary_response
 from ..deps import state
 from ..errors import handle_error
 
@@ -13,7 +15,8 @@ router = APIRouter(prefix="/api", tags=["ephemeris"])
 
 @router.post("/ephemeris")
 @handle_error
-def get_ephemeris(req: EphemerisRequest):
+@binary_response
+def get_ephemeris(req: EphemerisRequest, request: Request):
     ephemeris = EphemerisService.get()
 
     epoch = req.epoch.value
@@ -32,4 +35,15 @@ def get_ephemeris(req: EphemerisRequest):
     if not state.has_trajectory:
         state.cache_result(body_ephem, sample_times=sample_times)
 
-    return raw
+    # Convert position lists to numpy so the decorator can pack them as binary.
+    bodies_out = {}
+    for name, data in raw["bodies"].items():
+        positions = data["positions"]
+        if isinstance(positions, list) and len(positions) > 0:
+            positions = np.array(positions, dtype=np.float64)
+        bodies_out[name] = {"positions": positions}
+
+    return {
+        "sample_times": np.array(sample_times, dtype=np.float64) if sample_times else [],
+        "bodies": bodies_out,
+    }

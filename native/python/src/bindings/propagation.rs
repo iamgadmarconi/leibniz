@@ -1491,11 +1491,60 @@ fn integrate_batch_heterogeneous<'py>(
 }
 
 // ---------------------------------------------------------------------------
+// trajectory_derived_quantities — batch orbital derived quantities
+// ---------------------------------------------------------------------------
+
+/// Compute batch-derived orbital quantities from an (n, 6) state array.
+///
+/// Returns a dict with keys ``radius``, ``speed``, ``angular_momentum``
+/// (n × 3), ``angular_momentum_magnitude``, and (if *mu* given)
+/// ``specific_energy``.
+#[pyfunction]
+#[pyo3(signature = (states, mu = None))]
+fn trajectory_derived_quantities<'py>(
+    py: Python<'py>,
+    states: PyReadonlyArray2<'py, f64>,
+    mu: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use pyo3::exceptions::PyValueError;
+
+    let arr = states.as_array();
+    let shape = arr.shape();
+    let n = shape[0];
+    let dim = shape[1];
+    if dim < 6 {
+        return Err(PyValueError::new_err("states must have >= 6 columns"));
+    }
+    let flat = arr
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("states must be C-contiguous"))?;
+
+    let result = native_core::trajectory_quantities::compute_trajectory_quantities(flat, n, mu);
+
+    let out = PyDict::new(py);
+    out.set_item("radius", PyArray1::from_vec(py, result.radius))?;
+    out.set_item("speed", PyArray1::from_vec(py, result.speed))?;
+    if let Some(energy) = result.specific_energy {
+        out.set_item("specific_energy", PyArray1::from_vec(py, energy))?;
+    }
+    out.set_item(
+        "angular_momentum",
+        flat_to_pyarray2(py, result.angular_momentum_flat, n, 3)?,
+    )?;
+    out.set_item(
+        "angular_momentum_magnitude",
+        PyArray1::from_vec(py, result.angular_momentum_magnitude),
+    )?;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // Module registration
 // ---------------------------------------------------------------------------
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resample_trajectory, m)?)?;
+    m.add_function(wrap_pyfunction!(trajectory_derived_quantities, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_native, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_jit, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_nbody, m)?)?;
