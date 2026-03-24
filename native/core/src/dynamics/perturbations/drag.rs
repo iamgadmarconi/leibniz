@@ -28,6 +28,20 @@ pub struct DragParameters {
     pub omega: [f64; 3],
 }
 
+/// Compute the angular velocity vector from pole orientation and rotation rate.
+///
+/// Returns `rate * [cos(dec)*cos(ra), cos(dec)*sin(ra), sin(dec)]`
+/// where `ra` and `dec` are converted from degrees to radians internally.
+pub fn omega_from_pole(pole_ra_deg: f64, pole_dec_deg: f64, rate: f64) -> [f64; 3] {
+    let ra = pole_ra_deg.to_radians();
+    let dec = pole_dec_deg.to_radians();
+    [
+        rate * dec.cos() * ra.cos(),
+        rate * dec.cos() * ra.sin(),
+        rate * dec.sin(),
+    ]
+}
+
 pub struct DragWithAtmosphereModel {
     cd: f64,
     area_over_mass: f64,
@@ -206,6 +220,30 @@ mod tests {
         fn density_kg_m3(&self, _t: f64, _altitude_km: f64, _lat_rad: f64, _lon_rad: f64) -> f64 {
             self.0
         }
+    }
+
+    #[test]
+    fn omega_from_pole_north_pole() {
+        let omega = super::omega_from_pole(0.0, 90.0, 7.292e-5);
+        assert!(omega[0].abs() < 1e-20);
+        assert!(omega[1].abs() < 1e-20);
+        assert!((omega[2] - 7.292e-5).abs() < 1e-20);
+    }
+
+    #[test]
+    fn omega_from_pole_equator_prime_meridian() {
+        let omega = super::omega_from_pole(0.0, 0.0, 1.0);
+        assert!((omega[0] - 1.0).abs() < 1e-15);
+        assert!(omega[1].abs() < 1e-15);
+        assert!(omega[2].abs() < 1e-15);
+    }
+
+    #[test]
+    fn omega_from_pole_equator_90_deg() {
+        let omega = super::omega_from_pole(90.0, 0.0, 1.0);
+        assert!(omega[0].abs() < 1e-15);
+        assert!((omega[1] - 1.0).abs() < 1e-15);
+        assert!(omega[2].abs() < 1e-15);
     }
 
     #[test]

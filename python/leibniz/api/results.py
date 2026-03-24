@@ -30,6 +30,7 @@ class TrajectoryResult:
         self._trajectory = trajectory
         self._times_arr: Optional[np.ndarray] = None
         self._states_arr: Optional[np.ndarray] = None
+        self._derived: Optional[dict] = None
 
     @property
     def model(self) -> Trajectory:
@@ -87,43 +88,51 @@ class TrajectoryResult:
     # -- Interpolation -------------------------------------------------------
 
     def state_at(self, t: float) -> np.ndarray:
-        """Linearly interpolate the state vector at time t."""
-        times = self.times
-        states = self.states
-        idx = int(np.searchsorted(times, t, side='right')) - 1
-        idx = max(0, min(idx, len(times) - 2))
-        frac = (t - times[idx]) / (times[idx + 1] - times[idx])
-        return states[idx] + frac * (states[idx + 1] - states[idx])
+        """Interpolate the state vector at time t using the native resampler."""
+        target = np.array([t], dtype=np.float64)
+        resampled = _native.resample_trajectory(self.times, self.states, target)
+        return np.asarray(resampled[0], dtype=np.float64)
 
     def position_at(self, t: float) -> np.ndarray:
-        """Linearly interpolate the position at time t."""
+        """Interpolate the position at time t."""
         return self.state_at(t)[:3]
 
     def velocity_at(self, t: float) -> np.ndarray:
-        """Linearly interpolate the velocity at time t."""
+        """Interpolate the velocity at time t."""
         return self.state_at(t)[3:6]
 
     # -- Derived quantities --------------------------------------------------
 
+    def _ensure_derived(self) -> None:
+        """Compute all derived quantities in one native call, cache the result."""
+        if self._derived is not None:
+            return
+        self._derived = _native.trajectory_derived_quantities(self.states)
+
     def radius(self) -> np.ndarray:
         """(n,) orbital radius magnitude in km."""
-        return np.linalg.norm(self.positions, axis=1)
+        self._ensure_derived()
+        return self._derived["radius"]
 
     def speed(self) -> np.ndarray:
         """(n,) speed magnitude in km/s."""
-        return np.linalg.norm(self.velocities, axis=1)
+        self._ensure_derived()
+        return self._derived["speed"]
 
     def specific_energy(self, mu: float) -> np.ndarray:
         """(n,) specific orbital energy [km^2/s^2]."""
-        return 0.5 * self.speed() ** 2 - mu / self.radius()
+        result = _native.trajectory_derived_quantities(self.states, mu=mu)
+        return result["specific_energy"]
 
     def angular_momentum(self) -> np.ndarray:
         """(n, 3) specific angular momentum vectors [km^2/s]."""
-        return np.cross(self.positions, self.velocities)
+        self._ensure_derived()
+        return self._derived["angular_momentum"]
 
     def angular_momentum_magnitude(self) -> np.ndarray:
         """(n,) specific angular momentum magnitude [km^2/s]."""
-        return np.linalg.norm(self.angular_momentum(), axis=1)
+        self._ensure_derived()
+        return self._derived["angular_momentum_magnitude"]
 
     # -- Resampling ----------------------------------------------------------
 

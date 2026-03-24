@@ -173,6 +173,75 @@ impl AtmosphericDrag {
             },
         })
     }
+    /// Construct from pole orientation angles instead of a pre-computed omega vector.
+    ///
+    /// Computes ``omega = rotation_rate * [cos(dec)*cos(ra), cos(dec)*sin(ra), sin(dec)]``
+    /// internally (angles in degrees, rate in rad/s).
+    #[staticmethod]
+    #[pyo3(signature = (
+        cd, area_m2, mass_kg, body_radius_km,
+        pole_ra_deg, pole_dec_deg, rotation_rate,
+        atmosphere="exponential",
+        rho0=1.225, h0=0.0, scale_height=8.5,
+        f107=150.0, f107a=None, ap=4.0, ap_history=None,
+        epoch_day=1.0, epoch_utsec=0.0,
+        weather_sample_times=None, f107_series=None, f107a_series=None,
+        ap_series_flat=None, allow_fallback=false
+    ))]
+    #[expect(clippy::too_many_arguments)]
+    fn from_pole(
+        cd: f64,
+        area_m2: f64,
+        mass_kg: f64,
+        body_radius_km: f64,
+        pole_ra_deg: f64,
+        pole_dec_deg: f64,
+        rotation_rate: f64,
+        atmosphere: &str,
+        rho0: f64,
+        h0: f64,
+        scale_height: f64,
+        f107: f64,
+        f107a: Option<f64>,
+        ap: f64,
+        ap_history: Option<Vec<f64>>,
+        epoch_day: f64,
+        epoch_utsec: f64,
+        weather_sample_times: Option<Vec<f64>>,
+        f107_series: Option<Vec<f64>>,
+        f107a_series: Option<Vec<f64>>,
+        ap_series_flat: Option<Vec<f64>>,
+        allow_fallback: bool,
+    ) -> PyResult<Self> {
+        let omega = native_core::dynamics::perturbations::drag::omega_from_pole(
+            pole_ra_deg,
+            pole_dec_deg,
+            rotation_rate,
+        );
+        Self::new(
+            cd,
+            area_m2,
+            mass_kg,
+            body_radius_km,
+            omega,
+            atmosphere,
+            rho0,
+            h0,
+            scale_height,
+            f107,
+            f107a,
+            ap,
+            ap_history,
+            epoch_day,
+            epoch_utsec,
+            weather_sample_times,
+            f107_series,
+            f107a_series,
+            ap_series_flat,
+            allow_fallback,
+        )
+    }
+
     fn __repr__(&self) -> String {
         "AtmosphericDrag(...)".to_string()
     }

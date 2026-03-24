@@ -26,7 +26,3 @@ nalgebra = "0.33"
 num-complex = "0.4"
 numpy = "0.28.0"
 pyo3 = { version = "0.28.2", features = ["extension-module"] }
-
-[profile.profiling]
-inherits = "release"
-debug = true

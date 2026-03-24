@@ -118,7 +118,7 @@ where
                     let reference = traj_ref
                         .as_ref()
                         .map(|values| values[i])
-                        .unwrap_or(ref_positions[i]);
+                        .unwrap_or_else(|| ref_positions[i]);
                     let out = transform([new_state[0], new_state[1], new_state[2]], reference);
                     new_state[0] = out[0];
                     new_state[1] = out[1];

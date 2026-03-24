@@ -1,6 +1,6 @@
 """Coverage analysis routes: access windows, footprints, swath strips, and coverage grids."""
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from leibniz.api.coverage import CoverageAnalyzer
 from leibniz.api.instruments.instrument import Instrument
@@ -22,6 +22,7 @@ from leibniz.types.models.coverage import (
     SensorCoverageResultItem,
 )
 
+from ..binary import binary_response
 from ..deps import state
 from ..errors import handle_error
 
@@ -102,7 +103,8 @@ def compute_footprint(req: FootprintRequest):
 
 @router.post("/footprint-series")
 @handle_error
-def compute_footprint_series(req: FootprintSeriesRequest):
+@binary_response
+def compute_footprint_series(req: FootprintSeriesRequest, request: Request):
     snap = _require_trajectory(state.snapshot())
     instrument = _instrument_from_spec(req.instrument)
 
@@ -123,7 +125,8 @@ def compute_footprint_series(req: FootprintSeriesRequest):
 
 @router.post("/swath")
 @handle_error
-def compute_swath(req: SwathRequest):
+@binary_response
+def compute_swath(req: SwathRequest, request: Request):
     snap = _require_trajectory(state.snapshot())
     instrument = _instrument_from_spec(req.instrument)
 
@@ -142,7 +145,8 @@ def compute_swath(req: SwathRequest):
 
 @router.post("/grid")
 @handle_error
-def compute_coverage_grid(req: CoverageAnalysisRequest):
+@binary_response
+def compute_coverage_grid(req: CoverageAnalysisRequest, request: Request):
     snap = _require_trajectory(state.snapshot())
     instrument = _instrument_from_spec(req.instrument)
 
@@ -167,7 +171,8 @@ def compute_coverage_grid(req: CoverageAnalysisRequest):
 
 @router.post("/sensor-batch")
 @handle_error
-def sensor_batch(req: SensorBatchRequest):
+@binary_response
+def sensor_batch(req: SensorBatchRequest, request: Request):
     """Batch sensor coverage for N spacecraft.
 
     Accepts an array of {trajectory_index, instrument} items.

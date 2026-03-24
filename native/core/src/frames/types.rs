@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use super::groundtrack;
 use crate::errors::{LeibnizError, LeibnizResult};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,7 +106,6 @@ impl<'a> FrameContext<'a> {
 pub struct FrameResult {
     pub body_ephemeris: FrameBundle,
     pub trajectory_states: Option<Vec<Vec<f64>>>,
-    pub ground_track: Option<groundtrack::GroundTrack>,
 }
 
 pub(crate) fn resolve_body_positions<'a>(

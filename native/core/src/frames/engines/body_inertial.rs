@@ -23,7 +23,6 @@ pub(crate) const fn descriptor() -> FrameDescriptor {
         accepted_params: &[],
         capabilities: FrameCapabilities {
             flat_transform: true,
-            ground_track: true,
             requires_time_context: false,
         },
         parse_spec,
