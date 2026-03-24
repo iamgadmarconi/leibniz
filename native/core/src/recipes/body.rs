@@ -292,7 +292,7 @@ impl Recipe for FlybyRecipe {
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Flyby {
             body,
-            periapsis_km,
+            periapsis_km: _,
             window,
         } = obj
         else {

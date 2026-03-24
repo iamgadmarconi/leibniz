@@ -39,8 +39,6 @@ type SpkposFn = unsafe extern "C" fn(
 type SpkcovFn = unsafe extern "C" fn(*const c_char, c_int, *mut SpiceCell);
 type WncardFn = unsafe extern "C" fn(*const SpiceCell) -> c_int;
 type WnfetdFn = unsafe extern "C" fn(*const SpiceCell, c_int, *mut f64, *mut f64);
-type ScardFn = unsafe extern "C" fn(c_int, *mut SpiceCell);
-
 // --- CSPICE SpiceCell structure ---
 
 const SPICE_CELL_CTRLSZ: usize = 6;
@@ -104,7 +102,6 @@ pub struct CSpiceLibrary {
     spkcov_c: SpkcovFn,
     wncard_c: WncardFn,
     wnfetd_c: WnfetdFn,
-    scard_c: ScardFn,
 }
 
 // SAFETY: CSPICE is not thread-safe, but we protect all access behind a Mutex
@@ -150,7 +147,6 @@ impl CSpiceLibrary {
                 spkcov_c: resolve!(spkcov_c, SpkcovFn),
                 wncard_c: resolve!(wncard_c, WncardFn),
                 wnfetd_c: resolve!(wnfetd_c, WnfetdFn),
-                scard_c: resolve!(scard_c, ScardFn),
                 _lib: lib,
             })
         }

@@ -1,5 +1,5 @@
 use super::{
-    EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
+    EventFn, IntegrationResult, IntegratorDescriptor, IntegratorInput, IntegratorMethod,
     RhsCallback,
     coefficients::dop853 as dop853_coeff,
     common::compute_stages_sparse,
@@ -13,7 +13,6 @@ use super::{
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     events::{event_crossed, event_satisfied},
-    propagation::events::EventOptions,
 };
 
 const S: usize = dop853_coeff::N_STAGES; // 12
@@ -34,31 +33,28 @@ pub(crate) const fn descriptor() -> IntegratorDescriptor {
 }
 
 fn dispatch(
-    config: IntegratorConfig,
+    input: &IntegratorInput<'_>,
     rhs: &mut RhsCallback<'_>,
-    y0: &[f64],
-    t_eval: &[f64],
-    retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
+    let config = input.config;
     validate_tol(config.rtol, config.atol)?;
     validate_steps(config.max_step, config.min_step, config.max_steps)?;
     integrate_dop853(
         rhs,
-        y0,
-        t_eval,
+        input.y0,
+        input.t_eval,
         config.rtol,
         config.atol,
         config.max_step,
         config.min_step,
         config.max_steps,
-        retain_internal_history,
+        input.retain_internal_history,
         event_fn,
-        event_options.direction,
-        event_options.terminal,
-        event_options.xtol,
-        event_options.gtol,
+        input.event_options.direction,
+        input.event_options.terminal,
+        input.event_options.xtol,
+        input.event_options.gtol,
     )
 }
 static C_MAIN: [f64; S] = dop853_coeff::c_main();
@@ -371,7 +367,7 @@ fn dop853_eval_dense(y_old: &[f64], f_cache: &[f64], dim: usize, x: f64, out: &m
 
     for i in (0..IP).rev() {
         let base = i * dim;
-        if (IP - 1 - i) % 2 == 0 {
+        if (IP - 1 - i).is_multiple_of(2) {
             for d in 0..dim {
                 out[d] = (out[d] + f_cache[base + d]) * x;
             }
@@ -404,7 +400,7 @@ fn dop853_eval_dense_pair(
 
     for i in (0..IP).rev() {
         let base = i * dim;
-        if (IP - 1 - i) % 2 == 0 {
+        if (IP - 1 - i).is_multiple_of(2) {
             for d in 0..dim {
                 let value = state_out[d] + f_cache[base + d];
                 deriv_out[d] = value + x * deriv_out[d];
@@ -501,7 +497,7 @@ pub fn integrate_dop853(
     min_step: f64,
     max_steps: usize,
     retain_internal_history: bool,
-    mut event_fn: Option<&mut EventFn<'_>>,
+    event_fn: Option<&mut EventFn<'_>>,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -517,7 +513,7 @@ pub fn integrate_dop853(
     let mut err5_buf = vec![0.0; dim];
     let mut err3_buf = vec![0.0; dim];
 
-    if let Some(event_cb) = event_fn.as_deref_mut() {
+    if let Some(event_cb) = event_fn {
         let mut t = t0;
         let mut y = y0.to_vec();
 

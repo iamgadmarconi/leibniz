@@ -3,20 +3,15 @@ use crate::dynamics::DynamicsModel;
 use crate::{integrators::IntegrationResult, math::norm3};
 
 /// Reference frame in which a burn's delta-V is specified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BurnFrame {
     /// Delta-V in the integration (inertial) frame.
+    #[default]
     Inertial,
     /// Delta-V in the LVLH (RSW) frame: [R=radial, S=along-track, W=cross-track].
     Lvlh,
     /// Delta-V in the VNB frame: [V=velocity, N=normal, B=binormal].
     Vnb,
-}
-
-impl Default for BurnFrame {
-    fn default() -> Self {
-        Self::Inertial
-    }
 }
 
 /// Classification of a maneuver.
@@ -291,7 +286,7 @@ impl ManeuverTrajectory {
                 if model.rhs(t, state, &mut out).is_ok() {
                     derivatives_flat.extend_from_slice(&out);
                 } else {
-                    derivatives_flat.extend(std::iter::repeat(0.0).take(dim));
+                    derivatives_flat.extend(std::iter::repeat_n(0.0, dim));
                 }
             }
         }

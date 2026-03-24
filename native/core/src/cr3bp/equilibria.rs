@@ -301,7 +301,7 @@ fn collinear_a(id: Cr3bpLibrationPointId, gamma: f64) -> LeibnizResult<f64> {
 }
 
 fn collinear_cn(mu: f64, id: Cr3bpLibrationPointId, gamma: f64, n: usize) -> LeibnizResult<f64> {
-    let sign_n = if n % 2 == 0 { 1.0 } else { -1.0 };
+    let sign_n = if n.is_multiple_of(2) { 1.0 } else { -1.0 };
     Ok(match id {
         Cr3bpLibrationPointId::L1 => {
             (mu + sign_n * (1.0 - mu) * gamma.powi((n + 1) as i32)

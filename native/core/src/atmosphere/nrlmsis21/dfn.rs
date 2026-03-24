@@ -453,7 +453,7 @@ pub fn dfnx(
     vz: f64,
     wz: f64,
     hrfact: f64,
-    tpro: &TnProfile,
+    _tpro: &TnProfile,
     dpro: &DnProfile,
 ) -> Result<f64, String> {
     if z < dpro.zmin {

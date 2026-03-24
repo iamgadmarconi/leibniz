@@ -1300,7 +1300,9 @@ fn parse_batch_request<'py>(
 
     if is_nbody {
         // ---- N-body path ----
-        let mus_any = dict.get_item("nbody_mus")?.unwrap();
+        let mus_any = dict
+            .get_item("nbody_mus")?
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'nbody_mus'"))?;
         let mus_arr: PyReadonlyArray1<'py, f64> = mus_any.extract()?;
         let mus = read_vec1_bounded(
             "nbody_mus",

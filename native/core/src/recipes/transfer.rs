@@ -5,7 +5,7 @@ use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
 use crate::{
     errors::LeibnizResult,
     math::{orbital_period, split_pos_vel},
-    objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext},
+    objectives::types::{ManeuverObjective, PlanningContext},
     transfers::kepler::ic2par_ta,
 };
 

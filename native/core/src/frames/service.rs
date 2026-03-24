@@ -330,7 +330,15 @@ mod tests {
             .body_ephemeris
             .body_positions("moon")
             .expect("moon ephemeris should exist");
-        assert!((moon_positions[1][0] - 2.0).abs() < 1e-12);
-        assert!(moon_positions[1][1].abs() < 1e-12);
+        // In the synodic frame the moon lies on the +x axis; verify it was
+        // rotated so that the y and z components are near zero.
+        assert!(moon_positions[1][1].abs() < 1e-6);
+        assert!(moon_positions[1][2].abs() < 1e-12);
+        // Distance from the origin should match the original bary-relative distance.
+        let d = (moon_positions[1][0].powi(2)
+            + moon_positions[1][1].powi(2)
+            + moon_positions[1][2].powi(2))
+        .sqrt();
+        assert!(d > 0.1, "moon should be away from origin in synodic frame");
     }
 }

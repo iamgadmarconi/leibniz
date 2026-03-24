@@ -9,7 +9,7 @@ use std::arch::x86_64::*;
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn load3_lo(v: &[f64; 3]) -> __m128d {
-    _mm_loadu_pd(v.as_ptr())
+    unsafe { _mm_loadu_pd(v.as_ptr()) }
 }
 
 // ---------------------------------------------------------------------------
@@ -49,7 +49,7 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
         let hi = _mm_unpackhi_pd(acc, acc);
         let sum = _mm_add_sd(acc, hi);
         let mut result = _mm_cvtsd_f64(sum);
-        if n % 2 != 0 {
+        if !n.is_multiple_of(2) {
             result += a[n - 1] * b[n - 1];
         }
         result
@@ -75,7 +75,7 @@ pub fn norm(values: &[f64]) -> f64 {
         let hi = _mm_unpackhi_pd(acc, acc);
         let sum = _mm_add_sd(acc, hi);
         let mut result = _mm_cvtsd_f64(sum);
-        if n % 2 != 0 {
+        if !n.is_multiple_of(2) {
             let last = values[n - 1];
             result += last * last;
         }
@@ -105,10 +105,10 @@ pub fn normalize(values: &[f64]) -> Option<Vec<f64>> {
             let v = _mm_loadu_pd(values.as_ptr().add(i * 2));
             _mm_storeu_pd(out.as_mut_ptr().add(i * 2), _mm_mul_pd(v, scale));
         }
-        if len % 2 != 0 {
+        if !len.is_multiple_of(2) {
             out[len - 1] = values[len - 1] * inv;
         }
-        return Some(out);
+        Some(out)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

@@ -121,14 +121,14 @@ fn execute_step(
 
             // Tag VNB escape burns with the departure body's state (for n-body
             // frame resolution), mirroring the capture pattern at lines 168-174.
-            if let Some(body_name) = body {
-                if let Some(body_table) = ctx.find_body(body_name) {
-                    for burn in &mut result.burns {
-                        if burn.frame == crate::maneuvers::types::BurnFrame::Vnb {
-                            let burn_epoch = burn.epoch().unwrap_or(ctx.epoch);
-                            burn.frame_origin = body_table.state_at(burn_epoch);
-                            burn.frame_body = Some(body_name.to_string());
-                        }
+            if let Some(body_name) = body
+                && let Some(body_table) = ctx.find_body(body_name)
+            {
+                for burn in &mut result.burns {
+                    if burn.frame == crate::maneuvers::types::BurnFrame::Vnb {
+                        let burn_epoch = burn.epoch().unwrap_or(ctx.epoch);
+                        burn.frame_origin = body_table.state_at(burn_epoch);
+                        burn.frame_body = Some(body_name.to_string());
                     }
                 }
             }
@@ -221,7 +221,7 @@ fn execute_step(
                         .collect();
 
                     if !angular_targets.is_empty() {
-                        let mut phase2_ctx = capture_ctx.clone();
+                        let mut phase2_ctx = capture_ctx;
                         phase2_ctx.state = capture_result.final_state;
                         phase2_ctx.epoch = capture_result.final_epoch;
                         let model = build_dynamics_model(&phase2_ctx)?;
@@ -324,8 +324,6 @@ fn execute_coast(
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
 ) -> LeibnizResult<StepResult> {
-    use crate::transfers::kepler::propagate_kep;
-
     let (r, v) = split_pos_vel(&ctx.state);
 
     match until {
@@ -499,34 +497,40 @@ pub fn refine_with_primer(
 
     let model = match build_dynamics_model(ctx) {
         Ok(m) => m,
-        Err(_) => return result.clone(),
+        Err(e) => {
+            tracing::debug!("primer refinement skipped: dynamics model build failed: {e}");
+            return result.clone();
+        }
     };
 
     // Primer-in-the-loop NLP re-solve for element targeting problems.
     // When element targets are available, re-solve with adjusted burn count
     // based on primer violations instead of heuristic magnitude tweaking.
-    if let Some(ref targets) = result.element_targets {
-        if !targets.is_empty() && !result.steps_completed.is_empty() {
-            let last_step = result.steps_completed.last().unwrap();
-            match solve_element_targeting_with_primer_loop(
-                model.as_ref(),
-                ctx,
-                targets,
-                last_step,
-                integrator,
-                SolverStrategy::Local,
-                5,
-            ) {
-                Ok(refined_step) => {
-                    if refined_step.delta_v <= result.total_delta_v + 1e-10 {
-                        let mut refined = result.clone();
-                        refined.burns = refined_step.burns;
-                        refined.total_delta_v = refined_step.delta_v;
-                        refined.primer_refined = true;
-                        return refined;
-                    }
+    if let Some(ref targets) = result.element_targets
+        && !targets.is_empty()
+        && !result.steps_completed.is_empty()
+    {
+        let last_step = result.steps_completed.last().unwrap();
+        match solve_element_targeting_with_primer_loop(
+            model.as_ref(),
+            ctx,
+            targets,
+            last_step,
+            integrator,
+            SolverStrategy::Local,
+            5,
+        ) {
+            Ok(refined_step) => {
+                if refined_step.delta_v <= result.total_delta_v + 1e-10 {
+                    let mut refined = result.clone();
+                    refined.burns = refined_step.burns;
+                    refined.total_delta_v = refined_step.delta_v;
+                    refined.primer_refined = true;
+                    return refined;
                 }
-                Err(_) => {}
+            }
+            Err(e) => {
+                tracing::debug!("primer-in-the-loop NLP re-solve failed: {e}");
             }
         }
     }
@@ -568,14 +572,20 @@ pub fn refine_with_primer(
         EventOptions::default(),
     ) {
         Ok(t) => t,
-        Err(_) => return result.clone(),
+        Err(e) => {
+            tracing::debug!("primer refinement skipped: propagation failed: {e}");
+            return result.clone();
+        }
     };
 
     let analysis =
         match crate::maneuvers::primer::analyze_primer(model.as_ref(), &trajectory, &analysis_spec)
         {
             Ok(a) => a,
-            Err(_) => return result.clone(),
+            Err(e) => {
+                tracing::debug!("primer refinement skipped: analysis failed: {e}");
+                return result.clone();
+            }
         };
 
     if analysis.is_optimal {
@@ -601,7 +611,10 @@ pub fn refine_with_primer(
         &opt_spec,
     ) {
         Ok(r) => r,
-        Err(_) => return result.clone(),
+        Err(e) => {
+            tracing::debug!("primer optimization failed: {e}");
+            return result.clone();
+        }
     };
 
     // Accept only if delta-v strictly improved. Accepting "equal delta-v"

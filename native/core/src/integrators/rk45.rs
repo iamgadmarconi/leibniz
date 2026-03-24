@@ -1,5 +1,5 @@
 use super::{
-    EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
+    EventFn, IntegrationResult, IntegratorDescriptor, IntegratorInput, IntegratorMethod,
     RhsCallback,
     coefficients::rk45,
     common::{compute_stages_sparse, rk_error_norm},
@@ -13,7 +13,6 @@ use super::{
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     events::{event_crossed, event_satisfied},
-    propagation::events::EventOptions,
 };
 
 const S: usize = 6;
@@ -61,31 +60,28 @@ pub(crate) const fn descriptor() -> IntegratorDescriptor {
 }
 
 fn dispatch(
-    config: IntegratorConfig,
+    input: &IntegratorInput<'_>,
     rhs: &mut RhsCallback<'_>,
-    y0: &[f64],
-    t_eval: &[f64],
-    retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
+    let config = input.config;
     validate_tol(config.rtol, config.atol)?;
     validate_steps(config.max_step, config.min_step, config.max_steps)?;
     integrate_rk45(
         rhs,
-        y0,
-        t_eval,
+        input.y0,
+        input.t_eval,
         config.rtol,
         config.atol,
         config.max_step,
         config.min_step,
         config.max_steps,
-        retain_internal_history,
+        input.retain_internal_history,
         event_fn,
-        event_options.direction,
-        event_options.terminal,
-        event_options.xtol,
-        event_options.gtol,
+        input.event_options.direction,
+        input.event_options.terminal,
+        input.event_options.xtol,
+        input.event_options.gtol,
     )
 }
 
@@ -247,7 +243,7 @@ pub fn integrate_rk45(
     min_step: f64,
     max_steps: usize,
     retain_internal_history: bool,
-    mut event_fn: Option<&mut EventFn<'_>>,
+    event_fn: Option<&mut EventFn<'_>>,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -262,7 +258,7 @@ pub fn integrate_rk45(
     let mut y_high_buf = vec![0.0; dim];
     let mut err_vec_buf = vec![0.0; dim];
 
-    if let Some(event_cb) = event_fn.as_deref_mut() {
+    if let Some(event_cb) = event_fn {
         let mut t = t0;
         let mut y = y0.to_vec();
 

@@ -1,10 +1,7 @@
-use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
+use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
 /// Recipes for Tier 4 objectives: escape and capture maneuvers.
 use crate::errors::LeibnizResult;
-use crate::{
-    maneuvers::EventCondition,
-    objectives::types::{ManeuverObjective, PlanningContext},
-};
+use crate::objectives::types::{ManeuverObjective, PlanningContext};
 
 // ---------------------------------------------------------------------------
 // Escape

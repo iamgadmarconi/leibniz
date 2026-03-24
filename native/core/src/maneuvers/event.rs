@@ -199,7 +199,7 @@ pub(super) fn propagate_with_events(
                     steps,
                 )?;
 
-                if let Some((t_event, state_at_event)) = found {
+                if let Some((t_event, _state_at_event)) = found {
                     let t_with_offset = t_event + trigger.offset;
                     if t_with_offset > search_end + 1.0e-12 {
                         unresolved.push(orig_idx);

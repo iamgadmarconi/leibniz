@@ -120,6 +120,25 @@ def _reframe_body(req: ReframeRequest, snap):
         except Exception:
             vectors = None
 
+    # Reframe acceleration diagnostics (separate from trajectory transform)
+    reframed_diagnostics = None
+    if snap.diagnostics_list and any(d is not None for d in snap.diagnostics_list):
+        try:
+            all_traj_states = [traj.states for traj in snap.trajectories] if snap.trajectories else []
+            reframed_diagnostics = _native.reframe_accel_diagnostics(
+                snap.diagnostics_list,
+                frame_type,
+                reference_body,
+                snap.body_ephemeris,
+                sample_times.tolist(),
+                all_traj_states,
+                trajectory_times.tolist(),
+                frame_params=frame_params or None,
+                reference_index=ref_index,
+            )
+        except Exception:
+            reframed_diagnostics = None
+
     out = {
         "body_ephemeris": body_ephem,
         "trajectory_states_list": all_trajectory_states,
@@ -127,5 +146,6 @@ def _reframe_body(req: ReframeRequest, snap):
         "ground_tracks": ground_tracks,
         "frame_vectors": vectors,
         "lvlh_reference_index": ref_index if frame_type == "lvlh" else None,
+        "reframed_diagnostics": reframed_diagnostics,
     }
     return out

@@ -163,20 +163,20 @@ impl Lexer {
                 break;
             }
         }
-        if let Some(c) = self.peek() {
-            if c == 'e' || c == 'E' {
+        if let Some(c) = self.peek()
+            && (c == 'e' || c == 'E')
+        {
+            self.advance();
+            if let Some(s) = self.peek()
+                && (s == '+' || s == '-')
+            {
                 self.advance();
-                if let Some(s) = self.peek() {
-                    if s == '+' || s == '-' {
-                        self.advance();
-                    }
-                }
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_digit() {
-                        self.advance();
-                    } else {
-                        break;
-                    }
+            }
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    self.advance();
+                } else {
+                    break;
                 }
             }
         }

@@ -48,18 +48,10 @@ struct StepSampleSlot<T: Copy> {
     value: T,
 }
 
+#[derive(Default)]
 pub struct PerturbationStepContext {
     vector_samples: [Option<StepSampleSlot<[f64; 3]>>; 2],
     rotation_samples: [Option<StepSampleSlot<rotation::RotationSnapshot>>; 2],
-}
-
-impl Default for PerturbationStepContext {
-    fn default() -> Self {
-        Self {
-            vector_samples: [None; 2],
-            rotation_samples: [None; 2],
-        }
-    }
 }
 
 impl PerturbationStepContext {
@@ -70,15 +62,15 @@ impl PerturbationStepContext {
     ) -> [f64; 3] {
         // SAFETY: pointer address used as identity key; provider outlives this context
         let key = provider as *const ephemeris::EphemerisProvider as usize;
-        if let Some(slot) = self.vector_samples[0] {
-            if slot.key == key {
-                return slot.value;
-            }
+        if let Some(slot) = self.vector_samples[0]
+            && slot.key == key
+        {
+            return slot.value;
         }
-        if let Some(slot) = self.vector_samples[1] {
-            if slot.key == key {
-                return slot.value;
-            }
+        if let Some(slot) = self.vector_samples[1]
+            && slot.key == key
+        {
+            return slot.value;
         }
 
         let value = sample();
@@ -90,22 +82,22 @@ impl PerturbationStepContext {
         value
     }
 
-    pub fn rotation_sample(
+    pub(crate) fn rotation_sample(
         &mut self,
         provider: &rotation::RotationProvider,
         sample: impl FnOnce() -> rotation::RotationSnapshot,
     ) -> rotation::RotationSnapshot {
         // SAFETY: pointer address used as identity key; provider outlives this context
         let key = provider as *const rotation::RotationProvider as usize;
-        if let Some(slot) = self.rotation_samples[0] {
-            if slot.key == key {
-                return slot.value;
-            }
+        if let Some(slot) = self.rotation_samples[0]
+            && slot.key == key
+        {
+            return slot.value;
         }
-        if let Some(slot) = self.rotation_samples[1] {
-            if slot.key == key {
-                return slot.value;
-            }
+        if let Some(slot) = self.rotation_samples[1]
+            && slot.key == key
+        {
+            return slot.value;
         }
 
         let value = sample();

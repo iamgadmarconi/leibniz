@@ -39,8 +39,8 @@ pub(super) fn find_nth_event(
 
     // --- Analytical shortcut for apsidal events (two-body only) ---
     // Skipped in n-body mode: Keplerian prediction is inaccurate with perturbations.
-    if ctx.central_body_index.is_none() {
-        if let Some(t_predicted) = predict_apsidal_time(
+    if ctx.central_body_index.is_none()
+        && let Some(t_predicted) = predict_apsidal_time(
             y0,
             ctx.mu,
             condition,
@@ -48,32 +48,32 @@ pub(super) fn find_nth_event(
             t_start,
             t_end,
             &origin_at_start,
-        ) {
-            // Get state at predicted time via Kepler propagation
-            let r = [
-                y0[0] - origin_at_start[0],
-                y0[1] - origin_at_start[1],
-                y0[2] - origin_at_start[2],
-            ];
-            let v = [
-                y0[3] - origin_at_start[3],
-                y0[4] - origin_at_start[4],
-                y0[5] - origin_at_start[5],
-            ];
-            let dt = t_predicted - t_start;
-            let (r_new, v_new) = crate::transfers::kepler::propagate_kep(r, v, dt, ctx.mu);
-            // Add back the central body's state at the predicted time
-            // Use the same body for reconstruction as at t_start (Kepler assumes single body)
-            let origin_at_event = compute_burn_origin(y0, t_predicted, None, ctx);
-            let mut state = y0.to_vec();
-            state[0] = r_new[0] + origin_at_event[0];
-            state[1] = r_new[1] + origin_at_event[1];
-            state[2] = r_new[2] + origin_at_event[2];
-            state[3] = v_new[0] + origin_at_event[3];
-            state[4] = v_new[1] + origin_at_event[4];
-            state[5] = v_new[2] + origin_at_event[5];
-            return Ok(Some((t_predicted, state)));
-        }
+        )
+    {
+        // Get state at predicted time via Kepler propagation
+        let r = [
+            y0[0] - origin_at_start[0],
+            y0[1] - origin_at_start[1],
+            y0[2] - origin_at_start[2],
+        ];
+        let v = [
+            y0[3] - origin_at_start[3],
+            y0[4] - origin_at_start[4],
+            y0[5] - origin_at_start[5],
+        ];
+        let dt = t_predicted - t_start;
+        let (r_new, v_new) = crate::transfers::kepler::propagate_kep(r, v, dt, ctx.mu);
+        // Add back the central body's state at the predicted time
+        // Use the same body for reconstruction as at t_start (Kepler assumes single body)
+        let origin_at_event = compute_burn_origin(y0, t_predicted, None, ctx);
+        let mut state = y0.to_vec();
+        state[0] = r_new[0] + origin_at_event[0];
+        state[1] = r_new[1] + origin_at_event[1];
+        state[2] = r_new[2] + origin_at_event[2];
+        state[3] = v_new[0] + origin_at_event[3];
+        state[4] = v_new[1] + origin_at_event[4];
+        state[5] = v_new[2] + origin_at_event[5];
+        return Ok(Some((t_predicted, state)));
     } // end ctx.central_body_index.is_none()
 
     // --- Numerical path: single propagation with internal step history ---

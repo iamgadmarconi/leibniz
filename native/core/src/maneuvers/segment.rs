@@ -72,10 +72,10 @@ pub(super) fn compute_burn_origin(
     ctx: &super::event_conditions::EventContext,
 ) -> [f64; 6] {
     // Priority 1: event's target body
-    if let Some(cond) = event_condition {
-        if let Some(bi) = cond.target_body_index() {
-            return super::event_conditions::origin_for_body(ctx, bi, t);
-        }
+    if let Some(cond) = event_condition
+        && let Some(bi) = cond.target_body_index()
+    {
+        return super::event_conditions::origin_for_body(ctx, bi, t);
     }
 
     // Priority 2+3: dominant body or central body or static

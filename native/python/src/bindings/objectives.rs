@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use native_core::{
     integrators::{IntegratorConfig, IntegratorMethod},
     maneuvers::{CrossingDirection, EventCondition, ImpulsiveBurnSpec},
@@ -467,7 +469,7 @@ fn parse_context(dict: &Bound<'_, PyDict>) -> PyResult<PlanningContext> {
                 let d = item.downcast::<PyDict>()?;
                 tables.push(parse_body_ephemeris(d)?);
             }
-            Some(tables)
+            Some(Arc::new(tables))
         }
         _ => None,
     };

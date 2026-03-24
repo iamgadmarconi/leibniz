@@ -1,3 +1,4 @@
+pub mod accel_reframe;
 pub mod common;
 pub mod coverage;
 pub mod cr3bp;

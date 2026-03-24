@@ -1,3 +1,4 @@
+pub mod accel_reframe;
 pub mod atmosphere;
 pub mod center_manifold;
 pub mod continuation;

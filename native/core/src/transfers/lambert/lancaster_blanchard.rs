@@ -8,15 +8,15 @@ use super::{
 use crate::math::{add3, cross3, scale3};
 
 const SIGMA_FACTORS: [f64; 25] = [
-    4.000000000000000e-001,
+    4e-1,
     2.142857142857143e-001,
-    4.629629629629630e-002,
+    4.629_629_629_629_63e-2,
     6.628787878787879e-003,
     7.211538461538461e-004,
-    6.365740740740740e-005,
+    6.365_740_740_740_74e-5,
     4.741479925303455e-006,
     3.059406328320802e-007,
-    1.742836409255060e-008,
+    1.742_836_409_255_06e-8,
     8.892477331109578e-010,
     4.110111531986532e-011,
     1.736709384841458e-012,
@@ -31,7 +31,7 @@ const SIGMA_FACTORS: [f64; 25] = [
     3.401398483272306e-026,
     7.762544304774155e-028,
     1.693916882090479e-029,
-    3.541295006766860e-031,
+    3.541_295_006_766_86e-31,
     7.105336187804402e-033,
 ];
 
@@ -104,7 +104,7 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
             let (_, tp_cur, tpp_cur, tppp_cur) = lancaster_blanchard(x_m, q, revolutions);
             let previous = x_m;
             x_m -= 2.0 * tp_cur * tpp_cur / (2.0 * tpp_cur * tpp_cur - tp_cur * tppp_cur);
-            if iterations % 7 != 0 {
+            if !iterations.is_multiple_of(7) {
                 x_m = 0.5 * (previous + x_m);
             }
             tp = tp_cur;
@@ -132,7 +132,7 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
         let t0_mtm = t0 - tm;
         let (_, _, tpp, _) = lancaster_blanchard(x_m, q, revolutions);
 
-        let x0 = if !leftbranch {
+        if !leftbranch {
             let x = (t_mtm / (tpp / 2.0 + t_mtm / (1.0 - x_m).powi(2))).sqrt();
             let mut w = x_m + x;
             w = 4.0 * w / (4.0 + t_mtm) + (1.0 - w).powi(2);
@@ -170,8 +170,7 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
                 ));
             }
             x0
-        };
-        x0
+        }
     };
 
     let mut x = x0;
@@ -183,7 +182,7 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
         value -= t;
         let previous = x;
         x -= 2.0 * value * tp / (2.0 * tp * tp - value * tpp);
-        if iterations % 7 != 0 {
+        if !iterations.is_multiple_of(7) {
             x = 0.5 * (previous + x);
         }
         tx = value;

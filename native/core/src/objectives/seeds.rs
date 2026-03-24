@@ -12,7 +12,7 @@ use crate::{
 };
 
 fn is_angular_idx(idx: usize) -> bool {
-    matches!(idx, 2 | 3 | 4 | 5)
+    matches!(idx, 2..=5)
 }
 
 fn angular_diff(target: f64, current: f64) -> f64 {

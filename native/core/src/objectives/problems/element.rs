@@ -219,10 +219,11 @@ fn generate_multistart_candidates(
             OrbitalElement::Raan | OrbitalElement::Inclination
         ) && delta > PI / 3.0;
 
-        if is_large_angular && n_burns >= 3 {
-            if let Some(c) = make_bielliptic_candidate(&el, ctx, targets, n_burns, period) {
-                candidates.push(c);
-            }
+        if is_large_angular
+            && n_burns >= 3
+            && let Some(c) = make_bielliptic_candidate(&el, ctx, targets, n_burns, period)
+        {
+            candidates.push(c);
         }
     }
 
@@ -385,7 +386,7 @@ fn build_nlp<'a>(
     bounds: Vec<Bounds>,
 ) -> NlpProblem<'a> {
     let n_constraints = targets.len();
-    let y0_obj = y0.to_vec();
+    let _y0_obj = y0.to_vec();
     let y0_con = y0.to_vec();
     let targets_con = targets.to_vec();
 
@@ -593,7 +594,7 @@ fn extract_result(
         })
         .filter(|b| {
             b.magnitude() > 1.0e-10
-                && b.epoch().map_or(false, |e| e.is_finite())
+                && b.epoch().is_some_and(|e| e.is_finite())
                 && b.delta_v.iter().all(|v| v.is_finite())
         })
         .collect();
