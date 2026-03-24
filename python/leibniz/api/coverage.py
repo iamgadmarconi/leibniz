@@ -26,7 +26,7 @@ class CoverageAnalyzer:
 
     Usage::
 
-        analyzer = CoverageAnalyzer()
+        analyzer = CoverageAnalyzer(body_radius_km=6378.137, reference_body="earth")
 
         # From simulation result (handles body-fixed transform internally)
         windows = analyzer.access_windows(
@@ -41,8 +41,9 @@ class CoverageAnalyzer:
 
     def __init__(
         self,
-        body_radius_km: float = 6378.137,
-        reference_body: str = "earth",
+        *,
+        body_radius_km: float,
+        reference_body: str,
     ) -> None:
         self._body_radius_km = body_radius_km
         self._reference_body = reference_body
@@ -457,13 +458,25 @@ class CoverageAnalyzer:
             trajectories, trajectory_indices, body_ephemeris, sample_times,
         )
 
-        # Per-trajectory access window computation (already native Rust per call)
-        results = []
-        for pos, _vel, times in bf_results:
-            windows = self.access_windows_raw(pos, times, stations, config=cfg)
-            results.append(windows)
+        # Batch access window computation — single native call
+        from leibniz._native import compute_access_windows_batch
 
-        return results
+        native_stations = [s.to_native() for s in stations]
+        traj_dicts = [
+            {
+                "positions": np.ascontiguousarray(pos, dtype=np.float64),
+                "times": np.asarray(times, dtype=np.float64),
+            }
+            for pos, _vel, times in bf_results
+        ]
+        batch_results = compute_access_windows_batch(
+            native_stations, traj_dicts,
+            self._body_radius_km, cfg.brent_tol_s, cfg.tca_tol_s,
+        )
+        return [
+            [AccessWindowResult(**w) for w in traj_windows]
+            for traj_windows in batch_results
+        ]
 
     # -- Internal: batch body-fixed frame transformation ----------------------
 
