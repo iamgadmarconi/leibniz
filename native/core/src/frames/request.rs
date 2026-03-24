@@ -6,8 +6,6 @@ use crate::{
 
 pub const MAX_FRAME_TIME_SAMPLES: usize = 250_000;
 pub const MAX_FRAME_TRAJECTORY_STATES: usize = 250_000;
-pub const MAX_GROUND_TRACK_TIMES: usize = 250_000;
-pub const MAX_GROUND_TRACK_CURVE_POINTS: usize = 721;
 
 pub struct FrameRequest {
     body_ephemeris: FrameBundle,
@@ -106,23 +104,8 @@ impl FrameRequest {
         &self,
         spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
-        n_curve_points: usize,
     ) -> LeibnizResult<FrameResult> {
-        validate_curve_points(n_curve_points)?;
-        FrameService::execute(spice, spec, &self.context(), n_curve_points)
-    }
-}
-
-pub struct GroundTrackRequest {
-    pub body_ephemeris: FrameBundle,
-    pub spec: FrameSpec,
-    pub n_times: usize,
-    pub n_curve_points: usize,
-}
-
-impl GroundTrackRequest {
-    pub fn execute(self) -> LeibnizResult<Option<super::groundtrack::GroundTrackTerminator>> {
-        FrameService::compute_ground_track(self)
+        FrameService::execute(spice, spec, &self.context())
     }
 }
 
@@ -131,15 +114,6 @@ pub fn validate_len_limit(label: &str, len: usize, max: usize) -> LeibnizResult<
         return Err(LeibnizError::ValueError(format!(
             "{label} length {} exceeds the supported limit of {}",
             len, max
-        )));
-    }
-    Ok(())
-}
-
-pub fn validate_curve_points(n_curve_points: usize) -> LeibnizResult<()> {
-    if !(2..=MAX_GROUND_TRACK_CURVE_POINTS).contains(&n_curve_points) {
-        return Err(LeibnizError::ValueError(format!(
-            "n_curve_points must be in 2..={MAX_GROUND_TRACK_CURVE_POINTS}"
         )));
     }
     Ok(())

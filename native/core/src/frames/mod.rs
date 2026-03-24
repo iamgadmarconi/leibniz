@@ -1,6 +1,5 @@
 pub mod batch;
 mod engines;
-pub mod groundtrack;
 mod math;
 pub mod request;
 pub mod service;
@@ -17,9 +16,7 @@ pub(crate) use math::{
     resolve_trajectory_times,
 };
 pub use request::{
-    FrameRequest, GroundTrackRequest, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES,
-    MAX_GROUND_TRACK_CURVE_POINTS, MAX_GROUND_TRACK_TIMES, validate_curve_points,
-    validate_len_limit,
+    FrameRequest, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES, validate_len_limit,
 };
 pub use service::{FrameService, transform_positions_flat};
 pub use spec::{FrameId, FrameParamValue, FrameSpec, normalize_frame_type};
