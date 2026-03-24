@@ -183,19 +183,10 @@ pub enum ScanVariable {
 }
 
 /// Constraints on a single recipe step.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StepConstraints {
     pub time_window: Option<TimeWindow>,
     pub max_dv: Option<f64>,
-}
-
-impl Default for StepConstraints {
-    fn default() -> Self {
-        Self {
-            time_window: None,
-            max_dv: None,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

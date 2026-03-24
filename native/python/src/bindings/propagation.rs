@@ -553,7 +553,7 @@ fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<(Vec<ImpulsiveBurnSpec>, b
     let mut out = Vec::with_capacity(burns.len());
     let mut has_event_triggers = false;
     for item in burns.iter() {
-        let dict = item.downcast::<PyDict>().map_err(|_| {
+        let dict = item.cast::<PyDict>().map_err(|_| {
             pyo3::exceptions::PyValueError::new_err(
                 "each burn must be a dict with 'epoch' or 'trigger', and 'delta_v'",
             )
@@ -563,7 +563,7 @@ fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<(Vec<ImpulsiveBurnSpec>, b
         let dv_any = dict.get_item("delta_v")?.ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err("burn missing 'delta_v' (list of 3 floats)")
         })?;
-        let dv_list = dv_any.downcast::<PyList>().map_err(|_| {
+        let dv_list = dv_any.cast::<PyList>().map_err(|_| {
             pyo3::exceptions::PyValueError::new_err("delta_v must be a list of 3 floats")
         })?;
         if dv_list.len() != 3 {
@@ -594,7 +594,7 @@ fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<(Vec<ImpulsiveBurnSpec>, b
         // Parse optional frame_origin
         let mut frame_origin = [0.0f64; 6];
         if let Some(origin_any) = dict.get_item("frame_origin")? {
-            if let Ok(origin_list) = origin_any.downcast::<PyList>() {
+            if let Ok(origin_list) = origin_any.cast::<PyList>() {
                 let n = origin_list.len().min(6);
                 for j in 0..n {
                     frame_origin[j] = origin_list.get_item(j)?.extract().unwrap_or(0.0);
@@ -610,7 +610,7 @@ fn parse_burns(burns: &Bound<'_, PyList>) -> PyResult<(Vec<ImpulsiveBurnSpec>, b
             // Event-triggered burn
             has_event_triggers = true;
             let trigger = trigger_any
-                .downcast::<PyDict>()
+                .cast::<PyDict>()
                 .map_err(|_| pyo3::exceptions::PyValueError::new_err("trigger must be a dict"))?;
             let event_trigger = parse_event_trigger(trigger)?;
             let mut s = ImpulsiveBurnSpec::event_triggered(event_trigger, [vx, vy, vz], frame);
@@ -672,7 +672,7 @@ fn parse_event_trigger(dict: &Bound<'_, PyDict>) -> PyResult<EventTrigger> {
 
     // Parse optional window [t_min, t_max]
     let window: Option<[f64; 2]> = dict.get_item("window")?.and_then(|v| {
-        let list = v.downcast::<PyList>().ok()?;
+        let list = v.cast::<PyList>().ok()?;
         if list.len() == 2 {
             let a: f64 = list.get_item(0).ok()?.extract().ok()?;
             let b: f64 = list.get_item(1).ok()?.extract().ok()?;
@@ -1278,7 +1278,7 @@ fn parse_batch_request<'py>(
     let (burn_specs, _has_event_burns) = match dict.get_item("burns")? {
         Some(v) => {
             let list = v
-                .downcast::<PyList>()
+                .cast::<PyList>()
                 .map_err(|_| pyo3::exceptions::PyValueError::new_err("'burns' must be a list"))?;
             parse_burns(list)?
         }
@@ -1300,7 +1300,9 @@ fn parse_batch_request<'py>(
 
     if is_nbody {
         // ---- N-body path ----
-        let mus_any = dict.get_item("nbody_mus")?.unwrap();
+        let mus_any = dict
+            .get_item("nbody_mus")?
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'nbody_mus'"))?;
         let mus_arr: PyReadonlyArray1<'py, f64> = mus_any.extract()?;
         let mus = read_vec1_bounded(
             "nbody_mus",
@@ -1397,7 +1399,7 @@ fn parse_batch_request<'py>(
             .get_item("params")?
             .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'params'"))?;
         let params = params
-            .downcast::<PyDict>()
+            .cast::<PyDict>()
             .map_err(|_| pyo3::exceptions::PyValueError::new_err("'params' must be a dict"))?;
         let params_map = extract_params(params)?;
         let model_spec = dynamics::parse_model_spec(&model_id, &params_map).map_err(to_py_err)?;
@@ -1450,7 +1452,7 @@ fn integrate_batch_heterogeneous<'py>(
 
     for item in requests.iter() {
         let dict = item
-            .downcast::<PyDict>()
+            .cast::<PyDict>()
             .map_err(|_| pyo3::exceptions::PyValueError::new_err("each request must be a dict"))?;
         rust_requests.push(parse_batch_request(py, dict)?);
     }

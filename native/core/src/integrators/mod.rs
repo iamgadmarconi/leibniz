@@ -13,14 +13,20 @@ pub mod symplectic;
 pub(crate) mod utils;
 
 pub type RhsCallback<'a> = dyn FnMut(f64, &[f64], &mut [f64]) -> LeibnizResult<()> + 'a;
+
+/// Bundles the non-callback parameters for integrator dispatch.
+pub struct IntegratorInput<'a> {
+    pub config: IntegratorConfig,
+    pub y0: &'a [f64],
+    pub t_eval: &'a [f64],
+    pub retain_internal_history: bool,
+    pub event_options: &'a EventOptions,
+}
+
 pub(crate) type IntegratorDispatchFn = for<'rhs, 'event> fn(
-    IntegratorConfig,
+    &IntegratorInput<'_>,
     &mut RhsCallback<'rhs>,
-    &[f64],
-    &[f64],
-    bool,
     Option<&mut EventFn<'event>>,
-    &EventOptions,
 ) -> LeibnizResult<IntegrationResult>;
 
 pub enum EventFn<'a> {
@@ -175,15 +181,14 @@ pub fn dispatch(
     event_fn: Option<&mut EventFn<'_>>,
     event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
-    (config.method.descriptor().dispatch)(
+    let input = IntegratorInput {
         config,
-        rhs,
         y0,
-        t_vec,
+        t_eval: t_vec,
         retain_internal_history,
-        event_fn,
         event_options,
-    )
+    };
+    (config.method.descriptor().dispatch)(&input, rhs, event_fn)
 }
 
 pub fn descriptors() -> &'static [IntegratorDescriptor] {

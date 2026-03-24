@@ -47,6 +47,10 @@ pub struct CoverageBatchItem {
 }
 
 /// Result for one item within a batch.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Ok path is the hot path; boxing adds indirection"
+)]
 pub enum CoverageBatchItemResult {
     Ok(CoverageItemResponse),
     Err(LeibnizError),

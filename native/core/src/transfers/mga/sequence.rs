@@ -76,10 +76,10 @@ fn enumerate_recursive(
     for &candidate in &config.flyby_candidates {
         // Skip consecutive identical flybys unless resonant is allowed
         if !config.allow_resonant {
-            if let Some(&last) = current.last() {
-                if last == candidate {
-                    continue;
-                }
+            if let Some(&last) = current.last()
+                && last == candidate
+            {
+                continue;
             }
             if current.is_empty() && candidate == config.departure_idx {
                 continue;

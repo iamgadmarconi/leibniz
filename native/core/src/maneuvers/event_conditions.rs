@@ -1,4 +1,4 @@
-use super::types::{CrossingDirection, EventCondition};
+use super::types::EventCondition;
 /// Event condition functions for event-triggered burns.
 ///
 /// Each `EventCondition` maps to a scalar function g(t, y) whose zero-crossings
@@ -125,7 +125,7 @@ impl BodyPositionProvider {
         }
 
         // Binary search for bracket
-        let idx = match ts.binary_search_by(|v| v.partial_cmp(&t).unwrap()) {
+        let idx = match ts.binary_search_by(|v| v.total_cmp(&t)) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         };
@@ -606,7 +606,7 @@ fn conical_shadow_factor(
     let alpha_occ = (r_occ / dist_sc).asin();
 
     // Angular separation between sun and occulting body as seen from spacecraft
-    let cos_sep = dot3(
+    let _cos_sep = dot3(
         [d_sun[0] - d_sc[0], d_sun[1] - d_sc[1], d_sun[2] - d_sc[2]],
         [-d_sc[0], -d_sc[1], -d_sc[2]],
     );
@@ -648,6 +648,7 @@ fn conical_shadow_factor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::maneuvers::CrossingDirection;
 
     const MU_EARTH: f64 = 398_600.4418;
 

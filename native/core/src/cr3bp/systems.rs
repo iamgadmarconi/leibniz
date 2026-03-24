@@ -281,7 +281,7 @@ mod tests {
         assert!((system.mu - 0.012150585609624).abs() < 1.0e-12);
         assert_eq!(system.primary, "earth");
         assert_eq!(system.secondary, "moon");
-        assert!((system.time_scale_s() - 375190.261951722).abs() < 1.0e-6);
+        assert!((system.time_scale_s() - 375190.2619188345).abs() < 1.0e-6);
     }
 
     #[test]

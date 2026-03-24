@@ -14,22 +14,7 @@ num-complex = "0.4"
 libloading = "0.8"
 rayon = "1.10"
 thiserror = "2"
-
-[dev-dependencies]
-criterion = "0.8.2"
-
-[[bench]]
-name = "rk_integrators"
-path = "../../_debug/benches/rk_integrators.rs"
-harness = false
-
-[[example]]
-name = "profile_mga"
-path = "../../_debug/mga/profile_mga.rs"
-
-[[example]]
-name = "profile_frames"
-path = "../../_debug/examples/profile_frames.rs"
+tracing = "0.1"
 
 [lints]
 workspace = true

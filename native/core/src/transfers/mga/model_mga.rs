@@ -158,10 +158,11 @@ pub(super) fn evaluate_mga_trajectory(
     let onboard_dv = total_flyby_dv + arrival_dv;
 
     let mut objective_penalty = flyby_penalty;
-    if let Some(cap) = launch_vinf_cap {
-        if cap.is_finite() && launch_vinf > cap {
-            objective_penalty += launch_vinf - cap;
-        }
+    if let Some(cap) = launch_vinf_cap
+        && cap.is_finite()
+        && launch_vinf > cap
+    {
+        objective_penalty += launch_vinf - cap;
     }
 
     let n_bodies = sequence.body_indices.len();

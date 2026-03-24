@@ -320,7 +320,7 @@ fn select_manifold_eigenvector(
 }
 
 fn unpack_states<const N: usize>(flat: &[f64]) -> LeibnizResult<Vec<[f64; N]>> {
-    if flat.len() % N != 0 {
+    if !flat.len().is_multiple_of(N) {
         return Err(LeibnizError::Runtime(format!(
             "state history length {} is not divisible by {}",
             flat.len(),

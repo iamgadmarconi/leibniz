@@ -12,23 +12,14 @@ use native_core::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EclipseModel {
     Cylindrical = 0,
     Conical = 1,
 }
 
-impl EclipseModel {
-    pub(crate) fn to_core(self) -> CoreEclipseModel {
-        match self {
-            Self::Cylindrical => CoreEclipseModel::Cylindrical,
-            Self::Conical => CoreEclipseModel::Conical,
-        }
-    }
-}
-
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ZonalHarmonics {
     pub(crate) config: PerturbationConfig,
@@ -60,7 +51,7 @@ impl ZonalHarmonics {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Egm2008 {
     pub(crate) config: PerturbationConfig,
@@ -92,7 +83,7 @@ impl Egm2008 {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct AtmosphericDrag {
     pub(crate) config: PerturbationConfig,
@@ -187,7 +178,7 @@ impl AtmosphericDrag {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SolarRadiationPressure {
     pub(crate) config: PerturbationConfig,

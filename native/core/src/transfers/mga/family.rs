@@ -22,16 +22,11 @@ impl LambertFamily {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum MgaLambertMode {
+    #[default]
     GeometryDerived,
     AssignedFamilies(Vec<LambertFamily>),
-}
-
-impl Default for MgaLambertMode {
-    fn default() -> Self {
-        Self::GeometryDerived
-    }
 }
 
 #[derive(Debug, Clone)]

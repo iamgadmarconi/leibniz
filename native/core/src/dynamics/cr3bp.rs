@@ -132,18 +132,18 @@ pub fn jacobian(x: f64, y: f64, z: f64, mu: f64) -> [f64; 36] {
     let mut f = [0.0_f64; 36];
 
     // Upper-right identity block: d(pos)/d(vel)
-    f[0 * 6 + 3] = 1.0; // F[0,3]
-    f[1 * 6 + 4] = 1.0; // F[1,4]
+    f[3] = 1.0; // F[0,3]
+    f[6 + 4] = 1.0; // F[1,4]
     f[2 * 6 + 5] = 1.0; // F[2,5]
 
     // Lower-left: second-derivative-of-potential block
-    f[3 * 6 + 0] = omgxx;
+    f[3 * 6] = omgxx;
     f[3 * 6 + 1] = omgxy;
     f[3 * 6 + 2] = omgxz;
-    f[4 * 6 + 0] = omgxy;
+    f[4 * 6] = omgxy;
     f[4 * 6 + 1] = omgyy;
     f[4 * 6 + 2] = omgyz;
-    f[5 * 6 + 0] = omgxz;
+    f[5 * 6] = omgxz;
     f[5 * 6 + 1] = omgyz;
     f[5 * 6 + 2] = omgzz;
 

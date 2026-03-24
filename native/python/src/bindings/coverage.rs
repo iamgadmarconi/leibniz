@@ -257,8 +257,6 @@ fn compute_footprint_series<'py>(
         Some(ref ecl) => {
             let ecl_list = PyList::empty(py);
             for pts in ecl {
-                let flat: Vec<f64> = pts.iter().flat_map(|p| p.iter().copied()).collect();
-                let n_pts = pts.len();
                 let arr = numpy::PyArray2::from_vec2(
                     py,
                     &pts.iter().map(|p| p.to_vec()).collect::<Vec<_>>(),
@@ -396,7 +394,7 @@ fn to_degrees_vec(radians: Vec<f64>) -> Vec<f64> {
 // ---------------------------------------------------------------------------
 
 /// Parse a single batch item dict into a `CoverageBatchItem`.
-fn parse_batch_item(py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<CoverageBatchItem> {
+fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<CoverageBatchItem> {
     let positions: PyReadonlyArray2<'_, f64> = dict
         .get_item("positions")?
         .ok_or_else(|| PyValueError::new_err("batch item missing 'positions'"))?
@@ -509,7 +507,7 @@ fn compute_sensor_coverage_batch<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut batch_items: Vec<CoverageBatchItem> = Vec::with_capacity(items.len());
     for item in items.iter() {
-        let dict = item.downcast::<PyDict>()?;
+        let dict = item.cast::<PyDict>()?;
         batch_items.push(parse_batch_item(py, dict)?);
     }
 

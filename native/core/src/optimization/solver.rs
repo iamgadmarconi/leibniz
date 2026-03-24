@@ -8,7 +8,7 @@ use super::de::{self, DeOptions};
 use super::{
     mbh::{self, MbhOptions},
     sqp::{self, NlpProblem},
-    types::{OptimizationResult, SqpOptions, TerminationReason},
+    types::{OptimizationResult, SqpOptions},
 };
 
 /// Unified optimization algorithm interface (PaGMO UDA equivalent).

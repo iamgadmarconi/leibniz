@@ -130,6 +130,10 @@ impl ProviderBundleSpec {
         self.specs.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
     pub fn vector_count(&self) -> usize {
         self.specs
             .values()

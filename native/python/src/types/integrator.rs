@@ -1,7 +1,7 @@
 use native_core::integrators::{IntegratorConfig, IntegratorMethod};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrationMethod {
     Fixed = 0,
@@ -28,7 +28,7 @@ impl IntegrationMethod {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Integrator {
     pub(crate) config: IntegratorConfig,

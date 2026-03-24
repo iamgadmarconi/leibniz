@@ -245,13 +245,12 @@ impl<T: Copy> TimeSampleCache<T> {
     }
 
     pub fn get_or_update(&self, t: f64, compute: impl FnOnce() -> T) -> T {
-        if let Ok(state) = self.state.read() {
-            if let Some(cached) = *state {
-                if cached.t == t {
-                    self.telemetry.record_hit();
-                    return cached.value;
-                }
-            }
+        if let Ok(state) = self.state.read()
+            && let Some(cached) = *state
+            && cached.t == t
+        {
+            self.telemetry.record_hit();
+            return cached.value;
         }
 
         self.telemetry.record_miss();

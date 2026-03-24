@@ -63,6 +63,13 @@ impl NativeSpiceBackend {
         })
     }
 
+    /// Acquire the SPICE mutex, recovering from poison if a prior thread panicked.
+    fn lock_inner(&self) -> LeibnizResult<std::sync::MutexGuard<'_, NativeSpiceInner>> {
+        self.inner.lock().map_err(|_| {
+            LeibnizError::runtime("SPICE backend mutex poisoned by a prior thread panic")
+        })
+    }
+
     fn resolve_kernel_dir() -> LeibnizResult<PathBuf> {
         if let Ok(dir) = std::env::var("LEIBNIZ_KERNELS") {
             let p = PathBuf::from(&dir);
@@ -84,7 +91,7 @@ impl NativeSpiceBackend {
 
     /// Load a single kernel file by absolute path.
     pub fn furnsh(&self, path: &str) -> LeibnizResult<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         if inner.loaded_kernels.contains(path) {
             return Ok(());
         }
@@ -95,13 +102,13 @@ impl NativeSpiceBackend {
 
     /// Convert UTC time string to ephemeris time (ET / TDB seconds past J2000).
     pub fn utc2et(&self, utcstr: &str) -> LeibnizResult<f64> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         inner.lib.utc2et(utcstr)
     }
 
     /// Convert ephemeris time to UTC string.
     pub fn et2utc(&self, et: f64, format: &str, prec: i32) -> LeibnizResult<String> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         inner.lib.et2utc(et, format, prec)
     }
 
@@ -114,7 +121,7 @@ impl NativeSpiceBackend {
         abcorr: &str,
         observer: &str,
     ) -> LeibnizResult<([f64; 6], f64)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         inner.lib.spkezr(target, et, frame, abcorr, observer)
     }
 
@@ -127,13 +134,13 @@ impl NativeSpiceBackend {
         abcorr: &str,
         observer: &str,
     ) -> LeibnizResult<([f64; 3], f64)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         inner.lib.spkpos(target, et, frame, abcorr, observer)
     }
 
     /// Get frame code for a frame name. Returns 0 if not found.
     pub fn namfrm_code(&self, name: &str) -> LeibnizResult<i32> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         inner.lib.namfrm(name)
     }
 
@@ -143,7 +150,7 @@ impl NativeSpiceBackend {
         kernel_paths: &[String],
         spice_id: i32,
     ) -> LeibnizResult<Vec<(f64, f64)>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         inner.lib.spk_coverage(kernel_paths, spice_id)
     }
 
@@ -297,7 +304,7 @@ impl NativeSpiceBackend {
             .map_err(|_| LeibnizError::Runtime("Abcorr string contains null byte".into()))?;
         let c_obs = CString::new(observer)
             .map_err(|_| LeibnizError::Runtime("Observer name contains null byte".into()))?;
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         let mut results = Vec::with_capacity(ets.len());
         for &et in ets {
             results.push(unsafe {
@@ -317,7 +324,7 @@ impl NativeSpiceBackend {
 impl SpiceBackend for NativeSpiceBackend {
     fn load_kernels(&self) -> LeibnizResult<()> {
         let kernel_dir = Self::resolve_kernel_dir()?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner()?;
         let all_kernels = CORE_KERNEL_FILES
             .iter()
             .chain(ASTEROID_KERNEL_FILES.iter())
@@ -337,7 +344,7 @@ impl SpiceBackend for NativeSpiceBackend {
 
     fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
         let frame_name = format!("IAU_{}", body_name.to_uppercase());
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         let code = inner.lib.namfrm(&frame_name)?;
         if code > 0 {
             Ok(frame_name)
@@ -349,12 +356,12 @@ impl SpiceBackend for NativeSpiceBackend {
     }
 
     fn pxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         inner.lib.pxform(from_frame, to_frame, et)
     }
 
     fn sxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         inner.lib.sxform(from_frame, to_frame, et)
     }
 
@@ -368,7 +375,7 @@ impl SpiceBackend for NativeSpiceBackend {
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
         let c_to = CString::new(to_frame)
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner()?;
         let mut results = Vec::with_capacity(ets.len());
         for &et in ets {
             results.push(unsafe { inner.lib.pxform_raw(c_from.as_ptr(), c_to.as_ptr(), et)? });

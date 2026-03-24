@@ -80,7 +80,7 @@ fn transform_with_spice(
 ///
 /// Returns `R` such that `r_rotating = R^T · r_inertial`.  The rows of
 /// `R` are ê_x, ê_y, ê_z, so `R^T · v` projects `v` onto the synodic axes.
-fn synodic_rotation_matrix(
+pub(crate) fn synodic_rotation_matrix(
     p_pos: [f64; 3],
     s_pos: [f64; 3],
     p_vel: [f64; 3],
