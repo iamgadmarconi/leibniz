@@ -207,6 +207,21 @@ fn spice_rotate_state(
     Ok(result.to_vec())
 }
 
+/// Batch-compute frame transformation matrices at an array of ET times.
+/// Returns a list of 3×3 rotation matrices, one per time.
+#[pyfunction]
+fn spice_pxform_batch(
+    from_frame: &str,
+    to_frame: &str,
+    times: Vec<f64>,
+) -> PyResult<Vec<[[f64; 3]; 3]>> {
+    let spice = global_native_spice().map_err(to_py_err)?;
+    use native_core::spice::SpiceBackend;
+    spice
+        .pxform_batch(from_frame, to_frame, &times)
+        .map_err(to_py_err)
+}
+
 /// Offset CR3BP barycentric-inertial trajectory to heliocentric using SPICE.
 #[pyfunction]
 #[pyo3(signature = (states, times, primary, secondary, mu, frame = "ECLIPJ2000"))]
@@ -256,5 +271,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         spice_offset_cr3bp_to_heliocentric,
         m
     )?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_pxform_batch, m)?)?;
     Ok(())
 }

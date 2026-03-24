@@ -90,10 +90,10 @@ class TrajectoryResult:
         """Linearly interpolate the state vector at time t."""
         times = self.times
         states = self.states
-        return np.array([
-            float(np.interp(t, times, states[:, i]))
-            for i in range(states.shape[1])
-        ])
+        idx = int(np.searchsorted(times, t, side='right')) - 1
+        idx = max(0, min(idx, len(times) - 2))
+        frac = (t - times[idx]) / (times[idx + 1] - times[idx])
+        return states[idx] + frac * (states[idx + 1] - states[idx])
 
     def position_at(self, t: float) -> np.ndarray:
         """Linearly interpolate the position at time t."""
