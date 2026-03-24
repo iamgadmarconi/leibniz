@@ -1,18 +1,14 @@
 #[derive(Debug, thiserror::Error)]
 pub enum LeibnizError {
-    #[error("{0}")]
+    #[error("validation: {0}")]
     Validation(String),
-    #[error("{0}")]
-    ModelConfig(String),
-    #[error("{0}")]
-    ProviderConfig(String),
-    #[error("{0}")]
-    EventConfig(String),
-    #[error("{0}")]
+    #[error("config: {0}")]
+    Config(String),
+    #[error("integration failed: {0}")]
     Integration(String),
     #[error("{0}")]
     Runtime(String),
-    #[error("{0}")]
+    #[error("value: {0}")]
     ValueError(String),
     /// Wraps an error from an external callback (e.g. a Python RHS or event function).
     #[error(transparent)]
@@ -32,16 +28,23 @@ impl LeibnizError {
         Self::Validation(msg.into())
     }
 
+    pub fn config(msg: impl Into<String>) -> Self {
+        Self::Config(msg.into())
+    }
+
+    /// Alias for `config` — kept for call-site clarity in model setup code.
     pub fn model_config(msg: impl Into<String>) -> Self {
-        Self::ModelConfig(msg.into())
+        Self::Config(msg.into())
     }
 
+    /// Alias for `config` — kept for call-site clarity in provider setup code.
     pub fn provider_config(msg: impl Into<String>) -> Self {
-        Self::ProviderConfig(msg.into())
+        Self::Config(msg.into())
     }
 
+    /// Alias for `config` — kept for call-site clarity in event setup code.
     pub fn event_config(msg: impl Into<String>) -> Self {
-        Self::EventConfig(msg.into())
+        Self::Config(msg.into())
     }
 
     pub fn integration(msg: impl Into<String>) -> Self {

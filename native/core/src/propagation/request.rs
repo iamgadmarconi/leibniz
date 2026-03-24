@@ -433,12 +433,14 @@ mod tests {
 
     #[test]
     fn rejects_misaligned_provider_bundle_lengths() {
+        // 2 sample times require 2*3=6 position values; supplying only 4 triggers
+        // the stride-length check inside SampledSeries::validate.
         let mut request = base_request();
         request.providers.insert_vector(
             ProviderKey::Sun,
             SampledVectorProviderSpec::new(
                 Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 1.0]),
-                Arc::<[f64]>::from(vec![0.0]),
+                Arc::<[f64]>::from(vec![0.0, 1.0]),
             ),
         );
         let err = PropagationRequest::validate(&request)

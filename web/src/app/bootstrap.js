@@ -100,6 +100,27 @@ import { createArtifactDrawerToggle, createWorkflowArtifactPanelOpener, moveCr3b
 
 const ARTIFACT_LIBRARY_STORAGE_KEY = "leibniz:workflow-artifacts:v2";
 
+/**
+ * Convert reframed acceleration diagnostics from flat wire format
+ * (sample_times, term_ids, values_flat) into the values_by_term dict
+ * that the perturbation plot expects.
+ */
+function mergeReframedDiagnostics(reframed, original) {
+  if (!reframed || !original) return original;
+  const { sample_times, term_ids, values_flat } = reframed;
+  if (!sample_times || !term_ids || !values_flat) return original;
+  const values_by_term = {};
+  for (const tid of term_ids) values_by_term[tid] = [];
+  let k = 0;
+  for (let i = 0; i < sample_times.length; i++) {
+    for (const tid of term_ids) {
+      values_by_term[tid].push([values_flat[k], values_flat[k + 1], values_flat[k + 2]]);
+      k += 3;
+    }
+  }
+  return { ...original, sample_times, term_ids, values_by_term };
+}
+
 function createStartupProgressReporter(loading) {
   let status = "Preparing mission control";
   let detail = "Warming textures, models, and cached startup data.";
@@ -526,6 +547,7 @@ async function initControllersPhase({
       const prior = getLastResult();
       if (!prior) return;
       const reframedStates = result?.trajectory_states_list;
+      const reframedDiagList = result?.reframed_diagnostics;
       const merged = reframedStates?.length > 0 && result.trajectory_times
         ? {
             ...prior,
@@ -533,6 +555,9 @@ async function initControllersPhase({
               ...t,
               states: reframedStates[i] ?? t.states,
               times: result.trajectory_times,
+              acceleration_diagnostics: mergeReframedDiagnostics(
+                reframedDiagList?.[i], t.acceleration_diagnostics,
+              ),
             })),
             ground_tracks: result.ground_tracks,
           }

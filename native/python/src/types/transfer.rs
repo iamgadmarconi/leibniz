@@ -1,13 +1,13 @@
 use pyo3::{prelude::*, types::PyDict};
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LambertPath {
     Short = 0,
     Long = 1,
 }
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LambertBranch {
     Right = 0,
@@ -18,7 +18,7 @@ pub enum LambertBranch {
 // Result types returned from transfer bindings
 // ---------------------------------------------------------------------------
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct LambertSolution {
     pub(crate) v1: [f64; 3],
@@ -87,7 +87,7 @@ impl LambertSolution {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct FlybyResult {
     pub(crate) v_inf_mag: f64,
@@ -156,7 +156,7 @@ impl FlybyResult {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct DeltaVResult {
     pub(crate) delta_v: f64,

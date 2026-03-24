@@ -25,6 +25,7 @@ class StateSnapshot:
     sample_times: Optional[list[float]]
     trajectory_times: Optional[list[float]]
     native_frame_bundle: Any
+    diagnostics_list: list[Optional[dict]]
 
 
 class SimulationState:
@@ -43,6 +44,7 @@ class SimulationState:
         self._sample_times: Optional[list[float]] = None
         self._trajectory_times: Optional[list[float]] = None
         self._native_frame_bundle: Any = None
+        self._diagnostics_list: list[Optional[dict]] = []
 
     # -- Atomic snapshot -----------------------------------------------------
 
@@ -55,6 +57,7 @@ class SimulationState:
                 sample_times=self._sample_times,
                 trajectory_times=self._trajectory_times,
                 native_frame_bundle=self._native_frame_bundle,
+                diagnostics_list=list(self._diagnostics_list),
             )
 
     # -- Cache a result ------------------------------------------------------
@@ -66,6 +69,7 @@ class SimulationState:
         *,
         sample_times: Optional[list[float]] = None,
         trajectory_times: Optional[list[float]] = None,
+        diagnostics_list: Optional[list[Optional[dict]]] = None,
     ) -> None:
         """Cache simulation/ephemeris output and rebuild the native frame bundle."""
         traj_list = list(trajectories) if trajectories else []
@@ -75,6 +79,7 @@ class SimulationState:
             self._trajectories = traj_list
             self._sample_times = sample_times
             self._trajectory_times = trajectory_times
+            self._diagnostics_list = list(diagnostics_list) if diagnostics_list else []
             self._native_frame_bundle = self._build_frame_bundle(
                 body_ephemeris,
                 first_states,
@@ -97,6 +102,7 @@ class SimulationState:
             self._trajectories = []
             self._sample_times = None
             self._trajectory_times = None
+            self._diagnostics_list = []
             self._native_frame_bundle = None
 
     # -- Internal ------------------------------------------------------------

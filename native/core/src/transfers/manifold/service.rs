@@ -14,7 +14,7 @@ pub(crate) fn run_manifold_connections(
     let (source_section, target_section) = extract_sections(request)?;
     let source_points2d = source_section.points.clone();
     let target_points2d = target_section.points.clone();
-    let mut response = run_backend(&ManifoldConnectionsBackendRequest {
+    let response = run_backend(&ManifoldConnectionsBackendRequest {
         source_points: source_section.points,
         target_points: target_section.points,
         source_states: source_section.states,

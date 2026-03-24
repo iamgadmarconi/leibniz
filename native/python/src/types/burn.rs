@@ -1,10 +1,10 @@
 use native_core::maneuvers::types::{
-    BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection,
-    EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, ImpulsiveBurnSpec,
+    BurnFrame as CoreBurnFrame, CrossingDirection, EventCondition as CoreEventCondition,
+    EventTrigger as CoreEventTrigger, ImpulsiveBurnSpec,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BurnFrame {
     Inertial = 0,
@@ -22,7 +22,7 @@ impl BurnFrame {
     }
 }
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventCondition {
     Periapsis = 0,
@@ -38,7 +38,7 @@ pub enum EventCondition {
     EclipseExit = 10,
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct EventTrigger {
     pub(crate) trigger: CoreEventTrigger,
@@ -129,7 +129,7 @@ impl EventTrigger {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ImpulsiveBurn {
     pub(crate) spec: ImpulsiveBurnSpec,

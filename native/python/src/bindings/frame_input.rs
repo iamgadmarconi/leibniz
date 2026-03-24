@@ -163,7 +163,9 @@ fn array_ephemeris_to_bundle(
                         "body_ephemeris[{body_idx}, {time_idx}, 3:6] contains non-finite values"
                     )));
                 }
-                velocities.as_mut().unwrap().push([vx, vy, vz]);
+                if let Some(ref mut v) = velocities {
+                    v.push([vx, vy, vz]);
+                }
             }
         }
         out.push(frames::FrameBody {
@@ -251,7 +253,9 @@ pub(crate) fn py_ephemeris_to_bundle(dict: &Bound<'_, PyDict>) -> PyResult<frame
                         "body_ephemeris['{key}'][{i}] velocity contains non-finite values"
                     )));
                 }
-                body_velocities.as_mut().unwrap().push([vx, vy, vz]);
+                if let Some(ref mut v) = body_velocities {
+                    v.push([vx, vy, vz]);
+                }
             }
         }
         out.push(frames::FrameBody {

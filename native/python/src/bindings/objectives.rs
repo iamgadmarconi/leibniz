@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use native_core::{
     integrators::{IntegratorConfig, IntegratorMethod},
     maneuvers::{CrossingDirection, EventCondition, ImpulsiveBurnSpec},
@@ -128,7 +130,7 @@ fn parse_orbital_element(s: &str) -> PyResult<OrbitalElement> {
 fn parse_element_targets(list: &Bound<'_, PyList>) -> PyResult<Vec<ElementTarget>> {
     let mut targets = Vec::new();
     for item in list.iter() {
-        let d = item.downcast::<PyDict>()?;
+        let d = item.cast::<PyDict>()?;
         targets.push(parse_element_target(d)?);
     }
     Ok(targets)
@@ -284,7 +286,7 @@ fn parse_objective(dict: &Bound<'_, PyDict>) -> PyResult<ManeuverObjective> {
             let targets_list = dict
                 .get_item("targets")?
                 .ok_or_else(|| PyValueError::new_err("missing 'targets'"))?;
-            let targets = parse_element_targets(targets_list.downcast::<PyList>()?)?;
+            let targets = parse_element_targets(targets_list.cast::<PyList>()?)?;
             let repr_str = dict
                 .get_item("repr")?
                 .map(|v| v.extract::<String>().unwrap_or_default())
@@ -324,7 +326,7 @@ fn parse_objective(dict: &Bound<'_, PyDict>) -> PyResult<ManeuverObjective> {
             let targets_list = dict
                 .get_item("target_orbit")?
                 .ok_or_else(|| PyValueError::new_err("missing 'target_orbit'"))?;
-            let target_orbit = parse_element_targets(targets_list.downcast::<PyList>()?)?;
+            let target_orbit = parse_element_targets(targets_list.cast::<PyList>()?)?;
             Ok(ManeuverObjective::GeneralTransfer { target_orbit })
         }
         "match_element" => Ok(ManeuverObjective::MatchElement {
@@ -346,7 +348,7 @@ fn parse_objective(dict: &Bound<'_, PyDict>) -> PyResult<ManeuverObjective> {
                 .ok_or_else(|| PyValueError::new_err("missing 'window'"))?;
             Ok(ManeuverObjective::Rendezvous {
                 body: get_str(dict, "body")?,
-                window: parse_time_window(window_dict.downcast::<PyDict>()?)?,
+                window: parse_time_window(window_dict.cast::<PyDict>()?)?,
             })
         }
         "flyby" => {
@@ -356,7 +358,7 @@ fn parse_objective(dict: &Bound<'_, PyDict>) -> PyResult<ManeuverObjective> {
             Ok(ManeuverObjective::Flyby {
                 body: get_str(dict, "body")?,
                 periapsis_km: get_f64(dict, "periapsis_km")?,
-                window: parse_time_window(window_dict.downcast::<PyDict>()?)?,
+                window: parse_time_window(window_dict.cast::<PyDict>()?)?,
             })
         }
         "orbit_insertion" => {
@@ -368,8 +370,8 @@ fn parse_objective(dict: &Bound<'_, PyDict>) -> PyResult<ManeuverObjective> {
                 .ok_or_else(|| PyValueError::new_err("missing 'target_orbit'"))?;
             Ok(ManeuverObjective::OrbitInsertion {
                 body: get_str(dict, "body")?,
-                target_orbit: parse_element_targets(targets_list.downcast::<PyList>()?)?,
-                window: parse_time_window(window_dict.downcast::<PyDict>()?)?,
+                target_orbit: parse_element_targets(targets_list.cast::<PyList>()?)?,
+                window: parse_time_window(window_dict.cast::<PyDict>()?)?,
             })
         }
         "escape" => {
@@ -400,7 +402,7 @@ fn parse_objective(dict: &Bound<'_, PyDict>) -> PyResult<ManeuverObjective> {
                 .get_item("target_orbit")?
                 .ok_or_else(|| PyValueError::new_err("missing 'target_orbit'"))?;
             Ok(ManeuverObjective::Capture {
-                target_orbit: parse_element_targets(targets_list.downcast::<PyList>()?)?,
+                target_orbit: parse_element_targets(targets_list.cast::<PyList>()?)?,
             })
         }
         "wait_for" => {
@@ -411,11 +413,11 @@ fn parse_objective(dict: &Bound<'_, PyDict>) -> PyResult<ManeuverObjective> {
             let objectives_list = dict
                 .get_item("objectives")?
                 .ok_or_else(|| PyValueError::new_err("missing 'objectives'"))?
-                .downcast::<PyList>()?
+                .cast::<PyList>()?
                 .clone();
             let mut objectives = Vec::new();
             for item in objectives_list.iter() {
-                objectives.push(parse_objective(item.downcast::<PyDict>()?)?);
+                objectives.push(parse_objective(item.cast::<PyDict>()?)?);
             }
             Ok(ManeuverObjective::Sequence { objectives })
         }
@@ -461,13 +463,13 @@ fn parse_context(dict: &Bound<'_, PyDict>) -> PyResult<PlanningContext> {
     // Parse body ephemerides if provided
     let body_ephemerides = match dict.get_item("body_ephemerides")? {
         Some(list) if !list.is_none() => {
-            let py_list = list.downcast::<PyList>()?;
+            let py_list = list.cast::<PyList>()?;
             let mut tables = Vec::new();
             for item in py_list.iter() {
-                let d = item.downcast::<PyDict>()?;
+                let d = item.cast::<PyDict>()?;
                 tables.push(parse_body_ephemeris(d)?);
             }
-            Some(tables)
+            Some(Arc::new(tables))
         }
         _ => None,
     };
@@ -513,7 +515,7 @@ fn parse_constraints(dict: &Bound<'_, PyDict>) -> PyResult<ObjectiveConstraints>
         max_burns: get_opt_u32(dict, "max_burns")?,
         max_total_dv_km_s: get_opt_f64(dict, "max_total_dv_km_s")?,
         time_window: match dict.get_item("time_window")? {
-            Some(v) if !v.is_none() => Some(parse_time_window(v.downcast::<PyDict>()?)?),
+            Some(v) if !v.is_none() => Some(parse_time_window(v.cast::<PyDict>()?)?),
             _ => None,
         },
         burn_timing: BurnTimingHint::Free,
@@ -535,13 +537,13 @@ fn parse_strategy(s: &str) -> SolverStrategy {
 /// These are existing maneuvers that should be applied before planning.
 fn parse_prior_burns(context: &Bound<'_, PyDict>) -> PyResult<Vec<ImpulsiveBurnSpec>> {
     let list = match context.get_item("prior_burns")? {
-        Some(v) if !v.is_none() => v.downcast::<PyList>()?.clone(),
+        Some(v) if !v.is_none() => v.cast::<PyList>()?.clone(),
         _ => return Ok(vec![]),
     };
 
     let mut burns = Vec::new();
     for item in list.iter() {
-        let d = item.downcast::<PyDict>()?;
+        let d = item.cast::<PyDict>()?;
         let epoch = get_f64_or(d, "epoch", 0.0)?;
         let dv_list: Vec<f64> = d
             .get_item("delta_v")?

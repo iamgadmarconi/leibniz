@@ -49,6 +49,12 @@ pub struct MsisState {
     pub dhrfact_no_ref: f64,
 }
 
+impl Default for MsisState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MsisState {
     pub fn new() -> Self {
         let mut specflag = [false; NSPEC];
@@ -243,7 +249,7 @@ impl MsisState {
         let mut i1 = self.params.tn.nl - self.params.tn.bl;
         for iz in self.params.tn.bl..=self.params.tn.nl {
             self.params.tn.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.tn.bl),
                 iz,
             )?;
@@ -253,13 +259,13 @@ impl MsisState {
         i1 = i0;
         self.params
             .pr
-            .fill_level_from_linear_colmajor(&parmin, i0, 0)?;
+            .fill_level_from_linear_colmajor(parmin, i0, 0)?;
 
         i0 = i1 + 1;
         i1 = i0 + self.params.n2.nl - self.params.n2.bl;
         for iz in self.params.n2.bl..=self.params.n2.nl {
             self.params.n2.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.n2.bl),
                 iz,
             )?;
@@ -269,7 +275,7 @@ impl MsisState {
         i1 = i0 + self.params.o2.nl - self.params.o2.bl;
         for iz in self.params.o2.bl..=self.params.o2.nl {
             self.params.o2.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.o2.bl),
                 iz,
             )?;
@@ -279,7 +285,7 @@ impl MsisState {
         i1 = i0 + self.params.o1.nl - self.params.o1.bl;
         for iz in self.params.o1.bl..=self.params.o1.nl {
             self.params.o1.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.o1.bl),
                 iz,
             )?;
@@ -289,7 +295,7 @@ impl MsisState {
         i1 = i0 + self.params.he.nl - self.params.he.bl;
         for iz in self.params.he.bl..=self.params.he.nl {
             self.params.he.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.he.bl),
                 iz,
             )?;
@@ -299,7 +305,7 @@ impl MsisState {
         i1 = i0 + self.params.h1.nl - self.params.h1.bl;
         for iz in self.params.h1.bl..=self.params.h1.nl {
             self.params.h1.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.h1.bl),
                 iz,
             )?;
@@ -309,7 +315,7 @@ impl MsisState {
         i1 = i0 + self.params.ar.nl - self.params.ar.bl;
         for iz in self.params.ar.bl..=self.params.ar.nl {
             self.params.ar.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.ar.bl),
                 iz,
             )?;
@@ -319,7 +325,7 @@ impl MsisState {
         i1 = i0 + self.params.n1.nl - self.params.n1.bl;
         for iz in self.params.n1.bl..=self.params.n1.nl {
             self.params.n1.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.n1.bl),
                 iz,
             )?;
@@ -329,17 +335,17 @@ impl MsisState {
         i1 = i0 + self.params.oa.nl - self.params.oa.bl;
         for iz in self.params.oa.bl..=self.params.oa.nl {
             self.params.oa.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.oa.bl),
                 iz,
             )?;
         }
 
         i0 = i1 + 1;
-        i1 = i0 + self.params.no.nl - self.params.no.bl;
+        let _i1 = i0 + self.params.no.nl - self.params.no.bl;
         for iz in self.params.no.bl..=self.params.no.nl {
             self.params.no.fill_level_from_linear_colmajor(
-                &parmin,
+                parmin,
                 i0 + (iz - self.params.no.bl),
                 iz,
             )?;
@@ -348,7 +354,7 @@ impl MsisState {
         self.smod.fill(false);
         let mut iz = 0usize;
         while iz <= NL {
-            if self.params.tn.get(CSFXMOD + 0, iz) != 0.0
+            if self.params.tn.get(CSFXMOD, iz) != 0.0
                 || self.params.tn.get(CSFXMOD + 1, iz) != 0.0
                 || self.params.tn.get(CSFXMOD + 2, iz) != 0.0
             {

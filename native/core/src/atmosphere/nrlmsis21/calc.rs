@@ -50,6 +50,12 @@ pub struct MsisCalcCache {
     pub dpro: Vec<DnProfile>,
 }
 
+impl Default for MsisCalcCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MsisCalcCache {
     pub fn new() -> Self {
         let telemetry =
@@ -160,8 +166,8 @@ pub fn msiscalc(
     let tn = tfnx(zeta, cache.iz, &w4, &cache.tpro);
 
     let delz = zeta - ZETA_B;
-    let mut vz = 0.0;
-    let mut wz = 0.0;
+    let vz;
+    let wz;
     let mut lndtotz = 0.0;
     if zeta < ZETA_F {
         let i = (cache.iz - 4).max(0) as usize;

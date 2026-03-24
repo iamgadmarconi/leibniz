@@ -62,20 +62,6 @@ impl Default for TnProfile {
     }
 }
 
-fn subset_col_window<const N: usize>(
-    state: &MsisState,
-    level: usize,
-    start_col: usize,
-) -> [f64; N] {
-    let mut out = [0.0_f64; N];
-    let mut i = 0usize;
-    while i < N {
-        out[i] = state.params.tn.get(start_col + i, level);
-        i += 1;
-    }
-    out
-}
-
 fn gf_window<const N: usize>(gf: &[f64; MAXNBF], start: usize) -> [f64; N] {
     let mut out = [0.0_f64; N];
     let mut i = 0usize;

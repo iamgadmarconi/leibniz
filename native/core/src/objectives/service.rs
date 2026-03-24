@@ -93,16 +93,16 @@ impl ObjectivePlanner {
         }
 
         // Apply constraints: filter out burns exceeding budget
-        if let Some(max_dv) = constraints.max_total_dv_km_s {
-            if result.total_delta_v > max_dv {
-                result.converged = false;
-            }
+        if let Some(max_dv) = constraints.max_total_dv_km_s
+            && result.total_delta_v > max_dv
+        {
+            result.converged = false;
         }
-        if let Some(max_burns) = constraints.max_burns {
-            if result.burns.len() > max_burns as usize {
-                result.burns.truncate(max_burns as usize);
-                result.total_delta_v = result.burns.iter().map(|b| b.magnitude()).sum();
-            }
+        if let Some(max_burns) = constraints.max_burns
+            && result.burns.len() > max_burns as usize
+        {
+            result.burns.truncate(max_burns as usize);
+            result.total_delta_v = result.burns.iter().map(|b| b.magnitude()).sum();
         }
 
         Ok(result)

@@ -71,7 +71,7 @@ impl EgmCoefficientService {
             }
         }
         guard.insertion_order.push_back(key.clone());
-        guard.entries.insert(key.clone(), Arc::clone(&coeffs));
+        guard.entries.insert(key, Arc::clone(&coeffs));
         egm_cache_handle().set_entries(guard.entries.len());
         Ok(coeffs)
     }

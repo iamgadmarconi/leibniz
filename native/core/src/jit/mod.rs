@@ -46,13 +46,13 @@ impl JitSystem {
     pub fn validate_indices(&self) -> LeibnizResult<()> {
         for (eq_idx, ops) in self.equations.iter().enumerate() {
             for op in ops {
-                if let vm::Op::PushY(i) = op {
-                    if *i >= self.dim {
-                        return Err(LeibnizError::ValueError(format!(
-                            "equation[{eq_idx}]: y[{i}] out of bounds (dim={dim})",
-                            dim = self.dim
-                        )));
-                    }
+                if let vm::Op::PushY(i) = op
+                    && *i >= self.dim
+                {
+                    return Err(LeibnizError::ValueError(format!(
+                        "equation[{eq_idx}]: y[{i}] out of bounds (dim={dim})",
+                        dim = self.dim
+                    )));
                 }
             }
         }

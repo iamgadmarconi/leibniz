@@ -3,8 +3,10 @@
 /// An *objective* is a declarative description of what the user wants to achieve
 /// (e.g., "raise apoapsis to 42 164 km"). The planning system decomposes it into
 /// concrete impulsive burns via recipes and solvers.
-use crate::integrators::IntegratorConfig;
+use std::sync::Arc;
+
 use crate::{
+    integrators::IntegratorConfig,
     maneuvers::types::{EventCondition, ImpulsiveBurnSpec},
     math::{add3, join_state, split_pos_vel},
     optimization::types::TerminationReason,
@@ -288,7 +290,9 @@ pub struct PlanningContext {
     /// Integrator configuration for trajectory propagation.
     pub integrator: IntegratorConfig,
     /// Pre-computed body ephemerides for body-relative objectives.
-    pub body_ephemerides: Option<Vec<BodyEphemerisTable>>,
+    /// Wrapped in `Arc` so cloning the context (e.g. when threading state
+    /// through planning steps) is cheap even with large ephemeris tables.
+    pub body_ephemerides: Option<Arc<Vec<BodyEphemerisTable>>>,
     /// Central body equatorial radius (km), for altitude ↔ radius conversion.
     pub central_body_radius: Option<f64>,
 }
@@ -350,7 +354,7 @@ impl PlanningContext {
     pub fn find_body(&self, name: &str) -> Option<&BodyEphemerisTable> {
         self.body_ephemerides
             .as_ref()
-            .and_then(|tables: &Vec<BodyEphemerisTable>| tables.iter().find(|t| t.body_id == name))
+            .and_then(|tables| tables.iter().find(|t| t.body_id == name))
     }
 }
 
@@ -392,9 +396,10 @@ impl Default for ObjectiveConstraints {
 }
 
 /// Solver strategy selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SolverStrategy {
     /// System picks the best approach for the objective + dynamics mode.
+    #[default]
     Auto,
     /// Force analytical solution only (error if unavailable).
     Analytical,
@@ -404,12 +409,6 @@ pub enum SolverStrategy {
     Global,
     /// Basin hopping (MBH) → local refinement (SQP).
     Hybrid,
-}
-
-impl Default for SolverStrategy {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 // ---------------------------------------------------------------------------

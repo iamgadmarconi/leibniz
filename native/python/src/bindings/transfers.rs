@@ -932,12 +932,21 @@ fn enumerate_mga_sequences_native<'py>(
     }
 
     let config = EnumerationConfig {
-        departure_idx: *body_indices.get(&departure).unwrap(),
-        arrival_idx: *body_indices.get(&arrival).unwrap(),
+        departure_idx: *body_indices
+            .get(&departure)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown body: {departure}")))?,
+        arrival_idx: *body_indices
+            .get(&arrival)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown body: {arrival}")))?,
         flyby_candidates: candidates
             .iter()
-            .map(|body| *body_indices.get(body).unwrap())
-            .collect(),
+            .map(|body| {
+                body_indices
+                    .get(body)
+                    .copied()
+                    .ok_or_else(|| PyValueError::new_err(format!("unknown body: {body}")))
+            })
+            .collect::<PyResult<Vec<_>>>()?,
         max_flybys,
         allow_resonant,
     };

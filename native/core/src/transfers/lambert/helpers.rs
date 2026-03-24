@@ -13,21 +13,11 @@ pub(crate) struct LambertGeometry {
     pub base_angle: f64,
     pub chord: f64,
     pub semiperimeter: f64,
-    pub minimum_energy_a: f64,
     pub normal_unit: [f64; 3],
-    pub tangential1: [f64; 3],
-    pub tangential2: [f64; 3],
 }
 
 pub(crate) fn clamp_unit(value: f64) -> f64 {
     value.clamp(-1.0, 1.0)
-}
-
-pub(crate) fn path_sign(path: TransferPath) -> f64 {
-    match path {
-        TransferPath::ShortWay => 1.0,
-        TransferPath::LongWay => -1.0,
-    }
 }
 
 pub(crate) fn is_left_branch(branch: MultiRevBranch) -> bool {
@@ -72,8 +62,6 @@ pub(crate) fn lambert_geometry(
         ));
     }
     let normal_unit = scale3(cross, 1.0 / cross_mag);
-    let tangential1 = cross3(normal_unit, r1_unit);
-    let tangential2 = cross3(normal_unit, r2_unit);
     let chord = norm3(sub3(r2_vec, r1_vec));
     let semiperimeter = 0.5 * (r1 + r2 + chord);
     let minimum_energy_a = 0.5 * semiperimeter;
@@ -92,10 +80,7 @@ pub(crate) fn lambert_geometry(
         base_angle,
         chord,
         semiperimeter,
-        minimum_energy_a,
         normal_unit,
-        tangential1,
-        tangential2,
     })
 }
 

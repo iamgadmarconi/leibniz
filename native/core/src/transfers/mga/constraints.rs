@@ -34,15 +34,15 @@ impl MgaConstraintDefinition {
 
     pub fn penalty_cost(&self, result: &MgaResult) -> f64 {
         let mut cost = 0.0;
-        if let Some(c3_max) = self.max_c3 {
-            if result.c3_departure > c3_max {
-                cost += 1000.0 * (result.c3_departure - c3_max);
-            }
+        if let Some(c3_max) = self.max_c3
+            && result.c3_departure > c3_max
+        {
+            cost += 1000.0 * (result.c3_departure - c3_max);
         }
-        if let Some(vinf_max) = self.max_arrival_vinf {
-            if result.v_inf_arrival > vinf_max {
-                cost += 1000.0 * (result.v_inf_arrival - vinf_max);
-            }
+        if let Some(vinf_max) = self.max_arrival_vinf
+            && result.v_inf_arrival > vinf_max
+        {
+            cost += 1000.0 * (result.v_inf_arrival - vinf_max);
         }
         if let Some([tof_lo, tof_hi]) = self.total_tof_bounds {
             let total_tof = result.decision.tof.iter().map(|v| v.raw()).sum::<f64>();

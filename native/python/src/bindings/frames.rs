@@ -1,8 +1,5 @@
 use native_core::{
-    frames::{
-        BatchFrameItemResult, BatchFrameRequest, BatchFrameService, FrameRequest,
-        transform_positions_flat,
-    },
+    frames::{BatchFrameRequest, BatchFrameService, FrameRequest, transform_positions_flat},
     spice::global_native_spice,
 };
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};

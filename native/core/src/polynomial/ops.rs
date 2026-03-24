@@ -34,10 +34,10 @@ pub fn poly_variable(var_idx: usize, max_deg: usize, tables: &IndexTables) -> Po
     if max_deg >= 1 {
         let mut k = [0usize; N_VARS];
         k[var_idx] = 1;
-        if let Some(idx) = encode_multiindex(&k, 1, tables) {
-            if idx < p[1].len() {
-                p[1][idx] = C64::new(1.0, 0.0);
-            }
+        if let Some(idx) = encode_multiindex(&k, 1, tables)
+            && idx < p[1].len()
+        {
+            p[1][idx] = C64::new(1.0, 0.0);
         }
     }
     p
@@ -194,12 +194,9 @@ pub fn clean(p: &Poly, tol: f64) -> Poly {
 /// Returns `None` for the zero polynomial.
 /// Matches Python's `_polynomial_degree`.
 pub fn degree(p: &Poly) -> Option<usize> {
-    for d in (0..p.len()).rev() {
-        if p[d].iter().any(|c| c.norm() > 0.0) {
-            return Some(d);
-        }
-    }
-    None
+    (0..p.len())
+        .rev()
+        .find(|&d| p[d].iter().any(|c| c.norm() > 0.0))
 }
 
 // ---------------------------------------------------------------------------

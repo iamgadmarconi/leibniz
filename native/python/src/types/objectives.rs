@@ -8,7 +8,7 @@ use pyo3::{
 };
 
 /// Typed result of a single planning step.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ObjectiveStepResult {
     pub(crate) label: String,
@@ -60,7 +60,7 @@ impl ObjectiveStepResult {
 }
 
 /// Typed result of a single burn within a plan.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ObjectiveBurnResult {
     pub(crate) epoch: f64,
@@ -136,7 +136,7 @@ impl ObjectiveBurnResult {
 }
 
 /// Typed result of objective-based maneuver planning.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ObjectivePlanResult {
     pub(crate) burns: Vec<ObjectiveBurnResult>,

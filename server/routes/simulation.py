@@ -120,6 +120,7 @@ def simulate(req: SimulationRequest):
 
     trajectories = []
     all_trajectory_objects = []
+    diagnostics_list = []
     for sc_spec, result in zip(req.spacecraft, results):
         trajectory = result.trajectory
         all_trajectory_objects.append(trajectory)
@@ -134,6 +135,21 @@ def simulate(req: SimulationRequest):
             ),
             "resolved_maneuver_epochs": result.resolved_maneuver_epochs,
         })
+
+        # Cache flat-format diagnostics for the /reframe endpoint
+        ad = result.acceleration_diagnostics
+        if ad is not None:
+            vf = []
+            for i in range(len(ad.sample_times)):
+                for tid in ad.term_ids:
+                    vf.extend(ad.values_by_term[tid][i])
+            diagnostics_list.append({
+                "sample_times": ad.sample_times,
+                "term_ids": ad.term_ids,
+                "values_flat": vf,
+            })
+        else:
+            diagnostics_list.append(None)
 
     wall_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -171,6 +187,7 @@ def simulate(req: SimulationRequest):
             all_trajectory_objects,
             sample_times=sample_times,
             trajectory_times=sample_times,
+            diagnostics_list=diagnostics_list,
         )
 
     return {
