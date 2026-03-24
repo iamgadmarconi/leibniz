@@ -431,12 +431,13 @@ fn find_coast_arc_state(
     for leg in &trajectory.legs {
         let t0 = leg.times.first().copied().unwrap_or(f64::NAN);
         let t1 = leg.times.last().copied().unwrap_or(f64::NAN);
-        if (t0 - burn_epoch).abs() < 10.0 && (t1 - next_burn_epoch).abs() < 10.0 {
-            if leg.states_flat.len() >= 6 {
-                let mut state = [0.0; 6];
-                state.copy_from_slice(&leg.states_flat[..6]);
-                return Ok(state);
-            }
+        if (t0 - burn_epoch).abs() < 10.0
+            && (t1 - next_burn_epoch).abs() < 10.0
+            && leg.states_flat.len() >= 6
+        {
+            let mut state = [0.0; 6];
+            state.copy_from_slice(&leg.states_flat[..6]);
+            return Ok(state);
         }
     }
 
@@ -573,28 +574,28 @@ pub fn analyze_primer(
     // before the first burn (i.e., first burn is not at trajectory start)
     if burn_epochs[0] - traj_t0 > 1.0 {
         let bp0 = &burn_primers[0];
-        if bp0.magnitude > 1.0e-15 {
-            if let Some(first_leg) = trajectory.legs.first() {
-                let t0 = first_leg.times.first().copied().unwrap_or(traj_t0);
-                if first_leg.states_flat.len() >= 6 {
-                    let mut state0 = [0.0; 6];
-                    state0.copy_from_slice(&first_leg.states_flat[..6]);
+        if bp0.magnitude > 1.0e-15
+            && let Some(first_leg) = trajectory.legs.first()
+        {
+            let t0 = first_leg.times.first().copied().unwrap_or(traj_t0);
+            if first_leg.states_flat.len() >= 6 {
+                let mut state0 = [0.0; 6];
+                state0.copy_from_slice(&first_leg.states_flat[..6]);
 
-                    if let Ok(samples) =
-                        propagate_primer_arc(model, &state0, bp0.p, bp0.q, t0, burn_epochs[0], spec)
-                    {
-                        let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
-                        arc_histories.insert(
-                            0,
-                            ArcPrimerHistory {
-                                arc_index: 0,
-                                samples,
-                                max_magnitude: max_mag,
-                                max_magnitude_time: max_time,
-                                max_magnitude_direction: max_dir,
-                            },
-                        );
-                    }
+                if let Ok(samples) =
+                    propagate_primer_arc(model, &state0, bp0.p, bp0.q, t0, burn_epochs[0], spec)
+                {
+                    let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
+                    arc_histories.insert(
+                        0,
+                        ArcPrimerHistory {
+                            arc_index: 0,
+                            samples,
+                            max_magnitude: max_mag,
+                            max_magnitude_time: max_time,
+                            max_magnitude_direction: max_dir,
+                        },
+                    );
                 }
             }
         }
@@ -805,12 +806,12 @@ fn improve_trajectory(
                 // Shift the burn epoch by a small amount to reduce |d|p|/dt|.
                 // Newton-like step: dt = -d|p|/dt / (d²|p|/dt²).
                 // Without the second derivative, use a heuristic shift.
-                if let Some(burn) = burns.get_mut(*burn_index) {
-                    if let Some(epoch) = burn.epoch() {
-                        let shift = -magnitude_rate * 10.0; // heuristic damping
-                        let new_epoch = (epoch + shift).max(0.0);
-                        *burn = ImpulsiveBurnSpec::new(new_epoch, burn.delta_v);
-                    }
+                if let Some(burn) = burns.get_mut(*burn_index)
+                    && let Some(epoch) = burn.epoch()
+                {
+                    let shift = -magnitude_rate * 10.0; // heuristic damping
+                    let new_epoch = (epoch + shift).max(0.0);
+                    *burn = ImpulsiveBurnSpec::new(new_epoch, burn.delta_v);
                 }
             }
             PrimerViolation::BurnMisaligned { .. } => {

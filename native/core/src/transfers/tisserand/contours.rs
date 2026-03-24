@@ -92,11 +92,13 @@ fn compute_single_contour(a_p: f64, v_p: f64, v_inf: f64, n_points: usize) -> Ti
     for j in 0..n_points {
         let r_p = r_p_min + j as f64 * r_p_step;
 
-        if let Some(r_a) = solve_ra_from_tisserand(tisserand, a_p, r_p) {
-            if r_a >= r_p && r_a.is_finite() && r_a < 100.0 * AU_KM {
-                r_p_au.push(r_p / AU_KM);
-                r_a_au.push(r_a / AU_KM);
-            }
+        if let Some(r_a) = solve_ra_from_tisserand(tisserand, a_p, r_p)
+            && r_a >= r_p
+            && r_a.is_finite()
+            && r_a < 100.0 * AU_KM
+        {
+            r_p_au.push(r_p / AU_KM);
+            r_a_au.push(r_a / AU_KM);
         }
     }
 

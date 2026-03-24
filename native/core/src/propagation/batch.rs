@@ -16,6 +16,10 @@ use crate::{
 pub const MAX_BATCH_SIZE: usize = 100_000;
 
 /// Result for a single item within a batch propagation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Ok path is the hot path; boxing adds indirection"
+)]
 pub enum BatchItemResult {
     Ok(PropagationResponse),
     Err(LeibnizError),

@@ -17,5 +17,6 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     bindings::vectors::register(m)?;
     bindings::spice::register(m)?;
     bindings::objectives::register(m)?;
+    bindings::accel_reframe::register(m)?;
     Ok(())
 }

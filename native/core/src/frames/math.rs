@@ -1,8 +1,5 @@
 // Re-export interpolation helpers so existing call sites in the frames module keep working.
-pub use crate::{
-    interpolation::{interp_scalar_at, interp_vector_at},
-    math::mul_mat3_vec3,
-};
+pub use crate::{interpolation::interp_vector_at, math::mul_mat3_vec3};
 
 pub fn finite_difference_velocity(positions: &[[f64; 3]], times: &[f64]) -> Vec<[f64; 3]> {
     let n = positions.len();
@@ -129,46 +126,6 @@ pub fn body_rotating(positions: &[f64], ref_positions: &[f64], n_points: usize) 
         out[base] = dx * cos_t - dy * sin_t;
         out[base + 1] = dx * sin_t + dy * cos_t;
         out[base + 2] = dz;
-    }
-    out
-}
-
-pub fn unwrap_angles(angles: &[f64]) -> Vec<f64> {
-    if angles.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(angles.len());
-    out.push(angles[0]);
-    for i in 1..angles.len() {
-        let mut a = angles[i];
-        let prev = out[i - 1];
-        let mut da = a - prev;
-        while da > std::f64::consts::PI {
-            a -= 2.0 * std::f64::consts::PI;
-            da = a - prev;
-        }
-        while da < -std::f64::consts::PI {
-            a += 2.0 * std::f64::consts::PI;
-            da = a - prev;
-        }
-        out.push(a);
-    }
-    out
-}
-
-pub fn finite_difference_rates(values: &[f64], times: &[f64]) -> Vec<f64> {
-    let n = values.len();
-    let mut out = vec![0.0; n];
-    if n == 0 || times.len() != n {
-        return out;
-    }
-    for i in 0..n {
-        let i0 = i.saturating_sub(1);
-        let i1 = (i + 1).min(n.saturating_sub(1));
-        let dt = times[i1] - times[i0];
-        if dt.is_finite() && dt != 0.0 {
-            out[i] = (values[i1] - values[i0]) / dt;
-        }
     }
     out
 }

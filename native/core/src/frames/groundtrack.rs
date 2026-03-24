@@ -325,18 +325,18 @@ pub fn compute_ground_track(
     }
 
     // Get SPICE rotation matrices: ECLIPJ2000 → IAU_<BODY>
-    if let Err(e) = spice.load_kernels() {
+    if let Err(_e) = spice.load_kernels() {
         return None;
     }
     let fixed_frame = match spice.validate_body_fixed_frame(ref_body) {
         Ok(f) => f,
-        Err(e) => {
+        Err(_e) => {
             return None;
         }
     };
     let rotations = match spice.pxform_batch("ECLIPJ2000", &fixed_frame, sample_times) {
         Ok(r) => r,
-        Err(e) => {
+        Err(_e) => {
             return None;
         }
     };
@@ -371,7 +371,7 @@ pub fn compute_ground_track(
     let traj_times =
         match super::resolve_trajectory_times(n_samples, n_traj, sample_times, trajectory_times) {
             Ok(t) => t,
-            Err(e) => {
+            Err(_e) => {
                 return None;
             }
         };

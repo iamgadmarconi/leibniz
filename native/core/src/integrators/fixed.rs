@@ -1,5 +1,5 @@
 use super::{
-    EventFn, IntegrationResult, IntegratorConfig, IntegratorDescriptor, IntegratorMethod,
+    EventFn, IntegrationResult, IntegratorDescriptor, IntegratorInput, IntegratorMethod,
     RhsCallback,
     coefficients::{rk4, rk6, rk8},
     utils::{ensure_finite_vec, ensure_positive_finite_step},
@@ -7,7 +7,6 @@ use super::{
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     events::{event_crossed, event_satisfied},
-    propagation::events::EventOptions,
 };
 
 pub(crate) const fn fixed_descriptor() -> IntegratorDescriptor {
@@ -43,93 +42,81 @@ pub(crate) const fn rk8_descriptor() -> IntegratorDescriptor {
 }
 
 fn dispatch_rk4(
-    _config: IntegratorConfig,
+    input: &IntegratorInput<'_>,
     rhs: &mut RhsCallback<'_>,
-    y0: &[f64],
-    t_vec: &[f64],
-    _retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
+    let eo = input.event_options;
     integrate_fixed(
         rhs,
-        y0,
-        t_vec,
+        input.y0,
+        input.t_eval,
         4,
         event_fn,
-        event_options.direction,
-        event_options.terminal,
-        event_options.xtol,
-        event_options.gtol,
+        eo.direction,
+        eo.terminal,
+        eo.xtol,
+        eo.gtol,
     )
 }
 
 fn dispatch_rk6(
-    _config: IntegratorConfig,
+    input: &IntegratorInput<'_>,
     rhs: &mut RhsCallback<'_>,
-    y0: &[f64],
-    t_vec: &[f64],
-    _retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
+    let eo = input.event_options;
     integrate_fixed(
         rhs,
-        y0,
-        t_vec,
+        input.y0,
+        input.t_eval,
         6,
         event_fn,
-        event_options.direction,
-        event_options.terminal,
-        event_options.xtol,
-        event_options.gtol,
+        eo.direction,
+        eo.terminal,
+        eo.xtol,
+        eo.gtol,
     )
 }
 
 fn dispatch_rk8(
-    _config: IntegratorConfig,
+    input: &IntegratorInput<'_>,
     rhs: &mut RhsCallback<'_>,
-    y0: &[f64],
-    t_vec: &[f64],
-    _retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
+    let eo = input.event_options;
     integrate_fixed(
         rhs,
-        y0,
-        t_vec,
+        input.y0,
+        input.t_eval,
         8,
         event_fn,
-        event_options.direction,
-        event_options.terminal,
-        event_options.xtol,
-        event_options.gtol,
+        eo.direction,
+        eo.terminal,
+        eo.xtol,
+        eo.gtol,
     )
 }
 
 fn dispatch_fixed(
-    config: IntegratorConfig,
+    input: &IntegratorInput<'_>,
     rhs: &mut RhsCallback<'_>,
-    y0: &[f64],
-    t_vec: &[f64],
-    _retain_internal_history: bool,
     event_fn: Option<&mut EventFn<'_>>,
-    event_options: &EventOptions,
 ) -> LeibnizResult<IntegrationResult> {
-    if !matches!(config.order, 4 | 6 | 8) {
+    if !matches!(input.config.order, 4 | 6 | 8) {
         return Err(LeibnizError::ValueError("order must be 4, 6, or 8".into()));
     }
+    let eo = input.event_options;
     integrate_fixed(
         rhs,
-        y0,
-        t_vec,
-        config.order,
+        input.y0,
+        input.t_eval,
+        input.config.order,
         event_fn,
-        event_options.direction,
-        event_options.terminal,
-        event_options.xtol,
-        event_options.gtol,
+        eo.direction,
+        eo.terminal,
+        eo.xtol,
+        eo.gtol,
     )
 }
 
@@ -231,7 +218,7 @@ pub fn integrate_fixed(
     y0: &[f64],
     t_vals: &[f64],
     order: u8,
-    mut event_fn: Option<&mut EventFn<'_>>,
+    event_fn: Option<&mut EventFn<'_>>,
     direction: i32,
     terminal: bool,
     xtol: f64,
@@ -258,7 +245,7 @@ pub fn integrate_fixed(
     let t0 = t_vals[0];
     rhs(t0, y0, &mut f_buf)?;
 
-    if let Some(event_cb) = event_fn.as_deref_mut() {
+    if let Some(event_cb) = event_fn {
         let mut times = Vec::with_capacity(n_pts);
         let mut states_flat = Vec::with_capacity(n_pts * dim);
         let mut derivatives_flat = Vec::with_capacity(n_pts * dim);

@@ -48,10 +48,11 @@ pub(super) fn propagate_epoch_only(
     let mut interior_epochs: Vec<f64> = Vec::new();
     for burn in sorted_burns {
         let Some(ep) = burn.epoch() else { continue };
-        if ep > t_start + 1.0e-12 && ep < t_end - 1.0e-12 {
-            if interior_epochs.is_empty() || ep > *interior_epochs.last().unwrap() + 1.0e-12 {
-                interior_epochs.push(ep);
-            }
+        if ep > t_start + 1.0e-12
+            && ep < t_end - 1.0e-12
+            && (interior_epochs.is_empty() || ep > *interior_epochs.last().unwrap() + 1.0e-12)
+        {
+            interior_epochs.push(ep);
         }
     }
 

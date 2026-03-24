@@ -275,7 +275,7 @@ pub fn lvlh_basis(
         let mut v = velocity(state);
 
         if let (Some(ref_pos), Some(ref_vel)) = (ref_positions, ref_velocities) {
-            let et = traj_times.get(i).copied().unwrap_or_else(|| i as f64);
+            let et = traj_times.get(i).copied().unwrap_or(i as f64);
             let rp = crate::frames::interp_vector_at(ref_pos, sample_times, et);
             let rv = crate::frames::interp_vector_at(ref_vel, sample_times, et);
             r = [r[0] - rp[0], r[1] - rp[1], r[2] - rp[2]];

@@ -397,12 +397,12 @@ pub fn compute_footprint_series(
     let n = positions_bf.len().min(velocities_bf.len()).min(times.len());
     let stride = stride.max(1);
     let last = n.saturating_sub(1);
-    let cap = (n + stride - 1) / stride + 1;
+    let cap = n.div_ceil(stride) + 1;
     let mut results = Vec::with_capacity(cap);
 
     for i in (0..n)
         .step_by(stride)
-        .chain((last % stride != 0 && n > 0).then_some(last))
+        .chain((!last.is_multiple_of(stride) && n > 0).then_some(last))
     {
         if let Some(fp) = compute_footprint(
             sensor,
@@ -457,7 +457,7 @@ pub fn compute_footprint_series_ecl(
     let n = positions_bf.len().min(velocities_bf.len()).min(times.len());
     let stride = stride.max(1);
     let last = n.saturating_sub(1);
-    let cap = (n + stride - 1) / stride + 1;
+    let cap = n.div_ceil(stride) + 1;
     let has_ecl = frame_basis.is_some() && body_center_ecl.is_some();
 
     let mut series = FootprintSeries {
@@ -477,7 +477,7 @@ pub fn compute_footprint_series_ecl(
 
     for i in (0..n)
         .step_by(stride)
-        .chain((last % stride != 0 && n > 0).then_some(last))
+        .chain((!last.is_multiple_of(stride) && n > 0).then_some(last))
     {
         let Some(fp) = compute_footprint(
             sensor,
@@ -502,18 +502,18 @@ pub fn compute_footprint_series_ecl(
             .push(fp.boundary.iter().map(|p| p.lon_rad.to_degrees()).collect());
         series.source_indices.push(i);
 
-        if let (Some(basis_arr), Some(_center_arr)) = (frame_basis, body_center_ecl) {
-            if i < basis_arr.len() {
-                let ecl_pts: Vec<[f64; 3]> = fp
-                    .boundary
-                    .iter()
-                    .map(|sp| {
-                        let bf = surface_point_to_cartesian(sp, body_radius_km);
-                        bf_to_ecliptic_centered(bf, &basis_arr[i])
-                    })
-                    .collect();
-                series.boundaries_ecl_km.as_mut().unwrap().push(ecl_pts);
-            }
+        if let (Some(basis_arr), Some(_center_arr)) = (frame_basis, body_center_ecl)
+            && i < basis_arr.len()
+        {
+            let ecl_pts: Vec<[f64; 3]> = fp
+                .boundary
+                .iter()
+                .map(|sp| {
+                    let bf = surface_point_to_cartesian(sp, body_radius_km);
+                    bf_to_ecliptic_centered(bf, &basis_arr[i])
+                })
+                .collect();
+            series.boundaries_ecl_km.as_mut().unwrap().push(ecl_pts);
         }
     }
 

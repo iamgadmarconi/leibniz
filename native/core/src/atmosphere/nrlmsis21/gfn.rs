@@ -24,6 +24,12 @@ pub struct GfnCache {
     pub last_lon: f64,
 }
 
+impl Default for GfnCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GfnCache {
     pub fn new() -> Self {
         Self {
@@ -285,9 +291,8 @@ pub fn solzen(ddd: f64, lst: f64, lat: f64, lon: f64) -> f64 {
         0.068814136,
         0.103221204,
     ];
-    let wlon = 360.0 - lon;
-    let mut teqnx = ddd + (lst + wlon / 15.0) / 24.0 + 0.9369;
-    teqnx = ddd + 0.9369;
+    let _wlon = 360.0 - lon;
+    let teqnx = ddd + 0.9369;
     let mut dec = 23.256 * (p[0] * (teqnx - 82.242)).sin()
         + 0.381 * (p[1] * (teqnx - 44.855)).sin()
         + 0.167 * (p[2] * (teqnx - 23.355)).sin()

@@ -68,11 +68,8 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
             continuation_dimensions(&spec.parameter)?;
         let (target_min, target_max) = normalize_target(&spec.target, parameter_dim)?;
         let step = normalize_step(&spec.step, parameter_dim)?;
-        let seed_request = match CorrectionRequest::from_spec(CorrectionSpec::Cr3bpPeriodicOrbit(
-            spec.seed.clone(),
-        ))? {
-            CorrectionRequest::Cr3bpPeriodicOrbit(request) => request,
-        };
+        let CorrectionRequest::Cr3bpPeriodicOrbit(seed_request) =
+            CorrectionRequest::from_spec(CorrectionSpec::Cr3bpPeriodicOrbit(spec.seed.clone()))?;
         let pseudo_arclength = spec.pseudo_arclength;
         let request = Self {
             spec,
@@ -222,7 +219,7 @@ impl Cr3bpPeriodicOrbitContinuationRequest {
 
     pub fn palc_active_indices(&self) -> LeibnizResult<Vec<usize>> {
         let family = family_definition(self.spec.seed.family, None);
-        let mut indices = family.control_indices.clone();
+        let mut indices = family.control_indices;
         match &self.spec.parameter {
             ContinuationParameterSelector::StateIndices(parameter_indices) => {
                 let index = *parameter_indices.first().ok_or_else(|| {

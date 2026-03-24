@@ -85,7 +85,7 @@ pub fn jacobian(
 /// Scale the base step `h` by the variable's bound range so that the
 /// relative perturbation is consistent across variables with different
 /// scales (e.g. burn time in [0, 16000] s vs delta-v in [-20, 20] km/s).
-fn scaled_step(xi: f64, h: f64, i: usize, bounds: Option<&[Bounds]>) -> f64 {
+fn scaled_step(_xi: f64, h: f64, i: usize, bounds: Option<&[Bounds]>) -> f64 {
     let Some(bounds) = bounds else { return h };
     if i >= bounds.len() {
         return h;

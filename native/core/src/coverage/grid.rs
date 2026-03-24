@@ -473,7 +473,7 @@ pub fn compute_coverage_grid_multi(
             timeline.push((t, sat_idx, ti));
         }
     }
-    timeline.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    timeline.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let n_lat = grid_spec.n_lat();
     let n_lon = grid_spec.n_lon();

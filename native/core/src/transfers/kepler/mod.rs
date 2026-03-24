@@ -1,9 +1,8 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use crate::{
-    errors::LeibnizResult,
-    math::{cross3, norm2, norm3, rodrigues_rotation, scale3},
-    rootfinding::{amsterdam, brent},
+    math::{cross3, norm2, rodrigues_rotation, scale3},
+    rootfinding::amsterdam,
 };
 
 // ---------------------------------------------------------------------------
@@ -453,6 +452,7 @@ pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::norm3;
 
     const MU_SUN: f64 = 132_712_440_041.94;
 

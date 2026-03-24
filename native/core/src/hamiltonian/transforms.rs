@@ -6,7 +6,7 @@ use super::point::{CollinearPointData, LibrationPoint, TriangularPointData};
 /// coordinate transforms, and center-manifold polynomial restriction.
 use crate::polynomial::algebra::C64;
 use crate::polynomial::{
-    base::{IndexTables, N_VARS, decode_multiindex},
+    base::{IndexTables, decode_multiindex},
     ops::{self, Poly},
 };
 

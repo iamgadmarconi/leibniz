@@ -269,7 +269,7 @@ pub fn find_access_windows_multi(
         .iter()
         .flat_map(|s| find_access_windows(s, positions_body_fixed, times, body_radius_km, config))
         .collect();
-    all.sort_by(|a, b| a.aos_epoch_s.partial_cmp(&b.aos_epoch_s).unwrap());
+    all.sort_by(|a, b| a.aos_epoch_s.total_cmp(&b.aos_epoch_s));
     all
 }
 
@@ -406,7 +406,7 @@ fn find_segment(times: &[f64], t: f64) -> usize {
         return 0;
     }
     let last = times.len() - 2;
-    match times.binary_search_by(|v| v.partial_cmp(&t).unwrap()) {
+    match times.binary_search_by(|v| v.total_cmp(&t)) {
         Ok(i) => i.min(last),
         Err(i) => {
             if i == 0 {

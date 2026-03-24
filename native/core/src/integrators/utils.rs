@@ -40,21 +40,6 @@ pub fn ensure_forward_progress(t: f64, t_new: f64, message: &str) -> LeibnizResu
     Ok(())
 }
 
-pub fn select_initial_step(d0: f64, d1: f64, min_step: f64, max_step: f64) -> f64 {
-    let mut h = if d0 < 1.0e-5 || d1 < 1.0e-5 {
-        1.0e-6
-    } else {
-        0.01 * d0 / d1
-    };
-    if h > max_step {
-        h = max_step;
-    }
-    if h < min_step {
-        h = min_step;
-    }
-    h
-}
-
 /// Compute an initial step size using Hairer's two-phase heuristic.
 ///
 /// Phase 1 estimates `h0 = 0.01 * ||y||/||dy||` (both RMS-scaled).
@@ -167,14 +152,6 @@ pub fn pi_reject_factor(err_norm: f64, order: f64) -> f64 {
         factor = MIN_FACTOR;
     }
     factor.clamp(MIN_FACTOR, MAX_FACTOR)
-}
-
-pub fn rms_norm(v: &[f64]) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    let sum = v.iter().map(|x| x * x).sum::<f64>();
-    (sum / v.len() as f64).sqrt()
 }
 
 // ---------------------------------------------------------------------------

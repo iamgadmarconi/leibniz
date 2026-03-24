@@ -112,7 +112,7 @@ fn pivot_normalize(v: &mut [Complex<f64>; 6]) {
         let pivot = v[p];
         if pivot.norm() > TOL {
             for z in v.iter_mut() {
-                *z = *z / pivot;
+                *z /= pivot;
             }
         }
         // Zero out infinitesimals

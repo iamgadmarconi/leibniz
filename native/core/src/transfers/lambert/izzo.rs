@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
 use super::{
-    helpers::{clamp_unit, izzo_transfer_angle, lambert_geometry, minmax_distances},
+    helpers::{izzo_transfer_angle, lambert_geometry, minmax_distances},
     request::LambertRequest,
     types::{LambertSolution, LambertSolveError, LambertSolverKind, TransferPath},
 };

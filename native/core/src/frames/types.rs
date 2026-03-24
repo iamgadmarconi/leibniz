@@ -26,15 +26,15 @@ impl FrameBundle {
                     "frame bundle body names must be non-empty".into(),
                 ));
             }
-            if let Some(ref vel) = body.velocities {
-                if vel.len() != body.positions.len() {
-                    return Err(LeibnizError::ValueError(format!(
-                        "frame bundle body '{}' velocities length {} does not match positions length {}",
-                        body.name,
-                        vel.len(),
-                        body.positions.len()
-                    )));
-                }
+            if let Some(ref vel) = body.velocities
+                && vel.len() != body.positions.len()
+            {
+                return Err(LeibnizError::ValueError(format!(
+                    "frame bundle body '{}' velocities length {} does not match positions length {}",
+                    body.name,
+                    vel.len(),
+                    body.positions.len()
+                )));
             }
             if index_by_name.insert(normalized, idx).is_some() {
                 return Err(LeibnizError::ValueError(format!(
@@ -51,6 +51,10 @@ impl FrameBundle {
 
     pub fn len(&self) -> usize {
         self.bodies.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty()
     }
 
     pub fn bodies(&self) -> &[FrameBody] {
