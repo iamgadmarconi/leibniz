@@ -1408,6 +1408,83 @@ fn cartesian_to_coe<'py>(
     Ok(el.to_vec())
 }
 
+/// Batch-convert Cartesian state vectors to classical orbital elements.
+///
+/// Input: `(N, 6)` array of `[x, y, z, vx, vy, vz]` states and gravitational parameter `mu`.
+/// Output: `(N, 6)` array of `[a, e, i_rad, raan_rad, aop_rad, ta_rad]`.
+#[pyfunction]
+fn batch_cartesian_to_coe<'py>(
+    py: Python<'py>,
+    states: PyReadonlyArray2<'py, f64>,
+    mu: f64,
+) -> PyResult<Bound<'py, numpy::PyArray2<f64>>> {
+    let view = states.as_array();
+    let shape = view.shape();
+    if shape.len() != 2 || shape[1] != 6 {
+        return Err(PyValueError::new_err(format!(
+            "states must be (N, 6), got shape {:?}",
+            shape
+        )));
+    }
+    let n = shape[0];
+    let slice = view
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("states must be C-contiguous"))?;
+
+    let mut out = Vec::with_capacity(n * 6);
+    for i in 0..n {
+        let b = i * 6;
+        let r = [slice[b], slice[b + 1], slice[b + 2]];
+        let v = [slice[b + 3], slice[b + 4], slice[b + 5]];
+        let el = ic2par_ta(r, v, mu);
+        out.extend_from_slice(&el);
+    }
+    flat_to_pyarray2(py, out, n, 6)
+}
+
+/// Batch-convert classical orbital elements to Cartesian state vectors.
+///
+/// Input: `(N, 6)` array of `[a, e, i_deg, raan_deg, aop_deg, ta_deg]` (angles in degrees)
+/// and gravitational parameter `mu`.
+/// Output: `(N, 6)` array of `[x, y, z, vx, vy, vz]`.
+#[pyfunction]
+fn batch_coe_to_cartesian<'py>(
+    py: Python<'py>,
+    elements: PyReadonlyArray2<'py, f64>,
+    mu: f64,
+) -> PyResult<Bound<'py, numpy::PyArray2<f64>>> {
+    use std::f64::consts::PI;
+    const DEG2RAD: f64 = PI / 180.0;
+
+    let view = elements.as_array();
+    let shape = view.shape();
+    if shape.len() != 2 || shape[1] != 6 {
+        return Err(PyValueError::new_err(format!(
+            "elements must be (N, 6), got shape {:?}",
+            shape
+        )));
+    }
+    let n = shape[0];
+    let slice = view
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("elements must be C-contiguous"))?;
+
+    let mut out = Vec::with_capacity(n * 6);
+    for i in 0..n {
+        let b = i * 6;
+        let a = slice[b];
+        let e = slice[b + 1];
+        let i_rad = slice[b + 2] * DEG2RAD;
+        let raan = slice[b + 3] * DEG2RAD;
+        let aop = slice[b + 4] * DEG2RAD;
+        let ta = slice[b + 5] * DEG2RAD;
+        let ea = true_anomaly_to_eccentric_anomaly(ta, e);
+        let (r, v) = par2ic([a, e, i_rad, raan, aop, ea], mu);
+        out.extend_from_slice(&[r[0], r[1], r[2], v[0], v[1], v[2]]);
+    }
+    flat_to_pyarray2(py, out, n, 6)
+}
+
 fn parse_tisserand_body(d: &Bound<'_, PyDict>) -> PyResult<(TisserandBodySpec, String)> {
     let body_id: String = d
         .get_item("body_id")?
@@ -1527,5 +1604,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_mga, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_mga, m)?)?;
     m.add_function(wrap_pyfunction!(sample_two_body_kepler_arc, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_cartesian_to_coe, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_coe_to_cartesian, m)?)?;
     Ok(())
 }

@@ -12,6 +12,7 @@ from ..types.models.frames import ReframeType
 from ..types.models.groundtrack import GroundTrack
 from ..types.configs.perturbations import GravityGradientConfig
 from ..types.models.trajectory import Trajectory
+from ._helpers import build_body_ephemeris_dict
 from .elements import CartesianElements, KeplerianElements, to_keplerian_series
 from .frames import Frames
 from .planner import Planner
@@ -33,22 +34,22 @@ def resample_cr3bp_for_display(
     system as reference, so ephemeris requests cover a consistent duration
     regardless of which CR3BP system is being simulated.
     """
-    em_scale = _native.cr3bp_system_info("earth_moon")["time_scale_s"]
-    sys_scale = _native.cr3bp_system_info(system)["time_scale_s"]
+    sys_info = _native.cr3bp_system_info(system)
+    sys_scale = sys_info["time_scale_s"]
+    em_scale = sys_scale if system == "earth_moon" else _native.cr3bp_system_info("earth_moon")["time_scale_s"]
 
     display_times = np.linspace(0.0, time_span[1] * em_scale, num_points)
     system_times = display_times * (sys_scale / em_scale)
 
     traj_t = np.asarray(trajectory.times, dtype=np.float64)
     traj_s = np.asarray(trajectory.states, dtype=np.float64)
-    resampled = np.column_stack([
-        np.interp(system_times, traj_t, traj_s[:, k])
-        for k in range(6)
-    ])
+    resampled = _native.resample_trajectory(traj_t, traj_s, system_times)
+    if hasattr(resampled, "tolist"):
+        resampled = resampled.tolist()
 
     return Trajectory(
         times=display_times.tolist(),
-        states=resampled.tolist(),
+        states=resampled,
         frame=trajectory.frame,
         epoch_offset=trajectory.epoch_offset,
         central_body=trajectory.central_body,
@@ -357,9 +358,8 @@ class Simulation:
         if not isinstance(dynamics, NBodyDynamics):
             return None
 
-        ephemeris = EphemerisService.get()
         epoch = dynamics.epoch.value
-
+        ephemeris = EphemerisService.get()
         sample_times = ephemeris.compute_sample_times(
             epoch + time_span[0],
             epoch + time_span[1],
@@ -368,28 +368,15 @@ class Simulation:
         )
         time_offsets = [t - epoch for t in sample_times]
 
-        tables = ephemeris.build_ephemeris_tables(
-            dynamics.bodies, sample_times, include_velocities=True,
-        )
-
-        result: dict[str, Trajectory] = {}
-        for table in tables:
-            name = table["name"]
-            positions = table["positions"]
-            velocities = table.get("velocities")
-            states = []
-            for i, pos in enumerate(positions):
-                if velocities and i < len(velocities):
-                    states.append(list(pos) + list(velocities[i]))
-                else:
-                    states.append(list(pos) + [0.0, 0.0, 0.0])
+        result = build_body_ephemeris_dict(dynamics.bodies, epoch, time_offsets)
+        # Attach scenario frame and epoch metadata
+        for name, traj in result.items():
             result[name] = Trajectory(
-                times=time_offsets,
-                states=states,
+                times=traj.times,
+                states=traj.states,
                 frame=self._scenario.frame,
                 epoch_offset=dynamics.epoch,
             )
-
         return result
 
     # -- Introspection -------------------------------------------------------

@@ -33,7 +33,7 @@ from ..types.models.mga import (
     MGATrajectoryModel,
 )
 from ..types.models.trajectory import Trajectory
-from ._helpers import resolve_body, nullable_grid, safe_float
+from ._helpers import resolve_body, nullable_grid, safe_float, build_body_ephemeris_dict
 
 _EPOCH_KEYS = ("departure_epoch", "arrival_epoch", "dsm_epoch")
 
@@ -105,37 +105,49 @@ class Transfer:
         self._path = LambertPath.SHORT
         self._branch = LambertBranch.RIGHT
         self._revolutions = 0
+        self._cached_lambert: Optional[LambertTransfer] = None
+
+    def _invalidate_cache(self) -> None:
+        self._cached_lambert = None
 
     # -- Configuration -------------------------------------------------------
 
     def depart_at(self, epoch: Epoch) -> Transfer:
         self._departure_epoch = epoch
+        self._invalidate_cache()
         return self
 
     def arrive_at(self, epoch: Epoch) -> Transfer:
         self._arrival_epoch = epoch
+        self._invalidate_cache()
         return self
 
     def set_direction(self, direction: LambertDirection) -> Transfer:
         self._direction = direction
+        self._invalidate_cache()
         return self
 
     def set_path(self, path: LambertPath) -> Transfer:
         self._path = path
+        self._invalidate_cache()
         return self
 
     def set_branch(self, branch: LambertBranch) -> Transfer:
         self._branch = branch
+        self._invalidate_cache()
         return self
 
     def set_revolutions(self, revolutions: int) -> Transfer:
         self._revolutions = revolutions
+        self._invalidate_cache()
         return self
 
     # -- Lambert -------------------------------------------------------------
 
     def lambert(self, *, n_samples: int = 400) -> LambertTransfer:
         """Solve a single Lambert transfer with the current configuration."""
+        if self._cached_lambert is not None:
+            return self._cached_lambert
         dep = self._departure_epoch.value
         arr = self._arrival_epoch.value
         tof = arr - dep
@@ -172,22 +184,15 @@ class Transfer:
             states = states.tolist()
 
         render_bodies = list(dict.fromkeys([self._cb_key, self._dep_key, self._arr_key]))
-        ephem = ephemeris.get_body_positions(
-            render_bodies, dep, 0.0, tof, len(times), observer=self._cb_key,
+        body_ephemeris = build_body_ephemeris_dict(
+            render_bodies, dep, [t for t in times],
         )
-        body_ephemeris = {
-            name: Trajectory(
-                times=ephem["sample_times"],
-                states=[[*pos, 0, 0, 0] for pos in data["positions"]],
-            )
-            for name, data in ephem["bodies"].items()
-        }
 
         v_inf_dep = (v1 - dep_state[3:]).tolist()
         v_inf_arr = (v2 - arr_state[3:]).tolist()
         c3 = float(np.dot(v_inf_dep, v_inf_dep))
 
-        return LambertTransfer(
+        result = LambertTransfer(
             departure_body=self._dep_key,
             arrival_body=self._arr_key,
             central_body=self._cb_key,
@@ -211,6 +216,8 @@ class Transfer:
             c3_departure=c3,
             extremal_distances=list(raw.extremal_distances),
         )
+        self._cached_lambert = result
+        return result
 
     # -- Porkchop ------------------------------------------------------------
 
@@ -238,14 +245,19 @@ class Transfer:
         deps = dep + dep_offsets
         arrs = arr + arr_offsets
 
-        dep_states = np.array([
-            ephemeris.get_body_state(self._dep_key, float(et), observer=self._cb_key)
-            for et in deps
-        ], dtype=np.float64)
-        arr_states = np.array([
-            ephemeris.get_body_state(self._arr_key, float(et), observer=self._cb_key)
-            for et in arrs
-        ], dtype=np.float64)
+        cb_id = str(self._cb_entry.spice_id)
+        dep_entry = BODY_CATALOG[self._dep_key]
+        arr_entry = BODY_CATALOG[self._arr_key]
+        dep_raw = _native.spice_body_states(
+            [(self._dep_key, str(dep_entry.spice_id))],
+            deps.tolist(), "ECLIPJ2000", "NONE", cb_id,
+        )
+        arr_raw = _native.spice_body_states(
+            [(self._arr_key, str(arr_entry.spice_id))],
+            arrs.tolist(), "ECLIPJ2000", "NONE", cb_id,
+        )
+        dep_states = np.asarray(dep_raw[self._dep_key], dtype=np.float64)
+        arr_states = np.asarray(arr_raw[self._arr_key], dtype=np.float64)
 
         raw = _native.solve_lambert_porkchop(
             dep_states, arr_states, deps, arrs, mu,
@@ -566,14 +578,7 @@ class Transfer:
         render_bodies = list(dict.fromkeys(
             ["sun"] + [b for b in sequence if b != "custom_target"]
         ))
-        ephem = ephemeris.get_body_positions_at_times(render_bodies, launch, raw_times)
-        body_ephemeris = {
-            name: Trajectory(
-                times=raw_times,
-                states=[[*pos, 0, 0, 0] for pos in data["positions"]],
-            )
-            for name, data in ephem["bodies"].items()
-        }
+        body_ephemeris = build_body_ephemeris_dict(render_bodies, launch, raw_times)
 
         return MGAPropagation(
             trajectory=Trajectory(times=raw_times, states=raw_states),

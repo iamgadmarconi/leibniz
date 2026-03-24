@@ -8,7 +8,6 @@ import numpy as np
 
 import leibniz._native as _native
 
-from ..core.ephemeris import EphemerisService
 from ..types.models.epoch import Epoch
 from ..types.models.frames import ReframeType
 from ..types.models.groundtrack import GroundTrack
@@ -246,21 +245,14 @@ class Frames:
 
     def _times_to_et(self, times: list[float], epoch: Optional[Epoch]) -> list[float]:
         if epoch is not None:
-            return [epoch.value + t for t in times]
+            return (np.asarray(times, dtype=np.float64) + epoch.value).tolist()
         return times
 
     def _fetch_body_ephemeris(self, times: list[float]) -> dict[str, Trajectory]:
-        ephemeris = EphemerisService.get()
-        positions = ephemeris.get_body_positions_at_times(
+        from ._helpers import build_body_ephemeris_dict
+        return build_body_ephemeris_dict(
             [self._reference_body], times[0], [t - times[0] for t in times],
         )
-        return {
-            name: Trajectory(
-                times=list(times),
-                states=[[*pos, 0, 0, 0] for pos in data["positions"]],
-            )
-            for name, data in positions["bodies"].items()
-        }
 
     # -- Introspection -------------------------------------------------------
 
