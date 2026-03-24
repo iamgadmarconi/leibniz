@@ -4,7 +4,7 @@ use native_core::cr3bp::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrbitFamily {
     Halo = 0,
@@ -22,7 +22,7 @@ impl OrbitFamily {
     }
 }
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zenith {
     Northern = 0,
@@ -38,7 +38,7 @@ impl Zenith {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct OrbitSeed {
     pub(crate) family: OrbitFamily,
@@ -128,7 +128,7 @@ impl OrbitSeed {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ManifoldConfig {
     pub(crate) stable: bool,
@@ -202,7 +202,7 @@ impl ManifoldConfig {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct HeteroclinicSectionConfig {
     pub(crate) section_axis: String,

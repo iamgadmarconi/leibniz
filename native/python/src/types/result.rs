@@ -3,7 +3,7 @@ use pyo3::{prelude::*, types::PyDict};
 
 use crate::bindings::py_arrays::flat_to_pyarray2;
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PropagationResult {
     pub(crate) times: Vec<f64>,
@@ -150,7 +150,7 @@ impl PropagationResult {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ManeuverResult {
     pub(crate) propagation: PropagationResult,
@@ -218,7 +218,7 @@ impl ManeuverResult {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct AccelerationDiagnostics {
     pub(crate) term_ids: Vec<String>,
