@@ -53,7 +53,11 @@ def reframe(req: ReframeRequest, request: Request):
 def _reframe(req, snap):
     """Run the frame transform and return raw native results + metadata."""
     sample_times = np.asarray(snap.sample_times, dtype=np.float64)
-    trajectory_times = np.asarray(snap.trajectory_times, dtype=np.float64)
+    trajectory_times = (
+        np.asarray(snap.trajectory_times, dtype=np.float64)
+        if snap.trajectory_times is not None
+        else sample_times
+    )
     frame_type = req.frame_type.value
     reference_body = req.reference_body
     frame_params = req.frame_params or {}
