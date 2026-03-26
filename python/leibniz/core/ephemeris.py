@@ -25,11 +25,18 @@ from ..types.models.frames import ReferenceFrame
 
 def _init_spice() -> None:
     """Load CSPICE shared library for the native module."""
+    import sys
     try:
         import spiceypy
-        dll_path = Path(spiceypy.__file__).parent / "utils" / "cspice.dll"
-        if dll_path.exists():
-            _native.init_spice_backend(str(dll_path))
+        utils_dir = Path(spiceypy.__file__).parent / "utils"
+        if sys.platform == "win32":
+            lib_path = utils_dir / "cspice.dll"
+        elif sys.platform == "darwin":
+            lib_path = utils_dir / "libcspice.dylib"
+        else:
+            lib_path = utils_dir / "libcspice.so"
+        if lib_path.exists():
+            _native.init_spice_backend(str(lib_path))
     except (ImportError, Exception):
         pass
 
