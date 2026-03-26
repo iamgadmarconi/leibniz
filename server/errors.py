@@ -26,6 +26,7 @@ def handle_error(fn: Callable[..., T]) -> Callable[..., T]:
         except ImportError as e:
             raise HTTPException(status_code=500, detail=str(e)) from e
         except ValidationError as e:
+            logger.warning("validation error in %s: %s", fn.__qualname__, e)
             raise HTTPException(status_code=400, detail=str(e)) from e
         except EphemerisUnavailableError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
@@ -48,6 +49,7 @@ def handle_error(fn: Callable[..., T]) -> Callable[..., T]:
         except ImportError as e:
             raise HTTPException(status_code=500, detail=str(e)) from e
         except ValidationError as e:
+            logger.warning("validation error in %s: %s", fn.__qualname__, e)
             raise HTTPException(status_code=400, detail=str(e)) from e
         except EphemerisUnavailableError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
