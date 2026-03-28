@@ -8,6 +8,7 @@ use pyo3::{prelude::*, types::PyModule};
 fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = init_runtime(ObservabilityRuntimeOptions::default());
     types::register(m)?;
+    bindings::constellation::register(m)?;
     bindings::integrators::register(m)?;
     bindings::propagation::register(m)?;
     bindings::frames::register(m)?;
