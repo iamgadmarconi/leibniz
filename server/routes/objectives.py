@@ -144,6 +144,9 @@ def objective_plan(req: ObjectivePlanRequest):
     )
 
     # Build ephemeris tables for bodies referenced by the objective or context.
+    # Use observer=central_body so body positions are in the same frame as
+    # ctx.state (geocentric). The Rust planner subtracts body positions from
+    # the spacecraft state, so both must share the same origin.
     body_names = context.get("body_names", [])
     all_bodies = set(body_names) | _collect_objective_bodies(objective_dict)
     if all_bodies:
