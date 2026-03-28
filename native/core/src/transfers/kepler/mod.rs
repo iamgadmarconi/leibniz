@@ -2,7 +2,7 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use crate::{
     math::{cross3, norm2, rodrigues_rotation, scale3},
-    rootfinding::amsterdam,
+    rootfinding::{amsterdam, newton},
 };
 
 // ---------------------------------------------------------------------------
@@ -10,20 +10,11 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 pub(crate) fn mean_to_eccentric(m: f64, e: f64) -> f64 {
-    const TOLERANCE: f64 = 1e-13;
-
     if e < 1.0 {
-        let mut eccentric = m + e * m.cos();
-        let mut err = 1.0_f64;
-        let mut n_of_it = 0;
-        while err > TOLERANCE && n_of_it < 100 {
-            let ecc_new =
-                eccentric - (eccentric - e * eccentric.sin() - m) / (1.0 - e * eccentric.cos());
-            err = (eccentric - ecc_new).abs();
-            eccentric = ecc_new;
-            n_of_it += 1;
-        }
-        eccentric
+        let x0 = m + e * m.cos();
+        let mut f = |ea: f64| ea - e * ea.sin() - m;
+        let mut df = |ea: f64| 1.0 - e * ea.cos();
+        newton(&mut f, &mut df, x0, 1e-13, 100).unwrap_or(m)
     } else {
         let mut f = |x: f64| e * x.tan() - (0.5 * x + FRAC_PI_4).tan().ln() - m;
         amsterdam(&mut f, -FRAC_PI_2 + 1e-8, FRAC_PI_2 - 1e-8, 1e-15, 500).unwrap_or(0.0)

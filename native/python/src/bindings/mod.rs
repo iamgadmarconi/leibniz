@@ -1,5 +1,6 @@
 pub mod accel_reframe;
 pub mod common;
+pub mod constellation;
 pub mod coverage;
 pub mod cr3bp;
 pub mod frame_input;

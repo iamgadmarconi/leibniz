@@ -1,6 +1,7 @@
 pub mod accel_reframe;
 pub mod atmosphere;
 pub mod center_manifold;
+pub mod constellation;
 pub mod continuation;
 pub mod coordinates;
 pub mod correctors;

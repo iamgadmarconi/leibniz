@@ -1,9 +1,9 @@
 // Scalar root-finding and bounded-optimisation utilities shared across algorithms.
 //
 // Provides bracket expansion, Amsterdam (IQI + bisection), Brent's method,
-// and golden-section search for scalar functions.  These are higher-level
-// solvers for use by the corrector, Poincaré-map, libration-point, and
-// coverage algorithms.  They are *not* the integrator-coupled bisection
+// Newton's method, and golden-section search for scalar functions.  These are
+// higher-level solvers for use by the corrector, Poincaré-map, libration-point,
+// and coverage algorithms.  They are *not* the integrator-coupled bisection
 // helpers that live in `events/`; those refine crossing times within a
 // dense-output step loop.
 
@@ -378,6 +378,65 @@ pub fn brent(
         &mut |x| Ok::<f64, std::convert::Infallible>(f(x)),
         a,
         b,
+        xtol,
+        max_iter,
+    )
+    .expect("BUG: infallible closure returned Err")
+}
+
+// ---------------------------------------------------------------------------
+// Newton's method — unbounded scalar root-finding with analytical derivative
+// ---------------------------------------------------------------------------
+
+/// Scalar Newton–Raphson root solver — **fallible** closure variant.
+///
+/// Same algorithm as [`newton`] but both closures may return `Err(E)`, which
+/// is propagated immediately.
+pub fn newton_try<E>(
+    f: &mut impl FnMut(f64) -> Result<f64, E>,
+    df: &mut impl FnMut(f64) -> Result<f64, E>,
+    x0: f64,
+    xtol: f64,
+    max_iter: usize,
+) -> Result<Option<f64>, E> {
+    let mut x = x0;
+    for _ in 0..max_iter {
+        let dfx = df(x)?;
+        if dfx.abs() < 1e-30 {
+            return Ok(None);
+        }
+        let delta = f(x)? / dfx;
+        x -= delta;
+        if delta.abs() < xtol {
+            return Ok(Some(x));
+        }
+    }
+    Ok(None)
+}
+
+/// Scalar Newton–Raphson root solver with an analytical derivative.
+///
+/// Iterates `x ← x − f(x)/f′(x)` from `x0` until `|f(x)/f′(x)| < xtol` or
+/// `max_iter` iterations are exhausted.  Returns `Some(x)` on convergence,
+/// `None` if `f′` vanishes or the iteration limit is reached.
+///
+/// Prefer bracketed solvers ([`brent`], [`amsterdam`]) when the derivative is
+/// unavailable or convergence is uncertain.  Newton is the right choice when
+/// the derivative is cheap, the function is well-conditioned, and quadratic
+/// convergence matters (e.g. hot-path Kepler equation solving).
+///
+/// Thin wrapper around [`newton_try`] for infallible closures.
+pub fn newton(
+    f: &mut impl FnMut(f64) -> f64,
+    df: &mut impl FnMut(f64) -> f64,
+    x0: f64,
+    xtol: f64,
+    max_iter: usize,
+) -> Option<f64> {
+    newton_try(
+        &mut |x| Ok::<f64, std::convert::Infallible>(f(x)),
+        &mut |x| Ok::<f64, std::convert::Infallible>(df(x)),
+        x0,
         xtol,
         max_iter,
     )
