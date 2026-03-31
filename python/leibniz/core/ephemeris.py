@@ -529,6 +529,23 @@ class EphemerisService:
     # Frame helpers
     # ------------------------------------------------------------------
 
+    def compute_body_spin_angles(
+        self,
+        body_names: list[str],
+        epoch_et: float,
+    ) -> dict[str, float]:
+        """Compute the visual spin angle (radians) for each body at *epoch_et*.
+
+        Delegates to the native Rust layer which uses SPICE ``pxform`` to get
+        the exact ECLIPJ2000→IAU body-fixed rotation, then extracts the angle
+        that the frontend's ``orientBodyQuaternion`` should use as ``theta``
+        so the rendered prime-meridian matches the authoritative SPICE
+        orientation.
+
+        Bodies whose IAU frame is unavailable are silently skipped.
+        """
+        return dict(_native.spice_body_spin_angles(body_names, epoch_et))
+
     @staticmethod
     def body_fixed_frame_name(body_name: str) -> str:
         """Return canonical SPICE body-fixed frame name (e.g. IAU_EARTH)."""
@@ -613,3 +630,8 @@ def sample_body_fixed_rotations(
     return EphemerisService.get().sample_body_fixed_rotations(
         body_name, epoch, t0_offset, tf_offset, n_samples, from_frame,
     )
+
+
+def compute_body_spin_angles(body_names: list[str], epoch_et: float) -> dict[str, float]:
+    """Compute SPICE-exact visual spin angles (rad) for bodies at *epoch_et*."""
+    return EphemerisService.get().compute_body_spin_angles(body_names, epoch_et)
