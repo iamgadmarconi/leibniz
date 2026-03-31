@@ -101,6 +101,58 @@ pub fn resolve_trajectory_times(
     Ok(out)
 }
 
+/// Extract the visual spin angle from an ECLIPJ2000→body-fixed rotation matrix.
+///
+/// Returns the angle (radians) from the vernal-equinox reference direction
+/// (projected onto the body's equatorial plane) to the prime meridian,
+/// measured around the pole via the right-hand rule.  This matches the
+/// `theta` parameter in the frontend's `orientBodyQuaternion`.
+pub fn spin_angle_from_pxform(rot: &[[f64; 3]; 3]) -> f64 {
+    // Body-fixed X (prime meridian) in ECLIPJ2000 = first row of R.
+    let pm = rot[0];
+    // Body-fixed Z (pole) in ECLIPJ2000 = third row of R.
+    let pole = rot[2];
+
+    // Project vernal equinox (1,0,0) onto the equatorial plane (⊥ pole).
+    let dot_vp = pole[0]; // dot([1,0,0], pole)
+    let mut ref_dir = [1.0 - dot_vp * pole[0], -dot_vp * pole[1], -dot_vp * pole[2]];
+    let ref_len =
+        (ref_dir[0] * ref_dir[0] + ref_dir[1] * ref_dir[1] + ref_dir[2] * ref_dir[2]).sqrt();
+    if ref_len < 1e-12 {
+        return 0.0;
+    }
+    let inv = 1.0 / ref_len;
+    ref_dir[0] *= inv;
+    ref_dir[1] *= inv;
+    ref_dir[2] *= inv;
+
+    // Project prime-meridian direction onto equatorial plane.
+    let dot_pm = pm[0] * pole[0] + pm[1] * pole[1] + pm[2] * pole[2];
+    let mut pp = [
+        pm[0] - dot_pm * pole[0],
+        pm[1] - dot_pm * pole[1],
+        pm[2] - dot_pm * pole[2],
+    ];
+    let pp_len = (pp[0] * pp[0] + pp[1] * pp[1] + pp[2] * pp[2]).sqrt();
+    if pp_len < 1e-12 {
+        return 0.0;
+    }
+    let inv = 1.0 / pp_len;
+    pp[0] *= inv;
+    pp[1] *= inv;
+    pp[2] *= inv;
+
+    // Signed angle from ref_dir to pp around pole.
+    let cross = [
+        ref_dir[1] * pp[2] - ref_dir[2] * pp[1],
+        ref_dir[2] * pp[0] - ref_dir[0] * pp[2],
+        ref_dir[0] * pp[1] - ref_dir[1] * pp[0],
+    ];
+    let sin_a = cross[0] * pole[0] + cross[1] * pole[1] + cross[2] * pole[2];
+    let cos_a = ref_dir[0] * pp[0] + ref_dir[1] * pp[1] + ref_dir[2] * pp[2];
+    sin_a.atan2(cos_a)
+}
+
 pub fn body_inertial(positions: &[f64], ref_positions: &[f64], n_points: usize) -> Vec<f64> {
     let mut out = vec![0.0; n_points * 3];
     for i in 0..n_points {

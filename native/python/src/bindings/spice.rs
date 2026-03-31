@@ -253,6 +253,42 @@ fn spice_offset_cr3bp_to_heliocentric<'py>(
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
 }
 
+/// Compute SPICE-exact visual spin angles for bodies at a given epoch.
+///
+/// For each body, fetches the ECLIPJ2000→IAU body-fixed rotation via SPICE
+/// and extracts the angle matching the frontend `orientBodyQuaternion` theta.
+/// Bodies without PCK coverage are silently skipped.
+///
+/// Returns a dict `{body_name: theta_radians}`.
+#[pyfunction]
+fn spice_body_spin_angles(
+    py: Python<'_>,
+    body_names: Vec<String>,
+    epoch_et: f64,
+) -> PyResult<Bound<'_, PyDict>> {
+    use native_core::{frames::spin_angle_from_pxform, spice::SpiceBackend};
+
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let result = PyDict::new(py);
+
+    for name in &body_names {
+        let frame = format!("IAU_{}", name.to_uppercase());
+        // validate + pxform in one shot; skip bodies without coverage
+        let rot = match spice.validate_body_fixed_frame(name) {
+            Ok(validated) => match spice.pxform("ECLIPJ2000", &validated, epoch_et) {
+                Ok(r) => r,
+                Err(_) => continue,
+            },
+            Err(_) => match spice.pxform("ECLIPJ2000", &frame, epoch_et) {
+                Ok(r) => r,
+                Err(_) => continue,
+            },
+        };
+        result.set_item(name, spin_angle_from_pxform(&rot))?;
+    }
+    Ok(result)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(init_spice_backend, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_furnsh, m)?)?;
@@ -272,5 +308,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_pxform_batch, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(spice_body_spin_angles, m)?)?;
     Ok(())
 }

@@ -40,7 +40,7 @@ export function initSimulationHandler(sctx, { bodyManager, getManeuversForScId, 
   }
 
   async function handleSimulationResult(result, epoch, focusBodyId) {
-    const { body_ephemeris, trajectories = [] } = result;
+    const { body_ephemeris, body_rotations, trajectories = [] } = result;
 
     clearRenderers();
     bodyManager.removeFocusOption("spacecraft");
@@ -55,6 +55,10 @@ export function initSimulationHandler(sctx, { bodyManager, getManeuversForScId, 
       epochStr: epoch || sctx.epochStr,
     });
     sctx.setTrajectoryData(firstStates, firstTimes);
+
+    if (body_rotations) {
+      bodyManager.applyBodyRotations(body_rotations);
+    }
 
     if (body_ephemeris) {
       await bodyManager.applyBodyEphemeris(body_ephemeris, { immediate: true });
@@ -141,6 +145,9 @@ export function initSimulationHandler(sctx, { bodyManager, getManeuversForScId, 
       }
 
       sctx.setAnimationState({ times: ephem.sample_times, epochStr: epoch, epochET: 0 });
+      if (ephem.body_rotations) {
+        bodyManager.applyBodyRotations(ephem.body_rotations);
+      }
       await bodyManager.applyBodyEphemeris(bodyEphemeris);
       bodyManager.refreshSceneForCurrentTime();
 

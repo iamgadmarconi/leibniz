@@ -31,6 +31,11 @@ def get_ephemeris(req: EphemerisRequest, request: Request):
     body_ephem = {name: data["positions"] for name, data in raw["bodies"].items()}
     sample_times = list(raw.get("sample_times", []))
 
+    # Compute SPICE-exact spin angles at the first sample time so the
+    # frontend can anchor planet visual rotation to the authoritative source.
+    first_et = sample_times[0] if sample_times else epoch
+    body_rotations = ephemeris.compute_body_spin_angles(body_names, first_et)
+
     # Cache for reframe (only when no trajectory is active)
     if not state.has_trajectory:
         state.cache_result(body_ephem, sample_times=sample_times)
@@ -46,4 +51,5 @@ def get_ephemeris(req: EphemerisRequest, request: Request):
     return {
         "sample_times": np.array(sample_times, dtype=np.float64) if sample_times else [],
         "bodies": bodies_out,
+        "body_rotations": body_rotations,
     }

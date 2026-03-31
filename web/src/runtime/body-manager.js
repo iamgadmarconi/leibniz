@@ -554,15 +554,22 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
         continue;
       }
 
-      const w0 = mesh.userData.primeMeridianRad || 0;
-      const nodeOffset = mesh.userData.nodeOffsetRad || 0;
       const obliquity = mesh.userData.obliquityRad || 0;
       const poleRA = mesh.userData.poleRARad || 0;
 
       let theta;
       if (sctx.animTimes && sctx.animTimes.length > 0) {
-        const currentET = sctx.animEpochET + sctx.animTime;
-        theta = w0 + nodeOffset + (currentET / period) * TWO_PI;
+        const spiceTheta0 = mesh.userData.spiceTheta0;
+        if (spiceTheta0 !== undefined) {
+          // SPICE-anchored: exact angle at epoch, approximate spin from there.
+          theta = spiceTheta0 + (sctx.animTime / period) * TWO_PI;
+        } else {
+          // Fallback: approximate formula (accumulates drift from J2000).
+          const w0 = mesh.userData.primeMeridianRad || 0;
+          const nodeOffset = mesh.userData.nodeOffsetRad || 0;
+          const currentET = sctx.animEpochET + sctx.animTime;
+          theta = w0 + nodeOffset + (currentET / period) * TWO_PI;
+        }
       } else {
         theta = (performance.now() / 1000 / IDLE_ROTATION_PERIOD) * TWO_PI;
       }
@@ -700,6 +707,21 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     sctx.cameraController.focusBody(id, mesh.position, mesh.userData.radiusKm * SCENE_SCALE);
   }
 
+  /**
+   * Store SPICE-computed spin angles so updateBodyRotations uses the
+   * authoritative value instead of the approximate w0+nodeOffset formula.
+   * @param {Record<string, number>} rotations  body_id → theta (radians)
+   */
+  function applyBodyRotations(rotations) {
+    if (!rotations || typeof rotations !== "object") return;
+    for (const [bodyId, theta] of Object.entries(rotations)) {
+      const mesh = sctx.bodyMeshes[bodyId];
+      if (mesh && typeof theta === "number" && Number.isFinite(theta)) {
+        mesh.userData.spiceTheta0 = theta;
+      }
+    }
+  }
+
   return {
     // Catalog
     setSceneBodyCatalog,
@@ -718,6 +740,7 @@ export function initBodyManager(sctx, { cr3bpSystems = [] } = {}) {
     interpolateBodyEclipticState,
     interpolateSpacecraftState,
     // Mesh lifecycle
+    applyBodyRotations,
     applyBodyEphemeris,
     syncGroundStationMeshes,
     refreshSceneForCurrentTime,
