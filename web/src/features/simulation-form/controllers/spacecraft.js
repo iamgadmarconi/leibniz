@@ -15,6 +15,7 @@ import {
 } from "../../../app/spacecraft-state.js";
 import { createInstrument } from "../../../app/instruments.js";
 import { createSpacecraftCard, createSpacecraftCardElement } from "./spacecraft-card.js";
+import { assembleWalkerConstellation, assembleCGTConstellation } from "../../../data/api-client.js";
 
 export function createSpacecraftController({ root }) {
   const cards = new Map(); // id → SpacecraftCard controller
@@ -165,10 +166,35 @@ export function createSpacecraftController({ root }) {
     };
   }
 
+  function _cloneSourceInstruments() {
+    const sourceId = getResolvedActiveSpacecraftId();
+    const sourceSc = getSpacecraft().find((sc) => sc.id === sourceId);
+    return (sourceSc?.instruments || []).map((instr) =>
+      createInstrument(instr.type, { name: instr.name, config: { ...instr.config } }),
+    );
+  }
+
+  function _addSpacecraftFromResponse(spacecraft) {
+    for (const sc of spacecraft) {
+      const k = sc.state_keplerian;
+      storeAdd({
+        name: sc.name,
+        stateType: "keplerian",
+        coe: { a: k.sma, e: k.ecc, i: k.inc, raan: k.raan, aop: k.aop, ta: k.ta },
+        instruments: _cloneSourceInstruments(),
+      });
+    }
+  }
+
   function bindConstellationForm() {
     const constellationBtn = root.querySelector('[data-role="scConstellationBtn"]');
     const form = root.querySelector('[data-role="constellationForm"]');
-    const generateBtn = root.querySelector('[data-role="walkerGenerate"]');
+    const walkerFields = root.querySelector('[data-role="walkerFields"]');
+    const cgtFields = root.querySelector('[data-role="cgtFields"]');
+    const tabWalker = root.querySelector('[data-role="constellationTabWalker"]');
+    const tabCGT = root.querySelector('[data-role="constellationTabCGT"]');
+    const walkerGenerateBtn = root.querySelector('[data-role="walkerGenerate"]');
+    const cgtGenerateBtn = root.querySelector('[data-role="cgtGenerate"]');
 
     if (constellationBtn && form) {
       constellationBtn.addEventListener("click", () => {
@@ -176,42 +202,63 @@ export function createSpacecraftController({ root }) {
       });
     }
 
-    if (generateBtn) {
-      generateBtn.addEventListener("click", () => {
+    // Tab switching
+    if (tabWalker && tabCGT && walkerFields && cgtFields) {
+      tabWalker.addEventListener("click", () => {
+        walkerFields.style.display = "";
+        cgtFields.style.display = "none";
+        tabWalker.classList.add("active");
+        tabCGT.classList.remove("active");
+      });
+      tabCGT.addEventListener("click", () => {
+        walkerFields.style.display = "none";
+        cgtFields.style.display = "";
+        tabCGT.classList.add("active");
+        tabWalker.classList.remove("active");
+      });
+    }
+
+    // Walker generate
+    if (walkerGenerateBtn) {
+      walkerGenerateBtn.addEventListener("click", async () => {
         const val = (role) => parseFloat(root.querySelector(`[data-role="${role}"]`)?.value);
-        const inc = val("walkerInc");
         const T = Math.round(val("walkerT"));
         const P = Math.round(val("walkerP"));
         const F = Math.round(val("walkerF"));
-        const a = val("walkerA");
-        const e = val("walkerE");
-
         if (!T || !P || T < 1 || P < 1 || T % P !== 0) return;
-        const S = T / P; // satellites per plane
 
-        // Clone instruments from the active (or first) spacecraft
-        const sourceId = getResolvedActiveSpacecraftId();
-        const sourceSc = getSpacecraft().find((sc) => sc.id === sourceId);
-        const sourceInstruments = sourceSc?.instruments || [];
-
-        for (let p = 0; p < P; p++) {
-          const raan = (360 / P) * p;
-          for (let s = 0; s < S; s++) {
-            const ta = ((360 / S) * s + (360 / T) * F * p) % 360;
-            // Deep-copy instruments with fresh IDs
-            const clonedInstruments = sourceInstruments.map((instr) =>
-              createInstrument(instr.type, { name: instr.name, config: { ...instr.config } }),
-            );
-            storeAdd({
-              stateType: "keplerian",
-              coe: { a, e, i: inc, raan, aop: 0, ta },
-              instruments: clonedInstruments,
-            });
-          }
+        try {
+          const result = await assembleWalkerConstellation({
+            t: T, p: P, f: F,
+            sma: val("walkerA"), inc: val("walkerInc"), ecc: val("walkerE") || 0,
+          });
+          _addSpacecraftFromResponse(result.spacecraft);
+          if (form) form.style.display = "none";
+        } catch (err) {
+          console.error("Walker constellation generation failed:", err);
         }
+      });
+    }
 
-        // Collapse the form after generation
-        if (form) form.style.display = "none";
+    // CGT generate
+    if (cgtGenerateBtn) {
+      cgtGenerateBtn.addEventListener("click", async () => {
+        const val = (role) => parseFloat(root.querySelector(`[data-role="${role}"]`)?.value);
+        const R = Math.round(val("cgtRevolutions"));
+        const D = Math.round(val("cgtDays"));
+        const N = Math.round(val("cgtNSat"));
+        if (!R || !D || !N || R < 1 || D < 1 || N < 1) return;
+
+        try {
+          const result = await assembleCGTConstellation({
+            revolutions: R, days: D, n_sat: N,
+            inclination_deg: val("cgtInc"), ecc: val("cgtE") || 0,
+          });
+          _addSpacecraftFromResponse(result.spacecraft);
+          if (form) form.style.display = "none";
+        } catch (err) {
+          console.error("CGT constellation generation failed:", err);
+        }
       });
     }
   }

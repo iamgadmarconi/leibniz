@@ -51,3 +51,11 @@ export function fetchGroundStations() {
 export function fetchObjectivePlan(body) {
   return postJson("/objective/plan", body);
 }
+
+export function assembleWalkerConstellation(body) {
+  return postJson("/constellations/assemble-walker", body);
+}
+
+export function assembleCGTConstellation(body) {
+  return postJson("/constellations/assemble-cgt", body);
+}

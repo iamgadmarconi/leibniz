@@ -8,7 +8,7 @@ class InstrumentSpec(LeibnizBaseModel):
     """Inline instrument definition for server requests."""
 
     fov_type: str = "circular"
-    half_angle_deg: float = 30.0
+    half_angle_deg: Optional[float] = None
     cross_track_deg: Optional[float] = None
     along_track_deg: Optional[float] = None
     pointing: str = "nadir"
