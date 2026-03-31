@@ -666,6 +666,16 @@ button.run:disabled {
   margin-top: 6px;
 }
 
+.constellation-tab {
+  opacity: 0.5;
+  border-bottom: 2px solid transparent;
+}
+
+.constellation-tab.active {
+  opacity: 1;
+  border-bottom-color: var(--accent, #6cf);
+}
+
 /* ── Mini-status feedback ───────────────────────────── */
 .mini-status {
   font-size: 11px;

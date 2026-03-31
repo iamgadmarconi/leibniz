@@ -1,6 +1,6 @@
 // Named re-exports — avoids barrel-file * re-export (bundle-barrel-imports)
 export { API_BASE, request, postJson, cachedGet, createAbortable } from "./api-base.js";
-export { fetchModels, fetchBodies, runSimulation, fetchEphemeris, fetchReframe, fetchGroundTracks, fetchTerminator, fetchGroundStations, fetchObjectivePlan } from "./api-core.js";
+export { fetchModels, fetchBodies, runSimulation, fetchEphemeris, fetchReframe, fetchGroundTracks, fetchTerminator, fetchGroundStations, fetchObjectivePlan, assembleWalkerConstellation, assembleCGTConstellation } from "./api-core.js";
 export {
   fetchCr3bpLibrationPoints,
   fetchCr3bpLibrationPointsBulk,

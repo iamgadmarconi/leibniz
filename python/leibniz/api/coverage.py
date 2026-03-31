@@ -514,7 +514,10 @@ class CoverageAnalyzer:
             else:
                 times_et = np.asarray(traj0.times, dtype=np.float64)
 
-        all_states = [traj.states for traj in selected]
+        all_states = [
+            traj.states.tolist() if isinstance(traj.states, np.ndarray) else traj.states
+            for traj in selected
+        ]
         all_times = [times_et for _ in selected]
 
         raw = _unpack_frame_ephemeris(
