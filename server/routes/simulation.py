@@ -202,6 +202,14 @@ def simulate(req: SimulationRequest, request: Request):
             diagnostics_list=diagnostics_list,
         )
 
+    # Compute SPICE-exact spin angles at the epoch so the frontend can
+    # anchor planet visual rotation to the authoritative source.
+    body_rotations = None
+    if sample_times:
+        body_rotations = EphemerisService.get().compute_body_spin_angles(
+            list(BODY_CATALOG.keys()), sample_times[0],
+        )
+
     return {
         "trajectories": trajectories,
         "diagnostics": DiagnosticsResponse(
@@ -210,6 +218,7 @@ def simulate(req: SimulationRequest, request: Request):
             wall_time_ms=round(wall_ms, 3),
         ).model_dump(),
         "body_ephemeris": body_ephem,
+        "body_rotations": body_rotations,
     }
 
 
