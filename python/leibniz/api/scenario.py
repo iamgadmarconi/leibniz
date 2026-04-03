@@ -107,6 +107,10 @@ class Scenario:
         self._bodies[key] = entry
         if central:
             self._central_body = key
+        
+        if isinstance(self._dynamics, NBodyDynamics) and key not in self._dynamics.bodies:
+            self._dynamics.bodies.append(key)
+        
         return self
 
     def add_bodies(self, names: list[str]) -> Scenario:
