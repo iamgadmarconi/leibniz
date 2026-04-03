@@ -7,7 +7,10 @@ import leibniz._native as _native
 
 from ..core.errors import ValidationError
 from ..core.ephemeris import EphemerisService
-from ..types.configs.diagnostics import AccelerationDiagnosticsConfig
+from ..types.configs.diagnostics import (
+    AccelerationDiagnosticsConfig,
+    _MAX_DIAGNOSTIC_POINTS,
+)
 from ..types.configs.integrator import IntegratorConfig
 from ..types.models.diagnostics import AccelerationDiagnostics
 from ..types.models.frames import ReferenceFrame, INERTIAL_FRAMES
@@ -208,7 +211,7 @@ class Propagator:
         diag_cfg = diagnostics_override or self._diagnostics
         max_steps = self._config.max_steps
         if diag_cfg and diag_cfg.enabled:
-            max_steps = min(max_steps, diag_cfg.max_points)
+            max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
 
         req: dict[str, Any] = {
             "y0": y0,
@@ -439,7 +442,7 @@ class Propagator:
         diag_cfg = diagnostics or self._diagnostics
         max_steps = self._config.max_steps
         if diag_cfg and diag_cfg.enabled:
-            max_steps = min(max_steps, diag_cfg.max_points)
+            max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
 
         integrator = self._build_integrator(max_steps_override=max_steps)
         kwargs: dict[str, Any] = {"integrator": integrator}
