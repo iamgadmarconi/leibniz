@@ -130,7 +130,13 @@ fn solve_hyperbolic_capture_nbody(
     let dt_peri_abs = dt_to_peri.abs();
     let twobody_model = TwoBody::new(mu);
     let nbody_model = ctx.body_ephemerides.as_deref().and_then(|ephem| {
-        build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + dt_peri_abs * 1.5 + 3600.0).ok()
+        build_nbody_from_ephemerides(
+            ephem,
+            ctx.epoch,
+            ctx.epoch + dt_peri_abs * 1.5 + 3600.0,
+            ctx.mu,
+        )
+        .ok()
     });
     let model: &dyn DynamicsModel = match nbody_model {
         Some(ref m) => m,
@@ -327,6 +333,7 @@ pub fn solve_multi_burn_insertion(
                         ephem,
                         current_epoch,
                         current_epoch + half_period * 1.2,
+                        ctx.mu,
                     ) {
                         Ok(nbody) => {
                             // Use apoapsis event detection (r·v = 0, descending)
@@ -435,6 +442,7 @@ pub fn solve_multi_burn_insertion(
                                     ephem,
                                     current_epoch,
                                     current_epoch + max_dt,
+                                    ctx.mu,
                                 )
                                 .ok()
                             })

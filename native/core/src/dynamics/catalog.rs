@@ -77,6 +77,7 @@ pub enum ModelSpec {
         scaling: Option<Cr3bpScaling>,
     },
     NBody {
+        central_mu: f64,
         mus: Vec<f64>,
         positions: Arc<[f64]>,
         sample_times: Arc<[f64]>,
@@ -202,11 +203,9 @@ mod tests {
     #[test]
     fn nbody_is_first_class_model_spec() {
         let model = ModelFactory::build(&ModelSpec::NBody {
-            mus: vec![1.0, 0.1],
-            positions: Arc::<[f64]>::from(vec![
-                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, //
-                1.0, 0.0, 0.0, 2.0, 0.0, 0.0,
-            ]),
+            central_mu: 398600.4418,
+            mus: vec![4902.8],
+            positions: Arc::<[f64]>::from(vec![384400.0, 0.0, 0.0, 385000.0, 1000.0, 0.0]),
             sample_times: Arc::<[f64]>::from(vec![0.0, 1.0]),
         })
         .expect("n-body spec should build");

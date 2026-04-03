@@ -34,6 +34,7 @@ pub(crate) fn build_nbody_from_ephemerides(
     ephemerides: &[BodyEphemerisTable],
     t_start: f64,
     t_end: f64,
+    central_mu: f64,
 ) -> LeibnizResult<NBody> {
     if ephemerides.is_empty() {
         return Err(LeibnizError::validation(
@@ -88,7 +89,7 @@ pub(crate) fn build_nbody_from_ephemerides(
 
     let mus: Vec<f64> = ephemerides.iter().map(|t| t.mu).collect();
 
-    NBody::new(&mus, Arc::from(positions), Arc::from(times))
+    NBody::new(central_mu, &mus, Arc::from(positions), Arc::from(times))
 }
 
 // ---------------------------------------------------------------------------
@@ -180,7 +181,7 @@ pub(super) fn propagate_coast(
             let Some(ephem) = ctx.body_ephemerides.as_deref() else {
                 return propagate_kep(r, v, dt, ctx.mu);
             };
-            let Ok(model) = build_nbody_from_ephemerides(ephem, epoch, epoch + dt) else {
+            let Ok(model) = build_nbody_from_ephemerides(ephem, epoch, epoch + dt, ctx.mu) else {
                 return propagate_kep(r, v, dt, ctx.mu);
             };
 
@@ -242,7 +243,8 @@ pub(super) fn coast_to_periapsis(
                 let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
                 return (rp, vp, dt_kepler);
             };
-            let Ok(model) = build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + max_dt)
+            let Ok(model) =
+                build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + max_dt, ctx.mu)
             else {
                 let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
                 return (rp, vp, dt_kepler);

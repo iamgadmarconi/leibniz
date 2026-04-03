@@ -413,7 +413,7 @@ mod tests {
             velocities: vec![0.0; 12],
         };
 
-        let model = build_nbody_from_ephemerides(&[table], 0.0, 120.0).unwrap();
+        let model = build_nbody_from_ephemerides(&[table], 0.0, 120.0, 1.327e11).unwrap();
         // The model should use the smallest interval (10s), not the first (100s).
         // With a 120s range and 10s step, expect ~13 samples (120/10 + 1).
         // With the first-interval bug (100s step), would get only ~2-3 samples.

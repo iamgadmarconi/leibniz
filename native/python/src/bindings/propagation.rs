@@ -384,8 +384,9 @@ fn integrate_jit<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (
-    body_mus,
-    body_positions_flat,
+    central_mu,
+    third_body_mus,
+    third_body_positions_flat,
     sample_times,
     n_bodies,
     y0,
@@ -409,8 +410,9 @@ fn integrate_jit<'py>(
 #[expect(clippy::too_many_arguments)]
 fn integrate_nbody<'py>(
     py: Python<'py>,
-    body_mus: PyReadonlyArray1<'py, f64>,
-    body_positions_flat: PyReadonlyArray1<'py, f64>,
+    central_mu: f64,
+    third_body_mus: PyReadonlyArray1<'py, f64>,
+    third_body_positions_flat: PyReadonlyArray1<'py, f64>,
     sample_times: PyReadonlyArray1<'py, f64>,
     n_bodies: usize,
     y0: PyReadonlyArray1<'py, f64>,
@@ -446,15 +448,15 @@ fn integrate_nbody<'py>(
     };
 
     let mus = read_vec1_bounded(
-        "body_mus",
-        body_mus,
-        true,
+        "third_body_mus",
+        third_body_mus,
+        false,
         native_core::propagation::MAX_NBODY_BODIES,
     )?;
     let positions = read_vec1_bounded(
-        "body_positions_flat",
-        body_positions_flat,
-        true,
+        "third_body_positions_flat",
+        third_body_positions_flat,
+        false,
         native_core::propagation::MAX_NBODY_POSITION_SCALARS,
     )?;
     let sample_times_vec = read_vec1_bounded(
@@ -465,7 +467,7 @@ fn integrate_nbody<'py>(
     )?;
     if mus.len() != n_bodies {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "body_mus length ({}) != n_bodies ({n_bodies})",
+            "third_body_mus length ({}) != n_bodies ({n_bodies})",
             mus.len()
         )));
     }
@@ -488,6 +490,7 @@ fn integrate_nbody<'py>(
 
     let request = PropagationRequest::from_nbody_inputs_unvalidated(
         NBodyInputs {
+            central_mu,
             mus,
             positions: positions_arc,
             sample_times: sample_times_arc,
@@ -880,8 +883,9 @@ fn integrate_native_with_maneuvers<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (
-    body_mus,
-    body_positions_flat,
+    central_mu,
+    third_body_mus,
+    third_body_positions_flat,
     sample_times,
     n_bodies,
     y0,
@@ -896,8 +900,9 @@ fn integrate_native_with_maneuvers<'py>(
 #[expect(clippy::too_many_arguments)]
 fn integrate_nbody_with_maneuvers<'py>(
     _py: Python<'py>,
-    body_mus: PyReadonlyArray1<'py, f64>,
-    body_positions_flat: PyReadonlyArray1<'py, f64>,
+    central_mu: f64,
+    third_body_mus: PyReadonlyArray1<'py, f64>,
+    third_body_positions_flat: PyReadonlyArray1<'py, f64>,
     sample_times: PyReadonlyArray1<'py, f64>,
     n_bodies: usize,
     y0: PyReadonlyArray1<'py, f64>,
@@ -910,15 +915,15 @@ fn integrate_nbody_with_maneuvers<'py>(
     body_radii: Option<Vec<f64>>,
 ) -> PyResult<ManeuverResult> {
     let mus = read_vec1_bounded(
-        "body_mus",
-        body_mus,
-        true,
+        "third_body_mus",
+        third_body_mus,
+        false,
         native_core::propagation::MAX_NBODY_BODIES,
     )?;
     let positions = read_vec1_bounded(
-        "body_positions_flat",
-        body_positions_flat,
-        true,
+        "third_body_positions_flat",
+        third_body_positions_flat,
+        false,
         native_core::propagation::MAX_NBODY_POSITION_SCALARS,
     )?;
     let sample_times_vec = read_vec1_bounded(
@@ -929,7 +934,7 @@ fn integrate_nbody_with_maneuvers<'py>(
     )?;
     if mus.len() != n_bodies {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "body_mus length ({}) != n_bodies ({n_bodies})",
+            "third_body_mus length ({}) != n_bodies ({n_bodies})",
             mus.len()
         )));
     }
@@ -981,8 +986,9 @@ fn integrate_nbody_with_maneuvers<'py>(
         )
     };
 
-    let model_spec = dynamics::build_n_body_model_spec(mus, positions_arc, sample_times_arc)
-        .map_err(to_py_err)?;
+    let model_spec =
+        dynamics::build_n_body_model_spec(central_mu, mus, positions_arc, sample_times_arc)
+            .map_err(to_py_err)?;
 
     let model = dynamics::catalog::ModelFactory::build(&model_spec).map_err(to_py_err)?;
 
@@ -1300,6 +1306,11 @@ fn parse_batch_request<'py>(
 
     if is_nbody {
         // ---- N-body path ----
+        let central_mu: f64 = dict
+            .get_item("nbody_central_mu")?
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'nbody_central_mu'"))?
+            .extract()?;
+
         let mus_any = dict
             .get_item("nbody_mus")?
             .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing 'nbody_mus'"))?;
@@ -1307,7 +1318,7 @@ fn parse_batch_request<'py>(
         let mus = read_vec1_bounded(
             "nbody_mus",
             mus_arr,
-            true,
+            false, // 0 third bodies is valid (pure Keplerian)
             native_core::propagation::MAX_NBODY_BODIES,
         )?;
 
@@ -1318,7 +1329,7 @@ fn parse_batch_request<'py>(
         let positions = read_vec1_bounded(
             "nbody_positions_flat",
             pos_arr,
-            true,
+            false, // empty when 0 third bodies
             native_core::propagation::MAX_NBODY_POSITION_SCALARS,
         )?;
 
@@ -1349,6 +1360,10 @@ fn parse_batch_request<'py>(
         let positions_arc = Arc::<[f64]>::from(positions);
         let sample_times_arc = Arc::<[f64]>::from(sample_times_vec);
 
+        // Provider bundle uses the full positions array (all bodies
+        // including central) so Sun/central-body providers can be
+        // extracted by index.  This is separate from the third-body-only
+        // positions passed to the NBody dynamics model.
         let sun_body_index: Option<usize> = dict
             .get_item("sun_body_index")?
             .and_then(|v| v.extract().ok());
@@ -1356,11 +1371,29 @@ fn parse_batch_request<'py>(
             .get_item("central_body_index")?
             .and_then(|v| v.extract().ok());
 
+        let provider_positions_arc =
+            if let Some(prov_pos_any) = dict.get_item("nbody_provider_positions_flat")? {
+                let prov_pos_arr: PyReadonlyArray1<'py, f64> = prov_pos_any.extract()?;
+                let prov_pos = read_vec1_bounded(
+                    "nbody_provider_positions_flat",
+                    prov_pos_arr,
+                    true,
+                    native_core::propagation::MAX_NBODY_POSITION_SCALARS,
+                )?;
+                Arc::<[f64]>::from(prov_pos)
+            } else {
+                positions_arc.clone()
+            };
+        let provider_n_bodies: usize = dict
+            .get_item("nbody_provider_n_bodies")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or(n_bodies);
+
         let providers = build_nbody_provider_bundle(
-            positions_arc.clone(),
+            provider_positions_arc,
             sample_times_arc.clone(),
             n_samples,
-            n_bodies,
+            provider_n_bodies,
             sun_body_index,
             central_body_index,
             None,
@@ -1369,6 +1402,7 @@ fn parse_batch_request<'py>(
 
         PropagationRequest::from_nbody_inputs_unvalidated(
             NBodyInputs {
+                central_mu,
                 mus,
                 positions: positions_arc,
                 sample_times: sample_times_arc,
