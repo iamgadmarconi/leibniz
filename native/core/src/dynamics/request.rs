@@ -44,6 +44,7 @@ impl DynamicsRequest {
     }
 
     pub fn from_n_body_inputs(
+        central_mu: f64,
         mus: Vec<f64>,
         positions: Arc<[f64]>,
         sample_times: Arc<[f64]>,
@@ -51,7 +52,7 @@ impl DynamicsRequest {
         perturbations: Vec<PerturbationConfig>,
     ) -> LeibnizResult<Self> {
         Ok(Self::new(
-            build_n_body_model_spec(mus, positions, sample_times)?,
+            build_n_body_model_spec(central_mu, mus, positions, sample_times)?,
             providers,
             perturbations,
         ))
@@ -106,11 +107,12 @@ pub fn parse_model_spec(model_id: &str, params: &HashMap<String, f64>) -> Leibni
 }
 
 pub fn build_n_body_model_spec(
+    central_mu: f64,
     mus: Vec<f64>,
     positions: Arc<[f64]>,
     sample_times: Arc<[f64]>,
 ) -> LeibnizResult<ModelSpec> {
-    n_body::build_spec(mus, positions, sample_times)
+    n_body::build_spec(central_mu, mus, positions, sample_times)
 }
 
 pub fn build_hamiltonian_model_spec(

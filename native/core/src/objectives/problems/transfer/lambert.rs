@@ -191,7 +191,7 @@ fn solve_lambert_arc_nbody(
     let ephem = ctx.body_ephemerides.as_deref().ok_or_else(|| {
         LeibnizError::validation("n-body Lambert arc requires body ephemerides in context")
     })?;
-    let model = build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + tof)?;
+    let model = build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + tof, ctx.mu)?;
 
     // Step 3: Refine with single-shooting differential correction.
     let operator = TransferShootingOperator {

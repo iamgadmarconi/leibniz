@@ -86,6 +86,7 @@ impl NativeEventConfig {
 
 /// Groups N-body ephemeris data (gravitational parameters and pre-computed positions).
 pub struct NBodyInputs {
+    pub central_mu: f64,
     pub mus: Vec<f64>,
     pub positions: Arc<[f64]>,
     pub sample_times: Arc<[f64]>,
@@ -229,7 +230,12 @@ impl PropagationRequest {
                 MAX_NBODY_POSITION_SCALARS
             )));
         }
-        let model = build_n_body_model_spec(nbody.mus, nbody.positions, nbody.sample_times)?;
+        let model = build_n_body_model_spec(
+            nbody.central_mu,
+            nbody.mus,
+            nbody.positions,
+            nbody.sample_times,
+        )?;
         Self::from_model_spec_unvalidated(model, params)
     }
 
