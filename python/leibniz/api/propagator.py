@@ -290,14 +290,21 @@ class Propagator:
         elif isinstance(dynamics, NBodyDynamics):
             if shared_nbody is None:
                 raise ValidationError("N-body shared data not built")
-            req["nbody_mus"] = shared_nbody["body_mus"]
-            req["nbody_positions_flat"] = shared_nbody["positions_flat"]
+            # N-body model data (third bodies only).
+            req["nbody_central_mu"] = shared_nbody["central_mu"]
+            req["nbody_mus"] = shared_nbody["third_body_mus"]
+            req["nbody_positions_flat"] = shared_nbody["third_body_positions_flat"]
             req["nbody_sample_times"] = shared_nbody["sample_times_rel"]
-            req["nbody_n_bodies"] = shared_nbody["n_bodies"]
-            if shared_nbody.get("sun_body_index") is not None:
-                req["sun_body_index"] = shared_nbody["sun_body_index"]
-            if shared_nbody.get("central_body_index") is not None:
-                req["central_body_index"] = shared_nbody["central_body_index"]
+            req["nbody_n_bodies"] = shared_nbody["n_third_bodies"]
+            # Provider bundle uses the full body list (including central
+            # body) so that Sun/central-body position providers can be
+            # extracted by index from the complete ephemeris array.
+            req["nbody_provider_positions_flat"] = shared_nbody["all_positions_flat"]
+            req["nbody_provider_n_bodies"] = shared_nbody["all_n_bodies"]
+            if shared_nbody.get("all_sun_idx") is not None:
+                req["sun_body_index"] = shared_nbody["all_sun_idx"]
+            if shared_nbody.get("all_central_idx") is not None:
+                req["central_body_index"] = shared_nbody["all_central_idx"]
 
         elif isinstance(dynamics, CR3BPDynamics):
             mu = dynamics.mu if dynamics.mu is not None else _native.cr3bp_mu_for_system(dynamics.system)
@@ -314,32 +321,78 @@ class Propagator:
         scenario: Scenario,
         time_span: tuple[float, float],
     ) -> dict[str, Any]:
-        """Pre-compute n-body ephemeris tables shared across all spacecraft."""
+        """Pre-compute n-body ephemeris tables shared across all spacecraft.
+
+        Uses the indirect (relative) formulation: the central body provides
+        the Keplerian term, and all other bodies contribute third-body
+        perturbation accelerations.  SPICE is queried with the central body
+        as observer so that all positions are central-body-relative.
+        """
         dynamics: NBodyDynamics = scenario.dynamics  # type: ignore[assignment]
         ephemeris = EphemerisService.get()
         epoch = dynamics.epoch.value
+        central = scenario.central_body
+        if not central:
+            raise ValidationError("N-body dynamics requires a central body")
+
         sample_times = ephemeris.compute_sample_times(
             epoch + time_span[0], epoch + time_span[1],
         )
-        tables = ephemeris.build_ephemeris_tables(dynamics.bodies, sample_times)
-        body_names = dynamics.bodies
 
-        sun_idx = next((i for i, b in enumerate(body_names) if b.strip().lower() == "sun"), None)
-        central = scenario.central_body
-        central_idx = next(
-            (i for i, b in enumerate(body_names) if b.strip().lower() == central),
+        # All selected bodies (the central body's gravity is handled by
+        # central_mu, so it is excluded from the third-body arrays).
+        body_names = list(dynamics.bodies)
+        body_names_lower = [b.strip().lower() for b in body_names]
+
+        # Query SPICE with the central body as observer — positions are
+        # now relative to the central body instead of the Sun.
+        tables = ephemeris.build_ephemeris_tables(
+            body_names, sample_times, observer=central,
+        )
+
+        # Separate the central body from the third bodies.
+        central_lower = central.strip().lower()
+        central_table_idx = next(
+            (i for i, b in enumerate(body_names_lower) if b == central_lower),
             None,
-        ) if central else None
+        )
+        central_mu = (
+            tables[central_table_idx]["mu"]
+            if central_table_idx is not None
+            else ephemeris.resolve_body(central).mu
+        )
+
+        # Third-body mus and positions (exclude central body).
+        third_body_mus = []
+        third_body_positions = []
+        for i, table in enumerate(tables):
+            if i == central_table_idx:
+                continue
+            third_body_mus.append(table["mu"])
+            third_body_positions.extend(table["positions"])
+
+        sample_times_rel = np.asarray(
+            [s - epoch for s in sample_times], dtype=np.float64,
+        )
 
         return {
-            "body_mus": np.asarray([t["mu"] for t in tables], dtype=np.float64),
-            "positions_flat": np.asarray(
+            "central_mu": float(central_mu),
+            "third_body_mus": np.asarray(third_body_mus, dtype=np.float64),
+            "third_body_positions_flat": np.asarray(
+                third_body_positions, dtype=np.float64,
+            ),
+            "sample_times_rel": sample_times_rel,
+            "n_third_bodies": len(third_body_mus),
+            # Keep full provider bundle for N-body perturbation providers.
+            "all_positions_flat": np.asarray(
                 [p for t in tables for p in t["positions"]], dtype=np.float64,
             ),
-            "sample_times_rel": np.asarray([s - epoch for s in sample_times], dtype=np.float64),
-            "n_bodies": len(tables),
-            "sun_body_index": sun_idx,
-            "central_body_index": central_idx,
+            "all_n_bodies": len(tables),
+            "all_sun_idx": next(
+                (i for i, b in enumerate(body_names_lower) if b == "sun"),
+                None,
+            ),
+            "all_central_idx": central_table_idx,
         }
 
     # -- Postprocessing (common for single and batch) ------------------------
@@ -407,7 +460,14 @@ class Propagator:
                     states, times, scenario.epoch.value, cb, input_frame,
                 )
 
-        # N-body states are already heliocentric ECLIPJ2000 (sun-centered)
+        # N-body: propagation is now central-body-relative ECLIPJ2000.
+        # Offset to heliocentric for rendering (same as two-body).
+        elif isinstance(dynamics, NBodyDynamics):
+            cb = scenario.central_body
+            if cb and cb != "sun" and scenario.epoch:
+                states = self._offset_to_heliocentric(
+                    states, times, scenario.epoch.value, cb, "ECLIPJ2000",
+                )
 
         trajectory = Trajectory(
             times=times,
@@ -464,9 +524,9 @@ class Propagator:
     ) -> np.ndarray:
         """Resolve initial state, applying coordinate offsets when needed.
 
-        For N-body dynamics: if the spacecraft state is relative to a
-        non-sun central body, offset to sun-centered by adding the body's
-        position at the epoch. CR3BP states are used as-is (nondimensional).
+        For N-body dynamics the state is central-body-relative ECLIPJ2000.
+        Only a frame rotation (J2000 → ECLIPJ2000) is applied; no
+        heliocentric offset is needed.  CR3BP states are used as-is.
         """
         y0 = np.array(spacecraft.state.state_vector, dtype=np.float64)
         dynamics = scenario.dynamics
@@ -475,19 +535,14 @@ class Propagator:
         if isinstance(dynamics, CR3BPDynamics):
             return y0
 
-        # N-body: rotate J2000→ECLIPJ2000 then offset to sun-centered.
-        # N-body dynamics operates in ECLIPJ2000; spacecraft state is equatorial.
+        # N-body: rotate J2000→ECLIPJ2000.  The state stays central-body-
+        # relative (no heliocentric offset) because the indirect formulation
+        # propagates in the central body's frame.
         if isinstance(dynamics, NBodyDynamics):
             epoch = dynamics.epoch.value
             if scenario.frame == ReferenceFrame.J2000:
                 ecl = _native.spice_rotate_state(y0.tolist(), "J2000", "ECLIPJ2000", epoch)
                 y0 = np.array(ecl, dtype=np.float64)
-            cb = scenario.central_body
-            if cb and cb != "sun":
-                ephemeris = EphemerisService.get()
-                body_state = ephemeris.get_body_state(cb, epoch)
-                for i in range(min(len(y0), 6)):
-                    y0[i] += body_state[i]
 
         return y0
 

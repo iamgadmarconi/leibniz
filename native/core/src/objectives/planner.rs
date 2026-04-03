@@ -378,6 +378,7 @@ fn coast_propagate(
                     ephem,
                     ctx.epoch,
                     ctx.epoch + dt,
+                    ctx.mu,
                 )?;
                 let y0 = join_state(r, v);
                 let t_eval = [0.0, dt];
@@ -431,7 +432,7 @@ fn build_dynamics_model(ctx: &PlanningContext) -> LeibnizResult<Box<dyn Dynamics
                     .filter_map(|t| t.times.last().copied())
                     .fold(f64::MAX, f64::min);
                 match super::problems::transfer::build_nbody_from_ephemerides(
-                    ephem, ctx.epoch, t_end,
+                    ephem, ctx.epoch, t_end, ctx.mu,
                 ) {
                     Ok(model) => Ok(Box::new(model) as Box<dyn DynamicsModel>),
                     Err(_) => Ok(Box::new(TwoBody::new(ctx.mu))),
