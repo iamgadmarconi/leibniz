@@ -59,6 +59,12 @@ class Scenario:
     def epoch(self) -> Optional[Epoch]:
         return self._epoch
 
+    @epoch.setter
+    def epoch(self, value: Optional[Epoch]) -> None:
+        self._epoch = value
+        if isinstance(self._dynamics, NBodyDynamics) and value is not None:
+            self._dynamics.epoch = value
+
     @property
     def frame(self) -> ReferenceFrame:
         return self._frame
