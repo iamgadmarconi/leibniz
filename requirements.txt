@@ -1,7 +1,3 @@
 numpy
 maturin
-fastapi
-uvicorn
-pydantic
-requests
 spiceypy
