@@ -13,15 +13,43 @@ use crate::{
         types::ImpulsiveBurnSpec,
     },
     observability::run_observed,
+    trajectory::{FrameOrigin, Trajectory, TrajectoryFrame, TrajectoryMetadata},
     validation::{Validatable, Validated},
 };
 
 pub struct PropagationResponse {
     pub result: IntegrationResult,
+    pub trajectory: Trajectory,
     pub accel_diagnostics: Option<AccelDiagnostics>,
     pub resolved_maneuver_epochs: Vec<f64>,
     pub provider_cache_stats: ProviderCacheStats,
     pub egm_cache_stats: CacheStats,
+}
+
+fn build_trajectory(
+    result: &IntegrationResult,
+    model: &dyn PropagationDynamics,
+    epoch_et: Option<f64>,
+    origin: FrameOrigin,
+) -> Trajectory {
+    let ctx = model.context();
+    Trajectory::new(
+        result.times.clone(),
+        result.states_flat.clone(),
+        result.dim,
+        TrajectoryFrame {
+            state_frame: ctx.frame,
+            units: ctx.units,
+            origin,
+        },
+        TrajectoryMetadata {
+            epoch_et,
+            state_layout: ctx.state_layout,
+            accepted_steps: result.accepted_steps,
+            rejected_steps: result.rejected_steps,
+        },
+    )
+    .expect("trajectory dimensions should match integration result")
 }
 
 pub struct PropagationService;
@@ -57,6 +85,12 @@ impl PropagationService {
             prepared.event.as_mut(),
             &prepared.event_options,
         )?;
+        let trajectory = build_trajectory(
+            &result,
+            prepared.model.as_ref(),
+            prepared.epoch_et,
+            prepared.origin,
+        );
         let accel_diagnostics = collect_requested_accel_diagnostics(
             prepared.diagnostics,
             &result,
@@ -66,6 +100,7 @@ impl PropagationService {
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
             result,
+            trajectory,
             accel_diagnostics,
             resolved_maneuver_epochs: Vec::new(),
             provider_cache_stats,
@@ -112,6 +147,12 @@ impl PropagationService {
             .collect();
 
         let result = traj.to_integration_result(prepared.model.as_ref());
+        let trajectory = build_trajectory(
+            &result,
+            prepared.model.as_ref(),
+            prepared.epoch_et,
+            prepared.origin,
+        );
         let accel_diagnostics = collect_requested_accel_diagnostics(
             prepared.diagnostics,
             &result,
@@ -121,6 +162,7 @@ impl PropagationService {
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
             result,
+            trajectory,
             accel_diagnostics,
             resolved_maneuver_epochs,
             provider_cache_stats,
@@ -140,12 +182,16 @@ pub struct PreparedPropagation {
     providers: ProviderRuntimeSet,
     burns: Vec<ImpulsiveBurnSpec>,
     event_context: EventContext,
+    epoch_et: Option<f64>,
+    origin: crate::trajectory::FrameOrigin,
 }
 
 impl PreparedPropagation {
     fn from_request(validated: Validated<PropagationRequest>) -> LeibnizResult<Self> {
         let request = validated.into_inner();
         let event = request.build_event_fn()?;
+        let epoch_et = request.epoch_et;
+        let origin = request.frame_origin();
         let super::request::PropagationRequest {
             model,
             y0,
@@ -158,6 +204,7 @@ impl PreparedPropagation {
             diagnostics,
             burns,
             event_context,
+            epoch_et: _,
         } = request;
         let (model, providers) = match model {
             super::request::PropagationModel::Spec(model_spec) => {
@@ -184,6 +231,8 @@ impl PreparedPropagation {
             providers,
             burns,
             event_context,
+            epoch_et,
+            origin,
         })
     }
 }
@@ -252,6 +301,7 @@ mod tests {
             diagnostics: DiagnosticsOptions::default(),
             burns: Vec::new(),
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
+            epoch_et: None,
         };
 
         let validated = Validatable::validate(request).expect("request should validate");
@@ -262,6 +312,16 @@ mod tests {
         assert!((q0 - 0.9950041652780258).abs() < 1e-6);
         assert!((p0 + 0.09983341664682815).abs() < 1e-6);
         assert_eq!(response.result.dim, 6);
+
+        // Verify trajectory matches integration result
+        assert_eq!(response.trajectory.n_points(), response.result.times.len());
+        assert_eq!(response.trajectory.dim(), response.result.dim);
+        assert_eq!(response.trajectory.times(), response.result.times.as_slice());
+        assert_eq!(
+            response.trajectory.states_flat(),
+            response.result.states_flat.as_slice()
+        );
+        assert!(response.trajectory.metadata().epoch_et.is_none());
     }
 
     #[test]
@@ -281,6 +341,7 @@ mod tests {
             diagnostics: DiagnosticsOptions::default(),
             burns: Vec::new(),
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
+            epoch_et: None,
         };
         let custom_validated =
             Validatable::validate(custom_request).expect("custom request should validate");
@@ -319,5 +380,15 @@ mod tests {
         let (spec_q0, spec_p0) = final_q0_p0(&spec_response);
         assert!((custom_q0 - spec_q0).abs() < 1e-12);
         assert!((custom_p0 - spec_p0).abs() < 1e-12);
+
+        // Both trajectories should have matching data
+        assert_eq!(
+            custom_response.trajectory.n_points(),
+            spec_response.trajectory.n_points()
+        );
+        assert_eq!(
+            custom_response.trajectory.dim(),
+            spec_response.trajectory.dim()
+        );
     }
 }

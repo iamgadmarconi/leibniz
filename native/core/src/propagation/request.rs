@@ -13,6 +13,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{EventFn, IntegratorConfig, IntegratorMethod},
     maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
+    trajectory::FrameOrigin,
     validation::{Validatable, Validated, require_all_finite, require_strictly_increasing},
 };
 
@@ -127,9 +128,31 @@ pub struct PropagationRequest {
     pub burns: Vec<ImpulsiveBurnSpec>,
     /// Context for event-triggered burns (mu, body radii, SOI radii).
     pub event_context: EventContext,
+    /// Epoch in Ephemeris Time (TDB seconds past J2000). `None` for relative
+    /// or non-dimensional time scales.
+    pub epoch_et: Option<f64>,
 }
 
 impl PropagationRequest {
+    /// Derive the [`FrameOrigin`] from the model specification.
+    ///
+    /// Body names default to `"unknown"` — the Python layer will eventually
+    /// supply the real names; for now we use placeholders.
+    pub fn frame_origin(&self) -> FrameOrigin {
+        match &self.model {
+            PropagationModel::Spec(spec) => match spec {
+                ModelSpec::TwoBody { .. } => FrameOrigin::CentralBody("unknown".into()),
+                ModelSpec::Cr3bp { .. } => FrameOrigin::SystemBarycenter {
+                    primary: "unknown".into(),
+                    secondary: "unknown".into(),
+                },
+                ModelSpec::NBody { .. } => FrameOrigin::CentralBody("unknown".into()),
+                ModelSpec::Hamiltonian { .. } => FrameOrigin::CentralBody("unknown".into()),
+            },
+            PropagationModel::Custom(_) => FrameOrigin::CentralBody("unknown".into()),
+        }
+    }
+
     /// Internal: caller is responsible for calling validate() separately.
     fn from_parts_unvalidated(
         model: PropagationModel,
@@ -151,6 +174,7 @@ impl PropagationRequest {
             diagnostics: params.diagnostics,
             burns: params.burns,
             event_context: params.event_context,
+            epoch_et: None,
         };
         Ok(request)
     }
@@ -353,6 +377,7 @@ mod tests {
             diagnostics: DiagnosticsOptions::default(),
             burns: Vec::new(),
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
+            epoch_et: None,
         }
     }
 
