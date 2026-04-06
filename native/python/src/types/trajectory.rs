@@ -65,6 +65,37 @@ impl Trajectory {
     }
 
     // ------------------------------------------------------------------
+    // Builder methods (return new Trajectory with updated metadata)
+    // ------------------------------------------------------------------
+
+    /// Set the epoch (ET seconds past J2000) on the trajectory.
+    /// Returns a new Trajectory with the updated epoch.
+    fn with_epoch(&self, epoch_et: f64) -> Trajectory {
+        let inner = self.inner.clone().with_epoch_et(Some(epoch_et));
+        Trajectory { inner }
+    }
+
+    /// Set the central body name on the trajectory frame origin.
+    /// Returns a new Trajectory with the updated origin.
+    fn with_central_body(&self, body: &str) -> Trajectory {
+        let inner = self.inner.clone().with_origin(
+            native_core::trajectory::FrameOrigin::CentralBody(body.to_string()),
+        );
+        Trajectory { inner }
+    }
+
+    /// Set the CR3BP system bodies on the trajectory frame origin.
+    fn with_cr3bp_bodies(&self, primary: &str, secondary: &str) -> Trajectory {
+        let inner = self.inner.clone().with_origin(
+            native_core::trajectory::FrameOrigin::SystemBarycenter {
+                primary: primary.to_string(),
+                secondary: secondary.to_string(),
+            },
+        );
+        Trajectory { inner }
+    }
+
+    // ------------------------------------------------------------------
     // Frame conversion
     // ------------------------------------------------------------------
 
@@ -74,9 +105,20 @@ impl Trajectory {
     ///   - ``"eclipj2000"`` -- rotate to ECLIPJ2000
     ///   - ``"heliocentric"`` -- shift origin to Sun
     ///   - ``"eclipj2000_heliocentric"`` -- rotate + shift
-    fn to_frame(&self, target: &str) -> PyResult<Trajectory> {
+    ///
+    /// For CR3BP trajectories, pass ``l_star`` and ``t_star`` to
+    /// dimensionalise before frame conversion.
+    #[pyo3(signature = (target, *, l_star=None, t_star=None))]
+    fn to_frame(&self, target: &str, l_star: Option<f64>, t_star: Option<f64>) -> PyResult<Trajectory> {
         let spice = global_native_spice().map_err(to_py_err)?;
-        let spec = parse_output_frame_spec(target).map_err(to_py_err)?;
+        let mut spec = parse_output_frame_spec(target).map_err(to_py_err)?;
+        // If CR3BP scaling is provided, inject it
+        if let (Some(l), Some(t)) = (l_star, t_star) {
+            spec.scaling = Some(native_core::dynamics::context::Cr3bpScaling {
+                l_star: l,
+                t_star: t,
+            });
+        }
         let transform = TrajectoryTransform::new(spice);
         let result = transform
             .to_output_frame(&self.inner, &spec)
@@ -86,7 +128,7 @@ impl Trajectory {
 
     /// Convenience wrapper: shift origin to the Sun.
     fn to_heliocentric(&self) -> PyResult<Trajectory> {
-        self.to_frame("heliocentric")
+        self.to_frame("heliocentric", None, None)
     }
 
     /// Resample the trajectory to ``num_points`` uniformly-spaced time values.

@@ -194,6 +194,18 @@ impl Trajectory {
         )
     }
 
+    /// Return a copy with the given epoch ET.
+    pub fn with_epoch_et(mut self, epoch_et: Option<f64>) -> Self {
+        self.metadata.epoch_et = epoch_et;
+        self
+    }
+
+    /// Return a copy with the frame origin replaced.
+    pub fn with_origin(mut self, origin: FrameOrigin) -> Self {
+        self.frame.origin = origin;
+        self
+    }
+
     /// Return a new trajectory with a different frame tag but the same data.
     pub fn with_frame(self, frame: TrajectoryFrame) -> Self {
         Self {
