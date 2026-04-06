@@ -1,16 +1,19 @@
 use native_core::{
+    dynamics::context::{StateFrame, StateLayout, UnitSystem},
     errors::{LeibnizError, LeibnizResult},
-    interpolation::resample_matrix,
     spice::global_native_spice,
     trajectory::{
-        Trajectory as CoreTrajectory,
+        FrameOrigin, Trajectory as CoreTrajectory, TrajectoryFrame, TrajectoryMetadata,
         transform::{OutputFrameSpec, TrajectoryTransform},
     },
 };
-use numpy::{PyArray1, PyArray2};
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
 
-use crate::bindings::{py_arrays::flat_to_pyarray2, py_errors::to_py_err};
+use crate::bindings::{
+    py_arrays::{flat_to_pyarray2, validate_finite_slice, validate_non_empty},
+    py_errors::to_py_err,
+};
 
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
@@ -20,6 +23,82 @@ pub struct Trajectory {
 
 #[pymethods]
 impl Trajectory {
+    // ------------------------------------------------------------------
+    // Construction
+    // ------------------------------------------------------------------
+
+    /// Construct a Trajectory from numpy arrays.
+    ///
+    /// Parameters
+    /// ----------
+    /// times : numpy.ndarray[float64]
+    ///     1-D array of time values (length *n*).
+    /// states : numpy.ndarray[float64]
+    ///     2-D array of shape ``(n, dim)`` — one state vector per row.
+    /// central_body : str, optional
+    ///     Name of the central body (e.g. ``"earth"``).
+    /// epoch_et : float, optional
+    ///     Epoch in ET seconds past J2000.
+    #[new]
+    #[pyo3(signature = (times, states, *, central_body=None, epoch_et=None))]
+    fn new(
+        times: PyReadonlyArray1<'_, f64>,
+        states: PyReadonlyArray2<'_, f64>,
+        central_body: Option<&str>,
+        epoch_et: Option<f64>,
+    ) -> PyResult<Self> {
+        let times_vec: Vec<f64> = times.as_array().iter().copied().collect();
+        validate_non_empty("times", times_vec.len())?;
+        validate_finite_slice("times", &times_vec)?;
+
+        let shape = states.shape();
+        let n_rows = shape[0];
+        let dim = shape[1];
+
+        if n_rows != times_vec.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "states has {} rows but times has {} entries — they must match",
+                n_rows,
+                times_vec.len(),
+            )));
+        }
+
+        let states_flat: Vec<f64> = states.as_array().iter().copied().collect();
+        validate_finite_slice("states", &states_flat)?;
+
+        let origin = match central_body {
+            Some(name) => FrameOrigin::CentralBody(name.to_string()),
+            None => FrameOrigin::CentralBody("unknown".to_string()),
+        };
+
+        let inner = CoreTrajectory::new(
+            times_vec,
+            states_flat,
+            dim,
+            TrajectoryFrame {
+                state_frame: StateFrame::InertialCartesian,
+                units: UnitSystem::DimensionalKm,
+                origin,
+            },
+            TrajectoryMetadata {
+                epoch_et,
+                state_layout: if dim == 6 {
+                    StateLayout::Translational6
+                } else if dim == 42 {
+                    StateLayout::Variational42
+                } else {
+                    StateLayout::Arbitrary
+                },
+                accepted_steps: 0,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .map_err(to_py_err)?;
+
+        Ok(Trajectory { inner })
+    }
+
     // ------------------------------------------------------------------
     // Data accessors
     // ------------------------------------------------------------------
@@ -37,6 +116,72 @@ impl Trajectory {
             self.inner.n_points(),
             self.inner.dim(),
         )
+    }
+
+    /// Position vectors as ``(n, 3)`` numpy array (first three state components).
+    ///
+    /// Raises ``ValueError`` if the state dimension is less than 3.
+    #[getter]
+    fn positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let dim = self.inner.dim();
+        if dim < 3 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "positions requires dim >= 3, but trajectory has dim={dim}"
+            )));
+        }
+        let n = self.inner.n_points();
+        let flat = self.inner.states_flat();
+        let mut out = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            let base = i * dim;
+            out.push(flat[base]);
+            out.push(flat[base + 1]);
+            out.push(flat[base + 2]);
+        }
+        flat_to_pyarray2(py, out, n, 3)
+    }
+
+    /// Velocity vectors as ``(n, 3)`` numpy array (state components 3..6).
+    ///
+    /// Raises ``ValueError`` if the state dimension is less than 6.
+    #[getter]
+    fn velocities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let dim = self.inner.dim();
+        if dim < 6 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "velocities requires dim >= 6, but trajectory has dim={dim}"
+            )));
+        }
+        let n = self.inner.n_points();
+        let flat = self.inner.states_flat();
+        let mut out = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            let base = i * dim + 3;
+            out.push(flat[base]);
+            out.push(flat[base + 1]);
+            out.push(flat[base + 2]);
+        }
+        flat_to_pyarray2(py, out, n, 3)
+    }
+
+    #[getter]
+    fn derivatives<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        self.inner
+            .derivatives_flat()
+            .map(|d| {
+                flat_to_pyarray2(
+                    py,
+                    d.to_vec(),
+                    self.inner.n_points(),
+                    self.inner.dim(),
+                )
+            })
+            .transpose()
+    }
+
+    #[getter]
+    fn has_derivatives(&self) -> bool {
+        self.inner.has_derivatives()
     }
 
     #[getter]
@@ -62,6 +207,41 @@ impl Trajectory {
     #[getter]
     fn n_points(&self) -> usize {
         self.inner.n_points()
+    }
+
+    /// Total time span of the trajectory in seconds.
+    #[getter]
+    fn duration(&self) -> f64 {
+        let t = self.inner.times();
+        if t.is_empty() {
+            0.0
+        } else {
+            t[t.len() - 1] - t[0]
+        }
+    }
+
+    /// First state vector as a flat list.
+    #[getter]
+    fn initial_state(&self) -> PyResult<Vec<f64>> {
+        self.inner
+            .state_at_index(0)
+            .map(|s| s.to_vec())
+            .map_err(to_py_err)
+    }
+
+    /// Last state vector as a flat list.
+    #[getter]
+    fn final_state(&self) -> PyResult<Vec<f64>> {
+        let n = self.inner.n_points();
+        if n == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "trajectory has no points",
+            ));
+        }
+        self.inner
+            .state_at_index(n - 1)
+            .map(|s| s.to_vec())
+            .map_err(to_py_err)
     }
 
     // ------------------------------------------------------------------
@@ -131,7 +311,32 @@ impl Trajectory {
         self.to_frame("heliocentric", None, None)
     }
 
+    // ------------------------------------------------------------------
+    // Interpolation
+    // ------------------------------------------------------------------
+
+    /// Interpolate the trajectory at arbitrary target times.
+    ///
+    /// Uses Hermite interpolation when derivative data is available,
+    /// otherwise falls back to linear interpolation.
+    ///
+    /// Returns a new ``Trajectory`` (without derivative data).
+    fn sample_at(&self, target_times: PyReadonlyArray1<'_, f64>) -> PyResult<Trajectory> {
+        let times = target_times
+            .as_slice()
+            .map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err("target_times must be contiguous")
+            })?;
+        validate_non_empty("target_times", times.len())?;
+        validate_finite_slice("target_times", times)?;
+
+        let result = self.inner.sample_at(times).map_err(to_py_err)?;
+        Ok(Trajectory { inner: result })
+    }
+
     /// Resample the trajectory to ``num_points`` uniformly-spaced time values.
+    ///
+    /// Uses Hermite interpolation when derivative data is available.
     fn resample(&self, num_points: usize) -> PyResult<Trajectory> {
         if num_points < 2 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -144,34 +349,16 @@ impl Trajectory {
         let step = (t1 - t0) / (num_points - 1) as f64;
         let target_times: Vec<f64> = (0..num_points).map(|i| t0 + step * i as f64).collect();
 
-        let new_flat = resample_matrix(
-            self.inner.times(),
-            self.inner.states_flat(),
-            self.inner.dim(),
-            &target_times,
-        );
-
-        let result = CoreTrajectory::new(
-            target_times,
-            new_flat,
-            self.inner.dim(),
-            self.inner.frame().clone(),
-            self.inner.metadata().clone(),
-        )
-        .map_err(to_py_err)?;
-
+        let result = self.inner.sample_at(&target_times).map_err(to_py_err)?;
         Ok(Trajectory { inner: result })
     }
 
     /// Interpolate the state at a single time value ``t``.
+    ///
+    /// Uses Hermite interpolation when derivative data is available.
     fn interpolate_at(&self, t: f64) -> PyResult<Vec<f64>> {
-        let state = resample_matrix(
-            self.inner.times(),
-            self.inner.states_flat(),
-            self.inner.dim(),
-            &[t],
-        );
-        Ok(state)
+        let result = self.inner.sample_at(&[t]).map_err(to_py_err)?;
+        Ok(result.states_flat().to_vec())
     }
 
     // ------------------------------------------------------------------

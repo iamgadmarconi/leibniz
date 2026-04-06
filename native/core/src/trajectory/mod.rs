@@ -10,6 +10,7 @@ use std::fmt;
 
 use crate::dynamics::context::{StateFrame, StateLayout, UnitSystem};
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::interpolation::{hermite_resample_matrix, resample_matrix};
 
 /// What the trajectory positions are measured relative to.
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +92,7 @@ pub struct TrajectoryMetadata {
 pub struct Trajectory {
     times: Vec<f64>,
     states_flat: Vec<f64>,
+    derivatives_flat: Option<Vec<f64>>,
     dim: usize,
     frame: TrajectoryFrame,
     metadata: TrajectoryMetadata,
@@ -102,13 +104,15 @@ impl Trajectory {
     ///
     /// # Errors
     ///
-    /// Returns [`LeibnizError`] if `states_flat.len() != times.len() * dim`.
+    /// Returns [`LeibnizError`] if `states_flat.len() != times.len() * dim`,
+    /// or if `derivatives_flat` is `Some` with a mismatched length.
     pub fn new(
         times: Vec<f64>,
         states_flat: Vec<f64>,
         dim: usize,
         frame: TrajectoryFrame,
         metadata: TrajectoryMetadata,
+        derivatives_flat: Option<Vec<f64>>,
     ) -> LeibnizResult<Self> {
         let expected_len = times.len() * dim;
         if states_flat.len() != expected_len {
@@ -120,9 +124,21 @@ impl Trajectory {
                 expected_len,
             )));
         }
+        if let Some(ref d) = derivatives_flat {
+            if d.len() != expected_len {
+                return Err(LeibnizError::validation(format!(
+                    "derivatives_flat length {} does not match times.len() ({}) * dim ({}) = {}",
+                    d.len(),
+                    times.len(),
+                    dim,
+                    expected_len,
+                )));
+            }
+        }
         Ok(Self {
             times,
             states_flat,
+            derivatives_flat,
             dim,
             frame,
             metadata,
@@ -137,6 +153,16 @@ impl Trajectory {
     /// Flat state buffer: `[n_points * dim]` elements in row-major order.
     pub fn states_flat(&self) -> &[f64] {
         &self.states_flat
+    }
+
+    /// Flat derivative buffer, if available. Same layout as `states_flat`.
+    pub fn derivatives_flat(&self) -> Option<&[f64]> {
+        self.derivatives_flat.as_deref()
+    }
+
+    /// Whether this trajectory carries derivative data at knot points.
+    pub fn has_derivatives(&self) -> bool {
+        self.derivatives_flat.is_some()
     }
 
     /// State dimension (number of elements per point).
@@ -212,6 +238,7 @@ impl Trajectory {
             frame,
             times: self.times,
             states_flat: self.states_flat,
+            derivatives_flat: self.derivatives_flat,
             dim: self.dim,
             metadata: self.metadata,
         }
@@ -219,7 +246,7 @@ impl Trajectory {
 
     /// Return a new trajectory with replaced state data.
     ///
-    /// The new buffer must satisfy `new_states_flat.len() == n_points * dim`.
+    /// Clears derivatives since they are invalidated by new states.
     ///
     /// # Errors
     ///
@@ -237,11 +264,85 @@ impl Trajectory {
         }
         Ok(Self {
             states_flat: new_states_flat,
+            derivatives_flat: None,
             times: self.times,
             dim: self.dim,
             frame: self.frame,
             metadata: self.metadata,
         })
+    }
+
+    /// Attach or replace derivative data on this trajectory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] if the derivative buffer length does not match
+    /// `n_points() * dim()`.
+    pub fn with_derivatives(self, derivatives_flat: Option<Vec<f64>>) -> LeibnizResult<Self> {
+        if let Some(ref d) = derivatives_flat {
+            let expected = self.times.len() * self.dim;
+            if d.len() != expected {
+                return Err(LeibnizError::validation(format!(
+                    "derivatives_flat length {} does not match expected {} (n_points={} * dim={})",
+                    d.len(),
+                    expected,
+                    self.times.len(),
+                    self.dim,
+                )));
+            }
+        }
+        Ok(Self {
+            derivatives_flat,
+            times: self.times,
+            states_flat: self.states_flat,
+            dim: self.dim,
+            frame: self.frame,
+            metadata: self.metadata,
+        })
+    }
+
+    /// Interpolate the trajectory at arbitrary target times.
+    ///
+    /// Uses Hermite interpolation when derivative data is available on this
+    /// trajectory, otherwise falls back to linear interpolation.
+    ///
+    /// The returned trajectory does **not** carry derivatives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] if `target_times` is empty.
+    pub fn sample_at(&self, target_times: &[f64]) -> LeibnizResult<Trajectory> {
+        if target_times.is_empty() {
+            return Err(LeibnizError::validation(
+                "target_times must be non-empty",
+            ));
+        }
+
+        let new_flat = if let Some(ref derivs) = self.derivatives_flat {
+            hermite_resample_matrix(
+                &self.times,
+                &self.states_flat,
+                derivs,
+                self.dim,
+                target_times,
+            )
+        } else {
+            resample_matrix(
+                &self.times,
+                &self.states_flat,
+                self.dim,
+                target_times,
+            )
+        };
+
+        Trajectory::new(
+            target_times.to_vec(),
+            new_flat,
+            self.dim,
+            self.frame.clone(),
+            self.metadata.clone(),
+            None,
+        )
     }
 }
 
@@ -270,7 +371,7 @@ mod tests {
         // 3 points, dim=6 => 18 elements
         let times = vec![0.0, 1.0, 2.0];
         let states_flat: Vec<f64> = (0..18).map(|i| i as f64).collect();
-        Trajectory::new(times, states_flat, 6, sample_frame(), sample_metadata()).unwrap()
+        Trajectory::new(times, states_flat, 6, sample_frame(), sample_metadata(), None).unwrap()
     }
 
     #[test]
@@ -286,13 +387,34 @@ mod tests {
     fn new_should_reject_mismatched_state_dimensions() {
         let times = vec![0.0, 1.0];
         let states_flat = vec![1.0, 2.0, 3.0]; // 3 != 2 * 6 = 12
-        let result = Trajectory::new(times, states_flat, 6, sample_frame(), sample_metadata());
+        let result =
+            Trajectory::new(times, states_flat, 6, sample_frame(), sample_metadata(), None);
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(
             msg.contains("does not match"),
             "error should describe mismatch, got: {msg}"
         );
+    }
+
+    #[test]
+    fn new_should_reject_mismatched_derivatives_dimensions() {
+        let times = vec![0.0, 1.0, 2.0];
+        let states = vec![0.0; 18];
+        let bad_derivs = vec![0.0; 10]; // 10 != 18
+        let result = Trajectory::new(
+            times,
+            states,
+            6,
+            sample_frame(),
+            sample_metadata(),
+            Some(bad_derivs),
+        );
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("derivatives_flat"));
     }
 
     #[test]
@@ -415,5 +537,133 @@ mod tests {
         assert_eq!(dim, 6);
         assert_eq!(frame, sample_frame());
         assert_eq!(metadata.accepted_steps, 100);
+    }
+
+    #[test]
+    fn has_derivatives_returns_false_when_none() {
+        let traj = sample_trajectory();
+        assert!(!traj.has_derivatives());
+        assert!(traj.derivatives_flat().is_none());
+    }
+
+    #[test]
+    fn has_derivatives_returns_true_when_set() {
+        let times = vec![0.0, 1.0];
+        let states = vec![0.0; 4];
+        let derivs = vec![1.0; 4];
+        let traj = Trajectory::new(
+            times,
+            states,
+            2,
+            sample_frame(),
+            sample_metadata(),
+            Some(derivs.clone()),
+        )
+        .unwrap();
+        assert!(traj.has_derivatives());
+        assert_eq!(traj.derivatives_flat().unwrap(), derivs.as_slice());
+    }
+
+    #[test]
+    fn with_derivatives_validates_length() {
+        let traj = sample_trajectory(); // 3 points * dim 6 = 18
+        let bad = vec![0.0; 5];
+        assert!(traj.with_derivatives(Some(bad)).is_err());
+    }
+
+    #[test]
+    fn with_states_clears_derivatives() {
+        let times = vec![0.0, 1.0];
+        let states = vec![0.0; 4];
+        let derivs = vec![1.0; 4];
+        let traj = Trajectory::new(
+            times,
+            states,
+            2,
+            sample_frame(),
+            sample_metadata(),
+            Some(derivs),
+        )
+        .unwrap();
+        assert!(traj.has_derivatives());
+        let traj = traj.with_states(vec![2.0; 4]).unwrap();
+        assert!(!traj.has_derivatives());
+    }
+
+    #[test]
+    fn sample_at_empty_times_returns_error() {
+        let traj = sample_trajectory();
+        assert!(traj.sample_at(&[]).is_err());
+    }
+
+    #[test]
+    fn sample_at_linear_fallback() {
+        let traj = sample_trajectory(); // no derivatives
+        let result = traj.sample_at(&[0.5, 1.5]).unwrap();
+        assert_eq!(result.n_points(), 2);
+        assert!(!result.has_derivatives());
+        // Linear midpoint between row 0 and row 1 (dim=6)
+        let s0 = result.state_at_index(0).unwrap();
+        for j in 0..6 {
+            let expected = (j as f64 + (j + 6) as f64) / 2.0;
+            assert!(
+                (s0[j] - expected).abs() < 1e-14,
+                "component {j}: got {} expected {expected}",
+                s0[j]
+            );
+        }
+    }
+
+    #[test]
+    fn sample_at_hermite_with_derivatives() {
+        // Build trajectory for f(t) = t^3 on dim=1 over t=[0,1,2]
+        let times = vec![0.0, 1.0, 2.0];
+        let states = vec![0.0, 1.0, 8.0]; // t^3
+        let derivs = vec![0.0, 3.0, 12.0]; // 3*t^2
+        let traj = Trajectory::new(
+            times,
+            states,
+            1,
+            sample_frame(),
+            sample_metadata(),
+            Some(derivs),
+        )
+        .unwrap();
+
+        // Sample at t=0.5 — cubic Hermite should reproduce t^3 exactly
+        let result = traj.sample_at(&[0.5]).unwrap();
+        let val = result.states_flat()[0];
+        assert!(
+            (val - 0.125).abs() < 1e-12,
+            "Hermite at t=0.5: expected 0.125, got {val}"
+        );
+    }
+
+    #[test]
+    fn sample_at_at_knot_points_reproduces_original() {
+        let times = vec![0.0, 1.0, 2.0];
+        let states = vec![10.0, 20.0, 30.0];
+        let derivs = vec![1.0, 2.0, 3.0];
+        let traj = Trajectory::new(
+            times.clone(),
+            states.clone(),
+            1,
+            sample_frame(),
+            sample_metadata(),
+            Some(derivs),
+        )
+        .unwrap();
+
+        let result = traj.sample_at(&times).unwrap();
+        for (i, (&orig, &interp)) in states
+            .iter()
+            .zip(result.states_flat().iter())
+            .enumerate()
+        {
+            assert!(
+                (orig - interp).abs() < 1e-14,
+                "knot {i}: expected {orig}, got {interp}"
+            );
+        }
     }
 }

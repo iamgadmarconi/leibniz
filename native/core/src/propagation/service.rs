@@ -29,16 +29,15 @@ pub struct PropagationResponse {
     pub egm_cache_stats: CacheStats,
 }
 
-/// Consume an `IntegrationResult`, moving times/states into a `Trajectory` and
-/// returning the remaining fields that `Trajectory` does not carry.
+/// Consume an `IntegrationResult`, moving times/states/derivatives into a
+/// `Trajectory` and returning the remaining fields.
 fn build_trajectory_owned(
     result: IntegrationResult,
     model: &dyn PropagationDynamics,
     epoch_et: Option<f64>,
     origin: FrameOrigin,
-) -> LeibnizResult<(Trajectory, Vec<f64>, bool, Option<f64>, Option<Vec<f64>>)> {
+) -> LeibnizResult<(Trajectory, bool, Option<f64>, Option<Vec<f64>>)> {
     let ctx = model.context();
-    let derivatives_flat = result.derivatives_flat;
     let event_hit = result.event_hit;
     let event_time = result.event_time;
     let event_state = result.event_state;
@@ -57,8 +56,9 @@ fn build_trajectory_owned(
             accepted_steps: result.accepted_steps,
             rejected_steps: result.rejected_steps,
         },
+        Some(result.derivatives_flat),
     )?;
-    Ok((trajectory, derivatives_flat, event_hit, event_time, event_state))
+    Ok((trajectory, event_hit, event_time, event_state))
 }
 
 pub struct PropagationService;
@@ -101,13 +101,14 @@ impl PropagationService {
             &result,
             prepared.model.as_ref(),
         );
-        let (trajectory, derivatives_flat, event_hit, event_time, event_state) =
+        let (trajectory, event_hit, event_time, event_state) =
             build_trajectory_owned(
                 result,
                 prepared.model.as_ref(),
                 prepared.epoch_et,
                 prepared.origin,
             )?;
+        let derivatives_flat = trajectory.derivatives_flat().unwrap_or(&[]).to_vec();
         let provider_cache_stats = prepared.providers.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
@@ -168,13 +169,14 @@ impl PropagationService {
             &result,
             prepared.model.as_ref(),
         );
-        let (trajectory, derivatives_flat, event_hit, event_time, event_state) =
+        let (trajectory, event_hit, event_time, event_state) =
             build_trajectory_owned(
                 result,
                 prepared.model.as_ref(),
                 prepared.epoch_et,
                 prepared.origin,
             )?;
+        let derivatives_flat = trajectory.derivatives_flat().unwrap_or(&[]).to_vec();
         let provider_cache_stats = prepared.providers.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
