@@ -365,6 +365,19 @@ impl SpiceBackend for NativeSpiceBackend {
         inner.lib.sxform(from_frame, to_frame, et)
     }
 
+    fn spkezr(
+        &self,
+        target: &str,
+        et: f64,
+        frame: &str,
+        abcorr: &str,
+        observer: &str,
+    ) -> LeibnizResult<[f64; 6]> {
+        let inner = self.lock_inner()?;
+        let (state, _lt) = inner.lib.spkezr(target, et, frame, abcorr, observer)?;
+        Ok(state)
+    }
+
     fn pxform_batch(
         &self,
         from_frame: &str,

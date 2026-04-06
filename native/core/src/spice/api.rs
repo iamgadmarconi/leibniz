@@ -6,6 +6,16 @@ pub trait SpiceBackend: Send + Sync {
     fn pxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]>;
     fn sxform(&self, from_frame: &str, to_frame: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]>;
 
+    /// Get body state `[x, y, z, vx, vy, vz]` (km, km/s) relative to an observer.
+    fn spkezr(
+        &self,
+        target: &str,
+        et: f64,
+        frame: &str,
+        abcorr: &str,
+        observer: &str,
+    ) -> LeibnizResult<[f64; 6]>;
+
     /// Batch pxform: compute rotation matrices for multiple ETs under one lock.
     /// Default implementation calls pxform in a loop.
     fn pxform_batch(

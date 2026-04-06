@@ -4,6 +4,8 @@
 //! propagator, together with the [`TrajectoryFrame`] that describes the
 //! coordinate system and origin those states are expressed in.
 
+pub mod transform;
+
 use std::fmt;
 
 use crate::dynamics::context::{StateFrame, StateLayout, UnitSystem};
