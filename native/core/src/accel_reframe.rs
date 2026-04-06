@@ -1,7 +1,7 @@
 use crate::{
     dynamics::perturbations::AccelDiagnostics,
     errors::{LeibnizError, LeibnizResult},
-    frames::{FrameBundle, FrameSpec, rsw_basis_from_rv, synodic_rotation_matrix},
+    frames::{FrameBundle, FrameSpec, rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv},
     interpolation::interp_vector_at,
     math::{mul_mat3_vec3, sub3},
     spice::SpiceBackend,
@@ -237,24 +237,37 @@ fn compute_rotation_matrices(
             diag_times,
         ),
 
-        FrameSpec::Lvlh { reference_body } => {
+        FrameSpec::Lvlh { reference_body } | FrameSpec::Rtn { reference_body } => {
             let ref_states = reference_states.ok_or_else(|| {
                 LeibnizError::ValueError(
-                    "LVLH accel reframe requires reference trajectory states".into(),
+                    "LVLH/RTN accel reframe requires reference trajectory states".into(),
                 )
             })?;
             let ref_times = reference_times.ok_or_else(|| {
                 LeibnizError::ValueError(
-                    "LVLH accel reframe requires reference trajectory times".into(),
+                    "LVLH/RTN accel reframe requires reference trajectory times".into(),
                 )
             })?;
-            compute_lvlh_matrices(
-                reference_body,
-                body_ephemeris,
-                ephemeris_times,
-                ref_states,
-                ref_times,
-                diag_times,
+            compute_local_orbital_accel_matrices(
+                reference_body, body_ephemeris, ephemeris_times,
+                ref_states, ref_times, diag_times, rsw_basis_from_rv,
+            )
+        }
+
+        FrameSpec::Vnb { reference_body } => {
+            let ref_states = reference_states.ok_or_else(|| {
+                LeibnizError::ValueError(
+                    "VNB accel reframe requires reference trajectory states".into(),
+                )
+            })?;
+            let ref_times = reference_times.ok_or_else(|| {
+                LeibnizError::ValueError(
+                    "VNB accel reframe requires reference trajectory times".into(),
+                )
+            })?;
+            compute_local_orbital_accel_matrices(
+                reference_body, body_ephemeris, ephemeris_times,
+                ref_states, ref_times, diag_times, vnb_basis_from_rv,
             )
         }
     }
@@ -364,13 +377,14 @@ fn compute_cr3bp_matrices(
         .collect())
 }
 
-fn compute_lvlh_matrices(
+fn compute_local_orbital_accel_matrices(
     reference_body: &str,
     body_ephemeris: &FrameBundle,
     ephemeris_times: &[f64],
     trajectory_states: &[Vec<f64>],
     trajectory_times: &[f64],
     diag_times: &[f64],
+    basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
     let ref_positions = body_ephemeris
         .body_positions(reference_body)
@@ -408,7 +422,7 @@ fn compute_lvlh_matrices(
 
             let rel_pos = sub3(sc_pos, ref_pos);
             let rel_vel = sub3(sc_vel, ref_vel);
-            rsw_basis_from_rv(rel_pos, rel_vel)
+            basis_fn(rel_pos, rel_vel)
         })
         .collect())
 }

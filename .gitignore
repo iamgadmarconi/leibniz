@@ -97,3 +97,5 @@ _scripts/
 # Claude
 .claude/
 CLAUDE.md
+GAP_ANALYSIS.md
+SESSION_PROMPTS.md

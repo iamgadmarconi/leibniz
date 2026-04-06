@@ -7,7 +7,9 @@ use std::collections::HashMap;
 
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    frames::{FrameContext, FrameParamValue, FrameSpec, resolve_body_positions},
+    frames::{
+        FrameContext, FrameParamValue, FrameSpec, resolve_body_positions, vnb_basis_from_rv,
+    },
     math::{cross3, norm3, position, scale3, velocity},
     spice::SpiceBackend,
 };
@@ -124,58 +126,17 @@ pub fn frame_xyz_basis(
             }
             cr3bp_rotating_basis(primary_pos, secondary_pos)
         }
-        FrameSpec::Lvlh { .. } => {
-            let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
-                .ok_or_else(|| {
-                    LeibnizError::ValueError(format!(
-                        "reference body '{}' not in ephemeris",
-                        reference_body
-                    ))
-                })?;
-            let ref_vel = crate::frames::finite_difference_velocity(ref_positions, &sample_times);
-            if let Some(states) = ctx.trajectory_states {
-                let traj_times = ctx
-                    .trajectory_times
-                    .map_or_else(|| sample_times.clone(), |t| t.to_vec());
-                let brackets =
-                    crate::interpolation::precompute_brackets(&traj_times, &sample_times);
-                let n_traj = states.len();
-                let mut basis = Vec::with_capacity(n_points);
-                for (i, &(lo, f)) in brackets.iter().enumerate() {
-                    let hi = (lo + 1).min(n_traj.saturating_sub(1));
-                    let pos_lo = position(&states[lo]);
-                    let pos_hi = position(&states[hi]);
-                    let traj_pos = crate::interpolation::lerp_vec3(&pos_lo, &pos_hi, f);
-                    let has_vel = states[lo].len() >= 6 && states[hi].len() >= 6;
-                    let traj_vel = if has_vel {
-                        let vel_lo = velocity(&states[lo]);
-                        let vel_hi = velocity(&states[hi]);
-                        crate::interpolation::lerp_vec3(&vel_lo, &vel_hi, f)
-                    } else {
-                        [0.0, 0.0, 0.0]
-                    };
-                    let rel_pos = crate::math::sub3(traj_pos, ref_positions[i]);
-                    let rel_vel = crate::math::sub3(traj_vel, ref_vel[i]);
-                    let r_mag = crate::math::norm3(rel_pos);
-                    if r_mag < 1e-15 {
-                        basis.push([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-                        continue;
-                    }
-                    let r_hat = crate::math::scale3(rel_pos, 1.0 / r_mag);
-                    let h = crate::math::cross3(rel_pos, rel_vel);
-                    let h_mag = crate::math::norm3(h);
-                    if h_mag < 1e-15 {
-                        basis.push([r_hat, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-                        continue;
-                    }
-                    let w_hat = crate::math::scale3(h, 1.0 / h_mag);
-                    let s_hat = crate::math::cross3(w_hat, r_hat);
-                    basis.push([r_hat, s_hat, w_hat]);
-                }
-                basis
-            } else {
-                vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; n_points]
-            }
+        FrameSpec::Lvlh { .. } | FrameSpec::Rtn { .. } => {
+            compute_local_orbital_vector_basis(
+                ctx, reference_body, &sample_times, n_points,
+                crate::frames::rsw_basis_from_rv,
+            )?
+        }
+        FrameSpec::Vnb { .. } => {
+            compute_local_orbital_vector_basis(
+                ctx, reference_body, &sample_times, n_points,
+                vnb_basis_from_rv,
+            )?
         }
     };
 
@@ -235,6 +196,48 @@ fn cr3bp_rotating_basis(
             [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]
         })
         .collect()
+}
+
+/// Compute basis vectors for a local orbital frame (LVLH/RSW, VNB, RTN).
+fn compute_local_orbital_vector_basis(
+    ctx: &FrameContext<'_>,
+    reference_body: &str,
+    sample_times: &[f64],
+    n_points: usize,
+    basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
+) -> LeibnizResult<Vec<Basis3>> {
+    let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body).ok_or_else(|| {
+        LeibnizError::ValueError(format!("reference body '{}' not in ephemeris", reference_body))
+    })?;
+    let ref_vel = crate::frames::finite_difference_velocity(ref_positions, sample_times);
+    if let Some(states) = ctx.trajectory_states {
+        let traj_times = ctx
+            .trajectory_times
+            .map_or_else(|| sample_times.to_vec(), |t| t.to_vec());
+        let brackets = crate::interpolation::precompute_brackets(&traj_times, sample_times);
+        let n_traj = states.len();
+        let mut basis = Vec::with_capacity(n_points);
+        for (i, &(lo, f)) in brackets.iter().enumerate() {
+            let hi = (lo + 1).min(n_traj.saturating_sub(1));
+            let pos_lo = position(&states[lo]);
+            let pos_hi = position(&states[hi]);
+            let traj_pos = crate::interpolation::lerp_vec3(&pos_lo, &pos_hi, f);
+            let has_vel = states[lo].len() >= 6 && states[hi].len() >= 6;
+            let traj_vel = if has_vel {
+                let vel_lo = velocity(&states[lo]);
+                let vel_hi = velocity(&states[hi]);
+                crate::interpolation::lerp_vec3(&vel_lo, &vel_hi, f)
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            let rel_pos = crate::math::sub3(traj_pos, ref_positions[i]);
+            let rel_vel = crate::math::sub3(traj_vel, ref_vel[i]);
+            basis.push(basis_fn(rel_pos, rel_vel));
+        }
+        Ok(basis)
+    } else {
+        Ok(vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; n_points])
+    }
 }
 
 // ---------------------------------------------------------------------------
