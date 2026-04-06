@@ -3,7 +3,6 @@ use native_core::{
     dynamics::perturbations::AccelDiagnostics,
     spice::global_native_spice,
 };
-use numpy::PyArray1;
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
@@ -35,19 +34,9 @@ fn parse_accel_dict(dict: &Bound<'_, PyDict>) -> PyResult<AccelDiagnostics> {
     })
 }
 
-/// Pack an AccelDiagnostics struct back into a Python dict.
-fn pack_accel_dict<'py>(py: Python<'py>, diag: &AccelDiagnostics) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item(
-        "sample_times",
-        PyArray1::from_vec(py, diag.sample_times.clone()),
-    )?;
-    d.set_item("term_ids", diag.term_ids.clone())?;
-    d.set_item(
-        "values_flat",
-        PyArray1::from_vec(py, diag.values_flat.clone()),
-    )?;
-    Ok(d)
+/// Convert core AccelDiagnostics to typed PyO3 AccelerationDiagnostics.
+fn pack_accel_result(diag: &AccelDiagnostics) -> crate::types::result::AccelerationDiagnostics {
+    crate::types::result::AccelerationDiagnostics::from_core(diag.clone())
 }
 
 /// Reframe acceleration diagnostics for all trajectories to the target frame.
@@ -73,7 +62,7 @@ fn pack_accel_dict<'py>(py: Python<'py>, diag: &AccelDiagnostics) -> PyResult<Bo
     reference_index = 0,
 ))]
 fn reframe_accel_diagnostics_py<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     diagnostics_list: &Bound<'py, PyList>,
     frame_type: &str,
     reference_body: &str,
@@ -83,7 +72,7 @@ fn reframe_accel_diagnostics_py<'py>(
     trajectory_times: Vec<f64>,
     frame_params: Option<&Bound<'py, PyDict>>,
     reference_index: usize,
-) -> PyResult<Bound<'py, PyList>> {
+) -> PyResult<Vec<Option<crate::types::result::AccelerationDiagnostics>>> {
     let spec = parse_frame_spec(frame_type, reference_body, frame_params)?;
     let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
     let spice = global_native_spice().map_err(to_py_err)?;
@@ -128,15 +117,8 @@ fn reframe_accel_diagnostics_py<'py>(
 
     let results = batch_reframe_accel_diagnostics(Some(spice), &request).map_err(to_py_err)?;
 
-    // Pack results back to Python.
-    let out = PyList::empty(py);
-    for r in &results {
-        match r {
-            Some(diag) => out.append(pack_accel_dict(py, diag)?)?,
-            None => out.append(py.None())?,
-        }
-    }
-    Ok(out)
+    // Pack results as typed objects.
+    Ok(results.iter().map(|r| r.as_ref().map(pack_accel_result)).collect())
 }
 
 /// Rotate acceleration diagnostics using a constant SPICE frame rotation.
@@ -146,19 +128,18 @@ fn reframe_accel_diagnostics_py<'py>(
 /// fixed-orientation frame pairs such as J2000 → ECLIPJ2000.
 #[pyfunction]
 fn reframe_accel_spice_constant_py<'py>(
-    py: Python<'py>,
     diagnostics: &Bound<'py, PyDict>,
     from_frame: &str,
     to_frame: &str,
     epoch: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<crate::types::result::AccelerationDiagnostics> {
     let diag = parse_accel_dict(diagnostics)?;
     let spice = global_native_spice().map_err(to_py_err)?;
     let result = native_core::accel_reframe::reframe_accel_spice_constant(
         spice, &diag, from_frame, to_frame, epoch,
     )
     .map_err(to_py_err)?;
-    pack_accel_dict(py, &result)
+    Ok(pack_accel_result(&result))
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

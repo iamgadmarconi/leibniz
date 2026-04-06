@@ -37,7 +37,7 @@ use crate::{
     types::{
         integrator::Integrator,
         perturbation::extract_perturbation_configs,
-        result::{ManeuverResult, PropagationResult},
+        result::{BatchPropagationResult, ManeuverResult, ModelInfo, PropagationResult, TrajectoryQuantities},
     },
 };
 
@@ -513,21 +513,17 @@ fn integrate_nbody<'py>(
 
 #[pyfunction]
 #[pyo3(signature = ())]
-fn list_models<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+fn list_models() -> PyResult<Vec<ModelInfo>> {
     let models = dynamics::list_models();
-    let list = PyList::empty(py);
-    for m in models {
-        let dict = PyDict::new(py);
-        dict.set_item("id", m.id.as_str())?;
-        dict.set_item("name", m.display_name)?;
-        dict.set_item("dim", m.dim)?;
-        dict.set_item("params", PyList::new(py, m.param_names)?)?;
-        dict.set_item("states", PyList::new(py, m.state_names)?)?;
-        dict.set_item("description", m.description)?;
-        dict.set_item("input_kind", m.input_kind.as_str())?;
-        list.append(dict)?;
-    }
-    Ok(list)
+    Ok(models.iter().map(|m| ModelInfo {
+        id: m.id.as_str().to_string(),
+        name: m.display_name.to_string(),
+        dim: m.dim,
+        params: m.param_names.iter().map(|s| s.to_string()).collect(),
+        states: m.state_names.iter().map(|s| s.to_string()).collect(),
+        description: m.description.to_string(),
+        input_kind: m.input_kind.as_str().to_string(),
+    }).collect())
 }
 
 #[pyfunction]
@@ -1079,7 +1075,7 @@ fn integrate_batch<'py>(
     t_eval: PyReadonlyArray1<'py, f64>,
     integrator: &Integrator,
     max_threads: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<BatchPropagationResult> {
     use native_core::propagation::request::PropagationModel;
 
     let params_map = extract_params(params)?;
@@ -1145,45 +1141,30 @@ fn integrate_batch<'py>(
     let success_count = batch_response.success_count();
     let failure_count = batch_response.failure_count();
 
-    // Pack results back into Python
-    let results_list = PyList::empty(py);
-    let errors_list = PyList::empty(py);
+    // Pack results into typed batch result
+    let mut results = Vec::with_capacity(batch_response.results.len());
+    let mut errors = Vec::with_capacity(batch_response.results.len());
 
     for item in batch_response.results {
         match item {
             BatchItemResult::Ok(resp) => {
-                let n_pts = resp.trajectory.n_points();
-                let d = PyDict::new(py);
-                d.set_item("times", PyArray1::from_vec(py, resp.trajectory.times().to_vec()))?;
-                d.set_item(
-                    "states",
-                    flat_to_pyarray2(py, resp.trajectory.states_flat().to_vec(), n_pts, dim)?,
-                )?;
-                d.set_item(
-                    "derivatives",
-                    flat_to_pyarray2(py, resp.derivatives_flat, n_pts, dim)?,
-                )?;
-                d.set_item("accepted_steps", resp.trajectory.metadata().accepted_steps)?;
-                d.set_item("rejected_steps", resp.trajectory.metadata().rejected_steps)?;
-                d.set_item("event_hit", resp.event_hit)?;
-                d.set_item("event_time", resp.event_time)?;
-                results_list.append(d)?;
-                errors_list.append(py.None())?;
+                results.push(Some(PropagationResult::from_response(resp)));
+                errors.push(None);
             }
             BatchItemResult::Err(e) => {
-                results_list.append(py.None())?;
-                errors_list.append(e.to_string())?;
+                results.push(None);
+                errors.push(Some(e.to_string()));
             }
         }
     }
 
-    let out = PyDict::new(py);
-    out.set_item("results", results_list)?;
-    out.set_item("errors", errors_list)?;
-    out.set_item("wall_time_ms", wall_time_ms)?;
-    out.set_item("success_count", success_count)?;
-    out.set_item("failure_count", failure_count)?;
-    Ok(out)
+    Ok(BatchPropagationResult {
+        results,
+        errors,
+        wall_time_ms: wall_time_ms as f64,
+        success_count,
+        failure_count,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,7 +1475,7 @@ fn integrate_batch_heterogeneous<'py>(
     py: Python<'py>,
     requests: &Bound<'py, PyList>,
     max_threads: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<BatchPropagationResult> {
     let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
 
     for item in requests.iter() {
@@ -1511,30 +1492,29 @@ fn integrate_batch_heterogeneous<'py>(
     let success_count = batch_response.success_count();
     let failure_count = batch_response.failure_count();
 
-    let results_list = PyList::empty(py);
-    let errors_list = PyList::empty(py);
+    let mut results = Vec::with_capacity(batch_response.results.len());
+    let mut errors = Vec::with_capacity(batch_response.results.len());
 
     for item in batch_response.results {
         match item {
             BatchItemResult::Ok(resp) => {
-                let result_obj = PropagationResult::from_response(resp);
-                results_list.append(result_obj.into_pyobject(py)?)?;
-                errors_list.append(py.None())?;
+                results.push(Some(PropagationResult::from_response(resp)));
+                errors.push(None);
             }
             BatchItemResult::Err(e) => {
-                results_list.append(py.None())?;
-                errors_list.append(e.to_string())?;
+                results.push(None);
+                errors.push(Some(e.to_string()));
             }
         }
     }
 
-    let out = PyDict::new(py);
-    out.set_item("results", results_list)?;
-    out.set_item("errors", errors_list)?;
-    out.set_item("wall_time_ms", wall_time_ms)?;
-    out.set_item("success_count", success_count)?;
-    out.set_item("failure_count", failure_count)?;
-    Ok(out)
+    Ok(BatchPropagationResult {
+        results,
+        errors,
+        wall_time_ms: wall_time_ms as f64,
+        success_count,
+        failure_count,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1549,10 +1529,9 @@ fn integrate_batch_heterogeneous<'py>(
 #[pyfunction]
 #[pyo3(signature = (states, mu = None))]
 fn trajectory_derived_quantities<'py>(
-    py: Python<'py>,
     states: PyReadonlyArray2<'py, f64>,
     mu: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<TrajectoryQuantities> {
     use pyo3::exceptions::PyValueError;
 
     let arr = states.as_array();
@@ -1567,22 +1546,7 @@ fn trajectory_derived_quantities<'py>(
         .ok_or_else(|| PyValueError::new_err("states must be C-contiguous"))?;
 
     let result = native_core::trajectory_quantities::compute_trajectory_quantities(flat, n, mu);
-
-    let out = PyDict::new(py);
-    out.set_item("radius", PyArray1::from_vec(py, result.radius))?;
-    out.set_item("speed", PyArray1::from_vec(py, result.speed))?;
-    if let Some(energy) = result.specific_energy {
-        out.set_item("specific_energy", PyArray1::from_vec(py, energy))?;
-    }
-    out.set_item(
-        "angular_momentum",
-        flat_to_pyarray2(py, result.angular_momentum_flat, n, 3)?,
-    )?;
-    out.set_item(
-        "angular_momentum_magnitude",
-        PyArray1::from_vec(py, result.angular_momentum_magnitude),
-    )?;
-    Ok(out)
+    Ok(TrajectoryQuantities::from_core(result, n))
 }
 
 // ---------------------------------------------------------------------------

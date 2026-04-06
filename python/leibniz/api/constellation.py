@@ -28,7 +28,7 @@ def size_walker(
     b = _body(body)
     result = _native.size_walker_constellation(
         altitude_km, elevation_deg, inclination_deg, b.radius_km,
-    )
+    ).to_dict()
     result["sma_km"] = altitude_km + b.radius_km
     result["altitude_km"] = altitude_km
     result["elevation_deg"] = elevation_deg
@@ -49,7 +49,7 @@ def j2_secular_rates(
 ) -> dict[str, Any]:
     """Compute J2 secular rates for RAAN, AOP, and mean-anomaly drift."""
     b = _body(body)
-    return _native.j2_secular_rates(a, e, inclination_deg, b.mu, b.j2, b.radius_km)
+    return _native.j2_secular_rates(a, e, inclination_deg, b.mu, b.j2, b.radius_km).to_dict()
 
 
 # ── CGT / Repeat Ground Track ────────────────────────────────────────
@@ -60,7 +60,7 @@ def bezout_subcycles(
     days: int,
 ) -> list[dict[str, Any]]:
     """Compute the Bezout subcycle table for an RGT orbit."""
-    return _native.bezout_subcycles(revolutions, days)
+    return [e.to_dict() for e in _native.bezout_subcycles(revolutions, days)]
 
 
 def rgt_sma(
@@ -75,7 +75,7 @@ def rgt_sma(
     return _native.rgt_sma_j2(
         revolutions, days, inclination_deg,
         b.mu, b.j2, b.radius_km, b.rotation_rate, ecc,
-    )
+    ).to_dict()
 
 
 def size_cgt(
@@ -96,7 +96,7 @@ def size_cgt(
     result = _native.size_cgt_constellation(
         revolutions, days, inclination_deg, swath_width_deg,
         b.mu, b.j2, b.radius_km, b.rotation_rate, ecc, target_mrt_days,
-    )
+    ).to_dict()
     result["body"] = body
     result["inclination_deg"] = inclination_deg
     result["swath_width_deg"] = swath_width_deg
