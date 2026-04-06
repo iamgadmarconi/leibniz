@@ -11,7 +11,6 @@ from ..types.models.dynamics import CR3BPDynamics, NBodyDynamics
 from ..types.models.frames import ReframeType
 from ..types.models.groundtrack import GroundTrack
 from ..types.configs.perturbations import GravityGradientConfig
-from ..types.models.trajectory import Trajectory
 from ._helpers import build_body_ephemeris_dict
 from .elements import CartesianElements, KeplerianElements, to_keplerian_series
 from .frames import Frames
@@ -23,11 +22,11 @@ from .spacecraft import Spacecraft
 
 
 def resample_cr3bp_for_display(
-    trajectory: Trajectory,
+    trajectory: _native.Trajectory,
     system: str,
     time_span: tuple[float, float],
     num_points: int,
-) -> Trajectory:
+) -> _native.Trajectory:
     """Resample CR3BP trajectory to Earth-Moon dimensionalized time for display.
 
     Maps non-dimensional CR3BP time to real seconds using the Earth-Moon
@@ -44,14 +43,15 @@ def resample_cr3bp_for_display(
     traj_t = np.asarray(trajectory.times, dtype=np.float64)
     traj_s = np.asarray(trajectory.states, dtype=np.float64)
     resampled = _native.resample_trajectory(traj_t, traj_s, system_times)
-    if hasattr(resampled, "tolist"):
-        resampled = resampled.tolist()
+    resampled_arr = np.asarray(resampled, dtype=np.float64)
+    if resampled_arr.ndim == 1:
+        resampled_arr = resampled_arr.reshape(-1, 6)
 
-    return Trajectory(
-        times=display_times.tolist(),
-        states=resampled,
-        frame=trajectory.frame,
-        epoch_offset=trajectory.epoch_offset,
+    display_times_arr = np.asarray(display_times, dtype=np.float64)
+    return _native.Trajectory(
+        display_times_arr,
+        resampled_arr,
+        epoch_et=trajectory.epoch_et,
         central_body=trajectory.central_body,
     )
 
@@ -66,10 +66,10 @@ class SimulationResult:
 
     def __init__(
         self,
-        trajectories: dict[str, Trajectory],
+        trajectories: dict[str, _native.Trajectory],
         scenario: Scenario,
         acceleration_diagnostics: Optional[dict[str, AccelerationDiagnostics]] = None,
-        body_ephemeris: Optional[dict[str, Trajectory]] = None,
+        body_ephemeris: Optional[dict[str, Any]] = None,
         resolved_maneuver_epochs: Optional[dict[str, list[float]]] = None,
     ) -> None:
         self._trajectories = trajectories
@@ -108,7 +108,7 @@ class SimulationResult:
     # -- Body ephemeris ------------------------------------------------------
 
     @property
-    def body_ephemeris(self) -> Optional[dict[str, Trajectory]]:
+    def body_ephemeris(self) -> Optional[dict[str, Any]]:
         """Body position trajectories over the simulation timespan (n-body only)."""
         return self._body_ephemeris
 
@@ -151,7 +151,7 @@ class SimulationResult:
         """
         traj = self.trajectory(name)
         mu = self._resolve_mu()
-        cartesian = [CartesianElements.from_list(s) for s in traj.model.states]
+        cartesian = [CartesianElements.from_list(list(s)) for s in traj.native.states]
         return to_keplerian_series(cartesian, mu)
 
     # -- Bound frame transformation ------------------------------------------
@@ -167,7 +167,7 @@ class SimulationResult:
         """
         traj = self.trajectory(name)
         ref_body = self._resolve_reference_body()
-        transformed = Frames(ref_body).transform(traj.model, frame_type)
+        transformed = Frames(ref_body).transform(traj.native, frame_type)
         return TrajectoryResult(transformed)
 
     # -- Bound ground track --------------------------------------------------
@@ -179,14 +179,14 @@ class SimulationResult:
         """
         traj = self.trajectory(name)
         ref_body = self._resolve_reference_body()
-        return Frames(ref_body).ground_track(traj.model)
+        return Frames(ref_body).ground_track(traj.native)
 
     def ground_tracks(self) -> dict[str, GroundTrack]:
         """Compute ground tracks for all spacecraft."""
         ref_body = self._resolve_reference_body()
         frames = Frames(ref_body)
         return {
-            name: frames.ground_track(traj_result.model)
+            name: frames.ground_track(traj_result.native)
             for name, traj_result in self._results.items()
         }
 
@@ -329,7 +329,7 @@ class Simulation:
             burns_per_spacecraft=burns_per_sc,
         )
 
-        trajectories: dict[str, Trajectory] = {}
+        trajectories: dict[str, _native.Trajectory] = {}
         accel_diagnostics: dict[str, AccelerationDiagnostics] = {}
         resolved_epochs: dict[str, list[float]] = {}
         for name, prop_result in zip(names, prop_results):
@@ -352,7 +352,7 @@ class Simulation:
         self,
         time_span: tuple[float, float],
         num_points: int,
-    ) -> Optional[dict[str, Trajectory]]:
+    ) -> Optional[dict[str, _native.Trajectory]]:
         """Compute body position trajectories for n-body scenarios."""
         dynamics = self._scenario.dynamics
         if not isinstance(dynamics, NBodyDynamics):
@@ -369,14 +369,10 @@ class Simulation:
         time_offsets = [t - epoch for t in sample_times]
 
         result = build_body_ephemeris_dict(dynamics.bodies, epoch, time_offsets)
-        # Attach scenario frame and epoch metadata
+        # Ensure epoch metadata is set on each body trajectory
         for name, traj in result.items():
-            result[name] = Trajectory(
-                times=traj.times,
-                states=traj.states,
-                frame=self._scenario.frame,
-                epoch_offset=dynamics.epoch,
-            )
+            if traj.epoch_et is None or traj.epoch_et != epoch:
+                result[name] = traj.with_epoch(epoch)
         return result
 
     # -- Introspection -------------------------------------------------------

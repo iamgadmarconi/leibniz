@@ -20,7 +20,6 @@ from ..types.models.dynamics import (
     NBodyDynamics,
     TwoBodyDynamics,
 )
-from ..types.models.trajectory import Trajectory
 from ..types.specs.burns import BaseBurnSpec
 from ..types.specs.events import EventCondition
 from ..catalog.bodies import resolve_soi_km
@@ -39,7 +38,7 @@ class PropagationResult:
 
     def __init__(
         self,
-        trajectory: Trajectory,
+        trajectory: _native.Trajectory,
         acceleration_diagnostics: Optional[AccelerationDiagnostics] = None,
         resolved_maneuver_epochs: Optional[list[float]] = None,
     ) -> None:
@@ -50,7 +49,7 @@ class PropagationResult:
     def __repr__(self) -> str:
         diag = "with diagnostics" if self.acceleration_diagnostics else "no diagnostics"
         burns = f", {len(self.resolved_maneuver_epochs)} burns" if self.resolved_maneuver_epochs else ""
-        return f"PropagationResult({len(self.trajectory.times)} points, {diag}{burns})"
+        return f"PropagationResult({self.trajectory.n_points} points, {diag}{burns})"
 
 
 class Propagator:
@@ -479,19 +478,9 @@ class Propagator:
         if accel_diag is not None and not isinstance(dynamics, CR3BPDynamics):
             accel_diag = accel_diag.model_copy(update={"frame": ReferenceFrame.ECLIPJ2000})
 
-        # Build Python result from native Trajectory
-        times = traj.times.tolist() if hasattr(traj.times, "tolist") else list(traj.times)
-        states = traj.states.tolist() if hasattr(traj.states, "tolist") else list(traj.states)
-
-        trajectory = Trajectory(
-            times=times,
-            states=states,
-            frame=ReferenceFrame.ECLIPJ2000,
-            epoch_offset=scenario.epoch,
-            central_body=scenario.central_body,
-        )
+        # Pass the native Trajectory directly — no unwrapping
         return PropagationResult(
-            trajectory=trajectory,
+            trajectory=traj,
             acceleration_diagnostics=accel_diag,
             resolved_maneuver_epochs=resolved_epochs,
         )
@@ -557,11 +546,16 @@ class Propagator:
                     states, times, scenario.epoch.value, cb, input_frame,
                 )
 
-        trajectory = Trajectory(
-            times=times,
-            states=states,
-            frame=ReferenceFrame.ECLIPJ2000,
-            epoch_offset=scenario.epoch,
+        # Construct a native Trajectory from the raw arrays
+        times_arr = np.asarray(times, dtype=np.float64)
+        states_arr = np.asarray(states, dtype=np.float64)
+        if states_arr.ndim == 1:
+            states_arr = states_arr.reshape(-1, 6)
+
+        trajectory = _native.Trajectory(
+            times_arr,
+            states_arr,
+            epoch_et=scenario.epoch.value if scenario.epoch else None,
             central_body=scenario.central_body,
         )
         return PropagationResult(

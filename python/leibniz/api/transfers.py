@@ -184,9 +184,12 @@ class Transfer:
             states = states.tolist()
 
         render_bodies = list(dict.fromkeys([self._cb_key, self._dep_key, self._arr_key]))
-        body_ephemeris = build_body_ephemeris_dict(
+        body_ephemeris_native = build_body_ephemeris_dict(
             render_bodies, dep, [t for t in times],
         )
+        body_ephemeris = {
+            name: Trajectory.from_native(t) for name, t in body_ephemeris_native.items()
+        }
 
         v_inf_dep = (v1 - dep_state[3:]).tolist()
         v_inf_arr = (v2 - arr_state[3:]).tolist()
@@ -578,7 +581,10 @@ class Transfer:
         render_bodies = list(dict.fromkeys(
             ["sun"] + [b for b in sequence if b != "custom_target"]
         ))
-        body_ephemeris = build_body_ephemeris_dict(render_bodies, launch, raw_times)
+        body_ephemeris_native = build_body_ephemeris_dict(render_bodies, launch, raw_times)
+        body_ephemeris = {
+            name: Trajectory.from_native(t) for name, t in body_ephemeris_native.items()
+        }
 
         return MGAPropagation(
             trajectory=Trajectory(times=raw_times, states=raw_states),
