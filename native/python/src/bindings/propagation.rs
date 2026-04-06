@@ -1132,6 +1132,7 @@ fn integrate_batch<'py>(
                 burns: Vec::new(),
                 event_context: EventContext::default(),
                 epoch_et: None,
+                central_body: None,
             }
         })
         .collect();
@@ -1293,10 +1294,25 @@ fn parse_batch_request<'py>(
         ..EventContext::default()
     };
 
+    // -- Epoch & central body (common, threaded to PropagationRequest) -------
+    let req_epoch_et: Option<f64> = dict
+        .get_item("epoch_et")?
+        .and_then(|v| v.extract().ok())
+        .or_else(|| dict.get_item("epoch").ok().flatten().and_then(|v| v.extract().ok()));
+    let req_central_body: Option<String> = dict
+        .get_item("central_body")?
+        .and_then(|v| v.extract().ok())
+        .or_else(|| {
+            dict.get_item("central_body_spice_id")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok())
+        });
+
     // -- Model + providers (dispatch) ----------------------------------------
     let is_nbody = dict.get_item("nbody_mus")?.is_some();
 
-    if is_nbody {
+    let mut request = if is_nbody {
         // ---- N-body path ----
         let central_mu: f64 = dict
             .get_item("nbody_central_mu")?
@@ -1414,7 +1430,7 @@ fn parse_batch_request<'py>(
                 event_context: burn_event_context,
             },
         )
-        .map_err(to_py_err)
+        .map_err(to_py_err)?
     } else {
         // ---- Spec-based path (two_body, cr3bp, etc.) ----
         let model_id: String = dict
@@ -1463,8 +1479,13 @@ fn parse_batch_request<'py>(
                 event_context: burn_event_context,
             },
         )
-        .map_err(to_py_err)
-    }
+        .map_err(to_py_err)?
+    };
+
+    // Thread epoch and central body into the request
+    request.epoch_et = req_epoch_et;
+    request.central_body = req_central_body;
+    Ok(request)
 }
 
 #[pyfunction]

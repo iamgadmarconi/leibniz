@@ -276,6 +276,12 @@ class Propagator:
 
             req["burns"] = serialized
 
+        # Epoch & central body (threaded to Rust PropagationRequest)
+        if scenario.epoch is not None:
+            req["epoch_et"] = scenario.epoch.value
+        if scenario.central_body:
+            req["central_body"] = scenario.central_body
+
         # Model-specific fields
         if isinstance(dynamics, TwoBodyDynamics):
             req["model_id"] = "two_body"
@@ -420,16 +426,13 @@ class Propagator:
             # Fallback for integrate_jit / custom dynamics: no native Trajectory.
             return self._postprocess_legacy(native_result, scenario, num_points)
 
-        # Inject metadata from Scenario that Rust doesn't have yet
-        if scenario.epoch is not None:
-            traj = traj.with_epoch(scenario.epoch.value)
-
-        # Set body origin based on dynamics model
+        # epoch_et and central_body are now threaded through the request dict
+        # and set on the PropagationRequest, so they flow into the Trajectory
+        # automatically.  CR3BP still needs the system bodies set explicitly
+        # because the secondary body name is not in the request dict.
         if isinstance(dynamics, CR3BPDynamics):
             system_info = _native.cr3bp_system_info(dynamics.system)
             traj = traj.with_cr3bp_bodies(system_info["primary"], system_info["secondary"])
-        elif scenario.central_body:
-            traj = traj.with_central_body(scenario.central_body)
 
         # Resample if maneuver path produced adaptive output
         resolved_epochs = None
