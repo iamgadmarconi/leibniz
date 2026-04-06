@@ -277,7 +277,8 @@ fn integrate_native<'py>(
     )
     .map_err(to_py_err)?;
     let validated = Validatable::validate(request).map_err(to_py_err)?;
-    let result = PropagationService::run(validated).map_err(to_py_err)?;
+    let result = py.detach(move || PropagationService::run(validated))
+        .map_err(to_py_err)?;
     Ok(PropagationResult::from_response(result))
 }
 
@@ -330,7 +331,7 @@ fn resolve_providers(
     gtol = 1e-12,
 ))]
 fn integrate_jit<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     equations: Vec<String>,
     constants: &Bound<'py, PyDict>,
     y0: PyReadonlyArray1<'py, f64>,
@@ -368,7 +369,8 @@ fn integrate_jit<'py>(
     )
     .map_err(to_py_err)?;
     let validated = Validatable::validate(request).map_err(to_py_err)?;
-    let result = PropagationService::run(validated).map_err(to_py_err)?;
+    let result = py.detach(move || PropagationService::run(validated))
+        .map_err(to_py_err)?;
     Ok(PropagationResult::from_response(result))
 }
 
@@ -503,7 +505,8 @@ fn integrate_nbody<'py>(
     )
     .map_err(to_py_err)?;
     let validated = Validatable::validate(request).map_err(to_py_err)?;
-    let result = PropagationService::run(validated).map_err(to_py_err)?;
+    let result = py.detach(move || PropagationService::run(validated))
+        .map_err(to_py_err)?;
     Ok(PropagationResult::from_response(result))
 }
 
@@ -754,7 +757,7 @@ fn parse_event_trigger(dict: &Bound<'_, PyDict>) -> PyResult<EventTrigger> {
     body_radii = None,
 ))]
 fn integrate_native_with_maneuvers<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     model_id: &str,
     params: &Bound<'py, PyDict>,
     y0: PyReadonlyArray1<'py, f64>,
@@ -813,51 +816,54 @@ fn integrate_native_with_maneuvers<'py>(
         ..EventContext::default()
     };
 
-    let traj = if has_events {
-        propagate_with_maneuvers_ctx(
-            model.as_ref(),
-            &y0_vec,
-            &burn_specs,
-            [t_start, t_end],
-            integrator.config,
-            steps_per_segment.max(2),
-            None,
-            EventOptions::default(),
-            &event_ctx,
-        )
-        .map_err(to_py_err)?
-    } else {
-        propagate_with_maneuvers(
-            model.as_ref(),
-            &y0_vec,
-            &burn_specs,
-            [t_start, t_end],
-            integrator.config,
-            steps_per_segment.max(2),
-            None,
-            EventOptions::default(),
-        )
-        .map_err(to_py_err)?
-    };
+    let integrator_config = integrator.config;
+    let (result, resolved_epochs) = py.detach(move || {
+        let traj = if has_events {
+            propagate_with_maneuvers_ctx(
+                model.as_ref(),
+                &y0_vec,
+                &burn_specs,
+                [t_start, t_end],
+                integrator_config,
+                steps_per_segment.max(2),
+                None,
+                EventOptions::default(),
+                &event_ctx,
+            )
+        } else {
+            propagate_with_maneuvers(
+                model.as_ref(),
+                &y0_vec,
+                &burn_specs,
+                [t_start, t_end],
+                integrator_config,
+                steps_per_segment.max(2),
+                None,
+                EventOptions::default(),
+            )
+        }?;
 
-    // Build resolved epochs in original input order.
-    let resolved_epochs: Vec<f64> = burn_specs
-        .iter()
-        .map(|orig| {
-            if let BurnTrigger::Epoch(ep) = &orig.trigger {
-                return *ep;
-            }
-            traj.burns
-                .iter()
-                .find(|ab| {
-                    ab.delta_v == orig.delta_v && ab.frame == orig.frame && ab.is_event_trigger()
-                })
-                .and_then(|ab| ab.resolved_epoch)
-                .unwrap_or(f64::NAN)
-        })
-        .collect();
+        // Build resolved epochs in original input order.
+        let resolved_epochs: Vec<f64> = burn_specs
+            .iter()
+            .map(|orig| {
+                if let BurnTrigger::Epoch(ep) = &orig.trigger {
+                    return *ep;
+                }
+                traj.burns
+                    .iter()
+                    .find(|ab| {
+                        ab.delta_v == orig.delta_v && ab.frame == orig.frame && ab.is_event_trigger()
+                    })
+                    .and_then(|ab| ab.resolved_epoch)
+                    .unwrap_or(f64::NAN)
+            })
+            .collect();
 
-    let result = traj.to_integration_result(model.as_ref());
+        let result = traj.to_integration_result(model.as_ref());
+        Ok((result, resolved_epochs))
+    }).map_err(to_py_err)?;
+
     Ok(ManeuverResult {
         propagation: PropagationResult::from_integration_result(result, None),
         resolved_maneuver_epochs: resolved_epochs,
@@ -886,7 +892,7 @@ fn integrate_native_with_maneuvers<'py>(
 ))]
 #[expect(clippy::too_many_arguments)]
 fn integrate_nbody_with_maneuvers<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     central_mu: f64,
     third_body_mus: PyReadonlyArray1<'py, f64>,
     third_body_positions_flat: PyReadonlyArray1<'py, f64>,
@@ -979,41 +985,44 @@ fn integrate_nbody_with_maneuvers<'py>(
 
     let model = dynamics::catalog::ModelFactory::build(&model_spec).map_err(to_py_err)?;
 
-    let traj = if has_events {
-        propagate_with_maneuvers_ctx(
-            model.as_ref(),
-            &y0_vec,
-            &burn_specs,
-            [t_start, t_end],
-            integrator.config,
-            steps_per_segment.max(2),
-            None,
-            EventOptions::default(),
-            &event_ctx,
-        )
-        .map_err(to_py_err)?
-    } else {
-        propagate_with_maneuvers(
-            model.as_ref(),
-            &y0_vec,
-            &burn_specs,
-            [t_start, t_end],
-            integrator.config,
-            steps_per_segment.max(2),
-            None,
-            EventOptions::default(),
-        )
-        .map_err(to_py_err)?
-    };
+    let integrator_config = integrator.config;
+    let (result, resolved_epochs) = py.detach(move || {
+        let traj = if has_events {
+            propagate_with_maneuvers_ctx(
+                model.as_ref(),
+                &y0_vec,
+                &burn_specs,
+                [t_start, t_end],
+                integrator_config,
+                steps_per_segment.max(2),
+                None,
+                EventOptions::default(),
+                &event_ctx,
+            )
+        } else {
+            propagate_with_maneuvers(
+                model.as_ref(),
+                &y0_vec,
+                &burn_specs,
+                [t_start, t_end],
+                integrator_config,
+                steps_per_segment.max(2),
+                None,
+                EventOptions::default(),
+            )
+        }?;
 
-    // Extract resolved burn epochs
-    let resolved_epochs: Vec<f64> = traj
-        .burns
-        .iter()
-        .map(|b| b.resolved_epoch.unwrap_or(f64::NAN))
-        .collect();
+        // Extract resolved burn epochs
+        let resolved_epochs: Vec<f64> = traj
+            .burns
+            .iter()
+            .map(|b| b.resolved_epoch.unwrap_or(f64::NAN))
+            .collect();
 
-    let result = traj.to_integration_result(model.as_ref());
+        let result = traj.to_integration_result(model.as_ref());
+        Ok((result, resolved_epochs))
+    }).map_err(to_py_err)?;
+
     Ok(ManeuverResult {
         propagation: PropagationResult::from_integration_result(result, None),
         resolved_maneuver_epochs: resolved_epochs,
@@ -1133,8 +1142,9 @@ fn integrate_batch<'py>(
         })
         .collect();
 
-    let batch_response =
-        BatchPropagationService::run_with_parallelism(requests, max_threads).map_err(to_py_err)?;
+    let batch_response = py.detach(move || {
+        BatchPropagationService::run_with_parallelism(requests, max_threads)
+    }).map_err(to_py_err)?;
 
     // Capture counts before consuming results
     let wall_time_ms = batch_response.wall_time_ms;
@@ -1485,8 +1495,9 @@ fn integrate_batch_heterogeneous<'py>(
         rust_requests.push(parse_batch_request(py, dict)?);
     }
 
-    let batch_response = BatchPropagationService::run_with_parallelism(rust_requests, max_threads)
-        .map_err(to_py_err)?;
+    let batch_response = py.detach(move || {
+        BatchPropagationService::run_with_parallelism(rust_requests, max_threads)
+    }).map_err(to_py_err)?;
 
     let wall_time_ms = batch_response.wall_time_ms;
     let success_count = batch_response.success_count();
@@ -1569,8 +1580,9 @@ fn propagate_batch_typed<'py>(
         rust_requests.push(req.to_core_request(py)?);
     }
 
-    let batch_response = BatchPropagationService::run_with_parallelism(rust_requests, max_threads)
-        .map_err(to_py_err)?;
+    let batch_response = py.detach(move || {
+        BatchPropagationService::run_with_parallelism(rust_requests, max_threads)
+    }).map_err(to_py_err)?;
 
     let wall_time_ms = batch_response.wall_time_ms;
     let success_count = batch_response.success_count();
