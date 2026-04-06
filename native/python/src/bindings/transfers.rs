@@ -31,7 +31,12 @@ use pyo3::{
 
 use crate::{
     bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
-    types::transfer::{DeltaVResult, FlybyResult, LambertSolution},
+    types::transfer::{
+        DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution, MgaDecisionVector,
+        MgaGlobalResult, MgaLeg, MgaOptimizeResult, MgaPropagationResult,
+        MgaSequenceEnumResult, MgaSolution, MgaSolutionFlyby, PorkchopResult,
+        TisserandBodyGrid, TisserandContour,
+    },
 };
 
 fn read_vec3(label: &str, values: PyReadonlyArray1<'_, f64>) -> PyResult<[f64; 3]> {
@@ -236,136 +241,162 @@ fn seconds_bounds_from_days(bounds_days: [f64; 2]) -> [f64; 2] {
     [bounds_days[0] * 86_400.0, bounds_days[1] * 86_400.0]
 }
 
-fn decorate_mga_solution<'py>(
-    py: Python<'py>,
+fn build_mga_solution(
     result: &MgaResult,
     sequence_body_ids: &[String],
     ephemeris: &[BodyEphemerisTable],
-) -> PyResult<Bound<'py, PyDict>> {
-    let out = PyDict::new(py);
+    feasible: bool,
+) -> MgaSolution {
+    let is_mgadsm = matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm);
+
     let tof_days: Vec<f64> = result
         .decision
         .tof
         .iter()
         .map(|tof| tof.raw() / 86_400.0)
         .collect();
+    let total_tof_days = tof_days.iter().sum::<f64>();
 
-    out.set_item("trajectory_model", result.trajectory_model.as_str())?;
-    out.set_item("mission_mode", result.mission_mode.as_str())?;
-    out.set_item("total_dv", result.total_dv)?;
-    out.set_item("onboard_dv", result.onboard_dv)?;
-    out.set_item("departure_dv", result.departure_dv)?;
-    out.set_item("arrival_dv", result.arrival_dv)?;
-    out.set_item("total_dsm_dv", result.total_dsm_dv)?;
-    out.set_item("launch_vinf", result.launch_vinf)?;
-    out.set_item("c3_departure", result.c3_departure)?;
-    out.set_item("v_inf_arrival", result.v_inf_arrival)?;
-    out.set_item("launch_epoch", result.t0)?;
-    out.set_item("tof_days", tof_days.clone())?;
-    out.set_item("total_tof_days", tof_days.iter().sum::<f64>())?;
-
-    let decision = PyDict::new(py);
-    if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-        decision.set_item("launch_vinf", result.decision.launch_vinf.raw())?;
-        decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
-        decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
-        decision.set_item("alpha", result.decision.alpha.clone())?;
-        let rp_raw: Vec<f64> = result.decision.rp.iter().map(|v| v.raw()).collect();
-        decision.set_item("periapsis_radius_km", rp_raw)?;
-        decision.set_item("gamma_rad", result.decision.gamma.clone())?;
+    let decision = if is_mgadsm {
+        MgaDecisionVector {
+            t0: Some(result.decision.t0.raw()),
+            launch_vinf: Some(result.decision.launch_vinf.raw()),
+            launch_dir_u: Some(result.decision.launch_dir_u),
+            launch_dir_v: Some(result.decision.launch_dir_v),
+            tof_days: tof_days.clone(),
+            alpha: Some(result.decision.alpha.clone()),
+            periapsis_radius_km: Some(
+                result.decision.rp.iter().map(|v| v.raw()).collect(),
+            ),
+            gamma_rad: Some(result.decision.gamma.clone()),
+        }
     } else {
-        decision.set_item("launch_vinf", py.None())?;
-        decision.set_item("launch_dir_u", py.None())?;
-        decision.set_item("launch_dir_v", py.None())?;
-        decision.set_item("alpha", py.None())?;
-        decision.set_item("periapsis_radius_km", py.None())?;
-        decision.set_item("gamma_rad", py.None())?;
-    }
-    decision.set_item("tof_days", tof_days)?;
-    out.set_item("decision", decision)?;
-
-    let legs = PyList::empty(py);
-    for (idx, leg) in result.legs.iter().enumerate() {
-        let entry = PyDict::new(py);
-        entry.set_item(
-            "departure_body",
-            sequence_body_ids.get(idx).cloned().unwrap_or_default(),
-        )?;
-        entry.set_item(
-            "arrival_body",
-            sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
-        )?;
-        entry.set_item("departure_epoch", leg.departure_epoch)?;
-        entry.set_item("arrival_epoch", leg.arrival_epoch)?;
-        if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            entry.set_item("dsm_epoch", leg.dsm_epoch)?;
-            entry.set_item("alpha", leg.alpha)?;
-            entry.set_item("dsm_state_pre", leg.dsm_state_pre.to_vec())?;
-            entry.set_item("dsm_state_post", leg.dsm_state_post.to_vec())?;
-            entry.set_item("dsm_delta_v", leg.dsm_delta_v.to_vec())?;
-        } else {
-            entry.set_item("dsm_epoch", py.None())?;
-            entry.set_item("alpha", py.None())?;
-            entry.set_item("dsm_state_pre", py.None())?;
-            entry.set_item("dsm_state_post", py.None())?;
-            entry.set_item("dsm_delta_v", py.None())?;
+        MgaDecisionVector {
+            t0: Some(result.decision.t0.raw()),
+            launch_vinf: None,
+            launch_dir_u: None,
+            launch_dir_v: None,
+            tof_days: tof_days.clone(),
+            alpha: None,
+            periapsis_radius_km: None,
+            gamma_rad: None,
         }
-        entry.set_item("tof_days", leg.tof_seconds / 86_400.0)?;
-        entry.set_item("revolutions", leg.family.revolutions)?;
-        entry.set_item("path", leg.family.path.as_str())?;
-        entry.set_item("branch", leg.family.branch.as_str())?;
-        entry.set_item("departure_state", leg.departure_state.to_vec())?;
-        entry.set_item("arrival_state", leg.arrival_state.to_vec())?;
-        entry.set_item("v_inf_dep", leg.v_inf_dep.to_vec())?;
-        entry.set_item("v_inf_arr", leg.v_inf_arr.to_vec())?;
-        entry.set_item("v_inf_dep_mag", norm3(leg.v_inf_dep))?;
-        entry.set_item("v_inf_arr_mag", norm3(leg.v_inf_arr))?;
-        entry.set_item("dsm_dv", leg.dsm_dv_mag)?;
-        legs.append(entry)?;
-    }
-    out.set_item("legs", legs)?;
+    };
 
-    let flybys = PyList::empty(py);
-    for (idx, flyby) in result.flybys.iter().enumerate() {
-        let entry = PyDict::new(py);
-        let fallback_body = ephemeris
-            .get(flyby.body_index)
-            .map(|body| normalize_body_id(&body.body_id))
-            .unwrap_or_default();
-        let body_id = sequence_body_ids
-            .get(idx + 1)
-            .cloned()
-            .unwrap_or(fallback_body);
-        let periapsis_altitude = ephemeris
-            .get(flyby.body_index)
-            .map(|body| flyby.periapsis_radius - body.radius_km)
-            .unwrap_or(flyby.periapsis_radius);
-        entry.set_item("body", body_id)?;
-        entry.set_item("epoch", flyby.epoch)?;
-        entry.set_item("body_state", flyby.body_state.to_vec())?;
-        entry.set_item("v_inf_in", flyby.v_inf_in.to_vec())?;
-        entry.set_item("v_inf_out", flyby.v_inf_out.to_vec())?;
-        entry.set_item("v_inf_in_mag", norm3(flyby.v_inf_in))?;
-        entry.set_item("v_inf_out_mag", norm3(flyby.v_inf_out))?;
-        entry.set_item("periapsis_radius_km", flyby.periapsis_radius)?;
-        entry.set_item("periapsis_altitude_km", periapsis_altitude)?;
-        if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            entry.set_item("gamma_rad", flyby.gamma)?;
-        } else {
-            entry.set_item("gamma_rad", py.None())?;
-        }
-        entry.set_item("delta_v", flyby.delta_v)?;
-        entry.set_item("turning_angle_rad", flyby.turning_angle)?;
-        entry.set_item("turning_angle_deg", flyby.turning_angle.to_degrees())?;
-        entry.set_item("eccentricity", flyby.eccentricity)?;
-        entry.set_item("semi_major_axis_km", flyby.semi_major_axis)?;
-        entry.set_item("impact_parameter_km", flyby.impact_parameter)?;
-        flybys.append(entry)?;
+    let legs: Vec<MgaLeg> = result
+        .legs
+        .iter()
+        .enumerate()
+        .map(|(idx, leg)| {
+            let (dsm_epoch, alpha, dsm_state_pre, dsm_state_post, dsm_delta_v) = if is_mgadsm {
+                (
+                    Some(leg.dsm_epoch),
+                    Some(leg.alpha),
+                    Some(leg.dsm_state_pre.to_vec()),
+                    Some(leg.dsm_state_post.to_vec()),
+                    Some(leg.dsm_delta_v.to_vec()),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
+            MgaLeg {
+                departure_body: sequence_body_ids
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_default(),
+                arrival_body: sequence_body_ids
+                    .get(idx + 1)
+                    .cloned()
+                    .unwrap_or_default(),
+                departure_epoch: leg.departure_epoch,
+                arrival_epoch: leg.arrival_epoch,
+                dsm_epoch,
+                alpha,
+                dsm_state_pre,
+                dsm_state_post,
+                dsm_delta_v,
+                tof_days: leg.tof_seconds / 86_400.0,
+                revolutions: leg.family.revolutions,
+                path: leg.family.path.as_str().to_owned(),
+                branch: leg.family.branch.as_str().to_owned(),
+                departure_state: leg.departure_state.to_vec(),
+                arrival_state: leg.arrival_state.to_vec(),
+                v_inf_dep: leg.v_inf_dep.to_vec(),
+                v_inf_arr: leg.v_inf_arr.to_vec(),
+                v_inf_dep_mag: norm3(leg.v_inf_dep),
+                v_inf_arr_mag: norm3(leg.v_inf_arr),
+                dsm_dv: leg.dsm_dv_mag,
+                feasible: leg.feasible,
+            }
+        })
+        .collect();
+
+    let flybys: Vec<MgaSolutionFlyby> = result
+        .flybys
+        .iter()
+        .enumerate()
+        .map(|(idx, flyby)| {
+            let fallback_body = ephemeris
+                .get(flyby.body_index)
+                .map(|body| normalize_body_id(&body.body_id))
+                .unwrap_or_default();
+            let body_id = sequence_body_ids
+                .get(idx + 1)
+                .cloned()
+                .unwrap_or(fallback_body);
+            let periapsis_altitude = ephemeris
+                .get(flyby.body_index)
+                .map(|body| flyby.periapsis_radius - body.radius_km);
+            let gamma_rad = if is_mgadsm {
+                Some(flyby.gamma)
+            } else {
+                None
+            };
+            MgaSolutionFlyby {
+                body: body_id,
+                body_index: flyby.body_index,
+                epoch: flyby.epoch,
+                body_state: flyby.body_state.to_vec(),
+                v_inf_in: flyby.v_inf_in.to_vec(),
+                v_inf_out: flyby.v_inf_out.to_vec(),
+                v_inf_in_mag: norm3(flyby.v_inf_in),
+                v_inf_out_mag: norm3(flyby.v_inf_out),
+                periapsis_radius_km: flyby.periapsis_radius,
+                periapsis_altitude_km: periapsis_altitude,
+                gamma_rad,
+                delta_v: flyby.delta_v,
+                turning_angle_rad: flyby.turning_angle,
+                turning_angle_deg: flyby.turning_angle.to_degrees(),
+                eccentricity: flyby.eccentricity,
+                semi_major_axis_km: flyby.semi_major_axis,
+                impact_parameter_km: flyby.impact_parameter,
+                feasible: flyby.feasible,
+            }
+        })
+        .collect();
+
+    MgaSolution {
+        trajectory_model: result.trajectory_model.as_str().to_owned(),
+        mission_mode: result.mission_mode.as_str().to_owned(),
+        feasible,
+        total_dv: result.total_dv,
+        onboard_dv: result.onboard_dv,
+        departure_dv: result.departure_dv,
+        arrival_dv: result.arrival_dv,
+        total_dsm_dv: result.total_dsm_dv,
+        launch_vinf: result.launch_vinf,
+        c3_departure: result.c3_departure,
+        v_inf_arrival: result.v_inf_arrival,
+        launch_epoch: result.t0,
+        tof_days,
+        total_tof_days,
+        encounter_epochs: Some(result.encounter_epochs.clone()),
+        decision,
+        legs,
+        flybys,
+        departure_state: result.departure_state.to_vec(),
+        arrival_state: result.arrival_state.to_vec(),
     }
-    out.set_item("flybys", flybys)?;
-    out.set_item("departure_state", result.departure_state.to_vec())?;
-    out.set_item("arrival_state", result.arrival_state.to_vec())?;
-    Ok(out)
 }
 
 #[pyfunction]
@@ -423,7 +454,7 @@ fn solve_lambert<'py>(
     branch = "right"
 ))]
 fn solve_lambert_porkchop<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     departure_states: PyReadonlyArray2<'py, f64>,
     arrival_states: PyReadonlyArray2<'py, f64>,
     departures: PyReadonlyArray1<'py, f64>,
@@ -433,7 +464,7 @@ fn solve_lambert_porkchop<'py>(
     prograde: bool,
     path: &str,
     branch: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PorkchopResult> {
     let path = TransferPath::parse(path)
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
@@ -452,41 +483,19 @@ fn solve_lambert_porkchop<'py>(
     let solution =
         native_core::transfers::lambert::porkchop::solve_porkchop(request).map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item(
-        "c3_departure_grid",
-        flat_to_pyarray2(
-            py,
-            solution.c3_departure_grid,
-            solution.n_arrivals,
-            solution.n_departures,
-        )?,
-    )?;
-    out.set_item(
-        "v_inf_arrival_grid",
-        flat_to_pyarray2(
-            py,
-            solution.v_inf_arrival_grid,
-            solution.n_arrivals,
-            solution.n_departures,
-        )?,
-    )?;
-    out.set_item(
-        "tof_days_grid",
-        flat_to_pyarray2(
-            py,
-            solution.tof_days_grid,
-            solution.n_arrivals,
-            solution.n_departures,
-        )?,
-    )?;
-    out.set_item("feasible_count", solution.feasible_count)?;
-    out.set_item("best_departure_index", solution.best_departure_index)?;
-    out.set_item("best_arrival_index", solution.best_arrival_index)?;
-    out.set_item("best_c3_departure", solution.best_c3_departure)?;
-    out.set_item("best_v_inf_arrival", solution.best_v_inf_arrival)?;
-    out.set_item("best_tof_days", solution.best_tof_days)?;
-    Ok(out)
+    Ok(PorkchopResult {
+        c3_departure_flat: solution.c3_departure_grid,
+        v_inf_arrival_flat: solution.v_inf_arrival_grid,
+        tof_days_flat: solution.tof_days_grid,
+        n_departures: solution.n_departures,
+        n_arrivals: solution.n_arrivals,
+        feasible_count: solution.feasible_count,
+        best_departure_index: solution.best_departure_index,
+        best_arrival_index: solution.best_arrival_index,
+        best_c3_departure: solution.best_c3_departure,
+        best_v_inf_arrival: solution.best_v_inf_arrival,
+        best_tof_days: solution.best_tof_days,
+    })
 }
 
 /// Parse a list of body definition dicts from Python into Rust BodyEphemerisTable.
@@ -648,7 +657,7 @@ fn parse_custom_target(
     seed = 0,
 ))]
 fn solve_mga_global<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     body_indices: Vec<usize>,
     ephemeris_tables: &Bound<'py, PyList>,
     t0_bounds: [f64; 2],
@@ -686,7 +695,7 @@ fn solve_mga_global<'py>(
     mbh_stop: usize,
     mbh_perturb: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<MgaGlobalResult> {
     let mut ephemeris = parse_ephemeris_tables(ephemeris_tables)?;
     let mut custom_targets = HashMap::new();
     if let Some(custom_target) = custom_target {
@@ -699,6 +708,15 @@ fn solve_mga_global<'py>(
         }
         custom_targets.insert(body_id, orbit);
     }
+    let sequence_body_ids: Vec<String> = body_indices
+        .iter()
+        .map(|&idx| {
+            ephemeris
+                .get(idx)
+                .map(|b| normalize_body_id(&b.body_id))
+                .unwrap_or_default()
+        })
+        .collect();
     let sequence = SequenceSpec { body_indices };
     let trajectory_model = MgaTrajectoryModel::parse(trajectory_model)
         .ok_or_else(|| PyValueError::new_err("trajectory_model must be one of: mgadsm, mga"))?;
@@ -784,115 +802,19 @@ fn solve_mga_global<'py>(
     };
     let results = optimize_problem_with_provider(&problem, &algorithm_options);
 
-    let solutions = PyList::empty(py);
-    for result in &results.results {
-        let d = PyDict::new(py);
-        d.set_item("feasible", result.feasible)?;
-        d.set_item("trajectory_model", result.trajectory_model.as_str())?;
-        d.set_item("total_dv", result.total_dv)?;
-        d.set_item("onboard_dv", result.onboard_dv)?;
-        d.set_item("departure_dv", result.departure_dv)?;
-        d.set_item("arrival_dv", result.arrival_dv)?;
-        d.set_item("total_dsm_dv", result.total_dsm_dv)?;
-        d.set_item("launch_vinf", result.launch_vinf)?;
-        d.set_item("c3_departure", result.c3_departure)?;
-        d.set_item("v_inf_arrival", result.v_inf_arrival)?;
-        d.set_item("mission_mode", result.mission_mode.as_str())?;
-        d.set_item("t0", result.t0)?;
-        d.set_item("encounter_epochs", result.encounter_epochs.clone())?;
-        d.set_item("departure_state", result.departure_state.to_vec())?;
-        d.set_item("arrival_state", result.arrival_state.to_vec())?;
+    let solutions: Vec<MgaSolution> = results
+        .results
+        .iter()
+        .map(|result| build_mga_solution(result, &sequence_body_ids, &ephemeris, result.feasible))
+        .collect();
 
-        let decision = PyDict::new(py);
-        decision.set_item("t0", result.decision.t0.raw())?;
-        if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-            decision.set_item("launch_vinf", result.decision.launch_vinf.raw())?;
-            decision.set_item("launch_dir_u", result.decision.launch_dir_u)?;
-            decision.set_item("launch_dir_v", result.decision.launch_dir_v)?;
-            decision.set_item("alpha", result.decision.alpha.clone())?;
-            let rp_raw: Vec<f64> = result.decision.rp.iter().map(|v| v.raw()).collect();
-            decision.set_item("rp", rp_raw)?;
-            decision.set_item("gamma", result.decision.gamma.clone())?;
-        } else {
-            decision.set_item("launch_vinf", py.None())?;
-            decision.set_item("launch_dir_u", py.None())?;
-            decision.set_item("launch_dir_v", py.None())?;
-            decision.set_item("alpha", py.None())?;
-            decision.set_item("rp", py.None())?;
-            decision.set_item("gamma", py.None())?;
-        }
-        let tof_raw: Vec<f64> = result.decision.tof.iter().map(|v| v.raw()).collect();
-        decision.set_item("tof", tof_raw)?;
-        d.set_item("decision", decision)?;
-
-        let legs_list = PyList::empty(py);
-        for leg in &result.legs {
-            let ld = PyDict::new(py);
-            ld.set_item("departure_epoch", leg.departure_epoch)?;
-            ld.set_item("arrival_epoch", leg.arrival_epoch)?;
-            if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-                ld.set_item("dsm_epoch", leg.dsm_epoch)?;
-                ld.set_item("alpha", leg.alpha)?;
-                ld.set_item("dsm_state_pre", leg.dsm_state_pre.to_vec())?;
-                ld.set_item("dsm_state_post", leg.dsm_state_post.to_vec())?;
-                ld.set_item("dsm_delta_v", leg.dsm_delta_v.to_vec())?;
-            } else {
-                ld.set_item("dsm_epoch", py.None())?;
-                ld.set_item("alpha", py.None())?;
-                ld.set_item("dsm_state_pre", py.None())?;
-                ld.set_item("dsm_state_post", py.None())?;
-                ld.set_item("dsm_delta_v", py.None())?;
-            }
-            ld.set_item("tof_seconds", leg.tof_seconds)?;
-            ld.set_item("departure_state", leg.departure_state.to_vec())?;
-            ld.set_item("arrival_state", leg.arrival_state.to_vec())?;
-            ld.set_item("v_inf_dep", leg.v_inf_dep.to_vec())?;
-            ld.set_item("v_inf_arr", leg.v_inf_arr.to_vec())?;
-            ld.set_item("dsm_dv_mag", leg.dsm_dv_mag)?;
-            ld.set_item("revolutions", leg.family.revolutions)?;
-            ld.set_item("path", leg.family.path.as_str())?;
-            ld.set_item("branch", leg.family.branch.as_str())?;
-            ld.set_item("feasible", leg.feasible)?;
-            legs_list.append(ld)?;
-        }
-        d.set_item("legs", legs_list)?;
-
-        let flybys_list = PyList::empty(py);
-        for flyby in &result.flybys {
-            let fd = PyDict::new(py);
-            fd.set_item("epoch", flyby.epoch)?;
-            fd.set_item("body_index", flyby.body_index)?;
-            fd.set_item("body_state", flyby.body_state.to_vec())?;
-            fd.set_item("v_inf_in", flyby.v_inf_in.to_vec())?;
-            fd.set_item("v_inf_out", flyby.v_inf_out.to_vec())?;
-            fd.set_item("periapsis_radius", flyby.periapsis_radius)?;
-            if matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm) {
-                fd.set_item("gamma", flyby.gamma)?;
-            } else {
-                fd.set_item("gamma", py.None())?;
-            }
-            fd.set_item("delta_v", flyby.delta_v)?;
-            fd.set_item("turning_angle", flyby.turning_angle)?;
-            fd.set_item("eccentricity", flyby.eccentricity)?;
-            fd.set_item("semi_major_axis", flyby.semi_major_axis)?;
-            fd.set_item("impact_parameter", flyby.impact_parameter)?;
-            fd.set_item("feasible", flyby.feasible)?;
-            flybys_list.append(fd)?;
-        }
-        d.set_item("flybys", flybys_list)?;
-        solutions.append(d)?;
-    }
-
-    let out = PyDict::new(py);
-    out.set_item("solutions", solutions)?;
-    out.set_item("f_evals", results.f_evals)?;
-    out.set_item(
-        "family_assignments_considered",
-        results.family_assignments_considered,
-    )?;
-    out.set_item("converged", results.converged)?;
-    out.set_item("algorithm_used", results.algorithm_used)?;
-    Ok(out)
+    Ok(MgaGlobalResult {
+        solutions,
+        f_evals: results.f_evals,
+        family_assignments_considered: results.family_assignments_considered,
+        converged: results.converged,
+        algorithm_used: results.algorithm_used,
+    })
 }
 
 #[pyfunction]
@@ -903,14 +825,14 @@ fn solve_mga_global<'py>(
     max_flybys = 2,
     allow_resonant = false,
 ))]
-fn enumerate_mga_sequences_native<'py>(
-    py: Python<'py>,
+fn enumerate_mga_sequences_native(
+    _py: Python<'_>,
     departure_body: String,
     arrival_body: String,
     flyby_candidates: Vec<String>,
     max_flybys: usize,
     allow_resonant: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<MgaSequenceEnumResult> {
     let departure = normalize_body_id(&departure_body);
     let arrival = normalize_body_id(&arrival_body);
     let candidates: Vec<String> = flyby_candidates
@@ -952,25 +874,26 @@ fn enumerate_mga_sequences_native<'py>(
     };
     let sequences = enumerate_sequences(&config);
 
-    let sequence_list = PyList::empty(py);
-    for sequence in sequences {
-        let names: Vec<String> = sequence
-            .body_indices
-            .iter()
-            .map(|idx| unique_bodies[*idx].clone())
-            .collect();
-        sequence_list.append(names)?;
-    }
+    let sequence_names: Vec<Vec<String>> = sequences
+        .iter()
+        .map(|seq| {
+            seq.body_indices
+                .iter()
+                .map(|idx| unique_bodies[*idx].clone())
+                .collect()
+        })
+        .collect();
+    let count = sequence_names.len();
 
-    let out = PyDict::new(py);
-    out.set_item("departure_body", departure)?;
-    out.set_item("arrival_body", arrival)?;
-    out.set_item("flyby_candidates", candidates)?;
-    out.set_item("max_flybys", max_flybys)?;
-    out.set_item("allow_resonant", allow_resonant)?;
-    out.set_item("sequences", sequence_list.clone())?;
-    out.set_item("count", sequence_list.len())?;
-    Ok(out)
+    Ok(MgaSequenceEnumResult {
+        departure_body: departure,
+        arrival_body: arrival,
+        flyby_candidates: candidates,
+        max_flybys,
+        allow_resonant,
+        sequences: sequence_names,
+        count,
+    })
 }
 
 #[pyfunction]
@@ -1014,7 +937,7 @@ fn enumerate_mga_sequences_native<'py>(
     seed = 0,
 ))]
 fn solve_mga<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     sequence: Vec<String>,
     ephemeris_tables: &Bound<'py, PyList>,
     t0_bounds: [f64; 2],
@@ -1052,7 +975,7 @@ fn solve_mga<'py>(
     mbh_stop: usize,
     mbh_perturb: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<MgaOptimizeResult> {
     let mut ephemeris = parse_ephemeris_tables(ephemeris_tables)?;
     let mut custom_targets = HashMap::new();
     if let Some(custom_target) = custom_target {
@@ -1170,45 +1093,30 @@ fn solve_mga<'py>(
             .unwrap_or(Ordering::Equal)
     });
 
-    let solutions = PyList::empty(py);
-    for result in feasible_results.iter().take(20) {
-        solutions.append(decorate_mga_solution(
-            py,
-            result,
-            &sequence_body_ids,
-            &ephemeris,
-        )?)?;
-    }
+    let solutions: Vec<MgaSolution> = feasible_results
+        .iter()
+        .take(20)
+        .map(|r| build_mga_solution(r, &sequence_body_ids, &ephemeris, true))
+        .collect();
 
-    let out = PyDict::new(py);
-    out.set_item("sequence", sequence_body_ids)?;
-    out.set_item("trajectory_model", trajectory_model.as_str())?;
-    out.set_item(
-        "mission_mode",
-        feasible_results
+    Ok(MgaOptimizeResult {
+        sequence: sequence_body_ids,
+        trajectory_model: trajectory_model.as_str().to_owned(),
+        mission_mode: feasible_results
             .first()
-            .map(|result| result.mission_mode.as_str())
-            .unwrap_or(mission_mode.as_str()),
-    )?;
-    out.set_item("algorithm_used", results.algorithm_used)?;
-    out.set_item("solutions", solutions)?;
-    out.set_item(
-        "best_dv",
-        feasible_results
+            .map(|r| r.mission_mode.as_str())
+            .unwrap_or(mission_mode.as_str())
+            .to_owned(),
+        algorithm_used: results.algorithm_used,
+        solutions,
+        best_dv: feasible_results
             .first()
-            .map(|result| result.total_dv)
+            .map(|r| r.total_dv)
             .unwrap_or(f64::INFINITY),
-    )?;
-    out.set_item("f_evals", results.f_evals)?;
-    out.set_item(
-        "family_assignments_considered",
-        results.family_assignments_considered,
-    )?;
-    out.set_item(
-        "converged",
-        results.converged && !feasible_results.is_empty(),
-    )?;
-    Ok(out)
+        f_evals: results.f_evals,
+        family_assignments_considered: results.family_assignments_considered,
+        converged: results.converged && !feasible_results.is_empty(),
+    })
 }
 
 #[pyfunction]
@@ -1221,14 +1129,14 @@ fn solve_mga<'py>(
     mu_central = 132_712_440_041.94,
 ))]
 fn propagate_mga<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     sequence: Vec<String>,
     launch_epoch: f64,
     departure_state: Vec<f64>,
     legs: &Bound<'py, PyList>,
     samples_per_leg: usize,
     mu_central: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<MgaPropagationResult> {
     let normalized_sequence: Vec<String> = sequence
         .into_iter()
         .map(|body| normalize_body_id(&body))
@@ -1309,12 +1217,12 @@ fn propagate_mga<'py>(
         }
     }
 
-    let out = PyDict::new(py);
-    out.set_item("times", all_times)?;
-    out.set_item("states", all_states)?;
-    out.set_item("sequence", normalized_sequence)?;
-    out.set_item("departure_state", initial_departure_state.to_vec())?;
-    Ok(out)
+    Ok(MgaPropagationResult {
+        times: all_times,
+        states: all_states,
+        sequence: normalized_sequence,
+        departure_state: initial_departure_state.to_vec(),
+    })
 }
 
 #[pyfunction]
@@ -1522,12 +1430,12 @@ fn parse_tisserand_body(d: &Bound<'_, PyDict>) -> PyResult<(TisserandBodySpec, S
 #[pyfunction]
 #[pyo3(signature = (bodies, v_inf_range, n_vinf, n_points))]
 fn compute_tisserand_grids<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     bodies: &Bound<'py, PyList>,
     v_inf_range: [f64; 2],
     n_vinf: usize,
     n_points: usize,
-) -> PyResult<Bound<'py, PyList>> {
+) -> PyResult<Vec<TisserandBodyGrid>> {
     let mut body_specs = Vec::with_capacity(bodies.len());
     let mut colors = Vec::with_capacity(bodies.len());
     for item in bodies.iter() {
@@ -1542,24 +1450,23 @@ fn compute_tisserand_grids<'py>(
 
     let grids = compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points);
 
-    let out = PyList::empty(py);
+    let mut out = Vec::new();
     for (grid, color) in grids.iter().zip(colors.iter()) {
-        let contours_py = PyList::empty(py);
-        for contour in &grid.contour_lines {
-            if contour.r_p_au.is_empty() {
-                continue;
-            }
-            let c = PyDict::new(py);
-            c.set_item("v_inf", contour.v_inf)?;
-            c.set_item("r_p_au", contour.r_p_au.clone())?;
-            c.set_item("r_a_au", contour.r_a_au.clone())?;
-            contours_py.append(c)?;
-        }
-        let entry = PyDict::new(py);
-        entry.set_item("body_id", &grid.body_id)?;
-        entry.set_item("color", color)?;
-        entry.set_item("contours", contours_py)?;
-        out.append(entry)?;
+        let contours: Vec<TisserandContour> = grid
+            .contour_lines
+            .iter()
+            .filter(|c| !c.r_p_au.is_empty())
+            .map(|c| TisserandContour {
+                v_inf: c.v_inf,
+                r_p_au: c.r_p_au.clone(),
+                r_a_au: c.r_a_au.clone(),
+            })
+            .collect();
+        out.push(TisserandBodyGrid {
+            body_id: grid.body_id.clone(),
+            color: color.clone(),
+            contours,
+        });
     }
     Ok(out)
 }
@@ -1569,25 +1476,19 @@ fn compute_tisserand_grids<'py>(
 #[pyfunction]
 #[pyo3(signature = (state0, dt_seconds, mu, n_samples))]
 fn sample_two_body_kepler_arc<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     state0: PyReadonlyArray1<'py, f64>,
     dt_seconds: f64,
     mu: f64,
     n_samples: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<KeplerArcSample> {
     let s0 = read_state_vec6("state0", state0.as_slice()?)?;
     let (times, states) =
         sample_two_body_segment(s0, dt_seconds, mu, n_samples).map_err(to_py_err)?;
-    let out = PyDict::new(py);
-    out.set_item("times", times)?;
-    out.set_item(
-        "states",
-        states
-            .iter()
-            .map(|row| row.to_vec())
-            .collect::<Vec<Vec<f64>>>(),
-    )?;
-    Ok(out)
+    Ok(KeplerArcSample {
+        times,
+        states: states.iter().map(|row| row.to_vec()).collect(),
+    })
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
