@@ -5,7 +5,7 @@ use pyo3::{prelude::*, types::PyDict};
 // 1. System info
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpSystemInfo {
     pub(crate) key: String,
@@ -79,10 +79,7 @@ impl Cr3bpSystemInfo {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "Cr3bpSystemInfo(key='{}', mu={:.6e})",
-            self.key, self.mu
-        )
+        format!("Cr3bpSystemInfo(key='{}', mu={:.6e})", self.key, self.mu)
     }
 }
 
@@ -90,7 +87,7 @@ impl Cr3bpSystemInfo {
 // 2. State geometry
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpStateGeometry {
     pub(crate) x: f64,
@@ -183,7 +180,7 @@ impl Cr3bpStateGeometry {
 // 3. Converted output (rotating → inertial)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpConvertedOutput {
     pub(crate) times_s: Vec<f64>,
@@ -231,7 +228,7 @@ impl Cr3bpConvertedOutput {
 // 4. Libration point (individual)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpLibrationPoint {
     pub(crate) id: usize,
@@ -283,7 +280,7 @@ impl Cr3bpLibrationPoint {
 // 5. Libration point set
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpLibrationPointSet {
     pub(crate) system: String,
@@ -344,7 +341,7 @@ impl Cr3bpLibrationPointSet {
 // 6. Initial condition
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpInitialConditionResult {
     pub(crate) system: String,
@@ -411,7 +408,7 @@ impl Cr3bpInitialConditionResult {
 // 7. Trajectory overlay (used inside family/manifold results)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpTrajectoryOverlay {
     pub(crate) id: String,
@@ -461,7 +458,7 @@ impl Cr3bpTrajectoryOverlay {
 // 8. Orbit family result
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpOrbitFamilyResult {
     pub(crate) system: String,
@@ -541,7 +538,7 @@ impl Cr3bpOrbitFamilyResult {
 // 9. Manifold result
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpManifoldResult {
     pub(crate) system: String,
@@ -616,7 +613,7 @@ impl Cr3bpManifoldResult {
 // 10. Coefficient term (center manifold normal form)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpCoefficientTerm {
     pub(crate) term: String,
@@ -642,7 +639,10 @@ impl Cr3bpCoefficientTerm {
     }
 
     fn __repr__(&self) -> String {
-        format!("Cr3bpCoefficientTerm(term='{}', value='{}')", self.term, self.value)
+        format!(
+            "Cr3bpCoefficientTerm(term='{}', value='{}')",
+            self.term, self.value
+        )
     }
 }
 
@@ -650,7 +650,7 @@ impl Cr3bpCoefficientTerm {
 // 11. Center manifold result
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpCenterManifoldResult {
     pub(crate) system: String,
@@ -722,7 +722,7 @@ impl Cr3bpCenterManifoldResult {
 // 12. Center manifold map result
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpCenterManifoldMapResult {
     pub(crate) system: String,
@@ -813,7 +813,7 @@ impl Cr3bpCenterManifoldMapResult {
 // 13. Lift point result
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpLiftPointResult {
     pub(crate) system: String,
@@ -880,7 +880,7 @@ impl Cr3bpLiftPointResult {
 // 14. Connection candidate (heteroclinic)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpConnectionCandidate {
     pub(crate) id: String,
@@ -965,7 +965,7 @@ impl Cr3bpConnectionCandidate {
 // 15. Heteroclinic connections result
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpHeteroclinicConnectionsResult {
     pub(crate) system: String,

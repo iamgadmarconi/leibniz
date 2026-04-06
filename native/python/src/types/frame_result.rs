@@ -23,8 +23,7 @@ fn rows_to_array2(rows: &[Vec<f64>], label: &str) -> Result<Array2<f64>, String>
     for row in rows {
         flat.extend_from_slice(row);
     }
-    Array2::from_shape_vec((n_rows, n_cols), flat)
-        .map_err(|e| e.to_string())
+    Array2::from_shape_vec((n_rows, n_cols), flat).map_err(|e| e.to_string())
 }
 
 fn ephemeris_bundle_to_flat(
@@ -65,7 +64,7 @@ fn ephemeris_bundle_to_flat(
 // Terminator
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct TerminatorResult {
     pub(crate) lon: Vec<Vec<f64>>,
@@ -107,10 +106,7 @@ impl TerminatorResult {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "TerminatorResult(n_times={})",
-            self.subsolar_lon.len()
-        )
+        format!("TerminatorResult(n_times={})", self.subsolar_lon.len())
     }
 }
 
@@ -129,7 +125,7 @@ impl TerminatorResult {
 // Ground track
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct GroundTrackResult {
     pub(crate) sc_lat: Vec<f64>,
@@ -179,7 +175,7 @@ impl GroundTrackResult {
 // Ground tracks (batch wrapper)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct GroundTracksResult {
     pub(crate) ground_tracks: Vec<Option<GroundTrackResult>>,
@@ -214,7 +210,7 @@ impl GroundTracksResult {
 // Frame output result (single transform)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct FrameOutputResult {
     pub(crate) body_names: Vec<String>,
@@ -233,9 +229,11 @@ impl FrameOutputResult {
 
     #[getter]
     fn body_ephemeris<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
-        let arr =
-            Array3::from_shape_vec((self.n_bodies, self.n_times, 3), self.ephemeris_flat.clone())
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let arr = Array3::from_shape_vec(
+            (self.n_bodies, self.n_times, 3),
+            self.ephemeris_flat.clone(),
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(arr.into_pyarray(py))
     }
 
@@ -286,7 +284,7 @@ impl FrameOutputResult {
 // Batch frame output result
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct BatchFrameOutputResult {
     pub(crate) body_names: Vec<String>,
@@ -309,14 +307,19 @@ impl BatchFrameOutputResult {
 
     #[getter]
     fn body_ephemeris<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
-        let arr =
-            Array3::from_shape_vec((self.n_bodies, self.n_times, 3), self.ephemeris_flat.clone())
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let arr = Array3::from_shape_vec(
+            (self.n_bodies, self.n_times, 3),
+            self.ephemeris_flat.clone(),
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(arr.into_pyarray(py))
     }
 
     #[getter]
-    fn trajectory_states_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+    fn trajectory_states_list<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
         let list = pyo3::types::PyList::empty(py);
         for item in &self.trajectory_states_list {
             match item {
@@ -413,7 +416,7 @@ impl BatchFrameOutputResult {
 // Frame XYZ basis
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct FrameXyzBasisResult {
     pub(crate) frame_type: String,
@@ -471,7 +474,7 @@ impl FrameXyzBasisResult {
 // LVLH basis
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct LvlhBasisResult {
     pub(crate) basis_flat: Vec<f64>,
@@ -518,7 +521,7 @@ impl LvlhBasisResult {
 // Frame vectors bundle (xyz + optional lvlh)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct FrameVectorsBundleResult {
     pub(crate) frame_type: String,
@@ -546,11 +549,8 @@ impl FrameVectorsBundleResult {
     fn lvlh<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
         match &self.lvlh_flat {
             Some(flat) => {
-                let arr = Array3::from_shape_vec(
-                    (self.lvlh_n_times, 3, 3),
-                    flat.clone(),
-                )
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let arr = Array3::from_shape_vec((self.lvlh_n_times, 3, 3), flat.clone())
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
             None => Ok(py.None()),
@@ -568,7 +568,9 @@ impl FrameVectorsBundleResult {
     fn __repr__(&self) -> String {
         format!(
             "FrameVectorsBundleResult(frame='{}', n_times={}, has_lvlh={})",
-            self.frame_type, self.n_times, self.lvlh_flat.is_some()
+            self.frame_type,
+            self.n_times,
+            self.lvlh_flat.is_some()
         )
     }
 }

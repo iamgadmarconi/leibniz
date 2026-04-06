@@ -262,10 +262,7 @@ fn propagate_branch(
     let result = PropagationService::run(validated)?;
     let states = unpack_states::<6>(result.trajectory.states_flat())?;
     let times = result.trajectory.times().to_vec();
-    Ok(TrajectoryStateSamples {
-        times,
-        states,
-    })
+    Ok(TrajectoryStateSamples { times, states })
 }
 
 fn final_monodromy(samples: &[[f64; 42]]) -> LeibnizResult<[f64; 36]> {

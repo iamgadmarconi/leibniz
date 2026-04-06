@@ -8,9 +8,11 @@ pub mod transform;
 
 use std::fmt;
 
-use crate::dynamics::context::{StateFrame, StateLayout, UnitSystem};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::interpolation::{hermite_resample_matrix, resample_matrix};
+use crate::{
+    dynamics::context::{StateFrame, StateLayout, UnitSystem},
+    errors::{LeibnizError, LeibnizResult},
+    interpolation::{hermite_resample_matrix, resample_matrix},
+};
 
 /// What the trajectory positions are measured relative to.
 #[derive(Clone, Debug, PartialEq)]
@@ -313,9 +315,7 @@ impl Trajectory {
     /// Returns [`LeibnizError`] if `target_times` is empty.
     pub fn sample_at(&self, target_times: &[f64]) -> LeibnizResult<Trajectory> {
         if target_times.is_empty() {
-            return Err(LeibnizError::validation(
-                "target_times must be non-empty",
-            ));
+            return Err(LeibnizError::validation("target_times must be non-empty"));
         }
 
         let new_flat = if let Some(ref derivs) = self.derivatives_flat {
@@ -327,12 +327,7 @@ impl Trajectory {
                 target_times,
             )
         } else {
-            resample_matrix(
-                &self.times,
-                &self.states_flat,
-                self.dim,
-                target_times,
-            )
+            resample_matrix(&self.times, &self.states_flat, self.dim, target_times)
         };
 
         Trajectory::new(
@@ -371,7 +366,15 @@ mod tests {
         // 3 points, dim=6 => 18 elements
         let times = vec![0.0, 1.0, 2.0];
         let states_flat: Vec<f64> = (0..18).map(|i| i as f64).collect();
-        Trajectory::new(times, states_flat, 6, sample_frame(), sample_metadata(), None).unwrap()
+        Trajectory::new(
+            times,
+            states_flat,
+            6,
+            sample_frame(),
+            sample_metadata(),
+            None,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -387,8 +390,14 @@ mod tests {
     fn new_should_reject_mismatched_state_dimensions() {
         let times = vec![0.0, 1.0];
         let states_flat = vec![1.0, 2.0, 3.0]; // 3 != 2 * 6 = 12
-        let result =
-            Trajectory::new(times, states_flat, 6, sample_frame(), sample_metadata(), None);
+        let result = Trajectory::new(
+            times,
+            states_flat,
+            6,
+            sample_frame(),
+            sample_metadata(),
+            None,
+        );
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(
@@ -411,10 +420,7 @@ mod tests {
             Some(bad_derivs),
         );
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("derivatives_flat"));
+        assert!(result.unwrap_err().to_string().contains("derivatives_flat"));
     }
 
     #[test]
@@ -655,11 +661,7 @@ mod tests {
         .unwrap();
 
         let result = traj.sample_at(&times).unwrap();
-        for (i, (&orig, &interp)) in states
-            .iter()
-            .zip(result.states_flat().iter())
-            .enumerate()
-        {
+        for (i, (&orig, &interp)) in states.iter().zip(result.states_flat().iter()).enumerate() {
             assert!(
                 (orig - interp).abs() < 1e-14,
                 "knot {i}: expected {orig}, got {interp}"

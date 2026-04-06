@@ -35,21 +35,19 @@ use native_core::{
     validation::Validatable,
 };
 use numpy::PyReadonlyArray1;
-use pyo3::{
-    exceptions::PyValueError,
-    prelude::*,
-    types::PyModule,
-};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
 use crate::{
     bindings::common::to_py_err,
-    types::cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed},
-    types::cr3bp_results::{
-        Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldResult, Cr3bpCoefficientTerm,
-        Cr3bpConnectionCandidate, Cr3bpConvertedOutput, Cr3bpHeteroclinicConnectionsResult,
-        Cr3bpInitialConditionResult, Cr3bpLibrationPoint, Cr3bpLibrationPointSet,
-        Cr3bpLiftPointResult, Cr3bpManifoldResult, Cr3bpOrbitFamilyResult, Cr3bpStateGeometry,
-        Cr3bpSystemInfo, Cr3bpTrajectoryOverlay,
+    types::{
+        cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed},
+        cr3bp_results::{
+            Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldResult, Cr3bpCoefficientTerm,
+            Cr3bpConnectionCandidate, Cr3bpConvertedOutput, Cr3bpHeteroclinicConnectionsResult,
+            Cr3bpInitialConditionResult, Cr3bpLibrationPoint, Cr3bpLibrationPointSet,
+            Cr3bpLiftPointResult, Cr3bpManifoldResult, Cr3bpOrbitFamilyResult, Cr3bpStateGeometry,
+            Cr3bpSystemInfo, Cr3bpTrajectoryOverlay,
+        },
     },
 };
 
@@ -961,7 +959,11 @@ fn coefficients_to_rows(
                 .collect::<Vec<_>>()
                 .join("*");
             rows.push(Cr3bpCoefficientTerm {
-                term: if term.is_empty() { "1".to_string() } else { term },
+                term: if term.is_empty() {
+                    "1".to_string()
+                } else {
+                    term
+                },
                 value: coeff.re.to_string(),
             });
         }

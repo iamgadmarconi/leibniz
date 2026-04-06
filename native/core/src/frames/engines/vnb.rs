@@ -92,15 +92,12 @@ mod tests {
         }
 
         // Rows should be mutually orthogonal
-        let dot_vn = basis[0][0] * basis[1][0]
-            + basis[0][1] * basis[1][1]
-            + basis[0][2] * basis[1][2];
-        let dot_vb = basis[0][0] * basis[2][0]
-            + basis[0][1] * basis[2][1]
-            + basis[0][2] * basis[2][2];
-        let dot_nb = basis[1][0] * basis[2][0]
-            + basis[1][1] * basis[2][1]
-            + basis[1][2] * basis[2][2];
+        let dot_vn =
+            basis[0][0] * basis[1][0] + basis[0][1] * basis[1][1] + basis[0][2] * basis[1][2];
+        let dot_vb =
+            basis[0][0] * basis[2][0] + basis[0][1] * basis[2][1] + basis[0][2] * basis[2][2];
+        let dot_nb =
+            basis[1][0] * basis[2][0] + basis[1][1] * basis[2][1] + basis[1][2] * basis[2][2];
         assert!(dot_vn.abs() < 1e-12);
         assert!(dot_vb.abs() < 1e-12);
         assert!(dot_nb.abs() < 1e-12);

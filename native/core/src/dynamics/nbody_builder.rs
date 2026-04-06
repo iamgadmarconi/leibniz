@@ -5,8 +5,10 @@
 //! [`NBodyEphemerisData`] struct suitable for constructing an N-body
 //! dynamics model.
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::spice::native::NativeSpiceBackend;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    spice::native::NativeSpiceBackend,
+};
 
 // ---------------------------------------------------------------------------
 // Types

@@ -1,7 +1,9 @@
 use crate::{
     dynamics::perturbations::AccelDiagnostics,
     errors::{LeibnizError, LeibnizResult},
-    frames::{FrameBundle, FrameSpec, rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv},
+    frames::{
+        FrameBundle, FrameSpec, rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
+    },
     interpolation::interp_vector_at,
     math::{mul_mat3_vec3, sub3},
     spice::SpiceBackend,
@@ -249,8 +251,13 @@ fn compute_rotation_matrices(
                 )
             })?;
             compute_local_orbital_accel_matrices(
-                reference_body, body_ephemeris, ephemeris_times,
-                ref_states, ref_times, diag_times, rsw_basis_from_rv,
+                reference_body,
+                body_ephemeris,
+                ephemeris_times,
+                ref_states,
+                ref_times,
+                diag_times,
+                rsw_basis_from_rv,
             )
         }
 
@@ -266,8 +273,13 @@ fn compute_rotation_matrices(
                 )
             })?;
             compute_local_orbital_accel_matrices(
-                reference_body, body_ephemeris, ephemeris_times,
-                ref_states, ref_times, diag_times, vnb_basis_from_rv,
+                reference_body,
+                body_ephemeris,
+                ephemeris_times,
+                ref_states,
+                ref_times,
+                diag_times,
+                vnb_basis_from_rv,
             )
         }
     }
@@ -621,7 +633,14 @@ mod tests {
             fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
                 unimplemented!()
             }
-            fn spkezr(&self, _target: &str, _et: f64, _frame: &str, _abcorr: &str, _observer: &str) -> LeibnizResult<[f64; 6]> {
+            fn spkezr(
+                &self,
+                _target: &str,
+                _et: f64,
+                _frame: &str,
+                _abcorr: &str,
+                _observer: &str,
+            ) -> LeibnizResult<[f64; 6]> {
                 unimplemented!()
             }
         }

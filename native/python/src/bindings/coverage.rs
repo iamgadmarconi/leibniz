@@ -1,6 +1,6 @@
 use native_core::coverage::{
     access::{self as core_access, AccessConfig},
-    batch::{CoverageBatchItem, CoverageBatchItemResult as CoreBatchItemResult, CoverageBatchService},
+    batch::{CoverageBatchItem, CoverageBatchService},
     footprint::{self as core_footprint, FootprintConfig},
     grid::{self as core_grid, CoverageGridSpec},
 };
@@ -11,10 +11,12 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 
-use crate::types::coverage::{CoverageGrid, GroundStation, Sensor};
-use crate::types::coverage_result::{
-    AccessWindowResult, CoverageBatchResult, CoverageGridResult, FootprintResult,
-    FootprintSeriesResult, SwathResult,
+use crate::types::{
+    coverage::{CoverageGrid, GroundStation, Sensor},
+    coverage_result::{
+        AccessWindowResult, CoverageBatchResult, CoverageGridResult, FootprintResult,
+        FootprintSeriesResult, SwathResult,
+    },
 };
 
 fn read_positions_2d(name: &str, arr: &PyReadonlyArray2<'_, f64>) -> PyResult<Vec<[f64; 3]>> {
@@ -94,7 +96,12 @@ fn compute_footprint(
         n_rect_edge: n_boundary / 4,
     };
     let fp = core_footprint::compute_footprint(
-        &sensor.spec, position, velocity, body_radius_km, epoch_s, &config,
+        &sensor.spec,
+        position,
+        velocity,
+        body_radius_km,
+        epoch_s,
+        &config,
     );
     let Some(fp) = fp else { return Ok(None) };
     Ok(Some(FootprintResult {
@@ -157,8 +164,15 @@ fn compute_footprint_series<'py>(
         )
     });
     let series = core_footprint::compute_footprint_series_ecl(
-        &sensor.spec, &pos, &vel, &t, body_radius_km, stride, &config,
-        basis_vec.as_deref(), center_vec.as_deref(),
+        &sensor.spec,
+        &pos,
+        &vel,
+        &t,
+        body_radius_km,
+        stride,
+        &config,
+        basis_vec.as_deref(),
+        center_vec.as_deref(),
     );
     Ok(FootprintSeriesResult::from_core(series))
 }
@@ -198,26 +212,73 @@ fn compute_coverage_grid<'py>(
 }
 
 fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<CoverageBatchItem> {
-    let positions: PyReadonlyArray2<'_, f64> = dict.get_item("positions")?.ok_or_else(|| PyValueError::new_err("missing positions"))?.extract()?;
-    let velocities: PyReadonlyArray2<'_, f64> = dict.get_item("velocities")?.ok_or_else(|| PyValueError::new_err("missing velocities"))?.extract()?;
-    let times: PyReadonlyArray1<'_, f64> = dict.get_item("times")?.ok_or_else(|| PyValueError::new_err("missing times"))?.extract()?;
-    let sensor: Sensor = dict.get_item("sensor")?.ok_or_else(|| PyValueError::new_err("missing sensor"))?.extract()?;
-    let body_radius_km: f64 = dict.get_item("body_radius_km")?.ok_or_else(|| PyValueError::new_err("missing body_radius_km"))?.extract()?;
-    let footprint_stride: usize = dict.get_item("footprint_stride")?.and_then(|v| v.extract().ok()).unwrap_or(10);
-    let n_boundary: usize = dict.get_item("n_boundary")?.and_then(|v| v.extract().ok()).unwrap_or(32);
-    let grid_spec: Option<CoverageGridSpec> = dict.get_item("grid")?.and_then(|v| v.extract::<CoverageGrid>().ok()).map(|g| g.spec);
-    let frame_basis: Option<Vec<[[f64; 3]; 3]>> = dict.get_item("frame_basis")?.and_then(|v| v.extract::<PyReadonlyArray3<'_, f64>>().ok()).map(|arr| {
-        let view = arr.as_array();
-        let n = view.shape()[0];
-        (0..n).map(|i| [[view[[i, 0, 0]], view[[i, 0, 1]], view[[i, 0, 2]]], [view[[i, 1, 0]], view[[i, 1, 1]], view[[i, 1, 2]]], [view[[i, 2, 0]], view[[i, 2, 1]], view[[i, 2, 2]]]]).collect()
-    });
-    let body_center_ecl: Option<Vec<[f64; 3]>> = dict.get_item("body_center_ecl")?.and_then(|v| v.extract::<PyReadonlyArray2<'_, f64>>().ok()).and_then(|arr| {
-        let view = arr.as_array();
-        let shape = view.shape();
-        if shape.len() != 2 || shape[1] < 3 { return None; }
-        let slice = view.as_slice()?;
-        Some((0..shape[0]).map(|i| { let b = i * shape[1]; [slice[b], slice[b + 1], slice[b + 2]] }).collect())
-    });
+    let positions: PyReadonlyArray2<'_, f64> = dict
+        .get_item("positions")?
+        .ok_or_else(|| PyValueError::new_err("missing positions"))?
+        .extract()?;
+    let velocities: PyReadonlyArray2<'_, f64> = dict
+        .get_item("velocities")?
+        .ok_or_else(|| PyValueError::new_err("missing velocities"))?
+        .extract()?;
+    let times: PyReadonlyArray1<'_, f64> = dict
+        .get_item("times")?
+        .ok_or_else(|| PyValueError::new_err("missing times"))?
+        .extract()?;
+    let sensor: Sensor = dict
+        .get_item("sensor")?
+        .ok_or_else(|| PyValueError::new_err("missing sensor"))?
+        .extract()?;
+    let body_radius_km: f64 = dict
+        .get_item("body_radius_km")?
+        .ok_or_else(|| PyValueError::new_err("missing body_radius_km"))?
+        .extract()?;
+    let footprint_stride: usize = dict
+        .get_item("footprint_stride")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(10);
+    let n_boundary: usize = dict
+        .get_item("n_boundary")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(32);
+    let grid_spec: Option<CoverageGridSpec> = dict
+        .get_item("grid")?
+        .and_then(|v| v.extract::<CoverageGrid>().ok())
+        .map(|g| g.spec);
+    let frame_basis: Option<Vec<[[f64; 3]; 3]>> = dict
+        .get_item("frame_basis")?
+        .and_then(|v| v.extract::<PyReadonlyArray3<'_, f64>>().ok())
+        .map(|arr| {
+            let view = arr.as_array();
+            let n = view.shape()[0];
+            (0..n)
+                .map(|i| {
+                    [
+                        [view[[i, 0, 0]], view[[i, 0, 1]], view[[i, 0, 2]]],
+                        [view[[i, 1, 0]], view[[i, 1, 1]], view[[i, 1, 2]]],
+                        [view[[i, 2, 0]], view[[i, 2, 1]], view[[i, 2, 2]]],
+                    ]
+                })
+                .collect()
+        });
+    let body_center_ecl: Option<Vec<[f64; 3]>> = dict
+        .get_item("body_center_ecl")?
+        .and_then(|v| v.extract::<PyReadonlyArray2<'_, f64>>().ok())
+        .and_then(|arr| {
+            let view = arr.as_array();
+            let shape = view.shape();
+            if shape.len() != 2 || shape[1] < 3 {
+                return None;
+            }
+            let slice = view.as_slice()?;
+            Some(
+                (0..shape[0])
+                    .map(|i| {
+                        let b = i * shape[1];
+                        [slice[b], slice[b + 1], slice[b + 2]]
+                    })
+                    .collect(),
+            )
+        });
     Ok(CoverageBatchItem {
         positions_bf: read_positions_2d("positions", &positions)?,
         velocities_bf: read_positions_2d("velocities", &velocities)?,
@@ -225,7 +286,10 @@ fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<Cover
         sensor: sensor.spec,
         body_radius_km,
         footprint_stride,
-        footprint_config: FootprintConfig { n_circular_boundary: n_boundary, n_rect_edge: n_boundary / 4 },
+        footprint_config: FootprintConfig {
+            n_circular_boundary: n_boundary,
+            n_rect_edge: n_boundary / 4,
+        },
         grid_spec,
         frame_basis,
         body_center_ecl,
@@ -246,7 +310,10 @@ fn compute_sensor_coverage_batch<'py>(
     }
     let response = CoverageBatchService::run_with_parallelism(batch_items, max_threads)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(CoverageBatchResult::from_batch(&response.results, response.wall_time_ms as f64))
+    Ok(CoverageBatchResult::from_batch(
+        &response.results,
+        response.wall_time_ms as f64,
+    ))
 }
 
 #[pyfunction]
@@ -258,18 +325,33 @@ fn compute_access_windows_batch<'py>(
     brent_tol_s: f64,
     tca_tol_s: f64,
 ) -> PyResult<Vec<Vec<AccessWindowResult>>> {
-    let config = AccessConfig { brent_tol_s, brent_max_iter: 50, tca_tol_s, tca_max_iter: 50 };
+    let config = AccessConfig {
+        brent_tol_s,
+        brent_max_iter: 50,
+        tca_tol_s,
+        tca_max_iter: 50,
+    };
     let station_specs: Vec<_> = stations.iter().map(|s| s.spec.clone()).collect();
     let mut traj_data: Vec<(Vec<[f64; 3]>, Vec<f64>)> = Vec::with_capacity(trajectories.len());
     for item in trajectories.iter() {
         let d: &Bound<'_, PyDict> = item.cast()?;
-        let pos_arr: PyReadonlyArray2<'_, f64> = d.get_item("positions")?.ok_or_else(|| PyValueError::new_err("missing positions"))?.extract()?;
-        let times_arr: PyReadonlyArray1<'_, f64> = d.get_item("times")?.ok_or_else(|| PyValueError::new_err("missing times"))?.extract()?;
-        traj_data.push((read_positions_2d("positions", &pos_arr)?, read_times(&times_arr)?));
+        let pos_arr: PyReadonlyArray2<'_, f64> = d
+            .get_item("positions")?
+            .ok_or_else(|| PyValueError::new_err("missing positions"))?
+            .extract()?;
+        let times_arr: PyReadonlyArray1<'_, f64> = d
+            .get_item("times")?
+            .ok_or_else(|| PyValueError::new_err("missing times"))?
+            .extract()?;
+        traj_data.push((
+            read_positions_2d("positions", &pos_arr)?,
+            read_times(&times_arr)?,
+        ));
     }
     let mut result = Vec::with_capacity(traj_data.len());
     for (pos, t) in &traj_data {
-        let windows = core_access::find_access_windows_multi(&station_specs, pos, t, body_radius_km, &config);
+        let windows =
+            core_access::find_access_windows_multi(&station_specs, pos, t, body_radius_km, &config);
         result.push(windows.iter().map(AccessWindowResult::from_core).collect());
     }
     Ok(result)

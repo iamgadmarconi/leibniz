@@ -168,14 +168,7 @@ impl Trajectory {
     fn derivatives<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
         self.inner
             .derivatives_flat()
-            .map(|d| {
-                flat_to_pyarray2(
-                    py,
-                    d.to_vec(),
-                    self.inner.n_points(),
-                    self.inner.dim(),
-                )
-            })
+            .map(|d| flat_to_pyarray2(py, d.to_vec(), self.inner.n_points(), self.inner.dim()))
             .transpose()
     }
 
@@ -258,9 +251,12 @@ impl Trajectory {
     /// Set the central body name on the trajectory frame origin.
     /// Returns a new Trajectory with the updated origin.
     fn with_central_body(&self, body: &str) -> Trajectory {
-        let inner = self.inner.clone().with_origin(
-            native_core::trajectory::FrameOrigin::CentralBody(body.to_string()),
-        );
+        let inner =
+            self.inner
+                .clone()
+                .with_origin(native_core::trajectory::FrameOrigin::CentralBody(
+                    body.to_string(),
+                ));
         Trajectory { inner }
     }
 
@@ -289,7 +285,12 @@ impl Trajectory {
     /// For CR3BP trajectories, pass ``l_star`` and ``t_star`` to
     /// dimensionalise before frame conversion.
     #[pyo3(signature = (target, *, l_star=None, t_star=None))]
-    fn to_frame(&self, target: &str, l_star: Option<f64>, t_star: Option<f64>) -> PyResult<Trajectory> {
+    fn to_frame(
+        &self,
+        target: &str,
+        l_star: Option<f64>,
+        t_star: Option<f64>,
+    ) -> PyResult<Trajectory> {
         let spice = global_native_spice().map_err(to_py_err)?;
         let mut spec = parse_output_frame_spec(target).map_err(to_py_err)?;
         // If CR3BP scaling is provided, inject it
@@ -322,11 +323,9 @@ impl Trajectory {
     ///
     /// Returns a new ``Trajectory`` (without derivative data).
     fn sample_at(&self, target_times: PyReadonlyArray1<'_, f64>) -> PyResult<Trajectory> {
-        let times = target_times
-            .as_slice()
-            .map_err(|_| {
-                pyo3::exceptions::PyValueError::new_err("target_times must be contiguous")
-            })?;
+        let times = target_times.as_slice().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("target_times must be contiguous")
+        })?;
         validate_non_empty("target_times", times.len())?;
         validate_finite_slice("target_times", times)?;
 

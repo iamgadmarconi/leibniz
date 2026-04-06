@@ -5,11 +5,13 @@ use native_core::{
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{prelude::*, types::PyDict};
 
-use crate::bindings::{
-    frame_input::{extract_frame_params, py_ephemeris_to_bundle, py_states_to_vec},
-    py_errors::to_py_err,
+use crate::{
+    bindings::{
+        frame_input::{extract_frame_params, py_ephemeris_to_bundle, py_states_to_vec},
+        py_errors::to_py_err,
+    },
+    types::frame_result::{FrameVectorsBundleResult, FrameXyzBasisResult, LvlhBasisResult},
 };
-use crate::types::frame_result::{FrameVectorsBundleResult, FrameXyzBasisResult, LvlhBasisResult};
 
 #[pyfunction]
 #[pyo3(signature = (
@@ -65,7 +67,10 @@ fn compute_frame_xyz_basis<'py>(
     )
     .map_err(to_py_err)?;
 
-    Ok(FrameXyzBasisResult::from_basis(result.frame_type, &result.basis))
+    Ok(FrameXyzBasisResult::from_basis(
+        result.frame_type,
+        &result.basis,
+    ))
 }
 
 #[pyfunction]

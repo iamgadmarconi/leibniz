@@ -103,9 +103,7 @@ impl<'s> TrajectoryTransform<'s> {
         target_spice_frame: &str,
     ) -> LeibnizResult<Trajectory> {
         let epoch_et = traj.metadata().epoch_et.ok_or_else(|| {
-            LeibnizError::validation(
-                "rotate_frame requires epoch_et in trajectory metadata",
-            )
+            LeibnizError::validation("rotate_frame requires epoch_et in trajectory metadata")
         })?;
 
         let states_6 = flat_to_states6(traj.states_flat(), traj.dim())?;
@@ -159,7 +157,14 @@ impl<'s> TrajectoryTransform<'s> {
             rejected_steps: traj.metadata().rejected_steps,
         };
 
-        Trajectory::new(traj.times().to_vec(), new_flat, 6, new_frame, new_metadata, None)
+        Trajectory::new(
+            traj.times().to_vec(),
+            new_flat,
+            6,
+            new_frame,
+            new_metadata,
+            None,
+        )
     }
 
     /// Shift trajectory origin to the Sun by adding the central body's SPICE
@@ -176,7 +181,11 @@ impl<'s> TrajectoryTransform<'s> {
     ///
     /// Returns an error if the origin is already `Sun`, epoch is missing, or
     /// the trajectory is nondimensional.
-    pub fn to_heliocentric(&self, traj: &Trajectory, spice_frame: &str) -> LeibnizResult<Trajectory> {
+    pub fn to_heliocentric(
+        &self,
+        traj: &Trajectory,
+        spice_frame: &str,
+    ) -> LeibnizResult<Trajectory> {
         if traj.frame().origin == FrameOrigin::Sun {
             return Err(LeibnizError::validation(
                 "trajectory is already heliocentric",
@@ -188,9 +197,7 @@ impl<'s> TrajectoryTransform<'s> {
             ));
         }
         let epoch_et = traj.metadata().epoch_et.ok_or_else(|| {
-            LeibnizError::validation(
-                "to_heliocentric requires epoch_et in trajectory metadata",
-            )
+            LeibnizError::validation("to_heliocentric requires epoch_et in trajectory metadata")
         })?;
 
         let states_6 = flat_to_states6(traj.states_flat(), traj.dim())?;
@@ -234,7 +241,14 @@ impl<'s> TrajectoryTransform<'s> {
             rejected_steps: traj.metadata().rejected_steps,
         };
 
-        Trajectory::new(traj.times().to_vec(), new_flat, 6, new_frame, new_metadata, None)
+        Trajectory::new(
+            traj.times().to_vec(),
+            new_flat,
+            6,
+            new_frame,
+            new_metadata,
+            None,
+        )
     }
 
     /// Apply a complete frame conversion pipeline driven by [`OutputFrameSpec`].
@@ -271,10 +285,7 @@ impl<'s> TrajectoryTransform<'s> {
 
         // 3. Shift to heliocentric if requested.
         let traj = if spec.heliocentric {
-            let spice_frame = spec
-                .spice_frame
-                .as_deref()
-                .unwrap_or("J2000");
+            let spice_frame = spec.spice_frame.as_deref().unwrap_or("J2000");
             self.to_heliocentric(&traj, spice_frame)?
         } else {
             traj
@@ -299,9 +310,7 @@ impl<'s> TrajectoryTransform<'s> {
         let mut out = Vec::with_capacity(states.len());
         for (s, &t) in states.iter().zip(times.iter()) {
             let et = epoch_et + t;
-            let body_state =
-                self.spice
-                    .spkezr(body, et, spice_frame, "NONE", "SUN")?;
+            let body_state = self.spice.spkezr(body, et, spice_frame, "NONE", "SUN")?;
             out.push(add_states(s, &body_state));
         }
         Ok(out)
@@ -321,12 +330,10 @@ impl<'s> TrajectoryTransform<'s> {
         let mut out = Vec::with_capacity(states.len());
         for (s, &t) in states.iter().zip(times.iter()) {
             let et = epoch_et + t;
-            let p_state =
-                self.spice
-                    .spkezr(primary, et, spice_frame, "NONE", "SUN")?;
-            let s_state =
-                self.spice
-                    .spkezr(secondary, et, spice_frame, "NONE", "SUN")?;
+            let p_state = self.spice.spkezr(primary, et, spice_frame, "NONE", "SUN")?;
+            let s_state = self
+                .spice
+                .spkezr(secondary, et, spice_frame, "NONE", "SUN")?;
             // Simple average: (primary + secondary) / 2.
             let bary = [
                 (p_state[0] + s_state[0]) * 0.5,
@@ -426,21 +433,11 @@ mod tests {
             Ok(String::new())
         }
 
-        fn pxform(
-            &self,
-            _from: &str,
-            _to: &str,
-            _et: f64,
-        ) -> LeibnizResult<[[f64; 3]; 3]> {
+        fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
             Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
         }
 
-        fn sxform(
-            &self,
-            _from: &str,
-            _to: &str,
-            _et: f64,
-        ) -> LeibnizResult<[[f64; 6]; 6]> {
+        fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
             let mut m = [[0.0; 6]; 6];
             for i in 0..6 {
                 m[i][i] = 1.0;

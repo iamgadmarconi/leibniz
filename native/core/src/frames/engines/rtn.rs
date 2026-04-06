@@ -4,7 +4,8 @@ use super::{
     super::spec::{
         FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
     },
-    FrameTransformResult, lvlh::rsw_basis_from_rv,
+    FrameTransformResult,
+    lvlh::rsw_basis_from_rv,
 };
 use crate::{
     errors::LeibnizResult,
@@ -75,8 +76,12 @@ mod tests {
             let theta = v * t / r;
             times.push(t);
             states.push(vec![
-                r * theta.cos(), r * theta.sin(), 0.0,
-                -v * theta.sin(), v * theta.cos(), 0.0,
+                r * theta.cos(),
+                r * theta.sin(),
+                0.0,
+                -v * theta.sin(),
+                v * theta.cos(),
+                0.0,
             ]);
         }
 
@@ -85,7 +90,8 @@ mod tests {
             name: "earth".into(),
             positions: earth_pos,
             velocities: None,
-        }]).unwrap();
+        }])
+        .unwrap();
 
         let ctx = FrameContext {
             body_ephemeris: &bundle,
@@ -110,7 +116,8 @@ mod tests {
                 assert!(
                     (rtn_earth[i][k] - lvlh_earth[i][k]).abs() < 1e-10,
                     "earth[{i}][{k}]: rtn={} lvlh={}",
-                    rtn_earth[i][k], lvlh_earth[i][k]
+                    rtn_earth[i][k],
+                    lvlh_earth[i][k]
                 );
             }
         }
@@ -130,8 +137,12 @@ mod tests {
             let theta = v * t / r;
             times.push(t);
             states.push(vec![
-                r * theta.cos(), r * theta.sin(), 0.0,
-                -v * theta.sin(), v * theta.cos(), 0.0,
+                r * theta.cos(),
+                r * theta.sin(),
+                0.0,
+                -v * theta.sin(),
+                v * theta.cos(),
+                0.0,
             ]);
         }
 
@@ -140,7 +151,8 @@ mod tests {
             name: "earth".into(),
             positions: earth_pos,
             velocities: None,
-        }]).unwrap();
+        }])
+        .unwrap();
 
         let ctx = FrameContext {
             body_ephemeris: &bundle,
@@ -158,9 +170,15 @@ mod tests {
         for (i, pos) in earth_rtn.iter().enumerate() {
             assert!(
                 (pos[0] - (-r)).abs() < 1.0,
-                "earth[{i}] R should be ~{}, got {}", -r, pos[0]
+                "earth[{i}] R should be ~{}, got {}",
+                -r,
+                pos[0]
             );
-            assert!(pos[1].abs() < 1.0, "earth[{i}] T should be ~0, got {}", pos[1]);
+            assert!(
+                pos[1].abs() < 1.0,
+                "earth[{i}] T should be ~0, got {}",
+                pos[1]
+            );
         }
     }
 
@@ -181,14 +199,31 @@ mod tests {
             let t1 = v1 * t / r1;
             let t2 = v2 * t / r2;
             times.push(t);
-            sc1.push(vec![r1*t1.cos(), r1*t1.sin(), 0.0, -v1*t1.sin(), v1*t1.cos(), 0.0]);
-            sc2.push(vec![r2*t2.cos(), r2*t2.sin(), 0.0, -v2*t2.sin(), v2*t2.cos(), 0.0]);
+            sc1.push(vec![
+                r1 * t1.cos(),
+                r1 * t1.sin(),
+                0.0,
+                -v1 * t1.sin(),
+                v1 * t1.cos(),
+                0.0,
+            ]);
+            sc2.push(vec![
+                r2 * t2.cos(),
+                r2 * t2.sin(),
+                0.0,
+                -v2 * t2.sin(),
+                v2 * t2.cos(),
+                0.0,
+            ]);
         }
 
         let earth_pos: Vec<[f64; 3]> = (0..n).map(|_| [0.0, 0.0, 0.0]).collect();
         let bundle = FrameBundle::new(vec![FrameBody {
-            name: "earth".into(), positions: earth_pos, velocities: None,
-        }]).unwrap();
+            name: "earth".into(),
+            positions: earth_pos,
+            velocities: None,
+        }])
+        .unwrap();
 
         let ctx = FrameContext {
             body_ephemeris: &bundle,
@@ -205,8 +240,13 @@ mod tests {
 
         assert!(
             (traj[0][0] - 100.0).abs() < 5.0,
-            "sc2 at t=0 should be ~+100 km radial, got R={}", traj[0][0]
+            "sc2 at t=0 should be ~+100 km radial, got R={}",
+            traj[0][0]
         );
-        assert!(traj[0][1].abs() < 5.0, "sc2 at t=0 T should be ~0, got T={}", traj[0][1]);
+        assert!(
+            traj[0][1].abs() < 5.0,
+            "sc2 at t=0 T should be ~0, got T={}",
+            traj[0][1]
+        );
     }
 }

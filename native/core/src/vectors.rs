@@ -7,9 +7,7 @@ use std::collections::HashMap;
 
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    frames::{
-        FrameContext, FrameParamValue, FrameSpec, resolve_body_positions, vnb_basis_from_rv,
-    },
+    frames::{FrameContext, FrameParamValue, FrameSpec, resolve_body_positions, vnb_basis_from_rv},
     math::{cross3, norm3, position, scale3, velocity},
     spice::SpiceBackend,
 };
@@ -126,18 +124,20 @@ pub fn frame_xyz_basis(
             }
             cr3bp_rotating_basis(primary_pos, secondary_pos)
         }
-        FrameSpec::Lvlh { .. } | FrameSpec::Rtn { .. } => {
-            compute_local_orbital_vector_basis(
-                ctx, reference_body, &sample_times, n_points,
-                crate::frames::rsw_basis_from_rv,
-            )?
-        }
-        FrameSpec::Vnb { .. } => {
-            compute_local_orbital_vector_basis(
-                ctx, reference_body, &sample_times, n_points,
-                vnb_basis_from_rv,
-            )?
-        }
+        FrameSpec::Lvlh { .. } | FrameSpec::Rtn { .. } => compute_local_orbital_vector_basis(
+            ctx,
+            reference_body,
+            &sample_times,
+            n_points,
+            crate::frames::rsw_basis_from_rv,
+        )?,
+        FrameSpec::Vnb { .. } => compute_local_orbital_vector_basis(
+            ctx,
+            reference_body,
+            &sample_times,
+            n_points,
+            vnb_basis_from_rv,
+        )?,
     };
 
     Ok(FrameVectorsResult {
@@ -206,9 +206,13 @@ fn compute_local_orbital_vector_basis(
     n_points: usize,
     basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
 ) -> LeibnizResult<Vec<Basis3>> {
-    let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body).ok_or_else(|| {
-        LeibnizError::ValueError(format!("reference body '{}' not in ephemeris", reference_body))
-    })?;
+    let ref_positions =
+        resolve_body_positions(ctx.body_ephemeris, reference_body).ok_or_else(|| {
+            LeibnizError::ValueError(format!(
+                "reference body '{}' not in ephemeris",
+                reference_body
+            ))
+        })?;
     let ref_vel = crate::frames::finite_difference_velocity(ref_positions, sample_times);
     if let Some(states) = ctx.trajectory_states {
         let traj_times = ctx
@@ -236,7 +240,10 @@ fn compute_local_orbital_vector_basis(
         }
         Ok(basis)
     } else {
-        Ok(vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; n_points])
+        Ok(vec![
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            n_points
+        ])
     }
 }
 

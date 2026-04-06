@@ -40,8 +40,7 @@ pub(crate) fn transform_local_orbital(
         ))
     })?;
 
-    let (reference_body, ref_positions) =
-        require_reference_positions(frame_name, spec, ctx)?;
+    let (reference_body, ref_positions) = require_reference_positions(frame_name, spec, ctx)?;
     let n_points = ref_positions.len();
     validate_body_length("sample_times", sample_times.len(), n_points)?;
 

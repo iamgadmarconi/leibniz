@@ -383,10 +383,7 @@ mod tests {
         let hermite = hermite_resample_matrix(&times, &states, &derivs, 1, &target);
         let linear = resample_matrix(&times, &states, 1, &target);
         for (i, (&h, &l)) in hermite.iter().zip(linear.iter()).enumerate() {
-            assert!(
-                (h - l).abs() < 1e-13,
-                "point {i}: hermite={h}, linear={l}"
-            );
+            assert!((h - l).abs() < 1e-13, "point {i}: hermite={h}, linear={l}");
         }
     }
 

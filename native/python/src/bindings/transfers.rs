@@ -33,9 +33,8 @@ use crate::{
     bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
     types::transfer::{
         DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution, MgaDecisionVector,
-        MgaGlobalResult, MgaLeg, MgaOptimizeResult, MgaPropagationResult,
-        MgaSequenceEnumResult, MgaSolution, MgaSolutionFlyby, PorkchopResult,
-        TisserandBodyGrid, TisserandContour,
+        MgaGlobalResult, MgaLeg, MgaOptimizeResult, MgaPropagationResult, MgaSequenceEnumResult,
+        MgaSolution, MgaSolutionFlyby, PorkchopResult, TisserandBodyGrid, TisserandContour,
     },
 };
 
@@ -265,9 +264,7 @@ fn build_mga_solution(
             launch_dir_v: Some(result.decision.launch_dir_v),
             tof_days: tof_days.clone(),
             alpha: Some(result.decision.alpha.clone()),
-            periapsis_radius_km: Some(
-                result.decision.rp.iter().map(|v| v.raw()).collect(),
-            ),
+            periapsis_radius_km: Some(result.decision.rp.iter().map(|v| v.raw()).collect()),
             gamma_rad: Some(result.decision.gamma.clone()),
         }
     } else {
@@ -300,14 +297,8 @@ fn build_mga_solution(
                 (None, None, None, None, None)
             };
             MgaLeg {
-                departure_body: sequence_body_ids
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_default(),
-                arrival_body: sequence_body_ids
-                    .get(idx + 1)
-                    .cloned()
-                    .unwrap_or_default(),
+                departure_body: sequence_body_ids.get(idx).cloned().unwrap_or_default(),
+                arrival_body: sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
                 departure_epoch: leg.departure_epoch,
                 arrival_epoch: leg.arrival_epoch,
                 dsm_epoch,
@@ -347,11 +338,7 @@ fn build_mga_solution(
             let periapsis_altitude = ephemeris
                 .get(flyby.body_index)
                 .map(|body| flyby.periapsis_radius - body.radius_km);
-            let gamma_rad = if is_mgadsm {
-                Some(flyby.gamma)
-            } else {
-                None
-            };
+            let gamma_rad = if is_mgadsm { Some(flyby.gamma) } else { None };
             MgaSolutionFlyby {
                 body: body_id,
                 body_index: flyby.body_index,

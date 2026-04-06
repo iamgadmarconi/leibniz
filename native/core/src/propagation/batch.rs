@@ -297,7 +297,12 @@ mod tests {
                 _ => panic!("parallel item failed"),
             };
             assert_eq!(s.trajectory.n_points(), p.trajectory.n_points());
-            for (sv, pv) in s.trajectory.states_flat().iter().zip(p.trajectory.states_flat().iter()) {
+            for (sv, pv) in s
+                .trajectory
+                .states_flat()
+                .iter()
+                .zip(p.trajectory.states_flat().iter())
+            {
                 assert!(
                     (sv - pv).abs() < 1e-10,
                     "state mismatch: sequential={sv}, parallel={pv}"
