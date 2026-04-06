@@ -236,6 +236,53 @@ pub fn resample_matrix(
     out
 }
 
+/// Resample a trajectory matrix using cubic Hermite interpolation.
+///
+/// Same layout conventions as [`resample_matrix`], but uses derivative data at
+/// each knot point for higher-order accuracy.
+///
+/// `source_derivatives_flat` has the same row-major layout as `source_flat`:
+/// row `i`, component `j` at `source_derivatives_flat[i * dim + j]`.
+pub fn hermite_resample_matrix(
+    source_times: &[f64],
+    source_flat: &[f64],
+    source_derivatives_flat: &[f64],
+    dim: usize,
+    target_times: &[f64],
+) -> Vec<f64> {
+    let n_src = source_times.len();
+    let n_tgt = target_times.len();
+    if n_src == 0 || dim == 0 || source_flat.len() < n_src * dim {
+        return Vec::new();
+    }
+
+    let brackets = precompute_brackets(source_times, target_times);
+    let mut out = Vec::with_capacity(n_tgt * dim);
+
+    for &(lo, s) in &brackets {
+        let hi = (lo + 1).min(n_src - 1);
+        let dt = source_times[hi] - source_times[lo];
+
+        if dt == 0.0 {
+            // Degenerate segment — just copy the lo values.
+            for j in 0..dim {
+                out.push(source_flat[lo * dim + j]);
+            }
+            continue;
+        }
+
+        let (h00, h10, h01, h11) = hermite_basis(s);
+        for j in 0..dim {
+            let y0 = source_flat[lo * dim + j];
+            let y1 = source_flat[hi * dim + j];
+            let dy0 = source_derivatives_flat[lo * dim + j];
+            let dy1 = source_derivatives_flat[hi * dim + j];
+            out.push(h00 * y0 + h10 * dy0 * dt + h01 * y1 + h11 * dy1 * dt);
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -309,5 +356,54 @@ mod tests {
         let r1 = lerp_vec3(&a, &b, 1.0);
         assert_eq!(r0, a);
         assert_eq!(r1, b);
+    }
+
+    #[test]
+    fn hermite_resample_matrix_reproduces_endpoints() {
+        let times = vec![0.0, 1.0, 2.0];
+        let states = vec![10.0, 20.0, 30.0]; // dim=1
+        let derivs = vec![5.0, 5.0, 5.0];
+        let result = hermite_resample_matrix(&times, &states, &derivs, 1, &times);
+        assert_eq!(result.len(), 3);
+        for (i, (&expected, &got)) in states.iter().zip(result.iter()).enumerate() {
+            assert!(
+                (expected - got).abs() < 1e-14,
+                "endpoint {i}: expected {expected}, got {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn hermite_resample_matrix_linear_case() {
+        // f(t) = 2t + 1, f'(t) = 2 (constant derivative)
+        let times = vec![0.0, 1.0, 2.0];
+        let states = vec![1.0, 3.0, 5.0]; // dim=1
+        let derivs = vec![2.0, 2.0, 2.0];
+        let target = vec![0.25, 0.5, 1.5];
+        let hermite = hermite_resample_matrix(&times, &states, &derivs, 1, &target);
+        let linear = resample_matrix(&times, &states, 1, &target);
+        for (i, (&h, &l)) in hermite.iter().zip(linear.iter()).enumerate() {
+            assert!(
+                (h - l).abs() < 1e-13,
+                "point {i}: hermite={h}, linear={l}"
+            );
+        }
+    }
+
+    #[test]
+    fn hermite_resample_matrix_cubic_exact() {
+        // f(t) = t^3, f'(t) = 3*t^2 — Hermite should reproduce exactly.
+        let times = vec![0.0, 1.0, 2.0];
+        let states: Vec<f64> = times.iter().map(|&t| t * t * t).collect();
+        let derivs: Vec<f64> = times.iter().map(|&t| 3.0 * t * t).collect();
+        let targets = vec![0.25, 0.5, 0.75, 1.25, 1.5, 1.75];
+        let result = hermite_resample_matrix(&times, &states, &derivs, 1, &targets);
+        for (i, (&t, &val)) in targets.iter().zip(result.iter()).enumerate() {
+            let expected = t * t * t;
+            assert!(
+                (val - expected).abs() < 1e-12,
+                "t={t}: expected {expected}, got {val} (point {i})"
+            );
+        }
     }
 }

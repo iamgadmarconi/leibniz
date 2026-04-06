@@ -83,7 +83,7 @@ impl<'s> TrajectoryTransform<'s> {
             rejected_steps: traj.metadata().rejected_steps,
         };
 
-        Trajectory::new(dim_times, new_flat, 6, new_frame, new_metadata)
+        Trajectory::new(dim_times, new_flat, 6, new_frame, new_metadata, None)
     }
 
     /// Rotate all states from their current SPICE frame to `target_spice_frame`
@@ -159,7 +159,7 @@ impl<'s> TrajectoryTransform<'s> {
             rejected_steps: traj.metadata().rejected_steps,
         };
 
-        Trajectory::new(traj.times().to_vec(), new_flat, 6, new_frame, new_metadata)
+        Trajectory::new(traj.times().to_vec(), new_flat, 6, new_frame, new_metadata, None)
     }
 
     /// Shift trajectory origin to the Sun by adding the central body's SPICE
@@ -234,7 +234,7 @@ impl<'s> TrajectoryTransform<'s> {
             rejected_steps: traj.metadata().rejected_steps,
         };
 
-        Trajectory::new(traj.times().to_vec(), new_flat, 6, new_frame, new_metadata)
+        Trajectory::new(traj.times().to_vec(), new_flat, 6, new_frame, new_metadata, None)
     }
 
     /// Apply a complete frame conversion pipeline driven by [`OutputFrameSpec`].
@@ -515,6 +515,7 @@ mod tests {
             6,
             cr3bp_nondim_frame(),
             sample_metadata(None),
+            None,
         )
         .unwrap();
 
@@ -557,6 +558,7 @@ mod tests {
             6,
             dimensional_inertial_frame(),
             sample_metadata(None),
+            None,
         )
         .unwrap();
 
@@ -583,6 +585,7 @@ mod tests {
             6,
             dimensional_inertial_frame(),
             sample_metadata(Some(0.0)),
+            None,
         )
         .unwrap();
 
@@ -612,6 +615,7 @@ mod tests {
             6,
             cr3bp_nondim_frame(),
             sample_metadata(Some(0.0)),
+            None,
         )
         .unwrap();
 

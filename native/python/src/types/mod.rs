@@ -1,6 +1,10 @@
 pub mod burn;
+pub mod constellation_result;
 pub mod coverage;
+pub mod coverage_result;
 pub mod cr3bp;
+pub mod cr3bp_results;
+pub mod frame_result;
 pub mod frames;
 pub mod integrator;
 pub mod objectives;
@@ -12,31 +16,37 @@ pub mod transfer;
 use pyo3::{prelude::*, types::PyModule};
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // Integrator types
     m.add_class::<integrator::Integrator>()?;
     m.add_class::<integrator::IntegrationMethod>()?;
-
-    // Perturbation types
     m.add_class::<perturbation::ZonalHarmonics>()?;
     m.add_class::<perturbation::AtmosphericDrag>()?;
     m.add_class::<perturbation::SolarRadiationPressure>()?;
     m.add_class::<perturbation::Egm2008>()?;
     m.add_class::<perturbation::EclipseModel>()?;
-
-    // Burn types
     m.add_class::<burn::ImpulsiveBurn>()?;
     m.add_class::<burn::EventTrigger>()?;
     m.add_class::<burn::BurnFrame>()?;
     m.add_class::<burn::EventCondition>()?;
-
-    // CR3BP types
     m.add_class::<cr3bp::OrbitFamily>()?;
     m.add_class::<cr3bp::Zenith>()?;
     m.add_class::<cr3bp::OrbitSeed>()?;
     m.add_class::<cr3bp::ManifoldConfig>()?;
     m.add_class::<cr3bp::HeteroclinicSectionConfig>()?;
-
-    // Transfer types
+    m.add_class::<cr3bp_results::Cr3bpSystemInfo>()?;
+    m.add_class::<cr3bp_results::Cr3bpStateGeometry>()?;
+    m.add_class::<cr3bp_results::Cr3bpConvertedOutput>()?;
+    m.add_class::<cr3bp_results::Cr3bpLibrationPoint>()?;
+    m.add_class::<cr3bp_results::Cr3bpLibrationPointSet>()?;
+    m.add_class::<cr3bp_results::Cr3bpInitialConditionResult>()?;
+    m.add_class::<cr3bp_results::Cr3bpTrajectoryOverlay>()?;
+    m.add_class::<cr3bp_results::Cr3bpOrbitFamilyResult>()?;
+    m.add_class::<cr3bp_results::Cr3bpManifoldResult>()?;
+    m.add_class::<cr3bp_results::Cr3bpCoefficientTerm>()?;
+    m.add_class::<cr3bp_results::Cr3bpCenterManifoldResult>()?;
+    m.add_class::<cr3bp_results::Cr3bpCenterManifoldMapResult>()?;
+    m.add_class::<cr3bp_results::Cr3bpLiftPointResult>()?;
+    m.add_class::<cr3bp_results::Cr3bpConnectionCandidate>()?;
+    m.add_class::<cr3bp_results::Cr3bpHeteroclinicConnectionsResult>()?;
     m.add_class::<transfer::LambertPath>()?;
     m.add_class::<transfer::LambertBranch>()?;
     m.add_class::<transfer::LambertSolution>()?;
@@ -54,27 +64,44 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<transfer::MgaSolution>()?;
     m.add_class::<transfer::MgaOptimizeResult>()?;
     m.add_class::<transfer::MgaGlobalResult>()?;
-
-    // Frame types
     m.add_class::<frames::FrameType>()?;
-
-    // Objective result types
     m.add_class::<objectives::ObjectivePlanResult>()?;
     m.add_class::<objectives::ObjectiveBurnResult>()?;
     m.add_class::<objectives::ObjectiveStepResult>()?;
-
-    // Result types
     m.add_class::<result::PropagationResult>()?;
     m.add_class::<result::ManeuverResult>()?;
     m.add_class::<result::AccelerationDiagnostics>()?;
-
-    // Coverage types
+    m.add_class::<result::BatchPropagationResult>()?;
+    m.add_class::<result::TrajectoryQuantities>()?;
+    m.add_class::<result::ModelInfo>()?;
+    m.add_class::<result::ObjectiveRecipeInfo>()?;
     m.add_class::<coverage::Sensor>()?;
     m.add_class::<coverage::GroundStation>()?;
     m.add_class::<coverage::CoverageGrid>()?;
-
-    // Trajectory type
+    m.add_class::<coverage_result::AccessWindowResult>()?;
+    m.add_class::<coverage_result::FootprintResult>()?;
+    m.add_class::<coverage_result::FootprintSeriesResult>()?;
+    m.add_class::<coverage_result::SwathResult>()?;
+    m.add_class::<coverage_result::CoverageSummary>()?;
+    m.add_class::<coverage_result::CoverageGridResult>()?;
+    m.add_class::<coverage_result::CoverageBatchItemResult>()?;
+    m.add_class::<coverage_result::CoverageBatchResult>()?;
+    m.add_class::<constellation_result::WalkerCandidate>()?;
+    m.add_class::<constellation_result::WalkerSizingResult>()?;
+    m.add_class::<constellation_result::J2SecularRates>()?;
+    m.add_class::<constellation_result::SubcycleEntry>()?;
+    m.add_class::<constellation_result::RgtSmaResult>()?;
+    m.add_class::<constellation_result::RgtParams>()?;
+    m.add_class::<constellation_result::ConstellationScaling>()?;
+    m.add_class::<constellation_result::CgtSizingResult>()?;
+    m.add_class::<frame_result::TerminatorResult>()?;
+    m.add_class::<frame_result::GroundTrackResult>()?;
+    m.add_class::<frame_result::GroundTracksResult>()?;
+    m.add_class::<frame_result::FrameOutputResult>()?;
+    m.add_class::<frame_result::BatchFrameOutputResult>()?;
+    m.add_class::<frame_result::FrameXyzBasisResult>()?;
+    m.add_class::<frame_result::LvlhBasisResult>()?;
+    m.add_class::<frame_result::FrameVectorsBundleResult>()?;
     m.add_class::<trajectory::Trajectory>()?;
-
     Ok(())
 }
