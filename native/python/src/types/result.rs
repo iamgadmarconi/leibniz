@@ -2,6 +2,7 @@ use numpy::{PyArray1, PyArray2};
 use pyo3::{prelude::*, types::PyDict};
 
 use crate::bindings::py_arrays::flat_to_pyarray2;
+use crate::types::trajectory::Trajectory;
 
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
@@ -17,6 +18,7 @@ pub struct PropagationResult {
     pub(crate) event_state: Option<Vec<f64>>,
     pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
     pub(crate) resolved_maneuver_epochs: Vec<f64>,
+    pub(crate) trajectory: Option<Trajectory>,
 }
 
 #[pymethods]
@@ -77,6 +79,11 @@ impl PropagationResult {
         PyArray1::from_vec(py, self.resolved_maneuver_epochs.clone())
     }
 
+    #[getter]
+    fn trajectory(&self) -> Option<Trajectory> {
+        self.trajectory.clone()
+    }
+
     /// Escape hatch for JSON serialization in server routes.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
@@ -127,6 +134,7 @@ impl PropagationResult {
                 .accel_diagnostics
                 .map(AccelerationDiagnostics::from_core),
             resolved_maneuver_epochs: resp.resolved_maneuver_epochs,
+            trajectory: Some(Trajectory { inner: resp.trajectory }),
         }
     }
 
@@ -146,6 +154,7 @@ impl PropagationResult {
             derivatives_flat: result.derivatives_flat,
             accel_diagnostics: accel_diagnostics.map(AccelerationDiagnostics::from_core),
             resolved_maneuver_epochs: Vec::new(),
+            trajectory: None,
         }
     }
 }
