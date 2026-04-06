@@ -13,7 +13,7 @@ use pyo3::{prelude::*, types::PyDict};
 use crate::bindings::{py_arrays::flat_to_pyarray2, py_errors::to_py_err};
 
 #[pyclass(from_py_object)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Trajectory {
     pub(crate) inner: CoreTrajectory,
 }
