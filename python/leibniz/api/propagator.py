@@ -30,6 +30,14 @@ from leibniz._native import (
     ZonalHarmonics,
     AtmosphericDrag,
     SolarRadiationPressure,
+    TwoBodyModel,
+    Cr3bpModel,
+    NBodyModel,
+    DiagnosticsConfig as NativeDiagnosticsConfig,
+    PyPropagationRequest,
+    ImpulsiveBurn as NativeImpulsiveBurn,
+    EventTrigger as NativeEventTrigger,
+    BurnFrame as NativeBurnFrame,
 )
 
 
@@ -162,19 +170,19 @@ class Propagator:
         # Build shared ephemeris tables for n-body (computed once, shared across all requests)
         shared_nbody = self._build_shared_nbody(scenario, time_span) if isinstance(scenario.dynamics, NBodyDynamics) else None
 
-        request_dicts: list[dict[str, Any]] = []
+        typed_requests: list[PyPropagationRequest] = []
         batch_row_to_sc_index: list[int] = []
         results: list[Optional[PropagationResult]] = [None] * len(spacecraft_list)
 
         for idx, (sc, sc_burns) in enumerate(zip(spacecraft_list, burns_list)):
-            req = self._build_request(
+            req = self._build_typed_request(
                 scenario, sc, time_span, num_points, sc_burns, diagnostics, shared_nbody,
             )
-            request_dicts.append(req)
+            typed_requests.append(req)
             batch_row_to_sc_index.append(idx)
 
-        if request_dicts:
-            batch_result = _native.integrate_batch_heterogeneous(request_dicts)
+        if typed_requests:
+            batch_result = _native.propagate_batch_typed(typed_requests)
             for row, sc_idx in enumerate(batch_row_to_sc_index):
                 sc = spacecraft_list[sc_idx]
                 native_result = batch_result.results[row]
@@ -320,6 +328,216 @@ class Propagator:
             raise ValidationError(f"Unsupported dynamics type: {type(dynamics).__name__}")
 
         return req
+
+    # -- Typed request building ------------------------------------------------
+
+    def _build_typed_request(
+        self,
+        scenario: Scenario,
+        spacecraft: Spacecraft,
+        time_span: tuple[float, float],
+        num_points: int,
+        burns: Optional[list[BaseBurnSpec]],
+        diagnostics_override: Optional[AccelerationDiagnosticsConfig],
+        shared_nbody: Optional[dict[str, Any]],
+    ) -> PyPropagationRequest:
+        """Build a typed PyPropagationRequest for propagate_batch_typed."""
+        dynamics = scenario.dynamics
+        if dynamics is None:
+            raise ValidationError("Scenario has no dynamics set.")
+        if spacecraft.state is None:
+            raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state. Call set_state() first.")
+
+        y0 = self._resolve_initial_state(scenario, spacecraft)
+        t_eval = np.linspace(time_span[0], time_span[1], num_points).tolist()
+
+        # Integrator
+        diag_cfg = diagnostics_override or self._diagnostics
+        max_steps = self._config.max_steps
+        if diag_cfg and diag_cfg.enabled:
+            max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
+        integrator = NativeIntegrator(
+            method=self._config.method.value,
+            rtol=self._config.rtol,
+            atol=self._config.atol,
+            max_step=self._config.max_step,
+            min_step=self._config.min_step,
+            max_steps=max_steps,
+            order=self._config.order,
+        )
+
+        # Diagnostics
+        if diag_cfg and diag_cfg.enabled:
+            native_diag = NativeDiagnosticsConfig(enabled=True, max_points=diag_cfg.max_points)
+        else:
+            native_diag = NativeDiagnosticsConfig(enabled=False)
+
+        # Perturbations (already returns typed native objects)
+        perturbations = self._build_perturbations(scenario, spacecraft)
+
+        # Burns
+        typed_burns: list[NativeImpulsiveBurn] = []
+        if burns:
+            is_nbody = isinstance(dynamics, NBodyDynamics)
+            body_names = dynamics.bodies if is_nbody else None
+            epoch_et = dynamics.epoch.value if is_nbody else None
+            for b in burns:
+                typed_burn = self._build_typed_burn(b, body_names, is_nbody, epoch_et)
+                typed_burns.append(typed_burn)
+
+        # Model
+        if isinstance(dynamics, TwoBodyDynamics):
+            model = TwoBodyModel(mu=dynamics.mu)
+        elif isinstance(dynamics, NBodyDynamics):
+            if shared_nbody is None:
+                raise ValidationError("N-body shared data not built")
+            model = NBodyModel(
+                central_mu=shared_nbody["central_mu"],
+                third_body_mus=list(shared_nbody["third_body_mus"]),
+                third_body_positions_flat=list(shared_nbody["third_body_positions_flat"]),
+                sample_times=list(shared_nbody["sample_times_rel"]),
+                n_third_bodies=shared_nbody["n_third_bodies"],
+                all_positions_flat=list(shared_nbody["all_positions_flat"]) if shared_nbody.get("all_positions_flat") is not None else None,
+                all_n_bodies=shared_nbody.get("all_n_bodies"),
+                sun_body_index=shared_nbody.get("all_sun_idx"),
+                central_body_index=shared_nbody.get("all_central_idx"),
+            )
+        elif isinstance(dynamics, CR3BPDynamics):
+            mu = dynamics.mu if dynamics.mu is not None else _native.cr3bp_mu_for_system(dynamics.system)
+            model = Cr3bpModel(mu=mu)
+        else:
+            raise ValidationError(f"Unsupported dynamics type: {type(dynamics).__name__}")
+
+        # Epoch and central body
+        epoch_et = scenario.epoch.value if scenario.epoch is not None else None
+        central_body = scenario.central_body or None
+        central_body_spice_id = None
+        if isinstance(dynamics, TwoBodyDynamics) and central_body and scenario.epoch:
+            ephemeris = EphemerisService.get()
+            entry = ephemeris.resolve_body(central_body)
+            central_body_spice_id = str(entry.spice_id)
+
+        return PyPropagationRequest(
+            model=model,
+            y0=y0.tolist() if hasattr(y0, "tolist") else list(y0),
+            t_eval=t_eval,
+            integrator=integrator,
+            perturbations=perturbations if perturbations else None,
+            burns=typed_burns if typed_burns else None,
+            diagnostics=native_diag,
+            epoch_et=epoch_et,
+            central_body=central_body,
+            central_body_spice_id=central_body_spice_id,
+        )
+
+    @staticmethod
+    def _build_typed_burn(
+        burn: BaseBurnSpec,
+        body_names: Optional[list[str]],
+        is_nbody: bool,
+        epoch_et: Optional[float],
+    ) -> NativeImpulsiveBurn:
+        """Convert a Python BaseBurnSpec to a typed NativeImpulsiveBurn."""
+        dv = burn.delta_v.to_list() if hasattr(burn, "delta_v") else [0.0, 0.0, 0.0]
+        frame_ref = burn.delta_v.frame if hasattr(burn, "delta_v") else None
+
+        # Map Python frame enum to native BurnFrame
+        if frame_ref in INERTIAL_FRAMES:
+            native_frame = NativeBurnFrame.Inertial
+        elif frame_ref == ReferenceFrame.LVLH:
+            native_frame = NativeBurnFrame.LVLH
+        elif frame_ref == ReferenceFrame.VNB:
+            native_frame = NativeBurnFrame.VNB
+        else:
+            native_frame = NativeBurnFrame.Inertial
+
+        frame_origin: Optional[list[float]] = None
+        frame_body: Optional[str] = burn.frame_origin_body
+
+        # N-body inertial burns: rotate dv from J2000 to ECLIPJ2000
+        if is_nbody and native_frame == NativeBurnFrame.Inertial:
+            rotated = _native.spice_rotate_state(
+                [0.0, 0.0, 0.0, dv[0], dv[1], dv[2]],
+                "J2000", "ECLIPJ2000", 0.0,
+            )
+            dv = [rotated[3], rotated[4], rotated[5]]
+
+        # Event-triggered burn
+        if burn.trigger is not None:
+            trig = burn.trigger
+
+            # Resolve body index
+            body_index = None
+            if trig.body and body_names:
+                body_name = trig.body.strip().lower()
+                body_index = next(
+                    (i for i, b in enumerate(body_names) if b.strip().lower() == body_name),
+                    None,
+                )
+            elif trig.condition.requires_body and body_names:
+                body_index = next(
+                    (i for i, b in enumerate(body_names) if b.strip().lower() != "sun"),
+                    0,
+                )
+
+            # SOI radius for soi_entry/soi_exit
+            soi_radius_km = None
+            if trig.condition in (EventCondition.SOI_ENTRY, EventCondition.SOI_EXIT):
+                if body_index is not None and body_names:
+                    soi = resolve_soi_km(body_names[body_index])
+                    if soi > 0:
+                        soi_radius_km = soi
+
+            window = [float(x) for x in trig.window] if trig.window is not None else None
+
+            native_trigger = NativeEventTrigger(
+                condition=trig.condition.value,
+                occurrence=trig.occurrence,
+                offset=trig.offset,
+                threshold=trig.threshold,
+                direction=trig.direction.value,
+                window=window,
+                body_index=body_index,
+                soi_radius_km=soi_radius_km,
+            )
+
+            # VNB burns in N-body: resolve frame_origin from body state
+            if is_nbody and native_frame == NativeBurnFrame.VNB and frame_body:
+                # Cannot resolve epoch for event-triggered burns at build time;
+                # frame_body will be used by Rust at burn time.
+                pass
+
+            return NativeImpulsiveBurn.on_event(
+                trigger=native_trigger,
+                dv=dv,
+                frame=native_frame,
+                frame_origin=frame_origin,
+                frame_body=frame_body,
+            )
+
+        # Epoch-triggered burn
+        if burn.epoch_with_frame is not None:
+            burn_epoch = burn.epoch_with_frame.epoch.value
+        else:
+            burn_epoch = 0.0
+
+        # VNB burns in N-body with frame_origin_body: resolve body state
+        if is_nbody and native_frame == NativeBurnFrame.VNB and frame_body and epoch_et is not None:
+            try:
+                body_state = EphemerisService.get().get_body_state(
+                    frame_body, epoch_et + burn_epoch,
+                )
+                frame_origin = list(body_state[:6])
+            except Exception:
+                pass
+
+        return NativeImpulsiveBurn.at_epoch(
+            epoch=burn_epoch,
+            dv=dv,
+            frame=native_frame,
+            frame_origin=frame_origin,
+            frame_body=frame_body,
+        )
 
     def _build_shared_nbody(
         self,
