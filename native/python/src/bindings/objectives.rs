@@ -13,6 +13,7 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 
+use crate::types::result::ObjectiveRecipeInfo;
 use crate::{bindings::py_errors::to_py_err, types::objectives::ObjectivePlanResult};
 
 // ---------------------------------------------------------------------------
@@ -602,16 +603,13 @@ fn list_available_recipes(
     let service = ObjectivePlanner::new();
     let recipes = service.list_available(&obj, &ctx);
 
-    let out = PyList::empty(py);
-    for info in &recipes {
-        let d = PyDict::new(py);
-        d.set_item("name", &info.name)?;
-        d.set_item("description", &info.description)?;
-        d.set_item("score", info.score)?;
-        out.append(d)?;
-    }
+    let out: Vec<ObjectiveRecipeInfo> = recipes.iter().map(|info| ObjectiveRecipeInfo {
+        name: info.name.clone(),
+        description: info.description.clone(),
+        score: info.score,
+    }).collect();
 
-    Ok(out.into())
+    Ok(out.into_pyobject(py)?.into_any().unbind())
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

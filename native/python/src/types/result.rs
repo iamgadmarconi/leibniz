@@ -386,7 +386,7 @@ impl AccelerationDiagnostics {
 // Batch propagation result
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct BatchPropagationResult {
     pub(crate) results: Vec<Option<PropagationResult>>,
@@ -442,7 +442,7 @@ impl BatchPropagationResult {
 // Trajectory derived quantities
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct TrajectoryQuantities {
     pub(crate) radius: Vec<f64>,
@@ -498,7 +498,7 @@ impl TrajectoryQuantities {
 // Model info
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ModelInfo {
     pub(crate) id: String,
@@ -536,7 +536,7 @@ impl ModelInfo {
 // Objective recipe info
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ObjectiveRecipeInfo {
     pub(crate) name: String,

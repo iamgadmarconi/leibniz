@@ -21,8 +21,8 @@ def _unpack_frame_ephemeris(result: dict) -> dict:
     array alongside a separate ``body_names`` list.  This helper merges
     them back into the dict the rest of the stack expects.
     """
-    raw = result.get("body_ephemeris")
-    names = result.get("body_names")
+    raw = result.body_ephemeris
+    names = result.body_names
     if names is not None and raw is not None and hasattr(raw, "__len__"):
         result["body_ephemeris"] = {
             name: raw[i].tolist() if hasattr(raw[i], "tolist") else raw[i]
@@ -110,7 +110,7 @@ class Frames:
             self._frame_params or {},
         ))
 
-        transformed_states = raw.get("states", states)
+        transformed_states = raw.trajectory_states if raw.trajectory_states is not None else states
         if hasattr(transformed_states, "tolist"):
             transformed_states = transformed_states.tolist()
 
@@ -216,8 +216,8 @@ class Frames:
         if raw is None:
             return GroundTrack(latitudes=[], longitudes=[])
 
-        latitudes = raw.get("lat", [])
-        longitudes = raw.get("lon", [])
+        latitudes = raw.lat
+        longitudes = raw.lon
 
         if hasattr(latitudes, "tolist"):
             latitudes = latitudes.tolist()

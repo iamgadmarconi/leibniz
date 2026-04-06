@@ -178,9 +178,9 @@ class Propagator:
             batch_result = _native.integrate_batch_heterogeneous(request_dicts)
             for row, sc_idx in enumerate(batch_row_to_sc_index):
                 sc = spacecraft_list[sc_idx]
-                native_result = batch_result["results"][row]
+                native_result = batch_result.results[row]
                 if native_result is None:
-                    error_msg = batch_result["errors"][row]
+                    error_msg = batch_result.errors[row]
                     raise ValidationError(f"Propagation failed for '{sc.name}': {error_msg}")
                 results[sc_idx] = self._postprocess(native_result, scenario, num_points)
 
@@ -910,7 +910,7 @@ class Propagator:
         result = _native.reframe_accel_spice_constant(raw_dict, input_frame, "ECLIPJ2000", epoch)
 
         # Unpack flat result back to values_by_term
-        result_flat = list(result["values_flat"])
+        result_flat = list(list(result.values_flat))
         result_arr = np.array(result_flat, dtype=np.float64).reshape(n_samples, n_terms, 3)
         rotated_values: dict[str, list[list[float]]] = {
             diag.term_ids[j]: result_arr[:, j, :].tolist() for j in range(n_terms)

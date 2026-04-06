@@ -159,7 +159,7 @@ class CoverageAnalyzer:
             brent_tol_s=cfg.brent_tol_s,
             tca_tol_s=cfg.tca_tol_s,
         )
-        return [AccessWindowResult(**w) for w in results]
+        return [AccessWindowResult(**w.to_dict()) for w in results]
 
     def elevation_series_raw(
         self,
@@ -196,12 +196,12 @@ class CoverageAnalyzer:
         if result is None:
             return None
         return FootprintResult(
-            epoch_s=result["epoch_s"],
-            center_lat_deg=result["center_lat_deg"],
-            center_lon_deg=result["center_lon_deg"],
-            boundary_lat_deg=result["boundary_lat_deg"].tolist(),
-            boundary_lon_deg=result["boundary_lon_deg"].tolist(),
-            area_km2=result["area_km2"],
+            epoch_s=result.epoch_s,
+            center_lat_deg=result.center_lat_deg,
+            center_lon_deg=result.center_lon_deg,
+            boundary_lat_deg=result.boundary_lat_deg.tolist(),
+            boundary_lon_deg=result.boundary_lon_deg.tolist(),
+            area_km2=result.area_km2,
         )
 
     def swath_raw(
@@ -221,14 +221,14 @@ class CoverageAnalyzer:
             body_radius_km=self._body_radius_km,
         )
         return SwathResult(
-            epochs=result["epochs"].tolist(),
-            center_lat_deg=result["center_lat_deg"].tolist(),
-            center_lon_deg=result["center_lon_deg"].tolist(),
-            left_lat_deg=result["left_lat_deg"].tolist(),
-            left_lon_deg=result["left_lon_deg"].tolist(),
-            right_lat_deg=result["right_lat_deg"].tolist(),
-            right_lon_deg=result["right_lon_deg"].tolist(),
-            swath_width_km=result["swath_width_km"].tolist(),
+            epochs=result.epochs.tolist(),
+            center_lat_deg=result.center_lat_deg.tolist(),
+            center_lon_deg=result.center_lon_deg.tolist(),
+            left_lat_deg=result.left_lat_deg.tolist(),
+            left_lon_deg=result.left_lon_deg.tolist(),
+            right_lat_deg=result.right_lat_deg.tolist(),
+            right_lon_deg=result.right_lon_deg.tolist(),
+            swath_width_km=result.swath_width_km.tolist(),
         )
 
     def footprint_series_raw(
@@ -257,18 +257,18 @@ class CoverageAnalyzer:
             body_center_ecl=np.ascontiguousarray(body_center_ecl, dtype=np.float64) if body_center_ecl is not None else None,
         )
 
-        ecl_raw = result.get("boundaries_ecl_km")
+        ecl_raw = result.boundaries_ecl_km
         boundaries_ecl = None
         if ecl_raw is not None:
             boundaries_ecl = [arr.tolist() for arr in ecl_raw]
 
         return FootprintSeriesResult(
-            epochs=result["epochs"].tolist(),
-            centers_lat_deg=result["centers_lat_deg"].tolist(),
-            centers_lon_deg=result["centers_lon_deg"].tolist(),
-            boundaries_lat_deg=[arr.tolist() for arr in result["boundaries_lat_deg"]],
-            boundaries_lon_deg=[arr.tolist() for arr in result["boundaries_lon_deg"]],
-            areas_km2=result["areas_km2"].tolist(),
+            epochs=result.epochs.tolist(),
+            centers_lat_deg=result.centers_lat_deg.tolist(),
+            centers_lon_deg=result.centers_lon_deg.tolist(),
+            boundaries_lat_deg=[arr.tolist() for arr in result.boundaries_lat_deg],
+            boundaries_lon_deg=[arr.tolist() for arr in result.boundaries_lon_deg],
+            areas_km2=result.areas_km2.tolist(),
             boundaries_ecl_km=boundaries_ecl,
         )
 
@@ -299,18 +299,18 @@ class CoverageAnalyzer:
             grid=native_grid,
         )
 
-        cells = result["cells"]
-        summary_d = result["summary"]
+        # Grid result has columnar arrays directly
+        summary_d = result.summary.to_dict()
 
         return CoverageGridResult(
-            n_lat=result["n_lat"],
-            n_lon=result["n_lon"],
-            lat_deg=cells["lat_deg"].tolist(),
-            lon_deg=cells["lon_deg"].tolist(),
-            num_passes=cells["num_passes"].tolist(),
-            total_dwell_s=cells["total_dwell_s"].tolist(),
-            mean_revisit_s=cells["mean_revisit_s"].tolist(),
-            max_gap_s=cells["max_gap_s"].tolist(),
+            n_lat=result.n_lat,
+            n_lon=result.n_lon,
+            lat_deg=result.lat_deg.tolist(),
+            lon_deg=result.lon_deg.tolist(),
+            num_passes=result.num_passes.tolist(),
+            total_dwell_s=result.total_dwell_s.tolist(),
+            mean_revisit_s=result.mean_revisit_s.tolist(),
+            max_gap_s=result.max_gap_s.tolist(),
             summary=CoverageSummaryResult(**summary_d),
         )
 
@@ -423,9 +423,9 @@ class CoverageAnalyzer:
 
         # Unpack results parallel to input
         results = []
-        for i, r in enumerate(batch_result["results"]):
+        for i, r in enumerate(batch_result.results):
             if r is None:
-                error = batch_result["errors"][i]
+                error = batch_result.errors[i]
                 results.append({"error": str(error) if error else "Unknown error"})
             else:
                 results.append(r)
@@ -474,7 +474,7 @@ class CoverageAnalyzer:
             self._body_radius_km, cfg.brent_tol_s, cfg.tca_tol_s,
         )
         return [
-            [AccessWindowResult(**w) for w in traj_windows]
+            [AccessWindowResult(**w.to_dict()) for w in traj_windows]
             for traj_windows in batch_results
         ]
 

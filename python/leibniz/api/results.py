@@ -1,4 +1,4 @@
-"""Rich result wrappers — analysis helpers on top of Pydantic models."""
+"""Rich result wrappers — analysis helpers on top of native Trajectory."""
 
 from __future__ import annotations
 
@@ -8,34 +8,46 @@ import numpy as np
 
 import leibniz._native as _native
 
-from ..types.models.trajectory import Trajectory
-
 
 class TrajectoryResult:
-    """Rich wrapper around a Trajectory model with numpy-backed analysis helpers.
+    """Rich wrapper around a native ``_native.Trajectory`` with numpy-backed analysis helpers.
 
-    Provides computed properties and interpolation without modifying the
-    underlying Pydantic model.
+    The underlying Rust trajectory handles interpolation, resampling,
+    and frame conversion.  This wrapper adds lazy numpy caching (to
+    avoid repeated PyO3 boundary crossings) and derived-quantity
+    helpers that operate on numpy arrays.
 
     Usage::
 
-        result = TrajectoryResult(trajectory)
+        result = TrajectoryResult(native_trajectory)
         result.positions      # (n, 3) ndarray
         result.velocities     # (n, 3) ndarray
         result.duration        # seconds
         result.state_at(3600)  # interpolated state at t=3600s
     """
 
-    def __init__(self, trajectory: Trajectory) -> None:
-        self._trajectory = trajectory
+    def __init__(self, trajectory: _native.Trajectory) -> None:
+        self._traj = trajectory
         self._times_arr: Optional[np.ndarray] = None
         self._states_arr: Optional[np.ndarray] = None
         self._derived: Optional[dict] = None
 
+    # -- Direct access to native object -------------------------------------
+
     @property
-    def model(self) -> Trajectory:
-        """The underlying Pydantic model."""
-        return self._trajectory
+    def native(self) -> _native.Trajectory:
+        """The underlying native Trajectory (for passing to Frames/Coverage)."""
+        return self._traj
+
+    @property
+    def model(self) -> _native.Trajectory:
+        """The underlying native Trajectory.
+
+        .. deprecated::
+            Prefer ``.native``. This property exists for backward
+            compatibility and will be updated in Phase 4.
+        """
+        return self._traj
 
     # -- Lazy numpy arrays ---------------------------------------------------
 
@@ -43,62 +55,76 @@ class TrajectoryResult:
     def times(self) -> np.ndarray:
         """(n,) time array in seconds."""
         if self._times_arr is None:
-            self._times_arr = np.asarray(self._trajectory.times, dtype=np.float64)
+            self._times_arr = np.asarray(self._traj.times, dtype=np.float64)
         return self._times_arr
 
     @property
     def states(self) -> np.ndarray:
-        """(n, 6) state matrix [x, y, z, vx, vy, vz] in km, km/s."""
+        """(n, dim) state matrix [x, y, z, vx, vy, vz, ...] in km, km/s."""
         if self._states_arr is None:
-            self._states_arr = np.asarray(self._trajectory.states, dtype=np.float64)
+            self._states_arr = np.asarray(self._traj.states, dtype=np.float64)
         return self._states_arr
 
-    # -- Computed properties -------------------------------------------------
+    # -- Computed properties (delegated to native) ---------------------------
 
     @property
     def positions(self) -> np.ndarray:
         """(n, 3) position vectors in km."""
-        return self.states[:, :3]
+        return np.asarray(self._traj.positions)
 
     @property
     def velocities(self) -> np.ndarray:
         """(n, 3) velocity vectors in km/s."""
-        return self.states[:, 3:6]
+        return np.asarray(self._traj.velocities)
 
     @property
     def duration(self) -> float:
         """Total duration in seconds."""
-        t = self.times
-        return float(t[-1] - t[0])
+        return float(self._traj.duration)
 
     @property
     def num_points(self) -> int:
-        return len(self._trajectory.times)
+        return self._traj.n_points
 
     @property
     def initial_state(self) -> np.ndarray:
-        """(6,) initial state vector."""
-        return self.states[0]
+        """(dim,) initial state vector."""
+        return np.asarray(self._traj.initial_state, dtype=np.float64)
 
     @property
     def final_state(self) -> np.ndarray:
-        """(6,) final state vector."""
-        return self.states[-1]
+        """(dim,) final state vector."""
+        return np.asarray(self._traj.final_state, dtype=np.float64)
+
+    # -- Convenience metadata properties ------------------------------------
+
+    @property
+    def epoch_et(self) -> Optional[float]:
+        """Epoch in ET seconds past J2000, if set."""
+        return self._traj.epoch_et
+
+    @property
+    def central_body(self) -> Optional[str]:
+        """Central body name, if set."""
+        return self._traj.central_body
+
+    @property
+    def frame(self) -> str:
+        """Reference frame string."""
+        return self._traj.frame
 
     # -- Interpolation -------------------------------------------------------
 
     def state_at(self, t: float) -> np.ndarray:
-        """Interpolate the state vector at time t using the native resampler."""
-        target = np.array([t], dtype=np.float64)
-        resampled = _native.resample_trajectory(self.times, self.states, target)
-        return np.asarray(resampled[0], dtype=np.float64)
+        """Interpolate the state vector at time *t* using native Hermite/linear."""
+        return np.asarray(self._traj.interpolate_at(t), dtype=np.float64)
 
     def position_at(self, t: float) -> np.ndarray:
-        """Interpolate the position at time t."""
+        """Interpolate the position at time *t*."""
         return self.state_at(t)[:3]
 
     def velocity_at(self, t: float) -> np.ndarray:
-        """Interpolate the velocity at time t."""
+        """Interpolate the velocity at time *t*."""
         return self.state_at(t)[3:6]
 
     # -- Derived quantities --------------------------------------------------
@@ -112,55 +138,45 @@ class TrajectoryResult:
     def radius(self) -> np.ndarray:
         """(n,) orbital radius magnitude in km."""
         self._ensure_derived()
-        return self._derived["radius"]
+        return self._derived.radius
 
     def speed(self) -> np.ndarray:
         """(n,) speed magnitude in km/s."""
         self._ensure_derived()
-        return self._derived["speed"]
+        return self._derived.speed
 
     def specific_energy(self, mu: float) -> np.ndarray:
         """(n,) specific orbital energy [km^2/s^2]."""
         result = _native.trajectory_derived_quantities(self.states, mu=mu)
-        return result["specific_energy"]
+        return result.specific_energy
 
     def angular_momentum(self) -> np.ndarray:
         """(n, 3) specific angular momentum vectors [km^2/s]."""
         self._ensure_derived()
-        return self._derived["angular_momentum"]
+        return self._derived.angular_momentum
 
     def angular_momentum_magnitude(self) -> np.ndarray:
         """(n,) specific angular momentum magnitude [km^2/s]."""
         self._ensure_derived()
-        return self._derived["angular_momentum_magnitude"]
+        return self._derived.angular_momentum_magnitude
 
     # -- Resampling ----------------------------------------------------------
 
     def resample(self, num_points: int) -> TrajectoryResult:
         """Resample the trajectory to a uniform grid of *num_points* points.
 
-        Uses the native cubic-interpolation resampler for smooth results.
+        Delegates to the native ``Trajectory.resample()`` which uses
+        Hermite interpolation when derivative data is available.
         """
-        t = self.times
-        target_times = np.linspace(float(t[0]), float(t[-1]), num_points)
-        return self.resample_at(target_times)
+        return TrajectoryResult(self._traj.resample(num_points))
 
     def resample_at(self, target_times: np.ndarray | list[float]) -> TrajectoryResult:
-        """Resample the trajectory at explicit *target_times*."""
+        """Resample the trajectory at explicit *target_times*.
+
+        Delegates to the native ``Trajectory.sample_at()``.
+        """
         target_arr = np.asarray(target_times, dtype=np.float64)
-        resampled_states = _native.resample_trajectory(
-            self.times, self.states, target_arr,
-        )
-        if hasattr(resampled_states, "tolist"):
-            resampled_states = resampled_states.tolist()
-        resampled = Trajectory(
-            times=target_arr.tolist(),
-            states=resampled_states,
-            frame=self._trajectory.frame,
-            epoch_offset=self._trajectory.epoch_offset,
-            central_body=self._trajectory.central_body,
-        )
-        return TrajectoryResult(resampled)
+        return TrajectoryResult(self._traj.sample_at(target_arr))
 
     # -- Slicing -------------------------------------------------------------
 
@@ -168,14 +184,15 @@ class TrajectoryResult:
         """Extract a time window from the trajectory."""
         times = self.times
         mask = (times >= t_start) & (times <= t_end)
-        sliced = Trajectory(
-            times=[float(t) for t in times[mask]],
-            states=[list(s) for s in self.states[mask]],
-            frame=self._trajectory.frame,
-            epoch_offset=self._trajectory.epoch_offset,
-            central_body=self._trajectory.central_body,
+        sliced_times = np.ascontiguousarray(times[mask])
+        sliced_states = np.ascontiguousarray(self.states[mask])
+        native_sliced = _native.Trajectory(
+            sliced_times,
+            sliced_states,
+            central_body=self._traj.central_body,
+            epoch_et=self._traj.epoch_et,
         )
-        return TrajectoryResult(sliced)
+        return TrajectoryResult(native_sliced)
 
     # -- Introspection -------------------------------------------------------
 
