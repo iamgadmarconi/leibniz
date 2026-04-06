@@ -203,7 +203,7 @@ class Propagator:
         num_points: int,
         burns: Optional[list[BaseBurnSpec]],
         diagnostics_override: Optional[AccelerationDiagnosticsConfig],
-        shared_nbody: Optional[dict[str, Any]],
+        shared_nbody: Optional[Any],
     ) -> PyPropagationRequest:
         """Build a typed PyPropagationRequest for propagate_batch_typed."""
         dynamics = scenario.dynamics
@@ -254,17 +254,7 @@ class Propagator:
         elif isinstance(dynamics, NBodyDynamics):
             if shared_nbody is None:
                 raise ValidationError("N-body shared data not built")
-            model = NBodyModel(
-                central_mu=shared_nbody["central_mu"],
-                third_body_mus=list(shared_nbody["third_body_mus"]),
-                third_body_positions_flat=list(shared_nbody["third_body_positions_flat"]),
-                sample_times=list(shared_nbody["sample_times_rel"]),
-                n_third_bodies=shared_nbody["n_third_bodies"],
-                all_positions_flat=list(shared_nbody["all_positions_flat"]) if shared_nbody.get("all_positions_flat") is not None else None,
-                all_n_bodies=shared_nbody.get("all_n_bodies"),
-                sun_body_index=shared_nbody.get("all_sun_idx"),
-                central_body_index=shared_nbody.get("all_central_idx"),
-            )
+            model = shared_nbody  # Already an NBodyModel from _build_shared_nbody
         elif isinstance(dynamics, CR3BPDynamics):
             mu = dynamics.mu if dynamics.mu is not None else _native.cr3bp_mu_for_system(dynamics.system)
             model = Cr3bpModel(mu=mu)
@@ -380,80 +370,23 @@ class Propagator:
         self,
         scenario: Scenario,
         time_span: tuple[float, float],
-    ) -> dict[str, Any]:
-        """Pre-compute n-body ephemeris tables shared across all spacecraft.
-
-        Uses the indirect (relative) formulation: the central body provides
-        the Keplerian term, and all other bodies contribute third-body
-        perturbation accelerations.  SPICE is queried with the central body
-        as observer so that all positions are central-body-relative.
-        """
+    ) -> "NBodyModel":
+        """Pre-compute n-body ephemeris via the Rust SPICE builder."""
         dynamics: NBodyDynamics = scenario.dynamics  # type: ignore[assignment]
         ephemeris = EphemerisService.get()
-        epoch = dynamics.epoch.value
         central = scenario.central_body
         if not central:
             raise ValidationError("N-body dynamics requires a central body")
 
-        sample_times = ephemeris.compute_sample_times(
-            epoch + time_span[0], epoch + time_span[1],
+        bodies_info = []
+        for name in dynamics.bodies:
+            entry = ephemeris.resolve_body(name)
+            bodies_info.append((name, str(entry.spice_id), float(entry.mu)))
+
+        return _native.build_nbody_ephemeris(
+            bodies_info, central, dynamics.epoch.value,
+            time_span[0], time_span[1],
         )
-
-        # All selected bodies (the central body's gravity is handled by
-        # central_mu, so it is excluded from the third-body arrays).
-        body_names = list(dynamics.bodies)
-        body_names_lower = [b.strip().lower() for b in body_names]
-
-        # Query SPICE with the central body as observer — positions are
-        # now relative to the central body instead of the Sun.
-        tables = ephemeris.build_ephemeris_tables(
-            body_names, sample_times, observer=central,
-        )
-
-        # Separate the central body from the third bodies.
-        central_lower = central.strip().lower()
-        central_table_idx = next(
-            (i for i, b in enumerate(body_names_lower) if b == central_lower),
-            None,
-        )
-        central_mu = (
-            tables[central_table_idx]["mu"]
-            if central_table_idx is not None
-            else ephemeris.resolve_body(central).mu
-        )
-
-        # Third-body mus and positions (exclude central body).
-        third_body_mus = []
-        third_body_positions = []
-        for i, table in enumerate(tables):
-            if i == central_table_idx:
-                continue
-            third_body_mus.append(table["mu"])
-            third_body_positions.extend(table["positions"])
-
-        sample_times_rel = np.asarray(
-            [s - epoch for s in sample_times], dtype=np.float64,
-        )
-
-        return {
-            "central_mu": float(central_mu),
-            "third_body_mus": np.asarray(third_body_mus, dtype=np.float64),
-            "third_body_positions_flat": np.asarray(
-                third_body_positions, dtype=np.float64,
-            ),
-            "sample_times_rel": sample_times_rel,
-            "n_third_bodies": len(third_body_mus),
-            # Keep full provider bundle for N-body perturbation providers.
-            "all_positions_flat": np.asarray(
-                [p for t in tables for p in t["positions"]], dtype=np.float64,
-            ),
-            "all_n_bodies": len(tables),
-            "all_sun_idx": next(
-                (i for i, b in enumerate(body_names_lower) if b == "sun"),
-                None,
-            ),
-            "all_central_idx": central_table_idx,
-        }
 
     # -- Postprocessing (common for single and batch) ------------------------
 
