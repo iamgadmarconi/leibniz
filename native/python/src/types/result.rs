@@ -1,11 +1,11 @@
+use native_core::spice::SpiceBackend;
 use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array3};
 use pyo3::{prelude::*, types::PyDict};
 
-use native_core::spice::SpiceBackend;
-
-use crate::bindings::py_arrays::flat_to_pyarray2;
-use crate::bindings::py_errors::to_py_err;
-use crate::types::trajectory::Trajectory;
+use crate::{
+    bindings::{py_arrays::flat_to_pyarray2, py_errors::to_py_err},
+    types::trajectory::Trajectory,
+};
 
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
@@ -142,7 +142,9 @@ impl PropagationResult {
                 .accel_diagnostics
                 .map(AccelerationDiagnostics::from_core),
             resolved_maneuver_epochs: resp.resolved_maneuver_epochs,
-            trajectory: Some(Trajectory { inner: resp.trajectory }),
+            trajectory: Some(Trajectory {
+                inner: resp.trajectory,
+            }),
         }
     }
 
@@ -399,15 +401,25 @@ pub struct BatchPropagationResult {
 #[pymethods]
 impl BatchPropagationResult {
     #[getter]
-    fn results(&self) -> Vec<Option<PropagationResult>> { self.results.clone() }
+    fn results(&self) -> Vec<Option<PropagationResult>> {
+        self.results.clone()
+    }
     #[getter]
-    fn errors(&self) -> Vec<Option<String>> { self.errors.clone() }
+    fn errors(&self) -> Vec<Option<String>> {
+        self.errors.clone()
+    }
     #[getter]
-    fn wall_time_ms(&self) -> f64 { self.wall_time_ms }
+    fn wall_time_ms(&self) -> f64 {
+        self.wall_time_ms
+    }
     #[getter]
-    fn success_count(&self) -> usize { self.success_count }
+    fn success_count(&self) -> usize {
+        self.success_count
+    }
     #[getter]
-    fn failure_count(&self) -> usize { self.failure_count }
+    fn failure_count(&self) -> usize {
+        self.failure_count
+    }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let results_list = pyo3::types::PyList::empty(py);
@@ -434,7 +446,10 @@ impl BatchPropagationResult {
     }
 
     fn __repr__(&self) -> String {
-        format!("BatchPropagationResult(success={}, failure={})", self.success_count, self.failure_count)
+        format!(
+            "BatchPropagationResult(success={}, failure={})",
+            self.success_count, self.failure_count
+        )
     }
 }
 
@@ -456,9 +471,13 @@ pub struct TrajectoryQuantities {
 #[pymethods]
 impl TrajectoryQuantities {
     #[getter]
-    fn radius<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> { PyArray1::from_vec(py, self.radius.clone()) }
+    fn radius<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.radius.clone())
+    }
     #[getter]
-    fn speed<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> { PyArray1::from_vec(py, self.speed.clone()) }
+    fn speed<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.speed.clone())
+    }
     #[getter]
     fn specific_energy<'py>(&self, py: Python<'py>) -> Py<PyAny> {
         match &self.specific_energy {
@@ -479,18 +498,35 @@ impl TrajectoryQuantities {
         let d = PyDict::new(py);
         d.set_item("radius", self.radius(py))?;
         d.set_item("speed", self.speed(py))?;
-        if self.specific_energy.is_some() { d.set_item("specific_energy", self.specific_energy(py))?; }
+        if self.specific_energy.is_some() {
+            d.set_item("specific_energy", self.specific_energy(py))?;
+        }
         d.set_item("angular_momentum", self.angular_momentum(py)?)?;
-        d.set_item("angular_momentum_magnitude", self.angular_momentum_magnitude(py))?;
+        d.set_item(
+            "angular_momentum_magnitude",
+            self.angular_momentum_magnitude(py),
+        )?;
         Ok(d)
     }
 
-    fn __repr__(&self) -> String { format!("TrajectoryQuantities(n_points={})", self.n_points) }
+    fn __repr__(&self) -> String {
+        format!("TrajectoryQuantities(n_points={})", self.n_points)
+    }
 }
 
 impl TrajectoryQuantities {
-    pub(crate) fn from_core(r: native_core::trajectory_quantities::TrajectoryQuantities, n: usize) -> Self {
-        Self { radius: r.radius, speed: r.speed, specific_energy: r.specific_energy, angular_momentum_flat: r.angular_momentum_flat, angular_momentum_magnitude: r.angular_momentum_magnitude, n_points: n }
+    pub(crate) fn from_core(
+        r: native_core::trajectory_quantities::TrajectoryQuantities,
+        n: usize,
+    ) -> Self {
+        Self {
+            radius: r.radius,
+            speed: r.speed,
+            specific_energy: r.specific_energy,
+            angular_momentum_flat: r.angular_momentum_flat,
+            angular_momentum_magnitude: r.angular_momentum_magnitude,
+            n_points: n,
+        }
     }
 }
 
@@ -512,24 +548,50 @@ pub struct ModelInfo {
 
 #[pymethods]
 impl ModelInfo {
-    #[getter] fn id(&self) -> &str { &self.id }
-    #[getter] fn name(&self) -> &str { &self.name }
-    #[getter] fn dim(&self) -> usize { self.dim }
-    #[getter] fn params(&self) -> Vec<String> { self.params.clone() }
-    #[getter] fn states(&self) -> Vec<String> { self.states.clone() }
-    #[getter] fn description(&self) -> &str { &self.description }
-    #[getter] fn input_kind(&self) -> &str { &self.input_kind }
+    #[getter]
+    fn id(&self) -> &str {
+        &self.id
+    }
+    #[getter]
+    fn name(&self) -> &str {
+        &self.name
+    }
+    #[getter]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    #[getter]
+    fn params(&self) -> Vec<String> {
+        self.params.clone()
+    }
+    #[getter]
+    fn states(&self) -> Vec<String> {
+        self.states.clone()
+    }
+    #[getter]
+    fn description(&self) -> &str {
+        &self.description
+    }
+    #[getter]
+    fn input_kind(&self) -> &str {
+        &self.input_kind
+    }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        d.set_item("id", &self.id)?; d.set_item("name", &self.name)?;
-        d.set_item("dim", self.dim)?; d.set_item("params", self.params.clone())?;
-        d.set_item("states", self.states.clone())?; d.set_item("description", &self.description)?;
+        d.set_item("id", &self.id)?;
+        d.set_item("name", &self.name)?;
+        d.set_item("dim", self.dim)?;
+        d.set_item("params", self.params.clone())?;
+        d.set_item("states", self.states.clone())?;
+        d.set_item("description", &self.description)?;
         d.set_item("input_kind", &self.input_kind)?;
         Ok(d)
     }
 
-    fn __repr__(&self) -> String { format!("ModelInfo(id='{}', dim={})", self.id, self.dim) }
+    fn __repr__(&self) -> String {
+        format!("ModelInfo(id='{}', dim={})", self.id, self.dim)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,16 +608,31 @@ pub struct ObjectiveRecipeInfo {
 
 #[pymethods]
 impl ObjectiveRecipeInfo {
-    #[getter] fn name(&self) -> &str { &self.name }
-    #[getter] fn description(&self) -> &str { &self.description }
-    #[getter] fn score(&self) -> f64 { self.score }
+    #[getter]
+    fn name(&self) -> &str {
+        &self.name
+    }
+    #[getter]
+    fn description(&self) -> &str {
+        &self.description
+    }
+    #[getter]
+    fn score(&self) -> f64 {
+        self.score
+    }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        d.set_item("name", &self.name)?; d.set_item("description", &self.description)?;
+        d.set_item("name", &self.name)?;
+        d.set_item("description", &self.description)?;
         d.set_item("score", self.score)?;
         Ok(d)
     }
 
-    fn __repr__(&self) -> String { format!("ObjectiveRecipeInfo(name='{}', score={:.2})", self.name, self.score) }
+    fn __repr__(&self) -> String {
+        format!(
+            "ObjectiveRecipeInfo(name='{}', score={:.2})",
+            self.name, self.score
+        )
+    }
 }

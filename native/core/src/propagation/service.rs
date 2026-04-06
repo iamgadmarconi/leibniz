@@ -101,13 +101,12 @@ impl PropagationService {
             &result,
             prepared.model.as_ref(),
         );
-        let (trajectory, event_hit, event_time, event_state) =
-            build_trajectory_owned(
-                result,
-                prepared.model.as_ref(),
-                prepared.epoch_et,
-                prepared.origin,
-            )?;
+        let (trajectory, event_hit, event_time, event_state) = build_trajectory_owned(
+            result,
+            prepared.model.as_ref(),
+            prepared.epoch_et,
+            prepared.origin,
+        )?;
         let derivatives_flat = trajectory.derivatives_flat().unwrap_or(&[]).to_vec();
         let provider_cache_stats = prepared.providers.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
@@ -169,13 +168,12 @@ impl PropagationService {
             &result,
             prepared.model.as_ref(),
         );
-        let (trajectory, event_hit, event_time, event_state) =
-            build_trajectory_owned(
-                result,
-                prepared.model.as_ref(),
-                prepared.epoch_et,
-                prepared.origin,
-            )?;
+        let (trajectory, event_hit, event_time, event_state) = build_trajectory_owned(
+            result,
+            prepared.model.as_ref(),
+            prepared.epoch_et,
+            prepared.origin,
+        )?;
         let derivatives_flat = trajectory.derivatives_flat().unwrap_or(&[]).to_vec();
         let provider_cache_stats = prepared.providers.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;

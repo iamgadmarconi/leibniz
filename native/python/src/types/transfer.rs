@@ -1,5 +1,8 @@
 use numpy::PyArray2;
-use pyo3::{prelude::*, types::PyDict, types::PyList};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyList},
+};
 
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1139,7 +1142,10 @@ impl MgaOptimizeResult {
         d.set_item("solutions", solutions_list)?;
         d.set_item("best_dv", self.best_dv)?;
         d.set_item("f_evals", self.f_evals)?;
-        d.set_item("family_assignments_considered", self.family_assignments_considered)?;
+        d.set_item(
+            "family_assignments_considered",
+            self.family_assignments_considered,
+        )?;
         d.set_item("converged", self.converged)?;
         Ok(d)
     }
@@ -1199,7 +1205,10 @@ impl MgaGlobalResult {
         }
         d.set_item("solutions", solutions_list)?;
         d.set_item("f_evals", self.f_evals)?;
-        d.set_item("family_assignments_considered", self.family_assignments_considered)?;
+        d.set_item(
+            "family_assignments_considered",
+            self.family_assignments_considered,
+        )?;
         d.set_item("converged", self.converged)?;
         d.set_item("algorithm_used", &self.algorithm_used)?;
         Ok(d)

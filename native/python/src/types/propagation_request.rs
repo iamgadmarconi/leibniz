@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use native_core::{
-    dynamics::{
-        ModelSpec,
-        providers::ProviderBundleSpec,
-    },
+    dynamics::{ModelSpec, providers::ProviderBundleSpec},
     integrators::IntegratorConfig,
-    maneuvers::{event_conditions::EventContext, types::{BurnFrame as CoreBurnFrame, BurnTrigger, ImpulsiveBurnSpec}},
+    maneuvers::{
+        event_conditions::EventContext,
+        types::{BurnFrame as CoreBurnFrame, BurnTrigger, ImpulsiveBurnSpec},
+    },
     propagation::{
         DiagnosticsOptions, EventOptions, NBodyInputs, NativeEventConfig, PropagationParams,
         PropagationRequest,
@@ -22,9 +22,7 @@ use crate::{
         py_errors::to_py_err,
     },
     types::{
-        burn::ImpulsiveBurn,
-        integrator::Integrator,
-        perturbation::extract_perturbation_configs,
+        burn::ImpulsiveBurn, integrator::Integrator, perturbation::extract_perturbation_configs,
     },
 };
 
@@ -43,9 +41,7 @@ impl TwoBodyModel {
     #[new]
     fn new(mu: f64) -> PyResult<Self> {
         if mu <= 0.0 || !mu.is_finite() {
-            return Err(PyValueError::new_err(
-                "mu must be a finite positive number",
-            ));
+            return Err(PyValueError::new_err("mu must be a finite positive number"));
         }
         Ok(Self { mu })
     }
@@ -483,9 +479,7 @@ impl PyPropagationRequest {
         &self,
         perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
     ) -> PyResult<ProviderBundleSpec> {
-        if let (Some(cb_id), Some(et)) =
-            (self.central_body_spice_id.as_deref(), self.epoch_et)
-        {
+        if let (Some(cb_id), Some(et)) = (self.central_body_spice_id.as_deref(), self.epoch_et) {
             if !perturbation_configs.is_empty() && !self.t_eval.is_empty() {
                 return build_provider_bundle_from_spice(
                     cb_id,
@@ -512,8 +506,12 @@ impl PyPropagationRequest {
                 CoreBurnFrame::Inertial => {
                     // N-body integrates in ECLIPJ2000; burn dv is in J2000.
                     let state = [
-                        0.0, 0.0, 0.0,
-                        burn.delta_v[0], burn.delta_v[1], burn.delta_v[2],
+                        0.0,
+                        0.0,
+                        0.0,
+                        burn.delta_v[0],
+                        burn.delta_v[1],
+                        burn.delta_v[2],
                     ];
                     // J2000 → ECLIPJ2000 is epoch-independent (both inertial); et=0.0 is valid.
                     if let Ok(rotated) = spice.rotate_state(&state, "J2000", "ECLIPJ2000", 0.0) {
@@ -524,9 +522,15 @@ impl PyPropagationRequest {
                     // Epoch-triggered burns with frame_body: resolve body state
                     // via SPICE so the integrator can compute the VNB/LVLH basis.
                     // Event-triggered burns keep frame_body for deferred resolution.
-                    let Some(body) = burn.frame_body.as_deref() else { continue };
-                    let BurnTrigger::Epoch(burn_epoch) = burn.trigger else { continue };
-                    let Some(epoch_et) = self.epoch_et else { continue };
+                    let Some(body) = burn.frame_body.as_deref() else {
+                        continue;
+                    };
+                    let BurnTrigger::Epoch(burn_epoch) = burn.trigger else {
+                        continue;
+                    };
+                    let Some(epoch_et) = self.epoch_et else {
+                        continue;
+                    };
                     if let Ok((state, _lt)) = spice.spkezr(
                         body,
                         epoch_et + burn_epoch,

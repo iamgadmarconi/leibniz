@@ -13,8 +13,10 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 
-use crate::types::result::ObjectiveRecipeInfo;
-use crate::{bindings::py_errors::to_py_err, types::objectives::ObjectivePlanResult};
+use crate::{
+    bindings::py_errors::to_py_err,
+    types::{objectives::ObjectivePlanResult, result::ObjectiveRecipeInfo},
+};
 
 // ---------------------------------------------------------------------------
 // Parsing helpers
@@ -603,11 +605,14 @@ fn list_available_recipes(
     let service = ObjectivePlanner::new();
     let recipes = service.list_available(&obj, &ctx);
 
-    let out: Vec<ObjectiveRecipeInfo> = recipes.iter().map(|info| ObjectiveRecipeInfo {
-        name: info.name.clone(),
-        description: info.description.clone(),
-        score: info.score,
-    }).collect();
+    let out: Vec<ObjectiveRecipeInfo> = recipes
+        .iter()
+        .map(|info| ObjectiveRecipeInfo {
+            name: info.name.clone(),
+            description: info.description.clone(),
+            score: info.score,
+        })
+        .collect();
 
     Ok(out.into_pyobject(py)?.into_any().unbind())
 }

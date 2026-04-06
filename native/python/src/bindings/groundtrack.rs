@@ -8,13 +8,15 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 
-use crate::bindings::{
-    frame_input::py_ephemeris_to_bundle,
-    frame_output::{ground_track_to_result, terminator_to_result},
-    py_arrays::{read_opt_vec1_bounded, validate_finite_slice},
-    py_errors::to_py_err,
+use crate::{
+    bindings::{
+        frame_input::py_ephemeris_to_bundle,
+        frame_output::{ground_track_to_result, terminator_to_result},
+        py_arrays::{read_opt_vec1_bounded, validate_finite_slice},
+        py_errors::to_py_err,
+    },
+    types::frame_result::{GroundTrackResult, GroundTracksResult, TerminatorResult},
 };
-use crate::types::frame_result::{GroundTrackResult, GroundTracksResult, TerminatorResult};
 
 #[pyfunction]
 #[pyo3(signature = (

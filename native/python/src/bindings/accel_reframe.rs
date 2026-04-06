@@ -118,7 +118,10 @@ fn reframe_accel_diagnostics_py<'py>(
     let results = batch_reframe_accel_diagnostics(Some(spice), &request).map_err(to_py_err)?;
 
     // Pack results as typed objects.
-    Ok(results.iter().map(|r| r.as_ref().map(pack_accel_result)).collect())
+    Ok(results
+        .iter()
+        .map(|r| r.as_ref().map(pack_accel_result))
+        .collect())
 }
 
 /// Rotate acceleration diagnostics using a constant SPICE frame rotation.

@@ -1,13 +1,19 @@
 use std::path::Path;
 
-use native_core::dynamics::{NBodyBodySpec, build_nbody_ephemeris as core_build_nbody_ephemeris};
-use native_core::spice::global_native_spice;
+use native_core::{
+    dynamics::{NBodyBodySpec, build_nbody_ephemeris as core_build_nbody_ephemeris},
+    spice::global_native_spice,
+};
 use numpy::PyArray2;
 use pyo3::prelude::*;
 
-use crate::bindings::py_errors::to_py_err;
-use crate::types::propagation_request::NBodyModel;
-use crate::types::spice_result::{SpiceBodyStates, SpiceSpinAngles};
+use crate::{
+    bindings::py_errors::to_py_err,
+    types::{
+        propagation_request::NBodyModel,
+        spice_result::{SpiceBodyStates, SpiceSpinAngles},
+    },
+};
 
 #[pyfunction]
 fn init_spice_backend(dll_path: &str) -> PyResult<()> {
@@ -234,10 +240,7 @@ fn spice_pxform_batch(
 ///
 /// Returns a dict-like `SpiceSpinAngles` mapping body name to theta (radians).
 #[pyfunction]
-fn spice_body_spin_angles(
-    body_names: Vec<String>,
-    epoch_et: f64,
-) -> PyResult<SpiceSpinAngles> {
+fn spice_body_spin_angles(body_names: Vec<String>, epoch_et: f64) -> PyResult<SpiceSpinAngles> {
     use native_core::{frames::spin_angle_from_pxform, spice::SpiceBackend};
 
     let spice = global_native_spice().map_err(to_py_err)?;

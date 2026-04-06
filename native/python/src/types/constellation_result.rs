@@ -1,15 +1,14 @@
-use pyo3::{prelude::*, types::PyDict};
-
 use native_core::constellation::{
     cgt::{self, ConstellationScaling as CoreScaling, RgtParams as CoreRgtParams},
     walker,
 };
+use pyo3::{prelude::*, types::PyDict};
 
 // ---------------------------------------------------------------------------
 // Walker / SOC
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct WalkerCandidate {
     pub(crate) t: usize,
@@ -65,7 +64,7 @@ impl WalkerCandidate {
     }
 }
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct WalkerSizingResult {
     pub(crate) theta_deg: f64,
@@ -137,7 +136,11 @@ impl WalkerSizingResult {
             min_s: r.min_s,
             min_p: r.min_p,
             min_t: r.min_t,
-            candidates: r.candidates.iter().map(WalkerCandidate::from_core).collect(),
+            candidates: r
+                .candidates
+                .iter()
+                .map(WalkerCandidate::from_core)
+                .collect(),
         }
     }
 }
@@ -146,7 +149,7 @@ impl WalkerSizingResult {
 // J2 secular rates
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct J2SecularRates {
     pub(crate) d_raan_rad_s: f64,
@@ -221,7 +224,7 @@ impl J2SecularRates {
 // CGT / Repeat Ground Track
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SubcycleEntry {
     pub(crate) k: u32,
@@ -270,7 +273,7 @@ impl SubcycleEntry {
     }
 }
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct RgtSmaResult {
     pub(crate) sma_km: f64,
@@ -347,7 +350,7 @@ impl RgtSmaResult {
     }
 }
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct RgtParams {
     pub(crate) r: u32,
@@ -410,7 +413,7 @@ impl RgtParams {
     }
 }
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ConstellationScaling {
     pub(crate) n_sat: u32,
@@ -459,7 +462,7 @@ impl ConstellationScaling {
     }
 }
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct CgtSizingResult {
     pub(crate) rgt_parameters: RgtParams,
@@ -525,9 +528,7 @@ impl CgtSizingResult {
     fn __repr__(&self) -> String {
         format!(
             "CgtSizingResult(spacing={:.3}°, n_tracks={}, revisit={:.1} days)",
-            self.ground_track_spacing_deg,
-            self.n_tracks_covered,
-            self.single_sat_revisit_days
+            self.ground_track_spacing_deg, self.n_tracks_covered, self.single_sat_revisit_days
         )
     }
 }
@@ -538,10 +539,17 @@ impl CgtSizingResult {
             rgt_parameters: RgtParams::from_core(&r.rgt),
             sma: RgtSmaResult::from_core(&r.sma),
             ground_track_spacing_deg: r.ground_track_spacing_deg,
-            subcycle_table: r.subcycle_table.iter().map(SubcycleEntry::from_core).collect(),
+            subcycle_table: r
+                .subcycle_table
+                .iter()
+                .map(SubcycleEntry::from_core)
+                .collect(),
             n_tracks_covered: r.n_tracks_covered,
             single_sat_revisit_days: r.single_sat_revisit_days,
-            constellation_scaling: r.constellation_scaling.as_ref().map(ConstellationScaling::from_core),
+            constellation_scaling: r
+                .constellation_scaling
+                .as_ref()
+                .map(ConstellationScaling::from_core),
         }
     }
 }

@@ -60,7 +60,14 @@ fn rgt_sma_j2(
     ecc: f64,
 ) -> PyResult<RgtSmaResult> {
     let result = cgt::rgt_sma_j2(
-        revolutions, days, inclination_deg, mu, j2, r_eq, omega_body, ecc,
+        revolutions,
+        days,
+        inclination_deg,
+        mu,
+        j2,
+        r_eq,
+        omega_body,
+        ecc,
     );
     Ok(RgtSmaResult::from_core(&result))
 }
@@ -85,8 +92,16 @@ fn size_cgt_constellation(
     target_mrt_days: Option<f64>,
 ) -> PyResult<CgtSizingResult> {
     let result = cgt::size_cgt(
-        revolutions, days, inclination_deg, swath_width_deg,
-        target_mrt_days, mu, j2, r_eq, omega_body, ecc,
+        revolutions,
+        days,
+        inclination_deg,
+        swath_width_deg,
+        target_mrt_days,
+        mu,
+        j2,
+        r_eq,
+        omega_body,
+        ecc,
     );
     Ok(CgtSizingResult::from_core(&result))
 }

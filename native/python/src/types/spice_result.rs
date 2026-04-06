@@ -9,7 +9,7 @@ use pyo3::{exceptions::PyKeyError, prelude::*, types::PyDict};
 ///
 /// Supports `result[name]`, `name in result`, `len(result)`, `result.keys()`,
 /// and `dict(result)` (Python's dict constructor uses `keys()` + `__getitem__`).
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SpiceBodyStates {
     pub(crate) names: Vec<String>,
@@ -19,11 +19,7 @@ pub struct SpiceBodyStates {
 
 #[pymethods]
 impl SpiceBodyStates {
-    fn __getitem__<'py>(
-        &self,
-        py: Python<'py>,
-        key: &str,
-    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let idx = self
             .names
             .iter()
@@ -68,7 +64,7 @@ impl SpiceBodyStates {
 ///
 /// Supports `result[name]`, `name in result`, `len(result)`, `result.keys()`,
 /// and `dict(result)`.
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SpiceSpinAngles {
     pub(crate) names: Vec<String>,

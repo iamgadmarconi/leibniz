@@ -8,14 +8,16 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 
-use crate::types::frame_result::{FrameOutputResult, BatchFrameOutputResult};
-use crate::bindings::{
-    frame_input::{
-        parse_batch_frame_items, parse_frame_bundle_from_arrays, parse_frame_bundle_from_dict,
-        parse_frame_spec, py_ephemeris_to_bundle,
+use crate::{
+    bindings::{
+        frame_input::{
+            parse_batch_frame_items, parse_frame_bundle_from_arrays, parse_frame_bundle_from_dict,
+            parse_frame_spec, py_ephemeris_to_bundle,
+        },
+        frame_output::{pack_batch_frame_result, pack_frame_result},
+        py_errors::to_py_err,
     },
-    frame_output::{pack_batch_frame_result, pack_frame_result},
-    py_errors::to_py_err,
+    types::frame_result::{BatchFrameOutputResult, FrameOutputResult},
 };
 
 #[pyclass]

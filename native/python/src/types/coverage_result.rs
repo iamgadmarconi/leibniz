@@ -1,3 +1,8 @@
+use native_core::coverage::{
+    batch::{CoverageBatchItemResult as CoreBatchItemResult, CoverageItemResponse},
+    grid::{CoverageResult, CoverageSummary as CoreSummary},
+    types::{AccessWindow, FootprintSeries, SwathStrip},
+};
 use numpy::{PyArray1, PyArray2};
 use pyo3::{
     exceptions::PyValueError,
@@ -5,17 +10,11 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
-use native_core::coverage::{
-    batch::{CoverageBatchItemResult as CoreBatchItemResult, CoverageItemResponse},
-    grid::{CoverageResult, CoverageSummary as CoreSummary},
-    types::{AccessWindow, FootprintSeries, SwathStrip},
-};
-
 // ---------------------------------------------------------------------------
 // Access windows
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct AccessWindowResult {
     pub(crate) station_id: String,
@@ -110,7 +109,7 @@ impl AccessWindowResult {
 // Footprint (single)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct FootprintResult {
     pub(crate) epoch_s: f64,
@@ -171,7 +170,7 @@ impl FootprintResult {
 // Footprint series
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct FootprintSeriesResult {
     pub(crate) epochs: Vec<f64>,
@@ -275,7 +274,7 @@ fn to_degrees_vec(radians: Vec<f64>) -> Vec<f64> {
     radians.into_iter().map(f64::to_degrees).collect()
 }
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SwathResult {
     pub(crate) epochs: Vec<f64>,
@@ -360,7 +359,7 @@ impl SwathResult {
 // Coverage grid
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct CoverageSummary {
     pub(crate) coverage_fraction: f64,
@@ -431,7 +430,7 @@ impl CoverageSummary {
     }
 }
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct CoverageGridResult {
     pub(crate) n_lat: usize,
@@ -548,7 +547,7 @@ impl CoverageGridResult {
 // Batch coverage
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct CoverageBatchItemResult {
     pub(crate) footprint_series: FootprintSeriesResult,
@@ -577,10 +576,7 @@ impl CoverageBatchItemResult {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "CoverageBatchItemResult(has_grid={})",
-            self.grid.is_some()
-        )
+        format!("CoverageBatchItemResult(has_grid={})", self.grid.is_some())
     }
 }
 
@@ -593,7 +589,7 @@ impl CoverageBatchItemResult {
     }
 }
 
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct CoverageBatchResult {
     pub(crate) results: Vec<Option<CoverageBatchItemResult>>,
@@ -659,10 +655,7 @@ impl CoverageBatchResult {
 }
 
 impl CoverageBatchResult {
-    pub(crate) fn from_batch(
-        results: &[CoreBatchItemResult],
-        wall_time_ms: f64,
-    ) -> Self {
+    pub(crate) fn from_batch(results: &[CoreBatchItemResult], wall_time_ms: f64) -> Self {
         let mut typed_results = Vec::with_capacity(results.len());
         let mut errors = Vec::with_capacity(results.len());
         let mut success_count = 0usize;
