@@ -224,37 +224,6 @@ fn spice_pxform_batch(
         .map_err(to_py_err)
 }
 
-/// Offset CR3BP barycentric-inertial trajectory to heliocentric using SPICE.
-#[pyfunction]
-#[pyo3(signature = (states, times, primary, secondary, mu, frame = "ECLIPJ2000"))]
-fn spice_offset_cr3bp_to_heliocentric<'py>(
-    py: Python<'py>,
-    states: Vec<Vec<f64>>,
-    times: Vec<f64>,
-    primary: &str,
-    secondary: &str,
-    mu: f64,
-    frame: &str,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let spice = global_native_spice().map_err(to_py_err)?;
-    let fixed: Vec<[f64; 6]> = states
-        .iter()
-        .map(|s| {
-            let mut a = [0.0; 6];
-            for (i, v) in s.iter().take(6).enumerate() {
-                a[i] = *v;
-            }
-            a
-        })
-        .collect();
-    let result = spice
-        .offset_cr3bp_to_heliocentric(&fixed, &times, primary, secondary, mu, frame)
-        .map_err(to_py_err)?;
-    let rows: Vec<Vec<f64>> = result.into_iter().map(|s| s.to_vec()).collect();
-    PyArray2::from_vec2(py, &rows)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
-}
-
 /// Compute SPICE-exact visual spin angles for bodies at a given epoch.
 ///
 /// For each body, fetches the ECLIPJ2000->IAU body-fixed rotation via SPICE
@@ -308,10 +277,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(spice_offset_to_heliocentric, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_rotate_states, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_rotate_state, m)?)?;
-    m.add_function(pyo3::wrap_pyfunction!(
-        spice_offset_cr3bp_to_heliocentric,
-        m
-    )?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_pxform_batch, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_body_spin_angles, m)?)?;
     Ok(())
