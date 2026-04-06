@@ -8,8 +8,11 @@ pub(crate) mod body_fixed_rotating;
 pub(crate) mod body_inertial;
 pub(crate) mod body_orbital_rotating;
 pub(crate) mod cr3bp_rotating;
+pub(crate) mod local_orbital;
 pub(crate) mod lvlh;
+pub(crate) mod rtn;
 pub(crate) mod sun_inertial;
+pub(crate) mod vnb;
 
 pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
 

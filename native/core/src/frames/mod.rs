@@ -10,7 +10,9 @@ pub use batch::{
     BatchFrameItem, BatchFrameItemResult, BatchFrameRequest, BatchFrameResponse, BatchFrameService,
     MAX_BATCH_FRAME_SIZE,
 };
-pub(crate) use engines::{cr3bp_rotating::synodic_rotation_matrix, lvlh::rsw_basis_from_rv};
+pub(crate) use engines::{
+    cr3bp_rotating::synodic_rotation_matrix, lvlh::rsw_basis_from_rv, vnb::vnb_basis_from_rv,
+};
 pub use math::spin_angle_from_pxform;
 pub(crate) use math::{
     finite_difference_rotation_rate, finite_difference_velocity, interp_vector_at, mul_mat3_vec3,

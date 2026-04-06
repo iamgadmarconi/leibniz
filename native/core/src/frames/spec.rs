@@ -22,6 +22,8 @@ pub enum FrameId {
     BodyFixedRotating,
     Cr3bpRotating,
     Lvlh,
+    Vnb,
+    Rtn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,13 +50,15 @@ pub(crate) struct FrameDescriptor {
     pub flat_transform: Option<FlatTransformFn>,
 }
 
-const FRAME_DESCRIPTORS: [FrameDescriptor; 6] = [
+const FRAME_DESCRIPTORS: [FrameDescriptor; 8] = [
     super::engines::sun_inertial::descriptor(),
     super::engines::body_inertial::descriptor(),
     super::engines::body_orbital_rotating::descriptor(),
     super::engines::body_fixed_rotating::descriptor(),
     super::engines::cr3bp_rotating::descriptor(),
     super::engines::lvlh::descriptor(),
+    super::engines::vnb::descriptor(),
+    super::engines::rtn::descriptor(),
 ];
 
 pub(crate) fn descriptors() -> &'static [FrameDescriptor] {
@@ -127,6 +131,12 @@ pub enum FrameSpec {
     Lvlh {
         reference_body: String,
     },
+    Vnb {
+        reference_body: String,
+    },
+    Rtn {
+        reference_body: String,
+    },
 }
 
 impl FrameSpec {
@@ -154,6 +164,8 @@ impl FrameSpec {
             Self::BodyFixedRotating { .. } => FrameId::BodyFixedRotating,
             Self::Cr3bpRotating { .. } => FrameId::Cr3bpRotating,
             Self::Lvlh { .. } => FrameId::Lvlh,
+            Self::Vnb { .. } => FrameId::Vnb,
+            Self::Rtn { .. } => FrameId::Rtn,
         }
     }
 
@@ -166,7 +178,9 @@ impl FrameSpec {
             Self::BodyInertial { reference_body }
             | Self::BodyOrbitalRotating { reference_body }
             | Self::BodyFixedRotating { reference_body }
-            | Self::Lvlh { reference_body } => Some(reference_body.as_str()),
+            | Self::Lvlh { reference_body }
+            | Self::Vnb { reference_body }
+            | Self::Rtn { reference_body } => Some(reference_body.as_str()),
             Self::SunInertial | Self::Cr3bpRotating { .. } => None,
         }
     }
@@ -322,5 +336,7 @@ mod tests {
             FrameId::supported_flat_transform_ids(),
             vec!["sun_inertial", "body_inertial", "body_orbital_rotating",]
         );
+        assert!(FrameId::parse("vnb").is_some());
+        assert!(FrameId::parse("rtn").is_some());
     }
 }
