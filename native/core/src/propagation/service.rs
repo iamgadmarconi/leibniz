@@ -31,7 +31,7 @@ fn build_trajectory(
     model: &dyn PropagationDynamics,
     epoch_et: Option<f64>,
     origin: FrameOrigin,
-) -> Trajectory {
+) -> LeibnizResult<Trajectory> {
     let ctx = model.context();
     Trajectory::new(
         result.times.clone(),
@@ -49,7 +49,6 @@ fn build_trajectory(
             rejected_steps: result.rejected_steps,
         },
     )
-    .expect("trajectory dimensions should match integration result")
 }
 
 pub struct PropagationService;
@@ -90,7 +89,7 @@ impl PropagationService {
             prepared.model.as_ref(),
             prepared.epoch_et,
             prepared.origin,
-        );
+        )?;
         let accel_diagnostics = collect_requested_accel_diagnostics(
             prepared.diagnostics,
             &result,
@@ -152,7 +151,7 @@ impl PropagationService {
             prepared.model.as_ref(),
             prepared.epoch_et,
             prepared.origin,
-        );
+        )?;
         let accel_diagnostics = collect_requested_accel_diagnostics(
             prepared.diagnostics,
             &result,
