@@ -2,26 +2,14 @@ use native_core::{
     frames,
     vectors::{FrameVectorsRequest, frame_xyz_basis, lvlh_basis},
 };
-use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, ndarray::Array3};
+use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{prelude::*, types::PyDict};
 
 use crate::bindings::{
     frame_input::{extract_frame_params, py_ephemeris_to_bundle, py_states_to_vec},
     py_errors::to_py_err,
 };
-
-fn basis_to_array3(basis: &[[[f64; 3]; 3]]) -> Array3<f64> {
-    let n = basis.len();
-    let mut arr = Array3::zeros((n, 3, 3));
-    for (i, b) in basis.iter().enumerate() {
-        for (j, row) in b.iter().enumerate() {
-            for (k, &v) in row.iter().enumerate() {
-                arr[[i, j, k]] = v;
-            }
-        }
-    }
-    arr
-}
+use crate::types::frame_result::{FrameVectorsBundleResult, FrameXyzBasisResult, LvlhBasisResult};
 
 #[pyfunction]
 #[pyo3(signature = (
@@ -32,13 +20,12 @@ fn basis_to_array3(basis: &[[[f64; 3]; 3]]) -> Array3<f64> {
     frame_params = None
 ))]
 fn compute_frame_xyz_basis<'py>(
-    py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     frame_type: &str,
     reference_body: &str,
     sample_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<FrameXyzBasisResult> {
     let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
     let n_times = bundle
         .bodies()
@@ -78,10 +65,7 @@ fn compute_frame_xyz_basis<'py>(
     )
     .map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("frame_type", result.frame_type)?;
-    out.set_item("basis", basis_to_array3(&result.basis).into_pyarray(py))?;
-    Ok(out)
+    Ok(FrameXyzBasisResult::from_basis(result.frame_type, &result.basis))
 }
 
 #[pyfunction]
@@ -93,13 +77,12 @@ fn compute_frame_xyz_basis<'py>(
     sample_times = None
 ))]
 fn compute_lvlh_basis<'py>(
-    py: Python<'py>,
     trajectory_states: PyReadonlyArray2<'py, f64>,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     ref_positions: Option<PyReadonlyArray2<'py, f64>>,
     ref_velocities: Option<PyReadonlyArray2<'py, f64>>,
     sample_times: Option<PyReadonlyArray1<'py, f64>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<LvlhBasisResult> {
     let arr = trajectory_states.as_array();
     let shape = arr.shape();
     let n_rows = shape[0];
@@ -154,9 +137,7 @@ fn compute_lvlh_basis<'py>(
     )
     .map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("basis", basis_to_array3(&result.basis).into_pyarray(py))?;
-    Ok(out)
+    Ok(LvlhBasisResult::from_basis(&result.basis))
 }
 
 #[pyfunction]
@@ -170,7 +151,6 @@ fn compute_lvlh_basis<'py>(
     frame_params = None
 ))]
 fn compute_frame_vectors<'py>(
-    py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     frame_type: &str,
     reference_body: &str,
@@ -178,7 +158,7 @@ fn compute_frame_vectors<'py>(
     sample_times: Option<PyReadonlyArray1<'py, f64>>,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<FrameVectorsBundleResult> {
     let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
     let states = py_states_to_vec(trajectory_states)?;
     let n_times = bundle
@@ -218,19 +198,7 @@ fn compute_frame_vectors<'py>(
         )
         .map_err(to_py_err)?;
 
-    let out = PyDict::new(py);
-    out.set_item("frame_type", result.frame_xyz.frame_type)?;
-    out.set_item(
-        "frame_xyz",
-        basis_to_array3(&result.frame_xyz.basis).into_pyarray(py),
-    )?;
-
-    if let Some(lvlh) = result.lvlh {
-        out.set_item("lvlh", basis_to_array3(&lvlh.basis).into_pyarray(py))?;
-    } else {
-        out.set_item("lvlh", py.None())?;
-    }
-    Ok(out)
+    Ok(FrameVectorsBundleResult::from_bundle(&result))
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
