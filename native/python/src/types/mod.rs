@@ -42,6 +42,18 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<transfer::LambertSolution>()?;
     m.add_class::<transfer::FlybyResult>()?;
     m.add_class::<transfer::DeltaVResult>()?;
+    m.add_class::<transfer::PorkchopResult>()?;
+    m.add_class::<transfer::KeplerArcSample>()?;
+    m.add_class::<transfer::MgaSequenceEnumResult>()?;
+    m.add_class::<transfer::MgaPropagationResult>()?;
+    m.add_class::<transfer::TisserandContour>()?;
+    m.add_class::<transfer::TisserandBodyGrid>()?;
+    m.add_class::<transfer::MgaDecisionVector>()?;
+    m.add_class::<transfer::MgaLeg>()?;
+    m.add_class::<transfer::MgaSolutionFlyby>()?;
+    m.add_class::<transfer::MgaSolution>()?;
+    m.add_class::<transfer::MgaOptimizeResult>()?;
+    m.add_class::<transfer::MgaGlobalResult>()?;
 
     // Frame types
     m.add_class::<frames::FrameType>()?;
