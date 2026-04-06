@@ -1,3 +1,9 @@
+//! Trajectory storage and frame metadata for propagation results.
+//!
+//! A [`Trajectory`] holds a time-ordered sequence of states produced by a
+//! propagator, together with the [`TrajectoryFrame`] that describes the
+//! coordinate system and origin those states are expressed in.
+
 use std::fmt;
 
 use crate::dynamics::context::{StateFrame, StateLayout, UnitSystem};
@@ -5,6 +11,7 @@ use crate::errors::{LeibnizError, LeibnizResult};
 
 /// What the trajectory positions are measured relative to.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum FrameOrigin {
     CentralBody(String),
     SystemBarycenter { primary: String, secondary: String },
@@ -60,9 +67,17 @@ impl fmt::Display for TrajectoryFrame {
 /// Non-frame metadata from the propagation.
 #[derive(Clone, Debug)]
 pub struct TrajectoryMetadata {
+    /// Epoch in Ephemeris Time (TDB seconds past J2000).
+    ///
+    /// `None` when the propagation uses a non-dimensional or relative time
+    /// scale (e.g. CR3BP nondimensional time).
     pub epoch_et: Option<f64>,
+    /// Describes which state components are present (e.g. translational-only
+    /// 6-element state vs. full 42-element STM-augmented state).
     pub state_layout: StateLayout,
+    /// Number of integrator steps that were accepted.
     pub accepted_steps: usize,
+    /// Number of integrator steps that were rejected (step-size control).
     pub rejected_steps: usize,
 }
 
@@ -82,6 +97,10 @@ pub struct Trajectory {
 impl Trajectory {
     /// Create a new `Trajectory`, validating that the flat state buffer has the
     /// expected length `times.len() * dim`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] if `states_flat.len() != times.len() * dim`.
     pub fn new(
         times: Vec<f64>,
         states_flat: Vec<f64>,
@@ -140,7 +159,9 @@ impl Trajectory {
 
     /// Borrow the state slice for point `i`.
     ///
-    /// Returns `Err` if `i >= n_points()`.
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] if `i >= n_points()`.
     pub fn state_at_index(&self, i: usize) -> LeibnizResult<&[f64]> {
         if i >= self.n_points() {
             return Err(LeibnizError::validation(format!(
@@ -185,6 +206,10 @@ impl Trajectory {
     /// Return a new trajectory with replaced state data.
     ///
     /// The new buffer must satisfy `new_states_flat.len() == n_points * dim`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] if `new_states_flat.len() != n_points() * dim()`.
     pub fn with_states(self, new_states_flat: Vec<f64>) -> LeibnizResult<Self> {
         let expected_len = self.times.len() * self.dim;
         if new_states_flat.len() != expected_len {
