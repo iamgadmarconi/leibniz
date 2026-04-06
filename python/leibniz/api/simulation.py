@@ -1,16 +1,13 @@
 from typing import Any, Optional
 
-import numpy as np
-
 import leibniz._native as _native
 
 from ..core.ephemeris import EphemerisService
 from ..core.errors import ValidationError
 from ..types.models.diagnostics import AccelerationDiagnostics
-from ..types.models.dynamics import CR3BPDynamics, NBodyDynamics
+from ..types.models.dynamics import NBodyDynamics
 from ..types.models.frames import ReframeType
 from ..types.models.groundtrack import GroundTrack
-from ..types.configs.perturbations import GravityGradientConfig
 from ._helpers import build_body_ephemeris_dict
 from .elements import CartesianElements, KeplerianElements, to_keplerian_series
 from .frames import Frames
@@ -19,41 +16,6 @@ from .propagator import Propagator
 from .results import TrajectoryResult
 from .scenario import Scenario
 from .spacecraft import Spacecraft
-
-
-def resample_cr3bp_for_display(
-    trajectory: _native.Trajectory,
-    system: str,
-    time_span: tuple[float, float],
-    num_points: int,
-) -> _native.Trajectory:
-    """Resample CR3BP trajectory to Earth-Moon dimensionalized time for display.
-
-    Maps non-dimensional CR3BP time to real seconds using the Earth-Moon
-    system as reference, so ephemeris requests cover a consistent duration
-    regardless of which CR3BP system is being simulated.
-    """
-    sys_info = _native.cr3bp_system_info(system)
-    sys_scale = sys_info["time_scale_s"]
-    em_scale = sys_scale if system == "earth_moon" else _native.cr3bp_system_info("earth_moon")["time_scale_s"]
-
-    display_times = np.linspace(0.0, time_span[1] * em_scale, num_points)
-    system_times = display_times * (sys_scale / em_scale)
-
-    traj_t = np.asarray(trajectory.times, dtype=np.float64)
-    traj_s = np.asarray(trajectory.states, dtype=np.float64)
-    resampled = _native.resample_trajectory(traj_t, traj_s, system_times)
-    resampled_arr = np.asarray(resampled, dtype=np.float64)
-    if resampled_arr.ndim == 1:
-        resampled_arr = resampled_arr.reshape(-1, 6)
-
-    display_times_arr = np.asarray(display_times, dtype=np.float64)
-    return _native.Trajectory(
-        display_times_arr,
-        resampled_arr,
-        epoch_et=trajectory.epoch_et,
-        central_body=trajectory.central_body,
-    )
 
 
 class SimulationResult:
