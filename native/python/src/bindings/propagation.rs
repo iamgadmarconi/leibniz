@@ -1550,6 +1550,58 @@ fn trajectory_derived_quantities<'py>(
 }
 
 // ---------------------------------------------------------------------------
+// propagate_batch_typed — typed batch propagation (Vec<PyPropagationRequest>)
+// ---------------------------------------------------------------------------
+
+#[pyfunction]
+#[pyo3(signature = (requests, max_threads = None))]
+fn propagate_batch_typed<'py>(
+    py: Python<'py>,
+    requests: &Bound<'py, PyList>,
+    max_threads: Option<usize>,
+) -> PyResult<BatchPropagationResult> {
+    use crate::types::propagation_request::PyPropagationRequest;
+
+    let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
+
+    for item in requests.iter() {
+        let req: PyRef<'_, PyPropagationRequest> = item.extract()?;
+        rust_requests.push(req.to_core_request(py)?);
+    }
+
+    let batch_response = BatchPropagationService::run_with_parallelism(rust_requests, max_threads)
+        .map_err(to_py_err)?;
+
+    let wall_time_ms = batch_response.wall_time_ms;
+    let success_count = batch_response.success_count();
+    let failure_count = batch_response.failure_count();
+
+    let mut results = Vec::with_capacity(batch_response.results.len());
+    let mut errors = Vec::with_capacity(batch_response.results.len());
+
+    for item in batch_response.results {
+        match item {
+            BatchItemResult::Ok(resp) => {
+                results.push(Some(PropagationResult::from_response(resp)));
+                errors.push(None);
+            }
+            BatchItemResult::Err(e) => {
+                results.push(None);
+                errors.push(Some(e.to_string()));
+            }
+        }
+    }
+
+    Ok(BatchPropagationResult {
+        results,
+        errors,
+        wall_time_ms: wall_time_ms as f64,
+        success_count,
+        failure_count,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Module registration
 // ---------------------------------------------------------------------------
 
@@ -1563,6 +1615,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(integrate_nbody_with_maneuvers, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_batch, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_batch_heterogeneous, m)?)?;
+    m.add_function(wrap_pyfunction!(propagate_batch_typed, m)?)?;
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
     m.add_function(wrap_pyfunction!(validate_equations, m)?)?;
     Ok(())
