@@ -278,10 +278,7 @@ fn integrate_native<'py>(
     .map_err(to_py_err)?;
     let validated = Validatable::validate(request).map_err(to_py_err)?;
     let result = PropagationService::run(validated).map_err(to_py_err)?;
-    Ok(PropagationResult::from_integration_result(
-        result.result,
-        result.accel_diagnostics,
-    ))
+    Ok(PropagationResult::from_response(result))
 }
 
 /// Resolve ephemeris providers from explicit arrays or SPICE fallback.
@@ -372,10 +369,7 @@ fn integrate_jit<'py>(
     .map_err(to_py_err)?;
     let validated = Validatable::validate(request).map_err(to_py_err)?;
     let result = PropagationService::run(validated).map_err(to_py_err)?;
-    Ok(PropagationResult::from_integration_result(
-        result.result,
-        None,
-    ))
+    Ok(PropagationResult::from_response(result))
 }
 
 // ---------------------------------------------------------------------------
@@ -510,10 +504,7 @@ fn integrate_nbody<'py>(
     .map_err(to_py_err)?;
     let validated = Validatable::validate(request).map_err(to_py_err)?;
     let result = PropagationService::run(validated).map_err(to_py_err)?;
-    Ok(PropagationResult::from_integration_result(
-        result.result,
-        result.accel_diagnostics,
-    ))
+    Ok(PropagationResult::from_response(result))
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,21 +1151,21 @@ fn integrate_batch<'py>(
     for item in batch_response.results {
         match item {
             BatchItemResult::Ok(resp) => {
-                let n_pts = resp.result.times.len();
+                let n_pts = resp.trajectory.n_points();
                 let d = PyDict::new(py);
-                d.set_item("times", PyArray1::from_vec(py, resp.result.times))?;
+                d.set_item("times", PyArray1::from_vec(py, resp.trajectory.times().to_vec()))?;
                 d.set_item(
                     "states",
-                    flat_to_pyarray2(py, resp.result.states_flat, n_pts, dim)?,
+                    flat_to_pyarray2(py, resp.trajectory.states_flat().to_vec(), n_pts, dim)?,
                 )?;
                 d.set_item(
                     "derivatives",
-                    flat_to_pyarray2(py, resp.result.derivatives_flat, n_pts, dim)?,
+                    flat_to_pyarray2(py, resp.derivatives_flat, n_pts, dim)?,
                 )?;
-                d.set_item("accepted_steps", resp.result.accepted_steps)?;
-                d.set_item("rejected_steps", resp.result.rejected_steps)?;
-                d.set_item("event_hit", resp.result.event_hit)?;
-                d.set_item("event_time", resp.result.event_time)?;
+                d.set_item("accepted_steps", resp.trajectory.metadata().accepted_steps)?;
+                d.set_item("rejected_steps", resp.trajectory.metadata().rejected_steps)?;
+                d.set_item("event_hit", resp.event_hit)?;
+                d.set_item("event_time", resp.event_time)?;
                 results_list.append(d)?;
                 errors_list.append(py.None())?;
             }

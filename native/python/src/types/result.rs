@@ -120,16 +120,21 @@ impl PropagationResult {
     pub(crate) fn from_response(
         resp: native_core::propagation::service::PropagationResponse,
     ) -> Self {
+        let dim = resp.trajectory.dim();
+        let accepted_steps = resp.trajectory.metadata().accepted_steps;
+        let rejected_steps = resp.trajectory.metadata().rejected_steps;
+        let times = resp.trajectory.times().to_vec();
+        let states_flat = resp.trajectory.states_flat().to_vec();
         Self {
-            dim: resp.result.dim,
-            accepted_steps: resp.result.accepted_steps,
-            rejected_steps: resp.result.rejected_steps,
-            event_hit: resp.result.event_hit,
-            event_time: resp.result.event_time,
-            event_state: resp.result.event_state,
-            times: resp.result.times,
-            states_flat: resp.result.states_flat,
-            derivatives_flat: resp.result.derivatives_flat,
+            dim,
+            accepted_steps,
+            rejected_steps,
+            event_hit: resp.event_hit,
+            event_time: resp.event_time,
+            event_state: resp.event_state,
+            times,
+            states_flat,
+            derivatives_flat: resp.derivatives_flat,
             accel_diagnostics: resp
                 .accel_diagnostics
                 .map(AccelerationDiagnostics::from_core),

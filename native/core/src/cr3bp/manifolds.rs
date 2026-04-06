@@ -236,7 +236,7 @@ fn propagate_variational_samples(
     )?;
     let validated = Validatable::validate(req)?;
     let result = PropagationService::run(validated)?;
-    unpack_states::<42>(&result.result.states_flat)
+    unpack_states::<42>(result.trajectory.states_flat())
 }
 
 fn propagate_branch(
@@ -260,9 +260,11 @@ fn propagate_branch(
     )?;
     let validated = Validatable::validate(req)?;
     let result = PropagationService::run(validated)?;
+    let states = unpack_states::<6>(result.trajectory.states_flat())?;
+    let times = result.trajectory.times().to_vec();
     Ok(TrajectoryStateSamples {
-        times: result.result.times,
-        states: unpack_states::<6>(&result.result.states_flat)?,
+        times,
+        states,
     })
 }
 

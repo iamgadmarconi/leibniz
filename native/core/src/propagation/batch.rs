@@ -216,8 +216,8 @@ mod tests {
                 BatchItemResult::Ok(r) => r,
                 BatchItemResult::Err(e) => panic!("item failed: {e}"),
             };
-            assert_eq!(resp.result.times.len(), 3);
-            assert_eq!(resp.result.dim, 6);
+            assert_eq!(resp.trajectory.n_points(), 3);
+            assert_eq!(resp.trajectory.dim(), 6);
         }
     }
 
@@ -295,8 +295,8 @@ mod tests {
                 BatchItemResult::Ok(r) => r,
                 _ => panic!("parallel item failed"),
             };
-            assert_eq!(s.result.times.len(), p.result.times.len());
-            for (sv, pv) in s.result.states_flat.iter().zip(p.result.states_flat.iter()) {
+            assert_eq!(s.trajectory.n_points(), p.trajectory.n_points());
+            for (sv, pv) in s.trajectory.states_flat().iter().zip(p.trajectory.states_flat().iter()) {
                 assert!(
                     (sv - pv).abs() < 1e-10,
                     "state mismatch: sequential={sv}, parallel={pv}"
