@@ -4,9 +4,12 @@ use super::{
 };
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    frames::{FrameBundle, FrameContext, FrameSpec, mul_mat3_vec3, resolve_trajectory_times},
-    interpolation::{lerp_vec3, precompute_brackets},
-    math::{sub3},
+    frames::{
+        FrameBundle, FrameContext, FrameSpec, finite_difference_rotation_rate, mul_mat3_vec3,
+        resolve_trajectory_times,
+    },
+    interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
+    math::{add3, sub3},
     spice::SpiceBackend,
 };
 
@@ -59,6 +62,15 @@ pub(crate) fn transform_local_orbital(
         basis_fn,
     );
 
+    // Compute basis rate (dBasis/dt) via finite differences for velocity transform
+    // (transport theorem: v_frame = dR/dt * r_rel + R * v_rel).
+    let has_velocity_states = frame_states.iter().any(|s| s.len() >= 6);
+    let basis_rates = if has_velocity_states {
+        Some(finite_difference_rotation_rate(&sample_bases, sample_times))
+    } else {
+        None
+    };
+
     // Transform body ephemeris: basis * (body_pos - sc_pos)
     let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
     for body in ctx.body_ephemeris.bodies() {
@@ -77,8 +89,7 @@ pub(crate) fn transform_local_orbital(
         transformed_ephem.push(frame_body(&body.name, out));
     }
 
-    // Transform trajectory states (position-only; velocities are not rotated
-    // since this frame does not carry a rotation-rate correction like LVLH).
+    // Transform trajectory states with rotation-rate correction for velocities.
     let n_traj = trajectory_states.len();
     let traj_times = resolve_trajectory_times(n_points, n_traj, sample_times, ctx.trajectory_times)
         .map_err(LeibnizError::ValueError)?;
@@ -145,7 +156,6 @@ pub(crate) fn transform_local_orbital(
         let out_pos = mul_mat3_vec3(basis, rel_pos_sc);
 
         if state.len() >= 6 {
-            // For velocity, use the simple rotation (no rotation-rate correction).
             let sc_vel_lo = if frame_states[flo].len() >= 6 {
                 [
                     frame_states[flo][3],
@@ -166,7 +176,15 @@ pub(crate) fn transform_local_orbital(
             };
             let sc_vel_i = lerp_vec3(&sc_vel_lo, &sc_vel_hi, ff);
             let rel_vel_sc = sub3([state[3], state[4], state[5]], sc_vel_i);
-            let out_vel = mul_mat3_vec3(basis, rel_vel_sc);
+            let out_vel = if let Some(ref rates) = basis_rates {
+                let bdot = lerp_mat3(&rates[slo], &rates[shi], sf);
+                add3(
+                    mul_mat3_vec3(bdot, rel_pos_sc),
+                    mul_mat3_vec3(basis, rel_vel_sc),
+                )
+            } else {
+                mul_mat3_vec3(basis, rel_vel_sc)
+            };
             out_states.push(vec![
                 out_pos[0], out_pos[1], out_pos[2], out_vel[0], out_vel[1], out_vel[2],
             ]);
