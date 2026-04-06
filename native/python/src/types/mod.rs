@@ -9,7 +9,9 @@ pub mod frames;
 pub mod integrator;
 pub mod objectives;
 pub mod perturbation;
+pub mod propagation_request;
 pub mod result;
+pub mod spice_result;
 pub mod trajectory;
 pub mod transfer;
 
@@ -75,6 +77,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<result::TrajectoryQuantities>()?;
     m.add_class::<result::ModelInfo>()?;
     m.add_class::<result::ObjectiveRecipeInfo>()?;
+    m.add_class::<propagation_request::TwoBodyModel>()?;
+    m.add_class::<propagation_request::Cr3bpModel>()?;
+    m.add_class::<propagation_request::NBodyModel>()?;
+    m.add_class::<propagation_request::DiagnosticsConfig>()?;
+    m.add_class::<propagation_request::PyPropagationRequest>()?;
     m.add_class::<coverage::Sensor>()?;
     m.add_class::<coverage::GroundStation>()?;
     m.add_class::<coverage::CoverageGrid>()?;
@@ -103,5 +110,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<frame_result::LvlhBasisResult>()?;
     m.add_class::<frame_result::FrameVectorsBundleResult>()?;
     m.add_class::<trajectory::Trajectory>()?;
+    m.add_class::<spice_result::SpiceBodyStates>()?;
+    m.add_class::<spice_result::SpiceSpinAngles>()?;
     Ok(())
 }
