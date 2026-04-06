@@ -205,7 +205,18 @@ class Propagator:
         diagnostics_override: Optional[AccelerationDiagnosticsConfig],
         shared_nbody: Optional[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Build a request dict for integrate_batch_heterogeneous."""
+        """Build a request dict for integrate_batch_heterogeneous.
+
+        .. deprecated::
+            Use :meth:`_build_typed_request` instead, which constructs typed
+            ``PyPropagationRequest`` objects for ``propagate_batch_typed``.
+        """
+        import warnings
+        warnings.warn(
+            "_build_request is deprecated; use _build_typed_request instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         dynamics = scenario.dynamics
         if dynamics is None:
             raise ValidationError("Scenario has no dynamics set.")
@@ -961,7 +972,18 @@ class Propagator:
         burn: BaseBurnSpec,
         body_names: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        """Convert a burn spec into the dict format expected by the native backend."""
+        """Convert a burn spec into the dict format expected by the native backend.
+
+        .. deprecated::
+            Use :meth:`_build_typed_burn` instead, which constructs typed
+            ``NativeImpulsiveBurn`` objects directly.
+        """
+        import warnings
+        warnings.warn(
+            "_serialize_burn is deprecated; use _build_typed_burn instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         dv = burn.delta_v.to_list() if hasattr(burn, "delta_v") else [0.0, 0.0, 0.0]
         frame = burn.delta_v.frame if hasattr(burn, "delta_v") else None
         frame_str = (
