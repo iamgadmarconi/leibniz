@@ -607,6 +607,9 @@ mod tests {
             fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
                 unimplemented!()
             }
+            fn spkezr(&self, _target: &str, _et: f64, _frame: &str, _abcorr: &str, _observer: &str) -> LeibnizResult<[f64; 6]> {
+                unimplemented!()
+            }
         }
 
         let diag = make_diagnostics(

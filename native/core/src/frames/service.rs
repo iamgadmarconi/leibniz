@@ -130,6 +130,17 @@ mod tests {
                 [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
             ])
         }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
     }
 
     fn sample_ephemeris() -> FrameBundle {
