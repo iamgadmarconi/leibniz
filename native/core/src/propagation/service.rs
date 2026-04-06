@@ -225,6 +225,7 @@ impl PreparedPropagation {
             burns,
             event_context,
             epoch_et: _,
+            central_body: _,
         } = request;
         let (model, providers) = match model {
             super::request::PropagationModel::Spec(model_spec) => {
@@ -323,6 +324,7 @@ mod tests {
             burns: Vec::new(),
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
             epoch_et: None,
+            central_body: None,
         };
 
         let validated = Validatable::validate(request).expect("request should validate");
@@ -355,6 +357,7 @@ mod tests {
             burns: Vec::new(),
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
             epoch_et: None,
+            central_body: None,
         };
         let custom_validated =
             Validatable::validate(custom_request).expect("custom request should validate");

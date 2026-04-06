@@ -131,25 +131,30 @@ pub struct PropagationRequest {
     /// Epoch in Ephemeris Time (TDB seconds past J2000). `None` for relative
     /// or non-dimensional time scales.
     pub epoch_et: Option<f64>,
+    /// Central body name for frame origin. `None` falls back to `"unknown"`.
+    pub central_body: Option<String>,
 }
 
 impl PropagationRequest {
     /// Derive the [`FrameOrigin`] from the model specification.
     ///
-    /// Body names default to `"unknown"` — the Python layer will eventually
-    /// supply the real names; for now we use placeholders.
+    /// Uses `self.central_body` when available; falls back to `"unknown"`.
     pub fn frame_origin(&self) -> FrameOrigin {
+        let body = self
+            .central_body
+            .clone()
+            .unwrap_or_else(|| "unknown".into());
         match &self.model {
             PropagationModel::Spec(spec) => match spec {
-                ModelSpec::TwoBody { .. } => FrameOrigin::CentralBody("unknown".into()),
+                ModelSpec::TwoBody { .. }
+                | ModelSpec::NBody { .. }
+                | ModelSpec::Hamiltonian { .. } => FrameOrigin::CentralBody(body),
                 ModelSpec::Cr3bp { .. } => FrameOrigin::SystemBarycenter {
-                    primary: "unknown".into(),
+                    primary: body,
                     secondary: "unknown".into(),
                 },
-                ModelSpec::NBody { .. } => FrameOrigin::CentralBody("unknown".into()),
-                ModelSpec::Hamiltonian { .. } => FrameOrigin::CentralBody("unknown".into()),
             },
-            PropagationModel::Custom(_) => FrameOrigin::CentralBody("unknown".into()),
+            PropagationModel::Custom(_) => FrameOrigin::CentralBody(body),
         }
     }
 
@@ -175,6 +180,7 @@ impl PropagationRequest {
             burns: params.burns,
             event_context: params.event_context,
             epoch_et: None,
+            central_body: None,
         };
         Ok(request)
     }
@@ -378,6 +384,7 @@ mod tests {
             burns: Vec::new(),
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
             epoch_et: None,
+            central_body: None,
         }
     }
 
