@@ -8,12 +8,13 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 
+use crate::types::frame_result::{FrameOutputResult, BatchFrameOutputResult};
 use crate::bindings::{
     frame_input::{
         parse_batch_frame_items, parse_frame_bundle_from_arrays, parse_frame_bundle_from_dict,
         parse_frame_spec, py_ephemeris_to_bundle,
     },
-    frame_output::{pack_batch_frame_result, pack_frame_result_arrays},
+    frame_output::{pack_batch_frame_result, pack_frame_result},
     py_errors::to_py_err,
 };
 
@@ -41,17 +42,16 @@ impl NativeFrameBundle {
         })
     }
 
-    fn execute<'py>(
+    fn execute(
         &self,
-        py: Python<'py>,
         frame_type: &str,
         reference_body: &str,
-        frame_params: Option<&Bound<'py, PyDict>>,
-    ) -> PyResult<Bound<'py, PyDict>> {
+        frame_params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<FrameOutputResult> {
         let spec = parse_frame_spec(frame_type, reference_body, frame_params)?;
         let spice = global_native_spice().map_err(to_py_err)?;
         let result = self.input.execute(Some(spice), &spec).map_err(to_py_err)?;
-        pack_frame_result_arrays(py, result)
+        pack_frame_result(result)
     }
 }
 
@@ -87,14 +87,13 @@ impl NativeFrameBundle {
     }
 
     #[pyo3(signature = (frame_type, reference_body, frame_params = None))]
-    fn transform<'py>(
+    fn transform(
         &self,
-        py: Python<'py>,
         frame_type: &str,
         reference_body: &str,
-        frame_params: Option<&Bound<'py, PyDict>>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        self.execute(py, frame_type, reference_body, frame_params)
+        frame_params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<FrameOutputResult> {
+        self.execute(frame_type, reference_body, frame_params)
     }
 }
 
@@ -111,7 +110,7 @@ impl NativeFrameBundle {
     reference_times = None
 ))]
 fn transform_frame_bundle<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     trajectory_states: Option<&Bound<'py, PyList>>,
     frame_type: &str,
@@ -121,7 +120,7 @@ fn transform_frame_bundle<'py>(
     frame_params: Option<&Bound<'py, PyDict>>,
     reference_states: Option<&Bound<'py, PyList>>,
     reference_times: Option<PyReadonlyArray1<'py, f64>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<FrameOutputResult> {
     let bundle = NativeFrameBundle {
         input: parse_frame_bundle_from_dict(
             body_ephemeris,
@@ -132,7 +131,7 @@ fn transform_frame_bundle<'py>(
             reference_times,
         )?,
     };
-    bundle.execute(py, frame_type, reference_body, frame_params)
+    bundle.execute(frame_type, reference_body, frame_params)
 }
 
 #[pyfunction]
@@ -147,7 +146,7 @@ fn transform_frame_bundle<'py>(
     frame_params = None
 ))]
 fn transform_frame_bundle_arrays<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     body_names: Vec<String>,
     body_ephemeris: PyReadonlyArray3<'py, f64>,
     frame_type: &str,
@@ -156,7 +155,7 @@ fn transform_frame_bundle_arrays<'py>(
     sample_times: Option<PyReadonlyArray1<'py, f64>>,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<FrameOutputResult> {
     NativeFrameBundle::from_arrays(
         body_names,
         body_ephemeris,
@@ -164,7 +163,7 @@ fn transform_frame_bundle_arrays<'py>(
         sample_times,
         trajectory_times,
     )?
-    .execute(py, frame_type, reference_body, frame_params)
+    .execute(frame_type, reference_body, frame_params)
 }
 
 #[pyfunction]
@@ -199,7 +198,7 @@ fn transform_frame_positions_flat<'py>(
     max_threads = None
 ))]
 fn batch_transform_frame_bundle<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     trajectory_states_list: &Bound<'py, PyList>,
     frame_type: &str,
@@ -209,7 +208,7 @@ fn batch_transform_frame_bundle<'py>(
     frame_params: Option<&Bound<'py, PyDict>>,
     reference_index: usize,
     max_threads: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<BatchFrameOutputResult> {
     let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
     let spec = parse_frame_spec(frame_type, reference_body, frame_params)?;
     let items = parse_batch_frame_items(trajectory_states_list, trajectory_times_list)?;
@@ -225,7 +224,7 @@ fn batch_transform_frame_bundle<'py>(
 
     let spice = global_native_spice().map_err(to_py_err)?;
     let response = BatchFrameService::run(Some(spice), request, max_threads).map_err(to_py_err)?;
-    pack_batch_frame_result(py, response)
+    pack_batch_frame_result(response)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

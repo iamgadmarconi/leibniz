@@ -176,8 +176,8 @@ class Transfer:
         transfer_y0 = np.concatenate((dep_state[:3], v1))
         n_samp = max(int(n_samples), 2)
         kepler = _native.sample_two_body_kepler_arc(transfer_y0, float(tof), mu, n_samp)
-        times = kepler["times"]
-        states = kepler["states"]
+        times = kepler.times
+        states = kepler.states
         if hasattr(times, "tolist"):
             times = times.tolist()
         if hasattr(states, "tolist"):
@@ -269,8 +269,8 @@ class Transfer:
 
         dep_epochs = [Epoch(value=float(et), unit=EpochUnit.ET_SECONDS) for et in deps]
         arr_epochs = [Epoch(value=float(et), unit=EpochUnit.ET_SECONDS) for et in arrs]
-        best_dep_idx = raw.get("best_departure_index")
-        best_arr_idx = raw.get("best_arrival_index")
+        best_dep_idx = raw.best_departure_index
+        best_arr_idx = raw.best_arrival_index
 
         return LambertPorkchop(
             departure_body=self._dep_key,
@@ -288,15 +288,15 @@ class Transfer:
             arrival_grid_size=arrival_grid_size,
             departure_epochs=dep_epochs,
             arrival_epochs=arr_epochs,
-            c3_departure_grid=nullable_grid(raw["c3_departure_grid"]),
-            v_inf_arrival_grid=nullable_grid(raw["v_inf_arrival_grid"]),
-            tof_days_grid=nullable_grid(raw["tof_days_grid"]),
-            feasible_count=int(raw.get("feasible_count", 0)),
+            c3_departure_grid=nullable_grid(raw.c3_departure_grid),
+            v_inf_arrival_grid=nullable_grid(raw.v_inf_arrival_grid),
+            tof_days_grid=nullable_grid(raw.tof_days_grid),
+            feasible_count=raw.feasible_count,
             best_departure_epoch=dep_epochs[int(best_dep_idx)] if best_dep_idx is not None else None,
             best_arrival_epoch=arr_epochs[int(best_arr_idx)] if best_arr_idx is not None else None,
-            best_c3_departure=safe_float(raw.get("best_c3_departure")),
-            best_v_inf_arrival=safe_float(raw.get("best_v_inf_arrival")),
-            best_tof_days=safe_float(raw.get("best_tof_days")),
+            best_c3_departure=safe_float(raw.best_c3_departure),
+            best_v_inf_arrival=safe_float(raw.best_v_inf_arrival),
+            best_tof_days=safe_float(raw.best_tof_days),
         )
 
     # -- Flyby ---------------------------------------------------------------
@@ -363,11 +363,11 @@ class Transfer:
 
         return [
             TisserandBodyGrid(
-                body=g["body_id"],
-                color=g.get("color", "#888888"),
+                body=g.body_id,
+                color=g.color,
                 contours=[
-                    TisserandContourData(v_inf=c["v_inf"], r_p_au=c["r_p_au"], r_a_au=c["r_a_au"])
-                    for c in g.get("contours", [])
+                    TisserandContourData(v_inf=c.v_inf, r_p_au=c.r_p_au, r_a_au=c.r_a_au)
+                    for c in g.contours
                 ],
             )
             for g in raw_grids
@@ -401,8 +401,8 @@ class Transfer:
             flyby_candidates=candidates,
             max_flybys=max_flybys,
             allow_resonant=allow_resonant,
-            sequences=raw.get("sequences", []),
-            count=raw.get("count", 0),
+            sequences=raw.sequences,
+            count=raw.count,
         )
 
     # -- MGA: Optimize -------------------------------------------------------
@@ -541,7 +541,7 @@ class Transfer:
             **algo_kwargs,
         )
 
-        return [MGADSMSolution(**s) for s in raw.get("solutions", [])]
+        return [MGADSMSolution(**s.to_dict()) for s in raw.solutions]
 
     # -- MGA: Propagate ------------------------------------------------------
 
@@ -570,8 +570,8 @@ class Transfer:
             mu_central=mu_central,
         )
 
-        raw_times = [float(t) for t in raw["times"]]
-        raw_states = raw["states"]
+        raw_times = [float(t) for t in raw.times]
+        raw_states = raw.states
         if hasattr(raw_states, "tolist"):
             raw_states = raw_states.tolist()
 

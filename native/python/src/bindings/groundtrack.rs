@@ -10,10 +10,11 @@ use pyo3::{
 
 use crate::bindings::{
     frame_input::py_ephemeris_to_bundle,
-    frame_output::{ground_track_to_pydict_arrays, terminator_to_pydict_arrays},
+    frame_output::{ground_track_to_result, terminator_to_result},
     py_arrays::{read_opt_vec1_bounded, validate_finite_slice},
     py_errors::to_py_err,
 };
+use crate::types::frame_result::{GroundTrackResult, GroundTracksResult, TerminatorResult};
 
 #[pyfunction]
 #[pyo3(signature = (
@@ -24,19 +25,18 @@ use crate::bindings::{
     trajectory_times_list
 ))]
 fn compute_ground_tracks<'py>(
-    py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     reference_body: &str,
     trajectory_states_list: &Bound<'py, PyList>,
     sample_times: PyReadonlyArray1<'py, f64>,
     trajectory_times_list: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<GroundTracksResult> {
     let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
     let spice = global_native_spice().map_err(to_py_err)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
 
     let n = trajectory_states_list.len();
-    let gt_list = PyList::empty(py);
+    let mut ground_tracks: Vec<Option<GroundTrackResult>> = Vec::with_capacity(n);
 
     for i in 0..n {
         let states_obj = trajectory_states_list.get_item(i)?;
@@ -67,26 +67,20 @@ fn compute_ground_tracks<'py>(
             traj_times.as_deref(),
         );
 
-        match gt {
-            Some(g) => gt_list.append(ground_track_to_pydict_arrays(py, &g)?)?,
-            None => gt_list.append(py.None())?,
-        }
+        ground_tracks.push(gt.as_ref().map(ground_track_to_result));
     }
 
-    let out = PyDict::new(py);
-    out.set_item("ground_tracks", gt_list)?;
-    Ok(out)
+    Ok(GroundTracksResult { ground_tracks })
 }
 
 #[pyfunction]
 #[pyo3(signature = (body_ephemeris, reference_body, sample_times, n_curve_points = 181))]
 fn compute_terminator<'py>(
-    py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
     n_curve_points: usize,
-) -> PyResult<Option<Bound<'py, PyDict>>> {
+) -> PyResult<Option<TerminatorResult>> {
     let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
     let spice = global_native_spice().map_err(to_py_err)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
@@ -99,10 +93,7 @@ fn compute_terminator<'py>(
         n_curve_points,
     );
 
-    match result {
-        Some(term) => Ok(Some(terminator_to_pydict_arrays(py, &term)?)),
-        None => Ok(None),
-    }
+    Ok(result.as_ref().map(terminator_to_result))
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
