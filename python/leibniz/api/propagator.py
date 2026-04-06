@@ -649,7 +649,7 @@ class Propagator:
         # because the secondary body name is not in the request dict.
         if isinstance(dynamics, CR3BPDynamics):
             system_info = _native.cr3bp_system_info(dynamics.system)
-            traj = traj.with_cr3bp_bodies(system_info["primary"], system_info["secondary"])
+            traj = traj.with_cr3bp_bodies(system_info.primary, system_info.secondary)
 
         # Resample if maneuver path produced adaptive output
         resolved_epochs = None
@@ -668,14 +668,14 @@ class Propagator:
             if scenario.epoch is not None:
                 traj = traj.to_frame(
                     "eclipj2000_heliocentric",
-                    l_star=system_info["distance_scale_km"],
-                    t_star=system_info["time_scale_s"],
+                    l_star=system_info.distance_scale_km,
+                    t_star=system_info.time_scale_s,
                 )
             else:
                 traj = traj.to_frame(
                     "eclipj2000",
-                    l_star=system_info["distance_scale_km"],
-                    t_star=system_info["time_scale_s"],
+                    l_star=system_info.distance_scale_km,
+                    t_star=system_info.time_scale_s,
                 )
         elif scenario.central_body and scenario.central_body != "sun" and scenario.epoch:
             traj = traj.to_frame("eclipj2000_heliocentric")
