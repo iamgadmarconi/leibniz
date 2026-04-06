@@ -6,6 +6,7 @@ pub mod integrator;
 pub mod objectives;
 pub mod perturbation;
 pub mod result;
+pub mod trajectory;
 pub mod transfer;
 
 use pyo3::{prelude::*, types::PyModule};
@@ -59,6 +60,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<coverage::Sensor>()?;
     m.add_class::<coverage::GroundStation>()?;
     m.add_class::<coverage::CoverageGrid>()?;
+
+    // Trajectory type
+    m.add_class::<trajectory::Trajectory>()?;
 
     Ok(())
 }
