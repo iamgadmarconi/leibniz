@@ -38,12 +38,19 @@ use numpy::PyReadonlyArray1;
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyList, PyModule},
+    types::PyModule,
 };
 
 use crate::{
     bindings::common::to_py_err,
     types::cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed},
+    types::cr3bp_results::{
+        Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldResult, Cr3bpCoefficientTerm,
+        Cr3bpConnectionCandidate, Cr3bpConvertedOutput, Cr3bpHeteroclinicConnectionsResult,
+        Cr3bpInitialConditionResult, Cr3bpLibrationPoint, Cr3bpLibrationPointSet,
+        Cr3bpLiftPointResult, Cr3bpManifoldResult, Cr3bpOrbitFamilyResult, Cr3bpStateGeometry,
+        Cr3bpSystemInfo, Cr3bpTrajectoryOverlay,
+    },
 };
 
 #[pyfunction]
@@ -52,28 +59,28 @@ fn cr3bp_mu_for_system(system_id: &str) -> PyResult<f64> {
 }
 
 #[pyfunction]
-fn cr3bp_system_info<'py>(py: Python<'py>, system_id: &str) -> PyResult<Bound<'py, PyDict>> {
+fn cr3bp_system_info(system_id: &str) -> PyResult<Cr3bpSystemInfo> {
     let system = named_system(system_id).map_err(to_py_err)?;
-    let out = PyDict::new(py);
-    out.set_item("key", system.id.as_str())?;
-    out.set_item("primary", system.primary)?;
-    out.set_item("secondary", system.secondary)?;
-    out.set_item("mu_primary", system.mu_primary)?;
-    out.set_item("mu_secondary", system.mu_secondary)?;
-    out.set_item("mu_total", system.mu_total())?;
-    out.set_item("mu", system.mu)?;
-    out.set_item("distance_scale_km", system.distance_scale_km)?;
-    out.set_item("time_scale_s", system.time_scale_s())?;
-    out.set_item("velocity_scale_km_s", system.velocity_scale_km_s())?;
-    Ok(out)
+    Ok(Cr3bpSystemInfo {
+        key: system.id.as_str().to_string(),
+        primary: system.primary.to_string(),
+        secondary: system.secondary.to_string(),
+        mu_primary: system.mu_primary,
+        mu_secondary: system.mu_secondary,
+        mu_total: system.mu_total(),
+        mu: system.mu,
+        distance_scale_km: system.distance_scale_km,
+        time_scale_s: system.time_scale_s(),
+        velocity_scale_km_s: system.velocity_scale_km_s(),
+    })
 }
 
 #[pyfunction]
 fn cr3bp_state_geometry<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     system_id: &str,
     state: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<Cr3bpStateGeometry> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let values = state.as_slice()?;
     if values.len() < 3 {
@@ -85,40 +92,44 @@ fn cr3bp_state_geometry<'py>(
     for (idx, value) in values.iter().take(6).enumerate() {
         full[idx] = *value;
     }
-    let out = PyDict::new(py);
-    out.set_item("x", full[0])?;
-    out.set_item("y", full[1])?;
-    out.set_item("z", full[2])?;
-    out.set_item("r1", primary_distance(&full, system.mu))?;
-    out.set_item("r2", secondary_distance(&full, system.mu))?;
-    out.set_item("mu", system.mu)?;
-    if let (Some(primary_radius), Some(secondary_radius)) = (
-        body_radius_km(system.primary),
-        body_radius_km(system.secondary),
-    ) {
-        let primary_surface = primary_radius / system.distance_scale_km;
-        let secondary_surface = secondary_radius / system.distance_scale_km;
-        out.set_item("primary_surface_radius", primary_surface)?;
-        out.set_item("secondary_surface_radius", secondary_surface)?;
-        out.set_item(
-            "inside_primary",
-            primary_distance(&full, system.mu) <= primary_surface,
-        )?;
-        out.set_item(
-            "inside_secondary",
-            secondary_distance(&full, system.mu) <= secondary_surface,
-        )?;
-    }
-    Ok(out)
+    let r1 = primary_distance(&full, system.mu);
+    let r2 = secondary_distance(&full, system.mu);
+    let (primary_surface_radius, secondary_surface_radius, inside_primary, inside_secondary) =
+        if let (Some(primary_radius), Some(secondary_radius)) = (
+            body_radius_km(system.primary),
+            body_radius_km(system.secondary),
+        ) {
+            let primary_surface = primary_radius / system.distance_scale_km;
+            let secondary_surface = secondary_radius / system.distance_scale_km;
+            (
+                Some(primary_surface),
+                Some(secondary_surface),
+                Some(r1 <= primary_surface),
+                Some(r2 <= secondary_surface),
+            )
+        } else {
+            (None, None, None, None)
+        };
+    Ok(Cr3bpStateGeometry {
+        x: full[0],
+        y: full[1],
+        z: full[2],
+        r1,
+        r2,
+        mu: system.mu,
+        primary_surface_radius,
+        secondary_surface_radius,
+        inside_primary,
+        inside_secondary,
+    })
 }
 
 #[pyfunction]
-fn convert_cr3bp_output<'py>(
-    py: Python<'py>,
+fn convert_cr3bp_output(
     system_id: &str,
     output_times: Vec<f64>,
     output_states: Vec<Vec<f64>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<Cr3bpConvertedOutput> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let mut converted_states = Vec::with_capacity(output_states.len());
     for (idx, state) in output_states.iter().enumerate() {
@@ -178,54 +189,47 @@ fn convert_cr3bp_output<'py>(
             ]
         })
         .collect();
-    let body_ephem = PyDict::new(py);
-    body_ephem.set_item(system.primary, primary_positions)?;
-    body_ephem.set_item(system.secondary, secondary_positions)?;
 
-    let out = PyDict::new(py);
-    out.set_item("times", output_times_s)?;
-    out.set_item("states", converted_states)?;
-    out.set_item("body_ephem", body_ephem)?;
-    Ok(out)
+    Ok(Cr3bpConvertedOutput {
+        times_s: output_times_s,
+        states_km: converted_states,
+        primary_name: system.primary.to_string(),
+        secondary_name: system.secondary.to_string(),
+        primary_positions_km: primary_positions,
+        secondary_positions_km: secondary_positions,
+    })
 }
 
 #[pyfunction]
-fn generate_cr3bp_libration_points<'py>(
-    py: Python<'py>,
-    system_id: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+fn generate_cr3bp_libration_points(system_id: &str) -> PyResult<Cr3bpLibrationPointSet> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let points = libration_points(system.mu).map_err(to_py_err)?;
-    let out = PyDict::new(py);
-    out.set_item("system", system.id.as_str())?;
-    out.set_item("primary", system.primary)?;
-    out.set_item("secondary", system.secondary)?;
-    out.set_item("mu", system.mu)?;
-    let rows = PyList::empty(py);
-    for point in points {
-        let row = PyDict::new(py);
-        row.set_item("id", point.id.index())?;
-        row.set_item("index", point.id.index())?;
-        row.set_item("position_rot_nd", point.position_rot_nd.to_vec())?;
-        row.set_item(
-            "position_rot_km",
-            point
+    let typed_points = points
+        .into_iter()
+        .map(|point| Cr3bpLibrationPoint {
+            id: point.id.index(),
+            index: point.id.index(),
+            position_rot_km: point
                 .position_rot_nd
                 .iter()
                 .map(|value| value * system.distance_scale_km)
-                .collect::<Vec<_>>(),
-        )?;
-        row.set_item("jacobi", point.jacobi)?;
-        rows.append(row)?;
-    }
-    out.set_item("points", rows)?;
-    Ok(out)
+                .collect(),
+            position_rot_nd: point.position_rot_nd.to_vec(),
+            jacobi: Some(point.jacobi),
+        })
+        .collect();
+    Ok(Cr3bpLibrationPointSet {
+        system: system.id.as_str().to_string(),
+        primary: system.primary.to_string(),
+        secondary: system.secondary.to_string(),
+        mu: system.mu,
+        points: typed_points,
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", target_jacobi=None, phi=0.0, psi=0.0))]
-fn generate_cr3bp_initial_condition<'py>(
-    py: Python<'py>,
+fn generate_cr3bp_initial_condition(
     system_id: &str,
     family: &str,
     libration_point: usize,
@@ -236,10 +240,9 @@ fn generate_cr3bp_initial_condition<'py>(
     target_jacobi: Option<f64>,
     phi: f64,
     psi: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<Cr3bpInitialConditionResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
-    let out = PyDict::new(py);
     if family.trim().eq_ignore_ascii_case("lissajous") {
         if target_jacobi.is_some() {
             return Err(PyValueError::new_err(
@@ -257,14 +260,15 @@ fn generate_cr3bp_initial_condition<'py>(
             psi,
         )
         .map_err(to_py_err)?;
-        out.set_item("system", system.id.as_str())?;
-        out.set_item("family", "lissajous")?;
-        out.set_item("libration_point", libration_point.index())?;
-        out.set_item("mu", system.mu)?;
-        out.set_item("initial_state", state.to_vec())?;
-        out.set_item("period_nd", py.None())?;
-        out.set_item("jacobi", energy_to_jacobi(crtbp_energy(&state, system.mu)))?;
-        return Ok(out);
+        return Ok(Cr3bpInitialConditionResult {
+            system: system.id.as_str().to_string(),
+            family: "lissajous".to_string(),
+            libration_point: libration_point.index(),
+            mu: system.mu,
+            initial_state: state.to_vec(),
+            period_nd: None,
+            jacobi: Some(energy_to_jacobi(crtbp_energy(&state, system.mu))),
+        });
     }
 
     let family = Cr3bpPeriodicOrbitFamily::parse(family).map_err(to_py_err)?;
@@ -280,20 +284,20 @@ fn generate_cr3bp_initial_condition<'py>(
         target_jacobi,
     })
     .map_err(to_py_err)?;
-    out.set_item("system", system.id.as_str())?;
-    out.set_item("family", family.as_str())?;
-    out.set_item("libration_point", libration_point.index())?;
-    out.set_item("mu", system.mu)?;
-    out.set_item("initial_state", result.initial_state.to_vec())?;
-    out.set_item("period_nd", result.period_nd)?;
-    out.set_item("jacobi", result.jacobi)?;
-    Ok(out)
+    Ok(Cr3bpInitialConditionResult {
+        system: system.id.as_str().to_string(),
+        family: family.as_str().to_string(),
+        libration_point: libration_point.index(),
+        mu: system.mu,
+        initial_state: result.initial_state.to_vec(),
+        period_nd: Some(result.period_nd),
+        jacobi: Some(result.jacobi),
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (system_id, seed, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
-fn generate_cr3bp_orbit_family<'py>(
-    py: Python<'py>,
+fn generate_cr3bp_orbit_family(
     system_id: &str,
     seed: &OrbitSeed,
     target_axis: &str,
@@ -301,7 +305,7 @@ fn generate_cr3bp_orbit_family<'py>(
     step_size: f64,
     max_members: usize,
     propagation_steps: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<Cr3bpOrbitFamilyResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let seed_request = seed.to_seed_request(system.mu)?;
     let family = seed_request.family;
@@ -353,10 +357,9 @@ fn generate_cr3bp_orbit_family<'py>(
             .map_err(to_py_err)?;
     let validated = Validatable::validate(continuation_request).map_err(to_py_err)?;
     let result = ContinuationService::run(validated).map_err(to_py_err)?;
-    let trajectories = PyList::empty(py);
+    let mut trajectories = Vec::new();
     for (idx, point) in result.points.iter().enumerate() {
-        trajectories.append(trajectory_overlay(
-            py,
+        trajectories.push(trajectory_overlay(
             &format!("F{}", idx + 1),
             propagate_periodic_orbit(
                 system.mu,
@@ -371,29 +374,27 @@ fn generate_cr3bp_orbit_family<'py>(
                 &slice6(&point.corrected_state).map_err(to_py_err)?,
                 system.mu,
             ))),
-        )?)?;
+        ));
     }
-    let out = PyDict::new(py);
-    out.set_item("system", system.id.as_str())?;
-    out.set_item("family", family.as_str())?;
-    out.set_item("libration_point", libration_point.index())?;
-    out.set_item("accepted_count", result.accepted_count)?;
-    out.set_item("rejected_count", result.rejected_count)?;
-    out.set_item("success_rate", result.success_rate)?;
-    out.set_item("iterations", result.iterations)?;
-    out.set_item("trajectories", trajectories)?;
-    out.set_item("logs", vec!["Run native CR3BP continuation".to_string()])?;
-    Ok(out)
+    Ok(Cr3bpOrbitFamilyResult {
+        system: system.id.as_str().to_string(),
+        family: family.as_str().to_string(),
+        libration_point: libration_point.index(),
+        accepted_count: result.accepted_count,
+        rejected_count: result.rejected_count,
+        success_rate: result.success_rate,
+        iterations: result.iterations,
+        trajectories,
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (system_id, seed, config))]
-fn generate_cr3bp_manifold<'py>(
-    py: Python<'py>,
+fn generate_cr3bp_manifold(
     system_id: &str,
     seed: &OrbitSeed,
     config: &ManifoldConfig,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<Cr3bpManifoldResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let seed_request = seed.to_seed_request(system.mu)?;
     let family = seed_request.family;
@@ -419,42 +420,39 @@ fn generate_cr3bp_manifold<'py>(
         propagation_steps: config.propagation_steps,
     })
     .map_err(to_py_err)?;
-    let trajectories = PyList::empty(py);
-    for traj in &result.trajectories {
-        trajectories.append(trajectory_overlay(
-            py,
-            &traj.id,
-            traj.samples.states.clone(),
-            system.distance_scale_km,
-            None,
-            Some(result.corrected_orbit.jacobi),
-        )?)?;
-    }
-    let out = PyDict::new(py);
-    out.set_item("system", system.id.as_str())?;
-    out.set_item("family", family.as_str())?;
-    out.set_item("libration_point", libration_point.index())?;
-    out.set_item("stable", config.stable)?;
-    out.set_item("direction", direction.as_str())?;
-    out.set_item("success_rate", result.success_rate)?;
-    out.set_item("trajectories", trajectories)?;
-    out.set_item(
-        "logs",
-        vec!["Run native CR3BP manifold generator".to_string()],
-    )?;
-    Ok(out)
+    let trajectories = result
+        .trajectories
+        .iter()
+        .map(|traj| {
+            trajectory_overlay(
+                &traj.id,
+                traj.samples.states.clone(),
+                system.distance_scale_km,
+                None,
+                Some(result.corrected_orbit.jacobi),
+            )
+        })
+        .collect();
+    Ok(Cr3bpManifoldResult {
+        system: system.id.as_str().to_string(),
+        family: family.as_str().to_string(),
+        libration_point: libration_point.index(),
+        stable: config.stable,
+        direction: direction.as_str().to_string(),
+        success_rate: result.success_rate,
+        trajectories,
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3"))]
-fn generate_cr3bp_center_manifold<'py>(
-    py: Python<'py>,
+fn generate_cr3bp_center_manifold(
     system_id: &str,
     libration_point: usize,
     degree: usize,
     energy: f64,
     section_coord: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<Cr3bpCenterManifoldResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
@@ -475,29 +473,23 @@ fn generate_cr3bp_center_manifold<'py>(
     .ok_or_else(|| PyValueError::new_err("failed to lift center-manifold seed"))?;
     let seed_state =
         reduced_to_synodic(system.mu, libration_point, reduced, degree).map_err(to_py_err)?;
-    let out = PyDict::new(py);
-    out.set_item("system", system.id.as_str())?;
-    out.set_item("libration_point", libration_point.index())?;
-    out.set_item("degree", degree)?;
-    out.set_item("energy", energy)?;
-    out.set_item("section_coord", section_coord_label(section_coord))?;
-    out.set_item("seed_state", seed_state.to_vec())?;
-    out.set_item(
-        "coefficients",
-        coefficients_to_rows(
-            py,
+    Ok(Cr3bpCenterManifoldResult {
+        system: system.id.as_str().to_string(),
+        libration_point: libration_point.index(),
+        degree,
+        energy,
+        section_coord: section_coord_label(section_coord).to_string(),
+        seed_state: seed_state.to_vec(),
+        coefficients: coefficients_to_rows(
             prepared.runtime.energy_polynomial(),
             prepared.runtime.tables(),
-        )?,
-    )?;
-    out.set_item("logs", vec!["Build native center manifold".to_string()])?;
-    Ok(out)
+        ),
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3", axis_x="p2", axis_y="q3", seeding_strategy=None, n_seeds=None, iterations=None))]
-fn generate_cr3bp_center_manifold_map<'py>(
-    py: Python<'py>,
+fn generate_cr3bp_center_manifold_map(
     system_id: &str,
     libration_point: usize,
     degree: usize,
@@ -508,7 +500,7 @@ fn generate_cr3bp_center_manifold_map<'py>(
     seeding_strategy: Option<&str>,
     n_seeds: Option<usize>,
     iterations: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<Cr3bpCenterManifoldMapResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
@@ -547,41 +539,33 @@ fn generate_cr3bp_center_manifold_map<'py>(
         .iter()
         .map(|point| vec![point.plane_point[idx_x], point.plane_point[idx_y]])
         .collect::<Vec<_>>();
-    let out = PyDict::new(py);
-    out.set_item("system", system.id.as_str())?;
-    out.set_item("libration_point", libration_point.index())?;
-    out.set_item("degree", degree)?;
-    out.set_item("energy", energy)?;
-    out.set_item("section_coord", section_coord_label(section_coord))?;
-    out.set_item("axis_x", axis_x)?;
-    out.set_item("axis_y", axis_y)?;
-    out.set_item("valid_axes", valid_axes)?;
-    out.set_item("points", points)?;
-    out.set_item(
-        "coefficients",
-        coefficients_to_rows(
-            py,
+    Ok(Cr3bpCenterManifoldMapResult {
+        system: system.id.as_str().to_string(),
+        libration_point: libration_point.index(),
+        degree,
+        energy,
+        section_coord: section_coord_label(section_coord).to_string(),
+        axis_x: axis_x.to_string(),
+        axis_y: axis_y.to_string(),
+        valid_axes,
+        points,
+        coefficients: coefficients_to_rows(
             prepared.runtime.energy_polynomial(),
             prepared.runtime.tables(),
-        )?,
-    )?;
-    out.set_item(
-        "logs",
-        vec!["Compute native center-manifold map".to_string()],
-    )?;
-    Ok(out)
+        ),
+    })
 }
 
 #[pyfunction]
 fn lift_cr3bp_center_manifold_map_point<'py>(
-    py: Python<'py>,
+    _py: Python<'py>,
     system_id: &str,
     libration_point: usize,
     degree: usize,
     energy: f64,
     section_coord: &str,
     point: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<Cr3bpLiftPointResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
@@ -606,25 +590,20 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
     .ok_or_else(|| PyValueError::new_err("failed to lift center-manifold point"))?;
     let seed_state =
         reduced_to_synodic(system.mu, libration_point, reduced, degree).map_err(to_py_err)?;
-    let out = PyDict::new(py);
-    out.set_item("system", system.id.as_str())?;
-    out.set_item("libration_point", libration_point.index())?;
-    out.set_item("degree", degree)?;
-    out.set_item("energy", energy)?;
-    out.set_item("section_coord", section_coord_label(section_coord))?;
-    out.set_item("point", vec![plane[0], plane[1]])?;
-    out.set_item("seed_state", seed_state.to_vec())?;
-    out.set_item(
-        "logs",
-        vec!["Lift native center-manifold point".to_string()],
-    )?;
-    Ok(out)
+    Ok(Cr3bpLiftPointResult {
+        system: system.id.as_str().to_string(),
+        libration_point: libration_point.index(),
+        degree,
+        energy,
+        section_coord: section_coord_label(section_coord).to_string(),
+        point: vec![plane[0], plane[1]],
+        seed_state: seed_state.to_vec(),
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (system_id, source_seed, target_seed, source_stable, source_direction, target_stable, target_direction, config, section))]
-fn generate_cr3bp_heteroclinic_connections<'py>(
-    py: Python<'py>,
+fn generate_cr3bp_heteroclinic_connections(
     system_id: &str,
     source_seed: &OrbitSeed,
     target_seed: &OrbitSeed,
@@ -634,7 +613,7 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
     target_direction: &str,
     config: &ManifoldConfig,
     section: &HeteroclinicSectionConfig,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<Cr3bpHeteroclinicConnectionsResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let source_seed_request = source_seed.to_seed_request(system.mu)?;
     let target_seed_request = target_seed.to_seed_request(system.mu)?;
@@ -729,86 +708,59 @@ fn generate_cr3bp_heteroclinic_connections<'py>(
         TransferRequest::from_spec(TransferSpec::manifold_connections(spec)).map_err(to_py_err)?,
     )
     .map_err(to_py_err)?;
-    let connections = PyList::empty(py);
-    for (idx, candidate) in result.candidates.iter().enumerate() {
-        let row = PyDict::new(py);
-        row.set_item("id", format!("C{}", idx + 1))?;
-        row.set_item(
-            "kind",
-            match candidate.kind {
-                TransferKind::Ballistic => "ballistic",
-                TransferKind::Impulsive => "impulsive",
+    let connections: Vec<Cr3bpConnectionCandidate> = result
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, candidate)| Cr3bpConnectionCandidate {
+            id: format!("C{}", idx + 1),
+            kind: match candidate.kind {
+                TransferKind::Ballistic => "ballistic".to_string(),
+                TransferKind::Impulsive => "impulsive".to_string(),
             },
-        )?;
-        row.set_item("delta_v", candidate.delta_v)?;
-        row.set_item("point2d", candidate.point2d.unwrap_or([0.0, 0.0]).to_vec())?;
-        row.set_item("state_u", candidate.source.state.clone())?;
-        row.set_item("state_s", candidate.target.state.clone())?;
-        row.set_item("index_u", candidate.source.sample_index.unwrap_or(0))?;
-        row.set_item("index_s", candidate.target.sample_index.unwrap_or(0))?;
-        row.set_item("trajectory_index_u", candidate.source.trajectory_index)?;
-        row.set_item("trajectory_index_s", candidate.target.trajectory_index)?;
-        connections.append(row)?;
-    }
-    let out = PyDict::new(py);
-    out.set_item("system", system.id.as_str())?;
-    out.set_item("section_axis", section_axis.as_str())?;
-    out.set_item(
-        "section_offset",
-        section.section_offset.unwrap_or(1.0 - system.mu),
-    )?;
-    out.set_item(
-        "plane_coords",
-        vec![plane_coord0.to_string(), plane_coord1.to_string()],
-    )?;
-    out.set_item("direction", section.section_direction)?;
-    out.set_item(
-        "points_src",
-        result
+            delta_v: candidate.delta_v,
+            point2d: candidate.point2d.unwrap_or([0.0, 0.0]).to_vec(),
+            state_u: candidate.source.state.clone(),
+            state_s: candidate.target.state.clone(),
+            index_u: candidate.source.sample_index.unwrap_or(0),
+            index_s: candidate.target.sample_index.unwrap_or(0),
+            trajectory_index_u: candidate.source.trajectory_index,
+            trajectory_index_s: candidate.target.trajectory_index,
+        })
+        .collect();
+    let ballistic_count = result
+        .candidates
+        .iter()
+        .filter(|candidate| matches!(candidate.kind, TransferKind::Ballistic))
+        .count();
+    let impulsive_count = result
+        .candidates
+        .iter()
+        .filter(|candidate| matches!(candidate.kind, TransferKind::Impulsive))
+        .count();
+    Ok(Cr3bpHeteroclinicConnectionsResult {
+        system: system.id.as_str().to_string(),
+        section_axis: section_axis.to_string(),
+        section_offset: section.section_offset.unwrap_or(1.0 - system.mu),
+        plane_coords: vec![plane_coord0.to_string(), plane_coord1.to_string()],
+        direction: section.section_direction,
+        points_src: result
             .source_points2d
             .iter()
             .map(|point| point.to_vec())
-            .collect::<Vec<_>>(),
-    )?;
-    out.set_item(
-        "points_tgt",
-        result
+            .collect(),
+        points_tgt: result
             .target_points2d
             .iter()
             .map(|point| point.to_vec())
-            .collect::<Vec<_>>(),
-    )?;
-    out.set_item(
-        "labels",
-        vec![plane_coord0.to_string(), plane_coord1.to_string()],
-    )?;
-    out.set_item("connections", connections)?;
-    out.set_item("connection_count", result.candidates.len())?;
-    out.set_item(
-        "ballistic_count",
-        result
-            .candidates
-            .iter()
-            .filter(|candidate| matches!(candidate.kind, TransferKind::Ballistic))
-            .count(),
-    )?;
-    out.set_item(
-        "impulsive_count",
-        result
-            .candidates
-            .iter()
-            .filter(|candidate| matches!(candidate.kind, TransferKind::Impulsive))
-            .count(),
-    )?;
-    out.set_item(
-        "best_delta_v",
-        result.candidates.first().map(|candidate| candidate.delta_v),
-    )?;
-    out.set_item(
-        "logs",
-        vec!["Run native manifold-connections search".to_string()],
-    )?;
-    Ok(out)
+            .collect(),
+        labels: vec![plane_coord0.to_string(), plane_coord1.to_string()],
+        connection_count: result.candidates.len(),
+        ballistic_count,
+        impulsive_count,
+        best_delta_v: result.candidates.first().map(|candidate| candidate.delta_v),
+        connections,
+    })
 }
 
 fn parse_zenith(value: &str) -> PyResult<Cr3bpZenith> {
@@ -955,19 +907,16 @@ fn unpack_states(flat: &[f64]) -> LeibnizResult<Vec<[f64; 6]>> {
         .collect())
 }
 
-fn trajectory_overlay<'py>(
-    py: Python<'py>,
+fn trajectory_overlay(
     id: &str,
     states_nd: Vec<[f64; 6]>,
     distance_scale_km: f64,
     period_nd: Option<f64>,
     jacobi: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let row = PyDict::new(py);
-    row.set_item("id", id)?;
-    row.set_item(
-        "states_rot_km",
-        states_nd
+) -> Cr3bpTrajectoryOverlay {
+    Cr3bpTrajectoryOverlay {
+        id: id.to_string(),
+        states_rot_km: states_nd
             .iter()
             .map(|state| {
                 vec![
@@ -979,19 +928,17 @@ fn trajectory_overlay<'py>(
                     state[5] * distance_scale_km,
                 ]
             })
-            .collect::<Vec<_>>(),
-    )?;
-    row.set_item("period_nd", period_nd)?;
-    row.set_item("jacobi", jacobi)?;
-    Ok(row)
+            .collect(),
+        period_nd,
+        jacobi,
+    }
 }
 
-fn coefficients_to_rows<'py>(
-    py: Python<'py>,
+fn coefficients_to_rows(
     poly: &native_core::polynomial::Poly,
     tables: &native_core::polynomial::IndexTables,
-) -> PyResult<Bound<'py, PyList>> {
-    let rows = PyList::empty(py);
+) -> Vec<Cr3bpCoefficientTerm> {
+    let mut rows = Vec::new();
     for (degree, coeffs) in poly.iter().enumerate() {
         for (idx, coeff) in coeffs.iter().enumerate() {
             if coeff.re.abs() <= 1.0e-12 && coeff.im.abs() <= 1.0e-12 {
@@ -1013,13 +960,13 @@ fn coefficients_to_rows<'py>(
                 })
                 .collect::<Vec<_>>()
                 .join("*");
-            let row = PyDict::new(py);
-            row.set_item("term", if term.is_empty() { "1" } else { &term })?;
-            row.set_item("value", coeff.re.to_string())?;
-            rows.append(row)?;
+            rows.push(Cr3bpCoefficientTerm {
+                term: if term.is_empty() { "1".to_string() } else { term },
+                value: coeff.re.to_string(),
+            });
         }
     }
-    Ok(rows)
+    rows
 }
 
 fn reduced_to_synodic(

@@ -134,15 +134,24 @@ class CR3BP:
         return _native.cr3bp_mu_for_system(self._system)
 
     @property
-    def system_info(self) -> dict[str, Any]:
-        return dict(_native.cr3bp_system_info(self._system))
+    def system_info(self):
+        return _native.cr3bp_system_info(self._system)
 
     # -- Libration points ----------------------------------------------------
 
     def libration_points(self) -> list[CR3BPLibrationPoint]:
         """Compute all five libration points for this system."""
         raw = _native.generate_cr3bp_libration_points(self._system)
-        return [CR3BPLibrationPoint(**pt) for pt in raw.get("points", [])]
+        return [
+            CR3BPLibrationPoint(
+                id=pt.id,
+                index=pt.index,
+                position_rot_nd=pt.position_rot_nd,
+                position_rot_km=pt.position_rot_km,
+                jacobi=pt.jacobi,
+            )
+            for pt in raw.points
+        ]
 
     # -- Initial condition ---------------------------------------------------
 
@@ -177,9 +186,9 @@ class CR3BP:
         return CR3BPInitialCondition(
             family=family,
             libration_point=libration_point,
-            initial_state=raw.get("initial_state", []),
-            period_nd=raw.get("period_nd"),
-            jacobi=raw.get("jacobi"),
+            initial_state=raw.initial_state,
+            period_nd=raw.period_nd,
+            jacobi=raw.jacobi,
         )
 
     # -- Orbit family --------------------------------------------------------
@@ -216,11 +225,19 @@ class CR3BP:
         return CR3BPOrbitFamily(
             family=family,
             libration_point=libration_point,
-            trajectories=[CR3BPTrajectoryOverlay(**t) for t in raw.get("trajectories", [])],
-            accepted_count=raw.get("accepted_count", 0),
-            rejected_count=raw.get("rejected_count", 0),
-            success_rate=raw.get("success_rate", 0.0),
-            iterations=raw.get("iterations", 0),
+            trajectories=[
+                CR3BPTrajectoryOverlay(
+                    id=t.id,
+                    states_rot_km=t.states_rot_km,
+                    period_nd=t.period_nd,
+                    jacobi=t.jacobi,
+                )
+                for t in raw.trajectories
+            ],
+            accepted_count=raw.accepted_count,
+            rejected_count=raw.rejected_count,
+            success_rate=raw.success_rate,
+            iterations=raw.iterations,
         )
 
     # -- Manifold ------------------------------------------------------------
@@ -256,8 +273,16 @@ class CR3BP:
             libration_point=libration_point,
             stable=cfg.stable,
             direction=cfg.direction,
-            success_rate=raw.get("success_rate", 0.0),
-            trajectories=[CR3BPTrajectoryOverlay(**t) for t in raw.get("trajectories", [])],
+            success_rate=raw.success_rate,
+            trajectories=[
+                CR3BPTrajectoryOverlay(
+                    id=t.id,
+                    states_rot_km=t.states_rot_km,
+                    period_nd=t.period_nd,
+                    jacobi=t.jacobi,
+                )
+                for t in raw.trajectories
+            ],
         )
 
     # -- Center manifold -----------------------------------------------------
@@ -282,8 +307,11 @@ class CR3BP:
             degree=degree,
             energy=energy,
             section_coord=section_coord,
-            seed_state=raw.get("seed_state", []),
-            coefficients=[CR3BPCoefficientTerm(**c) for c in raw.get("coefficients", [])],
+            seed_state=raw.seed_state,
+            coefficients=[
+                CR3BPCoefficientTerm(term=c.term, value=c.value)
+                for c in raw.coefficients
+            ],
         )
 
     # -- Center manifold map -------------------------------------------------
@@ -326,9 +354,12 @@ class CR3BP:
             section_coord=section_coord,
             axis_x=axis_x,
             axis_y=axis_y,
-            valid_axes=raw.get("valid_axes", []),
-            points=raw.get("points", []),
-            coefficients=[CR3BPCoefficientTerm(**c) for c in raw.get("coefficients", [])],
+            valid_axes=raw.valid_axes,
+            points=raw.points,
+            coefficients=[
+                CR3BPCoefficientTerm(term=c.term, value=c.value)
+                for c in raw.coefficients
+            ],
         )
 
     # -- Lift point from center manifold map ---------------------------------
@@ -356,7 +387,7 @@ class CR3BP:
             energy=energy,
             section_coord=section_coord,
             point=point,
-            seed_state=raw.get("seed_state", []),
+            seed_state=raw.seed_state,
         )
 
     # -- Heteroclinic connections --------------------------------------------
@@ -408,27 +439,41 @@ class CR3BP:
 
         return CR3BPHeteroclinicConnectionSet(
             section_axis=sec.section_axis,
-            section_offset=raw.get("section_offset", 0.0),
+            section_offset=raw.section_offset,
             plane_coords=[sec.plane_coords[0], sec.plane_coords[1]],
             direction=sec.direction,
-            points_src=raw.get("points_src", []),
-            points_tgt=raw.get("points_tgt", []),
-            labels=raw.get("labels", []),
-            connections=[CR3BPConnectionResult(**c) for c in raw.get("connections", [])],
-            connection_count=raw.get("connection_count", 0),
-            ballistic_count=raw.get("ballistic_count", 0),
-            impulsive_count=raw.get("impulsive_count", 0),
-            best_delta_v=raw.get("best_delta_v"),
+            points_src=raw.points_src,
+            points_tgt=raw.points_tgt,
+            labels=raw.labels,
+            connections=[
+                CR3BPConnectionResult(
+                    id=c.id,
+                    kind=c.kind,
+                    delta_v=c.delta_v,
+                    point2d=c.point2d,
+                    state_u=c.state_u,
+                    state_s=c.state_s,
+                    index_u=c.index_u,
+                    index_s=c.index_s,
+                    trajectory_index_u=c.trajectory_index_u,
+                    trajectory_index_s=c.trajectory_index_s,
+                )
+                for c in raw.connections
+            ],
+            connection_count=raw.connection_count,
+            ballistic_count=raw.ballistic_count,
+            impulsive_count=raw.impulsive_count,
+            best_delta_v=raw.best_delta_v,
         )
 
     # -- State geometry ------------------------------------------------------
 
-    def state_geometry(self, state: list[float]) -> dict[str, Any]:
+    def state_geometry(self, state: list[float]):
         """Compute geometric properties of a state in the rotating frame."""
-        return dict(_native.cr3bp_state_geometry(
+        return _native.cr3bp_state_geometry(
             self._system,
             np.asarray(state, dtype=np.float64).reshape(-1),
-        ))
+        )
 
     # -- Introspection -------------------------------------------------------
 

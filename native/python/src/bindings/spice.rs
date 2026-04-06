@@ -2,9 +2,10 @@ use std::path::Path;
 
 use native_core::spice::global_native_spice;
 use numpy::PyArray2;
-use pyo3::{prelude::*, types::PyDict};
+use pyo3::prelude::*;
 
 use crate::bindings::py_errors::to_py_err;
+use crate::types::spice_result::{SpiceBodyStates, SpiceSpinAngles};
 
 #[pyfunction]
 fn init_spice_backend(dll_path: &str) -> PyResult<()> {
@@ -91,39 +92,40 @@ fn spice_spkcov(kernel_paths: Vec<String>, spice_id: i32) -> PyResult<Vec<(f64, 
 }
 
 /// Batch-compute full [x,y,z,vx,vy,vz] states for multiple SPICE targets
-/// at an array of ET times.  Returns ``{name: ndarray(n_times, 6)}``.
+/// at an array of ET times.  Returns a dict-like `SpiceBodyStates` mapping
+/// body name to an ndarray(n_times, 6).
 #[pyfunction]
 #[pyo3(signature = (targets, times, frame = "ECLIPJ2000", abcorr = "NONE", observer = "10"))]
-fn spice_body_states<'py>(
-    py: Python<'py>,
+fn spice_body_states(
     targets: Vec<(String, String)>, // [(name, spice_id_str), ...]
     times: Vec<f64>,
     frame: &str,
     abcorr: &str,
     observer: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<SpiceBodyStates> {
     let spice = global_native_spice().map_err(to_py_err)?;
     let n_times = times.len();
-    let out = PyDict::new(py);
+
+    let mut names = Vec::with_capacity(targets.len());
+    let mut all_rows = Vec::with_capacity(targets.len());
 
     for (name, target_id) in &targets {
-        if target_id == observer {
-            let zeros: Vec<Vec<f64>> = vec![vec![0.0; 6]; n_times];
-            let arr = PyArray2::from_vec2(py, &zeros)
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-            out.set_item(name, arr)?;
-            continue;
-        }
-        let states = spice
-            .spkezr_batch(&target_id, &times, frame, abcorr, observer)
-            .map_err(to_py_err)?;
-        let rows: Vec<Vec<f64>> = states.into_iter().map(|s| s.to_vec()).collect();
-        let arr = PyArray2::from_vec2(py, &rows)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        out.set_item(name, arr)?;
+        let rows: Vec<Vec<f64>> = if target_id == observer {
+            vec![vec![0.0; 6]; n_times]
+        } else {
+            let states = spice
+                .spkezr_batch(target_id, &times, frame, abcorr, observer)
+                .map_err(to_py_err)?;
+            states.into_iter().map(|s| s.to_vec()).collect()
+        };
+        names.push(name.clone());
+        all_rows.push(rows);
     }
 
-    Ok(out)
+    Ok(SpiceBodyStates {
+        names,
+        rows: all_rows,
+    })
 }
 
 /// Rotate body-centered states and offset to heliocentric using SPICE.
@@ -255,21 +257,22 @@ fn spice_offset_cr3bp_to_heliocentric<'py>(
 
 /// Compute SPICE-exact visual spin angles for bodies at a given epoch.
 ///
-/// For each body, fetches the ECLIPJ2000→IAU body-fixed rotation via SPICE
+/// For each body, fetches the ECLIPJ2000->IAU body-fixed rotation via SPICE
 /// and extracts the angle matching the frontend `orientBodyQuaternion` theta.
 /// Bodies without PCK coverage are silently skipped.
 ///
-/// Returns a dict `{body_name: theta_radians}`.
+/// Returns a dict-like `SpiceSpinAngles` mapping body name to theta (radians).
 #[pyfunction]
 fn spice_body_spin_angles(
-    py: Python<'_>,
     body_names: Vec<String>,
     epoch_et: f64,
-) -> PyResult<Bound<'_, PyDict>> {
+) -> PyResult<SpiceSpinAngles> {
     use native_core::{frames::spin_angle_from_pxform, spice::SpiceBackend};
 
     let spice = global_native_spice().map_err(to_py_err)?;
-    let result = PyDict::new(py);
+
+    let mut names = Vec::new();
+    let mut angles = Vec::new();
 
     for name in &body_names {
         let frame = format!("IAU_{}", name.to_uppercase());
@@ -284,9 +287,11 @@ fn spice_body_spin_angles(
                 Err(_) => continue,
             },
         };
-        result.set_item(name, spin_angle_from_pxform(&rot))?;
+        names.push(name.clone());
+        angles.push(spin_angle_from_pxform(&rot));
     }
-    Ok(result)
+
+    Ok(SpiceSpinAngles { names, angles })
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

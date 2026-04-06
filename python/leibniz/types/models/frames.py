@@ -14,7 +14,8 @@ class ReferenceFrame(str, Enum):
     J2000 = "J2000"             # Mean equator J2000
     GCRF = "GCRF"               # Geocentric Celestial Reference Frame
     LVLH = "LVLH"               # Local Vertical Local Horizontal
-    VNB = "VNB"                 # Velocity-Normal-Body
+    VNB = "VNB"                 # Velocity-Normal-Binormal
+    RTN = "RTN"                 # Radial-Transverse-Normal
 
     @property
     def origin(self) -> tuple[float, float, float, float, float, float]:
@@ -40,6 +41,8 @@ class ReframeType(str, Enum):
     BODY_FIXED_ROTATING = "body_fixed_rotating"
     CR3BP_ROTATING = "cr3bp_rotating"
     LVLH = "lvlh"
+    VNB = "vnb"
+    RTN = "rtn"
 
 INERTIAL_FRAMES = frozenset({ReferenceFrame.J2000, ReferenceFrame.ECLIPJ2000, ReferenceFrame.GCRF})
-ROTATING_FRAMES = frozenset({ReferenceFrame.VNB, ReferenceFrame.LVLH})
+ROTATING_FRAMES = frozenset({ReferenceFrame.VNB, ReferenceFrame.RTN, ReferenceFrame.LVLH})
