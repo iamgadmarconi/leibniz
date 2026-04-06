@@ -30,6 +30,7 @@ pub mod recipes;
 pub mod rootfinding;
 pub mod spice;
 pub mod terminator;
+pub mod trajectory;
 pub mod trajectory_quantities;
 pub mod transfers;
 pub mod units;
