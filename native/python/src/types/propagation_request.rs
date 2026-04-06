@@ -498,9 +498,9 @@ impl PyPropagationRequest {
         Ok(ProviderBundleSpec::default())
     }
 
-    /// Resolve burn frame data for N-body propagation:
-    /// 1. Rotate inertial-frame delta-v from J2000 to ECLIPJ2000.
-    /// 2. Resolve VNB/LVLH frame_origin from SPICE body state for epoch-triggered burns.
+    // Resolve burn frame data for N-body propagation:
+    // 1. Rotate inertial-frame delta-v from J2000 to ECLIPJ2000.
+    // 2. Resolve VNB/LVLH frame_origin from SPICE body state for epoch-triggered burns.
     fn resolve_nbody_burn_frames(&self, burn_specs: &mut [ImpulsiveBurnSpec]) {
         let spice = match global_native_spice() {
             Ok(s) => s,
@@ -515,6 +515,7 @@ impl PyPropagationRequest {
                         0.0, 0.0, 0.0,
                         burn.delta_v[0], burn.delta_v[1], burn.delta_v[2],
                     ];
+                    // J2000 → ECLIPJ2000 is epoch-independent (both inertial); et=0.0 is valid.
                     if let Ok(rotated) = spice.rotate_state(&state, "J2000", "ECLIPJ2000", 0.0) {
                         burn.delta_v = [rotated[3], rotated[4], rotated[5]];
                     }
@@ -523,20 +524,17 @@ impl PyPropagationRequest {
                     // Epoch-triggered burns with frame_body: resolve body state
                     // via SPICE so the integrator can compute the VNB/LVLH basis.
                     // Event-triggered burns keep frame_body for deferred resolution.
-                    if let Some(ref body) = burn.frame_body {
-                        if let BurnTrigger::Epoch(burn_epoch) = burn.trigger {
-                            if let Some(epoch_et) = self.epoch_et {
-                                if let Ok((state, _lt)) = spice.spkezr(
-                                    body,
-                                    epoch_et + burn_epoch,
-                                    "ECLIPJ2000",
-                                    "NONE",
-                                    "10", // Sun
-                                ) {
-                                    burn.frame_origin = state;
-                                }
-                            }
-                        }
+                    let Some(body) = burn.frame_body.as_deref() else { continue };
+                    let BurnTrigger::Epoch(burn_epoch) = burn.trigger else { continue };
+                    let Some(epoch_et) = self.epoch_et else { continue };
+                    if let Ok((state, _lt)) = spice.spkezr(
+                        body,
+                        epoch_et + burn_epoch,
+                        "ECLIPJ2000",
+                        "NONE",
+                        "10", // Sun
+                    ) {
+                        burn.frame_origin = state;
                     }
                 }
             }
