@@ -1140,6 +1140,7 @@ fn integrate_batch<'py>(
                 diagnostics: DiagnosticsOptions::default(),
                 burns: Vec::new(),
                 event_context: EventContext::default(),
+                epoch_et: None,
             }
         })
         .collect();
