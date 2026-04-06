@@ -464,10 +464,20 @@ class Propagator:
             traj = traj.to_frame("eclipj2000_heliocentric")
         # If central body is sun or no epoch, no conversion needed
 
-        # Parse diagnostics (still in Python for now)
-        accel_diag = self._parse_acceleration_diagnostics(native_result.accel_diagnostics)
-        if accel_diag is not None:
-            accel_diag = self._transform_accel_diagnostics(accel_diag, scenario)
+        # Rotate diagnostics in Rust BEFORE parsing to Python model
+        raw_diag = native_result.accel_diagnostics
+        if raw_diag is not None and not isinstance(dynamics, CR3BPDynamics):
+            if isinstance(dynamics, NBodyDynamics):
+                pass  # already in ECLIPJ2000 — no rotation needed
+            else:
+                input_frame = scenario.frame.value if scenario.frame else "J2000"
+                if input_frame != "ECLIPJ2000":
+                    epoch = scenario.epoch.value if scenario.epoch else 0.0
+                    raw_diag = raw_diag.to_frame(input_frame, "ECLIPJ2000", epoch)
+
+        accel_diag = self._parse_acceleration_diagnostics(raw_diag)
+        if accel_diag is not None and not isinstance(dynamics, CR3BPDynamics):
+            accel_diag = accel_diag.model_copy(update={"frame": ReferenceFrame.ECLIPJ2000})
 
         # Build Python result from native Trajectory
         times = traj.times.tolist() if hasattr(traj.times, "tolist") else list(traj.times)
@@ -523,10 +533,20 @@ class Propagator:
             times = target_times.tolist()
             states = resampled.tolist()
 
-        # Parse acceleration diagnostics and transform to ECLIPJ2000
-        accel_diag = self._parse_acceleration_diagnostics(native_result.accel_diagnostics)
-        if accel_diag is not None:
-            accel_diag = self._transform_accel_diagnostics(accel_diag, scenario)
+        # Rotate diagnostics in Rust BEFORE parsing to Python model
+        raw_diag = native_result.accel_diagnostics
+        if raw_diag is not None and not isinstance(dynamics, CR3BPDynamics):
+            if isinstance(dynamics, NBodyDynamics):
+                pass  # already in ECLIPJ2000 — no rotation needed
+            else:
+                input_frame = scenario.frame.value if scenario.frame else "J2000"
+                if input_frame != "ECLIPJ2000":
+                    epoch = scenario.epoch.value if scenario.epoch else 0.0
+                    raw_diag = raw_diag.to_frame(input_frame, "ECLIPJ2000", epoch)
+
+        accel_diag = self._parse_acceleration_diagnostics(raw_diag)
+        if accel_diag is not None and not isinstance(dynamics, CR3BPDynamics):
+            accel_diag = accel_diag.model_copy(update={"frame": ReferenceFrame.ECLIPJ2000})
 
         # Custom dynamics: rotate to ECLIPJ2000 and offset to heliocentric
         if isinstance(dynamics, (TwoBodyDynamics, CustomDynamics)):

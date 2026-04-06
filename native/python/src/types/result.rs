@@ -1,7 +1,10 @@
 use numpy::{PyArray1, PyArray2};
 use pyo3::{prelude::*, types::PyDict};
 
+use native_core::spice::SpiceBackend;
+
 use crate::bindings::py_arrays::flat_to_pyarray2;
+use crate::bindings::py_errors::to_py_err;
 use crate::types::trajectory::Trajectory;
 
 #[pyclass(from_py_object)]
@@ -263,6 +266,39 @@ impl AccelerationDiagnostics {
         d.set_item("sample_times", self.sample_times(py))?;
         d.set_item("values_flat", self.values_flat(py))?;
         Ok(d)
+    }
+
+    /// Rotate all acceleration vectors from `source_frame` to `target_frame`.
+    ///
+    /// Returns a new `AccelerationDiagnostics` with rotated `values_flat`.
+    /// Uses a single SPICE `pxform` call — suited for time-independent
+    /// rotations (e.g. J2000 -> ECLIPJ2000).
+    fn to_frame(
+        &self,
+        source_frame: &str,
+        target_frame: &str,
+        epoch_et: f64,
+    ) -> PyResult<AccelerationDiagnostics> {
+        let spice = native_core::spice::global_native_spice().map_err(to_py_err)?;
+        let rot = spice
+            .pxform(source_frame, target_frame, epoch_et)
+            .map_err(to_py_err)?;
+
+        let mut rotated = self.values_flat.clone();
+        for chunk in rotated.chunks_exact_mut(3) {
+            let x = chunk[0];
+            let y = chunk[1];
+            let z = chunk[2];
+            chunk[0] = rot[0][0] * x + rot[0][1] * y + rot[0][2] * z;
+            chunk[1] = rot[1][0] * x + rot[1][1] * y + rot[1][2] * z;
+            chunk[2] = rot[2][0] * x + rot[2][1] * y + rot[2][2] * z;
+        }
+
+        Ok(AccelerationDiagnostics {
+            term_ids: self.term_ids.clone(),
+            sample_times: self.sample_times.clone(),
+            values_flat: rotated,
+        })
     }
 
     fn __repr__(&self) -> String {
