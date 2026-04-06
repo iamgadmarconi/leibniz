@@ -37,21 +37,24 @@ def build_body_ephemeris_dict(
     epoch: float,
     time_offsets: list[float],
 ) -> dict:
-    """Fetch body states at time offsets and return as ``{name: Trajectory}`` dict.
+    """Fetch body states at time offsets and return as ``{name: _native.Trajectory}`` dict.
 
     Uses the batch SPICE path for efficiency. Returns full 6-element state
     vectors so downstream frame transforms have access to velocities.
     """
+    import leibniz._native as _native
+
     from ..core.ephemeris import EphemerisService
-    from ..types.models.trajectory import Trajectory
 
     ephemeris = EphemerisService.get()
     raw = ephemeris.get_body_positions_at_times(body_names, epoch, time_offsets)
     sample_times = raw["sample_times"]
+    times_arr = np.asarray(sample_times, dtype=np.float64)
     return {
-        name: Trajectory(
-            times=sample_times,
-            states=data["positions"],
+        name: _native.Trajectory(
+            times_arr,
+            np.asarray(data["positions"], dtype=np.float64),
+            epoch_et=epoch,
         )
         for name, data in raw["bodies"].items()
     }

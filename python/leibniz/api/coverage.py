@@ -14,7 +14,7 @@ from ..types.models.coverage import (
     FootprintSeriesResult,
     SwathResult,
 )
-from ..types.models.trajectory import Trajectory
+from .frames import _extract_epoch_et
 from .instruments.instrument import Instrument
 
 
@@ -52,7 +52,7 @@ class CoverageAnalyzer:
 
     def access_windows(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         stations: list[GroundStation],
         *,
         body_ephemeris: dict[str, Any],
@@ -64,7 +64,7 @@ class CoverageAnalyzer:
 
     def elevation_series(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         station: GroundStation,
         *,
         body_ephemeris: dict[str, Any],
@@ -75,7 +75,7 @@ class CoverageAnalyzer:
 
     def footprint(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         instrument: Instrument,
         index: int,
         *,
@@ -93,7 +93,7 @@ class CoverageAnalyzer:
 
     def swath(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         instrument: Instrument,
         *,
         body_ephemeris: dict[str, Any],
@@ -104,7 +104,7 @@ class CoverageAnalyzer:
 
     def footprint_series(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         instrument: Instrument,
         *,
         body_ephemeris: dict[str, Any],
@@ -124,7 +124,7 @@ class CoverageAnalyzer:
 
     def coverage_grid(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         instrument: Instrument,
         *,
         body_ephemeris: dict[str, Any],
@@ -318,7 +318,7 @@ class CoverageAnalyzer:
 
     def sensor_batch(
         self,
-        trajectories: list[Trajectory],
+        trajectories: list[Any],
         instruments: list[Instrument],
         trajectory_indices: list[int],
         body_ephemeris: dict[str, Any],
@@ -360,9 +360,10 @@ class CoverageAnalyzer:
             times_et = np.asarray(sample_times, dtype=np.float64)
         else:
             traj0 = trajectories[trajectory_indices[0]]
-            if traj0.epoch_offset is not None:
+            epoch_et = _extract_epoch_et(traj0)
+            if epoch_et is not None:
                 times_et = np.array(
-                    [traj0.epoch_offset.value + t for t in traj0.times], dtype=np.float64,
+                    [epoch_et + t for t in traj0.times], dtype=np.float64,
                 )
             else:
                 times_et = np.asarray(traj0.times, dtype=np.float64)
@@ -373,7 +374,7 @@ class CoverageAnalyzer:
                 body_ephemeris, "body_fixed_rotating",
                 self._reference_body, sample_times=times_et,
             )
-            frame_basis = np.asarray(fb["basis"], dtype=np.float64)
+            frame_basis = np.asarray(fb.basis if hasattr(fb, 'basis') else fb["basis"], dtype=np.float64)
             _log.info("sensor_batch: frame_basis computed, shape=%s", frame_basis.shape)
         except Exception as exc:
             _log.warning("sensor_batch: frame_basis computation failed: %s", exc, exc_info=True)
@@ -434,7 +435,7 @@ class CoverageAnalyzer:
 
     def access_batch(
         self,
-        trajectories: list[Trajectory],
+        trajectories: list[Any],
         trajectory_indices: list[int],
         stations: list[GroundStation],
         body_ephemeris: dict[str, Any],
@@ -482,7 +483,7 @@ class CoverageAnalyzer:
 
     def _to_body_fixed_batch(
         self,
-        trajectories: list[Trajectory],
+        trajectories: list[Any],
         trajectory_indices: list[int],
         body_ephemeris: dict[str, Any],
         sample_times: list[float] | np.ndarray | None = None,
@@ -496,8 +497,6 @@ class CoverageAnalyzer:
             List of (positions_bf, velocities_bf, times) tuples, one per index.
         """
         import leibniz._native as _native
-        from ..api.frames import _unpack_frame_ephemeris
-
         selected = [trajectories[i] for i in trajectory_indices]
 
         # Compute shared times_et
@@ -506,10 +505,10 @@ class CoverageAnalyzer:
         else:
             # Fall back to first trajectory's epoch for shared times
             traj0 = selected[0]
-            if traj0.epoch_offset is not None:
-                epoch_val = traj0.epoch_offset.value
+            epoch_et = _extract_epoch_et(traj0)
+            if epoch_et is not None:
                 times_et = np.array(
-                    [epoch_val + t for t in traj0.times], dtype=np.float64,
+                    [epoch_et + t for t in traj0.times], dtype=np.float64,
                 )
             else:
                 times_et = np.asarray(traj0.times, dtype=np.float64)
@@ -520,19 +519,17 @@ class CoverageAnalyzer:
         ]
         all_times = [times_et for _ in selected]
 
-        raw = _unpack_frame_ephemeris(
-            _native.batch_transform_frame_bundle(
-                body_ephemeris,
-                all_states,
-                "body_fixed_rotating",
-                self._reference_body,
-                times_et,
-                all_times,
-                reference_index=0,
-            )
+        raw = _native.batch_transform_frame_bundle(
+            body_ephemeris,
+            all_states,
+            "body_fixed_rotating",
+            self._reference_body,
+            times_et,
+            all_times,
+            reference_index=0,
         )
 
-        states_list = raw.get("trajectory_states_list", [])
+        states_list = raw.trajectory_states_list if hasattr(raw, 'trajectory_states_list') else []
         results = []
         for i, traj in enumerate(selected):
             bf_states = states_list[i] if i < len(states_list) else None
@@ -557,7 +554,7 @@ class CoverageAnalyzer:
 
     def _to_body_fixed(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         body_ephemeris: dict[str, Any],
         sample_times: list[float] | np.ndarray | None = None,
         include_frame_basis: bool = False,
@@ -575,29 +572,30 @@ class CoverageAnalyzer:
             body_center_ecl: (N, 3) body center ecliptic positions (if requested).
         """
         import leibniz._native as _native
-        from ..api.frames import _unpack_frame_ephemeris
 
         # Compute absolute ET times for the body-fixed rotation
         if sample_times is not None:
             times_et = np.asarray(sample_times, dtype=np.float64)
-        elif trajectory.epoch_offset is not None:
-            epoch_val = trajectory.epoch_offset.value
-            times_et = np.array(
-                [epoch_val + t for t in trajectory.times], dtype=np.float64,
-            )
         else:
-            times_et = np.asarray(trajectory.times, dtype=np.float64)
+            epoch_et = _extract_epoch_et(trajectory)
+            if epoch_et is not None:
+                times_et = np.array(
+                    [epoch_et + t for t in trajectory.times], dtype=np.float64,
+                )
+            else:
+                times_et = np.asarray(trajectory.times, dtype=np.float64)
 
-        raw = _unpack_frame_ephemeris(_native.transform_frame_bundle(
+        states_list = trajectory.states.tolist() if isinstance(trajectory.states, np.ndarray) else trajectory.states
+        raw = _native.transform_frame_bundle(
             body_ephemeris,
-            trajectory.states,
+            states_list,
             "body_fixed_rotating",
             self._reference_body,
             sample_times=times_et,
             trajectory_times=times_et,
-        ))
+        )
 
-        bf_states = raw.get("states") or raw.get("trajectory_states")
+        bf_states = raw.trajectory_states if hasattr(raw, 'trajectory_states') else None
         if bf_states is None:
             bf_arr = np.zeros((len(trajectory.times), 6), dtype=np.float64)
         elif hasattr(bf_states, "tolist"):
@@ -624,7 +622,7 @@ class CoverageAnalyzer:
                     self._reference_body,
                     sample_times=times_et,
                 )
-                frame_basis = np.asarray(fb["basis"], dtype=np.float64)
+                frame_basis = np.asarray(fb.basis if hasattr(fb, 'basis') else fb["basis"], dtype=np.float64)
                 _log.info("_to_body_fixed: frame_basis computed, shape=%s", frame_basis.shape)
             except Exception as exc:
                 _log.warning("_to_body_fixed: frame_basis failed: %s", exc, exc_info=True)

@@ -8,27 +8,35 @@ import numpy as np
 
 import leibniz._native as _native
 
-from ..types.models.epoch import Epoch
 from ..types.models.frames import ReframeType
 from ..types.models.groundtrack import GroundTrack
-from ..types.models.trajectory import Trajectory
 
 
-def _unpack_frame_ephemeris(result: dict) -> dict:
-    """Reconstruct ``{name: [[x,y,z], ...]}`` from the native array output.
+def _extract_trajectory_states(result: Any) -> Any:
+    """Extract transformed trajectory states from a native frame result.
 
-    The native frame functions return ``body_ephemeris`` as a 3-D numpy
-    array alongside a separate ``body_names`` list.  This helper merges
-    them back into the dict the rest of the stack expects.
+    The native frame functions return typed ``FrameOutputResult`` objects.
+    This helper extracts the trajectory states, handling both the typed
+    result and legacy dict fallback.
     """
-    raw = result.body_ephemeris
-    names = result.body_names
-    if names is not None and raw is not None and hasattr(raw, "__len__"):
-        result["body_ephemeris"] = {
-            name: raw[i].tolist() if hasattr(raw[i], "tolist") else raw[i]
-            for i, name in enumerate(names)
-        }
-    return result
+    if hasattr(result, "trajectory_states"):
+        return result.trajectory_states
+    if isinstance(result, dict):
+        return result.get("states") or result.get("trajectory_states")
+    return None
+
+
+def _extract_epoch_et(trajectory: Any) -> Optional[float]:
+    """Extract epoch as ET float from a trajectory-like object.
+
+    Supports native ``_native.Trajectory`` (``.epoch_et``) and legacy
+    Pydantic ``Trajectory`` (``.epoch_offset.value``).
+    """
+    if hasattr(trajectory, "epoch_et"):
+        return trajectory.epoch_et
+    if hasattr(trajectory, "epoch_offset") and trajectory.epoch_offset is not None:
+        return trajectory.epoch_offset.value
+    return None
 
 
 class Frames:
@@ -65,60 +73,63 @@ class Frames:
 
     def transform(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         frame_type: ReframeType,
         *,
-        body_ephemeris: Optional[dict[str, Trajectory]] = None,
-        epoch: Optional[Epoch] = None,
-    ) -> Trajectory:
+        body_ephemeris: Optional[dict[str, Any]] = None,
+        epoch_et: Optional[float] = None,
+    ) -> _native.Trajectory:
         """Transform a trajectory into a different reference frame.
 
         Args:
-            trajectory: Source trajectory to transform.
+            trajectory: Source trajectory (native ``_native.Trajectory``).
             frame_type: Target frame type.
             body_ephemeris: Body position data. If None, fetched from ephemeris.
-            epoch: Reference epoch for ET computation. Uses trajectory.epoch_offset if None.
+            epoch_et: Reference epoch as ET float. Uses trajectory.epoch_et if None.
 
         Returns:
-            New Trajectory in the target frame.
+            New native Trajectory in the target frame.
         """
         times = trajectory.times
         states = trajectory.states
 
-        epoch_offset = epoch or trajectory.epoch_offset
-        times = self._times_to_et(times, epoch_offset)
+        resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        times_et = self._times_to_et(times, resolved_epoch)
 
         # Resolve body ephemeris
         if body_ephemeris is None:
-            body_ephemeris = self._fetch_body_ephemeris(times)
+            body_ephemeris = self._fetch_body_ephemeris(times_et)
 
         body_ephem_dict = {
-            name: [s[:3] for s in t.states] if t.states else []
+            name: [list(s[:3]) for s in t.states] if hasattr(t, 'states') and len(t.states) > 0 else []
             for name, t in body_ephemeris.items()
         }
 
-        states_arr = np.asarray(states, dtype=np.float64)
-        times_arr = np.asarray(times, dtype=np.float64)
+        states_list = np.asarray(states, dtype=np.float64).tolist()
+        times_arr = np.asarray(times_et, dtype=np.float64)
 
-        raw = _unpack_frame_ephemeris(_native.transform_frame_bundle_arrays(
+        result = _native.transform_frame_bundle(
             body_ephem_dict,
-            states_arr,
-            times_arr,
-            times_arr,
+            states_list,
             frame_type.value,
             self._reference_body,
-            self._frame_params or {},
-        ))
+            sample_times=times_arr,
+            trajectory_times=times_arr,
+            frame_params=self._frame_params or {},
+        )
 
-        transformed_states = raw.trajectory_states if raw.trajectory_states is not None else states
-        if hasattr(transformed_states, "tolist"):
-            transformed_states = transformed_states.tolist()
+        transformed_states = _extract_trajectory_states(result)
+        if transformed_states is None:
+            transformed_states = states
+        transformed_states_arr = np.asarray(transformed_states, dtype=np.float64)
+        if transformed_states_arr.ndim == 1:
+            transformed_states_arr = transformed_states_arr.reshape(-1, 6)
 
-        return Trajectory(
-            times=times,
-            states=transformed_states,
-            frame=trajectory.frame,
-            epoch_offset=trajectory.epoch_offset,
+        times_orig = np.asarray(trajectory.times, dtype=np.float64)
+        return _native.Trajectory(
+            times_orig,
+            transformed_states_arr,
+            epoch_et=resolved_epoch,
             central_body=self._reference_body,
         )
 
@@ -126,25 +137,25 @@ class Frames:
 
     def basis_vectors(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         frame_type: ReframeType,
         *,
-        body_ephemeris: Optional[dict[str, Trajectory]] = None,
-        epoch: Optional[Epoch] = None,
+        body_ephemeris: Optional[dict[str, Any]] = None,
+        epoch_et: Optional[float] = None,
     ) -> dict[str, Any]:
         """Compute XYZ basis vectors for a frame at each trajectory point.
 
         Returns dict with 'basis' key: ndarray (n_times, 3, 3) where
         basis[i, axis, :] is the axis vector (0=x, 1=y, 2=z) in ECLIPJ2000.
         """
-        epoch_offset = epoch or trajectory.epoch_offset
-        times = self._times_to_et(trajectory.times, epoch_offset)
+        resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        times = self._times_to_et(trajectory.times, resolved_epoch)
 
         if body_ephemeris is None:
             body_ephemeris = self._fetch_body_ephemeris(times)
 
         body_ephem_dict = {
-            name: [s[:3] for s in t.states] if t.states else []
+            name: [s[:3] for s in t.states] if hasattr(t, 'states') and len(t.states) > 0 else []
             for name, t in body_ephemeris.items()
         }
 
@@ -160,9 +171,9 @@ class Frames:
 
     def lvlh_basis(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         *,
-        epoch: Optional[Epoch] = None,
+        epoch_et: Optional[float] = None,
     ) -> dict[str, Any]:
         """Compute LVLH (RSW) basis at each trajectory point.
 
@@ -170,8 +181,8 @@ class Frames:
         """
         states_arr = np.asarray(trajectory.states, dtype=np.float64)
 
-        epoch_offset = epoch or trajectory.epoch_offset
-        times = self._times_to_et(trajectory.times, epoch_offset)
+        resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        times = self._times_to_et(trajectory.times, resolved_epoch)
 
         return _native.compute_lvlh_basis(
             states_arr,
@@ -182,10 +193,10 @@ class Frames:
 
     def ground_track(
         self,
-        trajectory: Trajectory,
+        trajectory: Any,
         *,
-        body_ephemeris: Optional[dict[str, Trajectory]] = None,
-        epoch: Optional[Epoch] = None,
+        body_ephemeris: Optional[dict[str, Any]] = None,
+        epoch_et: Optional[float] = None,
         n_curve_points: int = 181,
     ) -> GroundTrack:
         """Project a trajectory onto the reference body's surface.
@@ -193,14 +204,14 @@ class Frames:
         Returns geodetic latitudes, longitudes, and the terminator line
         (day/night boundary) if sun ephemeris is available.
         """
-        epoch_offset = epoch or trajectory.epoch_offset
-        times = self._times_to_et(trajectory.times, epoch_offset)
+        resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
+        times = self._times_to_et(trajectory.times, resolved_epoch)
 
         if body_ephemeris is None:
             body_ephemeris = self._fetch_body_ephemeris(times)
 
         body_ephem_dict = {
-            name: [s[:3] for s in t.states] if t.states else []
+            name: [s[:3] for s in t.states] if hasattr(t, 'states') and len(t.states) > 0 else []
             for name, t in body_ephemeris.items()
         }
 
@@ -231,12 +242,12 @@ class Frames:
 
     # -- Internal helpers ----------------------------------------------------
 
-    def _times_to_et(self, times: list[float], epoch: Optional[Epoch]) -> list[float]:
-        if epoch is not None:
-            return (np.asarray(times, dtype=np.float64) + epoch.value).tolist()
-        return times
+    def _times_to_et(self, times: Any, epoch_et: Optional[float]) -> list[float]:
+        if epoch_et is not None:
+            return (np.asarray(times, dtype=np.float64) + epoch_et).tolist()
+        return list(times) if not isinstance(times, list) else times
 
-    def _fetch_body_ephemeris(self, times: list[float]) -> dict[str, Trajectory]:
+    def _fetch_body_ephemeris(self, times: list[float]) -> dict[str, Any]:
         from ._helpers import build_body_ephemeris_dict
         return build_body_ephemeris_dict(
             [self._reference_body], times[0], [t - times[0] for t in times],
