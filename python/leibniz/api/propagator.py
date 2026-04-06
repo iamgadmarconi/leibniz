@@ -244,9 +244,8 @@ class Propagator:
         if burns:
             is_nbody = isinstance(dynamics, NBodyDynamics)
             body_names = dynamics.bodies if is_nbody else None
-            epoch_et = dynamics.epoch.value if is_nbody else None
             for b in burns:
-                typed_burn = self._build_typed_burn(b, body_names, is_nbody, epoch_et)
+                typed_burn = self._build_typed_burn(b, body_names)
                 typed_burns.append(typed_burn)
 
         # Model
@@ -298,8 +297,6 @@ class Propagator:
     def _build_typed_burn(
         burn: BaseBurnSpec,
         body_names: Optional[list[str]],
-        is_nbody: bool,
-        epoch_et: Optional[float],
     ) -> NativeImpulsiveBurn:
         """Convert a Python BaseBurnSpec to a typed NativeImpulsiveBurn."""
         dv = burn.delta_v.to_list() if hasattr(burn, "delta_v") else [0.0, 0.0, 0.0]
@@ -317,14 +314,6 @@ class Propagator:
 
         frame_origin: Optional[list[float]] = None
         frame_body: Optional[str] = burn.frame_origin_body
-
-        # N-body inertial burns: rotate dv from J2000 to ECLIPJ2000
-        if is_nbody and native_frame == NativeBurnFrame.Inertial:
-            rotated = _native.spice_rotate_state(
-                [0.0, 0.0, 0.0, dv[0], dv[1], dv[2]],
-                "J2000", "ECLIPJ2000", 0.0,
-            )
-            dv = [rotated[3], rotated[4], rotated[5]]
 
         # Event-triggered burn
         if burn.trigger is not None:
@@ -365,12 +354,6 @@ class Propagator:
                 soi_radius_km=soi_radius_km,
             )
 
-            # VNB burns in N-body: resolve frame_origin from body state
-            if is_nbody and native_frame == NativeBurnFrame.VNB and frame_body:
-                # Cannot resolve epoch for event-triggered burns at build time;
-                # frame_body will be used by Rust at burn time.
-                pass
-
             return NativeImpulsiveBurn.on_event(
                 trigger=native_trigger,
                 dv=dv,
@@ -384,16 +367,6 @@ class Propagator:
             burn_epoch = burn.epoch_with_frame.epoch.value
         else:
             burn_epoch = 0.0
-
-        # VNB burns in N-body with frame_origin_body: resolve body state
-        if is_nbody and native_frame == NativeBurnFrame.VNB and frame_body and epoch_et is not None:
-            try:
-                body_state = EphemerisService.get().get_body_state(
-                    frame_body, epoch_et + burn_epoch,
-                )
-                frame_origin = list(body_state[:6])
-            except Exception:
-                pass
 
         return NativeImpulsiveBurn.at_epoch(
             epoch=burn_epoch,
