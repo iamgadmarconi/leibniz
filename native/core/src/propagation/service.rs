@@ -18,24 +18,33 @@ use crate::{
 };
 
 pub struct PropagationResponse {
-    pub result: IntegrationResult,
     pub trajectory: Trajectory,
+    pub derivatives_flat: Vec<f64>,
+    pub event_hit: bool,
+    pub event_time: Option<f64>,
+    pub event_state: Option<Vec<f64>>,
     pub accel_diagnostics: Option<AccelDiagnostics>,
     pub resolved_maneuver_epochs: Vec<f64>,
     pub provider_cache_stats: ProviderCacheStats,
     pub egm_cache_stats: CacheStats,
 }
 
-fn build_trajectory(
-    result: &IntegrationResult,
+/// Consume an `IntegrationResult`, moving times/states into a `Trajectory` and
+/// returning the remaining fields that `Trajectory` does not carry.
+fn build_trajectory_owned(
+    result: IntegrationResult,
     model: &dyn PropagationDynamics,
     epoch_et: Option<f64>,
     origin: FrameOrigin,
-) -> LeibnizResult<Trajectory> {
+) -> LeibnizResult<(Trajectory, Vec<f64>, bool, Option<f64>, Option<Vec<f64>>)> {
     let ctx = model.context();
-    Trajectory::new(
-        result.times.clone(),
-        result.states_flat.clone(),
+    let derivatives_flat = result.derivatives_flat;
+    let event_hit = result.event_hit;
+    let event_time = result.event_time;
+    let event_state = result.event_state;
+    let trajectory = Trajectory::new(
+        result.times,
+        result.states_flat,
         result.dim,
         TrajectoryFrame {
             state_frame: ctx.frame,
@@ -48,7 +57,8 @@ fn build_trajectory(
             accepted_steps: result.accepted_steps,
             rejected_steps: result.rejected_steps,
         },
-    )
+    )?;
+    Ok((trajectory, derivatives_flat, event_hit, event_time, event_state))
 }
 
 pub struct PropagationService;
@@ -84,22 +94,28 @@ impl PropagationService {
             prepared.event.as_mut(),
             &prepared.event_options,
         )?;
-        let trajectory = build_trajectory(
-            &result,
-            prepared.model.as_ref(),
-            prepared.epoch_et,
-            prepared.origin,
-        )?;
+        // Collect diagnostics before consuming the integration result (needs
+        // internal_times/internal_states_flat which are not kept on Trajectory).
         let accel_diagnostics = collect_requested_accel_diagnostics(
             prepared.diagnostics,
             &result,
             prepared.model.as_ref(),
         );
+        let (trajectory, derivatives_flat, event_hit, event_time, event_state) =
+            build_trajectory_owned(
+                result,
+                prepared.model.as_ref(),
+                prepared.epoch_et,
+                prepared.origin,
+            )?;
         let provider_cache_stats = prepared.providers.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
-            result,
             trajectory,
+            derivatives_flat,
+            event_hit,
+            event_time,
+            event_state,
             accel_diagnostics,
             resolved_maneuver_epochs: Vec::new(),
             provider_cache_stats,
@@ -146,22 +162,27 @@ impl PropagationService {
             .collect();
 
         let result = traj.to_integration_result(prepared.model.as_ref());
-        let trajectory = build_trajectory(
-            &result,
-            prepared.model.as_ref(),
-            prepared.epoch_et,
-            prepared.origin,
-        )?;
+        // Collect diagnostics before consuming the integration result.
         let accel_diagnostics = collect_requested_accel_diagnostics(
             prepared.diagnostics,
             &result,
             prepared.model.as_ref(),
         );
+        let (trajectory, derivatives_flat, event_hit, event_time, event_state) =
+            build_trajectory_owned(
+                result,
+                prepared.model.as_ref(),
+                prepared.epoch_et,
+                prepared.origin,
+            )?;
         let provider_cache_stats = prepared.providers.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
-            result,
             trajectory,
+            derivatives_flat,
+            event_hit,
+            event_time,
+            event_state,
             accel_diagnostics,
             resolved_maneuver_epochs,
             provider_cache_stats,
@@ -282,7 +303,8 @@ mod tests {
     }
 
     fn final_q0_p0(response: &super::PropagationResponse) -> (f64, f64) {
-        let tail = &response.result.states_flat[response.result.states_flat.len() - 6..];
+        let sf = response.trajectory.states_flat();
+        let tail = &sf[sf.len() - 6..];
         (tail[0], tail[3])
     }
 
@@ -310,16 +332,8 @@ mod tests {
 
         assert!((q0 - 0.9950041652780258).abs() < 1e-6);
         assert!((p0 + 0.09983341664682815).abs() < 1e-6);
-        assert_eq!(response.result.dim, 6);
-
-        // Verify trajectory matches integration result
-        assert_eq!(response.trajectory.n_points(), response.result.times.len());
-        assert_eq!(response.trajectory.dim(), response.result.dim);
-        assert_eq!(response.trajectory.times(), response.result.times.as_slice());
-        assert_eq!(
-            response.trajectory.states_flat(),
-            response.result.states_flat.as_slice()
-        );
+        assert_eq!(response.trajectory.dim(), 6);
+        assert_eq!(response.trajectory.n_points(), 2);
         assert!(response.trajectory.metadata().epoch_et.is_none());
     }
 

@@ -924,7 +924,7 @@ fn propagate_periodic_orbit(
     )?;
     let validated = Validatable::validate(request)?;
     let response = PropagationService::run(validated)?;
-    unpack_states(&response.result.states_flat)
+    unpack_states(response.trajectory.states_flat())
 }
 
 fn integrator_config() -> integrators::IntegratorConfig {
