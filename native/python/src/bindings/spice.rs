@@ -1,10 +1,12 @@
 use std::path::Path;
 
+use native_core::dynamics::{NBodyBodySpec, build_nbody_ephemeris as core_build_nbody_ephemeris};
 use native_core::spice::global_native_spice;
 use numpy::PyArray2;
 use pyo3::prelude::*;
 
 use crate::bindings::py_errors::to_py_err;
+use crate::types::propagation_request::NBodyModel;
 use crate::types::spice_result::{SpiceBodyStates, SpiceSpinAngles};
 
 #[pyfunction]
@@ -263,6 +265,56 @@ fn spice_body_spin_angles(
     Ok(SpiceSpinAngles { names, angles })
 }
 
+/// Build pre-sampled N-body ephemeris data from SPICE.
+///
+/// Queries SPICE for body positions over the propagation window and returns
+/// an `NBodyModel` ready for use in N-body dynamics propagation.
+#[pyfunction]
+#[pyo3(signature = (bodies, central_body, epoch_et, t0, t1, min_samples=256, max_samples=8192, samples_per_day=1.0))]
+#[expect(clippy::too_many_arguments)]
+fn build_nbody_ephemeris(
+    bodies: Vec<(String, String, f64)>,
+    central_body: &str,
+    epoch_et: f64,
+    t0: f64,
+    t1: f64,
+    min_samples: usize,
+    max_samples: usize,
+    samples_per_day: f64,
+) -> PyResult<NBodyModel> {
+    let body_specs: Vec<NBodyBodySpec> = bodies
+        .into_iter()
+        .map(|(name, spice_id, mu)| NBodyBodySpec { name, spice_id, mu })
+        .collect();
+
+    let spice = global_native_spice().map_err(to_py_err)?;
+
+    let data = core_build_nbody_ephemeris(
+        spice,
+        &body_specs,
+        central_body,
+        epoch_et,
+        t0,
+        t1,
+        min_samples,
+        max_samples,
+        samples_per_day,
+    )
+    .map_err(to_py_err)?;
+
+    Ok(NBodyModel {
+        central_mu: data.central_mu,
+        third_body_mus: data.third_body_mus,
+        third_body_positions_flat: data.third_body_positions_flat,
+        sample_times: data.sample_times_rel,
+        n_third_bodies: data.n_third_bodies,
+        all_positions_flat: Some(data.all_positions_flat),
+        all_n_bodies: Some(data.all_n_bodies),
+        sun_body_index: data.sun_body_index,
+        central_body_index: data.central_body_index,
+    })
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(init_spice_backend, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_furnsh, m)?)?;
@@ -279,5 +331,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(spice_rotate_state, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_pxform_batch, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(spice_body_spin_angles, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(build_nbody_ephemeris, m)?)?;
     Ok(())
 }
