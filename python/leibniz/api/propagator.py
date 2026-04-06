@@ -405,8 +405,94 @@ class Propagator:
     ) -> PropagationResult:
         """Convert a native PropagationResult into a Python PropagationResult.
 
-        Handles heliocentric offset, CR3BP dimensionalization, diagnostics parsing,
-        and maneuver result resampling uniformly.
+        Delegates frame conversion (CR3BP dimensionalisation, SPICE frame
+        rotation, heliocentric origin shift) to the Rust TrajectoryTransform
+        via ``trajectory.to_frame()``.
+        """
+        dynamics = scenario.dynamics
+
+        # Get native Trajectory object (populated by Rust propagation service).
+        # The custom ODE path (integrate_jit) does not produce a trajectory;
+        # fall back to the legacy times/states path in that case.
+        traj = native_result.trajectory
+
+        if traj is None:
+            # Fallback for integrate_jit / custom dynamics: no native Trajectory.
+            return self._postprocess_legacy(native_result, scenario, num_points)
+
+        # Inject metadata from Scenario that Rust doesn't have yet
+        if scenario.epoch is not None:
+            traj = traj.with_epoch(scenario.epoch.value)
+
+        # Set body origin based on dynamics model
+        if isinstance(dynamics, CR3BPDynamics):
+            system_info = _native.cr3bp_system_info(dynamics.system)
+            traj = traj.with_cr3bp_bodies(system_info["primary"], system_info["secondary"])
+        elif scenario.central_body:
+            traj = traj.with_central_body(scenario.central_body)
+
+        # Resample if maneuver path produced adaptive output
+        resolved_epochs = None
+        raw_epochs = native_result.resolved_maneuver_epochs
+        if hasattr(raw_epochs, "tolist"):
+            raw_epochs = raw_epochs.tolist()
+        if raw_epochs and len(raw_epochs) > 0:
+            resolved_epochs = [float(e) for e in raw_epochs]
+
+        if resolved_epochs and traj.n_points != num_points:
+            traj = traj.resample(num_points)
+
+        # Do frame conversion in Rust
+        if isinstance(dynamics, CR3BPDynamics):
+            system_info = _native.cr3bp_system_info(dynamics.system)
+            if scenario.epoch is not None:
+                traj = traj.to_frame(
+                    "eclipj2000_heliocentric",
+                    l_star=system_info["distance_scale_km"],
+                    t_star=system_info["time_scale_s"],
+                )
+            else:
+                traj = traj.to_frame(
+                    "eclipj2000",
+                    l_star=system_info["distance_scale_km"],
+                    t_star=system_info["time_scale_s"],
+                )
+        elif scenario.central_body and scenario.central_body != "sun" and scenario.epoch:
+            traj = traj.to_frame("eclipj2000_heliocentric")
+        # If central body is sun or no epoch, no conversion needed
+
+        # Parse diagnostics (still in Python for now)
+        accel_diag = self._parse_acceleration_diagnostics(native_result.accel_diagnostics)
+        if accel_diag is not None:
+            accel_diag = self._transform_accel_diagnostics(accel_diag, scenario)
+
+        # Build Python result from native Trajectory
+        times = traj.times.tolist() if hasattr(traj.times, "tolist") else list(traj.times)
+        states = traj.states.tolist() if hasattr(traj.states, "tolist") else list(traj.states)
+
+        trajectory = Trajectory(
+            times=times,
+            states=states,
+            frame=ReferenceFrame.ECLIPJ2000,
+            epoch_offset=scenario.epoch,
+            central_body=scenario.central_body,
+        )
+        return PropagationResult(
+            trajectory=trajectory,
+            acceleration_diagnostics=accel_diag,
+            resolved_maneuver_epochs=resolved_epochs,
+        )
+
+    def _postprocess_legacy(
+        self,
+        native_result: Any,
+        scenario: Scenario,
+        num_points: int,
+    ) -> PropagationResult:
+        """Fallback postprocessing for paths that don't produce a native Trajectory.
+
+        Used by the custom ODE (integrate_jit) path, which returns raw
+        times/states arrays instead of a Trajectory object.
         """
         dynamics = scenario.dynamics
         times = native_result.times
@@ -439,34 +525,13 @@ class Propagator:
         if accel_diag is not None:
             accel_diag = self._transform_accel_diagnostics(accel_diag, scenario)
 
-        # CR3BP: dimensionalize and offset to heliocentric
-        if isinstance(dynamics, CR3BPDynamics):
-            converted = _native.convert_cr3bp_output(dynamics.system, times, states)
-            times = converted["times"]
-            states = converted["states"]
-            if scenario.epoch is not None:
-                system_info = _native.cr3bp_system_info(dynamics.system)
-                states = self._offset_cr3bp_to_heliocentric(
-                    states, times, scenario.epoch.value,
-                    system_info["primary"], system_info["secondary"], system_info["mu"],
-                )
-        # Two-body / Custom: rotate to ECLIPJ2000 and offset to heliocentric.
-        # Propagation is body-centered equatorial; rendering expects ecliptic.
-        elif isinstance(dynamics, (TwoBodyDynamics, CustomDynamics)):
+        # Custom dynamics: rotate to ECLIPJ2000 and offset to heliocentric
+        if isinstance(dynamics, (TwoBodyDynamics, CustomDynamics)):
             cb = scenario.central_body
             if cb and cb != "sun" and scenario.epoch:
                 input_frame = scenario.frame.value if scenario.frame else "ECLIPJ2000"
                 states = self._offset_to_heliocentric(
                     states, times, scenario.epoch.value, cb, input_frame,
-                )
-
-        # N-body: propagation is now central-body-relative ECLIPJ2000.
-        # Offset to heliocentric for rendering (same as two-body).
-        elif isinstance(dynamics, NBodyDynamics):
-            cb = scenario.central_body
-            if cb and cb != "sun" and scenario.epoch:
-                states = self._offset_to_heliocentric(
-                    states, times, scenario.epoch.value, cb, "ECLIPJ2000",
                 )
 
         trajectory = Trajectory(
@@ -568,31 +633,6 @@ class Propagator:
         times = [epoch + t for t in times]
         result = _native.spice_offset_to_heliocentric(
             states, times, spice_id, input_frame, "ECLIPJ2000",
-        )
-        return result.tolist()
-
-    @staticmethod
-    def _offset_cr3bp_to_heliocentric(
-        states: list[list[float]],
-        times_s: list[float],
-        epoch: float,
-        primary: str,
-        secondary: str,
-        mu_ratio: float,
-    ) -> list[list[float]]:
-        """Offset CR3BP barycentric-inertial states to heliocentric.
-
-        Delegates to the native Rust layer which computes both bodies'
-        SPICE states, derives the barycenter, and offsets in one pass.
-        """
-        ephemeris = EphemerisService.get()
-        p_entry = ephemeris.resolve_body(primary)
-        s_entry = ephemeris.resolve_body(secondary)
-        p_id = str(p_entry.spice_id) if p_entry else primary
-        s_id = str(s_entry.spice_id) if s_entry else secondary
-        times = [epoch + t for t in times_s]
-        result = _native.spice_offset_cr3bp_to_heliocentric(
-            states, times, p_id, s_id, mu_ratio,
         )
         return result.tolist()
 
