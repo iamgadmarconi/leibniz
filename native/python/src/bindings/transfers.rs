@@ -32,9 +32,10 @@ use pyo3::{
 use crate::{
     bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
     types::transfer::{
-        DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution, MgaDecisionVector,
-        MgaGlobalResult, MgaLeg, MgaOptimizeResult, MgaPropagationResult, MgaSequenceEnumResult,
-        MgaSolution, MgaSolutionFlyby, PorkchopResult, TisserandBodyGrid, TisserandContour,
+        DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution, LambertTransferSolution,
+        MgaDecisionVector, MgaGlobalResult, MgaLeg, MgaOptimizeResult, MgaPropagationResult,
+        MgaSequenceEnumResult, MgaSolution, MgaSolutionFlyby, PorkchopResult, TisserandBodyGrid,
+        TisserandContour,
     },
 };
 
@@ -426,6 +427,277 @@ fn solve_lambert<'py>(
         branch: branch.as_str().to_owned(),
         revolutions,
     })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    departure_body,
+    arrival_body,
+    departure_et,
+    arrival_et,
+    *,
+    central_body = None,
+    revolutions = 0,
+    prograde = true,
+    path = "short",
+    branch = "right"
+))]
+fn solve_lambert_transfer(
+    departure_body: &str,
+    arrival_body: &str,
+    departure_et: f64,
+    arrival_et: f64,
+    central_body: Option<&str>,
+    revolutions: usize,
+    prograde: bool,
+    path: &str,
+    branch: &str,
+) -> PyResult<LambertTransferSolution> {
+    use native_core::bodies::global_body_registry;
+    use native_core::spice::global_native_spice;
+
+    let registry = global_body_registry();
+    let spice = global_native_spice().map_err(to_py_err)?;
+
+    let cb_name = match central_body {
+        Some(name) => name.to_owned(),
+        None => registry.infer_central_body(departure_body, arrival_body),
+    };
+
+    let dep = registry.get(departure_body).ok_or_else(|| {
+        PyValueError::new_err(format!("departure body '{departure_body}' not found in registry"))
+    })?;
+    let arr = registry.get(arrival_body).ok_or_else(|| {
+        PyValueError::new_err(format!("arrival body '{arrival_body}' not found in registry"))
+    })?;
+    let cb = registry.get(&cb_name).ok_or_else(|| {
+        PyValueError::new_err(format!("central body '{cb_name}' not found in registry"))
+    })?;
+
+    let dep_state = dep.state_at(departure_et, cb, "ECLIPJ2000", spice).map_err(to_py_err)?;
+    let arr_state = arr.state_at(arrival_et, cb, "ECLIPJ2000", spice).map_err(to_py_err)?;
+
+    let tof_seconds = arrival_et - departure_et;
+    let mu = cb.mu_km3_s2;
+
+    let path = TransferPath::parse(path)
+        .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
+    let branch = MultiRevBranch::parse(branch)
+        .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
+
+    let request = LambertRequest::from_spec(LambertSpec {
+        r1: [dep_state[0], dep_state[1], dep_state[2]],
+        r2: [arr_state[0], arr_state[1], arr_state[2]],
+        tof_seconds,
+        revolutions,
+        mu,
+        prograde,
+        path,
+        branch,
+    })
+    .map_err(to_py_err)?;
+    let solution = LambertService::solve(request).map_err(to_py_err)?;
+
+    Ok(LambertTransferSolution {
+        v1: solution.v1,
+        v2: solution.v2,
+        extremal_distances: solution.extremal_distances,
+        solver: solution.solver.as_str().to_owned(),
+        prograde,
+        path: path.as_str().to_owned(),
+        branch: branch.as_str().to_owned(),
+        revolutions,
+        departure_state: dep_state,
+        arrival_state: arr_state,
+        mu,
+        central_body: cb_name,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    departure_body,
+    arrival_body,
+    departure_epochs,
+    arrival_epochs,
+    *,
+    central_body = None,
+    revolutions = 0,
+    prograde = true,
+    path = "short",
+    branch = "right"
+))]
+fn solve_porkchop_transfer<'py>(
+    _py: Python<'py>,
+    departure_body: &str,
+    arrival_body: &str,
+    departure_epochs: PyReadonlyArray1<'py, f64>,
+    arrival_epochs: PyReadonlyArray1<'py, f64>,
+    central_body: Option<&str>,
+    revolutions: usize,
+    prograde: bool,
+    path: &str,
+    branch: &str,
+) -> PyResult<PorkchopResult> {
+    use native_core::bodies::global_body_registry;
+    use native_core::spice::global_native_spice;
+
+    let registry = global_body_registry();
+    let spice = global_native_spice().map_err(to_py_err)?;
+
+    let cb_name = match central_body {
+        Some(name) => name.to_owned(),
+        None => registry.infer_central_body(departure_body, arrival_body),
+    };
+
+    let dep = registry.get(departure_body).ok_or_else(|| {
+        PyValueError::new_err(format!("departure body '{departure_body}' not found in registry"))
+    })?;
+    let arr = registry.get(arrival_body).ok_or_else(|| {
+        PyValueError::new_err(format!("arrival body '{arrival_body}' not found in registry"))
+    })?;
+    let cb = registry.get(&cb_name).ok_or_else(|| {
+        PyValueError::new_err(format!("central body '{cb_name}' not found in registry"))
+    })?;
+
+    let deps_slice = departure_epochs.as_slice()?;
+    let arrs_slice = arrival_epochs.as_slice()?;
+
+    let dep_states = dep.states_at(deps_slice, cb, "ECLIPJ2000", spice).map_err(to_py_err)?;
+    let arr_states = arr.states_at(arrs_slice, cb, "ECLIPJ2000", spice).map_err(to_py_err)?;
+
+    let mu = cb.mu_km3_s2;
+
+    let path = TransferPath::parse(path)
+        .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
+    let branch = MultiRevBranch::parse(branch)
+        .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
+
+    let request = LambertPorkchopRequest {
+        departure_states: dep_states,
+        arrival_states: arr_states,
+        departures: deps_slice.to_vec(),
+        arrivals: arrs_slice.to_vec(),
+        mu,
+        revolutions,
+        prograde,
+        path,
+        branch,
+    };
+    let solution =
+        native_core::transfers::lambert::porkchop::solve_porkchop(request).map_err(to_py_err)?;
+
+    Ok(PorkchopResult {
+        c3_departure_flat: solution.c3_departure_grid,
+        v_inf_arrival_flat: solution.v_inf_arrival_grid,
+        tof_days_flat: solution.tof_days_grid,
+        n_departures: solution.n_departures,
+        n_arrivals: solution.n_arrivals,
+        feasible_count: solution.feasible_count,
+        best_departure_index: solution.best_departure_index,
+        best_arrival_index: solution.best_arrival_index,
+        best_c3_departure: solution.best_c3_departure,
+        best_v_inf_arrival: solution.best_v_inf_arrival,
+        best_tof_days: solution.best_tof_days,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (v_inf_in, body, *, periapsis_radius_km = None, beta = 0.0))]
+fn compute_flyby_transfer<'py>(
+    _py: Python<'py>,
+    v_inf_in: PyReadonlyArray1<'py, f64>,
+    body: &str,
+    periapsis_radius_km: Option<f64>,
+    beta: f64,
+) -> PyResult<FlybyResult> {
+    use native_core::bodies::global_body_registry;
+
+    let registry = global_body_registry();
+    let body_data = registry.get(body).ok_or_else(|| {
+        PyValueError::new_err(format!("body '{body}' not found in registry"))
+    })?;
+
+    let r_p = periapsis_radius_km.unwrap_or_else(|| body_data.min_flyby_radius_km());
+    let mu = body_data.mu_km3_s2;
+
+    let v_inf = read_vec3("v_inf_in", v_inf_in)?;
+    let result = unpowered_flyby(v_inf, r_p, beta, mu).map_err(to_py_err)?;
+
+    Ok(FlybyResult {
+        v_inf_mag: norm3(v_inf),
+        v_inf_out: result.v_inf_out,
+        turning_angle_rad: result.turning_angle,
+        turning_angle_deg: result.turning_angle.to_degrees(),
+        eccentricity: result.eccentricity,
+        semi_major_axis_km: result.semi_major_axis,
+        periapsis_radius_km: result.periapsis_radius,
+        impact_parameter_km: result.impact_parameter,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (body_names, v_inf_range, n_vinf, n_points, *, colors = None))]
+fn compute_tisserand_grids_transfer<'py>(
+    _py: Python<'py>,
+    body_names: Vec<String>,
+    v_inf_range: [f64; 2],
+    n_vinf: usize,
+    n_points: usize,
+    colors: Option<Vec<String>>,
+) -> PyResult<Vec<TisserandBodyGrid>> {
+    use native_core::bodies::global_body_registry;
+
+    let registry = global_body_registry();
+
+    let mut body_specs = Vec::with_capacity(body_names.len());
+    let mut body_colors = Vec::with_capacity(body_names.len());
+
+    for (idx, name) in body_names.iter().enumerate() {
+        let body_data = registry.get(name).ok_or_else(|| {
+            PyValueError::new_err(format!("body '{name}' not found in registry"))
+        })?;
+
+        if body_data.physical.semi_major_axis_km <= 0.0 {
+            continue;
+        }
+
+        body_specs.push(TisserandBodySpec {
+            body_id: body_data.key.clone(),
+            semi_major_axis_km: body_data.physical.semi_major_axis_km,
+            mu_body: body_data.mu_km3_s2,
+            radius_km: body_data.radius_km,
+        });
+
+        let color = colors
+            .as_ref()
+            .and_then(|c| c.get(idx))
+            .cloned()
+            .unwrap_or_else(|| "#888888".to_owned());
+        body_colors.push(color);
+    }
+
+    let grids = compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points);
+
+    let mut out = Vec::new();
+    for (grid, color) in grids.iter().zip(body_colors.iter()) {
+        let contours: Vec<TisserandContour> = grid
+            .contour_lines
+            .iter()
+            .filter(|c| !c.r_p_au.is_empty())
+            .map(|c| TisserandContour {
+                v_inf: c.v_inf,
+                r_p_au: c.r_p_au.clone(),
+                r_a_au: c.r_a_au.clone(),
+            })
+            .collect();
+        out.push(TisserandBodyGrid {
+            body_id: grid.body_id.clone(),
+            color: color.clone(),
+            contours,
+        });
+    }
+    Ok(out)
 }
 
 #[pyfunction]
@@ -1480,13 +1752,17 @@ fn sample_two_body_kepler_arc<'py>(
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_lambert, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_lambert_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_porkchop, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_porkchop_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(compute_flyby, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_flyby_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(compute_departure_delta_v, m)?)?;
     m.add_function(wrap_pyfunction!(compute_arrival_delta_v, m)?)?;
     m.add_function(wrap_pyfunction!(coe_to_cartesian_ta_deg, m)?)?;
     m.add_function(wrap_pyfunction!(cartesian_to_coe, m)?)?;
     m.add_function(wrap_pyfunction!(compute_tisserand_grids, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_tisserand_grids_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga_global, m)?)?;
     m.add_function(wrap_pyfunction!(enumerate_mga_sequences_native, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga, m)?)?;

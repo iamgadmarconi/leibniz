@@ -91,6 +91,67 @@ impl LambertSolution {
     }
 }
 
+// ---------------------------------------------------------------------------
+// LambertTransferSolution — registry-resolved Lambert with body context
+// ---------------------------------------------------------------------------
+
+/// Lambert transfer solution with body context.
+#[pyclass(frozen, from_py_object)]
+#[derive(Debug, Clone)]
+pub struct LambertTransferSolution {
+    #[pyo3(get)]
+    pub(crate) v1: [f64; 3],
+    #[pyo3(get)]
+    pub(crate) v2: [f64; 3],
+    #[pyo3(get)]
+    pub(crate) extremal_distances: [f64; 2],
+    #[pyo3(get)]
+    pub(crate) solver: String,
+    #[pyo3(get)]
+    pub(crate) prograde: bool,
+    #[pyo3(get)]
+    pub(crate) path: String,
+    #[pyo3(get)]
+    pub(crate) branch: String,
+    #[pyo3(get)]
+    pub(crate) revolutions: usize,
+    #[pyo3(get)]
+    pub(crate) departure_state: [f64; 6],
+    #[pyo3(get)]
+    pub(crate) arrival_state: [f64; 6],
+    #[pyo3(get)]
+    pub(crate) mu: f64,
+    #[pyo3(get)]
+    pub(crate) central_body: String,
+}
+
+#[pymethods]
+impl LambertTransferSolution {
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("v1", self.v1.to_vec())?;
+        d.set_item("v2", self.v2.to_vec())?;
+        d.set_item("extremal_distances", self.extremal_distances.to_vec())?;
+        d.set_item("solver", &self.solver)?;
+        d.set_item("prograde", self.prograde)?;
+        d.set_item("path", &self.path)?;
+        d.set_item("branch", &self.branch)?;
+        d.set_item("revolutions", self.revolutions)?;
+        d.set_item("departure_state", self.departure_state.to_vec())?;
+        d.set_item("arrival_state", self.arrival_state.to_vec())?;
+        d.set_item("mu", self.mu)?;
+        d.set_item("central_body", &self.central_body)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LambertTransferSolution(solver={}, path={}, branch={}, revs={}, central_body={})",
+            self.solver, self.path, self.branch, self.revolutions, self.central_body,
+        )
+    }
+}
+
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct FlybyResult {
