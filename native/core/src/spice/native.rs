@@ -378,6 +378,18 @@ impl SpiceBackend for NativeSpiceBackend {
         Ok(state)
     }
 
+    fn spkezr_batch(
+        &self,
+        target: &str,
+        ets: &[f64],
+        frame: &str,
+        abcorr: &str,
+        observer: &str,
+    ) -> LeibnizResult<Vec<[f64; 6]>> {
+        // Delegate to the optimized inherent method that allocates CStrings once.
+        NativeSpiceBackend::spkezr_batch(self, target, ets, frame, abcorr, observer)
+    }
+
     fn pxform_batch(
         &self,
         from_frame: &str,

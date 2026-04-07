@@ -1,5 +1,6 @@
 pub mod accel_reframe;
 pub mod atmosphere;
+pub mod bodies;
 pub mod center_manifold;
 pub mod constellation;
 pub mod continuation;

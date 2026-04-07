@@ -18,7 +18,9 @@ use std::collections::HashMap;
 pub use catalog::{ModelDescriptor, ModelFactory, ModelId, ModelInputKind, ModelSpec};
 pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLayout};
 pub use hamiltonian::HamiltonianModel;
-pub use nbody_builder::{NBodyBodySpec, NBodyEphemerisData, build_nbody_ephemeris};
+pub use nbody_builder::{
+    NBodyBodySpec, NBodyEphemerisData, build_nbody_ephemeris, build_nbody_ephemeris_from_registry,
+};
 use perturbations::AccelTermSample;
 pub use request::{
     DynamicsRequest, build_hamiltonian_model_spec, build_n_body_model_spec, parse_model_spec,
