@@ -11,16 +11,13 @@ from ..types.configs.diagnostics import (
     _MAX_DIAGNOSTIC_POINTS,
 )
 from ..types.configs.integrator import IntegratorConfig
-from ..types.models.frames import ReferenceFrame, INERTIAL_FRAMES
+from ..types.models.frames import ReferenceFrame
 from ..types.models.dynamics import (
     CR3BPDynamics,
     CustomDynamics,
     NBodyDynamics,
     TwoBodyDynamics,
 )
-from ..types.specs.burns import BaseBurnSpec
-from ..types.specs.events import EventCondition
-from ..catalog.bodies import resolve_soi_km
 from .scenario import Scenario
 from .spacecraft import Spacecraft
 from leibniz._native import (
@@ -34,9 +31,6 @@ from leibniz._native import (
     NBodyModel,
     DiagnosticsConfig as NativeDiagnosticsConfig,
     PyPropagationRequest,
-    ImpulsiveBurn as NativeImpulsiveBurn,
-    EventTrigger as NativeEventTrigger,
-    BurnFrame as NativeBurnFrame,
 )
 
 
@@ -123,7 +117,7 @@ class Propagator:
         time_span: tuple[float, float],
         num_points: int = 1000,
         *,
-        burns: Optional[list[BaseBurnSpec]] = None,
+        burns: Optional[list[_native.ImpulsiveBurn]] = None,
         diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> PropagationResult:
         """Propagate a single spacecraft. Equivalent to propagate_batch with one item."""
@@ -141,7 +135,7 @@ class Propagator:
         time_span: tuple[float, float],
         num_points: int = 1000,
         *,
-        burns_per_spacecraft: Optional[list[Optional[list[BaseBurnSpec]]]] = None,
+        burns_per_spacecraft: Optional[list[Optional[list[_native.ImpulsiveBurn]]]] = None,
         diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> list[PropagationResult]:
         """Propagate multiple spacecraft through the same scenario in parallel.
@@ -218,7 +212,7 @@ class Propagator:
         spacecraft: Spacecraft,
         time_span: tuple[float, float],
         num_points: int,
-        burns: Optional[list[BaseBurnSpec]],
+        burns: Optional[list[_native.ImpulsiveBurn]],
         diagnostics_override: Optional[AccelerationDiagnosticsConfig],
         shared_nbody: Optional[Any],
     ) -> PyPropagationRequest:
@@ -256,14 +250,10 @@ class Propagator:
         # Perturbations (already returns typed native objects)
         perturbations = self._build_perturbations(scenario, spacecraft)
 
-        # Burns
-        typed_burns: list[NativeImpulsiveBurn] = []
-        if burns:
-            is_nbody = isinstance(dynamics, NBodyDynamics)
-            body_names = dynamics.bodies if is_nbody else None
-            for b in burns:
-                typed_burn = self._build_typed_burn(b, body_names)
-                typed_burns.append(typed_burn)
+        # Burns — already native ImpulsiveBurn objects, pass through directly.
+        # Body name → index resolution happens in Rust via to_core_spec().
+        typed_burns = burns or []
+        body_names = dynamics.bodies if isinstance(dynamics, NBodyDynamics) else None
 
         # Model
         if isinstance(dynamics, TwoBodyDynamics):
@@ -298,89 +288,7 @@ class Propagator:
             epoch_et=epoch_et,
             central_body=central_body,
             central_body_spice_id=central_body_spice_id,
-        )
-
-    @staticmethod
-    def _build_typed_burn(
-        burn: BaseBurnSpec,
-        body_names: Optional[list[str]],
-    ) -> NativeImpulsiveBurn:
-        """Convert a Python BaseBurnSpec to a typed NativeImpulsiveBurn."""
-        dv = burn.delta_v.to_list() if hasattr(burn, "delta_v") else [0.0, 0.0, 0.0]
-        frame_ref = burn.delta_v.frame if hasattr(burn, "delta_v") else None
-
-        # Map Python frame enum to native BurnFrame
-        if frame_ref in INERTIAL_FRAMES:
-            native_frame = NativeBurnFrame.Inertial
-        elif frame_ref == ReferenceFrame.LVLH:
-            native_frame = NativeBurnFrame.LVLH
-        elif frame_ref == ReferenceFrame.VNB:
-            native_frame = NativeBurnFrame.VNB
-        else:
-            native_frame = NativeBurnFrame.Inertial
-
-        frame_origin: Optional[list[float]] = None
-        frame_body: Optional[str] = burn.frame_origin_body
-
-        # Event-triggered burn
-        if burn.trigger is not None:
-            trig = burn.trigger
-
-            # Resolve body index
-            body_index = None
-            if trig.body and body_names:
-                body_name = trig.body.strip().lower()
-                body_index = next(
-                    (i for i, b in enumerate(body_names) if b.strip().lower() == body_name),
-                    None,
-                )
-            elif trig.condition.requires_body and body_names:
-                body_index = next(
-                    (i for i, b in enumerate(body_names) if b.strip().lower() != "sun"),
-                    0,
-                )
-
-            # SOI radius for soi_entry/soi_exit
-            soi_radius_km = None
-            if trig.condition in (EventCondition.SOI_ENTRY, EventCondition.SOI_EXIT):
-                if body_index is not None and body_names:
-                    soi = resolve_soi_km(body_names[body_index])
-                    if soi > 0:
-                        soi_radius_km = soi
-
-            window = [float(x) for x in trig.window] if trig.window is not None else None
-
-            native_trigger = NativeEventTrigger(
-                condition=trig.condition.value,
-                occurrence=trig.occurrence,
-                offset=trig.offset,
-                threshold=trig.threshold,
-                direction=trig.direction.value,
-                window=window,
-                body_index=body_index,
-                soi_radius_km=soi_radius_km,
-            )
-
-            return NativeImpulsiveBurn.on_event(
-                trigger=native_trigger,
-                dv=dv,
-                frame=native_frame,
-                frame_origin=frame_origin,
-                frame_body=frame_body,
-            )
-
-        # Epoch-triggered burn
-        if burn.epoch_with_frame is not None:
-            burn_epoch = burn.epoch_with_frame.epoch.value
-        else:
-            burn_epoch = 0.0
-
-        return NativeImpulsiveBurn.at_epoch(
-            epoch=burn_epoch,
-            dv=dv,
-            frame=native_frame,
-            frame_origin=frame_origin,
-            frame_body=frame_body,
+            body_names=body_names,
         )
 
     def _build_shared_nbody(

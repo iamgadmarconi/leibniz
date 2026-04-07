@@ -26,7 +26,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<perturbation::Egm2008>()?;
     m.add_class::<perturbation::EclipseModel>()?;
     m.add_class::<burn::ImpulsiveBurn>()?;
-    m.add_class::<burn::EventTrigger>()?;
     m.add_class::<burn::BurnFrame>()?;
     m.add_class::<burn::EventCondition>()?;
     m.add_class::<cr3bp::OrbitFamily>()?;

@@ -1,8 +1,16 @@
-use native_core::maneuvers::types::{
-    BurnFrame as CoreBurnFrame, CrossingDirection, EventCondition as CoreEventCondition,
-    EventTrigger as CoreEventTrigger, ImpulsiveBurnSpec,
+use native_core::{
+    bodies::global_body_registry,
+    maneuvers::types::{
+        BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection,
+        EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger,
+        ImpulsiveBurnSpec,
+    },
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
+
+// ---------------------------------------------------------------------------
+// BurnFrame (kept as-is for backward compatibility)
+// ---------------------------------------------------------------------------
 
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +21,7 @@ pub enum BurnFrame {
 }
 
 impl BurnFrame {
+    #[expect(dead_code)]
     pub(crate) fn to_core(self) -> CoreBurnFrame {
         match self {
             Self::Inertial => CoreBurnFrame::Inertial,
@@ -22,166 +31,440 @@ impl BurnFrame {
     }
 }
 
-#[pyclass(eq, eq_int, from_py_object)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventCondition {
-    Periapsis = 0,
-    Apoapsis = 1,
-    AscendingNode = 2,
-    DescendingNode = 3,
-    TrueAnomaly = 4,
-    Radius = 5,
-    ClosestApproach = 6,
-    SoiEntry = 7,
-    SoiExit = 8,
-    EclipseEntry = 9,
-    EclipseExit = 10,
+// ---------------------------------------------------------------------------
+// Frame string parsing
+// ---------------------------------------------------------------------------
+
+fn parse_frame(s: &str) -> PyResult<CoreBurnFrame> {
+    match s.to_ascii_lowercase().as_str() {
+        "inertial" => Ok(CoreBurnFrame::Inertial),
+        "lvlh" | "rsw" => Ok(CoreBurnFrame::Lvlh),
+        "vnb" => Ok(CoreBurnFrame::Vnb),
+        other => Err(PyValueError::new_err(format!(
+            "unknown burn frame '{other}'; expected 'inertial', 'lvlh'/'rsw', or 'vnb'"
+        ))),
+    }
 }
+
+// ---------------------------------------------------------------------------
+// EventConditionKind (internal, not exposed to Python)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) enum EventConditionKind {
+    Periapsis,
+    Apoapsis,
+    AscendingNode,
+    DescendingNode,
+    TrueAnomaly { angle_deg: f64 },
+    Radius { radius_km: f64, direction: CrossingDirection },
+    ClosestApproach { body_name: String },
+    SoiEntry { body_name: String, soi_radius_km: f64 },
+    SoiExit { body_name: String, soi_radius_km: f64 },
+    EclipseEntry { body_name: String },
+    EclipseExit { body_name: String },
+}
+
+// ---------------------------------------------------------------------------
+// EventCondition (standalone reusable PyO3 type)
+// ---------------------------------------------------------------------------
 
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
-pub struct EventTrigger {
-    pub(crate) trigger: CoreEventTrigger,
+pub struct EventCondition {
+    pub(crate) kind: EventConditionKind,
+    pub(crate) occurrence: u32,
+    pub(crate) offset: f64,
+    pub(crate) window: Option<[f64; 2]>,
+}
+
+impl EventCondition {
+    /// Shared helper for simple (no extra data) factory constructors.
+    fn new_simple(
+        kind: EventConditionKind,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
+        Self {
+            kind,
+            occurrence: occurrence.unwrap_or(1),
+            offset: offset.unwrap_or(0.0),
+            window,
+        }
+    }
+
+    /// Extract the body name from multi-body condition kinds.
+    pub(crate) fn body_name(&self) -> Option<&str> {
+        match &self.kind {
+            EventConditionKind::ClosestApproach { body_name }
+            | EventConditionKind::SoiEntry { body_name, .. }
+            | EventConditionKind::SoiExit { body_name, .. }
+            | EventConditionKind::EclipseEntry { body_name }
+            | EventConditionKind::EclipseExit { body_name } => Some(body_name),
+            _ => None,
+        }
+    }
+
+    /// Convert to the core event trigger, resolving body names to indices.
+    pub(crate) fn to_core_trigger(
+        &self,
+        body_names: Option<&[String]>,
+    ) -> PyResult<CoreEventTrigger> {
+        let condition = match &self.kind {
+            EventConditionKind::Periapsis => CoreEventCondition::Periapsis,
+            EventConditionKind::Apoapsis => CoreEventCondition::Apoapsis,
+            EventConditionKind::AscendingNode => CoreEventCondition::AscendingNode,
+            EventConditionKind::DescendingNode => CoreEventCondition::DescendingNode,
+            EventConditionKind::TrueAnomaly { angle_deg } => {
+                CoreEventCondition::TrueAnomaly { angle_deg: *angle_deg }
+            }
+            EventConditionKind::Radius { radius_km, direction } => {
+                CoreEventCondition::Radius {
+                    radius_km: *radius_km,
+                    direction: *direction,
+                }
+            }
+            EventConditionKind::ClosestApproach { body_name } => {
+                CoreEventCondition::ClosestApproach {
+                    body_index: resolve_body_index(body_name, body_names)?,
+                }
+            }
+            EventConditionKind::SoiEntry { body_name, soi_radius_km } => {
+                CoreEventCondition::SoiEntry {
+                    body_index: resolve_body_index(body_name, body_names)?,
+                    soi_radius_km: *soi_radius_km,
+                }
+            }
+            EventConditionKind::SoiExit { body_name, soi_radius_km } => {
+                CoreEventCondition::SoiExit {
+                    body_index: resolve_body_index(body_name, body_names)?,
+                    soi_radius_km: *soi_radius_km,
+                }
+            }
+            EventConditionKind::EclipseEntry { body_name } => {
+                CoreEventCondition::EclipseEntry {
+                    occulting_body_index: resolve_body_index(body_name, body_names)?,
+                    sun_index: resolve_sun_index(body_names),
+                }
+            }
+            EventConditionKind::EclipseExit { body_name } => {
+                CoreEventCondition::EclipseExit {
+                    occulting_body_index: resolve_body_index(body_name, body_names)?,
+                    sun_index: resolve_sun_index(body_names),
+                }
+            }
+        };
+
+        Ok(CoreEventTrigger {
+            condition,
+            occurrence: self.occurrence,
+            window: self.window,
+            offset: self.offset,
+        })
+    }
 }
 
 #[pymethods]
-impl EventTrigger {
-    #[new]
-    #[pyo3(signature = (condition, occurrence=1, offset=0.0, threshold=None, direction="either", window=None, body_index=None, soi_radius_km=None, sun_index=None))]
-    #[expect(clippy::too_many_arguments)]
-    fn new(
-        condition: &str,
-        occurrence: u32,
-        offset: f64,
-        threshold: Option<f64>,
-        direction: &str,
+impl EventCondition {
+    #[staticmethod]
+    #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
+    fn periapsis(
+        occurrence: Option<u32>,
+        offset: Option<f64>,
         window: Option<[f64; 2]>,
-        body_index: Option<usize>,
-        soi_radius_km: Option<f64>,
-        sun_index: Option<usize>,
+    ) -> Self {
+        Self::new_simple(EventConditionKind::Periapsis, occurrence, offset, window)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
+    fn apoapsis(
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
+        Self::new_simple(EventConditionKind::Apoapsis, occurrence, offset, window)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
+    fn ascending_node(
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
+        Self::new_simple(EventConditionKind::AscendingNode, occurrence, offset, window)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
+    fn descending_node(
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
+        Self::new_simple(EventConditionKind::DescendingNode, occurrence, offset, window)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (angle_deg, *, occurrence=None, offset=None, window=None))]
+    fn true_anomaly(
+        angle_deg: f64,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
+        Self::new_simple(
+            EventConditionKind::TrueAnomaly { angle_deg },
+            occurrence,
+            offset,
+            window,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (radius_km, *, direction="either", occurrence=None, offset=None, window=None))]
+    fn radius(
+        radius_km: f64,
+        direction: &str,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
     ) -> PyResult<Self> {
+        if radius_km <= 0.0 {
+            return Err(PyValueError::new_err("radius_km must be positive"));
+        }
         let dir = match direction.to_ascii_lowercase().as_str() {
             "ascending" => CrossingDirection::Ascending,
             "descending" => CrossingDirection::Descending,
             _ => CrossingDirection::Either,
         };
-        let cond = match condition.to_ascii_lowercase().as_str() {
-            "periapsis" => CoreEventCondition::Periapsis,
-            "apoapsis" => CoreEventCondition::Apoapsis,
-            "ascending_node" => CoreEventCondition::AscendingNode,
-            "descending_node" => CoreEventCondition::DescendingNode,
-            "true_anomaly" => CoreEventCondition::TrueAnomaly {
-                angle_deg: threshold.unwrap_or(0.0),
-            },
-            "radius" => CoreEventCondition::Radius {
-                radius_km: threshold
-                    .ok_or_else(|| PyValueError::new_err("radius event requires 'threshold'"))?,
-                direction: dir,
-            },
-            "closest_approach" => CoreEventCondition::ClosestApproach {
-                body_index: body_index.ok_or_else(|| {
-                    PyValueError::new_err("closest_approach requires 'body_index'")
-                })?,
-            },
-            "soi_entry" => CoreEventCondition::SoiEntry {
-                body_index: body_index
-                    .ok_or_else(|| PyValueError::new_err("soi_entry requires 'body_index'"))?,
-                soi_radius_km: soi_radius_km
-                    .ok_or_else(|| PyValueError::new_err("soi_entry requires 'soi_radius_km'"))?,
-            },
-            "soi_exit" => CoreEventCondition::SoiExit {
-                body_index: body_index
-                    .ok_or_else(|| PyValueError::new_err("soi_exit requires 'body_index'"))?,
-                soi_radius_km: soi_radius_km
-                    .ok_or_else(|| PyValueError::new_err("soi_exit requires 'soi_radius_km'"))?,
-            },
-            "eclipse_entry" => CoreEventCondition::EclipseEntry {
-                occulting_body_index: body_index
-                    .ok_or_else(|| PyValueError::new_err("eclipse_entry requires 'body_index'"))?,
-                sun_index: sun_index.unwrap_or(0),
-            },
-            "eclipse_exit" => CoreEventCondition::EclipseExit {
-                occulting_body_index: body_index
-                    .ok_or_else(|| PyValueError::new_err("eclipse_exit requires 'body_index'"))?,
-                sun_index: sun_index.unwrap_or(0),
-            },
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown event condition '{other}'"
-                )));
-            }
-        };
-        Ok(Self {
-            trigger: CoreEventTrigger {
-                condition: cond,
-                occurrence,
-                window,
-                offset,
-            },
-        })
+        Ok(Self::new_simple(
+            EventConditionKind::Radius { radius_km, direction: dir },
+            occurrence,
+            offset,
+            window,
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
+    fn closest_approach(
+        body: &str,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
+        Self::new_simple(
+            EventConditionKind::ClosestApproach { body_name: body.to_owned() },
+            occurrence,
+            offset,
+            window,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
+    fn soi_entry(
+        body: &str,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> PyResult<Self> {
+        let soi_radius_km = global_body_registry().soi_km(body);
+        if soi_radius_km <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "SOI radius for '{body}' is unknown or zero"
+            )));
+        }
+        Ok(Self::new_simple(
+            EventConditionKind::SoiEntry { body_name: body.to_owned(), soi_radius_km },
+            occurrence,
+            offset,
+            window,
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
+    fn soi_exit(
+        body: &str,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> PyResult<Self> {
+        let soi_radius_km = global_body_registry().soi_km(body);
+        if soi_radius_km <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "SOI radius for '{body}' is unknown or zero"
+            )));
+        }
+        Ok(Self::new_simple(
+            EventConditionKind::SoiExit { body_name: body.to_owned(), soi_radius_km },
+            occurrence,
+            offset,
+            window,
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
+    fn eclipse_entry(
+        body: &str,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
+        Self::new_simple(
+            EventConditionKind::EclipseEntry { body_name: body.to_owned() },
+            occurrence,
+            offset,
+            window,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
+    fn eclipse_exit(
+        body: &str,
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
+        Self::new_simple(
+            EventConditionKind::EclipseExit { body_name: body.to_owned() },
+            occurrence,
+            offset,
+            window,
+        )
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "EventTrigger(condition={:?}, occurrence={})",
-            self.trigger.condition, self.trigger.occurrence
-        )
+        let kind_name = match &self.kind {
+            EventConditionKind::Periapsis => "Periapsis".to_owned(),
+            EventConditionKind::Apoapsis => "Apoapsis".to_owned(),
+            EventConditionKind::AscendingNode => "AscendingNode".to_owned(),
+            EventConditionKind::DescendingNode => "DescendingNode".to_owned(),
+            EventConditionKind::TrueAnomaly { angle_deg } => {
+                format!("TrueAnomaly({angle_deg})")
+            }
+            EventConditionKind::Radius { radius_km, .. } => {
+                format!("Radius({radius_km} km)")
+            }
+            EventConditionKind::ClosestApproach { body_name } => {
+                format!("ClosestApproach({body_name})")
+            }
+            EventConditionKind::SoiEntry { body_name, .. } => {
+                format!("SoiEntry({body_name})")
+            }
+            EventConditionKind::SoiExit { body_name, .. } => {
+                format!("SoiExit({body_name})")
+            }
+            EventConditionKind::EclipseEntry { body_name } => {
+                format!("EclipseEntry({body_name})")
+            }
+            EventConditionKind::EclipseExit { body_name } => {
+                format!("EclipseExit({body_name})")
+            }
+        };
+        if self.occurrence > 1 {
+            format!("EventCondition({kind_name}, occurrence={})", self.occurrence)
+        } else {
+            format!("EventCondition({kind_name})")
+        }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Body-name resolution helpers
+// ---------------------------------------------------------------------------
+
+fn resolve_body_index(body_name: &str, body_names: Option<&[String]>) -> PyResult<usize> {
+    let names = body_names.ok_or_else(|| {
+        PyValueError::new_err(
+            "n-body dynamics required for multi-body event conditions; \
+             provide body_names in the propagation request",
+        )
+    })?;
+    let lower = body_name.to_ascii_lowercase();
+    names
+        .iter()
+        .position(|n| n.to_ascii_lowercase() == lower)
+        .ok_or_else(|| {
+            let available: Vec<_> = names.iter().map(String::as_str).collect();
+            PyValueError::new_err(format!(
+                "body '{body_name}' not found in body_names; available: {available:?}"
+            ))
+        })
+}
+
+fn resolve_sun_index(body_names: Option<&[String]>) -> usize {
+    body_names
+        .and_then(|names| {
+            names
+                .iter()
+                .position(|n| n.to_ascii_lowercase() == "sun")
+        })
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// ImpulsiveBurn
+// ---------------------------------------------------------------------------
 
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ImpulsiveBurn {
-    pub(crate) spec: ImpulsiveBurnSpec,
+    pub(crate) dv: [f64; 3],
+    pub(crate) frame: CoreBurnFrame,
+    pub(crate) epoch: Option<f64>,
+    pub(crate) trigger: Option<EventCondition>,
+    pub(crate) frame_body: Option<String>,
 }
 
 #[pymethods]
 impl ImpulsiveBurn {
-    /// Create an epoch-triggered burn.
-    #[staticmethod]
-    #[pyo3(signature = (epoch, dv, frame=BurnFrame::Inertial, frame_origin=None, frame_body=None))]
-    fn at_epoch(
-        epoch: f64,
+    #[new]
+    #[pyo3(signature = (dv, frame, *, epoch=None, trigger=None, body=None))]
+    fn new(
         dv: [f64; 3],
-        frame: BurnFrame,
-        frame_origin: Option<[f64; 6]>,
-        frame_body: Option<String>,
-    ) -> Self {
-        let mut spec = ImpulsiveBurnSpec::with_frame(epoch, dv, frame.to_core());
-        if let Some(origin) = frame_origin {
-            spec.frame_origin = origin;
+        frame: &str,
+        epoch: Option<f64>,
+        trigger: Option<EventCondition>,
+        body: Option<&str>,
+    ) -> PyResult<Self> {
+        if epoch.is_some() == trigger.is_some() {
+            return Err(PyValueError::new_err(
+                "exactly one of 'epoch' or 'trigger' must be set",
+            ));
         }
-        spec.frame_body = frame_body;
-        Self { spec }
-    }
 
-    /// Create an event-triggered burn.
-    #[staticmethod]
-    #[pyo3(signature = (trigger, dv, frame=BurnFrame::Inertial, frame_origin=None, frame_body=None))]
-    fn on_event(
-        trigger: &EventTrigger,
-        dv: [f64; 3],
-        frame: BurnFrame,
-        frame_origin: Option<[f64; 6]>,
-        frame_body: Option<String>,
-    ) -> Self {
-        let mut spec =
-            ImpulsiveBurnSpec::event_triggered(trigger.trigger.clone(), dv, frame.to_core());
-        if let Some(origin) = frame_origin {
-            spec.frame_origin = origin;
-        }
-        spec.frame_body = frame_body;
-        Self { spec }
+        let parsed_frame = parse_frame(frame)?;
+
+        // Auto-infer frame_body from the trigger's body name when not explicitly provided.
+        let frame_body = match body {
+            Some(b) => Some(b.to_owned()),
+            None => trigger.as_ref().and_then(|t| t.body_name().map(str::to_owned)),
+        };
+
+        Ok(Self {
+            dv,
+            frame: parsed_frame,
+            epoch,
+            trigger,
+            frame_body,
+        })
     }
 
     #[getter]
     fn delta_v(&self) -> [f64; 3] {
-        self.spec.delta_v
+        self.dv
     }
 
     #[getter]
     fn frame(&self) -> BurnFrame {
-        match self.spec.frame {
+        match self.frame {
             CoreBurnFrame::Inertial => BurnFrame::Inertial,
             CoreBurnFrame::Lvlh => BurnFrame::LVLH,
             CoreBurnFrame::Vnb => BurnFrame::VNB,
@@ -191,7 +474,32 @@ impl ImpulsiveBurn {
     fn __repr__(&self) -> String {
         format!(
             "ImpulsiveBurn(dv={:?}, frame={:?})",
-            self.spec.delta_v, self.spec.frame
+            self.dv, self.frame
         )
+    }
+}
+
+impl ImpulsiveBurn {
+    /// Convert to the core `ImpulsiveBurnSpec`, resolving event body names to indices.
+    pub(crate) fn to_core_spec(
+        &self,
+        body_names: Option<&[String]>,
+    ) -> PyResult<ImpulsiveBurnSpec> {
+        let trigger = if let Some(ref event) = self.trigger {
+            BurnTrigger::Event(event.to_core_trigger(body_names)?)
+        } else {
+            BurnTrigger::Epoch(self.epoch.unwrap_or(0.0))
+        };
+
+        let resolved_epoch = self.epoch;
+
+        Ok(ImpulsiveBurnSpec {
+            trigger,
+            delta_v: self.dv,
+            frame: self.frame,
+            frame_origin: [0.0; 6],
+            frame_body: self.frame_body.clone(),
+            resolved_epoch,
+        })
     }
 }

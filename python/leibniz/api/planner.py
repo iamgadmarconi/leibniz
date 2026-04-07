@@ -3,8 +3,6 @@ from typing import Any, Optional
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
-from ..types.models.epoch import Epoch, EpochWithFrame
-from ..types.models.frames import ReferenceFrame
 from ..types.models.maneuvers import (
     ManeuverObjective,
     ObjectiveConstraints,
@@ -13,8 +11,6 @@ from ..types.models.maneuvers import (
     StepResult,
 )
 from ..types.models.state import DeltaV
-from ..types.specs.burns import BaseBurnSpec, ImpulsiveBurnSpec, ContinuousBurnSpec
-from ..types.specs.events import EventCondition, EventTriggerSpec
 from .scenario import Scenario
 from .spacecraft import Spacecraft
 
@@ -56,15 +52,13 @@ class ManeuverPlan:
     def steps(self) -> list[StepResult]:
         return list(self._steps)
 
-    def to_burn_specs(self) -> list[BaseBurnSpec]:
-        """Convert planned burns back to BaseBurnSpec list for re-propagation."""
+    def to_burn_specs(self) -> list[_native.ImpulsiveBurn]:
+        """Convert planned burns back to native ImpulsiveBurn list for re-propagation."""
         return [
-            ImpulsiveBurnSpec(
-                delta_v=burn.delta_v,
-                epoch_with_frame=EpochWithFrame(
-                    epoch=burn.epoch,
-                    frame=ReferenceFrame.ECLIPJ2000,
-                ),
+            _native.ImpulsiveBurn(
+                dv=burn.delta_v.to_list(),
+                frame="inertial",
+                epoch=burn.epoch,
             )
             for burn in self._burns
         ]
@@ -103,14 +97,14 @@ class Planner:
     """
 
     def __init__(self) -> None:
-        self._burns: list[BaseBurnSpec] = []
+        self._burns: list[_native.ImpulsiveBurn] = []
         self._objectives: list[ManeuverObjective] = []
         self._constraints: Optional[ObjectiveConstraints] = None
 
     # -- Properties ----------------------------------------------------------
 
     @property
-    def burns(self) -> list[BaseBurnSpec]:
+    def burns(self) -> list[_native.ImpulsiveBurn]:
         return list(self._burns)
 
     @property
@@ -133,51 +127,27 @@ class Planner:
         dvy: float,
         dvz: float,
         *,
-        frame: ReferenceFrame = ReferenceFrame.VNB,
-        epoch: Optional[Epoch] = None,
+        frame: str = "vnb",
+        epoch: Optional[float] = None,
         at_periapsis: bool = False,
         at_apoapsis: bool = False,
-        trigger: Optional[EventTriggerSpec] = None,
+        trigger: Optional[_native.EventCondition] = None,
     ) -> Planner:
-        epoch_with_frame = None
-        if epoch is not None:
-            epoch_with_frame = EpochWithFrame(epoch=epoch, frame=frame)
-
         if trigger is None:
             if at_periapsis:
-                trigger = EventTriggerSpec(condition=EventCondition.PERIAPSIS)
+                trigger = _native.EventCondition.periapsis()
             elif at_apoapsis:
-                trigger = EventTriggerSpec(condition=EventCondition.APOAPSIS)
+                trigger = _native.EventCondition.apoapsis()
+
+        # Default to epoch=0.0 if neither epoch nor trigger specified.
+        if epoch is None and trigger is None:
+            epoch = 0.0
 
         self._burns.append(
-            ImpulsiveBurnSpec(
-                delta_v=DeltaV(dvx=dvx, dvy=dvy, dvz=dvz, frame=frame),
-                epoch_with_frame=epoch_with_frame,
-                trigger=trigger,
-            )
-        )
-        return self
-
-    def add_continuous_burn(
-        self,
-        dvx: float,
-        dvy: float,
-        dvz: float,
-        duration: float,
-        *,
-        frame: ReferenceFrame = ReferenceFrame.VNB,
-        epoch: Optional[Epoch] = None,
-        trigger: Optional[EventTriggerSpec] = None,
-    ) -> Planner:
-        epoch_with_frame = None
-        if epoch is not None:
-            epoch_with_frame = EpochWithFrame(epoch=epoch, frame=frame)
-
-        self._burns.append(
-            ContinuousBurnSpec(
-                delta_v=DeltaV(dvx=dvx, dvy=dvy, dvz=dvz, frame=frame),
-                duration=duration,
-                epoch_with_frame=epoch_with_frame,
+            _native.ImpulsiveBurn(
+                dv=[dvx, dvy, dvz],
+                frame=frame,
+                epoch=epoch,
                 trigger=trigger,
             )
         )

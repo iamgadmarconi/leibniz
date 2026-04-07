@@ -17,6 +17,10 @@ pub struct GroundStationSpec {
     pub alt_km: f64,
     /// Minimum elevation angle above the local horizon for visibility.
     pub min_elevation_rad: f64,
+    /// Name of the parent body (lowercase catalog key, e.g. "earth").
+    pub body_name: String,
+    /// Equatorial radius of the parent body in km.
+    pub body_radius_km: f64,
 }
 
 impl GroundStationSpec {
@@ -30,6 +34,8 @@ impl GroundStationSpec {
             lon_rad: lon_deg.to_radians(),
             alt_km: 0.0,
             min_elevation_rad: 5.0_f64.to_radians(),
+            body_name: "earth".to_string(),
+            body_radius_km: 6378.137,
         }
     }
 
@@ -42,6 +48,13 @@ impl GroundStationSpec {
     /// Set the minimum elevation mask in degrees.
     pub fn with_min_elevation_deg(mut self, deg: f64) -> Self {
         self.min_elevation_rad = deg.to_radians();
+        self
+    }
+
+    /// Set the parent body (name and equatorial radius).
+    pub fn with_body(mut self, name: impl Into<String>, radius_km: f64) -> Self {
+        self.body_name = name.into();
+        self.body_radius_km = radius_km;
         self
     }
 }

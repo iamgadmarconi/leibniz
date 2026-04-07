@@ -5,13 +5,12 @@ use native_core::{
     integrators::IntegratorConfig,
     maneuvers::{
         event_conditions::EventContext,
-        types::{BurnFrame as CoreBurnFrame, BurnTrigger, ImpulsiveBurnSpec},
+        types::ImpulsiveBurnSpec,
     },
     propagation::{
         DiagnosticsOptions, EventOptions, NBodyInputs, NativeEventConfig, PropagationParams,
         PropagationRequest,
     },
-    spice::global_native_spice,
     units::GravParam,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -251,6 +250,7 @@ pub struct PyPropagationRequest {
     pub(crate) epoch_et: Option<f64>,
     pub(crate) central_body: Option<String>,
     pub(crate) central_body_spice_id: Option<String>,
+    pub(crate) body_names: Option<Vec<String>>,
 }
 
 #[pymethods]
@@ -267,6 +267,7 @@ impl PyPropagationRequest {
         epoch_et = None,
         central_body = None,
         central_body_spice_id = None,
+        body_names = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -280,6 +281,7 @@ impl PyPropagationRequest {
         epoch_et: Option<f64>,
         central_body: Option<String>,
         central_body_spice_id: Option<String>,
+        body_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
         let variant = if let Ok(m) = model.extract::<TwoBodyModel>() {
             ModelVariant::TwoBody(m)
@@ -314,6 +316,7 @@ impl PyPropagationRequest {
             epoch_et,
             central_body,
             central_body_spice_id,
+            body_names,
         })
     }
 
@@ -368,12 +371,11 @@ impl PyPropagationRequest {
         let perturbation_configs = extract_perturbation_configs(py, bound_perturbations)?;
 
         // Convert burns.
-        let mut burn_specs: Vec<ImpulsiveBurnSpec> =
-            self.burns.iter().map(|b| b.spec.clone()).collect();
-
-        if matches!(self.model, ModelVariant::NBody(_)) {
-            self.resolve_nbody_burn_frames(&mut burn_specs);
-        }
+        let burn_specs: Vec<ImpulsiveBurnSpec> = self
+            .burns
+            .iter()
+            .map(|b| b.to_core_spec(self.body_names.as_deref()))
+            .collect::<PyResult<Vec<_>>>()?;
 
         let diagnostics = self.diagnostics.to_options();
         let integrator = self.integrator.config.clone();
@@ -490,58 +492,5 @@ impl PyPropagationRequest {
             }
         }
         Ok(ProviderBundleSpec::default())
-    }
-
-    // Resolve burn frame data for N-body propagation:
-    // 1. Rotate inertial-frame delta-v from J2000 to ECLIPJ2000.
-    // 2. Resolve VNB/LVLH frame_origin from SPICE body state for epoch-triggered burns.
-    fn resolve_nbody_burn_frames(&self, burn_specs: &mut [ImpulsiveBurnSpec]) {
-        let spice = match global_native_spice() {
-            Ok(s) => s,
-            Err(_) => return, // SPICE not initialized; leave burns unchanged
-        };
-
-        for burn in burn_specs.iter_mut() {
-            match burn.frame {
-                CoreBurnFrame::Inertial => {
-                    // N-body integrates in ECLIPJ2000; burn dv is in J2000.
-                    let state = [
-                        0.0,
-                        0.0,
-                        0.0,
-                        burn.delta_v[0],
-                        burn.delta_v[1],
-                        burn.delta_v[2],
-                    ];
-                    // J2000 → ECLIPJ2000 is epoch-independent (both inertial); et=0.0 is valid.
-                    if let Ok(rotated) = spice.rotate_state(&state, "J2000", "ECLIPJ2000", 0.0) {
-                        burn.delta_v = [rotated[3], rotated[4], rotated[5]];
-                    }
-                }
-                CoreBurnFrame::Vnb | CoreBurnFrame::Lvlh => {
-                    // Epoch-triggered burns with frame_body: resolve body state
-                    // via SPICE so the integrator can compute the VNB/LVLH basis.
-                    // Event-triggered burns keep frame_body for deferred resolution.
-                    let Some(body) = burn.frame_body.as_deref() else {
-                        continue;
-                    };
-                    let BurnTrigger::Epoch(burn_epoch) = burn.trigger else {
-                        continue;
-                    };
-                    let Some(epoch_et) = self.epoch_et else {
-                        continue;
-                    };
-                    if let Ok((state, _lt)) = spice.spkezr(
-                        body,
-                        epoch_et + burn_epoch,
-                        "ECLIPJ2000",
-                        "NONE",
-                        "10", // Sun
-                    ) {
-                        burn.frame_origin = state;
-                    }
-                }
-            }
-        }
     }
 }

@@ -9,9 +9,6 @@ from ..models.dynamics import Dynamics
 from ..models.epoch import Epoch
 from ..models.frames import StateType
 from ..models.state import StateVector
-from ..specs.burns import ImpulsiveBurnSpec
-
-
 class ScenarioSpec(LeibnizBaseModel):
     """Maps to Scenario constructor + add_body + set_dynamics + add_gravity/add_drag/add_srp.
 
@@ -48,4 +45,4 @@ class PropagatorSpec(LeibnizBaseModel):
 class PlannerSpec(LeibnizBaseModel):
     """Maps to Planner.add_impulsive_burn for each burn."""
 
-    burns: Optional[list[ImpulsiveBurnSpec]] = None
+    burns: Optional[list[dict]] = None
