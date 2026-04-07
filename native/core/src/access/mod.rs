@@ -12,6 +12,7 @@
 
 pub mod computation;
 pub mod constraint;
+pub mod grid;
 pub mod provider;
 
 pub use computation::{AccessConfig, AccessWindow, compute_access};
@@ -19,4 +20,5 @@ pub use constraint::{
     AccessConstraint, AngularSeparationConstraint, CompositeConstraint, CompositeMode,
     ElevationConstraint, FovConstraint, LineOfSightConstraint, RangeConstraint,
 };
+pub use grid::compute_coverage_grid;
 pub use provider::{StateProvider, SurfacePoint};
