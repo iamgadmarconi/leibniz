@@ -13,11 +13,11 @@
 //! 3. Rotate J2000 → target axes
 
 use super::{
-    frame::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
-    rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
+    frame::{Frame, FrameOrigin},
+    orientation, tree,
 };
 use crate::{
-    errors::{LeibnizError, LeibnizResult},
+    errors::LeibnizResult,
     math::{add_mat3, add3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
     spice::SpiceBackend,
 };
@@ -360,276 +360,37 @@ impl<'s> FrameTransformService<'s> {
         }
 
         // Step 1: Rotate source axes → J2000
-        let r1 = self.axes_to_j2000(&source.axes, et, spacecraft_state)?;
+        let r1 = orientation::axes_rotation_to_j2000(
+            &source.axes, et, Some(self.spice), spacecraft_state,
+        )?;
 
-        // Step 2: Translate in J2000 (origin shift)
-        let t2 = self.origin_shift_j2000(&source.origin, &target.origin, et)?;
+        // Step 2: Translate in J2000 (ephemeris tree walk)
+        let source_node = tree::EphemerisNode::from_origin(&source.origin);
+        let target_node = tree::EphemerisNode::from_origin(&target.origin);
+        let t2 = tree::translate_between(&source_node, &target_node, et, self.spice)?;
 
         // Step 3: Rotate J2000 → target axes
-        let r3 = self.j2000_to_axes(&target.axes, et, spacecraft_state)?;
+        let r3 = orientation::j2000_to_axes_rotation(
+            &target.axes, et, Some(self.spice), spacecraft_state,
+        )?;
 
         // Compose: r1 → t2 → r3
         Ok(r1.then(&t2).then(&r3))
     }
 
-    /// Compute the rotation from the given axes to J2000.
-    fn axes_to_j2000(
-        &self,
-        axes: &FrameAxes,
-        et: f64,
-        sc_state: Option<&[f64; 6]>,
-    ) -> LeibnizResult<FrameTransform> {
-        match axes {
-            FrameAxes::Inertial(ia) => {
-                if *ia == InertialAxes::J2000 || *ia == InertialAxes::Icrf {
-                    return Ok(FrameTransform::identity());
-                }
-                // Rotation from this inertial frame to J2000
-                let m = self.spice.sxform(ia.spice_name(), "J2000", et)?;
-                Ok(FrameTransform::from_sxform(&m))
-            }
-            FrameAxes::BodyFixed(body) => {
-                let fixed_frame = self.spice.validate_body_fixed_frame(body)?;
-                let m = self.spice.sxform(&fixed_frame, "J2000", et)?;
-                Ok(FrameTransform::from_sxform(&m))
-            }
-            FrameAxes::Synodic { primary, secondary } => {
-                // Synodic → J2000: transpose of the synodic rotation matrix
-                let (r, r_dot) = self.synodic_rotation_at(primary, secondary, et)?;
-                // synodic_rotation_matrix rows are the synodic axes in J2000,
-                // so R maps J2000→synodic. To go synodic→J2000, use R^T.
-                Ok(FrameTransform::from_rotation_with_rate(
-                    transpose3(r),
-                    transpose3(r_dot),
-                ))
-            }
-            FrameAxes::LocalOrbital(lot) => {
-                let sc = sc_state.ok_or_else(|| {
-                    LeibnizError::validation(
-                        "local orbital frame requires spacecraft_state for axes computation",
-                    )
-                })?;
-                let r = self.local_orbital_basis(*lot, sc);
-                // Local orbital basis rows are the LOF axes in J2000 (like synodic).
-                // R maps J2000→LOF, so LOF→J2000 is R^T.
-                Ok(FrameTransform::from_rotation(transpose3(r)))
-            }
-            FrameAxes::Unknown => Err(LeibnizError::validation(
-                "cannot compute transform for Unknown axes",
-            )),
-        }
-    }
-
-    /// Compute the rotation from J2000 to the given axes.
-    fn j2000_to_axes(
-        &self,
-        axes: &FrameAxes,
-        et: f64,
-        sc_state: Option<&[f64; 6]>,
-    ) -> LeibnizResult<FrameTransform> {
-        match axes {
-            FrameAxes::Inertial(ia) => {
-                if *ia == InertialAxes::J2000 || *ia == InertialAxes::Icrf {
-                    return Ok(FrameTransform::identity());
-                }
-                let m = self.spice.sxform("J2000", ia.spice_name(), et)?;
-                Ok(FrameTransform::from_sxform(&m))
-            }
-            FrameAxes::BodyFixed(body) => {
-                let fixed_frame = self.spice.validate_body_fixed_frame(body)?;
-                let m = self.spice.sxform("J2000", &fixed_frame, et)?;
-                Ok(FrameTransform::from_sxform(&m))
-            }
-            FrameAxes::Synodic { primary, secondary } => {
-                let (r, r_dot) = self.synodic_rotation_at(primary, secondary, et)?;
-                // R maps J2000→synodic directly
-                Ok(FrameTransform::from_rotation_with_rate(r, r_dot))
-            }
-            FrameAxes::LocalOrbital(lot) => {
-                let sc = sc_state.ok_or_else(|| {
-                    LeibnizError::validation(
-                        "local orbital frame requires spacecraft_state for axes computation",
-                    )
-                })?;
-                let r = self.local_orbital_basis(*lot, sc);
-                // R maps J2000→LOF directly
-                Ok(FrameTransform::from_rotation(r))
-            }
-            FrameAxes::Unknown => Err(LeibnizError::validation(
-                "cannot compute transform for Unknown axes",
-            )),
-        }
-    }
-
     /// Compute the origin shift between two origins, expressed in J2000.
     ///
-    /// Returns a pure-translation FrameTransform where the translation is the
-    /// position+velocity of the source origin relative to the target origin in J2000.
+    /// Compatibility shim: delegates to the ephemeris tree walk in [`tree::translate_between`].
+    /// Kept because `trajectory/mod.rs` calls this method directly.
     pub(crate) fn origin_shift_j2000(
         &self,
         source: &FrameOrigin,
         target: &FrameOrigin,
         et: f64,
     ) -> LeibnizResult<FrameTransform> {
-        if source == target {
-            return Ok(FrameTransform::identity());
-        }
-
-        // We need the position of the source origin relative to the target origin
-        // in J2000, to be SUBTRACTED from the state. Since p_target = p_source + offset
-        // where offset = pos(source_origin wrt target_origin), and our convention is
-        // p' = p - T, we need T = -offset. I.e., we query spkezr(target, source).
-        //
-        // SPICE convention: spkezr(target, observer) = state of target relative to observer.
-        // So spkezr(TARGET_ORIGIN, SOURCE_ORIGIN) gives the position of target's origin
-        // relative to source's origin — which is what we subtract.
-        let t = match (source, target) {
-            (FrameOrigin::CentralBody(a), FrameOrigin::CentralBody(b)) => {
-                if a == b {
-                    return Ok(FrameTransform::identity());
-                }
-                // State of target origin (B) relative to source origin (A)
-                // We subtract this: p_B = p_A - spkezr(B, A)  =>  p_A + spkezr(A, B)
-                // Actually: p_target_centered = p_source_centered - spkezr(target, source)
-                // Wait, let's derive carefully:
-                //   p_absolute = p_source_centered + pos_source_origin
-                //   p_target_centered = p_absolute - pos_target_origin
-                //                     = p_source_centered + (pos_source_origin - pos_target_origin)
-                //                     = p_source_centered - (pos_target_origin - pos_source_origin)
-                //                     = p_source_centered - spkezr(target_origin, source_origin)
-                //
-                // So T = spkezr(B, A) = state of B relative to A.
-                self.spice
-                    .spkezr(&b.to_uppercase(), et, "J2000", "NONE", &a.to_uppercase())?
-            }
-            (FrameOrigin::CentralBody(a), FrameOrigin::Sun) => {
-                // T = spkezr(SUN, A) = state of Sun relative to A
-                self.spice
-                    .spkezr("SUN", et, "J2000", "NONE", &a.to_uppercase())?
-            }
-            (FrameOrigin::Sun, FrameOrigin::CentralBody(b)) => {
-                // T = spkezr(B, SUN) = state of B relative to Sun
-                self.spice
-                    .spkezr(&b.to_uppercase(), et, "J2000", "NONE", "SUN")?
-            }
-            (FrameOrigin::Sun, FrameOrigin::Sun) => return Ok(FrameTransform::identity()),
-            (FrameOrigin::SystemBarycenter { primary, secondary }, target_origin) => {
-                // T = pos(target) - pos(barycenter) = -(pos(bary) - pos(target))
-                let bary = self.barycenter_offset(primary, secondary, target_origin, et)?;
-                [-bary[0], -bary[1], -bary[2], -bary[3], -bary[4], -bary[5]]
-            }
-            (source_origin, FrameOrigin::SystemBarycenter { primary, secondary }) => {
-                // T = pos(bary) - pos(source)
-                self.barycenter_offset(primary, secondary, source_origin, et)?
-            }
-        };
-
-        Ok(FrameTransform::from_translation(t))
-    }
-
-    /// Compute state of barycenter{primary, secondary} relative to `target` in J2000.
-    fn barycenter_offset(
-        &self,
-        primary: &str,
-        secondary: &str,
-        target: &FrameOrigin,
-        et: f64,
-    ) -> LeibnizResult<[f64; 6]> {
-        let target_name = match target {
-            FrameOrigin::CentralBody(b) => b.to_uppercase(),
-            FrameOrigin::Sun => "SUN".to_string(),
-            FrameOrigin::SystemBarycenter { .. } => {
-                return Err(LeibnizError::validation(
-                    "barycenter-to-barycenter origin shift not yet supported",
-                ));
-            }
-        };
-        let p_state =
-            self.spice
-                .spkezr(&primary.to_uppercase(), et, "J2000", "NONE", &target_name)?;
-        let s_state =
-            self.spice
-                .spkezr(&secondary.to_uppercase(), et, "J2000", "NONE", &target_name)?;
-        // Simple average (equal weighting; could use mu-weighted later)
-        Ok([
-            (p_state[0] + s_state[0]) * 0.5,
-            (p_state[1] + s_state[1]) * 0.5,
-            (p_state[2] + s_state[2]) * 0.5,
-            (p_state[3] + s_state[3]) * 0.5,
-            (p_state[4] + s_state[4]) * 0.5,
-            (p_state[5] + s_state[5]) * 0.5,
-        ])
-    }
-
-    /// Compute synodic rotation matrix and its time derivative at a single epoch.
-    ///
-    /// The synodic rotation matrix R maps J2000 → synodic frame.
-    /// R_dot is computed via finite differencing at ±δt.
-    fn synodic_rotation_at(
-        &self,
-        primary: &str,
-        secondary: &str,
-        et: f64,
-    ) -> LeibnizResult<([[f64; 3]; 3], [[f64; 3]; 3])> {
-        let p_up = primary.to_uppercase();
-        let s_up = secondary.to_uppercase();
-
-        let p_state = self.spice.spkezr(&p_up, et, "J2000", "NONE", "SUN")?;
-        let s_state = self.spice.spkezr(&s_up, et, "J2000", "NONE", "SUN")?;
-
-        let p_pos = [p_state[0], p_state[1], p_state[2]];
-        let s_pos = [s_state[0], s_state[1], s_state[2]];
-        let p_vel = [p_state[3], p_state[4], p_state[5]];
-        let s_vel = [s_state[3], s_state[4], s_state[5]];
-
-        let r = synodic_rotation_matrix(p_pos, s_pos, p_vel, s_vel);
-
-        // Finite-difference R_dot: R_dot ≈ (R(t+dt) - R(t-dt)) / (2*dt)
-        let dt = 60.0; // 60 seconds step for numerical derivative
-        let p_fwd = self.spice.spkezr(&p_up, et + dt, "J2000", "NONE", "SUN")?;
-        let s_fwd = self.spice.spkezr(&s_up, et + dt, "J2000", "NONE", "SUN")?;
-        let r_fwd = synodic_rotation_matrix(
-            [p_fwd[0], p_fwd[1], p_fwd[2]],
-            [s_fwd[0], s_fwd[1], s_fwd[2]],
-            [p_fwd[3], p_fwd[4], p_fwd[5]],
-            [s_fwd[3], s_fwd[4], s_fwd[5]],
-        );
-
-        let p_bwd = self.spice.spkezr(&p_up, et - dt, "J2000", "NONE", "SUN")?;
-        let s_bwd = self.spice.spkezr(&s_up, et - dt, "J2000", "NONE", "SUN")?;
-        let r_bwd = synodic_rotation_matrix(
-            [p_bwd[0], p_bwd[1], p_bwd[2]],
-            [s_bwd[0], s_bwd[1], s_bwd[2]],
-            [p_bwd[3], p_bwd[4], p_bwd[5]],
-            [s_bwd[3], s_bwd[4], s_bwd[5]],
-        );
-
-        let inv_2dt = 1.0 / (2.0 * dt);
-        let mut r_dot = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                r_dot[i][j] = (r_fwd[i][j] - r_bwd[i][j]) * inv_2dt;
-            }
-        }
-
-        Ok((r, r_dot))
-    }
-
-    /// Compute local orbital basis (rows are LOF axes in J2000).
-    fn local_orbital_basis(&self, lot: LocalOrbitalType, sc_state: &[f64; 6]) -> [[f64; 3]; 3] {
-        let r = [sc_state[0], sc_state[1], sc_state[2]];
-        let v = [sc_state[3], sc_state[4], sc_state[5]];
-        match lot {
-            LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
-                rsw_basis_from_rv(r, v)
-            }
-            LocalOrbitalType::Vnb => vnb_basis_from_rv(r, v),
-            LocalOrbitalType::Tnw => {
-                // TNW: Tangent (velocity direction), Normal, W (cross-track)
-                // Same basis vectors as VNB but different naming convention.
-                vnb_basis_from_rv(r, v)
-            }
-        }
+        let source_node = tree::EphemerisNode::from_origin(source);
+        let target_node = tree::EphemerisNode::from_origin(target);
+        tree::translate_between(&source_node, &target_node, et, self.spice)
     }
 
     /// Compute transforms for a sequence of epochs.
@@ -666,6 +427,7 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
     use super::*;
+    use crate::frames::frame::{FrameAxes, InertialAxes, LocalOrbitalType};
 
     const TOL: f64 = 1e-12;
 
@@ -952,19 +714,25 @@ mod tests {
             _abcorr: &str,
             observer: &str,
         ) -> LeibnizResult<[f64; 6]> {
-            // Return the Earth-Sun offset for relevant queries
-            match (target, observer) {
-                ("EARTH", "SUN") => Ok(self.earth_sun_offset),
-                ("SUN", "EARTH") => Ok([
-                    -self.earth_sun_offset[0],
-                    -self.earth_sun_offset[1],
-                    -self.earth_sun_offset[2],
-                    -self.earth_sun_offset[3],
-                    -self.earth_sun_offset[4],
-                    -self.earth_sun_offset[5],
-                ]),
-                _ => Ok([0.0; 6]),
-            }
+            // Absolute states relative to SSB (used by tree walk)
+            let state_of = |body: &str| -> [f64; 6] {
+                match body {
+                    "EARTH" => self.earth_sun_offset,
+                    "SUN" => [0.0; 6],
+                    "SSB" => [0.0; 6],
+                    _ => [0.0; 6],
+                }
+            };
+            let t = state_of(target);
+            let o = state_of(observer);
+            Ok([
+                t[0] - o[0],
+                t[1] - o[1],
+                t[2] - o[2],
+                t[3] - o[3],
+                t[4] - o[4],
+                t[5] - o[5],
+            ])
         }
     }
 
@@ -1090,5 +858,15 @@ mod tests {
             }
             .is_time_dependent()
         );
+    }
+
+    #[test]
+    fn service_moon_to_mars_via_tree() {
+        let mock = MockSpice::new();
+        let service = FrameTransformService::new(&mock);
+        let moon_j2000 = Frame::body_j2000("moon");
+        let mars_j2000 = Frame::body_j2000("mars");
+        let result = service.compute(&moon_j2000, &mars_j2000, 0.0, None);
+        assert!(result.is_ok(), "tree-based transform should handle moon->mars: {:?}", result.err());
     }
 }
