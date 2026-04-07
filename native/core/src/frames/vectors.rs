@@ -1,7 +1,7 @@
 //! Frame basis vectors (XYZ axes) and satellite LVLH frame.
 //!
 //! All math is computed in Rust. Returns unit vectors expressed in the
-//! ecliptic J2000 (ECLIPJ2000) inertial frame.
+//! J2000 inertial frame.
 
 use std::collections::HashMap;
 
@@ -9,10 +9,10 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
         Frame, FrameContext, FrameParamValue,
-        frame::{FrameAxes, FrameOrigin, LocalOrbitalType},
-        resolve_body_positions, vnb_basis_from_rv,
+        orientation::axes_rotation_to_j2000_batch,
+        resolve_body_positions,
     },
-    numerics::math::{cross3, norm3, position, scale3, velocity},
+    numerics::math::{cross3, norm3, position, scale3, transpose3, velocity},
     spice::SpiceBackend,
 };
 
@@ -46,7 +46,7 @@ pub struct LvlhResult {
 /// Compute XYZ unit vectors for a frame at each time sample.
 ///
 /// Returns basis matrices where `basis[i][axis]` is the axis vector (x=0, y=1, z=2)
-/// expressed in ECLIPJ2000 inertial coordinates.
+/// expressed in J2000 inertial coordinates.
 pub fn frame_xyz_basis(
     spice: Option<&dyn SpiceBackend>,
     frame_type: &str,
@@ -81,69 +81,23 @@ pub fn frame_xyz_basis(
         )));
     }
 
-    let basis = match (&frame.origin, &frame.axes) {
-        (FrameOrigin::Sun, FrameAxes::Inertial(_)) => sun_inertial_basis(n_points),
-        (_, FrameAxes::Inertial(_)) => body_inertial_basis(n_points),
-        (FrameOrigin::SystemBarycenter { primary, secondary }, FrameAxes::Synodic { .. }) => {
-            let primary_pos = resolve_body_positions(ctx.body_ephemeris, primary)
-                .ok_or_else(|| LeibnizError::ValueError("missing primary body ephemeris".into()))?;
-            let secondary_pos =
-                resolve_body_positions(ctx.body_ephemeris, secondary).ok_or_else(|| {
-                    LeibnizError::ValueError("missing secondary body ephemeris".into())
-                })?;
-            if primary_pos.len() != n_points || secondary_pos.len() != n_points {
-                return Err(LeibnizError::ValueError(
-                    "primary/secondary ephemeris length mismatch".into(),
-                ));
-            }
-            cr3bp_rotating_basis(primary_pos, secondary_pos)
-        }
-        (_, FrameAxes::Synodic { .. }) => {
-            let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
-                .ok_or_else(|| {
-                    LeibnizError::ValueError(format!(
-                        "reference body '{}' not in ephemeris",
-                        reference_body
-                    ))
-                })?;
-            body_orbital_rotating_basis(ref_positions)
-        }
-        (_, FrameAxes::BodyFixed(_)) => {
-            let spice = spice.ok_or_else(|| {
-                LeibnizError::Runtime("body_fixed_rotating requires SPICE backend".into())
-            })?;
-            spice.load_kernels()?;
-            let fixed_frame = spice.validate_body_fixed_frame(reference_body)?;
-            let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
-                .ok_or_else(|| {
-                    LeibnizError::ValueError(format!(
-                        "reference body '{}' not in ephemeris",
-                        reference_body
-                    ))
-                })?;
-            body_fixed_rotating_basis(spice, &fixed_frame, ref_positions, &sample_times)?
-        }
-        (_, FrameAxes::LocalOrbital(lot)) => {
-            let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
-                LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
-                    crate::frames::rsw_basis_from_rv
-                }
-                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv,
-            };
-            compute_local_orbital_vector_basis(
-                ctx,
-                reference_body,
-                &sample_times,
-                n_points,
-                basis_fn,
-            )?
-        }
-        (_, FrameAxes::Unknown) => {
-            return Err(LeibnizError::validation(
-                "cannot compute basis for Unknown frame axes",
-            ));
-        }
-    };
+    // Build per-epoch spacecraft states for LocalOrbital frames (None otherwise).
+    let sc_states = local_orbital_states(&frame, ctx, reference_body, &sample_times)?;
+    let sc_refs: Option<Vec<&[f64; 6]>> =
+        sc_states.as_ref().map(|v| v.iter().collect());
+
+    // Delegate all rotation computation to the orientation module.
+    // axes_rotation_to_j2000_batch returns R where R * v_axes = v_j2000,
+    // i.e. columns of R are the axes basis vectors in J2000.
+    // Transposing gives rows = axes basis vectors in J2000, matching Basis3.
+    let rotations = axes_rotation_to_j2000_batch(
+        &frame.axes,
+        &sample_times,
+        spice,
+        sc_refs.as_deref(),
+    )?;
+
+    let basis: Vec<Basis3> = rotations.into_iter().map(transpose3).collect();
 
     Ok(FrameVectorsResult {
         frame_type: frame_type.to_string(),
@@ -151,105 +105,71 @@ pub fn frame_xyz_basis(
     })
 }
 
-fn sun_inertial_basis(n_points: usize) -> Vec<Basis3> {
-    let identity: Basis3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    vec![identity; n_points]
-}
-
-fn body_inertial_basis(n_points: usize) -> Vec<Basis3> {
-    sun_inertial_basis(n_points)
-}
-
-fn body_orbital_rotating_basis(ref_positions: &[[f64; 3]]) -> Vec<Basis3> {
-    ref_positions
-        .iter()
-        .map(|ref_pos| {
-            let theta = ref_pos[1].atan2(ref_pos[0]);
-            let (s, c) = theta.sin_cos();
-            [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]
-        })
-        .collect()
-}
-
-fn body_fixed_rotating_basis(
-    spice: &dyn SpiceBackend,
-    fixed_frame: &str,
-    _ref_positions: &[[f64; 3]],
-    sample_times: &[f64],
-) -> LeibnizResult<Vec<Basis3>> {
-    sample_times
-        .iter()
-        .map(|&et| {
-            let m = spice.pxform("ECLIPJ2000", fixed_frame, et)?;
-            Ok(m)
-        })
-        .collect()
-}
-
-fn cr3bp_rotating_basis(
-    primary_positions: &[[f64; 3]],
-    secondary_positions: &[[f64; 3]],
-) -> Vec<Basis3> {
-    primary_positions
-        .iter()
-        .zip(secondary_positions.iter())
-        .map(|(p, s)| {
-            let dx = s[0] - p[0];
-            let dy = s[1] - p[1];
-            let theta = dy.atan2(dx);
-            let (s, c) = theta.sin_cos();
-            [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]
-        })
-        .collect()
-}
-
-/// Compute basis vectors for a local orbital frame (LVLH/RSW, VNB, RTN).
-fn compute_local_orbital_vector_basis(
+/// Compute spacecraft states relative to the reference body for LocalOrbital frames.
+///
+/// Returns `None` for non-LocalOrbital frames.  For LocalOrbital, interpolates
+/// the frame-defining trajectory at each sample time and subtracts the reference
+/// body position and velocity.
+fn local_orbital_states(
+    frame: &Frame,
     ctx: &FrameContext<'_>,
     reference_body: &str,
     sample_times: &[f64],
-    n_points: usize,
-    basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
-) -> LeibnizResult<Vec<Basis3>> {
+) -> LeibnizResult<Option<Vec<[f64; 6]>>> {
+    if !frame.is_local_orbital() {
+        return Ok(None);
+    }
+
+    let states = match ctx.frame_defining_states() {
+        Some(s) => s,
+        None => {
+            // No trajectory data: return zero states (orientation module will
+            // produce identity-like basis from zero r,v).
+            return Ok(Some(vec![[0.0; 6]; sample_times.len()]));
+        }
+    };
+
     let ref_positions =
         resolve_body_positions(ctx.body_ephemeris, reference_body).ok_or_else(|| {
             LeibnizError::ValueError(format!(
-                "reference body '{}' not in ephemeris",
-                reference_body
+                "reference body '{reference_body}' not in ephemeris",
             ))
         })?;
     let ref_vel = crate::frames::finite_difference_velocity(ref_positions, sample_times);
-    if let Some(states) = ctx.trajectory_states {
-        let traj_times = ctx
-            .trajectory_times
-            .map_or_else(|| sample_times.to_vec(), |t| t.to_vec());
-        let brackets = crate::numerics::interpolation::precompute_brackets(&traj_times, sample_times);
-        let n_traj = states.len();
-        let mut basis = Vec::with_capacity(n_points);
-        for (i, &(lo, f)) in brackets.iter().enumerate() {
-            let hi = (lo + 1).min(n_traj.saturating_sub(1));
-            let pos_lo = position(&states[lo]);
-            let pos_hi = position(&states[hi]);
-            let traj_pos = crate::numerics::interpolation::lerp_vec3(&pos_lo, &pos_hi, f);
-            let has_vel = states[lo].len() >= 6 && states[hi].len() >= 6;
-            let traj_vel = if has_vel {
-                let vel_lo = velocity(&states[lo]);
-                let vel_hi = velocity(&states[hi]);
-                crate::numerics::interpolation::lerp_vec3(&vel_lo, &vel_hi, f)
-            } else {
-                [0.0, 0.0, 0.0]
-            };
-            let rel_pos = crate::numerics::math::sub3(traj_pos, ref_positions[i]);
-            let rel_vel = crate::numerics::math::sub3(traj_vel, ref_vel[i]);
-            basis.push(basis_fn(rel_pos, rel_vel));
-        }
-        Ok(basis)
-    } else {
-        Ok(vec![
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-            n_points
-        ])
+
+    let traj_times = ctx
+        .frame_defining_times()
+        .map_or_else(|| sample_times.to_vec(), |t| t.to_vec());
+
+    let brackets =
+        crate::numerics::interpolation::precompute_brackets(&traj_times, sample_times);
+    let n_traj = states.len();
+
+    let mut result = Vec::with_capacity(sample_times.len());
+    for (i, &(lo, f)) in brackets.iter().enumerate() {
+        let hi = (lo + 1).min(n_traj.saturating_sub(1));
+        let pos_lo = position(&states[lo]);
+        let pos_hi = position(&states[hi]);
+        let traj_pos = crate::numerics::interpolation::lerp_vec3(&pos_lo, &pos_hi, f);
+
+        let has_vel = states[lo].len() >= 6 && states[hi].len() >= 6;
+        let traj_vel = if has_vel {
+            let vel_lo = velocity(&states[lo]);
+            let vel_hi = velocity(&states[hi]);
+            crate::numerics::interpolation::lerp_vec3(&vel_lo, &vel_hi, f)
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        let rel_pos = crate::numerics::math::sub3(traj_pos, ref_positions[i]);
+        let rel_vel = crate::numerics::math::sub3(traj_vel, ref_vel[i]);
+        result.push([
+            rel_pos[0], rel_pos[1], rel_pos[2],
+            rel_vel[0], rel_vel[1], rel_vel[2],
+        ]);
     }
+
+    Ok(Some(result))
 }
 
 // ---------------------------------------------------------------------------
