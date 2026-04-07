@@ -2,7 +2,7 @@ use std::{fmt, time::Instant};
 
 use rayon::prelude::*;
 
-use super::{Frame, FrameBundle, FrameContext, FrameResult, FrameSpec, service::FrameService};
+use super::{Frame, FrameBundle, FrameContext, FrameResult, service::FrameService};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
@@ -143,7 +143,6 @@ impl BatchFrameService {
         let started = Instant::now();
         let n_items = request.items.len();
         let ref_idx = request.reference_index;
-        let spec = FrameSpec::from_frame(&request.frame)?;
         let is_lvlh = matches!(request.frame.axes, super::frame::FrameAxes::LocalOrbital(_));
 
         // -- Phase 1: Transform reference trajectory (sequential) -----------
@@ -160,14 +159,14 @@ impl BatchFrameService {
         let FrameResult {
             body_ephemeris: transformed_ephemeris,
             trajectory_states: ref_transformed_states,
-        } = FrameService::execute_spec(spice, &spec, &ref_ctx)?;
+        } = FrameService::execute(spice, &request.frame, &ref_ctx)?;
 
         // -- Phase 2: Transform remaining trajectories (parallel) -----------
         let non_ref_indices: Vec<usize> = (0..n_items).filter(|&i| i != ref_idx).collect();
 
         let body_ephem_ref = &request.body_ephemeris;
         let sample_times_ref = &request.sample_times;
-        let spec_ref = &spec;
+        let frame_ref = &request.frame;
         let items_ref = &request.items;
         let ref_states = &request.items[ref_idx].trajectory_states;
         let ref_times = request.items[ref_idx].trajectory_times.as_deref();
@@ -183,7 +182,7 @@ impl BatchFrameService {
                 reference_times: if is_lvlh { ref_times } else { None },
             };
 
-            match super::engines::transform_frame_data(spice, spec_ref, &ctx) {
+            match super::engines::transform_frame_data(spice, frame_ref, &ctx) {
                 Ok((_ephem, states)) => (idx, BatchFrameItemResult::Ok(states)),
                 Err(e) => (idx, BatchFrameItemResult::Err(e)),
             }

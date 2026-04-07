@@ -1,53 +1,22 @@
-use std::collections::HashMap;
-
-use super::{
-    super::spec::{
-        FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
-    },
-    FrameTransformResult,
-};
+use super::FrameTransformResult;
 use crate::{
     errors::LeibnizResult,
-    frames::{FrameContext, FrameParamValue, FrameSpec, vnb_basis_from_rv},
+    frames::{FrameContext, vnb_basis_from_rv},
     spice::SpiceBackend,
 };
 
-pub(crate) const fn descriptor() -> FrameDescriptor {
-    FrameDescriptor {
-        id: FrameId::Vnb,
-        id_name: "vnb",
-        accepted_params: &[],
-        capabilities: FrameCapabilities {
-            flat_transform: false,
-            requires_time_context: true,
-        },
-        parse_spec,
-        transform,
-        flat_transform: None,
-    }
-}
-
-fn parse_spec(
-    reference_body: &str,
-    frame_params: &HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::Vnb, frame_params)?;
-    Ok(FrameSpec::Vnb {
-        reference_body: normalize_body_name(reference_body, "reference_body")?,
-    })
-}
-
-fn transform(
+#[allow(dead_code)]
+pub(crate) fn transform(
     spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
+    frame: &crate::frames::Frame,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    super::local_orbital::transform_local_orbital("vnb", vnb_basis_from_rv, spice, spec, ctx)
+    super::local_orbital::transform_local_orbital("vnb", vnb_basis_from_rv, spice, frame, ctx)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::frames::vnb_basis_from_rv;
     use crate::math::norm3;
 
     #[test]

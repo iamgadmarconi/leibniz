@@ -399,8 +399,8 @@ class Propagator:
         """Convert a native PropagationResult into a Python PropagationResult.
 
         Delegates frame conversion (CR3BP dimensionalisation, SPICE frame
-        rotation, heliocentric origin shift) to the Rust TrajectoryTransform
-        via ``trajectory.to_frame()``.
+        rotation, heliocentric origin shift) to Rust via
+        ``trajectory.to_frame()`` / ``trajectory.dimensionalize()``.
         """
         dynamics = scenario.dynamics
 
@@ -436,18 +436,18 @@ class Propagator:
             system_info = _native.cr3bp_system_info(dynamics.system)
             if scenario.epoch is not None:
                 traj = traj.to_frame(
-                    "eclipj2000_heliocentric",
+                    _native.Frame.sun_eclipj2000(),
                     l_star=system_info.distance_scale_km,
                     t_star=system_info.time_scale_s,
                 )
             else:
-                traj = traj.to_frame(
-                    "eclipj2000",
+                # No epoch: just dimensionalize (frame rotation needs SPICE epochs)
+                traj = traj.dimensionalize(
                     l_star=system_info.distance_scale_km,
                     t_star=system_info.time_scale_s,
                 )
         elif scenario.central_body and scenario.central_body != "sun" and scenario.epoch:
-            traj = traj.to_frame("eclipj2000_heliocentric")
+            traj = traj.to_frame(_native.Frame.sun_eclipj2000())
         # If central body is sun or no epoch, no conversion needed
 
         # Rotate diagnostics in Rust BEFORE parsing to Python model

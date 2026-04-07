@@ -261,11 +261,15 @@ pub fn integrate_fixed(
         let mut event_hit = false;
         let mut event_time: Option<f64> = None;
         let mut event_state: Option<Vec<f64>> = None;
+        let mut event_edge: Option<crate::events::EventEdge> = None;
+        let mut event_value: Option<f64> = None;
 
         if event_satisfied(g_prev, gtol) {
             event_hit = true;
             event_time = Some(t0);
             event_state = Some(y_curr.clone());
+            event_edge = Some(crate::events::EventEdge::AtSurface);
+            event_value = Some(g_prev);
             if terminal {
                 return Ok(IntegrationResult {
                     dim,
@@ -279,6 +283,8 @@ pub fn integrate_fixed(
                     event_hit,
                     event_time,
                     event_state,
+                    event_edge,
+                    event_value,
                 });
             }
         }
@@ -340,10 +346,15 @@ pub fn integrate_fixed(
                     "Fixed RK event refinement produced a non-finite derivative",
                 )?;
 
+                let g_hit = event_cb.eval(t_hit, &y_hit_buf)?;
+                let edge = if g_prev < 0.0 { crate::events::EventEdge::Rising } else { crate::events::EventEdge::Falling };
+
                 if !event_hit {
                     event_hit = true;
                     event_time = Some(t_hit);
                     event_state = Some(y_hit_buf.clone());
+                    event_edge = Some(edge);
+                    event_value = Some(g_hit);
                 }
 
                 if terminal {
@@ -362,6 +373,8 @@ pub fn integrate_fixed(
                         event_hit,
                         event_time,
                         event_state,
+                        event_edge,
+                        event_value,
                     });
                 }
             }
@@ -386,6 +399,8 @@ pub fn integrate_fixed(
             event_hit,
             event_time,
             event_state,
+            event_edge,
+            event_value,
         });
     }
 
@@ -433,5 +448,7 @@ pub fn integrate_fixed(
         event_hit: false,
         event_time: None,
         event_state: None,
+        event_edge: None,
+        event_value: None,
     })
 }

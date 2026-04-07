@@ -41,6 +41,8 @@ pub(super) fn propagate_with_events(
     let mut hit_event = false;
     let mut hit_event_time: Option<f64> = None;
     let mut hit_event_state: Option<Vec<f64>> = None;
+    let mut hit_event_edge: Option<crate::events::EventEdge> = None;
+    let mut hit_event_value: Option<f64> = None;
 
     // Build unified queue: epoch burns first (already sorted), then event burns in user order
     enum QueueEntry {
@@ -117,6 +119,8 @@ pub(super) fn propagate_with_events(
                         hit_event = true;
                         hit_event_time = leg.event_time;
                         hit_event_state = leg.event_state.clone();
+                        hit_event_edge = leg.event_edge;
+                        hit_event_value = leg.event_value;
                     }
 
                     current_state = leg.final_state;
@@ -171,6 +175,8 @@ pub(super) fn propagate_with_events(
                         hit_event = true;
                         hit_event_time = leg.event_time;
                         hit_event_state = leg.event_state.clone();
+                        hit_event_edge = leg.event_edge;
+                        hit_event_value = leg.event_value;
                     }
 
                     current_state = leg.final_state;
@@ -292,6 +298,8 @@ pub(super) fn propagate_with_events(
         event_hit: hit_event,
         event_time: hit_event_time,
         event_state: hit_event_state,
+        event_edge: hit_event_edge,
+        event_value: hit_event_value,
         unresolved_burns: unresolved,
     })
 }

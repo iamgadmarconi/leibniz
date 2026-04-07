@@ -74,7 +74,7 @@ fn reframe_accel_diagnostics_py<'py>(
     reference_index: usize,
 ) -> PyResult<Vec<Option<crate::types::result::AccelerationDiagnostics>>> {
     let frame_params_map = extract_frame_params(frame_params)?;
-    let spec = native_core::frames::FrameSpec::parse(frame_type, reference_body, &frame_params_map)
+    let frame = native_core::frames::Frame::parse(frame_type, reference_body, &frame_params_map)
         .map_err(to_py_err)?;
     let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
     let spice = global_native_spice().map_err(to_py_err)?;
@@ -109,7 +109,7 @@ fn reframe_accel_diagnostics_py<'py>(
     };
 
     let request = BatchAccelReframeRequest {
-        spec: &spec,
+        frame: &frame,
         body_ephemeris: &bundle,
         ephemeris_times: &sample_times,
         diagnostics_list: &parsed,

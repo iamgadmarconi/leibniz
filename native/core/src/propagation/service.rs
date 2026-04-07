@@ -28,6 +28,10 @@ pub struct EventOutcome {
     pub time: f64,
     /// State vector at the event epoch.
     pub state: Vec<f64>,
+    /// Direction of the zero-crossing (rising, falling, or at-surface).
+    pub edge: crate::events::EventEdge,
+    /// Switching function value at the refined event time (should be near zero).
+    pub value: f64,
 }
 
 pub struct PropagationResponse {
@@ -52,6 +56,8 @@ fn build_trajectory_owned(
         Some(EventOutcome {
             time: result.event_time.unwrap_or(f64::NAN),
             state: result.event_state.unwrap_or_default(),
+            edge: result.event_edge.unwrap_or(crate::events::EventEdge::AtSurface),
+            value: result.event_value.unwrap_or(f64::NAN),
         })
     } else {
         None

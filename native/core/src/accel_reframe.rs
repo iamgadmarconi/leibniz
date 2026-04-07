@@ -2,7 +2,8 @@ use crate::{
     dynamics::perturbations::AccelDiagnostics,
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        FrameBundle, FrameSpec, rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
+        Frame, FrameBundle, rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
+        frame::{FrameAxes, FrameOrigin, LocalOrbitalType},
     },
     interpolation::interp_vector_at,
     math::{mul_mat3_vec3, sub3},
@@ -15,18 +16,18 @@ use crate::{
 
 /// Shared context for a batch of acceleration diagnostics reframe operations.
 ///
-/// Rotation matrices depend on the frame spec and body ephemeris (or the
+/// Rotation matrices depend on the frame and body ephemeris (or the
 /// reference trajectory for LVLH), **not** on per-spacecraft diagnostics.
 /// The batch function computes them once and applies to every trajectory.
 pub struct BatchAccelReframeRequest<'a> {
-    pub spec: &'a FrameSpec,
+    pub frame: &'a Frame,
     pub body_ephemeris: &'a FrameBundle,
     pub ephemeris_times: &'a [f64],
     /// Per-trajectory diagnostics (``None`` if a spacecraft had diagnostics
     /// disabled).  The rotation is applied independently to each non-``None``
     /// entry using the shared rotation matrices.
     pub diagnostics_list: &'a [Option<AccelDiagnostics>],
-    /// Reference spacecraft trajectory states — used only for LVLH, where the
+    /// Reference spacecraft trajectory states -- used only for LVLH, where the
     /// reference spacecraft defines the frame orientation for all others.
     pub reference_states: Option<&'a [Vec<f64>]>,
     pub reference_times: Option<&'a [f64]>,
@@ -46,10 +47,7 @@ pub fn batch_reframe_accel_diagnostics(
     request: &BatchAccelReframeRequest<'_>,
 ) -> LeibnizResult<Vec<Option<AccelDiagnostics>>> {
     // Identity frames: clone everything unchanged.
-    if matches!(
-        request.spec,
-        FrameSpec::SunInertial | FrameSpec::BodyInertial { .. }
-    ) {
+    if is_identity_frame(request.frame) {
         return Ok(request.diagnostics_list.iter().map(|d| d.clone()).collect());
     }
 
@@ -61,7 +59,7 @@ pub fn batch_reframe_accel_diagnostics(
     // then by value).
     let first_diag = request.diagnostics_list.iter().find_map(|d| d.as_ref());
     let Some(first) = first_diag else {
-        // All None — nothing to reframe.
+        // All None -- nothing to reframe.
         return Ok(request.diagnostics_list.iter().map(|d| d.clone()).collect());
     };
 
@@ -75,7 +73,7 @@ pub fn batch_reframe_accel_diagnostics(
         // Fast path: one set of rotation matrices for all trajectories.
         let rotations = compute_rotation_matrices(
             spice,
-            request.spec,
+            request.frame,
             request.body_ephemeris,
             request.ephemeris_times,
             shared_times,
@@ -98,7 +96,7 @@ pub fn batch_reframe_accel_diagnostics(
                 };
                 let rotations = compute_rotation_matrices(
                     spice,
-                    request.spec,
+                    request.frame,
                     request.body_ephemeris,
                     request.ephemeris_times,
                     &diag.sample_times,
@@ -117,9 +115,9 @@ pub fn batch_reframe_accel_diagnostics(
 
 /// Rotate all acceleration vectors using a constant SPICE rotation matrix.
 ///
-/// Computes the 3×3 rotation from `from_frame` to `to_frame` at `epoch_et`
+/// Computes the 3x3 rotation from `from_frame` to `to_frame` at `epoch_et`
 /// once, then applies it to every sample in the diagnostics.  This is the
-/// right tool for fixed-orientation frame pairs (e.g. J2000 → ECLIPJ2000).
+/// right tool for fixed-orientation frame pairs (e.g. J2000 -> ECLIPJ2000).
 pub fn reframe_accel_spice_constant(
     spice: &dyn SpiceBackend,
     diagnostics: &AccelDiagnostics,
@@ -146,7 +144,7 @@ pub fn reframe_accel_spice_constant(
 /// Input context for reframing a single trajectory's acceleration diagnostics.
 pub struct AccelReframeContext<'a> {
     pub diagnostics: &'a AccelDiagnostics,
-    pub spec: &'a FrameSpec,
+    pub frame: &'a Frame,
     pub body_ephemeris: &'a FrameBundle,
     pub ephemeris_times: &'a [f64],
     pub trajectory_states: Option<&'a [Vec<f64>]>,
@@ -163,16 +161,13 @@ pub fn reframe_accel_diagnostics(
         return Ok(diag.clone());
     }
 
-    if matches!(
-        ctx.spec,
-        FrameSpec::SunInertial | FrameSpec::BodyInertial { .. }
-    ) {
+    if is_identity_frame(ctx.frame) {
         return Ok(diag.clone());
     }
 
     let rotations = compute_rotation_matrices(
         spice,
-        ctx.spec,
+        ctx.frame,
         ctx.body_ephemeris,
         ctx.ephemeris_times,
         &diag.sample_times,
@@ -180,6 +175,15 @@ pub fn reframe_accel_diagnostics(
         ctx.trajectory_times,
     )?;
     Ok(apply_rotations(diag, &rotations))
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Inertial frames are identity (no rotation needed).
+fn is_identity_frame(frame: &Frame) -> bool {
+    matches!(frame.axes, FrameAxes::Inertial(_))
 }
 
 // ---------------------------------------------------------------------------
@@ -193,22 +197,38 @@ pub fn reframe_accel_diagnostics(
 /// frame orientation).  For all other frames only body ephemeris is needed.
 fn compute_rotation_matrices(
     spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
+    frame: &Frame,
     body_ephemeris: &FrameBundle,
     ephemeris_times: &[f64],
     diag_times: &[f64],
     reference_states: Option<&[Vec<f64>]>,
     reference_times: Option<&[f64]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
-    match spec {
-        FrameSpec::SunInertial | FrameSpec::BodyInertial { .. } => {
+    match (&frame.origin, &frame.axes) {
+        // Inertial frames: identity.
+        (_, FrameAxes::Inertial(_)) => {
             Ok(vec![
                 [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                 diag_times.len()
             ])
         }
 
-        FrameSpec::BodyOrbitalRotating { reference_body } => {
+        // CR3BP synodic rotating (must precede the generic Synodic arm).
+        (FrameOrigin::SystemBarycenter { primary, secondary }, FrameAxes::Synodic { .. }) => {
+            compute_cr3bp_matrices(
+                primary,
+                secondary,
+                body_ephemeris,
+                ephemeris_times,
+                diag_times,
+            )
+        }
+
+        // Body orbital rotating (non-CR3BP synodic).
+        (_, FrameAxes::Synodic { .. }) => {
+            let reference_body = frame.origin.body_name().ok_or_else(|| {
+                LeibnizError::ValueError("body_orbital_rotating requires a reference body".into())
+            })?;
             compute_body_orbital_rotating_matrices(
                 reference_body,
                 body_ephemeris,
@@ -217,7 +237,11 @@ fn compute_rotation_matrices(
             )
         }
 
-        FrameSpec::BodyFixedRotating { reference_body } => {
+        // Body fixed rotating.
+        (_, FrameAxes::BodyFixed(_)) => {
+            let reference_body = frame.origin.body_name().ok_or_else(|| {
+                LeibnizError::ValueError("body_fixed_rotating requires a reference body".into())
+            })?;
             let spice = spice.ok_or_else(|| {
                 LeibnizError::Runtime(
                     "body_fixed_rotating accel reframe requires SPICE backend".into(),
@@ -228,28 +252,27 @@ fn compute_rotation_matrices(
             spice.pxform_batch("ECLIPJ2000", &fixed_frame, diag_times)
         }
 
-        FrameSpec::Cr3bpRotating {
-            primary_body,
-            secondary_body,
-        } => compute_cr3bp_matrices(
-            primary_body,
-            secondary_body,
-            body_ephemeris,
-            ephemeris_times,
-            diag_times,
-        ),
-
-        FrameSpec::Lvlh { reference_body } | FrameSpec::Rtn { reference_body } => {
+        // Local orbital: LVLH/RTN use RSW basis, VNB uses VNB basis.
+        (_, FrameAxes::LocalOrbital(lot)) => {
+            let reference_body = frame.origin.body_name().ok_or_else(|| {
+                LeibnizError::ValueError("local orbital frame requires a reference body".into())
+            })?;
             let ref_states = reference_states.ok_or_else(|| {
                 LeibnizError::ValueError(
-                    "LVLH/RTN accel reframe requires reference trajectory states".into(),
+                    "local orbital accel reframe requires reference trajectory states".into(),
                 )
             })?;
             let ref_times = reference_times.ok_or_else(|| {
                 LeibnizError::ValueError(
-                    "LVLH/RTN accel reframe requires reference trajectory times".into(),
+                    "local orbital accel reframe requires reference trajectory times".into(),
                 )
             })?;
+            let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
+                LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
+                    rsw_basis_from_rv
+                }
+                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv,
+            };
             compute_local_orbital_accel_matrices(
                 reference_body,
                 body_ephemeris,
@@ -257,31 +280,13 @@ fn compute_rotation_matrices(
                 ref_states,
                 ref_times,
                 diag_times,
-                rsw_basis_from_rv,
+                basis_fn,
             )
         }
 
-        FrameSpec::Vnb { reference_body } => {
-            let ref_states = reference_states.ok_or_else(|| {
-                LeibnizError::ValueError(
-                    "VNB accel reframe requires reference trajectory states".into(),
-                )
-            })?;
-            let ref_times = reference_times.ok_or_else(|| {
-                LeibnizError::ValueError(
-                    "VNB accel reframe requires reference trajectory times".into(),
-                )
-            })?;
-            compute_local_orbital_accel_matrices(
-                reference_body,
-                body_ephemeris,
-                ephemeris_times,
-                ref_states,
-                ref_times,
-                diag_times,
-                vnb_basis_from_rv,
-            )
-        }
+        (origin, axes) => Err(LeibnizError::validation(format!(
+            "unsupported frame combination for accel reframe: origin={origin}, axes={axes}"
+        ))),
     }
 }
 
@@ -442,7 +447,8 @@ fn compute_local_orbital_accel_matrices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{frames::FrameBody, math::norm3};
+    use crate::frames::FrameBody;
+    use crate::math::norm3;
 
     fn make_diagnostics(
         sample_times: Vec<f64>,
@@ -464,9 +470,13 @@ mod tests {
             vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         );
         let bundle = FrameBundle::new(vec![]).unwrap();
+        let frame = Frame::new(
+            FrameOrigin::Sun,
+            FrameAxes::Inertial(crate::frames::frame::InertialAxes::J2000),
+        );
         let ctx = AccelReframeContext {
             diagnostics: &diag,
-            spec: &FrameSpec::SunInertial,
+            frame: &frame,
             body_ephemeris: &bundle,
             ephemeris_times: &[],
             trajectory_states: None,
@@ -481,8 +491,12 @@ mod tests {
         let d1 = make_diagnostics(vec![0.0], vec!["a".into()], vec![1.0, 2.0, 3.0]);
         let d2 = make_diagnostics(vec![0.0], vec!["a".into()], vec![4.0, 5.0, 6.0]);
         let bundle = FrameBundle::new(vec![]).unwrap();
+        let frame = Frame::new(
+            FrameOrigin::Sun,
+            FrameAxes::Inertial(crate::frames::frame::InertialAxes::J2000),
+        );
         let req = BatchAccelReframeRequest {
-            spec: &FrameSpec::SunInertial,
+            frame: &frame,
             body_ephemeris: &bundle,
             ephemeris_times: &[],
             diagnostics_list: &[Some(d1.clone()), None, Some(d2.clone())],
@@ -504,15 +518,19 @@ mod tests {
             velocities: None,
         };
         let bundle = FrameBundle::new(vec![body]).unwrap();
-        let spec = FrameSpec::BodyOrbitalRotating {
-            reference_body: "earth".into(),
-        };
+        let frame = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Synodic {
+                primary: "earth".into(),
+                secondary: "sun".into(),
+            },
+        );
         let times = [100.0];
 
         let d1 = make_diagnostics(vec![100.0], vec!["a".into()], vec![1.0, 0.0, 0.0]);
         let d2 = make_diagnostics(vec![100.0], vec!["a".into()], vec![0.0, 1.0, 0.0]);
         let req = BatchAccelReframeRequest {
-            spec: &spec,
+            frame: &frame,
             body_ephemeris: &bundle,
             ephemeris_times: &times,
             diagnostics_list: &[Some(d1), Some(d2)],
@@ -547,13 +565,17 @@ mod tests {
             velocities: None,
         };
         let bundle = FrameBundle::new(vec![body]).unwrap();
-        let spec = FrameSpec::BodyOrbitalRotating {
-            reference_body: "earth".into(),
-        };
+        let frame = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Synodic {
+                primary: "earth".into(),
+                secondary: "sun".into(),
+            },
+        );
         let times = [100.0];
         let ctx = AccelReframeContext {
             diagnostics: &diag,
-            spec: &spec,
+            frame: &frame,
             body_ephemeris: &bundle,
             ephemeris_times: &times,
             trajectory_states: None,
@@ -582,9 +604,13 @@ mod tests {
     fn empty_diagnostics_returns_clone() {
         let diag = make_diagnostics(vec![], vec![], vec![]);
         let bundle = FrameBundle::new(vec![]).unwrap();
+        let frame = Frame::new(
+            FrameOrigin::Sun,
+            FrameAxes::Inertial(crate::frames::frame::InertialAxes::J2000),
+        );
         let ctx = AccelReframeContext {
             diagnostics: &diag,
-            spec: &FrameSpec::SunInertial,
+            frame: &frame,
             body_ephemeris: &bundle,
             ephemeris_times: &[],
             trajectory_states: None,
@@ -619,7 +645,7 @@ mod tests {
                 Ok(String::new())
             }
             fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-                // 90° rotation about Z
+                // 90 degree rotation about Z
                 Ok([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
             }
             fn pxform_batch(
@@ -654,12 +680,12 @@ mod tests {
         let result =
             reframe_accel_spice_constant(&MockSpice, &diag, "J2000", "ECLIPJ2000", 0.0).unwrap();
 
-        // [1,0,0] rotated 90° about Z => [0,1,0]
+        // [1,0,0] rotated 90 degrees about Z => [0,1,0]
         assert!((result.values_flat[0]).abs() < 1e-12);
         assert!((result.values_flat[1] - 1.0).abs() < 1e-12);
         assert!((result.values_flat[2]).abs() < 1e-12);
 
-        // [0,1,0] rotated 90° about Z => [-1,0,0]
+        // [0,1,0] rotated 90 degrees about Z => [-1,0,0]
         assert!((result.values_flat[3] + 1.0).abs() < 1e-12);
         assert!((result.values_flat[4]).abs() < 1e-12);
         assert!((result.values_flat[5]).abs() < 1e-12);

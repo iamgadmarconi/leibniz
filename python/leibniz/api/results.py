@@ -18,6 +18,19 @@ if TYPE_CHECKING:
     )
 
 
+def _trajectory_to_dict(traj: _native.Trajectory) -> dict:
+    """Serialize a native Trajectory to a JSON-compatible dict."""
+    times = traj.times
+    states = traj.states
+    return {
+        "times": times.tolist() if hasattr(times, "tolist") else list(times),
+        "states": states.tolist() if hasattr(states, "tolist") else list(states),
+        "frame": traj.frame,
+        "epoch_offset": {"value": traj.epoch_et, "unit": "et_seconds"} if traj.epoch_et is not None else None,
+        "central_body": traj.central_body,
+    }
+
+
 class TrajectoryResult:
     """Rich wrapper around a native ``_native.Trajectory`` with numpy-backed analysis helpers.
 
@@ -359,74 +372,58 @@ class LambertTransferResult:
     # -- Lazy derived (expensive) ---------------------------------------------
 
     @cached_property
-    def trajectory(self):
-        """Transfer trajectory as a Pydantic ``Trajectory`` DTO."""
-        from ..types.models.trajectory import Trajectory
-
+    def trajectory(self) -> _native.Trajectory:
+        """Transfer trajectory as a native ``Trajectory``."""
         transfer_y0 = np.concatenate((self._dep_state[:3], self.v1))
-        kepler = _native.sample_two_body_kepler_arc(
+        return _native.sample_two_body_kepler_arc(
             transfer_y0, float(self.tof_seconds), self._mu, self._n_samples,
         )
-        times = kepler.times
-        states = kepler.states
-        if hasattr(times, "tolist"):
-            times = times.tolist()
-        if hasattr(states, "tolist"):
-            states = states.tolist()
-        return Trajectory(times=times, states=states)
 
     @cached_property
-    def body_ephemeris(self):
+    def body_ephemeris(self) -> dict[str, _native.Trajectory]:
         """Body ephemeris for rendering, as ``{name: Trajectory}``."""
-        from ..types.models.trajectory import Trajectory
-
         from ._helpers import build_body_ephemeris_dict
 
         traj = self.trajectory  # ensures trajectory is computed for times
+        times_list = np.asarray(traj.times).tolist()
         render_bodies = list(dict.fromkeys(
             [self._cb_key, self._dep_key, self._arr_key],
         ))
-        body_ephemeris_native = build_body_ephemeris_dict(
-            render_bodies, self._dep_epoch.value, list(traj.times),
+        return build_body_ephemeris_dict(
+            render_bodies, self._dep_epoch.value, times_list,
         )
-        return {
-            name: Trajectory.from_native(t)
-            for name, t in body_ephemeris_native.items()
-        }
 
     # -- Serialization --------------------------------------------------------
 
-    def to_pydantic(self):
-        """Convert to Pydantic ``LambertTransfer`` for JSON serialization."""
-        from ..types.models.lambert import LambertTransfer
-
-        return LambertTransfer(
-            departure_body=self._dep_key,
-            arrival_body=self._arr_key,
-            central_body=self._cb_key,
-            departure_epoch=self._dep_epoch,
-            arrival_epoch=self._arr_epoch,
-            path=self._path,
-            branch=self._branch,
-            direction=self._direction,
-            revolutions=self._revolutions,
-            tof_seconds=self.tof_seconds,
-            trajectory=self.trajectory,
-            body_ephemeris=self.body_ephemeris,
-            departure_body_state=self.departure_body_state,
-            arrival_body_state=self.arrival_body_state,
-            v1_transfer=self.v1_transfer,
-            v2_transfer=self.v2_transfer,
-            v_inf_departure=self.v_inf_departure,
-            v_inf_arrival=self.v_inf_arrival,
-            v_inf_departure_mag=self.v_inf_departure_mag,
-            v_inf_arrival_mag=self.v_inf_arrival_mag,
-            c3_departure=self.c3_departure,
-            extremal_distances=self.extremal_distances,
-        )
-
-    def model_dump(self, **kwargs):
-        return self.to_pydantic().model_dump(**kwargs)
+    def model_dump(self, **kwargs) -> dict:
+        """Serialize to a plain dict for JSON responses."""
+        return {
+            "departure_body": self._dep_key,
+            "arrival_body": self._arr_key,
+            "central_body": self._cb_key,
+            "departure_epoch": {"value": self._dep_epoch.value, "unit": self._dep_epoch.unit.value},
+            "arrival_epoch": {"value": self._arr_epoch.value, "unit": self._arr_epoch.unit.value},
+            "path": self._path.value,
+            "branch": self._branch.value,
+            "direction": self._direction.value,
+            "revolutions": self._revolutions,
+            "tof_seconds": self.tof_seconds,
+            "trajectory": _trajectory_to_dict(self.trajectory),
+            "body_ephemeris": {
+                name: _trajectory_to_dict(t)
+                for name, t in self.body_ephemeris.items()
+            },
+            "departure_body_state": self.departure_body_state,
+            "arrival_body_state": self.arrival_body_state,
+            "v1_transfer": self.v1_transfer,
+            "v2_transfer": self.v2_transfer,
+            "v_inf_departure": self.v_inf_departure,
+            "v_inf_arrival": self.v_inf_arrival,
+            "v_inf_departure_mag": self.v_inf_departure_mag,
+            "v_inf_arrival_mag": self.v_inf_arrival_mag,
+            "c3_departure": self.c3_departure,
+            "extremal_distances": self.extremal_distances,
+        }
 
     def __repr__(self) -> str:
         return (
@@ -592,40 +589,41 @@ class LambertPorkchopResult:
 
     # -- Serialization --------------------------------------------------------
 
-    def to_pydantic(self):
+    def model_dump(self, **kwargs) -> dict:
+        """Serialize to a plain dict for JSON responses."""
         from ._helpers import nullable_grid
 
-        from ..types.models.lambert import LambertPorkchop
+        def _epoch_dict(ep):
+            if ep is None:
+                return None
+            return {"value": ep.value, "unit": ep.unit.value}
 
-        return LambertPorkchop(
-            departure_body=self._dep_key,
-            arrival_body=self._arr_key,
-            central_body=self._cb_key,
-            departure_epoch=self._dep_epoch,
-            arrival_epoch=self._arr_epoch,
-            path=self._path,
-            branch=self._branch,
-            direction=self._direction,
-            revolutions=self._revolutions,
-            departure_window_days=self._departure_window_days,
-            arrival_window_days=self._arrival_window_days,
-            departure_grid_size=self._departure_grid_size,
-            arrival_grid_size=self._arrival_grid_size,
-            departure_epochs=self.departure_epochs,
-            arrival_epochs=self.arrival_epochs,
-            c3_departure_grid=nullable_grid(self._native.c3_departure_grid),
-            v_inf_arrival_grid=nullable_grid(self._native.v_inf_arrival_grid),
-            tof_days_grid=nullable_grid(self._native.tof_days_grid),
-            feasible_count=self.feasible_count,
-            best_departure_epoch=self.best_departure_epoch,
-            best_arrival_epoch=self.best_arrival_epoch,
-            best_c3_departure=self.best_c3_departure,
-            best_v_inf_arrival=self.best_v_inf_arrival,
-            best_tof_days=self.best_tof_days,
-        )
-
-    def model_dump(self, **kwargs):
-        return self.to_pydantic().model_dump(**kwargs)
+        return {
+            "departure_body": self._dep_key,
+            "arrival_body": self._arr_key,
+            "central_body": self._cb_key,
+            "departure_epoch": _epoch_dict(self._dep_epoch),
+            "arrival_epoch": _epoch_dict(self._arr_epoch),
+            "path": self._path.value,
+            "branch": self._branch.value,
+            "direction": self._direction.value,
+            "revolutions": self._revolutions,
+            "departure_window_days": self._departure_window_days,
+            "arrival_window_days": self._arrival_window_days,
+            "departure_grid_size": self._departure_grid_size,
+            "arrival_grid_size": self._arrival_grid_size,
+            "departure_epochs": [_epoch_dict(e) for e in self.departure_epochs],
+            "arrival_epochs": [_epoch_dict(e) for e in self.arrival_epochs],
+            "c3_departure_grid": nullable_grid(self._native.c3_departure_grid),
+            "v_inf_arrival_grid": nullable_grid(self._native.v_inf_arrival_grid),
+            "tof_days_grid": nullable_grid(self._native.tof_days_grid),
+            "feasible_count": self.feasible_count,
+            "best_departure_epoch": _epoch_dict(self.best_departure_epoch),
+            "best_arrival_epoch": _epoch_dict(self.best_arrival_epoch),
+            "best_c3_departure": self.best_c3_departure,
+            "best_v_inf_arrival": self.best_v_inf_arrival,
+            "best_tof_days": self.best_tof_days,
+        }
 
     def __repr__(self) -> str:
         return (
@@ -711,26 +709,22 @@ class FlybyResultWrapper:
 
     # -- Serialization --------------------------------------------------------
 
-    def to_pydantic(self):
-        from ..types.models.flyby import Flyby
-
-        return Flyby(
-            body=self._body,
-            v_inf_in=self._v_inf_in,
-            v_inf_out=self.v_inf_out,
-            v_inf_mag=self.v_inf_mag,
-            turning_angle_deg=self.turning_angle_deg,
-            turning_angle_rad=self.turning_angle_rad,
-            eccentricity=self.eccentricity,
-            semi_major_axis_km=self.semi_major_axis_km,
-            periapsis_radius_km=self.periapsis_radius_km,
-            periapsis_altitude_km=self._periapsis_altitude_km,
-            impact_parameter_km=self.impact_parameter_km,
-            beta_rad=self._beta_rad,
-        )
-
-    def model_dump(self, **kwargs):
-        return self.to_pydantic().model_dump(**kwargs)
+    def model_dump(self, **kwargs) -> dict:
+        """Serialize to a plain dict for JSON responses."""
+        return {
+            "body": self._body,
+            "v_inf_in": self._v_inf_in,
+            "v_inf_out": self.v_inf_out,
+            "v_inf_mag": self.v_inf_mag,
+            "turning_angle_deg": self.turning_angle_deg,
+            "turning_angle_rad": self.turning_angle_rad,
+            "eccentricity": self.eccentricity,
+            "semi_major_axis_km": self.semi_major_axis_km,
+            "periapsis_radius_km": self.periapsis_radius_km,
+            "periapsis_altitude_km": self._periapsis_altitude_km,
+            "impact_parameter_km": self.impact_parameter_km,
+            "beta_rad": self._beta_rad,
+        }
 
     def __repr__(self) -> str:
         return (
@@ -1037,19 +1031,61 @@ class MgaSolutionResult:
 
     # -- Serialization --------------------------------------------------------
 
-    def to_pydantic(self):
-        """Convert to Pydantic ``MGADSMSolution`` for JSON serialization."""
-        from ..types.models.mga import MGADSMSolution
-
-        d = self._native.to_dict()
-        return MGADSMSolution(**d)
-
-    def model_dump(self, **kwargs):
-        return self.to_pydantic().model_dump(**kwargs)
+    def model_dump(self, **kwargs) -> dict:
+        """Serialize to a plain dict for JSON responses."""
+        return self._native.to_dict()
 
     def __repr__(self) -> str:
         return (
             f"MgaSolutionResult(dv={self.total_dv:.4f}, "
             f"tof={self.total_tof_days:.1f}d, "
             f"feasible={self.feasible})"
+        )
+
+
+# ---------------------------------------------------------------------------
+# MGA propagation result (plain class, replaces Pydantic MGAPropagation)
+# ---------------------------------------------------------------------------
+
+
+class MGAPropagation:
+    """A propagated MGA trajectory with body ephemeris.
+
+    Holds native ``Trajectory`` objects directly.  Call ``model_dump()``
+    for JSON serialization (consumed by leibniz-server).
+    """
+
+    def __init__(
+        self,
+        *,
+        trajectory: _native.Trajectory,
+        body_ephemeris: dict[str, _native.Trajectory],
+        sequence: list[str],
+        launch_epoch,
+        total_tof_days: float,
+    ) -> None:
+        self.trajectory = trajectory
+        self.body_ephemeris = body_ephemeris
+        self.sequence = sequence
+        self.launch_epoch = launch_epoch
+        self.total_tof_days = total_tof_days
+
+    def model_dump(self, **kwargs) -> dict:
+        """Serialize to a plain dict for JSON responses."""
+        epoch = self.launch_epoch
+        return {
+            "trajectory": _trajectory_to_dict(self.trajectory),
+            "body_ephemeris": {
+                name: _trajectory_to_dict(t)
+                for name, t in self.body_ephemeris.items()
+            },
+            "sequence": self.sequence,
+            "launch_epoch": {"value": epoch.value, "unit": epoch.unit.value},
+            "total_tof_days": self.total_tof_days,
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"MGAPropagation(sequence={self.sequence}, "
+            f"tof={self.total_tof_days:.1f}d)"
         )

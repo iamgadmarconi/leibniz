@@ -60,6 +60,8 @@ pub struct IntegrationResult {
     pub event_hit: bool,
     pub event_time: Option<f64>,
     pub event_state: Option<Vec<f64>>,
+    pub event_edge: Option<crate::events::EventEdge>,
+    pub event_value: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

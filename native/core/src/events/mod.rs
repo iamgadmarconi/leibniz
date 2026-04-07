@@ -129,6 +129,17 @@ pub struct MapSection {
     pub labels: (String, String),
 }
 
+/// Direction of an event-function zero-crossing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventEdge {
+    /// Switching function went from negative to non-negative.
+    Rising,
+    /// Switching function went from non-negative to negative.
+    Falling,
+    /// Initial state was already on the event surface (within tolerance).
+    AtSurface,
+}
+
 #[cfg(test)]
 mod tests {
     use super::SurfaceEvent;

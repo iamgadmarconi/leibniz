@@ -1,56 +1,23 @@
 //! Trajectory storage and frame metadata for propagation results.
 //!
 //! A [`Trajectory`] holds a time-ordered sequence of states produced by a
-//! propagator, together with the [`TrajectoryFrame`] that describes the
-//! coordinate system and origin those states are expressed in.
+//! propagator, together with the [`Frame`] that describes the coordinate
+//! system and origin those states are expressed in.
 //!
 //! Frame type definitions live in [`crate::frames`]; this module re-exports
 //! them for backward compatibility.
 
-pub mod transform;
-
-use std::fmt;
-
 use crate::{
-    dynamics::context::{StateFrame, StateLayout, UnitSystem},
+    coordinates::cr3bp::dimensionalize_trajectory,
+    dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
     errors::{LeibnizError, LeibnizResult},
     interpolation::{hermite_resample_matrix, resample_matrix},
+    spice::SpiceBackend,
 };
 
 // Re-export from frames module so existing `use trajectory::FrameOrigin` works.
 pub use crate::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
 pub use crate::frames::{FrameTransform, FrameTransformService};
-
-/// Frame context attached to every trajectory. Immutable value type.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TrajectoryFrame {
-    pub state_frame: StateFrame,
-    pub units: UnitSystem,
-    pub origin: FrameOrigin,
-}
-
-impl fmt::Display for TrajectoryFrame {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let frame_str = match self.state_frame {
-            StateFrame::InertialCartesian => "inertial_cartesian",
-            StateFrame::Cr3bpRotating => "cr3bp_rotating",
-            StateFrame::Unknown => "unknown",
-        };
-        let units_str = match self.units {
-            UnitSystem::DimensionalKm => "dimensional_km",
-            UnitSystem::Nondimensional => "nondimensional",
-            UnitSystem::Unknown => "unknown",
-        };
-        write!(f, "{frame_str}/{units_str}/")?;
-        match &self.origin {
-            FrameOrigin::CentralBody(name) => write!(f, "{name}"),
-            FrameOrigin::SystemBarycenter { primary, secondary } => {
-                write!(f, "{primary}-{secondary}")
-            }
-            FrameOrigin::Sun => write!(f, "sun"),
-        }
-    }
-}
 
 /// Non-frame metadata from the propagation.
 #[derive(Clone, Debug)]
@@ -71,8 +38,8 @@ pub struct TrajectoryMetadata {
 
 /// Time-ordered sequence of states from a propagation, with frame metadata.
 ///
-/// Stores data in the propagation-native frame. Use `TrajectoryTransform` to
-/// convert to other frames on demand.
+/// Stores data in the propagation-native frame. Use [`Trajectory::transform_frame`]
+/// or [`Trajectory::to_target_frame`] to convert to other frames on demand.
 ///
 /// Internally stores a [`Frame`] (origin + axes) and [`UnitSystem`] separately,
 /// following the Origin + Axes separation pattern.
@@ -136,22 +103,6 @@ impl Trajectory {
         })
     }
 
-    /// Create a new `Trajectory` from a legacy [`TrajectoryFrame`].
-    ///
-    /// Convenience constructor for backward compatibility during migration.
-    pub fn from_legacy(
-        times: Vec<f64>,
-        states_flat: Vec<f64>,
-        dim: usize,
-        legacy_frame: TrajectoryFrame,
-        metadata: TrajectoryMetadata,
-        derivatives_flat: Option<Vec<f64>>,
-    ) -> LeibnizResult<Self> {
-        let frame = Frame::from_legacy(&legacy_frame);
-        let units = legacy_frame.units;
-        Self::new(times, states_flat, dim, frame, units, metadata, derivatives_flat)
-    }
-
     /// Propagation-relative time values.
     pub fn times(&self) -> &[f64] {
         &self.times
@@ -180,11 +131,6 @@ impl Trajectory {
     /// Frame (origin + axes) the data is expressed in.
     pub fn frame(&self) -> &Frame {
         &self.frame
-    }
-
-    /// Reconstruct the legacy [`TrajectoryFrame`] for backward compatibility.
-    pub fn legacy_frame(&self) -> TrajectoryFrame {
-        self.frame.to_legacy(self.units)
     }
 
     /// Unit system for the trajectory data.
@@ -323,6 +269,174 @@ impl Trajectory {
         })
     }
 
+    // ------------------------------------------------------------------
+    // Frame conversion
+    // ------------------------------------------------------------------
+
+    /// Dimensionalize a nondimensional CR3BP rotating-frame trajectory.
+    ///
+    /// Converts nondimensional synodic coordinates to dimensional barycentric
+    /// J2000 inertial coordinates (km, km/s, seconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the trajectory is not nondimensional, not in a
+    /// synodic frame, or has a state dimension other than 6.
+    pub fn dimensionalize(&self, scaling: &Cr3bpScaling) -> LeibnizResult<Trajectory> {
+        if self.units != UnitSystem::Nondimensional {
+            return Err(LeibnizError::validation(
+                "dimensionalize requires a nondimensional trajectory",
+            ));
+        }
+        if !self.frame.is_synodic() {
+            return Err(LeibnizError::validation(
+                "dimensionalize requires a CR3BP rotating-frame trajectory",
+            ));
+        }
+
+        let states_6 = flat_to_states6(&self.states_flat, self.dim)?;
+        let velocity_km_s = scaling.l_star / scaling.t_star;
+
+        let (dim_states, dim_times) = dimensionalize_trajectory(
+            &states_6,
+            &self.times,
+            scaling.l_star,
+            velocity_km_s,
+            scaling.t_star,
+        );
+
+        let new_flat = states6_to_flat(&dim_states);
+        let new_frame = Frame::new(
+            self.frame.origin.clone(),
+            FrameAxes::Inertial(InertialAxes::J2000),
+        );
+        let new_metadata = TrajectoryMetadata {
+            epoch_et: self.metadata.epoch_et,
+            state_layout: self.metadata.state_layout,
+            accepted_steps: self.metadata.accepted_steps,
+            rejected_steps: self.metadata.rejected_steps,
+        };
+
+        Trajectory::new(
+            dim_times,
+            new_flat,
+            6,
+            new_frame,
+            UnitSystem::DimensionalKm,
+            new_metadata,
+            None,
+        )
+    }
+
+    /// Convert this trajectory to a different reference frame.
+    ///
+    /// Computes a [`FrameTransform`] at each epoch via
+    /// [`FrameTransformService::compute()`] and applies it to every state.
+    ///
+    /// For time-independent transforms (e.g. J2000 → ECLIPJ2000) the
+    /// transform is computed once and reused.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `epoch_et` is missing, state dimension is not 6,
+    /// or any SPICE call fails.
+    pub fn transform_frame(
+        &self,
+        target: &Frame,
+        spice: &dyn SpiceBackend,
+    ) -> LeibnizResult<Trajectory> {
+        if self.frame == *target {
+            return Ok(self.clone());
+        }
+
+        let epoch_et = self.metadata.epoch_et.ok_or_else(|| {
+            LeibnizError::validation("transform_frame requires epoch_et in trajectory metadata")
+        })?;
+
+        let states_6 = flat_to_states6(&self.states_flat, self.dim)?;
+        let svc = FrameTransformService::new(spice);
+
+        // Check time-independence: compute at first epoch, reuse if no
+        // rotation rate and no time-dependent translation.
+        let first_et = epoch_et + self.times[0];
+        let first_xf = svc.compute(&self.frame, target, first_et, None)?;
+
+        let time_independent =
+            first_xf.rotation_rate.is_none() && first_xf.translation.is_none();
+
+        let transformed = if time_independent {
+            states_6.iter().map(|s| first_xf.apply(s)).collect()
+        } else {
+            states_6
+                .iter()
+                .zip(self.times.iter())
+                .map(|(s, &t)| {
+                    let et = epoch_et + t;
+                    let xf = svc.compute(&self.frame, target, et, None)?;
+                    Ok(xf.apply(s))
+                })
+                .collect::<LeibnizResult<Vec<_>>>()?
+        };
+
+        let new_flat = states6_to_flat(&transformed);
+        let new_metadata = TrajectoryMetadata {
+            epoch_et: self.metadata.epoch_et,
+            state_layout: self.metadata.state_layout,
+            accepted_steps: self.metadata.accepted_steps,
+            rejected_steps: self.metadata.rejected_steps,
+        };
+
+        Trajectory::new(
+            self.times.clone(),
+            new_flat,
+            6,
+            target.clone(),
+            self.units,
+            new_metadata,
+            None,
+        )
+    }
+
+    /// Convert this trajectory to a target frame, optionally dimensionalizing
+    /// first.
+    ///
+    /// Pipeline:
+    /// 1. If nondimensional and `scaling` is provided, dimensionalize.
+    /// 2. Convert from current frame to `target` via [`FrameTransformService`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if dimensionalization is needed but `scaling` is
+    /// `None`, or if the frame transform fails.
+    pub fn to_target_frame(
+        &self,
+        target: &Frame,
+        scaling: Option<&Cr3bpScaling>,
+        spice: &dyn SpiceBackend,
+    ) -> LeibnizResult<Trajectory> {
+        // 1. Dimensionalize if nondimensional.
+        let traj = if self.units == UnitSystem::Nondimensional {
+            let s = scaling.ok_or_else(|| {
+                LeibnizError::validation(
+                    "scaling is required for nondimensional trajectories",
+                )
+            })?;
+            self.dimensionalize(s)?
+        } else {
+            self.clone()
+        };
+
+        // 2. Frame transform if needed.
+        if traj.frame == *target {
+            return Ok(traj);
+        }
+        traj.transform_frame(target, spice)
+    }
+
+    // ------------------------------------------------------------------
+    // Interpolation
+    // ------------------------------------------------------------------
+
     /// Interpolate the trajectory at arbitrary target times.
     ///
     /// Uses Hermite interpolation when derivative data is available on this
@@ -362,6 +476,32 @@ impl Trajectory {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+/// Interpret a flat state buffer as a slice of 6-element state vectors.
+fn flat_to_states6(flat: &[f64], dim: usize) -> LeibnizResult<Vec<[f64; 6]>> {
+    if dim != 6 {
+        return Err(LeibnizError::validation(format!(
+            "frame transforms require 6-element states, got dim={dim}",
+        )));
+    }
+    Ok(flat
+        .chunks_exact(6)
+        .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]])
+        .collect())
+}
+
+/// Flatten a slice of 6-element states into a contiguous `Vec<f64>`.
+fn states6_to_flat(states: &[[f64; 6]]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(states.len() * 6);
+    for s in states {
+        out.extend_from_slice(s);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,14 +512,6 @@ mod tests {
 
     fn sample_units() -> UnitSystem {
         UnitSystem::DimensionalKm
-    }
-
-    fn sample_legacy_frame() -> TrajectoryFrame {
-        TrajectoryFrame {
-            state_frame: StateFrame::InertialCartesian,
-            units: UnitSystem::DimensionalKm,
-            origin: FrameOrigin::CentralBody("earth".into()),
-        }
     }
 
     fn sample_metadata() -> TrajectoryMetadata {
@@ -512,53 +644,6 @@ mod tests {
         let new_states = vec![99.0; 18];
         let traj = traj.with_states(new_states.clone()).unwrap();
         assert_eq!(traj.states_flat(), new_states.as_slice());
-    }
-
-    #[test]
-    fn display_should_format_frame_correctly() {
-        let frame = TrajectoryFrame {
-            state_frame: StateFrame::InertialCartesian,
-            units: UnitSystem::DimensionalKm,
-            origin: FrameOrigin::CentralBody("earth".into()),
-        };
-        assert_eq!(frame.to_string(), "inertial_cartesian/dimensional_km/earth");
-
-        let frame = TrajectoryFrame {
-            state_frame: StateFrame::Cr3bpRotating,
-            units: UnitSystem::Nondimensional,
-            origin: FrameOrigin::SystemBarycenter {
-                primary: "earth".into(),
-                secondary: "moon".into(),
-            },
-        };
-        assert_eq!(
-            frame.to_string(),
-            "cr3bp_rotating/nondimensional/earth-moon"
-        );
-
-        let frame = TrajectoryFrame {
-            state_frame: StateFrame::Unknown,
-            units: UnitSystem::Unknown,
-            origin: FrameOrigin::Sun,
-        };
-        assert_eq!(frame.to_string(), "unknown/unknown/sun");
-    }
-
-    #[test]
-    fn body_name_should_return_correct_value() {
-        assert_eq!(
-            FrameOrigin::CentralBody("earth".into()).body_name(),
-            Some("earth")
-        );
-        assert_eq!(
-            FrameOrigin::SystemBarycenter {
-                primary: "earth".into(),
-                secondary: "moon".into()
-            }
-            .body_name(),
-            Some("earth")
-        );
-        assert_eq!(FrameOrigin::Sun.body_name(), None);
     }
 
     #[test]
@@ -945,5 +1030,166 @@ mod tests {
             let s = result.state_at_index(i).unwrap();
             assert_eq!(s, &[1.0, 2.0], "point {i} should match sole knot");
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Frame conversion tests
+    // -----------------------------------------------------------------
+
+    struct MockSpice;
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _body_name: &str) -> LeibnizResult<String> {
+            Ok(String::new())
+        }
+        fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+        fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut m = [[0.0; 6]; 6];
+            for i in 0..6 {
+                m[i][i] = 1.0;
+            }
+            Ok(m)
+        }
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([100.0, 200.0, 300.0, 0.0, 0.0, 0.0])
+        }
+    }
+
+    fn cr3bp_nondim_frame() -> Frame {
+        Frame::cr3bp_synodic("earth", "moon")
+    }
+
+    fn earth_moon_scaling() -> Cr3bpScaling {
+        Cr3bpScaling {
+            l_star: 384_400.0,
+            t_star: 375_190.26,
+        }
+    }
+
+    #[test]
+    fn dimensionalize_should_scale_positions_by_l_star() {
+        let scaling = earth_moon_scaling();
+
+        let state = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let traj = Trajectory::new(
+            vec![0.0],
+            state.to_vec(),
+            6,
+            cr3bp_nondim_frame(),
+            UnitSystem::Nondimensional,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 10,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap();
+
+        let result = traj.dimensionalize(&scaling).unwrap();
+
+        let v_star = scaling.l_star / scaling.t_star;
+        let s = result.state_at_index(0).unwrap();
+        assert!((s[0] - scaling.l_star).abs() < 1e-6, "x position: {}", s[0]);
+        assert!(s[1].abs() < 1e-6, "y position: {}", s[1]);
+        assert!(s[3].abs() < 1e-6, "vx: {}", s[3]);
+        assert!((s[4] - 2.0 * v_star).abs() < 1e-6, "vy: {}", s[4]);
+
+        assert_eq!(result.units(), UnitSystem::DimensionalKm);
+        assert!(result.frame().is_inertial());
+    }
+
+    #[test]
+    fn dimensionalize_should_fail_for_dimensional_trajectory() {
+        let scaling = earth_moon_scaling();
+        let traj = Trajectory::new(
+            vec![0.0],
+            vec![0.0; 6],
+            6,
+            sample_frame(),
+            UnitSystem::DimensionalKm,
+            sample_metadata(),
+            None,
+        )
+        .unwrap();
+
+        let result = traj.dimensionalize(&scaling);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("nondimensional"));
+    }
+
+    #[test]
+    fn to_target_frame_should_skip_when_not_needed() {
+        let mock = MockSpice;
+        let target = sample_frame(); // same as trajectory frame
+        let traj = Trajectory::new(
+            vec![0.0],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            6,
+            sample_frame(),
+            UnitSystem::DimensionalKm,
+            sample_metadata(),
+            None,
+        )
+        .unwrap();
+
+        let result = traj.to_target_frame(&target, None, &mock).unwrap();
+        assert_eq!(result.states_flat(), traj.states_flat());
+        assert_eq!(*result.frame(), sample_frame());
+    }
+
+    #[test]
+    fn to_target_frame_should_chain_dimensionalize_and_heliocentric() {
+        let mock = MockSpice;
+        let scaling = earth_moon_scaling();
+
+        let state = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let traj = Trajectory::new(
+            vec![0.0],
+            state.to_vec(),
+            6,
+            cr3bp_nondim_frame(),
+            UnitSystem::Nondimensional,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 10,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap();
+
+        let target = Frame::sun_eclipj2000();
+        let result = traj
+            .to_target_frame(&target, Some(&scaling), &mock)
+            .unwrap();
+
+        // After dimensionalize: x = 1.0 * 384400 = 384400 km (at t=0, rotating-to-inertial is identity)
+        // After heliocentric: mock spkezr returns [100, 200, 300, 0, 0, 0] for each body,
+        //   barycenter average = [100, 200, 300, 0, 0, 0], so x = 384400 + 100 = 384500 km.
+        // (Mock sxform is identity, so ECLIPJ2000 rotation is a no-op.)
+        let s = result.state_at_index(0).unwrap();
+        assert!(
+            (s[0] - (scaling.l_star + 100.0)).abs() < 1e-4,
+            "expected x ~ {}, got {}",
+            scaling.l_star + 100.0,
+            s[0]
+        );
+        assert_eq!(result.frame().origin, FrameOrigin::Sun);
+        assert_eq!(result.units(), UnitSystem::DimensionalKm);
     }
 }

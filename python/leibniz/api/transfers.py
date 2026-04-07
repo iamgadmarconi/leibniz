@@ -26,11 +26,10 @@ from ..types.models.lambert import (
 from ..types.models.mga import (
     MGADSMSolution,
     MGAMissionMode,
-    MGAPropagation,
     MGASequenceEnumeration,
     MGATrajectoryModel,
 )
-from ..types.models.trajectory import Trajectory
+from .results import MGAPropagation
 from ._helpers import resolve_body, build_body_ephemeris_dict
 from ._mga_config import MgaOptimizeConfig
 from .results import (
@@ -498,21 +497,17 @@ class Transfer:
             mu_central=mu_central,
         )
 
-        raw_times = [float(t) for t in raw.times]
-        raw_states = raw.states
-        if hasattr(raw_states, "tolist"):
-            raw_states = raw_states.tolist()
+        raw_times = np.asarray(raw.times, dtype=np.float64)
+        raw_states = np.asarray(raw.states, dtype=np.float64)
+        trajectory = _native.Trajectory(raw_times, raw_states)
 
         render_bodies = list(dict.fromkeys(
             ["sun"] + [b for b in sequence if b != "custom_target"]
         ))
-        body_ephemeris_native = build_body_ephemeris_dict(render_bodies, launch, raw_times)
-        body_ephemeris = {
-            name: Trajectory.from_native(t) for name, t in body_ephemeris_native.items()
-        }
+        body_ephemeris = build_body_ephemeris_dict(render_bodies, launch, raw_times.tolist())
 
         return MGAPropagation(
-            trajectory=Trajectory(times=raw_times, states=raw_states),
+            trajectory=trajectory,
             body_ephemeris=body_ephemeris,
             sequence=sequence,
             launch_epoch=launch_epoch_obj,
