@@ -27,6 +27,7 @@ use crate::{
     trajectory_times_list
 ))]
 fn compute_ground_tracks<'py>(
+    py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     reference_body: &str,
     trajectory_states_list: &Bound<'py, PyList>,
@@ -36,9 +37,11 @@ fn compute_ground_tracks<'py>(
     let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
     let spice = global_native_spice().map_err(to_py_err)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
+    let reference_body = reference_body.to_owned();
 
     let n = trajectory_states_list.len();
-    let mut ground_tracks: Vec<Option<GroundTrackResult>> = Vec::with_capacity(n);
+    let mut all_states: Vec<Vec<Vec<f64>>> = Vec::with_capacity(n);
+    let mut all_traj_times: Vec<Option<Vec<f64>>> = Vec::with_capacity(n);
 
     for i in 0..n {
         let states_obj = trajectory_states_list.get_item(i)?;
@@ -60,17 +63,25 @@ fn compute_ground_tracks<'py>(
             )?
         };
 
-        let gt = GroundTrackService::compute(
-            Some(spice),
-            reference_body,
-            &ephem,
-            Some(&states),
-            Some(&times),
-            traj_times.as_deref(),
-        );
-
-        ground_tracks.push(gt.as_ref().map(ground_track_to_result));
+        all_states.push(states);
+        all_traj_times.push(traj_times);
     }
+
+    let ground_tracks = py.detach(move || {
+        let mut results: Vec<Option<GroundTrackResult>> = Vec::with_capacity(n);
+        for (states, traj_times) in all_states.iter().zip(all_traj_times.iter()) {
+            let gt = GroundTrackService::compute(
+                Some(spice),
+                &reference_body,
+                &ephem,
+                Some(states),
+                Some(&times),
+                traj_times.as_deref(),
+            );
+            results.push(gt.as_ref().map(ground_track_to_result));
+        }
+        results
+    });
 
     Ok(GroundTracksResult { ground_tracks })
 }
@@ -78,6 +89,7 @@ fn compute_ground_tracks<'py>(
 #[pyfunction]
 #[pyo3(signature = (body_ephemeris, reference_body, sample_times, n_curve_points = 181))]
 fn compute_terminator<'py>(
+    py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
@@ -86,14 +98,17 @@ fn compute_terminator<'py>(
     let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
     let spice = global_native_spice().map_err(to_py_err)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
+    let reference_body = reference_body.to_owned();
 
-    let result = TerminatorService::compute(
-        Some(spice),
-        reference_body,
-        &ephem,
-        Some(&times),
-        n_curve_points,
-    );
+    let result = py.detach(move || {
+        TerminatorService::compute(
+            Some(spice),
+            &reference_body,
+            &ephem,
+            Some(&times),
+            n_curve_points,
+        )
+    });
 
     Ok(result.as_ref().map(terminator_to_result))
 }

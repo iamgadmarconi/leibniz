@@ -390,7 +390,7 @@ fn build_mga_solution(
 #[pyfunction]
 #[pyo3(signature = (r1, r2, tof_seconds, mu, revolutions = 0, prograde = true, path = "short", branch = "right"))]
 fn solve_lambert<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     r1: PyReadonlyArray1<'py, f64>,
     r2: PyReadonlyArray1<'py, f64>,
     tof_seconds: f64,
@@ -415,7 +415,9 @@ fn solve_lambert<'py>(
         branch,
     })
     .map_err(to_py_err)?;
-    let solution = LambertService::solve(request).map_err(to_py_err)?;
+    let solution = py
+        .detach(move || LambertService::solve(request))
+        .map_err(to_py_err)?;
 
     Ok(LambertSolution {
         v1: solution.v1,
@@ -443,6 +445,7 @@ fn solve_lambert<'py>(
     branch = "right"
 ))]
 fn solve_lambert_transfer(
+    py: Python<'_>,
     departure_body: &str,
     arrival_body: &str,
     departure_et: f64,
@@ -496,7 +499,9 @@ fn solve_lambert_transfer(
         branch,
     })
     .map_err(to_py_err)?;
-    let solution = LambertService::solve(request).map_err(to_py_err)?;
+    let solution = py
+        .detach(move || LambertService::solve(request))
+        .map_err(to_py_err)?;
 
     Ok(LambertTransferSolution {
         v1: solution.v1,
@@ -528,7 +533,7 @@ fn solve_lambert_transfer(
     branch = "right"
 ))]
 fn solve_porkchop_transfer<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     departure_body: &str,
     arrival_body: &str,
     departure_epochs: PyReadonlyArray1<'py, f64>,
@@ -584,8 +589,9 @@ fn solve_porkchop_transfer<'py>(
         path,
         branch,
     };
-    let solution =
-        native_core::transfers::lambert::porkchop::solve_porkchop(request).map_err(to_py_err)?;
+    let solution = py
+        .detach(move || native_core::transfers::lambert::porkchop::solve_porkchop(request))
+        .map_err(to_py_err)?;
 
     Ok(PorkchopResult {
         c3_departure_flat: solution.c3_departure_grid,
@@ -713,7 +719,7 @@ fn compute_tisserand_grids_transfer<'py>(
     branch = "right"
 ))]
 fn solve_lambert_porkchop<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     departure_states: PyReadonlyArray2<'py, f64>,
     arrival_states: PyReadonlyArray2<'py, f64>,
     departures: PyReadonlyArray1<'py, f64>,
@@ -739,8 +745,9 @@ fn solve_lambert_porkchop<'py>(
         path,
         branch,
     };
-    let solution =
-        native_core::transfers::lambert::porkchop::solve_porkchop(request).map_err(to_py_err)?;
+    let solution = py
+        .detach(move || native_core::transfers::lambert::porkchop::solve_porkchop(request))
+        .map_err(to_py_err)?;
 
     Ok(PorkchopResult {
         c3_departure_flat: solution.c3_departure_grid,
@@ -916,7 +923,7 @@ fn parse_custom_target(
     seed = 0,
 ))]
 fn solve_mga_global<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     body_indices: Vec<usize>,
     ephemeris_tables: &Bound<'py, PyList>,
     t0_bounds: [f64; 2],
@@ -1059,7 +1066,8 @@ fn solve_mga_global<'py>(
             seed,
         },
     };
-    let results = optimize_problem_with_provider(&problem, &algorithm_options);
+    let results = py
+        .detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
 
     let solutions: Vec<MgaSolution> = results
         .results
@@ -1196,7 +1204,7 @@ fn enumerate_mga_sequences_native(
     seed = 0,
 ))]
 fn solve_mga<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     sequence: Vec<String>,
     ephemeris_tables: &Bound<'py, PyList>,
     t0_bounds: [f64; 2],
@@ -1339,7 +1347,8 @@ fn solve_mga<'py>(
         },
     };
 
-    let results = optimize_problem_with_provider(&problem, &algorithm_options);
+    let results = py
+        .detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
     let mut feasible_results = results
         .results
         .iter()
@@ -1423,7 +1432,7 @@ fn solve_mga<'py>(
 ))]
 #[expect(clippy::too_many_arguments)]
 fn solve_mga_transfer<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     sequence: Vec<String>,
     t0_bounds: [f64; 2],
     total_tof_upper_seconds: f64,
@@ -1625,7 +1634,8 @@ fn solve_mga_transfer<'py>(
     };
 
     // Optimize and collect results
-    let results = optimize_problem_with_provider(&problem, &algorithm_options);
+    let results = py
+        .detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
     let mut feasible_results = results
         .results
         .iter()
@@ -1674,7 +1684,7 @@ fn solve_mga_transfer<'py>(
     mu_central = 132_712_440_041.94,
 ))]
 fn propagate_mga<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     sequence: Vec<String>,
     launch_epoch: f64,
     departure_state: Vec<f64>,
@@ -1697,9 +1707,16 @@ fn propagate_mga<'py>(
 
     let initial_departure_state = read_state_vec6("departure_state", &departure_state)?;
     let samples_per_leg = samples_per_leg.max(20);
-    let mut all_times = Vec::<f64>::new();
-    let mut all_states = Vec::<Vec<f64>>::new();
 
+    // Extract all leg data from Python objects before releasing the GIL
+    struct LegData {
+        departure_state: [f64; 6],
+        departure_epoch: f64,
+        arrival_epoch: f64,
+        dsm_epoch: f64,
+        dsm_state_post: Option<[f64; 6]>,
+    }
+    let mut extracted_legs: Vec<LegData> = Vec::with_capacity(legs.len());
     for item in legs.iter() {
         let leg: &Bound<'_, PyDict> = item.cast()?;
         let leg_departure_values = extract_optional_vec_f64(leg, "departure_state")?
@@ -1708,59 +1725,82 @@ fn propagate_mga<'py>(
         let departure_epoch = extract_optional_f64(leg, "departure_epoch")?.unwrap_or(launch_epoch);
         let arrival_epoch = extract_optional_f64(leg, "arrival_epoch")?.unwrap_or(departure_epoch);
         let dsm_epoch = extract_optional_f64(leg, "dsm_epoch")?.unwrap_or(departure_epoch);
-
-        let pre_dt = (dsm_epoch - departure_epoch).max(0.0);
-        let post_dt = (arrival_epoch - dsm_epoch).max(0.0);
-        let total_dt = (arrival_epoch - departure_epoch).max(0.0);
-        if let Some(dsm_state_post_values) = extract_optional_vec_f64(leg, "dsm_state_post")? {
-            let dsm_state_post = read_state_vec6("dsm_state_post", &dsm_state_post_values)?;
-            let pre_samples = if total_dt > 0.0 {
-                (((samples_per_leg as f64) * (pre_dt / total_dt)).round() as usize).max(2)
-            } else {
-                2
-            };
-            let post_samples = (samples_per_leg - pre_samples + 1).max(2);
-
-            for (state0, dt, segment_start, n_samples) in [
-                (leg_departure_state, pre_dt, departure_epoch, pre_samples),
-                (dsm_state_post, post_dt, dsm_epoch, post_samples),
-            ] {
-                if dt <= 0.0 {
-                    continue;
-                }
-                let (times, states) = sample_two_body_segment(state0, dt, mu_central, n_samples)
-                    .map_err(to_py_err)?;
-                for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
-                    let absolute_offset = segment_start - launch_epoch + *t_local;
-                    if sample_idx == 0
-                        && all_times
-                            .last()
-                            .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
-                    {
-                        continue;
-                    }
-                    all_times.push(absolute_offset);
-                    all_states.push(state.to_vec());
-                }
-            }
-        } else {
-            let (times, states) =
-                sample_two_body_segment(leg_departure_state, total_dt, mu_central, samples_per_leg)
-                    .map_err(to_py_err)?;
-            for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
-                let absolute_offset = departure_epoch - launch_epoch + *t_local;
-                if sample_idx == 0
-                    && all_times
-                        .last()
-                        .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
-                {
-                    continue;
-                }
-                all_times.push(absolute_offset);
-                all_states.push(state.to_vec());
-            }
-        }
+        let dsm_state_post = extract_optional_vec_f64(leg, "dsm_state_post")?
+            .map(|v| read_state_vec6("dsm_state_post", &v))
+            .transpose()?;
+        extracted_legs.push(LegData {
+            departure_state: leg_departure_state,
+            departure_epoch,
+            arrival_epoch,
+            dsm_epoch,
+            dsm_state_post,
+        });
     }
+
+    let (all_times, all_states) = py
+        .detach(move || -> LeibnizResult<_> {
+            let mut all_times = Vec::<f64>::new();
+            let mut all_states = Vec::<Vec<f64>>::new();
+            for leg in &extracted_legs {
+                let pre_dt = (leg.dsm_epoch - leg.departure_epoch).max(0.0);
+                let post_dt = (leg.arrival_epoch - leg.dsm_epoch).max(0.0);
+                let total_dt = (leg.arrival_epoch - leg.departure_epoch).max(0.0);
+                if let Some(dsm_state_post) = leg.dsm_state_post {
+                    let pre_samples = if total_dt > 0.0 {
+                        (((samples_per_leg as f64) * (pre_dt / total_dt)).round() as usize).max(2)
+                    } else {
+                        2
+                    };
+                    let post_samples = (samples_per_leg - pre_samples + 1).max(2);
+                    for (state0, dt, segment_start, n_samples) in [
+                        (leg.departure_state, pre_dt, leg.departure_epoch, pre_samples),
+                        (dsm_state_post, post_dt, leg.dsm_epoch, post_samples),
+                    ] {
+                        if dt <= 0.0 {
+                            continue;
+                        }
+                        let (times, states) =
+                            sample_two_body_segment(state0, dt, mu_central, n_samples)?;
+                        for (sample_idx, (t_local, state)) in
+                            times.iter().zip(states.iter()).enumerate()
+                        {
+                            let absolute_offset = segment_start - launch_epoch + *t_local;
+                            if sample_idx == 0
+                                && all_times
+                                    .last()
+                                    .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
+                            {
+                                continue;
+                            }
+                            all_times.push(absolute_offset);
+                            all_states.push(state.to_vec());
+                        }
+                    }
+                } else {
+                    let (times, states) = sample_two_body_segment(
+                        leg.departure_state,
+                        total_dt,
+                        mu_central,
+                        samples_per_leg,
+                    )?;
+                    for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate()
+                    {
+                        let absolute_offset = leg.departure_epoch - launch_epoch + *t_local;
+                        if sample_idx == 0
+                            && all_times
+                                .last()
+                                .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
+                        {
+                            continue;
+                        }
+                        all_times.push(absolute_offset);
+                        all_states.push(state.to_vec());
+                    }
+                }
+            }
+            Ok((all_times, all_states))
+        })
+        .map_err(to_py_err)?;
 
     Ok(MgaPropagationResult {
         times: all_times,

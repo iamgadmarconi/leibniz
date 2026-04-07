@@ -308,7 +308,8 @@ fn compute_sensor_coverage_batch<'py>(
         let dict = item.cast::<PyDict>()?;
         batch_items.push(parse_batch_item(py, dict)?);
     }
-    let response = CoverageBatchService::run_with_parallelism(batch_items, max_threads)
+    let response = py
+        .detach(move || CoverageBatchService::run_with_parallelism(batch_items, max_threads))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(CoverageBatchResult::from_batch(
         &response.results,
