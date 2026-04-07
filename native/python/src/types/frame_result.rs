@@ -1,7 +1,7 @@
 use native_core::{
     frames::{self, BatchFrameItemResult, BatchFrameResponse},
-    groundtrack::GroundTrack,
-    terminator::Terminator,
+    coverage::groundtrack::GroundTrack,
+    coverage::terminator::Terminator,
 };
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3,
