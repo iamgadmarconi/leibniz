@@ -7,13 +7,13 @@
 //! - [`AccessConstraint`] — switching-function trait for access detection,
 //!   plus built-in constraints (`RangeConstraint`, `AngularSeparationConstraint`,
 //!   `CompositeConstraint`).
-//!
-//! Subsequent sub-phases will add:
-//! - `compute_access` generic function (P3C)
-//! - Python bindings via `PyStateProvider` (P3D)
+//! - [`compute_access`] — generic access window detection algorithm.
+//! - [`AccessWindow`], [`AccessConfig`] — output and tuning types.
 
+pub mod computation;
 pub mod constraint;
 pub mod provider;
 
+pub use computation::{AccessConfig, AccessWindow, compute_access};
 pub use constraint::AccessConstraint;
 pub use provider::StateProvider;
