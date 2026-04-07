@@ -1,4 +1,3 @@
-from collections.abc import Mapping
 from typing import Any, Optional
 
 import numpy as np
@@ -405,13 +404,12 @@ class Propagator:
         dynamics = scenario.dynamics
 
         # Get native Trajectory object (populated by Rust propagation service).
-        # The custom ODE path (integrate_jit) does not produce a trajectory;
-        # fall back to the legacy times/states path in that case.
         traj = native_result.trajectory
 
         if traj is None:
-            # Fallback for integrate_jit / custom dynamics: no native Trajectory.
-            return self._postprocess_legacy(native_result, scenario, num_points)
+            raise RuntimeError(
+                "PropagationResult has no native Trajectory — this is a bug."
+            )
 
         # epoch_et and central_body are now threaded through the request dict
         # and set on the PropagationRequest, so they flow into the Trajectory
@@ -473,85 +471,6 @@ class Propagator:
             resolved_maneuver_epochs=resolved_epochs,
         )
 
-    def _postprocess_legacy(
-        self,
-        native_result: Any,
-        scenario: Scenario,
-        num_points: int,
-    ) -> PropagationResult:
-        """Fallback postprocessing for paths that don't produce a native Trajectory.
-
-        Used by the custom ODE (integrate_jit) path, which returns raw
-        times/states arrays instead of a Trajectory object.
-        """
-        dynamics = scenario.dynamics
-        times = native_result.times
-        states = native_result.states
-
-        if hasattr(times, "tolist"):
-            times = times.tolist()
-        if hasattr(states, "tolist"):
-            states = states.tolist()
-
-        # Extract resolved maneuver epochs
-        resolved_epochs = None
-        raw_epochs = native_result.resolved_maneuver_epochs
-        if hasattr(raw_epochs, "tolist"):
-            raw_epochs = raw_epochs.tolist()
-        if raw_epochs and len(raw_epochs) > 0:
-            resolved_epochs = [float(e) for e in raw_epochs]
-
-        # Resample if maneuver path produced adaptive output
-        if resolved_epochs and len(times) != num_points:
-            times_arr = np.asarray(times, dtype=np.float64)
-            states_arr = np.asarray(states, dtype=np.float64)
-            target_times = np.linspace(times_arr[0], times_arr[-1], num_points)
-            resampled = _native.resample_trajectory(times_arr, states_arr, target_times)
-            times = target_times.tolist()
-            states = resampled.tolist()
-
-        # Rotate diagnostics in Rust BEFORE parsing to Python model
-        raw_diag = native_result.accel_diagnostics
-        if raw_diag is not None and not isinstance(dynamics, CR3BPDynamics):
-            if isinstance(dynamics, NBodyDynamics):
-                pass  # already in ECLIPJ2000 — no rotation needed
-            else:
-                input_frame = scenario.frame.value if scenario.frame else "J2000"
-                if input_frame != "ECLIPJ2000":
-                    epoch = scenario.epoch.value if scenario.epoch else 0.0
-                    raw_diag = raw_diag.to_frame(input_frame, "ECLIPJ2000", epoch)
-
-        accel_diag = self._parse_acceleration_diagnostics(raw_diag)
-        if accel_diag is not None and not isinstance(dynamics, CR3BPDynamics):
-            accel_diag = accel_diag.model_copy(update={"frame": ReferenceFrame.ECLIPJ2000})
-
-        # Custom dynamics: rotate to ECLIPJ2000 and offset to heliocentric
-        if isinstance(dynamics, (TwoBodyDynamics, CustomDynamics)):
-            cb = scenario.central_body
-            if cb and cb != "sun" and scenario.epoch:
-                input_frame = scenario.frame.value if scenario.frame else "ECLIPJ2000"
-                states = self._offset_to_heliocentric(
-                    states, times, scenario.epoch.value, cb, input_frame,
-                )
-
-        # Construct a native Trajectory from the raw arrays
-        times_arr = np.asarray(times, dtype=np.float64)
-        states_arr = np.asarray(states, dtype=np.float64)
-        if states_arr.ndim == 1:
-            states_arr = states_arr.reshape(-1, 6)
-
-        trajectory = _native.Trajectory(
-            times_arr,
-            states_arr,
-            epoch_et=scenario.epoch.value if scenario.epoch else None,
-            central_body=scenario.central_body,
-        )
-        return PropagationResult(
-            trajectory=trajectory,
-            acceleration_diagnostics=accel_diag,
-            resolved_maneuver_epochs=resolved_epochs,
-        )
-
     # -- Custom ODE (cannot batch — uses integrate_jit) ----------------------
 
     def _propagate_custom(
@@ -580,6 +499,9 @@ class Propagator:
             kwargs["return_accel_diagnostics"] = True
             kwargs["diag_max_points"] = diag_cfg.max_points
 
+        epoch_et = scenario.epoch.value if scenario.epoch else None
+        kwargs["epoch_et"] = epoch_et
+        kwargs["central_body"] = scenario.central_body
         result = _native.integrate_jit(
             dynamics.equations, dynamics.constants, y0, t_eval, **kwargs,
         )
@@ -615,31 +537,6 @@ class Propagator:
                 y0 = np.array(ecl, dtype=np.float64)
 
         return y0
-
-    # -- Heliocentric offset helpers -----------------------------------------
-
-    @staticmethod
-    def _offset_to_heliocentric(
-        states: list[list[float]],
-        times: list[float],
-        epoch: float,
-        central_body: str,
-        input_frame: str = "ECLIPJ2000",
-    ) -> list[list[float]]:
-        """Rotate and offset body-centered trajectory states to heliocentric.
-
-        Delegates to the native Rust layer which rotates states from
-        ``input_frame`` to ECLIPJ2000 (if needed) and adds the central
-        body's SPICE position, all in a single pass.
-        """
-        ephemeris = EphemerisService.get()
-        entry = ephemeris.resolve_body(central_body)
-        spice_id = str(entry.spice_id) if entry else central_body
-        times = [epoch + t for t in times]
-        result = _native.spice_offset_to_heliocentric(
-            states, times, spice_id, input_frame, "ECLIPJ2000",
-        )
-        return result.tolist()
 
     # -- Integrator builder ---------------------------------------------------
 
@@ -728,54 +625,22 @@ class Propagator:
 
     @staticmethod
     def _parse_acceleration_diagnostics(raw: Any) -> Optional[AccelerationDiagnostics]:
-        """Parse raw acceleration diagnostics from native result into a typed model.
+        """Parse native AccelerationDiagnostics into a typed Pydantic model.
 
-        Accepts either a native AccelerationDiagnostics object (with .term_ids,
-        .sample_times, .values_flat attributes) or a dict/Mapping.
+        Reshaping from flat values to per-term arrays is done in Rust via
+        ``values_by_term()``, so this is just a thin conversion.
         """
-        if raw is None:
+        if raw is None or not hasattr(raw, "values_by_term"):
             return None
-
-        # Handle native AccelerationDiagnostics object (attribute access)
-        if hasattr(raw, "term_ids") and hasattr(raw, "sample_times") and hasattr(raw, "values_flat"):
-            term_ids_raw = raw.term_ids
-            sample_times_raw = raw.sample_times
-            values_flat_raw = raw.values_flat
-        elif isinstance(raw, Mapping):
-            sample_times_raw = raw.get("sample_times")
-            term_ids_raw = raw.get("term_ids")
-            values_flat_raw = raw.get("values_flat")
-        else:
+        if raw.n_samples == 0 or raw.n_terms == 0:
             return None
-
-        if sample_times_raw is None or term_ids_raw is None or values_flat_raw is None:
-            return None
-
-        sample_times = [float(v) for v in sample_times_raw]
-        term_ids = [str(v) for v in term_ids_raw]
-        values_flat = [float(v) for v in values_flat_raw]
-
-        n_samples = len(sample_times)
-        n_terms = len(term_ids)
-        if n_samples == 0 or n_terms == 0:
-            return None
-
-        expected_len = n_samples * n_terms * 3
-        if len(values_flat) < expected_len:
-            return None
-        values_flat = values_flat[:expected_len]
-
-        arr = np.array(values_flat, dtype=np.float64).reshape(n_samples, n_terms, 3)
-        values_by_term: dict[str, list[list[float]]] = {
-            term_ids[j]: arr[:, j, :].tolist() for j in range(n_terms)
-        }
 
         return AccelerationDiagnostics(
             units="model_acceleration_units",
             sample_source="internal_accepted_steps",
-            sample_times=sample_times,
-            term_ids=term_ids,
-            values_by_term=values_by_term,
+            sample_times=list(raw.sample_times),
+            term_ids=raw.term_ids,
+            values_by_term={k: v.tolist() for k, v in raw.values_by_term().items()},
         )
 
     # -- Introspection -------------------------------------------------------

@@ -333,6 +333,8 @@ fn resolve_providers(
     terminal = true,
     xtol = 1e-12,
     gtol = 1e-12,
+    epoch_et = None,
+    central_body = None,
 ))]
 fn integrate_jit<'py>(
     py: Python<'py>,
@@ -348,6 +350,8 @@ fn integrate_jit<'py>(
     terminal: bool,
     xtol: f64,
     gtol: f64,
+    epoch_et: Option<f64>,
+    central_body: Option<&str>,
 ) -> PyResult<PropagationResult> {
     let event = EventParams {
         event_type,
@@ -364,7 +368,7 @@ fn integrate_jit<'py>(
     let system = jit::JitSystem::compile(&expr_refs, &const_map).map_err(to_py_err)?;
     let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
 
-    let request = PropagationRequest::from_custom_model_unvalidated(
+    let mut request = PropagationRequest::from_custom_model_unvalidated(
         Box::new(system),
         y0_vec,
         t_vec,
@@ -372,6 +376,8 @@ fn integrate_jit<'py>(
         event.into_native_config(),
     )
     .map_err(to_py_err)?;
+    request.epoch_et = epoch_et;
+    request.central_body = central_body.map(String::from);
     let validated = Validatable::validate(request).map_err(to_py_err)?;
     let result = py
         .detach(move || PropagationService::run(validated))
