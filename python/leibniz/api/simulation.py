@@ -187,7 +187,7 @@ class Simulation:
             Scenario(epoch=Epoch(value=0.0))
             .add_body("earth")
             .set_two_body(body="earth")
-            .add_perturbation("earth", gravity=GravityGradientConfig(enabled=True, degree=4))
+            .add_gravity("earth", degree=4)
         )
 
         sc = Spacecraft("sat-1", mass_kg=500)

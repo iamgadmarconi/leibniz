@@ -26,6 +26,7 @@ from .spacecraft import Spacecraft
 from leibniz._native import (
     Integrator as NativeIntegrator,
     ZonalHarmonics,
+    Egm2008,
     AtmosphericDrag,
     SolarRadiationPressure,
     TwoBodyModel,
@@ -519,51 +520,29 @@ class Propagator:
         perturbations: list[Any] = []
 
         for body_name, config in scenario.perturbations.items():
-            body = scenario.bodies.get(body_name)
-            if body is None:
-                continue
+            if "gravity" in config:
+                g = config["gravity"]
+                model = g.get("model", "zonal")
+                if model == "egm2008":
+                    perturbations.append(Egm2008.for_body(
+                        body_name, degree=g["degree"],
+                        order=g.get("order"), coeff_path=g.get("coeff_path"),
+                    ))
+                else:
+                    perturbations.append(ZonalHarmonics.for_body(body_name, degree=g["degree"]))
 
-            # Gravity
-            gravity = config.gravity
-            if gravity.enabled and body.mu:
-                j_coeffs = [body.j2, body.j3, body.j4]
-                degree = max(2, gravity.degree)
-                j_coeffs = j_coeffs[: degree - 1]
-                perturbations.append(ZonalHarmonics(
-                    body_mu=body.mu,
-                    body_radius=body.radius_km,
-                    j_coeffs=j_coeffs,
-                    pole_ra=body.pole_ra,
-                    pole_dec=body.pole_dec,
+            if "drag" in config:
+                d = config["drag"]
+                kwargs = {k: v for k, v in d.items() if v is not None}
+                perturbations.append(AtmosphericDrag.for_body(
+                    body_name, cd=sat.cd, area_m2=sat.area_m2, mass_kg=sat.mass_kg, **kwargs,
                 ))
 
-            # Atmospheric drag
-            drag = config.drag
-            if drag.enabled and body.radius_km:
-                perturbations.append(AtmosphericDrag.from_pole(
-                    cd=sat.cd,
-                    area_m2=sat.area_m2,
-                    mass_kg=sat.mass_kg,
-                    body_radius_km=body.radius_km,
-                    pole_ra_deg=body.pole_ra,
-                    pole_dec_deg=body.pole_dec,
-                    rotation_rate=body.rotation_rate,
-                    atmosphere=drag.atmosphere.value,
-                    rho0=body.atmo_rho0 if body.atmo_rho0 > 0 else 1.225,
-                    h0=body.atmo_h0,
-                    scale_height=body.atmo_scale_h if body.atmo_scale_h > 0 else 8.5,
-                ))
-
-            # Solar radiation pressure
-            srp = config.srp
-            if srp.enabled:
-                perturbations.append(SolarRadiationPressure(
-                    cr=sat.cr,
-                    area_m2=sat.area_m2,
-                    mass_kg=sat.mass_kg,
-                    occulting_body_radius_km=srp.occulting_body_radius_km or (body.radius_km or 0.0),
-                    eclipse_model=srp.eclipse.value,
-                    sun_radius_km=srp.sun_radius_km or 695700.0,
+            if "srp" in config:
+                s = config["srp"]
+                perturbations.append(SolarRadiationPressure.for_body(
+                    body_name, cr=sat.cr, area_m2=sat.area_m2, mass_kg=sat.mass_kg,
+                    eclipse_model=s.get("eclipse", "cylindrical"),
                 ))
 
         return perturbations
