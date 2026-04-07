@@ -463,7 +463,7 @@ impl<'s> FrameTransformService<'s> {
     ///
     /// Returns a pure-translation FrameTransform where the translation is the
     /// position+velocity of the source origin relative to the target origin in J2000.
-    fn origin_shift_j2000(
+    pub(crate) fn origin_shift_j2000(
         &self,
         source: &FrameOrigin,
         target: &FrameOrigin,

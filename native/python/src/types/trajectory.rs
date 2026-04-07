@@ -467,6 +467,46 @@ impl PyFrame {
         }
     }
 
+    /// Create a Sun-centered J2000 inertial frame.
+    #[staticmethod]
+    fn sun_j2000() -> Self {
+        Self {
+            inner: Frame::sun_j2000(),
+        }
+    }
+
+    /// Create a body-centered orbital rotating frame (body-Sun synodic).
+    #[staticmethod]
+    fn body_orbital_rotating(body: &str) -> Self {
+        Self {
+            inner: Frame::body_orbital_rotating(body),
+        }
+    }
+
+    /// Create a body-centered LVLH (Local Vertical Local Horizontal) frame.
+    #[staticmethod]
+    fn lvlh(body: &str) -> Self {
+        Self {
+            inner: Frame::lvlh(body),
+        }
+    }
+
+    /// Create a body-centered VNB (Velocity-Normal-Binormal) frame.
+    #[staticmethod]
+    fn vnb(body: &str) -> Self {
+        Self {
+            inner: Frame::vnb(body),
+        }
+    }
+
+    /// Create a body-centered RTN (Radial-Transverse-Normal) frame.
+    #[staticmethod]
+    fn rtn(body: &str) -> Self {
+        Self {
+            inner: Frame::rtn(body),
+        }
+    }
+
     /// The origin as a human-readable string.
     #[getter]
     fn origin(&self) -> String {
