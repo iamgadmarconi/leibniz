@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import numpy as np
@@ -625,22 +626,54 @@ class Propagator:
 
     @staticmethod
     def _parse_acceleration_diagnostics(raw: Any) -> Optional[AccelerationDiagnostics]:
-        """Parse native AccelerationDiagnostics into a typed Pydantic model.
+        """Parse raw acceleration diagnostics from native result into a typed model.
 
-        Reshaping from flat values to per-term arrays is done in Rust via
-        ``values_by_term()``, so this is just a thin conversion.
+        Accepts either a native AccelerationDiagnostics object (with .term_ids,
+        .sample_times, .values_flat attributes) or a dict/Mapping.
         """
-        if raw is None or not hasattr(raw, "values_by_term"):
+        if raw is None:
             return None
-        if raw.n_samples == 0 or raw.n_terms == 0:
+
+        # Handle native AccelerationDiagnostics object (attribute access)
+        if hasattr(raw, "term_ids") and hasattr(raw, "sample_times") and hasattr(raw, "values_flat"):
+            term_ids_raw = raw.term_ids
+            sample_times_raw = raw.sample_times
+            values_flat_raw = raw.values_flat
+        elif isinstance(raw, Mapping):
+            sample_times_raw = raw.get("sample_times")
+            term_ids_raw = raw.get("term_ids")
+            values_flat_raw = raw.get("values_flat")
+        else:
             return None
+
+        if sample_times_raw is None or term_ids_raw is None or values_flat_raw is None:
+            return None
+
+        sample_times = [float(v) for v in sample_times_raw]
+        term_ids = [str(v) for v in term_ids_raw]
+        values_flat = [float(v) for v in values_flat_raw]
+
+        n_samples = len(sample_times)
+        n_terms = len(term_ids)
+        if n_samples == 0 or n_terms == 0:
+            return None
+
+        expected_len = n_samples * n_terms * 3
+        if len(values_flat) < expected_len:
+            return None
+        values_flat = values_flat[:expected_len]
+
+        arr = np.array(values_flat, dtype=np.float64).reshape(n_samples, n_terms, 3)
+        values_by_term: dict[str, list[list[float]]] = {
+            term_ids[j]: arr[:, j, :].tolist() for j in range(n_terms)
+        }
 
         return AccelerationDiagnostics(
             units="model_acceleration_units",
             sample_source="internal_accepted_steps",
-            sample_times=list(raw.sample_times),
-            term_ids=raw.term_ids,
-            values_by_term={k: v.tolist() for k, v in raw.values_by_term().items()},
+            sample_times=sample_times,
+            term_ids=term_ids,
+            values_by_term=values_by_term,
         )
 
     # -- Introspection -------------------------------------------------------
