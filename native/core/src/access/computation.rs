@@ -12,7 +12,7 @@
 //! 5. Characterize each pass (TCA via golden section, range at TCA).
 
 use crate::access::{AccessConstraint, StateProvider};
-use crate::errors::LeibnizResult;
+use crate::errors::{LeibnizError, LeibnizResult};
 use crate::numerics::math::{norm3, sub3};
 use crate::numerics::rootfinding;
 
@@ -65,7 +65,8 @@ pub struct AccessWindow {
     /// Range at time of closest approach (km).
     pub tca_range_km: f64,
     /// Maximum elevation angle during the window (radians).
-    /// Only populated when an `ElevationConstraint` is among the constraints.
+    /// Not populated by [`compute_access`]; set by the caller or by
+    /// specialized wrapper functions for ground-station scenarios.
     pub max_elevation_rad: Option<f64>,
     /// Observer identifier (optional, for labeling in multi-observer scenarios).
     pub observer_id: Option<String>,
@@ -103,6 +104,23 @@ pub fn compute_access(
     sample_step_s: f64,
     config: &AccessConfig,
 ) -> LeibnizResult<Vec<AccessWindow>> {
+    // Input validation
+    if time_span.1 <= time_span.0 {
+        return Err(LeibnizError::validation(
+            "time_span end must be after start",
+        ));
+    }
+    if sample_step_s <= 0.0 || !sample_step_s.is_finite() {
+        return Err(LeibnizError::validation(
+            "sample_step_s must be positive and finite",
+        ));
+    }
+    if constraints.is_empty() {
+        return Err(LeibnizError::validation(
+            "at least one constraint is required",
+        ));
+    }
+
     // Build sample times
     let n_samples = ((time_span.1 - time_span.0) / sample_step_s).ceil() as usize + 1;
     let times: Vec<f64> = (0..n_samples)
@@ -620,6 +638,49 @@ mod tests {
             "AND end should be near t=130, got {}",
             w.end_epoch_et
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Input validation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rejects_zero_time_span() {
+        let obs = FixedProvider { state: [0.0; 6] };
+        let tgt = FixedProvider { state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let range = RangeConstraint::new(500.0);
+        let constraints: Vec<&dyn AccessConstraint> = vec![&range];
+        let result = compute_access(&obs, &tgt, &constraints, (100.0, 100.0), 1.0, &AccessConfig::default());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_negative_time_span() {
+        let obs = FixedProvider { state: [0.0; 6] };
+        let tgt = FixedProvider { state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let range = RangeConstraint::new(500.0);
+        let constraints: Vec<&dyn AccessConstraint> = vec![&range];
+        let result = compute_access(&obs, &tgt, &constraints, (200.0, 100.0), 1.0, &AccessConfig::default());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_zero_sample_step() {
+        let obs = FixedProvider { state: [0.0; 6] };
+        let tgt = FixedProvider { state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let range = RangeConstraint::new(500.0);
+        let constraints: Vec<&dyn AccessConstraint> = vec![&range];
+        let result = compute_access(&obs, &tgt, &constraints, (0.0, 100.0), 0.0, &AccessConfig::default());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_empty_constraints() {
+        let obs = FixedProvider { state: [0.0; 6] };
+        let tgt = FixedProvider { state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let constraints: Vec<&dyn AccessConstraint> = vec![];
+        let result = compute_access(&obs, &tgt, &constraints, (0.0, 100.0), 1.0, &AccessConfig::default());
+        assert!(result.is_err());
     }
 
     // -----------------------------------------------------------------------
