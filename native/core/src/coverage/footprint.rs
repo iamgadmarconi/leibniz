@@ -34,27 +34,9 @@ impl Default for FootprintConfig {
 
 /// Build the attitude rotation matrix for a given pointing mode.
 ///
-/// For `Nadir`, returns identity. For `OffNadir`, returns R_pitch · R_roll
-/// where roll is about the Ŝ axis and pitch is about the Ŵ axis.
+/// Delegates to [`PointingMode::rotation_matrix`].
 pub(crate) fn pointing_rotation(pointing: PointingMode) -> [[f64; 3]; 3] {
-    match pointing {
-        PointingMode::Nadir => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        PointingMode::OffNadir {
-            roll_rad,
-            pitch_rad,
-        } => {
-            let (sr, cr) = roll_rad.sin_cos();
-            let (sp, cp) = pitch_rad.sin_cos();
-            // R_roll about S-axis (row 1): rotates in R-W plane
-            // R_pitch about W-axis (row 2): rotates in R-S plane
-            // Combined: R_pitch · R_roll
-            [
-                [cp * cr, -sp, cp * sr],
-                [sp * cr, cp, sp * sr],
-                [-sr, 0.0, cr],
-            ]
-        }
-    }
+    pointing.rotation_matrix()
 }
 
 /// Compute the boresight direction in LVLH.

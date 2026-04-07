@@ -10,13 +10,15 @@
 //! The continuity requirement ensures reliable root detection via Brent's method.
 
 use crate::access::StateProvider;
-use crate::coverage::footprint::pointing_rotation;
 use crate::coverage::sensor::{FovGeometry, PointingMode, SensorSpec};
 use crate::coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical};
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::frames::orientation::j2000_to_axes_rotation;
 use crate::frames::rsw_basis_from_rv;
+use crate::frames::{Frame, FrameTransformService};
+use crate::frames::frame::FrameAxes;
 use crate::numerics::math::{dot3, mul_mat3_vec3, norm3, sub3, transpose3};
-use crate::spice::{SpiceBackend as _, global_native_spice};
+use crate::spice::global_native_spice;
 
 // ---------------------------------------------------------------------------
 // Trait
@@ -151,24 +153,28 @@ impl AccessConstraint for CompositeConstraint {
 
 /// Elevation above local horizon at a ground station.
 ///
-/// Frame strategy (Orekit/GMAT/nyx pattern): transform target J2000 position
+/// Frame strategy (Orekit/GMAT/nyx pattern): transform spacecraft J2000 position
 /// to body-fixed (ECEF), compute relative to precomputed station constants.
 ///
 /// Precomputed at construction (constant, independent of epoch):
 ///   - `station_ecef`: geodetic to ECEF via [`geodetic_to_ecef_spherical`]
 ///   - `enu_dcm`: ENU rotation matrix at station lat/lon
+///   - `body_axes`: `FrameAxes::BodyFixed` — resolved once, not per-call
 ///
-/// Per-epoch:
-///   - J2000 to body-fixed via SPICE `pxform` (position-only, no velocity needed)
-///   - Transform target position to ECEF
+/// Per-epoch (uses frame infrastructure, not raw SPICE):
+///   - J2000 to body-fixed via [`j2000_to_axes_rotation`]
+///   - Transform spacecraft (observer) position to ECEF
 ///   - Subtract constant `station_ecef` to get range vector
 ///   - Rotate range by constant ENU matrix to get `[E, N, U]`
 ///   - `elevation = atan2(U, sqrt(E^2 + N^2))`
 ///
+/// The `observer` parameter is the spacecraft; the station position is baked
+/// into `station_ecef` at construction.
+///
 /// `g = min_elevation - elevation` (negative = above threshold = access).
 pub struct ElevationConstraint {
     min_elevation_rad: f64,
-    body_name: String,
+    body_axes: FrameAxes,
     station_ecef: [f64; 3],
     enu_dcm: [[f64; 3]; 3],
 }
@@ -176,8 +182,8 @@ pub struct ElevationConstraint {
 impl ElevationConstraint {
     /// Create an elevation constraint from a ground station specification.
     ///
-    /// Precomputes the station ECEF position and ENU rotation matrix from the
-    /// geodetic coordinates in `station`.
+    /// Precomputes the station ECEF position, ENU rotation matrix, and
+    /// body-fixed frame axes from the geodetic coordinates in `station`.
     pub fn new(station: &GroundStationSpec) -> Self {
         let station_ecef = geodetic_to_ecef_spherical(
             station.lat_rad,
@@ -197,7 +203,7 @@ impl ElevationConstraint {
 
         Self {
             min_elevation_rad: station.min_elevation_rad,
-            body_name: station.body_name.clone(),
+            body_axes: FrameAxes::BodyFixed(station.body_name.clone()),
             station_ecef,
             enu_dcm,
         }
@@ -205,25 +211,21 @@ impl ElevationConstraint {
 }
 
 impl AccessConstraint for ElevationConstraint {
-    fn g(&self, epoch_et: f64, _observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], _target: &[f64; 6]) -> f64 {
         let spice = match global_native_spice() {
             Ok(s) => s,
             Err(_) => return f64::INFINITY,
         };
 
-        let fixed_frame = match spice.validate_body_fixed_frame(&self.body_name) {
-            Ok(f) => f,
+        let transform = match j2000_to_axes_rotation(&self.body_axes, epoch_et, Some(spice), None)
+        {
+            Ok(t) => t,
             Err(_) => return f64::INFINITY,
         };
 
-        let pxform = match spice.pxform("J2000", &fixed_frame, epoch_et) {
-            Ok(m) => m,
-            Err(_) => return f64::INFINITY,
-        };
-
-        let target_j2000 = [target[0], target[1], target[2]];
-        let target_ecef = mul_mat3_vec3(pxform, target_j2000);
-        let range_ecef = sub3(target_ecef, self.station_ecef);
+        let sc_j2000 = [observer[0], observer[1], observer[2]];
+        let sc_ecef = mul_mat3_vec3(transform.rotation, sc_j2000);
+        let range_ecef = sub3(sc_ecef, self.station_ecef);
         let enu = mul_mat3_vec3(self.enu_dcm, range_ecef);
 
         let elevation = enu[2].atan2((enu[0] * enu[0] + enu[1] * enu[1]).sqrt());
@@ -242,16 +244,19 @@ impl AccessConstraint for ElevationConstraint {
 
 /// Line of sight not blocked by an occulting body.
 ///
-/// Checks if the line segment between observer and target passes closer to
-/// the body center than `body_radius + skimming_altitude`.
+/// Uses [`FrameTransformService`] to compute the full transform (origin shift +
+/// rotation) from the input frame to body-fixed. In body-fixed coordinates the
+/// body center is at the origin, so the minimum distance from the origin to the
+/// observer–target line segment determines occultation.
 ///
-/// Frame-independent: the minimum distance from the origin to a line segment
-/// is invariant under rotation, so no SPICE call is needed. Both observer and
-/// target positions are assumed to be in the same body-centered frame (J2000).
+/// This handles heliocentric and multi-body scenarios where the body center is
+/// not at the coordinate origin of the input states.
 ///
 /// `g = (body_radius + skimming_altitude) - min_distance_along_LOS`
 /// (negative = clear line of sight = access).
 pub struct LineOfSightConstraint {
+    source_frame: Frame,
+    body_frame: Frame,
     body_radius_km: f64,
     skimming_altitude_km: f64,
 }
@@ -259,13 +264,26 @@ pub struct LineOfSightConstraint {
 impl LineOfSightConstraint {
     /// Create a line-of-sight constraint for the given occulting body.
     ///
-    /// Both observer and target must be in a body-centered frame (the body
-    /// center is at the coordinate origin). Skimming altitude defaults to 0 km.
-    pub fn new(body_radius_km: f64) -> Self {
+    /// Assumes input states are in body-centered J2000 (the common case for
+    /// LEO/GEO scenarios). Use [`with_source_frame`](Self::with_source_frame)
+    /// for heliocentric or multi-body setups.
+    pub fn new(body_name: impl Into<String>, body_radius_km: f64) -> Self {
+        let name = body_name.into();
         Self {
+            source_frame: Frame::body_j2000(&name),
+            body_frame: Frame::body_fixed(&name),
             body_radius_km,
             skimming_altitude_km: 0.0,
         }
+    }
+
+    /// Override the source frame for the input states.
+    ///
+    /// Use this when the observer/target states are not body-centered J2000
+    /// (e.g., `Frame::sun_j2000()` for heliocentric trajectories).
+    pub fn with_source_frame(mut self, frame: Frame) -> Self {
+        self.source_frame = frame;
+        self
     }
 
     /// Set a minimum skimming altitude above the body surface.
@@ -279,17 +297,31 @@ impl LineOfSightConstraint {
 }
 
 impl AccessConstraint for LineOfSightConstraint {
-    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
-        let a = [observer[0], observer[1], observer[2]];
-        let b = [target[0], target[1], target[2]];
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+        let spice = match global_native_spice() {
+            Ok(s) => s,
+            Err(_) => return f64::INFINITY,
+        };
+
+        let svc = FrameTransformService::new(spice);
+        let xf = match svc.compute(&self.source_frame, &self.body_frame, epoch_et, None) {
+            Ok(t) => t,
+            Err(_) => return f64::INFINITY,
+        };
+
+        // Apply full transform (translation + rotation) to body-fixed.
+        // In body-fixed, the body center is at the origin.
+        let obs_bf = xf.apply(observer);
+        let tgt_bf = xf.apply(target);
+
+        let a = [obs_bf[0], obs_bf[1], obs_bf[2]];
+        let b = [tgt_bf[0], tgt_bf[1], tgt_bf[2]];
 
         // Minimum distance from the origin (body center) to the line segment A → B.
-        // d(t) = A + t*(B - A), t in [0, 1]
         let ab = sub3(b, a);
         let ab_sq = dot3(ab, ab);
 
         let min_dist = if ab_sq < 1e-30 {
-            // Degenerate segment: observer and target are at the same position
             norm3(a)
         } else {
             let t = (-dot3(a, ab) / ab_sq).clamp(0.0, 1.0);
@@ -355,9 +387,9 @@ impl AccessConstraint for FovConstraint {
         // Transform target direction to LVLH
         let dir_lvlh = mul_mat3_vec3(rsw_mat, dir_j2000);
 
-        // pointing_rotation maps sensor -> LVLH.
+        // PointingMode::rotation_matrix maps sensor -> LVLH.
         // We need LVLH -> sensor, so use the transpose.
-        let pointing_rot = pointing_rotation(self.pointing);
+        let pointing_rot = self.pointing.rotation_matrix();
         let dir_sensor = mul_mat3_vec3(transpose3(pointing_rot), dir_lvlh);
 
         match self.fov {
@@ -866,13 +898,23 @@ mod tests {
     }
 
     #[test]
+    fn elevation_stores_body_fixed_axes() {
+        use crate::coverage::station::GroundStationSpec;
+        use crate::frames::frame::FrameAxes;
+        let station = GroundStationSpec::new("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station);
+        assert_eq!(c.body_axes, FrameAxes::BodyFixed("earth".to_string()));
+    }
+
+    #[test]
     fn elevation_returns_infinity_without_spice() {
         // SPICE is not initialized in unit tests, so g() should fail-safe.
+        // observer = spacecraft position, target = station (ignored by constraint)
         use crate::coverage::station::GroundStationSpec;
         let station = GroundStationSpec::new("eq", 0.0, 0.0);
         let c = ElevationConstraint::new(&station);
-        let obs = [0.0; 6];
-        let tgt = [7000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let obs = [7000.0, 0.0, 0.0, 0.0, 0.0, 0.0]; // spacecraft
+        let tgt = [0.0; 6]; // station (unused)
         let g = c.g(0.0, &obs, &tgt);
         assert!(
             g == f64::INFINITY,
@@ -893,57 +935,42 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn los_clear_when_line_misses_body() {
-        // Observer and target on opposite sides of body but offset so LOS clears it.
-        // Body radius = 6378 km. Observer at [7000, 7000, 0], target at [-7000, 7000, 0].
-        // The closest point to origin is [0, 7000, 0], distance = 7000 > 6378 — clears.
-        let c = LineOfSightConstraint::new(6378.0);
+    fn los_stores_frame_pair() {
+        let c = LineOfSightConstraint::new("earth", 6378.0);
+        assert_eq!(c.source_frame, Frame::body_j2000("earth"));
+        assert_eq!(c.body_frame, Frame::body_fixed("earth"));
+    }
+
+    #[test]
+    fn los_returns_infinity_without_spice() {
+        // SPICE not initialized => fail-safe INFINITY
+        let c = LineOfSightConstraint::new("earth", 6378.0);
         let obs = [7000.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [-7000.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
         let g = c.g(0.0, &obs, &tgt);
-        assert!(g < 0.0, "LOS should be clear, got g={g}");
-    }
-
-    #[test]
-    fn los_blocked_when_line_passes_through_body() {
-        // Observer and target on opposite sides along X axis.
-        // Body radius = 6378 km. The LOS line passes through the origin.
-        let c = LineOfSightConstraint::new(6378.0);
-        let obs = [7000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let tgt = [-7000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
-        assert!(g > 0.0, "LOS should be blocked, got g={g}");
-    }
-
-    #[test]
-    fn los_zero_at_grazing() {
-        // Observer and target positioned so the LOS grazes the body surface.
-        // Observer at [0, 7000, 0], target at [0, -7000, 0].
-        // The line segment passes through [0, 0, 0] at t=0.5, distance = 0.
-        // But if we offset both in x: observer [6378, 7000, 0], target [6378, -7000, 0]
-        // The closest point to origin is at t=0.5: [6378, 0, 0], distance = 6378.
-        // g = 6378 - 6378 = 0 (grazing).
-        let c = LineOfSightConstraint::new(6378.0);
-        let obs = [6378.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
-        let tgt = [6378.0, -7000.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
-        assert!(g.abs() < 1e-10, "LOS should graze body, got g={g}");
+        assert!(
+            g == f64::INFINITY,
+            "g should be INFINITY without SPICE, got {g}"
+        );
     }
 
     #[test]
     fn los_with_skimming_altitude() {
-        let c = LineOfSightConstraint::new(6378.0).with_skimming_altitude(100.0);
+        let c = LineOfSightConstraint::new("earth", 6378.0).with_skimming_altitude(100.0);
         assert!((c.skimming_altitude_km - 100.0).abs() < 1e-10);
-        // The same grazing geometry now has g = (6378+100) - 6378 = 100 > 0 (blocked).
-        let obs = [6378.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
-        let tgt = [6378.0, -7000.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
-        assert!(g > 0.0, "skimming altitude should block grazing LOS, got g={g}");
+    }
+
+    #[test]
+    fn los_with_source_frame_override() {
+        let c = LineOfSightConstraint::new("earth", 6378.0)
+            .with_source_frame(Frame::sun_j2000());
+        assert_eq!(c.source_frame, Frame::sun_j2000());
+        assert_eq!(c.body_frame, Frame::body_fixed("earth"));
     }
 
     #[test]
     fn los_name() {
-        let c = LineOfSightConstraint::new(6378.0);
+        let c = LineOfSightConstraint::new("earth", 6378.0);
         assert_eq!(c.name(), "line_of_sight");
     }
 

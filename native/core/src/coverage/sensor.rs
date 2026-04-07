@@ -49,6 +49,30 @@ pub enum PointingMode {
     },
 }
 
+impl PointingMode {
+    /// Attitude rotation matrix for this pointing mode.
+    ///
+    /// For `Nadir`, returns identity. For `OffNadir`, returns `R_pitch · R_roll`
+    /// where roll is about the Ŝ axis and pitch is about the Ŵ axis.
+    pub fn rotation_matrix(self) -> [[f64; 3]; 3] {
+        match self {
+            Self::Nadir => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            Self::OffNadir {
+                roll_rad,
+                pitch_rad,
+            } => {
+                let (sr, cr) = roll_rad.sin_cos();
+                let (sp, cp) = pitch_rad.sin_cos();
+                [
+                    [cp * cr, -sp, cp * sr],
+                    [sp * cr, cp, sp * sr],
+                    [-sr, 0.0, cr],
+                ]
+            }
+        }
+    }
+}
+
 /// Solar illumination requirement for valid observations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IlluminationRequirement {
