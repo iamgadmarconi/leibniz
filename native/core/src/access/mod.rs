@@ -1,14 +1,19 @@
-//! Access computation: the "anything that has a position at a time" abstraction.
+//! Access computation: visibility windows between two [`StateProvider`]s.
 //!
-//! This module provides [`StateProvider`], the universal position abstraction
-//! (analogous to Orekit's `PVCoordinatesProvider`).  All access computations
-//! are between two `StateProvider`s.
+//! This module provides:
+//!
+//! - [`StateProvider`] — the universal position abstraction (analogous to
+//!   Orekit's `PVCoordinatesProvider`).
+//! - [`AccessConstraint`] — switching-function trait for access detection,
+//!   plus built-in constraints (`RangeConstraint`, `AngularSeparationConstraint`,
+//!   `CompositeConstraint`).
 //!
 //! Subsequent sub-phases will add:
-//! - `AccessConstraint` trait and built-in constraints (P3B)
 //! - `compute_access` generic function (P3C)
 //! - Python bindings via `PyStateProvider` (P3D)
 
+pub mod constraint;
 pub mod provider;
 
+pub use constraint::AccessConstraint;
 pub use provider::StateProvider;
