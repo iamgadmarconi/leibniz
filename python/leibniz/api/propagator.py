@@ -187,7 +187,25 @@ class Propagator:
                 if native_result is None:
                     error_msg = batch_result.errors[row]
                     raise ValidationError(f"Propagation failed for '{sc.name}': {error_msg}")
-                results[sc_idx] = self._postprocess(native_result, scenario, num_points)
+                traj = native_result.trajectory
+                dynamics = scenario.dynamics
+                if isinstance(dynamics, CR3BPDynamics):
+                    system_info = _native.cr3bp_system_info(dynamics.system)
+                    traj = traj.with_cr3bp_bodies(system_info.primary, system_info.secondary)
+                resolved_epochs = native_result.resolved_maneuver_epochs
+                if hasattr(resolved_epochs, "tolist"):
+                    resolved_epochs = resolved_epochs.tolist()
+                if resolved_epochs and len(resolved_epochs) > 0:
+                    resolved_epochs = [float(e) for e in resolved_epochs]
+                else:
+                    resolved_epochs = None
+                if resolved_epochs and traj.n_points != num_points:
+                    traj = traj.resample(num_points)
+                results[sc_idx] = PropagationResult(
+                    trajectory=traj,
+                    acceleration_diagnostics=native_result.accel_diagnostics,
+                    resolved_maneuver_epochs=resolved_epochs,
+                )
 
         return [r for r in results if r is not None]
 
@@ -386,88 +404,6 @@ class Propagator:
             time_span[0], time_span[1],
         )
 
-    # -- Postprocessing (common for single and batch) ------------------------
-
-    def _postprocess(
-        self,
-        native_result: Any,
-        scenario: Scenario,
-        num_points: int,
-    ) -> PropagationResult:
-        """Convert a native PropagationResult into a Python PropagationResult.
-
-        Delegates frame conversion (CR3BP dimensionalisation, SPICE frame
-        rotation, heliocentric origin shift) to Rust via
-        ``trajectory.to_frame()`` / ``trajectory.dimensionalize()``.
-        """
-        dynamics = scenario.dynamics
-
-        # Get native Trajectory object (populated by Rust propagation service).
-        traj = native_result.trajectory
-
-        if traj is None:
-            raise RuntimeError(
-                "PropagationResult has no native Trajectory — this is a bug."
-            )
-
-        # epoch_et and central_body are now threaded through the request dict
-        # and set on the PropagationRequest, so they flow into the Trajectory
-        # automatically.  CR3BP still needs the system bodies set explicitly
-        # because the secondary body name is not in the request dict.
-        if isinstance(dynamics, CR3BPDynamics):
-            system_info = _native.cr3bp_system_info(dynamics.system)
-            traj = traj.with_cr3bp_bodies(system_info.primary, system_info.secondary)
-
-        # Resample if maneuver path produced adaptive output
-        resolved_epochs = None
-        raw_epochs = native_result.resolved_maneuver_epochs
-        if hasattr(raw_epochs, "tolist"):
-            raw_epochs = raw_epochs.tolist()
-        if raw_epochs and len(raw_epochs) > 0:
-            resolved_epochs = [float(e) for e in raw_epochs]
-
-        if resolved_epochs and traj.n_points != num_points:
-            traj = traj.resample(num_points)
-
-        # Do frame conversion in Rust
-        if isinstance(dynamics, CR3BPDynamics):
-            system_info = _native.cr3bp_system_info(dynamics.system)
-            if scenario.epoch is not None:
-                traj = traj.to_frame(
-                    _native.Frame.sun_eclipj2000(),
-                    l_star=system_info.distance_scale_km,
-                    t_star=system_info.time_scale_s,
-                )
-            else:
-                # No epoch: just dimensionalize (frame rotation needs SPICE epochs)
-                traj = traj.dimensionalize(
-                    l_star=system_info.distance_scale_km,
-                    t_star=system_info.time_scale_s,
-                )
-        elif scenario.central_body and scenario.central_body != "sun" and scenario.epoch:
-            traj = traj.to_frame(_native.Frame.sun_eclipj2000())
-        # If central body is sun or no epoch, no conversion needed
-
-        # Rotate diagnostics in Rust — native object used directly
-        accel_diag = native_result.accel_diagnostics
-        if accel_diag is not None and not isinstance(dynamics, CR3BPDynamics):
-            if isinstance(dynamics, NBodyDynamics):
-                accel_diag = accel_diag.with_frame("ECLIPJ2000")
-            else:
-                input_frame = scenario.frame.value if scenario.frame else "J2000"
-                if input_frame != "ECLIPJ2000":
-                    epoch = scenario.epoch.value if scenario.epoch else 0.0
-                    accel_diag = accel_diag.to_frame(input_frame, "ECLIPJ2000", epoch)
-                else:
-                    accel_diag = accel_diag.with_frame("ECLIPJ2000")
-
-        # Pass the native Trajectory directly — no unwrapping
-        return PropagationResult(
-            trajectory=traj,
-            acceleration_diagnostics=accel_diag,
-            resolved_maneuver_epochs=resolved_epochs,
-        )
-
     # -- Custom ODE (cannot batch — uses integrate_jit) ----------------------
 
     def _propagate_custom(
@@ -502,7 +438,21 @@ class Propagator:
         result = _native.integrate_jit(
             dynamics.equations, dynamics.constants, y0, t_eval, **kwargs,
         )
-        return self._postprocess(result, scenario, num_points)
+        traj = result.trajectory
+        resolved_epochs = result.resolved_maneuver_epochs
+        if hasattr(resolved_epochs, "tolist"):
+            resolved_epochs = resolved_epochs.tolist()
+        if resolved_epochs and len(resolved_epochs) > 0:
+            resolved_epochs = [float(e) for e in resolved_epochs]
+        else:
+            resolved_epochs = None
+        if resolved_epochs and traj.n_points != num_points:
+            traj = traj.resample(num_points)
+        return PropagationResult(
+            trajectory=traj,
+            acceleration_diagnostics=result.accel_diagnostics,
+            resolved_maneuver_epochs=resolved_epochs,
+        )
 
     # -- Initial state resolution --------------------------------------------
 
