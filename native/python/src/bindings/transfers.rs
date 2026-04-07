@@ -2,7 +2,7 @@ use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 use native_core::{
     errors::{LeibnizError, LeibnizResult},
-    math::norm3,
+    numerics::math::norm3,
     optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
     transfers::{
         LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,

@@ -4,7 +4,7 @@ use native_core::{
     dynamics,
     dynamics::providers::ProviderBundleSpec,
     integrators::IntegratorConfig,
-    interpolation::resample_matrix,
+    numerics::interpolation::resample_matrix,
     jit,
     maneuvers::{
         event_conditions::EventContext,

@@ -1,3 +1,4 @@
+pub mod accel_reframe;
 pub mod batch;
 mod engines;
 pub mod frame;
@@ -9,6 +10,7 @@ pub mod service;
 pub mod spec;
 pub mod transform;
 mod types;
+pub mod vectors;
 
 pub use batch::{
     BatchFrameItem, BatchFrameItemResult, BatchFrameRequest, BatchFrameResponse, BatchFrameService,

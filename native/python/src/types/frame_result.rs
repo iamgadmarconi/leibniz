@@ -576,7 +576,7 @@ impl FrameVectorsBundleResult {
 }
 
 impl FrameVectorsBundleResult {
-    pub(crate) fn from_bundle(bundle: &native_core::vectors::FrameVectorsBundle) -> Self {
+    pub(crate) fn from_bundle(bundle: &native_core::frames::vectors::FrameVectorsBundle) -> Self {
         let n = bundle.frame_xyz.basis.len();
         let mut frame_flat = Vec::with_capacity(n * 9);
         for b in &bundle.frame_xyz.basis {
