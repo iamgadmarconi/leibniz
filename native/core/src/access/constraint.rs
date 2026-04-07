@@ -16,7 +16,7 @@ use crate::coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical};
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::rsw_basis_from_rv;
 use crate::numerics::math::{dot3, mul_mat3_vec3, norm3, sub3, transpose3};
-use crate::spice::{SpiceBackend, global_native_spice};
+use crate::spice::{SpiceBackend as _, global_native_spice};
 
 // ---------------------------------------------------------------------------
 // Trait
@@ -242,14 +242,16 @@ impl AccessConstraint for ElevationConstraint {
 
 /// Line of sight not blocked by an occulting body.
 ///
-/// Transforms both positions to body-fixed (via SPICE `pxform`), then checks
-/// if the line segment between them passes closer to the body center than
-/// `body_radius + skimming_altitude`.
+/// Checks if the line segment between observer and target passes closer to
+/// the body center than `body_radius + skimming_altitude`.
+///
+/// Frame-independent: the minimum distance from the origin to a line segment
+/// is invariant under rotation, so no SPICE call is needed. Both observer and
+/// target positions are assumed to be in the same body-centered frame (J2000).
 ///
 /// `g = (body_radius + skimming_altitude) - min_distance_along_LOS`
 /// (negative = clear line of sight = access).
 pub struct LineOfSightConstraint {
-    body_name: String,
     body_radius_km: f64,
     skimming_altitude_km: f64,
 }
@@ -257,10 +259,10 @@ pub struct LineOfSightConstraint {
 impl LineOfSightConstraint {
     /// Create a line-of-sight constraint for the given occulting body.
     ///
-    /// Skimming altitude defaults to 0 km.
-    pub fn new(body_name: impl Into<String>, body_radius_km: f64) -> Self {
+    /// Both observer and target must be in a body-centered frame (the body
+    /// center is at the coordinate origin). Skimming altitude defaults to 0 km.
+    pub fn new(body_radius_km: f64) -> Self {
         Self {
-            body_name: body_name.into(),
             body_radius_km,
             skimming_altitude_km: 0.0,
         }
@@ -277,29 +279,11 @@ impl LineOfSightConstraint {
 }
 
 impl AccessConstraint for LineOfSightConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
-        let spice = match global_native_spice() {
-            Ok(s) => s,
-            Err(_) => return f64::INFINITY,
-        };
+    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+        let a = [observer[0], observer[1], observer[2]];
+        let b = [target[0], target[1], target[2]];
 
-        let fixed_frame = match spice.validate_body_fixed_frame(&self.body_name) {
-            Ok(f) => f,
-            Err(_) => return f64::INFINITY,
-        };
-
-        let pxform = match spice.pxform("J2000", &fixed_frame, epoch_et) {
-            Ok(m) => m,
-            Err(_) => return f64::INFINITY,
-        };
-
-        let obs_j2000 = [observer[0], observer[1], observer[2]];
-        let tgt_j2000 = [target[0], target[1], target[2]];
-
-        let a = mul_mat3_vec3(pxform, obs_j2000);
-        let b = mul_mat3_vec3(pxform, tgt_j2000);
-
-        // Minimum distance from the origin to the line segment A -> B.
+        // Minimum distance from the origin (body center) to the line segment A → B.
         // d(t) = A + t*(B - A), t in [0, 1]
         let ab = sub3(b, a);
         let ab_sq = dot3(ab, ab);
@@ -909,26 +893,57 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn los_returns_infinity_without_spice() {
-        let c = LineOfSightConstraint::new("earth", 6378.137);
-        let obs = [7000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let tgt = [0.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
+    fn los_clear_when_line_misses_body() {
+        // Observer and target on opposite sides of body but offset so LOS clears it.
+        // Body radius = 6378 km. Observer at [7000, 7000, 0], target at [-7000, 7000, 0].
+        // The closest point to origin is [0, 7000, 0], distance = 7000 > 6378 — clears.
+        let c = LineOfSightConstraint::new(6378.0);
+        let obs = [7000.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
+        let tgt = [-7000.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
         let g = c.g(0.0, &obs, &tgt);
-        assert!(
-            g == f64::INFINITY,
-            "g should be INFINITY without SPICE, got {g}"
-        );
+        assert!(g < 0.0, "LOS should be clear, got g={g}");
+    }
+
+    #[test]
+    fn los_blocked_when_line_passes_through_body() {
+        // Observer and target on opposite sides along X axis.
+        // Body radius = 6378 km. The LOS line passes through the origin.
+        let c = LineOfSightConstraint::new(6378.0);
+        let obs = [7000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let tgt = [-7000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(g > 0.0, "LOS should be blocked, got g={g}");
+    }
+
+    #[test]
+    fn los_zero_at_grazing() {
+        // Observer and target positioned so the LOS grazes the body surface.
+        // Observer at [0, 7000, 0], target at [0, -7000, 0].
+        // The line segment passes through [0, 0, 0] at t=0.5, distance = 0.
+        // But if we offset both in x: observer [6378, 7000, 0], target [6378, -7000, 0]
+        // The closest point to origin is at t=0.5: [6378, 0, 0], distance = 6378.
+        // g = 6378 - 6378 = 0 (grazing).
+        let c = LineOfSightConstraint::new(6378.0);
+        let obs = [6378.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
+        let tgt = [6378.0, -7000.0, 0.0, 0.0, 0.0, 0.0];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(g.abs() < 1e-10, "LOS should graze body, got g={g}");
     }
 
     #[test]
     fn los_with_skimming_altitude() {
-        let c = LineOfSightConstraint::new("earth", 6378.137).with_skimming_altitude(100.0);
+        let c = LineOfSightConstraint::new(6378.0).with_skimming_altitude(100.0);
         assert!((c.skimming_altitude_km - 100.0).abs() < 1e-10);
+        // The same grazing geometry now has g = (6378+100) - 6378 = 100 > 0 (blocked).
+        let obs = [6378.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
+        let tgt = [6378.0, -7000.0, 0.0, 0.0, 0.0, 0.0];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(g > 0.0, "skimming altitude should block grazing LOS, got g={g}");
     }
 
     #[test]
     fn los_name() {
-        let c = LineOfSightConstraint::new("earth", 6378.137);
+        let c = LineOfSightConstraint::new(6378.0);
         assert_eq!(c.name(), "line_of_sight");
     }
 
