@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
 use super::types::{LambertSolveError, MultiRevBranch, TransferPath};
-use crate::math::{cross3, dot3, norm3, scale3, sub3};
+use crate::numerics::math::{cross3, dot3, norm3, scale3, sub3};
 #[derive(Debug, Clone)]
 pub(crate) struct LambertGeometry {
     pub r1_vec: [f64; 3],

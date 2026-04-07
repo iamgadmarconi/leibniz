@@ -18,7 +18,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators,
     maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
-    math::{add3, join_state, norm3, split_pos_vel},
+    numerics::math::{add3, join_state, norm3, split_pos_vel},
     objectives::types::{DynamicsMode, OrbitalElement, PlanningContext, StepResult},
     propagation::EventOptions,
     transfers::{

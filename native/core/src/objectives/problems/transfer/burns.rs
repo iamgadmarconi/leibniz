@@ -10,7 +10,7 @@ use super::{
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
-    math::{
+    numerics::math::{
         add3, cross3, dot3, join_state, norm3, normalize3, position, rodrigues_rotation, scale3,
         split_pos_vel, sub3,
     },

@@ -9,7 +9,7 @@ use super::{
 use crate::{
     dynamics::providers::{ProviderKey, ProviderRuntimeSet},
     errors::{LeibnizError, LeibnizResult},
-    math::{dot3, norm3, scale3, sub3},
+    numerics::math::{dot3, norm3, scale3, sub3},
 };
 
 /// Solar radiation pressure with selectable eclipse models.

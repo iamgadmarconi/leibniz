@@ -11,7 +11,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators,
     maneuvers::types::ImpulsiveBurnSpec,
-    math::{join_state, norm3, split_pos_vel, sub3},
+    numerics::math::{join_state, norm3, split_pos_vel, sub3},
     objectives::types::{DynamicsMode, PlanningContext, StepResult},
     propagation::EventOptions,
     transfers::{LambertRequest, LambertService, LambertSolution, MultiRevBranch, TransferPath},

@@ -27,7 +27,7 @@ use crate::{
         },
     },
     errors::LeibnizResult,
-    math::{cross3, mul_mat3_vec3, normalize3, orthonormalize_rows, transpose3},
+    numerics::math::{cross3, mul_mat3_vec3, normalize3, orthonormalize_rows, transpose3},
 };
 
 pub struct RotationProvider {

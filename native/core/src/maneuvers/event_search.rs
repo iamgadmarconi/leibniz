@@ -7,7 +7,7 @@ use crate::{
     dynamics::DynamicsModel,
     errors::LeibnizResult,
     integrators::{self, EventFn, IntegratorConfig},
-    math::{cross3, dot3, norm3},
+    numerics::math::{cross3, dot3, norm3},
     propagation::EventOptions,
 };
 

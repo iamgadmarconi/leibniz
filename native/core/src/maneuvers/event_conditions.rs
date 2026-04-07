@@ -5,7 +5,7 @@ use super::types::EventCondition;
 /// define the orbital event. The integrator's existing Brent refinement detects
 /// these crossings.
 use crate::errors::LeibnizResult;
-use crate::math::{cross3, dot3, norm3};
+use crate::numerics::math::{cross3, dot3, norm3};
 
 /// A built event function: the closure g(t, y) -> f64 and the integrator direction.
 pub struct BuiltEventFn {

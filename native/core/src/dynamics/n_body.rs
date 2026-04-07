@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    math::{scale3, sub3},
+    numerics::math::{scale3, sub3},
 };
 
 pub(crate) const fn descriptor() -> ModelDescriptor {

@@ -9,7 +9,7 @@ use super::{
     *,
 };
 use crate::{
-    math::norm3,
+    numerics::math::norm3,
     transfers::{
         lambert::types::{MultiRevBranch, TransferPath},
         mga::{

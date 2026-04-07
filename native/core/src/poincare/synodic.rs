@@ -2,7 +2,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     events::{MapSection, SectionHit, SurfaceEvent, event_crossed},
     integrators::utils::hermite_eval_dense,
-    interpolation::{hermite_derivative_scalar, hermite_scalar},
+    numerics::interpolation::{hermite_derivative_scalar, hermite_scalar},
 };
 
 const STATE_DIM: usize = 6;

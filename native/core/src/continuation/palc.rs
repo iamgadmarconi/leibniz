@@ -9,7 +9,7 @@ use crate::{
     },
     errors::{LeibnizError, LeibnizResult},
     linalg::{DenseSolveOptions, solve_dense_update},
-    math::normalize,
+    numerics::math::normalize,
 };
 
 pub(crate) trait PalcProblem {

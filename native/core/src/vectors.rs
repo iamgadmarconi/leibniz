@@ -12,7 +12,7 @@ use crate::{
         frame::{FrameAxes, FrameOrigin, LocalOrbitalType},
         resolve_body_positions, vnb_basis_from_rv,
     },
-    math::{cross3, norm3, position, scale3, velocity},
+    numerics::math::{cross3, norm3, position, scale3, velocity},
     spice::SpiceBackend,
 };
 
@@ -223,24 +223,24 @@ fn compute_local_orbital_vector_basis(
         let traj_times = ctx
             .trajectory_times
             .map_or_else(|| sample_times.to_vec(), |t| t.to_vec());
-        let brackets = crate::interpolation::precompute_brackets(&traj_times, sample_times);
+        let brackets = crate::numerics::interpolation::precompute_brackets(&traj_times, sample_times);
         let n_traj = states.len();
         let mut basis = Vec::with_capacity(n_points);
         for (i, &(lo, f)) in brackets.iter().enumerate() {
             let hi = (lo + 1).min(n_traj.saturating_sub(1));
             let pos_lo = position(&states[lo]);
             let pos_hi = position(&states[hi]);
-            let traj_pos = crate::interpolation::lerp_vec3(&pos_lo, &pos_hi, f);
+            let traj_pos = crate::numerics::interpolation::lerp_vec3(&pos_lo, &pos_hi, f);
             let has_vel = states[lo].len() >= 6 && states[hi].len() >= 6;
             let traj_vel = if has_vel {
                 let vel_lo = velocity(&states[lo]);
                 let vel_hi = velocity(&states[hi]);
-                crate::interpolation::lerp_vec3(&vel_lo, &vel_hi, f)
+                crate::numerics::interpolation::lerp_vec3(&vel_lo, &vel_hi, f)
             } else {
                 [0.0, 0.0, 0.0]
             };
-            let rel_pos = crate::math::sub3(traj_pos, ref_positions[i]);
-            let rel_vel = crate::math::sub3(traj_vel, ref_vel[i]);
+            let rel_pos = crate::numerics::math::sub3(traj_pos, ref_positions[i]);
+            let rel_vel = crate::numerics::math::sub3(traj_vel, ref_vel[i]);
             basis.push(basis_fn(rel_pos, rel_vel));
         }
         Ok(basis)

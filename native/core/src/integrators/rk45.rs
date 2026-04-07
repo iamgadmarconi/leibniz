@@ -217,7 +217,7 @@ fn rk45_refine_in_step(
     rk45_build_q_cache_flat(k_flat, dim, q_cache);
 
     let alpha_tol = xtol / h.abs().max(f64::EPSILON);
-    let alpha = crate::rootfinding::brent_try(
+    let alpha = crate::numerics::rootfinding::brent_try(
         &mut |x| {
             rk45_eval_dense_flat(y0, q_cache, x, h, y_buf);
             event_fn.eval(t0 + x * h, y_buf)

@@ -1,6 +1,6 @@
 /// Maneuver types for impulsive and future finite-burn trajectory planning.
 use crate::dynamics::DynamicsModel;
-use crate::{integrators::IntegrationResult, math::norm3};
+use crate::{integrators::IntegrationResult, numerics::math::norm3};
 
 /// Reference frame in which a burn's delta-V is specified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

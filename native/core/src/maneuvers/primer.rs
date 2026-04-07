@@ -22,7 +22,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{self, IntegratorConfig},
     linalg,
-    math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3},
+    numerics::math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3},
     propagation::EventOptions,
 };
 

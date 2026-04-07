@@ -4,7 +4,7 @@ use crate::{
     errors::LeibnizResult,
     frames::{rsw_basis_from_rv, vnb_basis_from_rv},
     integrators::{self, EventFn, IntegratorConfig},
-    math::{mul_mat3_vec3, transpose3},
+    numerics::math::{mul_mat3_vec3, transpose3},
     propagation::EventOptions,
 };
 

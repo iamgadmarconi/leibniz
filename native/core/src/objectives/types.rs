@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::{
     integrators::IntegratorConfig,
     maneuvers::types::{EventCondition, ImpulsiveBurnSpec},
-    math::{add3, join_state, split_pos_vel},
+    numerics::math::{add3, join_state, split_pos_vel},
     optimization::types::TerminationReason,
     transfers::{kepler::propagate_kep, mga::BodyEphemerisTable},
 };

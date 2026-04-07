@@ -16,7 +16,7 @@
 ///
 /// # References
 /// Szebehely, V. (1967). *Theory of Orbits*. Academic Press.
-use crate::math::{join_state, norm3, position, scale3, velocity};
+use crate::numerics::math::{join_state, norm3, position, scale3, velocity};
 /// SI gravitational constant (m³ kg⁻¹ s⁻²). Used only when SI-unit
 /// functions are called with physical masses and distances.
 const G_SI: f64 = 6.674e-11;

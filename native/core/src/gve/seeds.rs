@@ -6,7 +6,7 @@ use std::f64::consts::TAU;
 
 use super::kernel::{ElementSet, gve_matrix};
 use crate::{
-    math::{cross3, normalize3},
+    numerics::math::{cross3, normalize3},
     transfers::kepler::{par2ic, true_anomaly_to_eccentric_anomaly},
 };
 
@@ -215,7 +215,7 @@ pub fn coast_time_to_nu(a: f64, e: f64, nu_current: f64, nu_target: f64, mu: f64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::norm3;
+    use crate::numerics::math::norm3;
 
     const MU_EARTH: f64 = 398_600.4418;
 

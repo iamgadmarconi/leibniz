@@ -1,6 +1,6 @@
 //! Batch computation of derived orbital quantities from trajectory state arrays.
 
-use crate::math::{cross3, norm3};
+use crate::numerics::math::{cross3, norm3};
 
 /// Batch-computed derived quantities from an n × 6 trajectory state matrix.
 pub struct TrajectoryQuantities {

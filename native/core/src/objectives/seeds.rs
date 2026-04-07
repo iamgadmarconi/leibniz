@@ -6,7 +6,7 @@
 use std::f64::consts::PI;
 
 use crate::{
-    math::{cross3, norm3, normalize3, position, scale3, split_pos_vel},
+    numerics::math::{cross3, norm3, normalize3, position, scale3, split_pos_vel},
     objectives::types::{ElementTarget, OrbitalElement, PlanningContext},
     transfers::kepler::ic2par_ta,
 };

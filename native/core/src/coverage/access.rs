@@ -5,8 +5,8 @@ use crate::{
         station::{GroundStationSpec, geodetic_to_ecef_spherical},
         types::AccessWindow,
     },
-    math::{norm3, sub3},
-    rootfinding,
+    numerics::math::{norm3, sub3},
+    numerics::rootfinding,
 };
 
 /// Algorithm tuning parameters for access window detection.
@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn golden_section_finds_peak_of_quadratic() {
         let peak =
-            rootfinding::golden_section_max(&mut |x| -(x - 5.0) * (x - 5.0), 0.0, 10.0, 1e-8, 100);
+            numerics::rootfinding::golden_section_max(&mut |x| -(x - 5.0) * (x - 5.0), 0.0, 10.0, 1e-8, 100);
         assert!((peak - 5.0).abs() < 1e-6);
     }
 

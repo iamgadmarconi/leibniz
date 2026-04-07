@@ -12,8 +12,10 @@ use rayon::prelude::*;
 
 use crate::{
     frames::{FrameBundle, resolve_body_positions, resolve_trajectory_times},
-    interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
-    math::{mul_mat3_vec3, position, sub3},
+    numerics::{
+        interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
+        math::{mul_mat3_vec3, position, sub3},
+    },
     spice::SpiceBackend,
 };
 

@@ -2,13 +2,13 @@ use super::types::{CenterSectionCoord, CenterStepMethod};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{fixed::advance_fixed_step, symplectic::integrate_symplectic},
-    interpolation::hermite_scalar,
+    numerics::interpolation::hermite_scalar,
     polynomial::{
         IndexTables, PolynomialSystem,
         algebra::C64,
         ops::{self, Poly},
     },
-    rootfinding::{brent, expand_bracket},
+    numerics::rootfinding::{brent, expand_bracket},
 };
 
 #[inline]

@@ -445,7 +445,7 @@ fn dop853_refine_in_step(
     )?;
 
     let alpha_tol = xtol / h.abs().max(f64::EPSILON);
-    let alpha = crate::rootfinding::brent_try(
+    let alpha = crate::numerics::rootfinding::brent_try(
         &mut |x| {
             dop853_eval_dense(y0, f_cache, dim, x, y_buf);
             event_fn.eval(t0 + x * h, y_buf)

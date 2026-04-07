@@ -13,7 +13,7 @@ use super::{
     variables::MgaVariables,
 };
 use crate::{
-    math::{add3, cross3, norm3, normalize3, scale3},
+    numerics::math::{add3, cross3, norm3, normalize3, scale3},
     transfers::flyby,
 };
 

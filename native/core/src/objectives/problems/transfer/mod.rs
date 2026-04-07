@@ -30,7 +30,7 @@ use super::targeting::bplane_from_state;
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
-    math::{add3, norm3, normalize3, scale3},
+    numerics::math::{add3, norm3, normalize3, scale3},
     objectives::types::{BPlaneInfo, OrbitalElement, TransferMetadata},
 };
 
@@ -181,7 +181,7 @@ mod tests {
     use crate::{
         dynamics::DynamicsModel,
         integrators::IntegratorMethod,
-        math::{add3, cross3, dot3, join_state, norm3, normalize3, scale3, split_pos_vel, sub3},
+        numerics::math::{add3, cross3, dot3, join_state, norm3, normalize3, scale3, split_pos_vel, sub3},
         objectives::types::{DynamicsMode, ElementTarget, OrbitalElement, PlanningContext},
         transfers::kepler::{ic2par_ta, propagate_kep},
     };

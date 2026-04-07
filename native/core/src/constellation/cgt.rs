@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
 use super::secular;
-use crate::rootfinding::{brent, expand_bracket};
+use crate::numerics::rootfinding::{brent, expand_bracket};
 
 // ── Data structures ──────────────────────────────────────────────────
 

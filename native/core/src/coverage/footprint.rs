@@ -6,7 +6,7 @@ use crate::{
         types::{Footprint, FootprintSeries, SurfacePoint, SwathStrip},
     },
     frames::rsw_basis_from_rv,
-    math::{cross3, dot3, mul_mat3_vec3, norm3, scale3, sub3, transpose3},
+    numerics::math::{cross3, dot3, mul_mat3_vec3, norm3, scale3, sub3, transpose3},
 };
 
 /// Configuration for footprint boundary resolution.

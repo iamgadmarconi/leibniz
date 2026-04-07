@@ -10,7 +10,7 @@ use super::{
 use crate::{
     dynamics::providers::{ProviderKey, ProviderRuntimeSet},
     errors::LeibnizResult,
-    math::sub3,
+    numerics::math::sub3,
 };
 
 pub trait GravityFieldModel: Send + Sync {
