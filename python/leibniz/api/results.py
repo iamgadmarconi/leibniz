@@ -379,16 +379,29 @@ class LambertTransferResult:
     @cached_property
     def body_ephemeris(self) -> dict[str, _native.Trajectory]:
         """Body ephemeris for rendering, as ``{name: Trajectory}``."""
-        from ._helpers import build_body_ephemeris_dict
-
-        traj = self.trajectory  # ensures trajectory is computed for times
-        times_list = np.asarray(traj.times).tolist()
+        traj = self.trajectory
+        times_arr = np.asarray(traj.times, dtype=np.float64)
+        times_list = times_arr.tolist()
         render_bodies = list(dict.fromkeys(
             [self._cb_key, self._dep_key, self._arr_key],
         ))
-        return build_body_ephemeris_dict(
-            render_bodies, self._dep_epoch.value, times_list,
+
+        reg = _native.BodyRegistry()
+        body_ephem = reg.states_for_bodies(
+            render_bodies, times_list, "sun", "ECLIPJ2000",
         )
+        result = {}
+        for name in render_bodies:
+            try:
+                states_2d = body_ephem.body_states(name)
+                result[name] = _native.Trajectory(
+                    times_arr,
+                    np.asarray(states_2d).reshape(-1, 6),
+                    epoch_et=self._dep_epoch.value,
+                )
+            except KeyError:
+                pass
+        return result
 
     # -- Serialization --------------------------------------------------------
 

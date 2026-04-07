@@ -8,8 +8,6 @@ import numpy as np
 
 import leibniz._native as _native
 
-from ..catalog.bodies import BODY_CATALOG, infer_central_body
-from ..core.ephemeris import EphemerisService
 from ..types.configs.mga import (
     MGADSMAlgorithmConfig,
     MGADSMConstraintConfig,
@@ -30,7 +28,6 @@ from ..types.models.mga import (
     MGATrajectoryModel,
 )
 from .results import MGAPropagation
-from ._helpers import resolve_body, build_body_ephemeris_dict
 from ._mga_config import MgaOptimizeConfig
 from .results import (
     FlybyResultWrapper,
@@ -241,19 +238,25 @@ class Transfer:
         beta: float = 0.0,
     ) -> FlybyResultWrapper:
         """Compute a gravity-assist flyby around a body."""
-        body_key, body_entry = resolve_body(body)
-        r_p = periapsis_radius_km or (body_entry.radius_km + body_entry.min_flyby_altitude_km)
+        body_key = body.strip().lower()
 
-        raw = _native.compute_flyby(
-            np.array(v_inf_in, dtype=np.float64), r_p, beta, body_entry.mu,
+        raw = _native.compute_flyby_transfer(
+            np.array(v_inf_in, dtype=np.float64),
+            body_key,
+            periapsis_radius_km=periapsis_radius_km,
+            beta=beta,
         )
+
+        # Get radius for periapsis altitude calculation
+        body_data = _native.BodyRegistry().get(body_key)
+        periapsis_alt = raw.periapsis_radius_km - body_data.radius_km if body_data else 0.0
 
         return FlybyResultWrapper(
             raw,
             body=body_key,
             v_inf_in=v_inf_in,
             beta_rad=beta,
-            periapsis_altitude_km=r_p - body_entry.radius_km,
+            periapsis_altitude_km=periapsis_alt,
         )
 
     # -- Tisserand -----------------------------------------------------------
@@ -268,21 +271,18 @@ class Transfer:
         n_points: int = 100,
     ) -> list[TisserandBodyGrid]:
         """Compute Tisserand contour grids for one or more bodies."""
-        body_data = []
-        for name in bodies:
-            key, entry = resolve_body(name)
-            if entry.semi_major_axis_km <= 0:
-                continue
-            body_data.append({
-                "body_id": key,
-                "semi_major_axis_km": entry.semi_major_axis_km,
-                "mu_body": entry.mu,
-                "radius_km": entry.radius_km,
-                "color": entry.color,
-            })
+        from ..catalog.bodies import BODY_CATALOG
 
-        raw_grids = _native.compute_tisserand_grids(
-            body_data, [v_inf_min, v_inf_max], n_contours, n_points,
+        body_names = [b.strip().lower() for b in bodies]
+        # Colors are a presentation concern — kept in Python catalog
+        colors = []
+        for name in body_names:
+            entry = BODY_CATALOG.get(name)
+            colors.append(entry.color if entry and hasattr(entry, 'color') else "#888888")
+
+        raw_grids = _native.compute_tisserand_grids_transfer(
+            body_names, [v_inf_min, v_inf_max], n_contours, n_points,
+            colors=colors,
         )
 
         return [
@@ -308,8 +308,11 @@ class Transfer:
     ) -> MGASequenceEnumeration:
         """Enumerate valid MGA flyby sequences between departure and arrival bodies."""
         candidates = flyby_candidates or ["venus", "earth", "mars", "jupiter"]
+        reg = _native.BodyRegistry()
         for c in candidates:
-            resolve_body(c)
+            if reg.get(c.strip().lower()) is None:
+                from ..core.errors import ValidationError
+                raise ValidationError(f"Unknown body '{c}'.")
 
         raw = _native.enumerate_mga_sequences_native(
             departure_body=self._dep_key,
@@ -353,20 +356,8 @@ class Transfer:
         algorithm: Optional[MGADSMAlgorithmConfig] = None,
         custom_target: Optional[MGADSMCustomTargetConfig] = None,
     ) -> list[MgaSolutionResult]:
-        """Optimize an MGA/MGA-DSM trajectory for a given flyby sequence.
-
-        Returns a list of ``MgaSolutionResult`` wrappers sorted by total
-        delta-V.  Pass a ``MgaOptimizeConfig`` via *config* to
-        consolidate bounds, constraints, and algorithm settings into a
-        single object; otherwise the legacy *decision_bounds*,
-        *constraints*, and *algorithm* kwargs are used.
-        """
-        ephemeris = EphemerisService.get()
-
+        """Optimize an MGA/MGA-DSM trajectory for a given flyby sequence."""
         normalized = [s.strip().lower() for s in sequence]
-        for body in normalized:
-            if body != "custom_target":
-                resolve_body(body)
 
         # Launch window
         if launch_window is not None:
@@ -375,34 +366,18 @@ class Transfer:
             t0_lo = self._departure_epoch.value
             t0_hi = self._departure_epoch.value
 
-        mu_central = float(self._cb_entry.mu)
-
         # Build or adopt config
         if config is None:
-            config = MgaOptimizeConfig.from_legacy(
-                decision_bounds, constraints, algorithm,
-            )
+            config = MgaOptimizeConfig.from_legacy(decision_bounds, constraints, algorithm)
 
-        # Build ephemeris tables
         tof_upper = config.tof_upper_seconds(len(normalized))
-        unique_bodies = list(dict.fromkeys(b for b in normalized if b != "custom_target"))
-        sample_times = ephemeris.compute_sample_times(t0_lo, max(t0_hi, t0_lo) + tof_upper)
-        tables = ephemeris.build_ephemeris_tables(unique_bodies, sample_times)
-
-        if custom_target is not None:
-            tables.append({
-                "body_id": "custom_target",
-                "mu": custom_target.mu,
-                "radius_km": custom_target.radius_km,
-                "min_flyby_altitude_km": custom_target.min_flyby_altitude_km,
-            })
-
         native_kwargs = config.to_native_kwargs(len(normalized))
 
-        raw = _native.solve_mga(
+        raw = _native.solve_mga_transfer(
             sequence=normalized,
-            ephemeris_tables=tables,
             t0_bounds=[t0_lo, t0_hi],
+            total_tof_upper_seconds=tof_upper,
+            central_body=self._cb_key,
             trajectory_model=trajectory_model.value,
             mission_mode=mission_mode.value,
             departure_altitude_km=departure_altitude_km,
@@ -415,7 +390,6 @@ class Transfer:
             allow_left_branch=allow_left_branch,
             max_family_combinations=max_family_combinations,
             custom_target=custom_target.model_dump() if custom_target else None,
-            mu_central=mu_central,
             **native_kwargs,
         )
 
@@ -429,15 +403,13 @@ class Transfer:
         *,
         samples_per_leg: int = 300,
     ) -> MGAPropagation:
-        """Propagate an optimized MGA solution as heliocentric two-body arcs.
-
-        Accepts either a ``MgaSolutionResult`` (from ``optimize_mga``)
-        or a Pydantic ``MGADSMSolution`` (from web API deserialization).
-        """
+        """Propagate an optimized MGA solution as heliocentric two-body arcs."""
         sequence = [self._dep_key] + [
             leg.arrival_body for leg in solution.legs
         ]
-        mu_central = float(self._cb_entry.mu)
+
+        reg = _native.BodyRegistry()
+        mu_central = reg.get(self._cb_key).mu
 
         if isinstance(solution, MgaSolutionResult):
             launch = solution.launch_epoch_et
@@ -461,10 +433,24 @@ class Transfer:
         raw_states = np.asarray(raw.states, dtype=np.float64)
         trajectory = _native.Trajectory(raw_times, raw_states)
 
+        # Build body ephemeris using registry
         render_bodies = list(dict.fromkeys(
             ["sun"] + [b for b in sequence if b != "custom_target"]
         ))
-        body_ephemeris = build_body_ephemeris_dict(render_bodies, launch, raw_times.tolist())
+        body_ephem = reg.states_for_bodies(
+            render_bodies, raw_times.tolist(), "sun", "ECLIPJ2000",
+        )
+        body_ephemeris = {}
+        for name in render_bodies:
+            try:
+                states_2d = body_ephem.body_states(name)
+                body_ephemeris[name] = _native.Trajectory(
+                    raw_times,
+                    np.asarray(states_2d).reshape(-1, 6),
+                    epoch_et=launch,
+                )
+            except KeyError:
+                pass
 
         return MGAPropagation(
             trajectory=trajectory,
@@ -478,20 +464,20 @@ class Transfer:
 
     def departure_dv(self, altitude_km: float = 200.0) -> dict[str, float]:
         """Departure delta-V from a circular parking orbit at the departure body."""
-        _, dep_entry = resolve_body(self._dep_key)
+        body = _native.BodyRegistry().get(self._dep_key)
         transfer = self.lambert()
-        orbit_radius = dep_entry.radius_km + altitude_km
+        orbit_radius = body.radius_km + altitude_km
         return _native.compute_departure_delta_v(
-            transfer.v_inf_departure_mag, orbit_radius, dep_entry.mu,
+            transfer.v_inf_departure_mag, orbit_radius, body.mu,
         )
 
     def arrival_dv(self, altitude_km: float = 300.0) -> dict[str, float]:
         """Arrival delta-V for capture into a circular orbit at the arrival body."""
-        _, arr_entry = resolve_body(self._arr_key)
+        body = _native.BodyRegistry().get(self._arr_key)
         transfer = self.lambert()
-        orbit_radius = arr_entry.radius_km + altitude_km
+        orbit_radius = body.radius_km + altitude_km
         return _native.compute_arrival_delta_v(
-            transfer.v_inf_arrival_mag, orbit_radius, arr_entry.mu,
+            transfer.v_inf_arrival_mag, orbit_radius, body.mu,
         )
 
     # -- Introspection -------------------------------------------------------
