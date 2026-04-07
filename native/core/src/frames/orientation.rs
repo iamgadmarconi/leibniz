@@ -1,0 +1,247 @@
+//! Standalone orientation (rotation) providers for frame axes.
+//!
+//! These functions compute the rotation between any [`FrameAxes`] and J2000,
+//! extracted from the former `FrameTransformService` private methods so they
+//! can be reused without requiring a service instance.
+
+use crate::errors::{LeibnizError, LeibnizResult};
+use crate::frames::frame::{FrameAxes, InertialAxes, LocalOrbitalType};
+use crate::frames::{rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv};
+use crate::math::transpose3;
+use crate::spice::SpiceBackend;
+
+use super::transform::FrameTransform;
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Compute the rotation FROM the given `axes` TO J2000.
+///
+/// This is the "upward" direction in the orientation tree: it transforms
+/// vectors expressed in `axes` into J2000.
+///
+/// * `spice` — required for `Inertial` (non-J2000/ICRF), `BodyFixed`, and
+///   `Synodic` axes. Pass `None` only when the axes are J2000/ICRF or
+///   `LocalOrbital`.
+/// * `spacecraft_state` — required for `LocalOrbital` axes.
+pub fn axes_rotation_to_j2000(
+    axes: &FrameAxes,
+    et: f64,
+    spice: Option<&dyn SpiceBackend>,
+    spacecraft_state: Option<&[f64; 6]>,
+) -> LeibnizResult<FrameTransform> {
+    match axes {
+        FrameAxes::Inertial(ia) => {
+            if *ia == InertialAxes::J2000 || *ia == InertialAxes::Icrf {
+                return Ok(FrameTransform::identity());
+            }
+            // Rotation from this inertial frame to J2000
+            let sp = require_spice(spice, ia.spice_name())?;
+            let m = sp.sxform(ia.spice_name(), "J2000", et)?;
+            Ok(FrameTransform::from_sxform(&m))
+        }
+        FrameAxes::BodyFixed(body) => {
+            let sp = require_spice(spice, "body-fixed")?;
+            let fixed_frame = sp.validate_body_fixed_frame(body)?;
+            let m = sp.sxform(&fixed_frame, "J2000", et)?;
+            Ok(FrameTransform::from_sxform(&m))
+        }
+        FrameAxes::Synodic { primary, secondary } => {
+            let sp = require_spice(spice, "synodic")?;
+            // Synodic -> J2000: transpose of the synodic rotation matrix
+            let (r, r_dot) = synodic_rotation_at(sp, primary, secondary, et)?;
+            // synodic_rotation_matrix rows are the synodic axes in J2000,
+            // so R maps J2000->synodic. To go synodic->J2000, use R^T.
+            Ok(FrameTransform::from_rotation_with_rate(
+                transpose3(r),
+                transpose3(r_dot),
+            ))
+        }
+        FrameAxes::LocalOrbital(lot) => {
+            let sc = spacecraft_state.ok_or_else(|| {
+                LeibnizError::validation(
+                    "local orbital frame requires spacecraft_state for axes computation",
+                )
+            })?;
+            let r = local_orbital_basis(*lot, sc);
+            // Local orbital basis rows are the LOF axes in J2000 (like synodic).
+            // R maps J2000->LOF, so LOF->J2000 is R^T.
+            Ok(FrameTransform::from_rotation(transpose3(r)))
+        }
+        FrameAxes::Unknown => Err(LeibnizError::validation(
+            "cannot compute transform for Unknown axes",
+        )),
+    }
+}
+
+/// Compute the rotation FROM J2000 TO the given `axes`.
+///
+/// This is the inverse of [`axes_rotation_to_j2000`].
+pub fn j2000_to_axes_rotation(
+    axes: &FrameAxes,
+    et: f64,
+    spice: Option<&dyn SpiceBackend>,
+    spacecraft_state: Option<&[f64; 6]>,
+) -> LeibnizResult<FrameTransform> {
+    axes_rotation_to_j2000(axes, et, spice, spacecraft_state).map(|xf| xf.inverse())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Compute synodic rotation matrix and its time derivative at a single epoch.
+///
+/// The synodic rotation matrix R maps J2000 -> synodic frame.
+/// R_dot is computed via finite differencing at +/-dt.
+pub(crate) fn synodic_rotation_at(
+    spice: &dyn SpiceBackend,
+    primary: &str,
+    secondary: &str,
+    et: f64,
+) -> LeibnizResult<([[f64; 3]; 3], [[f64; 3]; 3])> {
+    let p_up = primary.to_uppercase();
+    let s_up = secondary.to_uppercase();
+
+    let p_state = spice.spkezr(&p_up, et, "J2000", "NONE", "SUN")?;
+    let s_state = spice.spkezr(&s_up, et, "J2000", "NONE", "SUN")?;
+
+    let p_pos = [p_state[0], p_state[1], p_state[2]];
+    let s_pos = [s_state[0], s_state[1], s_state[2]];
+    let p_vel = [p_state[3], p_state[4], p_state[5]];
+    let s_vel = [s_state[3], s_state[4], s_state[5]];
+
+    let r = synodic_rotation_matrix(p_pos, s_pos, p_vel, s_vel);
+
+    // Finite-difference R_dot: R_dot ~ (R(t+dt) - R(t-dt)) / (2*dt)
+    let dt = 60.0; // 60 seconds step for numerical derivative
+    let p_fwd = spice.spkezr(&p_up, et + dt, "J2000", "NONE", "SUN")?;
+    let s_fwd = spice.spkezr(&s_up, et + dt, "J2000", "NONE", "SUN")?;
+    let r_fwd = synodic_rotation_matrix(
+        [p_fwd[0], p_fwd[1], p_fwd[2]],
+        [s_fwd[0], s_fwd[1], s_fwd[2]],
+        [p_fwd[3], p_fwd[4], p_fwd[5]],
+        [s_fwd[3], s_fwd[4], s_fwd[5]],
+    );
+
+    let p_bwd = spice.spkezr(&p_up, et - dt, "J2000", "NONE", "SUN")?;
+    let s_bwd = spice.spkezr(&s_up, et - dt, "J2000", "NONE", "SUN")?;
+    let r_bwd = synodic_rotation_matrix(
+        [p_bwd[0], p_bwd[1], p_bwd[2]],
+        [s_bwd[0], s_bwd[1], s_bwd[2]],
+        [p_bwd[3], p_bwd[4], p_bwd[5]],
+        [s_bwd[3], s_bwd[4], s_bwd[5]],
+    );
+
+    let inv_2dt = 1.0 / (2.0 * dt);
+    let mut r_dot = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            r_dot[i][j] = (r_fwd[i][j] - r_bwd[i][j]) * inv_2dt;
+        }
+    }
+
+    Ok((r, r_dot))
+}
+
+/// Compute local orbital basis (rows are LOF axes in J2000).
+fn local_orbital_basis(lot: LocalOrbitalType, sc_state: &[f64; 6]) -> [[f64; 3]; 3] {
+    let r = [sc_state[0], sc_state[1], sc_state[2]];
+    let v = [sc_state[3], sc_state[4], sc_state[5]];
+    match lot {
+        LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
+            rsw_basis_from_rv(r, v)
+        }
+        LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv(r, v),
+    }
+}
+
+/// Return a reference to the SPICE backend, or an error if `None`.
+fn require_spice<'a>(
+    spice: Option<&'a dyn SpiceBackend>,
+    context: &str,
+) -> LeibnizResult<&'a dyn SpiceBackend> {
+    spice.ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "SPICE backend required for {context} axes but none provided"
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn j2000_to_j2000_is_identity() {
+        let axes = FrameAxes::Inertial(InertialAxes::J2000);
+        let xf = axes_rotation_to_j2000(&axes, 0.0, None, None).unwrap();
+        assert_eq!(xf.rotation, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(xf.rotation_rate.is_none());
+        assert!(xf.translation.is_none());
+    }
+
+    #[test]
+    fn icrf_to_j2000_is_identity() {
+        let axes = FrameAxes::Inertial(InertialAxes::Icrf);
+        let xf = axes_rotation_to_j2000(&axes, 0.0, None, None).unwrap();
+        assert_eq!(xf.rotation, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(xf.rotation_rate.is_none());
+        assert!(xf.translation.is_none());
+    }
+
+    #[test]
+    fn unknown_axes_errors() {
+        let axes = FrameAxes::Unknown;
+        let result = axes_rotation_to_j2000(&axes, 0.0, None, None);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("Unknown"), "expected 'Unknown' in error: {msg}");
+    }
+
+    #[test]
+    fn local_orbital_requires_spacecraft_state() {
+        let axes = FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh);
+        let result = axes_rotation_to_j2000(&axes, 0.0, None, None);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("spacecraft_state"),
+            "expected 'spacecraft_state' in error: {msg}"
+        );
+    }
+
+    #[test]
+    fn local_orbital_lvlh_produces_rotation() {
+        let state: [f64; 6] = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0];
+        let axes = FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh);
+        let xf = axes_rotation_to_j2000(&axes, 0.0, None, Some(&state)).unwrap();
+
+        // Should be a pure rotation (no rate, no translation)
+        assert!(xf.rotation_rate.is_none());
+        assert!(xf.translation.is_none());
+
+        // Should NOT be identity (the orbital basis differs from J2000)
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert_ne!(xf.rotation, identity, "LVLH rotation should not be identity");
+
+        // Verify orthogonality: R * R^T = I
+        let rt = transpose3(xf.rotation);
+        let product = crate::math::mul_mat3(xf.rotation, rt);
+        for i in 0..3 {
+            for j in 0..3 {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (product[i][j] - expected).abs() < 1e-12,
+                    "R*R^T[{i}][{j}] = {} (expected {expected})",
+                    product[i][j]
+                );
+            }
+        }
+    }
+}
