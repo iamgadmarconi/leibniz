@@ -6,14 +6,6 @@ import numpy as np
 
 from ..catalog.groundstations import GroundStation
 from ..types.configs.coverage import AccessAnalysisConfig, CoverageGridConfig
-from ..types.models.coverage import (
-    AccessWindowResult,
-    CoverageGridResult,
-    CoverageSummaryResult,
-    FootprintResult,
-    FootprintSeriesResult,
-    SwathResult,
-)
 from .frames import _extract_epoch_et
 from .instruments.instrument import Instrument
 
@@ -58,7 +50,7 @@ class CoverageAnalyzer:
         body_ephemeris: dict[str, Any],
         sample_times: list[float] | np.ndarray | None = None,
         config: AccessAnalysisConfig | None = None,
-    ) -> list[AccessWindowResult]:
+    ) -> list:
         pos, vel, times, *_ = self._to_body_fixed(trajectory, body_ephemeris, sample_times)
         return self.access_windows_raw(pos, times, stations, config=config)
 
@@ -82,7 +74,7 @@ class CoverageAnalyzer:
         body_ephemeris: dict[str, Any],
         sample_times: list[float] | np.ndarray | None = None,
         n_boundary: int = 64,
-    ) -> FootprintResult | None:
+    ):
         pos, vel, times, *_ = self._to_body_fixed(trajectory, body_ephemeris, sample_times)
         if index < 0 or index >= len(pos):
             return None
@@ -98,7 +90,7 @@ class CoverageAnalyzer:
         *,
         body_ephemeris: dict[str, Any],
         sample_times: list[float] | np.ndarray | None = None,
-    ) -> SwathResult:
+    ):
         pos, vel, times, *_ = self._to_body_fixed(trajectory, body_ephemeris, sample_times)
         return self.swath_raw(pos, vel, times, instrument)
 
@@ -111,7 +103,7 @@ class CoverageAnalyzer:
         sample_times: list[float] | np.ndarray | None = None,
         stride: int = 10,
         n_boundary: int = 32,
-    ) -> FootprintSeriesResult:
+    ):
         pos, vel, times, frame_basis, body_center_ecl = self._to_body_fixed(
             trajectory, body_ephemeris, sample_times,
             include_frame_basis=True,
@@ -130,7 +122,7 @@ class CoverageAnalyzer:
         body_ephemeris: dict[str, Any],
         sample_times: list[float] | np.ndarray | None = None,
         grid: CoverageGridConfig | None = None,
-    ) -> CoverageGridResult:
+    ):
         pos, vel, times, *_ = self._to_body_fixed(trajectory, body_ephemeris, sample_times)
         return self.coverage_grid_raw(pos, vel, times, instrument, grid=grid)
 
@@ -143,7 +135,7 @@ class CoverageAnalyzer:
         stations: list[GroundStation],
         *,
         config: AccessAnalysisConfig | None = None,
-    ) -> list[AccessWindowResult]:
+    ) -> list:
         from leibniz._native import compute_access_windows
 
         cfg = config or AccessAnalysisConfig()
@@ -151,7 +143,7 @@ class CoverageAnalyzer:
         pos_arr = np.ascontiguousarray(positions_bf, dtype=np.float64)
         t_arr = np.asarray(times, dtype=np.float64)
 
-        results = compute_access_windows(
+        return compute_access_windows(
             stations=native_stations,
             positions=pos_arr,
             times=t_arr,
@@ -159,7 +151,6 @@ class CoverageAnalyzer:
             brent_tol_s=cfg.brent_tol_s,
             tca_tol_s=cfg.tca_tol_s,
         )
-        return [AccessWindowResult(**w.to_dict()) for w in results]
 
     def elevation_series_raw(
         self,
@@ -182,26 +173,16 @@ class CoverageAnalyzer:
         *,
         epoch_s: float = 0.0,
         n_boundary: int = 64,
-    ) -> FootprintResult | None:
+    ):
         from leibniz._native import compute_footprint
 
-        result = compute_footprint(
+        return compute_footprint(
             sensor=instrument.to_native(),
             position=position_bf,
             velocity=velocity_bf,
             body_radius_km=self._body_radius_km,
             epoch_s=epoch_s,
             n_boundary=n_boundary,
-        )
-        if result is None:
-            return None
-        return FootprintResult(
-            epoch_s=result.epoch_s,
-            center_lat_deg=result.center_lat_deg,
-            center_lon_deg=result.center_lon_deg,
-            boundary_lat_deg=result.boundary_lat_deg.tolist(),
-            boundary_lon_deg=result.boundary_lon_deg.tolist(),
-            area_km2=result.area_km2,
         )
 
     def swath_raw(
@@ -210,25 +191,15 @@ class CoverageAnalyzer:
         velocities_bf: np.ndarray,
         times: np.ndarray,
         instrument: Instrument,
-    ) -> SwathResult:
+    ):
         from leibniz._native import compute_swath
 
-        result = compute_swath(
+        return compute_swath(
             sensor=instrument.to_native(),
             positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
             velocities=np.ascontiguousarray(velocities_bf, dtype=np.float64),
             times=np.asarray(times, dtype=np.float64),
             body_radius_km=self._body_radius_km,
-        )
-        return SwathResult(
-            epochs=result.epochs.tolist(),
-            center_lat_deg=result.center_lat_deg.tolist(),
-            center_lon_deg=result.center_lon_deg.tolist(),
-            left_lat_deg=result.left_lat_deg.tolist(),
-            left_lon_deg=result.left_lon_deg.tolist(),
-            right_lat_deg=result.right_lat_deg.tolist(),
-            right_lon_deg=result.right_lon_deg.tolist(),
-            swath_width_km=result.swath_width_km.tolist(),
         )
 
     def footprint_series_raw(
@@ -242,10 +213,10 @@ class CoverageAnalyzer:
         n_boundary: int = 32,
         frame_basis: np.ndarray | None = None,
         body_center_ecl: np.ndarray | None = None,
-    ) -> FootprintSeriesResult:
+    ):
         from leibniz._native import compute_footprint_series
 
-        result = compute_footprint_series(
+        return compute_footprint_series(
             sensor=instrument.to_native(),
             positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
             velocities=np.ascontiguousarray(velocities_bf, dtype=np.float64),
@@ -257,21 +228,6 @@ class CoverageAnalyzer:
             body_center_ecl=np.ascontiguousarray(body_center_ecl, dtype=np.float64) if body_center_ecl is not None else None,
         )
 
-        ecl_raw = result.boundaries_ecl_km
-        boundaries_ecl = None
-        if ecl_raw is not None:
-            boundaries_ecl = [arr.tolist() for arr in ecl_raw]
-
-        return FootprintSeriesResult(
-            epochs=result.epochs.tolist(),
-            centers_lat_deg=result.centers_lat_deg.tolist(),
-            centers_lon_deg=result.centers_lon_deg.tolist(),
-            boundaries_lat_deg=[arr.tolist() for arr in result.boundaries_lat_deg],
-            boundaries_lon_deg=[arr.tolist() for arr in result.boundaries_lon_deg],
-            areas_km2=result.areas_km2.tolist(),
-            boundaries_ecl_km=boundaries_ecl,
-        )
-
     def coverage_grid_raw(
         self,
         positions_bf: np.ndarray,
@@ -280,7 +236,7 @@ class CoverageAnalyzer:
         instrument: Instrument,
         *,
         grid: CoverageGridConfig | None = None,
-    ) -> CoverageGridResult:
+    ):
         from leibniz._native import CoverageGrid, compute_coverage_grid
 
         cfg = grid or CoverageGridConfig()
@@ -290,28 +246,13 @@ class CoverageAnalyzer:
             resolution_deg=cfg.resolution_deg,
         )
 
-        result = compute_coverage_grid(
+        return compute_coverage_grid(
             sensor=instrument.to_native(),
             positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
             velocities=np.ascontiguousarray(velocities_bf, dtype=np.float64),
             times=np.asarray(times, dtype=np.float64),
             body_radius_km=self._body_radius_km,
             grid=native_grid,
-        )
-
-        # Grid result has columnar arrays directly
-        summary_d = result.summary.to_dict()
-
-        return CoverageGridResult(
-            n_lat=result.n_lat,
-            n_lon=result.n_lon,
-            lat_deg=result.lat_deg.tolist(),
-            lon_deg=result.lon_deg.tolist(),
-            num_passes=result.num_passes.tolist(),
-            total_dwell_s=result.total_dwell_s.tolist(),
-            mean_revisit_s=result.mean_revisit_s.tolist(),
-            max_gap_s=result.max_gap_s.tolist(),
-            summary=CoverageSummaryResult(**summary_d),
         )
 
     # -- Batch methods (array-first, two native calls) -------------------------
@@ -441,7 +382,7 @@ class CoverageAnalyzer:
         body_ephemeris: dict[str, Any],
         sample_times: list[float] | np.ndarray | None = None,
         config: AccessAnalysisConfig | None = None,
-    ) -> list[list[AccessWindowResult]]:
+    ) -> list[list]:
         """Batch ground station access analysis for N spacecraft.
 
         Body-fixed transforms are batched into a single Rust/rayon call.
@@ -470,14 +411,10 @@ class CoverageAnalyzer:
             }
             for pos, _vel, times in bf_results
         ]
-        batch_results = compute_access_windows_batch(
+        return compute_access_windows_batch(
             native_stations, traj_dicts,
             self._body_radius_km, cfg.brent_tol_s, cfg.tca_tol_s,
         )
-        return [
-            [AccessWindowResult(**w.to_dict()) for w in traj_windows]
-            for traj_windows in batch_results
-        ]
 
     # -- Internal: batch body-fixed frame transformation ----------------------
 

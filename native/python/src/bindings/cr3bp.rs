@@ -19,6 +19,7 @@ use native_core::{
     },
     dynamics,
     errors::{LeibnizError, LeibnizResult},
+    frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     events::SurfaceEvent,
     integrators,
     propagation::{
@@ -188,9 +189,18 @@ fn convert_cr3bp_output(
         })
         .collect();
 
+    let frame = Frame {
+        origin: FrameOrigin::SystemBarycenter {
+            primary: system.primary.to_string(),
+            secondary: system.secondary.to_string(),
+        },
+        axes: FrameAxes::Inertial(InertialAxes::J2000),
+    };
+
     Ok(Cr3bpConvertedOutput {
         times_s: output_times_s,
         states_km: converted_states,
+        frame,
         primary_name: system.primary.to_string(),
         secondary_name: system.secondary.to_string(),
         primary_positions_km: primary_positions,
@@ -369,6 +379,8 @@ fn generate_cr3bp_orbit_family(
                         propagation_steps,
                     )?,
                     system.distance_scale_km,
+                    system.primary,
+                    system.secondary,
                     Some(point.full_period),
                     Some(energy_to_jacobi(crtbp_energy(
                         &slice6(&point.corrected_state)?,
@@ -436,6 +448,8 @@ fn generate_cr3bp_manifold(
                         &traj.id,
                         traj.samples.states.clone(),
                         system.distance_scale_km,
+                        system.primary,
+                        system.secondary,
                         None,
                         Some(result.corrected_orbit.jacobi),
                     )
@@ -963,6 +977,8 @@ fn trajectory_overlay(
     id: &str,
     states_nd: Vec<[f64; 6]>,
     distance_scale_km: f64,
+    primary: &str,
+    secondary: &str,
     period_nd: Option<f64>,
     jacobi: Option<f64>,
 ) -> Cr3bpTrajectoryOverlay {
@@ -981,6 +997,7 @@ fn trajectory_overlay(
                 ]
             })
             .collect(),
+        frame: Frame::cr3bp_synodic(primary, secondary),
         period_nd,
         jacobi,
     }

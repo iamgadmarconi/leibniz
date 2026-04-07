@@ -11,21 +11,10 @@ from ..types.configs.cr3bp import (
     CR3BPSectionConfig,
 )
 from ..types.models.cr3bp import (
-    CR3BPCenterManifold,
-    CR3BPCenterManifoldMap,
-    CR3BPCoefficientTerm,
-    CR3BPConnectionResult,
-    CR3BPHeteroclinicConnectionSet,
-    CR3BPInitialCondition,
-    CR3BPLibrationPoint,
-    CR3BPLiftPoint,
-    CR3BPManifold,
     CR3BPManifoldDirection,
     CR3BPOrbitAxis,
-    CR3BPOrbitFamily,
     CR3BPOrbitType,
     CR3BPOrbitZenith,
-    CR3BPTrajectoryOverlay,
 )
 
 from leibniz._native import (
@@ -139,19 +128,10 @@ class CR3BP:
 
     # -- Libration points ----------------------------------------------------
 
-    def libration_points(self) -> list[CR3BPLibrationPoint]:
+    def libration_points(self) -> list:
         """Compute all five libration points for this system."""
         raw = _native.generate_cr3bp_libration_points(self._system)
-        return [
-            CR3BPLibrationPoint(
-                id=pt.id,
-                index=pt.index,
-                position_rot_nd=pt.position_rot_nd,
-                position_rot_km=pt.position_rot_km,
-                jacobi=pt.jacobi,
-            )
-            for pt in raw.points
-        ]
+        return raw.points
 
     # -- Initial condition ---------------------------------------------------
 
@@ -167,14 +147,14 @@ class CR3BP:
         target_jacobi: Optional[float] = None,
         phi: float = 0.0,
         psi: float = 0.0,
-    ) -> CR3BPInitialCondition:
+    ):
         """Generate an initial condition for a periodic orbit."""
 
         if not isinstance(family, CR3BPOrbitType):
             family = CR3BPOrbitType(family)
         if not isinstance(zenith, CR3BPOrbitZenith):
             zenith = CR3BPOrbitZenith(zenith)
-        raw = _native.generate_cr3bp_initial_condition(
+        return _native.generate_cr3bp_initial_condition(
             self._system,
             family.value,
             libration_point,
@@ -182,13 +162,6 @@ class CR3BP:
             zenith.value,
             target_jacobi,
             phi, psi,
-        )
-        return CR3BPInitialCondition(
-            family=family,
-            libration_point=libration_point,
-            initial_state=raw.initial_state,
-            period_nd=raw.period_nd,
-            jacobi=raw.jacobi,
         )
 
     # -- Orbit family --------------------------------------------------------
@@ -208,7 +181,7 @@ class CR3BP:
         step_size: float = 0.01,
         max_members: int = 30,
         propagation_steps: int = 1000,
-    ) -> CR3BPOrbitFamily:
+    ):
         """Compute a family of periodic orbits via numerical continuation."""
 
         seed = _make_orbit_seed(
@@ -216,28 +189,11 @@ class CR3BP:
             amplitude_x, amplitude_y, amplitude_z,
             zenith, target_jacobi,
         )
-        raw = _native.generate_cr3bp_orbit_family(
+        return _native.generate_cr3bp_orbit_family(
             self._system,
             seed,
             target_axis.value, target_parameter,
             step_size, max_members, propagation_steps,
-        )
-        return CR3BPOrbitFamily(
-            family=family,
-            libration_point=libration_point,
-            trajectories=[
-                CR3BPTrajectoryOverlay(
-                    id=t.id,
-                    states_rot_km=t.states_rot_km,
-                    period_nd=t.period_nd,
-                    jacobi=t.jacobi,
-                )
-                for t in raw.trajectories
-            ],
-            accepted_count=raw.accepted_count,
-            rejected_count=raw.rejected_count,
-            success_rate=raw.success_rate,
-            iterations=raw.iterations,
         )
 
     # -- Manifold ------------------------------------------------------------
@@ -253,7 +209,7 @@ class CR3BP:
         zenith: CR3BPOrbitZenith = CR3BPOrbitZenith.NORTHERN,
         target_jacobi: Optional[float] = None,
         config: Optional[CR3BPManifoldConfig] = None,
-    ) -> CR3BPManifold:
+    ):
         """Compute stable or unstable invariant manifold of a periodic orbit."""
 
         cfg = config or CR3BPManifoldConfig()
@@ -263,26 +219,10 @@ class CR3BP:
             zenith, target_jacobi,
         )
         manifold_cfg = _make_manifold_config(cfg)
-        raw = _native.generate_cr3bp_manifold(
+        return _native.generate_cr3bp_manifold(
             self._system,
             seed,
             manifold_cfg,
-        )
-        return CR3BPManifold(
-            family=family,
-            libration_point=libration_point,
-            stable=cfg.stable,
-            direction=cfg.direction,
-            success_rate=raw.success_rate,
-            trajectories=[
-                CR3BPTrajectoryOverlay(
-                    id=t.id,
-                    states_rot_km=t.states_rot_km,
-                    period_nd=t.period_nd,
-                    jacobi=t.jacobi,
-                )
-                for t in raw.trajectories
-            ],
         )
 
     # -- Center manifold -----------------------------------------------------
@@ -294,24 +234,13 @@ class CR3BP:
         degree: int = 6,
         energy: float = 0.7,
         section_coord: str = "q3",
-    ) -> CR3BPCenterManifold:
+    ):
         """Compute center manifold expansion at a libration point."""
 
-        raw = _native.generate_cr3bp_center_manifold(
+        return _native.generate_cr3bp_center_manifold(
             self._system,
             libration_point,
             degree, energy, section_coord,
-        )
-        return CR3BPCenterManifold(
-            libration_point=libration_point,
-            degree=degree,
-            energy=energy,
-            section_coord=section_coord,
-            seed_state=raw.seed_state,
-            coefficients=[
-                CR3BPCoefficientTerm(term=c.term, value=c.value)
-                for c in raw.coefficients
-            ],
         )
 
     # -- Center manifold map -------------------------------------------------
@@ -328,7 +257,7 @@ class CR3BP:
         seeding_strategy: str = "axis_aligned",
         n_seeds: Optional[int] = None,
         iterations: Optional[int] = None,
-    ) -> CR3BPCenterManifoldMap:
+    ):
         """Compute Poincare section map of the center manifold."""
 
         kwargs: dict[str, Any] = {
@@ -346,21 +275,7 @@ class CR3BP:
         if iterations is not None:
             kwargs["iterations"] = iterations
 
-        raw = _native.generate_cr3bp_center_manifold_map(**kwargs)
-        return CR3BPCenterManifoldMap(
-            libration_point=libration_point,
-            degree=degree,
-            energy=energy,
-            section_coord=section_coord,
-            axis_x=axis_x,
-            axis_y=axis_y,
-            valid_axes=raw.valid_axes,
-            points=raw.points,
-            coefficients=[
-                CR3BPCoefficientTerm(term=c.term, value=c.value)
-                for c in raw.coefficients
-            ],
-        )
+        return _native.generate_cr3bp_center_manifold_map(**kwargs)
 
     # -- Lift point from center manifold map ---------------------------------
 
@@ -372,22 +287,14 @@ class CR3BP:
         degree: int = 6,
         energy: float = 0.7,
         section_coord: str = "q3",
-    ) -> CR3BPLiftPoint:
+    ):
         """Lift a point from a center manifold map to full state space."""
 
-        raw = _native.lift_cr3bp_center_manifold_map_point(
+        return _native.lift_cr3bp_center_manifold_map_point(
             self._system,
             libration_point,
             degree, energy, section_coord,
             np.asarray(point, dtype=np.float64).reshape(-1),
-        )
-        return CR3BPLiftPoint(
-            libration_point=libration_point,
-            degree=degree,
-            energy=energy,
-            section_coord=section_coord,
-            point=point,
-            seed_state=raw.seed_state,
         )
 
     # -- Heteroclinic connections --------------------------------------------
@@ -401,7 +308,7 @@ class CR3BP:
         target_manifold: Optional[CR3BPManifoldConfig] = None,
         section: Optional[CR3BPSectionConfig] = None,
         search: Optional[CR3BPSearchConfig] = None,
-    ) -> CR3BPHeteroclinicConnectionSet:
+    ):
         """Search for heteroclinic connections between invariant manifolds."""
         src_seed = source_seed or CR3BPConnectionSeed()
         tgt_seed = target_seed or CR3BPConnectionSeed()
@@ -427,7 +334,7 @@ class CR3BP:
         native_config = _make_manifold_config(src_mfld)
         native_section = _make_section_config(sec, srch)
 
-        raw = _native.generate_cr3bp_heteroclinic_connections(
+        return _native.generate_cr3bp_heteroclinic_connections(
             self._system,
             native_source_seed,
             native_target_seed,
@@ -435,35 +342,6 @@ class CR3BP:
             tgt_mfld.stable, tgt_mfld.direction.value,
             native_config,
             native_section,
-        )
-
-        return CR3BPHeteroclinicConnectionSet(
-            section_axis=sec.section_axis,
-            section_offset=raw.section_offset,
-            plane_coords=[sec.plane_coords[0], sec.plane_coords[1]],
-            direction=sec.direction,
-            points_src=raw.points_src,
-            points_tgt=raw.points_tgt,
-            labels=raw.labels,
-            connections=[
-                CR3BPConnectionResult(
-                    id=c.id,
-                    kind=c.kind,
-                    delta_v=c.delta_v,
-                    point2d=c.point2d,
-                    state_u=c.state_u,
-                    state_s=c.state_s,
-                    index_u=c.index_u,
-                    index_s=c.index_s,
-                    trajectory_index_u=c.trajectory_index_u,
-                    trajectory_index_s=c.trajectory_index_s,
-                )
-                for c in raw.connections
-            ],
-            connection_count=raw.connection_count,
-            ballistic_count=raw.ballistic_count,
-            impulsive_count=raw.impulsive_count,
-            best_delta_v=raw.best_delta_v,
         )
 
     # -- State geometry ------------------------------------------------------

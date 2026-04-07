@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional
 
 from ..base import LeibnizBaseModel
-from .epoch import Epoch
-from .lambert import LambertArc
 
 
 class MGATrajectoryModel(str, Enum):
@@ -28,66 +25,6 @@ class MGAAlgorithm(str, Enum):
     SQP = "sqp"
 
 
-class MGADSMLeg(LambertArc):
-    """A single MGA-DSM leg: Lambert arc + optional deep-space maneuver."""
-    dsm_epoch: Optional[Epoch] = None
-    alpha: Optional[float] = None
-    dsm_state_pre: Optional[list[float]] = None
-    dsm_state_post: Optional[list[float]] = None
-    dsm_delta_v: Optional[list[float]] = None  # 3-element
-    dsm_dv: float
-
-
-class MGADSMFlyby(LeibnizBaseModel):
-    body: str
-    epoch: Epoch
-    body_state: list[float]  # 6-element, native boundary
-    v_inf_in: list[float]    # 3-element
-    v_inf_out: list[float]   # 3-element
-    v_inf_in_mag: float
-    v_inf_out_mag: float
-    periapsis_radius_km: float
-    periapsis_altitude_km: float
-    gamma_rad: Optional[float] = None
-    delta_v: float = 0.0
-    turning_angle_rad: float
-    turning_angle_deg: float
-    eccentricity: float
-    semi_major_axis_km: float
-    impact_parameter_km: float
-
-
-class MGADSMDecisionVector(LeibnizBaseModel):
-    launch_vinf: Optional[float] = None
-    launch_dir_u: Optional[float] = None
-    launch_dir_v: Optional[float] = None
-    tof_days: list[float]
-    alpha: Optional[list[float]] = None
-    periapsis_radius_km: Optional[list[float]] = None
-    gamma_rad: Optional[list[float]] = None
-
-
-class MGADSMSolution(LeibnizBaseModel):
-    trajectory_model: MGATrajectoryModel
-    mission_mode: MGAMissionMode
-    total_dv: float
-    onboard_dv: float
-    departure_dv: float
-    arrival_dv: float
-    total_dsm_dv: float
-    launch_vinf: float
-    c3_departure: float
-    v_inf_arrival: float
-    launch_epoch: Epoch
-    tof_days: list[float]
-    total_tof_days: float
-    decision: MGADSMDecisionVector
-    legs: list[MGADSMLeg]
-    flybys: list[MGADSMFlyby]
-    departure_state: list[float]  # 6-element, native boundary
-    arrival_state: list[float]    # 6-element, native boundary
-
-
 class MGASequenceEnumeration(LeibnizBaseModel):
     """Enumeration of valid MGA flyby sequences."""
     departure_body: str
@@ -97,3 +34,11 @@ class MGASequenceEnumeration(LeibnizBaseModel):
     allow_resonant: bool
     sequences: list[list[str]]
     count: int
+
+
+# Response DTO classes (MGADSMLeg, MGADSMFlyby, MGADSMDecisionVector,
+# MGADSMSolution) have been collapsed into native types in leibniz._native
+# (MgaLeg, MgaSolutionFlyby, MgaDecisionVector, MgaSolution).
+#
+# The Pydantic request versions are in types/requests/mga.py for server
+# request parsing compatibility.

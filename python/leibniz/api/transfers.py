@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Union
+from typing import Optional
 
 import numpy as np
 
@@ -15,14 +15,12 @@ from ..types.configs.mga import (
     MGADSMDecisionBoundsConfig,
 )
 from ..types.models.epoch import Epoch
-from ..types.models.flyby import TisserandBodyGrid, TisserandContourData
 from ..types.models.lambert import (
     LambertBranch,
     LambertDirection,
     LambertPath,
 )
 from ..types.models.mga import (
-    MGADSMSolution,
     MGAMissionMode,
     MGASequenceEnumeration,
     MGATrajectoryModel,
@@ -35,22 +33,6 @@ from .results import (
     LambertTransferResult,
     MgaSolutionResult,
 )
-
-_EPOCH_KEYS = ("departure_epoch", "arrival_epoch", "dsm_epoch")
-
-
-def _flatten_epoch_fields(d: dict) -> dict:
-    """Convert Epoch dicts to raw float values for the native backend."""
-    for key in _EPOCH_KEYS:
-        val = d.get(key)
-        if val is None:
-            continue
-        if isinstance(val, dict):
-            d[key] = val["value"]
-        elif isinstance(val, (int, float)):
-            d[key] = float(val)
-    return d
-
 
 class Transfer:
     """Unified transfer analysis: Lambert, porkchop, flyby, Tisserand.
@@ -269,7 +251,7 @@ class Transfer:
         v_inf_max: float = 15.0,
         n_contours: int = 10,
         n_points: int = 100,
-    ) -> list[TisserandBodyGrid]:
+    ) -> list:
         """Compute Tisserand contour grids for one or more bodies."""
         from ..catalog.bodies import BODY_CATALOG
 
@@ -280,22 +262,10 @@ class Transfer:
             entry = BODY_CATALOG.get(name)
             colors.append(entry.color if entry and hasattr(entry, 'color') else "#888888")
 
-        raw_grids = _native.compute_tisserand_grids_transfer(
+        return _native.compute_tisserand_grids_transfer(
             body_names, [v_inf_min, v_inf_max], n_contours, n_points,
             colors=colors,
         )
-
-        return [
-            TisserandBodyGrid(
-                body=g.body_id,
-                color=g.color,
-                contours=[
-                    TisserandContourData(v_inf=c.v_inf, r_p_au=c.r_p_au, r_a_au=c.r_a_au)
-                    for c in g.contours
-                ],
-            )
-            for g in raw_grids
-        ]
 
     # -- MGA: Enumerate sequences --------------------------------------------
 
@@ -399,7 +369,7 @@ class Transfer:
 
     def propagate_mga(
         self,
-        solution: Union[MgaSolutionResult, MGADSMSolution],
+        solution: MgaSolutionResult,
         *,
         samples_per_leg: int = 300,
     ) -> MGAPropagation:
@@ -411,14 +381,9 @@ class Transfer:
         reg = _native.BodyRegistry()
         mu_central = reg.get(self._cb_key).mu
 
-        if isinstance(solution, MgaSolutionResult):
-            launch = solution.launch_epoch_et
-            legs_raw = [leg.to_native_dict() for leg in solution.legs]
-            launch_epoch_obj = solution.launch_epoch
-        else:
-            launch = solution.launch_epoch.value
-            legs_raw = [_flatten_epoch_fields(leg.model_dump()) for leg in solution.legs]
-            launch_epoch_obj = solution.launch_epoch
+        launch = solution.launch_epoch_et
+        legs_raw = [leg.to_native_dict() for leg in solution.legs]
+        launch_epoch_obj = solution.launch_epoch
 
         raw = _native.propagate_mga(
             sequence=sequence,

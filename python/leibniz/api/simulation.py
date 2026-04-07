@@ -4,7 +4,6 @@ import leibniz._native as _native
 
 from ..core.ephemeris import EphemerisService
 from ..core.errors import ValidationError
-from ..types.models.diagnostics import AccelerationDiagnostics
 from ..types.models.dynamics import NBodyDynamics
 from ..types.models.frames import ReframeType
 from ..types.models.groundtrack import GroundTrack
@@ -30,7 +29,7 @@ class SimulationResult:
         self,
         trajectories: dict[str, _native.Trajectory],
         scenario: Scenario,
-        acceleration_diagnostics: Optional[dict[str, AccelerationDiagnostics]] = None,
+        acceleration_diagnostics: Optional[dict[str, _native.AccelerationDiagnostics]] = None,
         body_ephemeris: Optional[dict[str, Any]] = None,
         resolved_maneuver_epochs: Optional[dict[str, list[float]]] = None,
     ) -> None:
@@ -76,7 +75,7 @@ class SimulationResult:
 
     # -- Acceleration diagnostics --------------------------------------------
 
-    def acceleration_diagnostics(self, name: Optional[str] = None) -> Optional[AccelerationDiagnostics]:
+    def acceleration_diagnostics(self, name: Optional[str] = None) -> Optional[_native.AccelerationDiagnostics]:
         """Get acceleration diagnostics for a spacecraft, if available."""
         if name is not None:
             return self._accel_diagnostics.get(name)
@@ -292,7 +291,7 @@ class Simulation:
         )
 
         trajectories: dict[str, _native.Trajectory] = {}
-        accel_diagnostics: dict[str, AccelerationDiagnostics] = {}
+        accel_diagnostics: dict[str, _native.AccelerationDiagnostics] = {}
         resolved_epochs: dict[str, list[float]] = {}
         for name, prop_result in zip(names, prop_results):
             trajectories[name] = prop_result.trajectory

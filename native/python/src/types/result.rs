@@ -282,6 +282,7 @@ pub struct AccelerationDiagnostics {
     pub(crate) term_ids: Vec<String>,
     pub(crate) sample_times: Vec<f64>,
     pub(crate) values_flat: Vec<f64>,
+    pub(crate) frame: Option<String>,
 }
 
 #[pymethods]
@@ -289,6 +290,10 @@ impl AccelerationDiagnostics {
     #[getter]
     fn term_ids(&self) -> Vec<String> {
         self.term_ids.clone()
+    }
+    #[getter]
+    fn frame(&self) -> Option<String> {
+        self.frame.clone()
     }
     #[getter]
     fn sample_times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
@@ -306,7 +311,18 @@ impl AccelerationDiagnostics {
         d.set_item("term_ids", self.term_ids.clone())?;
         d.set_item("sample_times", self.sample_times(py))?;
         d.set_item("values_flat", self.values_flat(py))?;
+        d.set_item("frame", self.frame.clone())?;
         Ok(d)
+    }
+
+    /// Return a copy with the frame label set.
+    fn with_frame(&self, frame: &str) -> Self {
+        AccelerationDiagnostics {
+            term_ids: self.term_ids.clone(),
+            sample_times: self.sample_times.clone(),
+            values_flat: self.values_flat.clone(),
+            frame: Some(frame.to_string()),
+        }
     }
 
     /// Rotate all acceleration vectors from `source_frame` to `target_frame`.
@@ -339,6 +355,7 @@ impl AccelerationDiagnostics {
             term_ids: self.term_ids.clone(),
             sample_times: self.sample_times.clone(),
             values_flat: rotated,
+            frame: Some(target_frame.to_string()),
         })
     }
 
@@ -443,6 +460,7 @@ impl AccelerationDiagnostics {
             term_ids: diag.term_ids,
             sample_times: diag.sample_times,
             values_flat: diag.values_flat,
+            frame: None,
         }
     }
 }

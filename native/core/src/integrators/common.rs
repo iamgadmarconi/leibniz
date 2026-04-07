@@ -80,7 +80,9 @@ pub(crate) fn compute_stages_sparse(
 /// This is the standard adaptive-step error metric shared by RK45 and other
 /// single-error-estimate embedded methods:
 ///
-///     norm = sqrt( (1/dim) * sum_i ( err[i] / (atol + rtol * max(|y[i]|, |y_trial[i]|)) )^2 )
+/// ```text
+/// norm = sqrt( (1/dim) * sum_i ( err[i] / (atol + rtol * max(|y[i]|, |y_trial[i]|)) )^2 )
+/// ```
 ///
 /// DOP853 uses a qualitatively different dual-norm (err5 + 0.01*err3 blending),
 /// so it keeps its own `dop853_error_norm`.
