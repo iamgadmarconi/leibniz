@@ -447,6 +447,8 @@ mod tests {
             lon_rad: 0.0,
             alt_km: 0.0,
             min_elevation_rad: 0.0_f64.to_radians(),
+            body_name: "earth".into(),
+            body_radius_km: EARTH_R,
         }
     }
 
@@ -580,6 +582,8 @@ mod tests {
             lon_rad: 0.0,
             alt_km: 0.0,
             min_elevation_rad: 5.0_f64.to_radians(),
+            body_name: "earth".into(),
+            body_radius_km: EARTH_R,
         };
         let (pos, times) = synthetic_equatorial_orbit(500.0, 1000, 5400.0);
         let windows =
@@ -596,6 +600,8 @@ mod tests {
             lon_rad: 0.0,
             alt_km: 0.0,
             min_elevation_rad: 5.0_f64.to_radians(),
+            body_name: "earth".into(),
+            body_radius_km: EARTH_R,
         };
         // Short arc: satellite starts west, passes over station, goes east
         let (pos, times) = synthetic_equatorial_orbit(500.0, 500, 3000.0);
@@ -619,6 +625,8 @@ mod tests {
             lon_rad: 0.0,
             alt_km: 0.0,
             min_elevation_rad: 5.0_f64.to_radians(),
+            body_name: "earth".into(),
+            body_radius_km: EARTH_R,
         };
         let (pos, times) = synthetic_equatorial_orbit(500.0, 500, 3000.0);
 
@@ -648,6 +656,8 @@ mod tests {
             lon_rad: 0.0,
             alt_km: 0.0,
             min_elevation_rad: 0.0,
+            body_name: "earth".into(),
+            body_radius_km: EARTH_R,
         };
         let r = EARTH_R + 500.0;
         let n = 100;
@@ -692,6 +702,8 @@ mod tests {
             lon_rad: 0.0,
             alt_km: 0.0,
             min_elevation_rad: 5.0_f64.to_radians(),
+            body_name: "earth".into(),
+            body_radius_km: EARTH_R,
         };
         // ~3 orbits at 500 km LEO (~5700s period)
         let (pos, times) = synthetic_equatorial_orbit(500.0, 5000, 17100.0);
