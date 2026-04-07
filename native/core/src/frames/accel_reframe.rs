@@ -3,8 +3,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
         Frame, FrameBundle,
-        frame::{FrameAxes, LocalOrbitalType},
-        rsw_basis_from_rv, vnb_basis_from_rv,
+        frame::{FrameAxes, InertialAxes},
     },
     numerics::{
         interpolation::interp_vector_at,
@@ -186,7 +185,6 @@ pub fn reframe_accel_diagnostics(
 
 /// Whether this frame is the propagation frame (ECLIPJ2000) and needs no rotation.
 fn is_identity_frame(frame: &Frame) -> bool {
-    use crate::frames::frame::InertialAxes;
     matches!(frame.axes, FrameAxes::Inertial(InertialAxes::EclipJ2000))
 }
 
@@ -209,104 +207,113 @@ fn compute_rotation_matrices(
     reference_states: Option<&[Vec<f64>]>,
     reference_times: Option<&[f64]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
-    match (&frame.origin, &frame.axes) {
-        // Inertial frames: ECLIPJ2000→target rotation (constant).
-        (_, FrameAxes::Inertial(ia)) => {
-            use crate::frames::frame::InertialAxes;
-            if *ia == InertialAxes::EclipJ2000 {
-                // Same as propagation frame: identity
-                return Ok(vec![
-                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-                    diag_times.len()
-                ]);
-            }
-            // Constant rotation ECLIPJ2000→target (e.g. J2000 obliquity)
-            let sp = spice.ok_or_else(|| {
-                LeibnizError::Runtime(
-                    "non-ECLIPJ2000 inertial accel reframe requires SPICE backend".into(),
-                )
-            })?;
-            let rot = sp.pxform("ECLIPJ2000", ia.spice_name(), 0.0)?;
-            Ok(vec![rot; diag_times.len()])
-        }
-
-        // CR3BP synodic and body-orbital rotating: orientation module gives
-        // synodic→J2000.  We need ECLIPJ2000→synodic, so compose:
-        //   ECLIPJ2000→J2000  (constant obliquity, from SPICE)
-        //   J2000→synodic     (inverse of orientation module output)
-        (_, FrameAxes::Synodic { .. }) => {
-            let sp = spice.ok_or_else(|| {
-                LeibnizError::Runtime(
-                    "synodic accel reframe requires SPICE backend".into(),
-                )
-            })?;
-            // Constant rotation ECLIPJ2000→J2000 (time-independent obliquity)
-            let eclip_to_j2000 = sp.pxform("ECLIPJ2000", "J2000", 0.0)?;
-            diag_times
-                .iter()
-                .map(|&t| {
-                    let xf = crate::frames::orientation::axes_rotation_to_j2000(
-                        &frame.axes, t, Some(sp), None,
-                    )?;
-                    // xf.rotation: synodic→J2000.  Transpose: J2000→synodic.
-                    let j2000_to_synodic = transpose3(xf.rotation);
-                    // Compose: ECLIPJ2000→synodic = J2000→synodic * ECLIPJ2000→J2000
-                    Ok(mul_mat3(j2000_to_synodic, eclip_to_j2000))
-                })
-                .collect()
-        }
-
-        // Body fixed rotating.
-        (_, FrameAxes::BodyFixed(_)) => {
-            let reference_body = frame.origin.body_name().ok_or_else(|| {
-                LeibnizError::ValueError("body_fixed_rotating requires a reference body".into())
-            })?;
-            let spice = spice.ok_or_else(|| {
-                LeibnizError::Runtime(
-                    "body_fixed_rotating accel reframe requires SPICE backend".into(),
-                )
-            })?;
-            spice.load_kernels()?;
-            let fixed_frame = spice.validate_body_fixed_frame(reference_body)?;
-            spice.pxform_batch("ECLIPJ2000", &fixed_frame, diag_times)
-        }
-
-        // Local orbital: LVLH/RTN use RSW basis, VNB uses VNB basis.
-        (_, FrameAxes::LocalOrbital(lot)) => {
-            let reference_body = frame.origin.body_name().ok_or_else(|| {
-                LeibnizError::ValueError("local orbital frame requires a reference body".into())
-            })?;
-            let ref_states = reference_states.ok_or_else(|| {
-                LeibnizError::ValueError(
-                    "local orbital accel reframe requires reference trajectory states".into(),
-                )
-            })?;
-            let ref_times = reference_times.ok_or_else(|| {
-                LeibnizError::ValueError(
-                    "local orbital accel reframe requires reference trajectory times".into(),
-                )
-            })?;
-            let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
-                LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
-                    rsw_basis_from_rv
-                }
-                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv,
-            };
-            compute_local_orbital_accel_matrices(
-                reference_body,
-                body_ephemeris,
-                ephemeris_times,
-                ref_states,
-                ref_times,
-                diag_times,
-                basis_fn,
-            )
-        }
-
-        (origin, axes) => Err(LeibnizError::validation(format!(
-            "unsupported frame combination for accel reframe: origin={origin}, axes={axes}"
-        ))),
+    // Fast path: ECLIPJ2000 is the propagation frame — identity.
+    if matches!(frame.axes, FrameAxes::Inertial(InertialAxes::EclipJ2000)) {
+        return Ok(vec![
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            diag_times.len()
+        ]);
     }
+
+    let sp = spice.ok_or_else(|| {
+        LeibnizError::Runtime("accel reframe requires SPICE backend".into())
+    })?;
+
+    // Constant rotation ECLIPJ2000→J2000 (time-independent obliquity).
+    let eclip_to_j2000 = sp.pxform("ECLIPJ2000", "J2000", 0.0)?;
+
+    // For LocalOrbital: pre-extract interpolation arrays from the reference
+    // trajectory and body ephemeris so we can compute the relative spacecraft
+    // state at each diagnostic time.
+    let lo_context = if let FrameAxes::LocalOrbital(_) = &frame.axes {
+        let reference_body = frame.origin.body_name().ok_or_else(|| {
+            LeibnizError::ValueError("local orbital frame requires a reference body".into())
+        })?;
+        let ref_states = reference_states.ok_or_else(|| {
+            LeibnizError::ValueError(
+                "local orbital accel reframe requires reference trajectory states".into(),
+            )
+        })?;
+        let ref_times = reference_times.ok_or_else(|| {
+            LeibnizError::ValueError(
+                "local orbital accel reframe requires reference trajectory times".into(),
+            )
+        })?;
+        let ref_positions = body_ephemeris
+            .body_positions(reference_body)
+            .ok_or_else(|| {
+                LeibnizError::ValueError(format!(
+                    "reference body '{reference_body}' not in cached ephemeris"
+                ))
+            })?;
+        let ref_velocities = body_ephemeris.body_velocities(reference_body);
+        let sc_positions: Vec<[f64; 3]> = ref_states
+            .iter()
+            .map(|s| [s[0], s[1], s[2]])
+            .collect();
+        let sc_velocities: Vec<[f64; 3]> = ref_states
+            .iter()
+            .map(|s| {
+                if s.len() >= 6 {
+                    [s[3], s[4], s[5]]
+                } else {
+                    [0.0; 3]
+                }
+            })
+            .collect();
+        Some((
+            sc_positions,
+            sc_velocities,
+            ref_positions,
+            ref_velocities,
+            ref_times,
+            ephemeris_times,
+        ))
+    } else {
+        None
+    };
+
+    diag_times
+        .iter()
+        .map(|&t| {
+            // For LocalOrbital, compute the relative spacecraft state via
+            // interpolation (spacecraft minus reference body).
+            let sc_state_buf;
+            let sc_state = if let Some((
+                sc_pos_arr,
+                sc_vel_arr,
+                body_pos_arr,
+                body_vel_opt,
+                traj_times,
+                eph_times,
+            )) = &lo_context
+            {
+                let sc_pos = interp_vector_at(sc_pos_arr, traj_times, t);
+                let sc_vel = interp_vector_at(sc_vel_arr, traj_times, t);
+                let ref_pos = interp_vector_at(body_pos_arr, eph_times, t);
+                let ref_vel = body_vel_opt
+                    .map(|v| interp_vector_at(v, eph_times, t))
+                    .unwrap_or([0.0; 3]);
+                let rel_pos = sub3(sc_pos, ref_pos);
+                let rel_vel = sub3(sc_vel, ref_vel);
+                sc_state_buf = [
+                    rel_pos[0], rel_pos[1], rel_pos[2],
+                    rel_vel[0], rel_vel[1], rel_vel[2],
+                ];
+                Some(&sc_state_buf)
+            } else {
+                None
+            };
+
+            // axes_rotation_to_j2000 gives axes→J2000.
+            let xf = crate::frames::orientation::axes_rotation_to_j2000(
+                &frame.axes, t, Some(sp), sc_state,
+            )?;
+            // ECLIPJ2000→target = transpose(axes→J2000) * ECLIPJ2000→J2000
+            let j2000_to_target = transpose3(xf.rotation);
+            Ok(mul_mat3(j2000_to_target, eclip_to_j2000))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -341,60 +348,6 @@ fn apply_rotations(diag: &AccelDiagnostics, rotations: &[[[f64; 3]; 3]]) -> Acce
         term_ids: diag.term_ids.clone(),
         values_flat,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Per-frame rotation matrix computation
-// ---------------------------------------------------------------------------
-
-fn compute_local_orbital_accel_matrices(
-    reference_body: &str,
-    body_ephemeris: &FrameBundle,
-    ephemeris_times: &[f64],
-    trajectory_states: &[Vec<f64>],
-    trajectory_times: &[f64],
-    diag_times: &[f64],
-    basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
-) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
-    let ref_positions = body_ephemeris
-        .body_positions(reference_body)
-        .ok_or_else(|| {
-            LeibnizError::ValueError(format!(
-                "reference body '{reference_body}' not in cached ephemeris"
-            ))
-        })?;
-    let ref_velocities = body_ephemeris.body_velocities(reference_body);
-
-    let sc_positions: Vec<[f64; 3]> = trajectory_states
-        .iter()
-        .map(|s| [s[0], s[1], s[2]])
-        .collect();
-    let sc_velocities: Vec<[f64; 3]> = trajectory_states
-        .iter()
-        .map(|s| {
-            if s.len() >= 6 {
-                [s[3], s[4], s[5]]
-            } else {
-                [0.0; 3]
-            }
-        })
-        .collect();
-
-    Ok(diag_times
-        .iter()
-        .map(|&t| {
-            let sc_pos = interp_vector_at(&sc_positions, trajectory_times, t);
-            let sc_vel = interp_vector_at(&sc_velocities, trajectory_times, t);
-            let ref_pos = interp_vector_at(ref_positions, ephemeris_times, t);
-            let ref_vel = ref_velocities
-                .map(|v| interp_vector_at(v, ephemeris_times, t))
-                .unwrap_or([0.0; 3]);
-
-            let rel_pos = sub3(sc_pos, ref_pos);
-            let rel_vel = sub3(sc_vel, ref_vel);
-            basis_fn(rel_pos, rel_vel)
-        })
-        .collect())
 }
 
 #[cfg(test)]
