@@ -7,7 +7,7 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::frame::{FrameAxes, InertialAxes, LocalOrbitalType};
 use crate::frames::{rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv};
-use crate::numerics::math::transpose3;
+use crate::numerics::math::{mul_mat3, transpose3};
 use crate::spice::SpiceBackend;
 
 use super::transform::FrameTransform;
@@ -117,6 +117,66 @@ pub fn j2000_to_axes_rotation(
     spacecraft_state: Option<&[f64; 6]>,
 ) -> LeibnizResult<FrameTransform> {
     axes_rotation_to_j2000(axes, et, spice, spacecraft_state).map(|xf| xf.inverse())
+}
+
+/// Compute the 3x3 rotation matrix from `source` axes to `target` axes.
+///
+/// Composes source->J2000 with J2000->target internally. Callers never need
+/// to know that J2000 is the pivot frame.
+pub fn rotation_between(
+    source: &FrameAxes,
+    target: &FrameAxes,
+    et: f64,
+    spice: Option<&dyn SpiceBackend>,
+    spacecraft_state: Option<&[f64; 6]>,
+) -> LeibnizResult<[[f64; 3]; 3]> {
+    // Short-circuit: same axes
+    if source == target {
+        return Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    }
+
+    let src_to_j2000 = axes_rotation_to_j2000(source, et, spice, spacecraft_state)?.rotation;
+    let tgt_to_j2000 = axes_rotation_to_j2000(target, et, spice, spacecraft_state)?.rotation;
+    // source->target = (target->J2000)^T * (source->J2000)
+    //               = J2000->target * source->J2000
+    Ok(mul_mat3(transpose3(tgt_to_j2000), src_to_j2000))
+}
+
+/// Batch variant of [`rotation_between`].
+///
+/// For `BodyFixed` target axes, uses `pxform_batch` internally.
+pub fn rotation_between_batch(
+    source: &FrameAxes,
+    target: &FrameAxes,
+    epochs: &[f64],
+    spice: Option<&dyn SpiceBackend>,
+    spacecraft_states: Option<&[&[f64; 6]]>,
+) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+    if source == target {
+        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        return Ok(vec![id; epochs.len()]);
+    }
+
+    // If source is constant (inertial), compute it once
+    let src_to_j2000 = axes_rotation_to_j2000(source, 0.0, spice, None)?.rotation;
+    let src_is_constant = !source.is_time_dependent();
+
+    let tgt_to_j2000_batch =
+        axes_rotation_to_j2000_batch(target, epochs, spice, spacecraft_states)?;
+
+    tgt_to_j2000_batch
+        .into_iter()
+        .enumerate()
+        .map(|(i, tgt_to_j2000)| {
+            let s2j = if src_is_constant {
+                src_to_j2000
+            } else {
+                let sc = spacecraft_states.map(|ss| ss[i]);
+                axes_rotation_to_j2000(source, epochs[i], spice, sc)?.rotation
+            };
+            Ok(mul_mat3(transpose3(tgt_to_j2000), s2j))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +356,32 @@ mod tests {
         assert_eq!(result.len(), 2);
         // Different spacecraft states should produce different rotation matrices
         assert!((result[0][0][0] - result[1][0][0]).abs() > 0.1);
+    }
+
+    #[test]
+    fn rotation_between_same_axes_is_identity() {
+        let axes = FrameAxes::Inertial(InertialAxes::J2000);
+        let r = rotation_between(&axes, &axes, 0.0, None, None).unwrap();
+        for i in 0..3 {
+            for j in 0..3 {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!((r[i][j] - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_between_j2000_and_lvlh() {
+        let sc = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0];
+        let source = FrameAxes::Inertial(InertialAxes::J2000);
+        let target = FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh);
+        let r = rotation_between(&source, &target, 0.0, None, Some(&sc)).unwrap();
+        // Applying to [7000, 0, 0] should give [7000, 0, 0] in LVLH (radial)
+        let pos = [7000.0, 0.0, 0.0];
+        let result = crate::numerics::math::mul_mat3_vec3(r, pos);
+        assert!((result[0] - 7000.0).abs() < 1e-6, "radial: {}", result[0]);
+        assert!(result[1].abs() < 1e-6, "along-track: {}", result[1]);
+        assert!(result[2].abs() < 1e-6, "cross-track: {}", result[2]);
     }
 
     #[test]

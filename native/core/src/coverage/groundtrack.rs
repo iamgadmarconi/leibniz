@@ -14,7 +14,7 @@ use crate::{
     frames::{FrameBundle, resolve_body_positions, resolve_trajectory_times},
     numerics::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
-        math::{mul_mat3, mul_mat3_vec3, position, sub3, transpose3},
+        math::{mul_mat3_vec3, position, sub3},
     },
     spice::SpiceBackend,
 };
@@ -149,26 +149,16 @@ pub fn body_fixed_rotations<'a>(
     if n_samples != sample_times.len() {
         return None;
     }
-    // Get body_fixed→J2000 rotations via orientation module (uses pxform_batch internally)
-    let axes = crate::frames::frame::FrameAxes::BodyFixed(reference_body.to_string());
-    let bf_to_j2000 = crate::frames::orientation::axes_rotation_to_j2000_batch(
-        &axes,
-        sample_times,
-        Some(spice),
-        None,
+
+    // ECLIPJ2000 → body-fixed rotations via rotation_between_batch
+    let source_axes = crate::frames::frame::FrameAxes::Inertial(
+        crate::frames::frame::InertialAxes::EclipJ2000,
+    );
+    let target_axes = crate::frames::frame::FrameAxes::BodyFixed(reference_body.to_string());
+    let rotations = crate::frames::orientation::rotation_between_batch(
+        &source_axes, &target_axes, sample_times, Some(spice), None,
     )
     .ok()?;
-
-    // Ground track needs ECLIPJ2000→body_fixed rotations.
-    // Compose: ECLIPJ2000→J2000 (constant obliquity), then J2000→body_fixed (transpose of bf→j2000)
-    let eclip_to_j2000 = spice.pxform("ECLIPJ2000", "J2000", 0.0).ok()?;
-    let rotations = bf_to_j2000
-        .into_iter()
-        .map(|r| {
-            let j2000_to_bf = transpose3(r);
-            mul_mat3(j2000_to_bf, eclip_to_j2000)
-        })
-        .collect();
 
     Some((rotations, ref_positions, sample_times, n_samples))
 }
