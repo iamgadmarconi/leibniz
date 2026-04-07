@@ -2,8 +2,9 @@ use super::types::BurnFrame;
 use crate::{
     dynamics::DynamicsModel,
     errors::LeibnizResult,
+    frames::{rsw_basis_from_rv, vnb_basis_from_rv},
     integrators::{self, EventFn, IntegratorConfig},
-    math::{cross3, mul_mat3_vec3, normalize3},
+    math::{mul_mat3_vec3, transpose3},
     propagation::EventOptions,
 };
 
@@ -106,37 +107,25 @@ pub(super) fn resolve_dv(
                 state[4] - frame_origin[4],
                 state[5] - frame_origin[5],
             ];
-            let r_hat = normalize3(r).unwrap_or([1.0, 0.0, 0.0]);
-            let h = cross3(r, v);
-            let w_hat = normalize3(h).unwrap_or([0.0, 0.0, 1.0]);
-            let s_hat = cross3(w_hat, r_hat);
-            let dcm = [
-                [r_hat[0], s_hat[0], w_hat[0]],
-                [r_hat[1], s_hat[1], w_hat[1]],
-                [r_hat[2], s_hat[2], w_hat[2]],
-            ];
+            // basis rows are [R, S, W] in inertial coords (inertial→LOF).
+            // Transpose to get LOF→inertial for rotating dv into inertial.
+            let dcm = transpose3(rsw_basis_from_rv(r, v));
             mul_mat3_vec3(dcm, *dv)
         }
         BurnFrame::Vnb => {
-            let v = [
-                state[3] - frame_origin[3],
-                state[4] - frame_origin[4],
-                state[5] - frame_origin[5],
-            ];
             let r = [
                 state[0] - frame_origin[0],
                 state[1] - frame_origin[1],
                 state[2] - frame_origin[2],
             ];
-            let v_hat = normalize3(v).unwrap_or([1.0, 0.0, 0.0]);
-            let h = cross3(r, v);
-            let n_hat = normalize3(h).unwrap_or([0.0, 0.0, 1.0]);
-            let b_hat = cross3(v_hat, n_hat);
-            let dcm = [
-                [v_hat[0], n_hat[0], b_hat[0]],
-                [v_hat[1], n_hat[1], b_hat[1]],
-                [v_hat[2], n_hat[2], b_hat[2]],
+            let v = [
+                state[3] - frame_origin[3],
+                state[4] - frame_origin[4],
+                state[5] - frame_origin[5],
             ];
+            // basis rows are [V, N, B] in inertial coords (inertial→LOF).
+            // Transpose to get LOF→inertial for rotating dv into inertial.
+            let dcm = transpose3(vnb_basis_from_rv(r, v));
             mul_mat3_vec3(dcm, *dv)
         }
     }
