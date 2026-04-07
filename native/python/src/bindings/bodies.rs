@@ -100,31 +100,27 @@ impl PyCelestialBody {
 
     #[getter]
     fn atmo_rho0(&self) -> f64 {
-        self.inner
-            .physical
-            .atmosphere
-            .map_or(0.0, |a| a.rho0)
+        self.inner.physical.atmosphere.map_or(0.0, |a| a.rho0)
     }
 
     #[getter]
     fn atmo_h0(&self) -> f64 {
-        self.inner
-            .physical
-            .atmosphere
-            .map_or(0.0, |a| a.h0_km)
+        self.inner.physical.atmosphere.map_or(0.0, |a| a.h0_km)
     }
 
     #[getter]
     fn atmo_scale_h(&self) -> f64 {
-        self.inner
-            .physical
-            .atmosphere
-            .map_or(0.0, |a| a.scale_h_km)
+        self.inner.physical.atmosphere.map_or(0.0, |a| a.scale_h_km)
     }
 
     /// State [x,y,z,vx,vy,vz] (km, km/s) relative to observer at epoch_et.
     #[pyo3(signature = (epoch_et, observer, frame = "ECLIPJ2000"))]
-    fn state_at(&self, epoch_et: f64, observer: &PyCelestialBody, frame: &str) -> PyResult<[f64; 6]> {
+    fn state_at(
+        &self,
+        epoch_et: f64,
+        observer: &PyCelestialBody,
+        frame: &str,
+    ) -> PyResult<[f64; 6]> {
         let spice = global_native_spice().map_err(to_py_err)?;
         self.inner
             .state_at(epoch_et, &observer.inner, frame, spice)
@@ -199,9 +195,10 @@ impl PyMultiBodyStates {
 
     /// States for a single body as ndarray(n_times, 6).
     fn body_states<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let states = self.inner.body_states(name).ok_or_else(|| {
-            PyKeyError::new_err(format!("Unknown body: '{name}'"))
-        })?;
+        let states = self
+            .inner
+            .body_states(name)
+            .ok_or_else(|| PyKeyError::new_err(format!("Unknown body: '{name}'")))?;
         // states is &[f64] of length n_times * 6 — reshape to (n_times, 6)
         let n = self.inner.n_times;
         let rows: Vec<Vec<f64>> = (0..n)
@@ -217,13 +214,12 @@ impl PyMultiBodyStates {
         py: Python<'py>,
         name: &str,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let states = self.inner.body_states(name).ok_or_else(|| {
-            PyKeyError::new_err(format!("Unknown body: '{name}'"))
-        })?;
+        let states = self
+            .inner
+            .body_states(name)
+            .ok_or_else(|| PyKeyError::new_err(format!("Unknown body: '{name}'")))?;
         let n = self.inner.n_times;
-        let rows: Vec<Vec<f64>> = (0..n)
-            .map(|i| states[i * 6..i * 6 + 3].to_vec())
-            .collect();
+        let rows: Vec<Vec<f64>> = (0..n).map(|i| states[i * 6..i * 6 + 3].to_vec()).collect();
         PyArray2::from_vec2(py, &rows)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }

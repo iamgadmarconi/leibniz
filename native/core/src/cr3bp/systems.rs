@@ -1,5 +1,7 @@
-use crate::bodies::{BodyRegistry, CelestialBody};
-use crate::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    bodies::{BodyRegistry, CelestialBody},
+    errors::{LeibnizError, LeibnizResult},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cr3bpSystemId {
@@ -128,7 +130,9 @@ impl Cr3bpSystemDescriptor {
                 secondary_name
             )));
         }
-        Ok(Cr3bpDynamicSystem::from_bodies(primary, secondary, distance))
+        Ok(Cr3bpDynamicSystem::from_bodies(
+            primary, secondary, distance,
+        ))
     }
 }
 

@@ -1,13 +1,10 @@
-use super::{
-    FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length,
-};
+use super::{FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length};
 use crate::{
     cr3bp::Cr3bpSystemDescriptor,
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        FrameBundle, FrameContext, interp_vector_at, mul_mat3_vec3,
+        FrameBundle, FrameContext, frame::FrameOrigin, interp_vector_at, mul_mat3_vec3,
         resolve_body_positions, synodic_rotation_matrix,
-        frame::FrameOrigin,
     },
     spice::SpiceBackend,
 };

@@ -25,6 +25,7 @@ pub fn normalize_frame_type(frame_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
     use crate::frames::{Frame, FrameParamValue};
 
     #[test]

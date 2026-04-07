@@ -42,12 +42,16 @@ impl FrameService {
         }
 
         match super::normalize_frame_type(frame_type).as_str() {
-            "sun_inertial" | "body_inertial" => {
-                Ok(super::math::body_inertial(positions_flat, ref_positions_flat, n_points))
-            }
-            "body_orbital_rotating" => {
-                Ok(super::math::body_rotating(positions_flat, ref_positions_flat, n_points))
-            }
+            "sun_inertial" | "body_inertial" => Ok(super::math::body_inertial(
+                positions_flat,
+                ref_positions_flat,
+                n_points,
+            )),
+            "body_orbital_rotating" => Ok(super::math::body_rotating(
+                positions_flat,
+                ref_positions_flat,
+                n_points,
+            )),
             other => Err(LeibnizError::ValueError(format!(
                 "frame_type '{other}' does not support flat position transforms; expected sun_inertial|body_inertial|body_orbital_rotating"
             ))),
@@ -169,7 +173,8 @@ mod tests {
             reference_times: None,
         };
 
-        let result = FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
+        let result =
+            FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
         assert_eq!(
             result
                 .body_ephemeris
@@ -196,7 +201,8 @@ mod tests {
             reference_times: None,
         };
 
-        let result = FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
+        let result =
+            FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
         let moon_positions = result
             .body_ephemeris
             .body_positions("moon")
@@ -268,7 +274,8 @@ mod tests {
             reference_times: None,
         };
 
-        let result = FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
+        let result =
+            FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
         let moon_positions = result
             .body_ephemeris
             .body_positions("moon")

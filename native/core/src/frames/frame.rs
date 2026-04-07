@@ -206,10 +206,7 @@ impl Frame {
     }
 
     /// CR3BP synodic rotating frame centered on system barycenter.
-    pub fn cr3bp_synodic(
-        primary: impl Into<String>,
-        secondary: impl Into<String>,
-    ) -> Self {
+    pub fn cr3bp_synodic(primary: impl Into<String>, secondary: impl Into<String>) -> Self {
         let p = primary.into();
         let s = secondary.into();
         Self {
@@ -301,11 +298,13 @@ impl Frame {
         reference_body: &str,
         frame_params: &std::collections::HashMap<String, crate::frames::FrameParamValue>,
     ) -> crate::errors::LeibnizResult<Self> {
-        use crate::errors::{LeibnizError, LeibnizResult};
-        use crate::frames::spec::{
-            normalize_body_name, normalize_frame_type,
+        use crate::{
+            errors::{LeibnizError, LeibnizResult},
+            frames::{
+                FrameParamValue,
+                spec::{normalize_body_name, normalize_frame_type},
+            },
         };
-        use crate::frames::FrameParamValue;
 
         fn expect_no_params(
             frame_params: &std::collections::HashMap<String, FrameParamValue>,
@@ -315,7 +314,11 @@ impl Frame {
             }
             let mut keys = frame_params.keys().collect::<Vec<_>>();
             keys.sort();
-            let keys_str = keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ");
+            let keys_str = keys
+                .iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             Err(LeibnizError::ValueError(format!(
                 "frame does not accept frame_params; unexpected keys: {keys_str}"
             )))
@@ -348,7 +351,11 @@ impl Frame {
             if unexpected.is_empty() {
                 return Ok(());
             }
-            let keys_str = unexpected.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ");
+            let keys_str = unexpected
+                .iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             Err(LeibnizError::ValueError(format!(
                 "frame does not accept frame_params keys: {keys_str}"
             )))
@@ -508,7 +515,10 @@ mod tests {
 
     #[test]
     fn frame_origin_display() {
-        assert_eq!(FrameOrigin::CentralBody("earth".into()).to_string(), "earth");
+        assert_eq!(
+            FrameOrigin::CentralBody("earth".into()).to_string(),
+            "earth"
+        );
         assert_eq!(
             FrameOrigin::SystemBarycenter {
                 primary: "earth".into(),

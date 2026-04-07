@@ -670,8 +670,12 @@ mod tests {
     #[test]
     fn catalog_keys_are_lowercase() {
         for body in default_bodies() {
-            assert_eq!(body.key, body.key.to_ascii_lowercase(),
-                "Body key '{}' is not lowercase", body.key);
+            assert_eq!(
+                body.key,
+                body.key.to_ascii_lowercase(),
+                "Body key '{}' is not lowercase",
+                body.key
+            );
         }
     }
 
@@ -689,7 +693,12 @@ mod tests {
         let bodies = default_bodies();
         let mut seen = std::collections::HashSet::new();
         for body in &bodies {
-            assert!(seen.insert(body.naif_id), "Duplicate NAIF ID: {} ({})", body.naif_id, body.key);
+            assert!(
+                seen.insert(body.naif_id),
+                "Duplicate NAIF ID: {} ({})",
+                body.naif_id,
+                body.key
+            );
         }
     }
 
@@ -699,8 +708,12 @@ mod tests {
         let keys: std::collections::HashSet<&str> = bodies.iter().map(|b| b.key.as_str()).collect();
         for body in &bodies {
             if let Some(parent) = &body.physical.orbital_parent_key {
-                assert!(keys.contains(parent.as_str()),
-                    "Body '{}' has parent '{}' which is not in catalog", body.key, parent);
+                assert!(
+                    keys.contains(parent.as_str()),
+                    "Body '{}' has parent '{}' which is not in catalog",
+                    body.key,
+                    parent
+                );
             }
         }
     }

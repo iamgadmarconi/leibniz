@@ -2,8 +2,9 @@ use crate::{
     dynamics::perturbations::AccelDiagnostics,
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        Frame, FrameBundle, rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
+        Frame, FrameBundle,
         frame::{FrameAxes, FrameOrigin, LocalOrbitalType},
+        rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
     },
     interpolation::interp_vector_at,
     math::{mul_mat3_vec3, sub3},
@@ -206,12 +207,10 @@ fn compute_rotation_matrices(
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
     match (&frame.origin, &frame.axes) {
         // Inertial frames: identity.
-        (_, FrameAxes::Inertial(_)) => {
-            Ok(vec![
-                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-                diag_times.len()
-            ])
-        }
+        (_, FrameAxes::Inertial(_)) => Ok(vec![
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            diag_times.len()
+        ]),
 
         // CR3BP synodic rotating (must precede the generic Synodic arm).
         (FrameOrigin::SystemBarycenter { primary, secondary }, FrameAxes::Synodic { .. }) => {
@@ -447,8 +446,7 @@ fn compute_local_orbital_accel_matrices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::FrameBody;
-    use crate::math::norm3;
+    use crate::{frames::FrameBody, math::norm3};
 
     fn make_diagnostics(
         sample_times: Vec<f64>,

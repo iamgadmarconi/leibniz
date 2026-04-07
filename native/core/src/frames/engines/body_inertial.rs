@@ -1,9 +1,5 @@
 use super::{FrameTransformResult, require_reference_positions, transform_relative_frame};
-use crate::{
-    errors::LeibnizResult,
-    frames::FrameContext,
-    spice::SpiceBackend,
-};
+use crate::{errors::LeibnizResult, frames::FrameContext, spice::SpiceBackend};
 
 pub(crate) fn transform(
     _spice: Option<&dyn SpiceBackend>,

@@ -10,8 +10,7 @@
 
 pub mod catalog;
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::{collections::HashMap, sync::OnceLock};
 
 use crate::{
     errors::{LeibnizError, LeibnizResult},
@@ -298,9 +297,9 @@ impl BodyRegistry {
         let mut body_names = Vec::with_capacity(n_bodies);
 
         for &name in names {
-            let body = self.get(name).ok_or_else(|| {
-                LeibnizError::validation(format!("Unknown body: '{name}'"))
-            })?;
+            let body = self
+                .get(name)
+                .ok_or_else(|| LeibnizError::validation(format!("Unknown body: '{name}'")))?;
             body_names.push(body.key.clone());
 
             if body.naif_id == observer_body.naif_id {
@@ -428,12 +427,15 @@ impl BodyRegistry {
 
         let mut tables = Vec::with_capacity(names.len());
         for &name in names {
-            let body = self.get(name).ok_or_else(|| {
-                LeibnizError::validation(format!("Unknown body: '{name}'"))
-            })?;
+            let body = self
+                .get(name)
+                .ok_or_else(|| LeibnizError::validation(format!("Unknown body: '{name}'")))?;
 
             let (positions, velocities) = if body.naif_id == observer_body.naif_id {
-                (vec![0.0; sample_times.len() * 3], vec![0.0; sample_times.len() * 3])
+                (
+                    vec![0.0; sample_times.len() * 3],
+                    vec![0.0; sample_times.len() * 3],
+                )
             } else {
                 let states = spice.spkezr_batch(
                     &body.naif_id.to_string(),
@@ -585,8 +587,8 @@ mod tests {
             times: vec![0.0, 1.0, 2.0],
             states_flat: vec![
                 // Earth: 3 states of [1,2,3,4,5,6], [7,8,9,10,11,12], [13,14,15,16,17,18]
-                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
-                15.0, 16.0, 17.0, 18.0, // Mars: 3 states
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0, 17.0, 18.0, // Mars: 3 states
                 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0, 1100.0,
                 1200.0, 1300.0, 1400.0, 1500.0, 1600.0, 1700.0, 1800.0,
             ],

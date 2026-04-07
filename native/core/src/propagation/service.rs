@@ -56,7 +56,9 @@ fn build_trajectory_owned(
         Some(EventOutcome {
             time: result.event_time.unwrap_or(f64::NAN),
             state: result.event_state.unwrap_or_default(),
-            edge: result.event_edge.unwrap_or(crate::events::EventEdge::AtSurface),
+            edge: result
+                .event_edge
+                .unwrap_or(crate::events::EventEdge::AtSurface),
             value: result.event_value.unwrap_or(f64::NAN),
         })
     } else {

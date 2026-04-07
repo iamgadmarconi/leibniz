@@ -347,7 +347,11 @@ pub fn integrate_fixed(
                 )?;
 
                 let g_hit = event_cb.eval(t_hit, &y_hit_buf)?;
-                let edge = if g_prev < 0.0 { crate::events::EventEdge::Rising } else { crate::events::EventEdge::Falling };
+                let edge = if g_prev < 0.0 {
+                    crate::events::EventEdge::Rising
+                } else {
+                    crate::events::EventEdge::Falling
+                };
 
                 if !event_hit {
                     event_hit = true;
