@@ -18,7 +18,7 @@ use native_core::{
         libration_points, list_named_systems, named_system, prepare_center_manifold_runtime,
     },
     dynamics,
-    errors::LeibnizResult,
+    errors::{LeibnizError, LeibnizResult},
     events::SurfaceEvent,
     integrators,
     propagation::{
@@ -458,6 +458,7 @@ fn generate_cr3bp_manifold(
 #[pyfunction]
 #[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3"))]
 fn generate_cr3bp_center_manifold(
+    py: Python<'_>,
     system_id: &str,
     libration_point: usize,
     degree: usize,
@@ -467,34 +468,41 @@ fn generate_cr3bp_center_manifold(
     let system = named_system(system_id).map_err(to_py_err)?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
-    let prepared =
-        prepare_center_manifold_runtime(system.mu, libration_point, degree).map_err(to_py_err)?;
-    let reduced = lift_plane_to_center_manifold(
-        [0.0, 0.0],
-        section_coord,
-        energy,
-        prepared.runtime.energy_polynomial(),
-        prepared.runtime.tables(),
-        1.0e-3,
-        2.0,
-        40,
-        false,
-        1.0e-12,
-    )
-    .ok_or_else(|| PyValueError::new_err("failed to lift center-manifold seed"))?;
-    let seed_state =
-        reduced_to_synodic(system.mu, libration_point, reduced, degree).map_err(to_py_err)?;
+    let mu = system.mu;
+    let (seed_state, coefficients) = py
+        .detach(move || -> LeibnizResult<_> {
+            let prepared = prepare_center_manifold_runtime(mu, libration_point, degree)?;
+            let reduced = lift_plane_to_center_manifold(
+                [0.0, 0.0],
+                section_coord,
+                energy,
+                prepared.runtime.energy_polynomial(),
+                prepared.runtime.tables(),
+                1.0e-3,
+                2.0,
+                40,
+                false,
+                1.0e-12,
+            )
+            .ok_or_else(|| {
+                LeibnizError::ValueError("failed to lift center-manifold seed".into())
+            })?;
+            let seed_state = reduced_to_synodic(mu, libration_point, reduced, degree)?;
+            let coefficients = coefficients_to_rows(
+                prepared.runtime.energy_polynomial(),
+                prepared.runtime.tables(),
+            );
+            Ok((seed_state.to_vec(), coefficients))
+        })
+        .map_err(to_py_err)?;
     Ok(Cr3bpCenterManifoldResult {
         system: system.id.as_str().to_string(),
         libration_point: libration_point.index(),
         degree,
         energy,
         section_coord: section_coord_label(section_coord).to_string(),
-        seed_state: seed_state.to_vec(),
-        coefficients: coefficients_to_rows(
-            prepared.runtime.energy_polynomial(),
-            prepared.runtime.tables(),
-        ),
+        seed_state,
+        coefficients,
     })
 }
 
@@ -578,7 +586,7 @@ fn generate_cr3bp_center_manifold_map(
 
 #[pyfunction]
 fn lift_cr3bp_center_manifold_map_point<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     system_id: &str,
     libration_point: usize,
     degree: usize,
@@ -593,31 +601,38 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
     if plane.len() < 2 {
         return Err(PyValueError::new_err("point must contain two values"));
     }
-    let prepared =
-        prepare_center_manifold_runtime(system.mu, libration_point, degree).map_err(to_py_err)?;
-    let reduced = lift_plane_to_center_manifold(
-        [plane[0], plane[1]],
-        section_coord,
-        energy,
-        prepared.runtime.energy_polynomial(),
-        prepared.runtime.tables(),
-        1.0e-3,
-        2.0,
-        40,
-        false,
-        1.0e-12,
-    )
-    .ok_or_else(|| PyValueError::new_err("failed to lift center-manifold point"))?;
-    let seed_state =
-        reduced_to_synodic(system.mu, libration_point, reduced, degree).map_err(to_py_err)?;
+    let plane_point = [plane[0], plane[1]];
+    let mu = system.mu;
+    let seed_state = py
+        .detach(move || -> LeibnizResult<_> {
+            let prepared = prepare_center_manifold_runtime(mu, libration_point, degree)?;
+            let reduced = lift_plane_to_center_manifold(
+                plane_point,
+                section_coord,
+                energy,
+                prepared.runtime.energy_polynomial(),
+                prepared.runtime.tables(),
+                1.0e-3,
+                2.0,
+                40,
+                false,
+                1.0e-12,
+            )
+            .ok_or_else(|| {
+                LeibnizError::ValueError("failed to lift center-manifold point".into())
+            })?;
+            let seed_state = reduced_to_synodic(mu, libration_point, reduced, degree)?;
+            Ok(seed_state.to_vec())
+        })
+        .map_err(to_py_err)?;
     Ok(Cr3bpLiftPointResult {
         system: system.id.as_str().to_string(),
         libration_point: libration_point.index(),
         degree,
         energy,
         section_coord: section_coord_label(section_coord).to_string(),
-        point: vec![plane[0], plane[1]],
-        seed_state: seed_state.to_vec(),
+        point: vec![plane_point[0], plane_point[1]],
+        seed_state,
     })
 }
 
@@ -692,8 +707,9 @@ fn generate_cr3bp_heteroclinic_connections(
     let delta_v_tol = section.delta_v_tol;
     let ballistic_tol = section.ballistic_tol;
     let eps2d = section.eps2d;
-    // Clone strings so they can be used both inside the closure and after.
-    let labels_for_closure = (plane_coord0.clone(), plane_coord1.clone());
+    // Clone for the result fields; originals move into the closure.
+    let plane_coords_result = vec![plane_coord0.clone(), plane_coord1.clone()];
+    let labels_for_closure = (plane_coord0, plane_coord1);
 
     let result = py
         .detach(move || -> LeibnizResult<_> {
@@ -778,7 +794,7 @@ fn generate_cr3bp_heteroclinic_connections(
         system: system.id.as_str().to_string(),
         section_axis,
         section_offset,
-        plane_coords: vec![plane_coord0.clone(), plane_coord1.clone()],
+        plane_coords: plane_coords_result.clone(),
         direction: section_direction,
         points_src: result
             .source_points2d
@@ -790,7 +806,7 @@ fn generate_cr3bp_heteroclinic_connections(
             .iter()
             .map(|point| point.to_vec())
             .collect(),
-        labels: vec![plane_coord0, plane_coord1],
+        labels: plane_coords_result,
         connection_count: result.candidates.len(),
         ballistic_count,
         impulsive_count,
