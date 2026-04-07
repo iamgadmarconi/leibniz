@@ -3,6 +3,7 @@ use crate::{
     dynamics::{
         DynamicsRequest, DynamicsService, PropagationDynamics,
         cache::CacheStats,
+        context::StateFrame,
         perturbations::{AccelDiagnostics, egm_service::egm_cache_snapshot},
         providers::{ProviderCacheStats, ProviderRuntimeSet},
     },
@@ -13,16 +14,25 @@ use crate::{
         types::ImpulsiveBurnSpec,
     },
     observability::run_observed,
-    trajectory::{FrameOrigin, Trajectory, TrajectoryFrame, TrajectoryMetadata},
+    trajectory::{Frame, FrameAxes, FrameOrigin, InertialAxes, Trajectory, TrajectoryMetadata},
     validation::{Validatable, Validated},
 };
 
+/// Outcome of an event detection during propagation.
+///
+/// Produced when an event function's zero-crossing is detected and located.
+/// `None` at the `PropagationResponse` level means no event was triggered.
+#[derive(Debug, Clone)]
+pub struct EventOutcome {
+    /// Time at which the event surface was crossed.
+    pub time: f64,
+    /// State vector at the event epoch.
+    pub state: Vec<f64>,
+}
+
 pub struct PropagationResponse {
     pub trajectory: Trajectory,
-    pub derivatives_flat: Vec<f64>,
-    pub event_hit: bool,
-    pub event_time: Option<f64>,
-    pub event_state: Option<Vec<f64>>,
+    pub event: Option<EventOutcome>,
     pub accel_diagnostics: Option<AccelDiagnostics>,
     pub resolved_maneuver_epochs: Vec<f64>,
     pub provider_cache_stats: ProviderCacheStats,
@@ -36,20 +46,38 @@ fn build_trajectory_owned(
     model: &dyn PropagationDynamics,
     epoch_et: Option<f64>,
     origin: FrameOrigin,
-) -> LeibnizResult<(Trajectory, bool, Option<f64>, Option<Vec<f64>>)> {
+) -> LeibnizResult<(Trajectory, Option<EventOutcome>)> {
     let ctx = model.context();
-    let event_hit = result.event_hit;
-    let event_time = result.event_time;
-    let event_state = result.event_state;
+    let event = if result.event_hit {
+        Some(EventOutcome {
+            time: result.event_time.unwrap_or(f64::NAN),
+            state: result.event_state.unwrap_or_default(),
+        })
+    } else {
+        None
+    };
+    // Map DynamicsContext.frame (StateFrame) → FrameAxes
+    let axes = match ctx.frame {
+        StateFrame::InertialCartesian => FrameAxes::Inertial(InertialAxes::J2000),
+        StateFrame::Cr3bpRotating => match &origin {
+            FrameOrigin::SystemBarycenter { primary, secondary } => FrameAxes::Synodic {
+                primary: primary.clone(),
+                secondary: secondary.clone(),
+            },
+            _ => FrameAxes::Synodic {
+                primary: "unknown".into(),
+                secondary: "unknown".into(),
+            },
+        },
+        StateFrame::Unknown => FrameAxes::Unknown,
+    };
+    let frame = Frame::new(origin, axes);
     let trajectory = Trajectory::new(
         result.times,
         result.states_flat,
         result.dim,
-        TrajectoryFrame {
-            state_frame: ctx.frame,
-            units: ctx.units,
-            origin,
-        },
+        frame,
+        ctx.units,
         TrajectoryMetadata {
             epoch_et,
             state_layout: ctx.state_layout,
@@ -58,7 +86,7 @@ fn build_trajectory_owned(
         },
         Some(result.derivatives_flat),
     )?;
-    Ok((trajectory, event_hit, event_time, event_state))
+    Ok((trajectory, event))
 }
 
 pub struct PropagationService;
@@ -101,21 +129,17 @@ impl PropagationService {
             &result,
             prepared.model.as_ref(),
         );
-        let (trajectory, event_hit, event_time, event_state) = build_trajectory_owned(
+        let (trajectory, event) = build_trajectory_owned(
             result,
             prepared.model.as_ref(),
             prepared.epoch_et,
             prepared.origin,
         )?;
-        let derivatives_flat = trajectory.derivatives_flat().unwrap_or(&[]).to_vec();
         let provider_cache_stats = prepared.providers.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
             trajectory,
-            derivatives_flat,
-            event_hit,
-            event_time,
-            event_state,
+            event,
             accel_diagnostics,
             resolved_maneuver_epochs: Vec::new(),
             provider_cache_stats,
@@ -168,21 +192,17 @@ impl PropagationService {
             &result,
             prepared.model.as_ref(),
         );
-        let (trajectory, event_hit, event_time, event_state) = build_trajectory_owned(
+        let (trajectory, event) = build_trajectory_owned(
             result,
             prepared.model.as_ref(),
             prepared.epoch_et,
             prepared.origin,
         )?;
-        let derivatives_flat = trajectory.derivatives_flat().unwrap_or(&[]).to_vec();
         let provider_cache_stats = prepared.providers.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
             trajectory,
-            derivatives_flat,
-            event_hit,
-            event_time,
-            event_state,
+            event,
             accel_diagnostics,
             resolved_maneuver_epochs,
             provider_cache_stats,

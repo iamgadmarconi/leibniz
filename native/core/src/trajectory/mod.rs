@@ -3,6 +3,9 @@
 //! A [`Trajectory`] holds a time-ordered sequence of states produced by a
 //! propagator, together with the [`TrajectoryFrame`] that describes the
 //! coordinate system and origin those states are expressed in.
+//!
+//! Frame type definitions live in [`crate::frames`]; this module re-exports
+//! them for backward compatibility.
 
 pub mod transform;
 
@@ -14,29 +17,9 @@ use crate::{
     interpolation::{hermite_resample_matrix, resample_matrix},
 };
 
-/// What the trajectory positions are measured relative to.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum FrameOrigin {
-    CentralBody(String),
-    SystemBarycenter { primary: String, secondary: String },
-    Sun,
-}
-
-impl FrameOrigin {
-    /// Returns the primary body name, if one exists.
-    ///
-    /// - `CentralBody("earth")` -> `Some("earth")`
-    /// - `SystemBarycenter { primary: "earth", .. }` -> `Some("earth")`
-    /// - `Sun` -> `None`
-    pub fn body_name(&self) -> Option<&str> {
-        match self {
-            Self::CentralBody(name) => Some(name),
-            Self::SystemBarycenter { primary, .. } => Some(primary),
-            Self::Sun => None,
-        }
-    }
-}
+// Re-export from frames module so existing `use trajectory::FrameOrigin` works.
+pub use crate::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
+pub use crate::frames::{FrameTransform, FrameTransformService};
 
 /// Frame context attached to every trajectory. Immutable value type.
 #[derive(Clone, Debug, PartialEq)]
@@ -90,13 +73,17 @@ pub struct TrajectoryMetadata {
 ///
 /// Stores data in the propagation-native frame. Use `TrajectoryTransform` to
 /// convert to other frames on demand.
+///
+/// Internally stores a [`Frame`] (origin + axes) and [`UnitSystem`] separately,
+/// following the Origin + Axes separation pattern.
 #[derive(Clone, Debug)]
 pub struct Trajectory {
     times: Vec<f64>,
     states_flat: Vec<f64>,
     derivatives_flat: Option<Vec<f64>>,
     dim: usize,
-    frame: TrajectoryFrame,
+    frame: Frame,
+    units: UnitSystem,
     metadata: TrajectoryMetadata,
 }
 
@@ -112,7 +99,8 @@ impl Trajectory {
         times: Vec<f64>,
         states_flat: Vec<f64>,
         dim: usize,
-        frame: TrajectoryFrame,
+        frame: Frame,
+        units: UnitSystem,
         metadata: TrajectoryMetadata,
         derivatives_flat: Option<Vec<f64>>,
     ) -> LeibnizResult<Self> {
@@ -143,8 +131,25 @@ impl Trajectory {
             derivatives_flat,
             dim,
             frame,
+            units,
             metadata,
         })
+    }
+
+    /// Create a new `Trajectory` from a legacy [`TrajectoryFrame`].
+    ///
+    /// Convenience constructor for backward compatibility during migration.
+    pub fn from_legacy(
+        times: Vec<f64>,
+        states_flat: Vec<f64>,
+        dim: usize,
+        legacy_frame: TrajectoryFrame,
+        metadata: TrajectoryMetadata,
+        derivatives_flat: Option<Vec<f64>>,
+    ) -> LeibnizResult<Self> {
+        let frame = Frame::from_legacy(&legacy_frame);
+        let units = legacy_frame.units;
+        Self::new(times, states_flat, dim, frame, units, metadata, derivatives_flat)
     }
 
     /// Propagation-relative time values.
@@ -172,9 +177,19 @@ impl Trajectory {
         self.dim
     }
 
-    /// Frame context the data is expressed in.
-    pub fn frame(&self) -> &TrajectoryFrame {
+    /// Frame (origin + axes) the data is expressed in.
+    pub fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    /// Reconstruct the legacy [`TrajectoryFrame`] for backward compatibility.
+    pub fn legacy_frame(&self) -> TrajectoryFrame {
+        self.frame.to_legacy(self.units)
+    }
+
+    /// Unit system for the trajectory data.
+    pub fn units(&self) -> UnitSystem {
+        self.units
     }
 
     /// Propagation metadata.
@@ -210,7 +225,8 @@ impl Trajectory {
         Vec<f64>,
         Vec<f64>,
         usize,
-        TrajectoryFrame,
+        Frame,
+        UnitSystem,
         TrajectoryMetadata,
     ) {
         (
@@ -218,6 +234,7 @@ impl Trajectory {
             self.states_flat,
             self.dim,
             self.frame,
+            self.units,
             self.metadata,
         )
     }
@@ -234,10 +251,11 @@ impl Trajectory {
         self
     }
 
-    /// Return a new trajectory with a different frame tag but the same data.
-    pub fn with_frame(self, frame: TrajectoryFrame) -> Self {
+    /// Return a new trajectory with a different frame but the same data.
+    pub fn with_frame(self, frame: Frame, units: UnitSystem) -> Self {
         Self {
             frame,
+            units,
             times: self.times,
             states_flat: self.states_flat,
             derivatives_flat: self.derivatives_flat,
@@ -270,6 +288,7 @@ impl Trajectory {
             times: self.times,
             dim: self.dim,
             frame: self.frame,
+            units: self.units,
             metadata: self.metadata,
         })
     }
@@ -299,6 +318,7 @@ impl Trajectory {
             states_flat: self.states_flat,
             dim: self.dim,
             frame: self.frame,
+            units: self.units,
             metadata: self.metadata,
         })
     }
@@ -335,6 +355,7 @@ impl Trajectory {
             new_flat,
             self.dim,
             self.frame.clone(),
+            self.units,
             self.metadata.clone(),
             None,
         )
@@ -345,7 +366,15 @@ impl Trajectory {
 mod tests {
     use super::*;
 
-    fn sample_frame() -> TrajectoryFrame {
+    fn sample_frame() -> Frame {
+        Frame::body_j2000("earth")
+    }
+
+    fn sample_units() -> UnitSystem {
+        UnitSystem::DimensionalKm
+    }
+
+    fn sample_legacy_frame() -> TrajectoryFrame {
         TrajectoryFrame {
             state_frame: StateFrame::InertialCartesian,
             units: UnitSystem::DimensionalKm,
@@ -371,6 +400,7 @@ mod tests {
             states_flat,
             6,
             sample_frame(),
+            sample_units(),
             sample_metadata(),
             None,
         )
@@ -395,6 +425,7 @@ mod tests {
             states_flat,
             6,
             sample_frame(),
+            sample_units(),
             sample_metadata(),
             None,
         );
@@ -416,6 +447,7 @@ mod tests {
             states,
             6,
             sample_frame(),
+            sample_units(),
             sample_metadata(),
             Some(bad_derivs),
         );
@@ -451,19 +483,14 @@ mod tests {
         let original_times: Vec<f64> = traj.times().to_vec();
         let original_states: Vec<f64> = traj.states_flat().to_vec();
 
-        let new_frame = TrajectoryFrame {
-            state_frame: StateFrame::Cr3bpRotating,
-            units: UnitSystem::Nondimensional,
-            origin: FrameOrigin::SystemBarycenter {
-                primary: "earth".into(),
-                secondary: "moon".into(),
-            },
-        };
+        let new_frame = Frame::cr3bp_synodic("earth", "moon");
+        let new_units = UnitSystem::Nondimensional;
 
-        let traj = traj.with_frame(new_frame.clone());
+        let traj = traj.with_frame(new_frame.clone(), new_units);
         assert_eq!(traj.times(), original_times.as_slice());
         assert_eq!(traj.states_flat(), original_states.as_slice());
         assert_eq!(*traj.frame(), new_frame);
+        assert_eq!(traj.units(), new_units);
     }
 
     #[test]
@@ -537,11 +564,12 @@ mod tests {
     #[test]
     fn into_parts_should_return_all_components() {
         let traj = sample_trajectory();
-        let (times, states, dim, frame, metadata) = traj.into_parts();
+        let (times, states, dim, frame, units, metadata) = traj.into_parts();
         assert_eq!(times.len(), 3);
         assert_eq!(states.len(), 18);
         assert_eq!(dim, 6);
         assert_eq!(frame, sample_frame());
+        assert_eq!(units, sample_units());
         assert_eq!(metadata.accepted_steps, 100);
     }
 
@@ -562,6 +590,7 @@ mod tests {
             states,
             2,
             sample_frame(),
+            sample_units(),
             sample_metadata(),
             Some(derivs.clone()),
         )
@@ -587,6 +616,7 @@ mod tests {
             states,
             2,
             sample_frame(),
+            sample_units(),
             sample_metadata(),
             Some(derivs),
         )
@@ -631,6 +661,7 @@ mod tests {
             states,
             1,
             sample_frame(),
+            sample_units(),
             sample_metadata(),
             Some(derivs),
         )
@@ -655,6 +686,7 @@ mod tests {
             states.clone(),
             1,
             sample_frame(),
+            sample_units(),
             sample_metadata(),
             Some(derivs),
         )
@@ -666,6 +698,252 @@ mod tests {
                 (orig - interp).abs() < 1e-14,
                 "knot {i}: expected {orig}, got {interp}"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Keplerian orbit accuracy tests
+    // -----------------------------------------------------------------
+
+    /// Generate analytical circular orbit state and derivative at time `t`.
+    ///
+    /// Returns `(state[6], derivative[6])` where state = [x,y,z,vx,vy,vz]
+    /// and derivative = [vx,vy,vz,ax,ay,az].
+    fn circular_orbit_state(radius: f64, mu: f64, t: f64) -> ([f64; 6], [f64; 6]) {
+        let n = (mu / (radius * radius * radius)).sqrt();
+        let angle = n * t;
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+        let v_mag = radius * n;
+
+        let state = [
+            radius * cos_a,
+            radius * sin_a,
+            0.0,
+            -v_mag * sin_a,
+            v_mag * cos_a,
+            0.0,
+        ];
+        let deriv = [
+            -v_mag * sin_a,
+            v_mag * cos_a,
+            0.0,
+            -radius * n * n * cos_a,
+            -radius * n * n * sin_a,
+            0.0,
+        ];
+        (state, deriv)
+    }
+
+    #[test]
+    fn sample_at_circular_orbit_hermite_beats_linear() {
+        // LEO circular orbit: R=7000 km, μ_Earth
+        let radius: f64 = 7000.0;
+        let mu: f64 = 398600.4418;
+        let n = (mu / (radius * radius * radius)).sqrt();
+        let period = 2.0 * std::f64::consts::PI / n;
+
+        // 80 knot points over one orbit (~73s spacing → Hermite error O(h^4) ≈ sub-meter)
+        let n_knots = 80;
+        let dt_knot = period / n_knots as f64;
+
+        let mut times = Vec::with_capacity(n_knots + 1);
+        let mut states_flat = Vec::with_capacity((n_knots + 1) * 6);
+        let mut derivs_flat = Vec::with_capacity((n_knots + 1) * 6);
+
+        for i in 0..=n_knots {
+            let t = i as f64 * dt_knot;
+            let (state, deriv) = circular_orbit_state(radius, mu, t);
+            times.push(t);
+            states_flat.extend_from_slice(&state);
+            derivs_flat.extend_from_slice(&deriv);
+        }
+
+        let traj_hermite = Trajectory::new(
+            times.clone(),
+            states_flat.clone(),
+            6,
+            sample_frame(),
+            sample_units(),
+            sample_metadata(),
+            Some(derivs_flat),
+        )
+        .unwrap();
+
+        let traj_linear = Trajectory::new(
+            times,
+            states_flat,
+            6,
+            sample_frame(),
+            sample_units(),
+            sample_metadata(),
+            None,
+        )
+        .unwrap();
+
+        // Sample at midpoints between knots (worst case for interpolation)
+        let sample_times: Vec<f64> = (0..n_knots)
+            .map(|i| (i as f64 + 0.5) * dt_knot)
+            .collect();
+
+        let hermite_result = traj_hermite.sample_at(&sample_times).unwrap();
+        let linear_result = traj_linear.sample_at(&sample_times).unwrap();
+
+        let mut hermite_max_pos_err = 0.0_f64;
+        let mut linear_max_pos_err = 0.0_f64;
+
+        for (idx, &t) in sample_times.iter().enumerate() {
+            let (exact, _) = circular_orbit_state(radius, mu, t);
+            let h = hermite_result.state_at_index(idx).unwrap();
+            let l = linear_result.state_at_index(idx).unwrap();
+
+            let h_err = ((h[0] - exact[0]).powi(2)
+                + (h[1] - exact[1]).powi(2)
+                + (h[2] - exact[2]).powi(2))
+            .sqrt();
+            let l_err = ((l[0] - exact[0]).powi(2)
+                + (l[1] - exact[1]).powi(2)
+                + (l[2] - exact[2]).powi(2))
+            .sqrt();
+
+            hermite_max_pos_err = hermite_max_pos_err.max(h_err);
+            linear_max_pos_err = linear_max_pos_err.max(l_err);
+        }
+
+        // Hermite should be orders of magnitude more accurate than linear
+        assert!(
+            hermite_max_pos_err < linear_max_pos_err / 100.0,
+            "Hermite ({hermite_max_pos_err:.6e} km) should be >100x better \
+             than linear ({linear_max_pos_err:.6e} km)"
+        );
+        // With 80 knots (~73s spacing), Hermite error ~ O(h^4) ≈ sub-meter
+        assert!(
+            hermite_max_pos_err < 1e-3,
+            "Hermite max position error {hermite_max_pos_err:.6e} km exceeds 1 meter"
+        );
+    }
+
+    #[test]
+    fn sample_at_elliptical_orbit_hermite_accuracy() {
+        use crate::transfers::kepler::propagate_keplerian_elements;
+
+        // Elliptical orbit: a=8000 km, e=0.2, i=30°
+        let a: f64 = 8000.0;
+        let e_ecc: f64 = 0.2;
+        let inc = 30.0_f64.to_radians();
+        let raan = 0.0;
+        let aop = 0.0;
+        let ma0 = 0.0;
+        let mu = 398600.4418;
+        let period = 2.0 * std::f64::consts::PI * (a * a * a / mu).sqrt();
+
+        // 80 knot points over one orbit
+        let n_knots = 80;
+        let dt_knot = period / n_knots as f64;
+
+        let mut times = Vec::with_capacity(n_knots + 1);
+        let mut states_flat = Vec::with_capacity((n_knots + 1) * 6);
+        let mut derivs_flat = Vec::with_capacity((n_knots + 1) * 6);
+
+        for i in 0..=n_knots {
+            let t = i as f64 * dt_knot;
+            let (r, v) = propagate_keplerian_elements(a, e_ecc, inc, raan, aop, ma0, t, mu);
+            times.push(t);
+            states_flat.extend_from_slice(&r);
+            states_flat.extend_from_slice(&v);
+
+            // Two-body acceleration: a = -μ/|r|³ * r
+            let r_mag = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+            let mu_r3 = mu / (r_mag * r_mag * r_mag);
+            derivs_flat.extend_from_slice(&v);
+            derivs_flat.push(-mu_r3 * r[0]);
+            derivs_flat.push(-mu_r3 * r[1]);
+            derivs_flat.push(-mu_r3 * r[2]);
+        }
+
+        let traj = Trajectory::new(
+            times.clone(),
+            states_flat.clone(),
+            6,
+            sample_frame(),
+            sample_units(),
+            sample_metadata(),
+            Some(derivs_flat),
+        )
+        .unwrap();
+
+        // Sample at 1/3 offsets within each segment (avoid exact midpoints for variety)
+        let sample_times: Vec<f64> = (0..n_knots)
+            .map(|i| (i as f64 + 1.0 / 3.0) * dt_knot)
+            .collect();
+
+        let result = traj.sample_at(&sample_times).unwrap();
+
+        let mut max_pos_err = 0.0_f64;
+        let mut max_vel_err = 0.0_f64;
+
+        for (idx, &t) in sample_times.iter().enumerate() {
+            let (r_exact, v_exact) =
+                propagate_keplerian_elements(a, e_ecc, inc, raan, aop, ma0, t, mu);
+            let s = result.state_at_index(idx).unwrap();
+
+            let pos_err = ((s[0] - r_exact[0]).powi(2)
+                + (s[1] - r_exact[1]).powi(2)
+                + (s[2] - r_exact[2]).powi(2))
+            .sqrt();
+            let vel_err = ((s[3] - v_exact[0]).powi(2)
+                + (s[4] - v_exact[1]).powi(2)
+                + (s[5] - v_exact[2]).powi(2))
+            .sqrt();
+
+            max_pos_err = max_pos_err.max(pos_err);
+            max_vel_err = max_vel_err.max(vel_err);
+        }
+
+        // With 80 knots + Hermite on an e=0.2 orbit, error is a few meters
+        // (higher curvature near periapsis increases error vs circular case)
+        assert!(
+            max_pos_err < 5e-3,
+            "Elliptical Hermite max position error {max_pos_err:.6e} km exceeds 5 meters"
+        );
+        assert!(
+            max_vel_err < 1e-5,
+            "Elliptical Hermite max velocity error {max_vel_err:.6e} km/s exceeds 10 mm/s"
+        );
+    }
+
+    #[test]
+    fn sample_at_clamps_out_of_bounds_times() {
+        let traj = sample_trajectory(); // times = [0, 1, 2], dim=6
+        let result = traj.sample_at(&[-1.0, 3.0]).unwrap();
+        assert_eq!(result.n_points(), 2);
+        // t=-1 should clamp to first state
+        let s0 = result.state_at_index(0).unwrap();
+        let first = traj.state_at_index(0).unwrap();
+        assert_eq!(s0, first);
+        // t=3 should clamp to last state
+        let s1 = result.state_at_index(1).unwrap();
+        let last = traj.state_at_index(2).unwrap();
+        assert_eq!(s1, last);
+    }
+
+    #[test]
+    fn sample_at_single_point_trajectory() {
+        let traj = Trajectory::new(
+            vec![5.0],
+            vec![1.0, 2.0],
+            2,
+            sample_frame(),
+            sample_units(),
+            sample_metadata(),
+            None,
+        )
+        .unwrap();
+        let result = traj.sample_at(&[5.0, 6.0, 4.0]).unwrap();
+        // All queries on a single-point trajectory return that point
+        for i in 0..3 {
+            let s = result.state_at_index(i).unwrap();
+            assert_eq!(s, &[1.0, 2.0], "point {i} should match sole knot");
         }
     }
 }

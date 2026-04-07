@@ -200,6 +200,114 @@ impl FrameSpec {
     }
 }
 
+impl FrameSpec {
+    /// Convert a [`Frame`] back to a [`FrameSpec`] for internal engine dispatch.
+    ///
+    /// This is the reverse of [`to_frame()`]. Returns an error for frame
+    /// combinations not supported by the visualization engine.
+    pub(crate) fn from_frame(frame: &super::frame::Frame) -> crate::errors::LeibnizResult<Self> {
+        use super::frame::{FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
+        match (&frame.origin, &frame.axes) {
+            (FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000)) => {
+                Ok(Self::SunInertial)
+            }
+            (FrameOrigin::CentralBody(body), FrameAxes::Inertial(_)) => {
+                Ok(Self::BodyInertial { reference_body: body.clone() })
+            }
+            (FrameOrigin::CentralBody(body), FrameAxes::Synodic { .. }) => {
+                Ok(Self::BodyOrbitalRotating { reference_body: body.clone() })
+            }
+            (FrameOrigin::CentralBody(body), FrameAxes::BodyFixed(_)) => {
+                Ok(Self::BodyFixedRotating { reference_body: body.clone() })
+            }
+            (FrameOrigin::SystemBarycenter { primary, secondary }, FrameAxes::Synodic { .. }) => {
+                Ok(Self::Cr3bpRotating {
+                    primary_body: primary.clone(),
+                    secondary_body: secondary.clone(),
+                })
+            }
+            (FrameOrigin::CentralBody(body), FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh)) => {
+                Ok(Self::Lvlh { reference_body: body.clone() })
+            }
+            (FrameOrigin::CentralBody(body), FrameAxes::LocalOrbital(LocalOrbitalType::Vnb)) => {
+                Ok(Self::Vnb { reference_body: body.clone() })
+            }
+            (FrameOrigin::CentralBody(body), FrameAxes::LocalOrbital(LocalOrbitalType::Rtn)) => {
+                Ok(Self::Rtn { reference_body: body.clone() })
+            }
+            _ => Err(crate::errors::LeibnizError::validation(format!(
+                "unsupported frame combination: origin={}, axes={}",
+                frame.origin, frame.axes
+            )))
+        }
+    }
+
+    /// Convert this display-frame spec to a trajectory [`Frame`] (Origin + Axes).
+    ///
+    /// The `FrameSpec` from the visualization system maps to the trajectory
+    /// frame type system as follows:
+    ///
+    /// | FrameSpec variant      | Frame.axes                         | Frame.origin            |
+    /// |------------------------|------------------------------------|-------------------------|
+    /// | SunInertial            | Inertial(J2000)                    | Sun                     |
+    /// | BodyInertial           | Inertial(J2000)                    | CentralBody(body)       |
+    /// | BodyOrbitalRotating    | Synodic (body→Sun)                 | CentralBody(body)       |
+    /// | BodyFixedRotating      | BodyFixed(body)                    | CentralBody(body)       |
+    /// | Cr3bpRotating          | Synodic { primary, secondary }     | SystemBarycenter{p, s}  |
+    /// | Lvlh                   | LocalOrbital(Lvlh)                 | CentralBody(body)       |
+    /// | Vnb                    | LocalOrbital(Vnb)                  | CentralBody(body)       |
+    /// | Rtn                    | LocalOrbital(Rtn)                  | CentralBody(body)       |
+    pub fn to_frame(&self) -> super::frame::Frame {
+        use super::frame::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
+        match self {
+            Self::SunInertial => Frame::new(
+                FrameOrigin::Sun,
+                FrameAxes::Inertial(InertialAxes::J2000),
+            ),
+            Self::BodyInertial { reference_body } => Frame::new(
+                FrameOrigin::CentralBody(reference_body.clone()),
+                FrameAxes::Inertial(InertialAxes::J2000),
+            ),
+            Self::BodyOrbitalRotating { reference_body } => Frame::new(
+                FrameOrigin::CentralBody(reference_body.clone()),
+                FrameAxes::Synodic {
+                    primary: reference_body.clone(),
+                    secondary: "sun".to_string(),
+                },
+            ),
+            Self::BodyFixedRotating { reference_body } => Frame::new(
+                FrameOrigin::CentralBody(reference_body.clone()),
+                FrameAxes::BodyFixed(reference_body.clone()),
+            ),
+            Self::Cr3bpRotating {
+                primary_body,
+                secondary_body,
+            } => Frame::new(
+                FrameOrigin::SystemBarycenter {
+                    primary: primary_body.clone(),
+                    secondary: secondary_body.clone(),
+                },
+                FrameAxes::Synodic {
+                    primary: primary_body.clone(),
+                    secondary: secondary_body.clone(),
+                },
+            ),
+            Self::Lvlh { reference_body } => Frame::new(
+                FrameOrigin::CentralBody(reference_body.clone()),
+                FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh),
+            ),
+            Self::Vnb { reference_body } => Frame::new(
+                FrameOrigin::CentralBody(reference_body.clone()),
+                FrameAxes::LocalOrbital(LocalOrbitalType::Vnb),
+            ),
+            Self::Rtn { reference_body } => Frame::new(
+                FrameOrigin::CentralBody(reference_body.clone()),
+                FrameAxes::LocalOrbital(LocalOrbitalType::Rtn),
+            ),
+        }
+    }
+}
+
 pub(crate) fn normalize_body_name(body_name: &str, label: &str) -> LeibnizResult<String> {
     let normalized = body_name.trim().to_ascii_lowercase();
     if normalized.is_empty() {

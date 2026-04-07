@@ -9,7 +9,7 @@ use pyo3::{
 };
 
 use crate::bindings::{
-    frame_input::{parse_frame_spec, py_ephemeris_to_bundle},
+    frame_input::{extract_frame_params, py_ephemeris_to_bundle},
     py_errors::to_py_err,
 };
 
@@ -73,7 +73,9 @@ fn reframe_accel_diagnostics_py<'py>(
     frame_params: Option<&Bound<'py, PyDict>>,
     reference_index: usize,
 ) -> PyResult<Vec<Option<crate::types::result::AccelerationDiagnostics>>> {
-    let spec = parse_frame_spec(frame_type, reference_body, frame_params)?;
+    let frame_params_map = extract_frame_params(frame_params)?;
+    let spec = native_core::frames::FrameSpec::parse(frame_type, reference_body, &frame_params_map)
+        .map_err(to_py_err)?;
     let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
     let spice = global_native_spice().map_err(to_py_err)?;
 

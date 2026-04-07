@@ -128,16 +128,20 @@ impl PropagationResult {
         let rejected_steps = resp.trajectory.metadata().rejected_steps;
         let times = resp.trajectory.times().to_vec();
         let states_flat = resp.trajectory.states_flat().to_vec();
+        let derivatives_flat = resp.trajectory.derivatives_flat().unwrap_or(&[]).to_vec();
+        let event_hit = resp.event.is_some();
+        let event_time = resp.event.as_ref().map(|e| e.time);
+        let event_state = resp.event.map(|e| e.state);
         Self {
             dim,
             accepted_steps,
             rejected_steps,
-            event_hit: resp.event_hit,
-            event_time: resp.event_time,
-            event_state: resp.event_state,
+            event_hit,
+            event_time,
+            event_state,
             times,
             states_flat,
-            derivatives_flat: resp.derivatives_flat,
+            derivatives_flat,
             accel_diagnostics: resp
                 .accel_diagnostics
                 .map(AccelerationDiagnostics::from_core),
@@ -367,6 +371,30 @@ impl AccelerationDiagnostics {
             out.push(self.values_flat[base + 2]);
         }
         flat_to_pyarray2(py, out, n_samples, 3)
+    }
+
+    /// Return per-term acceleration vectors as ``{term_id: ndarray(n_samples, 3)}``.
+    fn values_by_term<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let n_samples = self.sample_times.len();
+        let n_terms = self.term_ids.len();
+        let expected = n_samples * n_terms * 3;
+        if self.values_flat.len() != expected {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "values_flat length inconsistent with n_samples * n_terms * 3",
+            ));
+        }
+
+        let dict = PyDict::new(py);
+        for (term_idx, term_id) in self.term_ids.iter().enumerate() {
+            let mut out = Vec::with_capacity(n_samples * 3);
+            for i in 0..n_samples {
+                let base = i * n_terms * 3 + term_idx * 3;
+                out.extend_from_slice(&self.values_flat[base..base + 3]);
+            }
+            let arr = flat_to_pyarray2(py, out, n_samples, 3)?;
+            dict.set_item(term_id, arr)?;
+        }
+        Ok(dict)
     }
 
     fn __repr__(&self) -> String {

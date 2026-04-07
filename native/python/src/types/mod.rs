@@ -110,6 +110,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<frame_result::LvlhBasisResult>()?;
     m.add_class::<frame_result::FrameVectorsBundleResult>()?;
     m.add_class::<trajectory::Trajectory>()?;
+    m.add_class::<trajectory::PyFrame>()?;
     m.add_class::<spice_result::SpiceBodyStates>()?;
     m.add_class::<spice_result::SpiceSpinAngles>()?;
     Ok(())

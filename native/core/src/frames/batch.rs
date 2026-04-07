@@ -2,7 +2,7 @@ use std::{fmt, time::Instant};
 
 use rayon::prelude::*;
 
-use super::{FrameBundle, FrameContext, FrameResult, FrameSpec, service::FrameService};
+use super::{Frame, FrameBundle, FrameContext, FrameResult, FrameSpec, service::FrameService};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
@@ -48,8 +48,8 @@ pub struct BatchFrameRequest {
     pub body_ephemeris: FrameBundle,
     /// Shared sample times for body ephemeris.
     pub sample_times: Vec<f64>,
-    /// Frame specification (same for all items).
-    pub spec: FrameSpec,
+    /// Frame to transform into (same for all items).
+    pub frame: Frame,
     /// Per-trajectory items.
     pub items: Vec<BatchFrameItem>,
     /// Index of the trajectory that defines the frame (LVLH reference).
@@ -143,7 +143,8 @@ impl BatchFrameService {
         let started = Instant::now();
         let n_items = request.items.len();
         let ref_idx = request.reference_index;
-        let is_lvlh = request.spec.frame_id() == super::spec::FrameId::Lvlh;
+        let spec = FrameSpec::from_frame(&request.frame)?;
+        let is_lvlh = matches!(request.frame.axes, super::frame::FrameAxes::LocalOrbital(_));
 
         // -- Phase 1: Transform reference trajectory (sequential) -----------
         let ref_item = &request.items[ref_idx];
@@ -159,14 +160,14 @@ impl BatchFrameService {
         let FrameResult {
             body_ephemeris: transformed_ephemeris,
             trajectory_states: ref_transformed_states,
-        } = FrameService::execute(spice, &request.spec, &ref_ctx)?;
+        } = FrameService::execute_spec(spice, &spec, &ref_ctx)?;
 
         // -- Phase 2: Transform remaining trajectories (parallel) -----------
         let non_ref_indices: Vec<usize> = (0..n_items).filter(|&i| i != ref_idx).collect();
 
         let body_ephem_ref = &request.body_ephemeris;
         let sample_times_ref = &request.sample_times;
-        let spec_ref = &request.spec;
+        let spec_ref = &spec;
         let items_ref = &request.items;
         let ref_states = &request.items[ref_idx].trajectory_states;
         let ref_times = request.items[ref_idx].trajectory_times.as_deref();
@@ -227,7 +228,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::frames::{FrameBody, FrameParamValue, FrameSpec};
+    use crate::frames::FrameBody;
 
     fn sample_ephemeris() -> FrameBundle {
         FrameBundle::new(vec![
@@ -250,8 +251,8 @@ mod tests {
         .expect("sample ephemeris should be valid")
     }
 
-    fn body_inertial_spec() -> FrameSpec {
-        FrameSpec::parse("body_inertial", "earth", &HashMap::new()).unwrap()
+    fn body_inertial_frame() -> Frame {
+        Frame::parse("body_inertial", "earth", &HashMap::new()).unwrap()
     }
 
     fn make_trajectory(x0: f64) -> BatchFrameItem {
@@ -266,7 +267,7 @@ mod tests {
         let request = BatchFrameRequest {
             body_ephemeris: sample_ephemeris(),
             sample_times: vec![0.0, 100.0],
-            spec: body_inertial_spec(),
+            frame: body_inertial_frame(),
             items: vec![],
 
             reference_index: 0,
@@ -281,7 +282,7 @@ mod tests {
     fn batch_single_trajectory_matches_non_batch() {
         let ephem = sample_ephemeris();
         let states = vec![vec![2.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
-        let spec = body_inertial_spec();
+        let frame = body_inertial_frame();
 
         // Single (non-batch) transform
         let ctx = FrameContext {
@@ -292,13 +293,13 @@ mod tests {
             reference_states: None,
             reference_times: None,
         };
-        let single = FrameService::execute(None, &spec, &ctx).unwrap();
+        let single = FrameService::execute(None, &frame, &ctx).unwrap();
 
         // Batch transform (one item)
         let request = BatchFrameRequest {
             body_ephemeris: ephem,
             sample_times: vec![0.0, 100.0],
-            spec,
+            frame,
             items: vec![BatchFrameItem {
                 trajectory_states: states,
                 trajectory_times: None,
@@ -324,7 +325,7 @@ mod tests {
         let request = BatchFrameRequest {
             body_ephemeris: sample_ephemeris(),
             sample_times: vec![0.0, 100.0],
-            spec: body_inertial_spec(),
+            frame: body_inertial_frame(),
             items,
 
             reference_index: 0,
@@ -358,11 +359,11 @@ mod tests {
         // for certain frames, but body_inertial is lenient). Instead, we'll test
         // with body_fixed_rotating which requires sample_times context — triggering
         // an error for a well-known failure path.
-        let spec = FrameSpec::parse("body_fixed_rotating", "earth", &HashMap::new()).unwrap();
+        let frame = Frame::parse("body_fixed_rotating", "earth", &HashMap::new()).unwrap();
         let request = BatchFrameRequest {
             body_ephemeris: sample_ephemeris(),
             sample_times: vec![0.0, 100.0],
-            spec,
+            frame,
             items: vec![good],
 
             reference_index: 0,
@@ -381,7 +382,7 @@ mod tests {
         let request = BatchFrameRequest {
             body_ephemeris: sample_ephemeris(),
             sample_times: vec![0.0, 100.0],
-            spec: body_inertial_spec(),
+            frame: body_inertial_frame(),
             items,
 
             reference_index: 0,
@@ -396,7 +397,7 @@ mod tests {
         let request = BatchFrameRequest {
             body_ephemeris: sample_ephemeris(),
             sample_times: vec![0.0, 100.0],
-            spec: body_inertial_spec(),
+            frame: body_inertial_frame(),
             items: vec![make_trajectory(2.0)],
 
             reference_index: 5,
@@ -417,7 +418,7 @@ mod tests {
         let seq_request = BatchFrameRequest {
             body_ephemeris: sample_ephemeris(),
             sample_times: vec![0.0, 100.0],
-            spec: body_inertial_spec(),
+            frame: body_inertial_frame(),
             items: make_items(),
 
             reference_index: 0,
@@ -425,7 +426,7 @@ mod tests {
         let par_request = BatchFrameRequest {
             body_ephemeris: sample_ephemeris(),
             sample_times: vec![0.0, 100.0],
-            spec: body_inertial_spec(),
+            frame: body_inertial_frame(),
             items: make_items(),
 
             reference_index: 0,
@@ -481,12 +482,12 @@ mod tests {
         let sc0_states = vec![vec![7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]];
         let sc1_states = vec![vec![7100.0, 0.0, 0.0, 0.0, 7.4, 0.0]];
 
-        let spec = FrameSpec::parse("lvlh", "earth", &HashMap::new()).unwrap();
+        let frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
 
         let request = BatchFrameRequest {
             body_ephemeris: ephem,
             sample_times: vec![0.0],
-            spec,
+            frame,
             items: vec![
                 BatchFrameItem {
                     trajectory_states: sc0_states,
@@ -547,12 +548,12 @@ mod tests {
         ])
         .unwrap();
 
-        let spec = FrameSpec::parse("lvlh", "earth", &HashMap::new()).unwrap();
+        let frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
 
         let request = BatchFrameRequest {
             body_ephemeris: ephem,
             sample_times: vec![0.0],
-            spec,
+            frame,
             items: vec![
                 BatchFrameItem {
                     trajectory_states: vec![vec![7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]],
@@ -598,7 +599,7 @@ mod tests {
         // Verify the returned body_ephemeris matches a single-trajectory transform
         let ephem = sample_ephemeris();
         let states = vec![vec![2.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
-        let spec = body_inertial_spec();
+        let frame = body_inertial_frame();
 
         let ctx = FrameContext {
             body_ephemeris: &ephem,
@@ -608,12 +609,12 @@ mod tests {
             reference_states: None,
             reference_times: None,
         };
-        let single = FrameService::execute(None, &spec, &ctx).unwrap();
+        let single = FrameService::execute(None, &frame, &ctx).unwrap();
 
         let request = BatchFrameRequest {
             body_ephemeris: ephem,
             sample_times: vec![0.0, 100.0],
-            spec,
+            frame,
             items: vec![
                 BatchFrameItem {
                     trajectory_states: states,

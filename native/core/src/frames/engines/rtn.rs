@@ -5,8 +5,8 @@ use super::{
         FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
     },
     FrameTransformResult,
-    lvlh::rsw_basis_from_rv,
 };
+use crate::frames::rsw_basis_from_rv;
 use crate::{
     errors::LeibnizResult,
     frames::{FrameContext, FrameParamValue, FrameSpec},

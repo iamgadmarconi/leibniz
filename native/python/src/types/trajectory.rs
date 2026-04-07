@@ -1,9 +1,10 @@
 use native_core::{
-    dynamics::context::{StateFrame, StateLayout, UnitSystem},
+    dynamics::context::{StateLayout, UnitSystem},
     errors::{LeibnizError, LeibnizResult},
     spice::global_native_spice,
     trajectory::{
-        FrameOrigin, Trajectory as CoreTrajectory, TrajectoryFrame, TrajectoryMetadata,
+        Frame, FrameOrigin, Trajectory as CoreTrajectory,
+        TrajectoryMetadata,
         transform::{OutputFrameSpec, TrajectoryTransform},
     },
 };
@@ -71,15 +72,19 @@ impl Trajectory {
             None => FrameOrigin::CentralBody("unknown".to_string()),
         };
 
+        let frame = Frame::new(
+            origin,
+            native_core::trajectory::FrameAxes::Inertial(
+                native_core::trajectory::InertialAxes::J2000,
+            ),
+        );
+
         let inner = CoreTrajectory::new(
             times_vec,
             states_flat,
             dim,
-            TrajectoryFrame {
-                state_frame: StateFrame::InertialCartesian,
-                units: UnitSystem::DimensionalKm,
-                origin,
-            },
+            frame,
+            UnitSystem::DimensionalKm,
             TrajectoryMetadata {
                 epoch_et,
                 state_layout: if dim == 6 {
@@ -179,7 +184,15 @@ impl Trajectory {
 
     #[getter]
     fn frame(&self) -> String {
-        self.inner.frame().to_string()
+        self.inner.legacy_frame().to_string()
+    }
+
+    /// Structured frame object (origin + axes).
+    #[getter]
+    fn frame_info(&self) -> PyFrame {
+        PyFrame {
+            inner: self.inner.frame().clone(),
+        }
     }
 
     #[getter]
@@ -190,6 +203,15 @@ impl Trajectory {
     #[getter]
     fn central_body(&self) -> Option<String> {
         self.inner.frame().origin.body_name().map(String::from)
+    }
+
+    #[getter]
+    fn units(&self) -> String {
+        match self.inner.units() {
+            UnitSystem::DimensionalKm => "dimensional_km".to_string(),
+            UnitSystem::Nondimensional => "nondimensional".to_string(),
+            UnitSystem::Unknown => "unknown".to_string(),
+        }
     }
 
     #[getter]
@@ -379,8 +401,95 @@ impl Trajectory {
             "Trajectory(n_points={}, dim={}, frame={})",
             self.inner.n_points(),
             self.inner.dim(),
-            self.inner.frame(),
+            self.inner.legacy_frame(),
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PyFrame — Python-exposed Frame type
+// ---------------------------------------------------------------------------
+
+/// A reference frame: where (origin) + which way (axes).
+///
+/// Follows the GMAT/ANISE/SPICE consensus pattern of separating
+/// translational origin from rotational orientation.
+#[pyclass(name = "Frame", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyFrame {
+    pub(crate) inner: Frame,
+}
+
+#[pymethods]
+impl PyFrame {
+    /// Create a body-centered J2000 inertial frame.
+    #[staticmethod]
+    fn body_j2000(body: &str) -> Self {
+        Self {
+            inner: Frame::body_j2000(body),
+        }
+    }
+
+    /// Create a Sun-centered ecliptic J2000 frame.
+    #[staticmethod]
+    fn sun_eclipj2000() -> Self {
+        Self {
+            inner: Frame::sun_eclipj2000(),
+        }
+    }
+
+    /// Create a CR3BP synodic rotating frame.
+    #[staticmethod]
+    fn cr3bp_synodic(primary: &str, secondary: &str) -> Self {
+        Self {
+            inner: Frame::cr3bp_synodic(primary, secondary),
+        }
+    }
+
+    /// Create a body-centered body-fixed frame.
+    #[staticmethod]
+    fn body_fixed(body: &str) -> Self {
+        Self {
+            inner: Frame::body_fixed(body),
+        }
+    }
+
+    /// The origin as a human-readable string.
+    #[getter]
+    fn origin(&self) -> String {
+        self.inner.origin.to_string()
+    }
+
+    /// The axes as a human-readable string.
+    #[getter]
+    fn axes(&self) -> String {
+        self.inner.axes.to_string()
+    }
+
+    /// Whether the axes are inertial (non-rotating).
+    #[getter]
+    fn is_inertial(&self) -> bool {
+        self.inner.is_inertial()
+    }
+
+    /// Whether this is a CR3BP synodic rotating frame.
+    #[getter]
+    fn is_synodic(&self) -> bool {
+        self.inner.is_synodic()
+    }
+
+    /// Whether this is a local orbital frame.
+    #[getter]
+    fn is_local_orbital(&self) -> bool {
+        self.inner.is_local_orbital()
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Frame(origin='{}', axes='{}')", self.inner.origin, self.inner.axes)
     }
 }
 

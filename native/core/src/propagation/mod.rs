@@ -15,4 +15,4 @@ pub use request::{
     MAX_NBODY_SAMPLE_POINTS, MAX_T_EVAL_POINTS, NBodyInputs, NativeEventConfig, PropagationParams,
     PropagationRequest, validate_t_eval,
 };
-pub use service::PropagationService;
+pub use service::{EventOutcome, PropagationService};

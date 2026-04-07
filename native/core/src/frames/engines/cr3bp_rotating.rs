@@ -11,9 +11,8 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
         FrameBundle, FrameContext, FrameParamValue, FrameSpec, interp_vector_at, mul_mat3_vec3,
-        resolve_body_positions,
+        resolve_body_positions, synodic_rotation_matrix,
     },
-    math::{cross3, norm3},
     spice::SpiceBackend,
 };
 
@@ -69,51 +68,6 @@ fn transform_with_spice(
     } else {
         transform_ephemeris(spec, ctx)
     }
-}
-
-/// Build a 3D rotation matrix that maps the synodic frame axes to inertial.
-///
-/// - ê_x = unit(secondary - primary)        (along the line of bodies)
-/// - ê_z = unit(separation × velocity_diff)  (normal to the orbital plane)
-/// - ê_y = ê_z × ê_x                        (completes the triad)
-///
-/// Returns `R` such that `r_rotating = R^T · r_inertial`.  The rows of
-/// `R` are ê_x, ê_y, ê_z, so `R^T · v` projects `v` onto the synodic axes.
-pub(crate) fn synodic_rotation_matrix(
-    p_pos: [f64; 3],
-    s_pos: [f64; 3],
-    p_vel: [f64; 3],
-    s_vel: [f64; 3],
-) -> [[f64; 3]; 3] {
-    let sep = [
-        s_pos[0] - p_pos[0],
-        s_pos[1] - p_pos[1],
-        s_pos[2] - p_pos[2],
-    ];
-    let vel_diff = [
-        s_vel[0] - p_vel[0],
-        s_vel[1] - p_vel[1],
-        s_vel[2] - p_vel[2],
-    ];
-    let d = norm3(sep);
-    let ex = if d > 0.0 {
-        [sep[0] / d, sep[1] / d, sep[2] / d]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-
-    let h = cross3(sep, vel_diff);
-    let h_mag = norm3(h);
-    let ez = if h_mag > 0.0 {
-        [h[0] / h_mag, h[1] / h_mag, h[2] / h_mag]
-    } else {
-        [0.0, 0.0, 1.0]
-    };
-
-    let ey = cross3(ez, ex);
-
-    // Rows of R: projection onto synodic axes  →  R^T · v_inertial = v_rotating
-    [ex, ey, ez]
 }
 
 /// Real-ephemeris rotating frame: derives rotation from actual body positions

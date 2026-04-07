@@ -1,5 +1,6 @@
 // Re-export interpolation helpers so existing call sites in the frames module keep working.
 pub use crate::{interpolation::interp_vector_at, math::mul_mat3_vec3};
+use crate::math::{cross3, norm3, scale3};
 
 pub fn finite_difference_velocity(positions: &[[f64; 3]], times: &[f64]) -> Vec<[f64; 3]> {
     let n = positions.len();
@@ -180,4 +181,86 @@ pub fn body_rotating(positions: &[f64], ref_positions: &[f64], n_points: usize) 
         out[base + 2] = dz;
     }
     out
+}
+
+/// Compute RSW rotation matrix from relative position and velocity.
+/// Rows are R (radial), S (along-track), W (cross-track) unit vectors.
+pub(crate) fn rsw_basis_from_rv(r: [f64; 3], v: [f64; 3]) -> [[f64; 3]; 3] {
+    let r_mag = norm3(r);
+    if r_mag < 1e-15 || !r_mag.is_finite() {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let r_hat = scale3(r, 1.0 / r_mag);
+    let h = cross3(r, v);
+    let h_mag = norm3(h);
+    if h_mag < 1e-15 || !h_mag.is_finite() {
+        return [r_hat, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let w_hat = scale3(h, 1.0 / h_mag);
+    let s_hat = cross3(w_hat, r_hat);
+    [r_hat, s_hat, w_hat]
+}
+
+/// Compute VNB (Velocity-Normal-Binormal) rotation matrix from relative
+/// position and velocity vectors.
+/// Rows are [V_hat, N_hat, B_hat].
+pub(crate) fn vnb_basis_from_rv(r: [f64; 3], v: [f64; 3]) -> [[f64; 3]; 3] {
+    let v_mag = norm3(v);
+    if v_mag < 1e-15 || !v_mag.is_finite() {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let v_hat = scale3(v, 1.0 / v_mag);
+    let h = cross3(r, v);
+    let h_mag = norm3(h);
+    if h_mag < 1e-15 || !h_mag.is_finite() {
+        return [v_hat, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let n_hat = scale3(h, 1.0 / h_mag);
+    let b_hat = cross3(v_hat, n_hat);
+    [v_hat, n_hat, b_hat]
+}
+
+/// Build a 3D rotation matrix that maps the synodic frame axes to inertial.
+///
+/// - e_x = unit(secondary - primary)        (along the line of bodies)
+/// - e_z = unit(separation x velocity_diff)  (normal to the orbital plane)
+/// - e_y = e_z x e_x                        (completes the triad)
+///
+/// Returns `R` such that `r_rotating = R^T * r_inertial`.  The rows of
+/// `R` are e_x, e_y, e_z, so `R^T * v` projects `v` onto the synodic axes.
+pub(crate) fn synodic_rotation_matrix(
+    p_pos: [f64; 3],
+    s_pos: [f64; 3],
+    p_vel: [f64; 3],
+    s_vel: [f64; 3],
+) -> [[f64; 3]; 3] {
+    let sep = [
+        s_pos[0] - p_pos[0],
+        s_pos[1] - p_pos[1],
+        s_pos[2] - p_pos[2],
+    ];
+    let vel_diff = [
+        s_vel[0] - p_vel[0],
+        s_vel[1] - p_vel[1],
+        s_vel[2] - p_vel[2],
+    ];
+    let d = norm3(sep);
+    let ex = if d > 0.0 {
+        [sep[0] / d, sep[1] / d, sep[2] / d]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+
+    let h = cross3(sep, vel_diff);
+    let h_mag = norm3(h);
+    let ez = if h_mag > 0.0 {
+        [h[0] / h_mag, h[1] / h_mag, h[2] / h_mag]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+
+    let ey = cross3(ez, ex);
+
+    // Rows of R: projection onto synodic axes  ->  R^T * v_inertial = v_rotating
+    [ex, ey, ez]
 }
