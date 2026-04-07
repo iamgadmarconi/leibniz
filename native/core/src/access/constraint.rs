@@ -24,6 +24,9 @@ use crate::numerics::math::{dot3, norm3, sub3};
 /// `g = 0`: access boundary (refined by Brent's method).
 ///
 /// Follows Orekit's `EventDetector.g()` pattern.
+///
+/// Implementations must never panic. If a backing data source fails,
+/// return `f64::INFINITY` (fail-safe: constraint maximally violated, no access).
 pub trait AccessConstraint: Send + Sync {
     /// Evaluate the switching function.
     ///
@@ -96,13 +99,11 @@ impl CompositeConstraint {
     }
 
     /// Create a NOT composite: negate a single child.
-    ///
-    /// Requires exactly 1 child.
-    pub fn not(child: Box<dyn AccessConstraint>) -> LeibnizResult<Self> {
-        Ok(Self {
+    pub fn not(child: Box<dyn AccessConstraint>) -> Self {
+        Self {
             children: vec![child],
             mode: CompositeMode::Not,
-        })
+        }
     }
 }
 
@@ -138,6 +139,14 @@ impl AccessConstraint for CompositeConstraint {
         }
     }
 }
+
+// Compile-time Send + Sync assertions (always checked, not just during tests).
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RangeConstraint>();
+    assert_send_sync::<AngularSeparationConstraint>();
+    assert_send_sync::<CompositeConstraint>();
+};
 
 // ---------------------------------------------------------------------------
 // RangeConstraint
@@ -487,7 +496,7 @@ mod tests {
 
     #[test]
     fn composite_not_negates() {
-        let c = CompositeConstraint::not(Box::new(FixedConstraint::new(-5.0, "a"))).unwrap();
+        let c = CompositeConstraint::not(Box::new(FixedConstraint::new(-5.0, "a")));
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
         let g = c.g(0.0, &obs, &tgt);
@@ -496,7 +505,7 @@ mod tests {
 
     #[test]
     fn composite_not_negates_positive() {
-        let c = CompositeConstraint::not(Box::new(FixedConstraint::new(3.0, "a"))).unwrap();
+        let c = CompositeConstraint::not(Box::new(FixedConstraint::new(3.0, "a")));
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
         let g = c.g(0.0, &obs, &tgt);
@@ -542,30 +551,13 @@ mod tests {
         .unwrap();
         assert_eq!(or.name(), "composite(OR)");
 
-        let not = CompositeConstraint::not(Box::new(FixedConstraint::new(0.0, "a"))).unwrap();
+        let not = CompositeConstraint::not(Box::new(FixedConstraint::new(0.0, "a")));
         assert_eq!(not.name(), "composite(NOT)");
     }
 
     // -----------------------------------------------------------------------
-    // Trait object safety and Send + Sync
+    // Trait object safety
     // -----------------------------------------------------------------------
-
-    fn _assert_send_sync<T: Send + Sync>() {}
-
-    #[test]
-    fn range_constraint_is_send_sync() {
-        _assert_send_sync::<RangeConstraint>();
-    }
-
-    #[test]
-    fn angular_separation_constraint_is_send_sync() {
-        _assert_send_sync::<AngularSeparationConstraint>();
-    }
-
-    #[test]
-    fn composite_constraint_is_send_sync() {
-        _assert_send_sync::<CompositeConstraint>();
-    }
 
     #[test]
     fn trait_is_object_safe() {
