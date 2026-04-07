@@ -27,7 +27,6 @@ pub mod propagation;
 pub mod recipes;
 pub mod spice;
 pub mod trajectory;
-pub mod trajectory_quantities;
 pub mod transfers;
 pub mod units;
 pub mod validation;

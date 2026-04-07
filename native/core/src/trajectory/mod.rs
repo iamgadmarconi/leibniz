@@ -10,6 +10,9 @@
 // Re-export from frames module so existing `use trajectory::FrameOrigin` works.
 pub use crate::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
 pub use crate::frames::{FrameTransform, FrameTransformService};
+
+pub mod quantities;
+pub use quantities::{TrajectoryQuantities, compute_trajectory_quantities};
 use crate::{
     coordinates::cr3bp::dimensionalize_trajectory,
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
