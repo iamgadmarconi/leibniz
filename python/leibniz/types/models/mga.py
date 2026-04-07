@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional
+from typing import Optional
 
 from ..base import LeibnizBaseModel
 from .epoch import Epoch
@@ -97,16 +97,3 @@ class MGASequenceEnumeration(LeibnizBaseModel):
     allow_resonant: bool
     sequences: list[list[str]]
     count: int
-
-
-class MGAPropagation(LeibnizBaseModel):
-    """A propagated MGA trajectory (server-facing DTO).
-
-    For the internal API, use ``leibniz.api.results.MGAPropagation``
-    (plain class with native Trajectory objects).
-    """
-    trajectory: dict[str, Any]
-    body_ephemeris: dict[str, dict[str, Any]]
-    sequence: list[str]
-    launch_epoch: Epoch
-    total_tof_days: float
