@@ -200,7 +200,7 @@ fn transform_frame_positions_flat<'py>(
     max_threads = None
 ))]
 fn batch_transform_frame_bundle<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     body_ephemeris: &Bound<'py, PyDict>,
     trajectory_states_list: &Bound<'py, PyList>,
     frame_type: &str,
@@ -225,7 +225,9 @@ fn batch_transform_frame_bundle<'py>(
     };
 
     let spice = global_native_spice().map_err(to_py_err)?;
-    let response = BatchFrameService::run(Some(spice), request, max_threads).map_err(to_py_err)?;
+    let response = py
+        .detach(move || BatchFrameService::run(Some(spice), request, max_threads))
+        .map_err(to_py_err)?;
     pack_batch_frame_result(response)
 }
 

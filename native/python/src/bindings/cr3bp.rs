@@ -296,6 +296,7 @@ fn generate_cr3bp_initial_condition(
 #[pyfunction]
 #[pyo3(signature = (system_id, seed, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
 fn generate_cr3bp_orbit_family(
+    py: Python<'_>,
     system_id: &str,
     seed: &OrbitSeed,
     target_axis: &str,
@@ -354,26 +355,30 @@ fn generate_cr3bp_orbit_family(
         ContinuationRequest::from_spec(ContinuationSpec::Cr3bpPeriodicOrbit(spec))
             .map_err(to_py_err)?;
     let validated = Validatable::validate(continuation_request).map_err(to_py_err)?;
-    let result = ContinuationService::run(validated).map_err(to_py_err)?;
-    let mut trajectories = Vec::new();
-    for (idx, point) in result.points.iter().enumerate() {
-        trajectories.push(trajectory_overlay(
-            &format!("F{}", idx + 1),
-            propagate_periodic_orbit(
-                system.mu,
-                &point.corrected_state,
-                point.full_period,
-                propagation_steps,
-            )
-            .map_err(to_py_err)?,
-            system.distance_scale_km,
-            Some(point.full_period),
-            Some(energy_to_jacobi(crtbp_energy(
-                &slice6(&point.corrected_state).map_err(to_py_err)?,
-                system.mu,
-            ))),
-        ));
-    }
+    let (result, trajectories) = py
+        .detach(move || -> LeibnizResult<_> {
+            let result = ContinuationService::run(validated)?;
+            let mut trajectories = Vec::new();
+            for (idx, point) in result.points.iter().enumerate() {
+                trajectories.push(trajectory_overlay(
+                    &format!("F{}", idx + 1),
+                    propagate_periodic_orbit(
+                        system.mu,
+                        &point.corrected_state,
+                        point.full_period,
+                        propagation_steps,
+                    )?,
+                    system.distance_scale_km,
+                    Some(point.full_period),
+                    Some(energy_to_jacobi(crtbp_energy(
+                        &slice6(&point.corrected_state)?,
+                        system.mu,
+                    ))),
+                ));
+            }
+            Ok((result, trajectories))
+        })
+        .map_err(to_py_err)?;
     Ok(Cr3bpOrbitFamilyResult {
         system: system.id.as_str().to_string(),
         family: family.as_str().to_string(),
@@ -389,6 +394,7 @@ fn generate_cr3bp_orbit_family(
 #[pyfunction]
 #[pyo3(signature = (system_id, seed, config))]
 fn generate_cr3bp_manifold(
+    py: Python<'_>,
     system_id: &str,
     seed: &OrbitSeed,
     config: &ManifoldConfig,
@@ -398,7 +404,9 @@ fn generate_cr3bp_manifold(
     let family = seed_request.family;
     let libration_point = seed_request.libration_point;
     let direction = config.parse_direction()?;
-    let result = generate_manifold(Cr3bpManifoldRequest {
+    let stable = config.stable;
+    let direction_str = direction.as_str().to_string();
+    let request = Cr3bpManifoldRequest {
         mu: system.mu,
         family,
         libration_point,
@@ -406,7 +414,7 @@ fn generate_cr3bp_manifold(
         amplitude_z: seed_request.amplitude_z,
         zenith: seed_request.zenith,
         target_jacobi: seed_request.target_jacobi,
-        stable: config.stable,
+        stable,
         direction,
         step: config.step,
         integration_fraction: config.integration_fraction,
@@ -416,28 +424,33 @@ fn generate_cr3bp_manifold(
         method: config.method_str(),
         order: config.order,
         propagation_steps: config.propagation_steps,
-    })
-    .map_err(to_py_err)?;
-    let trajectories = result
-        .trajectories
-        .iter()
-        .map(|traj| {
-            trajectory_overlay(
-                &traj.id,
-                traj.samples.states.clone(),
-                system.distance_scale_km,
-                None,
-                Some(result.corrected_orbit.jacobi),
-            )
+    };
+    let (success_rate, trajectories) = py
+        .detach(move || -> LeibnizResult<_> {
+            let result = generate_manifold(request)?;
+            let trajectories: Vec<_> = result
+                .trajectories
+                .iter()
+                .map(|traj| {
+                    trajectory_overlay(
+                        &traj.id,
+                        traj.samples.states.clone(),
+                        system.distance_scale_km,
+                        None,
+                        Some(result.corrected_orbit.jacobi),
+                    )
+                })
+                .collect();
+            Ok((result.success_rate, trajectories))
         })
-        .collect();
+        .map_err(to_py_err)?;
     Ok(Cr3bpManifoldResult {
         system: system.id.as_str().to_string(),
         family: family.as_str().to_string(),
         libration_point: libration_point.index(),
-        stable: config.stable,
-        direction: direction.as_str().to_string(),
-        success_rate: result.success_rate,
+        stable,
+        direction: direction_str,
+        success_rate,
         trajectories,
     })
 }
@@ -488,6 +501,7 @@ fn generate_cr3bp_center_manifold(
 #[pyfunction]
 #[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3", axis_x="p2", axis_y="q3", seeding_strategy=None, n_seeds=None, iterations=None))]
 fn generate_cr3bp_center_manifold_map(
+    py: Python<'_>,
     system_id: &str,
     libration_point: usize,
     degree: usize,
@@ -516,9 +530,20 @@ fn generate_cr3bp_center_manifold_map(
     }
     let cm_request = CenterManifoldMapRequest::from_spec(spec).map_err(to_py_err)?;
     let validated = Validatable::validate(cm_request).map_err(to_py_err)?;
-    let result = CenterManifoldService::run(validated).map_err(to_py_err)?;
-    let valid_axes = valid_axes_for_section(section_coord);
-    if !valid_axes.contains(&axis_x.to_string()) || !valid_axes.contains(&axis_y.to_string()) {
+    let axis_x = axis_x.to_string();
+    let axis_y = axis_y.to_string();
+    let (result, valid_axes, coefficients) = py
+        .detach(move || -> LeibnizResult<_> {
+            let result = CenterManifoldService::run(validated)?;
+            let valid_axes = valid_axes_for_section(section_coord);
+            let coefficients = coefficients_to_rows(
+                prepared.runtime.energy_polynomial(),
+                prepared.runtime.tables(),
+            );
+            Ok((result, valid_axes, coefficients))
+        })
+        .map_err(to_py_err)?;
+    if !valid_axes.contains(&axis_x) || !valid_axes.contains(&axis_y) {
         return Err(PyValueError::new_err(format!(
             "Axis selection must be in {:?}",
             valid_axes
@@ -526,11 +551,11 @@ fn generate_cr3bp_center_manifold_map(
     }
     let idx_x = valid_axes
         .iter()
-        .position(|label| label == axis_x)
+        .position(|label| label == &axis_x)
         .unwrap_or(0);
     let idx_y = valid_axes
         .iter()
-        .position(|label| label == axis_y)
+        .position(|label| label == &axis_y)
         .unwrap_or(1);
     let points = result
         .points
@@ -543,14 +568,11 @@ fn generate_cr3bp_center_manifold_map(
         degree,
         energy,
         section_coord: section_coord_label(section_coord).to_string(),
-        axis_x: axis_x.to_string(),
-        axis_y: axis_y.to_string(),
+        axis_x,
+        axis_y,
         valid_axes,
         points,
-        coefficients: coefficients_to_rows(
-            prepared.runtime.energy_polynomial(),
-            prepared.runtime.tables(),
-        ),
+        coefficients,
     })
 }
 
@@ -602,6 +624,7 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
 #[pyfunction]
 #[pyo3(signature = (system_id, source_seed, target_seed, source_stable, source_direction, target_stable, target_direction, config, section))]
 fn generate_cr3bp_heteroclinic_connections(
+    py: Python<'_>,
     system_id: &str,
     source_seed: &OrbitSeed,
     target_seed: &OrbitSeed,
@@ -615,7 +638,9 @@ fn generate_cr3bp_heteroclinic_connections(
     let system = named_system(system_id).map_err(to_py_err)?;
     let source_seed_request = source_seed.to_seed_request(system.mu)?;
     let target_seed_request = target_seed.to_seed_request(system.mu)?;
-    let source = generate_manifold(Cr3bpManifoldRequest {
+
+    // Extract all data from borrowed Python types before releasing the GIL
+    let source_request = Cr3bpManifoldRequest {
         mu: system.mu,
         family: source_seed_request.family,
         libration_point: source_seed_request.libration_point,
@@ -633,9 +658,8 @@ fn generate_cr3bp_heteroclinic_connections(
         method: config.method_str(),
         order: config.order,
         propagation_steps: config.propagation_steps,
-    })
-    .map_err(to_py_err)?;
-    let target = generate_manifold(Cr3bpManifoldRequest {
+    };
+    let target_request = Cr3bpManifoldRequest {
         mu: system.mu,
         family: target_seed_request.family,
         libration_point: target_seed_request.libration_point,
@@ -653,59 +677,73 @@ fn generate_cr3bp_heteroclinic_connections(
         method: config.method_str(),
         order: config.order,
         propagation_steps: config.propagation_steps,
-    })
-    .map_err(to_py_err)?;
+    };
 
-    let section_axis = &section.section_axis;
-    let plane_coord0 = &section.plane_coord0;
-    let plane_coord1 = &section.plane_coord1;
-    let section_component = coord_component(section_axis)?;
+    let section_axis = section.section_axis.clone();
+    let plane_coord0 = section.plane_coord0.clone();
+    let plane_coord1 = section.plane_coord1.clone();
+    let section_component = coord_component(&section.section_axis)?;
     let projection = [
-        coord_component(plane_coord0)?,
-        coord_component(plane_coord1)?,
+        coord_component(&section.plane_coord0)?,
+        coord_component(&section.plane_coord1)?,
     ];
-    let surface = SurfaceEvent::Plane {
-        component: section_component,
-        value: section.section_offset.unwrap_or(1.0 - system.mu),
-        direction: section.section_direction,
-    };
-    let mut detection = native_core::poincare::synodic::SynodicDetectionSpec::default();
-    detection.projection = projection;
-    detection.interpolation = native_core::poincare::synodic::SampleInterpolation::Cubic;
-    detection.segment_refine = 4;
-    let spec = ManifoldConnectionsSpec {
-        source: ManifoldConnectionsBranchSpec {
-            trajectories: source
-                .trajectories
-                .iter()
-                .map(|traj| traj.samples.clone())
-                .collect(),
-            time_direction: source.time_direction,
-        },
-        target: ManifoldConnectionsBranchSpec {
-            trajectories: target
-                .trajectories
-                .iter()
-                .map(|traj| traj.samples.clone())
-                .collect(),
-            time_direction: target.time_direction,
-        },
-        section: ManifoldConnectionsSectionSpec {
-            surface,
-            labels: (plane_coord0.to_string(), plane_coord1.to_string()),
-            detection,
-        },
-        options: ManifoldConnectionsOptions {
-            delta_v_tol: section.delta_v_tol,
-            ballistic_tol: section.ballistic_tol,
-            eps2d: section.eps2d,
-            n_workers: Some(1),
-        },
-    };
-    let result = TransferService::run(
-        TransferRequest::from_spec(TransferSpec::manifold_connections(spec)).map_err(to_py_err)?,
-    )
-    .map_err(to_py_err)?;
+    let section_offset = section.section_offset.unwrap_or(1.0 - system.mu);
+    let section_direction = section.section_direction;
+    let delta_v_tol = section.delta_v_tol;
+    let ballistic_tol = section.ballistic_tol;
+    let eps2d = section.eps2d;
+    // Clone strings so they can be used both inside the closure and after.
+    let labels_for_closure = (plane_coord0.clone(), plane_coord1.clone());
+
+    let result = py
+        .detach(move || -> LeibnizResult<_> {
+            let source = generate_manifold(source_request)?;
+            let target = generate_manifold(target_request)?;
+
+            let surface = SurfaceEvent::Plane {
+                component: section_component,
+                value: section_offset,
+                direction: section_direction,
+            };
+            let mut detection = native_core::poincare::synodic::SynodicDetectionSpec::default();
+            detection.projection = projection;
+            detection.interpolation = native_core::poincare::synodic::SampleInterpolation::Cubic;
+            detection.segment_refine = 4;
+            let spec = ManifoldConnectionsSpec {
+                source: ManifoldConnectionsBranchSpec {
+                    trajectories: source
+                        .trajectories
+                        .iter()
+                        .map(|traj| traj.samples.clone())
+                        .collect(),
+                    time_direction: source.time_direction,
+                },
+                target: ManifoldConnectionsBranchSpec {
+                    trajectories: target
+                        .trajectories
+                        .iter()
+                        .map(|traj| traj.samples.clone())
+                        .collect(),
+                    time_direction: target.time_direction,
+                },
+                section: ManifoldConnectionsSectionSpec {
+                    surface,
+                    labels: labels_for_closure,
+                    detection,
+                },
+                options: ManifoldConnectionsOptions {
+                    delta_v_tol,
+                    ballistic_tol,
+                    eps2d,
+                    n_workers: Some(1),
+                },
+            };
+            TransferService::run(TransferRequest::from_spec(
+                TransferSpec::manifold_connections(spec),
+            )?)
+        })
+        .map_err(to_py_err)?;
+
     let connections: Vec<Cr3bpConnectionCandidate> = result
         .candidates
         .iter()
@@ -738,10 +776,10 @@ fn generate_cr3bp_heteroclinic_connections(
         .count();
     Ok(Cr3bpHeteroclinicConnectionsResult {
         system: system.id.as_str().to_string(),
-        section_axis: section_axis.to_string(),
-        section_offset: section.section_offset.unwrap_or(1.0 - system.mu),
-        plane_coords: vec![plane_coord0.to_string(), plane_coord1.to_string()],
-        direction: section.section_direction,
+        section_axis,
+        section_offset,
+        plane_coords: vec![plane_coord0.clone(), plane_coord1.clone()],
+        direction: section_direction,
         points_src: result
             .source_points2d
             .iter()
@@ -752,7 +790,7 @@ fn generate_cr3bp_heteroclinic_connections(
             .iter()
             .map(|point| point.to_vec())
             .collect(),
-        labels: vec![plane_coord0.to_string(), plane_coord1.to_string()],
+        labels: vec![plane_coord0, plane_coord1],
         connection_count: result.candidates.len(),
         ballistic_count,
         impulsive_count,

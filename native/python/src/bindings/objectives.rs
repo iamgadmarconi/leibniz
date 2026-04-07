@@ -571,6 +571,7 @@ fn parse_prior_burns(context: &Bound<'_, PyDict>) -> PyResult<Vec<ImpulsiveBurnS
 
 #[pyfunction]
 fn plan_objective(
+    py: Python<'_>,
     objective: &Bound<'_, PyDict>,
     context: &Bound<'_, PyDict>,
     constraints: &Bound<'_, PyDict>,
@@ -587,8 +588,9 @@ fn plan_objective(
         ctx.advance_through_burns(&prior_burns);
     }
 
-    let service = ObjectivePlanner::new();
-    let result = service.plan(&obj, &cons, strat, &ctx).map_err(to_py_err)?;
+    let result = py
+        .detach(move || ObjectivePlanner::new().plan(&obj, &cons, strat, &ctx))
+        .map_err(to_py_err)?;
 
     Ok(ObjectivePlanResult::from_core(&result))
 }
