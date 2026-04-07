@@ -115,16 +115,17 @@ pub fn batch_reframe_accel_diagnostics(
 // Constant SPICE frame rotation (single pxform call)
 // ---------------------------------------------------------------------------
 
-/// Rotate all acceleration vectors using a constant SPICE rotation matrix.
+/// Rotate all acceleration vectors using a constant rotation matrix.
 ///
-/// Computes the 3x3 rotation from `from_frame` to `to_frame` at `epoch_et`
-/// once, then applies it to every sample in the diagnostics.  This is the
-/// right tool for fixed-orientation frame pairs (e.g. J2000 -> ECLIPJ2000).
-pub fn reframe_accel_spice_constant(
-    spice: &dyn SpiceBackend,
+/// Computes the 3×3 rotation from `from_axes` to `to_axes` at `epoch_et`
+/// once via [`orientation::rotation_between`], then applies it to every
+/// sample in the diagnostics.  This is the right tool for fixed-orientation
+/// frame pairs (e.g. J2000 → ECLIPJ2000).
+pub fn reframe_accel_constant(
+    spice: Option<&dyn SpiceBackend>,
     diagnostics: &AccelDiagnostics,
-    from_frame: &str,
-    to_frame: &str,
+    from_axes: &FrameAxes,
+    to_axes: &FrameAxes,
     epoch_et: f64,
 ) -> LeibnizResult<AccelDiagnostics> {
     if diagnostics.sample_times.is_empty()
@@ -133,7 +134,9 @@ pub fn reframe_accel_spice_constant(
     {
         return Ok(diagnostics.clone());
     }
-    let rot = spice.pxform(from_frame, to_frame, epoch_et)?;
+    let rot = crate::frames::orientation::rotation_between(
+        from_axes, to_axes, epoch_et, spice, None,
+    )?;
     let n_samples = diagnostics.sample_times.len();
     let rotations = vec![rot; n_samples];
     Ok(apply_rotations(diagnostics, &rotations))
@@ -596,7 +599,13 @@ mod tests {
     }
 
     #[test]
-    fn spice_constant_rotates_all_samples() {
+    fn constant_rotates_all_samples() {
+        // J2000 → ECLIPJ2000 is a constant obliquity rotation.
+        // rotation_between calls axes_rotation_to_j2000 which uses sxform,
+        // so the mock must implement sxform.
+        //
+        // rotation_between(J2000, ECLIPJ2000) = transpose(eclip_to_j2000) * I
+        // We want the result to be Rz(90°), so sxform must return R^T in upper-left.
         struct MockSpice;
         impl SpiceBackend for MockSpice {
             fn load_kernels(&self) -> LeibnizResult<()> {
@@ -606,19 +615,20 @@ mod tests {
                 Ok(String::new())
             }
             fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-                // 90 degree rotation about Z
-                Ok([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-            }
-            fn pxform_batch(
-                &self,
-                _from: &str,
-                _to: &str,
-                _ets: &[f64],
-            ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
                 unimplemented!()
             }
             fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
-                unimplemented!()
+                // Upper-left 3x3 = transpose of Rz(90°), so rotation_between
+                // produces Rz(90°) after transposing.
+                let r_t = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+                let mut m = [[0.0f64; 6]; 6];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        m[i][j] = r_t[i][j];
+                        m[i + 3][j + 3] = r_t[i][j];
+                    }
+                }
+                Ok(m)
             }
             fn spkezr(
                 &self,
@@ -638,8 +648,9 @@ mod tests {
             vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         );
 
-        let result =
-            reframe_accel_spice_constant(&MockSpice, &diag, "J2000", "ECLIPJ2000", 0.0).unwrap();
+        let from = FrameAxes::Inertial(InertialAxes::J2000);
+        let to = FrameAxes::Inertial(InertialAxes::EclipJ2000);
+        let result = reframe_accel_constant(Some(&MockSpice), &diag, &from, &to, 0.0).unwrap();
 
         // [1,0,0] rotated 90 degrees about Z => [0,1,0]
         assert!((result.values_flat[0]).abs() < 1e-12);

@@ -1,6 +1,9 @@
 use native_core::{
     dynamics::perturbations::AccelDiagnostics,
-    frames::accel_reframe::{BatchAccelReframeRequest, batch_reframe_accel_diagnostics},
+    frames::{
+        FrameAxes,
+        accel_reframe::{BatchAccelReframeRequest, batch_reframe_accel_diagnostics},
+    },
     spice::global_native_spice,
 };
 use pyo3::{
@@ -126,7 +129,7 @@ fn reframe_accel_diagnostics_py<'py>(
         .collect())
 }
 
-/// Rotate acceleration diagnostics using a constant SPICE frame rotation.
+/// Rotate acceleration diagnostics using a constant frame rotation.
 ///
 /// Computes the rotation matrix from ``from_frame`` to ``to_frame`` at
 /// ``epoch`` once, then applies it to every sample.  Use this for
@@ -139,9 +142,11 @@ fn reframe_accel_spice_constant_py<'py>(
     epoch: f64,
 ) -> PyResult<crate::types::result::AccelerationDiagnostics> {
     let diag = parse_accel_dict(diagnostics)?;
+    let from_axes = FrameAxes::from_spice_name(from_frame).map_err(to_py_err)?;
+    let to_axes = FrameAxes::from_spice_name(to_frame).map_err(to_py_err)?;
     let spice = global_native_spice().map_err(to_py_err)?;
-    let result = native_core::frames::accel_reframe::reframe_accel_spice_constant(
-        spice, &diag, from_frame, to_frame, epoch,
+    let result = native_core::frames::accel_reframe::reframe_accel_constant(
+        Some(spice), &diag, &from_axes, &to_axes, epoch,
     )
     .map_err(to_py_err)?;
     Ok(pack_accel_result(&result))

@@ -93,6 +93,27 @@ impl FrameAxes {
             Self::Unknown => false,
         }
     }
+
+    /// Parse a SPICE frame name string into a `FrameAxes`.
+    ///
+    /// Recognised names (case-insensitive):
+    /// - `"J2000"` / `"ICRF"` → `Inertial(J2000)` / `Inertial(Icrf)`
+    /// - `"ECLIPJ2000"` → `Inertial(EclipJ2000)`
+    /// - `"IAU_<BODY>"` → `BodyFixed("<BODY>")`
+    pub fn from_spice_name(name: &str) -> crate::errors::LeibnizResult<Self> {
+        let upper = name.to_uppercase();
+        match upper.as_str() {
+            "J2000" => Ok(Self::Inertial(InertialAxes::J2000)),
+            "ICRF" => Ok(Self::Inertial(InertialAxes::Icrf)),
+            "ECLIPJ2000" => Ok(Self::Inertial(InertialAxes::EclipJ2000)),
+            _ if upper.starts_with("IAU_") => {
+                Ok(Self::BodyFixed(upper[4..].to_lowercase()))
+            }
+            _ => Err(crate::errors::LeibnizError::ValueError(format!(
+                "unrecognised SPICE frame name '{name}'"
+            ))),
+        }
+    }
 }
 
 impl fmt::Display for FrameAxes {
