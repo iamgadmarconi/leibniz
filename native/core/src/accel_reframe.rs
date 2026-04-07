@@ -3,7 +3,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
         Frame, FrameBundle,
-        frame::{FrameAxes, FrameOrigin, LocalOrbitalType},
+        frame::{FrameAxes, LocalOrbitalType},
         rsw_basis_from_rv, vnb_basis_from_rv,
     },
     interpolation::interp_vector_at,
@@ -380,7 +380,7 @@ fn compute_local_orbital_accel_matrices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{errors::LeibnizResult, math::norm3};
+    use crate::{errors::LeibnizResult, frames::frame::FrameOrigin, math::norm3};
 
     fn make_diagnostics(
         sample_times: Vec<f64>,

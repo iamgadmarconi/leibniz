@@ -97,11 +97,6 @@ impl EphemerisNode {
         }
     }
 
-    /// Returns `true` only for the root node ([`EphemerisNode::Ssb`]).
-    pub fn is_root(&self) -> bool {
-        matches!(self, Self::Ssb)
-    }
-
     /// Returns the parent of this node in the ephemeris tree, or `None` for the
     /// root ([`Ssb`](Self::Ssb)).
     ///
@@ -359,15 +354,6 @@ fn satellite_parent(name: &str) -> EphemerisNode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // -- is_root --------------------------------------------------------
-
-    #[test]
-    fn ssb_is_root() {
-        assert!(EphemerisNode::Ssb.is_root());
-        assert!(!EphemerisNode::Sun.is_root());
-        assert!(!EphemerisNode::Body("earth".into()).is_root());
-    }
 
     // -- parent ---------------------------------------------------------
 
