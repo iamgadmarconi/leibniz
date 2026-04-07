@@ -1161,13 +1161,31 @@ mod tests {
         }
         fn spkezr(
             &self,
-            _target: &str,
+            target: &str,
             _et: f64,
             _frame: &str,
             _abcorr: &str,
-            _observer: &str,
+            observer: &str,
         ) -> LeibnizResult<[f64; 6]> {
-            Ok([100.0, 200.0, 300.0, 0.0, 0.0, 0.0])
+            // Absolute states relative to SSB. The tree walk queries bodies
+            // relative to SSB, so we need observer-aware subtraction.
+            let state_of = |body: &str| -> [f64; 6] {
+                match body.to_uppercase().as_str() {
+                    "SSB" => [0.0; 6],
+                    "SUN" => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    _ => [100.0, 200.0, 300.0, 0.0, 0.0, 0.0],
+                }
+            };
+            let t = state_of(target);
+            let o = state_of(observer);
+            Ok([
+                t[0] - o[0],
+                t[1] - o[1],
+                t[2] - o[2],
+                t[3] - o[3],
+                t[4] - o[4],
+                t[5] - o[5],
+            ])
         }
     }
 
