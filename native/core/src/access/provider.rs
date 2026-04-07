@@ -7,8 +7,10 @@
 use crate::bodies::{CelestialBody, global_body_registry};
 use crate::coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical};
 use crate::errors::{LeibnizError, LeibnizResult};
+use crate::frames::FrameAxes;
+use crate::frames::orientation::axes_rotation_to_j2000;
 use crate::numerics::interpolation::{hermite_resample_matrix, resample_matrix};
-use crate::spice::{SpiceBackend, global_native_spice};
+use crate::spice::global_native_spice;
 use crate::trajectory::Trajectory;
 
 // ---------------------------------------------------------------------------
@@ -82,8 +84,10 @@ impl SurfacePoint {
 
 /// Compute the J2000 state of a point fixed on a rotating body.
 ///
-/// The body-fixed velocity is zero, so the J2000 velocity comes entirely from
-/// the body rotation (the `dR/dt · r_bf` term of the SPICE `sxform`).
+/// Routes through the frame orientation tree (`axes_rotation_to_j2000`) rather
+/// than calling SPICE directly — same code path as all other frame conversions.
+/// The body-fixed velocity is zero; the `FrameTransform` rotation rate produces
+/// the J2000 velocity from body rotation.
 fn body_fixed_point_state(
     lat_rad: f64,
     lon_rad: f64,
@@ -94,20 +98,16 @@ fn body_fixed_point_state(
 ) -> LeibnizResult<[f64; 6]> {
     let spice = global_native_spice()?;
     let ecef = geodetic_to_ecef_spherical(lat_rad, lon_rad, alt_km, body_radius_km);
-    let fixed_frame = spice.validate_body_fixed_frame(body_name)?;
-    let sx = spice.sxform(&fixed_frame, "J2000", epoch_et)?;
 
-    // sxform layout for state [r_bf, 0]:
-    //   pos_j2k = R · r_bf          (rows 0-2, cols 0-2)
-    //   vel_j2k = dR/dt · r_bf      (rows 3-5, cols 0-2)
-    Ok([
-        sx[0][0] * ecef[0] + sx[0][1] * ecef[1] + sx[0][2] * ecef[2],
-        sx[1][0] * ecef[0] + sx[1][1] * ecef[1] + sx[1][2] * ecef[2],
-        sx[2][0] * ecef[0] + sx[2][1] * ecef[1] + sx[2][2] * ecef[2],
-        sx[3][0] * ecef[0] + sx[3][1] * ecef[1] + sx[3][2] * ecef[2],
-        sx[4][0] * ecef[0] + sx[4][1] * ecef[1] + sx[4][2] * ecef[2],
-        sx[5][0] * ecef[0] + sx[5][1] * ecef[1] + sx[5][2] * ecef[2],
-    ])
+    let transform = axes_rotation_to_j2000(
+        &FrameAxes::BodyFixed(body_name.to_string()),
+        epoch_et,
+        Some(spice),
+        None,
+    )?;
+
+    // Body-fixed state: position = ecef, velocity = 0 (rotation handled by transform)
+    Ok(transform.apply(&[ecef[0], ecef[1], ecef[2], 0.0, 0.0, 0.0]))
 }
 
 // ---------------------------------------------------------------------------
