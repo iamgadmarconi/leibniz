@@ -1,0 +1,350 @@
+//! [`StateProvider`] trait and implementations.
+//!
+//! The trait is implemented directly on existing domain types (`Trajectory`,
+//! `GroundStationSpec`, `CelestialBody`) — no wrapper structs.  `SurfacePoint`
+//! is the only new type, representing an arbitrary point on a body's surface.
+
+use crate::bodies::{CelestialBody, global_body_registry};
+use crate::coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical};
+use crate::errors::{LeibnizError, LeibnizResult};
+use crate::numerics::interpolation::{hermite_resample_matrix, resample_matrix};
+use crate::spice::{SpiceBackend, global_native_spice};
+use crate::trajectory::Trajectory;
+
+// ---------------------------------------------------------------------------
+// Trait
+// ---------------------------------------------------------------------------
+
+/// Anything that has a position and velocity at a given epoch.
+///
+/// The access computation's fundamental abstraction — analogous to Orekit's
+/// `PVCoordinatesProvider`.  Access is computed between any two
+/// `StateProvider`s, making the computation fully type-agnostic.
+///
+/// Implementors: `Trajectory`, `GroundStationSpec`, `CelestialBody`,
+/// `SurfacePoint`.
+///
+/// # Frame convention
+///
+/// All positions are in J2000 equatorial coordinates.  The access computation
+/// context determines the observer origin; providers that are body-fixed
+/// (ground stations, surface points) transform through SPICE at query time.
+pub trait StateProvider: Send + Sync {
+    /// State vector `[x, y, z, vx, vy, vz]` in km, km/s at the given epoch
+    /// (ET seconds past J2000).
+    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]>;
+
+    /// Position only — default extracts from [`state_at`](Self::state_at).
+    fn position_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 3]> {
+        let s = self.state_at(epoch_et)?;
+        Ok([s[0], s[1], s[2]])
+    }
+
+    /// Time bounds `(start_et, end_et)` for which this provider is valid.
+    ///
+    /// Ephemeris-backed providers (celestial bodies, ground stations) return
+    /// `(NEG_INFINITY, INFINITY)`.  Trajectory providers return the span of
+    /// the underlying time series.
+    fn time_bounds(&self) -> (f64, f64);
+}
+
+// ---------------------------------------------------------------------------
+// SurfacePoint — the only NEW type
+// ---------------------------------------------------------------------------
+
+/// Arbitrary point on the surface of a celestial body.
+///
+/// Unlike `coverage::types::SurfacePoint` (a simple lat/lon pair for footprint
+/// geometry), this struct carries the body identity needed to compute an
+/// inertial state via SPICE rotation.
+#[derive(Debug, Clone)]
+pub struct SurfacePoint {
+    pub lat_rad: f64,
+    pub lon_rad: f64,
+    pub body_name: String,
+    pub body_radius_km: f64,
+}
+
+impl SurfacePoint {
+    pub fn new(lat_deg: f64, lon_deg: f64, body_name: impl Into<String>, body_radius_km: f64) -> Self {
+        Self {
+            lat_rad: lat_deg.to_radians(),
+            lon_rad: lon_deg.to_radians(),
+            body_name: body_name.into(),
+            body_radius_km,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helper: body-fixed geodetic → J2000 state
+// ---------------------------------------------------------------------------
+
+/// Compute the J2000 state of a point fixed on a rotating body.
+///
+/// The body-fixed velocity is zero, so the J2000 velocity comes entirely from
+/// the body rotation (the `dR/dt · r_bf` term of the SPICE `sxform`).
+fn body_fixed_point_state(
+    lat_rad: f64,
+    lon_rad: f64,
+    alt_km: f64,
+    body_name: &str,
+    body_radius_km: f64,
+    epoch_et: f64,
+) -> LeibnizResult<[f64; 6]> {
+    let spice = global_native_spice()?;
+    let ecef = geodetic_to_ecef_spherical(lat_rad, lon_rad, alt_km, body_radius_km);
+    let fixed_frame = spice.validate_body_fixed_frame(body_name)?;
+    let sx = spice.sxform(&fixed_frame, "J2000", epoch_et)?;
+
+    // sxform layout for state [r_bf, 0]:
+    //   pos_j2k = R · r_bf          (rows 0-2, cols 0-2)
+    //   vel_j2k = dR/dt · r_bf      (rows 3-5, cols 0-2)
+    Ok([
+        sx[0][0] * ecef[0] + sx[0][1] * ecef[1] + sx[0][2] * ecef[2],
+        sx[1][0] * ecef[0] + sx[1][1] * ecef[1] + sx[1][2] * ecef[2],
+        sx[2][0] * ecef[0] + sx[2][1] * ecef[1] + sx[2][2] * ecef[2],
+        sx[3][0] * ecef[0] + sx[3][1] * ecef[1] + sx[3][2] * ecef[2],
+        sx[4][0] * ecef[0] + sx[4][1] * ecef[1] + sx[4][2] * ecef[2],
+        sx[5][0] * ecef[0] + sx[5][1] * ecef[1] + sx[5][2] * ecef[2],
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Impl: Trajectory
+// ---------------------------------------------------------------------------
+
+impl StateProvider for Trajectory {
+    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        if self.dim() < 6 {
+            return Err(LeibnizError::validation(
+                "StateProvider requires translational state (dim >= 6)",
+            ));
+        }
+        let target = [epoch_et];
+        let flat = if let Some(derivs) = self.derivatives_flat() {
+            hermite_resample_matrix(self.times(), self.states_flat(), derivs, self.dim(), &target)
+        } else {
+            resample_matrix(self.times(), self.states_flat(), self.dim(), &target)
+        };
+        Ok([flat[0], flat[1], flat[2], flat[3], flat[4], flat[5]])
+    }
+
+    fn time_bounds(&self) -> (f64, f64) {
+        let t = self.times();
+        (t[0], t[t.len() - 1])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Impl: GroundStationSpec
+// ---------------------------------------------------------------------------
+
+impl StateProvider for GroundStationSpec {
+    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        body_fixed_point_state(
+            self.lat_rad,
+            self.lon_rad,
+            self.alt_km,
+            &self.body_name,
+            self.body_radius_km,
+            epoch_et,
+        )
+    }
+
+    fn time_bounds(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Impl: CelestialBody
+// ---------------------------------------------------------------------------
+
+impl StateProvider for CelestialBody {
+    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        let spice = global_native_spice()?;
+        let sun = global_body_registry()
+            .get("sun")
+            .ok_or_else(|| LeibnizError::validation("sun not found in body registry"))?;
+        CelestialBody::state_at(self, epoch_et, sun, "J2000", spice)
+    }
+
+    fn time_bounds(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Impl: SurfacePoint
+// ---------------------------------------------------------------------------
+
+impl StateProvider for SurfacePoint {
+    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        body_fixed_point_state(
+            self.lat_rad,
+            self.lon_rad,
+            0.0,
+            &self.body_name,
+            self.body_radius_km,
+            epoch_et,
+        )
+    }
+
+    fn time_bounds(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bodies::BodyPhysicalData;
+    use crate::dynamics::context::{StateLayout, UnitSystem};
+    use crate::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes};
+    use crate::trajectory::TrajectoryMetadata;
+
+    /// Build a minimal 2-point trajectory for testing.
+    fn test_trajectory() -> Trajectory {
+        // Two points: [1,0,0, 0,1,0] at t=0 and [0,1,0, -1,0,0] at t=100
+        let times = vec![0.0, 100.0];
+        let states = vec![
+            1000.0, 0.0, 0.0, 0.0, 7.5, 0.0, // point 0
+            0.0, 1000.0, 0.0, -7.5, 0.0, 0.0, // point 1
+        ];
+        let frame = Frame {
+            origin: FrameOrigin::CentralBody("earth".into()),
+            axes: FrameAxes::Inertial(InertialAxes::J2000),
+        };
+        let meta = TrajectoryMetadata {
+            epoch_et: Some(0.0),
+            state_layout: StateLayout::Translational6,
+            accepted_steps: 2,
+            rejected_steps: 0,
+        };
+        Trajectory::new(times, states, 6, frame, UnitSystem::DimensionalKm, meta, None).unwrap()
+    }
+
+    // --- Trajectory StateProvider ---
+
+    #[test]
+    fn trajectory_state_at_knot_point() {
+        let traj = test_trajectory();
+        let s = traj.state_at(0.0).unwrap();
+        assert!((s[0] - 1000.0).abs() < 1e-10);
+        assert!(s[1].abs() < 1e-10);
+        assert!((s[4] - 7.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn trajectory_state_at_midpoint() {
+        let traj = test_trajectory();
+        let s = traj.state_at(50.0).unwrap();
+        // Linear interpolation midpoint: (1000+0)/2 = 500, (0+1000)/2 = 500
+        assert!((s[0] - 500.0).abs() < 1e-6);
+        assert!((s[1] - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trajectory_time_bounds() {
+        let traj = test_trajectory();
+        let (t0, t1) = traj.time_bounds();
+        assert!((t0 - 0.0).abs() < 1e-12);
+        assert!((t1 - 100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn trajectory_position_at_uses_default() {
+        let traj = test_trajectory();
+        let p = traj.position_at(0.0).unwrap();
+        assert!((p[0] - 1000.0).abs() < 1e-10);
+        assert!(p[1].abs() < 1e-10);
+        assert!(p[2].abs() < 1e-10);
+    }
+
+    // --- SurfacePoint construction ---
+
+    #[test]
+    fn surface_point_new_converts_degrees() {
+        let sp = SurfacePoint::new(45.0, 90.0, "earth", 6378.137);
+        assert!((sp.lat_rad - 45.0_f64.to_radians()).abs() < 1e-12);
+        assert!((sp.lon_rad - 90.0_f64.to_radians()).abs() < 1e-12);
+        assert_eq!(sp.body_name, "earth");
+    }
+
+    // --- GroundStationSpec time_bounds ---
+
+    #[test]
+    fn ground_station_time_bounds_infinite() {
+        let gs = GroundStationSpec::new("test", 35.0, -117.0);
+        let (t0, t1) = StateProvider::time_bounds(&gs);
+        assert!(t0.is_infinite() && t0 < 0.0);
+        assert!(t1.is_infinite() && t1 > 0.0);
+    }
+
+    // --- CelestialBody time_bounds ---
+
+    #[test]
+    fn celestial_body_time_bounds_infinite() {
+        let body = CelestialBody {
+            key: "test".into(),
+            name: "Test".into(),
+            naif_id: 399,
+            mu_km3_s2: 398600.0,
+            radius_km: 6378.0,
+            physical: BodyPhysicalData::default(),
+        };
+        let (t0, t1) = StateProvider::time_bounds(&body);
+        assert!(t0.is_infinite() && t0 < 0.0);
+        assert!(t1.is_infinite() && t1 > 0.0);
+    }
+
+    // --- SurfacePoint time_bounds ---
+
+    #[test]
+    fn surface_point_time_bounds_infinite() {
+        let sp = SurfacePoint::new(0.0, 0.0, "earth", 6378.137);
+        let (t0, t1) = sp.time_bounds();
+        assert!(t0.is_infinite() && t0 < 0.0);
+        assert!(t1.is_infinite() && t1 > 0.0);
+    }
+
+    // --- Trait object safety ---
+
+    #[test]
+    fn trait_is_object_safe() {
+        // Verify StateProvider can be used as a trait object (required for PyO3 boundary)
+        let traj = test_trajectory();
+        let provider: &dyn StateProvider = &traj;
+        let s = provider.state_at(0.0).unwrap();
+        assert!((s[0] - 1000.0).abs() < 1e-10);
+    }
+
+    // --- Send + Sync ---
+
+    fn _assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn trajectory_is_send_sync() {
+        _assert_send_sync::<Trajectory>();
+    }
+
+    #[test]
+    fn ground_station_is_send_sync() {
+        _assert_send_sync::<GroundStationSpec>();
+    }
+
+    #[test]
+    fn celestial_body_is_send_sync() {
+        _assert_send_sync::<CelestialBody>();
+    }
+
+    #[test]
+    fn surface_point_is_send_sync() {
+        _assert_send_sync::<SurfacePoint>();
+    }
+}
