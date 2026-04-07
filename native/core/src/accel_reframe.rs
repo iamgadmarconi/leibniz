@@ -4,7 +4,7 @@ use crate::{
     frames::{
         Frame, FrameBundle,
         frame::{FrameAxes, FrameOrigin, LocalOrbitalType},
-        rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
+        rsw_basis_from_rv, vnb_basis_from_rv,
     },
     interpolation::interp_vector_at,
     math::{mul_mat3_vec3, sub3},
@@ -191,11 +191,12 @@ fn is_identity_frame(frame: &Frame) -> bool {
 // Rotation matrix computation (shared by single and batch paths)
 // ---------------------------------------------------------------------------
 
-/// Compute rotation matrices from ECLIPJ2000 to the target frame at the
-/// given diagnostic sample times.
+/// Compute rotation matrices from J2000 to the target frame at the given
+/// diagnostic sample times.
 ///
+/// For synodic frames the orientation module is used (requires SPICE).
 /// For LVLH the reference trajectory states are required (they define the
-/// frame orientation).  For all other frames only body ephemeris is needed.
+/// frame orientation).  For body-fixed frames only SPICE is needed.
 fn compute_rotation_matrices(
     spice: Option<&dyn SpiceBackend>,
     frame: &Frame,
@@ -212,28 +213,27 @@ fn compute_rotation_matrices(
             diag_times.len()
         ]),
 
-        // CR3BP synodic rotating (must precede the generic Synodic arm).
-        (FrameOrigin::SystemBarycenter { primary, secondary }, FrameAxes::Synodic { .. }) => {
-            compute_cr3bp_matrices(
-                primary,
-                secondary,
-                body_ephemeris,
-                ephemeris_times,
-                diag_times,
-            )
-        }
-
-        // Body orbital rotating (non-CR3BP synodic).
+        // CR3BP synodic rotating and body orbital rotating: delegate to the
+        // orientation module which computes the synodic axes from SPICE
+        // ephemeris in J2000.
         (_, FrameAxes::Synodic { .. }) => {
-            let reference_body = frame.origin.body_name().ok_or_else(|| {
-                LeibnizError::ValueError("body_orbital_rotating requires a reference body".into())
+            let sp = spice.ok_or_else(|| {
+                LeibnizError::Runtime(
+                    "synodic accel reframe requires SPICE backend".into(),
+                )
             })?;
-            compute_body_orbital_rotating_matrices(
-                reference_body,
-                body_ephemeris,
-                ephemeris_times,
-                diag_times,
-            )
+            diag_times
+                .iter()
+                .map(|&t| {
+                    let xf = crate::frames::orientation::axes_rotation_to_j2000(
+                        &frame.axes, t, Some(sp), None,
+                    )?;
+                    // axes_rotation_to_j2000 gives synodic→J2000.
+                    // We need J2000→synodic (to reframe accel vectors into the
+                    // target frame), so take the inverse rotation.
+                    Ok(xf.inverse().rotation)
+                })
+                .collect()
         }
 
         // Body fixed rotating.
@@ -327,72 +327,6 @@ fn apply_rotations(diag: &AccelDiagnostics, rotations: &[[[f64; 3]; 3]]) -> Acce
 // Per-frame rotation matrix computation
 // ---------------------------------------------------------------------------
 
-fn compute_body_orbital_rotating_matrices(
-    reference_body: &str,
-    body_ephemeris: &FrameBundle,
-    ephemeris_times: &[f64],
-    diag_times: &[f64],
-) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
-    let ref_positions = body_ephemeris
-        .body_positions(reference_body)
-        .ok_or_else(|| {
-            LeibnizError::ValueError(format!(
-                "reference body '{reference_body}' not in cached ephemeris"
-            ))
-        })?;
-
-    Ok(diag_times
-        .iter()
-        .map(|&t| {
-            let ref_pos = interp_vector_at(ref_positions, ephemeris_times, t);
-            let theta = -ref_pos[1].atan2(ref_pos[0]);
-            let (sin_t, cos_t) = theta.sin_cos();
-            [[cos_t, -sin_t, 0.0], [sin_t, cos_t, 0.0], [0.0, 0.0, 1.0]]
-        })
-        .collect())
-}
-
-fn compute_cr3bp_matrices(
-    primary_body: &str,
-    secondary_body: &str,
-    body_ephemeris: &FrameBundle,
-    ephemeris_times: &[f64],
-    diag_times: &[f64],
-) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
-    let p_positions = body_ephemeris.body_positions(primary_body).ok_or_else(|| {
-        LeibnizError::ValueError(format!(
-            "primary body '{primary_body}' not in cached ephemeris"
-        ))
-    })?;
-    let s_positions = body_ephemeris
-        .body_positions(secondary_body)
-        .ok_or_else(|| {
-            LeibnizError::ValueError(format!(
-                "secondary body '{secondary_body}' not in cached ephemeris"
-            ))
-        })?;
-
-    let p_velocities = body_ephemeris.body_velocities(primary_body);
-    let s_velocities = body_ephemeris.body_velocities(secondary_body);
-
-    Ok(diag_times
-        .iter()
-        .map(|&t| {
-            let p_pos = interp_vector_at(p_positions, ephemeris_times, t);
-            let s_pos = interp_vector_at(s_positions, ephemeris_times, t);
-
-            let p_vel = p_velocities
-                .map(|v| interp_vector_at(v, ephemeris_times, t))
-                .unwrap_or([0.0; 3]);
-            let s_vel = s_velocities
-                .map(|v| interp_vector_at(v, ephemeris_times, t))
-                .unwrap_or([0.0; 3]);
-
-            synodic_rotation_matrix(p_pos, s_pos, p_vel, s_vel)
-        })
-        .collect())
-}
-
 fn compute_local_orbital_accel_matrices(
     reference_body: &str,
     body_ephemeris: &FrameBundle,
@@ -446,7 +380,7 @@ fn compute_local_orbital_accel_matrices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{frames::FrameBody, math::norm3};
+    use crate::{errors::LeibnizResult, math::norm3};
 
     fn make_diagnostics(
         sample_times: Vec<f64>,
@@ -457,6 +391,52 @@ mod tests {
             sample_times,
             term_ids,
             values_flat,
+        }
+    }
+
+    /// Mock SPICE backend for synodic tests.
+    ///
+    /// `spkezr` returns states such that EARTH is at [1, 0, 0] (vel [0, 1, 0])
+    /// and SUN is at the origin, giving a synodic x-axis along +x with angular
+    /// momentum along +z.  The result is a non-trivial but deterministic
+    /// rotation.
+    struct SynodicMockSpice;
+    impl SpiceBackend for SynodicMockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _body: &str) -> LeibnizResult<String> {
+            Ok(String::new())
+        }
+        fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            unimplemented!()
+        }
+        fn pxform_batch(
+            &self,
+            _from: &str,
+            _to: &str,
+            _ets: &[f64],
+        ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+            unimplemented!()
+        }
+        fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            unimplemented!()
+        }
+        fn spkezr(
+            &self,
+            target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            match target {
+                "EARTH" => Ok([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                "SUN" => Ok([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                other => Err(LeibnizError::ValueError(format!(
+                    "unknown body '{other}' in mock"
+                ))),
+            }
         }
     }
 
@@ -510,12 +490,7 @@ mod tests {
 
     #[test]
     fn batch_shared_times_computes_once() {
-        let body = FrameBody {
-            name: "earth".into(),
-            positions: vec![[1.0, 0.0, 0.0]],
-            velocities: None,
-        };
-        let bundle = FrameBundle::new(vec![body]).unwrap();
+        let bundle = FrameBundle::new(vec![]).unwrap();
         let frame = Frame::new(
             FrameOrigin::CentralBody("earth".into()),
             FrameAxes::Synodic {
@@ -535,7 +510,8 @@ mod tests {
             reference_states: None,
             reference_times: None,
         };
-        let results = batch_reframe_accel_diagnostics(None, &req).unwrap();
+        let mock = SynodicMockSpice;
+        let results = batch_reframe_accel_diagnostics(Some(&mock), &req).unwrap();
         assert_eq!(results.len(), 2);
         // Both should be rotated; norms preserved
         let n1 = norm3([
@@ -557,12 +533,7 @@ mod tests {
         let diag = make_diagnostics(vec![100.0], vec!["total".into()], vec![3.0, 4.0, 5.0]);
         let orig_norm = norm3([3.0, 4.0, 5.0]);
 
-        let body = FrameBody {
-            name: "earth".into(),
-            positions: vec![[1.0, 1.0, 0.0]],
-            velocities: None,
-        };
-        let bundle = FrameBundle::new(vec![body]).unwrap();
+        let bundle = FrameBundle::new(vec![]).unwrap();
         let frame = Frame::new(
             FrameOrigin::CentralBody("earth".into()),
             FrameAxes::Synodic {
@@ -571,6 +542,7 @@ mod tests {
             },
         );
         let times = [100.0];
+        let mock = SynodicMockSpice;
         let ctx = AccelReframeContext {
             diagnostics: &diag,
             frame: &frame,
@@ -579,7 +551,7 @@ mod tests {
             trajectory_states: None,
             trajectory_times: None,
         };
-        let result = reframe_accel_diagnostics(None, &ctx).unwrap();
+        let result = reframe_accel_diagnostics(Some(&mock), &ctx).unwrap();
         let rotated_norm = norm3([
             result.values_flat[0],
             result.values_flat[1],
@@ -632,8 +604,6 @@ mod tests {
 
     #[test]
     fn spice_constant_rotates_all_samples() {
-        use crate::errors::LeibnizResult;
-
         struct MockSpice;
         impl SpiceBackend for MockSpice {
             fn load_kernels(&self) -> LeibnizResult<()> {
@@ -687,5 +657,29 @@ mod tests {
         assert!((result.values_flat[3] + 1.0).abs() < 1e-12);
         assert!((result.values_flat[4]).abs() < 1e-12);
         assert!((result.values_flat[5]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn synodic_requires_spice() {
+        let bundle = FrameBundle::new(vec![]).unwrap();
+        let frame = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Synodic {
+                primary: "earth".into(),
+                secondary: "sun".into(),
+            },
+        );
+        let diag = make_diagnostics(vec![0.0], vec!["a".into()], vec![1.0, 0.0, 0.0]);
+        let ctx = AccelReframeContext {
+            diagnostics: &diag,
+            frame: &frame,
+            body_ephemeris: &bundle,
+            ephemeris_times: &[0.0],
+            trajectory_states: None,
+            trajectory_times: None,
+        };
+        // Without SPICE, synodic reframe should fail.
+        let result = reframe_accel_diagnostics(None, &ctx);
+        assert!(result.is_err());
     }
 }
