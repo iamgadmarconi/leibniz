@@ -11,7 +11,9 @@ use crate::{
     coordinates::cr3bp::dimensionalize_trajectory,
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
     errors::{LeibnizError, LeibnizResult},
+    frames::{finite_difference_rotation_rate, rsw_basis_from_rv, vnb_basis_from_rv},
     interpolation::{hermite_resample_matrix, resample_matrix},
+    math::{add3, mul_mat3_vec3},
     spice::SpiceBackend,
 };
 
@@ -349,6 +351,12 @@ impl Trajectory {
             return Ok(self.clone());
         }
 
+        // Local orbital frames need the full trajectory for batch basis
+        // computation and finite-differenced rotation rates (R_dot).
+        if let FrameAxes::LocalOrbital(lot) = &target.axes {
+            return self.transform_to_local_orbital(target, *lot, spice);
+        }
+
         let epoch_et = self.metadata.epoch_et.ok_or_else(|| {
             LeibnizError::validation("transform_frame requires epoch_et in trajectory metadata")
         })?;
@@ -377,6 +385,113 @@ impl Trajectory {
                 })
                 .collect::<LeibnizResult<Vec<_>>>()?
         };
+
+        let new_flat = states6_to_flat(&transformed);
+        let new_metadata = TrajectoryMetadata {
+            epoch_et: self.metadata.epoch_et,
+            state_layout: self.metadata.state_layout,
+            accepted_steps: self.metadata.accepted_steps,
+            rejected_steps: self.metadata.rejected_steps,
+        };
+
+        Trajectory::new(
+            self.times.clone(),
+            new_flat,
+            6,
+            target.clone(),
+            self.units,
+            new_metadata,
+            None,
+        )
+    }
+
+    /// Transform this trajectory to a local orbital frame (LVLH, VNB, RTN, etc.).
+    ///
+    /// Computes basis matrices from the trajectory's own states (position and
+    /// velocity relative to the frame origin), finite-differences R_dot across
+    /// the full time series, then applies the transport theorem at each point:
+    ///
+    /// ```text
+    /// r' = R * r
+    /// v' = R_dot * r + R * v
+    /// ```
+    ///
+    /// When the trajectory origin matches the target origin (the common case),
+    /// no ephemeris/SPICE queries are needed — the trajectory states are already
+    /// the relative position and velocity.
+    fn transform_to_local_orbital(
+        &self,
+        target: &Frame,
+        lot: LocalOrbitalType,
+        spice: &dyn SpiceBackend,
+    ) -> LeibnizResult<Trajectory> {
+        let epoch_et = self.metadata.epoch_et.ok_or_else(|| {
+            LeibnizError::validation(
+                "transform_to_local_orbital requires epoch_et in trajectory metadata",
+            )
+        })?;
+
+        let states_6 = flat_to_states6(&self.states_flat, self.dim)?;
+
+        let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
+            LocalOrbitalType::Lvlh
+            | LocalOrbitalType::Rtn
+            | LocalOrbitalType::Qsw => rsw_basis_from_rv,
+            LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv,
+        };
+
+        let origins_match = self.frame.origin == target.origin;
+
+        // Compute relative states (relative to target origin) and basis matrices.
+        let (rel_states, bases): (Vec<[f64; 6]>, Vec<[[f64; 3]; 3]>) = if origins_match {
+            // Common case: trajectory is already body-centered, no SPICE needed.
+            states_6
+                .iter()
+                .map(|s| {
+                    let r = [s[0], s[1], s[2]];
+                    let v = [s[3], s[4], s[5]];
+                    (*s, basis_fn(r, v))
+                })
+                .unzip()
+        } else {
+            // Origin mismatch: shift origin via SPICE, then compute basis.
+            let svc = FrameTransformService::new(spice);
+            states_6
+                .iter()
+                .zip(self.times.iter())
+                .map(|(s, &t)| {
+                    let et = epoch_et + t;
+                    let shift =
+                        svc.origin_shift_j2000(&self.frame.origin, &target.origin, et)?;
+                    let rel = shift.apply(s);
+                    let r = [rel[0], rel[1], rel[2]];
+                    let v = [rel[3], rel[4], rel[5]];
+                    Ok((rel, basis_fn(r, v)))
+                })
+                .collect::<LeibnizResult<Vec<_>>>()?
+                .into_iter()
+                .unzip()
+        };
+
+        // Finite-difference R_dot for velocity transport theorem.
+        let abs_times: Vec<f64> = self.times.iter().map(|&t| epoch_et + t).collect();
+        let basis_rates = finite_difference_rotation_rate(&bases, &abs_times);
+
+        // Apply: r' = R * r, v' = R_dot * r + R * v
+        let transformed: Vec<[f64; 6]> = rel_states
+            .iter()
+            .zip(bases.iter())
+            .zip(basis_rates.iter())
+            .map(|((s, basis), r_dot)| {
+                let r = [s[0], s[1], s[2]];
+                let v = [s[3], s[4], s[5]];
+                let r_new = mul_mat3_vec3(*basis, r);
+                let v_new = add3(mul_mat3_vec3(*r_dot, r), mul_mat3_vec3(*basis, v));
+                [
+                    r_new[0], r_new[1], r_new[2], v_new[0], v_new[1], v_new[2],
+                ]
+            })
+            .collect();
 
         let new_flat = states6_to_flat(&transformed);
         let new_metadata = TrajectoryMetadata {
@@ -1191,5 +1306,200 @@ mod tests {
         );
         assert_eq!(result.frame().origin, FrameOrigin::Sun);
         assert_eq!(result.units(), UnitSystem::DimensionalKm);
+    }
+
+    // -----------------------------------------------------------------
+    // Local orbital frame transform tests
+    // -----------------------------------------------------------------
+
+    /// Build a circular orbit trajectory for local orbital frame tests.
+    ///
+    /// Returns a trajectory with `n` points over one full period in
+    /// Earth-centered J2000.
+    fn circular_orbit_trajectory(n: usize) -> Trajectory {
+        let radius: f64 = 7000.0;
+        let mu: f64 = 398_600.4418;
+        let v_circ = (mu / radius).sqrt();
+        let period = 2.0 * std::f64::consts::PI * (radius.powi(3) / mu).sqrt();
+
+        let mut times = Vec::with_capacity(n);
+        let mut states_flat = Vec::with_capacity(n * 6);
+        for i in 0..n {
+            let t = (i as f64) / ((n - 1) as f64) * period;
+            let theta = v_circ * t / radius;
+            times.push(t);
+            states_flat.extend_from_slice(&[
+                radius * theta.cos(),
+                radius * theta.sin(),
+                0.0,
+                -v_circ * theta.sin(),
+                v_circ * theta.cos(),
+                0.0,
+            ]);
+        }
+
+        Trajectory::new(
+            times,
+            states_flat,
+            6,
+            Frame::body_j2000("earth"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: n,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn transform_to_lvlh_circular_orbit_position() {
+        // In LVLH, the spacecraft's own position should be [|r|, 0, 0]
+        // (radial direction) for a body-centered trajectory.
+        let traj = circular_orbit_trajectory(100);
+        let target = Frame::lvlh("earth");
+        let result = traj.transform_frame(&target, &MockSpice).unwrap();
+
+        let radius = 7000.0;
+        for i in 0..result.n_points() {
+            let s = result.state_at_index(i).unwrap();
+            // Position magnitude should equal orbital radius
+            let pos_mag = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+            assert!(
+                (pos_mag - radius).abs() < 1.0,
+                "point {i}: pos magnitude {pos_mag} should be ~{radius}",
+            );
+            // In LVLH (RSW), radial component is along +R (first axis)
+            assert!(
+                (s[0] - radius).abs() < 1.0,
+                "point {i}: R component {} should be ~{radius}",
+                s[0],
+            );
+            // S and W components should be ~0
+            assert!(
+                s[1].abs() < 1.0,
+                "point {i}: S component {} should be ~0",
+                s[1],
+            );
+            assert!(
+                s[2].abs() < 1e-10,
+                "point {i}: W component {} should be ~0",
+                s[2],
+            );
+        }
+
+        assert!(result.frame().is_local_orbital());
+    }
+
+    #[test]
+    fn transform_to_lvlh_circular_orbit_velocity() {
+        // For a circular orbit in LVLH, the spacecraft co-rotates with the
+        // frame. The LVLH velocity v' = R_dot * r + R * v represents the
+        // time derivative of the position in the rotating frame:
+        //   d/dt([|r|, 0, 0]) = [0, 0, 0] for a circular orbit.
+        //
+        // R * v alone gives [0, v_circ, 0], but R_dot * r adds the
+        // counter-rotating contribution that cancels it exactly.
+        let traj = circular_orbit_trajectory(200);
+        let target = Frame::lvlh("earth");
+        let result = traj.transform_frame(&target, &MockSpice).unwrap();
+
+        // Skip first/last points (finite-difference edge effects)
+        for i in 2..result.n_points() - 2 {
+            let s = result.state_at_index(i).unwrap();
+            // All velocity components should be ~0 in the co-rotating frame
+            let v_mag = (s[3] * s[3] + s[4] * s[4] + s[5] * s[5]).sqrt();
+            assert!(
+                v_mag < 0.1,
+                "point {i}: LVLH velocity magnitude {v_mag} should be ~0 (co-rotating)",
+            );
+        }
+    }
+
+    #[test]
+    fn transform_to_vnb_position_and_velocity() {
+        // In VNB: V=velocity dir, N=orbit normal (h-direction), B=V×N (radially outward).
+        // For a prograde circular orbit in the x-y plane:
+        //   position in VNB ≈ [0, 0, |r|] (along +B = radially outward)
+        //   velocity in VNB ≈ [0, 0, 0] (frame co-rotates)
+        let traj = circular_orbit_trajectory(100);
+        let target = Frame::vnb("earth");
+        let result = traj.transform_frame(&target, &MockSpice).unwrap();
+
+        let radius: f64 = 7000.0;
+
+        for i in 2..result.n_points() - 2 {
+            let s = result.state_at_index(i).unwrap();
+            // Position magnitude should still be radius
+            let pos_mag = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+            assert!(
+                (pos_mag - radius).abs() < 1.0,
+                "point {i}: pos magnitude {pos_mag} should be ~{radius}",
+            );
+            // B component should be +radius (radially outward)
+            assert!(
+                (s[2] - radius).abs() < 1.0,
+                "point {i}: B component {} should be ~{radius}",
+                s[2],
+            );
+            // Velocity should be ~0 (co-rotating frame)
+            let v_mag = (s[3] * s[3] + s[4] * s[4] + s[5] * s[5]).sqrt();
+            assert!(
+                v_mag < 0.1,
+                "point {i}: VNB velocity magnitude {v_mag} should be ~0",
+            );
+        }
+    }
+
+    #[test]
+    fn transform_to_local_orbital_same_frame_is_identity() {
+        let target = Frame::lvlh("earth");
+        let traj = Trajectory::new(
+            vec![0.0],
+            vec![7000.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+            6,
+            target.clone(),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 1,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap();
+
+        // Same frame → should return clone
+        let result = traj.transform_frame(&target, &MockSpice).unwrap();
+        assert_eq!(result.states_flat(), traj.states_flat());
+    }
+
+    #[test]
+    fn transform_to_rtn_matches_lvlh() {
+        // RTN and LVLH use the same basis (rsw_basis_from_rv).
+        let traj = circular_orbit_trajectory(50);
+        let lvlh_result = traj
+            .transform_frame(&Frame::lvlh("earth"), &MockSpice)
+            .unwrap();
+        let rtn_result = traj
+            .transform_frame(&Frame::rtn("earth"), &MockSpice)
+            .unwrap();
+
+        for i in 0..traj.n_points() {
+            let l = lvlh_result.state_at_index(i).unwrap();
+            let r = rtn_result.state_at_index(i).unwrap();
+            for j in 0..6 {
+                assert!(
+                    (l[j] - r[j]).abs() < 1e-12,
+                    "point {i} component {j}: LVLH={} RTN={}",
+                    l[j],
+                    r[j],
+                );
+            }
+        }
     }
 }

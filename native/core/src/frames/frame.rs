@@ -219,6 +219,50 @@ impl Frame {
         }
     }
 
+    /// Sun-centered J2000 inertial frame.
+    pub fn sun_j2000() -> Self {
+        Self {
+            origin: FrameOrigin::Sun,
+            axes: FrameAxes::Inertial(InertialAxes::J2000),
+        }
+    }
+
+    /// Body-centered orbital rotating frame (body-Sun synodic).
+    pub fn body_orbital_rotating(body: impl Into<String>) -> Self {
+        let b = body.into();
+        Self {
+            origin: FrameOrigin::CentralBody(b.clone()),
+            axes: FrameAxes::Synodic {
+                primary: b,
+                secondary: "sun".to_string(),
+            },
+        }
+    }
+
+    /// Body-centered LVLH (Local Vertical Local Horizontal) frame.
+    pub fn lvlh(body: impl Into<String>) -> Self {
+        Self {
+            origin: FrameOrigin::CentralBody(body.into()),
+            axes: FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh),
+        }
+    }
+
+    /// Body-centered VNB (Velocity-Normal-Binormal) frame.
+    pub fn vnb(body: impl Into<String>) -> Self {
+        Self {
+            origin: FrameOrigin::CentralBody(body.into()),
+            axes: FrameAxes::LocalOrbital(LocalOrbitalType::Vnb),
+        }
+    }
+
+    /// Body-centered RTN (Radial-Transverse-Normal) frame.
+    pub fn rtn(body: impl Into<String>) -> Self {
+        Self {
+            origin: FrameOrigin::CentralBody(body.into()),
+            axes: FrameAxes::LocalOrbital(LocalOrbitalType::Rtn),
+        }
+    }
+
     // -- Parsing -----------------------------------------------------------
 
     /// All supported frame type strings.

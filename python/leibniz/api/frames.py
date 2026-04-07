@@ -12,26 +12,8 @@ from ..types.models.frames import ReframeType
 from ..types.models.groundtrack import GroundTrack
 
 
-def _extract_trajectory_states(result: Any) -> Any:
-    """Extract transformed trajectory states from a native frame result.
-
-    The native frame functions return typed ``FrameOutputResult`` objects.
-    This helper extracts the trajectory states, handling both the typed
-    result and legacy dict fallback.
-    """
-    if hasattr(result, "trajectory_states"):
-        return result.trajectory_states
-    if isinstance(result, dict):
-        return result.get("states") or result.get("trajectory_states")
-    return None
-
-
 def _extract_epoch_et(trajectory: Any) -> Optional[float]:
-    """Extract epoch as ET float from a trajectory-like object.
-
-    Supports native ``_native.Trajectory`` (``.epoch_et``) and legacy
-    Pydantic ``Trajectory`` (``.epoch_offset.value``).
-    """
+    """Extract epoch as ET float from a trajectory-like object."""
     if hasattr(trajectory, "epoch_et"):
         return trajectory.epoch_et
     if hasattr(trajectory, "epoch_offset") and trajectory.epoch_offset is not None:
@@ -81,57 +63,21 @@ class Frames:
     ) -> _native.Trajectory:
         """Transform a trajectory into a different reference frame.
 
+        Delegates to ``trajectory.to_frame()`` which performs the entire
+        transform in Rust — no Python-side ephemeris fetching or data
+        repacking needed.
+
         Args:
             trajectory: Source trajectory (native ``_native.Trajectory``).
             frame_type: Target frame type.
-            body_ephemeris: Body position data. If None, fetched from ephemeris.
-            epoch_et: Reference epoch as ET float. Uses trajectory.epoch_et if None.
+            body_ephemeris: Ignored (kept for backward compatibility).
+            epoch_et: Ignored (kept for backward compatibility).
 
         Returns:
             New native Trajectory in the target frame.
         """
-        times = trajectory.times
-        states = trajectory.states
-
-        resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
-        times_et = self._times_to_et(times, resolved_epoch)
-
-        # Resolve body ephemeris
-        if body_ephemeris is None:
-            body_ephemeris = self._fetch_body_ephemeris(times_et)
-
-        body_ephem_dict = {
-            name: [list(s[:3]) for s in t.states] if hasattr(t, 'states') and len(t.states) > 0 else []
-            for name, t in body_ephemeris.items()
-        }
-
-        states_list = np.asarray(states, dtype=np.float64).tolist()
-        times_arr = np.asarray(times_et, dtype=np.float64)
-
-        result = _native.transform_frame_bundle(
-            body_ephem_dict,
-            states_list,
-            frame_type.value,
-            self._reference_body,
-            sample_times=times_arr,
-            trajectory_times=times_arr,
-            frame_params=self._frame_params or {},
-        )
-
-        transformed_states = _extract_trajectory_states(result)
-        if transformed_states is None:
-            transformed_states = states
-        transformed_states_arr = np.asarray(transformed_states, dtype=np.float64)
-        if transformed_states_arr.ndim == 1:
-            transformed_states_arr = transformed_states_arr.reshape(-1, 6)
-
-        times_orig = np.asarray(trajectory.times, dtype=np.float64)
-        return _native.Trajectory(
-            times_orig,
-            transformed_states_arr,
-            epoch_et=resolved_epoch,
-            central_body=self._reference_body,
-        )
+        target = self._resolve_frame(frame_type)
+        return trajectory.to_frame(target)
 
     # -- Basis vectors -------------------------------------------------------
 
@@ -241,6 +187,26 @@ class Frames:
         )
 
     # -- Internal helpers ----------------------------------------------------
+
+    def _resolve_frame(self, frame_type: ReframeType) -> _native.Frame:
+        """Map a ``ReframeType`` enum to a native ``Frame`` object."""
+        mapping = {
+            ReframeType.LVLH: lambda: _native.Frame.lvlh(self._reference_body),
+            ReframeType.VNB: lambda: _native.Frame.vnb(self._reference_body),
+            ReframeType.RTN: lambda: _native.Frame.rtn(self._reference_body),
+            ReframeType.BODY_FIXED_ROTATING: lambda: _native.Frame.body_fixed(self._reference_body),
+            ReframeType.BODY_INERTIAL: lambda: _native.Frame.body_j2000(self._reference_body),
+            ReframeType.SUN_INERTIAL: lambda: _native.Frame.sun_j2000(),
+            ReframeType.BODY_ORBITAL_ROTATING: lambda: _native.Frame.body_orbital_rotating(self._reference_body),
+            ReframeType.CR3BP_ROTATING: lambda: _native.Frame.cr3bp_synodic(
+                self._frame_params.get("primary_body", self._reference_body),
+                self._frame_params.get("secondary_body", ""),
+            ),
+        }
+        factory = mapping.get(frame_type)
+        if factory is None:
+            raise ValueError(f"Unsupported frame type: {frame_type}")
+        return factory()
 
     def _times_to_et(self, times: Any, epoch_et: Optional[float]) -> list[float]:
         if epoch_et is not None:
