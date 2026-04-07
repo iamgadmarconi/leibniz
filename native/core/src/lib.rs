@@ -1,4 +1,3 @@
-pub mod accel_reframe;
 pub mod atmosphere;
 pub mod bodies;
 pub mod center_manifold;
@@ -34,4 +33,3 @@ pub mod trajectory_quantities;
 pub mod transfers;
 pub mod units;
 pub mod validation;
-pub mod vectors;

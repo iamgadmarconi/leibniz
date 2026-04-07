@@ -1,6 +1,6 @@
 use native_core::{
-    accel_reframe::{BatchAccelReframeRequest, batch_reframe_accel_diagnostics},
     dynamics::perturbations::AccelDiagnostics,
+    frames::accel_reframe::{BatchAccelReframeRequest, batch_reframe_accel_diagnostics},
     spice::global_native_spice,
 };
 use pyo3::{
@@ -140,7 +140,7 @@ fn reframe_accel_spice_constant_py<'py>(
 ) -> PyResult<crate::types::result::AccelerationDiagnostics> {
     let diag = parse_accel_dict(diagnostics)?;
     let spice = global_native_spice().map_err(to_py_err)?;
-    let result = native_core::accel_reframe::reframe_accel_spice_constant(
+    let result = native_core::frames::accel_reframe::reframe_accel_spice_constant(
         spice, &diag, from_frame, to_frame, epoch,
     )
     .map_err(to_py_err)?;
