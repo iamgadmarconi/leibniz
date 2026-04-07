@@ -1,10 +1,11 @@
 use crate::{
     coverage::{
-        footprint::{circular_footprint_angular_radius, pointing_rotation, rsw_basis},
+        footprint::{circular_footprint_angular_radius, pointing_rotation},
         sensor::{FovGeometry, SensorSpec},
     },
     errors::{LeibnizError, LeibnizResult},
     interpolation::lerp_vec3,
+    frames::rsw_basis_from_rv,
     math::{dot3, mul_mat3_vec3, norm3, scale3, sub3},
     validation::{Validatable, Validated},
 };
@@ -447,7 +448,7 @@ fn scan_sample(
     let (sin_lat_s, cos_lat_s) = lat_s.sin_cos();
 
     let rsw = if !ctx.is_circular_nadir {
-        rsw_basis(pos, vel)
+        rsw_basis_from_rv(pos, vel)
     } else {
         [[0.0; 3]; 3]
     };
@@ -669,7 +670,7 @@ pub fn compute_coverage_grid_multi(
         let is_circ_nadir = matches!(sensor.fov, FovGeometry::Circular { .. }) && sensor.is_nadir();
         let pointing_rot = pointing_rotation(sensor.pointing);
         let rsw = if !is_circ_nadir {
-            rsw_basis(pos, vel)
+            rsw_basis_from_rv(pos, vel)
         } else {
             [[0.0; 3]; 3]
         };

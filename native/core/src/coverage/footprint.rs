@@ -5,6 +5,7 @@ use crate::{
         sensor::{FovGeometry, PointingMode, SensorSpec},
         types::{Footprint, FootprintSeries, SurfacePoint, SwathStrip},
     },
+    frames::rsw_basis_from_rv,
     math::{cross3, dot3, mul_mat3_vec3, norm3, scale3, sub3, transpose3},
 };
 
@@ -26,30 +27,6 @@ impl Default for FootprintConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// LVLH basis (domain-layer reimplementation of frames/engines/lvlh.rs logic)
-// ---------------------------------------------------------------------------
-
-/// Compute the RSW (radial, along-track, cross-track) basis from position and velocity.
-///
-/// Returns a 3×3 matrix whose rows are R̂, Ŝ, Ŵ unit vectors.
-pub(crate) fn rsw_basis(pos: [f64; 3], vel: [f64; 3]) -> [[f64; 3]; 3] {
-    let r_mag = norm3(pos);
-    if r_mag < 1e-15 || !r_mag.is_finite() {
-        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    }
-    let r_hat = scale3(pos, 1.0 / r_mag);
-
-    let h = cross3(pos, vel);
-    let h_mag = norm3(h);
-    if h_mag < 1e-15 || !h_mag.is_finite() {
-        return [r_hat, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    }
-    let w_hat = scale3(h, 1.0 / h_mag);
-    let s_hat = cross3(w_hat, r_hat);
-
-    [r_hat, s_hat, w_hat]
-}
 
 // ---------------------------------------------------------------------------
 // Pointing rotation
@@ -327,7 +304,7 @@ pub fn compute_footprint(
     epoch_s: f64,
     config: &FootprintConfig,
 ) -> Option<Footprint> {
-    let rsw = rsw_basis(sat_pos_bf, sat_vel_bf);
+    let rsw = rsw_basis_from_rv(sat_pos_bf, sat_vel_bf);
     let rsw_t = transpose3(rsw);
     let altitude = norm3(sat_pos_bf) - body_radius_km;
 
@@ -546,7 +523,7 @@ pub fn compute_swath(
     for i in 0..n {
         let pos = positions_bf[i];
         let vel = velocities_bf[i];
-        let rsw = rsw_basis(pos, vel);
+        let rsw = rsw_basis_from_rv(pos, vel);
         let rsw_t = transpose3(rsw);
         let altitude = norm3(pos) - body_radius_km;
 
@@ -688,7 +665,7 @@ mod tests {
         // Satellite at [R+500, 0, 0] moving in +Y direction → equatorial orbit
         let pos = [EARTH_R + 500.0, 0.0, 0.0];
         let vel = [0.0, 7.5, 0.0];
-        let basis = rsw_basis(pos, vel);
+        let basis = rsw_basis_from_rv(pos, vel);
         // R̂ should be along +X
         assert!((basis[0][0] - 1.0).abs() < TOL);
         // Ŝ should be along +Y
