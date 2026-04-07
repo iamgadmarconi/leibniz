@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn golden_section_finds_peak_of_quadratic() {
         let peak =
-            numerics::rootfinding::golden_section_max(&mut |x| -(x - 5.0) * (x - 5.0), 0.0, 10.0, 1e-8, 100);
+            crate::numerics::rootfinding::golden_section_max(&mut |x| -(x - 5.0) * (x - 5.0), 0.0, 10.0, 1e-8, 100);
         assert!((peak - 5.0).abs() < 1e-6);
     }
 
