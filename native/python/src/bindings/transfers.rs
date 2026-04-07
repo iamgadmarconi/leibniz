@@ -456,8 +456,7 @@ fn solve_lambert_transfer(
     path: &str,
     branch: &str,
 ) -> PyResult<LambertTransferSolution> {
-    use native_core::bodies::global_body_registry;
-    use native_core::spice::global_native_spice;
+    use native_core::{bodies::global_body_registry, spice::global_native_spice};
 
     let registry = global_body_registry();
     let spice = global_native_spice().map_err(to_py_err)?;
@@ -468,17 +467,25 @@ fn solve_lambert_transfer(
     };
 
     let dep = registry.get(departure_body).ok_or_else(|| {
-        PyValueError::new_err(format!("departure body '{departure_body}' not found in registry"))
+        PyValueError::new_err(format!(
+            "departure body '{departure_body}' not found in registry"
+        ))
     })?;
     let arr = registry.get(arrival_body).ok_or_else(|| {
-        PyValueError::new_err(format!("arrival body '{arrival_body}' not found in registry"))
+        PyValueError::new_err(format!(
+            "arrival body '{arrival_body}' not found in registry"
+        ))
     })?;
     let cb = registry.get(&cb_name).ok_or_else(|| {
         PyValueError::new_err(format!("central body '{cb_name}' not found in registry"))
     })?;
 
-    let dep_state = dep.state_at(departure_et, cb, "ECLIPJ2000", spice).map_err(to_py_err)?;
-    let arr_state = arr.state_at(arrival_et, cb, "ECLIPJ2000", spice).map_err(to_py_err)?;
+    let dep_state = dep
+        .state_at(departure_et, cb, "ECLIPJ2000", spice)
+        .map_err(to_py_err)?;
+    let arr_state = arr
+        .state_at(arrival_et, cb, "ECLIPJ2000", spice)
+        .map_err(to_py_err)?;
 
     let tof_seconds = arrival_et - departure_et;
     let mu = cb.mu_km3_s2;
@@ -544,8 +551,7 @@ fn solve_porkchop_transfer<'py>(
     path: &str,
     branch: &str,
 ) -> PyResult<PorkchopResult> {
-    use native_core::bodies::global_body_registry;
-    use native_core::spice::global_native_spice;
+    use native_core::{bodies::global_body_registry, spice::global_native_spice};
 
     let registry = global_body_registry();
     let spice = global_native_spice().map_err(to_py_err)?;
@@ -556,10 +562,14 @@ fn solve_porkchop_transfer<'py>(
     };
 
     let dep = registry.get(departure_body).ok_or_else(|| {
-        PyValueError::new_err(format!("departure body '{departure_body}' not found in registry"))
+        PyValueError::new_err(format!(
+            "departure body '{departure_body}' not found in registry"
+        ))
     })?;
     let arr = registry.get(arrival_body).ok_or_else(|| {
-        PyValueError::new_err(format!("arrival body '{arrival_body}' not found in registry"))
+        PyValueError::new_err(format!(
+            "arrival body '{arrival_body}' not found in registry"
+        ))
     })?;
     let cb = registry.get(&cb_name).ok_or_else(|| {
         PyValueError::new_err(format!("central body '{cb_name}' not found in registry"))
@@ -568,8 +578,12 @@ fn solve_porkchop_transfer<'py>(
     let deps_slice = departure_epochs.as_slice()?;
     let arrs_slice = arrival_epochs.as_slice()?;
 
-    let dep_states = dep.states_at(deps_slice, cb, "ECLIPJ2000", spice).map_err(to_py_err)?;
-    let arr_states = arr.states_at(arrs_slice, cb, "ECLIPJ2000", spice).map_err(to_py_err)?;
+    let dep_states = dep
+        .states_at(deps_slice, cb, "ECLIPJ2000", spice)
+        .map_err(to_py_err)?;
+    let arr_states = arr
+        .states_at(arrs_slice, cb, "ECLIPJ2000", spice)
+        .map_err(to_py_err)?;
 
     let mu = cb.mu_km3_s2;
 
@@ -620,9 +634,9 @@ fn compute_flyby_transfer<'py>(
     use native_core::bodies::global_body_registry;
 
     let registry = global_body_registry();
-    let body_data = registry.get(body).ok_or_else(|| {
-        PyValueError::new_err(format!("body '{body}' not found in registry"))
-    })?;
+    let body_data = registry
+        .get(body)
+        .ok_or_else(|| PyValueError::new_err(format!("body '{body}' not found in registry")))?;
 
     let r_p = periapsis_radius_km.unwrap_or_else(|| body_data.min_flyby_radius_km());
     let mu = body_data.mu_km3_s2;
@@ -660,9 +674,9 @@ fn compute_tisserand_grids_transfer<'py>(
     let mut body_colors = Vec::with_capacity(body_names.len());
 
     for (idx, name) in body_names.iter().enumerate() {
-        let body_data = registry.get(name).ok_or_else(|| {
-            PyValueError::new_err(format!("body '{name}' not found in registry"))
-        })?;
+        let body_data = registry
+            .get(name)
+            .ok_or_else(|| PyValueError::new_err(format!("body '{name}' not found in registry")))?;
 
         if body_data.physical.semi_major_axis_km <= 0.0 {
             continue;
@@ -1066,8 +1080,7 @@ fn solve_mga_global<'py>(
             seed,
         },
     };
-    let results = py
-        .detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
+    let results = py.detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
 
     let solutions: Vec<MgaSolution> = results
         .results
@@ -1347,8 +1360,7 @@ fn solve_mga<'py>(
         },
     };
 
-    let results = py
-        .detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
+    let results = py.detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
     let mut feasible_results = results
         .results
         .iter()
@@ -1473,8 +1485,7 @@ fn solve_mga_transfer<'py>(
     seed: u64,
     ephemeris_n_samples: usize,
 ) -> PyResult<MgaOptimizeResult> {
-    use native_core::bodies::global_body_registry;
-    use native_core::spice::global_native_spice;
+    use native_core::{bodies::global_body_registry, spice::global_native_spice};
 
     let registry = global_body_registry();
     let spice = global_native_spice().map_err(to_py_err)?;
@@ -1517,9 +1528,9 @@ fn solve_mga_transfer<'py>(
     };
 
     // Build ephemeris tables from registry + SPICE
-    let mut ephemeris =
-        registry.build_ephemeris_tables(&unique_bodies, &sample_times, &cb_name, "ECLIPJ2000", spice)
-            .map_err(to_py_err)?;
+    let mut ephemeris = registry
+        .build_ephemeris_tables(&unique_bodies, &sample_times, &cb_name, "ECLIPJ2000", spice)
+        .map_err(to_py_err)?;
 
     // Handle custom_target the same way as solve_mga
     let mut custom_targets = HashMap::new();
@@ -1634,8 +1645,7 @@ fn solve_mga_transfer<'py>(
     };
 
     // Optimize and collect results
-    let results = py
-        .detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
+    let results = py.detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
     let mut feasible_results = results
         .results
         .iter()
@@ -1753,7 +1763,12 @@ fn propagate_mga<'py>(
                     };
                     let post_samples = (samples_per_leg - pre_samples + 1).max(2);
                     for (state0, dt, segment_start, n_samples) in [
-                        (leg.departure_state, pre_dt, leg.departure_epoch, pre_samples),
+                        (
+                            leg.departure_state,
+                            pre_dt,
+                            leg.departure_epoch,
+                            pre_samples,
+                        ),
                         (dsm_state_post, post_dt, leg.dsm_epoch, post_samples),
                     ] {
                         if dt <= 0.0 {
@@ -1783,7 +1798,8 @@ fn propagate_mga<'py>(
                         mu_central,
                         samples_per_leg,
                     )?;
-                    for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate()
+                    for (sample_idx, (t_local, state)) in
+                        times.iter().zip(states.iter()).enumerate()
                     {
                         let absolute_offset = leg.departure_epoch - launch_epoch + *t_local;
                         if sample_idx == 0

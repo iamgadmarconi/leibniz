@@ -1,6 +1,4 @@
-use super::{
-    FrameTransformResult, frame_body, require_reference_positions, validate_body_length,
-};
+use super::{FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{

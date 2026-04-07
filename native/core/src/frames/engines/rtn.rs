@@ -1,8 +1,7 @@
 use super::FrameTransformResult;
-use crate::frames::rsw_basis_from_rv;
 use crate::{
     errors::LeibnizResult,
-    frames::FrameContext,
+    frames::{FrameContext, rsw_basis_from_rv},
     spice::SpiceBackend,
 };
 
@@ -76,8 +75,7 @@ mod tests {
         let rtn_earth = rtn_bundle.body_positions("earth").unwrap();
 
         let lvlh_frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
-        let (lvlh_bundle, _) =
-            super::super::lvlh::transform(None, &lvlh_frame, &ctx).unwrap();
+        let (lvlh_bundle, _) = super::super::lvlh::transform(None, &lvlh_frame, &ctx).unwrap();
         let lvlh_earth = lvlh_bundle.body_positions("earth").unwrap();
 
         for i in 0..n {

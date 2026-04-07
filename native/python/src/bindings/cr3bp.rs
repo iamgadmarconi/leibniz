@@ -19,8 +19,8 @@ use native_core::{
     },
     dynamics,
     errors::{LeibnizError, LeibnizResult},
-    frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     events::SurfaceEvent,
+    frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     integrators,
     propagation::{
         diagnostics::DiagnosticsOptions,

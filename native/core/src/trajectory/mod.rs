@@ -7,6 +7,9 @@
 //! Frame type definitions live in [`crate::frames`]; this module re-exports
 //! them for backward compatibility.
 
+// Re-export from frames module so existing `use trajectory::FrameOrigin` works.
+pub use crate::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
+pub use crate::frames::{FrameTransform, FrameTransformService};
 use crate::{
     coordinates::cr3bp::dimensionalize_trajectory,
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
@@ -16,10 +19,6 @@ use crate::{
     math::{add3, mul_mat3_vec3},
     spice::SpiceBackend,
 };
-
-// Re-export from frames module so existing `use trajectory::FrameOrigin` works.
-pub use crate::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
-pub use crate::frames::{FrameTransform, FrameTransformService};
 
 /// Non-frame metadata from the propagation.
 #[derive(Clone, Debug)]
@@ -369,8 +368,7 @@ impl Trajectory {
         let first_et = epoch_et + self.times[0];
         let first_xf = svc.compute(&self.frame, target, first_et, None)?;
 
-        let time_independent =
-            first_xf.rotation_rate.is_none() && first_xf.translation.is_none();
+        let time_independent = first_xf.rotation_rate.is_none() && first_xf.translation.is_none();
 
         let transformed = if time_independent {
             states_6.iter().map(|s| first_xf.apply(s)).collect()
@@ -434,9 +432,9 @@ impl Trajectory {
         let states_6 = flat_to_states6(&self.states_flat, self.dim)?;
 
         let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
-            LocalOrbitalType::Lvlh
-            | LocalOrbitalType::Rtn
-            | LocalOrbitalType::Qsw => rsw_basis_from_rv,
+            LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
+                rsw_basis_from_rv
+            }
             LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv,
         };
 
@@ -461,8 +459,7 @@ impl Trajectory {
                 .zip(self.times.iter())
                 .map(|(s, &t)| {
                     let et = epoch_et + t;
-                    let shift =
-                        svc.origin_shift_j2000(&self.frame.origin, &target.origin, et)?;
+                    let shift = svc.origin_shift_j2000(&self.frame.origin, &target.origin, et)?;
                     let rel = shift.apply(s);
                     let r = [rel[0], rel[1], rel[2]];
                     let v = [rel[3], rel[4], rel[5]];
@@ -487,9 +484,7 @@ impl Trajectory {
                 let v = [s[3], s[4], s[5]];
                 let r_new = mul_mat3_vec3(*basis, r);
                 let v_new = add3(mul_mat3_vec3(*r_dot, r), mul_mat3_vec3(*basis, v));
-                [
-                    r_new[0], r_new[1], r_new[2], v_new[0], v_new[1], v_new[2],
-                ]
+                [r_new[0], r_new[1], r_new[2], v_new[0], v_new[1], v_new[2]]
             })
             .collect();
 
@@ -532,9 +527,7 @@ impl Trajectory {
         // 1. Dimensionalize if nondimensional.
         let traj = if self.units == UnitSystem::Nondimensional {
             let s = scaling.ok_or_else(|| {
-                LeibnizError::validation(
-                    "scaling is required for nondimensional trajectories",
-                )
+                LeibnizError::validation("scaling is required for nondimensional trajectories")
             })?;
             self.dimensionalize(s)?
         } else {
@@ -982,9 +975,7 @@ mod tests {
         .unwrap();
 
         // Sample at midpoints between knots (worst case for interpolation)
-        let sample_times: Vec<f64> = (0..n_knots)
-            .map(|i| (i as f64 + 0.5) * dt_knot)
-            .collect();
+        let sample_times: Vec<f64> = (0..n_knots).map(|i| (i as f64 + 0.5) * dt_knot).collect();
 
         let hermite_result = traj_hermite.sample_at(&sample_times).unwrap();
         let linear_result = traj_linear.sample_at(&sample_times).unwrap();
@@ -997,14 +988,12 @@ mod tests {
             let h = hermite_result.state_at_index(idx).unwrap();
             let l = linear_result.state_at_index(idx).unwrap();
 
-            let h_err = ((h[0] - exact[0]).powi(2)
-                + (h[1] - exact[1]).powi(2)
-                + (h[2] - exact[2]).powi(2))
-            .sqrt();
-            let l_err = ((l[0] - exact[0]).powi(2)
-                + (l[1] - exact[1]).powi(2)
-                + (l[2] - exact[2]).powi(2))
-            .sqrt();
+            let h_err =
+                ((h[0] - exact[0]).powi(2) + (h[1] - exact[1]).powi(2) + (h[2] - exact[2]).powi(2))
+                    .sqrt();
+            let l_err =
+                ((l[0] - exact[0]).powi(2) + (l[1] - exact[1]).powi(2) + (l[2] - exact[2]).powi(2))
+                    .sqrt();
 
             hermite_max_pos_err = hermite_max_pos_err.max(h_err);
             linear_max_pos_err = linear_max_pos_err.max(l_err);

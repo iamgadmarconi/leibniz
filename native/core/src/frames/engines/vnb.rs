@@ -16,8 +16,7 @@ pub(crate) fn transform(
 
 #[cfg(test)]
 mod tests {
-    use crate::frames::vnb_basis_from_rv;
-    use crate::math::norm3;
+    use crate::{frames::vnb_basis_from_rv, math::norm3};
 
     #[test]
     fn vnb_basis_is_orthonormal_for_circular_orbit() {

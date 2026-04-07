@@ -238,8 +238,7 @@ pub fn build_nbody_ephemeris_from_registry(
     let central_spice_id = &body_specs[central_idx].spice_id;
 
     // Sample positions for every body relative to the central body.
-    let mut all_positions_flat: Vec<f64> =
-        Vec::with_capacity(body_specs.len() * n_samples * 3);
+    let mut all_positions_flat: Vec<f64> = Vec::with_capacity(body_specs.len() * n_samples * 3);
 
     for spec in &body_specs {
         if spec.spice_id == *central_spice_id {

@@ -1,8 +1,9 @@
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        FrameBody, FrameBundle, FrameContext, resolve_body_positions,
+        FrameBody, FrameBundle, FrameContext,
         frame::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
+        resolve_body_positions,
     },
     spice::SpiceBackend,
 };
@@ -28,26 +29,18 @@ pub(crate) fn transform_frame_data(
         (FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000)) => {
             sun_inertial::transform(spice, frame, ctx)
         }
-        (_, FrameAxes::Inertial(_)) => {
-            body_inertial::transform(spice, frame, ctx)
-        }
+        (_, FrameAxes::Inertial(_)) => body_inertial::transform(spice, frame, ctx),
         (FrameOrigin::SystemBarycenter { .. }, FrameAxes::Synodic { .. }) => {
             cr3bp_rotating::transform(spice, frame, ctx)
         }
-        (_, FrameAxes::Synodic { .. }) => {
-            body_orbital_rotating::transform(spice, frame, ctx)
-        }
-        (_, FrameAxes::BodyFixed(_)) => {
-            body_fixed_rotating::transform(spice, frame, ctx)
-        }
+        (_, FrameAxes::Synodic { .. }) => body_orbital_rotating::transform(spice, frame, ctx),
+        (_, FrameAxes::BodyFixed(_)) => body_fixed_rotating::transform(spice, frame, ctx),
         (_, FrameAxes::LocalOrbital(lot)) => {
             let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
                 LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
                     crate::frames::rsw_basis_from_rv
                 }
-                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => {
-                    crate::frames::vnb_basis_from_rv
-                }
+                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => crate::frames::vnb_basis_from_rv,
             };
             local_orbital::transform_local_orbital(
                 &frame.axes.to_string(),
@@ -57,9 +50,9 @@ pub(crate) fn transform_frame_data(
                 ctx,
             )
         }
-        (_, FrameAxes::Unknown) => {
-            Err(LeibnizError::validation("cannot transform Unknown frame axes"))
-        }
+        (_, FrameAxes::Unknown) => Err(LeibnizError::validation(
+            "cannot transform Unknown frame axes",
+        )),
     }
 }
 

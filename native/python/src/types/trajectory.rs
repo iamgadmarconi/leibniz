@@ -1,10 +1,7 @@
 use native_core::{
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
     spice::global_native_spice,
-    trajectory::{
-        Frame, FrameOrigin, Trajectory as CoreTrajectory,
-        TrajectoryMetadata,
-    },
+    trajectory::{Frame, FrameOrigin, Trajectory as CoreTrajectory, TrajectoryMetadata},
 };
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
@@ -313,12 +310,15 @@ impl Trajectory {
     ) -> PyResult<Trajectory> {
         let spice = global_native_spice().map_err(to_py_err)?;
         let scaling = match (l_star, t_star) {
-            (Some(l), Some(t)) => Some(Cr3bpScaling { l_star: l, t_star: t }),
+            (Some(l), Some(t)) => Some(Cr3bpScaling {
+                l_star: l,
+                t_star: t,
+            }),
             (None, None) => None,
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     "l_star and t_star must both be provided or both be None",
-                ))
+                ));
             }
         };
         let result = self
@@ -339,10 +339,7 @@ impl Trajectory {
     /// Convenience wrapper: shift origin to the Sun.
     fn to_heliocentric(&self) -> PyResult<Trajectory> {
         let target = PyFrame {
-            inner: Frame::new(
-                FrameOrigin::Sun,
-                self.inner.frame().axes.clone(),
-            ),
+            inner: Frame::new(FrameOrigin::Sun, self.inner.frame().axes.clone()),
         };
         self.to_frame(&target, None, None)
     }
@@ -542,7 +539,9 @@ impl PyFrame {
     }
 
     fn __repr__(&self) -> String {
-        format!("Frame(origin='{}', axes='{}')", self.inner.origin, self.inner.axes)
+        format!(
+            "Frame(origin='{}', axes='{}')",
+            self.inner.origin, self.inner.axes
+        )
     }
 }
-

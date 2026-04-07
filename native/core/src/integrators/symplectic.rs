@@ -328,7 +328,11 @@ pub fn integrate_symplectic_until_event(
 
             if terminal {
                 let g_hit = event_fn.eval(t_hit, &y_hit)?;
-                let edge = if g_old < 0.0 { crate::events::EventEdge::Rising } else { crate::events::EventEdge::Falling };
+                let edge = if g_old < 0.0 {
+                    crate::events::EventEdge::Rising
+                } else {
+                    crate::events::EventEdge::Falling
+                };
                 eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..], sys, &mut f_hit);
                 times.push(t_hit);
                 states_flat.extend_from_slice(&y_hit);

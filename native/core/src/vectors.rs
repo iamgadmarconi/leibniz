@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        Frame, FrameContext, FrameParamValue, resolve_body_positions, vnb_basis_from_rv,
+        Frame, FrameContext, FrameParamValue,
         frame::{FrameAxes, FrameOrigin, LocalOrbitalType},
+        resolve_body_positions, vnb_basis_from_rv,
     },
     math::{cross3, norm3, position, scale3, velocity},
     spice::SpiceBackend,
@@ -138,7 +139,9 @@ pub fn frame_xyz_basis(
             )?
         }
         (_, FrameAxes::Unknown) => {
-            return Err(LeibnizError::validation("cannot compute basis for Unknown frame axes"));
+            return Err(LeibnizError::validation(
+                "cannot compute basis for Unknown frame axes",
+            ));
         }
     };
 

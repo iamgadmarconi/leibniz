@@ -12,13 +12,15 @@
 //! 2. Translate in J2000 (origin shift)
 //! 3. Rotate J2000 → target axes
 
+use super::{
+    frame::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
+    rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
+};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    math::{add3, add_mat3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
+    math::{add_mat3, add3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
     spice::SpiceBackend,
 };
-use super::{synodic_rotation_matrix, rsw_basis_from_rv, vnb_basis_from_rv};
-use super::frame::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
 
 // ---------------------------------------------------------------------------
 // FrameTransform
@@ -542,12 +544,12 @@ impl<'s> FrameTransformService<'s> {
                 ));
             }
         };
-        let p_state = self
-            .spice
-            .spkezr(&primary.to_uppercase(), et, "J2000", "NONE", &target_name)?;
-        let s_state = self
-            .spice
-            .spkezr(&secondary.to_uppercase(), et, "J2000", "NONE", &target_name)?;
+        let p_state =
+            self.spice
+                .spkezr(&primary.to_uppercase(), et, "J2000", "NONE", &target_name)?;
+        let s_state =
+            self.spice
+                .spkezr(&secondary.to_uppercase(), et, "J2000", "NONE", &target_name)?;
         // Simple average (equal weighting; could use mu-weighted later)
         Ok([
             (p_state[0] + s_state[0]) * 0.5,
@@ -661,8 +663,9 @@ impl<'s> FrameTransformService<'s> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    use super::*;
 
     const TOL: f64 = 1e-12;
 
@@ -825,7 +828,12 @@ mod tests {
         // Sequential: r1 maps [1,0,0] → [0,1,0], then t2 subtracts [10,0,0] → [-10,1,0]
         let sequential = t2.apply(&r1.apply(&s));
         let via_compose = composed.apply(&s);
-        assert_state_eq(&via_compose, &sequential, TOL, "compose rotation+translation");
+        assert_state_eq(
+            &via_compose,
+            &sequential,
+            TOL,
+            "compose rotation+translation",
+        );
     }
 
     #[test]
