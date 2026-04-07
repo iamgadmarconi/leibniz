@@ -2,11 +2,11 @@ use super::{FrameTransformResult, frame_body, require_reference_positions, valid
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        FrameBundle, FrameContext, FrameAxes, finite_difference_rotation_rate, mul_mat3_vec3,
+        FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
         resolve_trajectory_times,
     },
     numerics::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
-    numerics::math::{add3, mul_mat3, position, sub3, transpose3, velocity},
+    numerics::math::{add3, position, sub3, velocity},
     spice::SpiceBackend,
 };
 
@@ -27,25 +27,14 @@ pub(crate) fn transform(
     let n_points = ref_positions.len();
     validate_body_length("sample_times", sample_times.len(), n_points)?;
 
-    let spice_ref = spice.ok_or_else(|| {
-        LeibnizError::Runtime("body_fixed_rotating requires a SPICE backend".into())
-    })?;
-
-    // Body-fixed→J2000 via orientation module (uses pxform_batch internally)
-    let axes = FrameAxes::BodyFixed(reference_body.to_string());
-    let bf_to_j2000 = crate::frames::orientation::axes_rotation_to_j2000_batch(
-        &axes, sample_times, Some(spice_ref), None,
+    // ECLIPJ2000 → body-fixed rotations via rotation_between_batch
+    let source_axes = crate::frames::frame::FrameAxes::Inertial(
+        crate::frames::frame::InertialAxes::EclipJ2000,
+    );
+    let target_axes = crate::frames::frame::FrameAxes::BodyFixed(reference_body.to_string());
+    let sample_rotations = crate::frames::orientation::rotation_between_batch(
+        &source_axes, &target_axes, sample_times, spice, None,
     )?;
-
-    // Compose ECLIPJ2000→body_fixed = transpose(bf→J2000) * ECLIPJ2000→J2000
-    let eclip_to_j2000 = spice_ref.pxform("ECLIPJ2000", "J2000", 0.0)?;
-    let sample_rotations: Vec<[[f64; 3]; 3]> = bf_to_j2000
-        .into_iter()
-        .map(|r| {
-            let j2000_to_bf = transpose3(r);
-            mul_mat3(j2000_to_bf, eclip_to_j2000)
-        })
-        .collect();
 
     let ref_vel =
         super::resolve_reference_velocities(ctx, reference_body, ref_positions, sample_times);

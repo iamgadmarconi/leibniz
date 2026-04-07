@@ -7,7 +7,7 @@ use crate::{
     },
     numerics::{
         interpolation::interp_vector_at,
-        math::{mul_mat3, mul_mat3_vec3, sub3, transpose3},
+        math::{mul_mat3_vec3, sub3},
     },
     spice::SpiceBackend,
 };
@@ -207,20 +207,16 @@ fn compute_rotation_matrices(
     reference_states: Option<&[Vec<f64>]>,
     reference_times: Option<&[f64]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+    let source_axes = FrameAxes::Inertial(InertialAxes::EclipJ2000);
+
     // Fast path: ECLIPJ2000 is the propagation frame — identity.
-    if matches!(frame.axes, FrameAxes::Inertial(InertialAxes::EclipJ2000)) {
+    // (Also handled by rotation_between's short-circuit, but avoids SPICE requirement.)
+    if source_axes == frame.axes {
         return Ok(vec![
             [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
             diag_times.len()
         ]);
     }
-
-    let sp = spice.ok_or_else(|| {
-        LeibnizError::Runtime("accel reframe requires SPICE backend".into())
-    })?;
-
-    // Constant rotation ECLIPJ2000→J2000 (time-independent obliquity).
-    let eclip_to_j2000 = sp.pxform("ECLIPJ2000", "J2000", 0.0)?;
 
     // For LocalOrbital: pre-extract interpolation arrays from the reference
     // trajectory and body ephemeris so we can compute the relative spacecraft
@@ -305,13 +301,9 @@ fn compute_rotation_matrices(
                 None
             };
 
-            // axes_rotation_to_j2000 gives axes→J2000.
-            let xf = crate::frames::orientation::axes_rotation_to_j2000(
-                &frame.axes, t, Some(sp), sc_state,
-            )?;
-            // ECLIPJ2000→target = transpose(axes→J2000) * ECLIPJ2000→J2000
-            let j2000_to_target = transpose3(xf.rotation);
-            Ok(mul_mat3(j2000_to_target, eclip_to_j2000))
+            crate::frames::orientation::rotation_between(
+                &source_axes, &frame.axes, t, spice, sc_state,
+            )
         })
         .collect()
 }
