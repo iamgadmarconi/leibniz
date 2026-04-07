@@ -1,5 +1,8 @@
+use native_core::frames::Frame;
 use numpy::PyArray1;
 use pyo3::{prelude::*, types::PyDict};
+
+use super::trajectory::PyFrame;
 
 // ---------------------------------------------------------------------------
 // 1. System info
@@ -185,6 +188,7 @@ impl Cr3bpStateGeometry {
 pub struct Cr3bpConvertedOutput {
     pub(crate) times_s: Vec<f64>,
     pub(crate) states_km: Vec<Vec<f64>>,
+    pub(crate) frame: Frame,
     pub(crate) primary_name: String,
     pub(crate) secondary_name: String,
     pub(crate) primary_positions_km: Vec<Vec<f64>>,
@@ -203,6 +207,13 @@ impl Cr3bpConvertedOutput {
         self.states_km.clone()
     }
 
+    #[getter]
+    fn frame(&self) -> PyFrame {
+        PyFrame {
+            inner: self.frame.clone(),
+        }
+    }
+
     /// Body ephemeris as a dict keyed by body name, matching the original API.
     fn body_ephem<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
@@ -215,6 +226,7 @@ impl Cr3bpConvertedOutput {
         let d = PyDict::new(py);
         d.set_item("times", self.times(py))?;
         d.set_item("states", self.states())?;
+        d.set_item("frame", self.frame.to_string())?;
         d.set_item("body_ephem", self.body_ephem(py)?)?;
         Ok(d)
     }
@@ -413,6 +425,7 @@ impl Cr3bpInitialConditionResult {
 pub struct Cr3bpTrajectoryOverlay {
     pub(crate) id: String,
     pub(crate) states_rot_km: Vec<Vec<f64>>,
+    pub(crate) frame: Frame,
     pub(crate) period_nd: Option<f64>,
     pub(crate) jacobi: Option<f64>,
 }
@@ -428,6 +441,12 @@ impl Cr3bpTrajectoryOverlay {
         self.states_rot_km.clone()
     }
     #[getter]
+    fn frame(&self) -> PyFrame {
+        PyFrame {
+            inner: self.frame.clone(),
+        }
+    }
+    #[getter]
     fn period_nd(&self) -> Option<f64> {
         self.period_nd
     }
@@ -440,6 +459,7 @@ impl Cr3bpTrajectoryOverlay {
         let d = PyDict::new(py);
         d.set_item("id", &self.id)?;
         d.set_item("states_rot_km", self.states_rot_km.clone())?;
+        d.set_item("frame", self.frame.to_string())?;
         d.set_item("period_nd", self.period_nd)?;
         d.set_item("jacobi", self.jacobi)?;
         Ok(d)

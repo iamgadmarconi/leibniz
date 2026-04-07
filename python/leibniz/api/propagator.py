@@ -1,4 +1,3 @@
-from collections.abc import Mapping
 from typing import Any, Optional
 
 import numpy as np
@@ -12,7 +11,6 @@ from ..types.configs.diagnostics import (
     _MAX_DIAGNOSTIC_POINTS,
 )
 from ..types.configs.integrator import IntegratorConfig
-from ..types.models.diagnostics import AccelerationDiagnostics
 from ..types.models.frames import ReferenceFrame, INERTIAL_FRAMES
 from ..types.models.dynamics import (
     CR3BPDynamics,
@@ -47,7 +45,7 @@ class PropagationResult:
     def __init__(
         self,
         trajectory: _native.Trajectory,
-        acceleration_diagnostics: Optional[AccelerationDiagnostics] = None,
+        acceleration_diagnostics: Optional[_native.AccelerationDiagnostics] = None,
         resolved_maneuver_epochs: Optional[list[float]] = None,
     ) -> None:
         self.trajectory = trajectory
@@ -450,20 +448,18 @@ class Propagator:
             traj = traj.to_frame(_native.Frame.sun_eclipj2000())
         # If central body is sun or no epoch, no conversion needed
 
-        # Rotate diagnostics in Rust BEFORE parsing to Python model
-        raw_diag = native_result.accel_diagnostics
-        if raw_diag is not None and not isinstance(dynamics, CR3BPDynamics):
+        # Rotate diagnostics in Rust — native object used directly
+        accel_diag = native_result.accel_diagnostics
+        if accel_diag is not None and not isinstance(dynamics, CR3BPDynamics):
             if isinstance(dynamics, NBodyDynamics):
-                pass  # already in ECLIPJ2000 — no rotation needed
+                accel_diag = accel_diag.with_frame("ECLIPJ2000")
             else:
                 input_frame = scenario.frame.value if scenario.frame else "J2000"
                 if input_frame != "ECLIPJ2000":
                     epoch = scenario.epoch.value if scenario.epoch else 0.0
-                    raw_diag = raw_diag.to_frame(input_frame, "ECLIPJ2000", epoch)
-
-        accel_diag = self._parse_acceleration_diagnostics(raw_diag)
-        if accel_diag is not None and not isinstance(dynamics, CR3BPDynamics):
-            accel_diag = accel_diag.model_copy(update={"frame": ReferenceFrame.ECLIPJ2000})
+                    accel_diag = accel_diag.to_frame(input_frame, "ECLIPJ2000", epoch)
+                else:
+                    accel_diag = accel_diag.with_frame("ECLIPJ2000")
 
         # Pass the native Trajectory directly — no unwrapping
         return PropagationResult(
@@ -621,60 +617,6 @@ class Propagator:
                 ))
 
         return perturbations
-
-    # -- Diagnostics parsing -------------------------------------------------
-
-    @staticmethod
-    def _parse_acceleration_diagnostics(raw: Any) -> Optional[AccelerationDiagnostics]:
-        """Parse raw acceleration diagnostics from native result into a typed model.
-
-        Accepts either a native AccelerationDiagnostics object (with .term_ids,
-        .sample_times, .values_flat attributes) or a dict/Mapping.
-        """
-        if raw is None:
-            return None
-
-        # Handle native AccelerationDiagnostics object (attribute access)
-        if hasattr(raw, "term_ids") and hasattr(raw, "sample_times") and hasattr(raw, "values_flat"):
-            term_ids_raw = raw.term_ids
-            sample_times_raw = raw.sample_times
-            values_flat_raw = raw.values_flat
-        elif isinstance(raw, Mapping):
-            sample_times_raw = raw.get("sample_times")
-            term_ids_raw = raw.get("term_ids")
-            values_flat_raw = raw.get("values_flat")
-        else:
-            return None
-
-        if sample_times_raw is None or term_ids_raw is None or values_flat_raw is None:
-            return None
-
-        sample_times = [float(v) for v in sample_times_raw]
-        term_ids = [str(v) for v in term_ids_raw]
-        values_flat = [float(v) for v in values_flat_raw]
-
-        n_samples = len(sample_times)
-        n_terms = len(term_ids)
-        if n_samples == 0 or n_terms == 0:
-            return None
-
-        expected_len = n_samples * n_terms * 3
-        if len(values_flat) < expected_len:
-            return None
-        values_flat = values_flat[:expected_len]
-
-        arr = np.array(values_flat, dtype=np.float64).reshape(n_samples, n_terms, 3)
-        values_by_term: dict[str, list[list[float]]] = {
-            term_ids[j]: arr[:, j, :].tolist() for j in range(n_terms)
-        }
-
-        return AccelerationDiagnostics(
-            units="model_acceleration_units",
-            sample_source="internal_accepted_steps",
-            sample_times=sample_times,
-            term_ids=term_ids,
-            values_by_term=values_by_term,
-        )
 
     # -- Introspection -------------------------------------------------------
 
