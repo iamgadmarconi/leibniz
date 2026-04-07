@@ -6,10 +6,12 @@
 
 use crate::{
     coordinates::cr3bp::dimensionalize_trajectory,
-    dynamics::context::{Cr3bpScaling, StateFrame, UnitSystem},
+    dynamics::context::{Cr3bpScaling, UnitSystem},
     errors::{LeibnizError, LeibnizResult},
     spice::SpiceBackend,
-    trajectory::{FrameOrigin, Trajectory, TrajectoryFrame, TrajectoryMetadata},
+    trajectory::{
+        Frame, FrameAxes, FrameOrigin, InertialAxes, Trajectory, TrajectoryMetadata,
+    },
 };
 
 /// Declarative spec for desired output frame.
@@ -48,12 +50,12 @@ impl<'s> TrajectoryTransform<'s> {
         traj: &Trajectory,
         scaling: &Cr3bpScaling,
     ) -> LeibnizResult<Trajectory> {
-        if traj.frame().units != UnitSystem::Nondimensional {
+        if traj.units() != UnitSystem::Nondimensional {
             return Err(LeibnizError::validation(
                 "dimensionalize requires a nondimensional trajectory",
             ));
         }
-        if traj.frame().state_frame != StateFrame::Cr3bpRotating {
+        if !traj.frame().is_synodic() {
             return Err(LeibnizError::validation(
                 "dimensionalize requires a CR3BP rotating-frame trajectory",
             ));
@@ -71,11 +73,10 @@ impl<'s> TrajectoryTransform<'s> {
         );
 
         let new_flat = states6_to_flat(&dim_states);
-        let new_frame = TrajectoryFrame {
-            state_frame: StateFrame::InertialCartesian,
-            units: UnitSystem::DimensionalKm,
-            origin: traj.frame().origin.clone(),
-        };
+        let new_frame = Frame::new(
+            traj.frame().origin.clone(),
+            FrameAxes::Inertial(InertialAxes::J2000),
+        );
         let new_metadata = TrajectoryMetadata {
             epoch_et: traj.metadata().epoch_et,
             state_layout: traj.metadata().state_layout,
@@ -83,7 +84,7 @@ impl<'s> TrajectoryTransform<'s> {
             rejected_steps: traj.metadata().rejected_steps,
         };
 
-        Trajectory::new(dim_times, new_flat, 6, new_frame, new_metadata, None)
+        Trajectory::new(dim_times, new_flat, 6, new_frame, UnitSystem::DimensionalKm, new_metadata, None)
     }
 
     /// Rotate all states from their current SPICE frame to `target_spice_frame`
@@ -145,11 +146,6 @@ impl<'s> TrajectoryTransform<'s> {
         };
 
         let new_flat = states6_to_flat(&rotated);
-        let new_frame = TrajectoryFrame {
-            state_frame: traj.frame().state_frame,
-            units: traj.frame().units,
-            origin: traj.frame().origin.clone(),
-        };
         let new_metadata = TrajectoryMetadata {
             epoch_et: traj.metadata().epoch_et,
             state_layout: traj.metadata().state_layout,
@@ -161,7 +157,8 @@ impl<'s> TrajectoryTransform<'s> {
             traj.times().to_vec(),
             new_flat,
             6,
-            new_frame,
+            traj.frame().clone(),
+            traj.units(),
             new_metadata,
             None,
         )
@@ -191,7 +188,7 @@ impl<'s> TrajectoryTransform<'s> {
                 "trajectory is already heliocentric",
             ));
         }
-        if traj.frame().units == UnitSystem::Nondimensional {
+        if traj.units() == UnitSystem::Nondimensional {
             return Err(LeibnizError::validation(
                 "to_heliocentric requires dimensional trajectory; dimensionalize first",
             ));
@@ -208,9 +205,6 @@ impl<'s> TrajectoryTransform<'s> {
                 self.offset_by_body(&states_6, times, epoch_et, body, spice_frame)?
             }
             FrameOrigin::SystemBarycenter { primary, secondary } => {
-                // Query both bodies and use the primary as a simplified
-                // barycenter estimate. A proper (1-mu)*p + mu*s weighting can
-                // be added when mu is available in the metadata.
                 self.offset_by_barycenter(
                     &states_6,
                     times,
@@ -221,7 +215,6 @@ impl<'s> TrajectoryTransform<'s> {
                 )?
             }
             FrameOrigin::Sun => {
-                // Already guarded above, but satisfy the match.
                 return Err(LeibnizError::validation(
                     "trajectory is already heliocentric",
                 ));
@@ -229,11 +222,8 @@ impl<'s> TrajectoryTransform<'s> {
         };
 
         let new_flat = states6_to_flat(&shifted);
-        let new_frame = TrajectoryFrame {
-            state_frame: traj.frame().state_frame,
-            units: traj.frame().units,
-            origin: FrameOrigin::Sun,
-        };
+        // Same axes, but origin shifted to Sun.
+        let new_frame = Frame::new(FrameOrigin::Sun, traj.frame().axes.clone());
         let new_metadata = TrajectoryMetadata {
             epoch_et: traj.metadata().epoch_et,
             state_layout: traj.metadata().state_layout,
@@ -246,6 +236,7 @@ impl<'s> TrajectoryTransform<'s> {
             new_flat,
             6,
             new_frame,
+            traj.units(),
             new_metadata,
             None,
         )
@@ -263,7 +254,7 @@ impl<'s> TrajectoryTransform<'s> {
         spec: &OutputFrameSpec,
     ) -> LeibnizResult<Trajectory> {
         // 1. Dimensionalise if nondimensional.
-        let traj = if traj.frame().units == UnitSystem::Nondimensional {
+        let traj = if traj.units() == UnitSystem::Nondimensional {
             let scaling = spec.scaling.as_ref().ok_or_else(|| {
                 LeibnizError::validation(
                     "OutputFrameSpec.scaling is required for nondimensional trajectories",
@@ -457,23 +448,12 @@ mod tests {
         }
     }
 
-    fn cr3bp_nondim_frame() -> TrajectoryFrame {
-        TrajectoryFrame {
-            state_frame: StateFrame::Cr3bpRotating,
-            units: UnitSystem::Nondimensional,
-            origin: FrameOrigin::SystemBarycenter {
-                primary: "earth".into(),
-                secondary: "moon".into(),
-            },
-        }
+    fn cr3bp_nondim_frame() -> Frame {
+        Frame::cr3bp_synodic("earth", "moon")
     }
 
-    fn dimensional_inertial_frame() -> TrajectoryFrame {
-        TrajectoryFrame {
-            state_frame: StateFrame::InertialCartesian,
-            units: UnitSystem::DimensionalKm,
-            origin: FrameOrigin::CentralBody("earth".into()),
-        }
+    fn dimensional_inertial_frame() -> Frame {
+        Frame::body_j2000("earth")
     }
 
     fn sample_metadata(epoch_et: Option<f64>) -> TrajectoryMetadata {
@@ -511,6 +491,7 @@ mod tests {
             flat,
             6,
             cr3bp_nondim_frame(),
+            UnitSystem::Nondimensional,
             sample_metadata(None),
             None,
         )
@@ -532,8 +513,8 @@ mod tests {
         assert!(s[5].abs() < 1e-6, "vz: {}", s[5]);
 
         // Frame metadata should be updated.
-        assert_eq!(result.frame().units, UnitSystem::DimensionalKm);
-        assert_eq!(result.frame().state_frame, StateFrame::InertialCartesian);
+        assert_eq!(result.units(), UnitSystem::DimensionalKm);
+        assert!(result.frame().is_inertial());
 
         // Time should be scaled.
         assert!(
@@ -554,6 +535,7 @@ mod tests {
             flat,
             6,
             dimensional_inertial_frame(),
+            UnitSystem::DimensionalKm,
             sample_metadata(None),
             None,
         )
@@ -581,6 +563,7 @@ mod tests {
             flat.clone(),
             6,
             dimensional_inertial_frame(),
+            UnitSystem::DimensionalKm,
             sample_metadata(Some(0.0)),
             None,
         )
@@ -611,6 +594,7 @@ mod tests {
             flat,
             6,
             cr3bp_nondim_frame(),
+            UnitSystem::Nondimensional,
             sample_metadata(Some(0.0)),
             None,
         )
@@ -636,6 +620,6 @@ mod tests {
             s[0]
         );
         assert_eq!(result.frame().origin, FrameOrigin::Sun);
-        assert_eq!(result.frame().units, UnitSystem::DimensionalKm);
+        assert_eq!(result.units(), UnitSystem::DimensionalKm);
     }
 }

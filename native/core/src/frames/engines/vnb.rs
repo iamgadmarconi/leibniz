@@ -8,8 +8,7 @@ use super::{
 };
 use crate::{
     errors::LeibnizResult,
-    frames::{FrameContext, FrameParamValue, FrameSpec},
-    math::{cross3, norm3, scale3},
+    frames::{FrameContext, FrameParamValue, FrameSpec, vnb_basis_from_rv},
     spice::SpiceBackend,
 };
 
@@ -36,33 +35,6 @@ fn parse_spec(
     Ok(FrameSpec::Vnb {
         reference_body: normalize_body_name(reference_body, "reference_body")?,
     })
-}
-
-/// Compute VNB (Velocity–Normal–Binormal) rotation matrix from relative
-/// position and velocity vectors.
-///
-/// Axes:
-/// - V: along velocity direction
-/// - N: normal to the orbital plane (cross-track), h = r × v direction
-/// - B: completes the right-handed triad (B = V × N)
-///
-/// Rows are [V_hat, N_hat, B_hat].
-pub(crate) fn vnb_basis_from_rv(r: [f64; 3], v: [f64; 3]) -> [[f64; 3]; 3] {
-    let v_mag = norm3(v);
-    if v_mag < 1e-15 || !v_mag.is_finite() {
-        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    }
-    let v_hat = scale3(v, 1.0 / v_mag);
-
-    let h = cross3(r, v);
-    let h_mag = norm3(h);
-    if h_mag < 1e-15 || !h_mag.is_finite() {
-        return [v_hat, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    }
-    let n_hat = scale3(h, 1.0 / h_mag);
-    let b_hat = cross3(v_hat, n_hat);
-
-    [v_hat, n_hat, b_hat]
 }
 
 fn transform(

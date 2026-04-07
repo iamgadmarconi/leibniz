@@ -43,13 +43,13 @@ pub(crate) fn extract_frame_params(
     Ok(out)
 }
 
-pub(crate) fn parse_frame_spec(
+pub(crate) fn parse_frame(
     frame_type: &str,
     reference_body: &str,
     frame_params: Option<&Bound<'_, PyDict>>,
-) -> PyResult<frames::FrameSpec> {
+) -> PyResult<frames::Frame> {
     let frame_params_map = extract_frame_params(frame_params)?;
-    frames::FrameSpec::parse(frame_type, reference_body, &frame_params_map).map_err(to_py_err)
+    frames::Frame::parse(frame_type, reference_body, &frame_params_map).map_err(to_py_err)
 }
 
 pub(crate) fn parse_frame_bundle_from_arrays(

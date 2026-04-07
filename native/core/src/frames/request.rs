@@ -1,4 +1,4 @@
-use super::{FrameBundle, FrameContext, FrameResult, FrameSpec, service::FrameService};
+use super::{Frame, FrameBundle, FrameContext, FrameResult, service::FrameService};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     spice::SpiceBackend,
@@ -103,9 +103,9 @@ impl FrameRequest {
     pub fn execute(
         &self,
         spice: Option<&dyn SpiceBackend>,
-        spec: &FrameSpec,
+        frame: &Frame,
     ) -> LeibnizResult<FrameResult> {
-        FrameService::execute(spice, spec, &self.context())
+        FrameService::execute(spice, frame, &self.context())
     }
 }
 

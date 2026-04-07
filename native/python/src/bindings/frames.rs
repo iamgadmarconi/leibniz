@@ -11,8 +11,8 @@ use pyo3::{
 use crate::{
     bindings::{
         frame_input::{
-            parse_batch_frame_items, parse_frame_bundle_from_arrays, parse_frame_bundle_from_dict,
-            parse_frame_spec, py_ephemeris_to_bundle,
+            parse_batch_frame_items, parse_frame, parse_frame_bundle_from_arrays,
+            parse_frame_bundle_from_dict, py_ephemeris_to_bundle,
         },
         frame_output::{pack_batch_frame_result, pack_frame_result},
         py_errors::to_py_err,
@@ -50,9 +50,9 @@ impl NativeFrameBundle {
         reference_body: &str,
         frame_params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<FrameOutputResult> {
-        let spec = parse_frame_spec(frame_type, reference_body, frame_params)?;
+        let frame = parse_frame(frame_type, reference_body, frame_params)?;
         let spice = global_native_spice().map_err(to_py_err)?;
-        let result = self.input.execute(Some(spice), &spec).map_err(to_py_err)?;
+        let result = self.input.execute(Some(spice), &frame).map_err(to_py_err)?;
         pack_frame_result(result)
     }
 }
@@ -212,14 +212,14 @@ fn batch_transform_frame_bundle<'py>(
     max_threads: Option<usize>,
 ) -> PyResult<BatchFrameOutputResult> {
     let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
-    let spec = parse_frame_spec(frame_type, reference_body, frame_params)?;
+    let frame = parse_frame(frame_type, reference_body, frame_params)?;
     let items = parse_batch_frame_items(trajectory_states_list, trajectory_times_list)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
 
     let request = BatchFrameRequest {
         body_ephemeris: ephem,
         sample_times: times,
-        spec,
+        frame,
         items,
         reference_index,
     };

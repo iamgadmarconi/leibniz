@@ -1,4 +1,4 @@
-use super::{FrameContext, FrameId, FrameResult, FrameSpec};
+use super::{Frame, FrameContext, FrameId, FrameResult, FrameSpec};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
@@ -8,9 +8,18 @@ use crate::{
 pub struct FrameService;
 
 impl FrameService {
-    /// Execute a frame transformation (pure coordinate transform, no ground
-    /// track or terminator computation).
+    /// Execute a frame transformation using the composable Frame type.
     pub fn execute(
+        spice: Option<&dyn SpiceBackend>,
+        frame: &Frame,
+        ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<FrameResult> {
+        let spec = FrameSpec::from_frame(frame)?;
+        Self::execute_spec(spice, &spec, ctx)
+    }
+
+    /// Execute a frame transformation using the legacy FrameSpec type.
+    pub fn execute_spec(
         spice: Option<&dyn SpiceBackend>,
         spec: &FrameSpec,
         ctx: &FrameContext<'_>,
@@ -80,7 +89,7 @@ mod tests {
     use super::{FrameService, transform_positions_flat};
     use crate::{
         errors::LeibnizResult,
-        frames::{FrameBody, FrameBundle, FrameContext, FrameParamValue, FrameSpec},
+        frames::{Frame, FrameBody, FrameBundle, FrameContext, FrameParamValue},
         spice::SpiceBackend,
     };
 
@@ -168,7 +177,7 @@ mod tests {
     fn execute_body_inertial_offsets_ephemeris_and_states() {
         let body_ephemeris = sample_ephemeris();
         let trajectory_states = vec![vec![2.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
-        let spec = FrameSpec::parse("body_inertial", "earth", &HashMap::new()).unwrap();
+        let frame = Frame::parse("body_inertial", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: Some(&trajectory_states),
@@ -178,7 +187,7 @@ mod tests {
             reference_times: None,
         };
 
-        let result = FrameService::execute(None, &spec, &ctx).expect("frame transform should work");
+        let result = FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
         assert_eq!(
             result
                 .body_ephemeris
@@ -195,7 +204,7 @@ mod tests {
     #[test]
     fn execute_body_orbital_rotating_rotates_into_reference_frame() {
         let body_ephemeris = sample_ephemeris();
-        let spec = FrameSpec::parse("body_orbital_rotating", "earth", &HashMap::new()).unwrap();
+        let frame = Frame::parse("body_orbital_rotating", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: None,
@@ -205,7 +214,7 @@ mod tests {
             reference_times: None,
         };
 
-        let result = FrameService::execute(None, &spec, &ctx).expect("frame transform should work");
+        let result = FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
         let moon_positions = result
             .body_ephemeris
             .body_positions("moon")
@@ -217,7 +226,7 @@ mod tests {
     #[test]
     fn body_fixed_requires_time_context() {
         let body_ephemeris = sample_ephemeris();
-        let spec = FrameSpec::parse("body_fixed_rotating", "earth", &HashMap::new()).unwrap();
+        let frame = Frame::parse("body_fixed_rotating", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
             trajectory_states: None,
@@ -227,7 +236,7 @@ mod tests {
             reference_times: None,
         };
 
-        let err = FrameService::execute(Some(&MockSpice), &spec, &ctx)
+        let err = FrameService::execute(Some(&MockSpice), &frame, &ctx)
             .expect_err("missing time context should fail");
         assert!(err.to_string().contains("sample_times"));
     }
@@ -252,7 +261,7 @@ mod tests {
             },
         ])
         .expect("bundle should be valid");
-        let spec = FrameSpec::parse(
+        let frame = Frame::parse(
             "cr3bp_rotating",
             "",
             &HashMap::from([
@@ -276,7 +285,7 @@ mod tests {
             reference_times: None,
         };
 
-        let result = FrameService::execute(None, &spec, &ctx).expect("frame transform should work");
+        let result = FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
         let moon_positions = result
             .body_ephemeris
             .body_positions("moon")
