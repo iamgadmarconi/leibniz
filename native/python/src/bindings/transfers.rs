@@ -1381,6 +1381,292 @@ fn solve_mga<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     sequence,
+    t0_bounds,
+    total_tof_upper_seconds,
+    *,
+    central_body = None,
+    launch_vinf_bounds = [0.0, 20.0],
+    tof_bounds_days = [30.0, 365.25],
+    launch_dir_u_bounds = [0.0, 1.0],
+    launch_dir_v_bounds = [0.0, 1.0],
+    tof_bounds_per_leg_days = None,
+    alpha_bounds_per_leg = None,
+    rp_bounds_per_flyby = None,
+    gamma_bounds_per_flyby = None,
+    total_tof_bounds_days = None,
+    trajectory_model = "mgadsm",
+    mission_mode = "total_dv_orbit_insertion",
+    custom_target = None,
+    departure_altitude_km = 200.0,
+    arrival_altitude_km = 300.0,
+    arrival_eccentricity = 0.0,
+    max_c3 = None,
+    max_arrival_vinf = None,
+    max_revolutions = 0,
+    allow_short_way = true,
+    allow_long_way = false,
+    allow_right_branch = true,
+    allow_left_branch = true,
+    max_family_combinations = 256,
+    algorithm = "jde_sqp",
+    mu_central = None,
+    population_size = 0,
+    generations = 500,
+    enable_sqp_refinement = false,
+    sqp_refinement_count = 5,
+    sqp_max_iterations = 150,
+    sqp_finite_diff_step = 1e-5,
+    mbh_stop = 5,
+    mbh_perturb = 0.01,
+    seed = 42,
+    ephemeris_n_samples = 1000
+))]
+#[expect(clippy::too_many_arguments)]
+fn solve_mga_transfer<'py>(
+    _py: Python<'py>,
+    sequence: Vec<String>,
+    t0_bounds: [f64; 2],
+    total_tof_upper_seconds: f64,
+    central_body: Option<&str>,
+    launch_vinf_bounds: [f64; 2],
+    tof_bounds_days: [f64; 2],
+    launch_dir_u_bounds: [f64; 2],
+    launch_dir_v_bounds: [f64; 2],
+    tof_bounds_per_leg_days: Option<Vec<[f64; 2]>>,
+    alpha_bounds_per_leg: Option<Vec<[f64; 2]>>,
+    rp_bounds_per_flyby: Option<Vec<[f64; 2]>>,
+    gamma_bounds_per_flyby: Option<Vec<[f64; 2]>>,
+    total_tof_bounds_days: Option<[f64; 2]>,
+    trajectory_model: &str,
+    mission_mode: &str,
+    custom_target: Option<&Bound<'py, PyDict>>,
+    departure_altitude_km: f64,
+    arrival_altitude_km: f64,
+    arrival_eccentricity: f64,
+    max_c3: Option<f64>,
+    max_arrival_vinf: Option<f64>,
+    max_revolutions: usize,
+    allow_short_way: bool,
+    allow_long_way: bool,
+    allow_right_branch: bool,
+    allow_left_branch: bool,
+    max_family_combinations: usize,
+    algorithm: &str,
+    mu_central: Option<f64>,
+    population_size: usize,
+    generations: usize,
+    enable_sqp_refinement: bool,
+    sqp_refinement_count: usize,
+    sqp_max_iterations: usize,
+    sqp_finite_diff_step: f64,
+    mbh_stop: usize,
+    mbh_perturb: f64,
+    seed: u64,
+    ephemeris_n_samples: usize,
+) -> PyResult<MgaOptimizeResult> {
+    use native_core::bodies::global_body_registry;
+    use native_core::spice::global_native_spice;
+
+    let registry = global_body_registry();
+    let spice = global_native_spice().map_err(to_py_err)?;
+
+    // Normalize body names
+    let normalized: Vec<String> = sequence.iter().map(|s| normalize_body_id(s)).collect();
+    if normalized.len() < 2 {
+        return Err(PyValueError::new_err(
+            "sequence must have at least 2 bodies",
+        ));
+    }
+
+    // Resolve central body
+    let cb_name = match central_body {
+        Some(name) => name.to_ascii_lowercase(),
+        None => registry.infer_central_body(&normalized[0], &normalized[normalized.len() - 1]),
+    };
+    let cb = registry.get(&cb_name).ok_or_else(|| {
+        PyValueError::new_err(format!("central body '{cb_name}' not found in registry"))
+    })?;
+    let mu_central = mu_central.unwrap_or(cb.mu_km3_s2);
+
+    // Compute sample times: linspace from t_start to t_end
+    let t_start = t0_bounds[0];
+    let t_end = t0_bounds[0].max(t0_bounds[1]) + total_tof_upper_seconds;
+    let n_samples = ephemeris_n_samples.max(2);
+    let sample_times: Vec<f64> = (0..n_samples)
+        .map(|i| t_start + (t_end - t_start) * (i as f64) / ((n_samples - 1) as f64))
+        .collect();
+
+    // Collect unique body names (excluding "custom_target")
+    let unique_bodies: Vec<&str> = {
+        let mut seen = Vec::new();
+        for name in &normalized {
+            if name != "custom_target" && !seen.contains(&name.as_str()) {
+                seen.push(name.as_str());
+            }
+        }
+        seen
+    };
+
+    // Build ephemeris tables from registry + SPICE
+    let mut ephemeris =
+        registry.build_ephemeris_tables(&unique_bodies, &sample_times, &cb_name, "ECLIPJ2000", spice)
+            .map_err(to_py_err)?;
+
+    // Handle custom_target the same way as solve_mga
+    let mut custom_targets = HashMap::new();
+    if let Some(custom_target) = custom_target {
+        let (body_def, body_id, orbit) = parse_custom_target(custom_target)?;
+        if ephemeris
+            .iter()
+            .all(|body| normalize_body_id(&body.body_id) != body_id)
+        {
+            ephemeris.push(body_def);
+        }
+        custom_targets.insert(body_id, orbit);
+    }
+
+    // Build sequence spec from names
+    let (sequence_spec, sequence_body_ids) = sequence_from_names(normalized, &ephemeris)?;
+
+    // Parse trajectory model and mission mode
+    let trajectory_model = MgaTrajectoryModel::parse(trajectory_model)
+        .ok_or_else(|| PyValueError::new_err("trajectory_model must be one of: mgadsm, mga"))?;
+    let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
+        PyValueError::new_err(
+            "mission_mode must be one of: orbit_insertion, total_dv_orbit_insertion, rendezvous, total_dv_rendezvous, asteroid_target, time2aus",
+        )
+    })?;
+
+    // Build bounds
+    let tof_bounds = seconds_bounds_from_days(tof_bounds_days);
+    let tof_bounds_per_leg = tof_bounds_per_leg_days.map(|bounds| {
+        bounds
+            .into_iter()
+            .map(seconds_bounds_from_days)
+            .collect::<Vec<_>>()
+    });
+    let total_tof_bounds = total_tof_bounds_days.map(seconds_bounds_from_days);
+    let variable_bounds = MgaVariableBounds::for_sequence(
+        trajectory_model,
+        &sequence_spec,
+        &ephemeris,
+        t0_bounds,
+        launch_vinf_bounds,
+        launch_dir_u_bounds,
+        launch_dir_v_bounds,
+        tof_bounds,
+        tof_bounds_per_leg.as_deref(),
+        alpha_bounds_per_leg.as_deref(),
+        rp_bounds_per_flyby.as_deref(),
+        gamma_bounds_per_flyby.as_deref(),
+    )
+    .map_err(to_py_err)?;
+
+    // Build provider and problem
+    let provider: SharedStateProvider =
+        Arc::new(PyExactStateProvider::new(ephemeris.clone(), custom_targets));
+    let problem = MgaProblemDefinition::new(
+        (
+            sequence_spec,
+            MgaOptimizeOptions {
+                trajectory_model,
+                mission_mode,
+                departure_altitude_km: AltitudeKm::new(departure_altitude_km),
+                arrival_altitude_km: AltitudeKm::new(arrival_altitude_km),
+                arrival_eccentricity,
+                mu_central,
+            },
+        )
+            .into(),
+        variable_bounds,
+        MgaConstraintDefinition {
+            total_tof_bounds,
+            max_c3,
+            max_arrival_vinf,
+        },
+        provider.clone(),
+    )
+    .map_err(to_py_err)?;
+
+    // Build algorithm options
+    let algorithm_kind = MgaAlgorithmKind::parse(algorithm)
+        .ok_or_else(|| PyValueError::new_err("algorithm must be one of: jde_sqp, mbh_sqp, sqp"))?;
+    let sqp_options = SqpOptions {
+        max_iterations: sqp_max_iterations,
+        finite_diff_step: sqp_finite_diff_step,
+        ..Default::default()
+    };
+    let algorithm_options = MgaAlgorithmOptions {
+        kind: algorithm_kind,
+        family_search: MgaFamilySearchOptions {
+            max_revolutions,
+            allow_short_way,
+            allow_long_way,
+            allow_right_branch,
+            allow_left_branch,
+            max_family_combinations,
+        },
+        de_options: DeOptions {
+            generations,
+            population_size,
+            seed,
+            self_adaptive: true,
+            ..Default::default()
+        },
+        sqp_options: sqp_options.clone(),
+        enable_sqp_refinement,
+        sqp_refinement_count,
+        mbh_options: MbhOptions {
+            stop: mbh_stop,
+            perturb: mbh_perturb,
+            constraint_tolerance: sqp_options.constraint_tolerance,
+            seed,
+        },
+    };
+
+    // Optimize and collect results
+    let results = optimize_problem_with_provider(&problem, &algorithm_options);
+    let mut feasible_results = results
+        .results
+        .iter()
+        .filter(|result| result.feasible)
+        .cloned()
+        .collect::<Vec<_>>();
+    feasible_results.sort_by(|a, b| {
+        a.total_dv
+            .partial_cmp(&b.total_dv)
+            .unwrap_or(Ordering::Equal)
+    });
+
+    let solutions: Vec<MgaSolution> = feasible_results
+        .iter()
+        .take(20)
+        .map(|r| build_mga_solution(r, &sequence_body_ids, &ephemeris, true))
+        .collect();
+
+    Ok(MgaOptimizeResult {
+        sequence: sequence_body_ids,
+        trajectory_model: trajectory_model.as_str().to_owned(),
+        mission_mode: feasible_results
+            .first()
+            .map(|r| r.mission_mode.as_str())
+            .unwrap_or(mission_mode.as_str())
+            .to_owned(),
+        algorithm_used: results.algorithm_used,
+        solutions,
+        best_dv: feasible_results
+            .first()
+            .map(|r| r.total_dv)
+            .unwrap_or(f64::INFINITY),
+        f_evals: results.f_evals,
+        family_assignments_considered: results.family_assignments_considered,
+        converged: results.converged && !feasible_results.is_empty(),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    sequence,
     launch_epoch,
     departure_state,
     legs,
@@ -1766,6 +2052,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_mga_global, m)?)?;
     m.add_function(wrap_pyfunction!(enumerate_mga_sequences_native, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_mga_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_mga, m)?)?;
     m.add_function(wrap_pyfunction!(sample_two_body_kepler_arc, m)?)?;
     m.add_function(wrap_pyfunction!(batch_cartesian_to_coe, m)?)?;
