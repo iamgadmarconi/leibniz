@@ -75,6 +75,38 @@ pub fn axes_rotation_to_j2000(
     }
 }
 
+/// Compute rotation matrices (axes -> J2000) at multiple epochs.
+///
+/// For `BodyFixed` axes, uses `pxform_batch` under a single SPICE lock.
+/// For `LocalOrbital` axes, `spacecraft_states[i]` supplies the state at `epochs[i]`.
+/// For all other axes, loops over [`axes_rotation_to_j2000`].
+pub fn axes_rotation_to_j2000_batch(
+    axes: &FrameAxes,
+    epochs: &[f64],
+    spice: Option<&dyn SpiceBackend>,
+    spacecraft_states: Option<&[&[f64; 6]]>,
+) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+    // Body-fixed fast path: pxform_batch under single lock
+    if let FrameAxes::BodyFixed(body) = axes {
+        let sp = spice.ok_or_else(|| {
+            LeibnizError::validation("body-fixed batch rotation requires SPICE backend")
+        })?;
+        let fixed_frame = sp.validate_body_fixed_frame(body)?;
+        // pxform(fixed_frame, "J2000") gives body_fixed->J2000
+        return sp.pxform_batch(&fixed_frame, "J2000", epochs);
+    }
+
+    // General path
+    epochs
+        .iter()
+        .enumerate()
+        .map(|(i, &et)| {
+            let sc = spacecraft_states.map(|ss| ss[i]);
+            Ok(axes_rotation_to_j2000(axes, et, spice, sc)?.rotation)
+        })
+        .collect()
+}
+
 /// Compute the rotation FROM J2000 TO the given `axes`.
 ///
 /// This is the inverse of [`axes_rotation_to_j2000`].
@@ -214,6 +246,56 @@ mod tests {
             msg.contains("spacecraft_state"),
             "expected 'spacecraft_state' in error: {msg}"
         );
+    }
+
+    #[test]
+    fn batch_j2000_all_identity() {
+        let times = [0.0, 100.0, 200.0];
+        let result = axes_rotation_to_j2000_batch(
+            &FrameAxes::Inertial(InertialAxes::J2000),
+            &times,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.len(), 3);
+        for r in &result {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    assert!((r[i][j] - expected).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch_empty_epochs() {
+        let result = axes_rotation_to_j2000_batch(
+            &FrameAxes::Inertial(InertialAxes::J2000),
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn batch_local_orbital_uses_per_epoch_state() {
+        let sc1 = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0];
+        let sc2 = [0.0, 7000.0, 0.0, -7.5, 0.0, 0.0];
+        let states: Vec<&[f64; 6]> = vec![&sc1, &sc2];
+        let result = axes_rotation_to_j2000_batch(
+            &FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh),
+            &[0.0, 100.0],
+            None,
+            Some(&states),
+        )
+        .unwrap();
+        assert_eq!(result.len(), 2);
+        // Different spacecraft states should produce different rotation matrices
+        assert!((result[0][0][0] - result[1][0][0]).abs() > 0.1);
     }
 
     #[test]
