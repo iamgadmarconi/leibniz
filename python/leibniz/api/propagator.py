@@ -502,7 +502,7 @@ class Propagator:
 
         epoch_et = scenario.epoch.value if scenario.epoch else None
         kwargs["epoch_et"] = epoch_et
-        kwargs["central_body"] = scenario.central_body
+        kwargs["central_body"] = scenario.central_body or None
         result = _native.integrate_jit(
             dynamics.equations, dynamics.constants, y0, t_eval, **kwargs,
         )
