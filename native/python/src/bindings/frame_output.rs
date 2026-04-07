@@ -1,5 +1,6 @@
 use native_core::{
-    frames, frames::BatchFrameResponse, groundtrack::GroundTrack, terminator::Terminator,
+    coverage::groundtrack::GroundTrack, coverage::terminator::Terminator, frames,
+    frames::BatchFrameResponse,
 };
 use pyo3::prelude::*;
 
