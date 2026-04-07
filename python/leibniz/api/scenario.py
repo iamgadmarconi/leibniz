@@ -1,15 +1,7 @@
 from typing import Optional
 
 from ..catalog.bodies import BODY_CATALOG, LeibnizBody
-from ..core.ephemeris import EphemerisService
 from ..core.errors import ValidationError
-from ..types.configs.perturbations import (
-    AtmosphericDragConfig,
-    GravityGradientConfig,
-    PerturbationConfig,
-    SolarRadiationPressureConfig,
-)
-from ..types.models.perturbations import GravityModel, AtmosphericModel, EclipseModel
 from ..types.models.dynamics import (
     CR3BPDynamics,
     CustomDynamics,
@@ -35,8 +27,8 @@ class Scenario:
             .add_body("earth", central=True)
             .add_body("moon")
             .set_two_body(body="earth")
-            .add_perturbation("earth", gravity=GravityGradientConfig(enabled=True, degree=4))
-            .add_perturbation("moon", gravity=GravityGradientConfig(enabled=True, degree=2))
+            .add_gravity("earth", degree=4)
+            .add_gravity("moon", degree=2)
         )
     """
 
@@ -51,7 +43,7 @@ class Scenario:
         self._bodies: dict[str, LeibnizBody] = {}
         self._dynamics: Optional[Dynamics] = None
         self._central_body: Optional[str] = None
-        self._perturbations: dict[str, PerturbationConfig] = {}
+        self._perturbations: dict[str, dict] = {}
 
     # -- Properties ----------------------------------------------------------
 
@@ -86,7 +78,7 @@ class Scenario:
         return self._central_body
 
     @property
-    def perturbations(self) -> dict[str, PerturbationConfig]:
+    def perturbations(self) -> dict[str, dict]:
         return dict(self._perturbations)
 
     # -- Bodies --------------------------------------------------------------
@@ -180,117 +172,65 @@ class Scenario:
 
     # -- Perturbations -------------------------------------------------------
 
-    def add_perturbation(
-        self,
-        body_name: str,
-        *,
-        gravity: Optional[GravityGradientConfig] = None,
-        drag: Optional[AtmosphericDragConfig] = None,
-        srp: Optional[SolarRadiationPressureConfig] = None,
+    def add_gravity(
+        self, body_name: str, *, degree: int = 2, model: str = "zonal",
+        order: int | None = None, coeff_path: str | None = None,
     ) -> Scenario:
-        """Add or merge perturbation config for a specific body.
+        """Add gravity perturbation for a specific body.
 
-        Can be called multiple times for the same body — each call merges
-        the provided configs into the existing PerturbationConfig.
+        ``model`` is ``"zonal"`` (J2/J3/J4) or ``"egm2008"`` (spherical harmonics).
+        ``order`` and ``coeff_path`` apply to EGM2008 only; ``coeff_path``
+        overrides automatic file resolution from ``$LEIBNIZ_DATA/gravity/``.
         """
         key = body_name.strip().lower()
         if key not in self._bodies:
-            raise ValidationError(
-                f"Body '{body_name}' not in scenario. Add it with add_body() first."
-            )
-        config = self._perturbations.get(key, PerturbationConfig())
-        if gravity is not None:
-            config.gravity = gravity
-        if drag is not None:
-            config.drag = drag
-        if srp is not None:
-            config.srp = srp
-        self._perturbations[key] = config
-        return self
-
-
-    def add_gravity(self, body_name: str, *, degree: int = 2, order: Optional[int] = None, model: GravityModel = GravityModel.ZONAL, coeff_file: Optional[str] = None) -> Scenario:
-        """Add or merge gravity perturbation config for a specific body."""
-        key = body_name.strip().lower()
-        if key not in self._bodies:
-            raise ValidationError(
-                f"Body '{body_name}' not in scenario. Add it with add_body() first."
-            )
-        config = self._perturbations.get(key, PerturbationConfig())
-        config.gravity = GravityGradientConfig(enabled=True, degree=degree, order=order, model=model, coeff_file=coeff_file)
-        self._perturbations[key] = config
+            raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
+        config = self._perturbations.setdefault(key, {})
+        config["gravity"] = {"degree": degree, "model": model, "order": order, "coeff_path": coeff_path}
         return self
 
     def add_drag(
         self,
         body_name: str,
         *,
-        model: AtmosphericModel = AtmosphericModel.EXPONENTIAL,
-        f107: Optional[float] = None,
-        f107a: Optional[float] = None,
-        ap: Optional[float] = None,
-        ap_history: Optional[list[float]] = None,
-        weather_sample_times: Optional[list[float]] = None,
-        f107_series: Optional[list[float]] = None,
-        f107a_series: Optional[list[float]] = None,
-        ap_series_flat: Optional[list[float]] = None,
+        atmosphere: str = "exponential",
+        f107: float | None = None,
+        f107a: float | None = None,
+        ap: float | None = None,
+        ap_history: list[float] | None = None,
+        weather_sample_times: list[float] | None = None,
+        f107_series: list[float] | None = None,
+        f107a_series: list[float] | None = None,
+        ap_series_flat: list[float] | None = None,
     ) -> Scenario:
-        """Add or merge drag perturbation config for a specific body."""
-        key = body_name.strip().lower()
-        if key not in self._bodies:
-            raise ValidationError(
-                f"Body '{body_name}' not in scenario. Add it with add_body() first."
-            )
-        config = self._perturbations.get(key, PerturbationConfig())
-        config.drag = AtmosphericDragConfig(
-            enabled=True,
-            atmosphere=model,
-            f107=f107,
-            f107a=f107a,
-            ap=ap,
-            ap_history=ap_history,
-            weather_sample_times=weather_sample_times,
-            f107_series=f107_series,
-            f107a_series=f107a_series,
-            ap_series_flat=ap_series_flat,
-        )
-        self._perturbations[key] = config
-        return self
+        """Add drag perturbation for a specific body.
 
-    def add_srp(
-        self,
-        body_name: str,
-        *,
-        model: EclipseModel = EclipseModel.CYLINDRICAL,
-        sun_radius_km: Optional[float] = None,
-        occulting_body_radius_km: Optional[float] = None,
-    ) -> Scenario:
-        """Add or merge SRP perturbation config for a specific body.
-
-        Eclipse geometry radii are inferred when omitted via EphemerisService
-        and body models:
-        - sun_radius_km: Sun's radius from resolved body model
-        - occulting_body_radius_km: the configured body's radius (e.g. Earth
-          when adding SRP for Earth orbit)
+        ``atmosphere`` is ``"exponential"`` or ``"nrlmsis21"``.
         """
         key = body_name.strip().lower()
         if key not in self._bodies:
-            raise ValidationError(
-                f"Body '{body_name}' not in scenario. Add it with add_body() first."
-            )
-        ephemeris = EphemerisService.get()
-        sun_entry = ephemeris.resolve_body("sun")
-        occulting_entry = ephemeris.resolve_body(body_name)
-        inferred_sun = sun_radius_km if sun_radius_km is not None else (sun_entry.radius_km or 695700.0)
-        inferred_occulting = occulting_body_radius_km if occulting_body_radius_km is not None else occulting_entry.radius_km
-        config = self._perturbations.get(key, PerturbationConfig())
-        config.srp = SolarRadiationPressureConfig(
-            enabled=True,
-            eclipse=model,
-            sun_radius_km=inferred_sun,
-            occulting_body_radius_km=inferred_occulting,
-        )
-        self._perturbations[key] = config
+            raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
+        config = self._perturbations.setdefault(key, {})
+        config["drag"] = {
+            "atmosphere": atmosphere,
+            "f107": f107, "f107a": f107a, "ap": ap,
+            "ap_history": ap_history,
+            "weather_sample_times": weather_sample_times,
+            "f107_series": f107_series, "f107a_series": f107a_series,
+            "ap_series_flat": ap_series_flat,
+        }
+        return self
+
+    def add_srp(self, body_name: str, *, eclipse: str = "cylindrical") -> Scenario:
+        """Add SRP perturbation for a specific body.
+
+        ``eclipse`` is ``"cylindrical"`` or ``"conical"``.
+        """
+        key = body_name.strip().lower()
+        if key not in self._bodies:
+            raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
+        config = self._perturbations.setdefault(key, {})
+        config["srp"] = {"eclipse": eclipse}
         return self
 
     # -- Introspection -------------------------------------------------------

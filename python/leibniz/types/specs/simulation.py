@@ -5,7 +5,6 @@ from pydantic import Field
 from ..base import LeibnizBaseModel
 from ..configs.diagnostics import AccelerationDiagnosticsConfig
 from ..configs.integrator import IntegratorConfig
-from ..configs.perturbations import PerturbationConfig
 from ..models.dynamics import Dynamics
 from ..models.epoch import Epoch
 from ..models.frames import StateType
@@ -14,16 +13,16 @@ from ..specs.burns import ImpulsiveBurnSpec
 
 
 class ScenarioSpec(LeibnizBaseModel):
-    """Maps to Scenario constructor + add_body + set_dynamics + add_perturbation.
+    """Maps to Scenario constructor + add_body + set_dynamics + add_gravity/add_drag/add_srp.
 
-    ``perturbations`` is a ``dict[str, PerturbationConfig]`` keyed by body name
+    ``perturbations`` is a ``dict[str, dict]`` keyed by body name
     for per-body perturbation settings.
     """
 
     dynamics: Dynamics
     epoch: Optional[Epoch] = None
     central_body: str = "earth"
-    perturbations: Optional[dict[str, PerturbationConfig]] = None
+    perturbations: Optional[dict[str, dict]] = None
 
 
 class SpacecraftSpec(LeibnizBaseModel):
