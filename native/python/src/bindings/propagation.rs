@@ -1582,7 +1582,7 @@ fn trajectory_derived_quantities<'py>(
         .as_slice()
         .ok_or_else(|| PyValueError::new_err("states must be C-contiguous"))?;
 
-    let result = native_core::trajectory_quantities::compute_trajectory_quantities(flat, n, mu);
+    let result = native_core::trajectory::compute_trajectory_quantities(flat, n, mu);
     Ok(TrajectoryQuantities::from_core(result, n))
 }
 
