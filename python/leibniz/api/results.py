@@ -243,7 +243,7 @@ class LambertTransferResult:
 
     def __init__(
         self,
-        native: _native.LambertSolution,
+        native: _native.LambertTransferSolution,
         *,
         dep_key: str,
         arr_key: str,
@@ -254,9 +254,6 @@ class LambertTransferResult:
         path: LambertPath,
         branch: LambertBranch,
         revolutions: int,
-        mu: float,
-        dep_state: np.ndarray,
-        arr_state: np.ndarray,
         n_samples: int = 400,
     ) -> None:
         self._native = native
@@ -269,9 +266,9 @@ class LambertTransferResult:
         self._path = path
         self._branch = branch
         self._revolutions = revolutions
-        self._mu = mu
-        self._dep_state = np.asarray(dep_state, dtype=np.float64)
-        self._arr_state = np.asarray(arr_state, dtype=np.float64)
+        self._mu = native.mu
+        self._dep_state = np.asarray(native.departure_state, dtype=np.float64)
+        self._arr_state = np.asarray(native.arrival_state, dtype=np.float64)
         self._n_samples = max(int(n_samples), 2)
 
     # -- Delegated to native --------------------------------------------------
