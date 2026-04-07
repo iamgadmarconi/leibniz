@@ -1,17 +1,12 @@
-// Performance: pxform_batch under single SPICE lock is ~10x faster than
-// per-epoch sxform calls through the orientation module. This is a valid
-// optimization for the batch engine path. The orientation module
-// (orientation::body_fixed_to_j2000) is canonical for single-epoch queries.
-
 use super::{FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
+        FrameBundle, FrameContext, FrameAxes, finite_difference_rotation_rate, mul_mat3_vec3,
         resolve_trajectory_times,
     },
     numerics::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
-    numerics::math::{add3, position, sub3, velocity},
+    numerics::math::{add3, mul_mat3, position, sub3, transpose3, velocity},
     spice::SpiceBackend,
 };
 
@@ -32,14 +27,25 @@ pub(crate) fn transform(
     let n_points = ref_positions.len();
     validate_body_length("sample_times", sample_times.len(), n_points)?;
 
-    let spice = spice.ok_or_else(|| {
+    let spice_ref = spice.ok_or_else(|| {
         LeibnizError::Runtime("body_fixed_rotating requires a SPICE backend".into())
     })?;
-    spice.load_kernels()?;
-    let fixed_frame = spice.validate_body_fixed_frame(reference_body)?;
 
-    // Batch pxform — single lock acquisition, CStrings allocated once
-    let sample_rotations = spice.pxform_batch("ECLIPJ2000", &fixed_frame, sample_times)?;
+    // Body-fixed→J2000 via orientation module (uses pxform_batch internally)
+    let axes = FrameAxes::BodyFixed(reference_body.to_string());
+    let bf_to_j2000 = crate::frames::orientation::axes_rotation_to_j2000_batch(
+        &axes, sample_times, Some(spice_ref), None,
+    )?;
+
+    // Compose ECLIPJ2000→body_fixed = transpose(bf→J2000) * ECLIPJ2000→J2000
+    let eclip_to_j2000 = spice_ref.pxform("ECLIPJ2000", "J2000", 0.0)?;
+    let sample_rotations: Vec<[[f64; 3]; 3]> = bf_to_j2000
+        .into_iter()
+        .map(|r| {
+            let j2000_to_bf = transpose3(r);
+            mul_mat3(j2000_to_bf, eclip_to_j2000)
+        })
+        .collect();
 
     let ref_vel =
         super::resolve_reference_velocities(ctx, reference_body, ref_positions, sample_times);
