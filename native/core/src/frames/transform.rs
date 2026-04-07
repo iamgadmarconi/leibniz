@@ -629,6 +629,30 @@ impl<'s> FrameTransformService<'s> {
             }
         }
     }
+
+    /// Compute transforms for a sequence of epochs.
+    ///
+    /// This is the batch counterpart to [`Self::compute`]. Each per-epoch
+    /// transform carries whatever rotation rate the underlying axes provider
+    /// produces (exact for BodyFixed/Synodic via SPICE, none for LocalOrbital).
+    ///
+    /// `spacecraft_states` supplies per-epoch spacecraft state vectors, required
+    /// when either the source or target frame has `LocalOrbital` axes. Pass
+    /// `None` if neither frame is state-dependent.
+    pub fn compute_batch(
+        &self,
+        source: &Frame,
+        target: &Frame,
+        epochs: &[f64],
+        spacecraft_states: Option<&[&[f64; 6]]>,
+    ) -> LeibnizResult<Vec<FrameTransform>> {
+        let mut transforms = Vec::with_capacity(epochs.len());
+        for (i, &et) in epochs.iter().enumerate() {
+            let sc = spacecraft_states.map(|ss| ss[i]);
+            transforms.push(self.compute(source, target, et, sc)?);
+        }
+        Ok(transforms)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -983,5 +1007,80 @@ mod tests {
         let unknown_frame = Frame::new(FrameOrigin::Sun, FrameAxes::Unknown);
         let j2000 = Frame::body_j2000("earth");
         assert!(service.compute(&unknown_frame, &j2000, 0.0, None).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // compute_batch tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn compute_batch_matches_individual_computes() {
+        let mock = MockSpice::new();
+        let service = FrameTransformService::new(&mock);
+        let source = Frame::body_j2000("earth");
+        let target = Frame::new(FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000));
+
+        let epochs = [0.0, 100.0, 200.0, 300.0];
+        let batch = service
+            .compute_batch(&source, &target, &epochs, None)
+            .unwrap();
+        assert_eq!(batch.len(), 4);
+
+        // Each batch result should match an individual compute
+        let s = [1000.0, 2000.0, 3000.0, 1.0, 2.0, 3.0];
+        for (i, &et) in epochs.iter().enumerate() {
+            let individual = service.compute(&source, &target, et, None).unwrap();
+            let batch_result = batch[i].apply(&s);
+            let ind_result = individual.apply(&s);
+            assert_state_eq(
+                &batch_result,
+                &ind_result,
+                TOL,
+                &format!("batch[{i}] vs individual at et={et}"),
+            );
+        }
+    }
+
+    #[test]
+    fn compute_batch_empty_epochs() {
+        let mock = MockSpice::new();
+        let service = FrameTransformService::new(&mock);
+        let frame = Frame::body_j2000("earth");
+        let batch = service.compute_batch(&frame, &frame, &[], None).unwrap();
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn compute_batch_single_epoch() {
+        let mock = MockSpice::new();
+        let service = FrameTransformService::new(&mock);
+        let source = Frame::body_j2000("earth");
+        let target = Frame::new(FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000));
+        let batch = service
+            .compute_batch(&source, &target, &[42.0], None)
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // FrameAxes::is_time_dependent tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn axes_time_dependency() {
+        assert!(!FrameAxes::Inertial(InertialAxes::J2000).is_time_dependent());
+        assert!(!FrameAxes::Inertial(InertialAxes::EclipJ2000).is_time_dependent());
+        assert!(!FrameAxes::Unknown.is_time_dependent());
+
+        assert!(FrameAxes::BodyFixed("earth".into()).is_time_dependent());
+        assert!(FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh).is_time_dependent());
+        assert!(FrameAxes::LocalOrbital(LocalOrbitalType::Vnb).is_time_dependent());
+        assert!(
+            FrameAxes::Synodic {
+                primary: "earth".into(),
+                secondary: "moon".into()
+            }
+            .is_time_dependent()
+        );
     }
 }

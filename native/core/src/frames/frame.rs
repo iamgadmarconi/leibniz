@@ -81,6 +81,20 @@ pub enum FrameAxes {
     Unknown,
 }
 
+impl FrameAxes {
+    /// Whether these axes vary with time (and thus produce non-zero rotation rates).
+    ///
+    /// Time-dependent axes (body-fixed, local orbital, synodic) benefit from
+    /// finite-difference rotation rate enrichment in batch transforms.
+    pub fn is_time_dependent(&self) -> bool {
+        match self {
+            Self::Inertial(_) => false,
+            Self::BodyFixed(_) | Self::LocalOrbital(_) | Self::Synodic { .. } => true,
+            Self::Unknown => false,
+        }
+    }
+}
+
 impl fmt::Display for FrameAxes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
