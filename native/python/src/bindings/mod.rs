@@ -1,4 +1,5 @@
 pub mod accel_reframe;
+pub mod bodies;
 pub mod common;
 pub mod constellation;
 pub mod coverage;

@@ -16,6 +16,22 @@ pub trait SpiceBackend: Send + Sync {
         observer: &str,
     ) -> LeibnizResult<[f64; 6]>;
 
+    /// Batch spkezr: compute states for one target at many ETs.
+    /// Default implementation calls spkezr in a loop; concrete backends
+    /// can override with single-lock optimized versions.
+    fn spkezr_batch(
+        &self,
+        target: &str,
+        ets: &[f64],
+        frame: &str,
+        abcorr: &str,
+        observer: &str,
+    ) -> LeibnizResult<Vec<[f64; 6]>> {
+        ets.iter()
+            .map(|&et| self.spkezr(target, et, frame, abcorr, observer))
+            .collect()
+    }
+
     /// Batch pxform: compute rotation matrices for multiple ETs under one lock.
     /// Default implementation calls pxform in a loop.
     fn pxform_batch(
