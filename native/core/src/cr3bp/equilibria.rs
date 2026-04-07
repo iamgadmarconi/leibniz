@@ -6,7 +6,7 @@ use crate::{
     hamiltonian::point::{CollinearPointData, LibrationPoint, TriangularPointData},
     linalg::eigenvalue_decomposition,
     polynomial::algebra::C64,
-    rootfinding::{brent, expand_bracket},
+    numerics::rootfinding::{brent, expand_bracket},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

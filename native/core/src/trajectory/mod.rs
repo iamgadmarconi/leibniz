@@ -15,8 +15,10 @@ use crate::{
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
     errors::{LeibnizError, LeibnizResult},
     frames::{finite_difference_rotation_rate, rsw_basis_from_rv, vnb_basis_from_rv},
-    interpolation::{hermite_resample_matrix, resample_matrix},
-    math::{add3, mul_mat3_vec3},
+    numerics::{
+        interpolation::{hermite_resample_matrix, resample_matrix},
+        math::{add3, mul_mat3_vec3},
+    },
     spice::SpiceBackend,
 };
 

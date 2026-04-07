@@ -5,7 +5,7 @@
 /// definiteness even when the curvature condition is not met.
 
 /// Dense BFGS approximation stored as a flat row-major n x n matrix.
-use crate::math::dot;
+use crate::numerics::math::dot;
 
 pub struct BfgsHessian {
     /// Row-major n x n matrix.
@@ -104,7 +104,7 @@ impl BfgsHessian {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::dot;
+    use crate::numerics::math::dot;
 
     #[test]
     fn identity_matvec() {

@@ -1,4 +1,4 @@
-use crate::math::{dot, norm3};
+use crate::numerics::math::{dot, norm3};
 
 /// Surface event: defines a signed scalar function g(t, y) whose zero-crossings
 /// mark a Poincaré section boundary. Pure Rust — no PyO3 dependency.

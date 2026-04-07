@@ -15,7 +15,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     events::SectionHit,
     integrators::{self, IntegratorConfig},
-    math::{cross3, dot3, join_state, norm3, normalize3, scale3},
+    numerics::math::{cross3, dot3, join_state, norm3, normalize3, scale3},
     propagation::EventOptions,
     transfers::flyby::{bplane_frame, types::BPlane},
 };
@@ -355,7 +355,7 @@ mod tests {
     use crate::{
         correctors::{newton, types::ConvergenceOptions},
         dynamics::two_body::TwoBody,
-        math::{norm3, sub3},
+        numerics::math::{norm3, sub3},
         transfers::{
             LambertRequest, LambertService, MultiRevBranch, TransferPath,
             flyby::{bplane_from_rp_beta, rp_beta_from_bplane},

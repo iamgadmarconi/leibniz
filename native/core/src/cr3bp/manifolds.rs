@@ -15,7 +15,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{IntegratorConfig, IntegratorMethod},
     linalg,
-    math::{add_scaled6, mul_mat6_vec6, normalize6},
+    numerics::math::{add_scaled6, mul_mat6_vec6, normalize6},
     propagation,
     propagation::{
         events::EventOptions,

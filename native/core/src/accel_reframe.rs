@@ -6,8 +6,10 @@ use crate::{
         frame::{FrameAxes, LocalOrbitalType},
         rsw_basis_from_rv, vnb_basis_from_rv,
     },
-    interpolation::interp_vector_at,
-    math::{mul_mat3, mul_mat3_vec3, sub3, transpose3},
+    numerics::{
+        interpolation::interp_vector_at,
+        math::{mul_mat3, mul_mat3_vec3, sub3, transpose3},
+    },
     spice::SpiceBackend,
 };
 
@@ -398,7 +400,7 @@ fn compute_local_orbital_accel_matrices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{errors::LeibnizResult, frames::frame::FrameOrigin, math::norm3};
+    use crate::{errors::LeibnizResult, frames::frame::FrameOrigin, numerics::math::norm3};
 
     fn make_diagnostics(
         sample_times: Vec<f64>,

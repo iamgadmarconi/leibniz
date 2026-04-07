@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 use crate::errors::LeibnizResult;
 use crate::{
     maneuvers::EventCondition,
-    math::{dot3, join_state, norm3, sub3},
+    numerics::math::{dot3, join_state, norm3, sub3},
     objectives::types::{PlanningContext, StepResult},
     transfers::kepler::{ic2par_ta, propagate_kep},
 };

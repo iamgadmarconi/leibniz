@@ -1,6 +1,6 @@
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    math::{cross3, dot3, norm3, scale3, sub3},
+    numerics::math::{cross3, dot3, norm3, scale3, sub3},
 };
 
 fn orbital_elements_from_state(

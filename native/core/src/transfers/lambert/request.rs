@@ -1,7 +1,7 @@
 use super::types::{LambertSpec, MultiRevBranch, TransferPath};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    math::norm3,
+    numerics::math::norm3,
     validation::{require_all_finite, require_positive_finite},
 };
 

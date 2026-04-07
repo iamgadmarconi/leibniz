@@ -10,8 +10,8 @@ use crate::{
         FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
         resolve_trajectory_times,
     },
-    interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
-    math::{add3, position, sub3, velocity},
+    numerics::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
+    numerics::math::{add3, position, sub3, velocity},
     spice::SpiceBackend,
 };
 

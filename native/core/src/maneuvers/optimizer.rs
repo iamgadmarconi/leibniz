@@ -12,7 +12,7 @@ use crate::dynamics::DynamicsModel;
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
-    math::norm3,
+    numerics::math::norm3,
     optimization::{Bounds, LocalSolver, NlpProblem},
     propagation::EventOptions,
 };

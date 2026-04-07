@@ -15,7 +15,7 @@
 use super::{frame::Frame, orientation, tree};
 use crate::{
     errors::LeibnizResult,
-    math::{add_mat3, add3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
+    numerics::math::{add_mat3, add3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
     spice::SpiceBackend,
 };
 

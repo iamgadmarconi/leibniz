@@ -11,7 +11,7 @@ use super::{
     variables::MgaVariables,
 };
 use crate::{
-    math::{dot3, norm3},
+    numerics::math::{dot3, norm3},
     transfers::flyby,
 };
 

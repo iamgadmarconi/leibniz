@@ -5,7 +5,7 @@ use super::{
     request::LambertRequest,
     types::{LambertSolution, LambertSolveError, LambertSolverKind, TransferPath},
 };
-use crate::math::{add3, cross3, scale3};
+use crate::numerics::math::{add3, cross3, scale3};
 
 const MAX_ITERATIONS: usize = 35;
 const RTOL: f64 = 1.0e-8;

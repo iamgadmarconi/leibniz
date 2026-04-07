@@ -1,5 +1,5 @@
 use crate::{
-    math::cross3,
+    numerics::math::cross3,
     transfers::lambert::types::{MultiRevBranch, TransferPath},
 };
 

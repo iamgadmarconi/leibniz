@@ -5,7 +5,7 @@ use super::{
     request::LambertRequest,
     types::{LambertSolution, LambertSolveError, LambertSolverKind, MultiRevBranch},
 };
-use crate::math::{add3, cross3, scale3};
+use crate::numerics::math::{add3, cross3, scale3};
 
 const SIGMA_FACTORS: [f64; 25] = [
     4e-1,
@@ -241,7 +241,7 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
 mod tests {
     use super::solve;
     use crate::{
-        math::{cross3, dot3},
+        numerics::math::{cross3, dot3},
         transfers::lambert::{
             request::LambertRequest,
             types::{MultiRevBranch, TransferPath},

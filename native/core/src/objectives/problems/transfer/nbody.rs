@@ -6,7 +6,7 @@ use crate::{
     dynamics::{DynamicsModel, n_body::NBody},
     errors::{LeibnizError, LeibnizResult},
     integrators::{self, IntegratorConfig},
-    math::{dot3, join_state},
+    numerics::math::{dot3, join_state},
     objectives::types::{DynamicsMode, PlanningContext},
     propagation::EventOptions,
     transfers::{

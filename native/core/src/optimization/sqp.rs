@@ -12,7 +12,7 @@ use super::{
 ///
 /// Uses a damped BFGS Hessian approximation, L1 exact penalty merit function,
 /// and backtracking line search.
-use crate::math::norm;
+use crate::numerics::math::norm;
 
 /// Nonlinear optimization problem definition.
 pub struct NlpProblem<'a> {

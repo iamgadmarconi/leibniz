@@ -5,7 +5,7 @@ use super::{
 /// Recipes for Tier 3 objectives: body-relative maneuvers.
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::{
-    math::{orbit_normal, split_pos_vel},
+    numerics::math::{orbit_normal, split_pos_vel},
     objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext},
     transfers::kepler::ic2par_ta,
 };

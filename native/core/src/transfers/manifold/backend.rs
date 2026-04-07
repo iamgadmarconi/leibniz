@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::math::{norm3, sub3};
+use crate::numerics::math::{norm3, sub3};
 
 /// Squared distance between two 2D points (for comparison with radius_squared).
 #[inline]

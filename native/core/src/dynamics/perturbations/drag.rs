@@ -11,7 +11,7 @@ use crate::{
     atmosphere::{AtmosphereConfig, AtmosphereModel, build_atmosphere},
     dynamics::providers::{ProviderKey, ProviderRuntimeSet},
     errors::{LeibnizError, LeibnizResult},
-    math::{cross3, norm3, scale3, sub3},
+    numerics::math::{cross3, norm3, scale3, sub3},
     units::{AreaM2, BodyRadiusKm, MassKg},
 };
 

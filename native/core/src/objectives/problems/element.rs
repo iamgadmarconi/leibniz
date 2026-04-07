@@ -9,7 +9,7 @@ use crate::{
     errors::LeibnizResult,
     integrators::IntegratorConfig,
     maneuvers::{sequence::propagate_with_maneuvers, types::ImpulsiveBurnSpec},
-    math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity},
+    numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity},
     objectives::{
         seeds::{seed_element_target, seed_element_target_gve, seed_multi_element_gve},
         types::{ElementTarget, OrbitalElement, PlanningContext, SolverStrategy, StepResult},
@@ -339,9 +339,9 @@ fn make_bielliptic_candidate(
     let dv3_mag = dv1_mag.abs();
 
     let (_r, v) = split_pos_vel(&ctx.state);
-    let v_hat = crate::math::normalize3(v)?;
-    let h = crate::math::cross3(position(&ctx.state), v);
-    let n_hat = crate::math::normalize3(h)?;
+    let v_hat = crate::numerics::math::normalize3(v)?;
+    let h = crate::numerics::math::cross3(position(&ctx.state), v);
+    let n_hat = crate::numerics::math::normalize3(h)?;
 
     let mut x0 = vec![0.0; 4 * n_burns];
     // Burn 1: tangential raise

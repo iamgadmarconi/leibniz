@@ -5,7 +5,7 @@
 /// departure / arrival combination to a target body).
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::{
-    math::{norm3, orbital_period, position},
+    numerics::math::{norm3, orbital_period, position},
     objectives::types::{EpochRef, PlanningContext, TimeWindow},
     transfers::{
         MultiRevBranch, TransferPath,
@@ -35,7 +35,7 @@ pub(super) fn body_elements(
     };
 
     let state = table.state_at(et);
-    let (r, v) = crate::math::split_pos_vel(&state);
+    let (r, v) = crate::numerics::math::split_pos_vel(&state);
 
     let el = ic2par_ta(r, v, ctx.mu);
 
@@ -77,7 +77,7 @@ pub(super) fn scan_body_transfer(
         .find_body(body)
         .ok_or_else(|| LeibnizError::validation(format!("body '{body}' not found in ephemeris")))?;
 
-    let (r, v) = crate::math::split_pos_vel(&ctx.state);
+    let (r, v) = crate::numerics::math::split_pos_vel(&ctx.state);
 
     // Hohmann TOF estimate for arrival grid sizing
     let r1 = norm3(r);
@@ -158,7 +158,7 @@ pub(super) fn scan_body_transfer(
     let arr_state = arrival_states[best.arr_idx];
 
     let target_pos = position(&arr_state);
-    let target_vel = crate::math::velocity(&arr_state);
+    let target_vel = crate::numerics::math::velocity(&arr_state);
 
     Ok(BodyTransferScan {
         dep_offset: best_dep_t,

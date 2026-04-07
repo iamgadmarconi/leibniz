@@ -149,7 +149,7 @@ mod tests {
         events::SurfaceEvent,
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::types::{BurnFrame, BurnTrigger, EventCondition, EventTrigger},
-        math::norm3,
+        numerics::math::norm3,
     };
 
     const MU_EARTH: f64 = 398_600.4418;

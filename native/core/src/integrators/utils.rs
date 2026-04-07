@@ -1,7 +1,7 @@
 use super::RhsCallback;
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    interpolation::hermite_basis,
+    numerics::interpolation::hermite_basis,
 };
 
 pub const SAFETY: f64 = 0.9;
@@ -194,7 +194,7 @@ pub fn hermite_refine_in_step(
     y_buf: &mut [f64],
 ) -> LeibnizResult<f64> {
     let alpha_tol = xtol / h.abs().max(f64::EPSILON);
-    let alpha = crate::rootfinding::brent_try(
+    let alpha = crate::numerics::rootfinding::brent_try(
         &mut |x| {
             hermite_eval_dense(y0, f0, y1, f1, x, h, y_buf);
             event_fn.eval(t0 + x * h, y_buf)

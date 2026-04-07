@@ -2,8 +2,10 @@ use super::types::{BPlane, FlybyResult, PoweredFlybyResult, PoweredSwingbyInvers
 /// Core flyby geometry: turning angle, v-infinity rotation, B-plane mapping.
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::{
-    math::{cross3, norm3, scale3},
-    rootfinding::{brent, expand_bracket},
+    numerics::{
+        math::{cross3, norm3, scale3},
+        rootfinding::{brent, expand_bracket},
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -455,7 +457,7 @@ mod tests {
     use std::f64::consts::PI;
 
     use super::*;
-    use crate::math::dot3;
+    use crate::numerics::math::dot3;
     const MU_EARTH: f64 = 398_600.435507;
     const MU_JUPITER: f64 = 126_686_531.9003704;
     const MU_SUN: f64 = 132_712_440_041.94;

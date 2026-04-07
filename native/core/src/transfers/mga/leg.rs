@@ -4,7 +4,7 @@ use super::{
     results::MgaLegResult,
 };
 use crate::{
-    math::{norm3, sub3},
+    numerics::math::{norm3, sub3},
     transfers::{LambertService, lambert::request::LambertRequest},
 };
 

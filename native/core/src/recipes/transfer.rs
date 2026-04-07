@@ -4,7 +4,7 @@ use std::f64::consts::PI;
 use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
 use crate::{
     errors::LeibnizResult,
-    math::{orbital_period, split_pos_vel},
+    numerics::math::{orbital_period, split_pos_vel},
     objectives::types::{ManeuverObjective, PlanningContext},
     transfers::kepler::ic2par_ta,
 };

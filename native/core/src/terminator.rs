@@ -10,7 +10,7 @@
 use crate::{
     frames::{FrameBundle, resolve_body_positions},
     groundtrack::{body_fixed_rotations, resample_positions},
-    math::{cross3, mul_mat3_vec3, norm3, normalize3, sub3},
+    numerics::math::{cross3, mul_mat3_vec3, norm3, normalize3, sub3},
     spice::SpiceBackend,
 };
 

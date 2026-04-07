@@ -19,7 +19,7 @@ use crate::{
     dynamics::two_body::TwoBody,
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
-    math::{join_state, position, split_pos_vel},
+    numerics::math::{join_state, position, split_pos_vel},
     objectives::types::{DynamicsMode, PlanResult, PlanningContext, SolverStrategy, StepResult},
     recipes::types::{CoastUntil, RecipeStep, StepKind},
 };
@@ -97,8 +97,8 @@ fn execute_step(
                 LeibnizError::validation("Lambert arc requires a target position")
             })?;
             // Estimate TOF from Hohmann transfer geometry, clamped to bounds
-            let r1 = crate::math::norm3(position(&ctx.state));
-            let r2 = crate::math::norm3(target_pos);
+            let r1 = crate::numerics::math::norm3(position(&ctx.state));
+            let r2 = crate::numerics::math::norm3(target_pos);
             let a_t = (r1 + r2) / 2.0;
             let hohmann_tof = std::f64::consts::PI * (a_t.powi(3) / ctx.mu).sqrt();
             let tof = hohmann_tof.clamp(tof_bounds[0], tof_bounds[1]);
@@ -176,8 +176,8 @@ fn execute_step(
 
                 // Use analytical capture for hyperbolic approach, NLP for bound orbits
                 let (r_rel, v_rel) = split_pos_vel(&capture_ctx.state);
-                let r_rel_mag = crate::math::norm3(r_rel);
-                let v_rel_mag = crate::math::norm3(v_rel);
+                let r_rel_mag = crate::numerics::math::norm3(r_rel);
+                let v_rel_mag = crate::numerics::math::norm3(v_rel);
                 let energy = v_rel_mag.powi(2) / 2.0 - body_mu / r_rel_mag;
 
                 let sma_target = target_elements.iter().find_map(|t| {

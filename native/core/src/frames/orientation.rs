@@ -7,7 +7,7 @@
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::frame::{FrameAxes, InertialAxes, LocalOrbitalType};
 use crate::frames::{rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv};
-use crate::math::transpose3;
+use crate::numerics::math::transpose3;
 use crate::spice::SpiceBackend;
 
 use super::transform::FrameTransform;
@@ -232,7 +232,7 @@ mod tests {
 
         // Verify orthogonality: R * R^T = I
         let rt = transpose3(xf.rotation);
-        let product = crate::math::mul_mat3(xf.rotation, rt);
+        let product = crate::numerics::math::mul_mat3(xf.rotation, rt);
         for i in 0..3 {
             for j in 0..3 {
                 let expected = if i == j { 1.0 } else { 0.0 };
