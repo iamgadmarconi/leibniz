@@ -989,24 +989,8 @@ fn slice6(values: &[f64]) -> LeibnizResult<[f64; 6]> {
 }
 
 fn body_radius_km(name: &str) -> Option<f64> {
-    match name {
-        "sun" => Some(695700.0),
-        "mercury" => Some(2439.7),
-        "venus" => Some(6051.8),
-        "earth" => Some(6378.137),
-        "moon" => Some(1737.4),
-        "mars" => Some(3396.19),
-        "jupiter" => Some(69911.0),
-        "io" => Some(1821.5),
-        "europa" => Some(1560.8),
-        "ganymede" => Some(2631.2),
-        "callisto" => Some(2410.3),
-        "saturn" => Some(58232.0),
-        "titan" => Some(2574.8),
-        "enceladus" => Some(252.1),
-        "pluto" => Some(1188.3),
-        _ => None,
-    }
+    use native_core::bodies::global_body_registry;
+    global_body_registry().get(name).map(|b| b.radius_km)
 }
 
 fn coord_component(axis: &str) -> PyResult<usize> {

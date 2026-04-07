@@ -18,5 +18,6 @@ pub use manifolds::{
 };
 pub use normal_form::{PreparedCr3bpCenterManifold, prepare_center_manifold_runtime};
 pub use systems::{
-    Cr3bpSystemDescriptor, Cr3bpSystemId, Cr3bpSystemRegistry, list_named_systems, named_system,
+    Cr3bpDynamicSystem, Cr3bpSystemDescriptor, Cr3bpSystemId, Cr3bpSystemRegistry,
+    list_named_systems, named_system,
 };
