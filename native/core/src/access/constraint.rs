@@ -10,8 +10,13 @@
 //! The continuity requirement ensures reliable root detection via Brent's method.
 
 use crate::access::StateProvider;
+use crate::coverage::footprint::pointing_rotation;
+use crate::coverage::sensor::{FovGeometry, PointingMode, SensorSpec};
+use crate::coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical};
 use crate::errors::{LeibnizError, LeibnizResult};
-use crate::numerics::math::{dot3, norm3, sub3};
+use crate::frames::rsw_basis_from_rv;
+use crate::numerics::math::{dot3, mul_mat3_vec3, norm3, sub3, transpose3};
+use crate::spice::{SpiceBackend, global_native_spice};
 
 // ---------------------------------------------------------------------------
 // Trait
@@ -140,12 +145,283 @@ impl AccessConstraint for CompositeConstraint {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ElevationConstraint
+// ---------------------------------------------------------------------------
+
+/// Elevation above local horizon at a ground station.
+///
+/// Frame strategy (Orekit/GMAT/nyx pattern): transform target J2000 position
+/// to body-fixed (ECEF), compute relative to precomputed station constants.
+///
+/// Precomputed at construction (constant, independent of epoch):
+///   - `station_ecef`: geodetic to ECEF via [`geodetic_to_ecef_spherical`]
+///   - `enu_dcm`: ENU rotation matrix at station lat/lon
+///
+/// Per-epoch:
+///   - J2000 to body-fixed via SPICE `pxform` (position-only, no velocity needed)
+///   - Transform target position to ECEF
+///   - Subtract constant `station_ecef` to get range vector
+///   - Rotate range by constant ENU matrix to get `[E, N, U]`
+///   - `elevation = atan2(U, sqrt(E^2 + N^2))`
+///
+/// `g = min_elevation - elevation` (negative = above threshold = access).
+pub struct ElevationConstraint {
+    min_elevation_rad: f64,
+    body_name: String,
+    station_ecef: [f64; 3],
+    enu_dcm: [[f64; 3]; 3],
+}
+
+impl ElevationConstraint {
+    /// Create an elevation constraint from a ground station specification.
+    ///
+    /// Precomputes the station ECEF position and ENU rotation matrix from the
+    /// geodetic coordinates in `station`.
+    pub fn new(station: &GroundStationSpec) -> Self {
+        let station_ecef = geodetic_to_ecef_spherical(
+            station.lat_rad,
+            station.lon_rad,
+            station.alt_km,
+            station.body_radius_km,
+        );
+
+        let (sin_lat, cos_lat) = station.lat_rad.sin_cos();
+        let (sin_lon, cos_lon) = station.lon_rad.sin_cos();
+
+        let enu_dcm = [
+            [-sin_lon, cos_lon, 0.0],
+            [-sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat],
+            [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat],
+        ];
+
+        Self {
+            min_elevation_rad: station.min_elevation_rad,
+            body_name: station.body_name.clone(),
+            station_ecef,
+            enu_dcm,
+        }
+    }
+}
+
+impl AccessConstraint for ElevationConstraint {
+    fn g(&self, epoch_et: f64, _observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+        let spice = match global_native_spice() {
+            Ok(s) => s,
+            Err(_) => return f64::INFINITY,
+        };
+
+        let fixed_frame = match spice.validate_body_fixed_frame(&self.body_name) {
+            Ok(f) => f,
+            Err(_) => return f64::INFINITY,
+        };
+
+        let pxform = match spice.pxform("J2000", &fixed_frame, epoch_et) {
+            Ok(m) => m,
+            Err(_) => return f64::INFINITY,
+        };
+
+        let target_j2000 = [target[0], target[1], target[2]];
+        let target_ecef = mul_mat3_vec3(pxform, target_j2000);
+        let range_ecef = sub3(target_ecef, self.station_ecef);
+        let enu = mul_mat3_vec3(self.enu_dcm, range_ecef);
+
+        let elevation = enu[2].atan2((enu[0] * enu[0] + enu[1] * enu[1]).sqrt());
+
+        self.min_elevation_rad - elevation
+    }
+
+    fn name(&self) -> &str {
+        "elevation"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LineOfSightConstraint
+// ---------------------------------------------------------------------------
+
+/// Line of sight not blocked by an occulting body.
+///
+/// Transforms both positions to body-fixed (via SPICE `pxform`), then checks
+/// if the line segment between them passes closer to the body center than
+/// `body_radius + skimming_altitude`.
+///
+/// `g = (body_radius + skimming_altitude) - min_distance_along_LOS`
+/// (negative = clear line of sight = access).
+pub struct LineOfSightConstraint {
+    body_name: String,
+    body_radius_km: f64,
+    skimming_altitude_km: f64,
+}
+
+impl LineOfSightConstraint {
+    /// Create a line-of-sight constraint for the given occulting body.
+    ///
+    /// Skimming altitude defaults to 0 km.
+    pub fn new(body_name: impl Into<String>, body_radius_km: f64) -> Self {
+        Self {
+            body_name: body_name.into(),
+            body_radius_km,
+            skimming_altitude_km: 0.0,
+        }
+    }
+
+    /// Set a minimum skimming altitude above the body surface.
+    ///
+    /// The line of sight is considered blocked if it passes within
+    /// `body_radius + skimming_altitude` of the body center.
+    pub fn with_skimming_altitude(mut self, alt_km: f64) -> Self {
+        self.skimming_altitude_km = alt_km;
+        self
+    }
+}
+
+impl AccessConstraint for LineOfSightConstraint {
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+        let spice = match global_native_spice() {
+            Ok(s) => s,
+            Err(_) => return f64::INFINITY,
+        };
+
+        let fixed_frame = match spice.validate_body_fixed_frame(&self.body_name) {
+            Ok(f) => f,
+            Err(_) => return f64::INFINITY,
+        };
+
+        let pxform = match spice.pxform("J2000", &fixed_frame, epoch_et) {
+            Ok(m) => m,
+            Err(_) => return f64::INFINITY,
+        };
+
+        let obs_j2000 = [observer[0], observer[1], observer[2]];
+        let tgt_j2000 = [target[0], target[1], target[2]];
+
+        let a = mul_mat3_vec3(pxform, obs_j2000);
+        let b = mul_mat3_vec3(pxform, tgt_j2000);
+
+        // Minimum distance from the origin to the line segment A -> B.
+        // d(t) = A + t*(B - A), t in [0, 1]
+        let ab = sub3(b, a);
+        let ab_sq = dot3(ab, ab);
+
+        let min_dist = if ab_sq < 1e-30 {
+            // Degenerate segment: observer and target are at the same position
+            norm3(a)
+        } else {
+            let t = (-dot3(a, ab) / ab_sq).clamp(0.0, 1.0);
+            let closest = [a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]];
+            norm3(closest)
+        };
+
+        (self.body_radius_km + self.skimming_altitude_km) - min_dist
+    }
+
+    fn name(&self) -> &str {
+        "line_of_sight"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FovConstraint
+// ---------------------------------------------------------------------------
+
+/// Target must be inside observer's sensor field of view.
+///
+/// Computes LVLH basis from observer state, applies pointing mode rotation,
+/// transforms target direction to sensor frame, checks FOV angular offset.
+///
+/// `g = angular_offset - fov_boundary` (negative = inside FOV = access).
+pub struct FovConstraint {
+    fov: FovGeometry,
+    pointing: PointingMode,
+}
+
+impl FovConstraint {
+    /// Create a FOV constraint with the given geometry and pointing mode.
+    pub fn new(fov: FovGeometry, pointing: PointingMode) -> Self {
+        Self { fov, pointing }
+    }
+
+    /// Create a FOV constraint from a sensor specification.
+    pub fn from_sensor(sensor: &SensorSpec) -> Self {
+        Self {
+            fov: sensor.fov,
+            pointing: sensor.pointing,
+        }
+    }
+}
+
+impl AccessConstraint for FovConstraint {
+    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+        let obs_pos = [observer[0], observer[1], observer[2]];
+        let tgt_pos = [target[0], target[1], target[2]];
+        let dir_j2000 = sub3(tgt_pos, obs_pos);
+
+        let d = norm3(dir_j2000);
+        if d < 1e-15 {
+            return f64::INFINITY;
+        }
+
+        // RSW basis: rows are [r_hat, s_hat, w_hat] in J2000.
+        // This matrix maps J2000 -> LVLH (R, S, W).
+        let obs_r = [observer[0], observer[1], observer[2]];
+        let obs_v = [observer[3], observer[4], observer[5]];
+        let rsw_mat = rsw_basis_from_rv(obs_r, obs_v);
+
+        // Transform target direction to LVLH
+        let dir_lvlh = mul_mat3_vec3(rsw_mat, dir_j2000);
+
+        // pointing_rotation maps sensor -> LVLH.
+        // We need LVLH -> sensor, so use the transpose.
+        let pointing_rot = pointing_rotation(self.pointing);
+        let dir_sensor = mul_mat3_vec3(transpose3(pointing_rot), dir_lvlh);
+
+        match self.fov {
+            FovGeometry::Circular { half_angle_rad } => {
+                // Boresight in sensor frame is [-1, 0, 0].
+                let ds = norm3(dir_sensor);
+                if ds < 1e-15 {
+                    return f64::INFINITY;
+                }
+                let cos_angle = (-dir_sensor[0] / ds).clamp(-1.0, 1.0);
+                let angle = cos_angle.acos();
+                angle - half_angle_rad
+            }
+            FovGeometry::Rectangular {
+                cross_track_rad,
+                along_track_rad,
+            } => {
+                // Boresight is [-1, 0, 0]. Target must be "in front" of sensor.
+                if -dir_sensor[0] <= 0.0 {
+                    return f64::INFINITY;
+                }
+                let fwd = (-dir_sensor[0]).max(1e-15);
+                // Cross-track angle (S-axis / index 2 in RSW-derived sensor frame)
+                let cross_angle = dir_sensor[2].abs().atan2(fwd);
+                // Along-track angle (W-axis / index 1 in RSW-derived sensor frame)
+                let along_angle = dir_sensor[1].abs().atan2(fwd);
+                let g_cross = cross_angle - cross_track_rad;
+                let g_along = along_angle - along_track_rad;
+                // AND logic: both must be inside for access
+                g_cross.max(g_along)
+            }
+        }
+    }
+
+    fn name(&self) -> &str {
+        "fov"
+    }
+}
+
 // Compile-time Send + Sync assertions (always checked, not just during tests).
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<RangeConstraint>();
     assert_send_sync::<AngularSeparationConstraint>();
     assert_send_sync::<CompositeConstraint>();
+    assert_send_sync::<ElevationConstraint>();
+    assert_send_sync::<LineOfSightConstraint>();
+    assert_send_sync::<FovConstraint>();
 };
 
 // ---------------------------------------------------------------------------
@@ -566,5 +842,332 @@ mod tests {
         let tgt = [500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let g = c.g(0.0, &obs, &tgt);
         assert!(g < 0.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // ElevationConstraint tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn elevation_precomputes_ecef_at_equator_zero_lon() {
+        use crate::coverage::station::GroundStationSpec;
+        let station = GroundStationSpec::new("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station);
+        // Station at equator, lon=0 => ECEF should be [R, 0, 0]
+        let r = station.body_radius_km;
+        assert!((c.station_ecef[0] - r).abs() < 1e-10);
+        assert!(c.station_ecef[1].abs() < 1e-10);
+        assert!(c.station_ecef[2].abs() < 1e-10);
+    }
+
+    #[test]
+    fn elevation_precomputes_enu_dcm_at_equator_zero_lon() {
+        use crate::coverage::station::GroundStationSpec;
+        let station = GroundStationSpec::new("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station);
+        // At lat=0, lon=0: sin_lat=0, cos_lat=1, sin_lon=0, cos_lon=1
+        // ENU = [[ 0, 1, 0],
+        //        [ 0, 0, 1],
+        //        [ 1, 0, 0]]
+        let tol = 1e-12;
+        assert!((c.enu_dcm[0][0] - 0.0).abs() < tol); // -sin_lon
+        assert!((c.enu_dcm[0][1] - 1.0).abs() < tol); // cos_lon
+        assert!((c.enu_dcm[0][2] - 0.0).abs() < tol);
+        assert!((c.enu_dcm[1][0] - 0.0).abs() < tol); // -sin_lat*cos_lon
+        assert!((c.enu_dcm[1][1] - 0.0).abs() < tol); // -sin_lat*sin_lon
+        assert!((c.enu_dcm[1][2] - 1.0).abs() < tol); // cos_lat
+        assert!((c.enu_dcm[2][0] - 1.0).abs() < tol); // cos_lat*cos_lon
+        assert!((c.enu_dcm[2][1] - 0.0).abs() < tol); // cos_lat*sin_lon
+        assert!((c.enu_dcm[2][2] - 0.0).abs() < tol); // sin_lat
+    }
+
+    #[test]
+    fn elevation_returns_infinity_without_spice() {
+        // SPICE is not initialized in unit tests, so g() should fail-safe.
+        use crate::coverage::station::GroundStationSpec;
+        let station = GroundStationSpec::new("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station);
+        let obs = [0.0; 6];
+        let tgt = [7000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(
+            g == f64::INFINITY,
+            "g should be INFINITY without SPICE, got {g}"
+        );
+    }
+
+    #[test]
+    fn elevation_name() {
+        use crate::coverage::station::GroundStationSpec;
+        let station = GroundStationSpec::new("eq", 0.0, 0.0);
+        let c = ElevationConstraint::new(&station);
+        assert_eq!(c.name(), "elevation");
+    }
+
+    // -----------------------------------------------------------------------
+    // LineOfSightConstraint tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn los_returns_infinity_without_spice() {
+        let c = LineOfSightConstraint::new("earth", 6378.137);
+        let obs = [7000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let tgt = [0.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(
+            g == f64::INFINITY,
+            "g should be INFINITY without SPICE, got {g}"
+        );
+    }
+
+    #[test]
+    fn los_with_skimming_altitude() {
+        let c = LineOfSightConstraint::new("earth", 6378.137).with_skimming_altitude(100.0);
+        assert!((c.skimming_altitude_km - 100.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn los_name() {
+        let c = LineOfSightConstraint::new("earth", 6378.137);
+        assert_eq!(c.name(), "line_of_sight");
+    }
+
+    // -----------------------------------------------------------------------
+    // FovConstraint tests
+    // -----------------------------------------------------------------------
+
+    /// Helper: observer in LEO along +X with velocity along +Y.
+    /// LVLH: R-hat=[1,0,0], S-hat=[0,1,0], W-hat=[0,0,1].
+    /// Nadir boresight = [-1,0,0] in both LVLH and J2000.
+    fn leo_observer() -> [f64; 6] {
+        [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]
+    }
+
+    #[test]
+    fn fov_circular_target_along_boresight_is_inside() {
+        let fov = FovGeometry::Circular {
+            half_angle_rad: 10.0_f64.to_radians(),
+        };
+        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let obs = leo_observer();
+        // Target directly below (along -R = nadir boresight direction)
+        let tgt = [6378.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(
+            g < 0.0,
+            "target along boresight should be inside circular FOV, got g={g}"
+        );
+    }
+
+    #[test]
+    fn fov_circular_target_off_axis_is_outside() {
+        let fov = FovGeometry::Circular {
+            half_angle_rad: 5.0_f64.to_radians(),
+        };
+        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let obs = leo_observer();
+        // Target far off to the side (along +Y from observer, perpendicular to boresight)
+        let tgt = [7000.0, 5000.0, 0.0, 0.0, 0.0, 0.0];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(
+            g > 0.0,
+            "target 90 deg off boresight should be outside 5-deg FOV, got g={g}"
+        );
+    }
+
+    #[test]
+    fn fov_circular_target_just_inside_boundary() {
+        let half = 30.0_f64.to_radians();
+        let fov = FovGeometry::Circular {
+            half_angle_rad: half,
+        };
+        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let obs = leo_observer();
+        // Target at angle slightly less than 30 degrees from nadir.
+        // Direction in LVLH: boresight is -R = [-1,0,0].
+        // An angle of 25 deg off boresight in the R-S plane means
+        // direction ~ [-cos(25deg), sin(25deg), 0] in LVLH.
+        // Since LVLH = J2000 for this geometry:
+        let angle = 25.0_f64.to_radians();
+        let dx = -angle.cos(); // along -R
+        let dy = angle.sin(); // along S
+        let tgt = [
+            obs[0] + dx * 1000.0,
+            obs[1] + dy * 1000.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(g < 0.0, "25-deg offset should be inside 30-deg FOV, got g={g}");
+    }
+
+    #[test]
+    fn fov_circular_target_just_outside_boundary() {
+        let half = 10.0_f64.to_radians();
+        let fov = FovGeometry::Circular {
+            half_angle_rad: half,
+        };
+        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let obs = leo_observer();
+        // 15 degrees off boresight should be outside 10-deg FOV
+        let angle = 15.0_f64.to_radians();
+        let dx = -angle.cos();
+        let dy = angle.sin();
+        let tgt = [
+            obs[0] + dx * 1000.0,
+            obs[1] + dy * 1000.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(g > 0.0, "15-deg offset should be outside 10-deg FOV, got g={g}");
+    }
+
+    #[test]
+    fn fov_rectangular_target_inside_both_axes() {
+        let fov = FovGeometry::Rectangular {
+            cross_track_rad: 20.0_f64.to_radians(),
+            along_track_rad: 30.0_f64.to_radians(),
+        };
+        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let obs = leo_observer();
+        // Target directly below => both angles are 0 => inside
+        let tgt = [6378.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(g < 0.0, "nadir target should be inside rect FOV, got g={g}");
+    }
+
+    #[test]
+    fn fov_rectangular_inside_cross_outside_along() {
+        let fov = FovGeometry::Rectangular {
+            cross_track_rad: 30.0_f64.to_radians(),
+            along_track_rad: 5.0_f64.to_radians(),
+        };
+        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let obs = leo_observer();
+        // Target offset along along-track axis (W-hat = +Z in J2000 for this geometry).
+        // 10 degrees off nadir in the W direction:
+        // dir in LVLH ~ [-cos(10), 0, sin(10)] (but W maps to index 1 in sensor frame)
+        // Actually, dir in LVLH: offset in S direction maps to sensor[1] (along-track)
+        let angle = 10.0_f64.to_radians();
+        let dx = -angle.cos();
+        let dy = angle.sin(); // S-axis offset -> sensor index 1 -> along-track
+        let tgt = [
+            obs[0] + dx * 1000.0,
+            obs[1] + dy * 1000.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(
+            g > 0.0,
+            "10-deg along-track offset should exceed 5-deg along-track FOV, got g={g}"
+        );
+    }
+
+    #[test]
+    fn fov_rectangular_target_behind_sensor() {
+        let fov = FovGeometry::Rectangular {
+            cross_track_rad: 30.0_f64.to_radians(),
+            along_track_rad: 30.0_f64.to_radians(),
+        };
+        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let obs = leo_observer();
+        // Target above the observer (opposite to nadir boresight = +R direction)
+        let tgt = [14000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(
+            g == f64::INFINITY,
+            "target behind sensor should return INFINITY, got g={g}"
+        );
+    }
+
+    #[test]
+    fn fov_off_nadir_shifts_fov_center() {
+        // Nadir pointing: target at 15 deg off nadir should be outside a 10-deg FOV.
+        let half = 10.0_f64.to_radians();
+        let fov = FovGeometry::Circular {
+            half_angle_rad: half,
+        };
+
+        let obs = leo_observer();
+        // Target 15 degrees off nadir in S direction
+        let angle = 15.0_f64.to_radians();
+        let dx = -angle.cos();
+        let dy = angle.sin();
+        let tgt = [
+            obs[0] + dx * 1000.0,
+            obs[1] + dy * 1000.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+
+        // With nadir pointing, should be outside
+        let c_nadir = FovConstraint::new(fov, PointingMode::Nadir);
+        let g_nadir = c_nadir.g(0.0, &obs, &tgt);
+        assert!(g_nadir > 0.0, "should be outside nadir 10-deg FOV, got g={g_nadir}");
+
+        // With negative pitch, boresight shifts toward +S (where the target is).
+        // boresight_lvlh = R * [-1,0,0] = [-cos(p), -sin(p), 0].
+        // Negative pitch -> -sin(p) > 0 -> boresight gains +S component.
+        let c_tilted = FovConstraint::new(
+            fov,
+            PointingMode::OffNadir {
+                roll_rad: 0.0,
+                pitch_rad: -15.0_f64.to_radians(),
+            },
+        );
+        let g_tilted = c_tilted.g(0.0, &obs, &tgt);
+        assert!(
+            g_tilted < 0.0,
+            "15-deg pitch should bring target into 10-deg FOV, got g={g_tilted}"
+        );
+    }
+
+    #[test]
+    fn fov_from_sensor_extracts_fields() {
+        let sensor = SensorSpec::circular("test", 0.3);
+        let c = FovConstraint::from_sensor(&sensor);
+        assert_eq!(c.name(), "fov");
+        match c.fov {
+            FovGeometry::Circular { half_angle_rad } => {
+                assert!((half_angle_rad - 0.3).abs() < 1e-15);
+            }
+            _ => panic!("expected circular FOV"),
+        }
+        assert!(matches!(c.pointing, PointingMode::Nadir));
+    }
+
+    #[test]
+    fn fov_coincident_positions_returns_infinity() {
+        let fov = FovGeometry::Circular {
+            half_angle_rad: 10.0_f64.to_radians(),
+        };
+        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        let obs = leo_observer();
+        // Target at same position as observer
+        let tgt = obs;
+        let g = c.g(0.0, &obs, &tgt);
+        assert!(
+            g == f64::INFINITY,
+            "coincident positions should return INFINITY, got g={g}"
+        );
+    }
+
+    #[test]
+    fn fov_name() {
+        let fov = FovGeometry::Circular {
+            half_angle_rad: 0.1,
+        };
+        let c = FovConstraint::new(fov, PointingMode::Nadir);
+        assert_eq!(c.name(), "fov");
     }
 }
