@@ -90,19 +90,13 @@ class Transfer:
         *,
         central_body: Optional[str] = None,
     ) -> None:
-        dep_key, dep_entry = resolve_body(from_body)
-        arr_key, arr_entry = resolve_body(to_body)
-        cb_raw = (
-            str(central_body).strip().lower()
+        self._dep_key = from_body.strip().lower()
+        self._arr_key = to_body.strip().lower()
+        self._cb_key = (
+            central_body.strip().lower()
             if central_body is not None and str(central_body).strip()
-            else infer_central_body(dep_key, arr_key)
+            else _native.BodyRegistry().infer_central_body(self._dep_key, self._arr_key)
         )
-        cb_key, cb_entry = resolve_body(cb_raw)
-
-        self._dep_key = dep_key
-        self._arr_key = arr_key
-        self._cb_key = cb_key
-        self._cb_entry = cb_entry
         self._departure_epoch: Optional[Epoch] = None
         self._arrival_epoch: Optional[Epoch] = None
         self._direction = LambertDirection.PROGRADE
@@ -149,31 +143,16 @@ class Transfer:
     # -- Lambert -------------------------------------------------------------
 
     def lambert(self, *, n_samples: int = 400) -> LambertTransferResult:
-        """Solve a single Lambert transfer with the current configuration.
-
-        Returns a ``LambertTransferResult`` whose derived fields
-        (trajectory, body_ephemeris, v_inf, c3) are computed lazily on
-        first access.
-        """
+        """Solve a single Lambert transfer with the current configuration."""
         if self._cached_lambert is not None:
             return self._cached_lambert
-        dep = self._departure_epoch.value
-        arr = self._arrival_epoch.value
-        tof = arr - dep
-        ephemeris = EphemerisService.get()
-        mu = float(self._cb_entry.mu)
 
-        dep_state = np.array(
-            ephemeris.get_body_state(self._dep_key, dep, observer=self._cb_key),
-            dtype=np.float64,
-        )
-        arr_state = np.array(
-            ephemeris.get_body_state(self._arr_key, arr, observer=self._cb_key),
-            dtype=np.float64,
-        )
-
-        raw = _native.solve_lambert(
-            dep_state[:3], arr_state[:3], tof, mu,
+        raw = _native.solve_lambert_transfer(
+            self._dep_key,
+            self._arr_key,
+            self._departure_epoch.value,
+            self._arrival_epoch.value,
+            central_body=self._cb_key,
             revolutions=self._revolutions,
             prograde=(self._direction == LambertDirection.PROGRADE),
             path=self._path.value,
@@ -191,9 +170,6 @@ class Transfer:
             path=self._path,
             branch=self._branch,
             revolutions=self._revolutions,
-            mu=mu,
-            dep_state=dep_state,
-            arr_state=arr_state,
             n_samples=n_samples,
         )
         self._cached_lambert = result
@@ -209,15 +185,9 @@ class Transfer:
         departure_grid_size: int = 31,
         arrival_grid_size: int = 31,
     ) -> LambertPorkchopResult:
-        """Compute a porkchop plot over departure/arrival windows.
-
-        Returns a ``LambertPorkchopResult`` whose grids are kept as
-        numpy arrays.  Epoch lists and NaN-to-None grid conversion
-        only happen when ``model_dump()`` is called.
-        """
+        """Compute a porkchop plot over departure/arrival windows."""
         dep = self._departure_epoch.value
         arr = self._arrival_epoch.value
-        mu = float(self._cb_entry.mu)
 
         dep_offsets = (
             np.linspace(-departure_window_days, departure_window_days, departure_grid_size)
@@ -229,26 +199,16 @@ class Transfer:
         deps = dep + dep_offsets
         arrs = arr + arr_offsets
 
-        cb_id = str(self._cb_entry.spice_id)
-        dep_entry = BODY_CATALOG[self._dep_key]
-        arr_entry = BODY_CATALOG[self._arr_key]
-        dep_raw = _native.spice_body_states(
-            [(self._dep_key, str(dep_entry.spice_id))],
-            deps.tolist(), "ECLIPJ2000", "NONE", cb_id,
-        )
-        arr_raw = _native.spice_body_states(
-            [(self._arr_key, str(arr_entry.spice_id))],
-            arrs.tolist(), "ECLIPJ2000", "NONE", cb_id,
-        )
-        dep_states = np.asarray(dep_raw[self._dep_key], dtype=np.float64)
-        arr_states = np.asarray(arr_raw[self._arr_key], dtype=np.float64)
-
-        raw = _native.solve_lambert_porkchop(
-            dep_states, arr_states, deps, arrs, mu,
-            self._revolutions,
-            (self._direction == LambertDirection.PROGRADE),
-            self._path.value,
-            self._branch.value,
+        raw = _native.solve_porkchop_transfer(
+            self._dep_key,
+            self._arr_key,
+            deps,
+            arrs,
+            central_body=self._cb_key,
+            revolutions=self._revolutions,
+            prograde=(self._direction == LambertDirection.PROGRADE),
+            path=self._path.value,
+            branch=self._branch.value,
         )
 
         return LambertPorkchopResult(
