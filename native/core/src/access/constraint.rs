@@ -396,9 +396,9 @@ impl AccessConstraint for FovConstraint {
                     return f64::INFINITY;
                 }
                 let fwd = (-dir_sensor[0]).max(1e-15);
-                // Cross-track angle (S-axis / index 2 in RSW-derived sensor frame)
+                // Cross-track angle (W-axis / index 2 in RSW-derived sensor frame)
                 let cross_angle = dir_sensor[2].abs().atan2(fwd);
-                // Along-track angle (W-axis / index 1 in RSW-derived sensor frame)
+                // Along-track angle (S-axis / index 1 in RSW-derived sensor frame)
                 let along_angle = dir_sensor[1].abs().atan2(fwd);
                 let g_cross = cross_angle - cross_track_rad;
                 let g_along = along_angle - along_track_rad;
