@@ -1,3 +1,7 @@
+// Pure translation: subtracts reference body position. Equivalent to
+// tree::translate_between for the CentralBody->CentralBody case but
+// operates on pre-fetched position arrays for batch performance.
+
 use super::{FrameTransformResult, require_reference_positions, transform_relative_frame};
 use crate::{errors::LeibnizResult, frames::FrameContext, spice::SpiceBackend};
 

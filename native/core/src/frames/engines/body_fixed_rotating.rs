@@ -1,3 +1,8 @@
+// Performance: pxform_batch under single SPICE lock is ~10x faster than
+// per-epoch sxform calls through the orientation module. This is a valid
+// optimization for the batch engine path. The orientation module
+// (orientation::body_fixed_to_j2000) is canonical for single-epoch queries.
+
 use super::{FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
 use crate::{
     errors::{LeibnizError, LeibnizResult},

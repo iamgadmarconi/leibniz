@@ -1,3 +1,8 @@
+// Uses rsw_basis_from_rv / vnb_basis_from_rv — the same functions backing
+// orientation::local_orbital_to_j2000. Batch mode computes bases at sample
+// times and interpolates, which is a valid optimization over per-epoch
+// orientation module calls.
+
 use super::{
     FrameTransformResult, frame_body, require_reference_positions, resolve_reference_velocities,
     validate_body_length,

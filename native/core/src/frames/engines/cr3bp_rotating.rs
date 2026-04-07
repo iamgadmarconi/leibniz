@@ -1,3 +1,10 @@
+// Two code paths:
+// - Ephemeris path: uses synodic_rotation_matrix, consistent with the
+//   orientation module (orientation::synodic_to_j2000).
+// - Idealized CR3BP path: uses analytical mean-motion rotation. No SPICE
+//   ephemeris available by design, so the orientation module cannot be used.
+// Both paths operate on pre-fetched arrays for batch performance.
+
 use super::{FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length};
 use crate::{
     cr3bp::Cr3bpSystemDescriptor,

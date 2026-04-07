@@ -1,3 +1,8 @@
+// Uses a simplified 2D rotation (atan2 in XY plane) equivalent to the general
+// synodic_rotation_matrix for coplanar orbits. The orientation module
+// (orientation::synodic_to_j2000) is canonical for single-epoch queries.
+// Batch mode operates on pre-fetched position arrays for performance.
+
 use super::{FrameTransformResult, require_reference_positions, transform_relative_frame};
 use crate::{errors::LeibnizResult, frames::FrameContext, spice::SpiceBackend};
 

@@ -3,6 +3,17 @@ use std::sync::Arc;
 use super::PerturbationStepContext;
 /// Time-dependent inertial <-> body-fixed rotation provider.
 ///
+/// This provider acts as a **cached leaf node** in the orientation tree.
+/// The rotation matrices it stores are equivalent to what
+/// `orientation::body_fixed_to_j2000` would return, but pre-sampled and
+/// interpolated for propagation performance (millions of evaluations per
+/// integration).
+///
+/// The matrices originate from SPICE `pxform` calls made during setup
+/// (see `SampledRotationProviderSpec`), which is the same source the
+/// orientation module uses. The caching layer here avoids per-step SPICE
+/// FFI overhead.
+///
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.
 use crate::dynamics::cache::TimeSampleCache;
