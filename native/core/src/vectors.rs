@@ -7,7 +7,10 @@ use std::collections::HashMap;
 
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    frames::{FrameContext, FrameParamValue, FrameSpec, resolve_body_positions, vnb_basis_from_rv},
+    frames::{
+        Frame, FrameContext, FrameParamValue, resolve_body_positions, vnb_basis_from_rv,
+        frame::{FrameAxes, FrameOrigin, LocalOrbitalType},
+    },
     math::{cross3, norm3, position, scale3, velocity},
     spice::SpiceBackend,
 };
@@ -16,7 +19,7 @@ use crate::{
 // Types
 // ---------------------------------------------------------------------------
 
-/// 3×3 matrix of unit vectors: rows are x, y, z axes in inertial frame.
+/// 3x3 matrix of unit vectors: rows are x, y, z axes in inertial frame.
 pub type Basis3 = [[f64; 3]; 3];
 
 /// Result of frame vectors computation.
@@ -50,7 +53,7 @@ pub fn frame_xyz_basis(
     frame_params: &HashMap<String, FrameParamValue>,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameVectorsResult> {
-    let spec = FrameSpec::parse(frame_type, reference_body, frame_params)?;
+    let frame = Frame::parse(frame_type, reference_body, frame_params)?;
     let n_points = ctx
         .body_ephemeris
         .bodies()
@@ -77,10 +80,24 @@ pub fn frame_xyz_basis(
         )));
     }
 
-    let basis = match &spec {
-        FrameSpec::SunInertial => sun_inertial_basis(n_points),
-        FrameSpec::BodyInertial { .. } => body_inertial_basis(n_points),
-        FrameSpec::BodyOrbitalRotating { .. } => {
+    let basis = match (&frame.origin, &frame.axes) {
+        (FrameOrigin::Sun, FrameAxes::Inertial(_)) => sun_inertial_basis(n_points),
+        (_, FrameAxes::Inertial(_)) => body_inertial_basis(n_points),
+        (FrameOrigin::SystemBarycenter { primary, secondary }, FrameAxes::Synodic { .. }) => {
+            let primary_pos = resolve_body_positions(ctx.body_ephemeris, primary)
+                .ok_or_else(|| LeibnizError::ValueError("missing primary body ephemeris".into()))?;
+            let secondary_pos =
+                resolve_body_positions(ctx.body_ephemeris, secondary).ok_or_else(|| {
+                    LeibnizError::ValueError("missing secondary body ephemeris".into())
+                })?;
+            if primary_pos.len() != n_points || secondary_pos.len() != n_points {
+                return Err(LeibnizError::ValueError(
+                    "primary/secondary ephemeris length mismatch".into(),
+                ));
+            }
+            cr3bp_rotating_basis(primary_pos, secondary_pos)
+        }
+        (_, FrameAxes::Synodic { .. }) => {
             let ref_positions = resolve_body_positions(ctx.body_ephemeris, reference_body)
                 .ok_or_else(|| {
                     LeibnizError::ValueError(format!(
@@ -90,7 +107,7 @@ pub fn frame_xyz_basis(
                 })?;
             body_orbital_rotating_basis(ref_positions)
         }
-        FrameSpec::BodyFixedRotating { .. } => {
+        (_, FrameAxes::BodyFixed(_)) => {
             let spice = spice.ok_or_else(|| {
                 LeibnizError::Runtime("body_fixed_rotating requires SPICE backend".into())
             })?;
@@ -105,39 +122,24 @@ pub fn frame_xyz_basis(
                 })?;
             body_fixed_rotating_basis(spice, &fixed_frame, ref_positions, &sample_times)?
         }
-        FrameSpec::Cr3bpRotating { .. } => {
-            let (primary, secondary) = spec.cr3bp_bodies().ok_or_else(|| {
-                LeibnizError::ValueError(
-                    "cr3bp_rotating requires primary_body and secondary_body".into(),
-                )
-            })?;
-            let primary_pos = resolve_body_positions(ctx.body_ephemeris, primary)
-                .ok_or_else(|| LeibnizError::ValueError("missing primary body ephemeris".into()))?;
-            let secondary_pos =
-                resolve_body_positions(ctx.body_ephemeris, secondary).ok_or_else(|| {
-                    LeibnizError::ValueError("missing secondary body ephemeris".into())
-                })?;
-            if primary_pos.len() != n_points || secondary_pos.len() != n_points {
-                return Err(LeibnizError::ValueError(
-                    "primary/secondary ephemeris length mismatch".into(),
-                ));
-            }
-            cr3bp_rotating_basis(primary_pos, secondary_pos)
+        (_, FrameAxes::LocalOrbital(lot)) => {
+            let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
+                LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
+                    crate::frames::rsw_basis_from_rv
+                }
+                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv,
+            };
+            compute_local_orbital_vector_basis(
+                ctx,
+                reference_body,
+                &sample_times,
+                n_points,
+                basis_fn,
+            )?
         }
-        FrameSpec::Lvlh { .. } | FrameSpec::Rtn { .. } => compute_local_orbital_vector_basis(
-            ctx,
-            reference_body,
-            &sample_times,
-            n_points,
-            crate::frames::rsw_basis_from_rv,
-        )?,
-        FrameSpec::Vnb { .. } => compute_local_orbital_vector_basis(
-            ctx,
-            reference_body,
-            &sample_times,
-            n_points,
-            vnb_basis_from_rv,
-        )?,
+        (_, FrameAxes::Unknown) => {
+            return Err(LeibnizError::validation("cannot compute basis for Unknown frame axes"));
+        }
     };
 
     Ok(FrameVectorsResult {
@@ -254,10 +256,10 @@ fn compute_local_orbital_vector_basis(
 /// Compute LVLH (RSW) basis at satellite from position and velocity.
 ///
 /// - R (radial): along position vector
-/// - W (cross-track): along angular momentum (r × v)
-/// - S (along-track): W × R
+/// - W (cross-track): along angular momentum (r x v)
+/// - S (along-track): W x R
 ///
-/// All vectors in ECLIPJ2000. Degenerate states (r=0 or r∥v) yield identity.
+/// All vectors in ECLIPJ2000. Degenerate states (r=0 or r||v) yield identity.
 /// If `ref_positions`/`ref_velocities` are provided, r and v are made relative first.
 pub fn lvlh_basis(
     trajectory_states: &[Vec<f64>],

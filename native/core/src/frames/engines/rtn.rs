@@ -1,54 +1,23 @@
-use std::collections::HashMap;
-
-use super::{
-    super::spec::{
-        FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
-    },
-    FrameTransformResult,
-};
+use super::FrameTransformResult;
 use crate::frames::rsw_basis_from_rv;
 use crate::{
     errors::LeibnizResult,
-    frames::{FrameContext, FrameParamValue, FrameSpec},
+    frames::FrameContext,
     spice::SpiceBackend,
 };
 
-pub(crate) const fn descriptor() -> FrameDescriptor {
-    FrameDescriptor {
-        id: FrameId::Rtn,
-        id_name: "rtn",
-        accepted_params: &[],
-        capabilities: FrameCapabilities {
-            flat_transform: false,
-            requires_time_context: true,
-        },
-        parse_spec,
-        transform,
-        flat_transform: None,
-    }
-}
-
-fn parse_spec(
-    reference_body: &str,
-    frame_params: &HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::Rtn, frame_params)?;
-    Ok(FrameSpec::Rtn {
-        reference_body: normalize_body_name(reference_body, "reference_body")?,
-    })
-}
-
-/// RTN uses the RSW (Radial–Along-track–Cross-track) basis, identical to LVLH.
+/// RTN uses the RSW (Radial-Along-track-Cross-track) basis, identical to LVLH.
 ///
 /// The naming difference is conventional: RTN is common in relative-motion
 /// literature, LVLH in spacecraft attitude control.  Both are computed from
 /// the same (r, v) decomposition.
-fn transform(
+#[allow(dead_code)]
+pub(crate) fn transform(
     spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
+    frame: &crate::frames::Frame,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    super::local_orbital::transform_local_orbital("rtn", rsw_basis_from_rv, spice, spec, ctx)
+    super::local_orbital::transform_local_orbital("rtn", rsw_basis_from_rv, spice, frame, ctx)
 }
 
 #[cfg(test)]
@@ -56,7 +25,7 @@ mod tests {
     use std::{collections::HashMap, f64::consts::PI};
 
     use super::*;
-    use crate::frames::{FrameBody, FrameBundle, FrameContext, FrameSpec};
+    use crate::frames::{Frame, FrameBody, FrameBundle, FrameContext};
 
     const MU: f64 = 398_600.4418;
 
@@ -102,13 +71,13 @@ mod tests {
             reference_times: None,
         };
 
-        let rtn_spec = FrameSpec::parse("rtn", "earth", &HashMap::new()).unwrap();
-        let (rtn_bundle, _) = transform(None, &rtn_spec, &ctx).unwrap();
+        let rtn_frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
+        let (rtn_bundle, _) = transform(None, &rtn_frame, &ctx).unwrap();
         let rtn_earth = rtn_bundle.body_positions("earth").unwrap();
 
-        let lvlh_spec = FrameSpec::parse("lvlh", "earth", &HashMap::new()).unwrap();
-        let lvlh_fn = crate::frames::FrameId::Lvlh.descriptor().transform;
-        let (lvlh_bundle, _) = lvlh_fn(None, &lvlh_spec, &ctx).unwrap();
+        let lvlh_frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
+        let (lvlh_bundle, _) =
+            super::super::lvlh::transform(None, &lvlh_frame, &ctx).unwrap();
         let lvlh_earth = lvlh_bundle.body_positions("earth").unwrap();
 
         for i in 0..n {
@@ -163,8 +132,8 @@ mod tests {
             reference_times: None,
         };
 
-        let spec = FrameSpec::parse("rtn", "earth", &HashMap::new()).unwrap();
-        let (result_bundle, _) = transform(None, &spec, &ctx).unwrap();
+        let frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
+        let (result_bundle, _) = transform(None, &frame, &ctx).unwrap();
         let earth_rtn = result_bundle.body_positions("earth").unwrap();
 
         for (i, pos) in earth_rtn.iter().enumerate() {
@@ -182,7 +151,7 @@ mod tests {
         }
     }
 
-    /// Multi-spacecraft: sc2 100 km radially above sc1 → [+100, 0, 0] in RTN.
+    /// Multi-spacecraft: sc2 100 km radially above sc1 -> [+100, 0, 0] in RTN.
     #[test]
     fn rtn_multi_spacecraft() {
         let r1 = 7000.0;
@@ -234,8 +203,8 @@ mod tests {
             reference_times: Some(&times),
         };
 
-        let spec = FrameSpec::parse("rtn", "earth", &HashMap::new()).unwrap();
-        let (_, result_states) = transform(None, &spec, &ctx).unwrap();
+        let frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
+        let (_, result_states) = transform(None, &frame, &ctx).unwrap();
         let traj = result_states.unwrap();
 
         assert!(

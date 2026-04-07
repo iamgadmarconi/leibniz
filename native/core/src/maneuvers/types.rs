@@ -263,6 +263,10 @@ pub struct ManeuverTrajectory {
     pub event_time: Option<f64>,
     /// State at the event crossing (if any).
     pub event_state: Option<Vec<f64>>,
+    /// Edge direction of the event crossing (if any).
+    pub event_edge: Option<crate::events::EventEdge>,
+    /// Switching function value at the event crossing (if any).
+    pub event_value: Option<f64>,
     /// Indices of burns whose event triggers were never resolved.
     pub unresolved_burns: Vec<usize>,
 }
@@ -303,6 +307,8 @@ impl ManeuverTrajectory {
             event_hit: self.event_hit,
             event_time: self.event_time,
             event_state: self.event_state.clone(),
+            event_edge: self.event_edge,
+            event_value: self.event_value,
         }
     }
 }

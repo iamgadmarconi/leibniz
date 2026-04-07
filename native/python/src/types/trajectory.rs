@@ -1,11 +1,9 @@
 use native_core::{
-    dynamics::context::{StateLayout, UnitSystem},
-    errors::{LeibnizError, LeibnizResult},
+    dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
     spice::global_native_spice,
     trajectory::{
         Frame, FrameOrigin, Trajectory as CoreTrajectory,
         TrajectoryMetadata,
-        transform::{OutputFrameSpec, TrajectoryTransform},
     },
 };
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -184,7 +182,7 @@ impl Trajectory {
 
     #[getter]
     fn frame(&self) -> String {
-        self.inner.legacy_frame().to_string()
+        self.inner.frame().to_string()
     }
 
     /// Structured frame object (origin + axes).
@@ -309,29 +307,44 @@ impl Trajectory {
     #[pyo3(signature = (target, *, l_star=None, t_star=None))]
     fn to_frame(
         &self,
-        target: &str,
+        target: &PyFrame,
         l_star: Option<f64>,
         t_star: Option<f64>,
     ) -> PyResult<Trajectory> {
         let spice = global_native_spice().map_err(to_py_err)?;
-        let mut spec = parse_output_frame_spec(target).map_err(to_py_err)?;
-        // If CR3BP scaling is provided, inject it
-        if let (Some(l), Some(t)) = (l_star, t_star) {
-            spec.scaling = Some(native_core::dynamics::context::Cr3bpScaling {
-                l_star: l,
-                t_star: t,
-            });
-        }
-        let transform = TrajectoryTransform::new(spice);
-        let result = transform
-            .to_output_frame(&self.inner, &spec)
+        let scaling = match (l_star, t_star) {
+            (Some(l), Some(t)) => Some(Cr3bpScaling { l_star: l, t_star: t }),
+            (None, None) => None,
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "l_star and t_star must both be provided or both be None",
+                ))
+            }
+        };
+        let result = self
+            .inner
+            .to_target_frame(&target.inner, scaling.as_ref(), spice)
             .map_err(to_py_err)?;
+        Ok(Trajectory { inner: result })
+    }
+
+    /// Dimensionalize a nondimensional CR3BP trajectory without frame conversion.
+    #[pyo3(signature = (l_star, t_star))]
+    fn dimensionalize(&self, l_star: f64, t_star: f64) -> PyResult<Trajectory> {
+        let scaling = Cr3bpScaling { l_star, t_star };
+        let result = self.inner.dimensionalize(&scaling).map_err(to_py_err)?;
         Ok(Trajectory { inner: result })
     }
 
     /// Convenience wrapper: shift origin to the Sun.
     fn to_heliocentric(&self) -> PyResult<Trajectory> {
-        self.to_frame("heliocentric", None, None)
+        let target = PyFrame {
+            inner: Frame::new(
+                FrameOrigin::Sun,
+                self.inner.frame().axes.clone(),
+            ),
+        };
+        self.to_frame(&target, None, None)
     }
 
     // ------------------------------------------------------------------
@@ -401,7 +414,7 @@ impl Trajectory {
             "Trajectory(n_points={}, dim={}, frame={})",
             self.inner.n_points(),
             self.inner.dim(),
-            self.inner.legacy_frame(),
+            self.inner.frame(),
         )
     }
 }
@@ -493,30 +506,3 @@ impl PyFrame {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn parse_output_frame_spec(target: &str) -> LeibnizResult<OutputFrameSpec> {
-    match target.to_lowercase().as_str() {
-        "eclipj2000" => Ok(OutputFrameSpec {
-            spice_frame: Some("ECLIPJ2000".into()),
-            heliocentric: false,
-            scaling: None,
-        }),
-        "heliocentric" => Ok(OutputFrameSpec {
-            spice_frame: None,
-            heliocentric: true,
-            scaling: None,
-        }),
-        "eclipj2000_heliocentric" => Ok(OutputFrameSpec {
-            spice_frame: Some("ECLIPJ2000".into()),
-            heliocentric: true,
-            scaling: None,
-        }),
-        other => Err(LeibnizError::ValueError(format!(
-            "unknown output frame: '{other}'. \
-             Supported: eclipj2000, heliocentric, eclipj2000_heliocentric"
-        ))),
-    }
-}

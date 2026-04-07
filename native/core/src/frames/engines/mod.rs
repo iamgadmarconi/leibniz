@@ -1,6 +1,9 @@
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    frames::{FrameBody, FrameBundle, FrameContext, FrameSpec, resolve_body_positions},
+    frames::{
+        FrameBody, FrameBundle, FrameContext, resolve_body_positions,
+        frame::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
+    },
     spice::SpiceBackend,
 };
 
@@ -18,18 +21,54 @@ pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
 
 pub(crate) fn transform_frame_data(
     spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
+    frame: &Frame,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    (spec.frame_id().descriptor().transform)(spice, spec, ctx)
+    match (&frame.origin, &frame.axes) {
+        (FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000)) => {
+            sun_inertial::transform(spice, frame, ctx)
+        }
+        (_, FrameAxes::Inertial(_)) => {
+            body_inertial::transform(spice, frame, ctx)
+        }
+        (FrameOrigin::SystemBarycenter { .. }, FrameAxes::Synodic { .. }) => {
+            cr3bp_rotating::transform(spice, frame, ctx)
+        }
+        (_, FrameAxes::Synodic { .. }) => {
+            body_orbital_rotating::transform(spice, frame, ctx)
+        }
+        (_, FrameAxes::BodyFixed(_)) => {
+            body_fixed_rotating::transform(spice, frame, ctx)
+        }
+        (_, FrameAxes::LocalOrbital(lot)) => {
+            let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
+                LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
+                    crate::frames::rsw_basis_from_rv
+                }
+                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => {
+                    crate::frames::vnb_basis_from_rv
+                }
+            };
+            local_orbital::transform_local_orbital(
+                &frame.axes.to_string(),
+                basis_fn,
+                spice,
+                frame,
+                ctx,
+            )
+        }
+        (_, FrameAxes::Unknown) => {
+            Err(LeibnizError::validation("cannot transform Unknown frame axes"))
+        }
+    }
 }
 
 pub(crate) fn require_reference_positions<'a>(
     frame_name: &str,
-    spec: &'a FrameSpec,
+    frame: &'a Frame,
     ctx: &'a FrameContext<'_>,
 ) -> LeibnizResult<(&'a str, &'a [[f64; 3]])> {
-    let reference_body = spec.reference_body().ok_or_else(|| {
+    let reference_body = frame.origin.body_name().ok_or_else(|| {
         LeibnizError::ValueError(format!("{frame_name} requires a reference body"))
     })?;
     let ref_positions =

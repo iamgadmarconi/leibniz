@@ -5,7 +5,7 @@ use super::{
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        FrameBundle, FrameContext, FrameSpec, finite_difference_rotation_rate, mul_mat3_vec3,
+        FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
         resolve_trajectory_times,
     },
     interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
@@ -18,12 +18,12 @@ use crate::{
 /// computed from relative position and velocity.
 ///
 /// `frame_name` is used only for error messages.
-/// `basis_fn` maps `(rel_pos, rel_vel)` → 3×3 rotation matrix.
+/// `basis_fn` maps `(rel_pos, rel_vel)` -> 3x3 rotation matrix.
 pub(crate) fn transform_local_orbital(
     frame_name: &str,
     basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
     _spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
+    frame: &crate::frames::Frame,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     let sample_times = ctx.sample_times.ok_or_else(|| {
@@ -40,7 +40,7 @@ pub(crate) fn transform_local_orbital(
         ))
     })?;
 
-    let (reference_body, ref_positions) = require_reference_positions(frame_name, spec, ctx)?;
+    let (reference_body, ref_positions) = require_reference_positions(frame_name, frame, ctx)?;
     let n_points = ref_positions.len();
     validate_body_length("sample_times", sample_times.len(), n_points)?;
 

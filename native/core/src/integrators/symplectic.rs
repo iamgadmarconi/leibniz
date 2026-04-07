@@ -173,6 +173,8 @@ pub fn integrate_symplectic(
             event_hit: false,
             event_time: None,
             event_state: None,
+            event_edge: None,
+            event_value: None,
         });
     }
 
@@ -230,6 +232,8 @@ pub fn integrate_symplectic(
         event_hit: false,
         event_time: None,
         event_state: None,
+        event_edge: None,
+        event_value: None,
     })
 }
 
@@ -323,6 +327,8 @@ pub fn integrate_symplectic_until_event(
             )?;
 
             if terminal {
+                let g_hit = event_fn.eval(t_hit, &y_hit)?;
+                let edge = if g_old < 0.0 { crate::events::EventEdge::Rising } else { crate::events::EventEdge::Falling };
                 eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..], sys, &mut f_hit);
                 times.push(t_hit);
                 states_flat.extend_from_slice(&y_hit);
@@ -340,6 +346,8 @@ pub fn integrate_symplectic_until_event(
                     event_hit: true,
                     event_time: Some(t_hit),
                     event_state: Some(y_hit.to_vec()),
+                    event_edge: Some(edge),
+                    event_value: Some(g_hit),
                 });
             }
             eval_hamiltonian_derivative(&y_hit[..N_DOF], &y_hit[N_DOF..], sys, &mut f_hit);
@@ -369,5 +377,7 @@ pub fn integrate_symplectic_until_event(
         event_hit: false,
         event_time: None,
         event_state: None,
+        event_edge: None,
+        event_value: None,
     })
 }

@@ -19,6 +19,8 @@ pub struct PropagationResult {
     pub(crate) event_hit: bool,
     pub(crate) event_time: Option<f64>,
     pub(crate) event_state: Option<Vec<f64>>,
+    pub(crate) event_edge: Option<String>,
+    pub(crate) event_value: Option<f64>,
     pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
     pub(crate) resolved_maneuver_epochs: Vec<f64>,
     pub(crate) trajectory: Option<Trajectory>,
@@ -68,6 +70,15 @@ impl PropagationResult {
     }
 
     #[getter]
+    fn event_edge(&self) -> Option<String> {
+        self.event_edge.clone()
+    }
+    #[getter]
+    fn event_value(&self) -> Option<f64> {
+        self.event_value
+    }
+
+    #[getter]
     fn dim(&self) -> usize {
         self.dim
     }
@@ -98,6 +109,8 @@ impl PropagationResult {
         d.set_item("event_hit", self.event_hit)?;
         d.set_item("event_time", self.event_time)?;
         d.set_item("event_state", self.event_state(py))?;
+        d.set_item("event_edge", &self.event_edge)?;
+        d.set_item("event_value", self.event_value)?;
         if let Some(diag) = &self.accel_diagnostics {
             d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
         }
@@ -131,6 +144,12 @@ impl PropagationResult {
         let derivatives_flat = resp.trajectory.derivatives_flat().unwrap_or(&[]).to_vec();
         let event_hit = resp.event.is_some();
         let event_time = resp.event.as_ref().map(|e| e.time);
+        let event_edge = resp.event.as_ref().map(|e| match e.edge {
+            native_core::events::EventEdge::Rising => "rising".to_string(),
+            native_core::events::EventEdge::Falling => "falling".to_string(),
+            native_core::events::EventEdge::AtSurface => "at_surface".to_string(),
+        });
+        let event_value = resp.event.as_ref().map(|e| e.value);
         let event_state = resp.event.map(|e| e.state);
         Self {
             dim,
@@ -139,6 +158,8 @@ impl PropagationResult {
             event_hit,
             event_time,
             event_state,
+            event_edge,
+            event_value,
             times,
             states_flat,
             derivatives_flat,
@@ -163,6 +184,12 @@ impl PropagationResult {
             event_hit: result.event_hit,
             event_time: result.event_time,
             event_state: result.event_state,
+            event_edge: result.event_edge.map(|e| match e {
+                native_core::events::EventEdge::Rising => "rising".to_string(),
+                native_core::events::EventEdge::Falling => "falling".to_string(),
+                native_core::events::EventEdge::AtSurface => "at_surface".to_string(),
+            }),
+            event_value: result.event_value,
             times: result.times,
             states_flat: result.states_flat,
             derivatives_flat: result.derivatives_flat,
@@ -213,6 +240,14 @@ impl ManeuverResult {
     #[getter]
     fn event_state<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
         self.propagation.event_state(py)
+    }
+    #[getter]
+    fn event_edge(&self) -> Option<String> {
+        self.propagation.event_edge.clone()
+    }
+    #[getter]
+    fn event_value(&self) -> Option<f64> {
+        self.propagation.event_value
     }
     #[getter]
     fn dim(&self) -> usize {

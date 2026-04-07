@@ -22,7 +22,7 @@ pub use request::{
     FrameRequest, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES, validate_len_limit,
 };
 pub use service::{FrameService, transform_positions_flat};
-pub use spec::{FrameId, FrameParamValue, FrameSpec, normalize_frame_type};
+pub use spec::{FrameParamValue, normalize_frame_type};
 pub(crate) use types::resolve_body_positions;
 pub use types::{FrameBody, FrameBundle, FrameContext, FrameResult};
 

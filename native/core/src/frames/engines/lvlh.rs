@@ -1,48 +1,17 @@
-use std::collections::HashMap;
-
-use super::{
-    super::spec::{
-        FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
-    },
-    FrameTransformResult,
-};
+use super::FrameTransformResult;
 use crate::{
     errors::LeibnizResult,
-    frames::{FrameContext, FrameParamValue, FrameSpec, rsw_basis_from_rv},
+    frames::{FrameContext, rsw_basis_from_rv},
     spice::SpiceBackend,
 };
 
-pub(crate) const fn descriptor() -> FrameDescriptor {
-    FrameDescriptor {
-        id: FrameId::Lvlh,
-        id_name: "lvlh",
-        accepted_params: &[],
-        capabilities: FrameCapabilities {
-            flat_transform: false,
-            requires_time_context: true,
-        },
-        parse_spec,
-        transform,
-        flat_transform: None,
-    }
-}
-
-fn parse_spec(
-    reference_body: &str,
-    frame_params: &HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::Lvlh, frame_params)?;
-    Ok(FrameSpec::Lvlh {
-        reference_body: normalize_body_name(reference_body, "reference_body")?,
-    })
-}
-
-fn transform(
+#[allow(dead_code)]
+pub(crate) fn transform(
     spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
+    frame: &crate::frames::Frame,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    super::local_orbital::transform_local_orbital("lvlh", rsw_basis_from_rv, spice, spec, ctx)
+    super::local_orbital::transform_local_orbital("lvlh", rsw_basis_from_rv, spice, frame, ctx)
 }
 
 #[cfg(test)]
@@ -50,7 +19,7 @@ mod tests {
     use std::{collections::HashMap, f64::consts::PI};
 
     use super::*;
-    use crate::frames::{FrameBody, FrameBundle, FrameContext, FrameSpec};
+    use crate::frames::{Frame, FrameBody, FrameBundle, FrameContext};
 
     const MU: f64 = 398_600.4418;
 
@@ -111,8 +80,8 @@ mod tests {
             reference_times: None,
         };
 
-        let spec = FrameSpec::parse("lvlh", "earth", &HashMap::new()).unwrap();
-        let (result_bundle, result_states) = transform(None, &spec, &ctx).unwrap();
+        let frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
+        let (result_bundle, result_states) = transform(None, &frame, &ctx).unwrap();
 
         // 1. Trajectory ≈ [0, 0, 0] — spacecraft is the origin
         let traj = result_states.unwrap();
@@ -230,8 +199,8 @@ mod tests {
             reference_times: Some(&times),
         };
 
-        let spec = FrameSpec::parse("lvlh", "earth", &HashMap::new()).unwrap();
-        let (_result_bundle, result_states) = transform(None, &spec, &ctx).unwrap();
+        let frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
+        let (_result_bundle, result_states) = transform(None, &frame, &ctx).unwrap();
         let traj = result_states.unwrap();
 
         // At t=0 both s/c are along +x, sc2 is 100 km further out.

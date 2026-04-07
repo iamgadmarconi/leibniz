@@ -7,8 +7,6 @@
 
 use std::fmt;
 
-use crate::dynamics::context::{StateFrame, UnitSystem};
-
 // ---------------------------------------------------------------------------
 // FrameOrigin — translational center
 // ---------------------------------------------------------------------------
@@ -223,63 +221,168 @@ impl Frame {
 
     // -- Parsing -----------------------------------------------------------
 
+    /// All supported frame type strings.
+    pub fn supported_frame_types() -> &'static [&'static str] {
+        &[
+            "sun_inertial",
+            "body_inertial",
+            "body_orbital_rotating",
+            "body_fixed_rotating",
+            "cr3bp_rotating",
+            "lvlh",
+            "vnb",
+            "rtn",
+        ]
+    }
+
     /// Parse a frame from a type string, reference body, and optional params.
     ///
     /// This is the public entry point for constructing frames from user input.
-    /// Internally delegates to [`FrameSpec::parse`] for validation.
     pub fn parse(
         frame_type: &str,
         reference_body: &str,
         frame_params: &std::collections::HashMap<String, crate::frames::FrameParamValue>,
     ) -> crate::errors::LeibnizResult<Self> {
-        let spec = crate::frames::FrameSpec::parse(frame_type, reference_body, frame_params)?;
-        Ok(spec.to_frame())
-    }
-
-    // -- Legacy conversion -------------------------------------------------
-
-    /// Convert from the legacy `TrajectoryFrame` representation.
-    ///
-    /// Maps `StateFrame::InertialCartesian` → `Inertial(J2000)`,
-    /// `Cr3bpRotating` → `Synodic` (bodies from origin), `Unknown` → `Unknown`.
-    pub fn from_legacy(tf: &crate::trajectory::TrajectoryFrame) -> Self {
-        let axes = match tf.state_frame {
-            StateFrame::InertialCartesian => FrameAxes::Inertial(InertialAxes::J2000),
-            StateFrame::Cr3bpRotating => match &tf.origin {
-                FrameOrigin::SystemBarycenter { primary, secondary } => FrameAxes::Synodic {
-                    primary: primary.clone(),
-                    secondary: secondary.clone(),
-                },
-                _ => FrameAxes::Synodic {
-                    primary: "unknown".into(),
-                    secondary: "unknown".into(),
-                },
-            },
-            StateFrame::Unknown => FrameAxes::Unknown,
+        use crate::errors::{LeibnizError, LeibnizResult};
+        use crate::frames::spec::{
+            normalize_body_name, normalize_frame_type,
         };
-        Self {
-            origin: tf.origin.clone(),
-            axes,
-        }
-    }
+        use crate::frames::FrameParamValue;
 
-    /// Convert back to the legacy `TrajectoryFrame` representation.
-    pub fn to_legacy(&self, units: UnitSystem) -> crate::trajectory::TrajectoryFrame {
-        let state_frame = match &self.axes {
-            FrameAxes::Inertial(_) => StateFrame::InertialCartesian,
-            FrameAxes::Synodic { .. } => StateFrame::Cr3bpRotating,
-            _ => StateFrame::Unknown,
-        };
-        crate::trajectory::TrajectoryFrame {
-            state_frame,
-            units,
-            origin: self.origin.clone(),
+        fn expect_no_params(
+            frame_params: &std::collections::HashMap<String, FrameParamValue>,
+        ) -> LeibnizResult<()> {
+            if frame_params.is_empty() {
+                return Ok(());
+            }
+            let mut keys = frame_params.keys().collect::<Vec<_>>();
+            keys.sort();
+            let keys_str = keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ");
+            Err(LeibnizError::ValueError(format!(
+                "frame does not accept frame_params; unexpected keys: {keys_str}"
+            )))
         }
-    }
 
-    /// Format as the legacy string representation: `"axes_tag/units_tag/origin"`.
-    pub fn display_legacy(&self, units: UnitSystem) -> String {
-        self.to_legacy(units).to_string()
+        fn required_string(
+            frame_params: &std::collections::HashMap<String, FrameParamValue>,
+            key: &str,
+        ) -> LeibnizResult<String> {
+            match frame_params.get(key) {
+                Some(FrameParamValue::String(value)) => normalize_body_name(value, key),
+                Some(_) => Err(LeibnizError::ValueError(format!(
+                    "frame_params['{key}'] must be a string"
+                ))),
+                None => Err(LeibnizError::ValueError(format!(
+                    "frame requires frame_params['{key}']"
+                ))),
+            }
+        }
+
+        fn reject_unknown(
+            frame_params: &std::collections::HashMap<String, FrameParamValue>,
+            accepted: &[&str],
+        ) -> LeibnizResult<()> {
+            let mut unexpected: Vec<_> = frame_params
+                .keys()
+                .filter(|key| !accepted.iter().any(|a| a == &key.as_str()))
+                .collect();
+            unexpected.sort();
+            if unexpected.is_empty() {
+                return Ok(());
+            }
+            let keys_str = unexpected.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ");
+            Err(LeibnizError::ValueError(format!(
+                "frame does not accept frame_params keys: {keys_str}"
+            )))
+        }
+
+        let normalized = normalize_frame_type(frame_type);
+        match normalized.as_str() {
+            "sun_inertial" => {
+                expect_no_params(frame_params)?;
+                Ok(Frame::new(
+                    FrameOrigin::Sun,
+                    FrameAxes::Inertial(InertialAxes::J2000),
+                ))
+            }
+            "body_inertial" => {
+                expect_no_params(frame_params)?;
+                let body = normalize_body_name(reference_body, "reference_body")?;
+                Ok(Frame::new(
+                    FrameOrigin::CentralBody(body),
+                    FrameAxes::Inertial(InertialAxes::J2000),
+                ))
+            }
+            "body_orbital_rotating" => {
+                expect_no_params(frame_params)?;
+                let body = normalize_body_name(reference_body, "reference_body")?;
+                Ok(Frame::new(
+                    FrameOrigin::CentralBody(body.clone()),
+                    FrameAxes::Synodic {
+                        primary: body,
+                        secondary: "sun".to_string(),
+                    },
+                ))
+            }
+            "body_fixed_rotating" => {
+                expect_no_params(frame_params)?;
+                let body = normalize_body_name(reference_body, "reference_body")?;
+                Ok(Frame::new(
+                    FrameOrigin::CentralBody(body.clone()),
+                    FrameAxes::BodyFixed(body),
+                ))
+            }
+            "cr3bp_rotating" => {
+                let primary_body = required_string(frame_params, "primary_body")?;
+                let secondary_body = required_string(frame_params, "secondary_body")?;
+                reject_unknown(frame_params, &["primary_body", "secondary_body"])?;
+                if primary_body == secondary_body {
+                    return Err(LeibnizError::ValueError(
+                        "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
+                    ));
+                }
+                Ok(Frame::new(
+                    FrameOrigin::SystemBarycenter {
+                        primary: primary_body.clone(),
+                        secondary: secondary_body.clone(),
+                    },
+                    FrameAxes::Synodic {
+                        primary: primary_body,
+                        secondary: secondary_body,
+                    },
+                ))
+            }
+            "lvlh" => {
+                expect_no_params(frame_params)?;
+                let body = normalize_body_name(reference_body, "reference_body")?;
+                Ok(Frame::new(
+                    FrameOrigin::CentralBody(body),
+                    FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh),
+                ))
+            }
+            "vnb" => {
+                expect_no_params(frame_params)?;
+                let body = normalize_body_name(reference_body, "reference_body")?;
+                Ok(Frame::new(
+                    FrameOrigin::CentralBody(body),
+                    FrameAxes::LocalOrbital(LocalOrbitalType::Vnb),
+                ))
+            }
+            "rtn" => {
+                expect_no_params(frame_params)?;
+                let body = normalize_body_name(reference_body, "reference_body")?;
+                Ok(Frame::new(
+                    FrameOrigin::CentralBody(body),
+                    FrameAxes::LocalOrbital(LocalOrbitalType::Rtn),
+                ))
+            }
+            _ => {
+                let supported = Self::supported_frame_types().join("|");
+                Err(LeibnizError::ValueError(format!(
+                    "unknown frame_type '{normalized}', expected {supported}"
+                )))
+            }
+        }
     }
 
     // -- Queries -----------------------------------------------------------
@@ -313,8 +416,6 @@ impl fmt::Display for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::context::{StateFrame, UnitSystem};
-    use crate::trajectory::TrajectoryFrame;
 
     #[test]
     fn frame_display_shows_axes_at_origin() {
@@ -376,120 +477,6 @@ mod tests {
             Some("earth")
         );
         assert_eq!(FrameOrigin::Sun.body_name(), None);
-    }
-
-    #[test]
-    fn from_legacy_inertial_cartesian() {
-        let tf = TrajectoryFrame {
-            state_frame: StateFrame::InertialCartesian,
-            units: UnitSystem::DimensionalKm,
-            origin: FrameOrigin::CentralBody("earth".into()),
-        };
-        let frame = Frame::from_legacy(&tf);
-        assert_eq!(frame.origin, FrameOrigin::CentralBody("earth".into()));
-        assert_eq!(frame.axes, FrameAxes::Inertial(InertialAxes::J2000));
-    }
-
-    #[test]
-    fn from_legacy_cr3bp_rotating() {
-        let tf = TrajectoryFrame {
-            state_frame: StateFrame::Cr3bpRotating,
-            units: UnitSystem::Nondimensional,
-            origin: FrameOrigin::SystemBarycenter {
-                primary: "earth".into(),
-                secondary: "moon".into(),
-            },
-        };
-        let frame = Frame::from_legacy(&tf);
-        assert_eq!(
-            frame.origin,
-            FrameOrigin::SystemBarycenter {
-                primary: "earth".into(),
-                secondary: "moon".into()
-            }
-        );
-        assert_eq!(
-            frame.axes,
-            FrameAxes::Synodic {
-                primary: "earth".into(),
-                secondary: "moon".into()
-            }
-        );
-    }
-
-    #[test]
-    fn from_legacy_unknown() {
-        let tf = TrajectoryFrame {
-            state_frame: StateFrame::Unknown,
-            units: UnitSystem::Unknown,
-            origin: FrameOrigin::Sun,
-        };
-        let frame = Frame::from_legacy(&tf);
-        assert_eq!(frame.axes, FrameAxes::Unknown);
-        assert_eq!(frame.origin, FrameOrigin::Sun);
-    }
-
-    #[test]
-    fn to_legacy_round_trips_inertial() {
-        let tf = TrajectoryFrame {
-            state_frame: StateFrame::InertialCartesian,
-            units: UnitSystem::DimensionalKm,
-            origin: FrameOrigin::CentralBody("earth".into()),
-        };
-        let frame = Frame::from_legacy(&tf);
-        let round_tripped = frame.to_legacy(UnitSystem::DimensionalKm);
-        assert_eq!(round_tripped, tf);
-    }
-
-    #[test]
-    fn to_legacy_round_trips_cr3bp() {
-        let tf = TrajectoryFrame {
-            state_frame: StateFrame::Cr3bpRotating,
-            units: UnitSystem::Nondimensional,
-            origin: FrameOrigin::SystemBarycenter {
-                primary: "earth".into(),
-                secondary: "moon".into(),
-            },
-        };
-        let frame = Frame::from_legacy(&tf);
-        let round_tripped = frame.to_legacy(UnitSystem::Nondimensional);
-        assert_eq!(round_tripped, tf);
-    }
-
-    #[test]
-    fn to_legacy_round_trips_unknown() {
-        let tf = TrajectoryFrame {
-            state_frame: StateFrame::Unknown,
-            units: UnitSystem::Unknown,
-            origin: FrameOrigin::Sun,
-        };
-        let frame = Frame::from_legacy(&tf);
-        let round_tripped = frame.to_legacy(UnitSystem::Unknown);
-        assert_eq!(round_tripped, tf);
-    }
-
-    #[test]
-    fn display_legacy_matches_old_format() {
-        // Inertial cartesian
-        let frame = Frame::body_j2000("earth");
-        assert_eq!(
-            frame.display_legacy(UnitSystem::DimensionalKm),
-            "inertial_cartesian/dimensional_km/earth"
-        );
-
-        // CR3BP rotating
-        let frame = Frame::cr3bp_synodic("earth", "moon");
-        assert_eq!(
-            frame.display_legacy(UnitSystem::Nondimensional),
-            "cr3bp_rotating/nondimensional/earth-moon"
-        );
-
-        // Unknown
-        let frame = Frame::new(FrameOrigin::Sun, FrameAxes::Unknown);
-        assert_eq!(
-            frame.display_legacy(UnitSystem::Unknown),
-            "unknown/unknown/sun"
-        );
     }
 
     #[test]

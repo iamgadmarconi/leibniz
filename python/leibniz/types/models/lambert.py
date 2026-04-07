@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from ..base import LeibnizBaseModel
 from .epoch import Epoch
-from .trajectory import Trajectory
 
 
 class LambertPath(str, Enum):
@@ -53,8 +52,8 @@ class LambertTransfer(LeibnizBaseModel):
     direction: LambertDirection
     revolutions: int
     tof_seconds: float
-    trajectory: Trajectory
-    body_ephemeris: dict[str, Trajectory]
+    trajectory: dict[str, Any]
+    body_ephemeris: dict[str, dict[str, Any]]
     departure_body_state: list[float]  # 6-element, native boundary
     arrival_body_state: list[float]    # 6-element, native boundary
     v1_transfer: list[float]   # 3-element velocity

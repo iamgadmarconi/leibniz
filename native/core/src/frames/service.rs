@@ -1,4 +1,4 @@
-use super::{Frame, FrameContext, FrameId, FrameResult, FrameSpec};
+use super::{Frame, FrameContext, FrameResult};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
@@ -14,19 +14,9 @@ impl FrameService {
         frame: &Frame,
         ctx: &FrameContext<'_>,
     ) -> LeibnizResult<FrameResult> {
-        let spec = FrameSpec::from_frame(frame)?;
-        Self::execute_spec(spice, &spec, ctx)
-    }
-
-    /// Execute a frame transformation using the legacy FrameSpec type.
-    pub fn execute_spec(
-        spice: Option<&dyn SpiceBackend>,
-        spec: &FrameSpec,
-        ctx: &FrameContext<'_>,
-    ) -> LeibnizResult<FrameResult> {
-        run_observed("frames.execute", || -> LeibnizResult<FrameResult> {
+        run_observed("frames.execute", || {
             let (body_ephemeris, trajectory_states) =
-                super::engines::transform_frame_data(spice, spec, ctx)?;
+                super::engines::transform_frame_data(spice, frame, ctx)?;
 
             Ok(FrameResult {
                 body_ephemeris,
@@ -51,25 +41,17 @@ impl FrameService {
             )));
         }
 
-        let frame_id = FrameId::parse(frame_type).ok_or_else(|| {
-            let supported = FrameId::supported_ids().join("|");
-            LeibnizError::ValueError(format!(
-                "unknown frame_type '{}', expected {}",
-                super::normalize_frame_type(frame_type),
-                supported
-            ))
-        })?;
-        if !frame_id.capabilities().flat_transform {
-            let supported = FrameId::supported_flat_transform_ids().join("|");
-            return Err(LeibnizError::ValueError(format!(
-                "frame_type '{}' does not support flat position transforms; expected {}",
-                frame_id.as_str(),
-                supported
-            )));
+        match super::normalize_frame_type(frame_type).as_str() {
+            "sun_inertial" | "body_inertial" => {
+                Ok(super::math::body_inertial(positions_flat, ref_positions_flat, n_points))
+            }
+            "body_orbital_rotating" => {
+                Ok(super::math::body_rotating(positions_flat, ref_positions_flat, n_points))
+            }
+            other => Err(LeibnizError::ValueError(format!(
+                "frame_type '{other}' does not support flat position transforms; expected sun_inertial|body_inertial|body_orbital_rotating"
+            ))),
         }
-        Ok(frame_id.descriptor().flat_transform.expect(
-            "BUG: flat transform capability requires a flat transform implementation",
-        )(positions_flat, ref_positions_flat, n_points))
     }
 }
 
@@ -89,7 +71,7 @@ mod tests {
     use super::{FrameService, transform_positions_flat};
     use crate::{
         errors::LeibnizResult,
-        frames::{Frame, FrameBody, FrameBundle, FrameContext, FrameParamValue},
+        frames::{Frame, FrameBody, FrameBundle, FrameContext},
         spice::SpiceBackend,
     };
 
@@ -243,6 +225,7 @@ mod tests {
 
     #[test]
     fn cr3bp_rotating_uses_explicit_primary_and_secondary_bodies() {
+        use crate::frames::FrameParamValue;
         let body_ephemeris = FrameBundle::new(vec![
             FrameBody {
                 velocities: None,

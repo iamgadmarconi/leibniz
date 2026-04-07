@@ -1,72 +1,39 @@
-use std::collections::HashMap;
-
 use super::{
-    super::spec::{
-        FrameCapabilities, FrameDescriptor, FrameId, reject_unknown_params, required_string_param,
-    },
     FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length,
 };
 use crate::{
     cr3bp::Cr3bpSystemDescriptor,
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        FrameBundle, FrameContext, FrameParamValue, FrameSpec, interp_vector_at, mul_mat3_vec3,
+        FrameBundle, FrameContext, interp_vector_at, mul_mat3_vec3,
         resolve_body_positions, synodic_rotation_matrix,
+        frame::FrameOrigin,
     },
     spice::SpiceBackend,
 };
 
-pub(crate) const fn descriptor() -> FrameDescriptor {
-    FrameDescriptor {
-        id: FrameId::Cr3bpRotating,
-        id_name: "cr3bp_rotating",
-        accepted_params: &["primary_body", "secondary_body"],
-        capabilities: FrameCapabilities {
-            flat_transform: false,
-            requires_time_context: false,
-        },
-        parse_spec,
-        transform: transform_with_spice,
-        flat_transform: None,
-    }
-}
-
-fn parse_spec(
-    _reference_body: &str,
-    frame_params: &HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    let primary_body = required_string_param(FrameId::Cr3bpRotating, frame_params, "primary_body")?;
-    let secondary_body =
-        required_string_param(FrameId::Cr3bpRotating, frame_params, "secondary_body")?;
-    reject_unknown_params(FrameId::Cr3bpRotating, frame_params)?;
-    if primary_body == secondary_body {
-        return Err(LeibnizError::ValueError(
-            "cr3bp_rotating requires distinct primary_body and secondary_body".into(),
-        ));
-    }
-    Ok(FrameSpec::Cr3bpRotating {
-        primary_body,
-        secondary_body,
-    })
-}
-
-fn transform_with_spice(
+pub(crate) fn transform(
     _spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
+    frame: &crate::frames::Frame,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    let (primary_name, secondary_name) = spec.cr3bp_bodies().ok_or_else(|| {
-        LeibnizError::ValueError(
-            "cr3bp_rotating requires explicit 'primary_body' and 'secondary_body'".into(),
-        )
-    })?;
+    let (primary_name, secondary_name) = match &frame.origin {
+        FrameOrigin::SystemBarycenter { primary, secondary } => {
+            (primary.as_str(), secondary.as_str())
+        }
+        _ => {
+            return Err(LeibnizError::ValueError(
+                "cr3bp_rotating requires explicit 'primary_body' and 'secondary_body'".into(),
+            ));
+        }
+    };
     // Use the idealized CR3BP transform for known systems (Earth-Moon, etc.)
     // to avoid artifacts from real ephemeris eccentricity and inclination.
     // Fall back to the real-ephemeris transform for unknown body pairs.
     if let Some(system) = Cr3bpSystemDescriptor::find_by_bodies(primary_name, secondary_name) {
         transform_cr3bp(system, primary_name, secondary_name, ctx)
     } else {
-        transform_ephemeris(spec, ctx)
+        transform_ephemeris(primary_name, secondary_name, ctx)
     }
 }
 
@@ -74,7 +41,8 @@ fn transform_with_spice(
 /// and velocities.  Suitable for N-body or non-CR3BP use cases where the
 /// bodies don't follow idealized circular orbits.
 pub(crate) fn transform_ephemeris(
-    spec: &FrameSpec,
+    primary_name: &str,
+    secondary_name: &str,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     if ctx.body_ephemeris.len() < 2 {
@@ -82,11 +50,6 @@ pub(crate) fn transform_ephemeris(
             "cr3bp_rotating requires at least two bodies in ephemeris".into(),
         ));
     }
-    let (primary_name, secondary_name) = spec.cr3bp_bodies().ok_or_else(|| {
-        LeibnizError::ValueError(
-            "cr3bp_rotating requires explicit 'primary_body' and 'secondary_body'".into(),
-        )
-    })?;
     let primary_positions =
         resolve_body_positions(ctx.body_ephemeris, primary_name).ok_or_else(|| {
             LeibnizError::ValueError("missing primary body ephemeris for cr3bp_rotating".into())

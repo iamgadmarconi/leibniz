@@ -1,50 +1,20 @@
-use std::collections::HashMap;
-
 use super::{
-    super::spec::{
-        FrameCapabilities, FrameDescriptor, FrameId, expect_no_frame_params, normalize_body_name,
-    },
     FrameTransformResult, frame_body, require_reference_positions, validate_body_length,
 };
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        FrameBundle, FrameContext, FrameParamValue, FrameSpec, finite_difference_rotation_rate,
-        mul_mat3_vec3, resolve_trajectory_times,
+        FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
+        resolve_trajectory_times,
     },
     interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
     math::{add3, position, sub3, velocity},
     spice::SpiceBackend,
 };
 
-pub(crate) const fn descriptor() -> FrameDescriptor {
-    FrameDescriptor {
-        id: FrameId::BodyFixedRotating,
-        id_name: "body_fixed_rotating",
-        accepted_params: &[],
-        capabilities: FrameCapabilities {
-            flat_transform: false,
-            requires_time_context: true,
-        },
-        parse_spec,
-        transform,
-        flat_transform: None,
-    }
-}
-
-fn parse_spec(
-    reference_body: &str,
-    frame_params: &HashMap<String, FrameParamValue>,
-) -> LeibnizResult<FrameSpec> {
-    expect_no_frame_params(FrameId::BodyFixedRotating, frame_params)?;
-    Ok(FrameSpec::BodyFixedRotating {
-        reference_body: normalize_body_name(reference_body, "reference_body")?,
-    })
-}
-
 pub(crate) fn transform(
     spice: Option<&dyn SpiceBackend>,
-    spec: &FrameSpec,
+    frame: &crate::frames::Frame,
     ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     let sample_times = ctx.sample_times.ok_or_else(|| {
@@ -55,7 +25,7 @@ pub(crate) fn transform(
         })?;
 
     let (reference_body, ref_positions) =
-        require_reference_positions("body_fixed_rotating", spec, ctx)?;
+        require_reference_positions("body_fixed_rotating", frame, ctx)?;
     let n_points = ref_positions.len();
     validate_body_length("sample_times", sample_times.len(), n_points)?;
 

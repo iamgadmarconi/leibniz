@@ -1,17 +1,16 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 from ..base import LeibnizBaseModel
 from .epoch import Epoch
 from .groundtrack import GroundTrack
-from .trajectory import Trajectory
 
 
 class SimulationResult(LeibnizBaseModel):
-    """Result of a numerical orbit simulation."""
-    trajectory: Trajectory
+    """Result of a numerical orbit simulation (server-facing DTO)."""
+    trajectory: dict[str, Any]
     derivatives: list[list[float]]
-    body_ephemeris: Optional[dict[str, Trajectory]] = None
+    body_ephemeris: Optional[dict[str, dict[str, Any]]] = None
     ground_track: Optional[GroundTrack] = None
     resolved_maneuver_epochs: Optional[list[Epoch]] = None

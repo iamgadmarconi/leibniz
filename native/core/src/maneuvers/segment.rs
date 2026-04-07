@@ -14,6 +14,8 @@ pub(super) struct SegmentResult {
     pub(super) event_hit: bool,
     pub(super) event_time: Option<f64>,
     pub(super) event_state: Option<Vec<f64>>,
+    pub(super) event_edge: Option<crate::events::EventEdge>,
+    pub(super) event_value: Option<f64>,
 }
 
 pub(super) fn propagate_segment(
@@ -57,6 +59,8 @@ pub(super) fn propagate_segment(
         event_hit: result.event_hit,
         event_time: result.event_time,
         event_state: result.event_state,
+        event_edge: result.event_edge,
+        event_value: result.event_value,
     })
 }
 
