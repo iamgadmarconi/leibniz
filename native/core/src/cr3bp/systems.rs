@@ -1,3 +1,4 @@
+use crate::bodies::{BodyRegistry, CelestialBody};
 use crate::errors::{LeibnizError, LeibnizResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,10 +99,97 @@ impl Cr3bpSystemDescriptor {
     pub fn velocity_scale_km_s(self) -> f64 {
         self.distance_scale_km * self.mean_motion()
     }
+
+    /// Look up a CR3BP system by body names, using the registry.
+    ///
+    /// First checks the 14 hardcoded systems (fast path). If not found,
+    /// constructs dynamically from registry body data.
+    pub fn from_registry(
+        primary_name: &str,
+        secondary_name: &str,
+        registry: &BodyRegistry,
+    ) -> LeibnizResult<Cr3bpDynamicSystem> {
+        // Fast path: check hardcoded systems
+        if let Some(desc) = Self::find_by_bodies(primary_name, secondary_name) {
+            return Ok(Cr3bpDynamicSystem::from_static(desc));
+        }
+
+        // Dynamic path: build from registry
+        let primary = registry.get(primary_name).ok_or_else(|| {
+            LeibnizError::validation(format!("Unknown primary body: '{primary_name}'"))
+        })?;
+        let secondary = registry.get(secondary_name).ok_or_else(|| {
+            LeibnizError::validation(format!("Unknown secondary body: '{secondary_name}'"))
+        })?;
+        let distance = secondary.physical.semi_major_axis_km;
+        if distance <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "Secondary body '{}' has no semi_major_axis_km for CR3BP distance scale",
+                secondary_name
+            )));
+        }
+        Ok(Cr3bpDynamicSystem::from_bodies(primary, secondary, distance))
+    }
 }
 
 const fn mu(primary_mu: f64, secondary_mu: f64) -> f64 {
     secondary_mu / (primary_mu + secondary_mu)
+}
+
+/// A CR3BP system with owned data — for dynamic (non-hardcoded) systems.
+#[derive(Debug, Clone)]
+pub struct Cr3bpDynamicSystem {
+    pub primary: String,
+    pub secondary: String,
+    pub mu_primary: f64,
+    pub mu_secondary: f64,
+    pub mu: f64,
+    pub distance_scale_km: f64,
+}
+
+impl Cr3bpDynamicSystem {
+    pub fn from_static(desc: &Cr3bpSystemDescriptor) -> Self {
+        Self {
+            primary: desc.primary.to_string(),
+            secondary: desc.secondary.to_string(),
+            mu_primary: desc.mu_primary,
+            mu_secondary: desc.mu_secondary,
+            mu: desc.mu,
+            distance_scale_km: desc.distance_scale_km,
+        }
+    }
+
+    pub fn from_bodies(
+        primary: &CelestialBody,
+        secondary: &CelestialBody,
+        distance_km: f64,
+    ) -> Self {
+        let mu_total = primary.mu_km3_s2 + secondary.mu_km3_s2;
+        Self {
+            primary: primary.key.clone(),
+            secondary: secondary.key.clone(),
+            mu_primary: primary.mu_km3_s2,
+            mu_secondary: secondary.mu_km3_s2,
+            mu: secondary.mu_km3_s2 / mu_total,
+            distance_scale_km: distance_km,
+        }
+    }
+
+    pub fn mu_total(&self) -> f64 {
+        self.mu_primary + self.mu_secondary
+    }
+
+    pub fn mean_motion(&self) -> f64 {
+        (self.mu_total() / self.distance_scale_km.powi(3)).sqrt()
+    }
+
+    pub fn time_scale_s(&self) -> f64 {
+        1.0 / self.mean_motion()
+    }
+
+    pub fn velocity_scale_km_s(&self) -> f64 {
+        self.distance_scale_km * self.mean_motion()
+    }
 }
 
 pub struct Cr3bpSystemRegistry;
@@ -274,6 +362,7 @@ pub fn named_system(value: &str) -> LeibnizResult<Cr3bpSystemDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bodies::BodyRegistry;
 
     #[test]
     fn earth_moon_matches_expected_mu() {
@@ -289,5 +378,42 @@ mod tests {
         let descriptor = Cr3bpSystemId::EarthMoon.descriptor();
         assert_eq!(descriptor.id, Cr3bpSystemId::EarthMoon);
         assert_eq!(descriptor.primary, "earth");
+    }
+
+    #[test]
+    fn from_bodies_matches_hardcoded_earth_moon() {
+        let registry = BodyRegistry::default_solar_system();
+        let earth = registry.get("earth").unwrap();
+        let moon = registry.get("moon").unwrap();
+        let dynamic = Cr3bpDynamicSystem::from_bodies(earth, moon, 384400.0);
+        let hardcoded = named_system("earth_moon").unwrap();
+
+        assert_eq!(dynamic.primary, hardcoded.primary);
+        assert_eq!(dynamic.secondary, hardcoded.secondary);
+        // mu is recomputed from f64 division; tiny discrepancy vs. the
+        // hand-tuned hardcoded constant (~1e-9 relative)
+        assert!((dynamic.mu - hardcoded.mu).abs() < 1e-8);
+        assert!((dynamic.mu_primary - hardcoded.mu_primary).abs() < 1e-6);
+        assert!((dynamic.mu_secondary - hardcoded.mu_secondary).abs() < 1e-6);
+        assert!((dynamic.distance_scale_km - hardcoded.distance_scale_km).abs() < 1e-6);
+    }
+
+    #[test]
+    fn from_registry_finds_known_system() {
+        let registry = BodyRegistry::default_solar_system();
+        let system = Cr3bpSystemDescriptor::from_registry("earth", "moon", &registry).unwrap();
+        assert_eq!(system.primary, "earth");
+        assert_eq!(system.secondary, "moon");
+        assert!((system.mu - 0.012150585609624).abs() < 1e-12);
+    }
+
+    #[test]
+    fn from_registry_unknown_pair_uses_bodies() {
+        let registry = BodyRegistry::default_solar_system();
+        let system = Cr3bpSystemDescriptor::from_registry("mars", "phobos", &registry).unwrap();
+        assert_eq!(system.primary, "mars");
+        assert_eq!(system.secondary, "phobos");
+        assert!(system.mu > 0.0 && system.mu < 1.0);
+        assert!((system.distance_scale_km - 9376.0).abs() < 1.0);
     }
 }
