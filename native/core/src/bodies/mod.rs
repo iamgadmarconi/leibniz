@@ -11,10 +11,12 @@
 pub mod catalog;
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     spice::SpiceBackend,
+    transfers::mga::BodyEphemerisTable,
 };
 
 // ---------------------------------------------------------------------------
@@ -218,6 +220,13 @@ impl MultiBodyStates {
 // BodyRegistry
 // ---------------------------------------------------------------------------
 
+static GLOBAL_BODY_REGISTRY: OnceLock<BodyRegistry> = OnceLock::new();
+
+/// Access the global body registry (lazily initialized with default solar system).
+pub fn global_body_registry() -> &'static BodyRegistry {
+    GLOBAL_BODY_REGISTRY.get_or_init(BodyRegistry::default_solar_system)
+}
+
 /// Registry of known celestial bodies.
 ///
 /// Populated from a static catalog via [`BodyRegistry::default_solar_system()`],
@@ -379,6 +388,81 @@ impl BodyRegistry {
 
         "sun".to_string()
     }
+
+    /// Build `BodyEphemerisTable` metadata (mu, radius, flyby altitude) for
+    /// named bodies without time-series data.
+    pub fn build_ephemeris_tables_from_bodies(&self, names: &[&str]) -> Vec<BodyEphemerisTable> {
+        names
+            .iter()
+            .filter_map(|&name| {
+                let body = self.get(name)?;
+                Some(BodyEphemerisTable {
+                    body_id: body.key.clone(),
+                    mu: body.mu_km3_s2,
+                    radius_km: body.radius_km,
+                    min_flyby_altitude_km: body.physical.min_flyby_altitude_km,
+                    times: Vec::new(),
+                    positions: Vec::new(),
+                    velocities: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
+    /// Build fully-populated `BodyEphemerisTable`s with SPICE state queries.
+    ///
+    /// Each table contains positions/velocities at `sample_times` relative to
+    /// `observer` in `frame`.
+    pub fn build_ephemeris_tables(
+        &self,
+        names: &[&str],
+        sample_times: &[f64],
+        observer: &str,
+        frame: &str,
+        spice: &dyn SpiceBackend,
+    ) -> LeibnizResult<Vec<BodyEphemerisTable>> {
+        let observer_body = self.get(observer).ok_or_else(|| {
+            LeibnizError::validation(format!("Unknown observer body: '{observer}'"))
+        })?;
+        let observer_id = observer_body.naif_id.to_string();
+
+        let mut tables = Vec::with_capacity(names.len());
+        for &name in names {
+            let body = self.get(name).ok_or_else(|| {
+                LeibnizError::validation(format!("Unknown body: '{name}'"))
+            })?;
+
+            let (positions, velocities) = if body.naif_id == observer_body.naif_id {
+                (vec![0.0; sample_times.len() * 3], vec![0.0; sample_times.len() * 3])
+            } else {
+                let states = spice.spkezr_batch(
+                    &body.naif_id.to_string(),
+                    sample_times,
+                    frame,
+                    "NONE",
+                    &observer_id,
+                )?;
+                let mut positions = Vec::with_capacity(states.len() * 3);
+                let mut velocities = Vec::with_capacity(states.len() * 3);
+                for st in &states {
+                    positions.extend_from_slice(&st[..3]);
+                    velocities.extend_from_slice(&st[3..]);
+                }
+                (positions, velocities)
+            };
+
+            tables.push(BodyEphemerisTable {
+                body_id: body.key.clone(),
+                mu: body.mu_km3_s2,
+                radius_km: body.radius_km,
+                min_flyby_altitude_km: body.physical.min_flyby_altitude_km,
+                times: sample_times.to_vec(),
+                positions,
+                velocities,
+            });
+        }
+        Ok(tables)
+    }
 }
 
 impl Default for BodyRegistry {
@@ -525,5 +609,27 @@ mod tests {
         assert_eq!(earth_states.len(), 18); // 3 times * 6
 
         assert!(states.body_states("venus").is_none());
+    }
+
+    #[test]
+    fn global_registry_returns_same_instance() {
+        let r1 = global_body_registry();
+        let r2 = global_body_registry();
+        // Same pointer — singleton
+        assert!(std::ptr::eq(r1, r2));
+        assert!(r1.get("earth").is_some());
+    }
+
+    #[test]
+    fn build_ephemeris_tables_from_bodies_structure() {
+        let reg = test_registry();
+        let names = &["earth", "mars"];
+        let tables = reg.build_ephemeris_tables_from_bodies(names);
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].body_id, "earth");
+        assert!((tables[0].mu - 398600.435507).abs() < 1e-3);
+        assert!((tables[0].radius_km - 6378.137).abs() < 1e-3);
+        assert!((tables[0].min_flyby_altitude_km - 200.0).abs() < 1e-3);
+        assert_eq!(tables[1].body_id, "mars");
     }
 }
