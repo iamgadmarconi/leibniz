@@ -15,7 +15,11 @@
 //! ancestor by walking both paths to the root (SSB) and returning the deepest
 //! shared node.
 
+use crate::errors::{LeibnizError, LeibnizResult};
 use crate::frames::frame::FrameOrigin;
+use crate::spice::SpiceBackend;
+
+use super::transform::FrameTransform;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -189,6 +193,150 @@ pub fn common_ancestor(a: &EphemerisNode, b: &EphemerisNode) -> EphemerisNode {
 }
 
 // ---------------------------------------------------------------------------
+// Tree-based translation via SPICE
+// ---------------------------------------------------------------------------
+
+/// Translate between two [`EphemerisNode`]s by walking toward their common
+/// ancestor and accumulating `spkezr` vectors via SPICE.
+///
+/// Returns a pure-translation [`FrameTransform`] that maps states from the
+/// `source` origin to the `target` origin in J2000.
+///
+/// Convention: applying the returned transform subtracts the translation from
+/// the input state, i.e. `p' = p - T`.
+pub fn translate_between(
+    source: &EphemerisNode,
+    target: &EphemerisNode,
+    et: f64,
+    spice: &dyn SpiceBackend,
+) -> LeibnizResult<FrameTransform> {
+    // 1. Same node => identity
+    if source == target {
+        return Ok(FrameTransform::identity());
+    }
+
+    // 2. Find common ancestor
+    let lca = common_ancestor(source, target);
+
+    // 3. Accumulate source→LCA and target→LCA state vectors
+    let source_to_lca = accumulate_to_ancestor(source, &lca, et, spice)?;
+    let target_to_lca = accumulate_to_ancestor(target, &lca, et, spice)?;
+
+    // 4. Translation T = target_to_lca - source_to_lca
+    let t = [
+        target_to_lca[0] - source_to_lca[0],
+        target_to_lca[1] - source_to_lca[1],
+        target_to_lca[2] - source_to_lca[2],
+        target_to_lca[3] - source_to_lca[3],
+        target_to_lca[4] - source_to_lca[4],
+        target_to_lca[5] - source_to_lca[5],
+    ];
+
+    // 5. If all zeros, return identity; otherwise pure translation
+    if t.iter().all(|&v| v.abs() < 1e-30) {
+        Ok(FrameTransform::identity())
+    } else {
+        Ok(FrameTransform::from_translation(t))
+    }
+}
+
+/// Walk from `node` toward `ancestor`, accumulating the state vector at each
+/// hop via [`spkezr_hop`]. Returns the total state of `node` relative to
+/// `ancestor` in J2000.
+///
+/// Bounded by [`MAX_DEPTH`] iterations. Returns an error if the ancestor is
+/// not reached within that bound.
+fn accumulate_to_ancestor(
+    node: &EphemerisNode,
+    ancestor: &EphemerisNode,
+    et: f64,
+    spice: &dyn SpiceBackend,
+) -> LeibnizResult<[f64; 6]> {
+    if node == ancestor {
+        return Ok([0.0; 6]);
+    }
+
+    let mut total = [0.0f64; 6];
+    let mut current = node.clone();
+
+    for _ in 0..MAX_DEPTH {
+        let parent = current.parent().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "reached root without finding ancestor {:?} from {:?}",
+                ancestor, node
+            ))
+        })?;
+
+        let hop = spkezr_hop(&current, &parent, et, spice)?;
+        for i in 0..6 {
+            total[i] += hop[i];
+        }
+
+        if parent == *ancestor {
+            return Ok(total);
+        }
+
+        current = parent;
+    }
+
+    Err(LeibnizError::runtime(format!(
+        "exceeded MAX_DEPTH ({}) walking from {:?} to {:?}",
+        MAX_DEPTH, node, ancestor
+    )))
+}
+
+/// Single-hop `spkezr` between adjacent tree nodes. Returns the state of
+/// `child` relative to `parent` in J2000.
+///
+/// For [`Barycenter`](EphemerisNode::Barycenter) children: queries SPICE for
+/// both primary and secondary relative to the parent, then averages the states
+/// (simple 0.5 weighting).
+///
+/// For all other cases: calls `spice.spkezr(child_target, et, "J2000", "NONE",
+/// parent_target)`.
+fn spkezr_hop(
+    child: &EphemerisNode,
+    parent: &EphemerisNode,
+    et: f64,
+    spice: &dyn SpiceBackend,
+) -> LeibnizResult<[f64; 6]> {
+    let parent_target = parent.spice_target().ok_or_else(|| {
+        LeibnizError::runtime(format!(
+            "parent node {:?} has no SPICE target (barycenters cannot be direct parents in spkezr)",
+            parent
+        ))
+    })?;
+
+    match child {
+        EphemerisNode::Barycenter { primary, secondary } => {
+            let primary_upper = primary.to_uppercase();
+            let secondary_upper = secondary.to_uppercase();
+            let state_primary =
+                spice.spkezr(&primary_upper, et, "J2000", "NONE", &parent_target)?;
+            let state_secondary =
+                spice.spkezr(&secondary_upper, et, "J2000", "NONE", &parent_target)?;
+            Ok([
+                0.5 * (state_primary[0] + state_secondary[0]),
+                0.5 * (state_primary[1] + state_secondary[1]),
+                0.5 * (state_primary[2] + state_secondary[2]),
+                0.5 * (state_primary[3] + state_secondary[3]),
+                0.5 * (state_primary[4] + state_secondary[4]),
+                0.5 * (state_primary[5] + state_secondary[5]),
+            ])
+        }
+        _ => {
+            let child_target = child.spice_target().ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "child node {:?} has no SPICE target",
+                    child
+                ))
+            })?;
+            spice.spkezr(&child_target, et, "J2000", "NONE", &parent_target)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -344,6 +492,145 @@ mod tests {
                 primary: "earth".into(),
                 secondary: "moon".into(),
             },
+        );
+    }
+
+    // -- translate_between -------------------------------------------------
+
+    /// Mock SPICE backend for translation tests.
+    struct TreeMockSpice;
+
+    impl SpiceBackend for TreeMockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, body: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body.to_uppercase()))
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut m = [[0.0f64; 6]; 6];
+            for i in 0..6 {
+                m[i][i] = 1.0;
+            }
+            Ok(m)
+        }
+        fn spkezr(
+            &self,
+            target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            // States relative to SSB in J2000:
+            let state_of = |body: &str| -> [f64; 6] {
+                match body.to_uppercase().as_str() {
+                    "SSB" => [0.0; 6],
+                    "SUN" => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "EARTH" => [1.5e8, 0.0, 0.0, 0.0, 30.0, 0.0],
+                    "MOON" => [1.5e8 + 384_400.0, 0.0, 0.0, 0.0, 31.0, 0.0],
+                    "MARS" => [2.2e8, 0.0, 0.0, 0.0, 24.0, 0.0],
+                    _ => [0.0; 6],
+                }
+            };
+            let t = state_of(target);
+            let o = state_of(observer);
+            Ok([
+                t[0] - o[0],
+                t[1] - o[1],
+                t[2] - o[2],
+                t[3] - o[3],
+                t[4] - o[4],
+                t[5] - o[5],
+            ])
+        }
+    }
+
+    #[test]
+    fn translate_same_node_is_identity() {
+        let spice = TreeMockSpice;
+        let earth = EphemerisNode::Body("earth".into());
+        let tf = translate_between(&earth, &earth, 0.0, &spice).unwrap();
+        assert!(tf.is_identity(1e-12));
+    }
+
+    #[test]
+    fn translate_earth_to_moon_shifts_by_moon_offset() {
+        let spice = TreeMockSpice;
+        let earth = EphemerisNode::Body("earth".into());
+        let moon = EphemerisNode::Body("moon".into());
+        let tf = translate_between(&earth, &moon, 0.0, &spice).unwrap();
+
+        // Applying the transform to origin [0,0,0,0,0,0] in the Earth frame
+        // should give the position/velocity in the Moon frame.
+        // Moon is at [1.5e8 + 384400, 0, 0, 0, 31, 0] relative to SSB
+        // Earth is at [1.5e8, 0, 0, 0, 30, 0] relative to SSB
+        // Translation T = target_to_lca - source_to_lca
+        //   source (Earth) -> LCA (Earth): [0,0,0,0,0,0]
+        //   target (Moon) -> Earth: Moon relative to Earth = [384400, 0, 0, 0, 1, 0]
+        // T = [384400, 0, 0, 0, 1, 0] - [0, 0, 0, 0, 0, 0] = [384400, 0, 0, 0, 1, 0]
+        // apply: p' = p - T = [0,0,0,0,0,0] - [384400,0,0,0,1,0] = [-384400, 0, 0, 0, -1, 0]
+        let result = tf.apply(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(
+            (result[0] - (-384_400.0)).abs() < 1e-6,
+            "x: expected -384400, got {}",
+            result[0]
+        );
+        assert!(
+            (result[4] - (-1.0)).abs() < 1e-6,
+            "vy: expected -1, got {}",
+            result[4]
+        );
+    }
+
+    #[test]
+    fn translate_earth_to_mars_via_ssb() {
+        let spice = TreeMockSpice;
+        let earth = EphemerisNode::Body("earth".into());
+        let mars = EphemerisNode::Body("mars".into());
+        let tf = translate_between(&earth, &mars, 0.0, &spice).unwrap();
+
+        // LCA = SSB
+        // source_to_lca (Earth→SSB): Earth relative to SSB = [1.5e8, 0, 0, 0, 30, 0]
+        // target_to_lca (Mars→SSB): Mars relative to SSB = [2.2e8, 0, 0, 0, 24, 0]
+        // T = [2.2e8 - 1.5e8, 0, 0, 0, 24-30, 0] = [7e7, 0, 0, 0, -6, 0]
+        // apply: p' = p - T = [0,0,0,0,0,0] - [7e7,0,0,0,-6,0] = [-7e7, 0, 0, 0, 6, 0]
+        let result = tf.apply(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let expected_x = 1.5e8 - 2.2e8; // -7e7
+        assert!(
+            (result[0] - expected_x).abs() < 1e-6,
+            "x: expected {}, got {}",
+            expected_x,
+            result[0]
+        );
+    }
+
+    #[test]
+    fn translate_moon_to_mars_via_ssb() {
+        let spice = TreeMockSpice;
+        let moon = EphemerisNode::Body("moon".into());
+        let mars = EphemerisNode::Body("mars".into());
+        let tf = translate_between(&moon, &mars, 0.0, &spice).unwrap();
+
+        // LCA = SSB
+        // source_to_lca (Moon→SSB): Moon→Earth + Earth→SSB
+        //   Moon relative to Earth = [384400, 0, 0, 0, 1, 0]
+        //   Earth relative to SSB = [1.5e8, 0, 0, 0, 30, 0]
+        //   total = [1.5e8 + 384400, 0, 0, 0, 31, 0]
+        // target_to_lca (Mars→SSB): Mars relative to SSB = [2.2e8, 0, 0, 0, 24, 0]
+        // T = [2.2e8 - (1.5e8+384400), 0, 0, 0, 24-31, 0]
+        // apply: p' = [0,0,0,0,0,0] - T
+        //   x = -T_x = (1.5e8 + 384400) - 2.2e8
+        let result = tf.apply(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let expected_x = (1.5e8 + 384_400.0) - 2.2e8;
+        assert!(
+            (result[0] - expected_x).abs() < 1e-6,
+            "x: expected {}, got {}",
+            expected_x,
+            result[0]
         );
     }
 }
