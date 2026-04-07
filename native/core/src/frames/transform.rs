@@ -12,10 +12,7 @@
 //! 2. Translate in J2000 (origin shift)
 //! 3. Rotate J2000 → target axes
 
-use super::{
-    frame::{Frame, FrameOrigin},
-    orientation, tree,
-};
+use super::{frame::Frame, orientation, tree};
 use crate::{
     errors::LeibnizResult,
     math::{add_mat3, add3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
@@ -378,21 +375,6 @@ impl<'s> FrameTransformService<'s> {
         Ok(r1.then(&t2).then(&r3))
     }
 
-    /// Compute the origin shift between two origins, expressed in J2000.
-    ///
-    /// Compatibility shim: delegates to the ephemeris tree walk in [`tree::translate_between`].
-    /// Kept because `trajectory/mod.rs` calls this method directly.
-    pub(crate) fn origin_shift_j2000(
-        &self,
-        source: &FrameOrigin,
-        target: &FrameOrigin,
-        et: f64,
-    ) -> LeibnizResult<FrameTransform> {
-        let source_node = tree::EphemerisNode::from_origin(source);
-        let target_node = tree::EphemerisNode::from_origin(target);
-        tree::translate_between(&source_node, &target_node, et, self.spice)
-    }
-
     /// Compute transforms for a sequence of epochs.
     ///
     /// This is the batch counterpart to [`Self::compute`]. Each per-epoch
@@ -427,7 +409,7 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
     use super::*;
-    use crate::frames::frame::{FrameAxes, InertialAxes, LocalOrbitalType};
+    use crate::frames::frame::{FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
 
     const TOL: f64 = 1e-12;
 

@@ -7,7 +7,7 @@ use crate::{
         rsw_basis_from_rv, vnb_basis_from_rv,
     },
     interpolation::interp_vector_at,
-    math::{mul_mat3_vec3, sub3},
+    math::{mul_mat3, mul_mat3_vec3, sub3, transpose3},
     spice::SpiceBackend,
 };
 
@@ -182,21 +182,22 @@ pub fn reframe_accel_diagnostics(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Inertial frames are identity (no rotation needed).
+/// Whether this frame is the propagation frame (ECLIPJ2000) and needs no rotation.
 fn is_identity_frame(frame: &Frame) -> bool {
-    matches!(frame.axes, FrameAxes::Inertial(_))
+    use crate::frames::frame::InertialAxes;
+    matches!(frame.axes, FrameAxes::Inertial(InertialAxes::EclipJ2000))
 }
 
 // ---------------------------------------------------------------------------
 // Rotation matrix computation (shared by single and batch paths)
 // ---------------------------------------------------------------------------
 
-/// Compute rotation matrices from J2000 to the target frame at the given
-/// diagnostic sample times.
+/// Compute rotation matrices from ECLIPJ2000 (the propagation frame) to the
+/// target display frame at the given diagnostic sample times.
 ///
-/// For synodic frames the orientation module is used (requires SPICE).
-/// For LVLH the reference trajectory states are required (they define the
-/// frame orientation).  For body-fixed frames only SPICE is needed.
+/// Accelerations during propagation are computed in ECLIPJ2000 (see
+/// `dynamics/n_body.rs`).  Every arm must produce rotations FROM ECLIPJ2000
+/// TO the target frame.
 fn compute_rotation_matrices(
     spice: Option<&dyn SpiceBackend>,
     frame: &Frame,
@@ -207,31 +208,48 @@ fn compute_rotation_matrices(
     reference_times: Option<&[f64]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
     match (&frame.origin, &frame.axes) {
-        // Inertial frames: identity.
-        (_, FrameAxes::Inertial(_)) => Ok(vec![
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-            diag_times.len()
-        ]),
+        // Inertial frames: ECLIPJ2000→target rotation (constant).
+        (_, FrameAxes::Inertial(ia)) => {
+            use crate::frames::frame::InertialAxes;
+            if *ia == InertialAxes::EclipJ2000 {
+                // Same as propagation frame: identity
+                return Ok(vec![
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                    diag_times.len()
+                ]);
+            }
+            // Constant rotation ECLIPJ2000→target (e.g. J2000 obliquity)
+            let sp = spice.ok_or_else(|| {
+                LeibnizError::Runtime(
+                    "non-ECLIPJ2000 inertial accel reframe requires SPICE backend".into(),
+                )
+            })?;
+            let rot = sp.pxform("ECLIPJ2000", ia.spice_name(), 0.0)?;
+            Ok(vec![rot; diag_times.len()])
+        }
 
-        // CR3BP synodic rotating and body orbital rotating: delegate to the
-        // orientation module which computes the synodic axes from SPICE
-        // ephemeris in J2000.
+        // CR3BP synodic and body-orbital rotating: orientation module gives
+        // synodic→J2000.  We need ECLIPJ2000→synodic, so compose:
+        //   ECLIPJ2000→J2000  (constant obliquity, from SPICE)
+        //   J2000→synodic     (inverse of orientation module output)
         (_, FrameAxes::Synodic { .. }) => {
             let sp = spice.ok_or_else(|| {
                 LeibnizError::Runtime(
                     "synodic accel reframe requires SPICE backend".into(),
                 )
             })?;
+            // Constant rotation ECLIPJ2000→J2000 (time-independent obliquity)
+            let eclip_to_j2000 = sp.pxform("ECLIPJ2000", "J2000", 0.0)?;
             diag_times
                 .iter()
                 .map(|&t| {
                     let xf = crate::frames::orientation::axes_rotation_to_j2000(
                         &frame.axes, t, Some(sp), None,
                     )?;
-                    // axes_rotation_to_j2000 gives synodic→J2000.
-                    // We need J2000→synodic (to reframe accel vectors into the
-                    // target frame), so take the inverse rotation.
-                    Ok(xf.inverse().rotation)
+                    // xf.rotation: synodic→J2000.  Transpose: J2000→synodic.
+                    let j2000_to_synodic = transpose3(xf.rotation);
+                    // Compose: ECLIPJ2000→synodic = J2000→synodic * ECLIPJ2000→J2000
+                    Ok(mul_mat3(j2000_to_synodic, eclip_to_j2000))
                 })
                 .collect()
         }
@@ -409,18 +427,15 @@ mod tests {
             Ok(String::new())
         }
         fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-            unimplemented!()
-        }
-        fn pxform_batch(
-            &self,
-            _from: &str,
-            _to: &str,
-            _ets: &[f64],
-        ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
-            unimplemented!()
+            // Identity rotation (tests don't distinguish ECLIPJ2000 from J2000)
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
         }
         fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
-            unimplemented!()
+            let mut m = [[0.0f64; 6]; 6];
+            for i in 0..6 {
+                m[i][i] = 1.0;
+            }
+            Ok(m)
         }
         fn spkezr(
             &self,
@@ -441,16 +456,17 @@ mod tests {
     }
 
     #[test]
-    fn identity_for_sun_inertial() {
+    fn identity_for_eclipj2000() {
         let diag = make_diagnostics(
             vec![0.0, 1.0],
             vec!["total".into()],
             vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         );
         let bundle = FrameBundle::new(vec![]).unwrap();
+        // ECLIPJ2000 is the propagation frame — identity, no SPICE needed
         let frame = Frame::new(
             FrameOrigin::Sun,
-            FrameAxes::Inertial(crate::frames::frame::InertialAxes::J2000),
+            FrameAxes::Inertial(crate::frames::frame::InertialAxes::EclipJ2000),
         );
         let ctx = AccelReframeContext {
             diagnostics: &diag,
@@ -465,13 +481,43 @@ mod tests {
     }
 
     #[test]
+    fn j2000_inertial_uses_obliquity_rotation() {
+        let diag = make_diagnostics(
+            vec![0.0],
+            vec!["total".into()],
+            vec![1.0, 0.0, 0.0],
+        );
+        let bundle = FrameBundle::new(vec![]).unwrap();
+        // J2000 is NOT the propagation frame — needs ECLIPJ2000→J2000 rotation
+        let frame = Frame::new(
+            FrameOrigin::Sun,
+            FrameAxes::Inertial(crate::frames::frame::InertialAxes::J2000),
+        );
+        let ctx = AccelReframeContext {
+            diagnostics: &diag,
+            frame: &frame,
+            body_ephemeris: &bundle,
+            ephemeris_times: &[],
+            trajectory_states: None,
+            trajectory_times: None,
+        };
+        // Without SPICE, should error (need pxform for obliquity)
+        assert!(reframe_accel_diagnostics(None, &ctx).is_err());
+        // With mock SPICE (identity pxform), should succeed
+        let mock = SynodicMockSpice;
+        let result = reframe_accel_diagnostics(Some(&mock), &ctx).unwrap();
+        // Mock pxform returns identity, so values unchanged
+        assert_eq!(result.values_flat, diag.values_flat);
+    }
+
+    #[test]
     fn batch_identity_clones_all() {
         let d1 = make_diagnostics(vec![0.0], vec!["a".into()], vec![1.0, 2.0, 3.0]);
         let d2 = make_diagnostics(vec![0.0], vec!["a".into()], vec![4.0, 5.0, 6.0]);
         let bundle = FrameBundle::new(vec![]).unwrap();
         let frame = Frame::new(
             FrameOrigin::Sun,
-            FrameAxes::Inertial(crate::frames::frame::InertialAxes::J2000),
+            FrameAxes::Inertial(crate::frames::frame::InertialAxes::EclipJ2000),
         );
         let req = BatchAccelReframeRequest {
             frame: &frame,

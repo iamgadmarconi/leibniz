@@ -453,13 +453,14 @@ impl Trajectory {
                 .unzip()
         } else {
             // Origin mismatch: shift origin via SPICE, then compute basis.
-            let svc = FrameTransformService::new(spice);
             states_6
                 .iter()
                 .zip(self.times.iter())
                 .map(|(s, &t)| {
                     let et = epoch_et + t;
-                    let shift = svc.origin_shift_j2000(&self.frame.origin, &target.origin, et)?;
+                    let source_node = crate::frames::tree::EphemerisNode::from_origin(&self.frame.origin);
+                    let target_node = crate::frames::tree::EphemerisNode::from_origin(&target.origin);
+                    let shift = crate::frames::tree::translate_between(&source_node, &target_node, et, spice)?;
                     let rel = shift.apply(s);
                     let r = [rel[0], rel[1], rel[2]];
                     let v = [rel[3], rel[4], rel[5]];
