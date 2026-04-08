@@ -1,18 +1,46 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
-from ..types.models.maneuvers import (
-    ManeuverObjective,
-    ObjectiveConstraints,
-    PlannedBurn,
-    RecipeInfo,
-    StepResult,
-)
-from ..types.models.state import DeltaV
 from .scenario import Scenario
 from .spacecraft import Spacecraft
+
+
+@dataclass
+class DeltaV:
+    """Impulsive velocity change [dvx, dvy, dvz] km/s in a reference frame."""
+    dvx: float
+    dvy: float
+    dvz: float
+    frame: str = "vnb"
+
+    def to_list(self) -> list[float]:
+        return [self.dvx, self.dvy, self.dvz]
+
+
+@dataclass
+class PlannedBurn:
+    epoch: float
+    delta_v: DeltaV
+    magnitude: float
+
+
+@dataclass
+class StepResult:
+    label: str
+    delta_v: DeltaV
+    n_burns: int
+
+
+@dataclass
+class RecipeInfo:
+    name: str
+    description: str
+    score: float
 
 
 class ManeuverPlan:
@@ -81,6 +109,11 @@ class Planner:
     A Planner is associated with a specific spacecraft but is not owned
     by it. The Simulation wires planners to spacecraft.
 
+    Objectives are plain dicts matching the native schema, e.g.::
+
+        planner.add_objective({"type": "set_apoapsis", "target_km": 500, "is_altitude": True})
+        planner.add_objective({"type": "circularize"})
+
     Usage::
 
         planner = Planner()
@@ -90,16 +123,14 @@ class Planner:
         planner.add_impulsive_burn(0.0, -0.05, 0.0, at_periapsis=True)
 
         # Or objective-based planning
-        planner.add_objective(
-            ElementTargetingObjective(target_km=500, is_altitude=True)
-        )
+        planner.add_objective({"type": "set_apoapsis", "target_km": 500, "is_altitude": True})
         plan = planner.solve(scenario, spacecraft)
     """
 
     def __init__(self) -> None:
         self._burns: list[_native.ImpulsiveBurn] = []
-        self._objectives: list[ManeuverObjective] = []
-        self._constraints: Optional[ObjectiveConstraints] = None
+        self._objectives: list[dict] = []
+        self._constraints: Optional[dict] = None
 
     # -- Properties ----------------------------------------------------------
 
@@ -108,7 +139,7 @@ class Planner:
         return list(self._burns)
 
     @property
-    def objectives(self) -> list[ManeuverObjective]:
+    def objectives(self) -> list[dict]:
         return list(self._objectives)
 
     @property
@@ -159,11 +190,11 @@ class Planner:
 
     # -- Objectives ----------------------------------------------------------
 
-    def add_objective(self, objective: ManeuverObjective) -> Planner:
+    def add_objective(self, objective: dict) -> Planner:
         self._objectives.append(objective)
         return self
 
-    def set_constraints(self, constraints: ObjectiveConstraints) -> Planner:
+    def set_constraints(self, constraints: dict) -> Planner:
         self._constraints = constraints
         return self
 
@@ -171,6 +202,14 @@ class Planner:
         self._objectives.clear()
         self._constraints = None
         return self
+
+    # -- Internal helpers ----------------------------------------------------
+
+    def _build_objective_dict(self) -> dict:
+        """Collapse objectives into a single dict (or sequence wrapper)."""
+        if len(self._objectives) == 1:
+            return self._objectives[0]
+        return {"type": "sequence", "objectives": list(self._objectives)}
 
     # -- Solve ---------------------------------------------------------------
 
@@ -192,20 +231,9 @@ class Planner:
         if scenario.dynamics is None:
             raise ValidationError("Scenario has no dynamics set.")
 
-        # Build context from scenario + spacecraft
         context = self._build_context(scenario, spacecraft)
-
-        # Build objective - single or sequence
-        if len(self._objectives) == 1:
-            objective_dict = self._objectives[0].model_dump()
-        else:
-            objective_dict = {
-                "type": "sequence",
-                "objectives": [o.model_dump() for o in self._objectives],
-            }
-
-        # Build constraints
-        constraints_dict = self._constraints.model_dump() if self._constraints else {}
+        objective_dict = self._build_objective_dict()
+        constraints_dict = self._constraints or {}
 
         result = _native.plan_objective(
             objective_dict, context, constraints_dict, strategy,
@@ -243,13 +271,7 @@ class Planner:
             raise ValidationError("No objectives set. Call add_objective() first.")
 
         context = self._build_context(scenario, spacecraft)
-
-        objective_dict = self._objectives[0].model_dump() if len(self._objectives) == 1 else {
-            "type": "sequence",
-            "objectives": [o.model_dump() for o in self._objectives],
-        }
-
-        result = _native.list_available_recipes(objective_dict, context)
+        result = _native.list_available_recipes(self._build_objective_dict(), context)
         return [RecipeInfo(**r) for r in result]
 
     # -- Context builder -----------------------------------------------------
@@ -265,7 +287,7 @@ class Planner:
         }
 
         if scenario.epoch is not None:
-            context["epoch"] = scenario.epoch.value
+            context["epoch"] = scenario.epoch
 
         # Resolve mu from dynamics
         if hasattr(dynamics, "mu") and dynamics.mu is not None:

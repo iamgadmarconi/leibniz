@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import numpy as np
 
 import leibniz._native as _native
 
-from ..types.models.frames import ReframeType
-from ..types.models.groundtrack import GroundTrack
+
+@dataclass
+class GroundTrack:
+    """Ground track projection of a trajectory onto a body's surface."""
+    latitudes: list[float] = field(default_factory=list)
+    longitudes: list[float] = field(default_factory=list)
+    altitudes: Optional[list[float]] = None
+    terminator: Optional[list[list[float]]] = None
 
 
 def _extract_epoch_et(trajectory: Any) -> Optional[float]:
@@ -33,11 +40,11 @@ class Frames:
         frames = Frames("earth")
 
         # Transform a full trajectory
-        lvlh_traj = frames.transform(trajectory, ReframeType.LVLH)
-        rotating = frames.transform(trajectory, ReframeType.BODY_FIXED_ROTATING)
+        lvlh_traj = frames.transform(trajectory, "lvlh")
+        rotating = frames.transform(trajectory, "body_fixed_rotating")
 
         # Compute basis vectors at each point
-        basis = frames.basis_vectors(trajectory, ReframeType.BODY_ORBITAL_ROTATING)
+        basis = frames.basis_vectors(trajectory, "body_orbital_rotating")
 
         # LVLH basis from spacecraft state
         lvlh = frames.lvlh_basis(trajectory)
@@ -57,7 +64,7 @@ class Frames:
     def transform(
         self,
         trajectory: Any,
-        frame_type: ReframeType,
+        frame_type: str,
     ) -> _native.Trajectory:
         """Transform a trajectory into a different reference frame.
 
@@ -73,7 +80,7 @@ class Frames:
     def basis_vectors(
         self,
         trajectory: Any,
-        frame_type: ReframeType,
+        frame_type: str,
         *,
         epoch_et: Optional[float] = None,
     ) -> dict[str, Any]:
@@ -89,7 +96,7 @@ class Frames:
         times = self._times_to_et(trajectory.times, resolved_epoch)
 
         return _native.compute_frame_xyz_basis(
-            frame_type.value,
+            frame_type,
             self._reference_body,
             np.asarray(times, dtype=np.float64),
             self._ctx,
@@ -148,7 +155,7 @@ class Frames:
         )
 
         if raw is None:
-            return GroundTrack(latitudes=[], longitudes=[])
+            return GroundTrack()
 
         latitudes = raw.lat
         longitudes = raw.lon
@@ -165,25 +172,29 @@ class Frames:
 
     # -- Internal helpers ----------------------------------------------------
 
-    def _resolve_frame(self, frame_type: ReframeType) -> _native.Frame:
-        """Map a ``ReframeType`` enum to a native ``Frame`` object."""
-        mapping = {
-            ReframeType.LVLH: lambda: _native.Frame.lvlh(self._reference_body),
-            ReframeType.VNB: lambda: _native.Frame.vnb(self._reference_body),
-            ReframeType.RTN: lambda: _native.Frame.rtn(self._reference_body),
-            ReframeType.BODY_FIXED_ROTATING: lambda: _native.Frame.body_fixed(self._reference_body),
-            ReframeType.BODY_INERTIAL: lambda: _native.Frame.body_j2000(self._reference_body),
-            ReframeType.SUN_INERTIAL: lambda: _native.Frame.sun_j2000(),
-            ReframeType.BODY_ORBITAL_ROTATING: lambda: _native.Frame.body_orbital_rotating(self._reference_body),
-            ReframeType.CR3BP_ROTATING: lambda: _native.Frame.cr3bp_synodic(
-                self._frame_params.get("primary_body", self._reference_body),
+    def _resolve_frame(self, frame_type: str) -> _native.Frame:
+        """Map a frame type string to a native ``Frame`` object."""
+        body = self._reference_body
+        if frame_type == "lvlh":
+            return _native.Frame.lvlh(body)
+        if frame_type == "vnb":
+            return _native.Frame.vnb(body)
+        if frame_type == "rtn":
+            return _native.Frame.rtn(body)
+        if frame_type == "body_fixed_rotating":
+            return _native.Frame.body_fixed(body)
+        if frame_type == "body_inertial":
+            return _native.Frame.body_j2000(body)
+        if frame_type == "sun_inertial":
+            return _native.Frame.sun_j2000()
+        if frame_type == "body_orbital_rotating":
+            return _native.Frame.body_orbital_rotating(body)
+        if frame_type == "cr3bp_rotating":
+            return _native.Frame.cr3bp_synodic(
+                self._frame_params.get("primary_body", body),
                 self._frame_params.get("secondary_body", ""),
-            ),
-        }
-        factory = mapping.get(frame_type)
-        if factory is None:
-            raise ValueError(f"Unsupported frame type: {frame_type}")
-        return factory()
+            )
+        raise ValueError(f"Unsupported frame type: {frame_type}")
 
     def _times_to_et(self, times: Any, epoch_et: Optional[float]) -> list[float]:
         if epoch_et is not None:

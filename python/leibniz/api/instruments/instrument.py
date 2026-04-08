@@ -1,14 +1,6 @@
 from __future__ import annotations
 
 
-from ...types.models.instrument import (
-    FovType,
-    IlluminationType,
-    InstrumentModel,
-    PointingType,
-)
-
-
 class Instrument:
     """A sensor/instrument that can be composed with any spacecraft.
 
@@ -24,32 +16,30 @@ class Instrument:
         self,
         name: str = "instrument",
         *,
-        fov_type: str | FovType = FovType.CIRCULAR,
+        fov_type: str = "circular",
         half_angle_deg: float = 30.0,
         cross_track_deg: float | None = None,
         along_track_deg: float | None = None,
-        pointing: str | PointingType = PointingType.NADIR,
+        pointing: str = "nadir",
         roll_deg: float = 0.0,
         pitch_deg: float = 0.0,
-        illumination: str | IlluminationType = IlluminationType.ANY,
+        illumination: str = "any",
         max_range_km: float | None = None,
         min_solar_exclusion_deg: float | None = None,
         mass_kg: float = 0.0,
     ) -> None:
-        self._model = InstrumentModel(
-            name=name,
-            fov_type=FovType(fov_type),
-            half_angle_deg=half_angle_deg,
-            cross_track_deg=cross_track_deg,
-            along_track_deg=along_track_deg,
-            pointing=PointingType(pointing),
-            roll_deg=roll_deg,
-            pitch_deg=pitch_deg,
-            illumination=IlluminationType(illumination),
-            max_range_km=max_range_km,
-            min_solar_exclusion_deg=min_solar_exclusion_deg,
-            mass_kg=mass_kg,
-        )
+        self._name = name
+        self._fov_type = fov_type
+        self._half_angle_deg = half_angle_deg
+        self._cross_track_deg = cross_track_deg
+        self._along_track_deg = along_track_deg
+        self._pointing = pointing
+        self._roll_deg = roll_deg
+        self._pitch_deg = pitch_deg
+        self._illumination = illumination
+        self._max_range_km = max_range_km
+        self._min_solar_exclusion_deg = min_solar_exclusion_deg
+        self._mass_kg = mass_kg
 
     @staticmethod
     def circular(
@@ -78,35 +68,29 @@ class Instrument:
 
     @property
     def name(self) -> str:
-        return self._model.name
-
-    @property
-    def model(self) -> InstrumentModel:
-        return self._model
+        return self._name
 
     def to_native(self):
         from leibniz._native import Sensor as NativeSensor
 
-        m = self._model
         return NativeSensor(
-            id=m.name,
-            fov_type=m.fov_type.value,
-            half_angle_deg=m.half_angle_deg,
-            cross_track_deg=m.cross_track_deg,
-            along_track_deg=m.along_track_deg,
-            pointing=m.pointing.value,
-            roll_deg=m.roll_deg,
-            pitch_deg=m.pitch_deg,
-            illumination=m.illumination.value,
-            max_range_km=m.max_range_km,
-            min_solar_exclusion_deg=m.min_solar_exclusion_deg,
+            id=self._name,
+            fov_type=self._fov_type,
+            half_angle_deg=self._half_angle_deg,
+            cross_track_deg=self._cross_track_deg,
+            along_track_deg=self._along_track_deg,
+            pointing=self._pointing,
+            roll_deg=self._roll_deg,
+            pitch_deg=self._pitch_deg,
+            illumination=self._illumination,
+            max_range_km=self._max_range_km,
+            min_solar_exclusion_deg=self._min_solar_exclusion_deg,
         )
 
     def __repr__(self) -> str:
-        m = self._model
-        if m.fov_type == FovType.CIRCULAR:
-            return f"Instrument({m.name!r}, circular, {m.half_angle_deg}\u00b0)"
+        if self._fov_type == "circular":
+            return f"Instrument({self._name!r}, circular, {self._half_angle_deg}\u00b0)"
         return (
-            f"Instrument({m.name!r}, rectangular, "
-            f"ct={m.cross_track_deg}\u00b0 at={m.along_track_deg}\u00b0)"
+            f"Instrument({self._name!r}, rectangular, "
+            f"ct={self._cross_track_deg}\u00b0 at={self._along_track_deg}\u00b0)"
         )
