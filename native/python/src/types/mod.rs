@@ -13,6 +13,7 @@ pub mod objectives;
 pub mod perturbation;
 pub mod propagation_request;
 pub mod result;
+pub mod scenario_spec;
 pub mod spice_result;
 pub mod trajectory;
 pub mod transfer;
@@ -85,6 +86,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<propagation_request::NBodyModel>()?;
     m.add_class::<propagation_request::DiagnosticsConfig>()?;
     m.add_class::<propagation_request::PyPropagationRequest>()?;
+    m.add_class::<scenario_spec::PyScenarioSpec>()?;
+    m.add_class::<scenario_spec::PySpacecraftSpec>()?;
     m.add_class::<coverage::Sensor>()?;
     m.add_class::<coverage::GroundStation>()?;
     m.add_class::<coverage::CoverageGrid>()?;

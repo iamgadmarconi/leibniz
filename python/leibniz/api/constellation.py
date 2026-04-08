@@ -7,9 +7,14 @@ from typing import Any
 import leibniz._native as _native
 
 
+_CTX = None
+
 def _body(name: str):
+    global _CTX
+    if _CTX is None:
+        _CTX = _native.Context()
     key = name.strip().lower()
-    b = _native.Context().bodies().get(key)
+    b = _CTX.bodies().get(key)
     if b is None:
         raise KeyError(f"Unknown body: {name}")
     return b
