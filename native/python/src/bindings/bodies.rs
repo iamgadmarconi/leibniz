@@ -6,7 +6,10 @@ use native_core::bodies::{
 use numpy::{PyArray1, PyArray2};
 use pyo3::{exceptions::PyKeyError, prelude::*, types::PyDict};
 
-use crate::{bindings::py_errors::to_py_err, types::context::PyContext};
+use crate::{
+    bindings::py_errors::to_py_err,
+    types::{context::PyContext, spice_result::SpiceSpinAngles},
+};
 
 // ---------------------------------------------------------------------------
 // PyCelestialBody
@@ -136,9 +139,11 @@ impl PyCelestialBody {
         frame: &str,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let ctx = ctx.inner;
-        let states = self
-            .inner
-            .states_at(&epochs, &observer.inner, frame, ctx.spice())
+        let body = self.inner.clone();
+        let observer_inner = observer.inner.clone();
+        let frame = frame.to_owned();
+        let states = py
+            .detach(move || body.states_at(&epochs, &observer_inner, &frame, ctx.spice()))
             .map_err(to_py_err)?;
         let rows: Vec<Vec<f64>> = states.into_iter().map(|s| s.to_vec()).collect();
         PyArray2::from_vec2(py, &rows)
@@ -367,6 +372,7 @@ impl PyBodyRegistry {
     #[pyo3(signature = (names, epochs, observer, ctx, frame = "ECLIPJ2000"))]
     fn states_for_bodies(
         &self,
+        py: Python<'_>,
         names: Vec<String>,
         epochs: Vec<f64>,
         observer: &str,
@@ -374,12 +380,79 @@ impl PyBodyRegistry {
         frame: &str,
     ) -> PyResult<PyMultiBodyStates> {
         let ctx = ctx.inner;
-        let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        let inner = self
-            .inner
-            .states_for_bodies(&name_refs, &epochs, observer, frame, ctx.spice())
+        let registry = self.inner.clone();
+        let observer = observer.to_owned();
+        let frame = frame.to_owned();
+        let inner = py
+            .detach(move || {
+                let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                registry.states_for_bodies(&name_refs, &epochs, &observer, &frame, ctx.spice())
+            })
             .map_err(to_py_err)?;
         Ok(PyMultiBodyStates { inner })
+    }
+
+    /// Batch spin angles for named bodies at an epoch.
+    ///
+    /// Returns a dict-like `SpiceSpinAngles` mapping body name → angle (radians).
+    /// Bodies without IAU frame coverage are silently skipped.
+    fn spin_angles(&self, names: Vec<String>, epoch_et: f64, ctx: &PyContext) -> SpiceSpinAngles {
+        let spice = ctx.inner.spice();
+        let mut out_names = Vec::new();
+        let mut out_angles = Vec::new();
+        for name in &names {
+            if let Some(body) = self.inner.get(name) {
+                if let Some(angle) = body.spin_angle_at(epoch_et, spice) {
+                    out_names.push(name.clone());
+                    out_angles.push(angle);
+                }
+            }
+        }
+        SpiceSpinAngles {
+            names: out_names,
+            angles: out_angles,
+        }
+    }
+
+    /// Build tabulated ephemeris for bodies at sample times.
+    ///
+    /// Returns a list of dicts, each with: `body_id`, `mu`, `radius_km`,
+    /// `min_flyby_altitude_km`, `times`, `positions` (flat), `velocities` (flat).
+    #[pyo3(signature = (names, sample_times, observer, frame, ctx))]
+    fn build_ephemeris_tables(
+        &self,
+        py: Python<'_>,
+        names: Vec<String>,
+        sample_times: Vec<f64>,
+        observer: &str,
+        frame: &str,
+        ctx: &PyContext,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let tables = self
+            .inner
+            .build_ephemeris_tables(
+                &name_refs,
+                &sample_times,
+                observer,
+                frame,
+                ctx.inner.spice(),
+            )
+            .map_err(to_py_err)?;
+
+        let mut result = Vec::with_capacity(tables.len());
+        for table in tables {
+            let dict = PyDict::new(py);
+            dict.set_item("body_id", &table.body_id)?;
+            dict.set_item("mu", table.mu)?;
+            dict.set_item("radius_km", table.radius_km)?;
+            dict.set_item("min_flyby_altitude_km", table.min_flyby_altitude_km)?;
+            dict.set_item("times", &table.times)?;
+            dict.set_item("positions", &table.positions)?;
+            dict.set_item("velocities", &table.velocities)?;
+            result.push(dict.into_any().unbind());
+        }
+        Ok(result)
     }
 
     fn __repr__(&self) -> String {

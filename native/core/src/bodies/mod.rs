@@ -246,6 +246,7 @@ pub fn global_body_registry() -> &'static BodyRegistry {
 ///
 /// Populated from a static catalog via [`BodyRegistry::default_solar_system()`],
 /// extensible at runtime for asteroids, comets, and custom bodies.
+#[derive(Clone)]
 pub struct BodyRegistry {
     bodies: HashMap<String, CelestialBody>,
 }

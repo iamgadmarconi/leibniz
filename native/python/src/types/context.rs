@@ -1,7 +1,10 @@
 use native_core::{bodies::global_body_registry, context::Context, spice::global_native_spice};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::{bindings::py_errors::to_py_err, types::spice_result::SpiceBodyStates};
+use crate::{
+    bindings::{bodies::PyBodyRegistry, py_errors::to_py_err},
+    types::spice_result::SpiceBodyStates,
+};
 
 /// Python-visible context wrapping the core `Context<'static>`.
 ///
@@ -135,6 +138,13 @@ impl PyContext {
             .spice()
             .pxform_batch(from_frame, to_frame, &times)
             .map_err(to_py_err)
+    }
+
+    /// Access the body registry.
+    fn bodies(&self) -> PyBodyRegistry {
+        PyBodyRegistry {
+            inner: self.inner.bodies().clone(),
+        }
     }
 
     fn __repr__(&self) -> &'static str {

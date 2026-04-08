@@ -25,6 +25,7 @@ use crate::{
     frame_params = None,
 ))]
 fn compute_frame_xyz_basis<'py>(
+    py: Python<'py>,
     frame_type: &str,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
@@ -34,33 +35,36 @@ fn compute_frame_xyz_basis<'py>(
     let ctx = ctx.inner;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let frame_params_map = extract_frame_params(frame_params)?;
+    let frame_type = frame_type.to_owned();
+    let reference_body = reference_body.to_owned();
 
-    let frame =
-        frames::Frame::parse(frame_type, reference_body, &frame_params_map).map_err(to_py_err)?;
-    let body_names = frame.required_body_names();
-    let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-    let bundle = ctx
-        .bodies()
-        .build_frame_bundle(&name_refs, &times, ctx.spice())
+    let result = py
+        .detach(move || {
+            let frame = frames::Frame::parse(&frame_type, &reference_body, &frame_params_map)?;
+            let body_names = frame.required_body_names();
+            let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+            let bundle = ctx
+                .bodies()
+                .build_frame_bundle(&name_refs, &times, ctx.spice())?;
+
+            let frame_ctx = frames::FrameContext {
+                body_ephemeris: &bundle,
+                trajectory_states: None,
+                sample_times: Some(&times),
+                trajectory_times: None,
+                reference_states: None,
+                reference_times: None,
+            };
+
+            frame_xyz_basis(
+                Some(ctx.spice()),
+                &frame_type,
+                &reference_body,
+                &frame_params_map,
+                &frame_ctx,
+            )
+        })
         .map_err(to_py_err)?;
-
-    let frame_ctx = frames::FrameContext {
-        body_ephemeris: &bundle,
-        trajectory_states: None,
-        sample_times: Some(&times),
-        trajectory_times: None,
-        reference_states: None,
-        reference_times: None,
-    };
-
-    let result = frame_xyz_basis(
-        Some(ctx.spice()),
-        frame_type,
-        reference_body,
-        &frame_params_map,
-        &frame_ctx,
-    )
-    .map_err(to_py_err)?;
 
     Ok(FrameXyzBasisResult::from_basis(
         result.frame_type,
@@ -77,6 +81,7 @@ fn compute_frame_xyz_basis<'py>(
     sample_times = None
 ))]
 fn compute_lvlh_basis<'py>(
+    py: Python<'py>,
     trajectory_states: PyReadonlyArray2<'py, f64>,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     ref_positions: Option<PyReadonlyArray2<'py, f64>>,
@@ -128,14 +133,17 @@ fn compute_lvlh_basis<'py>(
 
     let sample_times = sample_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 
-    let result = lvlh_basis(
-        &states,
-        traj_times.as_deref(),
-        ref_pos.as_deref(),
-        ref_vel.as_deref(),
-        sample_times.as_deref(),
-    )
-    .map_err(to_py_err)?;
+    let result = py
+        .detach(move || {
+            lvlh_basis(
+                &states,
+                traj_times.as_deref(),
+                ref_pos.as_deref(),
+                ref_vel.as_deref(),
+                sample_times.as_deref(),
+            )
+        })
+        .map_err(to_py_err)?;
 
     Ok(LvlhBasisResult::from_basis(&result.basis))
 }
@@ -151,6 +159,7 @@ fn compute_lvlh_basis<'py>(
     frame_params = None,
 ))]
 fn compute_frame_vectors<'py>(
+    py: Python<'py>,
     frame_type: &str,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
@@ -162,33 +171,34 @@ fn compute_frame_vectors<'py>(
     let ctx = ctx.inner;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let frame_params_map = extract_frame_params(frame_params)?;
-
-    let frame =
-        frames::Frame::parse(frame_type, reference_body, &frame_params_map).map_err(to_py_err)?;
-    let body_names = frame.required_body_names();
-    let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-    let bundle = ctx
-        .bodies()
-        .build_frame_bundle(&name_refs, &times, ctx.spice())
-        .map_err(to_py_err)?;
-
     let states = py_states_to_vec(trajectory_states)?;
     let traj_times = trajectory_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
+    let frame_type = frame_type.to_owned();
+    let reference_body = reference_body.to_owned();
 
-    let request = FrameVectorsRequest {
-        body_ephemeris: bundle,
-        trajectory_states: states,
-        sample_times: Some(times),
-        trajectory_times: traj_times,
-    };
+    let result = py
+        .detach(move || {
+            let frame = frames::Frame::parse(&frame_type, &reference_body, &frame_params_map)?;
+            let body_names = frame.required_body_names();
+            let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+            let bundle = ctx
+                .bodies()
+                .build_frame_bundle(&name_refs, &times, ctx.spice())?;
 
-    let result = request
-        .compute(
-            Some(ctx.spice()),
-            frame_type,
-            reference_body,
-            &frame_params_map,
-        )
+            let request = FrameVectorsRequest {
+                body_ephemeris: bundle,
+                trajectory_states: states,
+                sample_times: Some(times),
+                trajectory_times: traj_times,
+            };
+
+            request.compute(
+                Some(ctx.spice()),
+                &frame_type,
+                &reference_body,
+                &frame_params_map,
+            )
+        })
         .map_err(to_py_err)?;
 
     Ok(FrameVectorsBundleResult::from_bundle(&result))

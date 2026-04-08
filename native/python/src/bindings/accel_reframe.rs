@@ -63,7 +63,7 @@ fn pack_accel_result(diag: &AccelDiagnostics) -> crate::types::result::Accelerat
     reference_index = 0,
 ))]
 fn reframe_accel_diagnostics<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     diagnostics_list: &Bound<'py, PyList>,
     frame_type: &str,
     reference_body: &str,
@@ -76,16 +76,8 @@ fn reframe_accel_diagnostics<'py>(
 ) -> PyResult<Vec<Option<crate::types::result::AccelerationDiagnostics>>> {
     let ctx = ctx.inner;
     let frame_params_map = extract_frame_params(frame_params)?;
-    let frame = native_core::frames::Frame::parse(frame_type, reference_body, &frame_params_map)
-        .map_err(to_py_err)?;
-    let body_names = frame.required_body_names();
-    let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-    let bundle = ctx
-        .bodies()
-        .build_frame_bundle(&name_refs, &sample_times, ctx.spice())
-        .map_err(to_py_err)?;
 
-    // Parse all diagnostics up-front.
+    // Parse all diagnostics up-front (GIL held).
     let parsed: Vec<Option<AccelDiagnostics>> = (0..diagnostics_list.len())
         .map(|i| {
             let item = diagnostics_list.get_item(i)?;
@@ -114,17 +106,32 @@ fn reframe_accel_diagnostics<'py>(
         None
     };
 
-    let request = BatchAccelReframeRequest {
-        frame: &frame,
-        body_ephemeris: &bundle,
-        ephemeris_times: &sample_times,
-        diagnostics_list: &parsed,
-        reference_states: ref_states.as_deref(),
-        reference_times: Some(&trajectory_times),
-    };
+    let frame_type = frame_type.to_owned();
+    let reference_body = reference_body.to_owned();
 
-    let results =
-        batch_reframe_accel_diagnostics(Some(ctx.spice()), &request).map_err(to_py_err)?;
+    // GIL released: SPICE queries + batch reframe computation.
+    let results = py
+        .detach(move || {
+            let frame =
+                native_core::frames::Frame::parse(&frame_type, &reference_body, &frame_params_map)?;
+            let body_names = frame.required_body_names();
+            let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+            let bundle = ctx
+                .bodies()
+                .build_frame_bundle(&name_refs, &sample_times, ctx.spice())?;
+
+            let request = BatchAccelReframeRequest {
+                frame: &frame,
+                body_ephemeris: &bundle,
+                ephemeris_times: &sample_times,
+                diagnostics_list: &parsed,
+                reference_states: ref_states.as_deref(),
+                reference_times: Some(&trajectory_times),
+            };
+
+            batch_reframe_accel_diagnostics(Some(ctx.spice()), &request)
+        })
+        .map_err(to_py_err)?;
 
     // Pack results as typed objects.
     Ok(results
@@ -141,6 +148,7 @@ fn reframe_accel_diagnostics<'py>(
 #[pyfunction]
 #[pyo3(signature = (diagnostics, from_frame, to_frame, epoch, ctx))]
 fn reframe_accel_spice_constant<'py>(
+    py: Python<'py>,
     diagnostics: &Bound<'py, PyDict>,
     from_frame: &str,
     to_frame: &str,
@@ -151,14 +159,17 @@ fn reframe_accel_spice_constant<'py>(
     let diag = parse_accel_dict(diagnostics)?;
     let from_axes = FrameAxes::from_spice_name(from_frame).map_err(to_py_err)?;
     let to_axes = FrameAxes::from_spice_name(to_frame).map_err(to_py_err)?;
-    let result = native_core::frames::accel_reframe::reframe_accel_constant(
-        Some(ctx.spice()),
-        &diag,
-        &from_axes,
-        &to_axes,
-        epoch,
-    )
-    .map_err(to_py_err)?;
+    let result = py
+        .detach(move || {
+            native_core::frames::accel_reframe::reframe_accel_constant(
+                Some(ctx.spice()),
+                &diag,
+                &from_axes,
+                &to_axes,
+                epoch,
+            )
+        })
+        .map_err(to_py_err)?;
     Ok(pack_accel_result(&result))
 }
 
