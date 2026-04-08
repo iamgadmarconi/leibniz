@@ -1,3 +1,4 @@
+pub mod access;
 pub mod burn;
 pub mod constellation_result;
 pub mod coverage;
@@ -93,6 +94,10 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<coverage_result::CoverageGridResult>()?;
     m.add_class::<coverage_result::CoverageBatchItemResult>()?;
     m.add_class::<coverage_result::CoverageBatchResult>()?;
+    m.add_class::<access::PyStateProvider>()?;
+    m.add_class::<access::PyAccessConstraint>()?;
+    m.add_class::<access::PyAccessWindow>()?;
+    m.add_class::<access::PyAccessConfig>()?;
     m.add_class::<constellation_result::WalkerCandidate>()?;
     m.add_class::<constellation_result::WalkerSizingResult>()?;
     m.add_class::<constellation_result::J2SecularRates>()?;
