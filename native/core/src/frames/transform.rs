@@ -14,9 +14,9 @@
 
 use super::{frame::Frame, orientation, tree};
 use crate::{
+    context::Context,
     errors::LeibnizResult,
     numerics::math::{add_mat3, add3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
-    spice::SpiceBackend,
 };
 
 // ---------------------------------------------------------------------------
@@ -332,12 +332,12 @@ impl FrameTransform {
 /// 2. Translate in J2000 (origin shift via SPICE `spkezr`)
 /// 3. Rotate J2000 → target axes
 pub struct FrameTransformService<'s> {
-    spice: &'s dyn SpiceBackend,
+    ctx: &'s Context<'s>,
 }
 
 impl<'s> FrameTransformService<'s> {
-    pub fn new(spice: &'s dyn SpiceBackend) -> Self {
-        Self { spice }
+    pub fn new(ctx: &'s Context<'s>) -> Self {
+        Self { ctx }
     }
 
     /// Compute the transform from `source` to `target` at epoch `et`.
@@ -360,20 +360,20 @@ impl<'s> FrameTransformService<'s> {
         let r1 = orientation::axes_rotation_to_j2000(
             &source.axes,
             et,
-            Some(self.spice),
+            Some(self.ctx),
             spacecraft_state,
         )?;
 
         // Step 2: Translate in J2000 (ephemeris tree walk)
         let source_node = tree::EphemerisNode::from_origin(&source.origin);
         let target_node = tree::EphemerisNode::from_origin(&target.origin);
-        let t2 = tree::translate_between(&source_node, &target_node, et, self.spice)?;
+        let t2 = tree::translate_between(&source_node, &target_node, et, self.ctx)?;
 
         // Step 3: Rotate J2000 → target axes
         let r3 = orientation::j2000_to_axes_rotation(
             &target.axes,
             et,
-            Some(self.spice),
+            Some(self.ctx),
             spacecraft_state,
         )?;
 
@@ -415,7 +415,11 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
     use super::*;
-    use crate::frames::frame::{FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
+    use crate::{
+        bodies::BodyRegistry,
+        frames::frame::{FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
+        spice::SpiceBackend,
+    };
 
     const TOL: f64 = 1e-12;
 
@@ -727,7 +731,9 @@ mod tests {
     #[test]
     fn service_same_frame_is_identity() {
         let mock = MockSpice::new();
-        let service = FrameTransformService::new(&mock);
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&mock, &bodies);
+        let service = FrameTransformService::new(&ctx);
         let frame = Frame::body_j2000("earth");
         let tf = service.compute(&frame, &frame, 0.0, None).unwrap();
         assert!(tf.is_identity(TOL));
@@ -736,7 +742,9 @@ mod tests {
     #[test]
     fn service_same_axes_different_origin_shifts_position() {
         let mock = MockSpice::new();
-        let service = FrameTransformService::new(&mock);
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&mock, &bodies);
+        let service = FrameTransformService::new(&ctx);
         let earth_j2000 = Frame::body_j2000("earth");
         let sun_j2000 = Frame::new(FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000));
 
@@ -767,7 +775,9 @@ mod tests {
     #[test]
     fn service_rejects_unknown_axes() {
         let mock = MockSpice::new();
-        let service = FrameTransformService::new(&mock);
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&mock, &bodies);
+        let service = FrameTransformService::new(&ctx);
         let unknown_frame = Frame::new(FrameOrigin::Sun, FrameAxes::Unknown);
         let j2000 = Frame::body_j2000("earth");
         assert!(service.compute(&unknown_frame, &j2000, 0.0, None).is_err());
@@ -780,7 +790,9 @@ mod tests {
     #[test]
     fn compute_batch_matches_individual_computes() {
         let mock = MockSpice::new();
-        let service = FrameTransformService::new(&mock);
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&mock, &bodies);
+        let service = FrameTransformService::new(&ctx);
         let source = Frame::body_j2000("earth");
         let target = Frame::new(FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000));
 
@@ -808,7 +820,9 @@ mod tests {
     #[test]
     fn compute_batch_empty_epochs() {
         let mock = MockSpice::new();
-        let service = FrameTransformService::new(&mock);
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&mock, &bodies);
+        let service = FrameTransformService::new(&ctx);
         let frame = Frame::body_j2000("earth");
         let batch = service.compute_batch(&frame, &frame, &[], None).unwrap();
         assert!(batch.is_empty());
@@ -817,7 +831,9 @@ mod tests {
     #[test]
     fn compute_batch_single_epoch() {
         let mock = MockSpice::new();
-        let service = FrameTransformService::new(&mock);
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&mock, &bodies);
+        let service = FrameTransformService::new(&ctx);
         let source = Frame::body_j2000("earth");
         let target = Frame::new(FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000));
         let batch = service
@@ -851,7 +867,9 @@ mod tests {
     #[test]
     fn service_moon_to_mars_via_tree() {
         let mock = MockSpice::new();
-        let service = FrameTransformService::new(&mock);
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&mock, &bodies);
+        let service = FrameTransformService::new(&ctx);
         let moon_j2000 = Frame::body_j2000("moon");
         let mars_j2000 = Frame::body_j2000("mars");
         let result = service.compute(&moon_j2000, &mars_j2000, 0.0, None);

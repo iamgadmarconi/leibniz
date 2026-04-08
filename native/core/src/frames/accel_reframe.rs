@@ -1,4 +1,5 @@
 use crate::{
+    context::Context,
     dynamics::perturbations::AccelDiagnostics,
     errors::{LeibnizError, LeibnizResult},
     frames::{
@@ -9,7 +10,6 @@ use crate::{
         interpolation::interp_vector_at,
         math::{mul_mat3_vec3, sub3},
     },
-    spice::SpiceBackend,
 };
 
 // ---------------------------------------------------------------------------
@@ -45,7 +45,7 @@ pub struct BatchAccelReframeRequest<'a> {
 /// step sizes), so matrices are computed per unique sample-time set.  In
 /// practice most simulations share a single set.
 pub fn batch_reframe_accel_diagnostics(
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     request: &BatchAccelReframeRequest<'_>,
 ) -> LeibnizResult<Vec<Option<AccelDiagnostics>>> {
     // Identity frames: clone everything unchanged.
@@ -74,7 +74,7 @@ pub fn batch_reframe_accel_diagnostics(
     if all_share_times {
         // Fast path: one set of rotation matrices for all trajectories.
         let rotations = compute_rotation_matrices(
-            spice,
+            ctx,
             request.frame,
             request.body_ephemeris,
             request.ephemeris_times,
@@ -97,7 +97,7 @@ pub fn batch_reframe_accel_diagnostics(
                     return Ok(None);
                 };
                 let rotations = compute_rotation_matrices(
-                    spice,
+                    ctx,
                     request.frame,
                     request.body_ephemeris,
                     request.ephemeris_times,
@@ -122,7 +122,7 @@ pub fn batch_reframe_accel_diagnostics(
 /// sample in the diagnostics.  This is the right tool for fixed-orientation
 /// frame pairs (e.g. J2000 → ECLIPJ2000).
 pub fn reframe_accel_constant(
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     diagnostics: &AccelDiagnostics,
     from_axes: &FrameAxes,
     to_axes: &FrameAxes,
@@ -135,7 +135,7 @@ pub fn reframe_accel_constant(
         return Ok(diagnostics.clone());
     }
     let rot =
-        crate::frames::orientation::rotation_between(from_axes, to_axes, epoch_et, spice, None)?;
+        crate::frames::orientation::rotation_between(from_axes, to_axes, epoch_et, ctx, None)?;
     let n_samples = diagnostics.sample_times.len();
     let rotations = vec![rot; n_samples];
     Ok(apply_rotations(diagnostics, &rotations))
@@ -157,26 +157,26 @@ pub struct AccelReframeContext<'a> {
 
 /// Rotate a single trajectory's acceleration diagnostics into the target frame.
 pub fn reframe_accel_diagnostics(
-    spice: Option<&dyn SpiceBackend>,
-    ctx: &AccelReframeContext<'_>,
+    ctx: Option<&Context<'_>>,
+    reframe_ctx: &AccelReframeContext<'_>,
 ) -> LeibnizResult<AccelDiagnostics> {
-    let diag = ctx.diagnostics;
+    let diag = reframe_ctx.diagnostics;
     if diag.sample_times.is_empty() || diag.term_ids.is_empty() || diag.values_flat.is_empty() {
         return Ok(diag.clone());
     }
 
-    if is_identity_frame(ctx.frame) {
+    if is_identity_frame(reframe_ctx.frame) {
         return Ok(diag.clone());
     }
 
     let rotations = compute_rotation_matrices(
-        spice,
-        ctx.frame,
-        ctx.body_ephemeris,
-        ctx.ephemeris_times,
+        ctx,
+        reframe_ctx.frame,
+        reframe_ctx.body_ephemeris,
+        reframe_ctx.ephemeris_times,
         &diag.sample_times,
-        ctx.trajectory_states,
-        ctx.trajectory_times,
+        reframe_ctx.trajectory_states,
+        reframe_ctx.trajectory_times,
     )?;
     Ok(apply_rotations(diag, &rotations))
 }
@@ -201,7 +201,7 @@ fn is_identity_frame(frame: &Frame) -> bool {
 /// `dynamics/n_body.rs`).  Every arm must produce rotations FROM ECLIPJ2000
 /// TO the target frame.
 fn compute_rotation_matrices(
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     frame: &Frame,
     body_ephemeris: &FrameBundle,
     ephemeris_times: &[f64],
@@ -303,7 +303,7 @@ fn compute_rotation_matrices(
                 &source_axes,
                 &frame.axes,
                 t,
-                spice,
+                ctx,
                 sc_state,
             )
         })
@@ -347,7 +347,10 @@ fn apply_rotations(diag: &AccelDiagnostics, rotations: &[[[f64; 3]; 3]]) -> Acce
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{errors::LeibnizResult, frames::frame::FrameOrigin, numerics::math::norm3};
+    use crate::{
+        bodies::BodyRegistry, errors::LeibnizResult, frames::frame::FrameOrigin,
+        numerics::math::norm3, spice::SpiceBackend,
+    };
 
     fn make_diagnostics(
         sample_times: Vec<f64>,
@@ -450,7 +453,9 @@ mod tests {
         assert!(reframe_accel_diagnostics(None, &ctx).is_err());
         // With mock SPICE (identity pxform), should succeed
         let mock = SynodicMockSpice;
-        let result = reframe_accel_diagnostics(Some(&mock), &ctx).unwrap();
+        let bodies = BodyRegistry::new();
+        let domain_ctx = Context::new(&mock, &bodies);
+        let result = reframe_accel_diagnostics(Some(&domain_ctx), &ctx).unwrap();
         // Mock pxform returns identity, so values unchanged
         assert_eq!(result.values_flat, diag.values_flat);
     }
@@ -502,7 +507,9 @@ mod tests {
             reference_times: None,
         };
         let mock = SynodicMockSpice;
-        let results = batch_reframe_accel_diagnostics(Some(&mock), &req).unwrap();
+        let bodies = BodyRegistry::new();
+        let domain_ctx = Context::new(&mock, &bodies);
+        let results = batch_reframe_accel_diagnostics(Some(&domain_ctx), &req).unwrap();
         assert_eq!(results.len(), 2);
         // Both should be rotated; norms preserved
         let n1 = norm3([
@@ -534,6 +541,8 @@ mod tests {
         );
         let times = [100.0];
         let mock = SynodicMockSpice;
+        let bodies = BodyRegistry::new();
+        let domain_ctx = Context::new(&mock, &bodies);
         let ctx = AccelReframeContext {
             diagnostics: &diag,
             frame: &frame,
@@ -542,7 +551,7 @@ mod tests {
             trajectory_states: None,
             trajectory_times: None,
         };
-        let result = reframe_accel_diagnostics(Some(&mock), &ctx).unwrap();
+        let result = reframe_accel_diagnostics(Some(&domain_ctx), &ctx).unwrap();
         let rotated_norm = norm3([
             result.values_flat[0],
             result.values_flat[1],
@@ -645,7 +654,9 @@ mod tests {
 
         let from = FrameAxes::Inertial(InertialAxes::J2000);
         let to = FrameAxes::Inertial(InertialAxes::EclipJ2000);
-        let result = reframe_accel_constant(Some(&MockSpice), &diag, &from, &to, 0.0).unwrap();
+        let bodies = BodyRegistry::new();
+        let domain_ctx = Context::new(&MockSpice, &bodies);
+        let result = reframe_accel_constant(Some(&domain_ctx), &diag, &from, &to, 0.0).unwrap();
 
         // [1,0,0] rotated 90 degrees about Z => [0,1,0]
         assert!((result.values_flat[0]).abs() < 1e-12);

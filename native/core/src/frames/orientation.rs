@@ -6,13 +6,13 @@
 
 use super::transform::FrameTransform;
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     frames::{
         frame::{FrameAxes, InertialAxes, LocalOrbitalType},
         rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
     },
     numerics::math::{mul_mat3, transpose3},
-    spice::SpiceBackend,
 };
 
 // ---------------------------------------------------------------------------
@@ -24,14 +24,14 @@ use crate::{
 /// This is the "upward" direction in the orientation tree: it transforms
 /// vectors expressed in `axes` into J2000.
 ///
-/// * `spice` — required for `Inertial` (non-J2000/ICRF), `BodyFixed`, and
+/// * `ctx` — required for `Inertial` (non-J2000/ICRF), `BodyFixed`, and
 ///   `Synodic` axes. Pass `None` only when the axes are J2000/ICRF or
 ///   `LocalOrbital`.
 /// * `spacecraft_state` — required for `LocalOrbital` axes.
 pub fn axes_rotation_to_j2000(
     axes: &FrameAxes,
     et: f64,
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     spacecraft_state: Option<&[f64; 6]>,
 ) -> LeibnizResult<FrameTransform> {
     match axes {
@@ -40,20 +40,20 @@ pub fn axes_rotation_to_j2000(
                 return Ok(FrameTransform::identity());
             }
             // Rotation from this inertial frame to J2000
-            let sp = require_spice(spice, ia.spice_name())?;
-            let m = sp.sxform(ia.spice_name(), "J2000", et)?;
+            let ctx = require_ctx(ctx, ia.spice_name())?;
+            let m = ctx.spice().sxform(ia.spice_name(), "J2000", et)?;
             Ok(FrameTransform::from_sxform(&m))
         }
         FrameAxes::BodyFixed(body) => {
-            let sp = require_spice(spice, "body-fixed")?;
+            let ctx = require_ctx(ctx, "body-fixed")?;
+            let sp = ctx.spice();
             let fixed_frame = sp.validate_body_fixed_frame(body)?;
             let m = sp.sxform(&fixed_frame, "J2000", et)?;
             Ok(FrameTransform::from_sxform(&m))
         }
         FrameAxes::Synodic { primary, secondary } => {
-            let sp = require_spice(spice, "synodic")?;
-            // Synodic -> J2000: transpose of the synodic rotation matrix
-            let (r, r_dot) = synodic_rotation_at(sp, primary, secondary, et)?;
+            let ctx = require_ctx(ctx, "synodic")?;
+            let (r, r_dot) = synodic_rotation_at(ctx, primary, secondary, et)?;
             // synodic_rotation_matrix rows are the synodic axes in J2000,
             // so R maps J2000->synodic. To go synodic->J2000, use R^T.
             Ok(FrameTransform::from_rotation_with_rate(
@@ -86,14 +86,13 @@ pub fn axes_rotation_to_j2000(
 pub fn axes_rotation_to_j2000_batch(
     axes: &FrameAxes,
     epochs: &[f64],
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     spacecraft_states: Option<&[&[f64; 6]]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
     // Body-fixed fast path: pxform_batch under single lock
     if let FrameAxes::BodyFixed(body) = axes {
-        let sp = spice.ok_or_else(|| {
-            LeibnizError::validation("body-fixed batch rotation requires SPICE backend")
-        })?;
+        let ctx = require_ctx(ctx, "body-fixed batch")?;
+        let sp = ctx.spice();
         let fixed_frame = sp.validate_body_fixed_frame(body)?;
         // pxform(fixed_frame, "J2000") gives body_fixed->J2000
         return sp.pxform_batch(&fixed_frame, "J2000", epochs);
@@ -105,7 +104,7 @@ pub fn axes_rotation_to_j2000_batch(
         .enumerate()
         .map(|(i, &et)| {
             let sc = spacecraft_states.map(|ss| ss[i]);
-            Ok(axes_rotation_to_j2000(axes, et, spice, sc)?.rotation)
+            Ok(axes_rotation_to_j2000(axes, et, ctx, sc)?.rotation)
         })
         .collect()
 }
@@ -116,10 +115,10 @@ pub fn axes_rotation_to_j2000_batch(
 pub fn j2000_to_axes_rotation(
     axes: &FrameAxes,
     et: f64,
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     spacecraft_state: Option<&[f64; 6]>,
 ) -> LeibnizResult<FrameTransform> {
-    axes_rotation_to_j2000(axes, et, spice, spacecraft_state).map(|xf| xf.inverse())
+    axes_rotation_to_j2000(axes, et, ctx, spacecraft_state).map(|xf| xf.inverse())
 }
 
 /// Compute the 3x3 rotation matrix from `source` axes to `target` axes.
@@ -130,7 +129,7 @@ pub fn rotation_between(
     source: &FrameAxes,
     target: &FrameAxes,
     et: f64,
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     spacecraft_state: Option<&[f64; 6]>,
 ) -> LeibnizResult<[[f64; 3]; 3]> {
     // Short-circuit: same axes
@@ -138,8 +137,8 @@ pub fn rotation_between(
         return Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     }
 
-    let src_to_j2000 = axes_rotation_to_j2000(source, et, spice, spacecraft_state)?.rotation;
-    let tgt_to_j2000 = axes_rotation_to_j2000(target, et, spice, spacecraft_state)?.rotation;
+    let src_to_j2000 = axes_rotation_to_j2000(source, et, ctx, spacecraft_state)?.rotation;
+    let tgt_to_j2000 = axes_rotation_to_j2000(target, et, ctx, spacecraft_state)?.rotation;
     // source->target = (target->J2000)^T * (source->J2000)
     //               = J2000->target * source->J2000
     Ok(mul_mat3(transpose3(tgt_to_j2000), src_to_j2000))
@@ -152,7 +151,7 @@ pub fn rotation_between_batch(
     source: &FrameAxes,
     target: &FrameAxes,
     epochs: &[f64],
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     spacecraft_states: Option<&[&[f64; 6]]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
     if source == target {
@@ -161,11 +160,10 @@ pub fn rotation_between_batch(
     }
 
     // If source is constant (inertial), compute it once
-    let src_to_j2000 = axes_rotation_to_j2000(source, 0.0, spice, None)?.rotation;
+    let src_to_j2000 = axes_rotation_to_j2000(source, 0.0, ctx, None)?.rotation;
     let src_is_constant = !source.is_time_dependent();
 
-    let tgt_to_j2000_batch =
-        axes_rotation_to_j2000_batch(target, epochs, spice, spacecraft_states)?;
+    let tgt_to_j2000_batch = axes_rotation_to_j2000_batch(target, epochs, ctx, spacecraft_states)?;
 
     tgt_to_j2000_batch
         .into_iter()
@@ -175,7 +173,7 @@ pub fn rotation_between_batch(
                 src_to_j2000
             } else {
                 let sc = spacecraft_states.map(|ss| ss[i]);
-                axes_rotation_to_j2000(source, epochs[i], spice, sc)?.rotation
+                axes_rotation_to_j2000(source, epochs[i], ctx, sc)?.rotation
             };
             Ok(mul_mat3(transpose3(tgt_to_j2000), s2j))
         })
@@ -191,7 +189,7 @@ pub fn rotation_between_batch(
 /// The synodic rotation matrix R maps J2000 -> synodic frame.
 /// R_dot is computed via finite differencing at +/-dt.
 pub(crate) fn synodic_rotation_at(
-    spice: &dyn SpiceBackend,
+    ctx: &Context<'_>,
     primary: &str,
     secondary: &str,
     et: f64,
@@ -199,6 +197,7 @@ pub(crate) fn synodic_rotation_at(
     let p_up = primary.to_uppercase();
     let s_up = secondary.to_uppercase();
 
+    let spice = ctx.spice();
     let p_state = spice.spkezr(&p_up, et, "J2000", "NONE", "SUN")?;
     let s_state = spice.spkezr(&s_up, et, "J2000", "NONE", "SUN")?;
 
@@ -252,14 +251,11 @@ fn local_orbital_basis(lot: LocalOrbitalType, sc_state: &[f64; 6]) -> [[f64; 3];
     }
 }
 
-/// Return a reference to the SPICE backend, or an error if `None`.
-fn require_spice<'a>(
-    spice: Option<&'a dyn SpiceBackend>,
-    context: &str,
-) -> LeibnizResult<&'a dyn SpiceBackend> {
-    spice.ok_or_else(|| {
+/// Return the context reference, or an error if `None`.
+fn require_ctx<'a>(ctx: Option<&'a Context<'_>>, label: &str) -> LeibnizResult<&'a Context<'a>> {
+    ctx.ok_or_else(|| {
         LeibnizError::validation(format!(
-            "SPICE backend required for {context} axes but none provided"
+            "Context required for {label} axes but none provided"
         ))
     })
 }

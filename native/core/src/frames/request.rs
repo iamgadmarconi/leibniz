@@ -2,7 +2,6 @@ use super::{Frame, FrameBundle, FrameContext, FrameResult, service::FrameService
 use crate::{
     context::Context,
     errors::{LeibnizError, LeibnizResult},
-    spice::SpiceBackend,
 };
 
 pub const MAX_FRAME_TIME_SAMPLES: usize = 250_000;
@@ -102,7 +101,7 @@ impl FrameRequest {
         let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
         let bundle = ctx
             .bodies()
-            .build_frame_bundle(&name_refs, sample_times, ctx.spice())?;
+            .build_frame_bundle(&name_refs, sample_times, ctx)?;
         let req = Self::new(
             bundle,
             trajectory_states,
@@ -127,12 +126,8 @@ impl FrameRequest {
         }
     }
 
-    pub fn execute(
-        &self,
-        spice: Option<&dyn SpiceBackend>,
-        frame: &Frame,
-    ) -> LeibnizResult<FrameResult> {
-        FrameService::execute(spice, frame, &self.context())
+    pub fn execute(&self, ctx: Option<&Context<'_>>, frame: &Frame) -> LeibnizResult<FrameResult> {
+        FrameService::execute(ctx, frame, &self.context())
     }
 }
 

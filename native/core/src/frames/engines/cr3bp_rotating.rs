@@ -7,19 +7,19 @@
 
 use super::{FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length};
 use crate::{
+    context::Context,
     cr3bp::Cr3bpSystemDescriptor,
     errors::{LeibnizError, LeibnizResult},
     frames::{
         FrameBundle, FrameContext, frame::FrameOrigin, interp_vector_at, mul_mat3_vec3,
         resolve_body_positions, synodic_rotation_matrix,
     },
-    spice::SpiceBackend,
 };
 
 pub(crate) fn transform(
-    _spice: Option<&dyn SpiceBackend>,
+    _ctx: Option<&Context<'_>>,
     frame: &crate::frames::Frame,
-    ctx: &FrameContext<'_>,
+    frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     let (primary_name, secondary_name) = match &frame.origin {
         FrameOrigin::SystemBarycenter { primary, secondary } => {
@@ -35,9 +35,9 @@ pub(crate) fn transform(
     // to avoid artifacts from real ephemeris eccentricity and inclination.
     // Fall back to the real-ephemeris transform for unknown body pairs.
     if let Some(system) = Cr3bpSystemDescriptor::find_by_bodies(primary_name, secondary_name) {
-        transform_cr3bp(system, primary_name, secondary_name, ctx)
+        transform_cr3bp(system, primary_name, secondary_name, frame_ctx)
     } else {
-        transform_ephemeris(primary_name, secondary_name, ctx)
+        transform_ephemeris(primary_name, secondary_name, frame_ctx)
     }
 }
 

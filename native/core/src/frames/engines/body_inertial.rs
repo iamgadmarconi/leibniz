@@ -3,15 +3,15 @@
 // operates on pre-fetched position arrays for batch performance.
 
 use super::{FrameTransformResult, require_reference_positions, transform_relative_frame};
-use crate::{errors::LeibnizResult, frames::FrameContext, spice::SpiceBackend};
+use crate::{context::Context, errors::LeibnizResult, frames::FrameContext};
 
 pub(crate) fn transform(
-    _spice: Option<&dyn SpiceBackend>,
+    _ctx: Option<&Context<'_>>,
     frame: &crate::frames::Frame,
-    ctx: &FrameContext<'_>,
+    frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    let (_, ref_positions) = require_reference_positions("body_inertial", frame, ctx)?;
-    transform_relative_frame(ctx, ref_positions, |position, reference| {
+    let (_, ref_positions) = require_reference_positions("body_inertial", frame, frame_ctx)?;
+    transform_relative_frame(frame_ctx, ref_positions, |position, reference| {
         [
             position[0] - reference[0],
             position[1] - reference[1],

@@ -1,11 +1,11 @@
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     frames::{
         FrameBody, FrameBundle, FrameContext,
         frame::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
         resolve_body_positions,
     },
-    spice::SpiceBackend,
 };
 
 pub(crate) mod body_fixed_rotating;
@@ -21,20 +21,20 @@ pub(crate) mod vnb;
 pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
 
 pub(crate) fn transform_frame_data(
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     frame: &Frame,
-    ctx: &FrameContext<'_>,
+    frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     match (&frame.origin, &frame.axes) {
         (FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000)) => {
-            sun_inertial::transform(spice, frame, ctx)
+            sun_inertial::transform(ctx, frame, frame_ctx)
         }
-        (_, FrameAxes::Inertial(_)) => body_inertial::transform(spice, frame, ctx),
+        (_, FrameAxes::Inertial(_)) => body_inertial::transform(ctx, frame, frame_ctx),
         (FrameOrigin::SystemBarycenter { .. }, FrameAxes::Synodic { .. }) => {
-            cr3bp_rotating::transform(spice, frame, ctx)
+            cr3bp_rotating::transform(ctx, frame, frame_ctx)
         }
-        (_, FrameAxes::Synodic { .. }) => body_orbital_rotating::transform(spice, frame, ctx),
-        (_, FrameAxes::BodyFixed(_)) => body_fixed_rotating::transform(spice, frame, ctx),
+        (_, FrameAxes::Synodic { .. }) => body_orbital_rotating::transform(ctx, frame, frame_ctx),
+        (_, FrameAxes::BodyFixed(_)) => body_fixed_rotating::transform(ctx, frame, frame_ctx),
         (_, FrameAxes::LocalOrbital(lot)) => {
             let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
                 LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
@@ -45,9 +45,9 @@ pub(crate) fn transform_frame_data(
             local_orbital::transform_local_orbital(
                 &frame.axes.to_string(),
                 basis_fn,
-                spice,
-                frame,
                 ctx,
+                frame,
+                frame_ctx,
             )
         }
         (_, FrameAxes::Unknown) => Err(LeibnizError::validation(

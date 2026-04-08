@@ -5,6 +5,8 @@
 //! combinations.
 
 use native_core::{
+    bodies::BodyRegistry,
+    context::Context,
     errors::LeibnizResult,
     frames::{
         Frame, FrameTransformService,
@@ -110,7 +112,9 @@ fn assert_state_near(a: &[f64; 6], b: &[f64; 6], tol: f64, msg: &str) {
 #[test]
 fn earth_j2000_to_sun_j2000() {
     let spice = IntegrationMockSpice;
-    let service = FrameTransformService::new(&spice);
+    let bodies = BodyRegistry::new();
+    let ctx = Context::new(&spice, &bodies);
+    let service = FrameTransformService::new(&ctx);
 
     let earth_j2000 = Frame::body_j2000("earth");
     let sun_j2000 = Frame::new(FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000));
@@ -150,7 +154,9 @@ fn earth_j2000_to_sun_j2000() {
 #[test]
 fn round_trip_preserves_state() {
     let spice = IntegrationMockSpice;
-    let service = FrameTransformService::new(&spice);
+    let bodies = BodyRegistry::new();
+    let ctx = Context::new(&spice, &bodies);
+    let service = FrameTransformService::new(&ctx);
 
     let earth_j2000 = Frame::body_j2000("earth");
     let sun_j2000 = Frame::new(FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000));
@@ -176,7 +182,9 @@ fn round_trip_preserves_state() {
 #[test]
 fn moon_to_mars_via_tree() {
     let spice = IntegrationMockSpice;
-    let service = FrameTransformService::new(&spice);
+    let bodies = BodyRegistry::new();
+    let ctx = Context::new(&spice, &bodies);
+    let service = FrameTransformService::new(&ctx);
 
     let moon_j2000 = Frame::body_j2000("moon");
     let mars_j2000 = Frame::body_j2000("mars");
@@ -221,7 +229,9 @@ fn moon_to_mars_via_tree() {
 #[test]
 fn local_orbital_with_spacecraft_state() {
     let spice = IntegrationMockSpice;
-    let service = FrameTransformService::new(&spice);
+    let bodies = BodyRegistry::new();
+    let ctx = Context::new(&spice, &bodies);
+    let service = FrameTransformService::new(&ctx);
 
     let earth_j2000 = Frame::body_j2000("earth");
     let earth_lvlh = Frame::lvlh("earth");
@@ -278,7 +288,9 @@ fn local_orbital_with_spacecraft_state() {
 #[test]
 fn same_frame_is_identity() {
     let spice = IntegrationMockSpice;
-    let service = FrameTransformService::new(&spice);
+    let bodies = BodyRegistry::new();
+    let ctx = Context::new(&spice, &bodies);
+    let service = FrameTransformService::new(&ctx);
 
     let frame = Frame::body_j2000("earth");
     let tf = service

@@ -1,5 +1,6 @@
 use crate::{
-    bodies::{BodyRegistry, CelestialBody},
+    bodies::CelestialBody,
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
 };
 
@@ -109,7 +110,7 @@ impl Cr3bpSystemDescriptor {
     pub fn from_registry(
         primary_name: &str,
         secondary_name: &str,
-        registry: &BodyRegistry,
+        ctx: &Context<'_>,
     ) -> LeibnizResult<Cr3bpDynamicSystem> {
         // Fast path: check hardcoded systems
         if let Some(desc) = Self::find_by_bodies(primary_name, secondary_name) {
@@ -117,6 +118,7 @@ impl Cr3bpSystemDescriptor {
         }
 
         // Dynamic path: build from registry
+        let registry = ctx.bodies();
         let primary = registry.get(primary_name).ok_or_else(|| {
             LeibnizError::validation(format!("Unknown primary body: '{primary_name}'"))
         })?;
@@ -366,7 +368,36 @@ pub fn named_system(value: &str) -> LeibnizResult<Cr3bpSystemDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bodies::BodyRegistry;
+    use crate::{
+        bodies::BodyRegistry, context::Context, errors::LeibnizResult, spice::SpiceBackend,
+    };
+
+    struct NullSpice;
+    impl SpiceBackend for NullSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, body: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body.to_uppercase()))
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut m = [[0.0f64; 6]; 6];
+            for i in 0..6 {
+                m[i][i] = 1.0;
+            }
+            Ok(m)
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    fn test_ctx(registry: &BodyRegistry) -> Context<'_> {
+        Context::new(&NullSpice, registry)
+    }
 
     #[test]
     fn earth_moon_matches_expected_mu() {
@@ -405,7 +436,8 @@ mod tests {
     #[test]
     fn from_registry_finds_known_system() {
         let registry = BodyRegistry::default_solar_system();
-        let system = Cr3bpSystemDescriptor::from_registry("earth", "moon", &registry).unwrap();
+        let ctx = test_ctx(&registry);
+        let system = Cr3bpSystemDescriptor::from_registry("earth", "moon", &ctx).unwrap();
         assert_eq!(system.primary, "earth");
         assert_eq!(system.secondary, "moon");
         assert!((system.mu - 0.012150585609624).abs() < 1e-12);
@@ -414,7 +446,8 @@ mod tests {
     #[test]
     fn from_registry_unknown_pair_uses_bodies() {
         let registry = BodyRegistry::default_solar_system();
-        let system = Cr3bpSystemDescriptor::from_registry("mars", "phobos", &registry).unwrap();
+        let ctx = test_ctx(&registry);
+        let system = Cr3bpSystemDescriptor::from_registry("mars", "phobos", &ctx).unwrap();
         assert_eq!(system.primary, "mars");
         assert_eq!(system.secondary, "phobos");
         assert!(system.mu > 0.0 && system.mu < 1.0);

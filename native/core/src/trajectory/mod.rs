@@ -17,6 +17,7 @@ pub mod quantities;
 pub use quantities::{TrajectoryQuantities, compute_trajectory_quantities};
 
 use crate::{
+    context::Context,
     coordinates::cr3bp::dimensionalize_trajectory,
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
     errors::{LeibnizError, LeibnizResult},
@@ -25,7 +26,6 @@ use crate::{
         interpolation::{hermite_resample_matrix, resample_matrix},
         math::{add3, mul_mat3_vec3},
     },
-    spice::SpiceBackend,
 };
 
 /// Non-frame metadata from the propagation.
@@ -349,11 +349,7 @@ impl Trajectory {
     ///
     /// Returns an error if `epoch_et` is missing, state dimension is not 6,
     /// or any SPICE call fails.
-    pub fn transform_frame(
-        &self,
-        target: &Frame,
-        spice: &dyn SpiceBackend,
-    ) -> LeibnizResult<Trajectory> {
+    pub fn transform_frame(&self, target: &Frame, ctx: &Context<'_>) -> LeibnizResult<Trajectory> {
         if self.frame == *target {
             return Ok(self.clone());
         }
@@ -361,7 +357,7 @@ impl Trajectory {
         // Local orbital frames need the full trajectory for batch basis
         // computation and finite-differenced rotation rates (R_dot).
         if let FrameAxes::LocalOrbital(lot) = &target.axes {
-            return self.transform_to_local_orbital(target, *lot, spice);
+            return self.transform_to_local_orbital(target, *lot, ctx);
         }
 
         let epoch_et = self.metadata.epoch_et.ok_or_else(|| {
@@ -369,7 +365,7 @@ impl Trajectory {
         })?;
 
         let states_6 = flat_to_states6(&self.states_flat, self.dim)?;
-        let svc = FrameTransformService::new(spice);
+        let svc = FrameTransformService::new(ctx);
 
         // Check time-independence: compute at first epoch, reuse if no
         // rotation rate and no time-dependent translation.
@@ -429,7 +425,7 @@ impl Trajectory {
         &self,
         target: &Frame,
         lot: LocalOrbitalType,
-        spice: &dyn SpiceBackend,
+        ctx: &Context<'_>,
     ) -> LeibnizResult<Trajectory> {
         let epoch_et = self.metadata.epoch_et.ok_or_else(|| {
             LeibnizError::validation(
@@ -474,7 +470,7 @@ impl Trajectory {
                         &source_node,
                         &target_node,
                         et,
-                        spice,
+                        ctx,
                     )?;
                     let rel = shift.apply(s);
                     let r = [rel[0], rel[1], rel[2]];
@@ -538,7 +534,7 @@ impl Trajectory {
         &self,
         target: &Frame,
         scaling: Option<&Cr3bpScaling>,
-        spice: &dyn SpiceBackend,
+        ctx: &Context<'_>,
     ) -> LeibnizResult<Trajectory> {
         // 1. Dimensionalize if nondimensional.
         let traj = if self.units == UnitSystem::Nondimensional {
@@ -554,7 +550,7 @@ impl Trajectory {
         if traj.frame == *target {
             return Ok(traj);
         }
-        traj.transform_frame(target, spice)
+        traj.transform_frame(target, ctx)
     }
 
     // ------------------------------------------------------------------
@@ -629,6 +625,7 @@ fn states6_to_flat(states: &[[f64; 6]]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spice::SpiceBackend;
 
     fn sample_frame() -> Frame {
         Frame::body_j2000("earth")
@@ -1205,6 +1202,10 @@ mod tests {
         }
     }
 
+    fn mock_ctx() -> (MockSpice, crate::bodies::BodyRegistry) {
+        (MockSpice, crate::bodies::BodyRegistry::new())
+    }
+
     fn cr3bp_nondim_frame() -> Frame {
         Frame::cr3bp_synodic("earth", "moon")
     }
@@ -1272,6 +1273,8 @@ mod tests {
     #[test]
     fn to_target_frame_should_skip_when_not_needed() {
         let mock = MockSpice;
+        let bodies = crate::bodies::BodyRegistry::new();
+        let ctx = crate::context::Context::new(&mock, &bodies);
         let target = sample_frame(); // same as trajectory frame
         let traj = Trajectory::new(
             vec![0.0],
@@ -1284,7 +1287,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = traj.to_target_frame(&target, None, &mock).unwrap();
+        let result = traj.to_target_frame(&target, None, &ctx).unwrap();
         assert_eq!(result.states_flat(), traj.states_flat());
         assert_eq!(*result.frame(), sample_frame());
     }
@@ -1292,6 +1295,8 @@ mod tests {
     #[test]
     fn to_target_frame_should_chain_dimensionalize_and_heliocentric() {
         let mock = MockSpice;
+        let bodies = crate::bodies::BodyRegistry::new();
+        let ctx = crate::context::Context::new(&mock, &bodies);
         let scaling = earth_moon_scaling();
 
         let state = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -1312,9 +1317,7 @@ mod tests {
         .unwrap();
 
         let target = Frame::sun_eclipj2000();
-        let result = traj
-            .to_target_frame(&target, Some(&scaling), &mock)
-            .unwrap();
+        let result = traj.to_target_frame(&target, Some(&scaling), &ctx).unwrap();
 
         // After dimensionalize: x = 1.0 * 384400 = 384400 km (at t=0, rotating-to-inertial is identity)
         // After heliocentric: mock spkezr returns [100, 200, 300, 0, 0, 0] for each body,
@@ -1382,9 +1385,11 @@ mod tests {
     fn transform_to_lvlh_circular_orbit_position() {
         // In LVLH, the spacecraft's own position should be [|r|, 0, 0]
         // (radial direction) for a body-centered trajectory.
+        let (mock, bodies) = mock_ctx();
+        let ctx = crate::context::Context::new(&mock, &bodies);
         let traj = circular_orbit_trajectory(100);
         let target = Frame::lvlh("earth");
-        let result = traj.transform_frame(&target, &MockSpice).unwrap();
+        let result = traj.transform_frame(&target, &ctx).unwrap();
 
         let radius = 7000.0;
         for i in 0..result.n_points() {
@@ -1426,9 +1431,11 @@ mod tests {
         //
         // R * v alone gives [0, v_circ, 0], but R_dot * r adds the
         // counter-rotating contribution that cancels it exactly.
+        let (mock, bodies) = mock_ctx();
+        let ctx = crate::context::Context::new(&mock, &bodies);
         let traj = circular_orbit_trajectory(200);
         let target = Frame::lvlh("earth");
-        let result = traj.transform_frame(&target, &MockSpice).unwrap();
+        let result = traj.transform_frame(&target, &ctx).unwrap();
 
         // Skip first/last points (finite-difference edge effects)
         for i in 2..result.n_points() - 2 {
@@ -1448,9 +1455,11 @@ mod tests {
         // For a prograde circular orbit in the x-y plane:
         //   position in VNB ≈ [0, 0, |r|] (along +B = radially outward)
         //   velocity in VNB ≈ [0, 0, 0] (frame co-rotates)
+        let (mock, bodies) = mock_ctx();
+        let ctx = crate::context::Context::new(&mock, &bodies);
         let traj = circular_orbit_trajectory(100);
         let target = Frame::vnb("earth");
-        let result = traj.transform_frame(&target, &MockSpice).unwrap();
+        let result = traj.transform_frame(&target, &ctx).unwrap();
 
         let radius: f64 = 7000.0;
 
@@ -1497,20 +1506,20 @@ mod tests {
         .unwrap();
 
         // Same frame → should return clone
-        let result = traj.transform_frame(&target, &MockSpice).unwrap();
+        let (mock, bodies) = mock_ctx();
+        let ctx = crate::context::Context::new(&mock, &bodies);
+        let result = traj.transform_frame(&target, &ctx).unwrap();
         assert_eq!(result.states_flat(), traj.states_flat());
     }
 
     #[test]
     fn transform_to_rtn_matches_lvlh() {
         // RTN and LVLH use the same basis (rsw_basis_from_rv).
+        let (mock, bodies) = mock_ctx();
+        let ctx = crate::context::Context::new(&mock, &bodies);
         let traj = circular_orbit_trajectory(50);
-        let lvlh_result = traj
-            .transform_frame(&Frame::lvlh("earth"), &MockSpice)
-            .unwrap();
-        let rtn_result = traj
-            .transform_frame(&Frame::rtn("earth"), &MockSpice)
-            .unwrap();
+        let lvlh_result = traj.transform_frame(&Frame::lvlh("earth"), &ctx).unwrap();
+        let rtn_result = traj.transform_frame(&Frame::rtn("earth"), &ctx).unwrap();
 
         for i in 0..traj.n_points() {
             let l = lvlh_result.state_at_index(i).unwrap();

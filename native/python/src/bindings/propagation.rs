@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use native_core::{
+    context::Context,
     dynamics,
     dynamics::providers::ProviderBundleSpec,
     integrators::IntegratorConfig,
@@ -18,7 +19,6 @@ use native_core::{
         BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NBodyInputs,
         NativeEventConfig, PropagationParams, PropagationRequest, PropagationService,
     },
-    spice::SpiceBackend,
     validation::Validatable,
 };
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
@@ -271,7 +271,7 @@ fn integrate_native<'py>(
         &spice,
         &perturbation_configs,
         &t_vec,
-        ctx.inner.spice(),
+        &ctx.inner,
     )?;
 
     let request = PropagationRequest::from_model_spec_unvalidated(
@@ -302,7 +302,7 @@ fn resolve_providers(
     spice: &SpiceParams<'_>,
     perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
     t_vec: &[f64],
-    spice_backend: &dyn SpiceBackend,
+    ctx: &Context<'_>,
 ) -> PyResult<ProviderBundleSpec> {
     let has_explicit =
         arrays.sun_positions_flat.is_some() || arrays.central_body_positions_flat.is_some();
@@ -322,7 +322,7 @@ fn resolve_providers(
                 et,
                 t_vec[0],
                 *t_vec.last().unwrap(),
-                spice_backend,
+                ctx.spice(),
             )
         } else {
             Ok(ProviderBundleSpec::default())
@@ -1232,7 +1232,7 @@ fn integrate_batch<'py>(
 fn parse_batch_request<'py>(
     py: Python<'py>,
     dict: &Bound<'py, PyDict>,
-    spice_backend: &dyn SpiceBackend,
+    ctx: &Context<'_>,
 ) -> PyResult<PropagationRequest> {
     // -- State & time (common) -----------------------------------------------
     let y0_any = dict
@@ -1494,7 +1494,7 @@ fn parse_batch_request<'py>(
                     et,
                     t_vec[0],
                     *t_vec.last().unwrap(),
-                    spice_backend,
+                    ctx.spice(),
                 )?
             } else {
                 ProviderBundleSpec::default()
@@ -1543,7 +1543,7 @@ fn integrate_batch_heterogeneous<'py>(
         let dict = item
             .cast::<PyDict>()
             .map_err(|_| pyo3::exceptions::PyValueError::new_err("each request must be a dict"))?;
-        rust_requests.push(parse_batch_request(py, dict, ctx.inner.spice())?);
+        rust_requests.push(parse_batch_request(py, dict, &ctx.inner)?);
     }
 
     let batch_response = py
