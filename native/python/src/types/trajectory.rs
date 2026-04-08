@@ -311,7 +311,7 @@ impl Trajectory {
         l_star: Option<f64>,
         t_star: Option<f64>,
     ) -> PyResult<Trajectory> {
-        let spice = ctx.inner.spice();
+        let ctx = &ctx.inner;
         let scaling = match (l_star, t_star) {
             (Some(l), Some(t)) => Some(Cr3bpScaling {
                 l_star: l,
@@ -326,7 +326,7 @@ impl Trajectory {
         };
         let result = self
             .inner
-            .to_target_frame(&target.inner, scaling.as_ref(), spice)
+            .to_target_frame(&target.inner, scaling.as_ref(), ctx)
             .map_err(to_py_err)?;
         Ok(Trajectory { inner: result })
     }

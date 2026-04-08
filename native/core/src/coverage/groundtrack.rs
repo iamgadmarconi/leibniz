@@ -11,12 +11,12 @@
 use rayon::prelude::*;
 
 use crate::{
+    context::Context,
     frames::{FrameBundle, resolve_body_positions, resolve_trajectory_times},
     numerics::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
         math::{mul_mat3_vec3, position, sub3},
     },
-    spice::SpiceBackend,
 };
 
 // ── Public types ─────────────────────────────────────────────────────
@@ -40,7 +40,7 @@ pub struct GroundTrackService;
 impl GroundTrackService {
     /// Compute ground track from ECLIPJ2000 states via SPICE rotation.
     pub fn compute(
-        spice: Option<&dyn SpiceBackend>,
+        ctx: Option<&Context<'_>>,
         reference_body: &str,
         body_ephemeris: &FrameBundle,
         states: Option<&[Vec<f64>]>,
@@ -48,7 +48,7 @@ impl GroundTrackService {
         trajectory_times: Option<&[f64]>,
     ) -> Option<GroundTrack> {
         let (rotations, ref_positions, sample_times_arr, n_samples) =
-            body_fixed_rotations(spice, reference_body, body_ephemeris, sample_times)?;
+            body_fixed_rotations(ctx, reference_body, body_ephemeris, sample_times)?;
 
         let states = match states {
             Some(s) if !s.is_empty() => s,
@@ -106,7 +106,7 @@ impl GroundTrackService {
 
     /// Batch: compute ground tracks for N trajectories in parallel.
     pub fn compute_batch(
-        spice: Option<&dyn SpiceBackend>,
+        ctx: Option<&Context<'_>>,
         reference_body: &str,
         body_ephemeris: &FrameBundle,
         items: &[(&[Vec<f64>], Option<&[f64]>)],
@@ -116,7 +116,7 @@ impl GroundTrackService {
             .par_iter()
             .map(|(states, traj_times)| {
                 Self::compute(
-                    spice,
+                    ctx,
                     reference_body,
                     body_ephemeris,
                     Some(*states),
@@ -134,12 +134,12 @@ impl GroundTrackService {
 /// reference body's positions.  Used by both ground track and terminator
 /// modules.
 pub fn body_fixed_rotations<'a>(
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     reference_body: &str,
     body_ephemeris: &'a FrameBundle,
     sample_times: Option<&'a [f64]>,
 ) -> Option<(Vec<[[f64; 3]; 3]>, &'a [[f64; 3]], &'a [f64], usize)> {
-    let spice = spice?;
+    let ctx = ctx?;
     let sample_times = match sample_times {
         Some(t) if !t.is_empty() => t,
         _ => return None,
@@ -158,7 +158,7 @@ pub fn body_fixed_rotations<'a>(
         &source_axes,
         &target_axes,
         sample_times,
-        Some(spice),
+        Some(ctx),
         None,
     )
     .ok()?;

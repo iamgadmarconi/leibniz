@@ -8,10 +8,10 @@
 //! to the body-fixed (IAU) frame when needed.
 
 use crate::{
+    context::Context,
     coverage::groundtrack::{body_fixed_rotations, resample_positions},
     frames::{FrameBundle, resolve_body_positions},
     numerics::math::{cross3, mul_mat3_vec3, norm3, normalize3, sub3},
-    spice::SpiceBackend,
 };
 
 /// Validation limits (moved from `frames::request`).
@@ -41,14 +41,14 @@ impl TerminatorService {
     /// Compute the terminator by rotating ECLIPJ2000 ephemeris to body-fixed
     /// via SPICE.  This is the general-purpose entry point.
     pub fn compute(
-        spice: Option<&dyn SpiceBackend>,
+        ctx: Option<&Context<'_>>,
         reference_body: &str,
         body_ephemeris: &FrameBundle,
         sample_times: Option<&[f64]>,
         n_curve_points: usize,
     ) -> Option<Terminator> {
         let (rotations, ref_positions, _, n_samples) =
-            body_fixed_rotations(spice, reference_body, body_ephemeris, sample_times)?;
+            body_fixed_rotations(ctx, reference_body, body_ephemeris, sample_times)?;
 
         let sun_pos = resolve_body_positions(body_ephemeris, "sun")?;
         let sun_arr = resample_positions(sun_pos, n_samples);

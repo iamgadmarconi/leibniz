@@ -216,11 +216,10 @@ impl ElevationConstraint {
 
 impl AccessConstraint for ElevationConstraint {
     fn g(&self, epoch_et: f64, observer: &[f64; 6], _target: &[f64; 6], ctx: &Context<'_>) -> f64 {
-        let transform =
-            match j2000_to_axes_rotation(&self.body_axes, epoch_et, Some(ctx.spice()), None) {
-                Ok(t) => t,
-                Err(_) => return f64::INFINITY,
-            };
+        let transform = match j2000_to_axes_rotation(&self.body_axes, epoch_et, Some(ctx), None) {
+            Ok(t) => t,
+            Err(_) => return f64::INFINITY,
+        };
 
         let sc_j2000 = [observer[0], observer[1], observer[2]];
         let sc_ecef = mul_mat3_vec3(transform.rotation, sc_j2000);
@@ -297,7 +296,7 @@ impl LineOfSightConstraint {
 
 impl AccessConstraint for LineOfSightConstraint {
     fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
-        let svc = FrameTransformService::new(ctx.spice());
+        let svc = FrameTransformService::new(ctx);
         let xf = match svc.compute(&self.source_frame, &self.body_frame, epoch_et, None) {
             Ok(t) => t,
             Err(_) => return f64::INFINITY,

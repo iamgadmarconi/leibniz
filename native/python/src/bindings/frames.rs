@@ -56,9 +56,8 @@ fn transform_frame_bundle<'py>(
     )
     .map_err(to_py_err)?;
 
-    let spice = ctx.spice();
     let result = py
-        .detach(move || request.execute(Some(spice), &frame))
+        .detach(move || request.execute(Some(&ctx), &frame))
         .map_err(to_py_err)?;
     pack_frame_result(result)
 }
@@ -115,7 +114,7 @@ fn batch_transform_frame_bundle<'py>(
     let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
     let ephem = ctx
         .bodies()
-        .build_frame_bundle(&name_refs, &times, ctx.spice())
+        .build_frame_bundle(&name_refs, &times, &ctx)
         .map_err(to_py_err)?;
 
     let request = BatchFrameRequest {
@@ -125,10 +124,8 @@ fn batch_transform_frame_bundle<'py>(
         items,
         reference_index,
     };
-    let spice = ctx.spice();
-
     let response = py
-        .detach(move || BatchFrameService::run(Some(spice), request, max_threads))
+        .detach(move || BatchFrameService::run(Some(&ctx), request, max_threads))
         .map_err(to_py_err)?;
     pack_batch_frame_result(response)
 }

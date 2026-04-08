@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use native_core::{
+    context::Context,
     dynamics::{ModelSpec, build_nbody_ephemeris_from_registry, providers::ProviderBundleSpec},
     integrators::IntegratorConfig,
     maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
@@ -188,7 +189,6 @@ impl NBodyModel {
     ) -> PyResult<Self> {
         let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
         let data = build_nbody_ephemeris_from_registry(
-            ctx.inner.bodies(),
             &name_refs,
             central_body,
             epoch_et,
@@ -197,7 +197,7 @@ impl NBodyModel {
             min_samples,
             max_samples,
             samples_per_day,
-            ctx.inner.spice(),
+            &ctx.inner,
         )
         .map_err(to_py_err)?;
 
@@ -429,7 +429,8 @@ impl PyPropagationRequest {
         let mut request = match &self.model {
             ModelVariant::TwoBody(m) => {
                 let model_spec = m.to_model_spec();
-                let providers = self.resolve_twobody_providers(&perturbation_configs, ctx)?;
+                let providers =
+                    self.resolve_twobody_providers(&perturbation_configs, &ctx.inner)?;
 
                 PropagationRequest::from_model_spec_unvalidated(
                     model_spec,
@@ -527,11 +528,11 @@ impl PyPropagationRequest {
     fn resolve_twobody_providers(
         &self,
         perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
-        ctx: &PyContext,
+        ctx: &Context<'_>,
     ) -> PyResult<ProviderBundleSpec> {
         if let (Some(cb_name), Some(et)) = (self.central_body.as_deref(), self.epoch_et) {
             if !perturbation_configs.is_empty() && !self.t_eval.is_empty() {
-                let body = ctx.inner.bodies().get(cb_name).ok_or_else(|| {
+                let body = ctx.bodies().get(cb_name).ok_or_else(|| {
                     PyValueError::new_err(format!(
                         "Unknown central body '{cb_name}' — not found in body registry"
                     ))
@@ -542,7 +543,7 @@ impl PyPropagationRequest {
                     et,
                     self.t_eval[0],
                     *self.t_eval.last().unwrap(),
-                    ctx.inner.spice(),
+                    ctx.spice(),
                 );
             }
         }

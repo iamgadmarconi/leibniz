@@ -40,7 +40,7 @@ fn compute_ground_tracks<'py>(
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let ephem = ctx
         .bodies()
-        .build_frame_bundle(&[reference_body], &times, ctx.spice())
+        .build_frame_bundle(&[reference_body], &times, &ctx)
         .map_err(to_py_err)?;
     let reference_body = reference_body.to_owned();
 
@@ -72,12 +72,11 @@ fn compute_ground_tracks<'py>(
         all_traj_times.push(traj_times);
     }
 
-    let spice = ctx.spice();
     let ground_tracks = py.detach(move || {
         let mut results: Vec<Option<GroundTrackResult>> = Vec::with_capacity(n);
         for (states, traj_times) in all_states.iter().zip(all_traj_times.iter()) {
             let gt = GroundTrackService::compute(
-                Some(spice),
+                Some(&ctx),
                 &reference_body,
                 &ephem,
                 Some(states),
@@ -105,14 +104,13 @@ fn compute_terminator<'py>(
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let ephem = ctx
         .bodies()
-        .build_frame_bundle(&[reference_body, "sun"], &times, ctx.spice())
+        .build_frame_bundle(&[reference_body, "sun"], &times, &ctx)
         .map_err(to_py_err)?;
     let reference_body = reference_body.to_owned();
-    let spice = ctx.spice();
 
     let result = py.detach(move || {
         TerminatorService::compute(
-            Some(spice),
+            Some(&ctx),
             &reference_body,
             &ephem,
             Some(&times),

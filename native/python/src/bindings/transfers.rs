@@ -463,7 +463,6 @@ fn solve_lambert_transfer(
 ) -> PyResult<LambertTransferSolution> {
     let ctx = ctx.inner;
     let registry = ctx.bodies();
-    let spice = ctx.spice();
 
     let cb_name = match central_body {
         Some(name) => name.to_owned(),
@@ -485,10 +484,10 @@ fn solve_lambert_transfer(
     })?;
 
     let dep_state = dep
-        .state_at(departure_et, cb, "ECLIPJ2000", spice)
+        .state_at(departure_et, cb, "ECLIPJ2000", &ctx)
         .map_err(to_py_err)?;
     let arr_state = arr
-        .state_at(arrival_et, cb, "ECLIPJ2000", spice)
+        .state_at(arrival_et, cb, "ECLIPJ2000", &ctx)
         .map_err(to_py_err)?;
 
     let tof_seconds = arrival_et - departure_et;
@@ -559,7 +558,6 @@ fn solve_porkchop_transfer<'py>(
 ) -> PyResult<PorkchopResult> {
     let ctx = ctx.inner;
     let registry = ctx.bodies();
-    let spice = ctx.spice();
 
     let cb_name = match central_body {
         Some(name) => name.to_owned(),
@@ -584,10 +582,10 @@ fn solve_porkchop_transfer<'py>(
     let arrs_slice = arrival_epochs.as_slice()?;
 
     let dep_states = dep
-        .states_at(deps_slice, cb, "ECLIPJ2000", spice)
+        .states_at(deps_slice, cb, "ECLIPJ2000", &ctx)
         .map_err(to_py_err)?;
     let arr_states = arr
-        .states_at(arrs_slice, cb, "ECLIPJ2000", spice)
+        .states_at(arrs_slice, cb, "ECLIPJ2000", &ctx)
         .map_err(to_py_err)?;
 
     let mu = cb.mu_km3_s2;
@@ -1495,7 +1493,6 @@ fn solve_mga_transfer<'py>(
 ) -> PyResult<MgaOptimizeResult> {
     let ctx = ctx.inner;
     let registry = ctx.bodies();
-    let spice = ctx.spice();
 
     // Normalize body names
     let normalized: Vec<String> = sequence.iter().map(|s| normalize_body_id(s)).collect();
@@ -1536,7 +1533,7 @@ fn solve_mga_transfer<'py>(
 
     // Build ephemeris tables from registry + SPICE
     let mut ephemeris = registry
-        .build_ephemeris_tables(&unique_bodies, &sample_times, &cb_name, "ECLIPJ2000", spice)
+        .build_ephemeris_tables(&unique_bodies, &sample_times, &cb_name, "ECLIPJ2000", &ctx)
         .map_err(to_py_err)?;
 
     // Handle custom_target the same way as solve_mga

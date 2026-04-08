@@ -1,8 +1,8 @@
 use super::{Frame, FrameContext, FrameResult};
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
-    spice::SpiceBackend,
 };
 
 pub struct FrameService;
@@ -10,13 +10,13 @@ pub struct FrameService;
 impl FrameService {
     /// Execute a frame transformation using the composable Frame type.
     pub fn execute(
-        spice: Option<&dyn SpiceBackend>,
+        ctx: Option<&Context<'_>>,
         frame: &Frame,
-        ctx: &FrameContext<'_>,
+        frame_ctx: &FrameContext<'_>,
     ) -> LeibnizResult<FrameResult> {
         run_observed("frames.execute", || {
             let (body_ephemeris, trajectory_states) =
-                super::engines::transform_frame_data(spice, frame, ctx)?;
+                super::engines::transform_frame_data(ctx, frame, frame_ctx)?;
 
             Ok(FrameResult {
                 body_ephemeris,
@@ -74,6 +74,8 @@ mod tests {
 
     use super::{FrameService, transform_positions_flat};
     use crate::{
+        bodies::BodyRegistry,
+        context::Context,
         errors::LeibnizResult,
         frames::{Frame, FrameBody, FrameBundle, FrameContext},
         spice::SpiceBackend,
@@ -224,7 +226,9 @@ mod tests {
             reference_times: None,
         };
 
-        let err = FrameService::execute(Some(&MockSpice), &frame, &ctx)
+        let bodies = BodyRegistry::new();
+        let domain_ctx = Context::new(&MockSpice, &bodies);
+        let err = FrameService::execute(Some(&domain_ctx), &frame, &ctx)
             .expect_err("missing time context should fail");
         assert!(err.to_string().contains("sample_times"));
     }

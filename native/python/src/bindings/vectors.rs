@@ -43,9 +43,7 @@ fn compute_frame_xyz_basis<'py>(
             let frame = frames::Frame::parse(&frame_type, &reference_body, &frame_params_map)?;
             let body_names = frame.required_body_names();
             let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-            let bundle = ctx
-                .bodies()
-                .build_frame_bundle(&name_refs, &times, ctx.spice())?;
+            let bundle = ctx.bodies().build_frame_bundle(&name_refs, &times, &ctx)?;
 
             let frame_ctx = frames::FrameContext {
                 body_ephemeris: &bundle,
@@ -57,7 +55,7 @@ fn compute_frame_xyz_basis<'py>(
             };
 
             frame_xyz_basis(
-                Some(ctx.spice()),
+                Some(&ctx),
                 &frame_type,
                 &reference_body,
                 &frame_params_map,
@@ -181,9 +179,7 @@ fn compute_frame_vectors<'py>(
             let frame = frames::Frame::parse(&frame_type, &reference_body, &frame_params_map)?;
             let body_names = frame.required_body_names();
             let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-            let bundle = ctx
-                .bodies()
-                .build_frame_bundle(&name_refs, &times, ctx.spice())?;
+            let bundle = ctx.bodies().build_frame_bundle(&name_refs, &times, &ctx)?;
 
             let request = FrameVectorsRequest {
                 body_ephemeris: bundle,
@@ -192,12 +188,7 @@ fn compute_frame_vectors<'py>(
                 trajectory_times: traj_times,
             };
 
-            request.compute(
-                Some(ctx.spice()),
-                &frame_type,
-                &reference_body,
-                &frame_params_map,
-            )
+            request.compute(Some(&ctx), &frame_type, &reference_body, &frame_params_map)
         })
         .map_err(to_py_err)?;
 

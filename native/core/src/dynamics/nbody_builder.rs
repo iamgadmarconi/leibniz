@@ -6,9 +6,8 @@
 //! dynamics model.
 
 use crate::{
-    bodies::BodyRegistry,
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
-    spice::{SpiceBackend, native::NativeSpiceBackend},
 };
 
 // ---------------------------------------------------------------------------
@@ -86,114 +85,11 @@ fn compute_sample_times(
 // Builder
 // ---------------------------------------------------------------------------
 
-/// Build pre-sampled N-body ephemeris data from SPICE.
+/// Build N-body ephemeris from a [`Context`], resolving SPICE IDs and
+/// gravitational parameters automatically via the body registry.
 ///
-/// Queries SPICE for body positions over the propagation window, producing a
-/// transport-neutral [`NBodyEphemerisData`] that can be forwarded to an N-body
-/// dynamics model without any SPICE dependency at propagation time.
-pub fn build_nbody_ephemeris(
-    spice: &NativeSpiceBackend,
-    bodies: &[NBodyBodySpec],
-    central_body: &str,
-    epoch_et: f64,
-    t0_rel: f64,
-    t1_rel: f64,
-    min_samples: usize,
-    max_samples: usize,
-    samples_per_day: f64,
-) -> LeibnizResult<NBodyEphemerisData> {
-    // 1. Compute absolute sample times.
-    let sample_times_abs = compute_sample_times(
-        epoch_et + t0_rel,
-        epoch_et + t1_rel,
-        min_samples,
-        max_samples,
-        samples_per_day,
-    );
-    let n_samples = sample_times_abs.len();
-
-    // 2. Find the central body (case-insensitive name match).
-    let central_idx = bodies
-        .iter()
-        .position(|b| b.name.eq_ignore_ascii_case(central_body))
-        .ok_or_else(|| {
-            LeibnizError::validation(format!(
-                "central body '{central_body}' not found in bodies list"
-            ))
-        })?;
-    let central_spice_id = &bodies[central_idx].spice_id;
-
-    // 3-4. Sample positions for every body relative to the central body.
-    let mut all_positions_flat: Vec<f64> = Vec::with_capacity(bodies.len() * n_samples * 3);
-
-    for body in bodies {
-        if body.spice_id == *central_spice_id {
-            // Central body is at the origin — emit zeros.
-            all_positions_flat.extend(std::iter::repeat_n(0.0, n_samples * 3));
-        } else {
-            let states = spice.spkezr_batch(
-                &body.spice_id,
-                &sample_times_abs,
-                "ECLIPJ2000",
-                "NONE",
-                central_spice_id,
-            )?;
-            for st in &states {
-                all_positions_flat.push(st[0]);
-                all_positions_flat.push(st[1]);
-                all_positions_flat.push(st[2]);
-            }
-        }
-    }
-
-    // 5. Build third-body subsets (skip the central body).
-    let mut third_body_mus: Vec<f64> = Vec::with_capacity(bodies.len() - 1);
-    let mut third_body_positions_flat: Vec<f64> =
-        Vec::with_capacity((bodies.len() - 1) * n_samples * 3);
-
-    for (i, body) in bodies.iter().enumerate() {
-        if i == central_idx {
-            continue;
-        }
-        third_body_mus.push(body.mu);
-        let start = i * n_samples * 3;
-        let end = start + n_samples * 3;
-        third_body_positions_flat.extend_from_slice(&all_positions_flat[start..end]);
-    }
-
-    // 6. Find special body indices.
-    let sun_body_index = bodies
-        .iter()
-        .position(|b| b.name.eq_ignore_ascii_case("sun"));
-
-    // 7. Convert sample times to epoch-relative.
-    let sample_times_rel: Vec<f64> = sample_times_abs.iter().map(|&t| t - epoch_et).collect();
-
-    // 8. Assemble result.
-    Ok(NBodyEphemerisData {
-        central_mu: bodies[central_idx].mu,
-        third_body_mus,
-        third_body_positions_flat,
-        sample_times_rel,
-        n_third_bodies: bodies.len() - 1,
-        all_positions_flat,
-        all_n_bodies: bodies.len(),
-        sun_body_index,
-        central_body_index: Some(central_idx),
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Registry-based builder
-// ---------------------------------------------------------------------------
-
-/// Build N-body ephemeris from a [`BodyRegistry`], resolving SPICE IDs and
-/// gravitational parameters automatically.
-///
-/// This is the preferred entry point when a `BodyRegistry` is available.
 /// The `body_names` are resolved via case-insensitive lookup in the registry.
 pub fn build_nbody_ephemeris_from_registry(
-    registry: &BodyRegistry,
     body_names: &[&str],
     central_body: &str,
     epoch_et: f64,
@@ -202,8 +98,10 @@ pub fn build_nbody_ephemeris_from_registry(
     min_samples: usize,
     max_samples: usize,
     samples_per_day: f64,
-    spice: &dyn SpiceBackend,
+    ctx: &Context<'_>,
 ) -> LeibnizResult<NBodyEphemerisData> {
+    let registry = ctx.bodies();
+    let spice = ctx.spice();
     let mut body_specs = Vec::with_capacity(body_names.len());
     for &name in body_names {
         let body = registry.get(name).ok_or_else(|| {

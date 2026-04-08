@@ -11,7 +11,6 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{FrameAxes, orientation::axes_rotation_to_j2000},
     numerics::interpolation::{hermite_resample_matrix, resample_matrix},
-    spice::SpiceBackend,
     trajectory::Trajectory,
 };
 
@@ -102,14 +101,14 @@ fn body_fixed_point_state(
     body_name: &str,
     body_radius_km: f64,
     epoch_et: f64,
-    spice: &dyn SpiceBackend,
+    ctx: &Context<'_>,
 ) -> LeibnizResult<[f64; 6]> {
     let ecef = geodetic_to_ecef_spherical(lat_rad, lon_rad, alt_km, body_radius_km);
 
     let transform = axes_rotation_to_j2000(
         &FrameAxes::BodyFixed(body_name.to_string()),
         epoch_et,
-        Some(spice),
+        Some(ctx),
         None,
     )?;
 
@@ -162,7 +161,7 @@ impl StateProvider for GroundStationSpec {
             &self.body_name,
             self.body_radius_km,
             epoch_et,
-            ctx.spice(),
+            ctx,
         )
     }
 
@@ -181,7 +180,7 @@ impl StateProvider for CelestialBody {
             .bodies()
             .get("sun")
             .ok_or_else(|| LeibnizError::validation("sun not found in body registry"))?;
-        CelestialBody::state_at(self, epoch_et, sun, "J2000", ctx.spice())
+        CelestialBody::state_at(self, epoch_et, sun, "J2000", ctx)
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -202,7 +201,7 @@ impl StateProvider for SurfacePoint {
             &self.body_name,
             self.body_radius_km,
             epoch_et,
-            ctx.spice(),
+            ctx,
         )
     }
 

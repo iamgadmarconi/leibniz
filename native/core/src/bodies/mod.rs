@@ -13,9 +13,9 @@ pub mod catalog;
 use std::{collections::HashMap, sync::OnceLock};
 
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     frames::spin_angle_from_pxform,
-    spice::SpiceBackend,
     transfers::mga::BodyEphemerisTable,
 };
 
@@ -102,12 +102,12 @@ impl CelestialBody {
         epoch_et: f64,
         observer: &CelestialBody,
         frame: &str,
-        spice: &dyn SpiceBackend,
+        ctx: &Context<'_>,
     ) -> LeibnizResult<[f64; 6]> {
         if self.naif_id == observer.naif_id {
             return Ok([0.0; 6]);
         }
-        spice.spkezr(
+        ctx.spice().spkezr(
             &self.naif_id.to_string(),
             epoch_et,
             frame,
@@ -124,12 +124,12 @@ impl CelestialBody {
         epochs: &[f64],
         observer: &CelestialBody,
         frame: &str,
-        spice: &dyn SpiceBackend,
+        ctx: &Context<'_>,
     ) -> LeibnizResult<Vec<[f64; 6]>> {
         if self.naif_id == observer.naif_id {
             return Ok(vec![[0.0; 6]; epochs.len()]);
         }
-        spice.spkezr_batch(
+        ctx.spice().spkezr_batch(
             &self.naif_id.to_string(),
             epochs,
             frame,
@@ -159,8 +159,9 @@ impl CelestialBody {
     /// Computes the ECLIPJ2000 → IAU body-fixed rotation via SPICE and
     /// extracts the principal spin angle.  Returns `None` if this body has
     /// no PCK/frame coverage.
-    pub fn spin_angle_at(&self, epoch_et: f64, spice: &dyn SpiceBackend) -> Option<f64> {
+    pub fn spin_angle_at(&self, epoch_et: f64, ctx: &Context<'_>) -> Option<f64> {
         let frame = format!("IAU_{}", self.name.to_uppercase());
+        let spice = ctx.spice();
         let rot = spice
             .validate_body_fixed_frame(&self.key)
             .and_then(|validated| spice.pxform("ECLIPJ2000", &validated, epoch_et))
@@ -257,13 +258,8 @@ impl BodyRegistry {
         let planets = catalog::default_bodies();
         let asteroids = catalog::default_asteroids();
         let comets = catalog::default_comets();
-        let mut bodies =
-            HashMap::with_capacity(planets.len() + asteroids.len() + comets.len());
-        for body in planets
-            .into_iter()
-            .chain(asteroids)
-            .chain(comets)
-        {
+        let mut bodies = HashMap::with_capacity(planets.len() + asteroids.len() + comets.len());
+        for body in planets.into_iter().chain(asteroids).chain(comets) {
             bodies.insert(body.key.clone(), body);
         }
         Self { bodies }
@@ -310,7 +306,7 @@ impl BodyRegistry {
         epochs: &[f64],
         observer: &str,
         frame: &str,
-        spice: &dyn SpiceBackend,
+        ctx: &Context<'_>,
     ) -> LeibnizResult<MultiBodyStates> {
         let observer_body = self.get(observer).ok_or_else(|| {
             LeibnizError::validation(format!("Unknown observer body: '{observer}'"))
@@ -330,7 +326,7 @@ impl BodyRegistry {
             if body.naif_id == observer_body.naif_id {
                 states_flat.extend(std::iter::repeat_n(0.0, n_times * 6));
             } else {
-                let batch = spice.spkezr_batch(
+                let batch = ctx.spice().spkezr_batch(
                     &body.naif_id.to_string(),
                     epochs,
                     frame,
@@ -443,7 +439,7 @@ impl BodyRegistry {
         sample_times: &[f64],
         observer: &str,
         frame: &str,
-        spice: &dyn SpiceBackend,
+        ctx: &Context<'_>,
     ) -> LeibnizResult<Vec<BodyEphemerisTable>> {
         let observer_body = self.get(observer).ok_or_else(|| {
             LeibnizError::validation(format!("Unknown observer body: '{observer}'"))
@@ -462,7 +458,7 @@ impl BodyRegistry {
                     vec![0.0; sample_times.len() * 3],
                 )
             } else {
-                let states = spice.spkezr_batch(
+                let states = ctx.spice().spkezr_batch(
                     &body.naif_id.to_string(),
                     sample_times,
                     frame,
@@ -498,7 +494,7 @@ impl BodyRegistry {
         &self,
         names: &[&str],
         epochs: &[f64],
-        spice: &dyn SpiceBackend,
+        ctx: &Context<'_>,
     ) -> LeibnizResult<crate::frames::FrameBundle> {
         let sun = self
             .get("sun")
@@ -516,7 +512,7 @@ impl BodyRegistry {
                 let zeros_vel = vec![[0.0; 3]; epochs.len()];
                 (zeros_pos, zeros_vel)
             } else {
-                let states = spice.spkezr_batch(
+                let states = ctx.spice().spkezr_batch(
                     &body.naif_id.to_string(),
                     epochs,
                     "ECLIPJ2000",

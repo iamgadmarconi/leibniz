@@ -6,13 +6,13 @@
 use std::collections::HashMap;
 
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     frames::{
         Frame, FrameContext, FrameParamValue, orientation::axes_rotation_to_j2000_batch,
         resolve_body_positions,
     },
     numerics::math::{cross3, norm3, position, scale3, transpose3, velocity},
-    spice::SpiceBackend,
 };
 
 // ---------------------------------------------------------------------------
@@ -47,14 +47,14 @@ pub struct LvlhResult {
 /// Returns basis matrices where `basis[i][axis]` is the axis vector (x=0, y=1, z=2)
 /// expressed in J2000 inertial coordinates.
 pub fn frame_xyz_basis(
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     frame_type: &str,
     reference_body: &str,
     frame_params: &HashMap<String, FrameParamValue>,
-    ctx: &FrameContext<'_>,
+    frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameVectorsResult> {
     let frame = Frame::parse(frame_type, reference_body, frame_params)?;
-    let n_points = ctx
+    let n_points = frame_ctx
         .body_ephemeris
         .bodies()
         .first()
@@ -68,7 +68,7 @@ pub fn frame_xyz_basis(
         });
     }
 
-    let sample_times = ctx.sample_times.map_or_else(
+    let sample_times = frame_ctx.sample_times.map_or_else(
         || (0..n_points).map(|i| i as f64).collect::<Vec<_>>(),
         |t| t.to_vec(),
     );
@@ -81,7 +81,7 @@ pub fn frame_xyz_basis(
     }
 
     // Build per-epoch spacecraft states for LocalOrbital frames (None otherwise).
-    let sc_states = local_orbital_states(&frame, ctx, reference_body, &sample_times)?;
+    let sc_states = local_orbital_states(&frame, frame_ctx, reference_body, &sample_times)?;
     let sc_refs: Option<Vec<&[f64; 6]>> = sc_states.as_ref().map(|v| v.iter().collect());
 
     // Delegate all rotation computation to the orientation module.
@@ -89,7 +89,7 @@ pub fn frame_xyz_basis(
     // i.e. columns of R are the axes basis vectors in J2000.
     // Transposing gives rows = axes basis vectors in J2000, matching Basis3.
     let rotations =
-        axes_rotation_to_j2000_batch(&frame.axes, &sample_times, spice, sc_refs.as_deref())?;
+        axes_rotation_to_j2000_batch(&frame.axes, &sample_times, ctx, sc_refs.as_deref())?;
 
     let basis: Vec<Basis3> = rotations.into_iter().map(transpose3).collect();
 
@@ -269,12 +269,12 @@ impl FrameVectorsRequest {
     /// Compute frame XYZ basis and optionally LVLH.
     pub fn compute(
         self,
-        spice: Option<&dyn SpiceBackend>,
+        ctx: Option<&Context<'_>>,
         frame_type: &str,
         reference_body: &str,
         frame_params: &HashMap<String, FrameParamValue>,
     ) -> LeibnizResult<FrameVectorsBundle> {
-        let ctx = crate::frames::FrameContext {
+        let frame_ctx = crate::frames::FrameContext {
             body_ephemeris: &self.body_ephemeris,
             trajectory_states: self.trajectory_states.as_deref(),
             sample_times: self.sample_times.as_deref(),
@@ -283,7 +283,7 @@ impl FrameVectorsRequest {
             reference_times: None,
         };
 
-        let frame_xyz = frame_xyz_basis(spice, frame_type, reference_body, frame_params, &ctx)?;
+        let frame_xyz = frame_xyz_basis(ctx, frame_type, reference_body, frame_params, &frame_ctx)?;
 
         let lvlh = if let Some(ref states) = self.trajectory_states {
             let ref_pos = resolve_body_positions(&self.body_ephemeris, reference_body);

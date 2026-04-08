@@ -1,5 +1,6 @@
 use super::{FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     frames::{
         FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
@@ -9,15 +10,14 @@ use crate::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
         math::{add3, position, sub3, velocity},
     },
-    spice::SpiceBackend,
 };
 
 pub(crate) fn transform(
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     frame: &crate::frames::Frame,
-    ctx: &FrameContext<'_>,
+    frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    let sample_times = ctx.sample_times.ok_or_else(|| {
+    let sample_times = frame_ctx.sample_times.ok_or_else(|| {
             LeibnizError::ValueError(
                 "body_fixed_rotating requires cached sample_times; rerun simulation/ephemeris with time-context cache"
                     .into(),
@@ -25,7 +25,7 @@ pub(crate) fn transform(
         })?;
 
     let (reference_body, ref_positions) =
-        require_reference_positions("body_fixed_rotating", frame, ctx)?;
+        require_reference_positions("body_fixed_rotating", frame, frame_ctx)?;
     let n_points = ref_positions.len();
     validate_body_length("sample_times", sample_times.len(), n_points)?;
 
@@ -37,14 +37,14 @@ pub(crate) fn transform(
         &source_axes,
         &target_axes,
         sample_times,
-        spice,
+        ctx,
         None,
     )?;
 
     let ref_vel =
-        super::resolve_reference_velocities(ctx, reference_body, ref_positions, sample_times);
-    let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
-    for body in ctx.body_ephemeris.bodies() {
+        super::resolve_reference_velocities(frame_ctx, reference_body, ref_positions, sample_times);
+    let mut transformed_ephem = Vec::with_capacity(frame_ctx.body_ephemeris.len());
+    for body in frame_ctx.body_ephemeris.bodies() {
         let positions = body.positions.as_slice();
         validate_body_length(
             &format!("ephemeris body '{}'", body.name),
@@ -60,10 +60,10 @@ pub(crate) fn transform(
         transformed_ephem.push(frame_body(&body.name, out));
     }
 
-    let transformed_states = if let Some(states) = ctx.trajectory_states {
+    let transformed_states = if let Some(states) = frame_ctx.trajectory_states {
         let n_traj = states.len();
         let traj_times =
-            resolve_trajectory_times(n_points, n_traj, sample_times, ctx.trajectory_times)
+            resolve_trajectory_times(n_points, n_traj, sample_times, frame_ctx.trajectory_times)
                 .map_err(LeibnizError::ValueError)?;
 
         // Precompute rotation rates via finite differences of the rotation matrices.

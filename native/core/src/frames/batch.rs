@@ -4,9 +4,9 @@ use rayon::prelude::*;
 
 use super::{Frame, FrameBundle, FrameContext, FrameResult, service::FrameService};
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
-    spice::SpiceBackend,
 };
 
 /// Maximum number of trajectories in a single batch frame transform.
@@ -104,7 +104,7 @@ pub struct BatchFrameService;
 impl BatchFrameService {
     /// Run a batch frame transform using the global rayon pool.
     pub fn run(
-        spice: Option<&dyn SpiceBackend>,
+        ctx: Option<&Context<'_>>,
         request: BatchFrameRequest,
         max_threads: Option<usize>,
     ) -> LeibnizResult<BatchFrameResponse> {
@@ -131,12 +131,12 @@ impl BatchFrameService {
         }
 
         run_observed("frames.batch", || {
-            Self::run_inner(spice, request, max_threads)
+            Self::run_inner(ctx, request, max_threads)
         })
     }
 
     fn run_inner(
-        spice: Option<&dyn SpiceBackend>,
+        ctx: Option<&Context<'_>>,
         request: BatchFrameRequest,
         max_threads: Option<usize>,
     ) -> LeibnizResult<BatchFrameResponse> {
@@ -159,7 +159,7 @@ impl BatchFrameService {
         let FrameResult {
             body_ephemeris: transformed_ephemeris,
             trajectory_states: ref_transformed_states,
-        } = FrameService::execute(spice, &request.frame, &ref_ctx)?;
+        } = FrameService::execute(ctx, &request.frame, &ref_ctx)?;
 
         // -- Phase 2: Transform remaining trajectories (parallel) -----------
         let non_ref_indices: Vec<usize> = (0..n_items).filter(|&i| i != ref_idx).collect();
@@ -173,7 +173,7 @@ impl BatchFrameService {
 
         let run_one = |&idx: &usize| -> (usize, BatchFrameItemResult) {
             let item = &items_ref[idx];
-            let ctx = FrameContext {
+            let frame_ctx = FrameContext {
                 body_ephemeris: body_ephem_ref,
                 trajectory_states: Some(&item.trajectory_states),
                 sample_times: Some(sample_times_ref),
@@ -182,7 +182,7 @@ impl BatchFrameService {
                 reference_times: if is_lvlh { ref_times } else { None },
             };
 
-            match super::engines::transform_frame_data(spice, frame_ref, &ctx) {
+            match super::engines::transform_frame_data(ctx, frame_ref, &frame_ctx) {
                 Ok((_ephem, states)) => (idx, BatchFrameItemResult::Ok(states)),
                 Err(e) => (idx, BatchFrameItemResult::Err(e)),
             }

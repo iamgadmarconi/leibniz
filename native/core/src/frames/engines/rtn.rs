@@ -1,8 +1,8 @@
 use super::FrameTransformResult;
 use crate::{
+    context::Context,
     errors::LeibnizResult,
     frames::{FrameContext, rsw_basis_from_rv},
-    spice::SpiceBackend,
 };
 
 /// RTN uses the RSW (Radial-Along-track-Cross-track) basis, identical to LVLH.
@@ -12,11 +12,11 @@ use crate::{
 /// the same (r, v) decomposition.
 #[allow(dead_code)]
 pub(crate) fn transform(
-    spice: Option<&dyn SpiceBackend>,
+    ctx: Option<&Context<'_>>,
     frame: &crate::frames::Frame,
-    ctx: &FrameContext<'_>,
+    frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    super::local_orbital::transform_local_orbital("rtn", rsw_basis_from_rv, spice, frame, ctx)
+    super::local_orbital::transform_local_orbital("rtn", rsw_basis_from_rv, ctx, frame, frame_ctx)
 }
 
 #[cfg(test)]

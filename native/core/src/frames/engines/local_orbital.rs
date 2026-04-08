@@ -8,6 +8,7 @@ use super::{
     validate_body_length,
 };
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     frames::{
         FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
@@ -17,7 +18,6 @@ use crate::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
         math::{add3, sub3},
     },
-    spice::SpiceBackend,
 };
 
 /// Generic local-orbital frame transform used by VNB, RTN, and similar
@@ -29,34 +29,40 @@ use crate::{
 pub(crate) fn transform_local_orbital(
     frame_name: &str,
     basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
-    _spice: Option<&dyn SpiceBackend>,
+    _ctx: Option<&Context<'_>>,
     frame: &crate::frames::Frame,
-    ctx: &FrameContext<'_>,
+    frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    let sample_times = ctx.sample_times.ok_or_else(|| {
+    let sample_times = frame_ctx.sample_times.ok_or_else(|| {
         LeibnizError::ValueError(format!("{frame_name} requires cached sample_times"))
     })?;
 
-    let trajectory_states = ctx.trajectory_states.ok_or_else(|| {
+    let trajectory_states = frame_ctx.trajectory_states.ok_or_else(|| {
         LeibnizError::ValueError(format!("{frame_name} requires trajectory_states"))
     })?;
 
-    let frame_states = ctx.frame_defining_states().ok_or_else(|| {
+    let frame_states = frame_ctx.frame_defining_states().ok_or_else(|| {
         LeibnizError::ValueError(format!(
             "{frame_name} requires trajectory data to define the basis"
         ))
     })?;
 
-    let (reference_body, ref_positions) = require_reference_positions(frame_name, frame, ctx)?;
+    let (reference_body, ref_positions) =
+        require_reference_positions(frame_name, frame, frame_ctx)?;
     let n_points = ref_positions.len();
     validate_body_length("sample_times", sample_times.len(), n_points)?;
 
-    let ref_vel = resolve_reference_velocities(ctx, reference_body, ref_positions, sample_times);
+    let ref_vel =
+        resolve_reference_velocities(frame_ctx, reference_body, ref_positions, sample_times);
 
     let n_frame = frame_states.len();
-    let frame_times =
-        resolve_trajectory_times(n_points, n_frame, sample_times, ctx.frame_defining_times())
-            .map_err(LeibnizError::ValueError)?;
+    let frame_times = resolve_trajectory_times(
+        n_points,
+        n_frame,
+        sample_times,
+        frame_ctx.frame_defining_times(),
+    )
+    .map_err(LeibnizError::ValueError)?;
 
     // Compute basis matrices + frame-defining spacecraft positions at sample times.
     let (sample_bases, sc_positions) = compute_basis_at_sample_times(
@@ -78,8 +84,8 @@ pub(crate) fn transform_local_orbital(
     };
 
     // Transform body ephemeris: basis * (body_pos - sc_pos)
-    let mut transformed_ephem = Vec::with_capacity(ctx.body_ephemeris.len());
-    for body in ctx.body_ephemeris.bodies() {
+    let mut transformed_ephem = Vec::with_capacity(frame_ctx.body_ephemeris.len());
+    for body in frame_ctx.body_ephemeris.bodies() {
         let positions = body.positions.as_slice();
         validate_body_length(
             &format!("ephemeris body '{}'", body.name),
@@ -97,8 +103,9 @@ pub(crate) fn transform_local_orbital(
 
     // Transform trajectory states with rotation-rate correction for velocities.
     let n_traj = trajectory_states.len();
-    let traj_times = resolve_trajectory_times(n_points, n_traj, sample_times, ctx.trajectory_times)
-        .map_err(LeibnizError::ValueError)?;
+    let traj_times =
+        resolve_trajectory_times(n_points, n_traj, sample_times, frame_ctx.trajectory_times)
+            .map_err(LeibnizError::ValueError)?;
 
     let brackets_frame = precompute_brackets(&frame_times, &traj_times);
     let brackets_sample = precompute_brackets(sample_times, &traj_times);

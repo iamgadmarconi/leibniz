@@ -17,9 +17,9 @@
 
 use super::transform::FrameTransform;
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     frames::frame::FrameOrigin,
-    spice::SpiceBackend,
 };
 
 // ---------------------------------------------------------------------------
@@ -204,7 +204,7 @@ pub fn translate_between(
     source: &EphemerisNode,
     target: &EphemerisNode,
     et: f64,
-    spice: &dyn SpiceBackend,
+    ctx: &Context<'_>,
 ) -> LeibnizResult<FrameTransform> {
     // 1. Same node => identity
     if source == target {
@@ -215,8 +215,8 @@ pub fn translate_between(
     let lca = common_ancestor(source, target);
 
     // 3. Accumulate source→LCA and target→LCA state vectors
-    let source_to_lca = accumulate_to_ancestor(source, &lca, et, spice)?;
-    let target_to_lca = accumulate_to_ancestor(target, &lca, et, spice)?;
+    let source_to_lca = accumulate_to_ancestor(source, &lca, et, ctx)?;
+    let target_to_lca = accumulate_to_ancestor(target, &lca, et, ctx)?;
 
     // 4. Translation T = target_to_lca - source_to_lca
     let t = [
@@ -246,7 +246,7 @@ fn accumulate_to_ancestor(
     node: &EphemerisNode,
     ancestor: &EphemerisNode,
     et: f64,
-    spice: &dyn SpiceBackend,
+    ctx: &Context<'_>,
 ) -> LeibnizResult<[f64; 6]> {
     if node == ancestor {
         return Ok([0.0; 6]);
@@ -263,7 +263,7 @@ fn accumulate_to_ancestor(
             ))
         })?;
 
-        let hop = spkezr_hop(&current, &parent, et, spice)?;
+        let hop = spkezr_hop(&current, &parent, et, ctx)?;
         for i in 0..6 {
             total[i] += hop[i];
         }
@@ -294,7 +294,7 @@ fn spkezr_hop(
     child: &EphemerisNode,
     parent: &EphemerisNode,
     et: f64,
-    spice: &dyn SpiceBackend,
+    ctx: &Context<'_>,
 ) -> LeibnizResult<[f64; 6]> {
     let parent_target = parent.spice_target().ok_or_else(|| {
         LeibnizError::runtime(format!(
@@ -308,9 +308,11 @@ fn spkezr_hop(
             let primary_upper = primary.to_uppercase();
             let secondary_upper = secondary.to_uppercase();
             let state_primary =
-                spice.spkezr(&primary_upper, et, "J2000", "NONE", &parent_target)?;
+                ctx.spice()
+                    .spkezr(&primary_upper, et, "J2000", "NONE", &parent_target)?;
             let state_secondary =
-                spice.spkezr(&secondary_upper, et, "J2000", "NONE", &parent_target)?;
+                ctx.spice()
+                    .spkezr(&secondary_upper, et, "J2000", "NONE", &parent_target)?;
             Ok([
                 0.5 * (state_primary[0] + state_secondary[0]),
                 0.5 * (state_primary[1] + state_secondary[1]),
@@ -324,7 +326,8 @@ fn spkezr_hop(
             let child_target = child.spice_target().ok_or_else(|| {
                 LeibnizError::runtime(format!("child node {:?} has no SPICE target", child))
             })?;
-            spice.spkezr(&child_target, et, "J2000", "NONE", &parent_target)
+            ctx.spice()
+                .spkezr(&child_target, et, "J2000", "NONE", &parent_target)
         }
     }
 }
@@ -352,6 +355,7 @@ fn satellite_parent(name: &str) -> EphemerisNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{bodies::BodyRegistry, context::Context, spice::SpiceBackend};
 
     // -- parent ---------------------------------------------------------
 
@@ -536,17 +540,21 @@ mod tests {
     #[test]
     fn translate_same_node_is_identity() {
         let spice = TreeMockSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let earth = EphemerisNode::Body("earth".into());
-        let tf = translate_between(&earth, &earth, 0.0, &spice).unwrap();
+        let tf = translate_between(&earth, &earth, 0.0, &ctx).unwrap();
         assert!(tf.is_identity(1e-12));
     }
 
     #[test]
     fn translate_earth_to_moon_shifts_by_moon_offset() {
         let spice = TreeMockSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let earth = EphemerisNode::Body("earth".into());
         let moon = EphemerisNode::Body("moon".into());
-        let tf = translate_between(&earth, &moon, 0.0, &spice).unwrap();
+        let tf = translate_between(&earth, &moon, 0.0, &ctx).unwrap();
 
         // Applying the transform to origin [0,0,0,0,0,0] in the Earth frame
         // should give the position/velocity in the Moon frame.
@@ -573,9 +581,11 @@ mod tests {
     #[test]
     fn translate_earth_to_mars_via_ssb() {
         let spice = TreeMockSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let earth = EphemerisNode::Body("earth".into());
         let mars = EphemerisNode::Body("mars".into());
-        let tf = translate_between(&earth, &mars, 0.0, &spice).unwrap();
+        let tf = translate_between(&earth, &mars, 0.0, &ctx).unwrap();
 
         // LCA = SSB
         // source_to_lca (Earth→SSB): Earth relative to SSB = [1.5e8, 0, 0, 0, 30, 0]
@@ -595,9 +605,11 @@ mod tests {
     #[test]
     fn translate_moon_to_mars_via_ssb() {
         let spice = TreeMockSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let moon = EphemerisNode::Body("moon".into());
         let mars = EphemerisNode::Body("mars".into());
-        let tf = translate_between(&moon, &mars, 0.0, &spice).unwrap();
+        let tf = translate_between(&moon, &mars, 0.0, &ctx).unwrap();
 
         // LCA = SSB
         // source_to_lca (Moon→SSB): Moon→Earth + Earth→SSB

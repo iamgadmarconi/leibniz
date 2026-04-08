@@ -124,7 +124,7 @@ impl PyCelestialBody {
     ) -> PyResult<[f64; 6]> {
         let ctx = ctx.inner;
         self.inner
-            .state_at(epoch_et, &observer.inner, frame, ctx.spice())
+            .state_at(epoch_et, &observer.inner, frame, &ctx)
             .map_err(to_py_err)
     }
 
@@ -143,7 +143,7 @@ impl PyCelestialBody {
         let observer_inner = observer.inner.clone();
         let frame = frame.to_owned();
         let states = py
-            .detach(move || body.states_at(&epochs, &observer_inner, &frame, ctx.spice()))
+            .detach(move || body.states_at(&epochs, &observer_inner, &frame, &ctx))
             .map_err(to_py_err)?;
         let rows: Vec<Vec<f64>> = states.into_iter().map(|s| s.to_vec()).collect();
         PyArray2::from_vec2(py, &rows)
@@ -159,7 +159,7 @@ impl PyCelestialBody {
     ///
     /// Returns None if the body has no PCK/frame coverage in SPICE.
     fn spin_angle_at(&self, epoch_et: f64, ctx: &PyContext) -> Option<f64> {
-        self.inner.spin_angle_at(epoch_et, ctx.inner.spice())
+        self.inner.spin_angle_at(epoch_et, &ctx.inner)
     }
 
     fn __repr__(&self) -> String {
@@ -386,7 +386,7 @@ impl PyBodyRegistry {
         let inner = py
             .detach(move || {
                 let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                registry.states_for_bodies(&name_refs, &epochs, &observer, &frame, ctx.spice())
+                registry.states_for_bodies(&name_refs, &epochs, &observer, &frame, &ctx)
             })
             .map_err(to_py_err)?;
         Ok(PyMultiBodyStates { inner })
@@ -397,12 +397,12 @@ impl PyBodyRegistry {
     /// Returns a dict-like `SpiceSpinAngles` mapping body name → angle (radians).
     /// Bodies without IAU frame coverage are silently skipped.
     fn spin_angles(&self, names: Vec<String>, epoch_et: f64, ctx: &PyContext) -> SpiceSpinAngles {
-        let spice = ctx.inner.spice();
+        let ctx = &ctx.inner;
         let mut out_names = Vec::new();
         let mut out_angles = Vec::new();
         for name in &names {
             if let Some(body) = self.inner.get(name) {
-                if let Some(angle) = body.spin_angle_at(epoch_et, spice) {
+                if let Some(angle) = body.spin_angle_at(epoch_et, ctx) {
                     out_names.push(name.clone());
                     out_angles.push(angle);
                 }
@@ -431,13 +431,7 @@ impl PyBodyRegistry {
         let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
         let tables = self
             .inner
-            .build_ephemeris_tables(
-                &name_refs,
-                &sample_times,
-                observer,
-                frame,
-                ctx.inner.spice(),
-            )
+            .build_ephemeris_tables(&name_refs, &sample_times, observer, frame, &ctx.inner)
             .map_err(to_py_err)?;
 
         let mut result = Vec::with_capacity(tables.len());
