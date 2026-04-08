@@ -47,11 +47,11 @@ impl CoverageGridSpec {
         }
     }
 
-    fn n_lat(&self) -> usize {
+    pub(crate) fn n_lat(&self) -> usize {
         ((self.lat_bounds_deg[1] - self.lat_bounds_deg[0]) / self.resolution_deg).ceil() as usize
     }
 
-    fn n_lon(&self) -> usize {
+    pub(crate) fn n_lon(&self) -> usize {
         ((self.lon_bounds_deg[1] - self.lon_bounds_deg[0]) / self.resolution_deg).ceil() as usize
     }
 }
