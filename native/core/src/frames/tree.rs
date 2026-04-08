@@ -15,11 +15,12 @@
 //! ancestor by walking both paths to the root (SSB) and returning the deepest
 //! shared node.
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::frames::frame::FrameOrigin;
-use crate::spice::SpiceBackend;
-
 use super::transform::FrameTransform;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    frames::frame::FrameOrigin,
+    spice::SpiceBackend,
+};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -321,10 +322,7 @@ fn spkezr_hop(
         }
         _ => {
             let child_target = child.spice_target().ok_or_else(|| {
-                LeibnizError::runtime(format!(
-                    "child node {:?} has no SPICE target",
-                    child
-                ))
+                LeibnizError::runtime(format!("child node {:?} has no SPICE target", child))
             })?;
             spice.spkezr(&child_target, et, "J2000", "NONE", &parent_target)
         }

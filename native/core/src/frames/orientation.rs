@@ -4,13 +4,16 @@
 //! extracted from the former `FrameTransformService` private methods so they
 //! can be reused without requiring a service instance.
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::frames::frame::{FrameAxes, InertialAxes, LocalOrbitalType};
-use crate::frames::{rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv};
-use crate::numerics::math::{mul_mat3, transpose3};
-use crate::spice::SpiceBackend;
-
 use super::transform::FrameTransform;
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    frames::{
+        frame::{FrameAxes, InertialAxes, LocalOrbitalType},
+        rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
+    },
+    numerics::math::{mul_mat3, transpose3},
+    spice::SpiceBackend,
+};
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -273,7 +276,10 @@ mod tests {
     fn j2000_to_j2000_is_identity() {
         let axes = FrameAxes::Inertial(InertialAxes::J2000);
         let xf = axes_rotation_to_j2000(&axes, 0.0, None, None).unwrap();
-        assert_eq!(xf.rotation, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(
+            xf.rotation,
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        );
         assert!(xf.rotation_rate.is_none());
         assert!(xf.translation.is_none());
     }
@@ -282,7 +288,10 @@ mod tests {
     fn icrf_to_j2000_is_identity() {
         let axes = FrameAxes::Inertial(InertialAxes::Icrf);
         let xf = axes_rotation_to_j2000(&axes, 0.0, None, None).unwrap();
-        assert_eq!(xf.rotation, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(
+            xf.rotation,
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        );
         assert!(xf.rotation_rate.is_none());
         assert!(xf.translation.is_none());
     }
@@ -293,7 +302,10 @@ mod tests {
         let result = axes_rotation_to_j2000(&axes, 0.0, None, None);
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("Unknown"), "expected 'Unknown' in error: {msg}");
+        assert!(
+            msg.contains("Unknown"),
+            "expected 'Unknown' in error: {msg}"
+        );
     }
 
     #[test]
@@ -396,7 +408,10 @@ mod tests {
 
         // Should NOT be identity (the orbital basis differs from J2000)
         let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        assert_ne!(xf.rotation, identity, "LVLH rotation should not be identity");
+        assert_ne!(
+            xf.rotation, identity,
+            "LVLH rotation should not be identity"
+        );
 
         // Verify orthogonality: R * R^T = I
         let rt = transpose3(xf.rotation);

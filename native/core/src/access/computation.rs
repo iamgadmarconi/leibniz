@@ -11,10 +11,14 @@
 //! 4. Refine each crossing with Brent's method.
 //! 5. Characterize each pass (TCA via golden section, range at TCA).
 
-use crate::access::{AccessConstraint, StateProvider};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::numerics::math::{norm3, sub3};
-use crate::numerics::rootfinding;
+use crate::{
+    access::{AccessConstraint, StateProvider},
+    errors::{LeibnizError, LeibnizResult},
+    numerics::{
+        math::{norm3, sub3},
+        rootfinding,
+    },
+};
 
 // ---------------------------------------------------------------------------
 // AccessConfig
@@ -168,8 +172,7 @@ pub fn compute_access(
             // Rising crossing: access ends
             if let Some(t_start) = access_start.take() {
                 let t_end = refine_crossing(&eval_g, times[i], times[i + 1], config);
-                let window =
-                    characterize_window(t_start, t_end, observer, target, config);
+                let window = characterize_window(t_start, t_end, observer, target, config);
                 windows.push(window);
             }
         }
@@ -178,8 +181,7 @@ pub fn compute_access(
     // Handle still-in-access at end
     if let Some(t_start) = access_start {
         let t_end = times[n_samples - 1];
-        let window =
-            characterize_window(t_start, t_end, observer, target, config);
+        let window = characterize_window(t_start, t_end, observer, target, config);
         windows.push(window);
     }
 
@@ -253,9 +255,10 @@ fn characterize_window(
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::*;
     use crate::access::constraint::RangeConstraint;
-    use std::f64::consts::PI;
 
     // -----------------------------------------------------------------------
     // Mock providers
@@ -347,21 +350,20 @@ mod tests {
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
-        let windows = compute_access(
-            &observer,
-            &target,
-            &constraints,
-            (0.0, 200.0),
-            1.0,
-            &config,
-        )
-        .unwrap();
+        let windows =
+            compute_access(&observer, &target, &constraints, (0.0, 200.0), 1.0, &config).unwrap();
 
         assert_eq!(windows.len(), 1, "expected exactly one access window");
 
         let w = &windows[0];
-        assert!((w.start_epoch_et - 50.0).abs() < 0.5, "start should be near t=50");
-        assert!((w.end_epoch_et - 150.0).abs() < 0.5, "end should be near t=150");
+        assert!(
+            (w.start_epoch_et - 50.0).abs() < 0.5,
+            "start should be near t=50"
+        );
+        assert!(
+            (w.end_epoch_et - 150.0).abs() < 0.5,
+            "end should be near t=150"
+        );
         assert!(
             (w.duration_s - 100.0).abs() < 1.0,
             "duration should be about 100s"
@@ -373,7 +375,11 @@ mod tests {
         );
         // Golden section with tca_tol_s=1.0 on a 100s window can leave
         // up to ~10 km residual (target moves at 10 km/s).
-        assert!(w.tca_range_km < 15.0, "TCA range should be small, got {}", w.tca_range_km);
+        assert!(
+            w.tca_range_km < 15.0,
+            "TCA range should be small, got {}",
+            w.tca_range_km
+        );
         assert!(w.max_elevation_rad.is_none());
     }
 
@@ -476,15 +482,8 @@ mod tests {
         let config = AccessConfig::default();
 
         // Over 200s (2 full periods), expect multiple access windows.
-        let windows = compute_access(
-            &observer,
-            &target,
-            &constraints,
-            (0.0, 200.0),
-            0.5,
-            &config,
-        )
-        .unwrap();
+        let windows =
+            compute_access(&observer, &target, &constraints, (0.0, 200.0), 0.5, &config).unwrap();
 
         // With 2 periods and the constraint, we get multiple windows.
         // Each period has 2 in-access arcs (when cos approaches zero from
@@ -525,15 +524,8 @@ mod tests {
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
-        let windows = compute_access(
-            &observer,
-            &target,
-            &constraints,
-            (0.0, 200.0),
-            1.0,
-            &config,
-        )
-        .unwrap();
+        let windows =
+            compute_access(&observer, &target, &constraints, (0.0, 200.0), 1.0, &config).unwrap();
 
         assert_eq!(windows.len(), 1, "expected one window");
         let w = &windows[0];
@@ -569,15 +561,8 @@ mod tests {
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
-        let windows = compute_access(
-            &observer,
-            &target,
-            &constraints,
-            (0.0, 150.0),
-            1.0,
-            &config,
-        )
-        .unwrap();
+        let windows =
+            compute_access(&observer, &target, &constraints, (0.0, 150.0), 1.0, &config).unwrap();
 
         assert_eq!(windows.len(), 1, "expected one window");
         let w = &windows[0];
@@ -615,17 +600,14 @@ mod tests {
         let constraints: Vec<&dyn AccessConstraint> = vec![&range_wide, &range_narrow];
         let config = AccessConfig::default();
 
-        let windows = compute_access(
-            &observer,
-            &target,
-            &constraints,
-            (0.0, 200.0),
-            1.0,
-            &config,
-        )
-        .unwrap();
+        let windows =
+            compute_access(&observer, &target, &constraints, (0.0, 200.0), 1.0, &config).unwrap();
 
-        assert_eq!(windows.len(), 1, "expected one window from AND intersection");
+        assert_eq!(
+            windows.len(),
+            1,
+            "expected one window from AND intersection"
+        );
         let w = &windows[0];
         // The narrow constraint dominates: 70 < t < 130
         assert!(
@@ -647,39 +629,75 @@ mod tests {
     #[test]
     fn rejects_zero_time_span() {
         let obs = FixedProvider { state: [0.0; 6] };
-        let tgt = FixedProvider { state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let tgt = FixedProvider {
+            state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
         let range = RangeConstraint::new(500.0);
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
-        let result = compute_access(&obs, &tgt, &constraints, (100.0, 100.0), 1.0, &AccessConfig::default());
+        let result = compute_access(
+            &obs,
+            &tgt,
+            &constraints,
+            (100.0, 100.0),
+            1.0,
+            &AccessConfig::default(),
+        );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_negative_time_span() {
         let obs = FixedProvider { state: [0.0; 6] };
-        let tgt = FixedProvider { state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let tgt = FixedProvider {
+            state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
         let range = RangeConstraint::new(500.0);
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
-        let result = compute_access(&obs, &tgt, &constraints, (200.0, 100.0), 1.0, &AccessConfig::default());
+        let result = compute_access(
+            &obs,
+            &tgt,
+            &constraints,
+            (200.0, 100.0),
+            1.0,
+            &AccessConfig::default(),
+        );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_zero_sample_step() {
         let obs = FixedProvider { state: [0.0; 6] };
-        let tgt = FixedProvider { state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let tgt = FixedProvider {
+            state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
         let range = RangeConstraint::new(500.0);
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
-        let result = compute_access(&obs, &tgt, &constraints, (0.0, 100.0), 0.0, &AccessConfig::default());
+        let result = compute_access(
+            &obs,
+            &tgt,
+            &constraints,
+            (0.0, 100.0),
+            0.0,
+            &AccessConfig::default(),
+        );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_empty_constraints() {
         let obs = FixedProvider { state: [0.0; 6] };
-        let tgt = FixedProvider { state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let tgt = FixedProvider {
+            state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
         let constraints: Vec<&dyn AccessConstraint> = vec![];
-        let result = compute_access(&obs, &tgt, &constraints, (0.0, 100.0), 1.0, &AccessConfig::default());
+        let result = compute_access(
+            &obs,
+            &tgt,
+            &constraints,
+            (0.0, 100.0),
+            1.0,
+            &AccessConfig::default(),
+        );
         assert!(result.is_err());
     }
 

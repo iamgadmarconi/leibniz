@@ -86,7 +86,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<coverage::Sensor>()?;
     m.add_class::<coverage::GroundStation>()?;
     m.add_class::<coverage::CoverageGrid>()?;
-    m.add_class::<coverage_result::AccessWindowResult>()?;
     m.add_class::<coverage_result::FootprintResult>()?;
     m.add_class::<coverage_result::FootprintSeriesResult>()?;
     m.add_class::<coverage_result::SwathResult>()?;

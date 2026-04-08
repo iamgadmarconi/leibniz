@@ -2,8 +2,7 @@ use native_core::{
     bodies::global_body_registry,
     maneuvers::types::{
         BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection,
-        EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger,
-        ImpulsiveBurnSpec,
+        EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, ImpulsiveBurnSpec,
     },
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -56,13 +55,30 @@ pub(crate) enum EventConditionKind {
     Apoapsis,
     AscendingNode,
     DescendingNode,
-    TrueAnomaly { angle_deg: f64 },
-    Radius { radius_km: f64, direction: CrossingDirection },
-    ClosestApproach { body_name: String },
-    SoiEntry { body_name: String, soi_radius_km: f64 },
-    SoiExit { body_name: String, soi_radius_km: f64 },
-    EclipseEntry { body_name: String },
-    EclipseExit { body_name: String },
+    TrueAnomaly {
+        angle_deg: f64,
+    },
+    Radius {
+        radius_km: f64,
+        direction: CrossingDirection,
+    },
+    ClosestApproach {
+        body_name: String,
+    },
+    SoiEntry {
+        body_name: String,
+        soi_radius_km: f64,
+    },
+    SoiExit {
+        body_name: String,
+        soi_radius_km: f64,
+    },
+    EclipseEntry {
+        body_name: String,
+    },
+    EclipseExit {
+        body_name: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -116,44 +132,43 @@ impl EventCondition {
             EventConditionKind::Apoapsis => CoreEventCondition::Apoapsis,
             EventConditionKind::AscendingNode => CoreEventCondition::AscendingNode,
             EventConditionKind::DescendingNode => CoreEventCondition::DescendingNode,
-            EventConditionKind::TrueAnomaly { angle_deg } => {
-                CoreEventCondition::TrueAnomaly { angle_deg: *angle_deg }
-            }
-            EventConditionKind::Radius { radius_km, direction } => {
-                CoreEventCondition::Radius {
-                    radius_km: *radius_km,
-                    direction: *direction,
-                }
-            }
+            EventConditionKind::TrueAnomaly { angle_deg } => CoreEventCondition::TrueAnomaly {
+                angle_deg: *angle_deg,
+            },
+            EventConditionKind::Radius {
+                radius_km,
+                direction,
+            } => CoreEventCondition::Radius {
+                radius_km: *radius_km,
+                direction: *direction,
+            },
             EventConditionKind::ClosestApproach { body_name } => {
                 CoreEventCondition::ClosestApproach {
                     body_index: resolve_body_index(body_name, body_names)?,
                 }
             }
-            EventConditionKind::SoiEntry { body_name, soi_radius_km } => {
-                CoreEventCondition::SoiEntry {
-                    body_index: resolve_body_index(body_name, body_names)?,
-                    soi_radius_km: *soi_radius_km,
-                }
-            }
-            EventConditionKind::SoiExit { body_name, soi_radius_km } => {
-                CoreEventCondition::SoiExit {
-                    body_index: resolve_body_index(body_name, body_names)?,
-                    soi_radius_km: *soi_radius_km,
-                }
-            }
-            EventConditionKind::EclipseEntry { body_name } => {
-                CoreEventCondition::EclipseEntry {
-                    occulting_body_index: resolve_body_index(body_name, body_names)?,
-                    sun_index: resolve_sun_index(body_names),
-                }
-            }
-            EventConditionKind::EclipseExit { body_name } => {
-                CoreEventCondition::EclipseExit {
-                    occulting_body_index: resolve_body_index(body_name, body_names)?,
-                    sun_index: resolve_sun_index(body_names),
-                }
-            }
+            EventConditionKind::SoiEntry {
+                body_name,
+                soi_radius_km,
+            } => CoreEventCondition::SoiEntry {
+                body_index: resolve_body_index(body_name, body_names)?,
+                soi_radius_km: *soi_radius_km,
+            },
+            EventConditionKind::SoiExit {
+                body_name,
+                soi_radius_km,
+            } => CoreEventCondition::SoiExit {
+                body_index: resolve_body_index(body_name, body_names)?,
+                soi_radius_km: *soi_radius_km,
+            },
+            EventConditionKind::EclipseEntry { body_name } => CoreEventCondition::EclipseEntry {
+                occulting_body_index: resolve_body_index(body_name, body_names)?,
+                sun_index: resolve_sun_index(body_names),
+            },
+            EventConditionKind::EclipseExit { body_name } => CoreEventCondition::EclipseExit {
+                occulting_body_index: resolve_body_index(body_name, body_names)?,
+                sun_index: resolve_sun_index(body_names),
+            },
         };
 
         Ok(CoreEventTrigger {
@@ -169,21 +184,13 @@ impl EventCondition {
 impl EventCondition {
     #[staticmethod]
     #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
-    fn periapsis(
-        occurrence: Option<u32>,
-        offset: Option<f64>,
-        window: Option<[f64; 2]>,
-    ) -> Self {
+    fn periapsis(occurrence: Option<u32>, offset: Option<f64>, window: Option<[f64; 2]>) -> Self {
         Self::new_simple(EventConditionKind::Periapsis, occurrence, offset, window)
     }
 
     #[staticmethod]
     #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
-    fn apoapsis(
-        occurrence: Option<u32>,
-        offset: Option<f64>,
-        window: Option<[f64; 2]>,
-    ) -> Self {
+    fn apoapsis(occurrence: Option<u32>, offset: Option<f64>, window: Option<[f64; 2]>) -> Self {
         Self::new_simple(EventConditionKind::Apoapsis, occurrence, offset, window)
     }
 
@@ -194,7 +201,12 @@ impl EventCondition {
         offset: Option<f64>,
         window: Option<[f64; 2]>,
     ) -> Self {
-        Self::new_simple(EventConditionKind::AscendingNode, occurrence, offset, window)
+        Self::new_simple(
+            EventConditionKind::AscendingNode,
+            occurrence,
+            offset,
+            window,
+        )
     }
 
     #[staticmethod]
@@ -204,7 +216,12 @@ impl EventCondition {
         offset: Option<f64>,
         window: Option<[f64; 2]>,
     ) -> Self {
-        Self::new_simple(EventConditionKind::DescendingNode, occurrence, offset, window)
+        Self::new_simple(
+            EventConditionKind::DescendingNode,
+            occurrence,
+            offset,
+            window,
+        )
     }
 
     #[staticmethod]
@@ -241,7 +258,10 @@ impl EventCondition {
             _ => CrossingDirection::Either,
         };
         Ok(Self::new_simple(
-            EventConditionKind::Radius { radius_km, direction: dir },
+            EventConditionKind::Radius {
+                radius_km,
+                direction: dir,
+            },
             occurrence,
             offset,
             window,
@@ -257,7 +277,9 @@ impl EventCondition {
         window: Option<[f64; 2]>,
     ) -> Self {
         Self::new_simple(
-            EventConditionKind::ClosestApproach { body_name: body.to_owned() },
+            EventConditionKind::ClosestApproach {
+                body_name: body.to_owned(),
+            },
             occurrence,
             offset,
             window,
@@ -279,7 +301,10 @@ impl EventCondition {
             )));
         }
         Ok(Self::new_simple(
-            EventConditionKind::SoiEntry { body_name: body.to_owned(), soi_radius_km },
+            EventConditionKind::SoiEntry {
+                body_name: body.to_owned(),
+                soi_radius_km,
+            },
             occurrence,
             offset,
             window,
@@ -301,7 +326,10 @@ impl EventCondition {
             )));
         }
         Ok(Self::new_simple(
-            EventConditionKind::SoiExit { body_name: body.to_owned(), soi_radius_km },
+            EventConditionKind::SoiExit {
+                body_name: body.to_owned(),
+                soi_radius_km,
+            },
             occurrence,
             offset,
             window,
@@ -317,7 +345,9 @@ impl EventCondition {
         window: Option<[f64; 2]>,
     ) -> Self {
         Self::new_simple(
-            EventConditionKind::EclipseEntry { body_name: body.to_owned() },
+            EventConditionKind::EclipseEntry {
+                body_name: body.to_owned(),
+            },
             occurrence,
             offset,
             window,
@@ -333,7 +363,9 @@ impl EventCondition {
         window: Option<[f64; 2]>,
     ) -> Self {
         Self::new_simple(
-            EventConditionKind::EclipseExit { body_name: body.to_owned() },
+            EventConditionKind::EclipseExit {
+                body_name: body.to_owned(),
+            },
             occurrence,
             offset,
             window,
@@ -369,7 +401,10 @@ impl EventCondition {
             }
         };
         if self.occurrence > 1 {
-            format!("EventCondition({kind_name}, occurrence={})", self.occurrence)
+            format!(
+                "EventCondition({kind_name}, occurrence={})",
+                self.occurrence
+            )
         } else {
             format!("EventCondition({kind_name})")
         }
@@ -401,11 +436,7 @@ fn resolve_body_index(body_name: &str, body_names: Option<&[String]>) -> PyResul
 
 fn resolve_sun_index(body_names: Option<&[String]>) -> usize {
     body_names
-        .and_then(|names| {
-            names
-                .iter()
-                .position(|n| n.to_ascii_lowercase() == "sun")
-        })
+        .and_then(|names| names.iter().position(|n| n.to_ascii_lowercase() == "sun"))
         .unwrap_or(0)
 }
 
@@ -445,7 +476,9 @@ impl ImpulsiveBurn {
         // Auto-infer frame_body from the trigger's body name when not explicitly provided.
         let frame_body = match body {
             Some(b) => Some(b.to_owned()),
-            None => trigger.as_ref().and_then(|t| t.body_name().map(str::to_owned)),
+            None => trigger
+                .as_ref()
+                .and_then(|t| t.body_name().map(str::to_owned)),
         };
 
         Ok(Self {
@@ -472,10 +505,7 @@ impl ImpulsiveBurn {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "ImpulsiveBurn(dv={:?}, frame={:?})",
-            self.dv, self.frame
-        )
+        format!("ImpulsiveBurn(dv={:?}, frame={:?})", self.dv, self.frame)
     }
 }
 

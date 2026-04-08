@@ -146,7 +146,11 @@ fn reframe_accel_spice_constant_py<'py>(
     let to_axes = FrameAxes::from_spice_name(to_frame).map_err(to_py_err)?;
     let spice = global_native_spice().map_err(to_py_err)?;
     let result = native_core::frames::accel_reframe::reframe_accel_constant(
-        Some(spice), &diag, &from_axes, &to_axes, epoch,
+        Some(spice),
+        &diag,
+        &from_axes,
+        &to_axes,
+        epoch,
     )
     .map_err(to_py_err)?;
     Ok(pack_accel_result(&result))

@@ -1,7 +1,6 @@
 use native_core::{
+    coverage::{groundtrack::GroundTrack, terminator::Terminator},
     frames::{self, BatchFrameItemResult, BatchFrameResponse},
-    coverage::groundtrack::GroundTrack,
-    coverage::terminator::Terminator,
 };
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3,

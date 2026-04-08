@@ -596,10 +596,7 @@ impl TrajectoryQuantities {
 }
 
 impl TrajectoryQuantities {
-    pub(crate) fn from_core(
-        r: native_core::trajectory::TrajectoryQuantities,
-        n: usize,
-    ) -> Self {
+    pub(crate) fn from_core(r: native_core::trajectory::TrajectoryQuantities, n: usize) -> Self {
         Self {
             radius: r.radius,
             speed: r.speed,

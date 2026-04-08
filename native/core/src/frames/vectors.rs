@@ -8,8 +8,7 @@ use std::collections::HashMap;
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        Frame, FrameContext, FrameParamValue,
-        orientation::axes_rotation_to_j2000_batch,
+        Frame, FrameContext, FrameParamValue, orientation::axes_rotation_to_j2000_batch,
         resolve_body_positions,
     },
     numerics::math::{cross3, norm3, position, scale3, transpose3, velocity},
@@ -83,19 +82,14 @@ pub fn frame_xyz_basis(
 
     // Build per-epoch spacecraft states for LocalOrbital frames (None otherwise).
     let sc_states = local_orbital_states(&frame, ctx, reference_body, &sample_times)?;
-    let sc_refs: Option<Vec<&[f64; 6]>> =
-        sc_states.as_ref().map(|v| v.iter().collect());
+    let sc_refs: Option<Vec<&[f64; 6]>> = sc_states.as_ref().map(|v| v.iter().collect());
 
     // Delegate all rotation computation to the orientation module.
     // axes_rotation_to_j2000_batch returns R where R * v_axes = v_j2000,
     // i.e. columns of R are the axes basis vectors in J2000.
     // Transposing gives rows = axes basis vectors in J2000, matching Basis3.
-    let rotations = axes_rotation_to_j2000_batch(
-        &frame.axes,
-        &sample_times,
-        spice,
-        sc_refs.as_deref(),
-    )?;
+    let rotations =
+        axes_rotation_to_j2000_batch(&frame.axes, &sample_times, spice, sc_refs.as_deref())?;
 
     let basis: Vec<Basis3> = rotations.into_iter().map(transpose3).collect();
 
@@ -141,8 +135,7 @@ fn local_orbital_states(
         .frame_defining_times()
         .map_or_else(|| sample_times.to_vec(), |t| t.to_vec());
 
-    let brackets =
-        crate::numerics::interpolation::precompute_brackets(&traj_times, sample_times);
+    let brackets = crate::numerics::interpolation::precompute_brackets(&traj_times, sample_times);
     let n_traj = states.len();
 
     let mut result = Vec::with_capacity(sample_times.len());
@@ -164,8 +157,7 @@ fn local_orbital_states(
         let rel_pos = crate::numerics::math::sub3(traj_pos, ref_positions[i]);
         let rel_vel = crate::numerics::math::sub3(traj_vel, ref_vel[i]);
         result.push([
-            rel_pos[0], rel_pos[1], rel_pos[2],
-            rel_vel[0], rel_vel[1], rel_vel[2],
+            rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
         ]);
     }
 

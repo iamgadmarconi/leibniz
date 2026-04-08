@@ -1,8 +1,7 @@
 use native_core::coverage::{
-    access::{self as core_access, AccessConfig},
     batch::{CoverageBatchItem, CoverageBatchService},
     footprint::{self as core_footprint, FootprintConfig},
-    grid::{self as core_grid, CoverageGridSpec},
+    grid::CoverageGridSpec,
 };
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::{
@@ -13,10 +12,7 @@ use pyo3::{
 
 use crate::types::{
     coverage::{CoverageGrid, GroundStation, Sensor},
-    coverage_result::{
-        AccessWindowResult, CoverageBatchResult, CoverageGridResult, FootprintResult,
-        FootprintSeriesResult, SwathResult,
-    },
+    coverage_result::{CoverageBatchResult, FootprintResult, FootprintSeriesResult, SwathResult},
 };
 
 fn read_positions_2d(name: &str, arr: &PyReadonlyArray2<'_, f64>) -> PyResult<Vec<[f64; 3]>> {
@@ -45,38 +41,13 @@ fn read_times(arr: &PyReadonlyArray1<'_, f64>) -> PyResult<Vec<f64>> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (stations, positions, times, body_radius_km, brent_tol_s = 1e-3, tca_tol_s = 1.0))]
-fn compute_access_windows<'py>(
-    py: Python<'py>,
-    stations: Vec<GroundStation>,
-    positions: PyReadonlyArray2<'py, f64>,
-    times: PyReadonlyArray1<'py, f64>,
-    body_radius_km: f64,
-    brent_tol_s: f64,
-    tca_tol_s: f64,
-) -> PyResult<Vec<AccessWindowResult>> {
-    let pos = read_positions_2d("positions", &positions)?;
-    let t = read_times(&times)?;
-    let config = AccessConfig {
-        brent_tol_s,
-        brent_max_iter: 50,
-        tca_tol_s,
-        tca_max_iter: 50,
-    };
-    let station_specs: Vec<_> = stations.iter().map(|s| s.spec.clone()).collect();
-    let windows = py.detach(move || {
-        core_access::find_access_windows_multi(&station_specs, &pos, &t, body_radius_km, &config)
-    });
-    Ok(windows.iter().map(AccessWindowResult::from_core).collect())
-}
-
-#[pyfunction]
 fn compute_elevation_series<'py>(
     py: Python<'py>,
     station: GroundStation,
     positions: PyReadonlyArray2<'py, f64>,
     body_radius_km: f64,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    use native_core::coverage::access as core_access;
     let pos = read_positions_2d("positions", &positions)?;
     let elevations = core_access::compute_elevation_series(&station.spec, &pos, body_radius_km);
     let degrees: Vec<f64> = elevations.iter().map(|e| e.to_degrees()).collect();
@@ -198,28 +169,6 @@ fn compute_swath<'py>(
     Ok(SwathResult::from_core(strip))
 }
 
-#[pyfunction]
-#[pyo3(signature = (sensor, positions, velocities, times, body_radius_km, grid = None))]
-fn compute_coverage_grid<'py>(
-    py: Python<'py>,
-    sensor: Sensor,
-    positions: PyReadonlyArray2<'py, f64>,
-    velocities: PyReadonlyArray2<'py, f64>,
-    times: PyReadonlyArray1<'py, f64>,
-    body_radius_km: f64,
-    grid: Option<CoverageGrid>,
-) -> PyResult<CoverageGridResult> {
-    let pos = read_positions_2d("positions", &positions)?;
-    let vel = read_positions_2d("velocities", &velocities)?;
-    let t = read_times(&times)?;
-    let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
-    let sensor_spec = sensor.spec;
-    let result = py.detach(move || {
-        core_grid::compute_coverage_grid(&sensor_spec, &pos, &vel, &t, body_radius_km, &grid_spec)
-    });
-    Ok(CoverageGridResult::from_core(&result))
-}
-
 fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<CoverageBatchItem> {
     let positions: PyReadonlyArray2<'_, f64> = dict
         .get_item("positions")?
@@ -326,67 +275,11 @@ fn compute_sensor_coverage_batch<'py>(
     ))
 }
 
-#[pyfunction]
-#[pyo3(signature = (stations, trajectories, body_radius_km, brent_tol_s = 1e-3, tca_tol_s = 1.0))]
-fn compute_access_windows_batch<'py>(
-    py: Python<'py>,
-    stations: Vec<GroundStation>,
-    trajectories: &Bound<'py, PyList>,
-    body_radius_km: f64,
-    brent_tol_s: f64,
-    tca_tol_s: f64,
-) -> PyResult<Vec<Vec<AccessWindowResult>>> {
-    let config = AccessConfig {
-        brent_tol_s,
-        brent_max_iter: 50,
-        tca_tol_s,
-        tca_max_iter: 50,
-    };
-    let station_specs: Vec<_> = stations.iter().map(|s| s.spec.clone()).collect();
-    let mut traj_data: Vec<(Vec<[f64; 3]>, Vec<f64>)> = Vec::with_capacity(trajectories.len());
-    for item in trajectories.iter() {
-        let d: &Bound<'_, PyDict> = item.cast()?;
-        let pos_arr: PyReadonlyArray2<'_, f64> = d
-            .get_item("positions")?
-            .ok_or_else(|| PyValueError::new_err("missing positions"))?
-            .extract()?;
-        let times_arr: PyReadonlyArray1<'_, f64> = d
-            .get_item("times")?
-            .ok_or_else(|| PyValueError::new_err("missing times"))?
-            .extract()?;
-        traj_data.push((
-            read_positions_2d("positions", &pos_arr)?,
-            read_times(&times_arr)?,
-        ));
-    }
-    let raw_results = py.detach(move || {
-        traj_data
-            .iter()
-            .map(|(pos, t)| {
-                core_access::find_access_windows_multi(
-                    &station_specs,
-                    pos,
-                    t,
-                    body_radius_km,
-                    &config,
-                )
-            })
-            .collect::<Vec<_>>()
-    });
-    Ok(raw_results
-        .iter()
-        .map(|windows| windows.iter().map(AccessWindowResult::from_core).collect())
-        .collect())
-}
-
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(compute_access_windows, m)?)?;
     m.add_function(wrap_pyfunction!(compute_elevation_series, m)?)?;
     m.add_function(wrap_pyfunction!(compute_footprint, m)?)?;
     m.add_function(wrap_pyfunction!(compute_footprint_series, m)?)?;
     m.add_function(wrap_pyfunction!(compute_swath, m)?)?;
-    m.add_function(wrap_pyfunction!(compute_coverage_grid, m)?)?;
     m.add_function(wrap_pyfunction!(compute_sensor_coverage_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(compute_access_windows_batch, m)?)?;
     Ok(())
 }

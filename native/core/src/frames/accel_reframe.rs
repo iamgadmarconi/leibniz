@@ -134,9 +134,8 @@ pub fn reframe_accel_constant(
     {
         return Ok(diagnostics.clone());
     }
-    let rot = crate::frames::orientation::rotation_between(
-        from_axes, to_axes, epoch_et, spice, None,
-    )?;
+    let rot =
+        crate::frames::orientation::rotation_between(from_axes, to_axes, epoch_et, spice, None)?;
     let n_samples = diagnostics.sample_times.len();
     let rotations = vec![rot; n_samples];
     Ok(apply_rotations(diagnostics, &rotations))
@@ -246,10 +245,7 @@ fn compute_rotation_matrices(
                 ))
             })?;
         let ref_velocities = body_ephemeris.body_velocities(reference_body);
-        let sc_positions: Vec<[f64; 3]> = ref_states
-            .iter()
-            .map(|s| [s[0], s[1], s[2]])
-            .collect();
+        let sc_positions: Vec<[f64; 3]> = ref_states.iter().map(|s| [s[0], s[1], s[2]]).collect();
         let sc_velocities: Vec<[f64; 3]> = ref_states
             .iter()
             .map(|s| {
@@ -296,8 +292,7 @@ fn compute_rotation_matrices(
                 let rel_pos = sub3(sc_pos, ref_pos);
                 let rel_vel = sub3(sc_vel, ref_vel);
                 sc_state_buf = [
-                    rel_pos[0], rel_pos[1], rel_pos[2],
-                    rel_vel[0], rel_vel[1], rel_vel[2],
+                    rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
                 ];
                 Some(&sc_state_buf)
             } else {
@@ -305,7 +300,11 @@ fn compute_rotation_matrices(
             };
 
             crate::frames::orientation::rotation_between(
-                &source_axes, &frame.axes, t, spice, sc_state,
+                &source_axes,
+                &frame.axes,
+                t,
+                spice,
+                sc_state,
             )
         })
         .collect()
@@ -432,11 +431,7 @@ mod tests {
 
     #[test]
     fn j2000_inertial_uses_obliquity_rotation() {
-        let diag = make_diagnostics(
-            vec![0.0],
-            vec!["total".into()],
-            vec![1.0, 0.0, 0.0],
-        );
+        let diag = make_diagnostics(vec![0.0], vec!["total".into()], vec![1.0, 0.0, 0.0]);
         let bundle = FrameBundle::new(vec![]).unwrap();
         // J2000 is NOT the propagation frame — needs ECLIPJ2000→J2000 rotation
         let frame = Frame::new(

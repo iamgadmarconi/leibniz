@@ -5,8 +5,10 @@ use crate::{
         FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
         resolve_trajectory_times,
     },
-    numerics::interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
-    numerics::math::{add3, position, sub3, velocity},
+    numerics::{
+        interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
+        math::{add3, position, sub3, velocity},
+    },
     spice::SpiceBackend,
 };
 
@@ -28,12 +30,15 @@ pub(crate) fn transform(
     validate_body_length("sample_times", sample_times.len(), n_points)?;
 
     // ECLIPJ2000 → body-fixed rotations via rotation_between_batch
-    let source_axes = crate::frames::frame::FrameAxes::Inertial(
-        crate::frames::frame::InertialAxes::EclipJ2000,
-    );
+    let source_axes =
+        crate::frames::frame::FrameAxes::Inertial(crate::frames::frame::InertialAxes::EclipJ2000);
     let target_axes = crate::frames::frame::FrameAxes::BodyFixed(reference_body.to_string());
     let sample_rotations = crate::frames::orientation::rotation_between_batch(
-        &source_axes, &target_axes, sample_times, spice, None,
+        &source_axes,
+        &target_axes,
+        sample_times,
+        spice,
+        None,
     )?;
 
     let ref_vel =

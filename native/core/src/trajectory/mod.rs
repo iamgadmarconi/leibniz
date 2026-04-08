@@ -8,11 +8,14 @@
 //! them for backward compatibility.
 
 // Re-export from frames module so existing `use trajectory::FrameOrigin` works.
-pub use crate::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
-pub use crate::frames::{FrameTransform, FrameTransformService};
+pub use crate::frames::{
+    Frame, FrameAxes, FrameOrigin, FrameTransform, FrameTransformService, InertialAxes,
+    LocalOrbitalType,
+};
 
 pub mod quantities;
 pub use quantities::{TrajectoryQuantities, compute_trajectory_quantities};
+
 use crate::{
     coordinates::cr3bp::dimensionalize_trajectory,
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
@@ -463,9 +466,16 @@ impl Trajectory {
                 .zip(self.times.iter())
                 .map(|(s, &t)| {
                     let et = epoch_et + t;
-                    let source_node = crate::frames::tree::EphemerisNode::from_origin(&self.frame.origin);
-                    let target_node = crate::frames::tree::EphemerisNode::from_origin(&target.origin);
-                    let shift = crate::frames::tree::translate_between(&source_node, &target_node, et, spice)?;
+                    let source_node =
+                        crate::frames::tree::EphemerisNode::from_origin(&self.frame.origin);
+                    let target_node =
+                        crate::frames::tree::EphemerisNode::from_origin(&target.origin);
+                    let shift = crate::frames::tree::translate_between(
+                        &source_node,
+                        &target_node,
+                        et,
+                        spice,
+                    )?;
                     let rel = shift.apply(s);
                     let r = [rel[0], rel[1], rel[2]];
                     let v = [rel[3], rel[4], rel[5]];

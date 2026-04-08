@@ -358,7 +358,10 @@ impl<'s> FrameTransformService<'s> {
 
         // Step 1: Rotate source axes → J2000
         let r1 = orientation::axes_rotation_to_j2000(
-            &source.axes, et, Some(self.spice), spacecraft_state,
+            &source.axes,
+            et,
+            Some(self.spice),
+            spacecraft_state,
         )?;
 
         // Step 2: Translate in J2000 (ephemeris tree walk)
@@ -368,7 +371,10 @@ impl<'s> FrameTransformService<'s> {
 
         // Step 3: Rotate J2000 → target axes
         let r3 = orientation::j2000_to_axes_rotation(
-            &target.axes, et, Some(self.spice), spacecraft_state,
+            &target.axes,
+            et,
+            Some(self.spice),
+            spacecraft_state,
         )?;
 
         // Compose: r1 → t2 → r3
@@ -849,6 +855,10 @@ mod tests {
         let moon_j2000 = Frame::body_j2000("moon");
         let mars_j2000 = Frame::body_j2000("mars");
         let result = service.compute(&moon_j2000, &mars_j2000, 0.0, None);
-        assert!(result.is_ok(), "tree-based transform should handle moon->mars: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "tree-based transform should handle moon->mars: {:?}",
+            result.err()
+        );
     }
 }

@@ -438,10 +438,7 @@ impl SolarRadiationPressure {
                 "Unknown body '{body_name}'. Check body name or use manual constructor."
             ))
         })?;
-        let sun_radius = registry
-            .get("sun")
-            .map(|s| s.radius_km)
-            .unwrap_or(695700.0);
+        let sun_radius = registry.get("sun").map(|s| s.radius_km).unwrap_or(695700.0);
         Self::new(
             cr,
             area_m2,
@@ -458,8 +455,10 @@ impl SolarRadiationPressure {
 }
 
 /// Body → default EGM coefficient file, relative to `$LEIBNIZ_DATA/gravity/`.
-const EGM_COEFF_FILES: &[(&str, &str)] =
-    &[("earth", "EGM2008_Spherical_Harmonics/EGM2008_to2190_TideFree")];
+const EGM_COEFF_FILES: &[(&str, &str)] = &[(
+    "earth",
+    "EGM2008_Spherical_Harmonics/EGM2008_to2190_TideFree",
+)];
 
 fn resolve_egm_coeff_path(body_name: &str) -> PyResult<String> {
     let key = body_name.to_ascii_lowercase();

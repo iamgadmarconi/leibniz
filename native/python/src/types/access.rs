@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
-use native_core::access::{
-    AccessConfig, AccessConstraint, AccessWindow, StateProvider,
-    AngularSeparationConstraint, CompositeConstraint, ElevationConstraint,
-    FovConstraint, LineOfSightConstraint, RangeConstraint, SurfacePoint,
+use native_core::{
+    access::{
+        AccessConfig, AccessConstraint, AccessWindow, AngularSeparationConstraint,
+        CompositeConstraint, ElevationConstraint, FovConstraint, LineOfSightConstraint,
+        RangeConstraint, StateProvider, SurfacePoint,
+    },
+    bodies::global_body_registry,
+    coverage::station::GroundStationSpec,
+    errors::LeibnizResult,
 };
-use native_core::bodies::global_body_registry;
-use native_core::coverage::station::GroundStationSpec;
-use native_core::errors::LeibnizResult;
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::types::coverage::{GroundStation, Sensor};
@@ -166,9 +168,7 @@ impl PyAccessConstraint {
     fn line_of_sight(body_name: &str, body_radius_km: f64, skimming_altitude_km: f64) -> Self {
         let c = LineOfSightConstraint::new(body_name, body_radius_km)
             .with_skimming_altitude(skimming_altitude_km);
-        Self {
-            inner: Arc::new(c),
-        }
+        Self { inner: Arc::new(c) }
     }
 
     /// Maximum range between observer and target.
@@ -196,8 +196,8 @@ impl PyAccessConstraint {
     fn and_also(&self, other: &PyAccessConstraint) -> PyResult<Self> {
         let a: Box<dyn AccessConstraint> = Box::new(ArcConstraint(Arc::clone(&self.inner)));
         let b: Box<dyn AccessConstraint> = Box::new(ArcConstraint(Arc::clone(&other.inner)));
-        let composite =
-            CompositeConstraint::and(vec![a, b]).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let composite = CompositeConstraint::and(vec![a, b])
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self {
             inner: Arc::new(composite),
         })
@@ -207,8 +207,8 @@ impl PyAccessConstraint {
     fn or_else(&self, other: &PyAccessConstraint) -> PyResult<Self> {
         let a: Box<dyn AccessConstraint> = Box::new(ArcConstraint(Arc::clone(&self.inner)));
         let b: Box<dyn AccessConstraint> = Box::new(ArcConstraint(Arc::clone(&other.inner)));
-        let composite =
-            CompositeConstraint::or(vec![a, b]).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let composite = CompositeConstraint::or(vec![a, b])
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self {
             inner: Arc::new(composite),
         })
@@ -238,7 +238,7 @@ impl PyAccessConstraint {
 // ---------------------------------------------------------------------------
 
 /// A single access window between an observer and target.
-#[pyclass(name = "AccessWindowV2", frozen)]
+#[pyclass(name = "AccessWindow", frozen)]
 pub struct PyAccessWindow {
     inner: AccessWindow,
 }
@@ -301,7 +301,7 @@ impl PyAccessWindow {
 
     fn __repr__(&self) -> String {
         format!(
-            "AccessWindowV2(start={:.1}, end={:.1}, dur={:.1}s)",
+            "AccessWindow(start={:.1}, end={:.1}, dur={:.1}s)",
             self.inner.start_epoch_et, self.inner.end_epoch_et, self.inner.duration_s
         )
     }

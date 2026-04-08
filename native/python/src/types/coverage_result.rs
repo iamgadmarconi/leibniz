@@ -1,7 +1,7 @@
 use native_core::coverage::{
     batch::{CoverageBatchItemResult as CoreBatchItemResult, CoverageItemResponse},
     grid::{CoverageResult, CoverageSummary as CoreSummary},
-    types::{AccessWindow, FootprintSeries, SwathStrip},
+    types::{FootprintSeries, SwathStrip},
 };
 use numpy::{PyArray1, PyArray2};
 use pyo3::{
@@ -9,101 +9,6 @@ use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
 };
-
-// ---------------------------------------------------------------------------
-// Access windows
-// ---------------------------------------------------------------------------
-
-#[pyclass(frozen, from_py_object)]
-#[derive(Debug, Clone)]
-pub struct AccessWindowResult {
-    pub(crate) station_id: String,
-    pub(crate) aos_s: f64,
-    pub(crate) los_s: f64,
-    pub(crate) tca_s: f64,
-    pub(crate) duration_s: f64,
-    pub(crate) max_elevation_deg: f64,
-    pub(crate) aos_azimuth_deg: f64,
-    pub(crate) los_azimuth_deg: f64,
-    pub(crate) tca_range_km: f64,
-}
-
-#[pymethods]
-impl AccessWindowResult {
-    #[getter]
-    fn station_id(&self) -> &str {
-        &self.station_id
-    }
-    #[getter]
-    fn aos_s(&self) -> f64 {
-        self.aos_s
-    }
-    #[getter]
-    fn los_s(&self) -> f64 {
-        self.los_s
-    }
-    #[getter]
-    fn tca_s(&self) -> f64 {
-        self.tca_s
-    }
-    #[getter]
-    fn duration_s(&self) -> f64 {
-        self.duration_s
-    }
-    #[getter]
-    fn max_elevation_deg(&self) -> f64 {
-        self.max_elevation_deg
-    }
-    #[getter]
-    fn aos_azimuth_deg(&self) -> f64 {
-        self.aos_azimuth_deg
-    }
-    #[getter]
-    fn los_azimuth_deg(&self) -> f64 {
-        self.los_azimuth_deg
-    }
-    #[getter]
-    fn tca_range_km(&self) -> f64 {
-        self.tca_range_km
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("station_id", &self.station_id)?;
-        d.set_item("aos_s", self.aos_s)?;
-        d.set_item("los_s", self.los_s)?;
-        d.set_item("tca_s", self.tca_s)?;
-        d.set_item("duration_s", self.duration_s)?;
-        d.set_item("max_elevation_deg", self.max_elevation_deg)?;
-        d.set_item("aos_azimuth_deg", self.aos_azimuth_deg)?;
-        d.set_item("los_azimuth_deg", self.los_azimuth_deg)?;
-        d.set_item("tca_range_km", self.tca_range_km)?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "AccessWindowResult(station='{}', max_el={:.1}°, dur={:.1}s)",
-            self.station_id, self.max_elevation_deg, self.duration_s
-        )
-    }
-}
-
-impl AccessWindowResult {
-    pub(crate) fn from_core(w: &AccessWindow) -> Self {
-        Self {
-            station_id: w.station_id.clone(),
-            aos_s: w.aos_epoch_s,
-            los_s: w.los_epoch_s,
-            tca_s: w.tca_epoch_s,
-            duration_s: w.duration_s(),
-            max_elevation_deg: w.max_elevation_rad.to_degrees(),
-            aos_azimuth_deg: w.aos_azimuth_rad.to_degrees(),
-            los_azimuth_deg: w.los_azimuth_rad.to_degrees(),
-            tca_range_km: w.tca_range_km,
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Footprint (single)
