@@ -54,6 +54,113 @@ class CoverageAnalyzer:
         pos, vel, times, *_ = self._to_body_fixed(trajectory, body_ephemeris, sample_times)
         return self.access_windows_raw(pos, times, stations, config=config)
 
+    def access_v2(
+        self,
+        trajectory,
+        stations: list[GroundStation],
+        *,
+        time_span: tuple[float, float] | None = None,
+        sample_step_s: float = 30.0,
+    ) -> list[list]:
+        """Compute access windows using the new access-based API.
+
+        Unlike ``access_windows()``, this does NOT require ``body_ephemeris``
+        or pre-transformed body-fixed arrays. Frame transforms happen inside
+        the Rust engine via SPICE.
+
+        Args:
+            trajectory: Trajectory object (must have epoch_et).
+            stations: Ground stations to compute access for.
+            time_span: Optional (start_et, end_et) override. Defaults to
+                the trajectory's time bounds.
+            sample_step_s: Sample interval for coarse search (seconds).
+
+        Returns:
+            List of access window lists, one per station.
+        """
+        from leibniz._native import (
+            AccessConstraint as NativeConstraint,
+            StateProvider as NativeProvider,
+            compute_access_v2,
+        )
+
+        observer = NativeProvider.from_trajectory(trajectory)
+
+        if time_span is None:
+            time_span = observer.time_bounds()
+
+        results = []
+        for station in stations:
+            target = NativeProvider.ground_station(
+                id=station.id,
+                lat_deg=station.lat_deg,
+                lon_deg=station.lon_deg,
+                min_elevation_deg=station.min_elevation_deg,
+                alt_km=getattr(station, "alt_km", 0.0),
+                body=self._reference_body,
+                body_radius_km=self._body_radius_km,
+            )
+            native_gs = station.to_native()
+            constraint = NativeConstraint.elevation(station=native_gs)
+            windows = compute_access_v2(
+                observer, target, [constraint], time_span,
+                sample_step_s=sample_step_s,
+            )
+            results.append(windows)
+        return results
+
+    def coverage_grid_v2(
+        self,
+        trajectory,
+        instrument: Instrument,
+        *,
+        time_span: tuple[float, float] | None = None,
+        grid: CoverageGridConfig | None = None,
+        sample_step_s: float = 30.0,
+    ):
+        """Compute coverage grid using the new access-based API.
+
+        Unlike ``coverage_grid()``, this does NOT require ``body_ephemeris``
+        or pre-transformed body-fixed arrays.
+
+        Args:
+            trajectory: Trajectory object (must have epoch_et).
+            instrument: Sensor instrument.
+            time_span: Optional (start_et, end_et) override.
+            grid: Coverage grid config.
+            sample_step_s: Sample interval for coarse search (seconds).
+
+        Returns:
+            CoverageGridResult from native.
+        """
+        from leibniz._native import (
+            CoverageGrid,
+            StateProvider as NativeProvider,
+            compute_coverage_grid_v2,
+        )
+
+        observer = NativeProvider.from_trajectory(trajectory)
+
+        if time_span is None:
+            time_span = observer.time_bounds()
+
+        cfg = grid or CoverageGridConfig()
+        native_grid = CoverageGrid(
+            lat_bounds=list(cfg.lat_bounds),
+            lon_bounds=list(cfg.lon_bounds),
+            resolution_deg=cfg.resolution_deg,
+        )
+
+        return compute_coverage_grid_v2(
+            providers=[observer],
+            sensors=[instrument.to_native()],
+            body_name=self._reference_body,
+            body_radius_km=self._body_radius_km,
+            time_span=time_span,
+            grid=native_grid,
+            sample_step_s=sample_step_s,
+        )
+
     def elevation_series(
         self,
         trajectory: Any,
@@ -284,6 +391,12 @@ class CoverageAnalyzer:
             List of result dicts parallel to trajectory_indices.
             Each has "footprint_series" dict and optional "grid" dict, or None on error.
         """
+        import warnings
+        warnings.warn(
+            "sensor_batch is deprecated; use coverage_grid_v2() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         import leibniz._native as _native
 
         if not trajectory_indices:
@@ -390,6 +503,12 @@ class CoverageAnalyzer:
 
         Returns list of access window lists, one per trajectory_index.
         """
+        import warnings
+        warnings.warn(
+            "access_batch is deprecated; use access_v2() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if not trajectory_indices:
             return []
 
@@ -433,6 +552,12 @@ class CoverageAnalyzer:
         Returns:
             List of (positions_bf, velocities_bf, times) tuples, one per index.
         """
+        import warnings
+        warnings.warn(
+            "_to_body_fixed_batch is deprecated; use access_v2() or coverage_grid_v2() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         import leibniz._native as _native
         selected = [trajectories[i] for i in trajectory_indices]
 
@@ -508,6 +633,12 @@ class CoverageAnalyzer:
             frame_basis: (N, 3, 3) body-fixed-to-ecliptic basis (if requested).
             body_center_ecl: (N, 3) body center ecliptic positions (if requested).
         """
+        import warnings
+        warnings.warn(
+            "_to_body_fixed is deprecated; use access_v2() or coverage_grid_v2() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         import leibniz._native as _native
 
         # Compute absolute ET times for the body-fixed rotation
