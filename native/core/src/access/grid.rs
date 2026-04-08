@@ -71,14 +71,14 @@ pub fn compute_coverage_grid(
             "at least one asset is required",
         ));
     }
+    if body_radius_km <= 0.0 || !body_radius_km.is_finite() {
+        return Err(LeibnizError::validation(
+            "body_radius_km must be positive and finite",
+        ));
+    }
 
-    // Grid dimensions (replicate private CoverageGridSpec::n_lat/n_lon)
-    let n_lat = ((grid_spec.lat_bounds_deg[1] - grid_spec.lat_bounds_deg[0])
-        / grid_spec.resolution_deg)
-        .ceil() as usize;
-    let n_lon = ((grid_spec.lon_bounds_deg[1] - grid_spec.lon_bounds_deg[0])
-        / grid_spec.resolution_deg)
-        .ceil() as usize;
+    let n_lat = grid_spec.n_lat();
+    let n_lon = grid_spec.n_lon();
     let n_cells = n_lat * n_lon;
 
     if n_cells == 0 {
@@ -123,6 +123,10 @@ pub fn compute_coverage_grid(
                     per_asset.push(c.as_ref());
                 }
 
+                // Best-effort: if one asset fails for this cell (e.g. SPICE
+                // kernel gap or out-of-bounds epoch), we still collect coverage
+                // from the remaining assets.  This mirrors CoverageBatchService,
+                // which captures per-item failures without aborting the batch.
                 if let Ok(windows) = compute_access(
                     provider.as_ref(),
                     &point,
@@ -144,7 +148,7 @@ pub fn compute_coverage_grid(
         .collect();
 
     // --- 4. Assemble result with summary statistics ---
-    let summary = build_summary(&cells, n_lat, n_lon, grid_spec);
+    let summary = build_summary(&cells);
 
     Ok(CoverageResult {
         cells,
@@ -170,19 +174,23 @@ fn merge_windows(mut windows: Vec<AccessWindow>) -> Vec<AccessWindow> {
 
     windows.sort_by(|a, b| a.start_epoch_et.total_cmp(&b.start_epoch_et));
 
-    let mut merged: Vec<AccessWindow> = Vec::with_capacity(windows.len());
-    let mut current = windows[0].clone();
+    let mut iter = windows.into_iter();
+    // SAFETY: len > 1 checked above, so next() always succeeds.
+    let mut current = iter.next().unwrap();
+    let mut merged: Vec<AccessWindow> = Vec::new();
 
-    for w in windows.iter().skip(1) {
+    for w in iter {
         if w.start_epoch_et <= current.end_epoch_et {
-            // Overlapping or adjacent — extend
+            // Overlapping or adjacent — extend.
+            // tca/range fields retain the earlier window's values;
+            // they are not meaningful for merged multi-asset windows.
             if w.end_epoch_et > current.end_epoch_et {
                 current.end_epoch_et = w.end_epoch_et;
                 current.duration_s = current.end_epoch_et - current.start_epoch_et;
             }
         } else {
             merged.push(current);
-            current = w.clone();
+            current = w;
         }
     }
     merged.push(current);
@@ -244,13 +252,8 @@ fn windows_to_cell(lat_deg: f64, lon_deg: f64, windows: &[AccessWindow]) -> Cove
 // ---------------------------------------------------------------------------
 
 /// Build area-weighted summary, matching `build_result()` in `coverage/grid.rs`.
-fn build_summary(
-    cells: &[CoverageCell],
-    n_lat: usize,
-    n_lon: usize,
-    spec: &CoverageGridSpec,
-) -> CoverageSummary {
-    let n_cells = n_lat * n_lon;
+fn build_summary(cells: &[CoverageCell]) -> CoverageSummary {
+    let n_cells = cells.len();
     let mut weight_sum = 0.0_f64;
     let mut covered_weight = 0.0_f64;
     let mut revisit_weight_sum = 0.0_f64;
@@ -259,11 +262,8 @@ fn build_summary(
     let mut total_passes = 0_u32;
     let mut n_covered = 0_usize;
 
-    for (idx, cell) in cells.iter().enumerate() {
-        let i = idx / n_lon;
-        let lat_deg =
-            spec.lat_bounds_deg[0] + (i as f64 + 0.5) * spec.resolution_deg;
-        let w = lat_deg.to_radians().cos().abs();
+    for cell in cells {
+        let w = cell.lat_deg.to_radians().cos().abs();
         weight_sum += w;
 
         if cell.num_passes > 0 {
@@ -513,12 +513,8 @@ mod tests {
     #[test]
     fn grid_dimensions_match_spec() {
         let spec = CoverageGridSpec::region(-10.0, 10.0, -20.0, 20.0, 5.0);
-        let n_lat = ((spec.lat_bounds_deg[1] - spec.lat_bounds_deg[0])
-            / spec.resolution_deg)
-            .ceil() as usize;
-        let n_lon = ((spec.lon_bounds_deg[1] - spec.lon_bounds_deg[0])
-            / spec.resolution_deg)
-            .ceil() as usize;
+        let n_lat = spec.n_lat();
+        let n_lon = spec.n_lon();
         assert_eq!(n_lat, 4); // 20 / 5 = 4
         assert_eq!(n_lon, 8); // 40 / 5 = 8
 
@@ -795,7 +791,6 @@ mod tests {
 
     #[test]
     fn summary_all_covered() {
-        let spec = CoverageGridSpec::region(0.0, 10.0, 0.0, 10.0, 10.0);
         let cells = vec![CoverageCell {
             lat_deg: 5.0,
             lon_deg: 5.0,
@@ -804,7 +799,7 @@ mod tests {
             mean_revisit_s: 100.0,
             max_gap_s: 150.0,
         }];
-        let summary = build_summary(&cells, 1, 1, &spec);
+        let summary = build_summary(&cells);
         assert!((summary.coverage_fraction - 1.0).abs() < 1e-10);
         assert_eq!(summary.n_cells, 1);
         assert_eq!(summary.n_covered_cells, 1);
@@ -814,7 +809,6 @@ mod tests {
 
     #[test]
     fn summary_no_coverage() {
-        let spec = CoverageGridSpec::region(0.0, 10.0, 0.0, 10.0, 10.0);
         let cells = vec![CoverageCell {
             lat_deg: 5.0,
             lon_deg: 5.0,
@@ -823,7 +817,7 @@ mod tests {
             mean_revisit_s: 0.0,
             max_gap_s: 0.0,
         }];
-        let summary = build_summary(&cells, 1, 1, &spec);
+        let summary = build_summary(&cells);
         assert!((summary.coverage_fraction).abs() < 1e-10);
         assert_eq!(summary.n_covered_cells, 0);
         assert_eq!(summary.total_passes, 0);
@@ -832,12 +826,10 @@ mod tests {
     #[test]
     fn summary_partial_coverage_area_weighted() {
         // Two cells: one at equator (cos(0) = 1.0), one at 60 deg (cos(60) = 0.5)
-        let spec = CoverageGridSpec::region(0.0, 90.0, 0.0, 10.0, 10.0);
         // Cell i=0: lat = 0 + 0.5*10 = 5 deg, covered
         // Cell i=5: lat = 0 + 5.5*10 = 55 deg, not covered
         // We construct 9 cells, only first is covered
         let n_lat = 9;
-        let n_lon = 1;
         let mut cells = Vec::new();
         for i in 0..n_lat {
             let lat_deg = 0.0 + (i as f64 + 0.5) * 10.0;
@@ -850,7 +842,7 @@ mod tests {
                 max_gap_s: 0.0,
             });
         }
-        let summary = build_summary(&cells, n_lat, n_lon, &spec);
+        let summary = build_summary(&cells);
         assert_eq!(summary.n_cells, 9);
         assert_eq!(summary.n_covered_cells, 1);
         // coverage_fraction = cos(5 deg) / sum(cos(lat_i) for all cells)
