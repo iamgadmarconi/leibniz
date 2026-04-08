@@ -545,8 +545,7 @@ pub fn build_perturbations_from_dict(
             if model == "egm2008" {
                 let order: Option<usize> = extract_optional(g, "order")?;
                 let coeff_path: Option<String> = extract_optional(g, "coeff_path")?;
-                configs
-                    .push(Egm2008::for_body(&body_name, degree, ctx, order, coeff_path)?.config);
+                configs.push(Egm2008::for_body(&body_name, degree, ctx, order, coeff_path)?.config);
             } else {
                 configs.push(ZonalHarmonics::for_body(&body_name, degree, ctx)?.config);
             }

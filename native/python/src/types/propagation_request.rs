@@ -550,3 +550,244 @@ impl PyPropagationRequest {
         Ok(ProviderBundleSpec::default())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pyo3::prelude::*;
+
+    use super::*;
+
+    // ── TwoBodyModel ────────────────────────────────────────────────────
+
+    #[test]
+    fn two_body_model_valid() {
+        let m = TwoBodyModel::new(398600.4418).unwrap();
+        assert!((m.mu() - 398600.4418).abs() < 1e-6);
+    }
+
+    #[test]
+    fn two_body_model_zero_mu_fails() {
+        assert!(TwoBodyModel::new(0.0).is_err());
+    }
+
+    #[test]
+    fn two_body_model_negative_mu_fails() {
+        assert!(TwoBodyModel::new(-1.0).is_err());
+    }
+
+    #[test]
+    fn two_body_model_nan_mu_fails() {
+        assert!(TwoBodyModel::new(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn two_body_model_inf_mu_fails() {
+        assert!(TwoBodyModel::new(f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn two_body_model_to_model_spec() {
+        let m = TwoBodyModel::new(398600.4418).unwrap();
+        let spec = m.to_model_spec();
+        match spec {
+            ModelSpec::TwoBody { mu } => assert!((mu.raw() - 398600.4418).abs() < 1e-6),
+            _ => panic!("expected TwoBody variant"),
+        }
+    }
+
+    #[test]
+    fn two_body_model_repr() {
+        let m = TwoBodyModel::new(42.0).unwrap();
+        assert!(m.__repr__().contains("42"));
+    }
+
+    // ── Cr3bpModel ──────────────────────────────────────────────────────
+
+    #[test]
+    fn cr3bp_model_valid() {
+        let m = Cr3bpModel::new(0.01215).unwrap();
+        assert!((m.mu() - 0.01215).abs() < 1e-10);
+    }
+
+    #[test]
+    fn cr3bp_model_zero_fails() {
+        assert!(Cr3bpModel::new(0.0).is_err());
+    }
+
+    #[test]
+    fn cr3bp_model_one_fails() {
+        assert!(Cr3bpModel::new(1.0).is_err());
+    }
+
+    #[test]
+    fn cr3bp_model_negative_fails() {
+        assert!(Cr3bpModel::new(-0.5).is_err());
+    }
+
+    #[test]
+    fn cr3bp_model_to_model_spec() {
+        let m = Cr3bpModel::new(0.01215).unwrap();
+        let spec = m.to_model_spec();
+        match spec {
+            ModelSpec::Cr3bp { mu, scaling } => {
+                assert!((mu.raw() - 0.01215).abs() < 1e-10);
+                assert!(scaling.is_none());
+            }
+            _ => panic!("expected Cr3bp variant"),
+        }
+    }
+
+    // ── NBodyModel ──────────────────────────────────────────────────────
+
+    #[test]
+    fn nbody_model_valid() {
+        let m = NBodyModel::new(
+            398600.4418,
+            vec![4902.8],
+            vec![384400.0, 0.0, 0.0],
+            vec![0.0],
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!((m.central_mu() - 398600.4418).abs() < 1e-6);
+        assert_eq!(m.n_third_bodies(), 1);
+    }
+
+    #[test]
+    fn nbody_model_mus_length_mismatch_fails() {
+        let result = NBodyModel::new(
+            398600.0,
+            vec![4902.8, 1.0], // 2 mus
+            vec![384400.0, 0.0, 0.0],
+            vec![0.0],
+            1, // but n_third_bodies = 1
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(result.is_err());
+    }
+
+    // ── DiagnosticsConfig ───────────────────────────────────────────────
+
+    #[test]
+    fn diagnostics_config_defaults() {
+        let d = DiagnosticsConfig::new(false, 4000);
+        assert!(!d.enabled());
+        assert_eq!(d.max_points(), 4000);
+    }
+
+    #[test]
+    fn diagnostics_config_to_options() {
+        let d = DiagnosticsConfig::new(true, 2000);
+        let opts = d.to_options();
+        assert!(opts.return_accel_diagnostics);
+        assert_eq!(opts.max_points, 2000);
+    }
+
+    // ── PyPropagationRequest construction via Python ─────────────────────
+
+    #[test]
+    fn py_propagation_request_two_body_roundtrip() {
+        Python::initialize();
+        Python::attach(|py| {
+            let model = Py::new(py, TwoBodyModel::new(398600.4418).unwrap()).unwrap();
+            let y0 = vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0];
+            let t_eval = vec![0.0, 3600.0];
+
+            let req = PyPropagationRequest::new(
+                model.bind(py),
+                y0.clone(),
+                t_eval.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some(0.0),
+                Some("earth".into()),
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(req.y0, y0);
+            assert_eq!(req.t_eval, t_eval);
+            assert_eq!(req.epoch_et, Some(0.0));
+            assert_eq!(req.central_body.as_deref(), Some("earth"));
+            assert!(matches!(req.model, ModelVariant::TwoBody(_)));
+        });
+    }
+
+    #[test]
+    fn py_propagation_request_cr3bp_roundtrip() {
+        Python::initialize();
+        Python::attach(|py| {
+            let model = Py::new(py, Cr3bpModel::new(0.01215).unwrap()).unwrap();
+            let req = PyPropagationRequest::new(
+                model.bind(py),
+                vec![0.5, 0.0, 0.0, 0.0, 0.5, 0.0],
+                vec![0.0, 1.0],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(matches!(req.model, ModelVariant::Cr3bp(_)));
+        });
+    }
+
+    #[test]
+    fn py_propagation_request_invalid_model_fails() {
+        Python::initialize();
+        Python::attach(|py| {
+            let not_a_model = 42_i64.into_pyobject(py).unwrap();
+            let result = PyPropagationRequest::new(
+                &not_a_model.into_any(),
+                vec![1.0],
+                vec![0.0],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            assert!(result.is_err());
+        });
+    }
+
+    #[test]
+    fn py_propagation_request_stores_epoch_and_body() {
+        Python::initialize();
+        Python::attach(|py| {
+            let model = Py::new(py, TwoBodyModel::new(398600.4418).unwrap()).unwrap();
+            let req = PyPropagationRequest::new(
+                model.bind(py),
+                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                vec![0.0, 1800.0, 3600.0],
+                None,
+                None,
+                None,
+                None,
+                Some(0.0),
+                Some("earth".into()),
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(req.epoch_et, Some(0.0));
+            assert_eq!(req.central_body.as_deref(), Some("earth"));
+            assert_eq!(req.y0.len(), 6);
+            assert_eq!(req.t_eval.len(), 3);
+        });
+    }
+}
