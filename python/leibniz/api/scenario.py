@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional, Union
 
-from ..catalog.bodies import BODY_CATALOG, LeibnizBody
+import leibniz._native as _native
 from ..core.errors import ValidationError
 
 
@@ -64,10 +64,12 @@ class Scenario:
         *,
         epoch: Optional[float] = None,
         frame: str = "J2000",
+        ctx: Optional[_native.Context] = None,
     ) -> None:
+        self._ctx = ctx if ctx is not None else _native.Context()
         self._epoch = epoch
         self._frame = frame
-        self._bodies: dict[str, LeibnizBody] = {}
+        self._bodies: dict[str, _native.CelestialBody] = {}
         self._dynamics: Optional[Dynamics] = None
         self._central_body: Optional[str] = None
         self._perturbations: dict[str, dict] = {}
@@ -89,7 +91,7 @@ class Scenario:
         return self._frame
 
     @property
-    def bodies(self) -> dict[str, LeibnizBody]:
+    def bodies(self) -> dict[str, _native.CelestialBody]:
         return dict(self._bodies)
 
     @property
@@ -117,11 +119,11 @@ class Scenario:
         (the reference body for frame offsets and state resolution).
         """
         key = name.strip().lower()
-        entry = BODY_CATALOG.get(key)
+        entry = self._ctx.bodies().get(key)
         if entry is None:
             raise ValidationError(
                 f"Unknown body '{name}'. "
-                f"Check catalog or use add_custom_body() for non-catalog bodies."
+                f"Check registry or use add_custom_body() for non-catalog bodies."
             )
         self._bodies[key] = entry
         if central:
@@ -137,7 +139,7 @@ class Scenario:
             self.add_body(name)
         return self
 
-    def get_body(self, name: str) -> LeibnizBody:
+    def get_body(self, name: str) -> _native.CelestialBody:
         key = name.strip().lower()
         entry = self._bodies.get(key)
         if entry is None:

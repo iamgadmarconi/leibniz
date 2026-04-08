@@ -5,11 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 import leibniz._native as _native
-from leibniz.catalog.bodies import BODY_CATALOG
 
 
 def _body(name: str):
-    return BODY_CATALOG[name.strip().lower()]
+    key = name.strip().lower()
+    b = _native.Context().bodies().get(key)
+    if b is None:
+        raise KeyError(f"Unknown body: {name}")
+    return b
 
 
 # ── Walker / Streets-of-Coverage ──────────────────────────────────────

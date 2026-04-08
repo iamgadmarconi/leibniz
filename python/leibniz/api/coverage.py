@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..catalog.groundstations import GroundStation
+from ..groundstations import GroundStation
 from .instruments.instrument import Instrument
 
 

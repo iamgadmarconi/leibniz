@@ -182,10 +182,11 @@ class Transfer:
     ) -> None:
         self._dep_key = from_body.strip().lower()
         self._arr_key = to_body.strip().lower()
+        self._ctx = _native.Context()
         self._cb_key = (
             central_body.strip().lower()
             if central_body is not None and str(central_body).strip()
-            else _native.BodyRegistry().infer_central_body(self._dep_key, self._arr_key)
+            else self._ctx.bodies().infer_central_body(self._dep_key, self._arr_key)
         )
         self._departure_epoch: Optional[float] = None
         self._arrival_epoch: Optional[float] = None
@@ -194,7 +195,6 @@ class Transfer:
         self._branch = "right"
         self._revolutions = 0
         self._cached_lambert: Optional[LambertTransferResult] = None
-        self._ctx = _native.Context()
 
     def _invalidate_cache(self) -> None:
         self._cached_lambert = None
@@ -346,7 +346,7 @@ class Transfer:
         )
 
         # Get radius for periapsis altitude calculation
-        body_data = _native.BodyRegistry().get(body_key)
+        body_data = self._ctx.bodies().get(body_key)
         periapsis_alt = raw.periapsis_radius_km - body_data.radius_km if body_data else 0.0
 
         return FlybyResultWrapper(
@@ -369,14 +369,9 @@ class Transfer:
         n_points: int = 100,
     ) -> list:
         """Compute Tisserand contour grids for one or more bodies."""
-        from ..catalog.bodies import BODY_CATALOG
-
         body_names = [b.strip().lower() for b in bodies]
-        # Colors are a presentation concern — kept in Python catalog
-        colors = []
-        for name in body_names:
-            entry = BODY_CATALOG.get(name)
-            colors.append(entry.color if entry and hasattr(entry, 'color') else "#888888")
+        # Colors are a presentation concern handled by leibniz-server
+        colors = ["#888888"] * len(body_names)
 
         return _native.compute_tisserand_grids_transfer(
             body_names, [v_inf_min, v_inf_max], n_contours, n_points,
@@ -395,7 +390,7 @@ class Transfer:
     ) -> MGASequenceEnumeration:
         """Enumerate valid MGA flyby sequences between departure and arrival bodies."""
         candidates = flyby_candidates or ["venus", "earth", "mars", "jupiter"]
-        reg = _native.BodyRegistry()
+        reg = self._ctx.bodies()
         for c in candidates:
             if reg.get(c.strip().lower()) is None:
                 from ..core.errors import ValidationError
@@ -493,7 +488,7 @@ class Transfer:
             leg.arrival_body for leg in solution.legs
         ]
 
-        reg = _native.BodyRegistry()
+        reg = self._ctx.bodies()
         mu_central = reg.get(self._cb_key).mu
 
         launch = solution.launch_epoch_et
@@ -543,7 +538,7 @@ class Transfer:
 
     def departure_dv(self, altitude_km: float = 200.0) -> dict[str, float]:
         """Departure delta-V from a circular parking orbit at the departure body."""
-        body = _native.BodyRegistry().get(self._dep_key)
+        body = self._ctx.bodies().get(self._dep_key)
         transfer = self.lambert()
         orbit_radius = body.radius_km + altitude_km
         return _native.compute_departure_delta_v(
@@ -552,7 +547,7 @@ class Transfer:
 
     def arrival_dv(self, altitude_km: float = 300.0) -> dict[str, float]:
         """Arrival delta-V for capture into a circular orbit at the arrival body."""
-        body = _native.BodyRegistry().get(self._arr_key)
+        body = self._ctx.bodies().get(self._arr_key)
         transfer = self.lambert()
         orbit_radius = body.radius_km + altitude_km
         return _native.compute_arrival_delta_v(
