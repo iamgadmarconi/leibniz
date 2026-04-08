@@ -128,9 +128,5 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transform_frame_positions_flat, m)?)?;
     m.add_function(wrap_pyfunction!(transform_frame_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(batch_transform_frame_bundle, m)?)?;
-    m.add(
-        "transform_frame",
-        m.getattr("transform_frame_positions_flat")?,
-    )?;
     Ok(())
 }

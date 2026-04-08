@@ -221,7 +221,7 @@ class Propagator:
         if spacecraft.state is None:
             raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state. Call set_state() first.")
 
-        y0 = self._resolve_initial_state(scenario, spacecraft)
+        y0 = self._resolve_initial_state(spacecraft)
         t_eval = np.linspace(time_span[0], time_span[1], num_points).tolist()
 
         # Integrator
@@ -317,7 +317,7 @@ class Propagator:
         if spacecraft.state is None:
             raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state.")
 
-        y0 = self._resolve_initial_state(scenario, spacecraft)
+        y0 = self._resolve_initial_state(spacecraft)
         t_eval = np.linspace(time_span[0], time_span[1], num_points)
 
         diag_cfg = diagnostics or self._diagnostics
@@ -357,16 +357,9 @@ class Propagator:
 
     def _resolve_initial_state(
         self,
-        scenario: Scenario,
         spacecraft: Spacecraft,
     ) -> np.ndarray:
-        """Resolve initial state vector from the spacecraft.
-
-        The state is passed as-is to the Rust layer. For N-body dynamics,
-        the J2000→ECLIPJ2000 rotation is handled internally by
-        ``PyPropagationRequest.to_core_request()`` when ``input_frame``
-        is set.
-        """
+        """Resolve initial state vector from the spacecraft."""
         return np.array(spacecraft.state.state_vector, dtype=np.float64)
 
     # -- Integrator builder ---------------------------------------------------

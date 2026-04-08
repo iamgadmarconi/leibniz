@@ -1,13 +1,6 @@
 from enum import Enum
 
 
-class FrameKind(str, Enum):
-    """Category of reference frame."""
-    INERTIAL = "inertial"
-    BODY_FIXED = "body_fixed"
-    ROTATING = "rotating"
-
-
 class ReferenceFrame(str, Enum):
     """SPICE-compatible inertial reference frames."""
     ECLIPJ2000 = "ECLIPJ2000"   # Ecliptic J2000
@@ -23,16 +16,6 @@ class ReferenceFrame(str, Enum):
         return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
-FRAME_KINDS: dict[ReferenceFrame, FrameKind] = {f: FrameKind.INERTIAL for f in ReferenceFrame}
-
-
-class StateType(str, Enum):
-    """Coordinate representation of a state vector."""
-    CARTESIAN = "cartesian"
-    KEPLERIAN = "keplerian"
-    NONDIMENSIONAL = "nondimensional"  # CR3BP normalized coordinates
-
-
 class ReframeType(str, Enum):
     """High-level frame transformation type."""
     SUN_INERTIAL = "sun_inertial"
@@ -43,6 +26,3 @@ class ReframeType(str, Enum):
     LVLH = "lvlh"
     VNB = "vnb"
     RTN = "rtn"
-
-INERTIAL_FRAMES = frozenset({ReferenceFrame.J2000, ReferenceFrame.ECLIPJ2000, ReferenceFrame.GCRF})
-ROTATING_FRAMES = frozenset({ReferenceFrame.VNB, ReferenceFrame.RTN, ReferenceFrame.LVLH})
