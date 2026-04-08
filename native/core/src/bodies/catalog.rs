@@ -657,6 +657,463 @@ pub fn default_bodies() -> Vec<CelestialBody> {
     ]
 }
 
+// -----------------------------------------------------------------------
+// Asteroids
+// -----------------------------------------------------------------------
+
+/// Gravitational parameter overrides (km³/s²) for asteroids with known mu.
+fn asteroid_mu(num: i32) -> f64 {
+    match num {
+        1 => 62.628888644409926,
+        2 => 13.66587814596742,
+        3 => 1.920570700202588,
+        4 => 17.28823287917151,
+        7 => 1.13987232321841,
+        10 => 5.625147645385228,
+        15 => 2.023020987109828,
+        16 => 1.5896582441709421,
+        31 => 1.079371457703356,
+        52 => 2.683035924282179,
+        65 => 0.9381057563915132,
+        87 => 2.168232073699691,
+        88 => 1.18980770881219,
+        107 => 1.4437384031866,
+        433 => 0.0004463,
+        511 => 3.894483148170564,
+        704 => 2.830409639329984,
+        _ => 0.0,
+    }
+}
+
+/// Radius overrides (km) for asteroids with measured radii.
+fn asteroid_radius(num: i32) -> f64 {
+    match num {
+        1 => 473.5333333333333,
+        4 => 266.0,
+        16 => 116.66666666666667,
+        21 => 53.0,
+        52 => 159.66666666666666,
+        433 => 9.333333333333334,
+        511 => 151.33333333333334,
+        _ => 50.0,
+    }
+}
+
+/// Registry key for an asteroid. Uses lowercase display name, with `ast_`
+/// prefix for names that collide with existing moon keys.
+fn asteroid_key(num: i32, name: &str) -> String {
+    // These asteroid names collide with planet/moon keys already in the registry.
+    const CONFLICTING: &[i32] = &[9, 52, 74, 85, 106]; // Metis, Europa, Galatea, Io, Dione
+    let lower = name.to_ascii_lowercase().replace(' ', "_");
+    if CONFLICTING.contains(&num) {
+        format!("ast_{lower}")
+    } else {
+        lower
+    }
+}
+
+/// Return all default asteroid bodies.
+///
+/// Data from Python `python/leibniz/catalog/asteroids.py`.
+/// NAIF ID = 2 000 000 + asteroid number.
+pub fn default_asteroids() -> Vec<CelestialBody> {
+    let entries: &[(i32, &str)] = &[
+        (1, "Ceres"),
+        (2, "Pallas"),
+        (3, "Juno"),
+        (4, "Vesta"),
+        (5, "Astraea"),
+        (6, "Hebe"),
+        (7, "Iris"),
+        (8, "Flora"),
+        (9, "Metis"),
+        (10, "Hygiea"),
+        (11, "Parthenope"),
+        (12, "Victoria"),
+        (13, "Egeria"),
+        (14, "Irene"),
+        (15, "Eunomia"),
+        (16, "Psyche"),
+        (17, "Thetis"),
+        (18, "Melpomene"),
+        (19, "Fortuna"),
+        (20, "Massalia"),
+        (21, "Lutetia"),
+        (22, "Kalliope"),
+        (23, "Thalia"),
+        (24, "Themis"),
+        (25, "Phocaea"),
+        (26, "Proserpina"),
+        (27, "Euterpe"),
+        (28, "Bellona"),
+        (29, "Amphitrite"),
+        (30, "Urania"),
+        (31, "Euphrosyne"),
+        (32, "Pomona"),
+        (34, "Circe"),
+        (35, "Leukothea"),
+        (36, "Atalante"),
+        (37, "Fides"),
+        (38, "Leda"),
+        (39, "Laetitia"),
+        (40, "Harmonia"),
+        (41, "Daphne"),
+        (42, "Isis"),
+        (43, "Ariadne"),
+        (44, "Nysa"),
+        (45, "Eugenia"),
+        (46, "Hestia"),
+        (47, "Aglaja"),
+        (48, "Doris"),
+        (49, "Pales"),
+        (50, "Virginia"),
+        (51, "Nemausa"),
+        (52, "Europa"),
+        (53, "Kalypso"),
+        (54, "Alexandra"),
+        (56, "Melete"),
+        (57, "Mnemosyne"),
+        (58, "Concordia"),
+        (59, "Elpis"),
+        (62, "Erato"),
+        (63, "Ausonia"),
+        (65, "Cybele"),
+        (68, "Leto"),
+        (69, "Hesperia"),
+        (70, "Panopaea"),
+        (71, "Niobe"),
+        (72, "Feronia"),
+        (74, "Galatea"),
+        (75, "Eurydike"),
+        (76, "Freia"),
+        (77, "Frigga"),
+        (78, "Diana"),
+        (80, "Sappho"),
+        (81, "Terpsichore"),
+        (83, "Beatrix"),
+        (84, "Klio"),
+        (85, "Io"),
+        (86, "Semele"),
+        (87, "Sylvia"),
+        (88, "Thisbe"),
+        (89, "Julia"),
+        (90, "Antiope"),
+        (91, "Aegina"),
+        (92, "Undina"),
+        (93, "Minerva"),
+        (94, "Aurora"),
+        (95, "Arethusa"),
+        (96, "Aegle"),
+        (97, "Klotho"),
+        (98, "Ianthe"),
+        (99, "Dike"),
+        (102, "Miriam"),
+        (103, "Hera"),
+        (104, "Klymene"),
+        (105, "Artemis"),
+        (106, "Dione"),
+        (107, "Camilla"),
+        (109, "Felicitas"),
+        (110, "Lydia"),
+        (111, "Ate"),
+        (112, "Iphigenia"),
+        (114, "Kassandra"),
+        (115, "Thyra"),
+        (117, "Lomia"),
+        (120, "Lachesis"),
+        (121, "Hermione"),
+        (124, "Alkeste"),
+        (127, "Johanna"),
+        (128, "Nemesis"),
+        (129, "Antigone"),
+        (130, "Elektra"),
+        (134, "Sophrosyne"),
+        (135, "Hertha"),
+        (137, "Meliboea"),
+        (139, "Juewa"),
+        (140, "Siwa"),
+        (141, "Lumen"),
+        (143, "Adria"),
+        (144, "Vibilia"),
+        (145, "Adeona"),
+        (146, "Lucina"),
+        (147, "Protogeneia"),
+        (148, "Gallia"),
+        (150, "Nuwa"),
+        (154, "Bertha"),
+        (156, "Xanthippe"),
+        (159, "Aemilia"),
+        (160, "Una"),
+        (162, "Laurentia"),
+        (163, "Erigone"),
+        (164, "Eva"),
+        (165, "Loreley"),
+        (168, "Sibylla"),
+        (171, "Ophelia"),
+        (173, "Ino"),
+        (175, "Andromache"),
+        (176, "Iduna"),
+        (181, "Eucharis"),
+        (185, "Eunike"),
+        (187, "Lamberta"),
+        (191, "Kolga"),
+        (192, "Nausikaa"),
+        (194, "Prokne"),
+        (195, "Eurykleia"),
+        (196, "Philomela"),
+        (200, "Dynamene"),
+        (201, "Penelope"),
+        (203, "Pompeja"),
+        (205, "Martha"),
+        (206, "Hersilia"),
+        (209, "Dido"),
+        (210, "Isabella"),
+        (211, "Isolda"),
+        (212, "Medea"),
+        (213, "Lilaea"),
+        (216, "Kleopatra"),
+        (221, "Eos"),
+        (224, "Oceana"),
+        (225, "Henrietta"),
+        (230, "Athamantis"),
+        (233, "Asterope"),
+        (236, "Honoria"),
+        (238, "Hypatia"),
+        (240, "Vanadis"),
+        (241, "Germania"),
+        (247, "Eukrate"),
+        (250, "Bettina"),
+        (259, "Aletheia"),
+        (266, "Aline"),
+        (268, "Adorea"),
+        (275, "Sapientia"),
+        (276, "Adelheid"),
+        (283, "Emma"),
+        (287, "Nephthys"),
+        (303, "Josephina"),
+        (304, "Olga"),
+        (308, "Polyxo"),
+        (313, "Chaldaea"),
+        (322, "Phaeo"),
+        (324, "Bamberga"),
+        (326, "Tamara"),
+        (328, "Gudrun"),
+        (329, "Svea"),
+        (334, "Chicago"),
+        (335, "Roberta"),
+        (336, "Lacadiera"),
+        (337, "Devosa"),
+        (338, "Budrosa"),
+        (344, "Desiderata"),
+        (345, "Tercidina"),
+        (346, "Hermentaria"),
+        (347, "Pariana"),
+        (349, "Dembowska"),
+        (350, "Ornamenta"),
+        (354, "Eleonora"),
+        (356, "Liguria"),
+        (357, "Ninina"),
+        (358, "Apollonia"),
+        (360, "Carlova"),
+        (362, "Havnia"),
+        (363, "Padua"),
+        (365, "Corduba"),
+        (366, "Vincentina"),
+        (369, "Aeria"),
+        (372, "Palma"),
+        (373, "Melusina"),
+        (375, "Ursula"),
+        (377, "Campania"),
+        (381, "Mirra"),
+        (385, "Ilmatar"),
+        (386, "Siegena"),
+        (387, "Aquitania"),
+        (388, "Charybdis"),
+        (389, "Industria"),
+        (393, "Lampetia"),
+        (404, "Arsinoe"),
+        (405, "Thia"),
+        (407, "Arachne"),
+        (409, "Aspasia"),
+        (410, "Chloris"),
+        (412, "Elisabetha"),
+        (416, "Vaticana"),
+        (419, "Aurelia"),
+        (420, "Bertholda"),
+        (423, "Diotima"),
+        (424, "Gratia"),
+        (426, "Hippo"),
+        (431, "Nephele"),
+        (433, "Eros"),
+        (442, "Eichsfeldia"),
+        (444, "Gyptis"),
+        (449, "Hamburga"),
+        (451, "Patientia"),
+        (454, "Mathesis"),
+        (455, "Bruchsalia"),
+        (466, "Tisiphone"),
+        (469, "Argentina"),
+        (471, "Papagena"),
+        (476, "Hedwig"),
+        (481, "Emita"),
+        (488, "Kreusa"),
+        (489, "Comacina"),
+        (490, "Veritas"),
+        (491, "Carina"),
+        (498, "Tokio"),
+        (505, "Cava"),
+        (506, "Marion"),
+        (508, "Princetonia"),
+        (511, "Davida"),
+        (514, "Armida"),
+        (521, "Brixia"),
+        (532, "Herculina"),
+        (535, "Montague"),
+        (536, "Merapi"),
+        (545, "Messalina"),
+        (554, "Peraga"),
+        (566, "Stereoskopia"),
+        (568, "Cheruskia"),
+        (595, "Polyxena"),
+        (596, "Scheila"),
+        (602, "Marianna"),
+        (618, "Elfriede"),
+        (626, "Notburga"),
+        (635, "Vundtia"),
+        (654, "Zelinda"),
+        (663, "Gerlinde"),
+        (674, "Rachele"),
+        (683, "Lanzia"),
+        (690, "Wratislavia"),
+        (691, "Lehigh"),
+        (694, "Ekard"),
+        (702, "Alauda"),
+        (704, "Interamnia"),
+        (705, "Nimu\u{00EB}"),
+        (709, "Fringilla"),
+        (712, "Liviana"),
+        (713, "Luscinia"),
+        (739, "Mandeville"),
+        (740, "Cantabia"),
+        (747, "Winchester"),
+        (751, "Faina"),
+        (762, "Pulcova"),
+        (769, "Tatjana"),
+        (772, "Tanete"),
+        (773, "Irmintraud"),
+        (776, "Berbericia"),
+        (780, "Armenia"),
+        (788, "Hohensteina"),
+        (790, "Pretoria"),
+        (791, "Ani"),
+        (804, "Hispania"),
+        (814, "Tauris"),
+        (849, "Ara"),
+        (895, "Helio"),
+        (909, "Ulla"),
+        (914, "Palisana"),
+        (980, "Anacostia"),
+        (1015, "Christa"),
+        (1021, "Flammario"),
+        (1036, "Ganymed"),
+        (1093, "Freda"),
+        (1467, "Mashona"),
+    ];
+
+    entries
+        .iter()
+        .map(|&(num, name)| CelestialBody {
+            key: asteroid_key(num, name),
+            name: name.to_string(),
+            naif_id: 2_000_000 + num,
+            mu_km3_s2: asteroid_mu(num),
+            radius_km: asteroid_radius(num),
+            physical: BodyPhysicalData {
+                orbital_parent_key: Some("sun".into()),
+                ..Default::default()
+            },
+        })
+        .collect()
+}
+
+// -----------------------------------------------------------------------
+// Comets
+// -----------------------------------------------------------------------
+
+/// Return all default comet bodies.
+///
+/// Data from Python `python/leibniz/catalog/comets.py`.
+pub fn default_comets() -> Vec<CelestialBody> {
+    vec![
+        CelestialBody {
+            key: "halley".into(),
+            name: "1P/Halley".into(),
+            naif_id: 1_000_036,
+            mu_km3_s2: 0.0,
+            radius_km: 5.5,
+            physical: BodyPhysicalData {
+                orbital_parent_key: Some("sun".into()),
+                ..Default::default()
+            },
+        },
+        CelestialBody {
+            key: "encke".into(),
+            name: "2P/Encke".into(),
+            naif_id: 1_000_025,
+            mu_km3_s2: 0.0,
+            radius_km: 2.4,
+            physical: BodyPhysicalData {
+                orbital_parent_key: Some("sun".into()),
+                ..Default::default()
+            },
+        },
+        CelestialBody {
+            key: "67p".into(),
+            name: "67P/Churyumov-Gerasimenko".into(),
+            naif_id: 1_000_012,
+            mu_km3_s2: 6.65e-4,
+            radius_km: 2.0,
+            physical: BodyPhysicalData {
+                orbital_parent_key: Some("sun".into()),
+                ..Default::default()
+            },
+        },
+        CelestialBody {
+            key: "tempel1".into(),
+            name: "9P/Tempel 1".into(),
+            naif_id: 1_000_093,
+            mu_km3_s2: 0.0,
+            radius_km: 3.0,
+            physical: BodyPhysicalData {
+                orbital_parent_key: Some("sun".into()),
+                ..Default::default()
+            },
+        },
+        CelestialBody {
+            key: "wild2".into(),
+            name: "81P/Wild 2".into(),
+            naif_id: 1_000_107,
+            mu_km3_s2: 0.0,
+            radius_km: 2.7,
+            physical: BodyPhysicalData {
+                orbital_parent_key: Some("sun".into()),
+                ..Default::default()
+            },
+        },
+        CelestialBody {
+            key: "borrelly".into(),
+            name: "19P/Borrelly".into(),
+            naif_id: 1_000_005,
+            mu_km3_s2: 0.0,
+            radius_km: 4.0,
+            physical: BodyPhysicalData {
+                orbital_parent_key: Some("sun".into()),
+                ..Default::default()
+            },
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,5 +1200,104 @@ mod tests {
         assert_eq!(jupiter.mu_km3_s2, 126686531.9003704);
         assert_eq!(jupiter.radius_km, 69911.0);
         assert_eq!(jupiter.physical.min_flyby_altitude_km, 100000.0);
+    }
+
+    // -- Asteroid tests -------------------------------------------------------
+
+    #[test]
+    fn asteroid_count() {
+        assert_eq!(default_asteroids().len(), 300);
+    }
+
+    #[test]
+    fn asteroid_keys_unique() {
+        let bodies = default_asteroids();
+        let mut seen = std::collections::HashSet::new();
+        for b in &bodies {
+            assert!(seen.insert(&b.key), "Duplicate asteroid key: {}", b.key);
+        }
+    }
+
+    #[test]
+    fn asteroid_naif_ids_unique() {
+        let bodies = default_asteroids();
+        let mut seen = std::collections::HashSet::new();
+        for b in &bodies {
+            assert!(
+                seen.insert(b.naif_id),
+                "Duplicate asteroid NAIF ID: {} ({})",
+                b.naif_id,
+                b.key
+            );
+        }
+    }
+
+    #[test]
+    fn asteroid_ceres_data() {
+        let bodies = default_asteroids();
+        let ceres = bodies.iter().find(|b| b.key == "ceres").unwrap();
+        assert_eq!(ceres.naif_id, 2_000_001);
+        assert!((ceres.mu_km3_s2 - 62.628888644409926).abs() < 1e-10);
+        assert!((ceres.radius_km - 473.5333333333333).abs() < 1e-8);
+        assert_eq!(ceres.physical.orbital_parent_key.as_deref(), Some("sun"));
+    }
+
+    #[test]
+    fn asteroid_eros_data() {
+        let bodies = default_asteroids();
+        let eros = bodies.iter().find(|b| b.key == "eros").unwrap();
+        assert_eq!(eros.naif_id, 2_000_433);
+        assert!((eros.mu_km3_s2 - 0.0004463).abs() < 1e-10);
+        assert!((eros.radius_km - 9.333333333333334).abs() < 1e-8);
+    }
+
+    #[test]
+    fn asteroid_conflicting_keys_prefixed() {
+        let bodies = default_asteroids();
+        // These asteroids share names with moons — keys get ast_ prefix
+        assert!(bodies.iter().any(|b| b.key == "ast_metis")); // 9 Metis
+        assert!(bodies.iter().any(|b| b.key == "ast_europa")); // 52 Europa
+        assert!(bodies.iter().any(|b| b.key == "ast_galatea")); // 74 Galatea
+        assert!(bodies.iter().any(|b| b.key == "ast_io")); // 85 Io
+        assert!(bodies.iter().any(|b| b.key == "ast_dione")); // 106 Dione
+    }
+
+    #[test]
+    fn asteroid_no_conflict_with_planets() {
+        let planets = default_bodies();
+        let planet_keys: std::collections::HashSet<&str> =
+            planets.iter().map(|b| b.key.as_str()).collect();
+        for b in default_asteroids() {
+            assert!(
+                !planet_keys.contains(b.key.as_str()),
+                "Asteroid key '{}' conflicts with a planet/moon key",
+                b.key
+            );
+        }
+    }
+
+    // -- Comet tests ----------------------------------------------------------
+
+    #[test]
+    fn comet_count() {
+        assert_eq!(default_comets().len(), 6);
+    }
+
+    #[test]
+    fn comet_halley_data() {
+        let comets = default_comets();
+        let halley = comets.iter().find(|b| b.key == "halley").unwrap();
+        assert_eq!(halley.naif_id, 1_000_036);
+        assert_eq!(halley.mu_km3_s2, 0.0);
+        assert!((halley.radius_km - 5.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn comet_67p_data() {
+        let comets = default_comets();
+        let c67p = comets.iter().find(|b| b.key == "67p").unwrap();
+        assert_eq!(c67p.naif_id, 1_000_012);
+        assert!((c67p.mu_km3_s2 - 6.65e-4).abs() < 1e-10);
+        assert!((c67p.radius_km - 2.0).abs() < 1e-10);
     }
 }

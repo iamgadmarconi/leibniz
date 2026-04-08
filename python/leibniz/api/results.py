@@ -386,8 +386,7 @@ class LambertTransferResult:
             [self._cb_key, self._dep_key, self._arr_key],
         ))
 
-        reg = _native.BodyRegistry()
-        body_ephem = reg.states_for_bodies(
+        body_ephem = self._ctx.bodies().states_for_bodies(
             render_bodies, times_list, "sun", self._ctx, "ECLIPJ2000",
         )
         result = {}

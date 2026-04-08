@@ -1,16 +1,16 @@
 """Ground station catalog backed by NAIF station SPICE kernels."""
 
 from dataclasses import dataclass
-from typing import Any
-from .base import LeibnizObject
+from typing import Any, Optional, List
 
 from leibniz._native import GroundStation as NativeGroundStation
 
 
-@dataclass
-class GroundStation(LeibnizObject):
+@dataclass(kw_only=True)
+class GroundStation:
     """Metadata for a ground station."""
 
+    name: str
     code: str = ""
     spice_id: int = 0  # 0 = no SPICE kernel (positioned via lat/lon only)
     station_complex: str = ""  # e.g. "Goldstone", "Canberra", "Madrid"

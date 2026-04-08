@@ -252,10 +252,18 @@ pub struct BodyRegistry {
 }
 
 impl BodyRegistry {
-    /// Load the default solar system (planets, major moons — from static catalog).
+    /// Load the default solar system (planets, moons, asteroids, comets).
     pub fn default_solar_system() -> Self {
-        let mut bodies = HashMap::new();
-        for body in catalog::default_bodies() {
+        let planets = catalog::default_bodies();
+        let asteroids = catalog::default_asteroids();
+        let comets = catalog::default_comets();
+        let mut bodies =
+            HashMap::with_capacity(planets.len() + asteroids.len() + comets.len());
+        for body in planets
+            .into_iter()
+            .chain(asteroids)
+            .chain(comets)
+        {
             bodies.insert(body.key.clone(), body);
         }
         Self { bodies }
@@ -564,6 +572,33 @@ mod tests {
     }
 
     #[test]
+    fn default_solar_system_contains_asteroids() {
+        let reg = test_registry();
+        assert!(reg.get("ceres").is_some());
+        assert!(reg.get("vesta").is_some());
+        assert!(reg.get("eros").is_some());
+        assert_eq!(reg.get("ceres").unwrap().naif_id, 2_000_001);
+    }
+
+    #[test]
+    fn default_solar_system_contains_comets() {
+        let reg = test_registry();
+        assert!(reg.get("halley").is_some());
+        assert!(reg.get("67p").is_some());
+        assert!(reg.get("encke").is_some());
+        assert_eq!(reg.get("halley").unwrap().naif_id, 1_000_036);
+    }
+
+    #[test]
+    fn no_key_collisions_across_catalogs() {
+        let reg = test_registry();
+        let expected = catalog::default_bodies().len()
+            + catalog::default_asteroids().len()
+            + catalog::default_comets().len();
+        assert_eq!(reg.len(), expected, "Key collision between catalogs");
+    }
+
+    #[test]
     fn case_insensitive_lookup() {
         let reg = test_registry();
         let e1 = reg.get("earth").unwrap();
@@ -629,21 +664,21 @@ mod tests {
     #[test]
     fn register_custom_body() {
         let mut reg = test_registry();
-        let asteroid = CelestialBody {
-            key: "ceres".to_string(),
-            name: "Ceres".to_string(),
-            naif_id: 2000001,
-            mu_km3_s2: 62.628,
-            radius_km: 473.0,
+        let custom = CelestialBody {
+            key: "my_asteroid".to_string(),
+            name: "My Asteroid".to_string(),
+            naif_id: 9999999,
+            mu_km3_s2: 1.0,
+            radius_km: 10.0,
             physical: BodyPhysicalData {
                 semi_major_axis_km: 414_010_000.0,
                 orbital_parent_key: Some("sun".to_string()),
                 ..Default::default()
             },
         };
-        reg.register(asteroid);
-        assert!(reg.get("ceres").is_some());
-        assert_eq!(reg.get("ceres").unwrap().naif_id, 2000001);
+        reg.register(custom);
+        assert!(reg.get("my_asteroid").is_some());
+        assert_eq!(reg.get("my_asteroid").unwrap().naif_id, 9999999);
     }
 
     #[test]
