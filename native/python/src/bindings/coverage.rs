@@ -47,6 +47,7 @@ fn read_times(arr: &PyReadonlyArray1<'_, f64>) -> PyResult<Vec<f64>> {
 #[pyfunction]
 #[pyo3(signature = (stations, positions, times, body_radius_km, brent_tol_s = 1e-3, tca_tol_s = 1.0))]
 fn compute_access_windows<'py>(
+    py: Python<'py>,
     stations: Vec<GroundStation>,
     positions: PyReadonlyArray2<'py, f64>,
     times: PyReadonlyArray1<'py, f64>,
@@ -63,8 +64,9 @@ fn compute_access_windows<'py>(
         tca_max_iter: 50,
     };
     let station_specs: Vec<_> = stations.iter().map(|s| s.spec.clone()).collect();
-    let windows =
-        core_access::find_access_windows_multi(&station_specs, &pos, &t, body_radius_km, &config);
+    let windows = py.detach(move || {
+        core_access::find_access_windows_multi(&station_specs, &pos, &t, body_radius_km, &config)
+    });
     Ok(windows.iter().map(AccessWindowResult::from_core).collect())
 }
 
@@ -117,6 +119,7 @@ fn compute_footprint(
 #[pyfunction]
 #[pyo3(signature = (sensor, positions, velocities, times, body_radius_km, stride = 10, n_boundary = 32, frame_basis = None, body_center_ecl = None))]
 fn compute_footprint_series<'py>(
+    py: Python<'py>,
     sensor: Sensor,
     positions: PyReadonlyArray2<'py, f64>,
     velocities: PyReadonlyArray2<'py, f64>,
@@ -163,17 +166,20 @@ fn compute_footprint_series<'py>(
                 .collect(),
         )
     });
-    let series = core_footprint::compute_footprint_series_ecl(
-        &sensor.spec,
-        &pos,
-        &vel,
-        &t,
-        body_radius_km,
-        stride,
-        &config,
-        basis_vec.as_deref(),
-        center_vec.as_deref(),
-    );
+    let sensor_spec = sensor.spec;
+    let series = py.detach(move || {
+        core_footprint::compute_footprint_series_ecl(
+            &sensor_spec,
+            &pos,
+            &vel,
+            &t,
+            body_radius_km,
+            stride,
+            &config,
+            basis_vec.as_deref(),
+            center_vec.as_deref(),
+        )
+    });
     Ok(FootprintSeriesResult::from_core(series))
 }
 
@@ -195,6 +201,7 @@ fn compute_swath<'py>(
 #[pyfunction]
 #[pyo3(signature = (sensor, positions, velocities, times, body_radius_km, grid = None))]
 fn compute_coverage_grid<'py>(
+    py: Python<'py>,
     sensor: Sensor,
     positions: PyReadonlyArray2<'py, f64>,
     velocities: PyReadonlyArray2<'py, f64>,
@@ -206,8 +213,10 @@ fn compute_coverage_grid<'py>(
     let vel = read_positions_2d("velocities", &velocities)?;
     let t = read_times(&times)?;
     let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
-    let result =
-        core_grid::compute_coverage_grid(&sensor.spec, &pos, &vel, &t, body_radius_km, &grid_spec);
+    let sensor_spec = sensor.spec;
+    let result = py.detach(move || {
+        core_grid::compute_coverage_grid(&sensor_spec, &pos, &vel, &t, body_radius_km, &grid_spec)
+    });
     Ok(CoverageGridResult::from_core(&result))
 }
 
@@ -320,6 +329,7 @@ fn compute_sensor_coverage_batch<'py>(
 #[pyfunction]
 #[pyo3(signature = (stations, trajectories, body_radius_km, brent_tol_s = 1e-3, tca_tol_s = 1.0))]
 fn compute_access_windows_batch<'py>(
+    py: Python<'py>,
     stations: Vec<GroundStation>,
     trajectories: &Bound<'py, PyList>,
     body_radius_km: f64,
@@ -349,13 +359,24 @@ fn compute_access_windows_batch<'py>(
             read_times(&times_arr)?,
         ));
     }
-    let mut result = Vec::with_capacity(traj_data.len());
-    for (pos, t) in &traj_data {
-        let windows =
-            core_access::find_access_windows_multi(&station_specs, pos, t, body_radius_km, &config);
-        result.push(windows.iter().map(AccessWindowResult::from_core).collect());
-    }
-    Ok(result)
+    let raw_results = py.detach(move || {
+        traj_data
+            .iter()
+            .map(|(pos, t)| {
+                core_access::find_access_windows_multi(
+                    &station_specs,
+                    pos,
+                    t,
+                    body_radius_km,
+                    &config,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    Ok(raw_results
+        .iter()
+        .map(|windows| windows.iter().map(AccessWindowResult::from_core).collect())
+        .collect())
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

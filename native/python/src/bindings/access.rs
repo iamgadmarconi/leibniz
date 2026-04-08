@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
 use native_core::access::{self, AccessConstraint, StateProvider};
@@ -10,6 +12,7 @@ use crate::types::coverage_result::CoverageGridResult;
 #[pyfunction]
 #[pyo3(signature = (observer, target, constraints, time_span, *, sample_step_s=30.0, config=None))]
 fn compute_access_v2(
+    py: Python<'_>,
     observer: &PyStateProvider,
     target: &PyStateProvider,
     constraints: Vec<PyRef<'_, PyAccessConstraint>>,
@@ -23,15 +26,27 @@ fn compute_access_v2(
         ));
     }
 
-    let obs: &dyn StateProvider = observer.inner.as_ref();
-    let tgt: &dyn StateProvider = target.inner.as_ref();
-    let constraint_refs: Vec<&dyn AccessConstraint> = constraints
-        .iter()
-        .map(|c| c.inner.as_ref() as &dyn AccessConstraint)
-        .collect();
+    let obs = Arc::clone(&observer.inner);
+    let tgt = Arc::clone(&target.inner);
+    let constraint_arcs: Vec<Arc<dyn AccessConstraint>> =
+        constraints.iter().map(|c| Arc::clone(&c.inner)).collect();
     let cfg = config.map(|c| c.inner).unwrap_or_default();
 
-    let windows = access::compute_access(obs, tgt, &constraint_refs, time_span, sample_step_s, &cfg)
+    let windows = py
+        .detach(move || {
+            let constraint_refs: Vec<&dyn AccessConstraint> = constraint_arcs
+                .iter()
+                .map(|c| c.as_ref() as &dyn AccessConstraint)
+                .collect();
+            access::compute_access(
+                obs.as_ref(),
+                tgt.as_ref(),
+                &constraint_refs,
+                time_span,
+                sample_step_s,
+                &cfg,
+            )
+        })
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     Ok(windows.into_iter().map(PyAccessWindow::from_core).collect())
@@ -45,6 +60,7 @@ fn compute_access_v2(
 #[pyo3(signature = (providers, sensors, body_name, body_radius_km, time_span, *, grid=None, constraints=None, sample_step_s=30.0))]
 #[expect(clippy::too_many_arguments)]
 fn compute_coverage_grid_v2(
+    py: Python<'_>,
     providers: Vec<PyRef<'_, PyStateProvider>>,
     sensors: Vec<Sensor>,
     body_name: &str,
@@ -65,8 +81,6 @@ fn compute_coverage_grid_v2(
         return Err(PyValueError::new_err("at least one asset is required"));
     }
 
-    use std::sync::Arc;
-
     let assets: Vec<(Box<dyn StateProvider>, _)> = providers
         .iter()
         .zip(sensors.iter())
@@ -86,17 +100,21 @@ fn compute_coverage_grid_v2(
         .collect();
 
     let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
+    let body_name = body_name.to_owned();
 
-    let result = access::compute_coverage_grid(
-        &assets,
-        body_name,
-        body_radius_km,
-        &grid_spec,
-        &constraint_boxes,
-        time_span,
-        sample_step_s,
-    )
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let result = py
+        .detach(move || {
+            access::compute_coverage_grid(
+                &assets,
+                &body_name,
+                body_radius_km,
+                &grid_spec,
+                &constraint_boxes,
+                time_span,
+                sample_step_s,
+            )
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     Ok(CoverageGridResult::from_core(&result))
 }
