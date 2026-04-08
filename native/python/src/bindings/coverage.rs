@@ -49,8 +49,14 @@ fn compute_elevation_series<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     use native_core::coverage::station;
     let pos = read_positions_2d("positions", &positions)?;
-    let elevations = station::compute_elevation_series(&station.spec, &pos, body_radius_km);
-    let degrees: Vec<f64> = elevations.iter().map(|e| e.to_degrees()).collect();
+    let spec = station.spec;
+    let degrees = py.detach(move || {
+        let elevations = station::compute_elevation_series(&spec, &pos, body_radius_km);
+        elevations
+            .iter()
+            .map(|e| e.to_degrees())
+            .collect::<Vec<f64>>()
+    });
     Ok(PyArray1::from_vec(py, degrees))
 }
 
@@ -156,6 +162,7 @@ fn compute_footprint_series<'py>(
 
 #[pyfunction]
 fn compute_swath<'py>(
+    py: Python<'py>,
     sensor: Sensor,
     positions: PyReadonlyArray2<'py, f64>,
     velocities: PyReadonlyArray2<'py, f64>,
@@ -165,7 +172,9 @@ fn compute_swath<'py>(
     let pos = read_positions_2d("positions", &positions)?;
     let vel = read_positions_2d("velocities", &velocities)?;
     let t = read_times(&times)?;
-    let strip = core_footprint::compute_swath(&sensor.spec, &pos, &vel, &t, body_radius_km);
+    let spec = sensor.spec;
+    let strip =
+        py.detach(move || core_footprint::compute_swath(&spec, &pos, &vel, &t, body_radius_km));
     Ok(SwathResult::from_core(strip))
 }
 

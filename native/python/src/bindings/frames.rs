@@ -32,7 +32,7 @@ use crate::{
     reference_times = None,
 ))]
 fn transform_frame_bundle<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     trajectory_states: Option<&Bound<'py, PyList>>,
     frame_type: &str,
     reference_body: &str,
@@ -56,8 +56,9 @@ fn transform_frame_bundle<'py>(
     )
     .map_err(to_py_err)?;
 
-    let result = request
-        .execute(Some(ctx.spice()), &frame)
+    let spice = ctx.spice();
+    let result = py
+        .detach(move || request.execute(Some(spice), &frame))
         .map_err(to_py_err)?;
     pack_frame_result(result)
 }

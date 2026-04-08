@@ -664,7 +664,7 @@ fn compute_flyby_transfer<'py>(
 #[pyfunction]
 #[pyo3(signature = (body_names, v_inf_range, n_vinf, n_points, *, colors = None, ctx))]
 fn compute_tisserand_grids_transfer<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     body_names: Vec<String>,
     v_inf_range: [f64; 2],
     n_vinf: usize,
@@ -702,7 +702,8 @@ fn compute_tisserand_grids_transfer<'py>(
         body_colors.push(color);
     }
 
-    let grids = compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points);
+    let grids =
+        py.detach(move || compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points));
 
     let mut out = Vec::new();
     for (grid, color) in grids.iter().zip(body_colors.iter()) {
@@ -2037,7 +2038,7 @@ fn parse_tisserand_body(d: &Bound<'_, PyDict>) -> PyResult<(TisserandBodySpec, S
 #[pyfunction]
 #[pyo3(signature = (bodies, v_inf_range, n_vinf, n_points))]
 fn compute_tisserand_grids<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     bodies: &Bound<'py, PyList>,
     v_inf_range: [f64; 2],
     n_vinf: usize,
@@ -2055,7 +2056,8 @@ fn compute_tisserand_grids<'py>(
         colors.push(color);
     }
 
-    let grids = compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points);
+    let grids =
+        py.detach(move || compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points));
 
     let mut out = Vec::new();
     for (grid, color) in grids.iter().zip(colors.iter()) {
