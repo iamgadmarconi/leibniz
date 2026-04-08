@@ -10,7 +10,7 @@ use native_core::{
     },
     units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
 };
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
 use crate::types::context::PyContext;
 
@@ -516,4 +516,125 @@ pub fn extract_perturbation_configs(
     }
     let _ = py;
     Ok(configs)
+}
+
+/// Build perturbation configs from the Scenario perturbations dict.
+///
+/// Accepts the raw `dict[str, dict[str, Any]]` from Python's `Scenario.perturbations`
+/// and resolves each perturbation from the body registry, exactly as the old Python
+/// `_build_perturbations` did but without crossing the FFI boundary per perturbation.
+pub fn build_perturbations_from_dict(
+    perturbations: &Bound<'_, PyDict>,
+    cd: f64,
+    area_m2: f64,
+    mass_kg: f64,
+    cr: f64,
+    ctx: &PyContext,
+) -> PyResult<Vec<PerturbationConfig>> {
+    let mut configs = Vec::new();
+
+    for (key, value) in perturbations.iter() {
+        let body_name: String = key.extract()?;
+        let body_config: &Bound<'_, PyDict> = value.cast()?;
+
+        if let Some(gravity) = body_config.get_item("gravity")? {
+            let g: &Bound<'_, PyDict> = gravity.cast()?;
+            let degree: usize = extract_required(g, "degree")?;
+            let model: String = extract_or_default(g, "model", "zonal".to_owned())?;
+
+            if model == "egm2008" {
+                let order: Option<usize> = extract_optional(g, "order")?;
+                let coeff_path: Option<String> = extract_optional(g, "coeff_path")?;
+                configs
+                    .push(Egm2008::for_body(&body_name, degree, ctx, order, coeff_path)?.config);
+            } else {
+                configs.push(ZonalHarmonics::for_body(&body_name, degree, ctx)?.config);
+            }
+        }
+
+        if let Some(drag) = body_config.get_item("drag")? {
+            let d: &Bound<'_, PyDict> = drag.cast()?;
+            let atmosphere: String = extract_or_default(d, "atmosphere", "exponential".to_owned())?;
+            let f107: f64 = extract_or_default(d, "f107", 150.0)?;
+            let f107a: Option<f64> = extract_optional(d, "f107a")?;
+            let ap: f64 = extract_or_default(d, "ap", 4.0)?;
+            let ap_history: Option<Vec<f64>> = extract_optional(d, "ap_history")?;
+            let weather_sample_times: Option<Vec<f64>> =
+                extract_optional(d, "weather_sample_times")?;
+            let f107_series: Option<Vec<f64>> = extract_optional(d, "f107_series")?;
+            let f107a_series: Option<Vec<f64>> = extract_optional(d, "f107a_series")?;
+            let ap_series_flat: Option<Vec<f64>> = extract_optional(d, "ap_series_flat")?;
+
+            configs.push(
+                AtmosphericDrag::for_body(
+                    &body_name,
+                    cd,
+                    area_m2,
+                    mass_kg,
+                    ctx,
+                    &atmosphere,
+                    None,
+                    None,
+                    None,
+                    f107,
+                    f107a,
+                    ap,
+                    ap_history,
+                    1.0,
+                    0.0,
+                    weather_sample_times,
+                    f107_series,
+                    f107a_series,
+                    ap_series_flat,
+                    false,
+                )?
+                .config,
+            );
+        }
+
+        if let Some(srp) = body_config.get_item("srp")? {
+            let s: &Bound<'_, PyDict> = srp.cast()?;
+            let eclipse: String = extract_or_default(s, "eclipse", "cylindrical".to_owned())?;
+            configs.push(
+                SolarRadiationPressure::for_body(&body_name, cr, area_m2, mass_kg, ctx, &eclipse)?
+                    .config,
+            );
+        }
+    }
+
+    Ok(configs)
+}
+
+/// Extract a required value from a Python dict.
+fn extract_required<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
+    dict: &Bound<'py, PyDict>,
+    key: &str,
+) -> PyResult<T> {
+    let item = dict
+        .get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("missing required key '{key}'")))?;
+    item.extract()
+}
+
+/// Extract an optional value from a Python dict (returns None if absent or None).
+fn extract_optional<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
+    dict: &Bound<'py, PyDict>,
+    key: &str,
+) -> PyResult<Option<T>> {
+    match dict.get_item(key)? {
+        Some(v) if !v.is_none() => Ok(Some(v.extract()?)),
+        _ => Ok(None),
+    }
+}
+
+/// Extract a value with a default fallback.
+fn extract_or_default<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
+    dict: &Bound<'py, PyDict>,
+    key: &str,
+    default: T,
+) -> PyResult<T> {
+    match dict.get_item(key)? {
+        Some(v) if !v.is_none() => Ok(v.extract()?),
+        _ => Ok(default),
+    }
 }

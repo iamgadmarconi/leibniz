@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
@@ -12,15 +12,9 @@ from .scenario import CR3BPDynamics, CustomDynamics, NBodyDynamics, Scenario, Tw
 from .spacecraft import Spacecraft
 from leibniz._native import (
     Integrator as NativeIntegrator,
-    ZonalHarmonics,
-    Egm2008,
-    AtmosphericDrag,
-    SolarRadiationPressure,
-    TwoBodyModel,
-    Cr3bpModel,
-    NBodyModel,
     DiagnosticsConfig as NativeDiagnosticsConfig,
-    PyPropagationRequest,
+    PyScenarioSpec,
+    PySpacecraftSpec,
 )
 
 # Must match native/core propagation::diagnostics::MAX_DIAGNOSTIC_STATE_VALUES
@@ -73,8 +67,8 @@ class PropagationResult:
     def __init__(
         self,
         trajectory: _native.Trajectory,
-        acceleration_diagnostics: Optional[_native.AccelerationDiagnostics] = None,
-        resolved_maneuver_epochs: Optional[list[float]] = None,
+        acceleration_diagnostics: _native.AccelerationDiagnostics | None = None,
+        resolved_maneuver_epochs: list[float] | None = None,
     ) -> None:
         self.trajectory = trajectory
         self.acceleration_diagnostics = acceleration_diagnostics
@@ -86,31 +80,77 @@ class PropagationResult:
         return f"PropagationResult({self.trajectory.n_points} points, {diag}{burns})"
 
 
+def _scenario_to_native(scenario: Scenario) -> PyScenarioSpec:
+    """Convert a Python Scenario to a Rust PyScenarioSpec."""
+    dynamics = scenario.dynamics
+    if dynamics is None:
+        raise ValidationError("Scenario has no dynamics set.")
+
+    dynamics_type = dynamics.type
+    mu: float | None = None
+    cr3bp_system: str | None = None
+    cr3bp_mu: float | None = None
+    body_names: list[str] = []
+    nbody_epoch: float | None = None
+
+    if isinstance(dynamics, TwoBodyDynamics):
+        mu = dynamics.mu
+    elif isinstance(dynamics, CR3BPDynamics):
+        cr3bp_system = dynamics.system
+        cr3bp_mu = dynamics.mu
+    elif isinstance(dynamics, NBodyDynamics):
+        body_names = dynamics.bodies
+        nbody_epoch = dynamics.epoch
+
+    return PyScenarioSpec(
+        dynamics_type=dynamics_type,
+        mu=mu,
+        cr3bp_system=cr3bp_system,
+        cr3bp_mu=cr3bp_mu,
+        body_names=body_names,
+        nbody_epoch=nbody_epoch,
+        epoch_et=scenario.epoch,
+        central_body=scenario.central_body,
+        perturbations=scenario.perturbations if scenario.perturbations else None,
+    )
+
+
+def _spacecraft_to_native(
+    spacecraft: Spacecraft,
+    burns: list[_native.ImpulsiveBurn] | None = None,
+) -> PySpacecraftSpec:
+    """Convert a Python Spacecraft to a Rust PySpacecraftSpec."""
+    if spacecraft.state is None:
+        raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state. Call set_state() first.")
+    sat = spacecraft.satellite
+    return PySpacecraftSpec(
+        name=spacecraft.name,
+        y0=list(spacecraft.state.state_vector),
+        mass_kg=sat.mass_kg,
+        area_m2=sat.area_m2,
+        cd=sat.cd,
+        cr=sat.cr,
+        burns=burns,
+    )
+
+
 class Propagator:
     """Stateless propagation engine.
 
     The Propagator is the sole bridge between the Python API and the Rust
     native backend. It takes a Scenario, Spacecraft, and time span, then
-    produces a Trajectory. It holds no mutable state between calls — only
-    an IntegratorConfig that controls numerical integration when an ODE is
-    actually run.
+    produces a Trajectory.
 
     Usage::
 
-        prop = Propagator()  # or Propagator(config=IntegratorConfig(method="rk45"))
-
-        trajectory = prop.propagate(
-            scenario=scenario,
-            spacecraft=sc,
-            time_span=(0, 86400),
-            num_points=1000,
-        )
+        prop = Propagator()
+        result = prop.propagate(scenario, sc, time_span=(0, 86400))
     """
 
     def __init__(
         self,
-        config: Optional[IntegratorConfig] = None,
-        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
+        config: IntegratorConfig | None = None,
+        diagnostics: AccelerationDiagnosticsConfig | None = None,
     ) -> None:
         self._config = config or IntegratorConfig()
         self._diagnostics = diagnostics
@@ -121,25 +161,20 @@ class Propagator:
         return self._config
 
     @property
-    def diagnostics_config(self) -> Optional[AccelerationDiagnosticsConfig]:
+    def diagnostics_config(self) -> AccelerationDiagnosticsConfig | None:
         return self._diagnostics
 
     # -- Model introspection -------------------------------------------------
 
     @staticmethod
     def list_models() -> list[dict[str, Any]]:
-        """List all dynamics models available in the native backend."""
         return _native.list_models()
 
     @staticmethod
     def validate_equations(
         equations: list[str],
-        constants: Optional[dict[str, float]] = None,
+        constants: dict[str, float] | None = None,
     ) -> None:
-        """Validate custom ODE equations against the native backend.
-
-        Raises NativeError if the equations are invalid.
-        """
         _native.validate_equations(list(equations), dict(constants or {}))
 
     # -- Propagation ---------------------------------------------------------
@@ -151,10 +186,9 @@ class Propagator:
         time_span: tuple[float, float],
         num_points: int = 1000,
         *,
-        burns: Optional[list[_native.ImpulsiveBurn]] = None,
-        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
+        burns: list[_native.ImpulsiveBurn] | None = None,
+        diagnostics: AccelerationDiagnosticsConfig | None = None,
     ) -> PropagationResult:
-        """Propagate a single spacecraft. Equivalent to propagate_batch with one item."""
         results = self.propagate_batch(
             scenario, [spacecraft], time_span, num_points,
             burns_per_spacecraft=[burns] if burns else None,
@@ -169,14 +203,9 @@ class Propagator:
         time_span: tuple[float, float],
         num_points: int = 1000,
         *,
-        burns_per_spacecraft: Optional[list[Optional[list[_native.ImpulsiveBurn]]]] = None,
-        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
+        burns_per_spacecraft: list[list[_native.ImpulsiveBurn] | None] | None = None,
+        diagnostics: AccelerationDiagnosticsConfig | None = None,
     ) -> list[PropagationResult]:
-        """Propagate multiple spacecraft through the same scenario in parallel.
-
-        ``burns_per_spacecraft`` is a list aligned with ``spacecraft_list``;
-        each entry is the burn list for that spacecraft (or None for no burns).
-        """
         if not spacecraft_list:
             return []
 
@@ -194,150 +223,48 @@ class Propagator:
                 for sc in spacecraft_list
             ]
 
-        # Build shared ephemeris tables for n-body (computed once, shared across all requests)
-        shared_nbody = self._build_shared_nbody(scenario, time_span) if isinstance(scenario.dynamics, NBodyDynamics) else None
+        # Build native specs and delegate everything to Rust.
+        scenario_spec = _scenario_to_native(scenario)
+        spacecraft_specs = [
+            _spacecraft_to_native(sc, sc_burns)
+            for sc, sc_burns in zip(spacecraft_list, burns_list)
+        ]
 
-        typed_requests: list[PyPropagationRequest] = []
-        batch_row_to_sc_index: list[int] = []
-        results: list[Optional[PropagationResult]] = [None] * len(spacecraft_list)
-
-        for idx, (sc, sc_burns) in enumerate(zip(spacecraft_list, burns_list)):
-            req = self._build_typed_request(
-                scenario, sc, time_span, num_points, sc_burns, diagnostics, shared_nbody,
-            )
-            typed_requests.append(req)
-            batch_row_to_sc_index.append(idx)
-
-        if typed_requests:
-            batch_result = _native.propagate_batch_typed(typed_requests, self._ctx)
-            for row, sc_idx in enumerate(batch_row_to_sc_index):
-                sc = spacecraft_list[sc_idx]
-                native_result = batch_result.results[row]
-                if native_result is None:
-                    error_msg = batch_result.errors[row]
-                    raise ValidationError(f"Propagation failed for '{sc.name}': {error_msg}")
-                traj = native_result.trajectory
-                dynamics = scenario.dynamics
-                if isinstance(dynamics, CR3BPDynamics):
-                    system_info = _native.cr3bp_system_info(dynamics.system)
-                    traj = traj.with_cr3bp_bodies(system_info.primary, system_info.secondary)
-                resolved_epochs = native_result.resolved_maneuver_epochs
-                if hasattr(resolved_epochs, "tolist"):
-                    resolved_epochs = resolved_epochs.tolist()
-                if resolved_epochs and len(resolved_epochs) > 0:
-                    resolved_epochs = [float(e) for e in resolved_epochs]
-                else:
-                    resolved_epochs = None
-                if resolved_epochs and traj.n_points != num_points:
-                    traj = traj.resample(num_points)
-                results[sc_idx] = PropagationResult(
-                    trajectory=traj,
-                    acceleration_diagnostics=native_result.accel_diagnostics,
-                    resolved_maneuver_epochs=resolved_epochs,
-                )
-
-        return [r for r in results if r is not None]
-
-    # -- Typed request building ------------------------------------------------
-
-    def _build_typed_request(
-        self,
-        scenario: Scenario,
-        spacecraft: Spacecraft,
-        time_span: tuple[float, float],
-        num_points: int,
-        burns: Optional[list[_native.ImpulsiveBurn]],
-        diagnostics_override: Optional[AccelerationDiagnosticsConfig],
-        shared_nbody: Optional[Any],
-    ) -> PyPropagationRequest:
-        """Build a typed PyPropagationRequest for propagate_batch_typed."""
-        dynamics = scenario.dynamics
-        if dynamics is None:
-            raise ValidationError("Scenario has no dynamics set.")
-        if spacecraft.state is None:
-            raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state. Call set_state() first.")
-
-        y0 = self._resolve_initial_state(spacecraft)
-        t_eval = np.linspace(time_span[0], time_span[1], num_points).tolist()
-
-        # Integrator
-        diag_cfg = diagnostics_override or self._diagnostics
-        max_steps = self._config.max_steps
-        if diag_cfg and diag_cfg.enabled:
-            max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
-        integrator = NativeIntegrator(
-            method=self._config.method,
-            rtol=self._config.rtol,
-            atol=self._config.atol,
-            max_step=self._config.max_step,
-            min_step=self._config.min_step,
-            max_steps=max_steps,
-            order=self._config.order,
-        )
-
-        # Diagnostics
+        diag_cfg = diagnostics or self._diagnostics
+        native_diag = None
         if diag_cfg and diag_cfg.enabled:
             native_diag = NativeDiagnosticsConfig(enabled=True, max_points=diag_cfg.max_points)
-        else:
-            native_diag = NativeDiagnosticsConfig(enabled=False)
 
-        # Perturbations (already returns typed native objects)
-        perturbations = self._build_perturbations(scenario, spacecraft)
-
-        # Burns — already native ImpulsiveBurn objects, pass through directly.
-        # Body name → index resolution happens in Rust via to_core_spec().
-        typed_burns = burns or []
-        body_names = dynamics.bodies if isinstance(dynamics, NBodyDynamics) else None
-
-        # Model
-        if isinstance(dynamics, TwoBodyDynamics):
-            model = TwoBodyModel(mu=dynamics.mu)
-        elif isinstance(dynamics, NBodyDynamics):
-            if shared_nbody is None:
-                raise ValidationError("N-body shared data not built")
-            model = shared_nbody  # Already an NBodyModel from _build_shared_nbody
-        elif isinstance(dynamics, CR3BPDynamics):
-            mu = dynamics.mu if dynamics.mu is not None else _native.cr3bp_mu_for_system(dynamics.system)
-            model = Cr3bpModel(mu=mu)
-        else:
-            raise ValidationError(f"Unsupported dynamics type: {type(dynamics).__name__}")
-
-        # Epoch and central body
-        epoch_et = scenario.epoch
-        central_body = scenario.central_body or None
-
-        return PyPropagationRequest(
-            model=model,
-            y0=y0.tolist() if hasattr(y0, "tolist") else list(y0),
-            t_eval=t_eval,
-            integrator=integrator,
-            perturbations=perturbations if perturbations else None,
-            burns=typed_burns if typed_burns else None,
+        batch_result = _native.propagate_scenario_batch(
+            scenario_spec,
+            spacecraft_specs,
+            time_span,
+            num_points,
+            self._ctx,
+            integrator=self._build_integrator(diag_cfg),
             diagnostics=native_diag,
-            epoch_et=epoch_et,
-            central_body=central_body,
-            body_names=body_names,
         )
 
-    def _build_shared_nbody(
-        self,
-        scenario: Scenario,
-        time_span: tuple[float, float],
-    ) -> "NBodyModel":
-        """Pre-compute n-body ephemeris via the Context.
+        results: list[PropagationResult] = []
+        for idx, sc in enumerate(spacecraft_list):
+            native_result = batch_result.results[idx]
+            if native_result is None:
+                error_msg = batch_result.errors[idx]
+                raise ValidationError(f"Propagation failed for '{sc.name}': {error_msg}")
+            resolved_epochs = native_result.resolved_maneuver_epochs
+            if hasattr(resolved_epochs, "tolist"):
+                resolved_epochs = resolved_epochs.tolist()
+            if resolved_epochs and len(resolved_epochs) > 0:
+                resolved_epochs = [float(e) for e in resolved_epochs]
+            else:
+                resolved_epochs = None
+            results.append(PropagationResult(
+                trajectory=native_result.trajectory,
+                acceleration_diagnostics=native_result.accel_diagnostics,
+                resolved_maneuver_epochs=resolved_epochs,
+            ))
 
-        Body names are passed directly — Rust resolves SPICE IDs and
-        gravitational parameters from the body registry.
-        """
-        dynamics: NBodyDynamics = scenario.dynamics  # type: ignore[assignment]
-        central = scenario.central_body
-        if not central:
-            raise ValidationError("N-body dynamics requires a central body")
-
-        return NBodyModel.from_bodies(
-            dynamics.bodies, central, dynamics.epoch,
-            time_span[0], time_span[1], self._ctx,
-        )
+        return results
 
     # -- Custom ODE (cannot batch — uses integrate_jit) ----------------------
 
@@ -347,13 +274,13 @@ class Propagator:
         spacecraft: Spacecraft,
         time_span: tuple[float, float],
         num_points: int,
-        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
+        diagnostics: AccelerationDiagnosticsConfig | None = None,
     ) -> PropagationResult:
         dynamics: CustomDynamics = scenario.dynamics  # type: ignore[assignment]
         if spacecraft.state is None:
             raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state.")
 
-        y0 = self._resolve_initial_state(spacecraft)
+        y0 = np.array(spacecraft.state.state_vector, dtype=np.float64)
         t_eval = np.linspace(time_span[0], time_span[1], num_points)
 
         diag_cfg = diagnostics or self._diagnostics
@@ -361,14 +288,13 @@ class Propagator:
         if diag_cfg and diag_cfg.enabled:
             max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
 
-        integrator = self._build_integrator(max_steps_override=max_steps)
+        integrator = self._build_integrator_native(max_steps_override=max_steps)
         kwargs: dict[str, Any] = {"integrator": integrator}
         if diag_cfg and diag_cfg.enabled:
             kwargs["return_accel_diagnostics"] = True
             kwargs["diag_max_points"] = diag_cfg.max_points
 
-        epoch_et = scenario.epoch
-        kwargs["epoch_et"] = epoch_et
+        kwargs["epoch_et"] = scenario.epoch
         kwargs["central_body"] = scenario.central_body or None
         result = _native.integrate_jit(
             dynamics.equations, dynamics.constants, y0, t_eval, **kwargs,
@@ -389,22 +315,21 @@ class Propagator:
             resolved_maneuver_epochs=resolved_epochs,
         )
 
-    # -- Initial state resolution --------------------------------------------
-
-    def _resolve_initial_state(
-        self,
-        spacecraft: Spacecraft,
-    ) -> np.ndarray:
-        """Resolve initial state vector from the spacecraft."""
-        return np.array(spacecraft.state.state_vector, dtype=np.float64)
-
     # -- Integrator builder ---------------------------------------------------
 
     def _build_integrator(
         self,
-        max_steps_override: Optional[int] = None,
-    ) -> "NativeIntegrator":
-        """Build a native Integrator object from the Python config."""
+        diag_cfg: AccelerationDiagnosticsConfig | None = None,
+    ) -> NativeIntegrator:
+        max_steps = self._config.max_steps
+        if diag_cfg and diag_cfg.enabled:
+            max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
+        return self._build_integrator_native(max_steps_override=max_steps)
+
+    def _build_integrator_native(
+        self,
+        max_steps_override: int | None = None,
+    ) -> NativeIntegrator:
         cfg = self._config
         max_steps = max_steps_override if max_steps_override is not None else cfg.max_steps
         return NativeIntegrator(
@@ -416,48 +341,6 @@ class Propagator:
             max_steps=max_steps,
             order=cfg.order,
         )
-
-    # -- Perturbation builder ------------------------------------------------
-
-    def _build_perturbations(
-        self,
-        scenario: Scenario,
-        spacecraft: Spacecraft,
-    ) -> list[Any]:
-        """Build a list of typed perturbation objects for the native backend."""
-        if not scenario.perturbations:
-            return []
-
-        sat = spacecraft.satellite
-        perturbations: list[Any] = []
-
-        for body_name, config in scenario.perturbations.items():
-            if "gravity" in config:
-                g = config["gravity"]
-                model = g.get("model", "zonal")
-                if model == "egm2008":
-                    perturbations.append(Egm2008.for_body(
-                        body_name, degree=g["degree"], ctx=self._ctx,
-                        order=g.get("order"), coeff_path=g.get("coeff_path"),
-                    ))
-                else:
-                    perturbations.append(ZonalHarmonics.for_body(body_name, degree=g["degree"], ctx=self._ctx))
-
-            if "drag" in config:
-                d = config["drag"]
-                kwargs = {k: v for k, v in d.items() if v is not None}
-                perturbations.append(AtmosphericDrag.for_body(
-                    body_name, cd=sat.cd, area_m2=sat.area_m2, mass_kg=sat.mass_kg, ctx=self._ctx, **kwargs,
-                ))
-
-            if "srp" in config:
-                s = config["srp"]
-                perturbations.append(SolarRadiationPressure.for_body(
-                    body_name, cr=sat.cr, area_m2=sat.area_m2, mass_kg=sat.mass_kg, ctx=self._ctx,
-                    eclipse_model=s.get("eclipse", "cylindrical"),
-                ))
-
-        return perturbations
 
     # -- Introspection -------------------------------------------------------
 
