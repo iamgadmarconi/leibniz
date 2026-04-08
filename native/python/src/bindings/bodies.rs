@@ -1,15 +1,12 @@
-use native_core::{
-    bodies::{
-        AtmosphereParams as CoreAtmosphereParams, BodyPhysicalData as CorePhysicalData,
-        BodyRegistry as CoreRegistry, CelestialBody as CoreBody,
-        MultiBodyStates as CoreMultiBodyStates,
-    },
-    spice::global_native_spice,
+use native_core::bodies::{
+    AtmosphereParams as CoreAtmosphereParams, BodyPhysicalData as CorePhysicalData,
+    BodyRegistry as CoreRegistry, CelestialBody as CoreBody,
+    MultiBodyStates as CoreMultiBodyStates,
 };
 use numpy::{PyArray1, PyArray2};
 use pyo3::{exceptions::PyKeyError, prelude::*, types::PyDict};
 
-use crate::bindings::py_errors::to_py_err;
+use crate::{bindings::py_errors::to_py_err, types::context::PyContext};
 
 // ---------------------------------------------------------------------------
 // PyCelestialBody
@@ -114,32 +111,34 @@ impl PyCelestialBody {
     }
 
     /// State [x,y,z,vx,vy,vz] (km, km/s) relative to observer at epoch_et.
-    #[pyo3(signature = (epoch_et, observer, frame = "ECLIPJ2000"))]
+    #[pyo3(signature = (epoch_et, observer, ctx, frame = "ECLIPJ2000"))]
     fn state_at(
         &self,
         epoch_et: f64,
         observer: &PyCelestialBody,
+        ctx: &PyContext,
         frame: &str,
     ) -> PyResult<[f64; 6]> {
-        let spice = global_native_spice().map_err(to_py_err)?;
+        let ctx = ctx.inner;
         self.inner
-            .state_at(epoch_et, &observer.inner, frame, spice)
+            .state_at(epoch_et, &observer.inner, frame, ctx.spice())
             .map_err(to_py_err)
     }
 
     /// Batch states at multiple epochs. Returns ndarray(n_times, 6).
-    #[pyo3(signature = (epochs, observer, frame = "ECLIPJ2000"))]
+    #[pyo3(signature = (epochs, observer, ctx, frame = "ECLIPJ2000"))]
     fn states_at<'py>(
         &self,
         py: Python<'py>,
         epochs: Vec<f64>,
         observer: &PyCelestialBody,
+        ctx: &PyContext,
         frame: &str,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let spice = global_native_spice().map_err(to_py_err)?;
+        let ctx = ctx.inner;
         let states = self
             .inner
-            .states_at(&epochs, &observer.inner, frame, spice)
+            .states_at(&epochs, &observer.inner, frame, ctx.spice())
             .map_err(to_py_err)?;
         let rows: Vec<Vec<f64>> = states.into_iter().map(|s| s.to_vec()).collect();
         PyArray2::from_vec2(py, &rows)
@@ -149,6 +148,13 @@ impl PyCelestialBody {
     /// SOI radius (km) relative to a parent body (Hill sphere approximation).
     fn soi_km(&self, parent: &PyCelestialBody) -> f64 {
         self.inner.soi_km(&parent.inner)
+    }
+
+    /// Visual spin angle at an epoch (radians).
+    ///
+    /// Returns None if the body has no PCK/frame coverage in SPICE.
+    fn spin_angle_at(&self, epoch_et: f64, ctx: &PyContext) -> Option<f64> {
+        self.inner.spin_angle_at(epoch_et, ctx.inner.spice())
     }
 
     fn __repr__(&self) -> String {
@@ -358,19 +364,20 @@ impl PyBodyRegistry {
     }
 
     /// Multi-body batch query — states for all named bodies at all epochs.
-    #[pyo3(signature = (names, epochs, observer, frame = "ECLIPJ2000"))]
+    #[pyo3(signature = (names, epochs, observer, ctx, frame = "ECLIPJ2000"))]
     fn states_for_bodies(
         &self,
         names: Vec<String>,
         epochs: Vec<f64>,
         observer: &str,
+        ctx: &PyContext,
         frame: &str,
     ) -> PyResult<PyMultiBodyStates> {
-        let spice = global_native_spice().map_err(to_py_err)?;
+        let ctx = ctx.inner;
         let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
         let inner = self
             .inner
-            .states_for_bodies(&name_refs, &epochs, observer, frame, spice)
+            .states_for_bodies(&name_refs, &epochs, observer, frame, ctx.spice())
             .map_err(to_py_err)?;
         Ok(PyMultiBodyStates { inner })
     }

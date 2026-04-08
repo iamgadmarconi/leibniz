@@ -41,6 +41,7 @@ use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 use crate::{
     bindings::common::to_py_err,
     types::{
+        context::PyContext,
         cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed},
         cr3bp_results::{
             Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldResult, Cr3bpCoefficientTerm,
@@ -75,11 +76,14 @@ fn cr3bp_system_info(system_id: &str) -> PyResult<Cr3bpSystemInfo> {
 }
 
 #[pyfunction]
+#[pyo3(signature = (system_id, state, ctx))]
 fn cr3bp_state_geometry<'py>(
     _py: Python<'py>,
     system_id: &str,
     state: PyReadonlyArray1<'py, f64>,
+    ctx: &PyContext,
 ) -> PyResult<Cr3bpStateGeometry> {
+    let ctx = ctx.inner;
     let system = named_system(system_id).map_err(to_py_err)?;
     let values = state.as_slice()?;
     if values.len() < 3 {
@@ -95,8 +99,8 @@ fn cr3bp_state_geometry<'py>(
     let r2 = secondary_distance(&full, system.mu);
     let (primary_surface_radius, secondary_surface_radius, inside_primary, inside_secondary) =
         if let (Some(primary_radius), Some(secondary_radius)) = (
-            body_radius_km(system.primary),
-            body_radius_km(system.secondary),
+            body_radius_km(system.primary, ctx.bodies()),
+            body_radius_km(system.secondary, ctx.bodies()),
         ) {
             let primary_surface = primary_radius / system.distance_scale_km;
             let secondary_surface = secondary_radius / system.distance_scale_km;
@@ -1059,9 +1063,8 @@ fn slice6(values: &[f64]) -> LeibnizResult<[f64; 6]> {
     Ok(out)
 }
 
-fn body_radius_km(name: &str) -> Option<f64> {
-    use native_core::bodies::global_body_registry;
-    global_body_registry().get(name).map(|b| b.radius_km)
+fn body_radius_km(name: &str, registry: &native_core::bodies::BodyRegistry) -> Option<f64> {
+    registry.get(name).map(|b| b.radius_km)
 }
 
 fn coord_component(axis: &str) -> PyResult<usize> {

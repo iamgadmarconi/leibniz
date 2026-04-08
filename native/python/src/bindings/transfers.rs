@@ -31,11 +31,14 @@ use pyo3::{
 
 use crate::{
     bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
-    types::transfer::{
-        DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution, LambertTransferSolution,
-        MgaDecisionVector, MgaGlobalResult, MgaLeg, MgaOptimizeResult, MgaPropagationResult,
-        MgaSequenceEnumResult, MgaSolution, MgaSolutionFlyby, PorkchopResult, TisserandBodyGrid,
-        TisserandContour,
+    types::{
+        context::PyContext,
+        transfer::{
+            DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution, LambertTransferSolution,
+            MgaDecisionVector, MgaGlobalResult, MgaLeg, MgaOptimizeResult, MgaPropagationResult,
+            MgaSequenceEnumResult, MgaSolution, MgaSolutionFlyby, PorkchopResult,
+            TisserandBodyGrid, TisserandContour,
+        },
     },
 };
 
@@ -442,7 +445,8 @@ fn solve_lambert<'py>(
     revolutions = 0,
     prograde = true,
     path = "short",
-    branch = "right"
+    branch = "right",
+    ctx,
 ))]
 fn solve_lambert_transfer(
     py: Python<'_>,
@@ -455,11 +459,11 @@ fn solve_lambert_transfer(
     prograde: bool,
     path: &str,
     branch: &str,
+    ctx: &PyContext,
 ) -> PyResult<LambertTransferSolution> {
-    use native_core::{bodies::global_body_registry, spice::global_native_spice};
-
-    let registry = global_body_registry();
-    let spice = global_native_spice().map_err(to_py_err)?;
+    let ctx = ctx.inner;
+    let registry = ctx.bodies();
+    let spice = ctx.spice();
 
     let cb_name = match central_body {
         Some(name) => name.to_owned(),
@@ -537,7 +541,8 @@ fn solve_lambert_transfer(
     revolutions = 0,
     prograde = true,
     path = "short",
-    branch = "right"
+    branch = "right",
+    ctx,
 ))]
 fn solve_porkchop_transfer<'py>(
     py: Python<'py>,
@@ -550,11 +555,11 @@ fn solve_porkchop_transfer<'py>(
     prograde: bool,
     path: &str,
     branch: &str,
+    ctx: &PyContext,
 ) -> PyResult<PorkchopResult> {
-    use native_core::{bodies::global_body_registry, spice::global_native_spice};
-
-    let registry = global_body_registry();
-    let spice = global_native_spice().map_err(to_py_err)?;
+    let ctx = ctx.inner;
+    let registry = ctx.bodies();
+    let spice = ctx.spice();
 
     let cb_name = match central_body {
         Some(name) => name.to_owned(),
@@ -623,17 +628,17 @@ fn solve_porkchop_transfer<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (v_inf_in, body, *, periapsis_radius_km = None, beta = 0.0))]
+#[pyo3(signature = (v_inf_in, body, *, periapsis_radius_km = None, beta = 0.0, ctx))]
 fn compute_flyby_transfer<'py>(
     _py: Python<'py>,
     v_inf_in: PyReadonlyArray1<'py, f64>,
     body: &str,
     periapsis_radius_km: Option<f64>,
     beta: f64,
+    ctx: &PyContext,
 ) -> PyResult<FlybyResult> {
-    use native_core::bodies::global_body_registry;
-
-    let registry = global_body_registry();
+    let ctx = ctx.inner;
+    let registry = ctx.bodies();
     let body_data = registry
         .get(body)
         .ok_or_else(|| PyValueError::new_err(format!("body '{body}' not found in registry")))?;
@@ -657,7 +662,7 @@ fn compute_flyby_transfer<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (body_names, v_inf_range, n_vinf, n_points, *, colors = None))]
+#[pyo3(signature = (body_names, v_inf_range, n_vinf, n_points, *, colors = None, ctx))]
 fn compute_tisserand_grids_transfer<'py>(
     _py: Python<'py>,
     body_names: Vec<String>,
@@ -665,10 +670,10 @@ fn compute_tisserand_grids_transfer<'py>(
     n_vinf: usize,
     n_points: usize,
     colors: Option<Vec<String>>,
+    ctx: &PyContext,
 ) -> PyResult<Vec<TisserandBodyGrid>> {
-    use native_core::bodies::global_body_registry;
-
-    let registry = global_body_registry();
+    let ctx = ctx.inner;
+    let registry = ctx.bodies();
 
     let mut body_specs = Vec::with_capacity(body_names.len());
     let mut body_colors = Vec::with_capacity(body_names.len());
@@ -1440,7 +1445,8 @@ fn solve_mga<'py>(
     mbh_stop = 5,
     mbh_perturb = 0.01,
     seed = 42,
-    ephemeris_n_samples = 1000
+    ephemeris_n_samples = 1000,
+    ctx,
 ))]
 #[expect(clippy::too_many_arguments)]
 fn solve_mga_transfer<'py>(
@@ -1484,11 +1490,11 @@ fn solve_mga_transfer<'py>(
     mbh_perturb: f64,
     seed: u64,
     ephemeris_n_samples: usize,
+    ctx: &PyContext,
 ) -> PyResult<MgaOptimizeResult> {
-    use native_core::{bodies::global_body_registry, spice::global_native_spice};
-
-    let registry = global_body_registry();
-    let spice = global_native_spice().map_err(to_py_err)?;
+    let ctx = ctx.inner;
+    let registry = ctx.bodies();
+    let spice = ctx.spice();
 
     // Normalize body names
     let normalized: Vec<String> = sequence.iter().map(|s| normalize_body_id(s)).collect();

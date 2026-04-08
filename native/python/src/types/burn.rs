@@ -1,11 +1,10 @@
-use native_core::{
-    bodies::global_body_registry,
-    maneuvers::types::{
-        BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection,
-        EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, ImpulsiveBurnSpec,
-    },
+use native_core::maneuvers::types::{
+    BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection,
+    EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, ImpulsiveBurnSpec,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
+
+use crate::types::context::PyContext;
 
 // ---------------------------------------------------------------------------
 // BurnFrame (kept as-is for backward compatibility)
@@ -287,14 +286,15 @@ impl EventCondition {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (body, ctx, *, occurrence=None, offset=None, window=None))]
     fn soi_entry(
         body: &str,
+        ctx: &PyContext,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
     ) -> PyResult<Self> {
-        let soi_radius_km = global_body_registry().soi_km(body);
+        let soi_radius_km = ctx.inner.bodies().soi_km(body);
         if soi_radius_km <= 0.0 {
             return Err(PyValueError::new_err(format!(
                 "SOI radius for '{body}' is unknown or zero"
@@ -312,14 +312,15 @@ impl EventCondition {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (body, ctx, *, occurrence=None, offset=None, window=None))]
     fn soi_exit(
         body: &str,
+        ctx: &PyContext,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
     ) -> PyResult<Self> {
-        let soi_radius_km = global_body_registry().soi_km(body);
+        let soi_radius_km = ctx.inner.bodies().soi_km(body);
         if soi_radius_km <= 0.0 {
             return Err(PyValueError::new_err(format!(
                 "SOI radius for '{body}' is unknown or zero"

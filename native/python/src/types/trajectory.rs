@@ -1,14 +1,16 @@
 use native_core::{
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
-    spice::global_native_spice,
     trajectory::{Frame, FrameOrigin, Trajectory as CoreTrajectory, TrajectoryMetadata},
 };
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
 
-use crate::bindings::{
-    py_arrays::{flat_to_pyarray2, validate_finite_slice, validate_non_empty},
-    py_errors::to_py_err,
+use crate::{
+    bindings::{
+        py_arrays::{flat_to_pyarray2, validate_finite_slice, validate_non_empty},
+        py_errors::to_py_err,
+    },
+    types::context::PyContext,
 };
 
 #[pyclass(from_py_object)]
@@ -301,14 +303,15 @@ impl Trajectory {
     ///
     /// For CR3BP trajectories, pass ``l_star`` and ``t_star`` to
     /// dimensionalise before frame conversion.
-    #[pyo3(signature = (target, *, l_star=None, t_star=None))]
+    #[pyo3(signature = (target, ctx, *, l_star=None, t_star=None))]
     fn to_frame(
         &self,
         target: &PyFrame,
+        ctx: &PyContext,
         l_star: Option<f64>,
         t_star: Option<f64>,
     ) -> PyResult<Trajectory> {
-        let spice = global_native_spice().map_err(to_py_err)?;
+        let spice = ctx.inner.spice();
         let scaling = match (l_star, t_star) {
             (Some(l), Some(t)) => Some(Cr3bpScaling {
                 l_star: l,
@@ -337,11 +340,11 @@ impl Trajectory {
     }
 
     /// Convenience wrapper: shift origin to the Sun.
-    fn to_heliocentric(&self) -> PyResult<Trajectory> {
+    fn to_heliocentric(&self, ctx: &PyContext) -> PyResult<Trajectory> {
         let target = PyFrame {
             inner: Frame::new(FrameOrigin::Sun, self.inner.frame().axes.clone()),
         };
-        self.to_frame(&target, None, None)
+        self.to_frame(&target, ctx, None, None)
     }
 
     // ------------------------------------------------------------------

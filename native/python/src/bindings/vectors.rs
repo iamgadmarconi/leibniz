@@ -1,10 +1,6 @@
-use native_core::{
-    bodies::global_body_registry,
-    frames::{
-        self,
-        vectors::{FrameVectorsRequest, frame_xyz_basis, lvlh_basis},
-    },
-    spice::global_native_spice,
+use native_core::frames::{
+    self,
+    vectors::{FrameVectorsRequest, frame_xyz_basis, lvlh_basis},
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{prelude::*, types::PyDict};
@@ -14,7 +10,10 @@ use crate::{
         frame_input::{extract_frame_params, py_states_to_vec},
         py_errors::to_py_err,
     },
-    types::frame_result::{FrameVectorsBundleResult, FrameXyzBasisResult, LvlhBasisResult},
+    types::{
+        context::PyContext,
+        frame_result::{FrameVectorsBundleResult, FrameXyzBasisResult, LvlhBasisResult},
+    },
 };
 
 #[pyfunction]
@@ -22,28 +21,30 @@ use crate::{
     frame_type,
     reference_body,
     sample_times,
-    frame_params = None
+    ctx,
+    frame_params = None,
 ))]
 fn compute_frame_xyz_basis<'py>(
     frame_type: &str,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
+    ctx: &PyContext,
     frame_params: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<FrameXyzBasisResult> {
+    let ctx = ctx.inner;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let frame_params_map = extract_frame_params(frame_params)?;
-    let spice_backend = global_native_spice().map_err(to_py_err)?;
 
     let frame =
         frames::Frame::parse(frame_type, reference_body, &frame_params_map).map_err(to_py_err)?;
     let body_names = frame.required_body_names();
     let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-    let registry = global_body_registry();
-    let bundle = registry
-        .build_frame_bundle(&name_refs, &times, spice_backend)
+    let bundle = ctx
+        .bodies()
+        .build_frame_bundle(&name_refs, &times, ctx.spice())
         .map_err(to_py_err)?;
 
-    let ctx = frames::FrameContext {
+    let frame_ctx = frames::FrameContext {
         body_ephemeris: &bundle,
         trajectory_states: None,
         sample_times: Some(&times),
@@ -53,11 +54,11 @@ fn compute_frame_xyz_basis<'py>(
     };
 
     let result = frame_xyz_basis(
-        Some(spice_backend),
+        Some(ctx.spice()),
         frame_type,
         reference_body,
         &frame_params_map,
-        &ctx,
+        &frame_ctx,
     )
     .map_err(to_py_err)?;
 
@@ -144,29 +145,31 @@ fn compute_lvlh_basis<'py>(
     frame_type,
     reference_body,
     sample_times,
+    ctx,
     trajectory_states = None,
     trajectory_times = None,
-    frame_params = None
+    frame_params = None,
 ))]
 fn compute_frame_vectors<'py>(
     frame_type: &str,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
+    ctx: &PyContext,
     trajectory_states: Option<&Bound<'py, pyo3::types::PyList>>,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<FrameVectorsBundleResult> {
+    let ctx = ctx.inner;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let frame_params_map = extract_frame_params(frame_params)?;
-    let spice_backend = global_native_spice().map_err(to_py_err)?;
 
     let frame =
         frames::Frame::parse(frame_type, reference_body, &frame_params_map).map_err(to_py_err)?;
     let body_names = frame.required_body_names();
     let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-    let registry = global_body_registry();
-    let bundle = registry
-        .build_frame_bundle(&name_refs, &times, spice_backend)
+    let bundle = ctx
+        .bodies()
+        .build_frame_bundle(&name_refs, &times, ctx.spice())
         .map_err(to_py_err)?;
 
     let states = py_states_to_vec(trajectory_states)?;
@@ -181,7 +184,7 @@ fn compute_frame_vectors<'py>(
 
     let result = request
         .compute(
-            Some(spice_backend),
+            Some(ctx.spice()),
             frame_type,
             reference_body,
             &frame_params_map,

@@ -8,19 +8,21 @@ use crate::types::{
         ArcConstraint, ArcProvider, PyAccessConfig, PyAccessConstraint, PyAccessWindow,
         PyStateProvider,
     },
+    context::PyContext,
     coverage::{CoverageGrid, Sensor},
     coverage_result::CoverageGridResult,
 };
 
 /// Compute access windows between an observer and a target.
 #[pyfunction]
-#[pyo3(signature = (observer, target, constraints, time_span, *, sample_step_s=30.0, config=None))]
+#[pyo3(signature = (observer, target, constraints, time_span, ctx, *, sample_step_s=30.0, config=None))]
 fn compute_access_windows(
     py: Python<'_>,
     observer: &PyStateProvider,
     target: &PyStateProvider,
     constraints: Vec<PyRef<'_, PyAccessConstraint>>,
     time_span: (f64, f64),
+    ctx: &PyContext,
     sample_step_s: f64,
     config: Option<PyAccessConfig>,
 ) -> PyResult<Vec<PyAccessWindow>> {
@@ -33,6 +35,7 @@ fn compute_access_windows(
     let constraint_arcs: Vec<Arc<dyn AccessConstraint>> =
         constraints.iter().map(|c| Arc::clone(&c.inner)).collect();
     let cfg = config.map(|c| c.inner).unwrap_or_default();
+    let ctx = ctx.inner;
 
     let windows = py
         .detach(move || {
@@ -47,6 +50,7 @@ fn compute_access_windows(
                 time_span,
                 sample_step_s,
                 &cfg,
+                &ctx,
             )
         })
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -59,7 +63,7 @@ fn compute_access_windows(
 /// Each asset is a (StateProvider, Sensor) pair. The sensor's FOV constraint
 /// is applied automatically; pass additional constraints via ``constraints``.
 #[pyfunction]
-#[pyo3(signature = (providers, sensors, body_name, body_radius_km, time_span, *, grid=None, constraints=None, sample_step_s=30.0))]
+#[pyo3(signature = (providers, sensors, body_name, body_radius_km, time_span, ctx, *, grid=None, constraints=None, sample_step_s=30.0))]
 #[expect(clippy::too_many_arguments)]
 fn compute_coverage_grid(
     py: Python<'_>,
@@ -68,6 +72,7 @@ fn compute_coverage_grid(
     body_name: &str,
     body_radius_km: f64,
     time_span: (f64, f64),
+    ctx: &PyContext,
     grid: Option<CoverageGrid>,
     constraints: Option<Vec<PyRef<'_, PyAccessConstraint>>>,
     sample_step_s: f64,
@@ -100,6 +105,7 @@ fn compute_coverage_grid(
 
     let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
     let body_name = body_name.to_owned();
+    let ctx = ctx.inner;
 
     let result = py
         .detach(move || {
@@ -111,6 +117,7 @@ fn compute_coverage_grid(
                 &constraint_boxes,
                 time_span,
                 sample_step_s,
+                &ctx,
             )
         })
         .map_err(|e| PyValueError::new_err(e.to_string()))?;

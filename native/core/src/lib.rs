@@ -3,6 +3,7 @@ pub mod atmosphere;
 pub mod bodies;
 pub mod center_manifold;
 pub mod constellation;
+pub mod context;
 pub mod continuation;
 pub mod coordinates;
 pub mod correctors;

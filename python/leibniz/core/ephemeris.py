@@ -1,5 +1,12 @@
 """Centralized SPICE ephemeris service.
 
+.. deprecated::
+    This module is deprecated. All SPICE operations are moving to
+    ``Context`` methods on the native ``_native.Context`` object.
+    leibniz-server should migrate to ``Context.body_states_batch()``,
+    ``Context.body_spin_angles()``, etc. Once the server is migrated,
+    this module will be deleted.
+
 Consolidates all SPICE kernel management and body state queries into a
 single thread-safe singleton, replacing the scattered global state in
 ``astro/ephemeris.py``.

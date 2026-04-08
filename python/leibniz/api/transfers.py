@@ -83,6 +83,7 @@ class Transfer:
         self._branch = LambertBranch.RIGHT
         self._revolutions = 0
         self._cached_lambert: Optional[LambertTransferResult] = None
+        self._ctx = _native.Context()
 
     def _invalidate_cache(self) -> None:
         self._cached_lambert = None
@@ -131,6 +132,7 @@ class Transfer:
             self._arr_key,
             self._departure_epoch.value,
             self._arrival_epoch.value,
+            self._ctx,
             central_body=self._cb_key,
             revolutions=self._revolutions,
             prograde=(self._direction == LambertDirection.PROGRADE),
@@ -150,6 +152,7 @@ class Transfer:
             branch=self._branch,
             revolutions=self._revolutions,
             n_samples=n_samples,
+            ctx=self._ctx,
         )
         self._cached_lambert = result
         return result
@@ -183,6 +186,7 @@ class Transfer:
             self._arr_key,
             deps,
             arrs,
+            self._ctx,
             central_body=self._cb_key,
             revolutions=self._revolutions,
             prograde=(self._direction == LambertDirection.PROGRADE),
@@ -225,6 +229,7 @@ class Transfer:
         raw = _native.compute_flyby_transfer(
             np.array(v_inf_in, dtype=np.float64),
             body_key,
+            self._ctx,
             periapsis_radius_km=periapsis_radius_km,
             beta=beta,
         )
@@ -264,6 +269,7 @@ class Transfer:
 
         return _native.compute_tisserand_grids_transfer(
             body_names, [v_inf_min, v_inf_max], n_contours, n_points,
+            self._ctx,
             colors=colors,
         )
 
@@ -347,6 +353,7 @@ class Transfer:
             sequence=normalized,
             t0_bounds=[t0_lo, t0_hi],
             total_tof_upper_seconds=tof_upper,
+            ctx=self._ctx,
             central_body=self._cb_key,
             trajectory_model=trajectory_model.value,
             mission_mode=mission_mode.value,
@@ -403,7 +410,7 @@ class Transfer:
             ["sun"] + [b for b in sequence if b != "custom_target"]
         ))
         body_ephem = reg.states_for_bodies(
-            render_bodies, raw_times.tolist(), "sun", "ECLIPJ2000",
+            render_bodies, raw_times.tolist(), "sun", self._ctx, "ECLIPJ2000",
         )
         body_ephemeris = {}
         for name in render_bodies:

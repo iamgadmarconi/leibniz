@@ -11,6 +11,7 @@
 
 use crate::{
     access::StateProvider,
+    context::Context,
     coverage::{
         sensor::{FovGeometry, PointingMode, SensorSpec},
         station::{GroundStationSpec, geodetic_to_ecef_spherical},
@@ -21,7 +22,6 @@ use crate::{
         rsw_basis_from_rv,
     },
     numerics::math::{dot3, mul_mat3_vec3, norm3, sub3, transpose3},
-    spice::global_native_spice,
 };
 
 // ---------------------------------------------------------------------------
@@ -43,7 +43,7 @@ pub trait AccessConstraint: Send + Sync {
     ///
     /// `observer` and `target` are `[x, y, z, vx, vy, vz]` state vectors
     /// in J2000 equatorial coordinates (km, km/s).
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64;
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64;
 
     /// Human-readable name for reporting.
     fn name(&self) -> &str;
@@ -119,25 +119,25 @@ impl CompositeConstraint {
 }
 
 impl AccessConstraint for CompositeConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
         match self.mode {
             CompositeMode::And => {
                 // max(g_i): positive (violated) when ANY child is positive
                 self.children
                     .iter()
-                    .map(|c| c.g(epoch_et, observer, target))
+                    .map(|c| c.g(epoch_et, observer, target, ctx))
                     .fold(f64::NEG_INFINITY, f64::max)
             }
             CompositeMode::Or => {
                 // min(g_i): negative (satisfied) when ANY child is negative
                 self.children
                     .iter()
-                    .map(|c| c.g(epoch_et, observer, target))
+                    .map(|c| c.g(epoch_et, observer, target, ctx))
                     .fold(f64::INFINITY, f64::min)
             }
             CompositeMode::Not => {
                 // Negate the single child
-                -self.children[0].g(epoch_et, observer, target)
+                -self.children[0].g(epoch_et, observer, target, ctx)
             }
         }
     }
@@ -215,16 +215,12 @@ impl ElevationConstraint {
 }
 
 impl AccessConstraint for ElevationConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], _target: &[f64; 6]) -> f64 {
-        let spice = match global_native_spice() {
-            Ok(s) => s,
-            Err(_) => return f64::INFINITY,
-        };
-
-        let transform = match j2000_to_axes_rotation(&self.body_axes, epoch_et, Some(spice), None) {
-            Ok(t) => t,
-            Err(_) => return f64::INFINITY,
-        };
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], _target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+        let transform =
+            match j2000_to_axes_rotation(&self.body_axes, epoch_et, Some(ctx.spice()), None) {
+                Ok(t) => t,
+                Err(_) => return f64::INFINITY,
+            };
 
         let sc_j2000 = [observer[0], observer[1], observer[2]];
         let sc_ecef = mul_mat3_vec3(transform.rotation, sc_j2000);
@@ -300,13 +296,8 @@ impl LineOfSightConstraint {
 }
 
 impl AccessConstraint for LineOfSightConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
-        let spice = match global_native_spice() {
-            Ok(s) => s,
-            Err(_) => return f64::INFINITY,
-        };
-
-        let svc = FrameTransformService::new(spice);
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+        let svc = FrameTransformService::new(ctx.spice());
         let xf = match svc.compute(&self.source_frame, &self.body_frame, epoch_et, None) {
             Ok(t) => t,
             Err(_) => return f64::INFINITY,
@@ -371,7 +362,7 @@ impl FovConstraint {
 }
 
 impl AccessConstraint for FovConstraint {
-    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
         let obs_pos = [observer[0], observer[1], observer[2]];
         let tgt_pos = [target[0], target[1], target[2]];
         let dir_j2000 = sub3(tgt_pos, obs_pos);
@@ -464,7 +455,7 @@ impl RangeConstraint {
 }
 
 impl AccessConstraint for RangeConstraint {
-    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
         let rel = sub3(
             [target[0], target[1], target[2]],
             [observer[0], observer[1], observer[2]],
@@ -509,9 +500,9 @@ impl AngularSeparationConstraint {
 }
 
 impl AccessConstraint for AngularSeparationConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
         // Get the third body's position; on failure, return INFINITY (fail-safe: no access).
-        let body_pos = match self.body_provider.position_at(epoch_et) {
+        let body_pos = match self.body_provider.position_at(epoch_et, ctx) {
             Ok(p) => p,
             Err(_) => return f64::INFINITY,
         };
@@ -551,6 +542,31 @@ impl AccessConstraint for AngularSeparationConstraint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{bodies::BodyRegistry, context::Context, spice::SpiceBackend};
+
+    /// Stub SPICE backend for tests that don't exercise ephemeris queries.
+    struct NullSpice;
+    impl SpiceBackend for NullSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            unimplemented!()
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            unimplemented!()
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            unimplemented!()
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            unimplemented!()
+        }
+    }
+
+    fn test_ctx() -> (NullSpice, BodyRegistry) {
+        (NullSpice, BodyRegistry::new())
+    }
 
     // -----------------------------------------------------------------------
     // Mock StateProvider for testing
@@ -570,7 +586,7 @@ mod tests {
     }
 
     impl StateProvider for FixedStateProvider {
-        fn state_at(&self, _epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
             Ok(self.state)
         }
 
@@ -583,7 +599,7 @@ mod tests {
     struct FailingStateProvider;
 
     impl StateProvider for FailingStateProvider {
-        fn state_at(&self, _epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
             Err(LeibnizError::runtime("provider failed"))
         }
 
@@ -605,7 +621,13 @@ mod tests {
     }
 
     impl AccessConstraint for FixedConstraint {
-        fn g(&self, _epoch_et: f64, _observer: &[f64; 6], _target: &[f64; 6]) -> f64 {
+        fn g(
+            &self,
+            _epoch_et: f64,
+            _observer: &[f64; 6],
+            _target: &[f64; 6],
+            _ctx: &Context<'_>,
+        ) -> f64 {
             self.value
         }
 
@@ -620,41 +642,49 @@ mod tests {
 
     #[test]
     fn range_negative_when_within() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let c = RangeConstraint::new(1000.0);
         // Observer at origin, target at 500 km along x
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(g < 0.0, "g should be negative when within range, got {g}");
         assert!((g - (-500.0)).abs() < 1e-10);
     }
 
     #[test]
     fn range_positive_when_beyond() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let c = RangeConstraint::new(1000.0);
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [1500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(g > 0.0, "g should be positive when beyond range, got {g}");
         assert!((g - 500.0).abs() < 1e-10);
     }
 
     #[test]
     fn range_zero_at_boundary() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let c = RangeConstraint::new(1000.0);
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(g.abs() < 1e-10, "g should be zero at boundary, got {g}");
     }
 
     #[test]
     fn range_3d_distance() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let c = RangeConstraint::new(1000.0);
         let obs = [100.0, 200.0, 300.0, 0.0, 0.0, 0.0];
         let tgt = [400.0, 600.0, 300.0, 0.0, 0.0, 0.0];
         // distance = sqrt(300^2 + 400^2) = 500
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!((g - (-500.0)).abs() < 1e-10);
     }
 
@@ -670,6 +700,8 @@ mod tests {
 
     #[test]
     fn angular_separation_negative_when_sufficient() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Observer at origin, target along +x, body along +y => 90 deg separation
         let body = FixedStateProvider::new([0.0, 1e6, 0.0]);
         let c = AngularSeparationConstraint::new(
@@ -678,7 +710,7 @@ mod tests {
         );
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [1e6, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         // angle = 90 deg, min = 30 deg => g = 30 - 90 = -60 deg (in radians)
         assert!(
             g < 0.0,
@@ -690,6 +722,8 @@ mod tests {
 
     #[test]
     fn angular_separation_positive_when_insufficient() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Observer at origin, target along +x, body along +x => 0 deg separation
         let body = FixedStateProvider::new([1e6, 0.0, 0.0]);
         let c = AngularSeparationConstraint::new(
@@ -698,7 +732,7 @@ mod tests {
         );
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         // angle = 0 deg, min = 30 deg => g = 30 - 0 > 0
         assert!(
             g > 0.0,
@@ -710,11 +744,13 @@ mod tests {
 
     #[test]
     fn angular_separation_fail_safe_on_provider_error() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let c =
             AngularSeparationConstraint::new(Box::new(FailingStateProvider), 30.0_f64.to_radians());
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [1e6, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g == f64::INFINITY,
             "g should be INFINITY on provider failure, got {g}"
@@ -734,6 +770,8 @@ mod tests {
 
     #[test]
     fn composite_and_both_satisfied() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Both children return negative g => AND is satisfied
         let children: Vec<Box<dyn AccessConstraint>> = vec![
             Box::new(FixedConstraint::new(-5.0, "a")),
@@ -742,7 +780,7 @@ mod tests {
         let c = CompositeConstraint::and(children).unwrap();
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         // max(-5, -3) = -3
         assert!(
             (g - (-3.0)).abs() < 1e-10,
@@ -753,6 +791,8 @@ mod tests {
 
     #[test]
     fn composite_and_one_violated() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // One child positive => AND is violated
         let children: Vec<Box<dyn AccessConstraint>> = vec![
             Box::new(FixedConstraint::new(-5.0, "a")),
@@ -761,7 +801,7 @@ mod tests {
         let c = CompositeConstraint::and(children).unwrap();
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         // max(-5, 2) = 2
         assert!(
             (g - 2.0).abs() < 1e-10,
@@ -772,6 +812,8 @@ mod tests {
 
     #[test]
     fn composite_or_one_satisfied() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // One child negative => OR is satisfied
         let children: Vec<Box<dyn AccessConstraint>> = vec![
             Box::new(FixedConstraint::new(-5.0, "a")),
@@ -780,7 +822,7 @@ mod tests {
         let c = CompositeConstraint::or(children).unwrap();
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         // min(-5, 2) = -5
         assert!(
             (g - (-5.0)).abs() < 1e-10,
@@ -791,6 +833,8 @@ mod tests {
 
     #[test]
     fn composite_or_none_satisfied() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Both children positive => OR is violated
         let children: Vec<Box<dyn AccessConstraint>> = vec![
             Box::new(FixedConstraint::new(3.0, "a")),
@@ -799,7 +843,7 @@ mod tests {
         let c = CompositeConstraint::or(children).unwrap();
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         // min(3, 7) = 3
         assert!(
             (g - 3.0).abs() < 1e-10,
@@ -810,10 +854,12 @@ mod tests {
 
     #[test]
     fn composite_not_negates() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let c = CompositeConstraint::not(Box::new(FixedConstraint::new(-5.0, "a")));
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             (g - 5.0).abs() < 1e-10,
             "NOT should negate: -(-5) = 5, got {g}"
@@ -822,10 +868,12 @@ mod tests {
 
     #[test]
     fn composite_not_negates_positive() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let c = CompositeConstraint::not(Box::new(FixedConstraint::new(3.0, "a")));
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             (g - (-3.0)).abs() < 1e-10,
             "NOT should negate: -(3) = -3, got {g}"
@@ -881,10 +929,12 @@ mod tests {
 
     #[test]
     fn trait_is_object_safe() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let c: Box<dyn AccessConstraint> = Box::new(RangeConstraint::new(1000.0));
         let obs = [0.0; 6];
         let tgt = [500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(g < 0.0);
     }
 
@@ -934,15 +984,43 @@ mod tests {
     }
 
     #[test]
-    fn elevation_returns_infinity_without_spice() {
-        // SPICE is not initialized in unit tests, so g() should fail-safe.
-        // observer = spacecraft position, target = station (ignored by constraint)
+    fn elevation_returns_infinity_with_stub_spice() {
+        // NullSpice panics on pxform — ElevationConstraint should fail-safe to INFINITY.
+        // We use a SPICE stub that returns an error instead of panicking.
         use crate::coverage::station::GroundStationSpec;
+        struct FailSpice;
+        impl SpiceBackend for FailSpice {
+            fn load_kernels(&self) -> LeibnizResult<()> {
+                Ok(())
+            }
+            fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+                Err(LeibnizError::runtime("no spice"))
+            }
+            fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+                Err(LeibnizError::runtime("no spice"))
+            }
+            fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+                Err(LeibnizError::runtime("no spice"))
+            }
+            fn spkezr(
+                &self,
+                _: &str,
+                _: f64,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> LeibnizResult<[f64; 6]> {
+                Err(LeibnizError::runtime("no spice"))
+            }
+        }
+        let spice = FailSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let station = GroundStationSpec::new("eq", 0.0, 0.0);
         let c = ElevationConstraint::new(&station);
         let obs = [7000.0, 0.0, 0.0, 0.0, 0.0, 0.0]; // spacecraft
         let tgt = [0.0; 6]; // station (unused)
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g == f64::INFINITY,
             "g should be INFINITY without SPICE, got {g}"
@@ -969,12 +1047,40 @@ mod tests {
     }
 
     #[test]
-    fn los_returns_infinity_without_spice() {
-        // SPICE not initialized => fail-safe INFINITY
+    fn los_returns_infinity_with_stub_spice() {
+        // Stub SPICE that returns errors — LOS should fail-safe to INFINITY.
+        struct FailSpice;
+        impl SpiceBackend for FailSpice {
+            fn load_kernels(&self) -> LeibnizResult<()> {
+                Ok(())
+            }
+            fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+                Err(LeibnizError::runtime("no spice"))
+            }
+            fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+                Err(LeibnizError::runtime("no spice"))
+            }
+            fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+                Err(LeibnizError::runtime("no spice"))
+            }
+            fn spkezr(
+                &self,
+                _: &str,
+                _: f64,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> LeibnizResult<[f64; 6]> {
+                Err(LeibnizError::runtime("no spice"))
+            }
+        }
+        let spice = FailSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let c = LineOfSightConstraint::new("earth", 6378.0);
         let obs = [7000.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [-7000.0, 7000.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g == f64::INFINITY,
             "g should be INFINITY without SPICE, got {g}"
@@ -1013,6 +1119,8 @@ mod tests {
 
     #[test]
     fn fov_circular_target_along_boresight_is_inside() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let fov = FovGeometry::Circular {
             half_angle_rad: 10.0_f64.to_radians(),
         };
@@ -1020,7 +1128,7 @@ mod tests {
         let obs = leo_observer();
         // Target directly below (along -R = nadir boresight direction)
         let tgt = [6378.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g < 0.0,
             "target along boresight should be inside circular FOV, got g={g}"
@@ -1029,6 +1137,8 @@ mod tests {
 
     #[test]
     fn fov_circular_target_off_axis_is_outside() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let fov = FovGeometry::Circular {
             half_angle_rad: 5.0_f64.to_radians(),
         };
@@ -1036,7 +1146,7 @@ mod tests {
         let obs = leo_observer();
         // Target far off to the side (along +Y from observer, perpendicular to boresight)
         let tgt = [7000.0, 5000.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g > 0.0,
             "target 90 deg off boresight should be outside 5-deg FOV, got g={g}"
@@ -1045,6 +1155,8 @@ mod tests {
 
     #[test]
     fn fov_circular_target_just_inside_boundary() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let half = 30.0_f64.to_radians();
         let fov = FovGeometry::Circular {
             half_angle_rad: half,
@@ -1067,7 +1179,7 @@ mod tests {
             0.0,
             0.0,
         ];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g < 0.0,
             "25-deg offset should be inside 30-deg FOV, got g={g}"
@@ -1076,6 +1188,8 @@ mod tests {
 
     #[test]
     fn fov_circular_target_just_outside_boundary() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let half = 10.0_f64.to_radians();
         let fov = FovGeometry::Circular {
             half_angle_rad: half,
@@ -1094,7 +1208,7 @@ mod tests {
             0.0,
             0.0,
         ];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g > 0.0,
             "15-deg offset should be outside 10-deg FOV, got g={g}"
@@ -1103,6 +1217,8 @@ mod tests {
 
     #[test]
     fn fov_rectangular_target_inside_both_axes() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let fov = FovGeometry::Rectangular {
             cross_track_rad: 20.0_f64.to_radians(),
             along_track_rad: 30.0_f64.to_radians(),
@@ -1111,12 +1227,14 @@ mod tests {
         let obs = leo_observer();
         // Target directly below => both angles are 0 => inside
         let tgt = [6378.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(g < 0.0, "nadir target should be inside rect FOV, got g={g}");
     }
 
     #[test]
     fn fov_rectangular_inside_cross_outside_along() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let fov = FovGeometry::Rectangular {
             cross_track_rad: 30.0_f64.to_radians(),
             along_track_rad: 5.0_f64.to_radians(),
@@ -1138,7 +1256,7 @@ mod tests {
             0.0,
             0.0,
         ];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g > 0.0,
             "10-deg along-track offset should exceed 5-deg along-track FOV, got g={g}"
@@ -1147,6 +1265,8 @@ mod tests {
 
     #[test]
     fn fov_rectangular_target_behind_sensor() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let fov = FovGeometry::Rectangular {
             cross_track_rad: 30.0_f64.to_radians(),
             along_track_rad: 30.0_f64.to_radians(),
@@ -1155,7 +1275,7 @@ mod tests {
         let obs = leo_observer();
         // Target above the observer (opposite to nadir boresight = +R direction)
         let tgt = [14000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g == f64::INFINITY,
             "target behind sensor should return INFINITY, got g={g}"
@@ -1164,6 +1284,8 @@ mod tests {
 
     #[test]
     fn fov_off_nadir_shifts_fov_center() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Nadir pointing: target at 15 deg off nadir should be outside a 10-deg FOV.
         let half = 10.0_f64.to_radians();
         let fov = FovGeometry::Circular {
@@ -1186,7 +1308,7 @@ mod tests {
 
         // With nadir pointing, should be outside
         let c_nadir = FovConstraint::new(fov, PointingMode::Nadir);
-        let g_nadir = c_nadir.g(0.0, &obs, &tgt);
+        let g_nadir = c_nadir.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g_nadir > 0.0,
             "should be outside nadir 10-deg FOV, got g={g_nadir}"
@@ -1202,7 +1324,7 @@ mod tests {
                 pitch_rad: -15.0_f64.to_radians(),
             },
         );
-        let g_tilted = c_tilted.g(0.0, &obs, &tgt);
+        let g_tilted = c_tilted.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g_tilted < 0.0,
             "15-deg pitch should bring target into 10-deg FOV, got g={g_tilted}"
@@ -1225,6 +1347,8 @@ mod tests {
 
     #[test]
     fn fov_coincident_positions_returns_infinity() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let fov = FovGeometry::Circular {
             half_angle_rad: 10.0_f64.to_radians(),
         };
@@ -1232,7 +1356,7 @@ mod tests {
         let obs = leo_observer();
         // Target at same position as observer
         let tgt = obs;
-        let g = c.g(0.0, &obs, &tgt);
+        let g = c.g(0.0, &obs, &tgt, &ctx);
         assert!(
             g == f64::INFINITY,
             "coincident positions should return INFINITY, got g={g}"

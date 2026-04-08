@@ -245,6 +245,7 @@ class LambertTransferResult:
         branch: LambertBranch,
         revolutions: int,
         n_samples: int = 400,
+        ctx: _native.Context,
     ) -> None:
         self._native = native
         self._dep_key = dep_key
@@ -260,6 +261,7 @@ class LambertTransferResult:
         self._dep_state = np.asarray(native.departure_state, dtype=np.float64)
         self._arr_state = np.asarray(native.arrival_state, dtype=np.float64)
         self._n_samples = max(int(n_samples), 2)
+        self._ctx = ctx
 
     # -- Delegated to native --------------------------------------------------
 
@@ -378,7 +380,7 @@ class LambertTransferResult:
 
         reg = _native.BodyRegistry()
         body_ephem = reg.states_for_bodies(
-            render_bodies, times_list, "sun", "ECLIPJ2000",
+            render_bodies, times_list, "sun", self._ctx, "ECLIPJ2000",
         )
         result = {}
         for name in render_bodies:

@@ -18,6 +18,7 @@ use native_core::{
         BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NBodyInputs,
         NativeEventConfig, PropagationParams, PropagationRequest, PropagationService,
     },
+    spice::SpiceBackend,
     validation::Validatable,
 };
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
@@ -35,6 +36,7 @@ use crate::{
         py_arrays::{flat_to_pyarray2, read_vec1_bounded},
     },
     types::{
+        context::PyContext,
         integrator::Integrator,
         perturbation::extract_perturbation_configs,
         result::{
@@ -184,6 +186,7 @@ fn extract_perturbation_configs_opt<'py>(
     y0,
     t_eval,
     integrator,
+    ctx,
     perturbations = None,
     sun_positions_flat = None,
     sun_sample_times = None,
@@ -211,6 +214,7 @@ fn integrate_native<'py>(
     y0: PyReadonlyArray1<'py, f64>,
     t_eval: PyReadonlyArray1<'py, f64>,
     integrator: &Integrator,
+    ctx: &PyContext,
     perturbations: Option<Vec<Bound<'py, PyAny>>>,
     sun_positions_flat: Option<PyReadonlyArray1<'py, f64>>,
     sun_sample_times: Option<PyReadonlyArray1<'py, f64>>,
@@ -262,7 +266,13 @@ fn integrate_native<'py>(
     let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
     let perturbation_configs = extract_perturbation_configs_opt(py, perturbations)?;
 
-    let providers = resolve_providers(provider_arrays, &spice, &perturbation_configs, &t_vec)?;
+    let providers = resolve_providers(
+        provider_arrays,
+        &spice,
+        &perturbation_configs,
+        &t_vec,
+        ctx.inner.spice(),
+    )?;
 
     let request = PropagationRequest::from_model_spec_unvalidated(
         model_spec,
@@ -292,6 +302,7 @@ fn resolve_providers(
     spice: &SpiceParams<'_>,
     perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
     t_vec: &[f64],
+    spice_backend: &dyn SpiceBackend,
 ) -> PyResult<ProviderBundleSpec> {
     let has_explicit =
         arrays.sun_positions_flat.is_some() || arrays.central_body_positions_flat.is_some();
@@ -306,7 +317,13 @@ fn resolve_providers(
         )
     } else if let (Some(cb_id), Some(et)) = (spice.central_body_spice_id, spice.epoch) {
         if !perturbation_configs.is_empty() && !t_vec.is_empty() {
-            build_provider_bundle_from_spice(cb_id, et, t_vec[0], *t_vec.last().unwrap())
+            build_provider_bundle_from_spice(
+                cb_id,
+                et,
+                t_vec[0],
+                *t_vec.last().unwrap(),
+                spice_backend,
+            )
         } else {
             Ok(ProviderBundleSpec::default())
         }
@@ -1215,6 +1232,7 @@ fn integrate_batch<'py>(
 fn parse_batch_request<'py>(
     py: Python<'py>,
     dict: &Bound<'py, PyDict>,
+    spice_backend: &dyn SpiceBackend,
 ) -> PyResult<PropagationRequest> {
     // -- State & time (common) -----------------------------------------------
     let y0_any = dict
@@ -1471,7 +1489,13 @@ fn parse_batch_request<'py>(
 
         let providers = if let (Some(cb_id), Some(et)) = (cb_spice_id.as_deref(), epoch) {
             if !perturbation_configs.is_empty() && !t_vec.is_empty() {
-                build_provider_bundle_from_spice(cb_id, et, t_vec[0], *t_vec.last().unwrap())?
+                build_provider_bundle_from_spice(
+                    cb_id,
+                    et,
+                    t_vec[0],
+                    *t_vec.last().unwrap(),
+                    spice_backend,
+                )?
             } else {
                 ProviderBundleSpec::default()
             }
@@ -1506,10 +1530,11 @@ fn parse_batch_request<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (requests, max_threads = None))]
+#[pyo3(signature = (requests, ctx, max_threads = None))]
 fn integrate_batch_heterogeneous<'py>(
     py: Python<'py>,
     requests: &Bound<'py, PyList>,
+    ctx: &PyContext,
     max_threads: Option<usize>,
 ) -> PyResult<BatchPropagationResult> {
     let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
@@ -1518,7 +1543,7 @@ fn integrate_batch_heterogeneous<'py>(
         let dict = item
             .cast::<PyDict>()
             .map_err(|_| pyo3::exceptions::PyValueError::new_err("each request must be a dict"))?;
-        rust_requests.push(parse_batch_request(py, dict)?);
+        rust_requests.push(parse_batch_request(py, dict, ctx.inner.spice())?);
     }
 
     let batch_response = py
@@ -1591,10 +1616,11 @@ fn trajectory_derived_quantities<'py>(
 // ---------------------------------------------------------------------------
 
 #[pyfunction]
-#[pyo3(signature = (requests, max_threads = None))]
+#[pyo3(signature = (requests, ctx, max_threads = None))]
 fn propagate_batch_typed<'py>(
     py: Python<'py>,
     requests: &Bound<'py, PyList>,
+    ctx: &PyContext,
     max_threads: Option<usize>,
 ) -> PyResult<BatchPropagationResult> {
     use crate::types::propagation_request::PyPropagationRequest;
@@ -1603,7 +1629,7 @@ fn propagate_batch_typed<'py>(
 
     for item in requests.iter() {
         let req: PyRef<'_, PyPropagationRequest> = item.extract()?;
-        rust_requests.push(req.to_core_request(py)?);
+        rust_requests.push(req.to_core_request(py, ctx)?);
     }
 
     let batch_response = py

@@ -407,6 +407,26 @@ impl SpiceBackend for NativeSpiceBackend {
         }
         Ok(results)
     }
+
+    fn furnsh(&self, path: &str) -> LeibnizResult<()> {
+        NativeSpiceBackend::furnsh(self, path)
+    }
+
+    fn utc2et(&self, utcstr: &str) -> LeibnizResult<f64> {
+        NativeSpiceBackend::utc2et(self, utcstr)
+    }
+
+    fn et2utc(&self, et: f64, format: &str, prec: i32) -> LeibnizResult<String> {
+        NativeSpiceBackend::et2utc(self, et, format, prec)
+    }
+
+    fn spk_coverage(
+        &self,
+        kernel_paths: &[String],
+        spice_id: i32,
+    ) -> LeibnizResult<Vec<(f64, f64)>> {
+        NativeSpiceBackend::spk_coverage(self, kernel_paths, spice_id)
+    }
 }
 
 static GLOBAL_NATIVE_SPICE: OnceLock<NativeSpiceBackend> = OnceLock::new();
