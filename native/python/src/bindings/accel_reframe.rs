@@ -60,7 +60,7 @@ fn pack_accel_result(diag: &AccelDiagnostics) -> crate::types::result::Accelerat
     frame_params = None,
     reference_index = 0,
 ))]
-fn reframe_accel_diagnostics_py<'py>(
+fn reframe_accel_diagnostics<'py>(
     _py: Python<'py>,
     diagnostics_list: &Bound<'py, PyList>,
     frame_type: &str,
@@ -135,7 +135,7 @@ fn reframe_accel_diagnostics_py<'py>(
 /// ``epoch`` once, then applies it to every sample.  Use this for
 /// fixed-orientation frame pairs such as J2000 → ECLIPJ2000.
 #[pyfunction]
-fn reframe_accel_spice_constant_py<'py>(
+fn reframe_accel_spice_constant<'py>(
     diagnostics: &Bound<'py, PyDict>,
     from_frame: &str,
     to_frame: &str,
@@ -157,15 +157,7 @@ fn reframe_accel_spice_constant_py<'py>(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(reframe_accel_diagnostics_py, m)?)?;
-    m.add(
-        "reframe_accel_diagnostics",
-        m.getattr("reframe_accel_diagnostics_py")?,
-    )?;
-    m.add_function(wrap_pyfunction!(reframe_accel_spice_constant_py, m)?)?;
-    m.add(
-        "reframe_accel_spice_constant",
-        m.getattr("reframe_accel_spice_constant_py")?,
-    )?;
+    m.add_function(wrap_pyfunction!(reframe_accel_diagnostics, m)?)?;
+    m.add_function(wrap_pyfunction!(reframe_accel_spice_constant, m)?)?;
     Ok(())
 }

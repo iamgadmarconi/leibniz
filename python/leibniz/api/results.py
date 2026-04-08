@@ -61,16 +61,6 @@ class TrajectoryResult:
         """The underlying native Trajectory (for passing to Frames/Coverage)."""
         return self._traj
 
-    @property
-    def model(self) -> _native.Trajectory:
-        """The underlying native Trajectory.
-
-        .. deprecated::
-            Prefer ``.native``. This property exists for backward
-            compatibility and will be updated in Phase 4.
-        """
-        return self._traj
-
     # -- Lazy numpy arrays ---------------------------------------------------
 
     @property
