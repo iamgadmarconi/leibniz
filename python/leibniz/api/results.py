@@ -601,7 +601,13 @@ class LambertPorkchopResult:
 
     def model_dump(self, **kwargs) -> dict:
         """Serialize to a plain dict for JSON responses."""
-        from ._helpers import nullable_grid
+
+        def __nullable_grid(grid):
+            arr = np.asarray(grid, dtype=np.float64)
+            return [
+                [None if not np.isfinite(v) else float(v) for v in row]
+                for row in arr
+            ]
 
         def _epoch_dict(ep):
             if ep is None:
@@ -624,9 +630,9 @@ class LambertPorkchopResult:
             "arrival_grid_size": self._arrival_grid_size,
             "departure_epochs": [_epoch_dict(e) for e in self.departure_epochs],
             "arrival_epochs": [_epoch_dict(e) for e in self.arrival_epochs],
-            "c3_departure_grid": nullable_grid(self._native.c3_departure_grid),
-            "v_inf_arrival_grid": nullable_grid(self._native.v_inf_arrival_grid),
-            "tof_days_grid": nullable_grid(self._native.tof_days_grid),
+            "c3_departure_grid": _nullable_grid(self._native.c3_departure_grid),
+            "v_inf_arrival_grid": _nullable_grid(self._native.v_inf_arrival_grid),
+            "tof_days_grid": _nullable_grid(self._native.tof_days_grid),
             "feasible_count": self.feasible_count,
             "best_departure_epoch": _epoch_dict(self.best_departure_epoch),
             "best_arrival_epoch": _epoch_dict(self.best_arrival_epoch),

@@ -1,8 +1,9 @@
 use native_core::{
+    bodies::global_body_registry,
     frames::{BatchFrameRequest, BatchFrameService, FrameRequest, transform_positions_flat},
     spice::global_native_spice,
 };
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
+use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList, PyModule},
@@ -10,102 +11,19 @@ use pyo3::{
 
 use crate::{
     bindings::{
-        frame_input::{
-            parse_batch_frame_items, parse_frame, parse_frame_bundle_from_arrays,
-            parse_frame_bundle_from_dict, py_ephemeris_to_bundle,
-        },
+        frame_input::{parse_batch_frame_items, parse_frame, py_states_to_vec},
         frame_output::{pack_batch_frame_result, pack_frame_result},
         py_errors::to_py_err,
     },
     types::frame_result::{BatchFrameOutputResult, FrameOutputResult},
 };
 
-#[pyclass]
-pub(crate) struct NativeFrameBundle {
-    input: FrameRequest,
-}
-
-impl NativeFrameBundle {
-    fn from_arrays(
-        body_names: Vec<String>,
-        body_ephemeris: PyReadonlyArray3<'_, f64>,
-        trajectory_states: Option<PyReadonlyArray2<'_, f64>>,
-        sample_times: Option<PyReadonlyArray1<'_, f64>>,
-        trajectory_times: Option<PyReadonlyArray1<'_, f64>>,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            input: parse_frame_bundle_from_arrays(
-                body_names,
-                body_ephemeris,
-                trajectory_states,
-                sample_times,
-                trajectory_times,
-            )?,
-        })
-    }
-
-    fn execute(
-        &self,
-        frame_type: &str,
-        reference_body: &str,
-        frame_params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<FrameOutputResult> {
-        let frame = parse_frame(frame_type, reference_body, frame_params)?;
-        let spice = global_native_spice().map_err(to_py_err)?;
-        let result = self.input.execute(Some(spice), &frame).map_err(to_py_err)?;
-        pack_frame_result(result)
-    }
-}
-
-#[pymethods]
-impl NativeFrameBundle {
-    #[new]
-    #[pyo3(signature = (
-        body_names,
-        body_ephemeris,
-        trajectory_states = None,
-        sample_times = None,
-        trajectory_times = None
-    ))]
-    fn new(
-        body_names: Vec<String>,
-        body_ephemeris: PyReadonlyArray3<'_, f64>,
-        trajectory_states: Option<PyReadonlyArray2<'_, f64>>,
-        sample_times: Option<PyReadonlyArray1<'_, f64>>,
-        trajectory_times: Option<PyReadonlyArray1<'_, f64>>,
-    ) -> PyResult<Self> {
-        Self::from_arrays(
-            body_names,
-            body_ephemeris,
-            trajectory_states,
-            sample_times,
-            trajectory_times,
-        )
-    }
-
-    #[getter]
-    fn body_names(&self) -> Vec<String> {
-        self.input.body_names()
-    }
-
-    #[pyo3(signature = (frame_type, reference_body, frame_params = None))]
-    fn transform(
-        &self,
-        frame_type: &str,
-        reference_body: &str,
-        frame_params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<FrameOutputResult> {
-        self.execute(frame_type, reference_body, frame_params)
-    }
-}
-
 #[pyfunction]
 #[pyo3(signature = (
-    body_ephemeris,
     trajectory_states,
     frame_type,
     reference_body,
-    sample_times = None,
+    sample_times,
     trajectory_times = None,
     frame_params = None,
     reference_states = None,
@@ -113,59 +31,30 @@ impl NativeFrameBundle {
 ))]
 fn transform_frame_bundle<'py>(
     _py: Python<'py>,
-    body_ephemeris: &Bound<'py, PyDict>,
     trajectory_states: Option<&Bound<'py, PyList>>,
     frame_type: &str,
     reference_body: &str,
-    sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    sample_times: PyReadonlyArray1<'py, f64>,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
     reference_states: Option<&Bound<'py, PyList>>,
     reference_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<FrameOutputResult> {
-    let bundle = NativeFrameBundle {
-        input: parse_frame_bundle_from_dict(
-            body_ephemeris,
-            trajectory_states,
-            sample_times,
-            trajectory_times,
-            reference_states,
-            reference_times,
-        )?,
-    };
-    bundle.execute(frame_type, reference_body, frame_params)
-}
+    let frame = parse_frame(frame_type, reference_body, frame_params)?;
+    let times: Vec<f64> = sample_times.as_slice()?.to_vec();
+    let states = py_states_to_vec(trajectory_states)?;
+    let traj_times = trajectory_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
+    let ref_states = py_states_to_vec(reference_states)?;
+    let ref_times = reference_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 
-#[pyfunction]
-#[pyo3(signature = (
-    body_names,
-    body_ephemeris,
-    frame_type,
-    reference_body,
-    trajectory_states = None,
-    sample_times = None,
-    trajectory_times = None,
-    frame_params = None
-))]
-fn transform_frame_bundle_arrays<'py>(
-    _py: Python<'py>,
-    body_names: Vec<String>,
-    body_ephemeris: PyReadonlyArray3<'py, f64>,
-    frame_type: &str,
-    reference_body: &str,
-    trajectory_states: Option<PyReadonlyArray2<'py, f64>>,
-    sample_times: Option<PyReadonlyArray1<'py, f64>>,
-    trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
-    frame_params: Option<&Bound<'py, PyDict>>,
-) -> PyResult<FrameOutputResult> {
-    NativeFrameBundle::from_arrays(
-        body_names,
-        body_ephemeris,
-        trajectory_states,
-        sample_times,
-        trajectory_times,
-    )?
-    .execute(frame_type, reference_body, frame_params)
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let request = FrameRequest::from_frame(
+        &frame, &times, states, traj_times, ref_states, ref_times, spice,
+    )
+    .map_err(to_py_err)?;
+
+    let result = request.execute(Some(spice), &frame).map_err(to_py_err)?;
+    pack_frame_result(result)
 }
 
 #[pyfunction]
@@ -189,7 +78,6 @@ fn transform_frame_positions_flat<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (
-    body_ephemeris,
     trajectory_states_list,
     frame_type,
     reference_body,
@@ -201,7 +89,6 @@ fn transform_frame_positions_flat<'py>(
 ))]
 fn batch_transform_frame_bundle<'py>(
     py: Python<'py>,
-    body_ephemeris: &Bound<'py, PyDict>,
     trajectory_states_list: &Bound<'py, PyList>,
     frame_type: &str,
     reference_body: &str,
@@ -211,10 +98,17 @@ fn batch_transform_frame_bundle<'py>(
     reference_index: usize,
     max_threads: Option<usize>,
 ) -> PyResult<BatchFrameOutputResult> {
-    let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
     let frame = parse_frame(frame_type, reference_body, frame_params)?;
-    let items = parse_batch_frame_items(trajectory_states_list, trajectory_times_list)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
+    let items = parse_batch_frame_items(trajectory_states_list, trajectory_times_list)?;
+
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let registry = global_body_registry();
+    let body_names = frame.required_body_names();
+    let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+    let ephem = registry
+        .build_frame_bundle(&name_refs, &times, spice)
+        .map_err(to_py_err)?;
 
     let request = BatchFrameRequest {
         body_ephemeris: ephem,
@@ -224,7 +118,6 @@ fn batch_transform_frame_bundle<'py>(
         reference_index,
     };
 
-    let spice = global_native_spice().map_err(to_py_err)?;
     let response = py
         .detach(move || BatchFrameService::run(Some(spice), request, max_threads))
         .map_err(to_py_err)?;
@@ -234,12 +127,10 @@ fn batch_transform_frame_bundle<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transform_frame_positions_flat, m)?)?;
     m.add_function(wrap_pyfunction!(transform_frame_bundle, m)?)?;
-    m.add_function(wrap_pyfunction!(transform_frame_bundle_arrays, m)?)?;
     m.add_function(wrap_pyfunction!(batch_transform_frame_bundle, m)?)?;
     m.add(
         "transform_frame",
         m.getattr("transform_frame_positions_flat")?,
     )?;
-    m.add_class::<NativeFrameBundle>()?;
     Ok(())
 }

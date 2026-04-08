@@ -1,13 +1,17 @@
-use native_core::frames::{
-    self,
-    vectors::{FrameVectorsRequest, frame_xyz_basis, lvlh_basis},
+use native_core::{
+    bodies::global_body_registry,
+    frames::{
+        self,
+        vectors::{FrameVectorsRequest, frame_xyz_basis, lvlh_basis},
+    },
+    spice::global_native_spice,
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{prelude::*, types::PyDict};
 
 use crate::{
     bindings::{
-        frame_input::{extract_frame_params, py_ephemeris_to_bundle, py_states_to_vec},
+        frame_input::{extract_frame_params, py_states_to_vec},
         py_errors::to_py_err,
     },
     types::frame_result::{FrameVectorsBundleResult, FrameXyzBasisResult, LvlhBasisResult},
@@ -15,36 +19,29 @@ use crate::{
 
 #[pyfunction]
 #[pyo3(signature = (
-    body_ephemeris,
     frame_type,
     reference_body,
-    sample_times = None,
+    sample_times,
     frame_params = None
 ))]
 fn compute_frame_xyz_basis<'py>(
-    body_ephemeris: &Bound<'py, PyDict>,
     frame_type: &str,
     reference_body: &str,
-    sample_times: Option<PyReadonlyArray1<'py, f64>>,
+    sample_times: PyReadonlyArray1<'py, f64>,
     frame_params: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<FrameXyzBasisResult> {
-    let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
-    let n_times = bundle
-        .bodies()
-        .first()
-        .map(|b| b.positions.len())
-        .unwrap_or(0);
-    let times: Vec<f64> = sample_times
-        .map(|a| a.as_slice().unwrap_or_default().to_vec())
-        .unwrap_or_else(|| (0..n_times).map(|i| i as f64).collect());
+    let times: Vec<f64> = sample_times.as_slice()?.to_vec();
+    let frame_params_map = extract_frame_params(frame_params)?;
+    let spice_backend = global_native_spice().map_err(to_py_err)?;
 
-    if !times.is_empty() && times.len() != n_times {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "sample_times length {} does not match ephemeris length {}",
-            times.len(),
-            n_times
-        )));
-    }
+    let frame =
+        frames::Frame::parse(frame_type, reference_body, &frame_params_map).map_err(to_py_err)?;
+    let body_names = frame.required_body_names();
+    let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+    let registry = global_body_registry();
+    let bundle = registry
+        .build_frame_bundle(&name_refs, &times, spice_backend)
+        .map_err(to_py_err)?;
 
     let ctx = frames::FrameContext {
         body_ephemeris: &bundle,
@@ -54,9 +51,6 @@ fn compute_frame_xyz_basis<'py>(
         reference_states: None,
         reference_times: None,
     };
-
-    let frame_params_map = extract_frame_params(frame_params)?;
-    let spice_backend = native_core::spice::global_native_spice().map_err(to_py_err)?;
 
     let result = frame_xyz_basis(
         Some(spice_backend),
@@ -147,42 +141,36 @@ fn compute_lvlh_basis<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (
-    body_ephemeris,
     frame_type,
     reference_body,
+    sample_times,
     trajectory_states = None,
-    sample_times = None,
     trajectory_times = None,
     frame_params = None
 ))]
 fn compute_frame_vectors<'py>(
-    body_ephemeris: &Bound<'py, PyDict>,
     frame_type: &str,
     reference_body: &str,
+    sample_times: PyReadonlyArray1<'py, f64>,
     trajectory_states: Option<&Bound<'py, pyo3::types::PyList>>,
-    sample_times: Option<PyReadonlyArray1<'py, f64>>,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<FrameVectorsBundleResult> {
-    let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
-    let states = py_states_to_vec(trajectory_states)?;
-    let n_times = bundle
-        .bodies()
-        .first()
-        .map(|b| b.positions.len())
-        .unwrap_or(0);
-    let times: Vec<f64> = sample_times
-        .map(|a| a.as_slice().unwrap_or_default().to_vec())
-        .unwrap_or_else(|| (0..n_times).map(|i| i as f64).collect());
-    let traj_times = trajectory_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
+    let times: Vec<f64> = sample_times.as_slice()?.to_vec();
+    let frame_params_map = extract_frame_params(frame_params)?;
+    let spice_backend = global_native_spice().map_err(to_py_err)?;
 
-    if !times.is_empty() && times.len() != n_times {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "sample_times length {} does not match ephemeris length {}",
-            times.len(),
-            n_times
-        )));
-    }
+    let frame =
+        frames::Frame::parse(frame_type, reference_body, &frame_params_map).map_err(to_py_err)?;
+    let body_names = frame.required_body_names();
+    let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+    let registry = global_body_registry();
+    let bundle = registry
+        .build_frame_bundle(&name_refs, &times, spice_backend)
+        .map_err(to_py_err)?;
+
+    let states = py_states_to_vec(trajectory_states)?;
+    let traj_times = trajectory_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 
     let request = FrameVectorsRequest {
         body_ephemeris: bundle,
@@ -190,9 +178,6 @@ fn compute_frame_vectors<'py>(
         sample_times: Some(times),
         trajectory_times: traj_times,
     };
-
-    let frame_params_map = extract_frame_params(frame_params)?;
-    let spice_backend = native_core::spice::global_native_spice().map_err(to_py_err)?;
 
     let result = request
         .compute(

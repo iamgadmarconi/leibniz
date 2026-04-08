@@ -293,6 +293,39 @@ impl Frame {
         }
     }
 
+    // -- Body name extraction -----------------------------------------------
+
+    /// Returns the deduplicated set of celestial body names this frame needs
+    /// for ephemeris resolution (from both origin and axes).
+    pub fn required_body_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(4);
+        match &self.origin {
+            FrameOrigin::CentralBody(name) => names.push(name.clone()),
+            FrameOrigin::SystemBarycenter { primary, secondary } => {
+                names.push(primary.clone());
+                names.push(secondary.clone());
+            }
+            FrameOrigin::Sun => names.push("sun".to_string()),
+        }
+        match &self.axes {
+            FrameAxes::BodyFixed(name) => {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                    names.push(name.clone());
+                }
+            }
+            FrameAxes::Synodic { primary, secondary } => {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(primary)) {
+                    names.push(primary.clone());
+                }
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(secondary)) {
+                    names.push(secondary.clone());
+                }
+            }
+            FrameAxes::Inertial(_) | FrameAxes::LocalOrbital(_) | FrameAxes::Unknown => {}
+        }
+        names
+    }
+
     // -- Parsing -----------------------------------------------------------
 
     /// All supported frame type strings.

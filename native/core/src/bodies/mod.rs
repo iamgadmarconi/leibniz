@@ -465,6 +465,56 @@ impl BodyRegistry {
         }
         Ok(tables)
     }
+
+    /// Build a [`FrameBundle`] by querying SPICE for body states at the given
+    /// epochs.  Each body's state is retrieved relative to the Sun in
+    /// ECLIPJ2000, matching the convention used by the frame-transform engine.
+    pub fn build_frame_bundle(
+        &self,
+        names: &[&str],
+        epochs: &[f64],
+        spice: &dyn SpiceBackend,
+    ) -> LeibnizResult<crate::frames::FrameBundle> {
+        let sun = self
+            .get("sun")
+            .ok_or_else(|| LeibnizError::validation("sun not found in body registry"))?;
+        let sun_id = sun.naif_id.to_string();
+
+        let mut bodies = Vec::with_capacity(names.len());
+        for &name in names {
+            let body = self
+                .get(name)
+                .ok_or_else(|| LeibnizError::validation(format!("Unknown body: '{name}'")))?;
+
+            let (positions, velocities) = if body.naif_id == sun.naif_id {
+                let zeros_pos = vec![[0.0; 3]; epochs.len()];
+                let zeros_vel = vec![[0.0; 3]; epochs.len()];
+                (zeros_pos, zeros_vel)
+            } else {
+                let states = spice.spkezr_batch(
+                    &body.naif_id.to_string(),
+                    epochs,
+                    "ECLIPJ2000",
+                    "NONE",
+                    &sun_id,
+                )?;
+                let mut pos = Vec::with_capacity(states.len());
+                let mut vel = Vec::with_capacity(states.len());
+                for s in &states {
+                    pos.push([s[0], s[1], s[2]]);
+                    vel.push([s[3], s[4], s[5]]);
+                }
+                (pos, vel)
+            };
+
+            bodies.push(crate::frames::FrameBody {
+                name: body.key.clone(),
+                positions,
+                velocities: Some(velocities),
+            });
+        }
+        crate::frames::FrameBundle::new(bodies)
+    }
 }
 
 impl Default for BodyRegistry {

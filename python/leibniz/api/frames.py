@@ -57,24 +57,12 @@ class Frames:
         self,
         trajectory: Any,
         frame_type: ReframeType,
-        *,
-        body_ephemeris: Optional[dict[str, Any]] = None,
-        epoch_et: Optional[float] = None,
     ) -> _native.Trajectory:
         """Transform a trajectory into a different reference frame.
 
         Delegates to ``trajectory.to_frame()`` which performs the entire
         transform in Rust — no Python-side ephemeris fetching or data
         repacking needed.
-
-        Args:
-            trajectory: Source trajectory (native ``_native.Trajectory``).
-            frame_type: Target frame type.
-            body_ephemeris: Ignored (kept for backward compatibility).
-            epoch_et: Ignored (kept for backward compatibility).
-
-        Returns:
-            New native Trajectory in the target frame.
         """
         target = self._resolve_frame(frame_type)
         return trajectory.to_frame(target)
@@ -86,10 +74,12 @@ class Frames:
         trajectory: Any,
         frame_type: ReframeType,
         *,
-        body_ephemeris: Optional[dict[str, Any]] = None,
         epoch_et: Optional[float] = None,
     ) -> dict[str, Any]:
         """Compute XYZ basis vectors for a frame at each trajectory point.
+
+        Body positions are resolved from SPICE internally by the Rust
+        backend — no Python-side ephemeris fetching needed.
 
         Returns dict with 'basis' key: ndarray (n_times, 3, 3) where
         basis[i, axis, :] is the axis vector (0=x, 1=y, 2=z) in ECLIPJ2000.
@@ -97,16 +87,7 @@ class Frames:
         resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
         times = self._times_to_et(trajectory.times, resolved_epoch)
 
-        if body_ephemeris is None:
-            body_ephemeris = self._fetch_body_ephemeris(times)
-
-        body_ephem_dict = {
-            name: [s[:3] for s in t.states] if hasattr(t, 'states') and len(t.states) > 0 else []
-            for name, t in body_ephemeris.items()
-        }
-
         return _native.compute_frame_xyz_basis(
-            body_ephem_dict,
             frame_type.value,
             self._reference_body,
             np.asarray(times, dtype=np.float64),
@@ -141,11 +122,13 @@ class Frames:
         self,
         trajectory: Any,
         *,
-        body_ephemeris: Optional[dict[str, Any]] = None,
         epoch_et: Optional[float] = None,
         n_curve_points: int = 181,
     ) -> GroundTrack:
         """Project a trajectory onto the reference body's surface.
+
+        Body positions are resolved from SPICE internally by the Rust
+        backend.
 
         Returns geodetic latitudes, longitudes, and the terminator line
         (day/night boundary) if sun ephemeris is available.
@@ -153,18 +136,9 @@ class Frames:
         resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
         times = self._times_to_et(trajectory.times, resolved_epoch)
 
-        if body_ephemeris is None:
-            body_ephemeris = self._fetch_body_ephemeris(times)
-
-        body_ephem_dict = {
-            name: [s[:3] for s in t.states] if hasattr(t, 'states') and len(t.states) > 0 else []
-            for name, t in body_ephemeris.items()
-        }
-
         sample_times = np.asarray(times, dtype=np.float64)
 
         raw = _native.compute_terminator(
-            body_ephemeris=body_ephem_dict,
             reference_body=self._reference_body,
             sample_times=sample_times,
             n_curve_points=n_curve_points,
@@ -212,12 +186,6 @@ class Frames:
         if epoch_et is not None:
             return (np.asarray(times, dtype=np.float64) + epoch_et).tolist()
         return list(times) if not isinstance(times, list) else times
-
-    def _fetch_body_ephemeris(self, times: list[float]) -> dict[str, Any]:
-        from ._helpers import build_body_ephemeris_dict
-        return build_body_ephemeris_dict(
-            [self._reference_body], times[0], [t - times[0] for t in times],
-        )
 
     # -- Introspection -------------------------------------------------------
 

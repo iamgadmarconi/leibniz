@@ -1,4 +1,5 @@
 use native_core::{
+    bodies::global_body_registry,
     coverage::{groundtrack::GroundTrackService, terminator::TerminatorService},
     frames::MAX_FRAME_TRAJECTORY_STATES,
     spice::global_native_spice,
@@ -6,12 +7,11 @@ use native_core::{
 use numpy::PyReadonlyArray1;
 use pyo3::{
     prelude::*,
-    types::{PyDict, PyList, PyModule},
+    types::{PyList, PyModule},
 };
 
 use crate::{
     bindings::{
-        frame_input::py_ephemeris_to_bundle,
         frame_output::{ground_track_to_result, terminator_to_result},
         py_arrays::{read_opt_vec1_bounded, validate_finite_slice},
         py_errors::to_py_err,
@@ -21,7 +21,6 @@ use crate::{
 
 #[pyfunction]
 #[pyo3(signature = (
-    body_ephemeris,
     reference_body,
     trajectory_states_list,
     sample_times,
@@ -29,15 +28,17 @@ use crate::{
 ))]
 fn compute_ground_tracks<'py>(
     py: Python<'py>,
-    body_ephemeris: &Bound<'py, PyDict>,
     reference_body: &str,
     trajectory_states_list: &Bound<'py, PyList>,
     sample_times: PyReadonlyArray1<'py, f64>,
     trajectory_times_list: &Bound<'py, PyList>,
 ) -> PyResult<GroundTracksResult> {
-    let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
-    let spice = global_native_spice().map_err(to_py_err)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let registry = global_body_registry();
+    let ephem = registry
+        .build_frame_bundle(&[reference_body], &times, spice)
+        .map_err(to_py_err)?;
     let reference_body = reference_body.to_owned();
 
     let n = trajectory_states_list.len();
@@ -88,17 +89,19 @@ fn compute_ground_tracks<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (body_ephemeris, reference_body, sample_times, n_curve_points = 181))]
+#[pyo3(signature = (reference_body, sample_times, n_curve_points = 181))]
 fn compute_terminator<'py>(
     py: Python<'py>,
-    body_ephemeris: &Bound<'py, PyDict>,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
     n_curve_points: usize,
 ) -> PyResult<Option<TerminatorResult>> {
-    let ephem = py_ephemeris_to_bundle(body_ephemeris)?;
-    let spice = global_native_spice().map_err(to_py_err)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
+    let spice = global_native_spice().map_err(to_py_err)?;
+    let registry = global_body_registry();
+    let ephem = registry
+        .build_frame_bundle(&[reference_body, "sun"], &times, spice)
+        .map_err(to_py_err)?;
     let reference_body = reference_body.to_owned();
 
     let result = py.detach(move || {

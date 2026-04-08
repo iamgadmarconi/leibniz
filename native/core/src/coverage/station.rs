@@ -2,6 +2,7 @@ use std::f64::consts::FRAC_PI_2;
 
 use crate::{
     errors::{LeibnizError, LeibnizResult},
+    numerics::math::sub3,
     validation::{Validatable, Validated, require_finite, require_in_open_interval},
 };
 
@@ -103,6 +104,78 @@ pub fn surface_normal_spherical(lat_rad: f64, lon_rad: f64) -> [f64; 3] {
     let (slat, clat) = lat_rad.sin_cos();
     let (slon, clon) = lon_rad.sin_cos();
     [clat * clon, clat * slon, slat]
+}
+
+// ---------------------------------------------------------------------------
+// ENU geometry (Vallado Algorithm 27, ESA Navipedia)
+// ---------------------------------------------------------------------------
+
+/// Precomputed station trig constants to avoid redundant sin/cos in loops.
+struct StationGeometry {
+    ecef: [f64; 3],
+    sin_lat: f64,
+    cos_lat: f64,
+    sin_lon: f64,
+    cos_lon: f64,
+}
+
+impl StationGeometry {
+    fn from_spec(station: &GroundStationSpec, body_radius_km: f64) -> Self {
+        let (sin_lat, cos_lat) = station.lat_rad.sin_cos();
+        let (sin_lon, cos_lon) = station.lon_rad.sin_cos();
+        Self {
+            ecef: geodetic_to_ecef_spherical(
+                station.lat_rad,
+                station.lon_rad,
+                station.alt_km,
+                body_radius_km,
+            ),
+            sin_lat,
+            cos_lat,
+            sin_lon,
+            cos_lon,
+        }
+    }
+}
+
+/// Rotate an ECEF range vector into the ENU (East-North-Up) frame.
+#[inline]
+fn ecef_to_enu(range_ecef: [f64; 3], sg: &StationGeometry) -> [f64; 3] {
+    let [dx, dy, dz] = range_ecef;
+    let e = -sg.sin_lon * dx + sg.cos_lon * dy;
+    let n = -sg.sin_lat * sg.cos_lon * dx - sg.sin_lat * sg.sin_lon * dy + sg.cos_lat * dz;
+    let u = sg.cos_lat * sg.cos_lon * dx + sg.cos_lat * sg.sin_lon * dy + sg.sin_lat * dz;
+    [e, n, u]
+}
+
+/// Elevation angle from ENU components (radians, −π/2 to +π/2).
+#[inline]
+fn elevation_from_enu(enu: [f64; 3]) -> f64 {
+    let [e, n, u] = enu;
+    u.atan2((e * e + n * n).sqrt())
+}
+
+/// Compute elevation for a satellite at `sat_ecef` as seen from a station.
+#[inline]
+fn compute_elevation(sat_ecef: [f64; 3], sg: &StationGeometry) -> f64 {
+    let range = sub3(sat_ecef, sg.ecef);
+    let enu = ecef_to_enu(range, sg);
+    elevation_from_enu(enu)
+}
+
+/// Compute elevation angle at each trajectory timestep.
+///
+/// Returns one elevation value (radians) per position sample.
+pub fn compute_elevation_series(
+    station: &GroundStationSpec,
+    positions_body_fixed: &[[f64; 3]],
+    body_radius_km: f64,
+) -> Vec<f64> {
+    let sg = StationGeometry::from_spec(station, body_radius_km);
+    positions_body_fixed
+        .iter()
+        .map(|pos| compute_elevation(*pos, &sg))
+        .collect()
 }
 
 #[cfg(test)]
@@ -224,5 +297,21 @@ mod tests {
         assert!(n[0].abs() < TOL);
         assert!(n[1].abs() < TOL);
         assert!((n[2] - 1.0).abs() < TOL);
+    }
+
+    #[test]
+    fn compute_elevation_series_matches_manual() {
+        let station = GroundStationSpec::new("eq", 0.0, 0.0).with_min_elevation_deg(0.0);
+        let positions = vec![
+            [EARTH_R + 500.0, 0.0, 0.0], // directly overhead
+            [0.0, EARTH_R + 500.0, 0.0], // 90 deg east
+        ];
+        let elevations = compute_elevation_series(&station, &positions, EARTH_R);
+        assert_eq!(elevations.len(), 2);
+        assert!(
+            (elevations[0] - FRAC_PI_2).abs() < 1e-6,
+            "overhead should be ~90 deg"
+        );
+        assert!(elevations[1] < 0.2, "90 deg away should have low elevation");
     }
 }

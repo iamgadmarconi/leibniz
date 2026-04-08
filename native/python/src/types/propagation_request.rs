@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use native_core::{
+    bodies::global_body_registry,
     dynamics::{ModelSpec, providers::ProviderBundleSpec},
     integrators::IntegratorConfig,
     maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
@@ -246,7 +247,6 @@ pub struct PyPropagationRequest {
     pub(crate) diagnostics: DiagnosticsConfig,
     pub(crate) epoch_et: Option<f64>,
     pub(crate) central_body: Option<String>,
-    pub(crate) central_body_spice_id: Option<String>,
     pub(crate) body_names: Option<Vec<String>>,
 }
 
@@ -263,7 +263,6 @@ impl PyPropagationRequest {
         diagnostics = None,
         epoch_et = None,
         central_body = None,
-        central_body_spice_id = None,
         body_names = None,
     ))]
     #[expect(clippy::too_many_arguments)]
@@ -277,7 +276,6 @@ impl PyPropagationRequest {
         diagnostics: Option<DiagnosticsConfig>,
         epoch_et: Option<f64>,
         central_body: Option<String>,
-        central_body_spice_id: Option<String>,
         body_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
         let variant = if let Ok(m) = model.extract::<TwoBodyModel>() {
@@ -312,7 +310,6 @@ impl PyPropagationRequest {
             diagnostics: diagnostics.unwrap_or_else(|| DiagnosticsConfig::new(false, 4000)),
             epoch_et,
             central_body,
-            central_body_spice_id,
             body_names,
         })
     }
@@ -474,14 +471,24 @@ impl PyPropagationRequest {
     }
 
     /// Resolve providers for two-body models, using SPICE when possible.
+    ///
+    /// The SPICE ID is resolved from the body name via the global body
+    /// registry — Python no longer needs to look it up.
     fn resolve_twobody_providers(
         &self,
         perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
     ) -> PyResult<ProviderBundleSpec> {
-        if let (Some(cb_id), Some(et)) = (self.central_body_spice_id.as_deref(), self.epoch_et) {
+        if let (Some(cb_name), Some(et)) = (self.central_body.as_deref(), self.epoch_et) {
             if !perturbation_configs.is_empty() && !self.t_eval.is_empty() {
+                let registry = global_body_registry();
+                let body = registry.get(cb_name).ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "Unknown central body '{cb_name}' — not found in body registry"
+                    ))
+                })?;
+                let spice_id = body.naif_id.to_string();
                 return build_provider_bundle_from_spice(
-                    cb_id,
+                    &spice_id,
                     et,
                     self.t_eval[0],
                     *self.t_eval.last().unwrap(),

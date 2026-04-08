@@ -1,5 +1,6 @@
 use super::{Frame, FrameBundle, FrameContext, FrameResult, service::FrameService};
 use crate::{
+    bodies::global_body_registry,
     errors::{LeibnizError, LeibnizResult},
     spice::SpiceBackend,
 };
@@ -83,6 +84,31 @@ impl FrameRequest {
         self.reference_states = states;
         self.reference_times = times;
         self
+    }
+
+    /// Build a request by resolving body ephemeris from the global body
+    /// registry.  The required bodies are derived from `frame` via
+    /// [`Frame::required_body_names`].
+    pub fn from_frame(
+        frame: &Frame,
+        sample_times: &[f64],
+        trajectory_states: Option<Vec<Vec<f64>>>,
+        trajectory_times: Option<Vec<f64>>,
+        reference_states: Option<Vec<Vec<f64>>>,
+        reference_times: Option<Vec<f64>>,
+        spice: &dyn SpiceBackend,
+    ) -> LeibnizResult<Self> {
+        let registry = global_body_registry();
+        let body_names = frame.required_body_names();
+        let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+        let bundle = registry.build_frame_bundle(&name_refs, sample_times, spice)?;
+        let req = Self::new(
+            bundle,
+            trajectory_states,
+            Some(sample_times.to_vec()),
+            trajectory_times,
+        )?;
+        Ok(req.with_reference(reference_states, reference_times))
     }
 
     pub fn body_names(&self) -> Vec<String> {

@@ -1,13 +1,11 @@
-from typing import Any, Optional
+from typing import Optional
 
 import leibniz._native as _native
 
-from ..core.ephemeris import EphemerisService
 from ..core.errors import ValidationError
 from ..types.models.dynamics import NBodyDynamics
 from ..types.models.frames import ReframeType
 from ..types.models.groundtrack import GroundTrack
-from ._helpers import build_body_ephemeris_dict
 from .elements import CartesianElements, KeplerianElements, to_keplerian_series
 from .frames import Frames
 from .planner import Planner
@@ -30,7 +28,6 @@ class SimulationResult:
         trajectories: dict[str, _native.Trajectory],
         scenario: Scenario,
         acceleration_diagnostics: Optional[dict[str, _native.AccelerationDiagnostics]] = None,
-        body_ephemeris: Optional[dict[str, Any]] = None,
         resolved_maneuver_epochs: Optional[dict[str, list[float]]] = None,
     ) -> None:
         self._trajectories = trajectories
@@ -39,7 +36,6 @@ class SimulationResult:
         }
         self._scenario = scenario
         self._accel_diagnostics = acceleration_diagnostics or {}
-        self._body_ephemeris = body_ephemeris
         self._resolved_maneuver_epochs = resolved_maneuver_epochs or {}
 
     @property
@@ -65,13 +61,6 @@ class SimulationResult:
     @property
     def spacecraft_names(self) -> list[str]:
         return list(self._results.keys())
-
-    # -- Body ephemeris ------------------------------------------------------
-
-    @property
-    def body_ephemeris(self) -> Optional[dict[str, Any]]:
-        """Body position trajectories over the simulation timespan (n-body only)."""
-        return self._body_ephemeris
 
     # -- Acceleration diagnostics --------------------------------------------
 
@@ -273,7 +262,6 @@ class Simulation:
         """Propagate all spacecraft through the scenario.
 
         Returns a SimulationResult with one Trajectory per spacecraft.
-        For n-body scenarios, body ephemeris is computed and included.
         """
         if not self._spacecraft:
             raise ValidationError("No spacecraft in simulation. Call add_spacecraft() first.")
@@ -300,41 +288,10 @@ class Simulation:
             if prop_result.resolved_maneuver_epochs is not None:
                 resolved_epochs[name] = prop_result.resolved_maneuver_epochs
 
-        body_ephemeris = self._compute_body_ephemeris(time_span, num_points)
-
         return SimulationResult(
-            trajectories, self._scenario, accel_diagnostics, body_ephemeris,
+            trajectories, self._scenario, accel_diagnostics,
             resolved_epochs or None,
         )
-
-    # -- Body ephemeris (n-body) ---------------------------------------------
-
-    def _compute_body_ephemeris(
-        self,
-        time_span: tuple[float, float],
-        num_points: int,
-    ) -> Optional[dict[str, _native.Trajectory]]:
-        """Compute body position trajectories for n-body scenarios."""
-        dynamics = self._scenario.dynamics
-        if not isinstance(dynamics, NBodyDynamics):
-            return None
-
-        epoch = dynamics.epoch.value
-        ephemeris = EphemerisService.get()
-        sample_times = ephemeris.compute_sample_times(
-            epoch + time_span[0],
-            epoch + time_span[1],
-            min_samples=num_points,
-            max_samples=num_points,
-        )
-        time_offsets = [t - epoch for t in sample_times]
-
-        result = build_body_ephemeris_dict(dynamics.bodies, epoch, time_offsets)
-        # Ensure epoch metadata is set on each body trajectory
-        for name, traj in result.items():
-            if traj.epoch_et is None or traj.epoch_et != epoch:
-                result[name] = traj.with_epoch(epoch)
-        return result
 
     # -- Introspection -------------------------------------------------------
 

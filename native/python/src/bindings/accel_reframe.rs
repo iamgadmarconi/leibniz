@@ -1,4 +1,5 @@
 use native_core::{
+    bodies::global_body_registry,
     dynamics::perturbations::AccelDiagnostics,
     frames::{
         FrameAxes,
@@ -11,10 +12,7 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
-use crate::bindings::{
-    frame_input::{extract_frame_params, py_ephemeris_to_bundle},
-    py_errors::to_py_err,
-};
+use crate::bindings::{frame_input::extract_frame_params, py_errors::to_py_err};
 
 /// Parse a Python dict into an AccelDiagnostics struct.
 fn parse_accel_dict(dict: &Bound<'_, PyDict>) -> PyResult<AccelDiagnostics> {
@@ -44,10 +42,9 @@ fn pack_accel_result(diag: &AccelDiagnostics) -> crate::types::result::Accelerat
 
 /// Reframe acceleration diagnostics for all trajectories to the target frame.
 ///
-/// Follows the batch pattern from ``batch_transform_frame_bundle``: rotation
-/// matrices are computed **once** from the shared frame context and applied
-/// to every trajectory's diagnostics.  For LVLH the reference trajectory
-/// (``reference_index``) defines the frame orientation.
+/// Rotation matrices are computed **once** from the shared frame context and
+/// applied to every trajectory's diagnostics.  For LVLH the reference
+/// trajectory (``reference_index``) defines the frame orientation.
 ///
 /// Each entry in ``diagnostics_list`` is either a dict with keys
 /// ``sample_times``, ``term_ids``, ``values_flat`` or ``None``.
@@ -57,7 +54,6 @@ fn pack_accel_result(diag: &AccelDiagnostics) -> crate::types::result::Accelerat
     diagnostics_list,
     frame_type,
     reference_body,
-    body_ephemeris,
     sample_times,
     trajectory_states_list,
     trajectory_times,
@@ -69,7 +65,6 @@ fn reframe_accel_diagnostics_py<'py>(
     diagnostics_list: &Bound<'py, PyList>,
     frame_type: &str,
     reference_body: &str,
-    body_ephemeris: &Bound<'py, PyDict>,
     sample_times: Vec<f64>,
     trajectory_states_list: &Bound<'py, PyList>,
     trajectory_times: Vec<f64>,
@@ -79,8 +74,13 @@ fn reframe_accel_diagnostics_py<'py>(
     let frame_params_map = extract_frame_params(frame_params)?;
     let frame = native_core::frames::Frame::parse(frame_type, reference_body, &frame_params_map)
         .map_err(to_py_err)?;
-    let bundle = py_ephemeris_to_bundle(body_ephemeris)?;
     let spice = global_native_spice().map_err(to_py_err)?;
+    let registry = global_body_registry();
+    let body_names = frame.required_body_names();
+    let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+    let bundle = registry
+        .build_frame_bundle(&name_refs, &sample_times, spice)
+        .map_err(to_py_err)?;
 
     // Parse all diagnostics up-front.
     let parsed: Vec<Option<AccelDiagnostics>> = (0..diagnostics_list.len())
