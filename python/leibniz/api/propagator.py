@@ -5,13 +5,11 @@ import numpy as np
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
-from ..core.ephemeris import EphemerisService
 from ..types.configs.diagnostics import (
     AccelerationDiagnosticsConfig,
     _MAX_DIAGNOSTIC_POINTS,
 )
 from ..types.configs.integrator import IntegratorConfig
-from ..types.models.frames import ReferenceFrame
 from ..types.models.dynamics import (
     CR3BPDynamics,
     CustomDynamics,
@@ -271,11 +269,6 @@ class Propagator:
         # Epoch and central body
         epoch_et = scenario.epoch.value if scenario.epoch is not None else None
         central_body = scenario.central_body or None
-        central_body_spice_id = None
-        if isinstance(dynamics, TwoBodyDynamics) and central_body and scenario.epoch:
-            ephemeris = EphemerisService.get()
-            entry = ephemeris.resolve_body(central_body)
-            central_body_spice_id = str(entry.spice_id)
 
         return PyPropagationRequest(
             model=model,
@@ -287,7 +280,6 @@ class Propagator:
             diagnostics=native_diag,
             epoch_et=epoch_et,
             central_body=central_body,
-            central_body_spice_id=central_body_spice_id,
             body_names=body_names,
         )
 
@@ -296,20 +288,18 @@ class Propagator:
         scenario: Scenario,
         time_span: tuple[float, float],
     ) -> "NBodyModel":
-        """Pre-compute n-body ephemeris via the Rust SPICE builder."""
+        """Pre-compute n-body ephemeris via the Rust SPICE builder.
+
+        Body names are passed directly — Rust resolves SPICE IDs and
+        gravitational parameters from the body registry.
+        """
         dynamics: NBodyDynamics = scenario.dynamics  # type: ignore[assignment]
-        ephemeris = EphemerisService.get()
         central = scenario.central_body
         if not central:
             raise ValidationError("N-body dynamics requires a central body")
 
-        bodies_info = []
-        for name in dynamics.bodies:
-            entry = ephemeris.resolve_body(name)
-            bodies_info.append((name, str(entry.spice_id), float(entry.mu)))
-
         return _native.build_nbody_ephemeris(
-            bodies_info, central, dynamics.epoch.value,
+            dynamics.bodies, central, dynamics.epoch.value,
             time_span[0], time_span[1],
         )
 
@@ -370,29 +360,14 @@ class Propagator:
         scenario: Scenario,
         spacecraft: Spacecraft,
     ) -> np.ndarray:
-        """Resolve initial state, applying coordinate offsets when needed.
+        """Resolve initial state vector from the spacecraft.
 
-        For N-body dynamics the state is central-body-relative ECLIPJ2000.
-        Only a frame rotation (J2000 → ECLIPJ2000) is applied; no
-        heliocentric offset is needed.  CR3BP states are used as-is.
+        The state is passed as-is to the Rust layer. For N-body dynamics,
+        the J2000→ECLIPJ2000 rotation is handled internally by
+        ``PyPropagationRequest.to_core_request()`` when ``input_frame``
+        is set.
         """
-        y0 = np.array(spacecraft.state.state_vector, dtype=np.float64)
-        dynamics = scenario.dynamics
-
-        # CR3BP uses nondimensional coordinates — no offset
-        if isinstance(dynamics, CR3BPDynamics):
-            return y0
-
-        # N-body: rotate J2000→ECLIPJ2000.  The state stays central-body-
-        # relative (no heliocentric offset) because the indirect formulation
-        # propagates in the central body's frame.
-        if isinstance(dynamics, NBodyDynamics):
-            epoch = dynamics.epoch.value
-            if scenario.frame == ReferenceFrame.J2000:
-                ecl = _native.spice_rotate_state(y0.tolist(), "J2000", "ECLIPJ2000", epoch)
-                y0 = np.array(ecl, dtype=np.float64)
-
-        return y0
+        return np.array(spacecraft.state.state_vector, dtype=np.float64)
 
     # -- Integrator builder ---------------------------------------------------
 

@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use native_core::{
+    bodies::global_body_registry,
     dynamics::{NBodyBodySpec, build_nbody_ephemeris as core_build_nbody_ephemeris},
     spice::global_native_spice,
 };
@@ -272,11 +273,14 @@ fn spice_body_spin_angles(body_names: Vec<String>, epoch_et: f64) -> PyResult<Sp
 ///
 /// Queries SPICE for body positions over the propagation window and returns
 /// an `NBodyModel` ready for use in N-body dynamics propagation.
+///
+/// Body names are resolved to SPICE IDs and gravitational parameters via the
+/// global `BodyRegistry`. Python no longer needs to look these up.
 #[pyfunction]
-#[pyo3(signature = (bodies, central_body, epoch_et, t0, t1, min_samples=256, max_samples=8192, samples_per_day=1.0))]
+#[pyo3(signature = (body_names, central_body, epoch_et, t0, t1, min_samples=256, max_samples=8192, samples_per_day=1.0))]
 #[expect(clippy::too_many_arguments)]
 fn build_nbody_ephemeris(
-    bodies: Vec<(String, String, f64)>,
+    body_names: Vec<String>,
     central_body: &str,
     epoch_et: f64,
     t0: f64,
@@ -285,10 +289,22 @@ fn build_nbody_ephemeris(
     max_samples: usize,
     samples_per_day: f64,
 ) -> PyResult<NBodyModel> {
-    let body_specs: Vec<NBodyBodySpec> = bodies
+    let registry = global_body_registry();
+    let body_specs: Vec<NBodyBodySpec> = body_names
         .into_iter()
-        .map(|(name, spice_id, mu)| NBodyBodySpec { name, spice_id, mu })
-        .collect();
+        .map(|name| {
+            let body = registry.get(&name).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "Unknown body '{name}' — not found in body registry"
+                ))
+            })?;
+            Ok(NBodyBodySpec {
+                spice_id: body.naif_id.to_string(),
+                mu: body.mu_km3_s2,
+                name,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
 
     let spice = global_native_spice().map_err(to_py_err)?;
 

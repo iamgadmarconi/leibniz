@@ -6,16 +6,14 @@
 //!
 //! # Submodules
 //!
-//! - [`access`] — Access window detection (elevation, AOS/LOS, TCA).
 //! - [`footprint`] — Sensor footprint geometry (cone-sphere, ray-sphere, swath).
 //! - [`grid`] — Coverage grid evaluation with revisit metrics.
 //! - [`groundtrack`] — Spacecraft ground track (lat/lon/radius) computation.
 //! - [`sensor`] — Sensor/instrument specifications with FOV geometry and pointing.
-//! - [`station`] — Ground station specifications with geodetic positioning.
+//! - [`station`] — Ground station specifications with geodetic positioning and elevation geometry.
 //! - [`terminator`] — Day/night terminator curve and subsolar point computation.
 //! - [`types`] — Output types for access windows, footprints, and swath strips.
 
-pub mod access;
 pub mod batch;
 pub mod footprint;
 pub mod grid;
@@ -24,11 +22,6 @@ pub mod sensor;
 pub mod station;
 pub mod terminator;
 pub mod types;
-
-pub use access::{
-    AccessConfig, AccessSummary, compute_elevation_series, find_access_windows,
-    find_access_windows_multi, summarise_access,
-};
 pub use batch::{
     CoverageBatchItem, CoverageBatchItemResult, CoverageBatchResponse, CoverageBatchService,
     CoverageItemResponse,
@@ -45,7 +38,10 @@ pub use groundtrack::{GroundTrack, GroundTrackService, body_fixed_rotations, res
 pub use sensor::{
     FovGeometry, IlluminationRequirement, ObservationConstraints, PointingMode, SensorSpec,
 };
-pub use station::{GroundStationSpec, geodetic_to_ecef_spherical, surface_normal_spherical};
+pub use station::{
+    GroundStationSpec, compute_elevation_series, geodetic_to_ecef_spherical,
+    surface_normal_spherical,
+};
 pub use terminator::{
     MAX_TERMINATOR_CURVE_POINTS, MAX_TERMINATOR_TIMES, Terminator, TerminatorService,
     validate_curve_points,

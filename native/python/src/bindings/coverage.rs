@@ -47,9 +47,9 @@ fn compute_elevation_series<'py>(
     positions: PyReadonlyArray2<'py, f64>,
     body_radius_km: f64,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    use native_core::coverage::access as core_access;
+    use native_core::coverage::station;
     let pos = read_positions_2d("positions", &positions)?;
-    let elevations = core_access::compute_elevation_series(&station.spec, &pos, body_radius_km);
+    let elevations = station::compute_elevation_series(&station.spec, &pos, body_radius_km);
     let degrees: Vec<f64> = elevations.iter().map(|e| e.to_degrees()).collect();
     Ok(PyArray1::from_vec(py, degrees))
 }
