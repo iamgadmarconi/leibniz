@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from typing import Optional
 
 from ...types.models.instrument import (
     FovType,

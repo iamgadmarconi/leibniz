@@ -17,7 +17,7 @@ import leibniz._native as _native
 from .errors import EphemerisError
 from ..catalog.base import LeibnizObject
 from ..catalog.bodies import BODY_CATALOG
-from ..catalog.groundstations import GROUND_STATION_CATALOG, GroundStation
+from ..catalog.groundstations import GROUND_STATION_CATALOG
 from ..catalog.asteroids import is_asteroid_body_name, ASTEROID_CATALOG
 from ..catalog.comets import is_comet_body_name, COMET_CATALOG
 from ..types.models.frames import ReferenceFrame
