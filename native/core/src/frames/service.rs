@@ -1,8 +1,10 @@
 use super::{Frame, FrameContext, FrameResult};
 use crate::{
+    dynamics::context::Cr3bpScaling,
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
-    spice::SpiceBackend,
+    spice::{SpiceBackend, global_native_spice},
+    trajectory::Trajectory,
 };
 
 pub struct FrameService;
@@ -66,6 +68,60 @@ pub fn transform_positions_flat(
     n_points: usize,
 ) -> LeibnizResult<Vec<f64>> {
     FrameService::transform_positions_flat(frame_type, positions_flat, ref_positions_flat, n_points)
+}
+
+// ---------------------------------------------------------------------------
+// FrameApplicationService — binding-layer facade
+// ---------------------------------------------------------------------------
+
+/// Application-level facade for frame operations that acquires the global
+/// SPICE backend internally.
+///
+/// Python `#[pymethods]` and other binding-layer code should call these
+/// methods instead of acquiring `global_native_spice()` themselves.
+pub struct FrameApplicationService;
+
+impl FrameApplicationService {
+    /// Transform a trajectory to a different output frame.
+    ///
+    /// Acquires the global SPICE backend and delegates to
+    /// [`Trajectory::to_target_frame`].
+    pub fn transform_trajectory(
+        trajectory: &Trajectory,
+        target: &Frame,
+        scaling: Option<&Cr3bpScaling>,
+    ) -> LeibnizResult<Trajectory> {
+        let spice = global_native_spice()?;
+        trajectory.to_target_frame(target, scaling, spice)
+    }
+
+    /// Rotate flat acceleration vectors from one SPICE frame to another
+    /// using a single constant `pxform` rotation.
+    ///
+    /// Acquires the global SPICE backend, computes the 3×3 rotation matrix
+    /// at `epoch_et`, and applies it to every 3-element chunk in
+    /// `values_flat`.  Suited for time-independent rotations (e.g.
+    /// J2000 → ECLIPJ2000).
+    pub fn reframe_diagnostics(
+        values_flat: &[f64],
+        source_frame: &str,
+        target_frame: &str,
+        epoch_et: f64,
+    ) -> LeibnizResult<Vec<f64>> {
+        let spice = global_native_spice()?;
+        let rot = spice.pxform(source_frame, target_frame, epoch_et)?;
+
+        let mut rotated = values_flat.to_vec();
+        for chunk in rotated.chunks_exact_mut(3) {
+            let x = chunk[0];
+            let y = chunk[1];
+            let z = chunk[2];
+            chunk[0] = rot[0][0] * x + rot[0][1] * y + rot[0][2] * z;
+            chunk[1] = rot[1][0] * x + rot[1][1] * y + rot[1][2] * z;
+            chunk[2] = rot[2][0] * x + rot[2][1] * y + rot[2][2] * z;
+        }
+        Ok(rotated)
+    }
 }
 
 #[cfg(test)]

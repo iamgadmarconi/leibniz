@@ -1,4 +1,4 @@
-use native_core::spice::SpiceBackend;
+use native_core::frames::FrameApplicationService;
 use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array3};
 use pyo3::{prelude::*, types::PyDict};
 
@@ -336,20 +336,13 @@ impl AccelerationDiagnostics {
         target_frame: &str,
         epoch_et: f64,
     ) -> PyResult<AccelerationDiagnostics> {
-        let spice = native_core::spice::global_native_spice().map_err(to_py_err)?;
-        let rot = spice
-            .pxform(source_frame, target_frame, epoch_et)
-            .map_err(to_py_err)?;
-
-        let mut rotated = self.values_flat.clone();
-        for chunk in rotated.chunks_exact_mut(3) {
-            let x = chunk[0];
-            let y = chunk[1];
-            let z = chunk[2];
-            chunk[0] = rot[0][0] * x + rot[0][1] * y + rot[0][2] * z;
-            chunk[1] = rot[1][0] * x + rot[1][1] * y + rot[1][2] * z;
-            chunk[2] = rot[2][0] * x + rot[2][1] * y + rot[2][2] * z;
-        }
+        let rotated = FrameApplicationService::reframe_diagnostics(
+            &self.values_flat,
+            source_frame,
+            target_frame,
+            epoch_et,
+        )
+        .map_err(to_py_err)?;
 
         Ok(AccelerationDiagnostics {
             term_ids: self.term_ids.clone(),

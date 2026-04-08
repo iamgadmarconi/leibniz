@@ -1,6 +1,6 @@
 use native_core::{
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
-    spice::global_native_spice,
+    frames::FrameApplicationService,
     trajectory::{Frame, FrameOrigin, Trajectory as CoreTrajectory, TrajectoryMetadata},
 };
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -308,7 +308,6 @@ impl Trajectory {
         l_star: Option<f64>,
         t_star: Option<f64>,
     ) -> PyResult<Trajectory> {
-        let spice = global_native_spice().map_err(to_py_err)?;
         let scaling = match (l_star, t_star) {
             (Some(l), Some(t)) => Some(Cr3bpScaling {
                 l_star: l,
@@ -321,10 +320,12 @@ impl Trajectory {
                 ));
             }
         };
-        let result = self
-            .inner
-            .to_target_frame(&target.inner, scaling.as_ref(), spice)
-            .map_err(to_py_err)?;
+        let result = FrameApplicationService::transform_trajectory(
+            &self.inner,
+            &target.inner,
+            scaling.as_ref(),
+        )
+        .map_err(to_py_err)?;
         Ok(Trajectory { inner: result })
     }
 

@@ -474,6 +474,12 @@ impl PyPropagationRequest {
     ///
     /// The SPICE ID is resolved from the body name via the global body
     /// registry — Python no longer needs to look it up.
+    ///
+    /// NOTE: `global_body_registry()` access here is an accepted exception.
+    /// Body name → NAIF ID resolution is the types crate's boundary-layer
+    /// responsibility (analogous to Orekit's `CelestialBodyFactory.getBody`).
+    /// Long-term, this should move to core when `NBodyModel` accepts names
+    /// instead of resolved data.
     fn resolve_twobody_providers(
         &self,
         perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
