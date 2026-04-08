@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy as np
@@ -5,18 +8,7 @@ import numpy as np
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
-from ..types.configs.diagnostics import (
-    AccelerationDiagnosticsConfig,
-    _MAX_DIAGNOSTIC_POINTS,
-)
-from ..types.configs.integrator import IntegratorConfig
-from ..types.models.dynamics import (
-    CR3BPDynamics,
-    CustomDynamics,
-    NBodyDynamics,
-    TwoBodyDynamics,
-)
-from .scenario import Scenario
+from .scenario import CR3BPDynamics, CustomDynamics, NBodyDynamics, Scenario, TwoBodyDynamics
 from .spacecraft import Spacecraft
 from leibniz._native import (
     Integrator as NativeIntegrator,
@@ -30,6 +22,49 @@ from leibniz._native import (
     DiagnosticsConfig as NativeDiagnosticsConfig,
     PyPropagationRequest,
 )
+
+# Must match native/core propagation::diagnostics::MAX_DIAGNOSTIC_STATE_VALUES
+_MAX_DIAGNOSTIC_STATE_VALUES = 12_000_000
+_MODEL_DIM = 6
+_MAX_DIAGNOSTIC_POINTS = _MAX_DIAGNOSTIC_STATE_VALUES // _MODEL_DIM
+
+
+@dataclass
+class IntegratorConfig:
+    method: str = "dop853"
+    rtol: float = 1e-12
+    atol: float = 1e-12
+    max_step: float = 1e300
+    min_step: float = 1e-15
+    max_steps: int = 10_000_000
+    order: int = 4
+
+    def __post_init__(self) -> None:
+        if self.rtol <= 0:
+            raise ValidationError(f"rtol must be positive, got {self.rtol}")
+        if self.atol <= 0:
+            raise ValidationError(f"atol must be positive, got {self.atol}")
+        if self.max_step <= 0:
+            raise ValidationError(f"max_step must be positive, got {self.max_step}")
+        if not 1 <= self.max_steps <= 100_000_000:
+            raise ValidationError(f"max_steps must be between 1 and 100_000_000, got {self.max_steps}")
+        if self.order not in (4, 5, 6, 7, 8):
+            raise ValidationError(f"order must be 4, 5, 6, 7, or 8, got {self.order}")
+
+
+@dataclass
+class AccelerationDiagnosticsConfig:
+    """Configuration for acceleration diagnostics output."""
+    enabled: bool = False
+    max_points: int = 4000
+
+    def __post_init__(self) -> None:
+        if self.max_points < 1:
+            raise ValidationError(f"max_points must be >= 1, got {self.max_points}")
+        if self.max_points > _MAX_DIAGNOSTIC_POINTS:
+            raise ValidationError(
+                f"max_points {self.max_points} exceeds native buffer limit of {_MAX_DIAGNOSTIC_POINTS}"
+            )
 
 
 class PropagationResult:
@@ -231,7 +266,7 @@ class Propagator:
         if diag_cfg and diag_cfg.enabled:
             max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
         integrator = NativeIntegrator(
-            method=self._config.method.value,
+            method=self._config.method,
             rtol=self._config.rtol,
             atol=self._config.atol,
             max_step=self._config.max_step,
@@ -268,7 +303,7 @@ class Propagator:
             raise ValidationError(f"Unsupported dynamics type: {type(dynamics).__name__}")
 
         # Epoch and central body
-        epoch_et = scenario.epoch.value if scenario.epoch is not None else None
+        epoch_et = scenario.epoch
         central_body = scenario.central_body or None
 
         return PyPropagationRequest(
@@ -300,7 +335,7 @@ class Propagator:
             raise ValidationError("N-body dynamics requires a central body")
 
         return NBodyModel.from_bodies(
-            dynamics.bodies, central, dynamics.epoch.value,
+            dynamics.bodies, central, dynamics.epoch,
             time_span[0], time_span[1], self._ctx,
         )
 
@@ -332,7 +367,7 @@ class Propagator:
             kwargs["return_accel_diagnostics"] = True
             kwargs["diag_max_points"] = diag_cfg.max_points
 
-        epoch_et = scenario.epoch.value if scenario.epoch else None
+        epoch_et = scenario.epoch
         kwargs["epoch_et"] = epoch_et
         kwargs["central_body"] = scenario.central_body or None
         result = _native.integrate_jit(
@@ -373,7 +408,7 @@ class Propagator:
         cfg = self._config
         max_steps = max_steps_override if max_steps_override is not None else cfg.max_steps
         return NativeIntegrator(
-            method=cfg.method.value,
+            method=cfg.method,
             rtol=cfg.rtol,
             atol=cfg.atol,
             max_step=cfg.max_step,
@@ -427,4 +462,4 @@ class Propagator:
     # -- Introspection -------------------------------------------------------
 
     def __repr__(self) -> str:
-        return f"Propagator(method={self._config.method.value})"
+        return f"Propagator(method={self._config.method})"

@@ -3,19 +3,11 @@
 from __future__ import annotations
 
 from functools import cached_property
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import numpy as np
 
 import leibniz._native as _native
-
-if TYPE_CHECKING:
-    from ..types.models.epoch import Epoch
-    from ..types.models.lambert import (
-        LambertBranch,
-        LambertDirection,
-        LambertPath,
-    )
 
 
 def _trajectory_to_dict(traj: _native.Trajectory) -> dict:
@@ -29,6 +21,22 @@ def _trajectory_to_dict(traj: _native.Trajectory) -> dict:
         "epoch_offset": {"value": traj.epoch_et, "unit": "et_seconds"} if traj.epoch_et is not None else None,
         "central_body": traj.central_body,
     }
+
+
+def _epoch_dict(et: float | None) -> dict | None:
+    """Serialize an epoch (ET seconds) to a JSON-compatible dict."""
+    if et is None:
+        return None
+    return {"value": et, "unit": "et_seconds"}
+
+
+def _nullable_grid(grid) -> list[list[float | None]]:
+    """Convert a numpy grid to a JSON-compatible list, replacing non-finite values with None."""
+    arr = np.asarray(grid, dtype=np.float64)
+    return [
+        [None if not np.isfinite(v) else float(v) for v in row]
+        for row in arr
+    ]
 
 
 class TrajectoryResult:
@@ -238,11 +246,11 @@ class LambertTransferResult:
         dep_key: str,
         arr_key: str,
         cb_key: str,
-        dep_epoch: Epoch,
-        arr_epoch: Epoch,
-        direction: LambertDirection,
-        path: LambertPath,
-        branch: LambertBranch,
+        dep_epoch: float,
+        arr_epoch: float,
+        direction: str,
+        path: str,
+        branch: str,
         revolutions: int,
         n_samples: int = 400,
         ctx: _native.Context,
@@ -292,23 +300,23 @@ class LambertTransferResult:
         return self._cb_key
 
     @property
-    def departure_epoch(self) -> Epoch:
+    def departure_epoch(self) -> float:
         return self._dep_epoch
 
     @property
-    def arrival_epoch(self) -> Epoch:
+    def arrival_epoch(self) -> float:
         return self._arr_epoch
 
     @property
-    def direction(self) -> LambertDirection:
+    def direction(self) -> str:
         return self._direction
 
     @property
-    def path(self) -> LambertPath:
+    def path(self) -> str:
         return self._path
 
     @property
-    def branch(self) -> LambertBranch:
+    def branch(self) -> str:
         return self._branch
 
     @property
@@ -317,7 +325,7 @@ class LambertTransferResult:
 
     @property
     def tof_seconds(self) -> float:
-        return self._arr_epoch.value - self._dep_epoch.value
+        return self._arr_epoch - self._dep_epoch
 
     # -- Lazy derived (cheap) -------------------------------------------------
 
@@ -389,7 +397,7 @@ class LambertTransferResult:
                 result[name] = _native.Trajectory(
                     times_arr,
                     np.asarray(states_2d).reshape(-1, 6),
-                    epoch_et=self._dep_epoch.value,
+                    epoch_et=self._dep_epoch,
                 )
             except KeyError:
                 pass
@@ -403,11 +411,11 @@ class LambertTransferResult:
             "departure_body": self._dep_key,
             "arrival_body": self._arr_key,
             "central_body": self._cb_key,
-            "departure_epoch": {"value": self._dep_epoch.value, "unit": self._dep_epoch.unit.value},
-            "arrival_epoch": {"value": self._arr_epoch.value, "unit": self._arr_epoch.unit.value},
-            "path": self._path.value,
-            "branch": self._branch.value,
-            "direction": self._direction.value,
+            "departure_epoch": _epoch_dict(self._dep_epoch),
+            "arrival_epoch": _epoch_dict(self._arr_epoch),
+            "path": self._path,
+            "branch": self._branch,
+            "direction": self._direction,
             "revolutions": self._revolutions,
             "tof_seconds": self.tof_seconds,
             "trajectory": _trajectory_to_dict(self.trajectory),
@@ -453,11 +461,11 @@ class LambertPorkchopResult:
         dep_key: str,
         arr_key: str,
         cb_key: str,
-        dep_epoch: Epoch,
-        arr_epoch: Epoch,
-        direction: LambertDirection,
-        path: LambertPath,
-        branch: LambertBranch,
+        dep_epoch: float,
+        arr_epoch: float,
+        direction: str,
+        path: str,
+        branch: str,
         revolutions: int,
         departure_window_days: float,
         arrival_window_days: float,
@@ -560,30 +568,22 @@ class LambertPorkchopResult:
     # -- Lazy derived ---------------------------------------------------------
 
     @cached_property
-    def departure_epochs(self):
-        from ..types.models.epoch import Epoch, EpochUnit
-        return [
-            Epoch(value=float(et), unit=EpochUnit.ET_SECONDS)
-            for et in self._dep_epochs_et
-        ]
+    def departure_epochs(self) -> list[float]:
+        return self._dep_epochs_et.tolist()
 
     @cached_property
-    def arrival_epochs(self):
-        from ..types.models.epoch import Epoch, EpochUnit
-        return [
-            Epoch(value=float(et), unit=EpochUnit.ET_SECONDS)
-            for et in self._arr_epochs_et
-        ]
+    def arrival_epochs(self) -> list[float]:
+        return self._arr_epochs_et.tolist()
 
     @cached_property
-    def best_departure_epoch(self):
+    def best_departure_epoch(self) -> Optional[float]:
         idx = self.best_departure_index
         if idx is None:
             return None
         return self.departure_epochs[idx]
 
     @cached_property
-    def best_arrival_epoch(self):
+    def best_arrival_epoch(self) -> Optional[float]:
         idx = self.best_arrival_index
         if idx is None:
             return None
@@ -593,28 +593,15 @@ class LambertPorkchopResult:
 
     def model_dump(self, **kwargs) -> dict:
         """Serialize to a plain dict for JSON responses."""
-
-        def __nullable_grid(grid):
-            arr = np.asarray(grid, dtype=np.float64)
-            return [
-                [None if not np.isfinite(v) else float(v) for v in row]
-                for row in arr
-            ]
-
-        def _epoch_dict(ep):
-            if ep is None:
-                return None
-            return {"value": ep.value, "unit": ep.unit.value}
-
         return {
             "departure_body": self._dep_key,
             "arrival_body": self._arr_key,
             "central_body": self._cb_key,
             "departure_epoch": _epoch_dict(self._dep_epoch),
             "arrival_epoch": _epoch_dict(self._arr_epoch),
-            "path": self._path.value,
-            "branch": self._branch.value,
-            "direction": self._direction.value,
+            "path": self._path,
+            "branch": self._branch,
+            "direction": self._direction,
             "revolutions": self._revolutions,
             "departure_window_days": self._departure_window_days,
             "arrival_window_days": self._arrival_window_days,
@@ -992,15 +979,12 @@ class MgaSolutionResult:
 
     @property
     def launch_epoch_et(self) -> float:
-        """Launch epoch as raw ET seconds (for native calls)."""
+        """Launch epoch as ET seconds (for native calls and propagation)."""
         return self._native.launch_epoch
 
-    @cached_property
-    def launch_epoch(self):
-        """Launch epoch as an ``Epoch`` object."""
-        from ..types.models.epoch import Epoch
-
-        return Epoch(value=self._native.launch_epoch)
+    @property
+    def launch_epoch(self) -> float:
+        return self.launch_epoch_et
 
     @property
     def tof_days(self) -> list[float]:
@@ -1069,7 +1053,7 @@ class MGAPropagation:
         trajectory: _native.Trajectory,
         body_ephemeris: dict[str, _native.Trajectory],
         sequence: list[str],
-        launch_epoch,
+        launch_epoch: float,
         total_tof_days: float,
     ) -> None:
         self.trajectory = trajectory
@@ -1080,7 +1064,6 @@ class MGAPropagation:
 
     def model_dump(self, **kwargs) -> dict:
         """Serialize to a plain dict for JSON responses."""
-        epoch = self.launch_epoch
         return {
             "trajectory": _trajectory_to_dict(self.trajectory),
             "body_ephemeris": {
@@ -1088,7 +1071,7 @@ class MGAPropagation:
                 for name, t in self.body_ephemeris.items()
             },
             "sequence": self.sequence,
-            "launch_epoch": {"value": epoch.value, "unit": epoch.unit.value},
+            "launch_epoch": _epoch_dict(self.launch_epoch),
             "total_tof_days": self.total_tof_days,
         }
 

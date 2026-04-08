@@ -3,15 +3,12 @@ from typing import Optional
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
-from ..types.models.dynamics import NBodyDynamics
-from ..types.models.frames import ReframeType
-from ..types.models.groundtrack import GroundTrack
+from .scenario import NBodyDynamics, Scenario
 from .elements import CartesianElements, KeplerianElements, to_keplerian_series
-from .frames import Frames
+from .frames import Frames, GroundTrack
 from .planner import Planner
 from .propagator import Propagator
 from .results import TrajectoryResult
-from .scenario import Scenario
 from .spacecraft import Spacecraft
 
 
@@ -108,7 +105,7 @@ class SimulationResult:
 
     def in_frame(
         self,
-        frame_type: ReframeType,
+        frame_type: str,
         name: Optional[str] = None,
     ) -> TrajectoryResult:
         """Transform a spacecraft trajectory into a different reference frame.
@@ -173,7 +170,7 @@ class Simulation:
     Usage::
 
         scenario = (
-            Scenario(epoch=Epoch(value=0.0))
+            Scenario(epoch=0.0)
             .add_body("earth")
             .set_two_body(body="earth")
             .add_gravity("earth", degree=4)

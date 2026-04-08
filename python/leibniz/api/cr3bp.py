@@ -1,21 +1,11 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy as np
 
 import leibniz._native as _native
-
-from ..types.configs.cr3bp import (
-    CR3BPConnectionSeed,
-    CR3BPManifoldConfig,
-    CR3BPSearchConfig,
-    CR3BPSectionConfig,
-)
-from ..types.models.cr3bp import (
-    CR3BPManifoldDirection,
-    CR3BPOrbitAxis,
-    CR3BPOrbitType,
-    CR3BPOrbitZenith,
-)
 
 from leibniz._native import (
     OrbitSeed,
@@ -27,27 +17,27 @@ from leibniz._native import (
 
 
 _ORBIT_FAMILY_MAP = {
-    CR3BPOrbitType.HALO: OrbitFamily.Halo,
-    CR3BPOrbitType.LYAPUNOV: OrbitFamily.Lyapunov,
-    CR3BPOrbitType.VERTICAL: OrbitFamily.Vertical,
+    "halo": OrbitFamily.Halo,
+    "lyapunov": OrbitFamily.Lyapunov,
+    "vertical": OrbitFamily.Vertical,
 }
 
 _ZENITH_MAP = {
-    CR3BPOrbitZenith.NORTHERN: Zenith.Northern,
-    CR3BPOrbitZenith.SOUTHERN: Zenith.Southern,
+    "northern": Zenith.Northern,
+    "southern": Zenith.Southern,
 }
 
 
 def _make_orbit_seed(
-    family: CR3BPOrbitType,
+    family: str,
     libration_point: int,
     amplitude_x: Optional[float] = None,
     amplitude_y: Optional[float] = None,
     amplitude_z: Optional[float] = None,
-    zenith: CR3BPOrbitZenith = CR3BPOrbitZenith.NORTHERN,
+    zenith: str = "northern",
     target_jacobi: Optional[float] = None,
 ) -> OrbitSeed:
-    """Build a native OrbitSeed from Python-side enum values."""
+    """Build a native OrbitSeed from string values."""
     return OrbitSeed(
         family=_ORBIT_FAMILY_MAP[family],
         libration_point=libration_point,
@@ -59,17 +49,61 @@ def _make_orbit_seed(
     )
 
 
+@dataclass
+class CR3BPManifoldConfig:
+    """Manifold integration parameters."""
+    stable: bool = True
+    direction: str = "positive"
+    step: float = 0.02
+    integration_fraction: float = 0.75
+    eigenvector_index: int = 1
+    displacement: float = 1e-6
+    dt: float = 1e-3
+    method: str = "adaptive"
+    order: int = 8
+    propagation_steps: int = 1000
+
+
+@dataclass
+class CR3BPConnectionSeed:
+    """Seed orbit configuration for heteroclinic connection searches."""
+    family: str = "halo"
+    libration_point: int = 1
+    amplitude_x: Optional[float] = None
+    amplitude_z: Optional[float] = None
+    zenith: str = "northern"
+    target_jacobi: Optional[float] = None
+
+
+@dataclass
+class CR3BPSectionConfig:
+    """Poincare section parameters."""
+    section_axis: str = "x"
+    section_offset: Optional[float] = None
+    plane_coords: tuple[str, str] = ("y", "z")
+    direction: Optional[int] = None
+
+
+@dataclass
+class CR3BPSearchConfig:
+    """Connection search parameters."""
+    delta_v_tol: float = 1.0
+    ballistic_tol: float = 1e-8
+    eps2d: float = 0.1
+    n_workers: Optional[int] = 1
+
+
 def _make_manifold_config(cfg: CR3BPManifoldConfig) -> ManifoldConfig:
     """Build a native ManifoldConfig from a Python-side config."""
     return ManifoldConfig(
         stable=cfg.stable,
-        direction=cfg.direction.value,
+        direction=cfg.direction,
         step=cfg.step,
         integration_fraction=cfg.integration_fraction,
         eigenvector_index=cfg.eigenvector_index,
         displacement=cfg.displacement,
         dt=cfg.dt,
-        method=cfg.method.value,
+        method=cfg.method,
         order=cfg.order,
         propagation_steps=cfg.propagation_steps,
     )
@@ -81,9 +115,9 @@ def _make_section_config(
 ) -> HeteroclinicSectionConfig:
     """Build a native HeteroclinicSectionConfig from Python-side configs."""
     return HeteroclinicSectionConfig(
-        section_axis=sec.section_axis.value,
-        plane_coord0=sec.plane_coords[0].value,
-        plane_coord1=sec.plane_coords[1].value,
+        section_axis=sec.section_axis,
+        plane_coord0=sec.plane_coords[0],
+        plane_coord1=sec.plane_coords[1],
         delta_v_tol=srch.delta_v_tol,
         ballistic_tol=srch.ballistic_tol,
         eps2d=srch.eps2d,
@@ -139,28 +173,23 @@ class CR3BP:
     def initial_condition(
         self,
         *,
-        family: CR3BPOrbitType | str = CR3BPOrbitType.HALO,
+        family: str = "halo",
         libration_point: int = 1,
         amplitude_x: Optional[float] = None,
         amplitude_y: Optional[float] = None,
         amplitude_z: Optional[float] = None,
-        zenith: CR3BPOrbitZenith | str = CR3BPOrbitZenith.NORTHERN,
+        zenith: str = "northern",
         target_jacobi: Optional[float] = None,
         phi: float = 0.0,
         psi: float = 0.0,
     ):
         """Generate an initial condition for a periodic orbit."""
-
-        if not isinstance(family, CR3BPOrbitType):
-            family = CR3BPOrbitType(family)
-        if not isinstance(zenith, CR3BPOrbitZenith):
-            zenith = CR3BPOrbitZenith(zenith)
         return _native.generate_cr3bp_initial_condition(
             self._system,
-            family.value,
+            family,
             libration_point,
             amplitude_x, amplitude_y, amplitude_z,
-            zenith.value,
+            zenith,
             target_jacobi,
             phi, psi,
         )
@@ -170,14 +199,14 @@ class CR3BP:
     def orbit_family(
         self,
         *,
-        family: CR3BPOrbitType = CR3BPOrbitType.HALO,
+        family: str = "halo",
         libration_point: int = 1,
         amplitude_x: Optional[float] = None,
         amplitude_y: Optional[float] = None,
         amplitude_z: Optional[float] = None,
-        zenith: CR3BPOrbitZenith = CR3BPOrbitZenith.NORTHERN,
+        zenith: str = "northern",
         target_jacobi: Optional[float] = None,
-        target_axis: CR3BPOrbitAxis = CR3BPOrbitAxis.AUTO,
+        target_axis: str = "auto",
         target_parameter: Optional[float] = None,
         step_size: float = 0.01,
         max_members: int = 30,
@@ -193,7 +222,7 @@ class CR3BP:
         return _native.generate_cr3bp_orbit_family(
             self._system,
             seed,
-            target_axis.value, target_parameter,
+            target_axis, target_parameter,
             step_size, max_members, propagation_steps,
         )
 
@@ -202,12 +231,12 @@ class CR3BP:
     def manifold(
         self,
         *,
-        family: CR3BPOrbitType = CR3BPOrbitType.HALO,
+        family: str = "halo",
         libration_point: int = 1,
         amplitude_x: Optional[float] = None,
         amplitude_y: Optional[float] = None,
         amplitude_z: Optional[float] = None,
-        zenith: CR3BPOrbitZenith = CR3BPOrbitZenith.NORTHERN,
+        zenith: str = "northern",
         target_jacobi: Optional[float] = None,
         config: Optional[CR3BPManifoldConfig] = None,
     ):
@@ -314,10 +343,10 @@ class CR3BP:
         src_seed = source_seed or CR3BPConnectionSeed()
         tgt_seed = target_seed or CR3BPConnectionSeed()
         src_mfld = source_manifold or CR3BPManifoldConfig(
-            stable=False, direction=CR3BPManifoldDirection.NEGATIVE,
+            stable=False, direction="negative",
         )
         tgt_mfld = target_manifold or CR3BPManifoldConfig(
-            stable=True, direction=CR3BPManifoldDirection.POSITIVE,
+            stable=True, direction="positive",
         )
         sec = section or CR3BPSectionConfig()
         srch = search or CR3BPSearchConfig()
@@ -339,8 +368,8 @@ class CR3BP:
             self._system,
             native_source_seed,
             native_target_seed,
-            src_mfld.stable, src_mfld.direction.value,
-            tgt_mfld.stable, tgt_mfld.direction.value,
+            src_mfld.stable, src_mfld.direction,
+            tgt_mfld.stable, tgt_mfld.direction,
             native_config,
             native_section,
         )

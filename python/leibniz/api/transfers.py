@@ -2,37 +2,148 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 
 import leibniz._native as _native
 
-from ..types.configs.mga import (
-    MGADSMAlgorithmConfig,
-    MGADSMConstraintConfig,
-    MGADSMCustomTargetConfig,
-    MGADSMDecisionBoundsConfig,
-)
-from ..types.models.epoch import Epoch
-from ..types.models.lambert import (
-    LambertBranch,
-    LambertDirection,
-    LambertPath,
-)
-from ..types.models.mga import (
-    MGAMissionMode,
-    MGASequenceEnumeration,
-    MGATrajectoryModel,
-)
-from .results import MGAPropagation
-from ._mga_config import MgaOptimizeConfig
 from .results import (
+    MGAPropagation,
     FlybyResultWrapper,
     LambertPorkchopResult,
     LambertTransferResult,
     MgaSolutionResult,
 )
+
+
+@dataclass
+class MgaOptimizeConfig:
+    """Consolidated configuration for MGA optimization.
+
+    Replaces the separate ``MGADSMDecisionBoundsConfig``,
+    ``MGADSMConstraintConfig``, and ``MGADSMAlgorithmConfig`` with a
+    single flat configuration that knows how to produce the kwargs dict
+    for ``_native.solve_mga()``.
+
+    Usage::
+
+        config = MgaOptimizeConfig(
+            launch_vinf_bounds=[0.0, 10.0],
+            tof_bounds_per_leg_days=[[30, 200], [200, 400]],
+            max_c3=50.0,
+            algorithm="jde_sqp",
+            generations=1000,
+        )
+        solutions = transfer.optimize_mga(sequence, config=config)
+    """
+
+    # -- Bounds ---------------------------------------------------------------
+    launch_vinf_bounds: list[float] = field(
+        default_factory=lambda: [0.0, 20.0],
+    )
+    launch_dir_u_bounds: list[float] = field(
+        default_factory=lambda: [0.0, 1.0],
+    )
+    launch_dir_v_bounds: list[float] = field(
+        default_factory=lambda: [0.0, 1.0],
+    )
+    tof_bounds_days: Optional[list[float]] = None
+    tof_bounds_per_leg_days: Optional[list[list[float]]] = None
+    alpha_bounds_per_leg: Optional[list[list[float]]] = None
+    rp_bounds_per_flyby: Optional[list[list[float]]] = None
+    gamma_bounds_per_flyby: Optional[list[list[float]]] = None
+
+    # -- Constraints ----------------------------------------------------------
+    max_c3: Optional[float] = None
+    max_arrival_vinf: Optional[float] = None
+    total_tof_bounds_days: Optional[list[float]] = None
+
+    # -- Algorithm ------------------------------------------------------------
+    algorithm: str = "jde_sqp"
+    population_size: int = 0
+    generations: int = 500
+    enable_sqp_refinement: bool = False
+    sqp_refinement_count: int = 5
+    sqp_max_iterations: int = 150
+    sqp_finite_diff_step: float = 1e-5
+    mbh_stop: int = 5
+    mbh_perturb: float = 0.01
+    seed: int = 42
+
+    # -- Conversion -----------------------------------------------------------
+
+    def tof_upper_seconds(self, sequence_len: int) -> float:
+        """Maximum TOF in seconds, used for ephemeris table construction."""
+        if self.total_tof_bounds_days:
+            return self.total_tof_bounds_days[1] * 86_400.0
+        if self.tof_bounds_per_leg_days:
+            return sum(b[1] for b in self.tof_bounds_per_leg_days) * 86_400.0
+        return 365.25 * 86_400.0 * (sequence_len - 1)
+
+    def to_native_kwargs(self, sequence_len: int) -> dict:
+        """Build bounds, constraint, and algorithm kwargs for ``_native.solve_mga()``."""
+        kw: dict = {}
+
+        # Bounds
+        kw["launch_vinf_bounds"] = self.launch_vinf_bounds
+        kw["launch_dir_u_bounds"] = list(self.launch_dir_u_bounds)
+        kw["launch_dir_v_bounds"] = list(self.launch_dir_v_bounds)
+
+        if self.tof_bounds_per_leg_days:
+            kw["tof_bounds_per_leg_days"] = self.tof_bounds_per_leg_days
+            kw["tof_bounds_days"] = [
+                min(b[0] for b in self.tof_bounds_per_leg_days),
+                max(b[1] for b in self.tof_bounds_per_leg_days),
+            ]
+        elif self.tof_bounds_days:
+            kw["tof_bounds_days"] = self.tof_bounds_days
+        else:
+            kw["tof_bounds_days"] = [30.0, 365.25 * (sequence_len - 1)]
+
+        if self.alpha_bounds_per_leg:
+            kw["alpha_bounds_per_leg"] = self.alpha_bounds_per_leg
+        if self.rp_bounds_per_flyby:
+            kw["rp_bounds_per_flyby"] = self.rp_bounds_per_flyby
+        if self.gamma_bounds_per_flyby:
+            kw["gamma_bounds_per_flyby"] = self.gamma_bounds_per_flyby
+
+        # Constraints
+        if self.max_c3 is not None:
+            kw["max_c3"] = self.max_c3
+        if self.max_arrival_vinf is not None:
+            kw["max_arrival_vinf"] = self.max_arrival_vinf
+        if self.total_tof_bounds_days:
+            kw["total_tof_bounds_days"] = list(self.total_tof_bounds_days)
+
+        # Algorithm
+        kw["algorithm"] = self.algorithm
+        kw["population_size"] = self.population_size
+        kw["generations"] = self.generations
+        kw["enable_sqp_refinement"] = self.enable_sqp_refinement
+        kw["sqp_refinement_count"] = self.sqp_refinement_count
+        kw["sqp_max_iterations"] = self.sqp_max_iterations
+        kw["sqp_finite_diff_step"] = self.sqp_finite_diff_step
+        kw["mbh_stop"] = self.mbh_stop
+        kw["mbh_perturb"] = self.mbh_perturb
+        kw["seed"] = self.seed
+
+        return kw
+
+
+
+@dataclass
+class MGASequenceEnumeration:
+    """Enumeration of valid MGA flyby sequences."""
+    departure_body: str = ""
+    arrival_body: str = ""
+    flyby_candidates: list[str] = field(default_factory=list)
+    max_flybys: int = 0
+    allow_resonant: bool = False
+    sequences: list[list[str]] = field(default_factory=list)
+    count: int = 0
+
 
 class Transfer:
     """Unified transfer analysis: Lambert, porkchop, flyby, Tisserand.
@@ -45,8 +156,8 @@ class Transfer:
 
         t = (
             Transfer("earth", "mars")
-            .depart_at(Epoch(value=0.0))
-            .arrive_at(Epoch(value=2.5e7))
+            .depart_at(0.0)
+            .arrive_at(2.5e7)
         )
 
         result = t.lambert()
@@ -76,11 +187,11 @@ class Transfer:
             if central_body is not None and str(central_body).strip()
             else _native.BodyRegistry().infer_central_body(self._dep_key, self._arr_key)
         )
-        self._departure_epoch: Optional[Epoch] = None
-        self._arrival_epoch: Optional[Epoch] = None
-        self._direction = LambertDirection.PROGRADE
-        self._path = LambertPath.SHORT
-        self._branch = LambertBranch.RIGHT
+        self._departure_epoch: Optional[float] = None
+        self._arrival_epoch: Optional[float] = None
+        self._direction = "prograde"
+        self._path = "short"
+        self._branch = "right"
         self._revolutions = 0
         self._cached_lambert: Optional[LambertTransferResult] = None
         self._ctx = _native.Context()
@@ -90,27 +201,27 @@ class Transfer:
 
     # -- Configuration -------------------------------------------------------
 
-    def depart_at(self, epoch: Epoch) -> Transfer:
+    def depart_at(self, epoch: float) -> Transfer:
         self._departure_epoch = epoch
         self._invalidate_cache()
         return self
 
-    def arrive_at(self, epoch: Epoch) -> Transfer:
+    def arrive_at(self, epoch: float) -> Transfer:
         self._arrival_epoch = epoch
         self._invalidate_cache()
         return self
 
-    def set_direction(self, direction: LambertDirection) -> Transfer:
+    def set_direction(self, direction: str) -> Transfer:
         self._direction = direction
         self._invalidate_cache()
         return self
 
-    def set_path(self, path: LambertPath) -> Transfer:
+    def set_path(self, path: str) -> Transfer:
         self._path = path
         self._invalidate_cache()
         return self
 
-    def set_branch(self, branch: LambertBranch) -> Transfer:
+    def set_branch(self, branch: str) -> Transfer:
         self._branch = branch
         self._invalidate_cache()
         return self
@@ -130,14 +241,14 @@ class Transfer:
         raw = _native.solve_lambert_transfer(
             self._dep_key,
             self._arr_key,
-            self._departure_epoch.value,
-            self._arrival_epoch.value,
+            self._departure_epoch,
+            self._arrival_epoch,
             self._ctx,
             central_body=self._cb_key,
             revolutions=self._revolutions,
-            prograde=(self._direction == LambertDirection.PROGRADE),
-            path=self._path.value,
-            branch=self._branch.value,
+            prograde=(self._direction == "prograde"),
+            path=self._path,
+            branch=self._branch,
         )
 
         result = LambertTransferResult(
@@ -168,8 +279,8 @@ class Transfer:
         arrival_grid_size: int = 31,
     ) -> LambertPorkchopResult:
         """Compute a porkchop plot over departure/arrival windows."""
-        dep = self._departure_epoch.value
-        arr = self._arrival_epoch.value
+        dep = self._departure_epoch
+        arr = self._arrival_epoch
 
         dep_offsets = (
             np.linspace(-departure_window_days, departure_window_days, departure_grid_size)
@@ -189,9 +300,9 @@ class Transfer:
             self._ctx,
             central_body=self._cb_key,
             revolutions=self._revolutions,
-            prograde=(self._direction == LambertDirection.PROGRADE),
-            path=self._path.value,
-            branch=self._branch.value,
+            prograde=(self._direction == "prograde"),
+            path=self._path,
+            branch=self._branch,
         )
 
         return LambertPorkchopResult(
@@ -315,9 +426,9 @@ class Transfer:
         sequence: list[str],
         *,
         config: Optional[MgaOptimizeConfig] = None,
-        launch_window: Optional[tuple[Epoch, Epoch]] = None,
-        trajectory_model: MGATrajectoryModel = MGATrajectoryModel.MGADSM,
-        mission_mode: MGAMissionMode = MGAMissionMode.TOTAL_DV_ORBIT_INSERTION,
+        launch_window: Optional[tuple[float, float]] = None,
+        trajectory_model: str = "mgadsm",
+        mission_mode: str = "total_dv_orbit_insertion",
         departure_altitude_km: float = 200.0,
         arrival_altitude_km: float = 300.0,
         arrival_eccentricity: float = 0.0,
@@ -327,24 +438,21 @@ class Transfer:
         allow_right_branch: bool = True,
         allow_left_branch: bool = True,
         max_family_combinations: int = 256,
-        decision_bounds: Optional[MGADSMDecisionBoundsConfig] = None,
-        constraints: Optional[MGADSMConstraintConfig] = None,
-        algorithm: Optional[MGADSMAlgorithmConfig] = None,
-        custom_target: Optional[MGADSMCustomTargetConfig] = None,
+        custom_target: Optional[dict] = None,
     ) -> list[MgaSolutionResult]:
         """Optimize an MGA/MGA-DSM trajectory for a given flyby sequence."""
         normalized = [s.strip().lower() for s in sequence]
 
         # Launch window
         if launch_window is not None:
-            t0_lo, t0_hi = launch_window[0].value, launch_window[1].value
+            t0_lo, t0_hi = launch_window[0], launch_window[1]
         else:
-            t0_lo = self._departure_epoch.value
-            t0_hi = self._departure_epoch.value
+            t0_lo = self._departure_epoch
+            t0_hi = self._departure_epoch
 
         # Build or adopt config
         if config is None:
-            config = MgaOptimizeConfig.from_legacy(decision_bounds, constraints, algorithm)
+            config = MgaOptimizeConfig()
 
         tof_upper = config.tof_upper_seconds(len(normalized))
         native_kwargs = config.to_native_kwargs(len(normalized))
@@ -355,8 +463,8 @@ class Transfer:
             total_tof_upper_seconds=tof_upper,
             ctx=self._ctx,
             central_body=self._cb_key,
-            trajectory_model=trajectory_model.value,
-            mission_mode=mission_mode.value,
+            trajectory_model=trajectory_model,
+            mission_mode=mission_mode,
             departure_altitude_km=departure_altitude_km,
             arrival_altitude_km=arrival_altitude_km,
             arrival_eccentricity=arrival_eccentricity,
@@ -366,7 +474,7 @@ class Transfer:
             allow_right_branch=allow_right_branch,
             allow_left_branch=allow_left_branch,
             max_family_combinations=max_family_combinations,
-            custom_target=custom_target.model_dump() if custom_target else None,
+            custom_target=custom_target,
             **native_kwargs,
         )
 
@@ -390,7 +498,6 @@ class Transfer:
 
         launch = solution.launch_epoch_et
         legs_raw = [leg.to_native_dict() for leg in solution.legs]
-        launch_epoch_obj = solution.launch_epoch
 
         raw = _native.propagate_mga(
             sequence=sequence,
@@ -428,7 +535,7 @@ class Transfer:
             trajectory=trajectory,
             body_ephemeris=body_ephemeris,
             sequence=sequence,
-            launch_epoch=launch_epoch_obj,
+            launch_epoch=solution.launch_epoch,
             total_tof_days=solution.total_tof_days,
         )
 

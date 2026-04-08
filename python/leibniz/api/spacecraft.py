@@ -1,12 +1,36 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Optional
 
-from ..types.models.epoch import Epoch
-from ..types.models.frames import ReferenceFrame
-from ..types.models.satellite import Satellite
-from ..types.models.state import StateVector
 from .instruments.instrument import Instrument
+
+
+@dataclass
+class Satellite:
+    """Spacecraft/satellite configuration for propagation simulations."""
+    name: str = "spacecraft"
+    mass_kg: float = 1000.0
+    area_m2: float = 10.0
+    cd: float = 2.2
+    cr: float = 1.2
+    color: Optional[str] = None
+
+
+@dataclass
+class StateVector:
+    """Six-element Cartesian state [position, velocity] in a reference frame."""
+    state_vector: list[float] = field(default_factory=list)
+    frame: str = "J2000"
+    epoch: Optional[float] = None
+
+    @property
+    def position(self) -> list[float]:
+        return self.state_vector[:3]
+
+    @property
+    def velocity(self) -> list[float]:
+        return self.state_vector[3:]
 
 
 class Spacecraft:
@@ -19,7 +43,7 @@ class Spacecraft:
     Usage::
 
         sc = Spacecraft("hubble", mass_kg=11110, area_m2=60)
-        sc.set_state([6678, 0, 0, 0, 7.73, 0], epoch=Epoch(value=0.0))
+        sc.set_state([6678, 0, 0, 0, 7.73, 0], epoch=0.0)
         sc.add_instrument(Instrument.circular("wfpc2", half_angle_deg=2.5))
     """
 
@@ -63,8 +87,8 @@ class Spacecraft:
         self,
         state: list[float],
         *,
-        frame: ReferenceFrame = ReferenceFrame.J2000,
-        epoch: Optional[Epoch] = None,
+        frame: str = "J2000",
+        epoch: Optional[float] = None,
     ) -> Spacecraft:
         self._state = StateVector(state_vector=state, frame=frame, epoch=epoch)
         return self

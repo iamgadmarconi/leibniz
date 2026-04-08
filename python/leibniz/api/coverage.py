@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from ..catalog.groundstations import GroundStation
-from ..types.configs.coverage import CoverageGridConfig
 from .instruments.instrument import Instrument
+
+
+@dataclass
+class CoverageGridConfig:
+    lat_bounds: tuple[float, float] = (-90.0, 90.0)
+    lon_bounds: tuple[float, float] = (-180.0, 180.0)
+    resolution_deg: float = 1.0
 
 
 class CoverageAnalyzer:

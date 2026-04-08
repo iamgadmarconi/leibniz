@@ -1,16 +1,43 @@
-from typing import Optional
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional, Union
 
 from ..catalog.bodies import BODY_CATALOG, LeibnizBody
 from ..core.errors import ValidationError
-from ..types.models.dynamics import (
-    CR3BPDynamics,
-    CustomDynamics,
-    Dynamics,
-    NBodyDynamics,
-    TwoBodyDynamics,
-)
-from ..types.models.epoch import Epoch
-from ..types.models.frames import ReferenceFrame
+
+
+# -- Dynamics dataclasses ---------------------------------------------------
+
+@dataclass
+class TwoBodyDynamics:
+    """Keplerian two-body dynamics around a central body."""
+    type: str = "two_body"
+    mu: float = 0.0
+
+@dataclass
+class CR3BPDynamics:
+    """Circular Restricted Three-Body Problem dynamics."""
+    type: str = "cr3bp"
+    system: str = "earth_moon"
+    mu: Optional[float] = None
+
+@dataclass
+class NBodyDynamics:
+    """Full N-body gravitational dynamics."""
+    type: str = "nbody"
+    bodies: list[str] = field(default_factory=list)
+    epoch: float = 0.0
+    frame: str = "ECLIPJ2000"
+
+@dataclass
+class CustomDynamics:
+    """User-defined dynamics via symbolic equations."""
+    type: str = "custom"
+    equations: list[str] = field(default_factory=list)
+    constants: dict[str, float] = field(default_factory=dict)
+
+Dynamics = Union[TwoBodyDynamics, CR3BPDynamics, NBodyDynamics, CustomDynamics]
 
 
 class Scenario:
@@ -23,7 +50,7 @@ class Scenario:
     Usage::
 
         scenario = (
-            Scenario(epoch=Epoch(value=0.0))
+            Scenario(epoch=0.0)
             .add_body("earth", central=True)
             .add_body("moon")
             .set_two_body(body="earth")
@@ -35,8 +62,8 @@ class Scenario:
     def __init__(
         self,
         *,
-        epoch: Optional[Epoch] = None,
-        frame: ReferenceFrame = ReferenceFrame.J2000,
+        epoch: Optional[float] = None,
+        frame: str = "J2000",
     ) -> None:
         self._epoch = epoch
         self._frame = frame
@@ -48,17 +75,17 @@ class Scenario:
     # -- Properties ----------------------------------------------------------
 
     @property
-    def epoch(self) -> Optional[Epoch]:
+    def epoch(self) -> Optional[float]:
         return self._epoch
 
     @epoch.setter
-    def epoch(self, value: Optional[Epoch]) -> None:
+    def epoch(self, value: Optional[float]) -> None:
         self._epoch = value
         if isinstance(self._dynamics, NBodyDynamics) and value is not None:
             self._dynamics.epoch = value
 
     @property
-    def frame(self) -> ReferenceFrame:
+    def frame(self) -> str:
         return self._frame
 
     @property
@@ -99,10 +126,10 @@ class Scenario:
         self._bodies[key] = entry
         if central:
             self._central_body = key
-        
+
         if isinstance(self._dynamics, NBodyDynamics) and key not in self._dynamics.bodies:
             self._dynamics.bodies.append(key)
-        
+
         return self
 
     def add_bodies(self, names: list[str]) -> Scenario:
@@ -145,7 +172,7 @@ class Scenario:
         self._dynamics = TwoBodyDynamics(mu=mu)
         return self
 
-    def set_nbody(self, *, frame: Optional[ReferenceFrame] = None) -> Scenario:
+    def set_nbody(self, *, frame: Optional[str] = None) -> Scenario:
         """N-body dynamics using all bodies in the scenario."""
         if not self._bodies:
             raise ValidationError("Add at least one body before setting n-body dynamics.")
@@ -236,9 +263,9 @@ class Scenario:
     # -- Introspection -------------------------------------------------------
 
     def __repr__(self) -> str:
-        parts = [f"frame={self._frame.value}"]
+        parts = [f"frame={self._frame}"]
         if self._epoch is not None:
-            parts.append(f"epoch={self._epoch.value}")
+            parts.append(f"epoch={self._epoch}")
         parts.append(f"{len(self._bodies)} bodies")
         if self._dynamics is not None:
             parts.append(f"dynamics={self._dynamics.type}")
