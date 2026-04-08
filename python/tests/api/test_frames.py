@@ -1,0 +1,140 @@
+"""Regression checks for frame transforms and ground tracks on propagated trajectories."""
+
+import pytest
+import numpy as np
+
+import leibniz._native as _native
+from leibniz.api.scenario import Scenario
+from leibniz.api.spacecraft import Spacecraft
+from leibniz.api.propagator import Propagator
+from leibniz.api.frames import Frames, GroundTrack
+from leibniz.api.results import TrajectoryResult
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+MU_EARTH = 398600.4418
+LEO_STATE = [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]
+ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)
+
+
+@pytest.fixture(scope="module")
+def leo_trajectory() -> _native.Trajectory:
+    scenario = (
+        Scenario(epoch=0.0)
+        .add_body("earth", central=True)
+        .set_two_body(body="earth")
+    )
+    sc = Spacecraft("sat", mass_kg=500.0)
+    sc.set_state(LEO_STATE, epoch=0.0)
+    prop = Propagator()
+    result = prop.propagate(scenario, sc, time_span=(0, ONE_ORBIT), num_points=200)
+    return result.trajectory
+
+
+# ---------------------------------------------------------------------------
+# Frames construction
+# ---------------------------------------------------------------------------
+
+
+class TestFramesConstruction:
+    def test_create_frames(self):
+        f = Frames("earth")
+        assert f.reference_body == "earth"
+
+    def test_body_name_normalized(self):
+        f = Frames("  EARTH  ")
+        assert f.reference_body == "earth"
+
+    def test_repr(self):
+        f = Frames("earth")
+        assert "earth" in repr(f)
+
+
+# ---------------------------------------------------------------------------
+# Frame transforms
+# ---------------------------------------------------------------------------
+
+
+class TestFrameTransform:
+    def test_lvlh_transform(self, leo_trajectory):
+        frames = Frames("earth")
+        transformed = frames.transform(leo_trajectory, "lvlh")
+        assert transformed.n_points == leo_trajectory.n_points
+
+    def test_vnb_transform(self, leo_trajectory):
+        frames = Frames("earth")
+        transformed = frames.transform(leo_trajectory, "vnb")
+        assert transformed.n_points == leo_trajectory.n_points
+
+    def test_rtn_transform(self, leo_trajectory):
+        frames = Frames("earth")
+        transformed = frames.transform(leo_trajectory, "rtn")
+        assert transformed.n_points == leo_trajectory.n_points
+
+    def test_unsupported_frame_raises(self, leo_trajectory):
+        frames = Frames("earth")
+        with pytest.raises(ValueError, match="Unsupported frame"):
+            frames.transform(leo_trajectory, "nonexistent_frame")
+
+
+# ---------------------------------------------------------------------------
+# Frame transforms via TrajectoryResult wrapper
+# ---------------------------------------------------------------------------
+
+
+class TestFrameTransformWrapped:
+    def test_lvlh_result_type(self, leo_trajectory):
+        frames = Frames("earth")
+        transformed = frames.transform(leo_trajectory, "lvlh")
+        result = TrajectoryResult(transformed)
+        assert isinstance(result, TrajectoryResult)
+        assert result.num_points == 200
+
+    def test_transformed_states_differ(self, leo_trajectory):
+        frames = Frames("earth")
+        transformed = frames.transform(leo_trajectory, "lvlh")
+
+        orig_states = np.asarray(leo_trajectory.states)
+        new_states = np.asarray(transformed.states)
+        # Transformed states should differ from original J2000 states
+        assert not np.allclose(orig_states, new_states)
+
+
+# ---------------------------------------------------------------------------
+# Ground track
+# ---------------------------------------------------------------------------
+
+
+class TestGroundTrack:
+    def test_ground_track_returns_data(self, leo_trajectory):
+        frames = Frames("earth")
+        gt = frames.ground_track(leo_trajectory)
+        assert isinstance(gt, GroundTrack)
+
+    def test_ground_track_default(self):
+        gt = GroundTrack()
+        assert gt.latitudes == []
+        assert gt.longitudes == []
+        assert gt.altitudes is None
+        assert gt.terminator is None
+
+
+# ---------------------------------------------------------------------------
+# Resolve frame helper
+# ---------------------------------------------------------------------------
+
+
+class TestResolveFrame:
+    def test_all_frame_types(self):
+        frames = Frames("earth")
+        for ft in ["lvlh", "vnb", "rtn", "body_fixed_rotating",
+                    "body_inertial", "sun_inertial", "body_orbital_rotating"]:
+            frame = frames._resolve_frame(ft)
+            assert frame is not None
+
+    def test_cr3bp_rotating(self):
+        frames = Frames("earth", primary_body="earth", secondary_body="moon")
+        frame = frames._resolve_frame("cr3bp_rotating")
+        assert frame is not None

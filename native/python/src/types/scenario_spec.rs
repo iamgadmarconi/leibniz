@@ -58,9 +58,7 @@ impl PyScenarioSpec {
         match dynamics_type {
             "two_body" => {
                 if mu.is_none() {
-                    return Err(PyValueError::new_err(
-                        "two_body dynamics requires mu",
-                    ));
+                    return Err(PyValueError::new_err("two_body dynamics requires mu"));
                 }
             }
             "cr3bp" => {
@@ -72,9 +70,7 @@ impl PyScenarioSpec {
             }
             "nbody" => {
                 if body_names.as_ref().is_none_or(|b| b.is_empty()) {
-                    return Err(PyValueError::new_err(
-                        "nbody dynamics requires body_names",
-                    ));
+                    return Err(PyValueError::new_err("nbody dynamics requires body_names"));
                 }
                 if central_body.is_none() {
                     return Err(PyValueError::new_err(
@@ -170,10 +166,7 @@ impl PySpacecraftSpec {
 
 impl PyScenarioSpec {
     /// Access the perturbations dict bound to the GIL.
-    pub(crate) fn perturbations_dict<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> Option<Bound<'py, PyDict>> {
+    pub(crate) fn perturbations_dict<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyDict>> {
         self.perturbations.as_ref().map(|p| p.bind(py).clone())
     }
 }

@@ -1691,15 +1691,15 @@ fn propagate_scenario_batch<'py>(
         vec![time_span.0]
     } else {
         let step = (time_span.1 - time_span.0) / (num_points - 1) as f64;
-        (0..num_points).map(|i| time_span.0 + step * i as f64).collect()
+        (0..num_points)
+            .map(|i| time_span.0 + step * i as f64)
+            .collect()
     };
 
-    let integrator_cfg = integrator
-        .map(|i| i.config)
-        .unwrap_or_else(|| {
-            IntegratorConfig::from_method_str("dop853", 4, 1e-12, 1e-12, 1e300, 1e-15, 10_000_000)
-                .expect("default integrator config should always be valid")
-        });
+    let integrator_cfg = integrator.map(|i| i.config).unwrap_or_else(|| {
+        IntegratorConfig::from_method_str("dop853", 4, 1e-12, 1e-12, 1e300, 1e-15, 10_000_000)
+            .expect("default integrator config should always be valid")
+    });
 
     let diag_opts = diagnostics
         .as_ref()
@@ -1743,9 +1743,7 @@ fn propagate_scenario_batch<'py>(
         scenario
             .cr3bp_system
             .as_ref()
-            .map(|sys| {
-                native_core::cr3bp::systems::named_system(sys).map_err(to_py_err)
-            })
+            .map(|sys| native_core::cr3bp::systems::named_system(sys).map_err(to_py_err))
             .transpose()?
     } else {
         None
@@ -1924,9 +1922,7 @@ fn propagate_scenario_batch<'py>(
     for (idx, item) in batch_response.results.into_iter().enumerate() {
         match item {
             BatchItemResult::Ok(resp) => {
-                let has_burns = spacecraft_list
-                    .get(idx)
-                    .is_some_and(|sc| sc.has_burns());
+                let has_burns = spacecraft_list.get(idx).is_some_and(|sc| sc.has_burns());
                 let mut result = PropagationResult::from_response(resp);
 
                 // CR3BP body tagging.
@@ -1943,8 +1939,7 @@ fn propagate_scenario_batch<'py>(
                 }
 
                 // Resample if burns changed the point count.
-                let needs_resample =
-                    has_burns && !result.resolved_maneuver_epochs.is_empty();
+                let needs_resample = has_burns && !result.resolved_maneuver_epochs.is_empty();
                 if needs_resample {
                     if let Some(ref traj) = result.trajectory {
                         if traj.inner.n_points() != num_points && num_points >= 2 {
@@ -1956,9 +1951,8 @@ fn propagate_scenario_batch<'py>(
                                 (0..num_points).map(|i| t0 + step * i as f64).collect();
                             let resampled =
                                 traj.inner.sample_at(&target_times).map_err(to_py_err)?;
-                            result.trajectory = Some(crate::types::trajectory::Trajectory {
-                                inner: resampled,
-                            });
+                            result.trajectory =
+                                Some(crate::types::trajectory::Trajectory { inner: resampled });
                         }
                     }
                 }
@@ -2001,4 +1995,88 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
     m.add_function(wrap_pyfunction!(validate_equations, m)?)?;
     Ok(())
+}
+
+/// Expected function names that `register` must export.
+///
+/// Later sessions will delete entries from this list as legacy bindings are
+/// removed, so the test acts as a regression gate.
+#[cfg(test)]
+const EXPECTED_EXPORTS: &[&str] = &[
+    "resample_trajectory",
+    "trajectory_derived_quantities",
+    "integrate_native",
+    "integrate_jit",
+    "integrate_nbody",
+    "integrate_native_with_maneuvers",
+    "integrate_nbody_with_maneuvers",
+    "integrate_batch",
+    "integrate_batch_heterogeneous",
+    "propagate_batch_typed",
+    "propagate_scenario_batch",
+    "list_models",
+    "validate_equations",
+];
+
+#[cfg(test)]
+mod tests {
+    use pyo3::{prelude::*, types::PyModule};
+
+    use super::{EXPECTED_EXPORTS, register};
+
+    #[test]
+    fn register_exports_all_expected_functions() {
+        Python::initialize();
+        Python::attach(|py| {
+            let m = PyModule::new(py, "_test_propagation").unwrap();
+            register(&m.as_borrowed()).unwrap();
+            for &name in EXPECTED_EXPORTS {
+                assert!(
+                    m.getattr(name).is_ok(),
+                    "register() did not export expected function '{name}'"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn register_does_not_export_unexpected_functions() {
+        Python::initialize();
+        Python::attach(|py| {
+            let m = PyModule::new(py, "_test_propagation_neg").unwrap();
+            register(&m.as_borrowed()).unwrap();
+            assert!(
+                m.getattr("nonexistent_function_xyz").is_err(),
+                "module should not have random attribute"
+            );
+        });
+    }
+
+    #[test]
+    fn propagate_batch_typed_export_is_callable() {
+        Python::initialize();
+        Python::attach(|py| {
+            let m = PyModule::new(py, "_test_batch_export").unwrap();
+            register(&m.as_borrowed()).unwrap();
+            let func = m.getattr("propagate_batch_typed").unwrap();
+            assert!(
+                func.is_callable(),
+                "propagate_batch_typed should be callable"
+            );
+        });
+    }
+
+    #[test]
+    fn propagate_scenario_batch_export_is_callable() {
+        Python::initialize();
+        Python::attach(|py| {
+            let m = PyModule::new(py, "_test_scenario_export").unwrap();
+            register(&m.as_borrowed()).unwrap();
+            let func = m.getattr("propagate_scenario_batch").unwrap();
+            assert!(
+                func.is_callable(),
+                "propagate_scenario_batch should be callable"
+            );
+        });
+    }
 }

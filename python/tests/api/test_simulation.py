@@ -1,0 +1,200 @@
+"""Tests for Simulation.run() with plain propagation and planner-attached burns."""
+
+import pytest
+import numpy as np
+
+import leibniz._native as _native
+from leibniz.api.scenario import Scenario
+from leibniz.api.spacecraft import Spacecraft
+from leibniz.api.propagator import Propagator
+from leibniz.api.simulation import Simulation, SimulationResult
+from leibniz.api.planner import Planner
+from leibniz.core.errors import ValidationError
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+MU_EARTH = 398600.4418
+LEO_STATE = [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]
+ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)
+
+
+def _leo_scenario() -> Scenario:
+    return (
+        Scenario(epoch=0.0)
+        .add_body("earth", central=True)
+        .set_two_body(body="earth")
+    )
+
+
+def _leo_spacecraft(name: str = "sat") -> Spacecraft:
+    sc = Spacecraft(name, mass_kg=500.0)
+    sc.set_state(LEO_STATE, epoch=0.0)
+    return sc
+
+
+# ---------------------------------------------------------------------------
+# Simulation — construction and spacecraft management
+# ---------------------------------------------------------------------------
+
+
+class TestSimulationSetup:
+    def test_create_simulation(self):
+        sim = Simulation(_leo_scenario())
+        assert sim.scenario is not None
+        assert sim.propagator is not None
+
+    def test_add_spacecraft(self):
+        sim = Simulation(_leo_scenario())
+        sc = _leo_spacecraft()
+        sim.add_spacecraft(sc)
+        assert "sat" in sim.spacecraft
+
+    def test_add_duplicate_raises(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft())
+        with pytest.raises(ValidationError, match="already in simulation"):
+            sim.add_spacecraft(_leo_spacecraft())
+
+    def test_add_spacecraft_many(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft_many([_leo_spacecraft("a"), _leo_spacecraft("b")])
+        assert len(sim.spacecraft) == 2
+
+    def test_get_spacecraft(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft())
+        sc = sim.get_spacecraft("sat")
+        assert sc.name == "sat"
+
+    def test_get_missing_spacecraft_raises(self):
+        sim = Simulation(_leo_scenario())
+        with pytest.raises(ValidationError, match="not in simulation"):
+            sim.get_spacecraft("nonexistent")
+
+    def test_repr(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft())
+        r = repr(sim)
+        assert "sat" in r
+        assert "two_body" in r
+
+    def test_run_no_spacecraft_raises(self):
+        sim = Simulation(_leo_scenario())
+        with pytest.raises(ValidationError, match="No spacecraft"):
+            sim.run(time_span=(0, 3600))
+
+
+# ---------------------------------------------------------------------------
+# Simulation.run() — plain propagation
+# ---------------------------------------------------------------------------
+
+
+class TestSimulationRun:
+    def test_single_spacecraft(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft())
+        result = sim.run(time_span=(0, 3600), num_points=100)
+
+        assert isinstance(result, SimulationResult)
+        assert "sat" in result.spacecraft_names
+        traj = result.trajectory("sat")
+        assert traj.num_points == 100
+
+    def test_single_spacecraft_default_name(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft())
+        result = sim.run(time_span=(0, 3600), num_points=50)
+        traj = result.trajectory()  # no name needed for single spacecraft
+        assert traj.num_points == 50
+
+    def test_multi_spacecraft(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft("sat-1"))
+        sim.add_spacecraft(_leo_spacecraft("sat-2"))
+        result = sim.run(time_span=(0, 3600), num_points=80)
+
+        assert len(result.spacecraft_names) == 2
+        assert result.trajectory("sat-1").num_points == 80
+        assert result.trajectory("sat-2").num_points == 80
+
+    def test_multi_spacecraft_no_name_raises(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft("a"))
+        sim.add_spacecraft(_leo_spacecraft("b"))
+        result = sim.run(time_span=(0, 3600))
+        with pytest.raises(ValueError, match="Multiple spacecraft"):
+            result.trajectory()
+
+    def test_missing_trajectory_raises(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft())
+        result = sim.run(time_span=(0, 3600))
+        with pytest.raises(KeyError, match="nonexistent"):
+            result.trajectory("nonexistent")
+
+
+# ---------------------------------------------------------------------------
+# Simulation.run() — with planner-attached burns
+# ---------------------------------------------------------------------------
+
+
+class TestSimulationWithBurns:
+    def test_planner_with_epoch_burn(self):
+        sim = Simulation(_leo_scenario())
+        planner = Planner()
+        planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
+
+        sc = _leo_spacecraft()
+        sim.add_spacecraft(sc, planner=planner)
+        result = sim.run(time_span=(0, ONE_ORBIT), num_points=200)
+
+        traj = result.trajectory()
+        assert traj.num_points == 200
+
+    def test_set_planner_after_add(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft())
+
+        planner = Planner()
+        planner.add_impulsive_burn(0.0, 0.05, 0.0, frame="vnb", epoch=1000.0)
+        sim.set_planner("sat", planner)
+
+        assert sim.get_planner("sat") is not None
+
+    def test_set_planner_missing_spacecraft_raises(self):
+        sim = Simulation(_leo_scenario())
+        with pytest.raises(ValidationError, match="not in simulation"):
+            sim.set_planner("nonexistent", Planner())
+
+
+# ---------------------------------------------------------------------------
+# SimulationResult — bound element conversion
+# ---------------------------------------------------------------------------
+
+
+class TestSimulationResultKeplerian:
+    def test_keplerian_conversion(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft())
+        result = sim.run(time_span=(0, 3600), num_points=50)
+
+        elems = result.keplerian()
+        assert len(elems) == 50
+        # Semi-major axis should be ~6678 km for a circular LEO
+        assert abs(elems[0].a - 6678.0) < 10.0
+
+
+# ---------------------------------------------------------------------------
+# SimulationResult — repr
+# ---------------------------------------------------------------------------
+
+
+class TestSimulationResultRepr:
+    def test_repr(self):
+        sim = Simulation(_leo_scenario())
+        sim.add_spacecraft(_leo_spacecraft())
+        result = sim.run(time_span=(0, 3600))
+        r = repr(result)
+        assert "sat" in r

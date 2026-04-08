@@ -151,3 +151,15 @@ impl PyContext {
         "Context()"
     }
 }
+
+impl PyContext {
+    /// Test-only constructor that bypasses `#[pymethods]` visibility.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        let spice = global_native_spice().expect("SPICE init failed in test");
+        let bodies = global_body_registry();
+        Self {
+            inner: Context::new(spice, bodies),
+        }
+    }
+}
