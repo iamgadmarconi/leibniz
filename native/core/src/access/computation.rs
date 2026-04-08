@@ -13,6 +13,7 @@
 
 use crate::{
     access::{AccessConstraint, StateProvider},
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     numerics::{
         math::{norm3, sub3},
@@ -107,6 +108,7 @@ pub fn compute_access(
     time_span: (f64, f64),
     sample_step_s: f64,
     config: &AccessConfig,
+    ctx: &Context<'_>,
 ) -> LeibnizResult<Vec<AccessWindow>> {
     // Input validation
     if time_span.1 <= time_span.0 {
@@ -134,17 +136,17 @@ pub fn compute_access(
     // Composite g function: AND of all constraints = max(g_i).
     // Returns INFINITY on provider failure (fail-safe: no access).
     let eval_g = |epoch_et: f64| -> f64 {
-        let obs = match observer.state_at(epoch_et) {
+        let obs = match observer.state_at(epoch_et, ctx) {
             Ok(s) => s,
             Err(_) => return f64::INFINITY,
         };
-        let tgt = match target.state_at(epoch_et) {
+        let tgt = match target.state_at(epoch_et, ctx) {
             Ok(s) => s,
             Err(_) => return f64::INFINITY,
         };
         constraints
             .iter()
-            .map(|c| c.g(epoch_et, &obs, &tgt))
+            .map(|c| c.g(epoch_et, &obs, &tgt, ctx))
             .fold(f64::NEG_INFINITY, f64::max)
     };
 
@@ -172,7 +174,7 @@ pub fn compute_access(
             // Rising crossing: access ends
             if let Some(t_start) = access_start.take() {
                 let t_end = refine_crossing(&eval_g, times[i], times[i + 1], config);
-                let window = characterize_window(t_start, t_end, observer, target, config);
+                let window = characterize_window(t_start, t_end, observer, target, config, ctx);
                 windows.push(window);
             }
         }
@@ -181,7 +183,7 @@ pub fn compute_access(
     // Handle still-in-access at end
     if let Some(t_start) = access_start {
         let t_end = times[n_samples - 1];
-        let window = characterize_window(t_start, t_end, observer, target, config);
+        let window = characterize_window(t_start, t_end, observer, target, config, ctx);
         windows.push(window);
     }
 
@@ -216,11 +218,12 @@ fn characterize_window(
     observer: &dyn StateProvider,
     target: &dyn StateProvider,
     config: &AccessConfig,
+    ctx: &Context<'_>,
 ) -> AccessWindow {
     // Range function: Euclidean distance between observer and target.
     let range_fn = |t: f64| -> f64 {
-        let obs = observer.state_at(t).unwrap_or([0.0; 6]);
-        let tgt = target.state_at(t).unwrap_or([0.0; 6]);
+        let obs = observer.state_at(t, ctx).unwrap_or([0.0; 6]);
+        let tgt = target.state_at(t, ctx).unwrap_or([0.0; 6]);
         let rel = sub3([tgt[0], tgt[1], tgt[2]], [obs[0], obs[1], obs[2]]);
         norm3(rel)
     };
@@ -258,7 +261,33 @@ mod tests {
     use std::f64::consts::PI;
 
     use super::*;
-    use crate::access::constraint::RangeConstraint;
+    use crate::{
+        access::constraint::RangeConstraint, bodies::BodyRegistry, context::Context,
+        spice::SpiceBackend,
+    };
+
+    struct NullSpice;
+    impl SpiceBackend for NullSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            unimplemented!()
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            unimplemented!()
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            unimplemented!()
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            unimplemented!()
+        }
+    }
+
+    fn test_ctx() -> (NullSpice, BodyRegistry) {
+        (NullSpice, BodyRegistry::new())
+    }
 
     // -----------------------------------------------------------------------
     // Mock providers
@@ -271,7 +300,7 @@ mod tests {
     }
 
     impl StateProvider for LinearProvider {
-        fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
             Ok([
                 self.pos_start[0] + self.vel[0] * epoch_et,
                 self.pos_start[1] + self.vel[1] * epoch_et,
@@ -295,7 +324,7 @@ mod tests {
     }
 
     impl StateProvider for OscillatingProvider {
-        fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
             let phase = 2.0 * PI * epoch_et / self.period;
             Ok([
                 self.center[0] + self.amplitude * phase.cos(),
@@ -318,7 +347,7 @@ mod tests {
     }
 
     impl StateProvider for FixedProvider {
-        fn state_at(&self, _epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
             Ok(self.state)
         }
 
@@ -333,6 +362,8 @@ mod tests {
 
     #[test]
     fn single_pass_linear_approach_and_recede() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Observer at origin, target moves along X.
         // Target starts far away, approaches, then recedes.
         let observer = FixedProvider {
@@ -350,8 +381,16 @@ mod tests {
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
-        let windows =
-            compute_access(&observer, &target, &constraints, (0.0, 200.0), 1.0, &config).unwrap();
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 200.0),
+            1.0,
+            &config,
+            &ctx,
+        )
+        .unwrap();
 
         assert_eq!(windows.len(), 1, "expected exactly one access window");
 
@@ -389,6 +428,8 @@ mod tests {
 
     #[test]
     fn no_access_always_too_far() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let observer = FixedProvider {
             state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
@@ -408,6 +449,7 @@ mod tests {
             (0.0, 1000.0),
             10.0,
             &config,
+            &ctx,
         )
         .unwrap();
 
@@ -420,6 +462,8 @@ mod tests {
 
     #[test]
     fn always_in_access() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let observer = FixedProvider {
             state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
@@ -439,6 +483,7 @@ mod tests {
             (0.0, 1000.0),
             10.0,
             &config,
+            &ctx,
         )
         .unwrap();
 
@@ -464,6 +509,8 @@ mod tests {
 
     #[test]
     fn multiple_passes_oscillating() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Observer at origin, target oscillates along X with amplitude 600 km
         // and center at 0 km. Range constraint at 500 km.
         // Distance = |600 * cos(2*pi*t/period)|
@@ -482,8 +529,16 @@ mod tests {
         let config = AccessConfig::default();
 
         // Over 200s (2 full periods), expect multiple access windows.
-        let windows =
-            compute_access(&observer, &target, &constraints, (0.0, 200.0), 0.5, &config).unwrap();
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 200.0),
+            0.5,
+            &config,
+            &ctx,
+        )
+        .unwrap();
 
         // With 2 periods and the constraint, we get multiple windows.
         // Each period has 2 in-access arcs (when cos approaches zero from
@@ -510,6 +565,8 @@ mod tests {
 
     #[test]
     fn starts_in_access() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Observer at origin, target starts at 100 km and moves away.
         // Within 500 km until t = (500 - 100) / 5 = 80s.
         let observer = FixedProvider {
@@ -524,8 +581,16 @@ mod tests {
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
-        let windows =
-            compute_access(&observer, &target, &constraints, (0.0, 200.0), 1.0, &config).unwrap();
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 200.0),
+            1.0,
+            &config,
+            &ctx,
+        )
+        .unwrap();
 
         assert_eq!(windows.len(), 1, "expected one window");
         let w = &windows[0];
@@ -545,6 +610,8 @@ mod tests {
 
     #[test]
     fn ends_in_access() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Observer at origin, target starts far away and approaches.
         // At t=0: distance = 1000 km, vx = -5 km/s.
         // distance(t) = 1000 - 5*t
@@ -561,8 +628,16 @@ mod tests {
         let constraints: Vec<&dyn AccessConstraint> = vec![&range];
         let config = AccessConfig::default();
 
-        let windows =
-            compute_access(&observer, &target, &constraints, (0.0, 150.0), 1.0, &config).unwrap();
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 150.0),
+            1.0,
+            &config,
+            &ctx,
+        )
+        .unwrap();
 
         assert_eq!(windows.len(), 1, "expected one window");
         let w = &windows[0];
@@ -582,6 +657,8 @@ mod tests {
 
     #[test]
     fn multiple_constraints_and_semantics() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Observer at origin, target moves along X from 1000 to -1000.
         // RangeConstraint: max 500 km => in access when |1000 - 10*t| < 500 => 50 < t < 150
         //
@@ -600,8 +677,16 @@ mod tests {
         let constraints: Vec<&dyn AccessConstraint> = vec![&range_wide, &range_narrow];
         let config = AccessConfig::default();
 
-        let windows =
-            compute_access(&observer, &target, &constraints, (0.0, 200.0), 1.0, &config).unwrap();
+        let windows = compute_access(
+            &observer,
+            &target,
+            &constraints,
+            (0.0, 200.0),
+            1.0,
+            &config,
+            &ctx,
+        )
+        .unwrap();
 
         assert_eq!(
             windows.len(),
@@ -628,6 +713,8 @@ mod tests {
 
     #[test]
     fn rejects_zero_time_span() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let obs = FixedProvider { state: [0.0; 6] };
         let tgt = FixedProvider {
             state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -641,12 +728,15 @@ mod tests {
             (100.0, 100.0),
             1.0,
             &AccessConfig::default(),
+            &ctx,
         );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_negative_time_span() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let obs = FixedProvider { state: [0.0; 6] };
         let tgt = FixedProvider {
             state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -660,12 +750,15 @@ mod tests {
             (200.0, 100.0),
             1.0,
             &AccessConfig::default(),
+            &ctx,
         );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_zero_sample_step() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let obs = FixedProvider { state: [0.0; 6] };
         let tgt = FixedProvider {
             state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -679,12 +772,15 @@ mod tests {
             (0.0, 100.0),
             0.0,
             &AccessConfig::default(),
+            &ctx,
         );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_empty_constraints() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let obs = FixedProvider { state: [0.0; 6] };
         let tgt = FixedProvider {
             state: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -697,6 +793,7 @@ mod tests {
             (0.0, 100.0),
             1.0,
             &AccessConfig::default(),
+            &ctx,
         );
         assert!(result.is_err());
     }

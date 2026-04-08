@@ -4,7 +4,6 @@ use native_core::{
     atmosphere::{
         AtmosphereConfig, ExponentialAtmosphereConfig, WEATHER_AP_STRIDE, normalize_atmosphere_name,
     },
-    bodies::global_body_registry,
     dynamics::{
         perturbations::{DragConfig, PerturbationConfig, srp::EclipseModel as CoreEclipseModel},
         providers::MAX_PROVIDER_SAMPLE_POINTS,
@@ -12,6 +11,8 @@ use native_core::{
     units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
+
+use crate::types::context::PyContext;
 
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,9 +54,9 @@ impl ZonalHarmonics {
     /// 3 → J2+J3; 4 → J2+J3+J4).  Minimum degree is 2; maximum is 4
     /// (the registry only stores J2/J3/J4).
     #[staticmethod]
-    #[pyo3(signature = (body_name, degree))]
-    fn for_body(body_name: &str, degree: usize) -> PyResult<Self> {
-        let registry = global_body_registry();
+    #[pyo3(signature = (body_name, degree, ctx))]
+    fn for_body(body_name: &str, degree: usize, ctx: &PyContext) -> PyResult<Self> {
+        let registry = ctx.inner.bodies();
         let body = registry.get(body_name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "Unknown body '{body_name}'. Check body name or use manual constructor."
@@ -116,14 +117,15 @@ impl Egm2008 {
     ///
     /// Pass `coeff_path` to override automatic file resolution.
     #[staticmethod]
-    #[pyo3(signature = (body_name, degree, order=None, coeff_path=None))]
+    #[pyo3(signature = (body_name, degree, ctx, order=None, coeff_path=None))]
     fn for_body(
         body_name: &str,
         degree: usize,
+        ctx: &PyContext,
         order: Option<usize>,
         coeff_path: Option<String>,
     ) -> PyResult<Self> {
-        let registry = global_body_registry();
+        let registry = ctx.inner.bodies();
         let body = registry.get(body_name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "Unknown body '{body_name}'. Check body name or use manual constructor."
@@ -313,13 +315,13 @@ impl AtmosphericDrag {
     /// standard constructor with the same defaults.
     #[staticmethod]
     #[pyo3(signature = (
-        body_name, cd, area_m2, mass_kg,
+        body_name, cd, area_m2, mass_kg, ctx,
         atmosphere="exponential",
         rho0=None, h0=None, scale_height=None,
         f107=150.0, f107a=None, ap=4.0, ap_history=None,
         epoch_day=1.0, epoch_utsec=0.0,
         weather_sample_times=None, f107_series=None, f107a_series=None,
-        ap_series_flat=None, allow_fallback=false
+        ap_series_flat=None, allow_fallback=false,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn for_body(
@@ -327,6 +329,7 @@ impl AtmosphericDrag {
         cd: f64,
         area_m2: f64,
         mass_kg: f64,
+        ctx: &PyContext,
         atmosphere: &str,
         rho0: Option<f64>,
         h0: Option<f64>,
@@ -343,7 +346,7 @@ impl AtmosphericDrag {
         ap_series_flat: Option<Vec<f64>>,
         allow_fallback: bool,
     ) -> PyResult<Self> {
-        let registry = global_body_registry();
+        let registry = ctx.inner.bodies();
         let body = registry.get(body_name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "Unknown body '{body_name}'. Check body name or use manual constructor."
@@ -424,15 +427,16 @@ impl SolarRadiationPressure {
     }
     /// Construct from a body name by looking up the occulting body radius and sun radius.
     #[staticmethod]
-    #[pyo3(signature = (body_name, cr, area_m2, mass_kg, eclipse_model="conical"))]
+    #[pyo3(signature = (body_name, cr, area_m2, mass_kg, ctx, eclipse_model="conical"))]
     fn for_body(
         body_name: &str,
         cr: f64,
         area_m2: f64,
         mass_kg: f64,
+        ctx: &PyContext,
         eclipse_model: &str,
     ) -> PyResult<Self> {
-        let registry = global_body_registry();
+        let registry = ctx.inner.bodies();
         let body = registry.get(body_name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "Unknown body '{body_name}'. Check body name or use manual constructor."

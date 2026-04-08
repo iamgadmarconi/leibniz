@@ -6,7 +6,7 @@ use native_core::{
         ProviderKey, ProviderSpec, SampledRotationProviderSpec, SampledVectorProviderSpec,
         supported_provider_descriptors,
     },
-    spice::global_native_spice,
+    spice::SpiceBackend,
 };
 use numpy::PyReadonlyArray1;
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -281,6 +281,7 @@ pub(crate) fn build_provider_bundle_from_spice(
     epoch: f64,
     t0: f64,
     tf: f64,
+    spice: &dyn SpiceBackend,
 ) -> PyResult<ProviderBundleSpec> {
     let n = SPICE_PROVIDER_SAMPLES;
 
@@ -316,8 +317,6 @@ pub(crate) fn build_provider_bundle_from_spice(
         );
         return Ok(providers);
     }
-
-    let spice = global_native_spice().map_err(to_py_err)?;
 
     // Sun position relative to central body (position only)
     let sun_states = spice

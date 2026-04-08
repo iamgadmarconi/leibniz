@@ -1,18 +1,19 @@
 use native_core::{
-    bodies::global_body_registry,
     dynamics::perturbations::AccelDiagnostics,
     frames::{
         FrameAxes,
         accel_reframe::{BatchAccelReframeRequest, batch_reframe_accel_diagnostics},
     },
-    spice::global_native_spice,
 };
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
 };
 
-use crate::bindings::{frame_input::extract_frame_params, py_errors::to_py_err};
+use crate::{
+    bindings::{frame_input::extract_frame_params, py_errors::to_py_err},
+    types::context::PyContext,
+};
 
 /// Parse a Python dict into an AccelDiagnostics struct.
 fn parse_accel_dict(dict: &Bound<'_, PyDict>) -> PyResult<AccelDiagnostics> {
@@ -57,6 +58,7 @@ fn pack_accel_result(diag: &AccelDiagnostics) -> crate::types::result::Accelerat
     sample_times,
     trajectory_states_list,
     trajectory_times,
+    ctx,
     frame_params = None,
     reference_index = 0,
 ))]
@@ -68,18 +70,19 @@ fn reframe_accel_diagnostics<'py>(
     sample_times: Vec<f64>,
     trajectory_states_list: &Bound<'py, PyList>,
     trajectory_times: Vec<f64>,
+    ctx: &PyContext,
     frame_params: Option<&Bound<'py, PyDict>>,
     reference_index: usize,
 ) -> PyResult<Vec<Option<crate::types::result::AccelerationDiagnostics>>> {
+    let ctx = ctx.inner;
     let frame_params_map = extract_frame_params(frame_params)?;
     let frame = native_core::frames::Frame::parse(frame_type, reference_body, &frame_params_map)
         .map_err(to_py_err)?;
-    let spice = global_native_spice().map_err(to_py_err)?;
-    let registry = global_body_registry();
     let body_names = frame.required_body_names();
     let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-    let bundle = registry
-        .build_frame_bundle(&name_refs, &sample_times, spice)
+    let bundle = ctx
+        .bodies()
+        .build_frame_bundle(&name_refs, &sample_times, ctx.spice())
         .map_err(to_py_err)?;
 
     // Parse all diagnostics up-front.
@@ -120,7 +123,8 @@ fn reframe_accel_diagnostics<'py>(
         reference_times: Some(&trajectory_times),
     };
 
-    let results = batch_reframe_accel_diagnostics(Some(spice), &request).map_err(to_py_err)?;
+    let results =
+        batch_reframe_accel_diagnostics(Some(ctx.spice()), &request).map_err(to_py_err)?;
 
     // Pack results as typed objects.
     Ok(results
@@ -135,18 +139,20 @@ fn reframe_accel_diagnostics<'py>(
 /// ``epoch`` once, then applies it to every sample.  Use this for
 /// fixed-orientation frame pairs such as J2000 → ECLIPJ2000.
 #[pyfunction]
+#[pyo3(signature = (diagnostics, from_frame, to_frame, epoch, ctx))]
 fn reframe_accel_spice_constant<'py>(
     diagnostics: &Bound<'py, PyDict>,
     from_frame: &str,
     to_frame: &str,
     epoch: f64,
+    ctx: &PyContext,
 ) -> PyResult<crate::types::result::AccelerationDiagnostics> {
+    let ctx = ctx.inner;
     let diag = parse_accel_dict(diagnostics)?;
     let from_axes = FrameAxes::from_spice_name(from_frame).map_err(to_py_err)?;
     let to_axes = FrameAxes::from_spice_name(to_frame).map_err(to_py_err)?;
-    let spice = global_native_spice().map_err(to_py_err)?;
     let result = native_core::frames::accel_reframe::reframe_accel_constant(
-        Some(spice),
+        Some(ctx.spice()),
         &diag,
         &from_axes,
         &to_axes,

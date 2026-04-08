@@ -1,10 +1,9 @@
-use native_core::spice::SpiceBackend;
 use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array3};
 use pyo3::{prelude::*, types::PyDict};
 
 use crate::{
     bindings::{py_arrays::flat_to_pyarray2, py_errors::to_py_err},
-    types::trajectory::Trajectory,
+    types::{context::PyContext, trajectory::Trajectory},
 };
 
 #[pyclass(from_py_object)]
@@ -330,13 +329,15 @@ impl AccelerationDiagnostics {
     /// Returns a new `AccelerationDiagnostics` with rotated `values_flat`.
     /// Uses a single SPICE `pxform` call — suited for time-independent
     /// rotations (e.g. J2000 -> ECLIPJ2000).
+    #[pyo3(signature = (source_frame, target_frame, epoch_et, ctx))]
     fn to_frame(
         &self,
         source_frame: &str,
         target_frame: &str,
         epoch_et: f64,
+        ctx: &PyContext,
     ) -> PyResult<AccelerationDiagnostics> {
-        let spice = native_core::spice::global_native_spice().map_err(to_py_err)?;
+        let spice = ctx.inner.spice();
         let rot = spice
             .pxform(source_frame, target_frame, epoch_et)
             .map_err(to_py_err)?;

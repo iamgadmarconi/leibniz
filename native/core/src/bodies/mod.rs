@@ -14,6 +14,7 @@ use std::{collections::HashMap, sync::OnceLock};
 
 use crate::{
     errors::{LeibnizError, LeibnizResult},
+    frames::spin_angle_from_pxform,
     spice::SpiceBackend,
     transfers::mga::BodyEphemerisTable,
 };
@@ -151,6 +152,21 @@ impl CelestialBody {
     /// Minimum safe flyby periapsis (radius + min flyby altitude).
     pub fn min_flyby_radius_km(&self) -> f64 {
         self.radius_km + self.physical.min_flyby_altitude_km
+    }
+
+    /// Visual spin angle at an epoch (radians).
+    ///
+    /// Computes the ECLIPJ2000 → IAU body-fixed rotation via SPICE and
+    /// extracts the principal spin angle.  Returns `None` if this body has
+    /// no PCK/frame coverage.
+    pub fn spin_angle_at(&self, epoch_et: f64, spice: &dyn SpiceBackend) -> Option<f64> {
+        let frame = format!("IAU_{}", self.name.to_uppercase());
+        let rot = spice
+            .validate_body_fixed_frame(&self.key)
+            .and_then(|validated| spice.pxform("ECLIPJ2000", &validated, epoch_et))
+            .or_else(|_| spice.pxform("ECLIPJ2000", &frame, epoch_et))
+            .ok()?;
+        Some(spin_angle_from_pxform(&rot))
     }
 }
 

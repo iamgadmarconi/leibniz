@@ -17,6 +17,7 @@ use crate::{
         constraint::{AccessConstraint, FovConstraint},
         provider::{StateProvider, SurfacePoint},
     },
+    context::Context,
     coverage::{
         grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary},
         sensor::SensorSpec,
@@ -56,6 +57,7 @@ pub fn compute_coverage_grid(
     constraints: &[Box<dyn AccessConstraint>],
     time_span: (f64, f64),
     sample_step_s: f64,
+    ctx: &Context<'_>,
 ) -> LeibnizResult<CoverageResult> {
     // --- 1. Validate inputs ---
     let _validated_grid = grid_spec.clone().validate()?;
@@ -135,6 +137,7 @@ pub fn compute_coverage_grid(
                     time_span,
                     sample_step_s,
                     &AccessConfig::default(),
+                    ctx,
                 ) {
                     all_windows.extend(windows);
                 }
@@ -345,7 +348,35 @@ fn empty_result(n_lat: usize, n_lon: usize, spec: &CoverageGridSpec) -> Coverage
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::constraint::RangeConstraint;
+    use crate::{
+        access::constraint::RangeConstraint, bodies::BodyRegistry, context::Context,
+        spice::SpiceBackend,
+    };
+
+    /// Stub SPICE that returns errors — safe for tests where SPICE calls may
+    /// be triggered indirectly (e.g. SurfacePoint via frame rotations).
+    struct NullSpice;
+    impl SpiceBackend for NullSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            Err(crate::errors::LeibnizError::runtime("stub"))
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            Err(crate::errors::LeibnizError::runtime("stub"))
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            Err(crate::errors::LeibnizError::runtime("stub"))
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            Err(crate::errors::LeibnizError::runtime("stub"))
+        }
+    }
+
+    fn test_ctx() -> (NullSpice, BodyRegistry) {
+        (NullSpice, BodyRegistry::new())
+    }
 
     // -------------------------------------------------------------------
     // Mock providers
@@ -357,7 +388,7 @@ mod tests {
     }
 
     impl StateProvider for FixedProvider {
-        fn state_at(&self, _epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+        fn state_at(&self, _epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
             Ok(self.state)
         }
 
@@ -619,6 +650,8 @@ mod tests {
 
     #[test]
     fn rejects_invalid_time_span() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
         let grid_spec = CoverageGridSpec::default();
         let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
@@ -632,6 +665,7 @@ mod tests {
             &constraints,
             (200.0, 100.0),
             1.0,
+            &ctx,
         );
         assert!(result.is_err());
 
@@ -644,12 +678,15 @@ mod tests {
             &constraints,
             (100.0, 100.0),
             1.0,
+            &ctx,
         );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_empty_assets() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![];
         let grid_spec = CoverageGridSpec::default();
         let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
@@ -662,12 +699,15 @@ mod tests {
             &constraints,
             (0.0, 100.0),
             1.0,
+            &ctx,
         );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_invalid_sample_step() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
         let grid_spec = CoverageGridSpec::default();
         let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
@@ -681,6 +721,7 @@ mod tests {
             &constraints,
             (0.0, 100.0),
             0.0,
+            &ctx,
         );
         assert!(result.is_err());
 
@@ -693,6 +734,7 @@ mod tests {
             &constraints,
             (0.0, 100.0),
             -1.0,
+            &ctx,
         );
         assert!(result.is_err());
 
@@ -705,12 +747,15 @@ mod tests {
             &constraints,
             (0.0, 100.0),
             f64::NAN,
+            &ctx,
         );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_invalid_grid_spec() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
         // lat_min > lat_max
         let grid_spec = CoverageGridSpec::region(50.0, 10.0, 0.0, 10.0, 1.0);
@@ -724,6 +769,7 @@ mod tests {
             &constraints,
             (0.0, 100.0),
             1.0,
+            &ctx,
         );
         assert!(result.is_err());
     }
@@ -897,6 +943,8 @@ mod tests {
 
     #[test]
     fn end_to_end_range_only() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
         // Use a FixedProvider "satellite" at [500, 0, 0] and a range constraint.
         // The grid has one cell at (0, 0). The SurfacePoint at (0,0) on a body
         // of radius ~0 would be near the origin [0,0,0].
@@ -921,6 +969,7 @@ mod tests {
             &constraints,
             (0.0, 100.0),
             10.0,
+            &ctx,
         );
         assert!(result.is_ok());
         let r = result.unwrap();

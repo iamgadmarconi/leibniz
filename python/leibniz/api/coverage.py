@@ -54,10 +54,12 @@ class CoverageAnalyzer:
         """
         from leibniz._native import (
             AccessConstraint as NativeConstraint,
+            Context,
             StateProvider as NativeProvider,
             compute_access_windows,
         )
 
+        ctx = Context()
         observer = NativeProvider.from_trajectory(trajectory)
 
         if time_span is None:
@@ -77,7 +79,7 @@ class CoverageAnalyzer:
             native_gs = station.to_native()
             constraint = NativeConstraint.elevation(station=native_gs)
             windows = compute_access_windows(
-                observer, target, [constraint], time_span,
+                observer, target, [constraint], time_span, ctx,
                 sample_step_s=sample_step_s,
             )
             results.append(windows)
@@ -107,11 +109,13 @@ class CoverageAnalyzer:
             CoverageGridResult from native.
         """
         from leibniz._native import (
+            Context,
             CoverageGrid,
             StateProvider as NativeProvider,
             compute_coverage_grid,
         )
 
+        ctx = Context()
         observer = NativeProvider.from_trajectory(trajectory)
 
         if time_span is None:
@@ -130,6 +134,7 @@ class CoverageAnalyzer:
             body_name=self._reference_body,
             body_radius_km=self._body_radius_km,
             time_span=time_span,
+            ctx=ctx,
             grid=native_grid,
             sample_step_s=sample_step_s,
         )

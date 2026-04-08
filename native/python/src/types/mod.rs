@@ -1,6 +1,7 @@
 pub mod access;
 pub mod burn;
 pub mod constellation_result;
+pub mod context;
 pub mod coverage;
 pub mod coverage_result;
 pub mod cr3bp;
@@ -19,6 +20,7 @@ pub mod transfer;
 use pyo3::{prelude::*, types::PyModule};
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<context::PyContext>()?;
     m.add_class::<integrator::Integrator>()?;
     m.add_class::<integrator::IntegrationMethod>()?;
     m.add_class::<perturbation::ZonalHarmonics>()?;
@@ -116,6 +118,5 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<trajectory::Trajectory>()?;
     m.add_class::<trajectory::PyFrame>()?;
     m.add_class::<spice_result::SpiceBodyStates>()?;
-    m.add_class::<spice_result::SpiceSpinAngles>()?;
     Ok(())
 }

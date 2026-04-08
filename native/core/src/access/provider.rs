@@ -5,12 +5,13 @@
 //! is the only new type, representing an arbitrary point on a body's surface.
 
 use crate::{
-    bodies::{CelestialBody, global_body_registry},
+    bodies::CelestialBody,
+    context::Context,
     coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical},
     errors::{LeibnizError, LeibnizResult},
     frames::{FrameAxes, orientation::axes_rotation_to_j2000},
     numerics::interpolation::{hermite_resample_matrix, resample_matrix},
-    spice::global_native_spice,
+    spice::SpiceBackend,
     trajectory::Trajectory,
 };
 
@@ -35,11 +36,11 @@ use crate::{
 pub trait StateProvider: Send + Sync {
     /// State vector `[x, y, z, vx, vy, vz]` in km, km/s at the given epoch
     /// (ET seconds past J2000).
-    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]>;
+    fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]>;
 
     /// Position only — default extracts from [`state_at`](Self::state_at).
-    fn position_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 3]> {
-        let s = self.state_at(epoch_et)?;
+    fn position_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 3]> {
+        let s = self.state_at(epoch_et, ctx)?;
         Ok([s[0], s[1], s[2]])
     }
 
@@ -101,8 +102,8 @@ fn body_fixed_point_state(
     body_name: &str,
     body_radius_km: f64,
     epoch_et: f64,
+    spice: &dyn SpiceBackend,
 ) -> LeibnizResult<[f64; 6]> {
-    let spice = global_native_spice()?;
     let ecef = geodetic_to_ecef_spherical(lat_rad, lon_rad, alt_km, body_radius_km);
 
     let transform = axes_rotation_to_j2000(
@@ -121,7 +122,7 @@ fn body_fixed_point_state(
 // ---------------------------------------------------------------------------
 
 impl StateProvider for Trajectory {
-    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+    fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         if self.dim() < 6 {
             return Err(LeibnizError::validation(
                 "StateProvider requires translational state (dim >= 6)",
@@ -153,7 +154,7 @@ impl StateProvider for Trajectory {
 // ---------------------------------------------------------------------------
 
 impl StateProvider for GroundStationSpec {
-    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+    fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         body_fixed_point_state(
             self.lat_rad,
             self.lon_rad,
@@ -161,6 +162,7 @@ impl StateProvider for GroundStationSpec {
             &self.body_name,
             self.body_radius_km,
             epoch_et,
+            ctx.spice(),
         )
     }
 
@@ -174,12 +176,12 @@ impl StateProvider for GroundStationSpec {
 // ---------------------------------------------------------------------------
 
 impl StateProvider for CelestialBody {
-    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
-        let spice = global_native_spice()?;
-        let sun = global_body_registry()
+    fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+        let sun = ctx
+            .bodies()
             .get("sun")
             .ok_or_else(|| LeibnizError::validation("sun not found in body registry"))?;
-        CelestialBody::state_at(self, epoch_et, sun, "J2000", spice)
+        CelestialBody::state_at(self, epoch_et, sun, "J2000", ctx.spice())
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -192,7 +194,7 @@ impl StateProvider for CelestialBody {
 // ---------------------------------------------------------------------------
 
 impl StateProvider for SurfacePoint {
-    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
+    fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         body_fixed_point_state(
             self.lat_rad,
             self.lon_rad,
@@ -200,6 +202,7 @@ impl StateProvider for SurfacePoint {
             &self.body_name,
             self.body_radius_km,
             epoch_et,
+            ctx.spice(),
         )
     }
 
@@ -216,11 +219,34 @@ impl StateProvider for SurfacePoint {
 mod tests {
     use super::*;
     use crate::{
-        bodies::BodyPhysicalData,
+        bodies::{BodyPhysicalData, BodyRegistry},
+        context::Context,
         dynamics::context::{StateLayout, UnitSystem},
+        errors::LeibnizResult,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+        spice::SpiceBackend,
         trajectory::TrajectoryMetadata,
     };
+
+    /// Stub SPICE backend for tests that don't exercise ephemeris queries.
+    struct NullSpice;
+    impl SpiceBackend for NullSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            unimplemented!()
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            unimplemented!()
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            unimplemented!()
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            unimplemented!()
+        }
+    }
 
     /// Build a minimal 2-point trajectory for testing.
     fn test_trajectory() -> Trajectory {
@@ -256,8 +282,11 @@ mod tests {
 
     #[test]
     fn trajectory_state_at_knot_point() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let traj = test_trajectory();
-        let s = traj.state_at(0.0).unwrap();
+        let s = traj.state_at(0.0, &ctx).unwrap();
         assert!((s[0] - 1000.0).abs() < 1e-10);
         assert!(s[1].abs() < 1e-10);
         assert!((s[4] - 7.5).abs() < 1e-10);
@@ -265,8 +294,11 @@ mod tests {
 
     #[test]
     fn trajectory_state_at_midpoint() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let traj = test_trajectory();
-        let s = traj.state_at(50.0).unwrap();
+        let s = traj.state_at(50.0, &ctx).unwrap();
         // Linear interpolation midpoint: (1000+0)/2 = 500, (0+1000)/2 = 500
         assert!((s[0] - 500.0).abs() < 1e-6);
         assert!((s[1] - 500.0).abs() < 1e-6);
@@ -282,8 +314,11 @@ mod tests {
 
     #[test]
     fn trajectory_position_at_uses_default() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let traj = test_trajectory();
-        let p = traj.position_at(0.0).unwrap();
+        let p = traj.position_at(0.0, &ctx).unwrap();
         assert!((p[0] - 1000.0).abs() < 1e-10);
         assert!(p[1].abs() < 1e-10);
         assert!(p[2].abs() < 1e-10);
@@ -341,9 +376,12 @@ mod tests {
     #[test]
     fn trait_is_object_safe() {
         // Verify StateProvider can be used as a trait object (required for PyO3 boundary)
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
         let traj = test_trajectory();
         let provider: &dyn StateProvider = &traj;
-        let s = provider.state_at(0.0).unwrap();
+        let s = provider.state_at(0.0, &ctx).unwrap();
         assert!((s[0] - 1000.0).abs() < 1e-10);
     }
 

@@ -79,6 +79,7 @@ class Propagator:
     ) -> None:
         self._config = config or IntegratorConfig()
         self._diagnostics = diagnostics
+        self._ctx = _native.Context()
 
     @property
     def config(self) -> IntegratorConfig:
@@ -173,7 +174,7 @@ class Propagator:
             batch_row_to_sc_index.append(idx)
 
         if typed_requests:
-            batch_result = _native.propagate_batch_typed(typed_requests)
+            batch_result = _native.propagate_batch_typed(typed_requests, self._ctx)
             for row, sc_idx in enumerate(batch_row_to_sc_index):
                 sc = spacecraft_list[sc_idx]
                 native_result = batch_result.results[row]
@@ -288,7 +289,7 @@ class Propagator:
         scenario: Scenario,
         time_span: tuple[float, float],
     ) -> "NBodyModel":
-        """Pre-compute n-body ephemeris via the Rust SPICE builder.
+        """Pre-compute n-body ephemeris via the Context.
 
         Body names are passed directly — Rust resolves SPICE IDs and
         gravitational parameters from the body registry.
@@ -298,9 +299,9 @@ class Propagator:
         if not central:
             raise ValidationError("N-body dynamics requires a central body")
 
-        return _native.build_nbody_ephemeris(
+        return NBodyModel.from_bodies(
             dynamics.bodies, central, dynamics.epoch.value,
-            time_span[0], time_span[1],
+            time_span[0], time_span[1], self._ctx,
         )
 
     # -- Custom ODE (cannot batch — uses integrate_jit) ----------------------
@@ -401,23 +402,23 @@ class Propagator:
                 model = g.get("model", "zonal")
                 if model == "egm2008":
                     perturbations.append(Egm2008.for_body(
-                        body_name, degree=g["degree"],
+                        body_name, degree=g["degree"], ctx=self._ctx,
                         order=g.get("order"), coeff_path=g.get("coeff_path"),
                     ))
                 else:
-                    perturbations.append(ZonalHarmonics.for_body(body_name, degree=g["degree"]))
+                    perturbations.append(ZonalHarmonics.for_body(body_name, degree=g["degree"], ctx=self._ctx))
 
             if "drag" in config:
                 d = config["drag"]
                 kwargs = {k: v for k, v in d.items() if v is not None}
                 perturbations.append(AtmosphericDrag.for_body(
-                    body_name, cd=sat.cd, area_m2=sat.area_m2, mass_kg=sat.mass_kg, **kwargs,
+                    body_name, cd=sat.cd, area_m2=sat.area_m2, mass_kg=sat.mass_kg, ctx=self._ctx, **kwargs,
                 ))
 
             if "srp" in config:
                 s = config["srp"]
                 perturbations.append(SolarRadiationPressure.for_body(
-                    body_name, cr=sat.cr, area_m2=sat.area_m2, mass_kg=sat.mass_kg,
+                    body_name, cr=sat.cr, area_m2=sat.area_m2, mass_kg=sat.mass_kg, ctx=self._ctx,
                     eclipse_model=s.get("eclipse", "cylindrical"),
                 ))
 

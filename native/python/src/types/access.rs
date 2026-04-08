@@ -6,13 +6,16 @@ use native_core::{
         CompositeConstraint, ElevationConstraint, FovConstraint, LineOfSightConstraint,
         RangeConstraint, StateProvider, SurfacePoint,
     },
-    bodies::global_body_registry,
+    context::Context,
     coverage::station::GroundStationSpec,
     errors::LeibnizResult,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::types::coverage::{GroundStation, Sensor};
+use crate::types::{
+    context::PyContext,
+    coverage::{GroundStation, Sensor},
+};
 
 // ---------------------------------------------------------------------------
 // Arc adapters — bridge Arc<dyn T> to Box<dyn T> for core APIs
@@ -21,11 +24,11 @@ use crate::types::coverage::{GroundStation, Sensor};
 pub(crate) struct ArcProvider(pub Arc<dyn StateProvider>);
 
 impl StateProvider for ArcProvider {
-    fn state_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 6]> {
-        self.0.state_at(epoch_et)
+    fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+        self.0.state_at(epoch_et, ctx)
     }
-    fn position_at(&self, epoch_et: f64) -> LeibnizResult<[f64; 3]> {
-        self.0.position_at(epoch_et)
+    fn position_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 3]> {
+        self.0.position_at(epoch_et, ctx)
     }
     fn time_bounds(&self) -> (f64, f64) {
         self.0.time_bounds()
@@ -35,8 +38,8 @@ impl StateProvider for ArcProvider {
 pub(crate) struct ArcConstraint(pub Arc<dyn AccessConstraint>);
 
 impl AccessConstraint for ArcConstraint {
-    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6]) -> f64 {
-        self.0.g(epoch_et, observer, target)
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+        self.0.g(epoch_et, observer, target, ctx)
     }
     fn name(&self) -> &str {
         self.0.name()
@@ -102,13 +105,15 @@ impl PyStateProvider {
 
     /// Create a celestial-body provider (resolves from the body registry).
     #[staticmethod]
-    fn celestial_body(name: &str) -> PyResult<Self> {
-        let body = global_body_registry()
+    #[pyo3(signature = (name, ctx))]
+    fn celestial_body(name: &str, ctx: &PyContext) -> PyResult<Self> {
+        let registry = ctx.inner.bodies();
+        let body = registry
             .get(name)
             .ok_or_else(|| {
                 PyValueError::new_err(format!(
                     "unknown body '{name}'; available: {:?}",
-                    global_body_registry().keys()
+                    registry.keys()
                 ))
             })?
             .clone();

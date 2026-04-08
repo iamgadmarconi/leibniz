@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use native_core::{
-    bodies::global_body_registry,
-    dynamics::{ModelSpec, providers::ProviderBundleSpec},
+    dynamics::{ModelSpec, build_nbody_ephemeris_from_registry, providers::ProviderBundleSpec},
     integrators::IntegratorConfig,
     maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
     propagation::{
@@ -19,7 +18,8 @@ use crate::{
         py_errors::to_py_err,
     },
     types::{
-        burn::ImpulsiveBurn, integrator::Integrator, perturbation::extract_perturbation_configs,
+        burn::ImpulsiveBurn, context::PyContext, integrator::Integrator,
+        perturbation::extract_perturbation_configs,
     },
 };
 
@@ -166,6 +166,52 @@ impl NBodyModel {
     #[getter]
     fn n_third_bodies(&self) -> usize {
         self.n_third_bodies
+    }
+
+    /// Build an N-body model from body names, resolving ephemeris from SPICE.
+    ///
+    /// Looks up SPICE IDs and gravitational parameters from the body registry,
+    /// then pre-samples body positions over the propagation window.
+    #[staticmethod]
+    #[pyo3(signature = (body_names, central_body, epoch_et, t0, t1, ctx, min_samples = 256, max_samples = 8192, samples_per_day = 1.0))]
+    #[expect(clippy::too_many_arguments)]
+    fn from_bodies(
+        body_names: Vec<String>,
+        central_body: &str,
+        epoch_et: f64,
+        t0: f64,
+        t1: f64,
+        ctx: &PyContext,
+        min_samples: usize,
+        max_samples: usize,
+        samples_per_day: f64,
+    ) -> PyResult<Self> {
+        let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
+        let data = build_nbody_ephemeris_from_registry(
+            ctx.inner.bodies(),
+            &name_refs,
+            central_body,
+            epoch_et,
+            t0,
+            t1,
+            min_samples,
+            max_samples,
+            samples_per_day,
+            ctx.inner.spice(),
+        )
+        .map_err(to_py_err)?;
+
+        Ok(Self {
+            central_mu: data.central_mu,
+            third_body_mus: data.third_body_mus,
+            third_body_positions_flat: data.third_body_positions_flat,
+            sample_times: data.sample_times_rel,
+            n_third_bodies: data.n_third_bodies,
+            all_positions_flat: Some(data.all_positions_flat),
+            all_n_bodies: Some(data.all_n_bodies),
+            sun_body_index: data.sun_body_index,
+            central_body_index: data.central_body_index,
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -355,7 +401,11 @@ impl PyPropagationRequest {
 
 impl PyPropagationRequest {
     /// Convert this typed Python request into a `native_core::propagation::PropagationRequest`.
-    pub(crate) fn to_core_request(&self, py: Python<'_>) -> PyResult<PropagationRequest> {
+    pub(crate) fn to_core_request(
+        &self,
+        py: Python<'_>,
+        ctx: &PyContext,
+    ) -> PyResult<PropagationRequest> {
         // Extract perturbation configs from stored Py<PyAny> handles.
         let bound_perturbations: Vec<Bound<'_, PyAny>> = self
             .perturbations
@@ -379,7 +429,7 @@ impl PyPropagationRequest {
         let mut request = match &self.model {
             ModelVariant::TwoBody(m) => {
                 let model_spec = m.to_model_spec();
-                let providers = self.resolve_twobody_providers(&perturbation_configs)?;
+                let providers = self.resolve_twobody_providers(&perturbation_configs, ctx)?;
 
                 PropagationRequest::from_model_spec_unvalidated(
                     model_spec,
@@ -477,11 +527,11 @@ impl PyPropagationRequest {
     fn resolve_twobody_providers(
         &self,
         perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
+        ctx: &PyContext,
     ) -> PyResult<ProviderBundleSpec> {
         if let (Some(cb_name), Some(et)) = (self.central_body.as_deref(), self.epoch_et) {
             if !perturbation_configs.is_empty() && !self.t_eval.is_empty() {
-                let registry = global_body_registry();
-                let body = registry.get(cb_name).ok_or_else(|| {
+                let body = ctx.inner.bodies().get(cb_name).ok_or_else(|| {
                     PyValueError::new_err(format!(
                         "Unknown central body '{cb_name}' — not found in body registry"
                     ))
@@ -492,6 +542,7 @@ impl PyPropagationRequest {
                     et,
                     self.t_eval[0],
                     *self.t_eval.last().unwrap(),
+                    ctx.inner.spice(),
                 );
             }
         }

@@ -111,6 +111,7 @@ class CR3BP:
 
     def __init__(self, system: str = "earth_moon") -> None:
         self._system = system.strip().lower()
+        self._ctx = _native.Context()
 
     # -- Properties ----------------------------------------------------------
 
@@ -351,6 +352,7 @@ class CR3BP:
         return _native.cr3bp_state_geometry(
             self._system,
             np.asarray(state, dtype=np.float64).reshape(-1),
+            self._ctx,
         )
 
     # -- Introspection -------------------------------------------------------

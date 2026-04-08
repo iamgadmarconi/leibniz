@@ -1,7 +1,5 @@
-use native_core::{
-    bodies::global_body_registry,
-    frames::{BatchFrameRequest, BatchFrameService, FrameRequest, transform_positions_flat},
-    spice::global_native_spice,
+use native_core::frames::{
+    BatchFrameRequest, BatchFrameService, FrameRequest, transform_positions_flat,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::{
@@ -15,7 +13,10 @@ use crate::{
         frame_output::{pack_batch_frame_result, pack_frame_result},
         py_errors::to_py_err,
     },
-    types::frame_result::{BatchFrameOutputResult, FrameOutputResult},
+    types::{
+        context::PyContext,
+        frame_result::{BatchFrameOutputResult, FrameOutputResult},
+    },
 };
 
 #[pyfunction]
@@ -24,10 +25,11 @@ use crate::{
     frame_type,
     reference_body,
     sample_times,
+    ctx,
     trajectory_times = None,
     frame_params = None,
     reference_states = None,
-    reference_times = None
+    reference_times = None,
 ))]
 fn transform_frame_bundle<'py>(
     _py: Python<'py>,
@@ -35,11 +37,13 @@ fn transform_frame_bundle<'py>(
     frame_type: &str,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
+    ctx: &PyContext,
     trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
     reference_states: Option<&Bound<'py, PyList>>,
     reference_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<FrameOutputResult> {
+    let ctx = ctx.inner;
     let frame = parse_frame(frame_type, reference_body, frame_params)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let states = py_states_to_vec(trajectory_states)?;
@@ -47,13 +51,14 @@ fn transform_frame_bundle<'py>(
     let ref_states = py_states_to_vec(reference_states)?;
     let ref_times = reference_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 
-    let spice = global_native_spice().map_err(to_py_err)?;
     let request = FrameRequest::from_frame(
-        &frame, &times, states, traj_times, ref_states, ref_times, spice,
+        &frame, &times, states, traj_times, ref_states, ref_times, &ctx,
     )
     .map_err(to_py_err)?;
 
-    let result = request.execute(Some(spice), &frame).map_err(to_py_err)?;
+    let result = request
+        .execute(Some(ctx.spice()), &frame)
+        .map_err(to_py_err)?;
     pack_frame_result(result)
 }
 
@@ -83,9 +88,10 @@ fn transform_frame_positions_flat<'py>(
     reference_body,
     sample_times,
     trajectory_times_list,
+    ctx,
     frame_params = None,
     reference_index = 0,
-    max_threads = None
+    max_threads = None,
 ))]
 fn batch_transform_frame_bundle<'py>(
     py: Python<'py>,
@@ -94,20 +100,21 @@ fn batch_transform_frame_bundle<'py>(
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
     trajectory_times_list: &Bound<'py, PyList>,
+    ctx: &PyContext,
     frame_params: Option<&Bound<'py, PyDict>>,
     reference_index: usize,
     max_threads: Option<usize>,
 ) -> PyResult<BatchFrameOutputResult> {
+    let ctx = ctx.inner;
     let frame = parse_frame(frame_type, reference_body, frame_params)?;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let items = parse_batch_frame_items(trajectory_states_list, trajectory_times_list)?;
 
-    let spice = global_native_spice().map_err(to_py_err)?;
-    let registry = global_body_registry();
     let body_names = frame.required_body_names();
     let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-    let ephem = registry
-        .build_frame_bundle(&name_refs, &times, spice)
+    let ephem = ctx
+        .bodies()
+        .build_frame_bundle(&name_refs, &times, ctx.spice())
         .map_err(to_py_err)?;
 
     let request = BatchFrameRequest {
@@ -117,6 +124,7 @@ fn batch_transform_frame_bundle<'py>(
         items,
         reference_index,
     };
+    let spice = ctx.spice();
 
     let response = py
         .detach(move || BatchFrameService::run(Some(spice), request, max_threads))

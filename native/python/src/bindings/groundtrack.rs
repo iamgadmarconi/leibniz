@@ -1,8 +1,6 @@
 use native_core::{
-    bodies::global_body_registry,
     coverage::{groundtrack::GroundTrackService, terminator::TerminatorService},
     frames::MAX_FRAME_TRAJECTORY_STATES,
-    spice::global_native_spice,
 };
 use numpy::PyReadonlyArray1;
 use pyo3::{
@@ -16,7 +14,10 @@ use crate::{
         py_arrays::{read_opt_vec1_bounded, validate_finite_slice},
         py_errors::to_py_err,
     },
-    types::frame_result::{GroundTrackResult, GroundTracksResult, TerminatorResult},
+    types::{
+        context::PyContext,
+        frame_result::{GroundTrackResult, GroundTracksResult, TerminatorResult},
+    },
 };
 
 #[pyfunction]
@@ -24,7 +25,8 @@ use crate::{
     reference_body,
     trajectory_states_list,
     sample_times,
-    trajectory_times_list
+    trajectory_times_list,
+    ctx,
 ))]
 fn compute_ground_tracks<'py>(
     py: Python<'py>,
@@ -32,12 +34,13 @@ fn compute_ground_tracks<'py>(
     trajectory_states_list: &Bound<'py, PyList>,
     sample_times: PyReadonlyArray1<'py, f64>,
     trajectory_times_list: &Bound<'py, PyList>,
+    ctx: &PyContext,
 ) -> PyResult<GroundTracksResult> {
+    let ctx = ctx.inner;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
-    let spice = global_native_spice().map_err(to_py_err)?;
-    let registry = global_body_registry();
-    let ephem = registry
-        .build_frame_bundle(&[reference_body], &times, spice)
+    let ephem = ctx
+        .bodies()
+        .build_frame_bundle(&[reference_body], &times, ctx.spice())
         .map_err(to_py_err)?;
     let reference_body = reference_body.to_owned();
 
@@ -69,6 +72,7 @@ fn compute_ground_tracks<'py>(
         all_traj_times.push(traj_times);
     }
 
+    let spice = ctx.spice();
     let ground_tracks = py.detach(move || {
         let mut results: Vec<Option<GroundTrackResult>> = Vec::with_capacity(n);
         for (states, traj_times) in all_states.iter().zip(all_traj_times.iter()) {
@@ -89,20 +93,22 @@ fn compute_ground_tracks<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (reference_body, sample_times, n_curve_points = 181))]
+#[pyo3(signature = (reference_body, sample_times, ctx, n_curve_points = 181))]
 fn compute_terminator<'py>(
     py: Python<'py>,
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
+    ctx: &PyContext,
     n_curve_points: usize,
 ) -> PyResult<Option<TerminatorResult>> {
+    let ctx = ctx.inner;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
-    let spice = global_native_spice().map_err(to_py_err)?;
-    let registry = global_body_registry();
-    let ephem = registry
-        .build_frame_bundle(&[reference_body, "sun"], &times, spice)
+    let ephem = ctx
+        .bodies()
+        .build_frame_bundle(&[reference_body, "sun"], &times, ctx.spice())
         .map_err(to_py_err)?;
     let reference_body = reference_body.to_owned();
+    let spice = ctx.spice();
 
     let result = py.detach(move || {
         TerminatorService::compute(
