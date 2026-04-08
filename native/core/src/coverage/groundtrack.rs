@@ -151,12 +151,15 @@ pub fn body_fixed_rotations<'a>(
     }
 
     // ECLIPJ2000 → body-fixed rotations via rotation_between_batch
-    let source_axes = crate::frames::frame::FrameAxes::Inertial(
-        crate::frames::frame::InertialAxes::EclipJ2000,
-    );
+    let source_axes =
+        crate::frames::frame::FrameAxes::Inertial(crate::frames::frame::InertialAxes::EclipJ2000);
     let target_axes = crate::frames::frame::FrameAxes::BodyFixed(reference_body.to_string());
     let rotations = crate::frames::orientation::rotation_between_batch(
-        &source_axes, &target_axes, sample_times, Some(spice), None,
+        &source_axes,
+        &target_axes,
+        sample_times,
+        Some(spice),
+        None,
     )
     .ok()?;
 

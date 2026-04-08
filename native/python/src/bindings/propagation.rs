@@ -4,7 +4,6 @@ use native_core::{
     dynamics,
     dynamics::providers::ProviderBundleSpec,
     integrators::IntegratorConfig,
-    numerics::interpolation::resample_matrix,
     jit,
     maneuvers::{
         event_conditions::EventContext,
@@ -14,6 +13,7 @@ use native_core::{
             ImpulsiveBurnSpec,
         },
     },
+    numerics::interpolation::resample_matrix,
     propagation::{
         BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NBodyInputs,
         NativeEventConfig, PropagationParams, PropagationRequest, PropagationService,

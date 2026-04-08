@@ -181,7 +181,9 @@ mod tests {
     use crate::{
         dynamics::DynamicsModel,
         integrators::IntegratorMethod,
-        numerics::math::{add3, cross3, dot3, join_state, norm3, normalize3, scale3, split_pos_vel, sub3},
+        numerics::math::{
+            add3, cross3, dot3, join_state, norm3, normalize3, scale3, split_pos_vel, sub3,
+        },
         objectives::types::{DynamicsMode, ElementTarget, OrbitalElement, PlanningContext},
         transfers::kepler::{ic2par_ta, propagate_kep},
     };

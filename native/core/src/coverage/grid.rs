@@ -4,9 +4,11 @@ use crate::{
         sensor::{FovGeometry, SensorSpec},
     },
     errors::{LeibnizError, LeibnizResult},
-    numerics::interpolation::lerp_vec3,
     frames::rsw_basis_from_rv,
-    numerics::math::{dot3, mul_mat3_vec3, norm3, scale3, sub3},
+    numerics::{
+        interpolation::lerp_vec3,
+        math::{dot3, mul_mat3_vec3, norm3, scale3, sub3},
+    },
     validation::{Validatable, Validated},
 };
 

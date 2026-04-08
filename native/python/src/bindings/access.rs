@@ -1,17 +1,21 @@
 use std::sync::Arc;
 
+use native_core::access::{self, AccessConstraint, StateProvider};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
-use native_core::access::{self, AccessConstraint, StateProvider};
-
-use crate::types::access::{ArcConstraint, ArcProvider, PyAccessConfig, PyAccessConstraint, PyAccessWindow, PyStateProvider};
-use crate::types::coverage::{CoverageGrid, Sensor};
-use crate::types::coverage_result::CoverageGridResult;
+use crate::types::{
+    access::{
+        ArcConstraint, ArcProvider, PyAccessConfig, PyAccessConstraint, PyAccessWindow,
+        PyStateProvider,
+    },
+    coverage::{CoverageGrid, Sensor},
+    coverage_result::CoverageGridResult,
+};
 
 /// Compute access windows between an observer and a target.
 #[pyfunction]
 #[pyo3(signature = (observer, target, constraints, time_span, *, sample_step_s=30.0, config=None))]
-fn compute_access_v2(
+fn compute_access_windows(
     py: Python<'_>,
     observer: &PyStateProvider,
     target: &PyStateProvider,
@@ -21,9 +25,7 @@ fn compute_access_v2(
     config: Option<PyAccessConfig>,
 ) -> PyResult<Vec<PyAccessWindow>> {
     if constraints.is_empty() {
-        return Err(PyValueError::new_err(
-            "at least one constraint is required",
-        ));
+        return Err(PyValueError::new_err("at least one constraint is required"));
     }
 
     let obs = Arc::clone(&observer.inner);
@@ -59,7 +61,7 @@ fn compute_access_v2(
 #[pyfunction]
 #[pyo3(signature = (providers, sensors, body_name, body_radius_km, time_span, *, grid=None, constraints=None, sample_step_s=30.0))]
 #[expect(clippy::too_many_arguments)]
-fn compute_coverage_grid_v2(
+fn compute_coverage_grid(
     py: Python<'_>,
     providers: Vec<PyRef<'_, PyStateProvider>>,
     sensors: Vec<Sensor>,
@@ -85,8 +87,7 @@ fn compute_coverage_grid_v2(
         .iter()
         .zip(sensors.iter())
         .map(|(p, s)| {
-            let boxed: Box<dyn StateProvider> =
-                Box::new(ArcProvider(Arc::clone(&p.inner)));
+            let boxed: Box<dyn StateProvider> = Box::new(ArcProvider(Arc::clone(&p.inner)));
             (boxed, s.spec.clone())
         })
         .collect();
@@ -94,9 +95,7 @@ fn compute_coverage_grid_v2(
     let constraint_boxes: Vec<Box<dyn AccessConstraint>> = constraints
         .unwrap_or_else(|| Vec::new())
         .iter()
-        .map(|c| -> Box<dyn AccessConstraint> {
-            Box::new(ArcConstraint(Arc::clone(&c.inner)))
-        })
+        .map(|c| -> Box<dyn AccessConstraint> { Box::new(ArcConstraint(Arc::clone(&c.inner))) })
         .collect();
 
     let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
@@ -120,7 +119,7 @@ fn compute_coverage_grid_v2(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(compute_access_v2, m)?)?;
-    m.add_function(wrap_pyfunction!(compute_coverage_grid_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_access_windows, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_coverage_grid, m)?)?;
     Ok(())
 }

@@ -106,9 +106,7 @@ impl FrameAxes {
             "J2000" => Ok(Self::Inertial(InertialAxes::J2000)),
             "ICRF" => Ok(Self::Inertial(InertialAxes::Icrf)),
             "ECLIPJ2000" => Ok(Self::Inertial(InertialAxes::EclipJ2000)),
-            _ if upper.starts_with("IAU_") => {
-                Ok(Self::BodyFixed(upper[4..].to_lowercase()))
-            }
+            _ if upper.starts_with("IAU_") => Ok(Self::BodyFixed(upper[4..].to_lowercase())),
             _ => Err(crate::errors::LeibnizError::ValueError(format!(
                 "unrecognised SPICE frame name '{name}'"
             ))),

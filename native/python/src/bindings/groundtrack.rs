@@ -1,6 +1,7 @@
 use native_core::{
-    coverage::groundtrack::GroundTrackService, coverage::terminator::TerminatorService,
-    frames::MAX_FRAME_TRAJECTORY_STATES, spice::global_native_spice,
+    coverage::{groundtrack::GroundTrackService, terminator::TerminatorService},
+    frames::MAX_FRAME_TRAJECTORY_STATES,
+    spice::global_native_spice,
 };
 use numpy::PyReadonlyArray1;
 use pyo3::{

@@ -3,10 +3,7 @@ use std::sync::Arc;
 use native_core::{
     dynamics::{ModelSpec, providers::ProviderBundleSpec},
     integrators::IntegratorConfig,
-    maneuvers::{
-        event_conditions::EventContext,
-        types::ImpulsiveBurnSpec,
-    },
+    maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
     propagation::{
         DiagnosticsOptions, EventOptions, NBodyInputs, NativeEventConfig, PropagationParams,
         PropagationRequest,

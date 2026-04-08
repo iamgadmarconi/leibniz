@@ -4,14 +4,15 @@
 //! `GroundStationSpec`, `CelestialBody`) — no wrapper structs.  `SurfacePoint`
 //! is the only new type, representing an arbitrary point on a body's surface.
 
-use crate::bodies::{CelestialBody, global_body_registry};
-use crate::coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::frames::FrameAxes;
-use crate::frames::orientation::axes_rotation_to_j2000;
-use crate::numerics::interpolation::{hermite_resample_matrix, resample_matrix};
-use crate::spice::global_native_spice;
-use crate::trajectory::Trajectory;
+use crate::{
+    bodies::{CelestialBody, global_body_registry},
+    coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical},
+    errors::{LeibnizError, LeibnizResult},
+    frames::{FrameAxes, orientation::axes_rotation_to_j2000},
+    numerics::interpolation::{hermite_resample_matrix, resample_matrix},
+    spice::global_native_spice,
+    trajectory::Trajectory,
+};
 
 // ---------------------------------------------------------------------------
 // Trait
@@ -68,7 +69,12 @@ pub struct SurfacePoint {
 }
 
 impl SurfacePoint {
-    pub fn new(lat_deg: f64, lon_deg: f64, body_name: impl Into<String>, body_radius_km: f64) -> Self {
+    pub fn new(
+        lat_deg: f64,
+        lon_deg: f64,
+        body_name: impl Into<String>,
+        body_radius_km: f64,
+    ) -> Self {
         Self {
             lat_rad: lat_deg.to_radians(),
             lon_rad: lon_deg.to_radians(),
@@ -123,7 +129,13 @@ impl StateProvider for Trajectory {
         }
         let target = [epoch_et];
         let flat = if let Some(derivs) = self.derivatives_flat() {
-            hermite_resample_matrix(self.times(), self.states_flat(), derivs, self.dim(), &target)
+            hermite_resample_matrix(
+                self.times(),
+                self.states_flat(),
+                derivs,
+                self.dim(),
+                &target,
+            )
         } else {
             resample_matrix(self.times(), self.states_flat(), self.dim(), &target)
         };
@@ -203,10 +215,12 @@ impl StateProvider for SurfacePoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bodies::BodyPhysicalData;
-    use crate::dynamics::context::{StateLayout, UnitSystem};
-    use crate::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes};
-    use crate::trajectory::TrajectoryMetadata;
+    use crate::{
+        bodies::BodyPhysicalData,
+        dynamics::context::{StateLayout, UnitSystem},
+        frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+        trajectory::TrajectoryMetadata,
+    };
 
     /// Build a minimal 2-point trajectory for testing.
     fn test_trajectory() -> Trajectory {
@@ -226,7 +240,16 @@ mod tests {
             accepted_steps: 2,
             rejected_steps: 0,
         };
-        Trajectory::new(times, states, 6, frame, UnitSystem::DimensionalKm, meta, None).unwrap()
+        Trajectory::new(
+            times,
+            states,
+            6,
+            frame,
+            UnitSystem::DimensionalKm,
+            meta,
+            None,
+        )
+        .unwrap()
     }
 
     // --- Trajectory StateProvider ---

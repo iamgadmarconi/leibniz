@@ -11,15 +11,19 @@
 
 use rayon::prelude::*;
 
-use crate::access::computation::{AccessConfig, AccessWindow, compute_access};
-use crate::access::constraint::{AccessConstraint, FovConstraint};
-use crate::access::provider::{StateProvider, SurfacePoint};
-use crate::coverage::grid::{
-    CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary,
+use crate::{
+    access::{
+        computation::{AccessConfig, AccessWindow, compute_access},
+        constraint::{AccessConstraint, FovConstraint},
+        provider::{StateProvider, SurfacePoint},
+    },
+    coverage::{
+        grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary},
+        sensor::SensorSpec,
+    },
+    errors::{LeibnizError, LeibnizResult},
+    validation::Validatable,
 };
-use crate::coverage::sensor::SensorSpec;
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::validation::Validatable;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -67,9 +71,7 @@ pub fn compute_coverage_grid(
         ));
     }
     if assets.is_empty() {
-        return Err(LeibnizError::validation(
-            "at least one asset is required",
-        ));
+        return Err(LeibnizError::validation("at least one asset is required"));
     }
     if body_radius_km <= 0.0 || !body_radius_km.is_finite() {
         return Err(LeibnizError::validation(
@@ -88,8 +90,7 @@ pub fn compute_coverage_grid(
     // --- 2. Generate grid points ---
     let grid_points: Vec<(f64, f64)> = (0..n_lat)
         .flat_map(|i| {
-            let lat_deg =
-                grid_spec.lat_bounds_deg[0] + (i as f64 + 0.5) * grid_spec.resolution_deg;
+            let lat_deg = grid_spec.lat_bounds_deg[0] + (i as f64 + 0.5) * grid_spec.resolution_deg;
             (0..n_lon).map(move |j| {
                 let lon_deg =
                     grid_spec.lon_bounds_deg[0] + (j as f64 + 0.5) * grid_spec.resolution_deg;
@@ -618,22 +619,31 @@ mod tests {
 
     #[test]
     fn rejects_invalid_time_span() {
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> =
-            vec![fixed_asset([0.0; 6], 0.5)];
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
         let grid_spec = CoverageGridSpec::default();
         let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
 
         // End before start
         let result = compute_coverage_grid(
-            &assets, "earth", 6378.0, &grid_spec, &constraints,
-            (200.0, 100.0), 1.0,
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (200.0, 100.0),
+            1.0,
         );
         assert!(result.is_err());
 
         // Equal start and end
         let result = compute_coverage_grid(
-            &assets, "earth", 6378.0, &grid_spec, &constraints,
-            (100.0, 100.0), 1.0,
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (100.0, 100.0),
+            1.0,
         );
         assert!(result.is_err());
     }
@@ -645,52 +655,75 @@ mod tests {
         let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
 
         let result = compute_coverage_grid(
-            &assets, "earth", 6378.0, &grid_spec, &constraints,
-            (0.0, 100.0), 1.0,
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (0.0, 100.0),
+            1.0,
         );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_invalid_sample_step() {
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> =
-            vec![fixed_asset([0.0; 6], 0.5)];
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
         let grid_spec = CoverageGridSpec::default();
         let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
 
         // Zero step
         let result = compute_coverage_grid(
-            &assets, "earth", 6378.0, &grid_spec, &constraints,
-            (0.0, 100.0), 0.0,
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (0.0, 100.0),
+            0.0,
         );
         assert!(result.is_err());
 
         // Negative step
         let result = compute_coverage_grid(
-            &assets, "earth", 6378.0, &grid_spec, &constraints,
-            (0.0, 100.0), -1.0,
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (0.0, 100.0),
+            -1.0,
         );
         assert!(result.is_err());
 
         // Non-finite step
         let result = compute_coverage_grid(
-            &assets, "earth", 6378.0, &grid_spec, &constraints,
-            (0.0, 100.0), f64::NAN,
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (0.0, 100.0),
+            f64::NAN,
         );
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_invalid_grid_spec() {
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> =
-            vec![fixed_asset([0.0; 6], 0.5)];
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
         // lat_min > lat_max
         let grid_spec = CoverageGridSpec::region(50.0, 10.0, 0.0, 10.0, 1.0);
         let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
 
         let result = compute_coverage_grid(
-            &assets, "earth", 6378.0, &grid_spec, &constraints,
-            (0.0, 100.0), 1.0,
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (0.0, 100.0),
+            1.0,
         );
         assert!(result.is_err());
     }
@@ -873,9 +906,8 @@ mod tests {
         // Verify compute_coverage_grid validates and returns the right grid
         // structure even when SPICE isn't available (cells will have 0 passes
         // because SurfacePoint.state_at fails).
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![
-            fixed_asset([500.0, 0.0, 0.0, 0.0, 7.5, 0.0], 0.5),
-        ];
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> =
+            vec![fixed_asset([500.0, 0.0, 0.0, 0.0, 7.5, 0.0], 0.5)];
         let grid_spec = CoverageGridSpec::region(0.0, 1.0, 0.0, 1.0, 1.0);
         let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(1000.0)];
 

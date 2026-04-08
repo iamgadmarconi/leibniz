@@ -9,16 +9,20 @@
 //!
 //! The continuity requirement ensures reliable root detection via Brent's method.
 
-use crate::access::StateProvider;
-use crate::coverage::sensor::{FovGeometry, PointingMode, SensorSpec};
-use crate::coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical};
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::frames::orientation::j2000_to_axes_rotation;
-use crate::frames::rsw_basis_from_rv;
-use crate::frames::{Frame, FrameTransformService};
-use crate::frames::frame::FrameAxes;
-use crate::numerics::math::{dot3, mul_mat3_vec3, norm3, sub3, transpose3};
-use crate::spice::global_native_spice;
+use crate::{
+    access::StateProvider,
+    coverage::{
+        sensor::{FovGeometry, PointingMode, SensorSpec},
+        station::{GroundStationSpec, geodetic_to_ecef_spherical},
+    },
+    errors::{LeibnizError, LeibnizResult},
+    frames::{
+        Frame, FrameTransformService, frame::FrameAxes, orientation::j2000_to_axes_rotation,
+        rsw_basis_from_rv,
+    },
+    numerics::math::{dot3, mul_mat3_vec3, norm3, sub3, transpose3},
+    spice::global_native_spice,
+};
 
 // ---------------------------------------------------------------------------
 // Trait
@@ -217,8 +221,7 @@ impl AccessConstraint for ElevationConstraint {
             Err(_) => return f64::INFINITY,
         };
 
-        let transform = match j2000_to_axes_rotation(&self.body_axes, epoch_et, Some(spice), None)
-        {
+        let transform = match j2000_to_axes_rotation(&self.body_axes, epoch_et, Some(spice), None) {
             Ok(t) => t,
             Err(_) => return f64::INFINITY,
         };
@@ -677,7 +680,10 @@ mod tests {
         let tgt = [1e6, 0.0, 0.0, 0.0, 0.0, 0.0];
         let g = c.g(0.0, &obs, &tgt);
         // angle = 90 deg, min = 30 deg => g = 30 - 90 = -60 deg (in radians)
-        assert!(g < 0.0, "g should be negative when separation exceeds minimum, got {g}");
+        assert!(
+            g < 0.0,
+            "g should be negative when separation exceeds minimum, got {g}"
+        );
         let expected = 30.0_f64.to_radians() - std::f64::consts::FRAC_PI_2;
         assert!((g - expected).abs() < 1e-10);
     }
@@ -694,21 +700,25 @@ mod tests {
         let tgt = [500.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let g = c.g(0.0, &obs, &tgt);
         // angle = 0 deg, min = 30 deg => g = 30 - 0 > 0
-        assert!(g > 0.0, "g should be positive when separation is insufficient, got {g}");
+        assert!(
+            g > 0.0,
+            "g should be positive when separation is insufficient, got {g}"
+        );
         let expected = 30.0_f64.to_radians();
         assert!((g - expected).abs() < 1e-10);
     }
 
     #[test]
     fn angular_separation_fail_safe_on_provider_error() {
-        let c = AngularSeparationConstraint::new(
-            Box::new(FailingStateProvider),
-            30.0_f64.to_radians(),
-        );
+        let c =
+            AngularSeparationConstraint::new(Box::new(FailingStateProvider), 30.0_f64.to_radians());
         let obs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let tgt = [1e6, 0.0, 0.0, 0.0, 0.0, 0.0];
         let g = c.g(0.0, &obs, &tgt);
-        assert!(g == f64::INFINITY, "g should be INFINITY on provider failure, got {g}");
+        assert!(
+            g == f64::INFINITY,
+            "g should be INFINITY on provider failure, got {g}"
+        );
     }
 
     #[test]
@@ -734,7 +744,10 @@ mod tests {
         let tgt = [0.0; 6];
         let g = c.g(0.0, &obs, &tgt);
         // max(-5, -3) = -3
-        assert!((g - (-3.0)).abs() < 1e-10, "AND both satisfied: g = max(-5, -3) = -3, got {g}");
+        assert!(
+            (g - (-3.0)).abs() < 1e-10,
+            "AND both satisfied: g = max(-5, -3) = -3, got {g}"
+        );
         assert!(g < 0.0);
     }
 
@@ -750,7 +763,10 @@ mod tests {
         let tgt = [0.0; 6];
         let g = c.g(0.0, &obs, &tgt);
         // max(-5, 2) = 2
-        assert!((g - 2.0).abs() < 1e-10, "AND one violated: g = max(-5, 2) = 2, got {g}");
+        assert!(
+            (g - 2.0).abs() < 1e-10,
+            "AND one violated: g = max(-5, 2) = 2, got {g}"
+        );
         assert!(g > 0.0);
     }
 
@@ -766,7 +782,10 @@ mod tests {
         let tgt = [0.0; 6];
         let g = c.g(0.0, &obs, &tgt);
         // min(-5, 2) = -5
-        assert!((g - (-5.0)).abs() < 1e-10, "OR one satisfied: g = min(-5, 2) = -5, got {g}");
+        assert!(
+            (g - (-5.0)).abs() < 1e-10,
+            "OR one satisfied: g = min(-5, 2) = -5, got {g}"
+        );
         assert!(g < 0.0);
     }
 
@@ -782,7 +801,10 @@ mod tests {
         let tgt = [0.0; 6];
         let g = c.g(0.0, &obs, &tgt);
         // min(3, 7) = 3
-        assert!((g - 3.0).abs() < 1e-10, "OR none satisfied: g = min(3, 7) = 3, got {g}");
+        assert!(
+            (g - 3.0).abs() < 1e-10,
+            "OR none satisfied: g = min(3, 7) = 3, got {g}"
+        );
         assert!(g > 0.0);
     }
 
@@ -792,7 +814,10 @@ mod tests {
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
         let g = c.g(0.0, &obs, &tgt);
-        assert!((g - 5.0).abs() < 1e-10, "NOT should negate: -(-5) = 5, got {g}");
+        assert!(
+            (g - 5.0).abs() < 1e-10,
+            "NOT should negate: -(-5) = 5, got {g}"
+        );
     }
 
     #[test]
@@ -801,7 +826,10 @@ mod tests {
         let obs = [0.0; 6];
         let tgt = [0.0; 6];
         let g = c.g(0.0, &obs, &tgt);
-        assert!((g - (-3.0)).abs() < 1e-10, "NOT should negate: -(3) = -3, got {g}");
+        assert!(
+            (g - (-3.0)).abs() < 1e-10,
+            "NOT should negate: -(3) = -3, got {g}"
+        );
     }
 
     #[test]
@@ -899,8 +927,7 @@ mod tests {
 
     #[test]
     fn elevation_stores_body_fixed_axes() {
-        use crate::coverage::station::GroundStationSpec;
-        use crate::frames::frame::FrameAxes;
+        use crate::{coverage::station::GroundStationSpec, frames::frame::FrameAxes};
         let station = GroundStationSpec::new("eq", 0.0, 0.0);
         let c = ElevationConstraint::new(&station);
         assert_eq!(c.body_axes, FrameAxes::BodyFixed("earth".to_string()));
@@ -962,8 +989,7 @@ mod tests {
 
     #[test]
     fn los_with_source_frame_override() {
-        let c = LineOfSightConstraint::new("earth", 6378.0)
-            .with_source_frame(Frame::sun_j2000());
+        let c = LineOfSightConstraint::new("earth", 6378.0).with_source_frame(Frame::sun_j2000());
         assert_eq!(c.source_frame, Frame::sun_j2000());
         assert_eq!(c.body_frame, Frame::body_fixed("earth"));
     }
@@ -1042,7 +1068,10 @@ mod tests {
             0.0,
         ];
         let g = c.g(0.0, &obs, &tgt);
-        assert!(g < 0.0, "25-deg offset should be inside 30-deg FOV, got g={g}");
+        assert!(
+            g < 0.0,
+            "25-deg offset should be inside 30-deg FOV, got g={g}"
+        );
     }
 
     #[test]
@@ -1066,7 +1095,10 @@ mod tests {
             0.0,
         ];
         let g = c.g(0.0, &obs, &tgt);
-        assert!(g > 0.0, "15-deg offset should be outside 10-deg FOV, got g={g}");
+        assert!(
+            g > 0.0,
+            "15-deg offset should be outside 10-deg FOV, got g={g}"
+        );
     }
 
     #[test]
@@ -1155,7 +1187,10 @@ mod tests {
         // With nadir pointing, should be outside
         let c_nadir = FovConstraint::new(fov, PointingMode::Nadir);
         let g_nadir = c_nadir.g(0.0, &obs, &tgt);
-        assert!(g_nadir > 0.0, "should be outside nadir 10-deg FOV, got g={g_nadir}");
+        assert!(
+            g_nadir > 0.0,
+            "should be outside nadir 10-deg FOV, got g={g_nadir}"
+        );
 
         // With negative pitch, boresight shifts toward +S (where the target is).
         // boresight_lvlh = R * [-1,0,0] = [-cos(p), -sin(p), 0].

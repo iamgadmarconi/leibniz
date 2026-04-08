@@ -33,7 +33,6 @@ pub use batch::{
     CoverageBatchItem, CoverageBatchItemResult, CoverageBatchResponse, CoverageBatchService,
     CoverageItemResponse,
 };
-pub use groundtrack::{GroundTrack, GroundTrackService, body_fixed_rotations, resample_positions};
 pub use footprint::{
     FootprintConfig, compute_footprint, compute_footprint_series, compute_footprint_series_ecl,
     compute_swath,
@@ -42,6 +41,7 @@ pub use grid::{
     CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary, SatelliteEntry,
     compute_coverage_grid, compute_coverage_grid_multi,
 };
+pub use groundtrack::{GroundTrack, GroundTrackService, body_fixed_rotations, resample_positions};
 pub use sensor::{
     FovGeometry, IlluminationRequirement, ObservationConstraints, PointingMode, SensorSpec,
 };

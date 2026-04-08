@@ -5,8 +5,8 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     hamiltonian::point::{CollinearPointData, LibrationPoint, TriangularPointData},
     linalg::eigenvalue_decomposition,
-    polynomial::algebra::C64,
     numerics::rootfinding::{brent, expand_bracket},
+    polynomial::algebra::C64,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
