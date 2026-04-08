@@ -1,0 +1,108 @@
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
+
+use native_core::access::{self, AccessConstraint, StateProvider};
+
+use crate::types::access::{ArcConstraint, ArcProvider, PyAccessConfig, PyAccessConstraint, PyAccessWindow, PyStateProvider};
+use crate::types::coverage::{CoverageGrid, Sensor};
+use crate::types::coverage_result::CoverageGridResult;
+
+/// Compute access windows between an observer and a target.
+#[pyfunction]
+#[pyo3(signature = (observer, target, constraints, time_span, *, sample_step_s=30.0, config=None))]
+fn compute_access_v2(
+    observer: &PyStateProvider,
+    target: &PyStateProvider,
+    constraints: Vec<PyRef<'_, PyAccessConstraint>>,
+    time_span: (f64, f64),
+    sample_step_s: f64,
+    config: Option<PyAccessConfig>,
+) -> PyResult<Vec<PyAccessWindow>> {
+    if constraints.is_empty() {
+        return Err(PyValueError::new_err(
+            "at least one constraint is required",
+        ));
+    }
+
+    let obs: &dyn StateProvider = observer.inner.as_ref();
+    let tgt: &dyn StateProvider = target.inner.as_ref();
+    let constraint_refs: Vec<&dyn AccessConstraint> = constraints
+        .iter()
+        .map(|c| c.inner.as_ref() as &dyn AccessConstraint)
+        .collect();
+    let cfg = config.map(|c| c.inner).unwrap_or_default();
+
+    let windows = access::compute_access(obs, tgt, &constraint_refs, time_span, sample_step_s, &cfg)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    Ok(windows.into_iter().map(PyAccessWindow::from_core).collect())
+}
+
+/// Compute a coverage grid using access primitives.
+///
+/// Each asset is a (StateProvider, Sensor) pair. The sensor's FOV constraint
+/// is applied automatically; pass additional constraints via ``constraints``.
+#[pyfunction]
+#[pyo3(signature = (providers, sensors, body_name, body_radius_km, time_span, *, grid=None, constraints=None, sample_step_s=30.0))]
+#[expect(clippy::too_many_arguments)]
+fn compute_coverage_grid_v2(
+    providers: Vec<PyRef<'_, PyStateProvider>>,
+    sensors: Vec<Sensor>,
+    body_name: &str,
+    body_radius_km: f64,
+    time_span: (f64, f64),
+    grid: Option<CoverageGrid>,
+    constraints: Option<Vec<PyRef<'_, PyAccessConstraint>>>,
+    sample_step_s: f64,
+) -> PyResult<CoverageGridResult> {
+    if providers.len() != sensors.len() {
+        return Err(PyValueError::new_err(format!(
+            "providers ({}) and sensors ({}) must have the same length",
+            providers.len(),
+            sensors.len()
+        )));
+    }
+    if providers.is_empty() {
+        return Err(PyValueError::new_err("at least one asset is required"));
+    }
+
+    use std::sync::Arc;
+
+    let assets: Vec<(Box<dyn StateProvider>, _)> = providers
+        .iter()
+        .zip(sensors.iter())
+        .map(|(p, s)| {
+            let boxed: Box<dyn StateProvider> =
+                Box::new(ArcProvider(Arc::clone(&p.inner)));
+            (boxed, s.spec.clone())
+        })
+        .collect();
+
+    let constraint_boxes: Vec<Box<dyn AccessConstraint>> = constraints
+        .unwrap_or_else(|| Vec::new())
+        .iter()
+        .map(|c| -> Box<dyn AccessConstraint> {
+            Box::new(ArcConstraint(Arc::clone(&c.inner)))
+        })
+        .collect();
+
+    let grid_spec = grid.map(|g| g.spec).unwrap_or_default();
+
+    let result = access::compute_coverage_grid(
+        &assets,
+        body_name,
+        body_radius_km,
+        &grid_spec,
+        &constraint_boxes,
+        time_span,
+        sample_step_s,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    Ok(CoverageGridResult::from_core(&result))
+}
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(compute_access_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_coverage_grid_v2, m)?)?;
+    Ok(())
+}
