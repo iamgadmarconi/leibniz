@@ -7,9 +7,9 @@ use super::{
     service::{PropagationResponse, PropagationService},
 };
 use crate::{
+    context::Context,
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
-    validation::Validatable,
 };
 
 /// Maximum number of items in a single batch.
@@ -93,7 +93,7 @@ impl BatchPropagationService {
     /// input. Individual failures do not abort the batch — they are captured
     /// as `BatchItemResult::Err`.
     pub fn run(requests: Vec<PropagationRequest>) -> LeibnizResult<BatchPropagationResponse> {
-        Self::run_with_parallelism(requests, None)
+        Self::run_without_context_with_parallelism(requests, None)
     }
 
     /// Run a batch with an explicit cap on the number of rayon threads.
@@ -102,6 +102,29 @@ impl BatchPropagationService {
     /// A value of `Some(1)` forces sequential execution.
     pub fn run_with_parallelism(
         requests: Vec<PropagationRequest>,
+        ctx: Context<'_>,
+        max_threads: Option<usize>,
+    ) -> LeibnizResult<BatchPropagationResponse> {
+        Self::run_with_context_inner(requests, ctx, max_threads)
+    }
+
+    pub fn run_with_context(
+        requests: Vec<PropagationRequest>,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<BatchPropagationResponse> {
+        Self::run_with_parallelism(requests, ctx, None)
+    }
+
+    pub fn run_without_context_with_parallelism(
+        requests: Vec<PropagationRequest>,
+        max_threads: Option<usize>,
+    ) -> LeibnizResult<BatchPropagationResponse> {
+        Self::run_without_context_inner(requests, max_threads)
+    }
+
+    fn run_with_context_inner(
+        requests: Vec<PropagationRequest>,
+        ctx: Context<'_>,
         max_threads: Option<usize>,
     ) -> LeibnizResult<BatchPropagationResponse> {
         if requests.is_empty() {
@@ -121,7 +144,7 @@ impl BatchPropagationService {
             let started = Instant::now();
 
             let run_one = |req: PropagationRequest| -> BatchItemResult {
-                match Validatable::validate(req).and_then(PropagationService::run) {
+                match PropagationService::propagate(req, ctx) {
                     Ok(resp) => BatchItemResult::Ok(resp),
                     Err(e) => BatchItemResult::Err(e),
                 }
@@ -155,50 +178,203 @@ impl BatchPropagationService {
             })
         })
     }
+
+    fn run_without_context_inner(
+        requests: Vec<PropagationRequest>,
+        max_threads: Option<usize>,
+    ) -> LeibnizResult<BatchPropagationResponse> {
+        if requests.is_empty() {
+            return Ok(BatchPropagationResponse {
+                results: Vec::new(),
+                wall_time_ms: 0,
+            });
+        }
+        if requests.len() > MAX_BATCH_SIZE {
+            return Err(LeibnizError::validation(format!(
+                "batch size ({}) exceeds the supported limit of {MAX_BATCH_SIZE}",
+                requests.len()
+            )));
+        }
+
+        run_observed("propagation.batch", || -> LeibnizResult<_> {
+            let started = Instant::now();
+            let run_one = |req: PropagationRequest| -> BatchItemResult {
+                match PropagationService::prepare(req).and_then(PropagationService::run) {
+                    Ok(resp) => BatchItemResult::Ok(resp),
+                    Err(e) => BatchItemResult::Err(e),
+                }
+            };
+
+            let results: Vec<BatchItemResult> = match max_threads {
+                Some(1) => requests.into_iter().map(run_one).collect(),
+                Some(n) => {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(n)
+                        .build()
+                        .map_err(|e| {
+                            LeibnizError::Runtime(format!("failed to create thread pool: {e}"))
+                        })?;
+                    pool.install(|| requests.into_par_iter().map(run_one).collect())
+                }
+                None => requests.into_par_iter().map(run_one).collect(),
+            };
+
+            let wall_time_ms = started.elapsed().as_millis() as u64;
+            Ok(BatchPropagationResponse {
+                results,
+                wall_time_ms,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        dynamics::{ModelSpec, providers::ProviderBundleSpec},
+        bodies::BodyRegistry,
+        dynamics::ModelSpec,
         integrators::{IntegratorConfig, IntegratorMethod},
         propagation::{
             diagnostics::DiagnosticsOptions,
             events::EventOptions,
-            request::{PropagationModel, PropagationRequest},
+            options::PropagationOptions,
+            request::{NativeEventConfig, PropagationParams, PropagationRequest},
         },
+        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        spice::SpiceBackend,
         units::GravParam,
     };
 
     fn two_body_request(x0: f64) -> PropagationRequest {
-        PropagationRequest {
-            model: PropagationModel::Spec(ModelSpec::TwoBody {
+        PropagationRequest::from_model_spec_unvalidated(
+            ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
-            }),
-            spacecraft: None,
-            initial_state: None,
-            y0: vec![x0, 0.0, 0.0, 0.0, 7.67, 0.0],
-            t_eval: vec![0.0, 100.0, 200.0],
-            integrator: IntegratorConfig {
+            },
+            PropagationParams {
+                y0: vec![x0, 0.0, 0.0, 0.0, 7.67, 0.0],
+                t_eval: vec![0.0, 100.0, 200.0],
+                integrator: IntegratorConfig {
+                    method: IntegratorMethod::Dop853,
+                    order: 4,
+                    rtol: 1e-9,
+                    atol: 1e-9,
+                    max_step: 100.0,
+                    min_step: 1e-12,
+                    max_steps: 10_000,
+                },
+                perturbations: Vec::new(),
+                event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                diagnostics: DiagnosticsOptions::default(),
+                burns: Vec::new(),
+                event_context: crate::maneuvers::event_conditions::EventContext::default(),
+            },
+        )
+        .expect("two-body request should build")
+    }
+
+    #[derive(Clone, Copy)]
+    struct NoOpSpice;
+
+    impl SpiceBackend for NoOpSpice {
+        fn load_kernels(&self) -> crate::errors::LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(
+            &self,
+            body_name: &str,
+        ) -> crate::errors::LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> crate::errors::LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> crate::errors::LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> crate::errors::LeibnizResult<[f64; 6]> {
+            Err(crate::errors::LeibnizError::runtime(
+                "NoOpSpice does not provide ephemeris states",
+            ))
+        }
+    }
+
+    fn scenario_backed_request() -> PropagationRequest {
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 12.0, 2.2, 1.3)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("scenario should build");
+        let options = PropagationOptions::new(
+            vec![0.0, 120.0, 240.0],
+            IntegratorConfig {
                 method: IntegratorMethod::Dop853,
                 order: 4,
-                rtol: 1e-9,
-                atol: 1e-9,
-                max_step: 100.0,
-                min_step: 1e-12,
+                rtol: 1.0e-12,
+                atol: 1.0e-12,
+                max_step: 60.0,
+                min_step: 1.0e-12,
                 max_steps: 10_000,
             },
-            perturbations: Vec::new(),
-            providers: ProviderBundleSpec::default(),
-            event: None,
-            event_options: EventOptions::default(),
-            diagnostics: DiagnosticsOptions::default(),
-            burns: Vec::new(),
-            event_context: crate::maneuvers::event_conditions::EventContext::default(),
-            epoch_et: None,
-            central_body: None,
-        }
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+        PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            state,
+            options,
+            Vec::new(),
+            crate::maneuvers::event_conditions::EventContext::default(),
+        )
+        .expect("scenario-backed request should build")
     }
 
     #[test]
@@ -258,8 +434,11 @@ mod tests {
         let requests: Vec<_> = (0..4)
             .map(|i| two_body_request(6778.0 + i as f64 * 50.0))
             .collect();
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
 
-        let response = BatchPropagationService::run_with_parallelism(requests, Some(1))
+        let response = BatchPropagationService::run_with_parallelism(requests, ctx, Some(1))
             .expect("sequential batch should succeed");
 
         assert_eq!(response.success_count(), 4);
@@ -270,8 +449,11 @@ mod tests {
         let requests: Vec<_> = (0..8)
             .map(|i| two_body_request(6778.0 + i as f64 * 50.0))
             .collect();
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
 
-        let response = BatchPropagationService::run_with_parallelism(requests, Some(2))
+        let response = BatchPropagationService::run_with_parallelism(requests, ctx, Some(2))
             .expect("capped-thread batch should succeed");
 
         assert_eq!(response.success_count(), 8);
@@ -284,8 +466,11 @@ mod tests {
                 .map(|i| two_body_request(6778.0 + i as f64 * 200.0))
                 .collect()
         };
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
 
-        let seq = BatchPropagationService::run_with_parallelism(make_requests(), Some(1))
+        let seq = BatchPropagationService::run_with_parallelism(make_requests(), ctx, Some(1))
             .expect("sequential should succeed");
         let par = BatchPropagationService::run(make_requests()).expect("parallel should succeed");
 
@@ -311,5 +496,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn batch_scenario_requests_use_context_via_canonical_entrypoint() {
+        let requests = vec![scenario_backed_request(), scenario_backed_request()];
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let response = BatchPropagationService::run_with_parallelism(requests, ctx, Some(1))
+            .expect("scenario-backed batch should succeed");
+
+        assert_eq!(response.success_count(), 2);
+        assert_eq!(response.failure_count(), 0);
     }
 }

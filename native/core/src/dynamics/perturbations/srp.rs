@@ -7,7 +7,7 @@ use super::{
     registry::PerturbationDescriptor,
 };
 use crate::{
-    dynamics::providers::{ProviderKey, ProviderRuntimeSet},
+    dynamics::providers::ResolvedEnvironment,
     errors::{LeibnizError, LeibnizResult},
     numerics::math::{dot3, norm3, scale3, sub3},
 };
@@ -67,14 +67,13 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
         kind: PerturbationKind::Srp,
         id: "srp",
-        required_providers: &[ProviderKey::Sun],
         build,
     }
 }
 
 pub(crate) fn build(
     config: PerturbationConfig,
-    providers: &ProviderRuntimeSet,
+    env: &ResolvedEnvironment,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let PerturbationConfig::Srp {
         cr,
@@ -88,7 +87,7 @@ pub(crate) fn build(
         unreachable!("srp descriptor received non-srp config")
     };
 
-    let sun_provider = providers.vector(ProviderKey::Sun).ok_or_else(|| {
+    let sun_provider = env.sun_provider().ok_or_else(|| {
         LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())
     })?;
     Ok(Box::new(SolarRadiationPressure::new(
@@ -99,7 +98,7 @@ pub(crate) fn build(
         eclipse_model,
         sun_radius_km.raw(),
         occulting_body_radius_km.raw(),
-        providers.vector(ProviderKey::CentralBody),
+        env.central_body_provider(),
     )))
 }
 

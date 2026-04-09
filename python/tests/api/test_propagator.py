@@ -2,7 +2,9 @@
 
 import pytest
 import numpy as np
+from types import SimpleNamespace
 
+import leibniz._native as _native
 from leibniz.api.scenario import Scenario, TwoBodyDynamics, CustomDynamics
 from leibniz.api.spacecraft import Spacecraft
 from leibniz.api.propagator import (
@@ -10,8 +12,6 @@ from leibniz.api.propagator import (
     AccelerationDiagnosticsConfig,
     Propagator,
     PropagationResult,
-    _scenario_to_native,
-    _spacecraft_to_native,
 )
 from leibniz.core.errors import ValidationError
 
@@ -30,6 +30,15 @@ def _leo_scenario() -> Scenario:
         Scenario(epoch=0.0)
         .add_body("earth", central=True)
         .set_two_body(body="earth")
+    )
+
+
+def _leo_srp_scenario() -> Scenario:
+    return (
+        Scenario(epoch=0.0)
+        .add_body("earth", central=True)
+        .set_two_body(body="earth")
+        .add_srp("earth", eclipse="conical")
     )
 
 
@@ -90,30 +99,55 @@ class TestAccelDiagConfig:
 
 
 # ---------------------------------------------------------------------------
-# _scenario_to_native / _spacecraft_to_native helpers
+# Scenario / Spacecraft typed request builders
 # ---------------------------------------------------------------------------
 
 
 class TestNativeConversion:
-    def test_scenario_to_native_two_body(self):
+    def test_scenario_exposes_typed_spec(self):
         scenario = _leo_scenario()
-        spec = _scenario_to_native(scenario)
-        assert spec is not None
+        spec = scenario.to_native_spec()
+        assert isinstance(spec, _native.PyScenarioSpec)
 
-    def test_scenario_no_dynamics_raises(self):
+    def test_scenario_to_native_spec_no_dynamics_raises(self):
         scenario = Scenario(epoch=0.0).add_body("earth")
         with pytest.raises(ValidationError, match="no dynamics"):
-            _scenario_to_native(scenario)
+            scenario.to_native_spec()
 
-    def test_spacecraft_to_native(self):
+    def test_spacecraft_exposes_typed_spec_and_state(self):
         sc = _leo_spacecraft()
-        spec = _spacecraft_to_native(sc)
-        assert spec is not None
+        spec = sc.to_native_spec()
+        state = sc.to_native_state()
+        assert isinstance(spec, _native.PySpacecraftSpec)
+        assert isinstance(state, _native.PySpacecraftState)
 
-    def test_spacecraft_no_state_raises(self):
+    def test_spacecraft_to_native_state_no_state_raises(self):
         sc = Spacecraft("empty")
         with pytest.raises(ValidationError, match="no state"):
-            _spacecraft_to_native(sc)
+            sc.to_native_state()
+
+
+def _dummy_native_batch_result(num_points: int = 2):
+    trajectory = _native.Trajectory(
+        np.array([0.0, 1.0], dtype=np.float64),
+        np.array(
+            [
+                [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        central_body="earth",
+        epoch_et=0.0,
+    )
+    if num_points != 2:
+        trajectory = trajectory.resample(num_points)
+    native_result = SimpleNamespace(
+        trajectory=trajectory,
+        accel_diagnostics=None,
+        resolved_maneuver_epochs=np.array([], dtype=np.float64),
+    )
+    return SimpleNamespace(results=[native_result], errors=[None])
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +156,31 @@ class TestNativeConversion:
 
 
 class TestPropagate:
+    def test_uses_typed_batch_binding(self, monkeypatch):
+        calls: dict[str, object] = {}
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            calls["requests"] = requests
+            calls["ctx"] = ctx
+            calls["max_threads"] = max_threads
+            return _dummy_native_batch_result()
+
+        legacy_batch_binding = "_".join(["propagate", "scenario", "batch"])
+
+        def fail_legacy_binding(*args, **kwargs):
+            raise AssertionError("legacy scenario-batch binding should not be used")
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        monkeypatch.setattr(_native, legacy_batch_binding, fail_legacy_binding, raising=False)
+
+        prop = Propagator()
+        result = prop.propagate(_leo_scenario(), _leo_spacecraft(), time_span=(0.0, 1.0), num_points=2)
+
+        requests = calls["requests"]
+        assert isinstance(result, PropagationResult)
+        assert len(requests) == 1
+        assert isinstance(requests[0], _native.PyPropagationRequest)
+
     def test_basic_two_body(self):
         prop = Propagator()
         result = prop.propagate(_leo_scenario(), _leo_spacecraft(), time_span=(0, ONE_ORBIT))
@@ -148,6 +207,18 @@ class TestPropagate:
         final = states[-1]
         np.testing.assert_allclose(initial[:3], final[:3], atol=1.0)
         np.testing.assert_allclose(initial[3:], final[3:], atol=1e-3)
+
+    def test_two_body_srp_still_propagates_through_public_api(self):
+        prop = Propagator()
+        result = prop.propagate(
+            _leo_srp_scenario(), _leo_spacecraft(),
+            time_span=(0, 3600), num_points=60,
+        )
+
+        assert isinstance(result, PropagationResult)
+        assert result.trajectory.n_points == 60
+        states = np.asarray(result.trajectory.states)
+        assert np.isfinite(states).all()
 
     def test_repr(self):
         prop = Propagator()

@@ -4,10 +4,7 @@ use native_core::{
     atmosphere::{
         AtmosphereConfig, ExponentialAtmosphereConfig, WEATHER_AP_STRIDE, normalize_atmosphere_name,
     },
-    context::Context,
-    dynamics::{
-        build_nbody_ephemeris_from_registry, perturbations::srp::EclipseModel as CoreEclipseModel,
-    },
+    dynamics::perturbations::srp::EclipseModel as CoreEclipseModel,
     scenario::{
         BodyId as CoreBodyId, DragPerturbationSpec as CoreDragPerturbationSpec,
         DynamicsSpec as CoreDynamicsSpec, GravityModel as CoreGravityModel,
@@ -23,10 +20,7 @@ use native_core::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
-use crate::{
-    bindings::py_errors::to_py_err,
-    types::{burn::ImpulsiveBurn, context::PyContext},
-};
+use crate::types::{burn::ImpulsiveBurn, context::PyContext};
 
 #[pyclass(name = "ScenarioZonalHarmonics", from_py_object)]
 #[derive(Debug, Clone)]
@@ -620,12 +614,7 @@ impl PyScenarioSpec {
         }
     }
 
-    pub(crate) fn to_core_scenario(
-        &self,
-        py: Python<'_>,
-        ctx: &Context<'_>,
-        t_eval: &[f64],
-    ) -> PyResult<CoreScenarioSpec> {
+    pub(crate) fn to_core_scenario(&self, py: Python<'_>) -> PyResult<CoreScenarioSpec> {
         let body_ids = self
             .body_names
             .iter()
@@ -652,44 +641,7 @@ impl PyScenarioSpec {
                 system: self.cr3bp_system.clone(),
                 mu: self.cr3bp_mu.map(GravParam::new),
             },
-            "nbody" => {
-                if t_eval.len() < 2 {
-                    return Err(PyValueError::new_err(
-                        "nbody typed requests require at least two t_eval points",
-                    ));
-                }
-                let central_body_name = self
-                    .central_body
-                    .as_deref()
-                    .ok_or_else(|| PyValueError::new_err("nbody dynamics requires central_body"))?;
-                let epoch = self
-                    .nbody_epoch
-                    .or(self.epoch_et)
-                    .ok_or_else(|| PyValueError::new_err("nbody dynamics requires an epoch"))?;
-                let name_refs: Vec<&str> = self.body_names.iter().map(String::as_str).collect();
-                let data = build_nbody_ephemeris_from_registry(
-                    &name_refs,
-                    central_body_name,
-                    epoch,
-                    t_eval[0],
-                    *t_eval.last().expect("t_eval length already checked"),
-                    256,
-                    8192,
-                    1.0,
-                    ctx,
-                )
-                .map_err(to_py_err)?;
-                CoreDynamicsSpec::NBody {
-                    central_mu: data.central_mu,
-                    mus: data.third_body_mus,
-                    positions: Arc::<[f64]>::from(data.third_body_positions_flat),
-                    sample_times: Arc::<[f64]>::from(data.sample_times_rel),
-                    all_positions: Some(Arc::<[f64]>::from(data.all_positions_flat)),
-                    all_n_bodies: Some(data.all_n_bodies),
-                    sun_body_index: data.sun_body_index,
-                    central_body_index: data.central_body_index,
-                }
-            }
+            "nbody" => CoreDynamicsSpec::NBody,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unsupported dynamics_type '{other}'"
@@ -700,7 +652,11 @@ impl PyScenarioSpec {
         CoreScenarioSpec::new(
             dynamics,
             self.frame.clone(),
-            self.epoch_et,
+            if self.dynamics_type == "nbody" {
+                self.nbody_epoch.or(self.epoch_et)
+            } else {
+                self.epoch_et
+            },
             central_body,
             body_ids,
             perturbations,

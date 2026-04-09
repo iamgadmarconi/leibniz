@@ -8,13 +8,13 @@ import numpy as np
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
-from .scenario import CR3BPDynamics, CustomDynamics, NBodyDynamics, Scenario, TwoBodyDynamics
+from .scenario import CustomDynamics, Scenario
 from .spacecraft import Spacecraft
 from leibniz._native import (
     Integrator as NativeIntegrator,
     DiagnosticsConfig as NativeDiagnosticsConfig,
-    PyScenarioSpec,
-    PySpacecraftSpec,
+    PyPropagationOptions,
+    PyPropagationRequest,
 )
 
 # Must match native/core propagation::diagnostics::MAX_DIAGNOSTIC_STATE_VALUES
@@ -45,6 +45,18 @@ class IntegratorConfig:
         if self.order not in (4, 5, 6, 7, 8):
             raise ValidationError(f"order must be 4, 5, 6, 7, or 8, got {self.order}")
 
+    def to_native(self, *, max_steps: int | None = None) -> NativeIntegrator:
+        native_max_steps = self.max_steps if max_steps is None else max_steps
+        return NativeIntegrator(
+            method=self.method,
+            rtol=self.rtol,
+            atol=self.atol,
+            max_step=self.max_step,
+            min_step=self.min_step,
+            max_steps=native_max_steps,
+            order=self.order,
+        )
+
 
 @dataclass
 class AccelerationDiagnosticsConfig:
@@ -59,6 +71,9 @@ class AccelerationDiagnosticsConfig:
             raise ValidationError(
                 f"max_points {self.max_points} exceeds native buffer limit of {_MAX_DIAGNOSTIC_POINTS}"
             )
+
+    def to_native(self) -> NativeDiagnosticsConfig:
+        return NativeDiagnosticsConfig(enabled=self.enabled, max_points=self.max_points)
 
 
 class PropagationResult:
@@ -78,63 +93,6 @@ class PropagationResult:
         diag = "with diagnostics" if self.acceleration_diagnostics else "no diagnostics"
         burns = f", {len(self.resolved_maneuver_epochs)} burns" if self.resolved_maneuver_epochs else ""
         return f"PropagationResult({self.trajectory.n_points} points, {diag}{burns})"
-
-
-def _scenario_to_native(scenario: Scenario) -> PyScenarioSpec:
-    """Convert a Python Scenario to a Rust PyScenarioSpec."""
-    dynamics = scenario.dynamics
-    if dynamics is None:
-        raise ValidationError("Scenario has no dynamics set.")
-
-    dynamics_type = dynamics.type
-    mu: float | None = None
-    cr3bp_system: str | None = None
-    cr3bp_mu: float | None = None
-    body_names: list[str] = []
-    nbody_epoch: float | None = None
-
-    if isinstance(dynamics, TwoBodyDynamics):
-        mu = dynamics.mu
-    elif isinstance(dynamics, CR3BPDynamics):
-        cr3bp_system = dynamics.system
-        cr3bp_mu = dynamics.mu
-    elif isinstance(dynamics, NBodyDynamics):
-        body_names = dynamics.bodies
-        nbody_epoch = dynamics.epoch
-
-    return PyScenarioSpec(
-        dynamics_type=dynamics_type,
-        mu=mu,
-        cr3bp_system=cr3bp_system,
-        cr3bp_mu=cr3bp_mu,
-        body_names=body_names,
-        nbody_epoch=nbody_epoch,
-        epoch_et=scenario.epoch,
-        central_body=scenario.central_body,
-        frame=scenario.frame,
-        perturbations=scenario.native_perturbations if scenario.native_perturbations else None,
-        raw_compat_perturbations=scenario.perturbations if scenario.perturbations else None,
-    )
-
-
-def _spacecraft_to_native(
-    spacecraft: Spacecraft,
-    burns: list[_native.ImpulsiveBurn] | None = None,
-) -> PySpacecraftSpec:
-    """Convert a Python Spacecraft to a Rust PySpacecraftSpec."""
-    if spacecraft.state is None:
-        raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state. Call set_state() first.")
-    sat = spacecraft.satellite
-    return PySpacecraftSpec(
-        name=spacecraft.name,
-        y0=list(spacecraft.state.state_vector),
-        mass_kg=sat.mass_kg,
-        area_m2=sat.area_m2,
-        cd=sat.cd,
-        cr=sat.cr,
-        burns=burns,
-    )
-
 
 class Propagator:
     """Stateless propagation engine.
@@ -225,27 +183,36 @@ class Propagator:
                 for sc in spacecraft_list
             ]
 
-        # Build native specs and delegate everything to Rust.
-        scenario_spec = _scenario_to_native(scenario)
-        spacecraft_specs = [
-            _spacecraft_to_native(sc, sc_burns)
+        diag_cfg = diagnostics or self._diagnostics
+        max_steps = self._config.max_steps
+        native_diag = None
+        if diag_cfg is not None:
+            native_diag = diag_cfg.to_native()
+            if diag_cfg.enabled:
+                max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
+
+        t_eval = (
+            [time_span[0]]
+            if num_points < 2
+            else np.linspace(time_span[0], time_span[1], num_points, dtype=np.float64).tolist()
+        )
+        integrator = self._config.to_native(max_steps=max_steps)
+        scenario_spec = scenario.to_native_spec()
+        requests = [
+            PyPropagationRequest(
+                scenario_spec,
+                sc.to_native_spec(burns=sc_burns),
+                sc.to_native_state(),
+                PyPropagationOptions(
+                    t_eval=t_eval,
+                    integrator=integrator,
+                    diagnostics=native_diag,
+                ),
+            )
             for sc, sc_burns in zip(spacecraft_list, burns_list)
         ]
 
-        diag_cfg = diagnostics or self._diagnostics
-        native_diag = None
-        if diag_cfg and diag_cfg.enabled:
-            native_diag = NativeDiagnosticsConfig(enabled=True, max_points=diag_cfg.max_points)
-
-        batch_result = _native.propagate_scenario_batch(
-            scenario_spec,
-            spacecraft_specs,
-            time_span,
-            num_points,
-            self._ctx,
-            integrator=self._build_integrator(diag_cfg),
-            diagnostics=native_diag,
-        )
+        batch_result = _native.propagate_batch_typed(requests, self._ctx)
 
         results: list[PropagationResult] = []
         for idx, sc in enumerate(spacecraft_list):
@@ -290,7 +257,7 @@ class Propagator:
         if diag_cfg and diag_cfg.enabled:
             max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
 
-        integrator = self._build_integrator_native(max_steps_override=max_steps)
+        integrator = self._config.to_native(max_steps=max_steps)
         kwargs: dict[str, Any] = {"integrator": integrator}
         if diag_cfg and diag_cfg.enabled:
             kwargs["return_accel_diagnostics"] = True
@@ -315,33 +282,6 @@ class Propagator:
             trajectory=traj,
             acceleration_diagnostics=result.accel_diagnostics,
             resolved_maneuver_epochs=resolved_epochs,
-        )
-
-    # -- Integrator builder ---------------------------------------------------
-
-    def _build_integrator(
-        self,
-        diag_cfg: AccelerationDiagnosticsConfig | None = None,
-    ) -> NativeIntegrator:
-        max_steps = self._config.max_steps
-        if diag_cfg and diag_cfg.enabled:
-            max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
-        return self._build_integrator_native(max_steps_override=max_steps)
-
-    def _build_integrator_native(
-        self,
-        max_steps_override: int | None = None,
-    ) -> NativeIntegrator:
-        cfg = self._config
-        max_steps = max_steps_override if max_steps_override is not None else cfg.max_steps
-        return NativeIntegrator(
-            method=cfg.method,
-            rtol=cfg.rtol,
-            atol=cfg.atol,
-            max_step=cfg.max_step,
-            min_step=cfg.min_step,
-            max_steps=max_steps,
-            order=cfg.order,
         )
 
     # -- Introspection -------------------------------------------------------

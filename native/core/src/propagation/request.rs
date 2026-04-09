@@ -8,7 +8,7 @@ use crate::{
     dynamics::{
         DynamicsRequest, DynamicsService, ModelSpec, PropagationDynamics,
         build_hamiltonian_model_spec, build_n_body_model_spec, perturbations::PerturbationConfig,
-        providers::ProviderBundleSpec,
+        providers::ResolvedEnvironment,
     },
     errors::{LeibnizError, LeibnizResult},
     integrators::{EventFn, IntegratorConfig, IntegratorMethod},
@@ -44,6 +44,7 @@ pub fn validate_t_eval(t_eval: &[f64]) -> LeibnizResult<()> {
 
 pub enum PropagationModel {
     Spec(ModelSpec),
+    Scenario(ScenarioSpec),
     Custom(Box<dyn PropagationDynamics>),
 }
 
@@ -51,6 +52,9 @@ impl PropagationModel {
     pub fn build(self) -> LeibnizResult<Box<dyn PropagationDynamics>> {
         match self {
             Self::Spec(spec) => DynamicsService::build_model(&spec),
+            Self::Scenario(_) => Err(LeibnizError::runtime(
+                "scenario-backed propagation requires Context-backed preparation",
+            )),
             Self::Custom(model) => Ok(model),
         }
     }
@@ -58,6 +62,7 @@ impl PropagationModel {
     pub fn expected_dim(&self) -> usize {
         match self {
             Self::Spec(spec) => spec.expected_dim(),
+            Self::Scenario(scenario) => scenario.expected_dim(),
             Self::Custom(model) => model.dim(),
         }
     }
@@ -107,7 +112,6 @@ pub struct PropagationParams {
     pub t_eval: Vec<f64>,
     pub integrator: IntegratorConfig,
     pub perturbations: Vec<PerturbationConfig>,
-    pub providers: ProviderBundleSpec,
     pub event: NativeEventConfig,
     pub diagnostics: DiagnosticsOptions,
     /// Impulsive burns to apply during propagation. Empty = no maneuvers.
@@ -120,11 +124,12 @@ pub struct PropagationRequest {
     pub model: PropagationModel,
     pub spacecraft: Option<Spacecraft>,
     pub initial_state: Option<SpacecraftState>,
+    pub scenario: Option<ScenarioSpec>,
+    pub options: Option<super::PropagationOptions>,
     pub y0: Vec<f64>,
     pub t_eval: Vec<f64>,
     pub integrator: IntegratorConfig,
     pub perturbations: Vec<PerturbationConfig>,
-    pub providers: ProviderBundleSpec,
     pub event: Option<EventLocator>,
     pub event_options: EventOptions,
     pub diagnostics: DiagnosticsOptions,
@@ -137,6 +142,7 @@ pub struct PropagationRequest {
     pub epoch_et: Option<f64>,
     /// Central body name for frame origin. `None` falls back to `"unknown"`.
     pub central_body: Option<String>,
+    legacy_environment: Option<ResolvedEnvironment>,
 }
 
 impl PropagationRequest {
@@ -158,6 +164,14 @@ impl PropagationRequest {
                     secondary: "unknown".into(),
                 },
             },
+            PropagationModel::Scenario(scenario) => match &scenario.dynamics {
+                crate::scenario::DynamicsSpec::TwoBody { .. }
+                | crate::scenario::DynamicsSpec::NBody => FrameOrigin::CentralBody(body),
+                crate::scenario::DynamicsSpec::Cr3bp { .. } => FrameOrigin::SystemBarycenter {
+                    primary: body,
+                    secondary: "unknown".into(),
+                },
+            },
             PropagationModel::Custom(_) => FrameOrigin::CentralBody(body),
         }
     }
@@ -171,11 +185,12 @@ impl PropagationRequest {
             model,
             spacecraft: None,
             initial_state: None,
+            scenario: None,
+            options: None,
             y0: params.y0,
             t_eval: params.t_eval,
             integrator: params.integrator,
             perturbations: params.perturbations,
-            providers: params.providers,
             event: EventLocator::from_native(
                 params.event.event_type.as_deref(),
                 params.event.event_component,
@@ -187,6 +202,7 @@ impl PropagationRequest {
             event_context: params.event_context,
             epoch_et: None,
             central_body: None,
+            legacy_environment: None,
         };
         Ok(request)
     }
@@ -204,11 +220,12 @@ impl PropagationRequest {
             model,
             spacecraft: Some(spacecraft),
             initial_state: Some(initial_state.clone()),
+            scenario: None,
+            options: None,
             y0: initial_state.to_state_vector(),
             t_eval: params.t_eval,
             integrator: params.integrator,
             perturbations: params.perturbations,
-            providers: params.providers,
             event: EventLocator::from_native(
                 params.event.event_type.as_deref(),
                 params.event.event_component,
@@ -220,6 +237,7 @@ impl PropagationRequest {
             event_context: params.event_context,
             epoch_et: None,
             central_body: None,
+            legacy_environment: None,
         };
         Ok(request)
     }
@@ -273,7 +291,6 @@ impl PropagationRequest {
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
         options: super::PropagationOptions,
-        providers: ProviderBundleSpec,
         burns: Vec<ImpulsiveBurnSpec>,
         event_context: EventContext,
     ) -> LeibnizResult<Self> {
@@ -286,24 +303,25 @@ impl PropagationRequest {
             .as_ref()
             .map(|body| body.as_str().to_string());
         let perturbations = scenario.to_perturbation_configs(&spacecraft);
-        let model = scenario.to_model_spec()?;
+        let stored_options = options.clone();
 
-        let mut request = Self::from_model_spec_with_spacecraft_state_unvalidated(
-            model,
+        let mut request = Self::from_typed_parts_unvalidated(
+            PropagationModel::Scenario(scenario.clone()),
             spacecraft,
             initial_state,
             PropagationParams {
                 y0: Vec::new(),
-                t_eval: options.t_eval,
-                integrator: options.integrator,
+                t_eval: options.t_eval.clone(),
+                integrator: options.integrator.clone(),
                 perturbations,
-                providers,
-                event: options.event,
+                event: options.event.clone(),
                 diagnostics: options.diagnostics,
                 burns,
                 event_context,
             },
         )?;
+        request.scenario = Some(scenario);
+        request.options = Some(stored_options);
         request.epoch_et = epoch_et;
         request.central_body = central_body;
         Ok(request)
@@ -314,7 +332,6 @@ impl PropagationRequest {
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
         options: super::PropagationOptions,
-        providers: ProviderBundleSpec,
         burns: Vec<ImpulsiveBurnSpec>,
         event_context: EventContext,
     ) -> LeibnizResult<Self> {
@@ -323,7 +340,6 @@ impl PropagationRequest {
             spacecraft,
             initial_state,
             options,
-            providers,
             burns,
             event_context,
         )?;
@@ -346,7 +362,6 @@ impl PropagationRequest {
                 t_eval,
                 integrator,
                 perturbations: Vec::new(),
-                providers: ProviderBundleSpec::default(),
                 event,
                 diagnostics: DiagnosticsOptions::default(),
                 burns: Vec::new(),
@@ -440,6 +455,16 @@ impl PropagationRequest {
         Ok(request)
     }
 
+    /// Temporary bridge for legacy bindings that still pre-resolve provider bundles.
+    pub fn with_legacy_environment(mut self, environment: ResolvedEnvironment) -> Self {
+        self.legacy_environment = Some(environment);
+        self
+    }
+
+    pub(crate) fn legacy_environment(&self) -> Option<ResolvedEnvironment> {
+        self.legacy_environment.clone()
+    }
+
     pub fn validate(&self) -> LeibnizResult<()> {
         let model_dim = self.model.expected_dim();
         match (&self.spacecraft, &self.initial_state) {
@@ -477,6 +502,25 @@ impl PropagationRequest {
                 return Err(LeibnizError::validation("initial_state does not match y0"));
             }
         }
+        match (&self.scenario, &self.options) {
+            (Some(_), Some(options)) => {
+                options.validate()?;
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(LeibnizError::validation(
+                    "scenario-backed requests must store both scenario and options",
+                ));
+            }
+            (None, None) => {}
+        }
+        if let PropagationModel::Scenario(scenario) = &self.model {
+            scenario.validate()?;
+            if self.spacecraft.is_none() || self.initial_state.is_none() {
+                return Err(LeibnizError::validation(
+                    "scenario-backed requests require spacecraft and initial_state",
+                ));
+            }
+        }
         validate_t_eval(&self.t_eval)?;
         if matches!(self.integrator.method, IntegratorMethod::Fixed)
             && !matches!(self.integrator.order, 4 | 6 | 8)
@@ -497,7 +541,7 @@ impl PropagationRequest {
         if let PropagationModel::Spec(model) = &self.model {
             let dynamics_request = DynamicsRequest::new(
                 model.clone(),
-                self.providers.clone(),
+                self.legacy_environment.clone().unwrap_or_default(),
                 self.perturbations.clone(),
             );
             DynamicsRequest::validate(&dynamics_request)?;
@@ -523,15 +567,9 @@ impl Validatable for PropagationRequest {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::{
-        dynamics::{
-            ModelSpec,
-            perturbations::PerturbationConfig,
-            providers::{ProviderKey, SampledRotationProviderSpec, SampledVectorProviderSpec},
-        },
+        dynamics::{ModelSpec, perturbations::PerturbationConfig},
         integrators::{IntegratorConfig, IntegratorMethod},
         polynomial::{IndexTables, algebra::C64, ops},
         scenario::{
@@ -549,6 +587,8 @@ mod tests {
             }),
             spacecraft: None,
             initial_state: None,
+            scenario: None,
+            options: None,
             y0: vec![1.0; 6],
             t_eval: vec![0.0, 1.0],
             integrator: IntegratorConfig {
@@ -561,7 +601,6 @@ mod tests {
                 max_steps: 100,
             },
             perturbations: Vec::new(),
-            providers: ProviderBundleSpec::default(),
             event: None,
             event_options: EventOptions::default(),
             diagnostics: DiagnosticsOptions::default(),
@@ -569,6 +608,7 @@ mod tests {
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
             epoch_et: None,
             central_body: None,
+            legacy_environment: None,
         }
     }
 
@@ -635,7 +675,6 @@ mod tests {
                     max_steps: 100,
                 },
                 perturbations: Vec::new(),
-                providers: ProviderBundleSpec::default(),
                 event: NativeEventConfig::from_parts(
                     Some("plane_crossing"),
                     6,
@@ -651,35 +690,6 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("out of range"));
-    }
-
-    #[test]
-    fn rejects_misaligned_provider_bundle_lengths() {
-        // 2 sample times require 2*3=6 position values; supplying only 4 triggers
-        // the stride-length check inside SampledSeries::validate.
-        let mut request = base_request();
-        request.providers.insert_vector(
-            ProviderKey::Sun,
-            SampledVectorProviderSpec::new(
-                Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 1.0]),
-                Arc::<[f64]>::from(vec![0.0, 1.0]),
-            ),
-        );
-        let err = PropagationRequest::validate(&request)
-            .expect_err("invalid provider bundle lengths should fail");
-        assert!(err.to_string().contains("values length"));
-    }
-
-    #[test]
-    fn provider_bundle_uses_explicit_roles() {
-        let spec = SampledVectorProviderSpec::new(
-            Arc::<[f64]>::from(vec![0.0, 0.0, 0.0]),
-            Arc::<[f64]>::from(vec![0.0]),
-        );
-        let mut bundle = ProviderBundleSpec::default();
-        bundle.insert_vector(ProviderKey::Sun, spec.clone());
-        assert!(bundle.vector(ProviderKey::Sun).is_some());
-        assert!(bundle.vector(ProviderKey::CentralBody).is_none());
     }
 
     #[test]
@@ -701,7 +711,6 @@ mod tests {
                     max_steps: 100,
                 },
                 perturbations: Vec::new(),
-                providers: ProviderBundleSpec::default(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
                 burns: Vec::new(),
@@ -732,7 +741,6 @@ mod tests {
                     max_steps: 100,
                 },
                 perturbations: Vec::new(),
-                providers: ProviderBundleSpec::default(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
                 burns: Vec::new(),
@@ -763,7 +771,6 @@ mod tests {
                     max_steps: 100,
                 },
                 perturbations: Vec::new(),
-                providers: ProviderBundleSpec::default(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
                 burns: Vec::new(),
@@ -806,11 +813,11 @@ mod tests {
         }];
         let err = PropagationRequest::validate(&request)
             .expect_err("srp without sun provider should fail");
-        assert!(err.to_string().contains("require 'sun' provider"));
+        assert!(err.to_string().contains("resolved sun provider"));
     }
 
     #[test]
-    fn accepts_required_rotation_provider_for_egm2008() {
+    fn rejects_missing_required_rotation_provider_for_egm2008() {
         let mut request = base_request();
         request.perturbations = vec![PerturbationConfig::Egm2008 {
             body_mu: GravParam::new(398600.0),
@@ -819,14 +826,12 @@ mod tests {
             degree: 2,
             order: 2,
         }];
-        request
-            .providers
-            .insert_rotation(SampledRotationProviderSpec::new(
-                Arc::<[f64]>::from(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-                Arc::<[f64]>::from(vec![0.0]),
-            ));
-        PropagationRequest::validate(&request)
-            .expect("egm2008 request with rotation provider should validate");
+        let err = PropagationRequest::validate(&request)
+            .expect_err("egm2008 without rotation should fail");
+        assert!(
+            err.to_string()
+                .contains("resolved central-body rotation provider")
+        );
     }
 
     #[test]
@@ -862,7 +867,6 @@ mod tests {
                     max_steps: 100,
                 },
                 perturbations: Vec::new(),
-                providers: ProviderBundleSpec::default(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
                 burns: Vec::new(),
@@ -953,7 +957,6 @@ mod tests {
             spacecraft.clone(),
             state.clone(),
             options,
-            ProviderBundleSpec::default(),
             Vec::new(),
             EventContext::default(),
         )
@@ -961,6 +964,8 @@ mod tests {
 
         assert_eq!(request.spacecraft.as_ref(), Some(&spacecraft));
         assert_eq!(request.initial_state.as_ref(), Some(&state));
+        assert!(request.scenario.is_some());
+        assert!(request.options.is_some());
         assert_eq!(request.y0, state.to_state_vector());
         assert_eq!(request.epoch_et, Some(0.0));
         assert_eq!(request.central_body.as_deref(), Some("earth"));
@@ -973,6 +978,69 @@ mod tests {
         assert!(matches!(
             request.perturbations.first(),
             Some(PerturbationConfig::ZonalHarmonics { .. })
+        ));
+    }
+
+    #[test]
+    fn typed_cr3bp_request_stores_composed_inputs() {
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::Nondimensional(0.0),
+            FrameSpec::rotating_nondimensional("EM_ROT"),
+            vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
+        )
+        .expect("state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Cr3bp {
+                system: Some("earth_moon".into()),
+                mu: None,
+            },
+            "EM_ROT",
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("scenario should build");
+        let options = crate::propagation::PropagationOptions::new(
+            vec![0.0, 0.5, 1.0],
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 4,
+                rtol: 1e-9,
+                atol: 1e-9,
+                max_step: 0.1,
+                min_step: 1e-12,
+                max_steps: 1_000,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            state.clone(),
+            options,
+            Vec::new(),
+            EventContext::default(),
+        )
+        .expect("typed cr3bp request should build");
+
+        assert!(request.scenario.is_some());
+        assert!(request.options.is_some());
+        assert_eq!(request.y0, state.to_state_vector());
+        assert!(matches!(
+            request.model,
+            PropagationModel::Scenario(ScenarioSpec {
+                dynamics: DynamicsSpec::Cr3bp { .. },
+                ..
+            })
         ));
     }
 

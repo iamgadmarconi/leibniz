@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     atmosphere::{AtmosphereConfig, AtmosphereModel, build_atmosphere},
-    dynamics::providers::{ProviderKey, ProviderRuntimeSet},
+    dynamics::providers::ResolvedEnvironment,
     errors::{LeibnizError, LeibnizResult},
     numerics::math::{cross3, norm3, scale3, sub3},
     units::{AreaM2, BodyRadiusKm, MassKg},
@@ -58,30 +58,29 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
         kind: PerturbationKind::Drag,
         id: "drag",
-        required_providers: &[],
         build,
     }
 }
 
 pub(crate) fn build(
     config: PerturbationConfig,
-    providers: &ProviderRuntimeSet,
+    env: &ResolvedEnvironment,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let PerturbationConfig::Drag { drag, atmosphere } = config else {
         unreachable!("drag descriptor received non-drag config")
     };
-    build_drag(drag, atmosphere, providers)
+    build_drag(drag, atmosphere, env)
 }
 
 fn build_drag(
     drag: DragParameters,
     atmosphere: AtmosphereConfig,
-    providers: &ProviderRuntimeSet,
+    env: &ResolvedEnvironment,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     Ok(Box::new(DragWithAtmosphereModel::new(
         drag,
-        providers.vector(ProviderKey::CentralBody),
-        providers.rotation(),
+        env.central_body_provider(),
+        env.central_body_rotation(),
         build_atmosphere(atmosphere).map_err(LeibnizError::provider_config)?,
     )))
 }

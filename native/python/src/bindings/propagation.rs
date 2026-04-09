@@ -3,7 +3,7 @@ use std::sync::Arc;
 use native_core::{
     context::Context,
     dynamics,
-    dynamics::providers::ProviderBundleSpec,
+    dynamics::providers::{ProviderBundleSpec, ResolvedEnvironment},
     integrators::IntegratorConfig,
     jit,
     maneuvers::{
@@ -19,7 +19,6 @@ use native_core::{
         BatchItemResult, BatchPropagationService, DiagnosticsOptions, EventOptions, NBodyInputs,
         NativeEventConfig, PropagationParams, PropagationRequest, PropagationService,
     },
-    validation::Validatable,
 };
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
@@ -31,7 +30,8 @@ use crate::{
     bindings::{
         common::{extract_params, to_py_err},
         provider_inputs::{
-            build_nbody_provider_bundle, build_provider_bundle, build_provider_bundle_from_spice,
+            build_nbody_provider_bundle, build_provider_bundle as build_explicit_provider_bundle,
+            build_provider_bundle_from_spice,
         },
         py_arrays::{flat_to_pyarray2, read_vec1_bounded},
     },
@@ -273,6 +273,7 @@ fn integrate_native<'py>(
         &t_vec,
         &ctx.inner,
     )?;
+    let environment = ResolvedEnvironment::from_legacy_bundle(&providers).map_err(to_py_err)?;
 
     let request = PropagationRequest::from_model_spec_unvalidated(
         model_spec,
@@ -281,17 +282,16 @@ fn integrate_native<'py>(
             t_eval: t_vec,
             integrator: integrator.config,
             perturbations: perturbation_configs,
-            providers,
             event: event.into_native_config(),
             diagnostics: diag.into_options(),
             burns: Vec::new(),
             event_context: EventContext::default(),
         },
     )
-    .map_err(to_py_err)?;
-    let validated = Validatable::validate(request).map_err(to_py_err)?;
+    .map_err(to_py_err)?
+    .with_legacy_environment(environment);
     let result = py
-        .detach(move || PropagationService::run(validated))
+        .detach(move || PropagationService::propagate(request, ctx.inner))
         .map_err(to_py_err)?;
     Ok(PropagationResult::from_response(result))
 }
@@ -307,7 +307,7 @@ fn resolve_providers(
     let has_explicit =
         arrays.sun_positions_flat.is_some() || arrays.central_body_positions_flat.is_some();
     if has_explicit {
-        build_provider_bundle(
+        build_explicit_provider_bundle(
             arrays.sun_positions_flat,
             arrays.sun_sample_times,
             arrays.central_body_positions_flat,
@@ -395,9 +395,8 @@ fn integrate_jit<'py>(
     .map_err(to_py_err)?;
     request.epoch_et = epoch_et;
     request.central_body = central_body.map(String::from);
-    let validated = Validatable::validate(request).map_err(to_py_err)?;
     let result = py
-        .detach(move || PropagationService::run(validated))
+        .detach(move || PropagationService::prepare(request).and_then(PropagationService::run))
         .map_err(to_py_err)?;
     Ok(PropagationResult::from_response(result))
 }
@@ -511,6 +510,7 @@ fn integrate_nbody<'py>(
         rot_matrices_flat,
         rot_sample_times,
     )?;
+    let environment = ResolvedEnvironment::from_legacy_bundle(&providers).map_err(to_py_err)?;
 
     let request = PropagationRequest::from_nbody_inputs_unvalidated(
         NBodyInputs {
@@ -524,17 +524,16 @@ fn integrate_nbody<'py>(
             t_eval: t_vec,
             integrator: integrator.config,
             perturbations: perturbation_configs,
-            providers,
             event: event.into_native_config(),
             diagnostics: diag.into_options(),
             burns: Vec::new(),
             event_context: EventContext::default(),
         },
     )
-    .map_err(to_py_err)?;
-    let validated = Validatable::validate(request).map_err(to_py_err)?;
+    .map_err(to_py_err)?
+    .with_legacy_environment(environment);
     let result = py
-        .detach(move || PropagationService::run(validated))
+        .detach(move || PropagationService::prepare(request).and_then(PropagationService::run))
         .map_err(to_py_err)?;
     Ok(PropagationResult::from_response(result))
 }
@@ -1123,8 +1122,6 @@ fn integrate_batch<'py>(
     integrator: &Integrator,
     max_threads: Option<usize>,
 ) -> PyResult<BatchPropagationResult> {
-    use native_core::propagation::request::PropagationModel;
-
     let params_map = extract_params(params)?;
     let model_spec = dynamics::parse_model_spec(model_id, &params_map).map_err(to_py_err)?;
 
@@ -1162,28 +1159,27 @@ fn integrate_batch<'py>(
     let requests: Vec<PropagationRequest> = (0..n_items)
         .map(|i| {
             let y0: Vec<f64> = arr.row(i).iter().copied().collect();
-            PropagationRequest {
-                model: PropagationModel::Spec(model_spec.clone()),
-                spacecraft: None,
-                initial_state: None,
-                y0,
-                t_eval: t_vec.clone(),
-                integrator: integrator.config,
-                perturbations: Vec::new(),
-                providers: ProviderBundleSpec::default(),
-                event: None,
-                event_options: EventOptions::default(),
-                diagnostics: DiagnosticsOptions::default(),
-                burns: Vec::new(),
-                event_context: EventContext::default(),
-                epoch_et: None,
-                central_body: None,
-            }
+            PropagationRequest::from_model_spec_unvalidated(
+                model_spec.clone(),
+                PropagationParams {
+                    y0,
+                    t_eval: t_vec.clone(),
+                    integrator: integrator.config,
+                    perturbations: Vec::new(),
+                    event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                    diagnostics: DiagnosticsOptions::default(),
+                    burns: Vec::new(),
+                    event_context: EventContext::default(),
+                },
+            )
+            .expect("batch request should build")
         })
         .collect();
 
     let batch_response = py
-        .detach(move || BatchPropagationService::run_with_parallelism(requests, max_threads))
+        .detach(move || {
+            BatchPropagationService::run_without_context_with_parallelism(requests, max_threads)
+        })
         .map_err(to_py_err)?;
 
     // Capture counts before consuming results
@@ -1444,6 +1440,7 @@ fn parse_batch_request<'py>(
             None,
             None, // rotation matrices not yet supported in batch
         )?;
+        let environment = ResolvedEnvironment::from_legacy_bundle(&providers).map_err(to_py_err)?;
 
         PropagationRequest::from_nbody_inputs_unvalidated(
             NBodyInputs {
@@ -1457,7 +1454,6 @@ fn parse_batch_request<'py>(
                 t_eval: t_vec,
                 integrator: integrator_config,
                 perturbations: perturbation_configs,
-                providers,
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions {
                     return_accel_diagnostics,
@@ -1468,6 +1464,7 @@ fn parse_batch_request<'py>(
             },
         )
         .map_err(to_py_err)?
+        .with_legacy_environment(environment)
     } else {
         // ---- Spec-based path (two_body, cr3bp, etc.) ----
         let model_id: String = dict
@@ -1504,6 +1501,7 @@ fn parse_batch_request<'py>(
         } else {
             ProviderBundleSpec::default()
         };
+        let environment = ResolvedEnvironment::from_legacy_bundle(&providers).map_err(to_py_err)?;
 
         PropagationRequest::from_model_spec_unvalidated(
             model_spec,
@@ -1512,7 +1510,6 @@ fn parse_batch_request<'py>(
                 t_eval: t_vec,
                 integrator: integrator_config,
                 perturbations: perturbation_configs,
-                providers,
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions {
                     return_accel_diagnostics,
@@ -1523,6 +1520,7 @@ fn parse_batch_request<'py>(
             },
         )
         .map_err(to_py_err)?
+        .with_legacy_environment(environment)
     };
 
     // Thread epoch and central body into the request
@@ -1549,7 +1547,9 @@ fn integrate_batch_heterogeneous<'py>(
     }
 
     let batch_response = py
-        .detach(move || BatchPropagationService::run_with_parallelism(rust_requests, max_threads))
+        .detach(move || {
+            BatchPropagationService::run_with_parallelism(rust_requests, ctx.inner, max_threads)
+        })
         .map_err(to_py_err)?;
 
     let wall_time_ms = batch_response.wall_time_ms;
@@ -1628,332 +1628,75 @@ fn propagate_batch_typed<'py>(
     use crate::types::propagation_request::PyPropagationRequest;
 
     let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
+    let mut request_metadata: Vec<(bool, usize, Option<(String, String)>)> =
+        Vec::with_capacity(requests.len());
 
     for item in requests.iter() {
         let req: PyRef<'_, PyPropagationRequest> = item.extract()?;
-        rust_requests.push(req.to_core_request(py, ctx)?);
-    }
-
-    let batch_response = py
-        .detach(move || BatchPropagationService::run_with_parallelism(rust_requests, max_threads))
-        .map_err(to_py_err)?;
-
-    let wall_time_ms = batch_response.wall_time_ms;
-    let success_count = batch_response.success_count();
-    let failure_count = batch_response.failure_count();
-
-    let mut results = Vec::with_capacity(batch_response.results.len());
-    let mut errors = Vec::with_capacity(batch_response.results.len());
-
-    for item in batch_response.results {
-        match item {
-            BatchItemResult::Ok(resp) => {
-                results.push(Some(PropagationResult::from_response(resp)));
-                errors.push(None);
-            }
-            BatchItemResult::Err(e) => {
-                results.push(None);
-                errors.push(Some(e.to_string()));
-            }
-        }
-    }
-
-    Ok(BatchPropagationResult {
-        results,
-        errors,
-        wall_time_ms: wall_time_ms as f64,
-        success_count,
-        failure_count,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// propagate_scenario_batch — high-level scenario-driven batch propagation
-// ---------------------------------------------------------------------------
-
-#[pyfunction]
-#[pyo3(signature = (scenario, spacecraft_list, time_span, num_points, ctx, integrator = None, diagnostics = None))]
-#[expect(clippy::too_many_arguments)]
-fn propagate_scenario_batch<'py>(
-    py: Python<'py>,
-    scenario: &crate::types::scenario_spec::PyScenarioSpec,
-    spacecraft_list: Vec<crate::types::scenario_spec::PySpacecraftSpec>,
-    time_span: (f64, f64),
-    num_points: usize,
-    ctx: &crate::types::context::PyContext,
-    integrator: Option<crate::types::integrator::Integrator>,
-    diagnostics: Option<crate::types::propagation_options::DiagnosticsConfig>,
-) -> PyResult<BatchPropagationResult> {
-    use crate::types::{
-        perturbation::build_perturbations_from_dict,
-        propagation_options::DiagnosticsConfig,
-        propagation_request::{Cr3bpModel, TwoBodyModel},
-    };
-
-    let t_eval: Vec<f64> = if num_points < 2 {
-        vec![time_span.0]
-    } else {
-        let step = (time_span.1 - time_span.0) / (num_points - 1) as f64;
-        (0..num_points)
-            .map(|i| time_span.0 + step * i as f64)
-            .collect()
-    };
-
-    let integrator_cfg = integrator.map(|i| i.config).unwrap_or_else(|| {
-        IntegratorConfig::from_method_str("dop853", 4, 1e-12, 1e-12, 1e300, 1e-15, 10_000_000)
-            .expect("default integrator config should always be valid")
-    });
-
-    let diag_opts = diagnostics
-        .as_ref()
-        .map(DiagnosticsConfig::to_options)
-        .unwrap_or_else(|| DiagnosticsOptions {
-            return_accel_diagnostics: false,
-            max_points: DEFAULT_DIAG_MAX_POINTS,
-        });
-
-    // Build model spec (shared across all spacecraft).
-    let dynamics_type = scenario.dynamics_type.as_str();
-
-    // For N-body, pre-build ephemeris once.
-    let shared_nbody = if dynamics_type == "nbody" {
-        let central = scenario.central_body.as_deref().ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err("N-body dynamics requires a central body")
-        })?;
-        let epoch = scenario.nbody_epoch.or(scenario.epoch_et).ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err("N-body dynamics requires an epoch")
-        })?;
-        let name_refs: Vec<&str> = scenario.body_names.iter().map(|s| s.as_str()).collect();
-        let data = dynamics::build_nbody_ephemeris_from_registry(
-            &name_refs,
-            central,
-            epoch,
-            time_span.0,
-            time_span.1,
-            256,
-            8192,
-            1.0,
-            &ctx.inner,
-        )
-        .map_err(to_py_err)?;
-        Some(data)
-    } else {
-        None
-    };
-
-    // For CR3BP, resolve system info for post-processing.
-    let cr3bp_info = if dynamics_type == "cr3bp" {
-        scenario
-            .cr3bp_system
-            .as_ref()
-            .map(|sys| native_core::cr3bp::systems::named_system(sys).map_err(to_py_err))
-            .transpose()?
-    } else {
-        None
-    };
-
-    // Build one PropagationRequest per spacecraft.
-    let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(spacecraft_list.len());
-
-    for sc in &spacecraft_list {
-        let legacy_y0 = sc.legacy_y0()?.to_vec();
-
-        // Build perturbations for this spacecraft.
-        let perturbation_configs = if let Some(pdict) = scenario.perturbations_dict(py) {
-            build_perturbations_from_dict(&pdict, sc.cd, sc.area_m2, sc.mass_kg, sc.cr, ctx)?
-        } else {
-            Vec::new()
-        };
-
-        // Convert burns.
-        let body_names_ref = if dynamics_type == "nbody" {
-            Some(scenario.body_names.as_slice())
+        let cr3bp_bodies = if req.scenario.dynamics_type == "cr3bp" {
+            req.scenario
+                .cr3bp_system
+                .as_ref()
+                .map(|sys| {
+                    native_core::cr3bp::systems::named_system(sys)
+                        .map(|info| (info.primary.to_string(), info.secondary.to_string()))
+                        .map_err(to_py_err)
+                })
+                .transpose()?
         } else {
             None
         };
-        let burn_specs: Vec<native_core::maneuvers::types::ImpulsiveBurnSpec> = sc
-            .burns
-            .iter()
-            .map(|b| b.to_core_spec(body_names_ref))
-            .collect::<PyResult<Vec<_>>>()?;
-
-        let event = NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default());
-        let event_context = EventContext::default();
-
-        let request = match dynamics_type {
-            "two_body" => {
-                let mu = scenario.mu.ok_or_else(|| {
-                    pyo3::exceptions::PyValueError::new_err("two_body requires mu")
-                })?;
-                let model_spec = TwoBodyModel { mu }.to_model_spec();
-
-                // Resolve providers for perturbations if needed.
-                let providers = if let (Some(cb_name), Some(et)) =
-                    (scenario.central_body.as_deref(), scenario.epoch_et)
-                {
-                    if !perturbation_configs.is_empty() && !t_eval.is_empty() {
-                        let body = ctx.inner.bodies().get(cb_name).ok_or_else(|| {
-                            pyo3::exceptions::PyValueError::new_err(format!(
-                                "Unknown central body '{cb_name}'"
-                            ))
-                        })?;
-                        let spice_id = body.naif_id.to_string();
-                        build_provider_bundle_from_spice(
-                            &spice_id,
-                            et,
-                            t_eval[0],
-                            *t_eval.last().unwrap(),
-                            ctx.inner.spice(),
-                        )?
-                    } else {
-                        ProviderBundleSpec::default()
-                    }
-                } else {
-                    ProviderBundleSpec::default()
-                };
-
-                PropagationRequest::from_model_spec_unvalidated(
-                    model_spec,
-                    PropagationParams {
-                        y0: legacy_y0.clone(),
-                        t_eval: t_eval.clone(),
-                        integrator: integrator_cfg.clone(),
-                        perturbations: perturbation_configs,
-                        providers,
-                        event: event.clone(),
-                        diagnostics: diag_opts.clone(),
-                        burns: burn_specs,
-                        event_context: event_context.clone(),
-                    },
-                )
-                .map_err(to_py_err)?
-            }
-            "cr3bp" => {
-                let mu = if let Some(mu) = scenario.cr3bp_mu {
-                    mu
-                } else if let Some(sys) = &scenario.cr3bp_system {
-                    native_core::cr3bp::systems::named_system(sys)
-                        .map_err(to_py_err)?
-                        .mu
-                } else {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "CR3BP requires system or mu",
-                    ));
-                };
-                let model_spec = Cr3bpModel { mu }.to_model_spec();
-
-                PropagationRequest::from_model_spec_unvalidated(
-                    model_spec,
-                    PropagationParams {
-                        y0: legacy_y0.clone(),
-                        t_eval: t_eval.clone(),
-                        integrator: integrator_cfg.clone(),
-                        perturbations: perturbation_configs,
-                        providers: ProviderBundleSpec::default(),
-                        event: event.clone(),
-                        diagnostics: diag_opts.clone(),
-                        burns: burn_specs,
-                        event_context: event_context.clone(),
-                    },
-                )
-                .map_err(to_py_err)?
-            }
-            "nbody" => {
-                let data = shared_nbody.as_ref().expect("nbody data was pre-built");
-                let n_samples = data.sample_times_rel.len();
-                let positions_arc = Arc::<[f64]>::from(data.third_body_positions_flat.as_slice());
-                let sample_times_arc = Arc::<[f64]>::from(data.sample_times_rel.as_slice());
-                let all_positions_arc = Arc::<[f64]>::from(data.all_positions_flat.as_slice());
-                let provider_n_bodies = data.all_n_bodies;
-
-                let providers = build_nbody_provider_bundle(
-                    all_positions_arc,
-                    sample_times_arc.clone(),
-                    n_samples,
-                    provider_n_bodies,
-                    data.sun_body_index,
-                    data.central_body_index,
-                    None,
-                    None,
-                )?;
-
-                PropagationRequest::from_nbody_inputs_unvalidated(
-                    NBodyInputs {
-                        central_mu: data.central_mu,
-                        mus: data.third_body_mus.clone(),
-                        positions: positions_arc,
-                        sample_times: sample_times_arc,
-                    },
-                    PropagationParams {
-                        y0: legacy_y0.clone(),
-                        t_eval: t_eval.clone(),
-                        integrator: integrator_cfg.clone(),
-                        perturbations: perturbation_configs,
-                        providers,
-                        event: event.clone(),
-                        diagnostics: diag_opts.clone(),
-                        burns: burn_specs,
-                        event_context: event_context.clone(),
-                    },
-                )
-                .map_err(to_py_err)?
-            }
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unsupported dynamics_type '{other}'"
-                )));
-            }
-        };
-
-        let mut req = request;
-        req.epoch_et = scenario.epoch_et;
-        req.central_body = scenario.central_body.clone();
-        rust_requests.push(req);
+        request_metadata.push((
+            !req.spacecraft.burns.is_empty(),
+            req.options.t_eval.len(),
+            cr3bp_bodies,
+        ));
+        rust_requests.push(req.to_core_request(py)?);
     }
 
-    // Run batch propagation (releases GIL).
     let batch_response = py
-        .detach(move || BatchPropagationService::run_with_parallelism(rust_requests, None))
+        .detach(move || {
+            BatchPropagationService::run_with_parallelism(rust_requests, ctx.inner, max_threads)
+        })
         .map_err(to_py_err)?;
 
     let wall_time_ms = batch_response.wall_time_ms;
     let success_count = batch_response.success_count();
     let failure_count = batch_response.failure_count();
 
-    // Post-process results.
     let mut results = Vec::with_capacity(batch_response.results.len());
     let mut errors = Vec::with_capacity(batch_response.results.len());
 
-    for (idx, item) in batch_response.results.into_iter().enumerate() {
+    for ((has_burns, requested_points, cr3bp_bodies), item) in
+        request_metadata.into_iter().zip(batch_response.results)
+    {
         match item {
             BatchItemResult::Ok(resp) => {
-                let has_burns = spacecraft_list.get(idx).is_some_and(|sc| sc.has_burns());
                 let mut result = PropagationResult::from_response(resp);
 
-                // CR3BP body tagging.
-                if let Some(ref info) = cr3bp_info {
+                if let Some((primary, secondary)) = cr3bp_bodies {
                     if let Some(ref mut traj) = result.trajectory {
                         let tagged = traj.inner.clone().with_origin(
                             native_core::trajectory::FrameOrigin::SystemBarycenter {
-                                primary: info.primary.to_string(),
-                                secondary: info.secondary.to_string(),
+                                primary,
+                                secondary,
                             },
                         );
                         traj.inner = tagged;
                     }
                 }
 
-                // Resample if burns changed the point count.
                 let needs_resample = has_burns && !result.resolved_maneuver_epochs.is_empty();
                 if needs_resample {
                     if let Some(ref traj) = result.trajectory {
-                        if traj.inner.n_points() != num_points && num_points >= 2 {
+                        if traj.inner.n_points() != requested_points && requested_points >= 2 {
                             let times = traj.inner.times();
                             let t0 = times[0];
                             let t1 = times[times.len() - 1];
-                            let step = (t1 - t0) / (num_points - 1) as f64;
-                            let target_times: Vec<f64> =
-                                (0..num_points).map(|i| t0 + step * i as f64).collect();
+                            let step = (t1 - t0) / (requested_points - 1) as f64;
+                            let target_times: Vec<f64> = (0..requested_points)
+                                .map(|i| t0 + step * i as f64)
+                                .collect();
                             let resampled =
                                 traj.inner.sample_at(&target_times).map_err(to_py_err)?;
                             result.trajectory =
@@ -1996,7 +1739,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(integrate_batch, m)?)?;
     m.add_function(wrap_pyfunction!(integrate_batch_heterogeneous, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_batch_typed, m)?)?;
-    m.add_function(wrap_pyfunction!(propagate_scenario_batch, m)?)?;
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
     m.add_function(wrap_pyfunction!(validate_equations, m)?)?;
     Ok(())
@@ -2018,16 +1760,209 @@ const EXPECTED_EXPORTS: &[&str] = &[
     "integrate_batch",
     "integrate_batch_heterogeneous",
     "propagate_batch_typed",
-    "propagate_scenario_batch",
     "list_models",
     "validate_equations",
 ];
 
 #[cfg(test)]
 mod tests {
-    use pyo3::{prelude::*, types::PyModule};
+    use native_core::{
+        bodies::BodyRegistry,
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        spice::SpiceBackend,
+    };
+    use pyo3::{
+        prelude::*,
+        types::{PyList, PyModule},
+    };
 
-    use super::{EXPECTED_EXPORTS, register};
+    use super::{EXPECTED_EXPORTS, propagate_batch_typed, register};
+    use crate::types::{
+        context::PyContext,
+        propagation_options::PyPropagationOptions,
+        propagation_request::PyPropagationRequest,
+        scenario_spec::{PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
+    };
+
+    #[derive(Clone, Copy)]
+    struct MockSpice;
+
+    impl MockSpice {
+        fn absolute_state(target: &str, et: f64) -> LeibnizResult<[f64; 6]> {
+            let naif_id = target.parse::<i32>().map_err(|_| {
+                LeibnizError::validation(format!(
+                    "mock spice requires numeric NAIF ids, got '{target}'"
+                ))
+            })? as f64;
+            Ok([
+                naif_id * 10.0 + 1.0e-3 * et,
+                naif_id * -5.0 + 2.0e-3 * et,
+                naif_id * 2.5 - 5.0e-4 * et,
+                1.0e-3,
+                2.0e-3,
+                -5.0e-4,
+            ])
+        }
+    }
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            let target_state = Self::absolute_state(target, et)?;
+            let observer_state = Self::absolute_state(observer, et)?;
+            Ok([
+                target_state[0] - observer_state[0],
+                target_state[1] - observer_state[1],
+                target_state[2] - observer_state[2],
+                target_state[3] - observer_state[3],
+                target_state[4] - observer_state[4],
+                target_state[5] - observer_state[5],
+            ])
+        }
+    }
+
+    fn test_context() -> PyContext {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(MockSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        PyContext {
+            inner: Context::new(spice, bodies),
+        }
+    }
+
+    fn test_spacecraft(name: &str) -> PySpacecraftSpec {
+        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None, None)
+            .expect("spacecraft should build")
+    }
+
+    fn test_options(t_eval: Vec<f64>) -> PyPropagationOptions {
+        PyPropagationOptions::new(t_eval, None, None, None, 0, 0.0, 0, true, 1.0e-12, 1.0e-12)
+            .expect("options should build")
+    }
+
+    fn two_body_request() -> PyPropagationRequest {
+        PyPropagationRequest::from_parts(
+            PyScenarioSpec::from_parts(
+                "two_body",
+                Some(398600.4418),
+                None,
+                None,
+                Some(vec!["earth".into()]),
+                None,
+                Some(0.0),
+                Some("earth".into()),
+                "J2000".into(),
+                None,
+                None,
+            )
+            .expect("scenario should build"),
+            test_spacecraft("two-body"),
+            PySpacecraftState::from_parts(
+                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                "J2000".into(),
+                Some(0.0),
+            )
+            .expect("state should build"),
+            test_options(vec![0.0, 120.0, 240.0]),
+        )
+        .expect("request should build")
+    }
+
+    fn cr3bp_request() -> PyPropagationRequest {
+        PyPropagationRequest::from_parts(
+            PyScenarioSpec::from_parts(
+                "cr3bp",
+                None,
+                Some("earth_moon".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                "EM_ROT".into(),
+                None,
+                None,
+            )
+            .expect("scenario should build"),
+            test_spacecraft("cr3bp"),
+            PySpacecraftState::from_parts(
+                vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
+                "EM_ROT".into(),
+                None,
+            )
+            .expect("state should build"),
+            test_options(vec![0.0, 0.25, 0.5]),
+        )
+        .expect("request should build")
+    }
+
+    fn nbody_request(body_names: Vec<String>, central_body: &str) -> PyPropagationRequest {
+        PyPropagationRequest::from_parts(
+            PyScenarioSpec::from_parts(
+                "nbody",
+                None,
+                None,
+                None,
+                Some(body_names),
+                Some(0.0),
+                Some(0.0),
+                Some(central_body.into()),
+                "J2000".into(),
+                None,
+                None,
+            )
+            .expect("scenario should build"),
+            test_spacecraft("nbody"),
+            PySpacecraftState::from_parts(
+                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                "J2000".into(),
+                Some(0.0),
+            )
+            .expect("state should build"),
+            test_options(vec![0.0, 60.0, 120.0]),
+        )
+        .expect("request should build")
+    }
 
     #[test]
     fn register_exports_all_expected_functions() {
@@ -2072,15 +2007,78 @@ mod tests {
     }
 
     #[test]
-    fn propagate_scenario_batch_export_is_callable() {
+    fn legacy_scenario_batch_export_is_not_available() {
         Python::initialize();
         Python::attach(|py| {
             let m = PyModule::new(py, "_test_scenario_export").unwrap();
             register(&m.as_borrowed()).unwrap();
-            let func = m.getattr("propagate_scenario_batch").unwrap();
+            let legacy_name = ["propagate", "scenario", "batch"].join("_");
             assert!(
-                func.is_callable(),
-                "propagate_scenario_batch should be callable"
+                m.getattr(&legacy_name).is_err(),
+                "legacy scenario-batch export should not be available"
+            );
+        });
+    }
+
+    #[test]
+    fn propagate_batch_typed_runs_two_body_cr3bp_and_nbody_requests() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![
+                Py::new(py, two_body_request()).unwrap(),
+                Py::new(py, cr3bp_request()).unwrap(),
+                Py::new(
+                    py,
+                    nbody_request(vec!["earth".into(), "moon".into(), "sun".into()], "earth"),
+                )
+                .unwrap(),
+            ];
+            let list = PyList::new(py, &requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
+
+            assert_eq!(result.success_count, 3);
+            assert_eq!(result.failure_count, 0);
+            assert!(result.results.iter().all(Option::is_some));
+            assert!(result.errors.iter().all(Option::is_none));
+        });
+    }
+
+    #[test]
+    fn propagate_batch_typed_preserves_per_item_failures() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![
+                Py::new(py, two_body_request()).unwrap(),
+                Py::new(
+                    py,
+                    nbody_request(
+                        vec![
+                            "earth".into(),
+                            "moon".into(),
+                            "definitely_not_a_body".into(),
+                        ],
+                        "earth",
+                    ),
+                )
+                .unwrap(),
+            ];
+            let list = PyList::new(py, &requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("batch call should succeed");
+
+            assert_eq!(result.success_count, 1);
+            assert_eq!(result.failure_count, 1);
+            assert!(result.results[0].is_some());
+            assert!(result.results[1].is_none());
+            assert!(
+                result.errors[1]
+                    .as_ref()
+                    .is_some_and(|error| error.contains("definitely_not_a_body"))
             );
         });
     }

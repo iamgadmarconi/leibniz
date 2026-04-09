@@ -1,10 +1,8 @@
-use std::sync::Arc;
-
 use crate::{
     atmosphere::AtmosphereConfig,
     cr3bp,
     dynamics::{
-        ModelSpec, build_n_body_model_spec,
+        ModelSpec,
         perturbations::{DragConfig, PerturbationConfig, srp::EclipseModel as SrpEclipseModel},
     },
     errors::{LeibnizError, LeibnizResult},
@@ -40,16 +38,7 @@ pub enum DynamicsSpec {
         system: Option<String>,
         mu: Option<GravParam>,
     },
-    NBody {
-        central_mu: f64,
-        mus: Vec<f64>,
-        positions: Arc<[f64]>,
-        sample_times: Arc<[f64]>,
-        all_positions: Option<Arc<[f64]>>,
-        all_n_bodies: Option<usize>,
-        sun_body_index: Option<usize>,
-        central_body_index: Option<usize>,
-    },
+    NBody,
 }
 
 impl DynamicsSpec {
@@ -73,19 +62,14 @@ impl DynamicsSpec {
                     scaling: None,
                 })
             }
-            Self::NBody {
-                central_mu,
-                mus,
-                positions,
-                sample_times,
-                ..
-            } => build_n_body_model_spec(
-                *central_mu,
-                mus.clone(),
-                positions.clone(),
-                sample_times.clone(),
-            ),
+            Self::NBody => Err(LeibnizError::validation(
+                "n-body scenario dynamics require Context-backed ephemeris resolution",
+            )),
         }
+    }
+
+    pub fn expected_dim(&self) -> usize {
+        6
     }
 
     fn validate(&self) -> LeibnizResult<()> {
@@ -120,7 +104,7 @@ impl DynamicsSpec {
                 }
                 Ok(())
             }
-            Self::NBody { .. } => self.to_model_spec().map(|_| ()),
+            Self::NBody => Ok(()),
         }
     }
 }
@@ -293,6 +277,23 @@ impl ScenarioSpec {
                 central_body.as_str()
             )));
         }
+        if matches!(self.dynamics, DynamicsSpec::NBody) {
+            if self.epoch_et.is_none() {
+                return Err(LeibnizError::validation(
+                    "n-body scenario dynamics require epoch_et",
+                ));
+            }
+            if self.central_body.is_none() {
+                return Err(LeibnizError::validation(
+                    "n-body scenario dynamics require a central_body",
+                ));
+            }
+            if self.body_ids.is_empty() {
+                return Err(LeibnizError::validation(
+                    "n-body scenario dynamics require at least one body id",
+                ));
+            }
+        }
         self.dynamics.validate()?;
         for perturbation in &self.perturbations {
             perturbation.validate()?;
@@ -302,6 +303,10 @@ impl ScenarioSpec {
 
     pub fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
         self.dynamics.to_model_spec()
+    }
+
+    pub fn expected_dim(&self) -> usize {
+        self.dynamics.expected_dim()
     }
 
     pub fn to_perturbation_configs(&self, spacecraft: &Spacecraft) -> Vec<PerturbationConfig> {

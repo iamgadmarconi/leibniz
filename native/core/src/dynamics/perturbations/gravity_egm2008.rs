@@ -8,7 +8,7 @@ use super::{
     registry::PerturbationDescriptor,
 };
 use crate::{
-    dynamics::providers::{ProviderKey, ProviderRuntimeSet},
+    dynamics::providers::ResolvedEnvironment,
     errors::{LeibnizError, LeibnizResult},
 };
 
@@ -45,14 +45,13 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
         kind: PerturbationKind::Egm2008,
         id: "egm2008",
-        required_providers: &[ProviderKey::Rotation],
         build,
     }
 }
 
 pub(crate) fn build(
     config: PerturbationConfig,
-    providers: &ProviderRuntimeSet,
+    env: &ResolvedEnvironment,
 ) -> LeibnizResult<Box<dyn super::Perturbation>> {
     let PerturbationConfig::Egm2008 {
         body_mu,
@@ -74,14 +73,14 @@ pub(crate) fn build(
         .map_err(LeibnizError::provider_config)?;
     let field = Egm2008FieldModel::new(body_mu.raw(), body_radius.raw(), coeffs)
         .map_err(LeibnizError::provider_config)?;
-    let rot = providers.rotation().ok_or_else(|| {
+    let rot = env.central_body_rotation().ok_or_else(|| {
         LeibnizError::ValueError(
             "egm2008 perturbation requires sampled body-fixed rotation matrices".into(),
         )
     })?;
     Ok(Box::new(GravityModelPerturbation::new(
         Box::new(field),
-        providers.vector(ProviderKey::CentralBody),
+        env.central_body_provider(),
         Some(rot),
         "gravity.egm2008",
     )))

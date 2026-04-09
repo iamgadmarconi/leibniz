@@ -1,10 +1,7 @@
 pub use super::drag::DragParameters as DragConfig;
 use super::srp::EclipseModel;
 pub use crate::atmosphere::{AtmosphereConfig, normalize_atmosphere_name, validate_weather_series};
-use crate::{
-    dynamics::providers::ProviderKey,
-    units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
-};
+use crate::units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PerturbationKind {
@@ -67,10 +64,6 @@ impl PerturbationConfig {
             Self::Drag { .. } => PerturbationKind::Drag,
             Self::Srp { .. } => PerturbationKind::Srp,
         }
-    }
-
-    pub fn required_providers(&self) -> &'static [ProviderKey] {
-        super::registry::descriptor(self.kind()).required_providers
     }
 }
 
