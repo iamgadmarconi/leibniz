@@ -79,8 +79,8 @@ fn build_drag(
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     Ok(Box::new(DragWithAtmosphereModel::new(
         drag,
-        env.central_body_provider(),
-        env.central_body_rotation(),
+        env.central_body_provider().cloned(),
+        env.central_body_rotation().cloned(),
         build_atmosphere(atmosphere).map_err(LeibnizError::provider_config)?,
     )))
 }

@@ -17,6 +17,7 @@ pub use primer::{
 };
 pub use service::ManeuverOrchestrator;
 pub use types::{
-    BurnFrame, BurnTrigger, CrossingDirection, EventCondition, EventTrigger, ImpulsiveBurnSpec,
-    ManeuverKind, ManeuverLeg, ManeuverPlan, ManeuverTrajectory,
+    BurnFrame, BurnTrigger, CrossingDirection, EventCondition, EventTrigger, FrameOriginRef,
+    FrameReference, ImpulsiveBurnSpec, ManeuverCommand, ManeuverLeg, ManeuverPlan,
+    ManeuverTrajectory,
 };

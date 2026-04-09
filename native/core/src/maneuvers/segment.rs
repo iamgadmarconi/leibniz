@@ -1,4 +1,7 @@
-use super::types::BurnFrame;
+use super::{
+    event_conditions::{EventContext, origin_for_central_body, origin_for_named_body},
+    types::{BurnFrame, FrameOriginRef, FrameReference},
+};
 use crate::{
     dynamics::DynamicsModel,
     errors::LeibnizResult,
@@ -70,31 +73,26 @@ pub(super) fn propagate_segment(
 /// Priority:
 /// 1. If the burn's event condition references a specific body, use that body.
 /// 2. Otherwise, use `resolve_frame_origin` (dominant SOI → central body → static).
-pub(super) fn compute_burn_origin(
-    sc_state: &[f64],
+pub(super) fn resolve_burn_origin(
+    frame: &FrameReference,
     t: f64,
-    event_condition: Option<&super::types::EventCondition>,
-    ctx: &super::event_conditions::EventContext,
-) -> [f64; 6] {
-    // Priority 1: event's target body
-    if let Some(cond) = event_condition
-        && let Some(bi) = cond.target_body_index()
-    {
-        return super::event_conditions::origin_for_body(ctx, bi, t);
+    ctx: &EventContext,
+) -> LeibnizResult<[f64; 6]> {
+    match &frame.origin {
+        FrameOriginRef::IntegrationOrigin => Ok([0.0; 6]),
+        FrameOriginRef::CentralBody => Ok(origin_for_central_body(ctx, t)),
+        FrameOriginRef::Body(body_name) => origin_for_named_body(ctx, body_name, t),
     }
-
-    // Priority 2+3: dominant body or central body or static
-    super::event_conditions::resolve_frame_origin(ctx, sc_state, t)
 }
 
 /// Rotate delta-V from the specified burn frame into the inertial frame.
 pub(super) fn resolve_dv(
     state: &[f64],
     dv: &[f64; 3],
-    frame: BurnFrame,
+    frame: &FrameReference,
     frame_origin: &[f64; 6],
 ) -> [f64; 3] {
-    match frame {
+    match frame.basis {
         BurnFrame::Inertial => *dv,
         BurnFrame::Lvlh => {
             let r = [

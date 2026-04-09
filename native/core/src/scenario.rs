@@ -11,6 +11,7 @@ use crate::{
     jit::JitSystem,
     spacecraft::Spacecraft,
     units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
+    validation::{Validatable, Validated},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -196,6 +197,14 @@ pub enum PerturbationSpec {
 }
 
 impl PerturbationSpec {
+    pub fn body_id(&self) -> &BodyId {
+        match self {
+            Self::Gravity(spec) => &spec.body,
+            Self::Drag(spec) => &spec.body,
+            Self::Srp(spec) => &spec.body,
+        }
+    }
+
     pub fn to_config(&self, spacecraft: &Spacecraft) -> PerturbationConfig {
         match self {
             Self::Gravity(spec) => match &spec.model {
@@ -266,6 +275,14 @@ impl PerturbationSpec {
             Self::Drag(_) | Self::Srp(_) => Ok(()),
         }
     }
+
+    fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Gravity(_) => "gravity",
+            Self::Drag(_) => "drag",
+            Self::Srp(_) => "srp",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -286,7 +303,7 @@ impl ScenarioSpec {
         central_body: Option<BodyId>,
         body_ids: Vec<BodyId>,
         perturbations: Vec<PerturbationSpec>,
-    ) -> LeibnizResult<Self> {
+    ) -> LeibnizResult<Validated<Self>> {
         let spec = Self {
             dynamics,
             frame: frame.into(),
@@ -295,8 +312,7 @@ impl ScenarioSpec {
             body_ids,
             perturbations,
         };
-        spec.validate()?;
-        Ok(spec)
+        <Self as Validatable>::validate(spec)
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
@@ -317,6 +333,15 @@ impl ScenarioSpec {
                 "scenario central body '{}' must also appear in body_ids",
                 central_body.as_str()
             )));
+        }
+        for perturbation in &self.perturbations {
+            if !self.body_ids.contains(perturbation.body_id()) {
+                return Err(LeibnizError::validation(format!(
+                    "scenario {} perturbation body '{}' must also appear in body_ids",
+                    perturbation.kind_name(),
+                    perturbation.body_id().as_str()
+                )));
+            }
         }
         if matches!(self.dynamics, DynamicsSpec::NBody) {
             if self.epoch_et.is_none() {
@@ -360,5 +385,119 @@ impl ScenarioSpec {
             .iter()
             .map(|perturbation| perturbation.to_config(spacecraft))
             .collect()
+    }
+}
+
+impl Validatable for ScenarioSpec {
+    fn validate(self) -> LeibnizResult<Validated<Self>> {
+        ScenarioSpec::validate(&self)?;
+        Ok(Validated::new(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BodyId, DragPerturbationSpec, DynamicsSpec, GravityModel, GravityPerturbationSpec,
+        PerturbationSpec, ScenarioSpec, SrpPerturbationSpec,
+    };
+    use crate::{
+        atmosphere::AtmosphereConfig,
+        dynamics::perturbations::srp::EclipseModel as SrpEclipseModel,
+        units::{AngleDeg, BodyRadiusKm, GravParam},
+    };
+
+    fn body(id: &str) -> BodyId {
+        BodyId::new(id).expect("body id should build")
+    }
+
+    fn two_body_dynamics() -> DynamicsSpec {
+        DynamicsSpec::TwoBody {
+            mu: GravParam::new(398600.4418),
+        }
+    }
+
+    fn gravity(body_id: &str) -> PerturbationSpec {
+        PerturbationSpec::Gravity(GravityPerturbationSpec {
+            body: body(body_id),
+            body_mu: GravParam::new(398600.4418),
+            body_radius: BodyRadiusKm::new(6378.137),
+            model: GravityModel::Zonal {
+                j_coeffs: vec![1.08263e-3],
+                pole_ra: AngleDeg::new(0.0),
+                pole_dec: AngleDeg::new(90.0),
+            },
+        })
+    }
+
+    fn drag(body_id: &str) -> PerturbationSpec {
+        PerturbationSpec::Drag(DragPerturbationSpec {
+            body: body(body_id),
+            body_radius_km: BodyRadiusKm::new(6378.137),
+            omega: [0.0, 0.0, 7.292_115_9e-5],
+            atmosphere: AtmosphereConfig::exponential(1.225, 0.0, 8.5),
+        })
+    }
+
+    fn srp(body_id: &str) -> PerturbationSpec {
+        PerturbationSpec::Srp(SrpPerturbationSpec {
+            body: body(body_id),
+            occulting_body_radius_km: BodyRadiusKm::new(6378.137),
+            sun_radius_km: BodyRadiusKm::new(695700.0),
+            eclipse_model: SrpEclipseModel::Conical,
+        })
+    }
+
+    #[test]
+    fn scenario_spec_rejects_gravity_perturbation_body_not_in_body_ids() {
+        let err = ScenarioSpec::new(
+            two_body_dynamics(),
+            "J2000",
+            Some(0.0),
+            Some(body("earth")),
+            vec![body("earth")],
+            vec![gravity("moon")],
+        )
+        .expect_err("gravity perturbation body outside body_ids should fail");
+
+        assert!(
+            err.to_string().contains("gravity") && err.to_string().contains("moon"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn scenario_spec_rejects_drag_perturbation_body_not_in_body_ids() {
+        let err = ScenarioSpec::new(
+            two_body_dynamics(),
+            "J2000",
+            Some(0.0),
+            Some(body("earth")),
+            vec![body("earth")],
+            vec![drag("mars")],
+        )
+        .expect_err("drag perturbation body outside body_ids should fail");
+
+        assert!(
+            err.to_string().contains("drag") && err.to_string().contains("mars"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn scenario_spec_accepts_when_all_perturbation_bodies_are_in_body_ids() {
+        let scenario = ScenarioSpec::new(
+            two_body_dynamics(),
+            "J2000",
+            Some(0.0),
+            Some(body("earth")),
+            vec![body("earth"), body("sun")],
+            vec![gravity("earth"), drag("earth"), srp("earth")],
+        );
+
+        assert!(
+            scenario.is_ok(),
+            "scenario with in-scope perturbation bodies should validate: {scenario:?}"
+        );
     }
 }

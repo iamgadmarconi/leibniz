@@ -4,8 +4,10 @@ use super::runtime::ProviderCacheStats;
 use crate::{
     bodies::CelestialBody,
     context::Context,
+    cr3bp::named_system,
     dynamics::{
-        NBodyEphemerisData, build_nbody_ephemeris_from_registry,
+        ModelSpec, NBodyEphemerisData, build_n_body_model_spec,
+        build_nbody_ephemeris_from_registry,
         cache::{CachePolicy, CacheScope},
         perturbations::{
             PerturbationConfig, ephemeris::EphemerisProvider, rotation::RotationProvider,
@@ -13,6 +15,7 @@ use crate::{
     },
     errors::{LeibnizError, LeibnizResult},
     scenario::{DynamicsSpec, GravityModel, PerturbationSpec, ScenarioSpec},
+    units::GravParam,
 };
 
 const SPICE_PROVIDER_SAMPLES: usize = 200;
@@ -23,21 +26,16 @@ const SUN_CACHE_ID: &str = "cache.providers.sun";
 const CENTRAL_BODY_CACHE_ID: &str = "cache.providers.central_body";
 const ROTATION_CACHE_ID: &str = "cache.providers.rotation";
 
-#[derive(Debug, Clone, Default)]
-pub enum ResolvedDynamicsData {
-    #[default]
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedDynamicsData {
     None,
-    TwoBody {
-        mu: f64,
-    },
+    TwoBody { mu: f64 },
     NBody(NBodyEphemerisData),
-    Cr3bp {
-        mass_ratio: Option<f64>,
-    },
+    Cr3bp { mass_ratio: f64 },
 }
 
-#[derive(Clone, Default)]
-pub struct ResolvedEnvironment {
+#[derive(Clone)]
+pub(crate) struct ResolvedEnvironment {
     dynamics: ResolvedDynamicsData,
     central_body: Option<CelestialBody>,
     sun_provider: Option<Arc<EphemerisProvider>>,
@@ -53,7 +51,7 @@ struct PerturbationRequirements {
 }
 
 impl ResolvedEnvironment {
-    pub fn new(
+    pub(crate) fn new(
         dynamics: ResolvedDynamicsData,
         central_body: Option<CelestialBody>,
         sun_provider: Option<Arc<EphemerisProvider>>,
@@ -69,38 +67,41 @@ impl ResolvedEnvironment {
         }
     }
 
-    pub fn empty() -> Self {
-        Self::default()
+    pub(crate) fn unresolved() -> Self {
+        Self::new(ResolvedDynamicsData::None, None, None, None, None)
     }
 
-    pub fn dynamics(&self) -> &ResolvedDynamicsData {
+    pub(crate) fn dynamics(&self) -> &ResolvedDynamicsData {
         &self.dynamics
     }
 
-    pub fn nbody_ephemeris(&self) -> Option<&NBodyEphemerisData> {
+    pub(crate) fn nbody_ephemeris(&self) -> Option<&NBodyEphemerisData> {
         match &self.dynamics {
             ResolvedDynamicsData::NBody(data) => Some(data),
             _ => None,
         }
     }
 
-    pub fn central_body(&self) -> Option<&CelestialBody> {
+    pub(crate) fn central_body(&self) -> Option<&CelestialBody> {
         self.central_body.as_ref()
     }
 
-    pub fn sun_provider(&self) -> Option<Arc<EphemerisProvider>> {
-        self.sun_provider.clone()
+    pub(crate) fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+        self.sun_provider.as_ref()
     }
 
-    pub fn central_body_provider(&self) -> Option<Arc<EphemerisProvider>> {
-        self.central_body_provider.clone()
+    pub(crate) fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+        self.central_body_provider.as_ref()
     }
 
-    pub fn central_body_rotation(&self) -> Option<Arc<RotationProvider>> {
-        self.central_body_rotation.clone()
+    pub(crate) fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>> {
+        self.central_body_rotation.as_ref()
     }
 
-    pub fn validate_perturbations(&self, configs: &[PerturbationConfig]) -> LeibnizResult<()> {
+    pub(crate) fn validate_perturbations(
+        &self,
+        configs: &[PerturbationConfig],
+    ) -> LeibnizResult<()> {
         for config in configs {
             match config {
                 PerturbationConfig::Srp { .. } if self.sun_provider.is_none() => {
@@ -119,7 +120,7 @@ impl ResolvedEnvironment {
         Ok(())
     }
 
-    pub fn cache_stats(&self) -> ProviderCacheStats {
+    pub(crate) fn cache_stats(&self) -> ProviderCacheStats {
         ProviderCacheStats {
             sun: self
                 .sun_provider
@@ -137,7 +138,30 @@ impl ResolvedEnvironment {
     }
 }
 
-pub fn resolve_environment(
+impl ResolvedDynamicsData {
+    pub(crate) fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
+        match self {
+            Self::None => Err(LeibnizError::runtime(
+                "resolved environment contains unresolved dynamics data",
+            )),
+            Self::TwoBody { mu } => Ok(ModelSpec::TwoBody {
+                mu: GravParam::new(*mu),
+            }),
+            Self::Cr3bp { mass_ratio } => Ok(ModelSpec::Cr3bp {
+                mu: GravParam::new(*mass_ratio),
+                scaling: None,
+            }),
+            Self::NBody(data) => build_n_body_model_spec(
+                data.central_mu,
+                data.third_body_mus.clone(),
+                Arc::<[f64]>::from(data.third_body_positions_flat.clone()),
+                Arc::<[f64]>::from(data.sample_times_rel.clone()),
+            ),
+        }
+    }
+}
+
+pub(crate) fn resolve_environment(
     scenario: &ScenarioSpec,
     t_eval: &[f64],
     ctx: &Context<'_>,
@@ -182,9 +206,18 @@ fn resolve_dynamics_data(
 ) -> LeibnizResult<ResolvedDynamicsData> {
     match &scenario.dynamics {
         DynamicsSpec::TwoBody { mu } => Ok(ResolvedDynamicsData::TwoBody { mu: mu.raw() }),
-        DynamicsSpec::Cr3bp { mu, .. } => Ok(ResolvedDynamicsData::Cr3bp {
-            mass_ratio: mu.map(|value| value.raw()),
-        }),
+        DynamicsSpec::Cr3bp { system, mu } => {
+            let mass_ratio = match (mu, system.as_deref()) {
+                (Some(value), _) => value.raw(),
+                (None, Some(system_id)) => named_system(system_id)?.mu,
+                (None, None) => {
+                    return Err(LeibnizError::validation(
+                        "cr3bp dynamics requires a system or mu",
+                    ));
+                }
+            };
+            Ok(ResolvedDynamicsData::Cr3bp { mass_ratio })
+        }
         DynamicsSpec::Custom { .. } => Ok(ResolvedDynamicsData::None),
         DynamicsSpec::NBody => {
             let body_names: Vec<&str> =
@@ -237,7 +270,7 @@ fn resolve_spice_vector_handles(
     Option<Arc<EphemerisProvider>>,
     Option<Arc<EphemerisProvider>>,
 )> {
-    if !requirements.needs_vectors() || t_eval.is_empty() {
+    if !requirements.needs_vectors() || t_eval.len() == 0 {
         return Ok((None, None));
     }
     let Some(central_body) = central_body else {
@@ -301,7 +334,7 @@ fn resolve_nbody_vector_handles(
     Option<Arc<EphemerisProvider>>,
     Option<Arc<EphemerisProvider>>,
 )> {
-    if !requirements.needs_vectors() || t_eval.is_empty() {
+    if !requirements.needs_vectors() || t_eval.len() == 0 {
         return Ok((None, None));
     }
 
@@ -348,7 +381,7 @@ fn build_rotation_provider(
     t_eval: &[f64],
     ctx: &Context<'_>,
 ) -> LeibnizResult<Option<Arc<RotationProvider>>> {
-    if t_eval.is_empty() {
+    if t_eval.len() == 0 {
         return Ok(None);
     }
     let Some(central_body) = central_body else {
@@ -421,14 +454,21 @@ impl PerturbationRequirements {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_environment;
+    use std::sync::Arc;
+
+    use super::{ResolvedDynamicsData, ResolvedEnvironment, resolve_environment};
     use crate::{
         bodies::BodyRegistry,
         context::Context,
+        dynamics::{
+            ModelSpec,
+            perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
+        },
         errors::{LeibnizError, LeibnizResult},
         scenario::{BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, SrpPerturbationSpec},
         spice::SpiceBackend,
         units::{BodyRadiusKm, GravParam},
+        validation::Validated,
     };
 
     #[derive(Clone, Copy)]
@@ -507,7 +547,7 @@ mod tests {
         }
     }
 
-    fn srp_two_body_scenario() -> ScenarioSpec {
+    fn srp_two_body_scenario() -> Validated<ScenarioSpec> {
         ScenarioSpec::new(
             DynamicsSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
@@ -526,7 +566,7 @@ mod tests {
         .expect("scenario should build")
     }
 
-    fn srp_nbody_scenario() -> ScenarioSpec {
+    fn srp_nbody_scenario() -> Validated<ScenarioSpec> {
         ScenarioSpec::new(
             DynamicsSpec::NBody,
             "J2000",
@@ -577,5 +617,102 @@ mod tests {
         assert_eq!(nbody.n_third_bodies, 2);
         assert!(env.sun_provider().is_some());
         assert!(env.central_body_provider().is_some());
+    }
+
+    #[test]
+    fn resolved_environment_accessors_borrow_runtime_handles() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let env = resolve_environment(&srp_two_body_scenario(), &[0.0, 600.0], &ctx)
+            .expect("two-body environment should resolve");
+
+        let sun_provider: Option<&Arc<EphemerisProvider>> = env.sun_provider();
+        let central_body_provider: Option<&Arc<EphemerisProvider>> = env.central_body_provider();
+        let central_body_rotation: Option<&Arc<RotationProvider>> = env.central_body_rotation();
+
+        assert!(sun_provider.is_some());
+        assert!(central_body_provider.is_some());
+        assert!(central_body_rotation.is_none());
+    }
+
+    #[test]
+    fn explicit_empty_environment_uses_unresolved_state() {
+        let env = ResolvedEnvironment::unresolved();
+
+        assert!(matches!(env.dynamics(), ResolvedDynamicsData::None));
+        assert!(env.central_body().is_none());
+        assert!(env.sun_provider().is_none());
+        assert!(env.central_body_provider().is_none());
+        assert!(env.central_body_rotation().is_none());
+        assert!(env.nbody_ephemeris().is_none());
+    }
+
+    #[test]
+    fn resolved_dynamics_to_model_spec_converts_scalar_variants() {
+        let two_body = ResolvedDynamicsData::TwoBody { mu: 398600.4418 };
+        let two_body_spec = two_body
+            .to_model_spec()
+            .expect("two-body dynamics should convert");
+        match two_body_spec {
+            ModelSpec::TwoBody { mu } => assert!((mu.raw() - 398600.4418).abs() < 1.0e-12),
+            _ => panic!("expected two-body model spec"),
+        }
+
+        let cr3bp = ResolvedDynamicsData::Cr3bp {
+            mass_ratio: 0.012150585609624,
+        };
+        let cr3bp_spec = cr3bp
+            .to_model_spec()
+            .expect("cr3bp dynamics should convert");
+        match cr3bp_spec {
+            ModelSpec::Cr3bp { mu, scaling } => {
+                assert!((mu.raw() - 0.012150585609624).abs() < 1.0e-12);
+                assert!(scaling.is_none());
+            }
+            _ => panic!("expected cr3bp model spec"),
+        }
+    }
+
+    #[test]
+    fn resolved_dynamics_to_model_spec_converts_nbody_variant() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let env = resolve_environment(&srp_nbody_scenario(), &[0.0, 600.0], &ctx)
+            .expect("n-body environment should resolve");
+        let nbody = env
+            .nbody_ephemeris()
+            .expect("n-body scenario should include resolved ephemeris");
+
+        let model_spec = env
+            .dynamics()
+            .to_model_spec()
+            .expect("n-body dynamics should convert");
+        match model_spec {
+            ModelSpec::NBody {
+                central_mu,
+                mus,
+                positions,
+                sample_times,
+            } => {
+                assert!((central_mu - nbody.central_mu).abs() < 1.0e-12);
+                assert_eq!(mus, nbody.third_body_mus);
+                assert_eq!(
+                    positions.as_ref(),
+                    nbody.third_body_positions_flat.as_slice()
+                );
+                assert_eq!(sample_times.as_ref(), nbody.sample_times_rel.as_slice());
+            }
+            _ => panic!("expected n-body model spec"),
+        }
+    }
+
+    #[test]
+    fn resolved_dynamics_to_model_spec_rejects_unresolved_variant() {
+        let err = ResolvedDynamicsData::None
+            .to_model_spec()
+            .expect_err("unresolved dynamics should fail conversion");
+        assert!(err.to_string().contains("unresolved"));
     }
 }

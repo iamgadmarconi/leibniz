@@ -46,18 +46,84 @@ impl PhysicalProperties {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct PropulsionSpec {
+    pub isp_s: f64,
+    pub thrust_n: f64,
+    pub fuel_mass_kg: f64,
+}
+
+impl PropulsionSpec {
+    pub fn validate(&self) -> LeibnizResult<()> {
+        if !self.isp_s.is_finite() || self.isp_s < 0.0 {
+            return Err(LeibnizError::validation(
+                "propulsion isp_s must be a finite non-negative number",
+            ));
+        }
+        if !self.thrust_n.is_finite() || self.thrust_n < 0.0 {
+            return Err(LeibnizError::validation(
+                "propulsion thrust_n must be a finite non-negative number",
+            ));
+        }
+        if !self.fuel_mass_kg.is_finite() || self.fuel_mass_kg < 0.0 {
+            return Err(LeibnizError::validation(
+                "propulsion fuel_mass_kg must be a finite non-negative number",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PayloadSpec {
+    pub name: String,
+}
+
+impl PayloadSpec {
+    pub fn validate(&self) -> LeibnizResult<()> {
+        if self.name.trim().is_empty() {
+            return Err(LeibnizError::validation("payload name must be non-empty"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Spacecraft {
     pub physical: PhysicalProperties,
+    pub propulsion: Option<PropulsionSpec>,
+    pub payloads: Vec<PayloadSpec>,
 }
 
 impl Spacecraft {
     pub fn new(physical: PhysicalProperties) -> LeibnizResult<Self> {
-        physical.validate()?;
-        Ok(Self { physical })
+        let spacecraft = Self {
+            physical,
+            propulsion: None,
+            payloads: Vec::new(),
+        };
+        spacecraft.validate()?;
+        Ok(spacecraft)
+    }
+
+    pub fn with_propulsion(mut self, propulsion: PropulsionSpec) -> Self {
+        self.propulsion = Some(propulsion);
+        self
+    }
+
+    pub fn with_payloads(mut self, payloads: Vec<PayloadSpec>) -> Self {
+        self.payloads = payloads;
+        self
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
-        self.physical.validate()
+        self.physical.validate()?;
+        if let Some(propulsion) = &self.propulsion {
+            propulsion.validate()?;
+        }
+        for payload in &self.payloads {
+            payload.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -202,5 +268,79 @@ impl SpacecraftState {
 
     pub fn expected_dim(&self) -> usize {
         self.state_layout.expected_dim()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn physical_properties() -> PhysicalProperties {
+        PhysicalProperties::new(500.0, 12.0, 2.2, 1.3).expect("physical properties should build")
+    }
+
+    #[test]
+    fn propulsion_spec_validate_accepts_valid_values() {
+        let spec = PropulsionSpec {
+            isp_s: 300.0,
+            thrust_n: 0.5,
+            fuel_mass_kg: 10.0,
+        };
+
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn propulsion_spec_validate_rejects_invalid_values() {
+        let spec = PropulsionSpec {
+            isp_s: -1.0,
+            thrust_n: 0.5,
+            fuel_mass_kg: 10.0,
+        };
+
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn payload_spec_validate_rejects_empty_name() {
+        let spec = PayloadSpec {
+            name: "   ".to_string(),
+        };
+
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn spacecraft_new_defaults_to_no_subsystems() {
+        let spacecraft = Spacecraft::new(physical_properties()).expect("spacecraft should build");
+
+        assert!(spacecraft.propulsion.is_none());
+        assert!(spacecraft.payloads.is_empty());
+    }
+
+    #[test]
+    fn spacecraft_with_propulsion_carries_spec_through() {
+        let propulsion = PropulsionSpec {
+            isp_s: 320.0,
+            thrust_n: 1.2,
+            fuel_mass_kg: 25.0,
+        };
+
+        let spacecraft = Spacecraft::new(physical_properties())
+            .expect("spacecraft should build")
+            .with_propulsion(propulsion.clone());
+
+        assert_eq!(spacecraft.propulsion, Some(propulsion));
+    }
+
+    #[test]
+    fn spacecraft_validate_catches_invalid_subsystem_specs() {
+        let spacecraft = Spacecraft::new(physical_properties())
+            .expect("spacecraft should build")
+            .with_payloads(vec![PayloadSpec {
+                name: String::new(),
+            }]);
+
+        assert!(spacecraft.validate().is_err());
     }
 }

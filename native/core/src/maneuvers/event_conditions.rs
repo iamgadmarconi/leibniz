@@ -4,7 +4,7 @@ use super::types::EventCondition;
 /// Each `EventCondition` maps to a scalar function g(t, y) whose zero-crossings
 /// define the orbital event. The integrator's existing Brent refinement detects
 /// these crossings.
-use crate::errors::LeibnizResult;
+use crate::errors::{LeibnizError, LeibnizResult};
 use crate::numerics::math::{cross3, dot3, norm3};
 
 /// A built event function: the closure g(t, y) -> f64 and the integrator direction.
@@ -33,6 +33,8 @@ pub struct EventContext {
     /// SOI radii (km) for each body, indexed by body_index.
     /// Used by `dominant_body_at` to determine which body's SOI the spacecraft is in.
     pub soi_radii: Option<Vec<f64>>,
+    /// Body names aligned with the sampled ephemeris tables.
+    pub body_names: Option<Vec<String>>,
 }
 
 impl EventContext {
@@ -45,6 +47,7 @@ impl EventContext {
         central_body_index: Option<usize>,
         soi_radii: Option<Vec<f64>>,
         body_radii: Option<Vec<f64>>,
+        body_names: Option<Vec<String>>,
     ) -> Self {
         let cb_idx = central_body_index.unwrap_or(0);
         let mu = body_mus.get(cb_idx).copied().unwrap_or(398_600.4418);
@@ -59,6 +62,7 @@ impl EventContext {
             }),
             body_radii,
             soi_radii,
+            body_names,
         }
     }
 }
@@ -72,6 +76,7 @@ impl Default for EventContext {
             body_positions: None,
             body_radii: None,
             soi_radii: None,
+            body_names: None,
         }
     }
 }
@@ -240,6 +245,35 @@ pub(crate) fn origin_for_body(ctx: &EventContext, body_index: usize, t: f64) -> 
         Some(bp) => body_state_at(bp, body_index, t),
         None => ctx.frame_origin,
     }
+}
+
+pub(crate) fn origin_for_central_body(ctx: &EventContext, t: f64) -> [f64; 6] {
+    match ctx.central_body_index {
+        Some(body_index) => origin_for_body(ctx, body_index, t),
+        None => ctx.frame_origin,
+    }
+}
+
+pub(crate) fn origin_for_named_body(
+    ctx: &EventContext,
+    body_name: &str,
+    t: f64,
+) -> LeibnizResult<[f64; 6]> {
+    let names = ctx.body_names.as_ref().ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "frame origin body '{body_name}' requires body names in EventContext"
+        ))
+    })?;
+    let target = body_name.to_ascii_lowercase();
+    let body_index = names
+        .iter()
+        .position(|name| name.to_ascii_lowercase() == target)
+        .ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "frame origin body '{body_name}' not found in EventContext"
+            ))
+        })?;
+    Ok(origin_for_body(ctx, body_index, t))
 }
 
 /// Compute the relative position and velocity of the spacecraft w.r.t. the frame origin.

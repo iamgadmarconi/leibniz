@@ -859,13 +859,13 @@ pub fn optimize_primer(
     t_span: [f64; 2],
     spec: &PrimerOptimizationSpec,
 ) -> LeibnizResult<PrimerOptimizationResult> {
-    if initial_plan.burns.len() < 2 {
+    if initial_plan.impulsive_burns().count() < 2 {
         return Err(LeibnizError::validation(
             "primer optimization requires at least 2 burns in the initial plan",
         ));
     }
 
-    let initial_dv = initial_plan.total_delta_v;
+    let initial_dv = initial_plan.total_delta_v();
     let mut current_plan = initial_plan.clone();
     let mut best_plan = initial_plan.clone();
     let mut best_dv = initial_dv;
@@ -878,10 +878,11 @@ pub fn optimize_primer(
         iterations = iter + 1;
 
         // Propagate trajectory with current plan
+        let current_burns = current_plan.impulsive_burns().cloned().collect::<Vec<_>>();
         let trajectory = propagate_with_maneuvers(
             model,
             y0,
-            &current_plan.burns,
+            &current_burns,
             t_span,
             spec.analysis.integrator,
             spec.steps_per_segment,
@@ -913,7 +914,7 @@ pub fn optimize_primer(
 
         // Improve
         let new_plan = improve_trajectory(&trajectory, &analysis)?;
-        let dv_new = new_plan.total_delta_v;
+        let dv_new = new_plan.total_delta_v();
         dv_history.push(dv_new);
 
         // Track best plan seen
@@ -928,15 +929,16 @@ pub fn optimize_primer(
         }
 
         // Check delta-v convergence
-        let dv_old = current_plan.total_delta_v;
+        let dv_old = current_plan.total_delta_v();
         if dv_old > 1.0e-15 && ((dv_old - dv_new) / dv_old).abs() < spec.dv_tol {
             current_plan = new_plan;
 
             // Re-analyze final state
+            let current_burns = current_plan.impulsive_burns().cloned().collect::<Vec<_>>();
             let traj_final = propagate_with_maneuvers(
                 model,
                 y0,
-                &current_plan.burns,
+                &current_burns,
                 t_span,
                 spec.analysis.integrator,
                 spec.steps_per_segment,
@@ -969,7 +971,7 @@ pub fn optimize_primer(
     });
 
     // Return the best plan seen during optimization.
-    let final_plan = if best_dv <= current_plan.total_delta_v {
+    let final_plan = if best_dv <= current_plan.total_delta_v() {
         best_plan
     } else {
         current_plan
@@ -1184,15 +1186,16 @@ mod tests {
         let v_c1 = (MU_EARTH / r1).sqrt();
 
         let plan = impulsive::hohmann_transfer(r1, r2, MU_EARTH).unwrap();
-        let t1 = plan.burns[0].epoch().unwrap();
-        let t2 = plan.burns[1].epoch().unwrap();
+        let burns = plan.impulsive_burns().collect::<Vec<_>>();
+        let t1 = burns[0].epoch().unwrap();
+        let t2 = burns[1].epoch().unwrap();
 
-        let dv1_hat = normalize3(plan.burns[0].delta_v).unwrap();
-        let dv2_hat = normalize3(plan.burns[1].delta_v).unwrap();
+        let dv1_hat = normalize3(burns[0].delta_v).unwrap();
+        let dv2_hat = normalize3(burns[1].delta_v).unwrap();
 
         // State after first burn
         let state_pre = [r1, 0.0, 0.0, 0.0, v_c1, 0.0];
-        let dv = plan.burns[0].delta_v;
+        let dv = burns[0].delta_v;
         let state_post: [f64; 6] = [
             state_pre[0],
             state_pre[1],
@@ -1252,12 +1255,13 @@ mod tests {
         let y0 = [r1, 0.0, 0.0, 0.0, v_c1, 0.0];
 
         let plan = impulsive::hohmann_transfer(r1, r2, MU_EARTH).unwrap();
-        let t_end = plan.burns.last().unwrap().epoch().unwrap();
+        let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
+        let t_end = burns.last().unwrap().epoch().unwrap();
 
         let trajectory = propagate_with_maneuvers(
             &model,
             &y0,
-            &plan.burns,
+            &burns,
             [0.0, t_end],
             test_integrator(),
             200,
@@ -1336,8 +1340,12 @@ mod tests {
         let y0 = [r1, 0.0, 0.0, 0.0, v_c1, 0.0];
 
         let plan = impulsive::hohmann_transfer(r1, r2, MU_EARTH).unwrap();
-        let t_end = plan.burns.last().unwrap().epoch().unwrap();
-        let original_dv = plan.total_delta_v;
+        let t_end = plan
+            .impulsive_burns()
+            .last()
+            .and_then(|burn| burn.epoch())
+            .unwrap();
+        let original_dv = plan.total_delta_v();
 
         let spec = PrimerOptimizationSpec {
             analysis: test_analysis_spec(),
@@ -1355,11 +1363,11 @@ mod tests {
             "Hohmann should converge immediately. Iterations: {}",
             result.iterations
         );
-        assert_eq!(result.plan.burns.len(), 2);
+        assert_eq!(result.plan.impulsive_burns().count(), 2);
         assert!(
-            (result.plan.total_delta_v - original_dv).abs() < 0.1,
+            (result.plan.total_delta_v() - original_dv).abs() < 0.1,
             "delta-v should be unchanged: {} vs {original_dv}",
-            result.plan.total_delta_v
+            result.plan.total_delta_v()
         );
     }
 }

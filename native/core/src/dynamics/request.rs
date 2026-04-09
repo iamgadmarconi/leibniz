@@ -11,14 +11,14 @@ use crate::{
     validation::{Validatable, Validated},
 };
 
-pub struct DynamicsRequest {
+pub(crate) struct DynamicsRequest {
     pub model: ModelSpec,
     pub environment: ResolvedEnvironment,
     pub perturbations: Vec<PerturbationConfig>,
 }
 
 impl DynamicsRequest {
-    pub fn new(
+    pub(crate) fn new(
         model: ModelSpec,
         environment: ResolvedEnvironment,
         perturbations: Vec<PerturbationConfig>,
@@ -30,7 +30,7 @@ impl DynamicsRequest {
         }
     }
 
-    pub fn from_scalar_params(
+    pub(crate) fn from_scalar_params(
         model_id: &str,
         params: &HashMap<String, f64>,
         environment: ResolvedEnvironment,
@@ -43,7 +43,7 @@ impl DynamicsRequest {
         ))
     }
 
-    pub fn from_n_body_inputs(
+    pub(crate) fn from_n_body_inputs(
         central_mu: f64,
         mus: Vec<f64>,
         positions: Arc<[f64]>,
@@ -58,7 +58,7 @@ impl DynamicsRequest {
         ))
     }
 
-    pub fn from_hamiltonian_inputs(
+    pub(crate) fn from_hamiltonian_inputs(
         jac_h: Vec<Vec<Vec<f64>>>,
         clmo: Vec<Vec<u32>>,
         environment: ResolvedEnvironment,
@@ -71,7 +71,7 @@ impl DynamicsRequest {
         ))
     }
 
-    pub fn validate(&self) -> LeibnizResult<()> {
+    pub(crate) fn validate(&self) -> LeibnizResult<()> {
         self.environment
             .validate_perturbations(&self.perturbations)?;
         Ok(())

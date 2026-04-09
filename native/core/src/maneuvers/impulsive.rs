@@ -209,11 +209,12 @@ mod tests {
         let r_leo = 6578.0; // ~200 km altitude
         let r_geo = 42164.0;
         let plan = hohmann_transfer(r_leo, r_geo, MU_EARTH).unwrap();
+        let burns = plan.impulsive_burns().collect::<Vec<_>>();
 
-        assert_eq!(plan.burns.len(), 2);
+        assert_eq!(burns.len(), 2);
 
-        let dv1 = plan.burns[0].magnitude();
-        let dv2 = plan.burns[1].magnitude();
+        let dv1 = burns[0].magnitude();
+        let dv2 = burns[1].magnitude();
 
         // Analytical: dv1 ≈ 2.46 km/s, dv2 ≈ 1.48 km/s
         assert!(
@@ -225,9 +226,9 @@ mod tests {
             "arrival ΔV: expected ~1.48, got {dv2}"
         );
         assert!(
-            (plan.total_delta_v - 3.94).abs() < 0.1,
+            (plan.total_delta_v() - 3.94).abs() < 0.1,
             "total ΔV: expected ~3.94, got {}",
-            plan.total_delta_v
+            plan.total_delta_v()
         );
     }
 
@@ -236,12 +237,13 @@ mod tests {
         let r_high = 42164.0;
         let r_low = 6578.0;
         let plan = hohmann_transfer(r_high, r_low, MU_EARTH).unwrap();
+        let plan_burns = plan.impulsive_burns().count();
 
-        assert_eq!(plan.burns.len(), 2);
+        assert_eq!(plan_burns, 2);
         // Same total ΔV as raising
         let raise = hohmann_transfer(r_low, r_high, MU_EARTH).unwrap();
         assert!(
-            (plan.total_delta_v - raise.total_delta_v).abs() < 1.0e-10,
+            (plan.total_delta_v() - raise.total_delta_v()).abs() < 1.0e-10,
             "lowering and raising should have same total ΔV"
         );
     }
@@ -257,7 +259,8 @@ mod tests {
         let r1 = 6578.0;
         let r2 = 42164.0;
         let plan = hohmann_transfer(r1, r2, MU_EARTH).unwrap();
-        let tof = plan.burns[1].epoch().unwrap() - plan.burns[0].epoch().unwrap();
+        let burns = plan.impulsive_burns().collect::<Vec<_>>();
+        let tof = burns[1].epoch().unwrap() - burns[0].epoch().unwrap();
         let a_t = (r1 + r2) / 2.0;
         let expected_tof = PI * (a_t.powi(3) / MU_EARTH).sqrt();
         assert!(
@@ -272,9 +275,9 @@ mod tests {
         let r2 = 105000.0;
         let r_b = 210000.0;
         let plan = bielliptic_transfer(r1, r2, r_b, MU_EARTH).unwrap();
-        assert_eq!(plan.burns.len(), 3);
-        assert!(plan.total_delta_v > 0.0);
-        assert!(plan.total_delta_v < 10.0);
+        assert_eq!(plan.impulsive_burns().count(), 3);
+        assert!(plan.total_delta_v() > 0.0);
+        assert!(plan.total_delta_v() < 10.0);
     }
 
     #[test]
@@ -290,9 +293,9 @@ mod tests {
         let plan = plane_change(v, di).unwrap();
         let expected = 2.0 * v * (di / 2.0).sin();
         assert!(
-            (plan.total_delta_v - expected).abs() < 1.0e-10,
+            (plan.total_delta_v() - expected).abs() < 1.0e-10,
             "ΔV: expected {expected}, got {}",
-            plan.total_delta_v
+            plan.total_delta_v()
         );
     }
 
@@ -305,9 +308,10 @@ mod tests {
         let tof = 3600.0;
 
         let plan = general_two_impulse(r1, v1, r2, v2, tof, MU_EARTH).unwrap();
-        assert_eq!(plan.burns.len(), 2);
-        assert!(plan.total_delta_v > 0.0);
-        assert!(plan.burns[0].epoch().unwrap() == 0.0);
-        assert!(plan.burns[1].epoch().unwrap() == tof);
+        let burns = plan.impulsive_burns().collect::<Vec<_>>();
+        assert_eq!(burns.len(), 2);
+        assert!(plan.total_delta_v() > 0.0);
+        assert!(burns[0].epoch().unwrap() == 0.0);
+        assert!(burns[1].epoch().unwrap() == tof);
     }
 }

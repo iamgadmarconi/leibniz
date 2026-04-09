@@ -1,6 +1,7 @@
 use native_core::maneuvers::types::{
     BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection,
-    EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, ImpulsiveBurnSpec,
+    EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, FrameOriginRef,
+    FrameReference, ImpulsiveBurnSpec,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -523,13 +524,15 @@ impl ImpulsiveBurn {
         };
 
         let resolved_epoch = self.epoch;
+        let frame_origin = match &self.frame_body {
+            Some(body) => FrameOriginRef::Body(body.clone()),
+            None => FrameOriginRef::IntegrationOrigin,
+        };
 
         Ok(ImpulsiveBurnSpec {
             trigger,
             delta_v: self.dv,
-            frame: self.frame,
-            frame_origin: [0.0; 6],
-            frame_body: self.frame_body.clone(),
+            frame: FrameReference::new(self.frame, frame_origin),
             resolved_epoch,
         })
     }

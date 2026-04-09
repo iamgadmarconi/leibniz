@@ -119,6 +119,7 @@ pub fn propagate_with_maneuvers_ctx(
             steps_per_segment,
             user_event,
             user_event_options,
+            event_ctx,
         );
     }
 
@@ -207,12 +208,13 @@ mod tests {
         let y0 = [r1, 0.0, 0.0, 0.0, v_c1, 0.0];
 
         let plan = super::super::impulsive::hohmann_transfer(r1, r2, MU_EARTH).unwrap();
-        let t_end = plan.burns.last().unwrap().epoch().unwrap();
+        let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
+        let t_end = burns.last().unwrap().epoch().unwrap();
 
         let traj = propagate_with_maneuvers(
             &model,
             &y0,
-            &plan.burns,
+            &burns,
             [0.0, t_end],
             test_integrator(),
             200,

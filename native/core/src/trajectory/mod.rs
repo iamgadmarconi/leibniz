@@ -813,6 +813,30 @@ mod tests {
     }
 
     #[test]
+    fn with_derivatives_accepts_matching_length() {
+        let traj = sample_trajectory();
+        let derivs = vec![1.0; 18];
+
+        let updated = traj.clone().with_derivatives(Some(derivs.clone())).unwrap();
+
+        assert_eq!(updated.times(), traj.times());
+        assert_eq!(updated.states_flat(), traj.states_flat());
+        assert_eq!(updated.derivatives_flat().unwrap(), derivs.as_slice());
+        assert_eq!(
+            updated.metadata().accepted_steps,
+            traj.metadata().accepted_steps
+        );
+        assert_eq!(
+            updated.metadata().rejected_steps,
+            traj.metadata().rejected_steps
+        );
+        assert_eq!(
+            updated.metadata().state_layout,
+            traj.metadata().state_layout
+        );
+    }
+
+    #[test]
     fn with_states_clears_derivatives() {
         let times = vec![0.0, 1.0];
         let states = vec![0.0; 4];
@@ -880,6 +904,29 @@ mod tests {
             (val - 0.125).abs() < 1e-12,
             "Hermite at t=0.5: expected 0.125, got {val}"
         );
+    }
+
+    #[test]
+    fn sample_at_preserves_metadata_and_frame_semantics() {
+        let traj = sample_trajectory()
+            .with_derivatives(Some(vec![0.5; 18]))
+            .unwrap();
+
+        let result = traj.sample_at(&[0.25, 1.25]).unwrap();
+
+        assert_eq!(result.frame(), traj.frame());
+        assert_eq!(result.units(), traj.units());
+        assert_eq!(result.metadata().epoch_et, traj.metadata().epoch_et);
+        assert_eq!(result.metadata().state_layout, traj.metadata().state_layout);
+        assert_eq!(
+            result.metadata().accepted_steps,
+            traj.metadata().accepted_steps
+        );
+        assert_eq!(
+            result.metadata().rejected_steps,
+            traj.metadata().rejected_steps
+        );
+        assert!(!result.has_derivatives());
     }
 
     #[test]
@@ -1290,6 +1337,37 @@ mod tests {
         let result = traj.to_target_frame(&target, None, &ctx).unwrap();
         assert_eq!(result.states_flat(), traj.states_flat());
         assert_eq!(*result.frame(), sample_frame());
+    }
+
+    #[test]
+    fn transform_frame_inertial_to_inertial_preserves_metadata() {
+        let mock = MockSpice;
+        let bodies = crate::bodies::BodyRegistry::new();
+        let ctx = crate::context::Context::new(&mock, &bodies);
+        let traj = sample_trajectory()
+            .with_derivatives(Some(vec![1.0; 18]))
+            .unwrap();
+        let target = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        );
+
+        let result = traj.transform_frame(&target, &ctx).unwrap();
+
+        assert_eq!(*result.frame(), target);
+        assert_eq!(result.times(), traj.times());
+        assert_eq!(result.units(), traj.units());
+        assert_eq!(result.metadata().epoch_et, traj.metadata().epoch_et);
+        assert_eq!(result.metadata().state_layout, traj.metadata().state_layout);
+        assert_eq!(
+            result.metadata().accepted_steps,
+            traj.metadata().accepted_steps
+        );
+        assert_eq!(
+            result.metadata().rejected_steps,
+            traj.metadata().rejected_steps
+        );
+        assert!(!result.has_derivatives());
     }
 
     #[test]

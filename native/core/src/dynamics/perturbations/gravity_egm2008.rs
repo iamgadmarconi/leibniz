@@ -80,8 +80,8 @@ pub(crate) fn build(
     })?;
     Ok(Box::new(GravityModelPerturbation::new(
         Box::new(field),
-        env.central_body_provider(),
-        Some(rot),
+        env.central_body_provider().cloned(),
+        Some(rot.clone()),
         "gravity.egm2008",
     )))
 }

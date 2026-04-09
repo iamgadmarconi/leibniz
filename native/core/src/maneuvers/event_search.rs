@@ -1,6 +1,6 @@
 use super::{
-    event_conditions::{EventContext, build_event_fn},
-    segment::{compute_burn_origin, linspace},
+    event_conditions::{EventContext, build_event_fn, resolve_frame_origin},
+    segment::linspace,
     types::EventCondition,
 };
 use crate::{
@@ -35,7 +35,7 @@ pub(super) fn find_nth_event(
     }
 
     // Compute the frame origin at t_start using dominant body detection
-    let origin_at_start = compute_burn_origin(y0, t_start, None, ctx);
+    let origin_at_start = resolve_frame_origin(ctx, y0, t_start);
 
     // --- Analytical shortcut for apsidal events (two-body only) ---
     // Skipped in n-body mode: Keplerian prediction is inaccurate with perturbations.
@@ -65,7 +65,7 @@ pub(super) fn find_nth_event(
         let (r_new, v_new) = crate::transfers::kepler::propagate_kep(r, v, dt, ctx.mu);
         // Add back the central body's state at the predicted time
         // Use the same body for reconstruction as at t_start (Kepler assumes single body)
-        let origin_at_event = compute_burn_origin(y0, t_predicted, None, ctx);
+        let origin_at_event = resolve_frame_origin(ctx, y0, t_predicted);
         let mut state = y0.to_vec();
         state[0] = r_new[0] + origin_at_event[0];
         state[1] = r_new[1] + origin_at_event[1];
