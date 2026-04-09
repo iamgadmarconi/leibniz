@@ -27,6 +27,7 @@ pub mod poincare;
 pub mod polynomial;
 pub mod propagation;
 pub mod recipes;
+pub mod scenario;
 pub mod spacecraft;
 pub mod spice;
 pub mod trajectory;

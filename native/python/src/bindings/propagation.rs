@@ -1682,11 +1682,12 @@ fn propagate_scenario_batch<'py>(
     num_points: usize,
     ctx: &crate::types::context::PyContext,
     integrator: Option<crate::types::integrator::Integrator>,
-    diagnostics: Option<crate::types::propagation_request::DiagnosticsConfig>,
+    diagnostics: Option<crate::types::propagation_options::DiagnosticsConfig>,
 ) -> PyResult<BatchPropagationResult> {
     use crate::types::{
         perturbation::build_perturbations_from_dict,
-        propagation_request::{Cr3bpModel, DiagnosticsConfig, TwoBodyModel},
+        propagation_options::DiagnosticsConfig,
+        propagation_request::{Cr3bpModel, TwoBodyModel},
     };
 
     let t_eval: Vec<f64> = if num_points < 2 {

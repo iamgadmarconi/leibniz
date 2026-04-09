@@ -111,7 +111,9 @@ def _scenario_to_native(scenario: Scenario) -> PyScenarioSpec:
         nbody_epoch=nbody_epoch,
         epoch_et=scenario.epoch,
         central_body=scenario.central_body,
-        perturbations=scenario.perturbations if scenario.perturbations else None,
+        frame=scenario.frame,
+        perturbations=scenario.native_perturbations if scenario.native_perturbations else None,
+        raw_compat_perturbations=scenario.perturbations if scenario.perturbations else None,
     )
 
 
