@@ -88,6 +88,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<propagation_request::PyPropagationRequest>()?;
     m.add_class::<scenario_spec::PyScenarioSpec>()?;
     m.add_class::<scenario_spec::PySpacecraftSpec>()?;
+    m.add_class::<scenario_spec::PySpacecraftState>()?;
     m.add_class::<coverage::Sensor>()?;
     m.add_class::<coverage::GroundStation>()?;
     m.add_class::<coverage::CoverageGrid>()?;

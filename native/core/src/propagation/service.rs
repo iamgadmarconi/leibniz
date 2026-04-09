@@ -242,6 +242,8 @@ impl PreparedPropagation {
         let origin = request.frame_origin();
         let super::request::PropagationRequest {
             model,
+            spacecraft: _,
+            initial_state: _,
             y0,
             t_eval,
             integrator,
@@ -341,6 +343,8 @@ mod tests {
     fn runs_custom_hamiltonian_model_through_propagation_service() {
         let request = PropagationRequest {
             model: PropagationModel::Custom(Box::new(harmonic_oscillator_model())),
+            spacecraft: None,
+            initial_state: None,
             y0: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             t_eval: vec![0.0, 0.1],
             integrator: integrator_config(),
@@ -374,6 +378,8 @@ mod tests {
             model: PropagationModel::Custom(Box::new(HamiltonianModel::from_polynomial_system(
                 system.clone(),
             ))),
+            spacecraft: None,
+            initial_state: None,
             y0: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             t_eval: vec![0.0, 0.1],
             integrator: integrator_config(),

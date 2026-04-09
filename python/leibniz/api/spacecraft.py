@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+import leibniz._native as _native
+
 from .instruments.instrument import Instrument
 
 
@@ -23,6 +25,9 @@ class StateVector:
     state_vector: list[float] = field(default_factory=list)
     frame: str = "J2000"
     epoch: Optional[float] = None
+    native_state: _native.PySpacecraftState | None = field(
+        default=None, repr=False, compare=False,
+    )
 
     @property
     def position(self) -> list[float]:
@@ -90,7 +95,20 @@ class Spacecraft:
         frame: str = "J2000",
         epoch: Optional[float] = None,
     ) -> Spacecraft:
-        self._state = StateVector(state_vector=state, frame=frame, epoch=epoch)
+        state_vector = list(state)
+        native_state = None
+        if len(state_vector) == 6:
+            native_state = _native.PySpacecraftState(
+                state_vector=state_vector,
+                frame=frame,
+                epoch=epoch,
+            )
+        self._state = StateVector(
+            state_vector=state_vector,
+            frame=frame,
+            epoch=epoch,
+            native_state=native_state,
+        )
         return self
 
     # -- Instruments ---------------------------------------------------------
