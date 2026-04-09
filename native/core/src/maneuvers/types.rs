@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use super::guidance::SharedGuidanceLaw;
 use crate::{
-    dynamics::DynamicsModel,
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegrationResult,
     numerics::math::norm3,
@@ -489,6 +488,25 @@ pub struct ManeuverLeg {
     pub times: Vec<f64>,
     /// Flattened state vectors (length = times.len() * dim).
     pub states_flat: Vec<f64>,
+    /// Flattened derivatives aligned with `states_flat`.
+    pub derivatives_flat: Vec<f64>,
+}
+
+/// Summary of a finite burn execution inside a maneuver sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FiniteBurnExecution {
+    /// Command index within the original maneuver plan.
+    pub command_index: usize,
+    /// Epoch at which the finite burn started.
+    pub start_time: f64,
+    /// Epoch at which the finite burn ended.
+    pub end_time: f64,
+    /// Actual integrated burn duration in seconds.
+    pub actual_duration_s: f64,
+    /// Propellant consumed during the burn.
+    pub fuel_consumed_kg: f64,
+    /// Achieved inertial delta-v magnitude across the burn segment.
+    pub achieved_delta_v: f64,
 }
 
 /// Result of propagating a trajectory with maneuvers.
@@ -514,29 +532,35 @@ pub struct ManeuverTrajectory {
     pub event_value: Option<f64>,
     /// Indices of burns whose event triggers were never resolved.
     pub unresolved_burns: Vec<usize>,
+    /// Metadata for executed finite burns.
+    pub finite_burns: Vec<FiniteBurnExecution>,
 }
 
 impl ManeuverTrajectory {
     /// Convert to IntegrationResult for compatibility with integrator output format.
-    pub fn to_integration_result(&self, model: &dyn DynamicsModel) -> IntegrationResult {
-        let dim = model.dim();
+    pub fn to_integration_result(&self) -> IntegrationResult {
+        let dim = self
+            .legs
+            .iter()
+            .find_map(|leg| {
+                if leg.times.is_empty() {
+                    None
+                } else {
+                    Some(leg.states_flat.len() / leg.times.len())
+                }
+            })
+            .unwrap_or(self.final_state.len());
         let mut times = Vec::new();
         let mut states_flat = Vec::new();
         let mut derivatives_flat = Vec::new();
-        let mut out = vec![0.0; dim];
 
         for leg in &self.legs {
             for (i, &t) in leg.times.iter().enumerate() {
                 times.push(t);
                 let state_start = i * dim;
                 let state_end = state_start + dim;
-                let state = &leg.states_flat[state_start..state_end];
-                states_flat.extend_from_slice(state);
-                if model.rhs(t, state, &mut out).is_ok() {
-                    derivatives_flat.extend_from_slice(&out);
-                } else {
-                    derivatives_flat.extend(std::iter::repeat_n(0.0, dim));
-                }
+                states_flat.extend_from_slice(&leg.states_flat[state_start..state_end]);
+                derivatives_flat.extend_from_slice(&leg.derivatives_flat[state_start..state_end]);
             }
         }
 

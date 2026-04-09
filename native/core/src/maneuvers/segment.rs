@@ -14,6 +14,7 @@ use crate::{
 pub(super) struct SegmentResult {
     pub(super) times: Vec<f64>,
     pub(super) states_flat: Vec<f64>,
+    pub(super) derivatives_flat: Vec<f64>,
     pub(super) final_state: Vec<f64>,
     pub(super) event_hit: bool,
     pub(super) event_time: Option<f64>,
@@ -59,6 +60,7 @@ pub(super) fn propagate_segment(
     Ok(SegmentResult {
         times: result.times,
         states_flat: result.states_flat,
+        derivatives_flat: result.derivatives_flat,
         final_state,
         event_hit: result.event_hit,
         event_time: result.event_time,
