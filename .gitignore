@@ -86,6 +86,7 @@ Cargo.lock
 # IDE
 .cursor/
 .idea/
+.worktrees/
 
 # Data (downloaded separately)
 data/
