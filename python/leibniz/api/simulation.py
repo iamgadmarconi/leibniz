@@ -117,7 +117,7 @@ class SimulationResult:
         """
         traj = self.trajectory(name)
         ref_body = self._resolve_reference_body()
-        transformed = Frames(ref_body).transform(traj.native, frame_type)
+        transformed = Frames(ref_body).transform(traj.native, frame_type, ctx=self._ctx)
         return TrajectoryResult(transformed)
 
     # -- Bound ground track --------------------------------------------------
@@ -129,14 +129,14 @@ class SimulationResult:
         """
         traj = self.trajectory(name)
         ref_body = self._resolve_reference_body()
-        return Frames(ref_body).ground_track(traj.native)
+        return Frames(ref_body).ground_track(traj.native, ctx=self._ctx)
 
     def ground_tracks(self) -> dict[str, GroundTrack]:
         """Compute ground tracks for all spacecraft."""
         ref_body = self._resolve_reference_body()
         frames = Frames(ref_body)
         return {
-            name: frames.ground_track(traj_result.native)
+            name: frames.ground_track(traj_result.native, ctx=self._ctx)
             for name, traj_result in self._results.items()
         }
 

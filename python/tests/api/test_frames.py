@@ -57,6 +57,7 @@ class TestFramesConstruction:
     def test_create_frames(self):
         f = Frames("earth")
         assert f.reference_body == "earth"
+        assert not hasattr(f, "_ctx")
 
     def test_body_name_normalized(self):
         f = Frames("  EARTH  ")
@@ -75,23 +76,39 @@ class TestFramesConstruction:
 class TestFrameTransform:
     def test_lvlh_transform(self, leo_trajectory):
         frames = Frames("earth")
-        transformed = frames.transform(leo_trajectory, "lvlh")
+        transformed = frames.transform(leo_trajectory, "lvlh", ctx=_ctx())
         assert transformed.n_points == leo_trajectory.n_points
 
     def test_vnb_transform(self, leo_trajectory):
         frames = Frames("earth")
-        transformed = frames.transform(leo_trajectory, "vnb")
+        transformed = frames.transform(leo_trajectory, "vnb", ctx=_ctx())
         assert transformed.n_points == leo_trajectory.n_points
 
     def test_rtn_transform(self, leo_trajectory):
         frames = Frames("earth")
-        transformed = frames.transform(leo_trajectory, "rtn")
+        transformed = frames.transform(leo_trajectory, "rtn", ctx=_ctx())
         assert transformed.n_points == leo_trajectory.n_points
 
     def test_unsupported_frame_raises(self, leo_trajectory):
         frames = Frames("earth")
         with pytest.raises(ValueError, match="Unsupported frame"):
-            frames.transform(leo_trajectory, "nonexistent_frame")
+            frames.transform(leo_trajectory, "nonexistent_frame", ctx=_ctx())
+
+    def test_transform_forwards_explicit_context(self):
+        frames = Frames("earth")
+        ctx = _ctx()
+        captured = {}
+
+        class FakeTrajectory:
+            def to_frame(self, target, native_ctx):
+                captured["target"] = target
+                captured["ctx"] = native_ctx
+                return "transformed"
+
+        transformed = frames.transform(FakeTrajectory(), "lvlh", ctx=ctx)
+
+        assert transformed == "transformed"
+        assert captured["ctx"] is ctx.native
 
 
 # ---------------------------------------------------------------------------
@@ -102,14 +119,14 @@ class TestFrameTransform:
 class TestFrameTransformWrapped:
     def test_lvlh_result_type(self, leo_trajectory):
         frames = Frames("earth")
-        transformed = frames.transform(leo_trajectory, "lvlh")
+        transformed = frames.transform(leo_trajectory, "lvlh", ctx=_ctx())
         result = TrajectoryResult(transformed)
         assert isinstance(result, TrajectoryResult)
         assert result.num_points == 200
 
     def test_transformed_states_differ(self, leo_trajectory):
         frames = Frames("earth")
-        transformed = frames.transform(leo_trajectory, "lvlh")
+        transformed = frames.transform(leo_trajectory, "lvlh", ctx=_ctx())
 
         orig_states = np.asarray(leo_trajectory.states)
         new_states = np.asarray(transformed.states)
@@ -125,7 +142,7 @@ class TestFrameTransformWrapped:
 class TestGroundTrack:
     def test_ground_track_returns_data(self, leo_trajectory):
         frames = Frames("earth")
-        gt = frames.ground_track(leo_trajectory)
+        gt = frames.ground_track(leo_trajectory, ctx=_ctx())
         assert isinstance(gt, GroundTrack)
 
     def test_ground_track_default(self):

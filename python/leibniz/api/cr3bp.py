@@ -7,6 +7,8 @@ import numpy as np
 
 import leibniz._native as _native
 
+from .context import Context
+
 from leibniz._native import (
     OrbitSeed,
     OrbitFamily,
@@ -129,7 +131,7 @@ def _make_section_config(
 class CR3BP:
     """Circular Restricted Three-Body Problem analysis for a named system.
 
-    A CR3BP object owns the system context and exposes methods for
+    A CR3BP object owns the system identifier and exposes methods for
     libration points, periodic orbits, orbit families, manifolds,
     center manifold expansions, and heteroclinic connections.
 
@@ -145,7 +147,6 @@ class CR3BP:
 
     def __init__(self, system: str = "earth_moon") -> None:
         self._system = system.strip().lower()
-        self._ctx = _native.Context()
 
     # -- Properties ----------------------------------------------------------
 
@@ -376,12 +377,12 @@ class CR3BP:
 
     # -- State geometry ------------------------------------------------------
 
-    def state_geometry(self, state: list[float]):
+    def state_geometry(self, state: list[float], *, ctx: Context):
         """Compute geometric properties of a state in the rotating frame."""
         return _native.cr3bp_state_geometry(
             self._system,
             np.asarray(state, dtype=np.float64).reshape(-1),
-            self._ctx,
+            ctx.native,
         )
 
     # -- Introspection -------------------------------------------------------

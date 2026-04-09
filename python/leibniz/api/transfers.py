@@ -9,6 +9,7 @@ import numpy as np
 
 import leibniz._native as _native
 
+from .context import Context
 from .results import (
     MGAPropagation,
     FlybyResultWrapper,
@@ -29,6 +30,7 @@ class MgaOptimizeConfig:
 
     Usage::
 
+        ctx = Context()
         config = MgaOptimizeConfig(
             launch_vinf_bounds=[0.0, 10.0],
             tof_bounds_per_leg_days=[[30, 200], [200, 400]],
@@ -36,7 +38,7 @@ class MgaOptimizeConfig:
             algorithm="jde_sqp",
             generations=1000,
         )
-        solutions = transfer.optimize_mga(sequence, config=config)
+        solutions = transfer.optimize_mga(sequence, ctx=ctx, config=config)
     """
 
     # -- Bounds ---------------------------------------------------------------
@@ -155,22 +157,29 @@ class Transfer:
     Usage::
 
         t = (
-            Transfer("earth", "mars")
+            Transfer("earth", "mars", central_body="sun")
             .depart_at(0.0)
             .arrive_at(2.5e7)
         )
 
-        result = t.lambert()
+        ctx = Context()
+
+        result = t.lambert(ctx=ctx)
         result.c3_departure
         result.trajectory
 
-        pc = t.porkchop(departure_window_days=120, departure_grid_size=41, arrival_grid_size=41)
+        pc = t.porkchop(
+            ctx=ctx,
+            departure_window_days=120,
+            departure_grid_size=41,
+            arrival_grid_size=41,
+        )
         pc.best_c3_departure
 
-        fb = t.flyby("earth", v_inf_in=[5.0, 0.0, 0.0])
+        fb = t.flyby("earth", v_inf_in=[5.0, 0.0, 0.0], ctx=ctx)
         fb.turning_angle_deg
 
-        grids = t.tisserand(["venus", "earth", "mars", "jupiter"])
+        grids = t.tisserand(["venus", "earth", "mars", "jupiter"], ctx=ctx)
     """
 
     def __init__(
@@ -182,11 +191,10 @@ class Transfer:
     ) -> None:
         self._dep_key = from_body.strip().lower()
         self._arr_key = to_body.strip().lower()
-        self._ctx = _native.Context()
-        self._cb_key = (
+        self._central_body = (
             central_body.strip().lower()
             if central_body is not None and str(central_body).strip()
-            else self._ctx.bodies().infer_central_body(self._dep_key, self._arr_key)
+            else None
         )
         self._departure_epoch: Optional[float] = None
         self._arrival_epoch: Optional[float] = None
@@ -195,9 +203,37 @@ class Transfer:
         self._branch = "right"
         self._revolutions = 0
         self._cached_lambert: Optional[LambertTransferResult] = None
+        self._cached_lambert_key: Optional[tuple[object, ...]] = None
 
     def _invalidate_cache(self) -> None:
         self._cached_lambert = None
+        self._cached_lambert_key = None
+
+    def _resolve_central_body(self, ctx: Context) -> str:
+        if self._central_body is not None:
+            return self._central_body
+        return ctx.native.bodies().infer_central_body(self._dep_key, self._arr_key)
+
+    def _lambert_cache_key(
+        self,
+        ctx: Context,
+        *,
+        n_samples: int,
+        central_body: str,
+    ) -> tuple[object, ...]:
+        return (
+            id(ctx.native),
+            self._dep_key,
+            self._arr_key,
+            central_body,
+            self._departure_epoch,
+            self._arrival_epoch,
+            self._direction,
+            self._path,
+            self._branch,
+            self._revolutions,
+            max(int(n_samples), 2),
+        )
 
     # -- Configuration -------------------------------------------------------
 
@@ -233,9 +269,11 @@ class Transfer:
 
     # -- Lambert -------------------------------------------------------------
 
-    def lambert(self, *, n_samples: int = 400) -> LambertTransferResult:
+    def lambert(self, *, ctx: Context, n_samples: int = 400) -> LambertTransferResult:
         """Solve a single Lambert transfer with the current configuration."""
-        if self._cached_lambert is not None:
+        central_body = self._resolve_central_body(ctx)
+        cache_key = self._lambert_cache_key(ctx, n_samples=n_samples, central_body=central_body)
+        if self._cached_lambert is not None and self._cached_lambert_key == cache_key:
             return self._cached_lambert
 
         raw = _native.solve_lambert_transfer(
@@ -243,8 +281,8 @@ class Transfer:
             self._arr_key,
             self._departure_epoch,
             self._arrival_epoch,
-            self._ctx,
-            central_body=self._cb_key,
+            ctx.native,
+            central_body=central_body,
             revolutions=self._revolutions,
             prograde=(self._direction == "prograde"),
             path=self._path,
@@ -255,7 +293,7 @@ class Transfer:
             raw,
             dep_key=self._dep_key,
             arr_key=self._arr_key,
-            cb_key=self._cb_key,
+            cb_key=central_body,
             dep_epoch=self._departure_epoch,
             arr_epoch=self._arrival_epoch,
             direction=self._direction,
@@ -263,9 +301,10 @@ class Transfer:
             branch=self._branch,
             revolutions=self._revolutions,
             n_samples=n_samples,
-            ctx=self._ctx,
+            ctx=ctx.native,
         )
         self._cached_lambert = result
+        self._cached_lambert_key = cache_key
         return result
 
     # -- Porkchop ------------------------------------------------------------
@@ -273,6 +312,7 @@ class Transfer:
     def porkchop(
         self,
         *,
+        ctx: Context,
         departure_window_days: float = 120.0,
         arrival_window_days: float = 120.0,
         departure_grid_size: int = 31,
@@ -291,14 +331,15 @@ class Transfer:
         )
         deps = dep + dep_offsets
         arrs = arr + arr_offsets
+        central_body = self._resolve_central_body(ctx)
 
         raw = _native.solve_porkchop_transfer(
             self._dep_key,
             self._arr_key,
             deps,
             arrs,
-            self._ctx,
-            central_body=self._cb_key,
+            ctx.native,
+            central_body=central_body,
             revolutions=self._revolutions,
             prograde=(self._direction == "prograde"),
             path=self._path,
@@ -309,7 +350,7 @@ class Transfer:
             raw,
             dep_key=self._dep_key,
             arr_key=self._arr_key,
-            cb_key=self._cb_key,
+            cb_key=central_body,
             dep_epoch=self._departure_epoch,
             arr_epoch=self._arrival_epoch,
             direction=self._direction,
@@ -331,6 +372,7 @@ class Transfer:
         body: str,
         v_inf_in: list[float],
         *,
+        ctx: Context,
         periapsis_radius_km: Optional[float] = None,
         beta: float = 0.0,
     ) -> FlybyResultWrapper:
@@ -340,13 +382,13 @@ class Transfer:
         raw = _native.compute_flyby_transfer(
             np.array(v_inf_in, dtype=np.float64),
             body_key,
-            self._ctx,
+            ctx.native,
             periapsis_radius_km=periapsis_radius_km,
             beta=beta,
         )
 
         # Get radius for periapsis altitude calculation
-        body_data = self._ctx.bodies().get(body_key)
+        body_data = ctx.native.bodies().get(body_key)
         periapsis_alt = raw.periapsis_radius_km - body_data.radius_km if body_data else 0.0
 
         return FlybyResultWrapper(
@@ -363,6 +405,7 @@ class Transfer:
         self,
         bodies: list[str],
         *,
+        ctx: Context,
         v_inf_min: float = 1.0,
         v_inf_max: float = 15.0,
         n_contours: int = 10,
@@ -375,7 +418,7 @@ class Transfer:
 
         return _native.compute_tisserand_grids_transfer(
             body_names, [v_inf_min, v_inf_max], n_contours, n_points,
-            self._ctx,
+            ctx.native,
             colors=colors,
         )
 
@@ -384,13 +427,14 @@ class Transfer:
     def enumerate_sequences(
         self,
         *,
+        ctx: Context,
         flyby_candidates: Optional[list[str]] = None,
         max_flybys: int = 2,
         allow_resonant: bool = False,
     ) -> MGASequenceEnumeration:
         """Enumerate valid MGA flyby sequences between departure and arrival bodies."""
         candidates = flyby_candidates or ["venus", "earth", "mars", "jupiter"]
-        reg = self._ctx.bodies()
+        reg = ctx.native.bodies()
         for c in candidates:
             if reg.get(c.strip().lower()) is None:
                 from ..core.errors import ValidationError
@@ -420,6 +464,7 @@ class Transfer:
         self,
         sequence: list[str],
         *,
+        ctx: Context,
         config: Optional[MgaOptimizeConfig] = None,
         launch_window: Optional[tuple[float, float]] = None,
         trajectory_model: str = "mgadsm",
@@ -451,13 +496,14 @@ class Transfer:
 
         tof_upper = config.tof_upper_seconds(len(normalized))
         native_kwargs = config.to_native_kwargs(len(normalized))
+        central_body = self._resolve_central_body(ctx)
 
         raw = _native.solve_mga_transfer(
             sequence=normalized,
             t0_bounds=[t0_lo, t0_hi],
             total_tof_upper_seconds=tof_upper,
-            ctx=self._ctx,
-            central_body=self._cb_key,
+            ctx=ctx.native,
+            central_body=central_body,
             trajectory_model=trajectory_model,
             mission_mode=mission_mode,
             departure_altitude_km=departure_altitude_km,
@@ -481,6 +527,7 @@ class Transfer:
         self,
         solution: MgaSolutionResult,
         *,
+        ctx: Context,
         samples_per_leg: int = 300,
     ) -> MGAPropagation:
         """Propagate an optimized MGA solution as heliocentric two-body arcs."""
@@ -488,8 +535,9 @@ class Transfer:
             leg.arrival_body for leg in solution.legs
         ]
 
-        reg = self._ctx.bodies()
-        mu_central = reg.get(self._cb_key).mu
+        reg = ctx.native.bodies()
+        central_body = self._resolve_central_body(ctx)
+        mu_central = reg.get(central_body).mu
 
         launch = solution.launch_epoch_et
         legs_raw = [leg.to_native_dict() for leg in solution.legs]
@@ -512,7 +560,7 @@ class Transfer:
             ["sun"] + [b for b in sequence if b != "custom_target"]
         ))
         body_ephem = reg.states_for_bodies(
-            render_bodies, raw_times.tolist(), "sun", self._ctx, "ECLIPJ2000",
+            render_bodies, raw_times.tolist(), "sun", ctx.native, "ECLIPJ2000",
         )
         body_ephemeris = {}
         for name in render_bodies:
@@ -536,19 +584,19 @@ class Transfer:
 
     # -- Delta-V helpers -----------------------------------------------------
 
-    def departure_dv(self, altitude_km: float = 200.0) -> dict[str, float]:
+    def departure_dv(self, altitude_km: float = 200.0, *, ctx: Context) -> dict[str, float]:
         """Departure delta-V from a circular parking orbit at the departure body."""
-        body = self._ctx.bodies().get(self._dep_key)
-        transfer = self.lambert()
+        body = ctx.native.bodies().get(self._dep_key)
+        transfer = self.lambert(ctx=ctx)
         orbit_radius = body.radius_km + altitude_km
         return _native.compute_departure_delta_v(
             transfer.v_inf_departure_mag, orbit_radius, body.mu,
         )
 
-    def arrival_dv(self, altitude_km: float = 300.0) -> dict[str, float]:
+    def arrival_dv(self, altitude_km: float = 300.0, *, ctx: Context) -> dict[str, float]:
         """Arrival delta-V for capture into a circular orbit at the arrival body."""
-        body = self._ctx.bodies().get(self._arr_key)
-        transfer = self.lambert()
+        body = ctx.native.bodies().get(self._arr_key)
+        transfer = self.lambert(ctx=ctx)
         orbit_radius = body.radius_km + altitude_km
         return _native.compute_arrival_delta_v(
             transfer.v_inf_arrival_mag, orbit_radius, body.mu,
@@ -557,4 +605,5 @@ class Transfer:
     # -- Introspection -------------------------------------------------------
 
     def __repr__(self) -> str:
-        return f"Transfer({self._dep_key} -> {self._arr_key}, central={self._cb_key})"
+        central_body = self._central_body if self._central_body is not None else "auto"
+        return f"Transfer({self._dep_key} -> {self._arr_key}, central={central_body})"
