@@ -293,7 +293,7 @@ mod tests {
         let bodies = BodyRegistry::new();
         let ctx = Context::new(&spice, &bodies);
         let traj = test_trajectory();
-        let s = traj.state_at(0.0, &ctx).unwrap();
+        let s = StateProvider::state_at(&traj, 0.0, &ctx).unwrap();
         assert!((s[0] - 1000.0).abs() < 1e-10);
         assert!(s[1].abs() < 1e-10);
         assert!((s[4] - 7.5).abs() < 1e-10);
@@ -305,7 +305,7 @@ mod tests {
         let bodies = BodyRegistry::new();
         let ctx = Context::new(&spice, &bodies);
         let traj = test_trajectory();
-        let s = traj.state_at(50.0, &ctx).unwrap();
+        let s = StateProvider::state_at(&traj, 50.0, &ctx).unwrap();
         // Linear interpolation midpoint: (1000+0)/2 = 500, (0+1000)/2 = 500
         assert!((s[0] - 500.0).abs() < 1e-6);
         assert!((s[1] - 500.0).abs() < 1e-6);
@@ -318,7 +318,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let traj = test_trajectory();
 
-        let s = traj.state_at(-10.0, &ctx).unwrap();
+        let s = StateProvider::state_at(&traj, -10.0, &ctx).unwrap();
 
         assert_eq!(s, [1000.0, 0.0, 0.0, 0.0, 7.5, 0.0]);
     }
@@ -330,7 +330,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let traj = test_trajectory();
 
-        let s = traj.state_at(150.0, &ctx).unwrap();
+        let s = StateProvider::state_at(&traj, 150.0, &ctx).unwrap();
 
         assert_eq!(s, [0.0, 1000.0, 0.0, -7.5, 0.0, 0.0]);
     }

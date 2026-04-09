@@ -26,6 +26,7 @@ use crate::{
         interpolation::{hermite_resample_matrix, resample_matrix},
         math::{add3, mul_mat3_vec3},
     },
+    spacecraft::{FrameSpec, SpacecraftState, TimeTag},
 };
 
 /// Non-frame metadata from the propagation.
@@ -171,6 +172,48 @@ impl Trajectory {
         }
         let start = i * self.dim;
         Ok(&self.states_flat[start..start + self.dim])
+    }
+
+    /// Materialize a typed spacecraft state for knot `i`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] if `i >= n_points()`, if the trajectory layout
+    /// is unsupported for typed point queries, or if the trajectory metadata
+    /// is inconsistent with the underlying state dimension.
+    pub fn typed_state_at_index(&self, i: usize) -> LeibnizResult<SpacecraftState> {
+        let state_time = *self.times.get(i).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "index {i} out of range for trajectory with {} points",
+                self.n_points(),
+            ))
+        })?;
+        let flat_state = self.state_at_index(i)?;
+        self.decode_spacecraft_state(flat_state, state_time)
+    }
+
+    /// Materialize the full logical spacecraft state at trajectory time `t`.
+    ///
+    /// Uses Hermite interpolation when derivative data is present and linear
+    /// interpolation otherwise. Unlike [`Trajectory::sample_at`], this typed
+    /// point-query surface rejects out-of-bounds times instead of clamping.
+    pub fn state_at(&self, t: f64) -> LeibnizResult<SpacecraftState> {
+        let flat_state = self.interpolate_state_vector_at(t)?;
+        self.decode_spacecraft_state(&flat_state, t)
+    }
+
+    /// Materialize the first trajectory knot as a typed spacecraft state.
+    pub fn initial_state(&self) -> LeibnizResult<SpacecraftState> {
+        self.typed_state_at_index(0)
+    }
+
+    /// Materialize the last trajectory knot as a typed spacecraft state.
+    pub fn final_state(&self) -> LeibnizResult<SpacecraftState> {
+        let last_index = self
+            .n_points()
+            .checked_sub(1)
+            .ok_or_else(|| LeibnizError::validation("trajectory has no points"))?;
+        self.typed_state_at_index(last_index)
     }
 
     /// Consume the trajectory and return its owned parts.
@@ -666,6 +709,135 @@ impl Trajectory {
 // Private helpers
 // ---------------------------------------------------------------------------
 
+impl Trajectory {
+    fn interpolate_state_vector_at(&self, t: f64) -> LeibnizResult<Vec<f64>> {
+        if !t.is_finite() {
+            return Err(LeibnizError::validation(
+                "trajectory query time must be finite",
+            ));
+        }
+
+        let (t0, t1) = self.time_span()?;
+        if t < t0 || t > t1 {
+            return Err(LeibnizError::validation(format!(
+                "trajectory query time {t} lies outside [{t0}, {t1}]",
+            )));
+        }
+
+        let target = [t];
+        let flat_state = if let Some(derivatives) = self.derivatives_flat() {
+            hermite_resample_matrix(
+                &self.times,
+                &self.states_flat,
+                derivatives,
+                self.dim,
+                &target,
+            )
+        } else {
+            resample_matrix(&self.times, &self.states_flat, self.dim, &target)
+        };
+
+        if flat_state.len() != self.dim {
+            return Err(LeibnizError::validation(format!(
+                "interpolated state length {} does not match trajectory dim {}",
+                flat_state.len(),
+                self.dim,
+            )));
+        }
+
+        Ok(flat_state)
+    }
+
+    fn decode_spacecraft_state(
+        &self,
+        flat_state: &[f64],
+        state_time: f64,
+    ) -> LeibnizResult<SpacecraftState> {
+        let frame = self.materialized_frame_spec();
+        let time = self.materialized_time_tag(state_time);
+
+        match self.metadata.state_layout {
+            StateLayout::Translational6 => {
+                self.ensure_layout_dimension(StateLayout::Translational6, flat_state.len())?;
+                SpacecraftState::translational(
+                    time,
+                    frame,
+                    [flat_state[0], flat_state[1], flat_state[2]],
+                    [flat_state[3], flat_state[4], flat_state[5]],
+                )
+            }
+            StateLayout::TranslationalMass7 => {
+                self.ensure_layout_dimension(StateLayout::TranslationalMass7, flat_state.len())?;
+                SpacecraftState::translational_mass(
+                    time,
+                    frame,
+                    [flat_state[0], flat_state[1], flat_state[2]],
+                    [flat_state[3], flat_state[4], flat_state[5]],
+                    flat_state[6],
+                )
+            }
+            StateLayout::Variational42 => {
+                self.ensure_layout_dimension(StateLayout::Variational42, flat_state.len())?;
+                SpacecraftState::from_state_vector(time, frame, flat_state.to_vec())
+            }
+            StateLayout::Arbitrary => Err(LeibnizError::validation(
+                "typed trajectory state queries require a concrete supported state layout, got Arbitrary",
+            )),
+        }
+    }
+
+    fn ensure_layout_dimension(&self, layout: StateLayout, actual_dim: usize) -> LeibnizResult<()> {
+        let expected_dim = layout.expected_dim().ok_or_else(|| {
+            LeibnizError::validation(
+                "typed trajectory state queries require a fixed-dimension layout",
+            )
+        })?;
+        if self.dim != expected_dim {
+            return Err(LeibnizError::validation(format!(
+                "trajectory layout {:?} expects dim {}, got trajectory dim {}",
+                layout, expected_dim, self.dim,
+            )));
+        }
+        if actual_dim != expected_dim {
+            return Err(LeibnizError::validation(format!(
+                "trajectory layout {:?} expects {} state values, got {}",
+                layout, expected_dim, actual_dim,
+            )));
+        }
+        Ok(())
+    }
+
+    fn materialized_time_tag(&self, state_time: f64) -> TimeTag {
+        if let Some(epoch_et) = self.metadata.epoch_et {
+            TimeTag::EphemerisTime(epoch_et + state_time)
+        } else if self.units == UnitSystem::Nondimensional {
+            TimeTag::Nondimensional(state_time)
+        } else {
+            TimeTag::RelativeSeconds(state_time)
+        }
+    }
+
+    fn materialized_frame_spec(&self) -> FrameSpec {
+        if self.units == UnitSystem::Nondimensional || self.frame.is_synodic() {
+            FrameSpec::rotating_nondimensional(self.frame.to_string())
+        } else {
+            FrameSpec::physical(self.frame.to_string())
+        }
+    }
+
+    fn time_span(&self) -> LeibnizResult<(f64, f64)> {
+        let first = *self
+            .times
+            .first()
+            .ok_or_else(|| LeibnizError::validation("trajectory has no points"))?;
+        let last = *self
+            .times
+            .last()
+            .ok_or_else(|| LeibnizError::validation("trajectory has no points"))?;
+        Ok((first, last))
+    }
+}
+
 /// Interpret a flat state buffer as a slice of 6-element state vectors.
 fn flat_to_states6(flat: &[f64], dim: usize) -> LeibnizResult<Vec<[f64; 6]>> {
     debug_assert_eq!(
@@ -695,7 +867,10 @@ fn states6_to_flat(states: &[[f64; 6]]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spice::SpiceBackend;
+    use crate::{
+        spacecraft::{FrameSemantics, FrameSpec, TimeTag},
+        spice::SpiceBackend,
+    };
 
     fn sample_frame() -> Frame {
         Frame::body_j2000("earth")
@@ -792,6 +967,135 @@ mod tests {
     fn state_at_index_should_reject_out_of_bounds() {
         let traj = sample_trajectory();
         assert!(traj.state_at_index(3).is_err());
+    }
+
+    #[test]
+    fn state_at_materializes_translational_state_with_time_and_frame_metadata() {
+        let traj = sample_trajectory();
+
+        let state = traj
+            .state_at(0.0)
+            .expect("query at knot should materialize a spacecraft state");
+
+        assert_eq!(state.state_layout, StateLayout::Translational6);
+        assert_eq!(state.position, [0.0, 1.0, 2.0]);
+        assert_eq!(state.velocity, [3.0, 4.0, 5.0]);
+        assert_eq!(state.time, TimeTag::EphemerisTime(0.0));
+        assert_eq!(
+            state.frame,
+            FrameSpec {
+                name: "j2000@earth".to_string(),
+                semantics: FrameSemantics::PhysicalCartesian,
+            }
+        );
+        assert_eq!(state.to_state_vector(), traj.state_at_index(0).unwrap());
+    }
+
+    #[test]
+    fn state_at_interpolates_between_knots() {
+        let traj = sample_trajectory();
+
+        let state = traj
+            .state_at(0.5)
+            .expect("midpoint query should interpolate between knots");
+
+        assert_eq!(state.state_layout, StateLayout::Translational6);
+        assert_eq!(state.position, [3.0, 4.0, 5.0]);
+        assert_eq!(state.velocity, [6.0, 7.0, 8.0]);
+        assert_eq!(state.time, TimeTag::EphemerisTime(0.5));
+        assert_eq!(state.to_state_vector(), vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    }
+
+    #[test]
+    fn typed_state_at_index_materializes_translational_mass7_layout() {
+        let traj = Trajectory::new(
+            vec![0.0, 1.0],
+            vec![
+                7000.0, 10.0, -5.0, 0.1, 7.4, -0.2, 500.0, 6995.0, 20.0, -7.0, -0.1, 7.3, -0.3,
+                497.5,
+            ],
+            7,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::TranslationalMass7),
+            None,
+        )
+        .unwrap();
+
+        let state = traj
+            .typed_state_at_index(1)
+            .expect("knot lookup should decode the full logical state");
+
+        assert_eq!(state.state_layout, StateLayout::TranslationalMass7);
+        assert_eq!(state.position, [6995.0, 20.0, -7.0]);
+        assert_eq!(state.velocity, [-0.1, 7.3, -0.3]);
+        assert_eq!(state.mass_kg, Some(497.5));
+        assert_eq!(state.time, TimeTag::EphemerisTime(1.0));
+        assert_eq!(
+            state.to_state_vector(),
+            vec![6995.0, 20.0, -7.0, -0.1, 7.3, -0.3, 497.5]
+        );
+    }
+
+    #[test]
+    fn initial_state_and_final_state_materialize_boundary_knots() {
+        let traj = sample_trajectory();
+
+        let initial = traj
+            .initial_state()
+            .expect("first state should materialize successfully");
+        let final_state = traj
+            .final_state()
+            .expect("last state should materialize successfully");
+
+        assert_eq!(initial.to_state_vector(), traj.state_at_index(0).unwrap());
+        assert_eq!(
+            final_state.to_state_vector(),
+            traj.state_at_index(2).unwrap()
+        );
+    }
+
+    #[test]
+    fn state_at_rejects_queries_outside_time_span() {
+        let traj = sample_trajectory();
+
+        assert!(traj.state_at(-0.1).is_err());
+        assert!(traj.state_at(2.1).is_err());
+    }
+
+    #[test]
+    fn state_at_materializes_variational42_additional_state() {
+        let times = vec![0.0, 1.0];
+        let state0: Vec<f64> = (0..42).map(|value| value as f64).collect();
+        let state1: Vec<f64> = (0..42).map(|value| value as f64 + 42.0).collect();
+        let mut states_flat = state0.clone();
+        states_flat.extend_from_slice(&state1);
+        let traj = Trajectory::new(
+            times,
+            states_flat,
+            42,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Variational42),
+            None,
+        )
+        .unwrap();
+
+        let state = traj
+            .state_at(0.5)
+            .expect("variational midpoint should materialize");
+
+        assert_eq!(state.state_layout, StateLayout::Variational42);
+        assert_eq!(state.time, TimeTag::EphemerisTime(0.5));
+        assert_eq!(state.position, [57.0, 58.0, 59.0]);
+        assert_eq!(state.velocity, [60.0, 61.0, 62.0]);
+        assert_eq!(state.additional_state.len(), 36);
+        assert_eq!(state.additional_state[0], 21.0);
+        assert_eq!(state.additional_state[35], 56.0);
+        assert_eq!(
+            state.to_state_vector(),
+            (21..=62).map(|value| value as f64).collect::<Vec<_>>()
+        );
     }
 
     #[test]

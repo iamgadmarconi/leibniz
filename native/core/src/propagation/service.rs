@@ -1030,6 +1030,49 @@ mod tests {
     }
 
     #[test]
+    fn propagated_trajectory_state_at_round_trips_interpolated_flat_state() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 60.0, 120.0]),
+            ManeuverPlan::default(),
+            EventContext::default(),
+        )
+        .expect("scenario request should build");
+
+        let response = PropagationService::propagate(request, ctx)
+            .expect("two-body propagation should succeed");
+        let interpolated = response
+            .trajectory
+            .sample_at(&[30.0])
+            .expect("midpoint interpolation should succeed");
+        let materialized = response
+            .trajectory
+            .state_at(30.0)
+            .expect("typed midpoint query should succeed");
+
+        assert_eq!(
+            materialized.state_layout,
+            crate::state_layout::StateLayout::Translational6
+        );
+        assert_eq!(materialized.to_state_vector(), interpolated.states_flat());
+    }
+
+    #[test]
     fn scenario_backed_request_uses_current_scenario_for_metadata() {
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
