@@ -176,6 +176,8 @@ mod tests {
             model: PropagationModel::Spec(ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             }),
+            spacecraft: None,
+            initial_state: None,
             y0: vec![x0, 0.0, 0.0, 0.0, 7.67, 0.0],
             t_eval: vec![0.0, 100.0, 200.0],
             integrator: IntegratorConfig {
