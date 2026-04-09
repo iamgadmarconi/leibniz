@@ -131,6 +131,28 @@ class TestTrajectoryResultInterpolation:
         np.testing.assert_allclose(state_interp, state_direct, atol=1e-6)
 
 
+class TestTrajectoryResultTypedStateQueries:
+    def test_state_at_returns_typed_spacecraft_state(self, traj_result):
+        t_mid = float(traj_result.times[100])
+        state = traj_result.typed_state_at(t_mid)
+
+        assert state.state_layout == "translational6"
+        assert state.mass_kg is None
+        assert state.additional_state == []
+        np.testing.assert_allclose(state.position, traj_result.state_at(t_mid)[:3], atol=1e-9)
+        np.testing.assert_allclose(state.velocity, traj_result.state_at(t_mid)[3:6], atol=1e-9)
+
+    def test_initial_and_final_state_return_typed_spacecraft_states(self, traj_result):
+        initial_state = traj_result.typed_initial_state()
+        final_state = traj_result.typed_final_state()
+
+        assert initial_state.state_layout == "translational6"
+        assert final_state.state_layout == "translational6"
+        np.testing.assert_allclose(initial_state.position, LEO_STATE[:3], atol=1e-6)
+        assert len(final_state.position) == 3
+        assert len(final_state.velocity) == 3
+
+
 # ---------------------------------------------------------------------------
 # Derived quantities
 # ---------------------------------------------------------------------------

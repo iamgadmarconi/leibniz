@@ -11,6 +11,7 @@ pub mod gravity_egm2008;
 pub mod registry;
 pub mod rotation;
 pub mod srp;
+pub mod thrust;
 mod transforms;
 
 pub(crate) use build::build_many;
@@ -29,6 +30,21 @@ pub trait Perturbation: Send {
     fn term_id(&self) -> &'static str;
     fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]);
 
+    fn acceleration_for_state(&self, t: f64, state: &[f64], a_out: &mut [f64; 3]) {
+        let Some(position) = state.get(0..3) else {
+            return;
+        };
+        let Some(velocity) = state.get(3..6) else {
+            return;
+        };
+        self.acceleration(
+            t,
+            &[position[0], position[1], position[2]],
+            &[velocity[0], velocity[1], velocity[2]],
+            a_out,
+        );
+    }
+
     fn acceleration_with_context(
         &self,
         t: f64,
@@ -38,6 +54,41 @@ pub trait Perturbation: Send {
         a_out: &mut [f64; 3],
     ) {
         self.acceleration(t, r, v, a_out);
+    }
+
+    fn acceleration_for_state_with_context(
+        &self,
+        t: f64,
+        state: &[f64],
+        step: &mut PerturbationStepContext,
+        a_out: &mut [f64; 3],
+    ) {
+        let Some(position) = state.get(0..3) else {
+            return;
+        };
+        let Some(velocity) = state.get(3..6) else {
+            return;
+        };
+        self.acceleration_with_context(
+            t,
+            &[position[0], position[1], position[2]],
+            &[velocity[0], velocity[1], velocity[2]],
+            step,
+            a_out,
+        );
+    }
+
+    fn mass_derivative_for_state(&self, _t: f64, _state: &[f64]) -> f64 {
+        0.0
+    }
+
+    fn mass_derivative_for_state_with_context(
+        &self,
+        t: f64,
+        state: &[f64],
+        _step: &mut PerturbationStepContext,
+    ) -> f64 {
+        self.mass_derivative_for_state(t, state)
     }
 }
 

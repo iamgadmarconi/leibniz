@@ -104,7 +104,7 @@ impl PropagationRequest {
     }
 
     fn model_dim(&self) -> LeibnizResult<usize> {
-        match &self.model {
+        let declared_dim = match &self.model {
             PropagationModel::Scenario => self
                 .scenario_spec()
                 .map(|scenario| scenario.expected_dim())
@@ -112,7 +112,18 @@ impl PropagationRequest {
                     LeibnizError::validation("scenario-backed requests must store a scenario")
                 }),
             PropagationModel::Custom(model) => Ok(model.dim()),
+        }?;
+
+        if matches!(self.model, PropagationModel::Scenario)
+            && self.initial_state.as_ref().is_some_and(|state| {
+                state.state_layout == crate::state_layout::StateLayout::TranslationalMass7
+            })
+            && declared_dim == 6
+        {
+            return Ok(7);
         }
+
+        Ok(declared_dim)
     }
 
     fn scenario_central_body_name(&self) -> Option<&str> {
@@ -736,6 +747,36 @@ mod tests {
             &state
         );
         assert_eq!(request.y0, state.to_state_vector());
+    }
+
+    #[test]
+    fn typed_request_accepts_translational_mass_state_for_standard_dynamics() {
+        let spacecraft = spacecraft();
+        let state = SpacecraftState::translational_mass(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            [6678.0, 0.0, 0.0],
+            [0.0, 7.72585, 0.0],
+            500.0,
+        )
+        .expect("translational mass state should build");
+
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            two_body_scenario(398600.4418),
+            spacecraft,
+            state.clone(),
+            options(
+                vec![0.0, 3600.0],
+                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                DiagnosticsOptions::default(),
+            ),
+            ManeuverPlan::default(),
+            EventContext::default(),
+        )
+        .expect("typed request should accept a translational mass state");
+
+        assert_eq!(request.y0, state.to_state_vector());
+        PropagationRequest::validate(&request).expect("request should validate");
     }
 
     #[test]
