@@ -69,7 +69,7 @@ pub(crate) fn build_zonal_harmonics(
     ));
     Ok(Box::new(GravityModelPerturbation::new(
         field,
-        env.central_body_provider(),
+        env.central_body_provider().cloned(),
         Some(pole_rotation),
         "gravity.zonal",
     )))

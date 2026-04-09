@@ -122,13 +122,12 @@ fn execute_step(
             // Tag VNB escape burns with the departure body's state (for n-body
             // frame resolution), mirroring the capture pattern at lines 168-174.
             if let Some(body_name) = body
-                && let Some(body_table) = ctx.find_body(body_name)
+                && ctx.find_body(body_name).is_some()
             {
                 for burn in &mut result.burns {
-                    if burn.frame == crate::maneuvers::types::BurnFrame::Vnb {
-                        let burn_epoch = burn.epoch().unwrap_or(ctx.epoch);
-                        burn.frame_origin = body_table.state_at(burn_epoch);
-                        burn.frame_body = Some(body_name.to_string());
+                    if burn.frame.basis == crate::maneuvers::types::BurnFrame::Vnb {
+                        burn.frame.origin =
+                            crate::maneuvers::types::FrameOriginRef::Body(body_name.to_string());
                     }
                 }
             }
@@ -204,10 +203,10 @@ fn execute_step(
 
                     // Tag VNB capture burns with the body's state at each burn's epoch
                     for burn in &mut capture_result.burns {
-                        if burn.frame == crate::maneuvers::types::BurnFrame::Vnb {
-                            let burn_epoch = burn.epoch().unwrap_or(ctx.epoch);
-                            burn.frame_origin = body_table.state_at(burn_epoch);
-                            burn.frame_body = Some(body_name.to_string());
+                        if burn.frame.basis == crate::maneuvers::types::BurnFrame::Vnb {
+                            burn.frame.origin = crate::maneuvers::types::FrameOriginRef::Body(
+                                body_name.to_string(),
+                            );
                         }
                     }
 
@@ -562,10 +561,11 @@ pub fn refine_with_primer(
     };
 
     // Phase 1: propagate and analyze — check if already optimal.
+    let plan_burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
     let trajectory = match propagate_with_maneuvers(
         model.as_ref(),
         &ctx.state,
-        &plan.burns,
+        &plan_burns,
         t_span,
         integrator,
         200,
@@ -621,10 +621,10 @@ pub fn refine_with_primer(
     // Accept only if delta-v strictly improved. Accepting "equal delta-v"
     // with modified burn timing can violate trajectory constraints in
     // multi-step plans (e.g., Lambert arc + capture).
-    if primer_result.plan.total_delta_v < result.total_delta_v - 1e-6 {
+    if primer_result.plan.total_delta_v() < result.total_delta_v - 1e-6 {
         let mut refined = result.clone();
-        refined.burns = primer_result.plan.burns;
-        refined.total_delta_v = primer_result.plan.total_delta_v;
+        refined.burns = primer_result.plan.impulsive_burns().cloned().collect();
+        refined.total_delta_v = primer_result.plan.total_delta_v();
         refined.primer_refined = true;
         refined
     } else {

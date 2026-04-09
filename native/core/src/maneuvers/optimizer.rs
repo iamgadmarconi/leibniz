@@ -206,11 +206,11 @@ mod tests {
 
         assert!(result.is_ok(), "optimizer failed: {:?}", result.err());
         let plan = result.unwrap();
-        assert_eq!(plan.burns.len(), 1);
+        assert_eq!(plan.impulsive_burns().count(), 1);
         assert!(
-            plan.total_delta_v > 0.01 && plan.total_delta_v < 1.0,
+            plan.total_delta_v() > 0.01 && plan.total_delta_v() < 1.0,
             "ΔV out of expected range: {}",
-            plan.total_delta_v
+            plan.total_delta_v()
         );
     }
 

@@ -241,7 +241,7 @@ mod tests {
             expected_dv,
         );
         assert_eq!(result.burns.len(), 1);
-        assert_eq!(result.burns[0].frame, BurnFrame::Vnb);
+        assert_eq!(result.burns[0].frame.basis, BurnFrame::Vnb);
     }
 
     #[test]
@@ -304,7 +304,7 @@ mod tests {
 
         assert!(!result.burns.is_empty(), "should produce a capture burn");
         let burn = &result.burns[0];
-        assert_eq!(burn.frame, BurnFrame::Vnb);
+        assert_eq!(burn.frame.basis, BurnFrame::Vnb);
         // Capture = deceleration → V-component should be negative
         assert!(
             burn.delta_v[0] < 0.0,

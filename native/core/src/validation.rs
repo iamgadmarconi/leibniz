@@ -1,3 +1,5 @@
+use std::ops::Deref;
+
 use crate::errors::{LeibnizError, LeibnizResult};
 
 /// A request that has passed validation. Cannot be constructed
@@ -22,6 +24,20 @@ impl<T> Validated<T> {
     /// Consume the wrapper, returning the inner value.
     pub fn into_inner(self) -> T {
         self.0
+    }
+}
+
+impl<T> AsRef<T> for Validated<T> {
+    fn as_ref(&self) -> &T {
+        self.inner()
+    }
+}
+
+impl<T> Deref for Validated<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner()
     }
 }
 

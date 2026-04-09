@@ -47,7 +47,7 @@ impl<'a> Context<'a> {
     }
 
     /// Resolve runtime environment state for a symbolic scenario over the request span.
-    pub fn resolve_environment(
+    pub(crate) fn resolve_environment(
         &self,
         scenario: &ScenarioSpec,
         t_eval: &[f64],

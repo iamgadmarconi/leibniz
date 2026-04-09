@@ -94,11 +94,11 @@ pub(crate) fn build(
         cr,
         area_m2.raw(),
         mass_kg.raw(),
-        sun_provider,
+        sun_provider.clone(),
         eclipse_model,
         sun_radius_km.raw(),
         occulting_body_radius_km.raw(),
-        env.central_body_provider(),
+        env.central_body_provider().cloned(),
     )))
 }
 

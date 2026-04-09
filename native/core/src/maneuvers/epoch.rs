@@ -1,5 +1,6 @@
 use super::{
-    segment::{apply_dv, linspace, resolve_dv},
+    event_conditions::EventContext,
+    segment::{apply_dv, linspace, resolve_burn_origin, resolve_dv},
     types::{ImpulsiveBurnSpec, ManeuverLeg, ManeuverTrajectory},
 };
 use crate::{
@@ -19,6 +20,7 @@ pub(super) fn propagate_epoch_only(
     steps_per_segment: usize,
     mut event: Option<EventFn<'_>>,
     event_options: EventOptions,
+    event_ctx: &EventContext,
 ) -> LeibnizResult<ManeuverTrajectory> {
     let dim = model.dim();
     let t_start = t_span[0];
@@ -36,12 +38,8 @@ pub(super) fn propagate_epoch_only(
     for burn in sorted_burns {
         let Some(ep) = burn.epoch() else { continue };
         if (ep - t_start).abs() < 1.0e-12 {
-            let dv = resolve_dv(
-                &current_state,
-                &burn.delta_v,
-                burn.frame,
-                &burn.frame_origin,
-            );
+            let burn_origin = resolve_burn_origin(&burn.frame, ep, event_ctx)?;
+            let dv = resolve_dv(&current_state, &burn.delta_v, &burn.frame, &burn_origin);
             apply_dv(&mut current_state, &dv);
         }
     }
@@ -120,12 +118,8 @@ pub(super) fn propagate_epoch_only(
         for burn in sorted_burns {
             let Some(ep) = burn.epoch() else { continue };
             if (ep - seg_end).abs() < 1.0e-12 && (ep - t_start).abs() > 1.0e-12 {
-                let dv = resolve_dv(
-                    &current_state,
-                    &burn.delta_v,
-                    burn.frame,
-                    &burn.frame_origin,
-                );
+                let burn_origin = resolve_burn_origin(&burn.frame, ep, event_ctx)?;
+                let dv = resolve_dv(&current_state, &burn.delta_v, &burn.frame, &burn_origin);
                 apply_dv(&mut current_state, &dv);
             }
         }

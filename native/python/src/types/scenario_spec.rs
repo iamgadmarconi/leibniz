@@ -17,6 +17,7 @@ use native_core::{
         Spacecraft as CoreSpacecraft, SpacecraftState as CoreSpacecraftState, TimeTag,
     },
     units::{AngleDeg, BodyRadiusKm, GravParam},
+    validation::Validated,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -618,7 +619,7 @@ impl PyScenarioSpec {
         }
     }
 
-    pub(crate) fn to_core_scenario(&self, py: Python<'_>) -> PyResult<CoreScenarioSpec> {
+    pub(crate) fn to_core_scenario(&self, py: Python<'_>) -> PyResult<Validated<CoreScenarioSpec>> {
         let body_ids = self
             .body_names
             .iter()

@@ -1,5 +1,5 @@
 use native_core::{
-    maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
+    maneuvers::types::{BurnFrame, FrameOriginRef, ImpulsiveBurnSpec},
     objectives::types::{PlanResult, StepResult as CoreStepResult},
 };
 use pyo3::{
@@ -117,7 +117,7 @@ impl ObjectiveBurnResult {
 
 impl ObjectiveBurnResult {
     pub(crate) fn from_spec(spec: &ImpulsiveBurnSpec) -> Self {
-        let frame = match spec.frame {
+        let frame = match spec.frame.basis {
             BurnFrame::Inertial => "inertial",
             BurnFrame::Lvlh => "lvlh",
             BurnFrame::Vnb => "vnb",
@@ -127,7 +127,10 @@ impl ObjectiveBurnResult {
             delta_v: spec.delta_v,
             magnitude: spec.magnitude(),
             frame: frame.to_string(),
-            frame_origin_body: None,
+            frame_origin_body: match &spec.frame.origin {
+                FrameOriginRef::Body(body) => Some(body.clone()),
+                _ => None,
+            },
         }
     }
 

@@ -18,8 +18,9 @@ pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLay
 pub use hamiltonian::HamiltonianModel;
 pub use nbody_builder::{NBodyBodySpec, NBodyEphemerisData, build_nbody_ephemeris_from_registry};
 use perturbations::AccelTermSample;
-pub use request::{DynamicsRequest, build_hamiltonian_model_spec, build_n_body_model_spec};
-pub use service::{DynamicsService, PreparedDynamics};
+pub(crate) use request::DynamicsRequest;
+pub use request::{build_hamiltonian_model_spec, build_n_body_model_spec};
+pub use service::DynamicsService;
 pub use variational::{
     StmPropagationOptions, StmPropagationResult, VariationalDynamics, propagate_stm,
 };

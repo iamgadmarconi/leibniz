@@ -52,10 +52,11 @@ impl ManeuverOrchestrator {
         event: Option<EventFn<'_>>,
         event_options: EventOptions,
     ) -> LeibnizResult<ManeuverTrajectory> {
+        let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
         sequence::propagate_with_maneuvers(
             model,
             y0,
-            &plan.burns,
+            &burns,
             t_span,
             integrator,
             steps_per_segment,

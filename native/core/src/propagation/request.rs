@@ -44,7 +44,7 @@ pub fn validate_t_eval(t_eval: &[f64]) -> LeibnizResult<()> {
 
 pub enum PropagationModel {
     Spec(ModelSpec),
-    Scenario(ScenarioSpec),
+    Scenario(Validated<ScenarioSpec>),
     Custom(Box<dyn PropagationDynamics>),
 }
 
@@ -124,7 +124,7 @@ pub struct PropagationRequest {
     pub model: PropagationModel,
     pub spacecraft: Option<Spacecraft>,
     pub initial_state: Option<SpacecraftState>,
-    pub scenario: Option<ScenarioSpec>,
+    pub scenario: Option<Validated<ScenarioSpec>>,
     pub options: Option<super::PropagationOptions>,
     pub y0: Vec<f64>,
     pub t_eval: Vec<f64>,
@@ -241,14 +241,13 @@ impl PropagationRequest {
     }
 
     fn from_scenario_raw_state_unvalidated(
-        scenario: ScenarioSpec,
+        scenario: Validated<ScenarioSpec>,
         spacecraft: Spacecraft,
         y0: Vec<f64>,
         options: super::PropagationOptions,
         maneuver_plan: ManeuverPlan,
         event_context: EventContext,
     ) -> LeibnizResult<Self> {
-        scenario.validate()?;
         spacecraft.validate()?;
         options.validate()?;
 
@@ -330,14 +329,13 @@ impl PropagationRequest {
     }
 
     pub fn from_scenario_spec_with_spacecraft_state_unvalidated(
-        scenario: ScenarioSpec,
+        scenario: Validated<ScenarioSpec>,
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
         options: super::PropagationOptions,
         maneuver_plan: ManeuverPlan,
         event_context: EventContext,
     ) -> LeibnizResult<Self> {
-        scenario.validate()?;
         options.validate()?;
 
         let epoch_et = scenario.epoch_et;
@@ -371,7 +369,7 @@ impl PropagationRequest {
     }
 
     pub fn from_scenario_spec_with_spacecraft_state(
-        scenario: ScenarioSpec,
+        scenario: Validated<ScenarioSpec>,
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
         options: super::PropagationOptions,
@@ -391,7 +389,7 @@ impl PropagationRequest {
     }
 
     pub fn from_custom_scenario_with_raw_state(
-        scenario: ScenarioSpec,
+        scenario: Validated<ScenarioSpec>,
         spacecraft: Spacecraft,
         y0: Vec<f64>,
         options: super::PropagationOptions,
@@ -522,10 +520,8 @@ impl PropagationRequest {
         let model_dim = self.model.expected_dim();
         let allows_raw_scenario_state = matches!(
             &self.model,
-            PropagationModel::Scenario(ScenarioSpec {
-                dynamics: crate::scenario::DynamicsSpec::Custom { .. },
-                ..
-            })
+            PropagationModel::Scenario(scenario)
+                if matches!(&scenario.dynamics, crate::scenario::DynamicsSpec::Custom { .. })
         );
         match (&self.spacecraft, &self.initial_state) {
             (Some(_), Some(_)) | (None, None) => {}
@@ -575,9 +571,8 @@ impl PropagationRequest {
             (None, None) => {}
         }
         if let PropagationModel::Scenario(scenario) = &self.model {
-            scenario.validate()?;
             let has_required_state = if matches!(
-                scenario.dynamics,
+                &scenario.dynamics,
                 crate::scenario::DynamicsSpec::Custom { .. }
             ) {
                 self.spacecraft.is_some()
@@ -590,7 +585,7 @@ impl PropagationRequest {
                 ));
             }
             if matches!(
-                scenario.dynamics,
+                &scenario.dynamics,
                 crate::scenario::DynamicsSpec::Custom { .. }
             ) && !self.maneuver_plan.is_empty()
             {
@@ -619,7 +614,7 @@ impl PropagationRequest {
         if let PropagationModel::Spec(model) = &self.model {
             let dynamics_request = DynamicsRequest::new(
                 model.clone(),
-                ResolvedEnvironment::empty(),
+                ResolvedEnvironment::unresolved(),
                 self.perturbations.clone(),
             );
             DynamicsRequest::validate(&dynamics_request)?;
@@ -1116,10 +1111,8 @@ mod tests {
         assert_eq!(request.y0, state.to_state_vector());
         assert!(matches!(
             request.model,
-            PropagationModel::Scenario(ScenarioSpec {
-                dynamics: DynamicsSpec::Cr3bp { .. },
-                ..
-            })
+            PropagationModel::Scenario(scenario)
+                if matches!(scenario.dynamics, DynamicsSpec::Cr3bp { .. })
         ));
     }
 

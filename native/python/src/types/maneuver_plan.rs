@@ -40,7 +40,7 @@ impl PyManeuverPlan {
                     })
                     .sum()
             },
-            |plan| plan.total_delta_v,
+            |plan| plan.total_delta_v(),
         )
     }
 

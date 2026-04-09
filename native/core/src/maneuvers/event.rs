@@ -1,7 +1,7 @@
 use super::{
     event_conditions::EventContext,
     event_search::find_nth_event,
-    segment::{apply_dv, compute_burn_origin, propagate_segment, resolve_dv},
+    segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
     types::{BurnTrigger, ImpulsiveBurnSpec, ManeuverLeg, ManeuverTrajectory},
 };
 use crate::{
@@ -72,12 +72,8 @@ pub(super) fn propagate_with_events(
             break;
         }
         if let QueueEntry::Epoch(burn) = queue.remove(0) {
-            let dv = resolve_dv(
-                &current_state,
-                &burn.delta_v,
-                burn.frame,
-                &burn.frame_origin,
-            );
+            let burn_origin = resolve_burn_origin(&burn.frame, t_start, event_ctx)?;
+            let dv = resolve_dv(&current_state, &burn.delta_v, &burn.frame, &burn_origin);
             apply_dv(&mut current_state, &dv);
             applied_burns.push(burn);
         }
@@ -135,8 +131,8 @@ pub(super) fn propagate_with_events(
                 }
 
                 // Apply the burn. Frame origin is the dominant body at burn time.
-                let burn_origin = compute_burn_origin(&current_state, ep, None, event_ctx);
-                let dv = resolve_dv(&current_state, &burn.delta_v, burn.frame, &burn_origin);
+                let burn_origin = resolve_burn_origin(&burn.frame, ep, event_ctx)?;
+                let dv = resolve_dv(&current_state, &burn.delta_v, &burn.frame, &burn_origin);
                 apply_dv(&mut current_state, &dv);
                 current_time = ep;
                 applied_burns.push(burn);
@@ -245,13 +241,8 @@ pub(super) fn propagate_with_events(
 
                     // Apply the burn. Frame origin uses event target body or dominant body.
                     burn.resolved_epoch = Some(t_with_offset);
-                    let burn_origin = compute_burn_origin(
-                        &current_state,
-                        t_with_offset,
-                        Some(&trigger.condition),
-                        event_ctx,
-                    );
-                    let dv = resolve_dv(&current_state, &burn.delta_v, burn.frame, &burn_origin);
+                    let burn_origin = resolve_burn_origin(&burn.frame, t_with_offset, event_ctx)?;
+                    let dv = resolve_dv(&current_state, &burn.delta_v, &burn.frame, &burn_origin);
                     apply_dv(&mut current_state, &dv);
                     current_time = t_with_offset;
                     applied_burns.push(burn);
