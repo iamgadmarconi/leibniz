@@ -20,7 +20,7 @@ pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLay
 pub use hamiltonian::HamiltonianModel;
 pub use nbody_builder::{NBodyBodySpec, NBodyEphemerisData, build_nbody_ephemeris_from_registry};
 use perturbations::AccelTermSample;
-pub(crate) use request::{DynamicsRequest, build_n_body_model_spec};
+pub(crate) use request::{DynamicsRequest, ManeuverForceSpec, build_n_body_model_spec};
 pub use service::DynamicsBuilder;
 pub(crate) use service::PreparedDynamics;
 pub use state::{

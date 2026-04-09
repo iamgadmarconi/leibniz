@@ -742,6 +742,7 @@ impl PySpacecraftSpec {
 pub struct PySpacecraftState {
     pub(crate) position: [f64; 3],
     pub(crate) velocity: [f64; 3],
+    pub(crate) mass_kg: Option<f64>,
     pub(crate) frame: String,
     pub(crate) epoch: Option<f64>,
 }
@@ -986,23 +987,27 @@ impl PySpacecraftState {
         frame: String,
         epoch: Option<f64>,
     ) -> PyResult<Self> {
-        if state_vector.len() != 6 {
+        if state_vector.len() != 6 && state_vector.len() != 7 {
             return Err(PyValueError::new_err(
-                "state_vector must have exactly 6 elements (position + velocity)",
+                "state_vector must have exactly 6 or 7 elements (position + velocity [+ mass])",
             ));
         }
         Ok(Self {
             position: [state_vector[0], state_vector[1], state_vector[2]],
             velocity: [state_vector[3], state_vector[4], state_vector[5]],
+            mass_kg: state_vector.get(6).copied(),
             frame,
             epoch,
         })
     }
 
     pub(crate) fn state_vector(&self) -> Vec<f64> {
-        let mut state = Vec::with_capacity(6);
+        let mut state = Vec::with_capacity(6 + usize::from(self.mass_kg.is_some()));
         state.extend_from_slice(&self.position);
         state.extend_from_slice(&self.velocity);
+        if let Some(mass_kg) = self.mass_kg {
+            state.push(mass_kg);
+        }
         state
     }
 
@@ -1414,5 +1419,26 @@ mod tests {
             .expect_err("empty thruster list should fail");
 
         assert!(err.to_string().contains("at least one thruster"));
+    }
+
+    #[test]
+    fn py_spacecraft_state_accepts_mass_extended_state_vector() {
+        let state = PySpacecraftState::from_parts(
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0, 450.0],
+            "J2000".into(),
+            Some(0.0),
+        )
+        .expect("7-element state should build");
+
+        let core = state
+            .to_core_state(
+                TimeTag::EphemerisTime(0.0),
+                CoreFrameSpec::physical("J2000"),
+            )
+            .expect("7-element state should convert to core");
+
+        assert_eq!(state.state_vector().len(), 7);
+        assert_eq!(core.mass_kg, Some(450.0));
+        assert_eq!(core.to_state_vector(), state.state_vector());
     }
 }

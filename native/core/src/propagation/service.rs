@@ -2,7 +2,8 @@ use super::{diagnostics::collect_requested_accel_diagnostics, request::Propagati
 use crate::{
     context::Context,
     dynamics::{
-        DynamicsBuilder, DynamicsRequest, ModelSpec, PreparedDynamics, PropagationDynamics,
+        DynamicsBuilder, DynamicsRequest, ManeuverForceSpec, ModelSpec, PreparedDynamics,
+        PropagationDynamics,
         cache::CacheStats,
         context::StateFrame,
         perturbations::{AccelDiagnostics, PerturbationConfig, egm_service::egm_cache_snapshot},
@@ -285,6 +286,7 @@ struct PreparedRequestParts {
     event_options: super::events::EventOptions,
     diagnostics: super::diagnostics::DiagnosticsOptions,
     maneuver_plan: ManeuverPlan,
+    maneuver_forces: Vec<ManeuverForceSpec>,
     event_context: EventContext,
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
@@ -436,6 +438,7 @@ impl PreparedPropagation {
     ) -> LeibnizResult<(super::request::PropagationModel, PreparedRequestParts)> {
         let event = request.build_event_fn()?;
         let epoch_et = request.scenario_epoch_et();
+        let maneuver_forces = Self::maneuver_forces_from_plan(&request.maneuver_plan);
         let super::request::PropagationRequest {
             model,
             spacecraft: _,
@@ -462,6 +465,7 @@ impl PreparedPropagation {
                 event_options,
                 diagnostics,
                 maneuver_plan,
+                maneuver_forces,
                 event_context,
                 epoch_et,
                 origin,
@@ -478,10 +482,18 @@ impl PreparedPropagation {
         perturbations: Vec<PerturbationConfig>,
     ) -> LeibnizResult<Self> {
         Self::apply_environment_metadata(request_model, scenario, &mut parts, &environment);
-        let validated_dynamics =
-            Validatable::validate(DynamicsRequest::new(model_spec, environment, perturbations))?;
+        let validated_dynamics = Validatable::validate(DynamicsRequest::new(
+            model_spec,
+            environment,
+            perturbations,
+            std::mem::take(&mut parts.maneuver_forces),
+        ))?;
         let prepared = DynamicsBuilder::prepare(validated_dynamics)?;
         Ok(Self::assemble(parts, prepared))
+    }
+
+    fn maneuver_forces_from_plan(_maneuver_plan: &ManeuverPlan) -> Vec<ManeuverForceSpec> {
+        Vec::new()
     }
 
     fn apply_environment_metadata(
@@ -526,6 +538,7 @@ impl PreparedPropagation {
             event_options,
             diagnostics,
             maneuver_plan,
+            maneuver_forces: _,
             event_context,
             epoch_et,
             origin,

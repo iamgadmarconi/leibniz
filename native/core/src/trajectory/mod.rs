@@ -305,6 +305,11 @@ impl Trajectory {
 
         let states_6 = match self.metadata.state_layout {
             StateLayout::Translational6 => flat_to_states6(&self.states_flat, self.dim)?,
+            StateLayout::TranslationalMass7 => {
+                return Err(LeibnizError::validation(
+                    "dimensionalization for TranslationalMass7 trajectories is not yet supported; convert the translational prefix separately",
+                ));
+            }
             StateLayout::Variational42 => {
                 return Err(LeibnizError::validation(
                     "dimensionalization for Variational42 trajectories is not yet supported; convert the translational prefix separately",
@@ -378,6 +383,11 @@ impl Trajectory {
 
         let states_6 = match self.metadata.state_layout {
             StateLayout::Translational6 => flat_to_states6(&self.states_flat, self.dim)?,
+            StateLayout::TranslationalMass7 => {
+                return Err(LeibnizError::validation(
+                    "frame conversion for TranslationalMass7 trajectories is not yet supported; convert the translational prefix separately",
+                ));
+            }
             StateLayout::Variational42 => {
                 return Err(LeibnizError::validation(
                     "frame conversion for Variational42 trajectories is not yet supported; convert the translational prefix separately",
@@ -459,6 +469,11 @@ impl Trajectory {
 
         let states_6 = match self.metadata.state_layout {
             StateLayout::Translational6 => flat_to_states6(&self.states_flat, self.dim)?,
+            StateLayout::TranslationalMass7 => {
+                return Err(LeibnizError::validation(
+                    "local orbital frame conversion for TranslationalMass7 trajectories is not yet supported; convert the translational prefix separately",
+                ));
+            }
             StateLayout::Variational42 => {
                 return Err(LeibnizError::validation(
                     "local orbital frame conversion for Variational42 trajectories is not yet supported; convert the translational prefix separately",
