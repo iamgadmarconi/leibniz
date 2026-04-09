@@ -1164,6 +1164,8 @@ fn integrate_batch<'py>(
             let y0: Vec<f64> = arr.row(i).iter().copied().collect();
             PropagationRequest {
                 model: PropagationModel::Spec(model_spec.clone()),
+                spacecraft: None,
+                initial_state: None,
                 y0,
                 t_eval: t_vec.clone(),
                 integrator: integrator.config,
@@ -1753,6 +1755,8 @@ fn propagate_scenario_batch<'py>(
     let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(spacecraft_list.len());
 
     for sc in &spacecraft_list {
+        let legacy_y0 = sc.legacy_y0()?.to_vec();
+
         // Build perturbations for this spacecraft.
         let perturbation_configs = if let Some(pdict) = scenario.perturbations_dict(py) {
             build_perturbations_from_dict(&pdict, sc.cd, sc.area_m2, sc.mass_kg, sc.cr, ctx)?
@@ -1810,7 +1814,7 @@ fn propagate_scenario_batch<'py>(
                 PropagationRequest::from_model_spec_unvalidated(
                     model_spec,
                     PropagationParams {
-                        y0: sc.y0.clone(),
+                        y0: legacy_y0.clone(),
                         t_eval: t_eval.clone(),
                         integrator: integrator_cfg.clone(),
                         perturbations: perturbation_configs,
@@ -1840,7 +1844,7 @@ fn propagate_scenario_batch<'py>(
                 PropagationRequest::from_model_spec_unvalidated(
                     model_spec,
                     PropagationParams {
-                        y0: sc.y0.clone(),
+                        y0: legacy_y0.clone(),
                         t_eval: t_eval.clone(),
                         integrator: integrator_cfg.clone(),
                         perturbations: perturbation_configs,
@@ -1880,7 +1884,7 @@ fn propagate_scenario_batch<'py>(
                         sample_times: sample_times_arc,
                     },
                     PropagationParams {
-                        y0: sc.y0.clone(),
+                        y0: legacy_y0.clone(),
                         t_eval: t_eval.clone(),
                         integrator: integrator_cfg.clone(),
                         perturbations: perturbation_configs,

@@ -9,6 +9,7 @@ use native_core::{
         DiagnosticsOptions, EventOptions, NBodyInputs, NativeEventConfig, PropagationParams,
         PropagationRequest,
     },
+    spacecraft::{FrameSpec as CoreFrameSpec, TimeTag},
     units::GravParam,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -19,8 +20,10 @@ use crate::{
         py_errors::to_py_err,
     },
     types::{
-        burn::ImpulsiveBurn, context::PyContext, integrator::Integrator,
+        context::PyContext,
+        integrator::Integrator,
         perturbation::extract_perturbation_configs,
+        scenario_spec::{PySpacecraftSpec, PySpacecraftState},
     },
 };
 
@@ -285,11 +288,11 @@ pub(crate) enum ModelVariant {
 #[pyclass]
 pub struct PyPropagationRequest {
     pub(crate) model: ModelVariant,
-    pub(crate) y0: Vec<f64>,
+    pub(crate) spacecraft: PySpacecraftSpec,
+    pub(crate) state: PySpacecraftState,
     pub(crate) t_eval: Vec<f64>,
     pub(crate) integrator: Integrator,
     pub(crate) perturbations: Vec<Py<PyAny>>,
-    pub(crate) burns: Vec<ImpulsiveBurn>,
     pub(crate) diagnostics: DiagnosticsConfig,
     pub(crate) epoch_et: Option<f64>,
     pub(crate) central_body: Option<String>,
@@ -301,11 +304,11 @@ impl PyPropagationRequest {
     #[new]
     #[pyo3(signature = (
         model,
-        y0,
+        spacecraft,
+        state,
         t_eval,
         integrator = None,
         perturbations = None,
-        burns = None,
         diagnostics = None,
         epoch_et = None,
         central_body = None,
@@ -314,11 +317,11 @@ impl PyPropagationRequest {
     #[expect(clippy::too_many_arguments)]
     fn new(
         model: &Bound<'_, PyAny>,
-        y0: Vec<f64>,
+        spacecraft: PySpacecraftSpec,
+        state: PySpacecraftState,
         t_eval: Vec<f64>,
         integrator: Option<Integrator>,
         perturbations: Option<Vec<Py<PyAny>>>,
-        burns: Option<Vec<ImpulsiveBurn>>,
         diagnostics: Option<DiagnosticsConfig>,
         epoch_et: Option<f64>,
         central_body: Option<String>,
@@ -346,13 +349,21 @@ impl PyPropagationRequest {
             }
         });
 
+        if let (Some(request_epoch), Some(state_epoch)) = (epoch_et, state.epoch) {
+            if (request_epoch - state_epoch).abs() > f64::EPSILON {
+                return Err(PyValueError::new_err(
+                    "epoch_et must match spacecraft state epoch when both are provided",
+                ));
+            }
+        }
+
         Ok(Self {
             model: variant,
-            y0,
+            spacecraft,
+            state,
             t_eval,
             integrator,
             perturbations: perturbations.unwrap_or_default(),
-            burns: burns.unwrap_or_default(),
             diagnostics: diagnostics.unwrap_or_else(|| DiagnosticsConfig::new(false, 4000)),
             epoch_et,
             central_body,
@@ -362,7 +373,7 @@ impl PyPropagationRequest {
 
     #[getter]
     fn y0<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
-        Ok(numpy::PyArray1::from_slice(py, &self.y0))
+        Ok(numpy::PyArray1::from_slice(py, &self.state.state_vector()))
     }
 
     #[getter]
@@ -389,7 +400,7 @@ impl PyPropagationRequest {
         format!(
             "PyPropagationRequest(model={}, y0_len={}, t_eval_len={})",
             model_name,
-            self.y0.len(),
+            self.state.state_vector().len(),
             self.t_eval.len()
         )
     }
@@ -416,6 +427,7 @@ impl PyPropagationRequest {
 
         // Convert burns.
         let burn_specs: Vec<ImpulsiveBurnSpec> = self
+            .spacecraft
             .burns
             .iter()
             .map(|b| b.to_core_spec(self.body_names.as_deref()))
@@ -425,17 +437,37 @@ impl PyPropagationRequest {
         let integrator = self.integrator.config.clone();
         let event = NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default());
         let event_context = EventContext::default();
+        let request_epoch = self.epoch_et.or(self.state.epoch);
+        let spacecraft = self.spacecraft.to_core_spacecraft()?;
+        let frame = match &self.model {
+            ModelVariant::Cr3bp(_) => CoreFrameSpec::rotating_nondimensional(self.state.frame.clone()),
+            ModelVariant::TwoBody(_) | ModelVariant::NBody(_) => {
+                CoreFrameSpec::physical(self.state.frame.clone())
+            }
+        };
+        let time = if let Some(epoch) = request_epoch {
+            TimeTag::EphemerisTime(epoch)
+        } else {
+            let t0 = self.t_eval.first().copied().unwrap_or(0.0);
+            match &self.model {
+                ModelVariant::Cr3bp(_) => TimeTag::Nondimensional(t0),
+                ModelVariant::TwoBody(_) | ModelVariant::NBody(_) => TimeTag::RelativeSeconds(t0),
+            }
+        };
+        let initial_state = self.state.to_core_state(time, frame)?;
 
         let mut request = match &self.model {
             ModelVariant::TwoBody(m) => {
                 let model_spec = m.to_model_spec();
                 let providers =
-                    self.resolve_twobody_providers(&perturbation_configs, &ctx.inner)?;
+                    self.resolve_twobody_providers(&perturbation_configs, &ctx.inner, request_epoch)?;
 
-                PropagationRequest::from_model_spec_unvalidated(
+                PropagationRequest::from_model_spec_with_spacecraft_state_unvalidated(
                     model_spec,
+                    spacecraft.clone(),
+                    initial_state.clone(),
                     PropagationParams {
-                        y0: self.y0.clone(),
+                        y0: Vec::new(),
                         t_eval: self.t_eval.clone(),
                         integrator,
                         perturbations: perturbation_configs,
@@ -451,10 +483,12 @@ impl PyPropagationRequest {
             ModelVariant::Cr3bp(m) => {
                 let model_spec = m.to_model_spec();
 
-                PropagationRequest::from_model_spec_unvalidated(
+                PropagationRequest::from_model_spec_with_spacecraft_state_unvalidated(
                     model_spec,
+                    spacecraft.clone(),
+                    initial_state.clone(),
                     PropagationParams {
-                        y0: self.y0.clone(),
+                        y0: Vec::new(),
                         t_eval: self.t_eval.clone(),
                         integrator,
                         perturbations: perturbation_configs,
@@ -491,15 +525,17 @@ impl PyPropagationRequest {
                     None,
                 )?;
 
-                PropagationRequest::from_nbody_inputs_unvalidated(
+                PropagationRequest::from_nbody_inputs_with_spacecraft_state_unvalidated(
                     NBodyInputs {
                         central_mu: m.central_mu,
                         mus: m.third_body_mus.clone(),
                         positions: positions_arc,
                         sample_times: sample_times_arc,
                     },
+                    spacecraft.clone(),
+                    initial_state.clone(),
                     PropagationParams {
-                        y0: self.y0.clone(),
+                        y0: Vec::new(),
                         t_eval: self.t_eval.clone(),
                         integrator,
                         perturbations: perturbation_configs,
@@ -515,7 +551,7 @@ impl PyPropagationRequest {
         };
 
         // Thread epoch and central body into the request.
-        request.epoch_et = self.epoch_et;
+        request.epoch_et = request_epoch;
         request.central_body = self.central_body.clone();
 
         Ok(request)
@@ -529,8 +565,9 @@ impl PyPropagationRequest {
         &self,
         perturbation_configs: &[native_core::dynamics::perturbations::PerturbationConfig],
         ctx: &Context<'_>,
+        epoch_et: Option<f64>,
     ) -> PyResult<ProviderBundleSpec> {
-        if let (Some(cb_name), Some(et)) = (self.central_body.as_deref(), self.epoch_et) {
+        if let (Some(cb_name), Some(et)) = (self.central_body.as_deref(), epoch_et) {
             if !perturbation_configs.is_empty() && !self.t_eval.is_empty() {
                 let body = ctx.bodies().get(cb_name).ok_or_else(|| {
                     PyValueError::new_err(format!(
@@ -556,6 +593,24 @@ mod tests {
     use pyo3::prelude::*;
 
     use super::*;
+    use crate::types::{
+        context::PyContext,
+        scenario_spec::{PySpacecraftSpec, PySpacecraftState},
+    };
+
+    fn test_spacecraft() -> PySpacecraftSpec {
+        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None, None)
+            .expect("spacecraft should build")
+    }
+
+    fn test_state(epoch: Option<f64>) -> PySpacecraftState {
+        PySpacecraftState::from_parts(
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            "J2000".into(),
+            epoch,
+        )
+        .expect("state should build")
+    }
 
     // ── TwoBodyModel ────────────────────────────────────────────────────
 
@@ -697,14 +752,15 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let model = Py::new(py, TwoBodyModel::new(398600.4418).unwrap()).unwrap();
-            let y0 = vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0];
+            let spacecraft = test_spacecraft();
+            let state = test_state(Some(0.0));
             let t_eval = vec![0.0, 3600.0];
 
             let req = PyPropagationRequest::new(
                 model.bind(py),
-                y0.clone(),
+                spacecraft.clone(),
+                state.clone(),
                 t_eval.clone(),
-                None,
                 None,
                 None,
                 None,
@@ -714,7 +770,8 @@ mod tests {
             )
             .unwrap();
 
-            assert_eq!(req.y0, y0);
+            assert_eq!(req.spacecraft.name, spacecraft.name);
+            assert_eq!(req.state.state_vector(), state.state_vector());
             assert_eq!(req.t_eval, t_eval);
             assert_eq!(req.epoch_et, Some(0.0));
             assert_eq!(req.central_body.as_deref(), Some("earth"));
@@ -729,9 +786,14 @@ mod tests {
             let model = Py::new(py, Cr3bpModel::new(0.01215).unwrap()).unwrap();
             let req = PyPropagationRequest::new(
                 model.bind(py),
-                vec![0.5, 0.0, 0.0, 0.0, 0.5, 0.0],
+                test_spacecraft(),
+                PySpacecraftState::from_parts(
+                    vec![0.5, 0.0, 0.0, 0.0, 0.5, 0.0],
+                    "EM_ROT".into(),
+                    None,
+                )
+                .unwrap(),
                 vec![0.0, 1.0],
-                None,
                 None,
                 None,
                 None,
@@ -751,9 +813,9 @@ mod tests {
             let not_a_model = 42_i64.into_pyobject(py).unwrap();
             let result = PyPropagationRequest::new(
                 &not_a_model.into_any(),
-                vec![1.0],
+                test_spacecraft(),
+                test_state(None),
                 vec![0.0],
-                None,
                 None,
                 None,
                 None,
@@ -772,9 +834,9 @@ mod tests {
             let model = Py::new(py, TwoBodyModel::new(398600.4418).unwrap()).unwrap();
             let req = PyPropagationRequest::new(
                 model.bind(py),
-                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                test_spacecraft(),
+                test_state(Some(0.0)),
                 vec![0.0, 1800.0, 3600.0],
-                None,
                 None,
                 None,
                 None,
@@ -786,8 +848,49 @@ mod tests {
 
             assert_eq!(req.epoch_et, Some(0.0));
             assert_eq!(req.central_body.as_deref(), Some("earth"));
-            assert_eq!(req.y0.len(), 6);
+            assert_eq!(req.state.state_vector().len(), 6);
             assert_eq!(req.t_eval.len(), 3);
+        });
+    }
+
+    #[test]
+    fn py_spacecraft_state_invalid_shape_fails() {
+        let result = PySpacecraftState::from_parts(
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585],
+            "J2000".into(),
+            Some(0.0),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn py_propagation_request_uses_typed_spacecraft_and_state() {
+        Python::initialize();
+        Python::attach(|py| {
+            let model = Py::new(py, TwoBodyModel::new(398600.4418).unwrap()).unwrap();
+            let spacecraft = test_spacecraft();
+            let state = test_state(Some(0.0));
+
+            let req = PyPropagationRequest::new(
+                model.bind(py),
+                spacecraft,
+                state,
+                vec![0.0, 3600.0],
+                None,
+                None,
+                None,
+                Some(0.0),
+                Some("earth".into()),
+                None,
+            )
+            .unwrap();
+
+            let ctx = PyContext::for_test();
+            let core_request = req.to_core_request(py, &ctx).unwrap();
+
+            assert!(core_request.spacecraft.is_some());
+            assert!(core_request.initial_state.is_some());
+            assert_eq!(core_request.y0, vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]);
         });
     }
 }

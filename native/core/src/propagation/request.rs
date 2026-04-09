@@ -13,6 +13,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{EventFn, IntegratorConfig, IntegratorMethod},
     maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
+    spacecraft::{Spacecraft, SpacecraftState},
     trajectory::FrameOrigin,
     validation::{Validatable, Validated, require_all_finite, require_strictly_increasing},
 };
@@ -116,6 +117,8 @@ pub struct PropagationParams {
 
 pub struct PropagationRequest {
     pub model: PropagationModel,
+    pub spacecraft: Option<Spacecraft>,
+    pub initial_state: Option<SpacecraftState>,
     pub y0: Vec<f64>,
     pub t_eval: Vec<f64>,
     pub integrator: IntegratorConfig,
@@ -165,7 +168,42 @@ impl PropagationRequest {
     ) -> LeibnizResult<Self> {
         let request = Self {
             model,
+            spacecraft: None,
+            initial_state: None,
             y0: params.y0,
+            t_eval: params.t_eval,
+            integrator: params.integrator,
+            perturbations: params.perturbations,
+            providers: params.providers,
+            event: EventLocator::from_native(
+                params.event.event_type.as_deref(),
+                params.event.event_component,
+                params.event.event_value,
+            )?,
+            event_options: params.event.options,
+            diagnostics: params.diagnostics,
+            burns: params.burns,
+            event_context: params.event_context,
+            epoch_et: None,
+            central_body: None,
+        };
+        Ok(request)
+    }
+
+    fn from_typed_parts_unvalidated(
+        model: PropagationModel,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        params: PropagationParams,
+    ) -> LeibnizResult<Self> {
+        spacecraft.validate()?;
+        initial_state.validate()?;
+
+        let request = Self {
+            model,
+            spacecraft: Some(spacecraft),
+            initial_state: Some(initial_state.clone()),
+            y0: initial_state.to_state_vector(),
             t_eval: params.t_eval,
             integrator: params.integrator,
             perturbations: params.perturbations,
@@ -199,6 +237,36 @@ impl PropagationRequest {
         Ok(request)
     }
 
+    pub fn from_model_spec_with_spacecraft_state_unvalidated(
+        model: ModelSpec,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        params: PropagationParams,
+    ) -> LeibnizResult<Self> {
+        Self::from_typed_parts_unvalidated(
+            PropagationModel::Spec(model),
+            spacecraft,
+            initial_state,
+            params,
+        )
+    }
+
+    pub fn from_model_spec_with_spacecraft_state(
+        model: ModelSpec,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        params: PropagationParams,
+    ) -> LeibnizResult<Self> {
+        let request = Self::from_model_spec_with_spacecraft_state_unvalidated(
+            model,
+            spacecraft,
+            initial_state,
+            params,
+        )?;
+        Self::validate(&request)?;
+        Ok(request)
+    }
+
     /// Internal: caller is responsible for calling validate() separately.
     pub fn from_custom_model_unvalidated(
         model: Box<dyn PropagationDynamics>,
@@ -228,6 +296,26 @@ impl PropagationRequest {
         nbody: NBodyInputs,
         params: PropagationParams,
     ) -> LeibnizResult<Self> {
+        Self::build_nbody_model_spec(nbody).and_then(|model| Self::from_model_spec_unvalidated(model, params))
+    }
+
+    pub fn from_nbody_inputs_with_spacecraft_state_unvalidated(
+        nbody: NBodyInputs,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        params: PropagationParams,
+    ) -> LeibnizResult<Self> {
+        Self::build_nbody_model_spec(nbody).and_then(|model| {
+            Self::from_model_spec_with_spacecraft_state_unvalidated(
+                model,
+                spacecraft,
+                initial_state,
+                params,
+            )
+        })
+    }
+
+    fn build_nbody_model_spec(nbody: NBodyInputs) -> LeibnizResult<ModelSpec> {
         if nbody.mus.len() > MAX_NBODY_BODIES {
             return Err(LeibnizError::validation(format!(
                 "n-body body count ({}) exceeds the supported limit of {}",
@@ -266,7 +354,7 @@ impl PropagationRequest {
             nbody.positions,
             nbody.sample_times,
         )?;
-        Self::from_model_spec_unvalidated(model, params)
+        Ok(model)
     }
 
     /// Internal: caller is responsible for calling validate() separately.
@@ -289,6 +377,14 @@ impl PropagationRequest {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         let model_dim = self.model.expected_dim();
+        match (&self.spacecraft, &self.initial_state) {
+            (Some(_), Some(_)) | (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(LeibnizError::validation(
+                    "spacecraft and initial_state must be provided together",
+                ));
+            }
+        }
         if self.y0.is_empty() {
             return Err(LeibnizError::validation("y0 must be non-empty"));
         }
@@ -299,6 +395,24 @@ impl PropagationRequest {
                 self.y0.len(),
                 model_dim
             )));
+        }
+        if let Some(spacecraft) = &self.spacecraft {
+            spacecraft.validate()?;
+        }
+        if let Some(initial_state) = &self.initial_state {
+            initial_state.validate()?;
+            if initial_state.expected_dim() != model_dim {
+                return Err(LeibnizError::validation(format!(
+                    "initial_state layout ({}) does not match model dimension ({})",
+                    initial_state.expected_dim(),
+                    model_dim
+                )));
+            }
+            if initial_state.to_state_vector() != self.y0 {
+                return Err(LeibnizError::validation(
+                    "initial_state does not match y0",
+                ));
+            }
         }
         validate_t_eval(&self.t_eval)?;
         if matches!(self.integrator.method, IntegratorMethod::Fixed)
@@ -357,6 +471,7 @@ mod tests {
         },
         integrators::{IntegratorConfig, IntegratorMethod},
         polynomial::{IndexTables, algebra::C64, ops},
+        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         units::{AreaM2, BodyRadiusKm, GravParam, MassKg},
     };
 
@@ -365,6 +480,8 @@ mod tests {
             model: PropagationModel::Spec(ModelSpec::TwoBody {
                 mu: GravParam::new(1.0),
             }),
+            spacecraft: None,
+            initial_state: None,
             y0: vec![1.0; 6],
             t_eval: vec![0.0, 1.0],
             integrator: IntegratorConfig {
@@ -643,5 +760,72 @@ mod tests {
             ));
         PropagationRequest::validate(&request)
             .expect("egm2008 request with rotation provider should validate");
+    }
+
+    #[test]
+    fn typed_request_composes_spacecraft_and_state() {
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("state should build");
+
+        let request = PropagationRequest::from_model_spec_with_spacecraft_state(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            spacecraft.clone(),
+            state.clone(),
+            PropagationParams {
+                y0: Vec::new(),
+                t_eval: vec![0.0, 3600.0],
+                integrator: IntegratorConfig {
+                    method: IntegratorMethod::Dop853,
+                    order: 4,
+                    rtol: 1e-9,
+                    atol: 1e-9,
+                    max_step: 10.0,
+                    min_step: 1e-12,
+                    max_steps: 100,
+                },
+                perturbations: Vec::new(),
+                providers: ProviderBundleSpec::default(),
+                event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                diagnostics: DiagnosticsOptions::default(),
+                burns: Vec::new(),
+                event_context: EventContext::default(),
+            },
+        )
+        .expect("typed request should build");
+
+        assert_eq!(
+            request.spacecraft.as_ref().expect("spacecraft should be stored"),
+            &spacecraft
+        );
+        assert_eq!(
+            request
+                .initial_state
+                .as_ref()
+                .expect("initial state should be stored"),
+            &state
+        );
+        assert_eq!(request.y0, state.to_state_vector());
+    }
+
+    #[test]
+    fn typed_state_rejects_invalid_shape() {
+        let err = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        )
+        .expect_err("five-element translational state should fail");
+        assert!(err.to_string().contains("state vector"));
     }
 }
