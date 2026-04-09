@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Optional
 
 import leibniz._native as _native
 
@@ -266,12 +266,12 @@ class Planner:
         if scenario.dynamics is None:
             raise ValidationError("Scenario has no dynamics set.")
 
-        context = self._build_context(scenario, spacecraft)
+        request = self._build_request(scenario, spacecraft)
         objective_dict = self._build_objective_dict()
         constraints_dict = self._constraints or {}
 
         result = _native.plan_objective(
-            objective_dict, context, constraints_dict, strategy,
+            request, objective_dict, constraints_dict, strategy, scenario._ctx,
         )
 
         burns = [
@@ -309,42 +309,34 @@ class Planner:
         if not self._objectives:
             raise ValidationError("No objectives set. Call add_objective() first.")
 
-        context = self._build_context(scenario, spacecraft)
-        result = _native.list_available_recipes(self._build_objective_dict(), context)
-        return [RecipeInfo(**r) for r in result]
+        request = self._build_request(scenario, spacecraft)
+        result = _native.list_available_recipes(
+            request, self._build_objective_dict(), scenario._ctx,
+        )
+        return [
+            RecipeInfo(
+                name=r["name"] if isinstance(r, dict) else r.name,
+                description=r["description"] if isinstance(r, dict) else r.description,
+                score=r["score"] if isinstance(r, dict) else r.score,
+            )
+            for r in result
+        ]
 
-    # -- Context builder -----------------------------------------------------
+    # -- Request builder -----------------------------------------------------
 
-    def _build_context(self, scenario: Scenario, spacecraft: Spacecraft) -> dict[str, Any]:
-        dynamics = scenario.dynamics
+    def _build_request(
+        self,
+        scenario: Scenario,
+        spacecraft: Spacecraft,
+    ) -> _native.PyPlanningRequest:
         state = spacecraft.state
-
-        context: dict[str, Any] = {
-            "initial_state": state.state_vector,
-            "state_type": "cartesian",
-            "dynamics_mode": dynamics.type,
-        }
-
-        if scenario.epoch is not None:
-            context["epoch"] = scenario.epoch
-
-        # Resolve mu from dynamics
-        if hasattr(dynamics, "mu") and dynamics.mu is not None:
-            context["mu"] = dynamics.mu
-
-        # Central body info
-        cb = scenario.central_body
-        if cb:
-            context["central_body"] = cb
-            body = scenario.bodies.get(cb)
-            if body and body.radius_km:
-                context["central_body_radius"] = body.radius_km
-
-        # Body names for SOI resolution
-        if scenario.body_names:
-            context["body_names"] = scenario.body_names
-
-        return context
+        prior_burns = self.maneuver_plan.native if self._burns else None
+        return _native.PyPlanningRequest(
+            scenario.to_native_spec(),
+            spacecraft.to_native_spec(),
+            state.to_native_state(),
+            prior_burns,
+        )
 
     # -- Introspection -------------------------------------------------------
 

@@ -17,17 +17,16 @@ use native_core::{
         Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest, generate_manifold,
         libration_points, list_named_systems, named_system, prepare_center_manifold_runtime,
     },
-    dynamics,
     errors::{LeibnizError, LeibnizResult},
     events::SurfaceEvent,
     frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     integrators,
     propagation::{
-        diagnostics::DiagnosticsOptions,
-        events::EventOptions,
-        request::{NativeEventConfig, PropagationParams, PropagationRequest},
-        service::PropagationService,
+        NativeEventConfig, PropagationOptions, diagnostics::DiagnosticsOptions,
+        events::EventOptions, request::PropagationRequest, service::PropagationService,
     },
+    scenario::{DynamicsSpec, ScenarioSpec},
+    spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     transfers::{
         ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
         ManifoldConnectionsSpec, TransferKind, TransferRequest, TransferService, TransferSpec,
@@ -927,21 +926,36 @@ fn propagate_periodic_orbit(
     let t_eval: Vec<f64> = (0..=propagation_steps)
         .map(|idx| period * idx as f64 / propagation_steps as f64)
         .collect();
-    let request = PropagationRequest::from_model_spec(
-        dynamics::ModelSpec::Cr3bp {
-            mu: GravParam::new(mu),
-            scaling: None,
+    let spacecraft = Spacecraft::new(PhysicalProperties::new(1.0, 0.0, 0.0, 0.0)?)?;
+    let state = SpacecraftState::from_state_vector(
+        TimeTag::Nondimensional(0.0),
+        FrameSpec::rotating_nondimensional("CR3BP_ROT"),
+        initial_state.to_vec(),
+    )?;
+    let scenario = ScenarioSpec::new(
+        DynamicsSpec::Cr3bp {
+            system: None,
+            mu: Some(GravParam::new(mu)),
         },
-        PropagationParams {
-            y0: initial_state.to_vec(),
-            t_eval,
-            integrator: integrator_config(),
-            perturbations: Vec::new(),
-            event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-            diagnostics: DiagnosticsOptions::default(),
-            maneuver_plan: native_core::maneuvers::types::ManeuverPlan::default(),
-            event_context: native_core::maneuvers::event_conditions::EventContext::default(),
-        },
+        "CR3BP_ROT",
+        None,
+        None,
+        Vec::new(),
+        Vec::new(),
+    )?;
+    let options = PropagationOptions::new(
+        t_eval,
+        integrator_config(),
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+    )?;
+    let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+        scenario,
+        spacecraft,
+        state,
+        options,
+        native_core::maneuvers::types::ManeuverPlan::default(),
+        native_core::maneuvers::event_conditions::EventContext::default(),
     )?;
     let prepared = PropagationService::prepare(request)?;
     let response = PropagationService::run(prepared)?;

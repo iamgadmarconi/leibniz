@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use super::{
     AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, StmPropagationOptions,
     VariationalDynamics,
@@ -7,10 +5,7 @@ use super::{
     perturbations::AccelTermSample,
     propagate_stm,
 };
-use crate::{
-    errors::{LeibnizError, LeibnizResult},
-    units::GravParam,
-};
+use crate::errors::{LeibnizError, LeibnizResult};
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {
@@ -21,28 +16,8 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
         state_names: &["x", "y", "z", "vx", "vy", "vz"],
         description: "CR3BP in the rotating frame with optional dimensional scaling for perturbation compatibility",
         input_kind: ModelInputKind::ScalarParams,
-        parse_scalar_params,
         build,
     }
-}
-
-fn parse_scalar_params(params: &HashMap<String, f64>) -> LeibnizResult<ModelSpec> {
-    let mu = *params
-        .get("mu")
-        .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
-    let scaling = match (params.get("l_star"), params.get("t_star")) {
-        (Some(&l_star), Some(&t_star)) => Some(Cr3bpScaling { l_star, t_star }.validate()?),
-        (None, None) => None,
-        _ => {
-            return Err(LeibnizError::model_config(
-                "cr3bp scaling requires both 'l_star' and 't_star' when provided",
-            ));
-        }
-    };
-    Ok(ModelSpec::Cr3bp {
-        mu: GravParam::new(mu),
-        scaling,
-    })
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {

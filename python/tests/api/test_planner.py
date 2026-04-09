@@ -76,7 +76,11 @@ def _dummy_native_batch_result():
 
 class TestPlannerSolve:
     def test_solve_returns_executable_plan_and_report_separately(self, monkeypatch):
-        monkeypatch.setattr(_native, "plan_objective", lambda *args, **kwargs: _dummy_native_plan_result())
+        monkeypatch.setattr(
+            _native,
+            "plan_objective",
+            lambda *args, **kwargs: _dummy_native_plan_result(),
+        )
 
         planner = Planner().add_objective({"type": "circularize"})
         result = planner.solve(_leo_scenario(), _leo_spacecraft())
@@ -86,6 +90,32 @@ class TestPlannerSolve:
         assert result.report.converged is True
         assert result.report.recipe_used == "hohmann"
         assert result.report.total_delta_v == pytest.approx(0.1)
+
+    def test_solve_passes_typed_planning_request(self, monkeypatch):
+        captured: dict[str, object] = {}
+
+        def fake_plan_objective(request, objective, constraints, strategy, ctx):
+            captured["request"] = request
+            captured["objective"] = objective
+            captured["constraints"] = constraints
+            captured["strategy"] = strategy
+            captured["ctx"] = ctx
+            return _dummy_native_plan_result()
+
+        monkeypatch.setattr(_native, "plan_objective", fake_plan_objective)
+
+        scenario = _leo_scenario()
+        spacecraft = _leo_spacecraft()
+        planner = Planner().add_objective({"type": "circularize"})
+
+        planner.solve(scenario, spacecraft)
+
+        request = captured["request"]
+        assert isinstance(request, _native.PyPlanningRequest)
+        assert captured["objective"] == {"type": "circularize"}
+        assert captured["constraints"] == {}
+        assert captured["strategy"] == "auto"
+        assert captured["ctx"] is scenario._ctx
 
     def test_manual_burns_build_executable_maneuver_plan(self):
         planner = Planner()
@@ -122,3 +152,85 @@ class TestPlannerToPropagator:
         assert len(requests) == 1
         assert isinstance(requests[0], _native.PyPropagationRequest)
         assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
+
+    def test_same_scenario_typed_spec_is_used_for_planning_and_propagation(self, monkeypatch):
+        original_to_native_spec = Scenario.to_native_spec
+        scenario_specs: list[_native.PyScenarioSpec] = []
+
+        def spy_to_native_spec(self):
+            spec = original_to_native_spec(self)
+            scenario_specs.append(spec)
+            return spec
+
+        monkeypatch.setattr(Scenario, "to_native_spec", spy_to_native_spec)
+        monkeypatch.setattr(
+            _native,
+            "plan_objective",
+            lambda *args, **kwargs: _dummy_native_plan_result(),
+        )
+        monkeypatch.setattr(_native, "propagate_batch_typed", lambda *args, **kwargs: _dummy_native_batch_result())
+        monkeypatch.setattr(
+            Spacecraft,
+            "to_native_spec",
+            lambda self, *, y0=None: _native.PySpacecraftSpec(
+                name=self.name,
+                mass_kg=self.satellite.mass_kg,
+                area_m2=self.satellite.area_m2,
+                cd=self.satellite.cd,
+                cr=self.satellite.cr,
+                y0=y0,
+            ),
+        )
+
+        scenario = _leo_scenario()
+        spacecraft = _leo_spacecraft()
+        planner = Planner().add_objective({"type": "circularize"})
+
+        plan_result = planner.solve(scenario, spacecraft)
+        Propagator().propagate(
+            scenario,
+            spacecraft,
+            time_span=(0.0, 1.0),
+            num_points=2,
+            maneuver_plan=plan_result.plan,
+        )
+
+        assert len(scenario_specs) == 2
+        assert all(isinstance(spec, _native.PyScenarioSpec) for spec in scenario_specs)
+        assert all("central_body=Some(\"earth\")" in repr(spec) for spec in scenario_specs)
+        assert all("frame=J2000" in repr(spec) for spec in scenario_specs)
+
+
+class TestPlannerRecipeListing:
+    def test_list_recipes_passes_typed_planning_request(self, monkeypatch):
+        captured: dict[str, object] = {}
+
+        def fake_list_available_recipes(request, objective, ctx):
+            captured["request"] = request
+            captured["objective"] = objective
+            captured["ctx"] = ctx
+            return [
+                SimpleNamespace(
+                    name="hohmann",
+                    description="Two-burn transfer",
+                    score=0.9,
+                )
+            ]
+
+        monkeypatch.setattr(
+            _native,
+            "list_available_recipes",
+            fake_list_available_recipes,
+        )
+
+        scenario = _leo_scenario()
+        spacecraft = _leo_spacecraft()
+        planner = Planner().add_objective({"type": "circularize"})
+
+        recipes = planner.list_recipes(scenario, spacecraft)
+
+        assert len(recipes) == 1
+        assert recipes[0].name == "hohmann"
+        assert isinstance(captured["request"], _native.PyPlanningRequest)
+        assert captured["objective"] == {"type": "circularize"}
+        assert captured["ctx"] is scenario._ctx

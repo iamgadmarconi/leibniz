@@ -19,6 +19,25 @@ pub struct Trajectory {
     pub(crate) inner: CoreTrajectory,
 }
 
+fn parse_state_layout(state_layout: Option<&str>) -> PyResult<StateLayout> {
+    match state_layout.unwrap_or("arbitrary") {
+        "translational6" => Ok(StateLayout::Translational6),
+        "variational42" => Ok(StateLayout::Variational42),
+        "arbitrary" => Ok(StateLayout::Arbitrary),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown state_layout '{other}'; expected one of translational6, variational42, arbitrary"
+        ))),
+    }
+}
+
+fn state_layout_name(state_layout: StateLayout) -> &'static str {
+    match state_layout {
+        StateLayout::Translational6 => "translational6",
+        StateLayout::Variational42 => "variational42",
+        StateLayout::Arbitrary => "arbitrary",
+    }
+}
+
 #[pymethods]
 impl Trajectory {
     // ------------------------------------------------------------------
@@ -38,12 +57,13 @@ impl Trajectory {
     /// epoch_et : float, optional
     ///     Epoch in ET seconds past J2000.
     #[new]
-    #[pyo3(signature = (times, states, *, central_body=None, epoch_et=None))]
+    #[pyo3(signature = (times, states, *, central_body=None, epoch_et=None, state_layout=None))]
     fn new(
         times: PyReadonlyArray1<'_, f64>,
         states: PyReadonlyArray2<'_, f64>,
         central_body: Option<&str>,
         epoch_et: Option<f64>,
+        state_layout: Option<&str>,
     ) -> PyResult<Self> {
         let times_vec: Vec<f64> = times.as_array().iter().copied().collect();
         validate_non_empty("times", times_vec.len())?;
@@ -63,6 +83,7 @@ impl Trajectory {
 
         let states_flat: Vec<f64> = states.as_array().iter().copied().collect();
         validate_finite_slice("states", &states_flat)?;
+        let state_layout = parse_state_layout(state_layout)?;
 
         let origin = match central_body {
             Some(name) => FrameOrigin::CentralBody(name.to_string()),
@@ -84,13 +105,7 @@ impl Trajectory {
             UnitSystem::DimensionalKm,
             TrajectoryMetadata {
                 epoch_et,
-                state_layout: if dim == 6 {
-                    StateLayout::Translational6
-                } else if dim == 42 {
-                    StateLayout::Variational42
-                } else {
-                    StateLayout::Arbitrary
-                },
+                state_layout,
                 accepted_steps: 0,
                 rejected_steps: 0,
             },
@@ -195,6 +210,11 @@ impl Trajectory {
     #[getter]
     fn epoch_et(&self) -> Option<f64> {
         self.inner.metadata().epoch_et
+    }
+
+    #[getter]
+    fn state_layout(&self) -> &'static str {
+        state_layout_name(self.inner.metadata().state_layout)
     }
 
     #[getter]
@@ -394,6 +414,9 @@ impl Trajectory {
     /// Interpolate the state at a single time value ``t``.
     ///
     /// Uses Hermite interpolation when derivative data is available.
+    ///
+    /// Transitional raw-vector API. A typed point-query surface will replace
+    /// this binding in a later session.
     fn interpolate_at(&self, t: f64) -> PyResult<Vec<f64>> {
         // Out-of-bounds behavior: native core clamps to boundary state.
         // See Trajectory::sample_at() doc comment.
@@ -552,5 +575,109 @@ impl PyFrame {
             "Frame(origin='{}', axes='{}')",
             self.inner.origin, self.inner.axes
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use numpy::{PyArray1, PyArray2};
+    use pyo3::{
+        prelude::*,
+        types::{PyDict, PyModule},
+    };
+
+    use super::Trajectory;
+
+    fn trajectory_class<'py>(py: Python<'py>) -> Bound<'py, PyAny> {
+        let module = PyModule::new(py, "_test_trajectory").expect("module should allocate");
+        module
+            .add_class::<Trajectory>()
+            .expect("Trajectory class should register");
+        module
+            .getattr("Trajectory")
+            .expect("Trajectory class should be exported")
+    }
+
+    fn sample_arrays<'py>(
+        py: Python<'py>,
+    ) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>) {
+        let times = PyArray1::from_vec(py, vec![0.0, 1.0]);
+        let states = PyArray2::from_vec2(
+            py,
+            &[
+                vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+            ],
+        )
+        .expect("states should allocate");
+        (times, states)
+    }
+
+    #[test]
+    fn constructor_accepts_explicit_state_layout_and_exposes_getter() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let (times, states) = sample_arrays(py);
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "translational6")
+                .expect("kwargs should accept state_layout");
+
+            let trajectory = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect("constructor should accept explicit state_layout");
+
+            let state_layout: String = trajectory
+                .getattr("state_layout")
+                .expect("trajectory should expose state_layout getter")
+                .extract()
+                .expect("state_layout should be a string");
+
+            assert_eq!(state_layout, "translational6");
+        });
+    }
+
+    #[test]
+    fn constructor_defaults_state_layout_to_arbitrary_when_not_provided() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let (times, states) = sample_arrays(py);
+
+            let trajectory = trajectory
+                .call1((times, states))
+                .expect("constructor without state_layout should succeed");
+
+            let state_layout: String = trajectory
+                .getattr("state_layout")
+                .expect("trajectory should expose state_layout getter")
+                .extract()
+                .expect("state_layout should be a string");
+
+            assert_eq!(state_layout, "arbitrary");
+        });
+    }
+
+    #[test]
+    fn constructor_rejects_unknown_state_layout_values() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let (times, states) = sample_arrays(py);
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "not_a_layout")
+                .expect("kwargs should accept invalid state_layout");
+
+            let err = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect_err("constructor should reject unknown state_layout values");
+
+            assert!(
+                err.to_string().contains("state_layout"),
+                "error should mention state_layout, got: {err}"
+            );
+        });
     }
 }

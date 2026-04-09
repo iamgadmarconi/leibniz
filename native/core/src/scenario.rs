@@ -89,6 +89,10 @@ pub enum DynamicsSpec {
         mu: Option<GravParam>,
     },
     NBody,
+    Hamiltonian {
+        jac_h: Vec<Vec<Vec<f64>>>,
+        clmo: Vec<Vec<u32>>,
+    },
     Custom {
         equations: Vec<String>,
         constants: HashMap<String, f64>,
@@ -126,6 +130,16 @@ impl PartialEq for DynamicsSpec {
                     constants: rhs_constants,
                 },
             ) => lhs_equations == rhs_equations && eq_hashmap_f64(lhs_constants, rhs_constants),
+            (
+                Self::Hamiltonian {
+                    jac_h: lhs_jac_h,
+                    clmo: lhs_clmo,
+                },
+                Self::Hamiltonian {
+                    jac_h: rhs_jac_h,
+                    clmo: rhs_clmo,
+                },
+            ) => lhs_jac_h == rhs_jac_h && lhs_clmo == rhs_clmo,
             _ => false,
         }
     }
@@ -134,7 +148,7 @@ impl PartialEq for DynamicsSpec {
 impl Eq for DynamicsSpec {}
 
 impl DynamicsSpec {
-    pub fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
+    pub(crate) fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
         match self {
             Self::TwoBody { mu } => Ok(ModelSpec::TwoBody { mu: *mu }),
             Self::Cr3bp { system, mu } => {
@@ -157,6 +171,9 @@ impl DynamicsSpec {
             Self::NBody => Err(LeibnizError::validation(
                 "n-body scenario dynamics require Context-backed ephemeris resolution",
             )),
+            Self::Hamiltonian { jac_h, clmo } => {
+                crate::dynamics::request::build_hamiltonian_model_spec(jac_h.clone(), clmo.clone())
+            }
             Self::Custom { .. } => Err(LeibnizError::validation(
                 "custom scenario dynamics require PropagationService preparation",
             )),
@@ -165,8 +182,18 @@ impl DynamicsSpec {
 
     pub fn expected_dim(&self) -> usize {
         match self {
-            Self::TwoBody { .. } | Self::Cr3bp { .. } | Self::NBody => 6,
+            Self::TwoBody { .. } | Self::Cr3bp { .. } | Self::NBody | Self::Hamiltonian { .. } => 6,
             Self::Custom { equations, .. } => equations.len(),
+        }
+    }
+
+    fn scenario_perturbation_error(&self) -> Option<&'static str> {
+        match self {
+            Self::Custom { .. } => Some("custom dynamics does not support scenario perturbations"),
+            Self::Hamiltonian { .. } => {
+                Some("hamiltonian dynamics does not support scenario perturbations")
+            }
+            _ => None,
         }
     }
 
@@ -203,6 +230,9 @@ impl DynamicsSpec {
                 Ok(())
             }
             Self::NBody => Ok(()),
+            Self::Hamiltonian { jac_h, clmo } => {
+                crate::polynomial::PolynomialSystem::validate_runtime_data(jac_h, clmo)
+            }
             Self::Custom {
                 equations,
                 constants,
@@ -743,10 +773,10 @@ impl ScenarioSpec {
                 ));
             }
         }
-        if matches!(self.dynamics, DynamicsSpec::Custom { .. }) && !self.perturbations.is_empty() {
-            return Err(LeibnizError::validation(
-                "custom dynamics does not support scenario perturbations",
-            ));
+        if !self.perturbations.is_empty()
+            && let Some(message) = self.dynamics.scenario_perturbation_error()
+        {
+            return Err(LeibnizError::validation(message));
         }
         self.dynamics.validate()?;
         for perturbation in &self.perturbations {
@@ -755,7 +785,7 @@ impl ScenarioSpec {
         Ok(())
     }
 
-    pub fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
+    pub(crate) fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
         self.dynamics.to_model_spec()
     }
 
@@ -779,7 +809,8 @@ mod tests {
     };
     use crate::{
         atmosphere::AtmosphereConfig,
-        dynamics::perturbations::srp::EclipseModel as SrpEclipseModel, units::GravParam,
+        dynamics::{ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
+        units::GravParam,
     };
 
     fn body(id: &str) -> BodyId {
@@ -911,6 +942,47 @@ mod tests {
                 assert!(decl.overrides.is_none());
             }
             other => panic!("expected declarative zonal gravity variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hamiltonian_dynamics_converts_to_internal_model_spec() {
+        let tables = crate::polynomial::IndexTables::new(2);
+        let q0 = crate::polynomial::ops::poly_variable(0, 2, &tables);
+        let p0 = crate::polynomial::ops::poly_variable(3, 2, &tables);
+        let q0_sq = crate::polynomial::ops::power(&q0, 2, 2, &tables);
+        let p0_sq = crate::polynomial::ops::power(&p0, 2, 2, &tables);
+
+        let mut h = crate::polynomial::ops::zero_list(2, &tables);
+        crate::polynomial::ops::add_inplace(
+            &mut h,
+            &q0_sq,
+            crate::polynomial::algebra::C64::new(0.5, 0.0),
+            Some(2),
+        );
+        crate::polynomial::ops::add_inplace(
+            &mut h,
+            &p0_sq,
+            crate::polynomial::algebra::C64::new(0.5, 0.0),
+            Some(2),
+        );
+
+        let system = crate::polynomial::PolynomialSystem::from_poly(&h, &tables, 1.0e-12)
+            .expect("harmonic oscillator polynomial should convert");
+        let dynamics = DynamicsSpec::Hamiltonian {
+            jac_h: system.jac_h.clone(),
+            clmo: system.clmo.clone(),
+        };
+
+        match dynamics
+            .to_model_spec()
+            .expect("hamiltonian dynamics should lower to an internal model spec")
+        {
+            ModelSpec::Hamiltonian { jac_h, clmo } => {
+                assert_eq!(jac_h, system.jac_h);
+                assert_eq!(clmo, system.clmo);
+            }
+            other => panic!("expected Hamiltonian model spec, got {other:?}"),
         }
     }
 }

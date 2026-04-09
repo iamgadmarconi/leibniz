@@ -28,17 +28,8 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
         state_names: &["x", "y", "z", "vx", "vy", "vz"],
         description: "Central-body Keplerian + third-body perturbation dynamics with interpolated ephemeris.",
         input_kind: ModelInputKind::SampledEphemeris,
-        parse_scalar_params,
         build,
     }
-}
-
-fn parse_scalar_params(
-    _params: &std::collections::HashMap<String, f64>,
-) -> LeibnizResult<ModelSpec> {
-    Err(LeibnizError::model_config(
-        "n_body requires sampled ephemeris arrays and must be constructed from typed inputs",
-    ))
 }
 
 pub(crate) fn build_spec(

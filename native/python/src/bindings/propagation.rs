@@ -111,31 +111,9 @@ fn propagate_batch_typed<'py>(
     use crate::types::propagation_request::PyPropagationRequest;
 
     let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
-    let mut request_metadata: Vec<(bool, usize, Option<(String, String)>)> =
-        Vec::with_capacity(requests.len());
 
     for item in requests.iter() {
         let req: PyRef<'_, PyPropagationRequest> = item.extract()?;
-        let cr3bp_bodies = if req.scenario.dynamics_type == "cr3bp" {
-            req.scenario
-                .cr3bp_system
-                .as_ref()
-                .map(|sys| {
-                    native_core::cr3bp::systems::named_system(sys)
-                        .map(|info| (info.primary.to_string(), info.secondary.to_string()))
-                        .map_err(to_py_err)
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        request_metadata.push((
-            req.maneuver_plan
-                .as_ref()
-                .is_some_and(|plan| !plan.is_empty()),
-            req.options.t_eval.len(),
-            cr3bp_bodies,
-        ));
         rust_requests.push(req.to_core_request(py)?);
     }
 
@@ -152,45 +130,10 @@ fn propagate_batch_typed<'py>(
     let mut results = Vec::with_capacity(batch_response.results.len());
     let mut errors = Vec::with_capacity(batch_response.results.len());
 
-    for ((has_burns, requested_points, cr3bp_bodies), item) in
-        request_metadata.into_iter().zip(batch_response.results)
-    {
+    for item in batch_response.results {
         match item {
             BatchItemResult::Ok(resp) => {
-                let mut result = PropagationResult::from_response(resp);
-
-                if let Some((primary, secondary)) = cr3bp_bodies {
-                    if let Some(ref mut traj) = result.trajectory {
-                        let tagged = traj.inner.clone().with_origin(
-                            native_core::trajectory::FrameOrigin::SystemBarycenter {
-                                primary,
-                                secondary,
-                            },
-                        );
-                        traj.inner = tagged;
-                    }
-                }
-
-                let needs_resample = has_burns && !result.resolved_maneuver_epochs.is_empty();
-                if needs_resample {
-                    if let Some(ref traj) = result.trajectory {
-                        if traj.inner.n_points() != requested_points && requested_points >= 2 {
-                            let times = traj.inner.times();
-                            let t0 = times[0];
-                            let t1 = times[times.len() - 1];
-                            let step = (t1 - t0) / (requested_points - 1) as f64;
-                            let target_times: Vec<f64> = (0..requested_points)
-                                .map(|i| t0 + step * i as f64)
-                                .collect();
-                            let resampled =
-                                traj.inner.sample_at(&target_times).map_err(to_py_err)?;
-                            result.trajectory =
-                                Some(crate::types::trajectory::Trajectory { inner: resampled });
-                        }
-                    }
-                }
-
-                results.push(Some(result));
+                results.push(Some(PropagationResult::from_response(resp)));
                 errors.push(None);
             }
             BatchItemResult::Err(e) => {
@@ -253,6 +196,7 @@ mod tests {
         bodies::BodyRegistry,
         context::Context,
         errors::{LeibnizError, LeibnizResult},
+        maneuvers::types::{ImpulsiveBurnSpec, ManeuverPlan},
         spice::SpiceBackend,
     };
     use pyo3::{
@@ -263,6 +207,7 @@ mod tests {
     use super::{EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS, propagate_batch_typed, register};
     use crate::types::{
         context::PyContext,
+        maneuver_plan::PyManeuverPlan,
         propagation_options::PyPropagationOptions,
         propagation_request::PyPropagationRequest,
         scenario_spec::{PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
@@ -354,7 +299,7 @@ mod tests {
     }
 
     fn test_spacecraft(name: &str) -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None)
+        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None, None)
             .expect("spacecraft should build")
     }
 
@@ -488,6 +433,7 @@ mod tests {
                 2.2,
                 1.2,
                 Some(vec![1.0, 0.0, 0.0, 1.0]),
+                None,
             )
             .expect("spacecraft should build"),
             None,
@@ -495,6 +441,40 @@ mod tests {
             None,
         )
         .expect("custom request should build")
+    }
+
+    fn maneuver_request() -> PyPropagationRequest {
+        let plan = ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]);
+
+        PyPropagationRequest::from_parts(
+            PyScenarioSpec::from_parts(
+                "two_body",
+                Some(398600.4418),
+                None,
+                None,
+                None,
+                None,
+                Some(vec!["earth".into()]),
+                None,
+                Some(0.0),
+                Some("earth".into()),
+                "J2000".into(),
+                None,
+            )
+            .expect("scenario should build"),
+            test_spacecraft("maneuver"),
+            Some(
+                PySpacecraftState::from_parts(
+                    vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                    "J2000".into(),
+                    Some(0.0),
+                )
+                .expect("state should build"),
+            ),
+            test_options(vec![0.0, 120.0, 240.0, 360.0]),
+            Some(PyManeuverPlan::from_core(&plan)),
+        )
+        .expect("maneuver request should build")
     }
 
     #[test]
@@ -610,6 +590,38 @@ mod tests {
     }
 
     #[test]
+    fn propagate_batch_typed_preserves_trajectory_state_layout_getter() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![Py::new(py, two_body_request()).unwrap()];
+            let list = PyList::new(py, &requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
+
+            let trajectory = result.results[0]
+                .as_ref()
+                .expect("propagation should succeed")
+                .trajectory
+                .as_ref()
+                .expect("trajectory should exist")
+                .clone();
+
+            let trajectory =
+                Py::new(py, trajectory).expect("trajectory should allocate as a Python object");
+            let state_layout: String = trajectory
+                .bind(py)
+                .getattr("state_layout")
+                .expect("propagated trajectory should expose state_layout getter")
+                .extract()
+                .expect("state_layout should be a string");
+
+            assert_eq!(state_layout, "translational6");
+        });
+    }
+
+    #[test]
     fn propagate_batch_typed_runs_custom_request() {
         Python::initialize();
         Python::attach(|py| {
@@ -634,6 +646,59 @@ mod tests {
                     .dim(),
                 4
             );
+        });
+    }
+
+    #[test]
+    fn propagate_batch_typed_preserves_core_cr3bp_origin_names() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![Py::new(py, cr3bp_request()).unwrap()];
+            let list = PyList::new(py, &requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
+            let trajectory = &result.results[0]
+                .as_ref()
+                .expect("cr3bp propagation should succeed")
+                .trajectory
+                .as_ref()
+                .expect("trajectory should exist")
+                .inner;
+
+            assert_eq!(
+                trajectory.frame().origin,
+                native_core::trajectory::FrameOrigin::SystemBarycenter {
+                    primary: "earth".into(),
+                    secondary: "moon".into(),
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn propagate_batch_typed_preserves_core_maneuver_output_grid() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![Py::new(py, maneuver_request()).unwrap()];
+            let list = PyList::new(py, &requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
+            let response = result.results[0]
+                .as_ref()
+                .expect("maneuver propagation should succeed");
+            let trajectory = &response
+                .trajectory
+                .as_ref()
+                .expect("trajectory should exist")
+                .inner;
+
+            assert_eq!(trajectory.n_points(), 4);
+            assert_eq!(trajectory.times(), [0.0, 120.0, 240.0, 360.0]);
+            assert_eq!(response.resolved_maneuver_epochs, vec![180.0]);
         });
     }
 

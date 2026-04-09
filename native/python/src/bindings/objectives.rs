@@ -1,10 +1,6 @@
-use std::sync::Arc;
-
 use native_core::{
-    integrators::{IntegratorConfig, IntegratorMethod},
-    maneuvers::{CrossingDirection, EventBodyRef, EventCondition, ImpulsiveBurnSpec},
-    objectives::{ObjectivePlanner, types::*},
-    transfers::mga::BodyEphemerisTable,
+    maneuvers::{CrossingDirection, EventBodyRef, EventCondition},
+    objectives::types::*,
 };
 /// PyO3 bindings for objective-based maneuver planning.
 use pyo3::exceptions::PyValueError;
@@ -15,7 +11,10 @@ use pyo3::{
 
 use crate::{
     bindings::py_errors::to_py_err,
-    types::{objectives::ObjectivePlanResult, result::ObjectiveRecipeInfo},
+    types::{
+        context::PyContext, objectives::ObjectivePlanResult, planning_request::PyPlanningRequest,
+        result::ObjectiveRecipeInfo,
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -42,13 +41,6 @@ fn get_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<f64> {
     val.extract::<f64>()
 }
 
-fn get_f64_or(dict: &Bound<'_, PyDict>, key: &str, default: f64) -> PyResult<f64> {
-    match dict.get_item(key)? {
-        Some(v) if !v.is_none() => v.extract::<f64>(),
-        _ => Ok(default),
-    }
-}
-
 fn get_opt_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<f64>> {
     match dict.get_item(key)? {
         Some(v) if !v.is_none() => Ok(Some(v.extract::<f64>()?)),
@@ -61,19 +53,6 @@ fn get_opt_u32(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<u32>> {
         Some(v) if !v.is_none() => Ok(Some(v.extract::<u32>()?)),
         _ => Ok(None),
     }
-}
-
-fn get_state(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<[f64; 6]> {
-    let list = dict
-        .get_item(key)?
-        .ok_or_else(|| PyValueError::new_err(format!("missing key: {key}")))?;
-    let vals: Vec<f64> = list.extract()?;
-    if vals.len() != 6 {
-        return Err(PyValueError::new_err(format!(
-            "{key} must have exactly 6 elements"
-        )));
-    }
-    Ok([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]])
 }
 
 fn parse_altitude_or_radius(dict: &Bound<'_, PyDict>) -> PyResult<AltitudeOrRadius> {
@@ -436,81 +415,6 @@ fn parse_objective(dict: &Bound<'_, PyDict>) -> PyResult<ManeuverObjective> {
 // Parse context, constraints, strategy
 // ---------------------------------------------------------------------------
 
-fn parse_context(dict: &Bound<'_, PyDict>) -> PyResult<PlanningContext> {
-    let state = get_state(dict, "state")?;
-    let epoch = get_f64(dict, "epoch")?;
-    let mu = get_f64(dict, "mu")?;
-
-    let dynamics_str = dict
-        .get_item("dynamics_mode")?
-        .map(|v| v.extract::<String>().unwrap_or_default())
-        .unwrap_or_else(|| "two_body".into());
-    let dynamics_mode = match dynamics_str.as_str() {
-        "cr3bp" => DynamicsMode::Cr3bp {
-            mu_star: get_opt_f64(dict, "mu_star")?.unwrap_or(0.0),
-        },
-        "n_body" | "nbody" => DynamicsMode::NBody,
-        _ => DynamicsMode::TwoBody { mu },
-    };
-
-    let integrator = IntegratorConfig {
-        method: IntegratorMethod::Dop853,
-        order: 0,
-        rtol: 1.0e-10,
-        atol: 1.0e-12,
-        max_step: f64::INFINITY,
-        min_step: 1.0e-15,
-        max_steps: 100_000,
-    };
-
-    let central_body_radius = get_opt_f64(dict, "central_body_radius")?;
-
-    // Parse body ephemerides if provided
-    let body_ephemerides = match dict.get_item("body_ephemerides")? {
-        Some(list) if !list.is_none() => {
-            let py_list = list.cast::<PyList>()?;
-            let mut tables = Vec::new();
-            for item in py_list.iter() {
-                let d = item.cast::<PyDict>()?;
-                tables.push(parse_body_ephemeris(d)?);
-            }
-            Some(Arc::new(tables))
-        }
-        _ => None,
-    };
-
-    Ok(PlanningContext {
-        state,
-        epoch,
-        mu,
-        dynamics_mode,
-        integrator,
-        body_ephemerides,
-        central_body_radius,
-    })
-}
-
-fn parse_body_ephemeris(dict: &Bound<'_, PyDict>) -> PyResult<BodyEphemerisTable> {
-    Ok(BodyEphemerisTable {
-        body_id: get_str(dict, "body_id")?,
-        mu: get_f64(dict, "mu")?,
-        radius_km: get_f64(dict, "radius_km")?,
-        min_flyby_altitude_km: get_opt_f64(dict, "min_flyby_altitude_km")?.unwrap_or(200.0),
-        times: dict
-            .get_item("times")?
-            .ok_or_else(|| PyValueError::new_err("missing 'times'"))?
-            .extract::<Vec<f64>>()?,
-        positions: dict
-            .get_item("positions")?
-            .ok_or_else(|| PyValueError::new_err("missing 'positions'"))?
-            .extract::<Vec<f64>>()?,
-        velocities: dict
-            .get_item("velocities")?
-            .ok_or_else(|| PyValueError::new_err("missing 'velocities'"))?
-            .extract::<Vec<f64>>()?,
-    })
-}
-
 fn parse_constraints(dict: &Bound<'_, PyDict>) -> PyResult<ObjectiveConstraints> {
     let primer_refine = match dict.get_item("primer_refine")? {
         Some(v) if !v.is_none() => v.extract::<bool>().unwrap_or(false),
@@ -538,77 +442,10 @@ fn parse_strategy(s: &str) -> SolverStrategy {
     }
 }
 
-/// Parse optional prior burns from the context dict.
-/// These are existing maneuvers that should be applied before planning.
-fn parse_prior_burns(context: &Bound<'_, PyDict>) -> PyResult<Vec<ImpulsiveBurnSpec>> {
-    let list = match context.get_item("prior_burns")? {
-        Some(v) if !v.is_none() => v.cast::<PyList>()?.clone(),
-        _ => return Ok(vec![]),
-    };
-
-    let mut burns = Vec::new();
-    for item in list.iter() {
-        let d = item.cast::<PyDict>()?;
-        let epoch = get_f64_or(d, "epoch", 0.0)?;
-        let dv_list: Vec<f64> = d
-            .get_item("delta_v")?
-            .ok_or_else(|| PyValueError::new_err("prior burn missing 'delta_v'"))?
-            .extract()?;
-        if dv_list.len() != 3 {
-            return Err(PyValueError::new_err(
-                "prior burn delta_v must have 3 elements",
-            ));
-        }
-        burns.push(ImpulsiveBurnSpec::new(
-            epoch,
-            [dv_list[0], dv_list[1], dv_list[2]],
-        ));
-    }
-    Ok(burns)
-}
-
-// ---------------------------------------------------------------------------
-// Python-facing functions
-// ---------------------------------------------------------------------------
-
-#[pyfunction]
-fn plan_objective(
+fn objective_recipe_infos_to_python(
     py: Python<'_>,
-    objective: &Bound<'_, PyDict>,
-    context: &Bound<'_, PyDict>,
-    constraints: &Bound<'_, PyDict>,
-    strategy: &str,
-) -> PyResult<ObjectivePlanResult> {
-    let obj = parse_objective(objective)?;
-    let mut ctx = parse_context(context)?;
-    let cons = parse_constraints(constraints)?;
-    let strat = parse_strategy(strategy);
-
-    // Advance context through prior burns if provided
-    let prior_burns = parse_prior_burns(context)?;
-    if !prior_burns.is_empty() {
-        ctx.advance_through_burns(&prior_burns);
-    }
-
-    let result = py
-        .detach(move || ObjectivePlanner::new().plan(&obj, &cons, strat, &ctx))
-        .map_err(to_py_err)?;
-
-    Ok(ObjectivePlanResult::from_core(&result))
-}
-
-#[pyfunction]
-fn list_available_recipes(
-    py: Python<'_>,
-    objective: &Bound<'_, PyDict>,
-    context: &Bound<'_, PyDict>,
+    recipes: Vec<native_core::recipes::types::RecipeInfo>,
 ) -> PyResult<Py<PyAny>> {
-    let obj = parse_objective(objective)?;
-    let ctx = parse_context(context)?;
-
-    let service = ObjectivePlanner::new();
-    let recipes = service.list_available(&obj, &ctx);
-
     let out: Vec<ObjectiveRecipeInfo> = recipes
         .iter()
         .map(|info| ObjectiveRecipeInfo {
@@ -619,6 +456,49 @@ fn list_available_recipes(
         .collect();
 
     Ok(out.into_pyobject(py)?.into_any().unbind())
+}
+
+// ---------------------------------------------------------------------------
+// Python-facing functions
+// ---------------------------------------------------------------------------
+
+#[pyfunction]
+fn plan_objective(
+    py: Python<'_>,
+    request: PyRef<'_, PyPlanningRequest>,
+    objective: &Bound<'_, PyDict>,
+    constraints: &Bound<'_, PyDict>,
+    strategy: &str,
+    ctx: &PyContext,
+) -> PyResult<ObjectivePlanResult> {
+    let obj = parse_objective(objective)?;
+    let cons = parse_constraints(constraints)?;
+    let strat = parse_strategy(strategy);
+    let request = request.to_core_request(py, ctx, obj, cons, strat)?;
+
+    let result = py.detach(move || request.plan()).map_err(to_py_err)?;
+
+    Ok(ObjectivePlanResult::from_core(&result))
+}
+
+#[pyfunction]
+fn list_available_recipes(
+    py: Python<'_>,
+    request: PyRef<'_, PyPlanningRequest>,
+    objective: &Bound<'_, PyDict>,
+    ctx: &PyContext,
+) -> PyResult<Py<PyAny>> {
+    let obj = parse_objective(objective)?;
+    let request = request.to_core_request(
+        py,
+        ctx,
+        obj,
+        ObjectiveConstraints::default(),
+        SolverStrategy::Auto,
+    )?;
+    let recipes = request.list_available_recipes();
+
+    objective_recipe_infos_to_python(py, recipes)
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

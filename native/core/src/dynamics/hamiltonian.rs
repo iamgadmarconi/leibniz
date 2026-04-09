@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use super::{
     AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics,
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
@@ -22,15 +20,8 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
         state_names: &["q0", "q1", "q2", "p0", "p1", "p2"],
         description: "Fixed 6D canonical Hamiltonian dynamics built from typed polynomial gradient data.",
         input_kind: ModelInputKind::HamiltonianPolynomial,
-        parse_scalar_params,
         build,
     }
-}
-
-fn parse_scalar_params(_params: &HashMap<String, f64>) -> LeibnizResult<ModelSpec> {
-    Err(LeibnizError::model_config(
-        "hamiltonian requires typed polynomial Jacobian inputs and cannot be constructed from scalar params",
-    ))
 }
 
 pub(crate) fn build_spec(
@@ -211,12 +202,5 @@ mod tests {
 
         assert!((dh_dq[0] - 0.5).abs() < 1e-12);
         assert!((dh_dp[0] + 1.25).abs() < 1e-12);
-    }
-
-    #[test]
-    fn rejects_scalar_param_descriptor_builds() {
-        let err =
-            parse_scalar_params(&HashMap::new()).expect_err("scalar construction should fail");
-        assert!(err.to_string().contains("typed polynomial Jacobian inputs"));
     }
 }

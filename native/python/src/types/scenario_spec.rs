@@ -17,13 +17,15 @@ use native_core::{
         ZonalGravityOverrides as CoreZonalGravityOverrides,
     },
     spacecraft::{
-        FrameSpec as CoreFrameSpec, PhysicalProperties as CorePhysicalProperties,
-        Spacecraft as CoreSpacecraft, SpacecraftState as CoreSpacecraftState, TimeTag,
+        FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
+        PhysicalProperties as CorePhysicalProperties, PropulsionSystem as CorePropulsionSystem,
+        Spacecraft as CoreSpacecraft, SpacecraftState as CoreSpacecraftState,
+        ThrusterSpec as CoreThrusterSpec, TimeTag,
     },
     units::{AngleDeg, BodyRadiusKm, GravParam},
     validation::Validated,
 };
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
 use crate::types::context::PyContext;
 
@@ -525,6 +527,121 @@ impl PyScenarioSpec {
     }
 }
 
+fn require_dict_item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    dict.get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("propulsion is missing key '{key}'")))
+}
+
+fn extract_vec3(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<[f64; 3]> {
+    let values: Vec<f64> = require_dict_item(dict, key)?.extract()?;
+    if values.len() != 3 {
+        return Err(PyValueError::new_err(format!(
+            "propulsion field '{key}' must have exactly 3 elements"
+        )));
+    }
+    Ok([values[0], values[1], values[2]])
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PyThrusterTransport {
+    name: String,
+    position_b: [f64; 3],
+    direction_b: [f64; 3],
+    max_thrust_n: f64,
+    isp_s: f64,
+}
+
+impl PyThrusterTransport {
+    fn from_dict(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
+        Ok(Self {
+            name: require_dict_item(dict, "name")?.extract()?,
+            position_b: extract_vec3(dict, "position_b")?,
+            direction_b: extract_vec3(dict, "direction_b")?,
+            max_thrust_n: require_dict_item(dict, "max_thrust_n")?.extract()?,
+            isp_s: require_dict_item(dict, "isp_s")?.extract()?,
+        })
+    }
+
+    fn to_core(&self) -> CoreThrusterSpec {
+        CoreThrusterSpec {
+            name: self.name.clone(),
+            position_b: self.position_b,
+            direction_b: self.direction_b,
+            max_thrust_n: self.max_thrust_n,
+            isp_s: self.isp_s,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PyFuelTankTransport {
+    name: String,
+    fuel_mass_kg: f64,
+}
+
+impl PyFuelTankTransport {
+    fn from_dict(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
+        Ok(Self {
+            name: require_dict_item(dict, "name")?.extract()?,
+            fuel_mass_kg: require_dict_item(dict, "fuel_mass_kg")?.extract()?,
+        })
+    }
+
+    fn to_core(&self) -> CoreFuelTank {
+        CoreFuelTank {
+            name: self.name.clone(),
+            fuel_mass_kg: self.fuel_mass_kg,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PyPropulsionTransport {
+    thrusters: Vec<PyThrusterTransport>,
+    tanks: Vec<PyFuelTankTransport>,
+    thruster_tank_map: Vec<usize>,
+}
+
+impl PyPropulsionTransport {
+    fn from_py(py: Python<'_>, raw: Py<PyAny>) -> PyResult<Self> {
+        let dict = raw.bind(py).cast::<PyDict>()?;
+        let thruster_payloads: Vec<Py<PyAny>> = require_dict_item(dict, "thrusters")?.extract()?;
+        let tank_payloads: Vec<Py<PyAny>> = require_dict_item(dict, "tanks")?.extract()?;
+        let thruster_tank_map = require_dict_item(dict, "thruster_tank_map")?.extract()?;
+
+        let thrusters = thruster_payloads
+            .iter()
+            .map(|payload| PyThrusterTransport::from_dict(payload.bind(py).cast::<PyDict>()?))
+            .collect::<PyResult<Vec<_>>>()?;
+        let tanks = tank_payloads
+            .iter()
+            .map(|payload| PyFuelTankTransport::from_dict(payload.bind(py).cast::<PyDict>()?))
+            .collect::<PyResult<Vec<_>>>()?;
+
+        Ok(Self {
+            thrusters,
+            tanks,
+            thruster_tank_map,
+        })
+    }
+
+    fn to_core(&self) -> CorePropulsionSystem {
+        CorePropulsionSystem {
+            tanks: self
+                .tanks
+                .iter()
+                .map(PyFuelTankTransport::to_core)
+                .collect(),
+            thrusters: self
+                .thrusters
+                .iter()
+                .map(PyThrusterTransport::to_core)
+                .collect(),
+            thruster_tank_map: self.thruster_tank_map.clone(),
+        }
+    }
+}
+
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PySpacecraftSpec {
@@ -535,28 +652,42 @@ pub struct PySpacecraftSpec {
     pub(crate) cr: f64,
     /// Optional raw state vector used for custom-dynamics requests.
     pub(crate) y0: Option<Vec<f64>>,
+    pub(crate) propulsion: Option<PyPropulsionTransport>,
 }
 
 #[pymethods]
 impl PySpacecraftSpec {
     #[new]
-    #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, y0 = None))]
+    #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, y0 = None, propulsion = None))]
     fn new(
+        py: Python<'_>,
         name: String,
         mass_kg: f64,
         area_m2: f64,
         cd: f64,
         cr: f64,
         y0: Option<Vec<f64>>,
+        propulsion: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
-        Self::from_parts(name, mass_kg, area_m2, cd, cr, y0)
+        Self::from_parts(
+            name,
+            mass_kg,
+            area_m2,
+            cd,
+            cr,
+            y0,
+            propulsion
+                .map(|payload| PyPropulsionTransport::from_py(py, payload))
+                .transpose()?,
+        )
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "PySpacecraftSpec(name={}, has_y0={})",
+            "PySpacecraftSpec(name={}, has_y0={}, has_propulsion={})",
             self.name,
-            self.y0.is_some()
+            self.y0.is_some(),
+            self.propulsion.is_some()
         )
     }
 }
@@ -746,6 +877,7 @@ impl PySpacecraftSpec {
         cd: f64,
         cr: f64,
         y0: Option<Vec<f64>>,
+        propulsion: Option<PyPropulsionTransport>,
     ) -> PyResult<Self> {
         if let Some(state_vector) = y0.as_ref() {
             if state_vector.is_empty() {
@@ -757,6 +889,7 @@ impl PySpacecraftSpec {
                 return Err(PyValueError::new_err("y0 must contain only finite values"));
             }
         }
+
         Ok(Self {
             name,
             mass_kg,
@@ -764,13 +897,34 @@ impl PySpacecraftSpec {
             cd,
             cr,
             y0,
+            propulsion,
         })
+    }
+
+    pub(crate) fn to_core_propulsion(&self) -> PyResult<Option<CorePropulsionSystem>> {
+        match &self.propulsion {
+            Some(propulsion) => {
+                let core = propulsion.to_core();
+                core.validate()
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                Ok(Some(core))
+            }
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn to_core_spacecraft(&self) -> PyResult<CoreSpacecraft> {
         let physical = CorePhysicalProperties::new(self.mass_kg, self.area_m2, self.cd, self.cr)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        CoreSpacecraft::new(physical).map_err(|err| PyValueError::new_err(err.to_string()))
+        let mut spacecraft =
+            CoreSpacecraft::new(physical).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        if let Some(propulsion) = self.to_core_propulsion()? {
+            spacecraft = spacecraft.with_propulsion(propulsion);
+        }
+        spacecraft
+            .validate()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(spacecraft)
     }
 
     pub(crate) fn legacy_y0(&self) -> PyResult<&[f64]> {
@@ -944,7 +1098,14 @@ fn extract_scenario_perturbations(
 #[cfg(test)]
 mod tests {
     use native_core::{
-        bodies::BodyRegistry, context::Context, errors::LeibnizResult, spice::SpiceBackend,
+        bodies::BodyRegistry,
+        context::Context,
+        errors::LeibnizResult,
+        spacecraft::{
+            FuelTank as CoreFuelTank, PropulsionSystem as CorePropulsionSystem,
+            ThrusterSpec as CoreThrusterSpec,
+        },
+        spice::SpiceBackend,
     };
 
     use super::*;
@@ -1067,5 +1228,147 @@ mod tests {
                 other => panic!("expected zonal gravity overrides, got {other:?}"),
             }
         });
+    }
+
+    fn thruster(
+        name: &str,
+        position_b: [f64; 3],
+        direction_b: [f64; 3],
+        max_thrust_n: f64,
+        isp_s: f64,
+    ) -> PyThrusterTransport {
+        PyThrusterTransport {
+            name: name.to_string(),
+            position_b,
+            direction_b,
+            max_thrust_n,
+            isp_s,
+        }
+    }
+
+    fn tank(name: &str, fuel_mass_kg: f64) -> PyFuelTankTransport {
+        PyFuelTankTransport {
+            name: name.to_string(),
+            fuel_mass_kg,
+        }
+    }
+
+    fn explicit_propulsion() -> PyPropulsionTransport {
+        PyPropulsionTransport {
+            thrusters: vec![
+                thruster("RCS-1", [0.5, 0.0, 0.0], [0.0, 0.0, 1.0], 22.0, 220.0),
+                thruster("RCS-2", [-0.5, 0.0, 0.0], [0.0, 0.0, 1.0], 18.0, 215.0),
+            ],
+            tanks: vec![tank("main-tank", 50.0), tank("acs-tank", 8.0)],
+            thruster_tank_map: vec![0, 1],
+        }
+    }
+
+    #[test]
+    fn py_spacecraft_spec_to_core_propulsion_converts_explicit_multi_thruster_input() {
+        let spec = PySpacecraftSpec::from_parts(
+            "orbiter".into(),
+            750.0,
+            12.0,
+            2.2,
+            1.3,
+            None,
+            Some(explicit_propulsion()),
+        )
+        .expect("spacecraft should build");
+
+        let propulsion = spec
+            .to_core_propulsion()
+            .expect("explicit propulsion should convert")
+            .expect("explicit propulsion should be present");
+
+        assert_eq!(
+            propulsion,
+            CorePropulsionSystem {
+                thrusters: vec![
+                    CoreThrusterSpec {
+                        name: "RCS-1".into(),
+                        position_b: [0.5, 0.0, 0.0],
+                        direction_b: [0.0, 0.0, 1.0],
+                        max_thrust_n: 22.0,
+                        isp_s: 220.0,
+                    },
+                    CoreThrusterSpec {
+                        name: "RCS-2".into(),
+                        position_b: [-0.5, 0.0, 0.0],
+                        direction_b: [0.0, 0.0, 1.0],
+                        max_thrust_n: 18.0,
+                        isp_s: 215.0,
+                    },
+                ],
+                tanks: vec![
+                    CoreFuelTank {
+                        name: "main-tank".into(),
+                        fuel_mass_kg: 50.0,
+                    },
+                    CoreFuelTank {
+                        name: "acs-tank".into(),
+                        fuel_mass_kg: 8.0,
+                    },
+                ],
+                thruster_tank_map: vec![0, 1],
+            }
+        );
+    }
+
+    #[test]
+    fn py_spacecraft_spec_to_core_propulsion_rejects_out_of_bounds_tank_index() {
+        Python::initialize();
+        let spec = PySpacecraftSpec::from_parts(
+            "invalid".into(),
+            500.0,
+            10.0,
+            2.2,
+            1.2,
+            None,
+            Some(PyPropulsionTransport {
+                thrusters: vec![thruster(
+                    "RCS-1",
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    1.0,
+                    220.0,
+                )],
+                tanks: vec![tank("main-tank", 4.0)],
+                thruster_tank_map: vec![1],
+            }),
+        )
+        .expect("spacecraft should build");
+
+        let err = spec
+            .to_core_propulsion()
+            .expect_err("out-of-bounds tank index should fail");
+
+        assert!(err.to_string().contains("out-of-bounds"));
+    }
+
+    #[test]
+    fn py_spacecraft_spec_to_core_propulsion_rejects_empty_thrusters() {
+        Python::initialize();
+        let spec = PySpacecraftSpec::from_parts(
+            "invalid".into(),
+            500.0,
+            10.0,
+            2.2,
+            1.2,
+            None,
+            Some(PyPropulsionTransport {
+                thrusters: Vec::new(),
+                tanks: vec![tank("main-tank", 4.0)],
+                thruster_tank_map: Vec::new(),
+            }),
+        )
+        .expect("spacecraft should build");
+
+        let err = spec
+            .to_core_propulsion()
+            .expect_err("empty thruster list should fail");
+
+        assert!(err.to_string().contains("at least one thruster"));
     }
 }

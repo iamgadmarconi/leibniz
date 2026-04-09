@@ -92,7 +92,10 @@ fn partition_by_scenario(requests: &[PropagationRequest]) -> Vec<ScenarioGroup> 
 fn shared_scenario(request: &PropagationRequest) -> Option<&ScenarioSpec> {
     match &request.model {
         PropagationModel::Scenario(scenario)
-            if !matches!(&scenario.dynamics, DynamicsSpec::Custom { .. }) =>
+            if !matches!(
+                &scenario.dynamics,
+                DynamicsSpec::Custom { .. } | DynamicsSpec::Hamiltonian { .. }
+            ) =>
         {
             Some(scenario.as_ref())
         }
@@ -321,13 +324,12 @@ mod tests {
     use super::*;
     use crate::{
         bodies::BodyRegistry,
-        dynamics::ModelSpec,
         integrators::{IntegratorConfig, IntegratorMethod},
         propagation::{
             diagnostics::DiagnosticsOptions,
             events::EventOptions,
             options::PropagationOptions,
-            request::{NativeEventConfig, PropagationParams, PropagationRequest},
+            request::{NativeEventConfig, PropagationRequest},
         },
         scenario::{BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, SrpPerturbationDecl},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
@@ -336,28 +338,51 @@ mod tests {
     };
 
     fn two_body_request(x0: f64) -> PropagationRequest {
-        PropagationRequest::from_model_spec_unvalidated(
-            ModelSpec::TwoBody {
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            vec![x0, 0.0, 0.0, 0.0, 7.67, 0.0],
+        )
+        .expect("state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            PropagationParams {
-                y0: vec![x0, 0.0, 0.0, 0.0, 7.67, 0.0],
-                t_eval: vec![0.0, 100.0, 200.0],
-                integrator: IntegratorConfig {
-                    method: IntegratorMethod::Dop853,
-                    order: 4,
-                    rtol: 1e-9,
-                    atol: 1e-9,
-                    max_step: 100.0,
-                    min_step: 1e-12,
-                    max_steps: 10_000,
-                },
-                perturbations: Vec::new(),
-                event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-                diagnostics: DiagnosticsOptions::default(),
-                maneuver_plan: crate::maneuvers::types::ManeuverPlan::default(),
-                event_context: crate::maneuvers::event_conditions::EventContext::default(),
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("scenario should build");
+        let options = PropagationOptions::new(
+            vec![0.0, 100.0, 200.0],
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 4,
+                rtol: 1e-9,
+                atol: 1e-9,
+                max_step: 100.0,
+                min_step: 1e-12,
+                max_steps: 10_000,
             },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+
+        PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            state,
+            options,
+            crate::maneuvers::types::ManeuverPlan::default(),
+            crate::maneuvers::event_conditions::EventContext::default(),
         )
         .expect("two-body request should build")
     }

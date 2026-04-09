@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     dynamics::{context::Cr3bpScaling, cr3bp, hamiltonian, n_body, two_body},
@@ -45,9 +45,7 @@ pub struct ModelDescriptor {
     pub state_names: &'static [&'static str],
     pub description: &'static str,
     pub input_kind: ModelInputKind,
-    pub parse_scalar_params:
-        fn(&std::collections::HashMap<String, f64>) -> LeibnizResult<ModelSpec>,
-    pub build: fn(&ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>>,
+    pub(crate) build: fn(&ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +66,7 @@ impl ModelInputKind {
 }
 
 #[derive(Debug, Clone)]
-pub enum ModelSpec {
+pub(crate) enum ModelSpec {
     TwoBody {
         mu: GravParam,
     },
@@ -86,6 +84,10 @@ pub enum ModelSpec {
         jac_h: Vec<Vec<Vec<f64>>>,
         clmo: Vec<Vec<u32>>,
     },
+    Custom {
+        equations: Vec<String>,
+        constants: HashMap<String, f64>,
+    },
 }
 
 impl ModelSpec {
@@ -95,11 +97,10 @@ impl ModelSpec {
             Self::Cr3bp { .. } => ModelId::Cr3bp,
             Self::NBody { .. } => ModelId::NBody,
             Self::Hamiltonian { .. } => ModelId::Hamiltonian,
+            Self::Custom { .. } => {
+                panic!("custom model specs do not have a registered model id")
+            }
         }
-    }
-
-    pub fn expected_dim(&self) -> usize {
-        ModelFactory::descriptor(self.id()).dim
     }
 }
 
@@ -127,17 +128,12 @@ impl ModelFactory {
             .expect("descriptor must exist for known model id")
     }
 
-    pub fn from_id_and_params(
-        model_id: &str,
-        params: &std::collections::HashMap<String, f64>,
-    ) -> LeibnizResult<ModelSpec> {
-        let id = ModelId::parse(model_id).ok_or_else(|| {
-            crate::errors::LeibnizError::model_config(format!("unknown model id: '{model_id}'"))
-        })?;
-        (Self::descriptor(id).parse_scalar_params)(params)
-    }
-
-    pub fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+    pub(crate) fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+        if matches!(spec, ModelSpec::Custom { .. }) {
+            return Err(crate::errors::LeibnizError::model_config(
+                "custom model specs must be built by DynamicsBuilder",
+            ));
+        }
         (Self::descriptor(spec.id()).build)(spec)
     }
 }
@@ -210,34 +206,6 @@ mod tests {
         })
         .expect("n-body spec should build");
         assert_eq!(model.dim(), 6);
-    }
-
-    #[test]
-    fn scalar_param_factory_parses_optional_cr3bp_scaling() {
-        let params = std::collections::HashMap::from([
-            ("mu".to_string(), 0.0121505856),
-            ("l_star".to_string(), 384400.0),
-            ("t_star".to_string(), 375200.0),
-        ]);
-        let spec = ModelFactory::from_id_and_params("cr3bp", &params).expect("spec should parse");
-        match spec {
-            ModelSpec::Cr3bp {
-                scaling: Some(scale),
-                ..
-            } => {
-                assert_eq!(scale.l_star, 384400.0);
-                assert_eq!(scale.t_star, 375200.0);
-            }
-            _ => panic!("expected cr3bp scaling"),
-        }
-    }
-
-    #[test]
-    fn hamiltonian_scalar_param_factory_rejects_scalar_construction() {
-        let err =
-            ModelFactory::from_id_and_params("hamiltonian", &std::collections::HashMap::new())
-                .expect_err("hamiltonian scalar parse should fail");
-        assert!(err.to_string().contains("typed polynomial Jacobian inputs"));
     }
 
     fn harmonic_oscillator_system() -> PolynomialSystem {

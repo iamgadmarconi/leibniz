@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::numerics::math::{add3, cross3, is_finite_vec3, norm3, normalize3, scale3};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    numerics::math::{add3, cross3, is_finite_vec3, norm3, normalize3, scale3},
+};
 #[rustfmt::skip]
 use crate::state_layout::StateLayout;
 
