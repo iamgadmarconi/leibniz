@@ -535,7 +535,8 @@ mod tests {
         integrators::{IntegratorConfig, IntegratorMethod},
         polynomial::{IndexTables, algebra::C64, ops},
         scenario::{
-            BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, ZonalHarmonicsPerturbationSpec,
+            BodyId, DynamicsSpec, GravityModel, GravityPerturbationSpec, PerturbationSpec,
+            ScenarioSpec,
         },
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
@@ -908,16 +909,16 @@ mod tests {
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
             vec![BodyId::new("earth").expect("body id should build")],
-            vec![PerturbationSpec::ZonalHarmonics(
-                ZonalHarmonicsPerturbationSpec {
-                    body: BodyId::new("earth").expect("body id should build"),
-                    body_mu: GravParam::new(398600.4418),
-                    body_radius: BodyRadiusKm::new(6378.0),
+            vec![PerturbationSpec::Gravity(GravityPerturbationSpec {
+                body: BodyId::new("earth").expect("body id should build"),
+                body_mu: GravParam::new(398600.4418),
+                body_radius: BodyRadiusKm::new(6378.0),
+                model: GravityModel::Zonal {
                     j_coeffs: vec![1.08263e-3],
                     pole_ra: AngleDeg::new(0.0),
                     pole_dec: AngleDeg::new(90.0),
                 },
-            )],
+            })],
         )
         .expect("scenario should build");
         let options = crate::propagation::PropagationOptions::new(

@@ -126,23 +126,25 @@ impl DynamicsSpec {
 }
 
 #[derive(Debug, Clone)]
-pub struct ZonalHarmonicsPerturbationSpec {
-    pub body: BodyId,
-    pub body_mu: GravParam,
-    pub body_radius: BodyRadiusKm,
-    pub j_coeffs: Vec<f64>,
-    pub pole_ra: AngleDeg,
-    pub pole_dec: AngleDeg,
+pub enum GravityModel {
+    Zonal {
+        j_coeffs: Vec<f64>,
+        pole_ra: AngleDeg,
+        pole_dec: AngleDeg,
+    },
+    Egm2008 {
+        coeff_path: String,
+        degree: usize,
+        order: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
-pub struct Egm2008PerturbationSpec {
+pub struct GravityPerturbationSpec {
     pub body: BodyId,
     pub body_mu: GravParam,
     pub body_radius: BodyRadiusKm,
-    pub coeff_path: String,
-    pub degree: usize,
-    pub order: usize,
+    pub model: GravityModel,
 }
 
 #[derive(Debug, Clone)]
@@ -163,8 +165,7 @@ pub struct SrpPerturbationSpec {
 
 #[derive(Debug, Clone)]
 pub enum PerturbationSpec {
-    ZonalHarmonics(ZonalHarmonicsPerturbationSpec),
-    Egm2008(Egm2008PerturbationSpec),
+    Gravity(GravityPerturbationSpec),
     Drag(DragPerturbationSpec),
     Srp(SrpPerturbationSpec),
 }
@@ -172,19 +173,29 @@ pub enum PerturbationSpec {
 impl PerturbationSpec {
     pub fn to_config(&self, spacecraft: &Spacecraft) -> PerturbationConfig {
         match self {
-            Self::ZonalHarmonics(spec) => PerturbationConfig::ZonalHarmonics {
-                body_mu: spec.body_mu,
-                body_radius: spec.body_radius,
-                j_coeffs: spec.j_coeffs.clone(),
-                pole_ra: spec.pole_ra,
-                pole_dec: spec.pole_dec,
-            },
-            Self::Egm2008(spec) => PerturbationConfig::Egm2008 {
-                body_mu: spec.body_mu,
-                body_radius: spec.body_radius,
-                coeff_path: spec.coeff_path.clone(),
-                degree: spec.degree,
-                order: spec.order,
+            Self::Gravity(spec) => match &spec.model {
+                GravityModel::Zonal {
+                    j_coeffs,
+                    pole_ra,
+                    pole_dec,
+                } => PerturbationConfig::ZonalHarmonics {
+                    body_mu: spec.body_mu,
+                    body_radius: spec.body_radius,
+                    j_coeffs: j_coeffs.clone(),
+                    pole_ra: *pole_ra,
+                    pole_dec: *pole_dec,
+                },
+                GravityModel::Egm2008 {
+                    coeff_path,
+                    degree,
+                    order,
+                } => PerturbationConfig::Egm2008 {
+                    body_mu: spec.body_mu,
+                    body_radius: spec.body_radius,
+                    coeff_path: coeff_path.clone(),
+                    degree: *degree,
+                    order: *order,
+                },
             },
             Self::Drag(spec) => PerturbationConfig::Drag {
                 drag: DragConfig {
@@ -209,22 +220,24 @@ impl PerturbationSpec {
 
     fn validate(&self) -> LeibnizResult<()> {
         match self {
-            Self::ZonalHarmonics(spec) => {
-                if spec.j_coeffs.is_empty() {
-                    return Err(LeibnizError::validation(
-                        "zonal harmonics perturbation requires at least one coefficient",
-                    ));
+            Self::Gravity(spec) => match &spec.model {
+                GravityModel::Zonal { j_coeffs, .. } => {
+                    if j_coeffs.is_empty() {
+                        return Err(LeibnizError::validation(
+                            "zonal harmonics perturbation requires at least one coefficient",
+                        ));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            Self::Egm2008(spec) => {
-                if spec.coeff_path.trim().is_empty() {
-                    return Err(LeibnizError::validation(
-                        "egm2008 perturbation requires a non-empty coeff_path",
-                    ));
+                GravityModel::Egm2008 { coeff_path, .. } => {
+                    if coeff_path.trim().is_empty() {
+                        return Err(LeibnizError::validation(
+                            "egm2008 perturbation requires a non-empty coeff_path",
+                        ));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
+            },
             Self::Drag(_) | Self::Srp(_) => Ok(()),
         }
     }

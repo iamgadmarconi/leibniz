@@ -10,10 +10,10 @@ use native_core::{
     },
     scenario::{
         BodyId as CoreBodyId, DragPerturbationSpec as CoreDragPerturbationSpec,
-        DynamicsSpec as CoreDynamicsSpec, Egm2008PerturbationSpec as CoreEgm2008PerturbationSpec,
+        DynamicsSpec as CoreDynamicsSpec, GravityModel as CoreGravityModel,
+        GravityPerturbationSpec as CoreGravityPerturbationSpec,
         PerturbationSpec as CorePerturbationSpec, ScenarioSpec as CoreScenarioSpec,
         SrpPerturbationSpec as CoreSrpPerturbationSpec,
-        ZonalHarmonicsPerturbationSpec as CoreZonalHarmonicsPerturbationSpec,
     },
     spacecraft::{
         FrameSpec as CoreFrameSpec, PhysicalProperties as CorePhysicalProperties,
@@ -800,26 +800,28 @@ fn extract_scenario_perturbations(
     for payload in perturbations {
         let payload = payload.bind(py);
         if let Ok(spec) = payload.extract::<PyScenarioZonalHarmonics>() {
-            specs.push(CorePerturbationSpec::ZonalHarmonics(
-                CoreZonalHarmonicsPerturbationSpec {
-                    body: CoreBodyId::new(spec.body_name)
-                        .map_err(|err| PyValueError::new_err(err.to_string()))?,
-                    body_mu: GravParam::new(spec.body_mu),
-                    body_radius: BodyRadiusKm::new(spec.body_radius),
-                    j_coeffs: spec.j_coeffs,
-                    pole_ra: AngleDeg::new(spec.pole_ra),
-                    pole_dec: AngleDeg::new(spec.pole_dec),
-                },
-            ));
-        } else if let Ok(spec) = payload.extract::<PyScenarioEgm2008>() {
-            specs.push(CorePerturbationSpec::Egm2008(CoreEgm2008PerturbationSpec {
+            specs.push(CorePerturbationSpec::Gravity(CoreGravityPerturbationSpec {
                 body: CoreBodyId::new(spec.body_name)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?,
                 body_mu: GravParam::new(spec.body_mu),
                 body_radius: BodyRadiusKm::new(spec.body_radius),
-                coeff_path: spec.coeff_path,
-                degree: spec.degree,
-                order: spec.order,
+                model: CoreGravityModel::Zonal {
+                    j_coeffs: spec.j_coeffs,
+                    pole_ra: AngleDeg::new(spec.pole_ra),
+                    pole_dec: AngleDeg::new(spec.pole_dec),
+                },
+            }));
+        } else if let Ok(spec) = payload.extract::<PyScenarioEgm2008>() {
+            specs.push(CorePerturbationSpec::Gravity(CoreGravityPerturbationSpec {
+                body: CoreBodyId::new(spec.body_name)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?,
+                body_mu: GravParam::new(spec.body_mu),
+                body_radius: BodyRadiusKm::new(spec.body_radius),
+                model: CoreGravityModel::Egm2008 {
+                    coeff_path: spec.coeff_path,
+                    degree: spec.degree,
+                    order: spec.order,
+                },
             }));
         } else if let Ok(spec) = payload.extract::<PyScenarioAtmosphericDrag>() {
             specs.push(CorePerturbationSpec::Drag(CoreDragPerturbationSpec {
