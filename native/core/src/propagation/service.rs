@@ -268,7 +268,6 @@ impl PreparedPropagation {
         ctx: Option<Context<'_>>,
     ) -> LeibnizResult<Self> {
         let request = validated.into_inner();
-        let legacy_environment = request.legacy_environment();
         let event = request.build_event_fn()?;
         let epoch_et = request.epoch_et;
         let origin = request.frame_origin();
@@ -295,7 +294,7 @@ impl PreparedPropagation {
             super::request::PropagationModel::Spec(model_spec) => {
                 let validated_dynamics = Validatable::validate(DynamicsRequest::new(
                     model_spec,
-                    legacy_environment.unwrap_or_default(),
+                    ResolvedEnvironment::empty(),
                     perturbations,
                 ))?;
                 let prepared = DynamicsService::prepare(validated_dynamics)?;
@@ -374,20 +373,13 @@ impl PreparedPropagation {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::collections::HashMap;
 
     use super::PropagationService;
     use crate::{
         bodies::BodyRegistry,
         context::Context,
-        dynamics::{
-            HamiltonianModel, NBodyEphemerisData, build_nbody_ephemeris_from_registry,
-            perturbations::srp::EclipseModel,
-            providers::{
-                ProviderBundleSpec, ProviderKey, ProviderSpec, ResolvedEnvironment,
-                SampledVectorProviderSpec,
-            },
-        },
+        dynamics::HamiltonianModel,
         errors::{LeibnizError, LeibnizResult},
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::{event_conditions::EventContext, types::ManeuverPlan},
@@ -397,14 +389,12 @@ mod tests {
             events::EventOptions,
             options::PropagationOptions,
             request::{
-                HamiltonianInputs, NBodyInputs, NativeEventConfig, PropagationParams,
-                PropagationRequest,
+                HamiltonianInputs, NativeEventConfig, PropagationParams, PropagationRequest,
             },
         },
-        scenario::{BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, SrpPerturbationSpec},
+        scenario::{DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         spice::SpiceBackend,
-        units::{BodyRadiusKm, GravParam},
     };
 
     fn harmonic_oscillator_model() -> HamiltonianModel {
@@ -554,151 +544,6 @@ mod tests {
         .expect("spacecraft state should build")
     }
 
-    fn srp_two_body_scenario() -> ScenarioSpec {
-        ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
-            },
-            "J2000",
-            Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
-            vec![BodyId::new("earth").expect("body id should build")],
-            vec![PerturbationSpec::Srp(SrpPerturbationSpec {
-                body: BodyId::new("earth").expect("body id should build"),
-                occulting_body_radius_km: BodyRadiusKm::new(6378.137),
-                sun_radius_km: BodyRadiusKm::new(695700.0),
-                eclipse_model: EclipseModel::Conical,
-            })],
-        )
-        .expect("two-body SRP scenario should build")
-    }
-
-    fn symbolic_nbody_scenario() -> ScenarioSpec {
-        ScenarioSpec::new(
-            DynamicsSpec::NBody,
-            "J2000",
-            Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
-            vec![
-                BodyId::new("earth").expect("body id should build"),
-                BodyId::new("moon").expect("body id should build"),
-                BodyId::new("sun").expect("body id should build"),
-            ],
-            Vec::new(),
-        )
-        .expect("symbolic n-body scenario should build")
-    }
-
-    fn legacy_spice_provider_bundle(
-        central_body_spice_id: &str,
-        epoch_et: f64,
-        t_span: (f64, f64),
-        spice: &dyn SpiceBackend,
-    ) -> ProviderBundleSpec {
-        const SPICE_PROVIDER_SAMPLES: usize = 200;
-
-        let sample_times_rel: Vec<f64> = if SPICE_PROVIDER_SAMPLES <= 1 {
-            vec![t_span.0]
-        } else {
-            (0..SPICE_PROVIDER_SAMPLES)
-                .map(|i| {
-                    t_span.0
-                        + (t_span.1 - t_span.0) * (i as f64) / ((SPICE_PROVIDER_SAMPLES - 1) as f64)
-                })
-                .collect()
-        };
-        let sample_times_abs: Vec<f64> = sample_times_rel.iter().map(|&t| epoch_et + t).collect();
-        let times = Arc::<[f64]>::from(sample_times_rel);
-
-        let mut providers = ProviderBundleSpec::default();
-        if central_body_spice_id == "10" {
-            let zeros = Arc::<[f64]>::from(vec![0.0; SPICE_PROVIDER_SAMPLES * 3]);
-            providers.insert(
-                ProviderKey::Sun,
-                ProviderSpec::Vector(SampledVectorProviderSpec::new(zeros.clone(), times.clone())),
-            );
-            providers.insert(
-                ProviderKey::CentralBody,
-                ProviderSpec::Vector(SampledVectorProviderSpec::new(zeros, times)),
-            );
-            return providers;
-        }
-
-        let sun_states = spice
-            .spkezr_batch(
-                "10",
-                &sample_times_abs,
-                "ECLIPJ2000",
-                "NONE",
-                central_body_spice_id,
-            )
-            .expect("mock spice should provide Sun states");
-        let mut sun_positions = Vec::with_capacity(sun_states.len() * 3);
-        for state in &sun_states {
-            sun_positions.extend_from_slice(&state[..3]);
-        }
-
-        providers.insert(
-            ProviderKey::Sun,
-            ProviderSpec::Vector(SampledVectorProviderSpec::new(
-                Arc::<[f64]>::from(sun_positions),
-                times.clone(),
-            )),
-        );
-        providers.insert(
-            ProviderKey::CentralBody,
-            ProviderSpec::Vector(SampledVectorProviderSpec::new(
-                Arc::<[f64]>::from(vec![0.0; SPICE_PROVIDER_SAMPLES * 3]),
-                times,
-            )),
-        );
-        providers
-    }
-
-    fn legacy_nbody_provider_bundle(data: &NBodyEphemerisData) -> ProviderBundleSpec {
-        let positions = Arc::<[f64]>::from(data.all_positions_flat.clone());
-        let times = Arc::<[f64]>::from(data.sample_times_rel.clone());
-        let n_samples = data.sample_times_rel.len();
-        let mut providers = ProviderBundleSpec::default();
-
-        if let Some(sun_body_index) = data.sun_body_index {
-            providers.insert(
-                ProviderKey::Sun,
-                ProviderSpec::Vector(
-                    SampledVectorProviderSpec::new(positions.clone(), times.clone())
-                        .with_offset(sun_body_index * n_samples * 3),
-                ),
-            );
-        }
-
-        if let Some(central_body_index) = data.central_body_index {
-            providers.insert(
-                ProviderKey::CentralBody,
-                ProviderSpec::Vector(
-                    SampledVectorProviderSpec::new(positions, times)
-                        .with_offset(central_body_index * n_samples * 3),
-                ),
-            );
-        }
-
-        providers
-    }
-
-    fn final_state(response: &super::PropagationResponse) -> [f64; 6] {
-        let states = response.trajectory.states_flat();
-        let tail = &states[states.len() - 6..];
-        [tail[0], tail[1], tail[2], tail[3], tail[4], tail[5]]
-    }
-
-    fn assert_state_close(lhs: [f64; 6], rhs: [f64; 6], tol: f64) {
-        for (left, right) in lhs.into_iter().zip(rhs) {
-            assert!(
-                (left - right).abs() <= tol,
-                "state mismatch: left={left}, right={right}, tol={tol}"
-            );
-        }
-    }
-
     #[test]
     fn runs_custom_hamiltonian_model_through_propagation_service() {
         let request = PropagationRequest::from_custom_model_unvalidated(
@@ -822,69 +667,6 @@ mod tests {
     }
 
     #[test]
-    fn scenario_backed_two_body_matches_legacy_provider_bundle_path() {
-        let spice = MockSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let ctx = Context::new(&spice, &bodies);
-
-        let scenario = srp_two_body_scenario();
-        let spacecraft = translational_spacecraft();
-        let state = translational_state(0.0);
-        let legacy_options = propagation_options(vec![0.0, 600.0, 1200.0]);
-        let scenario_options = propagation_options(vec![0.0, 600.0, 1200.0]);
-
-        let legacy_request = PropagationRequest::from_model_spec_with_spacecraft_state_unvalidated(
-            scenario
-                .to_model_spec()
-                .expect("two-body model should build"),
-            spacecraft.clone(),
-            state.clone(),
-            PropagationParams {
-                y0: Vec::new(),
-                t_eval: legacy_options.t_eval.clone(),
-                integrator: legacy_options.integrator,
-                perturbations: scenario.to_perturbation_configs(&spacecraft),
-                event: legacy_options.event,
-                diagnostics: legacy_options.diagnostics,
-                maneuver_plan: ManeuverPlan::default(),
-                event_context: EventContext::default(),
-            },
-        )
-        .expect("legacy request should build")
-        .with_legacy_environment(
-            ResolvedEnvironment::from_legacy_bundle(&legacy_spice_provider_bundle(
-                "399",
-                0.0,
-                (0.0, 1200.0),
-                &spice,
-            ))
-            .expect("legacy environment should build"),
-        );
-        let legacy_response = PropagationService::run(
-            PropagationService::prepare(legacy_request).expect("legacy request should prepare"),
-        )
-        .expect("legacy propagation should succeed");
-
-        let scenario_request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-            scenario,
-            spacecraft,
-            state,
-            scenario_options,
-            ManeuverPlan::default(),
-            EventContext::default(),
-        )
-        .expect("scenario-backed request should build");
-        let scenario_response = PropagationService::propagate(scenario_request, ctx)
-            .expect("scenario-backed propagation should succeed");
-
-        assert_state_close(
-            final_state(&legacy_response),
-            final_state(&scenario_response),
-            1.0e-9,
-        );
-    }
-
-    #[test]
     fn scenario_backed_cr3bp_runs_through_canonical_entrypoint() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
@@ -926,79 +708,5 @@ mod tests {
             response.trajectory.frame().origin,
             crate::trajectory::FrameOrigin::SystemBarycenter { .. }
         ));
-    }
-
-    #[test]
-    fn scenario_backed_nbody_matches_legacy_ephemeris_bundle_path() {
-        let spice = MockSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let ctx = Context::new(&spice, &bodies);
-
-        let spacecraft = translational_spacecraft();
-        let state = translational_state(0.0);
-        let legacy_options = propagation_options(vec![0.0, 300.0, 600.0]);
-        let scenario_options = propagation_options(vec![0.0, 300.0, 600.0]);
-        let data = build_nbody_ephemeris_from_registry(
-            &["earth", "moon", "sun"],
-            "earth",
-            0.0,
-            0.0,
-            600.0,
-            256,
-            8192,
-            1.0,
-            &ctx,
-        )
-        .expect("legacy n-body ephemeris should build");
-
-        let legacy_request =
-            PropagationRequest::from_nbody_inputs_with_spacecraft_state_unvalidated(
-                NBodyInputs {
-                    central_mu: data.central_mu,
-                    mus: data.third_body_mus.clone(),
-                    positions: Arc::<[f64]>::from(data.third_body_positions_flat.clone()),
-                    sample_times: Arc::<[f64]>::from(data.sample_times_rel.clone()),
-                },
-                spacecraft.clone(),
-                state.clone(),
-                PropagationParams {
-                    y0: Vec::new(),
-                    t_eval: legacy_options.t_eval.clone(),
-                    integrator: legacy_options.integrator,
-                    perturbations: Vec::new(),
-                    event: legacy_options.event,
-                    diagnostics: legacy_options.diagnostics,
-                    maneuver_plan: ManeuverPlan::default(),
-                    event_context: EventContext::default(),
-                },
-            )
-            .expect("legacy n-body request should build")
-            .with_legacy_environment(
-                ResolvedEnvironment::from_legacy_bundle(&legacy_nbody_provider_bundle(&data))
-                    .expect("legacy environment should build"),
-            );
-        let legacy_response = PropagationService::run(
-            PropagationService::prepare(legacy_request)
-                .expect("legacy n-body request should prepare"),
-        )
-        .expect("legacy n-body propagation should succeed");
-
-        let scenario_request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-            symbolic_nbody_scenario(),
-            spacecraft,
-            state,
-            scenario_options,
-            ManeuverPlan::default(),
-            EventContext::default(),
-        )
-        .expect("scenario-backed n-body request should build");
-        let scenario_response = PropagationService::propagate(scenario_request, ctx)
-            .expect("scenario-backed n-body propagation should succeed");
-
-        assert_state_close(
-            final_state(&legacy_response),
-            final_state(&scenario_response),
-            1.0e-9,
-        );
     }
 }
