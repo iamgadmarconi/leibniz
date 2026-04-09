@@ -10,7 +10,7 @@ use crate::{
         py_arrays::{flat_to_pyarray2, validate_finite_slice, validate_non_empty},
         py_errors::to_py_err,
     },
-    types::{context::PyContext, scenario_spec::PySpacecraftState},
+    types::{context::PyContext, spacecraft::PySpacecraftState},
 };
 
 #[pyclass(from_py_object)]

@@ -20,7 +20,9 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
     numerics::math::{join_state, position, split_pos_vel},
-    objectives::types::{DynamicsMode, PlanResult, PlanningContext, SolverStrategy, StepResult},
+    objectives::types::{
+        DynamicsMode, PlanningContext, PlanningResult, SolverStrategy, StepResult,
+    },
     recipes::types::{CoastUntil, RecipeStep, StepKind},
 };
 
@@ -443,8 +445,8 @@ fn build_dynamics_model(ctx: &PlanningContext) -> LeibnizResult<Box<dyn Dynamics
     }
 }
 
-/// Merge step results into a final PlanResult.
-pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> PlanResult {
+/// Merge step results into a final PlanningResult.
+pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> PlanningResult {
     let mut all_burns = Vec::new();
     let mut total_dv = 0.0;
 
@@ -455,16 +457,18 @@ pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> PlanResult {
 
     let converged = !all_burns.is_empty() || steps.iter().all(|s| s.delta_v == 0.0);
 
-    PlanResult {
-        burns: all_burns,
-        total_delta_v: total_dv,
-        converged,
-        recipe_used: recipe_name.to_string(),
-        steps_completed: steps,
-        diagnostics: None,
-        primer_refined: false,
-        element_targets: None,
-        capture_body: None,
+    PlanningResult {
+        plan: crate::maneuvers::types::ManeuverPlan::from_burns(all_burns),
+        report: crate::objectives::types::PlanningReport {
+            total_delta_v: total_dv,
+            converged,
+            recipe_used: recipe_name.to_string(),
+            steps_completed: steps,
+            diagnostics: None,
+            primer_refined: false,
+            element_targets: None,
+            capture_body: None,
+        },
     }
 }
 
@@ -478,20 +482,19 @@ pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> PlanResult {
 /// Returns the original result unchanged when there are fewer than 2 burns
 /// or when primer analysis/optimization fails.
 pub fn refine_with_primer(
-    result: &PlanResult,
+    result: &PlanningResult,
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
-) -> PlanResult {
+) -> PlanningResult {
     use crate::{
         maneuvers::{
             primer::{PrimerAnalysisSpec, PrimerOptimizationSpec},
             sequence::propagate_with_maneuvers,
-            types::ManeuverPlan,
         },
         propagation::EventOptions,
     };
 
-    if result.burns.len() < 2 {
+    if result.plan.impulsive_burns().count() < 2 {
         return result.clone();
     }
 
@@ -506,11 +509,11 @@ pub fn refine_with_primer(
     // Primer-in-the-loop NLP re-solve for element targeting problems.
     // When element targets are available, re-solve with adjusted burn count
     // based on primer violations instead of heuristic magnitude tweaking.
-    if let Some(ref targets) = result.element_targets
+    if let Some(ref targets) = result.report.element_targets
         && !targets.is_empty()
-        && !result.steps_completed.is_empty()
+        && !result.report.steps_completed.is_empty()
     {
-        let last_step = result.steps_completed.last().unwrap();
+        let last_step = result.report.steps_completed.last().unwrap();
         match solve_element_targeting_with_primer_loop(
             model.as_ref(),
             ctx,
@@ -521,11 +524,12 @@ pub fn refine_with_primer(
             5,
         ) {
             Ok(refined_step) => {
-                if refined_step.delta_v <= result.total_delta_v + 1e-10 {
+                if refined_step.delta_v <= result.report.total_delta_v + 1e-10 {
                     let mut refined = result.clone();
-                    refined.burns = refined_step.burns;
-                    refined.total_delta_v = refined_step.delta_v;
-                    refined.primer_refined = true;
+                    refined.plan =
+                        crate::maneuvers::types::ManeuverPlan::from_burns(refined_step.burns);
+                    refined.report.total_delta_v = refined_step.delta_v;
+                    refined.report.primer_refined = true;
                     return refined;
                 }
             }
@@ -535,19 +539,12 @@ pub fn refine_with_primer(
         }
     }
 
-    let plan = ManeuverPlan::from_burns(result.burns.clone());
+    let plan = result.plan.clone();
 
     // Determine propagation time span from burn epochs.
-    let first_epoch = result
-        .burns
-        .first()
-        .and_then(|b| b.epoch())
-        .unwrap_or(ctx.epoch);
-    let last_epoch = result
-        .burns
-        .last()
-        .and_then(|b| b.epoch())
-        .unwrap_or(ctx.epoch);
+    let burns = plan.impulsive_burns().collect::<Vec<_>>();
+    let first_epoch = burns.first().and_then(|b| b.epoch()).unwrap_or(ctx.epoch);
+    let last_epoch = burns.last().and_then(|b| b.epoch()).unwrap_or(ctx.epoch);
     // Extend slightly past the last burn so the final coast arc is captured.
     let t_end = last_epoch + (last_epoch - first_epoch).max(1.0) * 0.01 + 1.0;
     let t_span = [ctx.epoch, t_end];
@@ -591,7 +588,7 @@ pub fn refine_with_primer(
 
     if analysis.is_optimal {
         let mut confirmed = result.clone();
-        confirmed.primer_refined = true;
+        confirmed.report.primer_refined = true;
         return confirmed;
     }
 
@@ -621,11 +618,11 @@ pub fn refine_with_primer(
     // Accept only if delta-v strictly improved. Accepting "equal delta-v"
     // with modified burn timing can violate trajectory constraints in
     // multi-step plans (e.g., Lambert arc + capture).
-    if primer_result.plan.total_delta_v() < result.total_delta_v - 1e-6 {
+    if primer_result.plan.total_delta_v() < result.report.total_delta_v - 1e-6 {
         let mut refined = result.clone();
-        refined.burns = primer_result.plan.impulsive_burns().cloned().collect();
-        refined.total_delta_v = primer_result.plan.total_delta_v();
-        refined.primer_refined = true;
+        refined.plan = primer_result.plan;
+        refined.report.total_delta_v = refined.plan.total_delta_v();
+        refined.report.primer_refined = true;
         refined
     } else {
         result.clone()

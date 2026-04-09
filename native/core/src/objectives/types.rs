@@ -6,8 +6,12 @@
 use std::sync::Arc;
 
 use crate::{
+    errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
-    maneuvers::types::{EventCondition, ImpulsiveBurnSpec},
+    maneuvers::types::{
+        BurnFrame, BurnTrigger, EventCondition, FrameOriginRef, ImpulsiveBurnSpec, ManeuverCommand,
+        ManeuverPlan,
+    },
     numerics::math::{add3, join_state, split_pos_vel},
     optimization::types::TerminationReason,
     transfers::{kepler::propagate_kep, mga::BodyEphemerisTable},
@@ -304,20 +308,54 @@ impl PlanningContext {
         aor.to_radius(self.central_body_radius.unwrap_or(0.0))
     }
 
-    /// Advance the context state through a list of prior burns using Keplerian
-    /// propagation. Each burn is applied at its epoch, and the state is propagated
-    /// to the next burn (or to the last burn's epoch if it's the final one).
+    /// Advance the context state through a prior maneuver plan using Keplerian
+    /// propagation.
     ///
-    /// This lets the planner work from the post-maneuver state rather than the
-    /// initial state when the user has already planned earlier burns.
-    pub fn advance_through_burns(&mut self, burns: &[ImpulsiveBurnSpec]) {
-        if burns.is_empty() {
-            return;
+    /// Only impulsive commands with fully-resolved inertial semantics are
+    /// supported here. Unsupported prior commands fail explicitly rather than
+    /// being silently degraded.
+    pub fn advance_through_plan(&mut self, plan: &ManeuverPlan) -> LeibnizResult<()> {
+        if plan.is_empty() {
+            return Ok(());
         }
 
-        // Sort burns by epoch
-        let mut sorted: Vec<&ImpulsiveBurnSpec> = burns.iter().collect();
-        sorted.sort_by(|a, b| {
+        let mut resolved_burns = Vec::new();
+        for (index, command) in plan.commands().iter().enumerate() {
+            let burn = match command {
+                ManeuverCommand::Impulsive(burn) => burn,
+                ManeuverCommand::Finite(_) => {
+                    return Err(LeibnizError::validation(format!(
+                        "prior maneuver command {index} is finite-burn and is not yet supported by planning context advancement"
+                    )));
+                }
+            };
+
+            if burn.frame.basis != BurnFrame::Inertial {
+                return Err(LeibnizError::validation(format!(
+                    "prior maneuver command {index} uses a non-inertial burn frame that planning context advancement does not support"
+                )));
+            }
+            if burn.frame.origin != FrameOriginRef::IntegrationOrigin {
+                return Err(LeibnizError::validation(format!(
+                    "prior maneuver command {index} uses a non-integration frame origin that planning context advancement does not support"
+                )));
+            }
+
+            let epoch = match &burn.trigger {
+                BurnTrigger::Epoch(epoch) => *epoch,
+                BurnTrigger::Event(_) => burn.resolved_epoch.ok_or_else(|| {
+                    LeibnizError::validation(format!(
+                        "prior maneuver command {index} must have a resolved epoch for planning context advancement"
+                    ))
+                })?,
+            };
+
+            let mut resolved = burn.clone();
+            resolved.resolved_epoch = Some(epoch);
+            resolved_burns.push(resolved);
+        }
+
+        resolved_burns.sort_by(|a, b| {
             let ea = a.epoch().unwrap_or(0.0);
             let eb = b.epoch().unwrap_or(0.0);
             ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
@@ -326,10 +364,9 @@ impl PlanningContext {
         let (mut r, mut v) = split_pos_vel(&self.state);
         let mut t = self.epoch;
 
-        for burn in &sorted {
+        for burn in &resolved_burns {
             let burn_epoch = burn.epoch().unwrap_or(t);
 
-            // Coast to burn epoch
             let dt = burn_epoch - t;
             if dt > 1.0e-10 {
                 let (r_new, v_new) = propagate_kep(r, v, dt, self.mu);
@@ -338,16 +375,14 @@ impl PlanningContext {
                 t = burn_epoch;
             }
 
-            // Apply burn (inertial frame delta-v added directly to velocity)
             v = add3(v, burn.delta_v);
         }
 
-        // Propagate a tiny bit past the last burn to ensure we're on the new orbit
-        // (avoids being exactly at the burn point where the state is discontinuous)
         let (r_final, v_final) = propagate_kep(r, v, 1.0, self.mu);
 
         self.state = join_state(r_final, v_final);
         self.epoch = t + 1.0;
+        Ok(())
     }
 
     /// Look up a body ephemeris table by name.
@@ -476,25 +511,24 @@ pub struct StepResult {
     pub metadata: Option<TransferMetadata>,
 }
 
+/// Structured report for objective planning.
+#[derive(Debug, Clone)]
+pub struct PlanningReport {
+    pub total_delta_v: f64,
+    pub converged: bool,
+    pub recipe_used: String,
+    pub steps_completed: Vec<StepResult>,
+    pub diagnostics: Option<SolverDiagnostics>,
+    pub primer_refined: bool,
+    pub element_targets: Option<Vec<ElementTarget>>,
+    pub capture_body: Option<String>,
+}
+
 /// Complete result of objective planning.
 #[derive(Debug, Clone)]
-pub struct PlanResult {
-    /// Ordered burns that achieve the objective.
-    pub burns: Vec<ImpulsiveBurnSpec>,
-    /// Total delta-V (km/s).
-    pub total_delta_v: f64,
-    /// Whether the solver converged to a feasible solution.
-    pub converged: bool,
-    /// Name of the recipe that was used.
-    pub recipe_used: String,
-    /// Per-step results.
-    pub steps_completed: Vec<StepResult>,
-    /// Solver diagnostics (from the final/dominant solve).
-    pub diagnostics: Option<SolverDiagnostics>,
-    /// Whether primer vector refinement was applied to this result.
-    pub primer_refined: bool,
-    /// Original element targets, retained for primer-in-the-loop re-optimization.
-    pub element_targets: Option<Vec<ElementTarget>>,
-    /// Body name for VNB capture burns (propagator resolves frame_origin via SPICE).
-    pub capture_body: Option<String>,
+pub struct PlanningResult {
+    /// Canonical executable maneuver plan.
+    pub plan: ManeuverPlan,
+    /// Planning metadata and provenance.
+    pub report: PlanningReport,
 }

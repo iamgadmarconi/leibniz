@@ -8,9 +8,10 @@ import numpy as np
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
+from .context import Context
 from .planner import ManeuverPlan
-from .scenario import CustomDynamics, Scenario
-from .spacecraft import Spacecraft
+from .scenario import Scenario
+from .spacecraft import Spacecraft, SpacecraftState
 from leibniz._native import (
     Integrator as NativeIntegrator,
     DiagnosticsConfig as NativeDiagnosticsConfig,
@@ -115,7 +116,6 @@ class Propagator:
     ) -> None:
         self._config = config or IntegratorConfig()
         self._diagnostics = diagnostics
-        self._ctx = _native.Context()
 
     @property
     def config(self) -> IntegratorConfig:
@@ -144,14 +144,21 @@ class Propagator:
         self,
         scenario: Scenario,
         spacecraft: Spacecraft,
+        state: SpacecraftState,
         time_span: tuple[float, float],
         num_points: int = 1000,
         *,
+        ctx: Context,
         maneuver_plan: ManeuverPlan | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
     ) -> PropagationResult:
         results = self.propagate_batch(
-            scenario, [spacecraft], time_span, num_points,
+            scenario,
+            [spacecraft],
+            [state],
+            time_span,
+            num_points,
+            ctx=ctx,
             maneuver_plans_per_spacecraft=[maneuver_plan] if maneuver_plan else None,
             diagnostics=diagnostics,
         )
@@ -161,14 +168,20 @@ class Propagator:
         self,
         scenario: Scenario,
         spacecraft_list: list[Spacecraft],
+        states: list[SpacecraftState],
         time_span: tuple[float, float],
         num_points: int = 1000,
         *,
+        ctx: Context,
         maneuver_plans_per_spacecraft: list[ManeuverPlan | None] | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
     ) -> list[PropagationResult]:
         if not spacecraft_list:
             return []
+        if len(states) != len(spacecraft_list):
+            raise ValidationError(
+                f"states length ({len(states)}) != spacecraft_list length ({len(spacecraft_list)})"
+            )
 
         maneuver_plans = maneuver_plans_per_spacecraft or [None] * len(spacecraft_list)
         if len(maneuver_plans) != len(spacecraft_list):
@@ -193,18 +206,9 @@ class Propagator:
         integrator = self._config.to_native(max_steps=max_steps)
         scenario_spec = scenario.to_native_spec()
         requests = []
-        for sc, maneuver_plan in zip(spacecraft_list, maneuver_plans):
-            if sc.state is None:
-                raise ValidationError(f"Spacecraft '{sc.name}' has no state. Call set_state() first.")
-
-            native_spacecraft = sc.to_native_spec(
-                y0=sc.state.state_vector if isinstance(scenario.dynamics, CustomDynamics) else None,
-            )
-            native_state = (
-                None
-                if isinstance(scenario.dynamics, CustomDynamics)
-                else sc.to_native_state()
-            )
+        for sc, state, maneuver_plan in zip(spacecraft_list, states, maneuver_plans):
+            native_spacecraft = sc.to_native_spec()
+            native_state = state.to_native_state()
             requests.append(
                 PyPropagationRequest(
                     scenario_spec,
@@ -219,7 +223,7 @@ class Propagator:
                 )
             )
 
-        batch_result = _native.propagate_batch_typed(requests, self._ctx)
+        batch_result = _native.propagate_batch_typed(requests, ctx.native)
 
         results: list[PropagationResult] = []
         for idx, sc in enumerate(spacecraft_list):

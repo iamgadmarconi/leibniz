@@ -51,32 +51,16 @@ pub struct PropagationResponse {
 #[derive(Debug, Clone)]
 enum PreparedFrameOrigin {
     Fixed(FrameOrigin),
-    Cr3bpSystemBarycenter { primary: String, secondary: String },
 }
 
 impl PreparedFrameOrigin {
     fn resolve(request: &PropagationRequest) -> LeibnizResult<Self> {
-        match request.scenario_spec().map(|scenario| &scenario.dynamics) {
-            Some(crate::scenario::DynamicsSpec::Cr3bp {
-                system: Some(system),
-                ..
-            }) => {
-                let system = crate::cr3bp::systems::named_system(system)?;
-                Ok(Self::Cr3bpSystemBarycenter {
-                    primary: system.primary.to_string(),
-                    secondary: system.secondary.to_string(),
-                })
-            }
-            _ => Ok(Self::Fixed(request.frame_origin())),
-        }
+        Ok(Self::Fixed(request.frame_origin()))
     }
 
     fn into_frame_origin(self) -> FrameOrigin {
         match self {
             Self::Fixed(origin) => origin,
-            Self::Cr3bpSystemBarycenter { primary, secondary } => {
-                FrameOrigin::SystemBarycenter { primary, secondary }
-            }
         }
     }
 }
@@ -136,6 +120,10 @@ fn build_trajectory_owned(
     Ok((trajectory, event))
 }
 
+fn should_resample_maneuver_output_to_grid(trajectory: &Trajectory, t_eval: &[f64]) -> bool {
+    t_eval.len() >= 2 && trajectory.times() != t_eval
+}
+
 pub struct PropagationService;
 
 impl PropagationService {
@@ -158,6 +146,23 @@ impl PropagationService {
     ) -> LeibnizResult<PreparedPropagation> {
         let validated = Validatable::validate(request)?;
         PreparedPropagation::from_request_with_context(validated, ctx)
+    }
+
+    pub(crate) fn prepare_from_resolved(
+        request: PropagationRequest,
+        environment: ResolvedEnvironment,
+        model_spec: ModelSpec,
+    ) -> LeibnizResult<PreparedPropagation> {
+        PreparedPropagation::from_resolved(request, environment, model_spec)
+    }
+
+    pub(crate) fn propagate_from_resolved(
+        request: PropagationRequest,
+        environment: ResolvedEnvironment,
+        model_spec: ModelSpec,
+    ) -> LeibnizResult<PropagationResponse> {
+        let prepared = Self::prepare_from_resolved(request, environment, model_spec)?;
+        Self::run(prepared)
     }
 
     pub fn run(prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
@@ -280,7 +285,7 @@ impl PropagationService {
             prepared.epoch_et,
             prepared.origin,
         )?;
-        if trajectory.n_points() != prepared.t_eval.len() && prepared.t_eval.len() >= 2 {
+        if should_resample_maneuver_output_to_grid(&trajectory, &prepared.t_eval) {
             trajectory = trajectory.sample_at(&prepared.t_eval)?;
         }
         let provider_cache_stats = prepared.dynamics.environment.cache_stats();
@@ -392,8 +397,9 @@ impl PreparedPropagation {
                 crate::scenario::DynamicsSpec::TwoBody { .. }
                 | crate::scenario::DynamicsSpec::Cr3bp { .. }
                 | crate::scenario::DynamicsSpec::NBody => {
+                    let inputs = request.execution_inputs()?;
                     let (environment, model_spec) =
-                        resolve_scenario(scenario.as_ref(), &request.t_eval, ctx)?;
+                        resolve_scenario(scenario.as_ref(), &inputs.t_eval, ctx)?;
                     return Self::from_resolved(request, environment, model_spec);
                 }
             }
@@ -447,6 +453,7 @@ impl PreparedPropagation {
         request: PropagationRequest,
         origin: PreparedFrameOrigin,
     ) -> LeibnizResult<(super::request::PropagationModel, PreparedRequestParts)> {
+        let inputs = request.execution_inputs()?;
         let event = request.build_event_fn()?;
         let epoch_et = request.scenario_epoch_et();
         let reference_mass_kg = request
@@ -464,7 +471,7 @@ impl PreparedPropagation {
             .commands()
             .iter()
             .any(ManeuverCommand::is_finite);
-        let mut y0 = request.y0.clone();
+        let mut y0 = inputs.y0;
         if has_finite_burn && y0.len() == 6 {
             let mass_kg = reference_mass_kg.ok_or_else(|| {
                 crate::errors::LeibnizError::validation(
@@ -488,12 +495,8 @@ impl PreparedPropagation {
             initial_state: _,
             scenario: _,
             options: _,
-            y0: _,
-            t_eval,
-            integrator,
-            event: _,
-            event_options,
-            diagnostics,
+            raw_state: _,
+            custom_execution: _,
             maneuver_plan,
             event_context,
             ..
@@ -503,11 +506,11 @@ impl PreparedPropagation {
             PreparedRequestParts {
                 y0,
                 state_layout,
-                t_eval,
-                integrator,
+                t_eval: inputs.t_eval,
+                integrator: inputs.integrator,
                 event,
-                event_options,
-                diagnostics,
+                event_options: inputs.event_options,
+                diagnostics: inputs.diagnostics,
                 maneuver_plan,
                 spacecraft,
                 reference_mass_kg,
@@ -659,7 +662,6 @@ impl PreparedPropagation {
         let Some(nbody) = environment.nbody_ephemeris() else {
             return;
         };
-        let registry = crate::bodies::global_body_registry();
 
         parts.event_context.mu = nbody.central_mu;
         parts.event_context.central_body_index = nbody.central_body_index;
@@ -670,18 +672,8 @@ impl PreparedPropagation {
                 n_bodies: nbody.all_n_bodies,
             });
         parts.event_context.body_names = Some(nbody.body_ids.clone());
-        parts.event_context.body_radii = Some(
-            nbody.body_ids
-                .iter()
-                .map(|body_id| registry.get(body_id).map(|body| body.radius_km).unwrap_or(0.0))
-                .collect(),
-        );
-        parts.event_context.soi_radii = Some(
-            nbody.body_ids
-                .iter()
-                .map(|body_id| registry.soi_km(body_id))
-                .collect(),
-        );
+        parts.event_context.body_radii = Some(nbody.body_radii.clone());
+        parts.event_context.soi_radii = Some(nbody.soi_radii.clone());
     }
 
     fn infer_state_layout(y0: &[f64]) -> StateLayout {
@@ -734,11 +726,11 @@ impl PreparedPropagation {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use super::PropagationService;
+    use super::{PropagationService, should_resample_maneuver_output_to_grid};
     use crate::{
         bodies::BodyRegistry,
         context::Context,
-        dynamics::{HamiltonianModel, PerturbationTransform},
+        dynamics::{HamiltonianModel, PerturbationTransform, context::UnitSystem},
         errors::{LeibnizError, LeibnizResult},
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::{
@@ -761,6 +753,7 @@ mod tests {
         },
         spice::SpiceBackend,
         state_layout::StateLayout,
+        trajectory::{Frame, Trajectory, TrajectoryMetadata},
         units::GravParam,
     };
 
@@ -1032,8 +1025,8 @@ mod tests {
             },
             "CANONICAL",
             None,
-            None,
-            Vec::new(),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
             Vec::new(),
         )
         .expect("scenario-backed Hamiltonian dynamics should validate");
@@ -1101,8 +1094,8 @@ mod tests {
                 },
                 "J2000",
                 Some(0.0),
-                None,
-                Vec::new(),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
                 Vec::new(),
             )
             .expect("custom scenario should build"),
@@ -1143,12 +1136,17 @@ mod tests {
             ScenarioSpec::new(
                 DynamicsSpec::Cr3bp {
                     system: Some("earth_moon".into()),
+                    primary: None,
+                    secondary: None,
                     mu: None,
                 },
                 "EM_ROT",
                 None,
                 None,
-                Vec::new(),
+                vec![
+                    BodyId::new("earth").expect("body id should build"),
+                    BodyId::new("moon").expect("body id should build"),
+                ],
                 Vec::new(),
             )
             .expect("cr3bp scenario should build"),
@@ -1187,12 +1185,17 @@ mod tests {
             ScenarioSpec::new(
                 DynamicsSpec::Cr3bp {
                     system: Some("earth_moon".into()),
+                    primary: None,
+                    secondary: None,
                     mu: None,
                 },
                 "EM_ROT",
                 None,
                 None,
-                Vec::new(),
+                vec![
+                    BodyId::new("earth").expect("body id should build"),
+                    BodyId::new("moon").expect("body id should build"),
+                ],
                 Vec::new(),
             )
             .expect("cr3bp scenario should build"),
@@ -1224,12 +1227,17 @@ mod tests {
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Cr3bp {
                 system: Some("earth_moon".into()),
+                primary: None,
+                secondary: None,
                 mu: None,
             },
             "EM_ROT",
             None,
             None,
-            Vec::new(),
+            vec![
+                BodyId::new("earth").expect("body id should build"),
+                BodyId::new("moon").expect("body id should build"),
+            ],
             Vec::new(),
         )
         .expect("cr3bp scenario should build");
@@ -1263,12 +1271,17 @@ mod tests {
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Cr3bp {
                 system: Some("earth_moon".into()),
+                primary: None,
+                secondary: None,
                 mu: None,
             },
             "EM_ROT",
             Some(0.0),
             Some(earth.clone()),
-            vec![earth.clone()],
+            vec![
+                earth.clone(),
+                BodyId::new("moon").expect("body id should build"),
+            ],
             vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
                 body: earth,
                 degree: 2,
@@ -1496,6 +1509,30 @@ mod tests {
     }
 
     #[test]
+    fn maneuver_output_is_resampled_when_time_grid_differs_at_same_length() {
+        let trajectory = Trajectory::new(
+            vec![0.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+            3,
+            Frame::body_j2000("earth"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 1,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("synthetic trajectory should build");
+
+        assert!(should_resample_maneuver_output_to_grid(
+            &trajectory,
+            &[0.0, 2.0]
+        ));
+    }
+
+    #[test]
     fn finite_burn_plan_augments_state_and_surfaces_thrust_derivatives() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
@@ -1691,6 +1728,51 @@ mod tests {
     }
 
     #[test]
+    fn propagate_from_resolved_runs_the_same_prepare_run_contract() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::NBody,
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![
+                    BodyId::new("earth").expect("body id should build"),
+                    BodyId::new("moon").expect("body id should build"),
+                    BodyId::new("sun").expect("body id should build"),
+                ],
+                Vec::new(),
+            )
+            .expect("n-body scenario should build"),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 300.0, 600.0]),
+            ManeuverPlan::default(),
+            EventContext::default(),
+        )
+        .expect("n-body scenario request should build");
+        let inputs = request.execution_inputs().expect("inputs should derive");
+        let (environment, model_spec) = super::resolve_scenario(
+            request
+                .scenario_spec()
+                .expect("scenario should be stored")
+                .as_ref(),
+            &inputs.t_eval,
+            ctx,
+        )
+        .expect("scenario should resolve");
+
+        let response =
+            PropagationService::propagate_from_resolved(request, environment, model_spec)
+                .expect("pre-resolved propagation should succeed");
+
+        assert_eq!(response.trajectory.n_points(), 3);
+        assert_eq!(response.trajectory.dim(), 6);
+    }
+
+    #[test]
     fn scenario_backed_nbody_prepare_populates_event_context_metadata() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
@@ -1724,16 +1806,43 @@ mod tests {
             .environment
             .nbody_ephemeris()
             .expect("n-body environment should be present");
+        let expected_body_radii = vec![
+            bodies.get("earth").expect("earth should exist").radius_km,
+            bodies.get("moon").expect("moon should exist").radius_km,
+            bodies.get("sun").expect("sun should exist").radius_km,
+        ];
+        let expected_soi_radii = vec![
+            bodies.soi_km("earth"),
+            bodies.soi_km("moon"),
+            bodies.soi_km("sun"),
+        ];
 
         assert_eq!(prepared.event_context.mu, nbody.central_mu);
-        assert_eq!(prepared.event_context.central_body_index, nbody.central_body_index);
+        assert_eq!(
+            prepared.event_context.central_body_index,
+            nbody.central_body_index
+        );
         assert_eq!(
             prepared.event_context.body_names.as_ref(),
             Some(&vec!["earth".into(), "moon".into(), "sun".into()])
         );
         assert_eq!(
-            prepared.event_context.body_positions.as_ref().map(|provider| provider.n_bodies),
+            prepared
+                .event_context
+                .body_positions
+                .as_ref()
+                .map(|provider| provider.n_bodies),
             Some(nbody.all_n_bodies)
+        );
+        assert_eq!(nbody.body_radii, expected_body_radii);
+        assert_eq!(nbody.soi_radii, expected_soi_radii);
+        assert_eq!(
+            prepared.event_context.body_radii.as_ref(),
+            Some(&nbody.body_radii)
+        );
+        assert_eq!(
+            prepared.event_context.soi_radii.as_ref(),
+            Some(&nbody.soi_radii)
         );
     }
 }

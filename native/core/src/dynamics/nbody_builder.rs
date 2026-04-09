@@ -51,6 +51,10 @@ pub struct NBodyEphemerisData {
     /// Canonical body ids in the same order used by `all_positions_flat` and
     /// any derived per-body metadata vectors.
     pub body_ids: Vec<String>,
+    /// Physical body radii aligned with `body_ids`.
+    pub body_radii: Vec<f64>,
+    /// Sphere-of-influence radii aligned with `body_ids`.
+    pub soi_radii: Vec<f64>,
     /// Index of the Sun in the `bodies` input slice, if present.
     pub sun_body_index: Option<usize>,
     /// Index of the central body in the `bodies` input slice.
@@ -106,10 +110,14 @@ pub fn build_nbody_ephemeris_from_registry(
     let registry = ctx.bodies();
     let spice = ctx.spice();
     let mut body_specs = Vec::with_capacity(body_names.len());
+    let mut body_radii = Vec::with_capacity(body_names.len());
+    let mut soi_radii = Vec::with_capacity(body_names.len());
     for &name in body_names {
         let body = registry.get(name).ok_or_else(|| {
             LeibnizError::validation(format!("Unknown body '{name}' in N-body setup"))
         })?;
+        body_radii.push(body.radius_km);
+        soi_radii.push(registry.soi_km(name));
         body_specs.push(NBodyBodySpec {
             name: body.key.clone(),
             spice_id: body.naif_id.to_string(),
@@ -190,6 +198,8 @@ pub fn build_nbody_ephemeris_from_registry(
         all_positions_flat,
         all_n_bodies: body_specs.len(),
         body_ids: body_specs.iter().map(|spec| spec.name.clone()).collect(),
+        body_radii,
+        soi_radii,
         sun_body_index,
         central_body_index: Some(central_idx),
     })
@@ -203,10 +213,7 @@ pub fn build_nbody_ephemeris_from_registry(
 mod tests {
     use super::*;
     use crate::{
-        bodies::BodyRegistry,
-        context::Context,
-        errors::LeibnizResult,
-        spice::SpiceBackend,
+        bodies::BodyRegistry, context::Context, errors::LeibnizResult, spice::SpiceBackend,
     };
 
     #[derive(Clone, Copy)]
@@ -403,7 +410,26 @@ mod tests {
         assert_eq!(ephemeris.central_mu, bodies.get("earth").unwrap().mu_km3_s2);
         assert_eq!(
             ephemeris.third_body_mus,
-            vec![bodies.get("moon").unwrap().mu_km3_s2, bodies.get("sun").unwrap().mu_km3_s2]
+            vec![
+                bodies.get("moon").unwrap().mu_km3_s2,
+                bodies.get("sun").unwrap().mu_km3_s2
+            ]
+        );
+        assert_eq!(
+            ephemeris.body_radii,
+            vec![
+                bodies.get("earth").unwrap().radius_km,
+                bodies.get("moon").unwrap().radius_km,
+                bodies.get("sun").unwrap().radius_km,
+            ]
+        );
+        assert_eq!(
+            ephemeris.soi_radii,
+            vec![
+                bodies.soi_km("earth"),
+                bodies.soi_km("moon"),
+                bodies.soi_km("sun")
+            ]
         );
     }
 }

@@ -340,7 +340,7 @@ fn resolve_dynamics_data(
 ) -> LeibnizResult<ResolvedDynamicsData> {
     match &scenario.dynamics {
         DynamicsSpec::TwoBody { mu } => Ok(ResolvedDynamicsData::TwoBody { mu: mu.raw() }),
-        DynamicsSpec::Cr3bp { system, mu } => {
+        DynamicsSpec::Cr3bp { system, mu, .. } => {
             let resolved_system = system.as_deref().map(named_system).transpose()?;
             let scaling = resolved_system.map(|system| Cr3bpScaling {
                 l_star: system.distance_scale_km,

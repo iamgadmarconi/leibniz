@@ -86,6 +86,8 @@ pub enum DynamicsSpec {
     },
     Cr3bp {
         system: Option<String>,
+        primary: Option<BodyId>,
+        secondary: Option<BodyId>,
         mu: Option<GravParam>,
     },
     NBody,
@@ -106,14 +108,20 @@ impl PartialEq for DynamicsSpec {
             (
                 Self::Cr3bp {
                     system: lhs_system,
+                    primary: lhs_primary,
+                    secondary: lhs_secondary,
                     mu: lhs_mu,
                 },
                 Self::Cr3bp {
                     system: rhs_system,
+                    primary: rhs_primary,
+                    secondary: rhs_secondary,
                     mu: rhs_mu,
                 },
             ) => {
                 lhs_system == rhs_system
+                    && lhs_primary == rhs_primary
+                    && lhs_secondary == rhs_secondary
                     && eq_option_f64(
                         lhs_mu.as_ref().map(|mu| mu.raw()),
                         rhs_mu.as_ref().map(|mu| mu.raw()),
@@ -151,7 +159,7 @@ impl DynamicsSpec {
     pub(crate) fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
         match self {
             Self::TwoBody { mu } => Ok(ModelSpec::TwoBody { mu: *mu }),
-            Self::Cr3bp { system, mu } => {
+            Self::Cr3bp { system, mu, .. } => {
                 let resolved_system = system
                     .as_deref()
                     .map(cr3bp::systems::named_system)
@@ -213,7 +221,12 @@ impl DynamicsSpec {
                 }
                 Ok(())
             }
-            Self::Cr3bp { system, mu } => {
+            Self::Cr3bp {
+                system,
+                primary,
+                secondary,
+                mu,
+            } => {
                 if system.as_ref().is_none_or(|value| value.trim().is_empty()) && mu.is_none() {
                     return Err(LeibnizError::validation(
                         "cr3bp dynamics requires a system or mu",
@@ -232,6 +245,27 @@ impl DynamicsSpec {
                     return Err(LeibnizError::validation(
                         "cr3bp system must be non-empty when provided",
                     ));
+                }
+                if let Some(system_id) = system {
+                    let resolved = cr3bp::systems::named_system(system_id)?;
+                    if let Some(primary) = primary
+                        && !primary.as_str().eq_ignore_ascii_case(resolved.primary)
+                    {
+                        return Err(LeibnizError::validation(format!(
+                            "cr3bp primary body '{}' must match named system '{}'",
+                            primary.as_str(),
+                            resolved.primary
+                        )));
+                    }
+                    if let Some(secondary) = secondary
+                        && !secondary.as_str().eq_ignore_ascii_case(resolved.secondary)
+                    {
+                        return Err(LeibnizError::validation(format!(
+                            "cr3bp secondary body '{}' must match named system '{}'",
+                            secondary.as_str(),
+                            resolved.secondary
+                        )));
+                    }
                 }
                 Ok(())
             }
@@ -718,6 +752,12 @@ impl PartialEq for ScenarioSpec {
 
 impl Eq for ScenarioSpec {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioOrigin {
+    CentralBody(BodyId),
+    SystemBarycenter { primary: BodyId, secondary: BodyId },
+}
+
 impl ScenarioSpec {
     pub fn new(
         dynamics: DynamicsSpec,
@@ -749,14 +789,6 @@ impl ScenarioSpec {
                 "scenario epoch_et must be finite when provided",
             ));
         }
-        if let Some(central_body) = &self.central_body
-            && !self.body_ids.iter().any(|body| body == central_body)
-        {
-            return Err(LeibnizError::validation(format!(
-                "scenario central body '{}' must also appear in body_ids",
-                central_body.as_str()
-            )));
-        }
         for perturbation in &self.perturbations {
             if !self.body_ids.contains(perturbation.body_id()) {
                 return Err(LeibnizError::validation(format!(
@@ -772,16 +804,38 @@ impl ScenarioSpec {
                     "n-body scenario dynamics require epoch_et",
                 ));
             }
-            if self.central_body.is_none() {
-                return Err(LeibnizError::validation(
-                    "n-body scenario dynamics require a central_body",
-                ));
+        }
+        match &self.dynamics {
+            DynamicsSpec::TwoBody { .. } | DynamicsSpec::NBody => {
+                if self.body_ids.is_empty() {
+                    return Err(LeibnizError::validation(
+                        "scenario body_ids must be non-empty",
+                    ));
+                }
+                let central = self
+                    .central_body
+                    .as_ref()
+                    .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
+                if !self.body_ids.iter().any(|body| body == central) {
+                    return Err(LeibnizError::validation(
+                        "scenario central_body must appear in body_ids",
+                    ));
+                }
             }
-            if self.body_ids.is_empty() {
-                return Err(LeibnizError::validation(
-                    "n-body scenario dynamics require at least one body id",
-                ));
+            DynamicsSpec::Cr3bp { .. } => {
+                let origin = self.origin()?;
+                if let ScenarioOrigin::SystemBarycenter { primary, secondary } = origin {
+                    for body in [&primary, &secondary] {
+                        if !self.body_ids.iter().any(|candidate| candidate == body) {
+                            return Err(LeibnizError::validation(format!(
+                                "cr3bp body '{}' must appear in body_ids",
+                                body.as_str()
+                            )));
+                        }
+                    }
+                }
             }
+            DynamicsSpec::Hamiltonian { .. } | DynamicsSpec::Custom { .. } => {}
         }
         if !self.perturbations.is_empty()
             && let Some(message) = self.dynamics.scenario_perturbation_error()
@@ -797,6 +851,38 @@ impl ScenarioSpec {
 
     pub(crate) fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
         self.dynamics.to_model_spec()
+    }
+
+    pub fn origin(&self) -> LeibnizResult<ScenarioOrigin> {
+        match &self.dynamics {
+            DynamicsSpec::Cr3bp {
+                system,
+                primary,
+                secondary,
+                ..
+            } => {
+                if let Some(system_id) = system {
+                    let system = crate::cr3bp::systems::named_system(system_id)?;
+                    return Ok(ScenarioOrigin::SystemBarycenter {
+                        primary: BodyId::new(system.primary)?,
+                        secondary: BodyId::new(system.secondary)?,
+                    });
+                }
+                Ok(ScenarioOrigin::SystemBarycenter {
+                    primary: primary.clone().ok_or_else(|| {
+                        LeibnizError::validation("cr3bp primary body is required")
+                    })?,
+                    secondary: secondary.clone().ok_or_else(|| {
+                        LeibnizError::validation("cr3bp secondary body is required")
+                    })?,
+                })
+            }
+            _ => Ok(ScenarioOrigin::CentralBody(
+                self.central_body
+                    .clone()
+                    .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?,
+            )),
+        }
     }
 
     pub fn expected_dim(&self) -> usize {
@@ -907,6 +993,89 @@ mod tests {
     }
 
     #[test]
+    fn two_body_scenario_requires_central_body_and_body_membership() {
+        let err = ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            "J2000",
+            Some(0.0),
+            None,
+            vec![body("earth")],
+            Vec::new(),
+        )
+        .expect_err("two-body scenario without central_body should fail");
+
+        assert!(
+            err.to_string().contains("central_body"),
+            "unexpected error: {err}"
+        );
+
+        let err = ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            "J2000",
+            Some(0.0),
+            Some(body("earth")),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect_err("two-body scenario without body_ids should fail");
+
+        assert!(
+            err.to_string().contains("body_ids"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn cr3bp_scenario_requires_named_or_explicit_primary_secondary_bodies() {
+        let err = ScenarioSpec::new(
+            DynamicsSpec::Cr3bp {
+                system: None,
+                primary: None,
+                secondary: None,
+                mu: Some(GravParam::new(0.0121505856)),
+            },
+            "EM_ROT",
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect_err("mu-only cr3bp scenario without primary/secondary should fail");
+
+        assert!(
+            err.to_string().contains("primary"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn cr3bp_named_system_rejects_conflicting_explicit_primary_secondary_bodies() {
+        let err = ScenarioSpec::new(
+            DynamicsSpec::Cr3bp {
+                system: Some("earth_moon".into()),
+                primary: Some(body("mars")),
+                secondary: Some(body("phobos")),
+                mu: None,
+            },
+            "EM_ROT",
+            None,
+            None,
+            vec![body("earth"), body("moon"), body("mars"), body("phobos")],
+            Vec::new(),
+        )
+        .expect_err("named CR3BP system should reject conflicting explicit body metadata");
+
+        assert!(
+            err.to_string().contains("must match"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn scenario_spec_accepts_when_all_perturbation_bodies_are_in_body_ids() {
         let scenario = ScenarioSpec::new(
             two_body_dynamics(),
@@ -961,6 +1130,8 @@ mod tests {
             crate::cr3bp::named_system("earth_moon").expect("earth_moon should resolve");
         let dynamics = DynamicsSpec::Cr3bp {
             system: Some("earth_moon".into()),
+            primary: None,
+            secondary: None,
             mu: None,
         };
 

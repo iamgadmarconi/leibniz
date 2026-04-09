@@ -9,13 +9,16 @@ pub mod cr3bp_results;
 pub mod frame_result;
 pub mod frames;
 pub mod integrator;
+pub mod maneuver_command;
 pub mod maneuver_plan;
+pub mod objective_spec;
 pub mod objectives;
 pub mod planning_request;
 pub mod propagation_options;
 pub mod propagation_request;
 pub mod result;
 pub mod scenario_spec;
+pub mod spacecraft;
 pub mod spice_result;
 pub mod trajectory;
 pub mod transfer;
@@ -29,7 +32,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<burn::ImpulsiveBurn>()?;
     m.add_class::<burn::BurnFrame>()?;
     m.add_class::<burn::EventCondition>()?;
+    m.add_class::<maneuver_command::PyManeuverCommand>()?;
     m.add_class::<maneuver_plan::PyManeuverPlan>()?;
+    m.add_class::<objective_spec::PyManeuverObjective>()?;
+    m.add_class::<objective_spec::PyObjectiveConstraints>()?;
+    m.add_class::<objective_spec::PySolverStrategy>()?;
     m.add_class::<cr3bp::OrbitFamily>()?;
     m.add_class::<cr3bp::Zenith>()?;
     m.add_class::<cr3bp::OrbitSeed>()?;
@@ -89,8 +96,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<scenario_spec::PyScenarioEgm2008>()?;
     m.add_class::<scenario_spec::PyScenarioAtmosphericDrag>()?;
     m.add_class::<scenario_spec::PyScenarioSolarRadiationPressure>()?;
-    m.add_class::<scenario_spec::PySpacecraftSpec>()?;
-    m.add_class::<scenario_spec::PySpacecraftState>()?;
+    m.add_class::<spacecraft::PyThrusterSpec>()?;
+    m.add_class::<spacecraft::PyFuelTankSpec>()?;
+    m.add_class::<spacecraft::PyPropulsionSpec>()?;
+    m.add_class::<spacecraft::PySpacecraftSpec>()?;
+    m.add_class::<spacecraft::PySpacecraftState>()?;
     m.add_class::<coverage::Sensor>()?;
     m.add_class::<coverage::GroundStation>()?;
     m.add_class::<coverage::CoverageGrid>()?;
@@ -125,4 +135,25 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<trajectory::PyFrame>()?;
     m.add_class::<spice_result::SpiceBodyStates>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::{prelude::*, types::PyModule};
+
+    use super::register;
+
+    #[test]
+    fn register_exports_maneuver_command_type() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "_test_types").expect("module should build");
+            register(&module).expect("type registration should succeed");
+
+            assert!(
+                module.getattr("PyManeuverCommand").is_ok(),
+                "types::register should export PyManeuverCommand"
+            );
+        });
+    }
 }

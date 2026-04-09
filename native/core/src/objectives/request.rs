@@ -2,12 +2,14 @@ use super::types::{ManeuverObjective, ObjectiveConstraints, PlanningContext, Sol
 use crate::{
     context::Context,
     errors::LeibnizResult,
-    maneuvers::types::ImpulsiveBurnSpec,
-    objectives::{ObjectivePlanner, service::planning_context_from_scenario, types::PlanResult},
+    maneuvers::types::ManeuverPlan,
+    objectives::{
+        ObjectivePlanner, service::planning_context_from_scenario, types::PlanningResult,
+    },
     recipes::types::RecipeInfo,
     scenario::ScenarioSpec,
     spacecraft::{Spacecraft, SpacecraftState, TimeTag},
-    validation::Validated,
+    validation::{Validatable, Validated},
 };
 
 /// Typed request boundary for objective-based maneuver planning.
@@ -17,7 +19,7 @@ pub struct PlanningRequest {
     pub context: PlanningContext,
     pub constraints: ObjectiveConstraints,
     pub strategy: SolverStrategy,
-    pub prior_burns: Vec<ImpulsiveBurnSpec>,
+    pub prior_plan: ManeuverPlan,
 }
 
 impl PlanningRequest {
@@ -26,14 +28,14 @@ impl PlanningRequest {
         context: PlanningContext,
         constraints: ObjectiveConstraints,
         strategy: SolverStrategy,
-        prior_burns: Vec<ImpulsiveBurnSpec>,
+        prior_plan: ManeuverPlan,
     ) -> Self {
         Self {
             objective,
             context,
             constraints,
             strategy,
-            prior_burns,
+            prior_plan,
         }
     }
 
@@ -45,7 +47,7 @@ impl PlanningRequest {
         scenario: Validated<ScenarioSpec>,
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
-        prior_burns: Vec<ImpulsiveBurnSpec>,
+        prior_plan: ManeuverPlan,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
         spacecraft.validate()?;
@@ -62,8 +64,9 @@ impl PlanningRequest {
             .expect("translational state must have 6 elements");
 
         let mut context = planning_context_from_scenario(&scenario, state, state_epoch, ctx)?;
-        if !prior_burns.is_empty() {
-            context.advance_through_burns(&prior_burns);
+        if !prior_plan.is_empty() {
+            prior_plan.clone().validate()?;
+            context.advance_through_plan(&prior_plan)?;
         }
 
         Ok(Self::new(
@@ -71,11 +74,11 @@ impl PlanningRequest {
             context,
             constraints,
             strategy,
-            prior_burns,
+            prior_plan,
         ))
     }
 
-    pub fn plan(&self) -> LeibnizResult<PlanResult> {
+    pub fn plan(&self) -> LeibnizResult<PlanningResult> {
         ObjectivePlanner::new().plan(
             &self.objective,
             &self.constraints,
@@ -95,7 +98,10 @@ mod tests {
         bodies::BodyRegistry,
         context::Context,
         errors::LeibnizResult,
-        maneuvers::types::ImpulsiveBurnSpec,
+        maneuvers::types::{
+            BurnFrame, EventCondition, EventTrigger, ImpulsiveBurnSpec, ManeuverCommand,
+            ManeuverPlan,
+        },
         objectives::{
             CircularizeLocation, ManeuverObjective, ObjectiveConstraints, PlanningRequest,
             SolverStrategy,
@@ -219,7 +225,7 @@ mod tests {
             two_body_scenario(),
             spacecraft(),
             state(),
-            vec![],
+            ManeuverPlan::default(),
             context(),
         )
         .expect("typed planning request should build");
@@ -241,7 +247,7 @@ mod tests {
             two_body_scenario(),
             spacecraft(),
             state(),
-            vec![ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])],
+            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])]),
             context(),
         )
         .expect("typed planning request should build");
@@ -260,11 +266,45 @@ mod tests {
             nbody_scenario(),
             spacecraft(),
             state(),
-            vec![],
+            ManeuverPlan::default(),
             context(),
         )
         .expect("typed planning request should build");
 
         assert!(request.context.body_ephemerides.is_some());
+    }
+
+    #[test]
+    fn planning_request_rejects_unresolved_event_triggered_prior_command() {
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::event_triggered(
+                EventTrigger {
+                    condition: EventCondition::Apoapsis,
+                    occurrence: 1,
+                    window: None,
+                    offset: 0.0,
+                },
+                [0.0, 0.1, 0.0],
+                BurnFrame::Inertial,
+            ),
+        )])
+        .expect("prior plan should build")
+        .into_inner();
+
+        let err = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            two_body_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan,
+            context(),
+        )
+        .expect_err("unresolved prior commands should fail");
+
+        assert!(err.to_string().contains("resolved epoch"));
     }
 }

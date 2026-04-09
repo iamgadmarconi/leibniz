@@ -18,7 +18,9 @@ pub mod batch;
 pub mod footprint;
 pub mod grid;
 pub mod groundtrack;
+pub mod request;
 pub mod sensor;
+pub mod service;
 pub mod station;
 pub mod terminator;
 pub mod types;
@@ -35,9 +37,11 @@ pub use grid::{
     compute_coverage_grid, compute_coverage_grid_multi,
 };
 pub use groundtrack::{GroundTrack, GroundTrackService, body_fixed_rotations, resample_positions};
+pub use request::GroundTrackRequest;
 pub use sensor::{
     FovGeometry, IlluminationRequirement, ObservationConstraints, PointingMode, SensorSpec,
 };
+pub use service::CoverageService;
 pub use station::{
     GroundStationSpec, compute_elevation_series, geodetic_to_ecef_spherical,
     surface_normal_spherical,

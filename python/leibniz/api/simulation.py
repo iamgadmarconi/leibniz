@@ -3,13 +3,14 @@ from typing import Optional
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
+from .context import Context
 from .scenario import Scenario
 from .elements import CartesianElements, KeplerianElements, to_keplerian_series
 from .frames import Frames, GroundTrack
 from .planner import Planner
 from .propagator import Propagator
 from .results import TrajectoryResult
-from .spacecraft import Spacecraft
+from .spacecraft import Spacecraft, SpacecraftState
 
 
 class SimulationResult:
@@ -24,6 +25,7 @@ class SimulationResult:
         self,
         trajectories: dict[str, _native.Trajectory],
         scenario: Scenario,
+        ctx: Context,
         acceleration_diagnostics: Optional[dict[str, _native.AccelerationDiagnostics]] = None,
         resolved_maneuver_epochs: Optional[dict[str, list[float]]] = None,
     ) -> None:
@@ -32,6 +34,7 @@ class SimulationResult:
             name: TrajectoryResult(traj) for name, traj in trajectories.items()
         }
         self._scenario = scenario
+        self._ctx = ctx
         self._accel_diagnostics = acceleration_diagnostics or {}
         self._resolved_maneuver_epochs = resolved_maneuver_epochs or {}
 
@@ -145,7 +148,7 @@ class SimulationResult:
             return float(dynamics.mu)
         cb = self._scenario.central_body
         if cb:
-            body = self._scenario.bodies.get(cb)
+            body = self._ctx.native.bodies().get(cb)
             if body and body.mu:
                 return float(body.mu)
         raise ValueError("Cannot resolve mu from scenario. Use elements.to_keplerian() directly.")
@@ -190,11 +193,14 @@ class Simulation:
         self,
         scenario: Scenario,
         *,
+        ctx: Context,
         propagator: Optional[Propagator] = None,
     ) -> None:
         self._scenario = scenario
+        self._ctx = ctx
         self._propagator = propagator or Propagator()
         self._spacecraft: dict[str, Spacecraft] = {}
+        self._states: dict[str, SpacecraftState] = {}
         self._planners: dict[str, Planner] = {}
 
     # -- Properties ----------------------------------------------------------
@@ -220,18 +226,20 @@ class Simulation:
     def add_spacecraft(
         self,
         sc: Spacecraft,
+        state: SpacecraftState,
         planner: Optional[Planner] = None,
     ) -> Simulation:
         if sc.name in self._spacecraft:
             raise ValidationError(f"Spacecraft '{sc.name}' already in simulation.")
         self._spacecraft[sc.name] = sc
+        self._states[sc.name] = state
         if planner is not None:
             self._planners[sc.name] = planner
         return self
 
-    def add_spacecraft_many(self, spacecraft: list[Spacecraft]) -> Simulation:
-        for sc in spacecraft:
-            self.add_spacecraft(sc)
+    def add_spacecraft_many(self, spacecraft: list[tuple[Spacecraft, SpacecraftState]]) -> Simulation:
+        for sc, state in spacecraft:
+            self.add_spacecraft(sc, state)
         return self
 
     def set_planner(self, spacecraft_name: str, planner: Planner) -> Simulation:
@@ -265,13 +273,19 @@ class Simulation:
 
         names = list(self._spacecraft.keys())
         spacecraft_list = list(self._spacecraft.values())
+        states = [self._states[name] for name in names]
         maneuver_plans = [
             planner.maneuver_plan if (planner := self._planners.get(n)) and planner.has_burns else None
             for n in names
         ]
 
         prop_results = self._propagator.propagate_batch(
-            self._scenario, spacecraft_list, time_span, num_points,
+            self._scenario,
+            spacecraft_list,
+            states,
+            time_span,
+            num_points,
+            ctx=self._ctx,
             maneuver_plans_per_spacecraft=maneuver_plans,
         )
 
@@ -286,7 +300,7 @@ class Simulation:
                 resolved_epochs[name] = prop_result.resolved_maneuver_epochs
 
         return SimulationResult(
-            trajectories, self._scenario, accel_diagnostics,
+            trajectories, self._scenario, self._ctx, accel_diagnostics,
             resolved_epochs or None,
         )
 

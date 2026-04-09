@@ -418,6 +418,29 @@ impl SpacecraftState {
         Ok(state)
     }
 
+    pub fn arbitrary(
+        time: TimeTag,
+        frame: FrameSpec,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        mass_kg: Option<f64>,
+        additional_state: Vec<f64>,
+    ) -> LeibnizResult<Self> {
+        let state = Self {
+            time,
+            frame,
+            state_layout: StateLayout::Arbitrary,
+            position,
+            velocity,
+            mass_kg,
+            attitude: None,
+            angular_rate: None,
+            additional_state,
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
     pub fn from_state_vector(
         time: TimeTag,
         frame: FrameSpec,
@@ -905,6 +928,29 @@ mod tests {
         .expect("mass state should round-trip");
 
         assert_eq!(round_tripped, state);
+    }
+
+    #[test]
+    fn arbitrary_constructor_preserves_encoded_state_vector() {
+        let state = SpacecraftState::arbitrary(
+            TimeTag::RelativeSeconds(15.0),
+            FrameSpec::physical("J2000"),
+            [7000.0, 1.0, -2.0],
+            [0.1, 7.4, -0.3],
+            None,
+            vec![9.0, 10.0],
+        )
+        .expect("arbitrary state should build");
+
+        assert_eq!(
+            state.state_layout,
+            crate::state_layout::StateLayout::Arbitrary
+        );
+        assert_eq!(
+            state.to_state_vector(),
+            vec![7000.0, 1.0, -2.0, 0.1, 7.4, -0.3, 9.0, 10.0]
+        );
+        assert_eq!(state.expected_dim(), None);
     }
 
     #[test]

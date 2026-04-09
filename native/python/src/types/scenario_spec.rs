@@ -16,19 +16,15 @@ use native_core::{
         SrpResolutionOverrides as CoreSrpResolutionOverrides,
         ZonalGravityOverrides as CoreZonalGravityOverrides,
     },
-    spacecraft::{
-        FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
-        PhysicalProperties as CorePhysicalProperties, PropulsionSystem as CorePropulsionSystem,
-        Spacecraft as CoreSpacecraft, SpacecraftState as CoreSpacecraftState,
-        ThrusterSpec as CoreThrusterSpec, TimeTag,
-    },
-    state_layout::StateLayout,
     units::{AngleDeg, BodyRadiusKm, GravParam},
     validation::Validated,
 };
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::types::context::PyContext;
+#[cfg(test)]
+use crate::types::spacecraft::{PyFuelTankTransport, PyPropulsionTransport, PyThrusterTransport};
+pub use crate::types::spacecraft::{PySpacecraftSpec, PySpacecraftState};
 
 #[derive(Debug, Clone)]
 enum PyScenarioZonalHarmonicsPayload {
@@ -110,6 +106,15 @@ impl PyScenarioZonalHarmonics {
     }
 
     #[staticmethod]
+    #[pyo3(signature = (body_name, degree))]
+    fn declarative(body_name: &str, degree: usize) -> PyResult<Self> {
+        Ok(Self {
+            body_name: body_name.to_ascii_lowercase(),
+            payload: PyScenarioZonalHarmonicsPayload::Declarative { degree },
+        })
+    }
+
+    #[staticmethod]
     #[pyo3(signature = (body_name, degree, ctx))]
     fn for_body(body_name: &str, degree: usize, ctx: &PyContext) -> PyResult<Self> {
         let registry = ctx.inner.bodies();
@@ -163,6 +168,24 @@ impl PyScenarioEgm2008 {
                 order,
             },
         }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (body_name, degree, order = None, coeff_path = None))]
+    fn declarative(
+        body_name: &str,
+        degree: usize,
+        order: Option<usize>,
+        coeff_path: Option<String>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            body_name: body_name.to_ascii_lowercase(),
+            payload: PyScenarioEgm2008Payload::Declarative {
+                degree,
+                order,
+                coeff_path,
+            },
+        })
     }
 
     #[staticmethod]
@@ -289,6 +312,86 @@ impl PyScenarioAtmosphericDrag {
                 body_radius_km,
                 omega,
             },
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        body_name,
+        atmosphere = "exponential",
+        rho0 = 1.225,
+        h0 = 0.0,
+        scale_height = 8.5,
+        f107 = 150.0,
+        f107a = None,
+        ap = 4.0,
+        ap_history = None,
+        epoch_day = 1.0,
+        epoch_utsec = 0.0,
+        weather_sample_times = None,
+        f107_series = None,
+        f107a_series = None,
+        ap_series_flat = None,
+        allow_fallback = false
+    ))]
+    #[expect(clippy::too_many_arguments)]
+    fn declarative(
+        body_name: &str,
+        atmosphere: &str,
+        rho0: f64,
+        h0: f64,
+        scale_height: f64,
+        f107: f64,
+        f107a: Option<f64>,
+        ap: f64,
+        ap_history: Option<Vec<f64>>,
+        epoch_day: f64,
+        epoch_utsec: f64,
+        weather_sample_times: Option<Vec<f64>>,
+        f107_series: Option<Vec<f64>>,
+        f107a_series: Option<Vec<f64>>,
+        ap_series_flat: Option<Vec<f64>>,
+        allow_fallback: bool,
+    ) -> PyResult<Self> {
+        let atmosphere_name = normalize_atmosphere_name(atmosphere);
+        let atmosphere = if atmosphere_name == "nrlmsis21" {
+            let ap_history = if let Some(values) = ap_history {
+                if values.len() != WEATHER_AP_STRIDE {
+                    return Err(PyValueError::new_err("ap_history must have 7 elements"));
+                }
+                Some([
+                    values[0], values[1], values[2], values[3], values[4], values[5], values[6],
+                ])
+            } else {
+                None
+            };
+            AtmosphereConfig::nrlmsis21_from_inputs(
+                f107,
+                f107a.unwrap_or(f107),
+                ap,
+                ap_history,
+                epoch_day,
+                epoch_utsec,
+                weather_sample_times.map(Arc::<[f64]>::from),
+                f107_series.map(Arc::<[f64]>::from),
+                f107a_series.map(Arc::<[f64]>::from),
+                ap_series_flat.map(Arc::<[f64]>::from),
+                allow_fallback,
+                ExponentialAtmosphereConfig {
+                    rho0,
+                    h0,
+                    scale_height,
+                },
+            )
+            .map_err(|err| PyValueError::new_err(err.to_string()))?
+        } else {
+            AtmosphereConfig::exponential(rho0, h0, scale_height)
+        };
+
+        Ok(Self {
+            body_name: body_name.to_ascii_lowercase(),
+            atmosphere,
+            payload: PyScenarioAtmosphericDragPayload::Declarative,
         })
     }
 
@@ -428,6 +531,22 @@ impl PyScenarioSolarRadiationPressure {
     }
 
     #[staticmethod]
+    #[pyo3(signature = (body_name, eclipse_model = "conical"))]
+    fn declarative(body_name: &str, eclipse_model: &str) -> PyResult<Self> {
+        let eclipse_model = CoreEclipseModel::parse(eclipse_model).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "eclipse_model must be one of {}, got '{eclipse_model}'",
+                CoreEclipseModel::supported_ids().join("|")
+            ))
+        })?;
+        Ok(Self {
+            body_name: body_name.to_ascii_lowercase(),
+            eclipse_model,
+            payload: PyScenarioSolarRadiationPressurePayload::Declarative,
+        })
+    }
+
+    #[staticmethod]
     #[pyo3(signature = (body_name, ctx, eclipse_model = "conical"))]
     fn for_body(body_name: &str, ctx: &PyContext, eclipse_model: &str) -> PyResult<Self> {
         let registry = ctx.inner.bodies();
@@ -461,6 +580,8 @@ enum PyDynamicsPayload {
     },
     Cr3bp {
         system: Option<String>,
+        primary_body: Option<String>,
+        secondary_body: Option<String>,
         mu: Option<f64>,
     },
     NBody,
@@ -485,9 +606,17 @@ impl PyDynamicsSpec {
     }
 
     #[staticmethod]
-    #[pyo3(name = "cr3bp")]
-    fn py_cr3bp(system: Option<String>, mu: Option<f64>) -> Self {
-        Self::cr3bp(system, mu)
+    #[pyo3(
+        name = "cr3bp",
+        signature = (system = None, mu = None, primary_body = None, secondary_body = None)
+    )]
+    fn py_cr3bp(
+        system: Option<String>,
+        mu: Option<f64>,
+        primary_body: Option<String>,
+        secondary_body: Option<String>,
+    ) -> Self {
+        Self::cr3bp_with_bodies(system, mu, primary_body, secondary_body)
     }
 
     #[staticmethod]
@@ -591,234 +720,6 @@ fn canonical_scenario_epoch_et(
     }
 }
 
-fn require_dict_item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-    dict.get_item(key)?
-        .ok_or_else(|| PyValueError::new_err(format!("propulsion is missing key '{key}'")))
-}
-
-fn extract_vec3(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<[f64; 3]> {
-    let values: Vec<f64> = require_dict_item(dict, key)?.extract()?;
-    if values.len() != 3 {
-        return Err(PyValueError::new_err(format!(
-            "propulsion field '{key}' must have exactly 3 elements"
-        )));
-    }
-    Ok([values[0], values[1], values[2]])
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PyThrusterTransport {
-    name: String,
-    position_b: [f64; 3],
-    direction_b: [f64; 3],
-    max_thrust_n: f64,
-    isp_s: f64,
-}
-
-impl PyThrusterTransport {
-    fn from_dict(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
-        Ok(Self {
-            name: require_dict_item(dict, "name")?.extract()?,
-            position_b: extract_vec3(dict, "position_b")?,
-            direction_b: extract_vec3(dict, "direction_b")?,
-            max_thrust_n: require_dict_item(dict, "max_thrust_n")?.extract()?,
-            isp_s: require_dict_item(dict, "isp_s")?.extract()?,
-        })
-    }
-
-    fn to_core(&self) -> CoreThrusterSpec {
-        CoreThrusterSpec {
-            name: self.name.clone(),
-            position_b: self.position_b,
-            direction_b: self.direction_b,
-            max_thrust_n: self.max_thrust_n,
-            isp_s: self.isp_s,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PyFuelTankTransport {
-    name: String,
-    fuel_mass_kg: f64,
-}
-
-impl PyFuelTankTransport {
-    fn from_dict(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
-        Ok(Self {
-            name: require_dict_item(dict, "name")?.extract()?,
-            fuel_mass_kg: require_dict_item(dict, "fuel_mass_kg")?.extract()?,
-        })
-    }
-
-    fn to_core(&self) -> CoreFuelTank {
-        CoreFuelTank {
-            name: self.name.clone(),
-            fuel_mass_kg: self.fuel_mass_kg,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PyPropulsionTransport {
-    thrusters: Vec<PyThrusterTransport>,
-    tanks: Vec<PyFuelTankTransport>,
-    thruster_tank_map: Vec<usize>,
-}
-
-impl PyPropulsionTransport {
-    fn from_py(py: Python<'_>, raw: Py<PyAny>) -> PyResult<Self> {
-        let dict = raw.bind(py).cast::<PyDict>()?;
-        let thruster_payloads: Vec<Py<PyAny>> = require_dict_item(dict, "thrusters")?.extract()?;
-        let tank_payloads: Vec<Py<PyAny>> = require_dict_item(dict, "tanks")?.extract()?;
-        let thruster_tank_map = require_dict_item(dict, "thruster_tank_map")?.extract()?;
-
-        let thrusters = thruster_payloads
-            .iter()
-            .map(|payload| PyThrusterTransport::from_dict(payload.bind(py).cast::<PyDict>()?))
-            .collect::<PyResult<Vec<_>>>()?;
-        let tanks = tank_payloads
-            .iter()
-            .map(|payload| PyFuelTankTransport::from_dict(payload.bind(py).cast::<PyDict>()?))
-            .collect::<PyResult<Vec<_>>>()?;
-
-        Ok(Self {
-            thrusters,
-            tanks,
-            thruster_tank_map,
-        })
-    }
-
-    fn to_core(&self) -> CorePropulsionSystem {
-        CorePropulsionSystem {
-            tanks: self
-                .tanks
-                .iter()
-                .map(PyFuelTankTransport::to_core)
-                .collect(),
-            thrusters: self
-                .thrusters
-                .iter()
-                .map(PyThrusterTransport::to_core)
-                .collect(),
-            thruster_tank_map: self.thruster_tank_map.clone(),
-        }
-    }
-}
-
-#[pyclass(from_py_object)]
-#[derive(Debug, Clone)]
-pub struct PySpacecraftSpec {
-    pub(crate) name: String,
-    pub(crate) mass_kg: f64,
-    pub(crate) area_m2: f64,
-    pub(crate) cd: f64,
-    pub(crate) cr: f64,
-    /// Optional raw state vector used for custom-dynamics requests.
-    pub(crate) y0: Option<Vec<f64>>,
-    pub(crate) propulsion: Option<PyPropulsionTransport>,
-}
-
-#[pymethods]
-impl PySpacecraftSpec {
-    #[new]
-    #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, y0 = None, propulsion = None))]
-    fn new(
-        py: Python<'_>,
-        name: String,
-        mass_kg: f64,
-        area_m2: f64,
-        cd: f64,
-        cr: f64,
-        y0: Option<Vec<f64>>,
-        propulsion: Option<Py<PyAny>>,
-    ) -> PyResult<Self> {
-        Self::from_parts(
-            name,
-            mass_kg,
-            area_m2,
-            cd,
-            cr,
-            y0,
-            propulsion
-                .map(|payload| PyPropulsionTransport::from_py(py, payload))
-                .transpose()?,
-        )
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "PySpacecraftSpec(name={}, has_y0={}, has_propulsion={})",
-            self.name,
-            self.y0.is_some(),
-            self.propulsion.is_some()
-        )
-    }
-}
-
-#[pyclass(from_py_object)]
-#[derive(Debug, Clone)]
-pub struct PySpacecraftState {
-    pub(crate) position: [f64; 3],
-    pub(crate) velocity: [f64; 3],
-    pub(crate) mass_kg: Option<f64>,
-    pub(crate) additional_state: Vec<f64>,
-    pub(crate) frame: String,
-    pub(crate) epoch: Option<f64>,
-    pub(crate) state_layout: String,
-}
-
-#[pymethods]
-impl PySpacecraftState {
-    #[new]
-    #[pyo3(signature = (state_vector, frame = "J2000", epoch = None))]
-    fn new(state_vector: Vec<f64>, frame: &str, epoch: Option<f64>) -> PyResult<Self> {
-        Self::from_parts(state_vector, frame.to_string(), epoch)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "PySpacecraftState(frame={}, epoch={:?})",
-            self.frame, self.epoch
-        )
-    }
-
-    #[getter]
-    fn position(&self) -> Vec<f64> {
-        self.position.to_vec()
-    }
-
-    #[getter]
-    fn velocity(&self) -> Vec<f64> {
-        self.velocity.to_vec()
-    }
-
-    #[getter]
-    fn mass_kg(&self) -> Option<f64> {
-        self.mass_kg
-    }
-
-    #[getter]
-    fn additional_state(&self) -> Vec<f64> {
-        self.additional_state.clone()
-    }
-
-    #[getter]
-    fn frame(&self) -> String {
-        self.frame.clone()
-    }
-
-    #[getter]
-    fn epoch(&self) -> Option<f64> {
-        self.epoch
-    }
-
-    #[getter]
-    fn state_layout(&self) -> String {
-        self.state_layout.clone()
-    }
-}
-
 impl PyScenarioSpec {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
@@ -837,6 +738,38 @@ impl PyScenarioSpec {
             if central_body.is_none() {
                 return Err(PyValueError::new_err(
                     "nbody dynamics requires central_body",
+                ));
+            }
+        }
+
+        if dynamics.is_two_body() {
+            if body_names.as_ref().is_none_or(|names| names.is_empty()) {
+                return Err(PyValueError::new_err(
+                    "two_body dynamics requires body_names",
+                ));
+            }
+            if central_body.is_none() {
+                return Err(PyValueError::new_err(
+                    "two_body dynamics requires central_body",
+                ));
+            }
+        }
+
+        if let PyDynamicsPayload::Cr3bp {
+            system,
+            primary_body,
+            secondary_body,
+            ..
+        } = &dynamics.payload
+        {
+            if body_names.as_ref().is_none_or(|names| names.is_empty()) {
+                return Err(PyValueError::new_err("cr3bp dynamics requires body_names"));
+            }
+            if system.as_ref().is_none_or(|value| value.trim().is_empty())
+                && (primary_body.is_none() || secondary_body.is_none())
+            {
+                return Err(PyValueError::new_err(
+                    "cr3bp dynamics requires a named system or explicit primary_body and secondary_body",
                 ));
             }
         }
@@ -908,8 +841,22 @@ impl PyDynamicsSpec {
     }
 
     pub(crate) fn cr3bp(system: Option<String>, mu: Option<f64>) -> Self {
+        Self::cr3bp_with_bodies(system, mu, None, None)
+    }
+
+    pub(crate) fn cr3bp_with_bodies(
+        system: Option<String>,
+        mu: Option<f64>,
+        primary_body: Option<String>,
+        secondary_body: Option<String>,
+    ) -> Self {
         Self {
-            payload: PyDynamicsPayload::Cr3bp { system, mu },
+            payload: PyDynamicsPayload::Cr3bp {
+                system,
+                primary_body,
+                secondary_body,
+                mu,
+            },
         }
     }
 
@@ -937,12 +884,12 @@ impl PyDynamicsSpec {
         }
     }
 
-    pub(crate) fn is_custom(&self) -> bool {
-        matches!(self.payload, PyDynamicsPayload::Custom { .. })
-    }
-
     pub(crate) fn is_nbody(&self) -> bool {
         matches!(self.payload, PyDynamicsPayload::NBody)
+    }
+
+    pub(crate) fn is_two_body(&self) -> bool {
+        matches!(self.payload, PyDynamicsPayload::TwoBody { .. })
     }
 
     pub(crate) fn to_core(&self) -> PyResult<CoreDynamicsSpec> {
@@ -950,10 +897,40 @@ impl PyDynamicsSpec {
             PyDynamicsPayload::TwoBody { mu } => CoreDynamicsSpec::TwoBody {
                 mu: GravParam::new(*mu),
             },
-            PyDynamicsPayload::Cr3bp { system, mu } => CoreDynamicsSpec::Cr3bp {
-                system: system.clone(),
-                mu: mu.map(GravParam::new),
-            },
+            PyDynamicsPayload::Cr3bp {
+                system,
+                primary_body,
+                secondary_body,
+                mu,
+            } => {
+                let resolved_system = system
+                    .as_deref()
+                    .map(native_core::cr3bp::named_system)
+                    .transpose()
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                let resolved_primary = primary_body.clone().or_else(|| {
+                    resolved_system
+                        .as_ref()
+                        .map(|system| system.primary.to_string())
+                });
+                let resolved_secondary = secondary_body.clone().or_else(|| {
+                    resolved_system
+                        .as_ref()
+                        .map(|system| system.secondary.to_string())
+                });
+                CoreDynamicsSpec::Cr3bp {
+                    system: system.clone(),
+                    primary: resolved_primary
+                        .map(CoreBodyId::new)
+                        .transpose()
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?,
+                    secondary: resolved_secondary
+                        .map(CoreBodyId::new)
+                        .transpose()
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?,
+                    mu: mu.map(GravParam::new),
+                }
+            }
             PyDynamicsPayload::NBody => CoreDynamicsSpec::NBody,
             PyDynamicsPayload::Custom {
                 equations,
@@ -963,174 +940,6 @@ impl PyDynamicsSpec {
                 constants: constants.clone(),
             },
         })
-    }
-}
-
-impl PySpacecraftSpec {
-    pub(crate) fn from_parts(
-        name: String,
-        mass_kg: f64,
-        area_m2: f64,
-        cd: f64,
-        cr: f64,
-        y0: Option<Vec<f64>>,
-        propulsion: Option<PyPropulsionTransport>,
-    ) -> PyResult<Self> {
-        if let Some(state_vector) = y0.as_ref() {
-            if state_vector.is_empty() {
-                return Err(PyValueError::new_err(
-                    "y0 must contain at least one state value",
-                ));
-            }
-            if state_vector.iter().any(|value| !value.is_finite()) {
-                return Err(PyValueError::new_err("y0 must contain only finite values"));
-            }
-        }
-
-        Ok(Self {
-            name,
-            mass_kg,
-            area_m2,
-            cd,
-            cr,
-            y0,
-            propulsion,
-        })
-    }
-
-    pub(crate) fn to_core_propulsion(&self) -> PyResult<Option<CorePropulsionSystem>> {
-        match &self.propulsion {
-            Some(propulsion) => {
-                let core = propulsion.to_core();
-                core.validate()
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                Ok(Some(core))
-            }
-            None => Ok(None),
-        }
-    }
-
-    pub(crate) fn to_core_spacecraft(&self) -> PyResult<CoreSpacecraft> {
-        let physical = CorePhysicalProperties::new(self.mass_kg, self.area_m2, self.cd, self.cr)
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        let mut spacecraft =
-            CoreSpacecraft::new(physical).map_err(|err| PyValueError::new_err(err.to_string()))?;
-        if let Some(propulsion) = self.to_core_propulsion()? {
-            spacecraft = spacecraft.with_propulsion(propulsion);
-        }
-        spacecraft
-            .validate()
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        Ok(spacecraft)
-    }
-
-    pub(crate) fn legacy_y0(&self) -> PyResult<&[f64]> {
-        self.y0.as_deref().ok_or_else(|| {
-            PyValueError::new_err(
-                "spacecraft y0 is required when the typed request omits a typed spacecraft state",
-            )
-        })
-    }
-}
-
-impl PySpacecraftState {
-    pub(crate) fn from_parts(
-        state_vector: Vec<f64>,
-        frame: String,
-        epoch: Option<f64>,
-    ) -> PyResult<Self> {
-        if state_vector.len() != 6 && state_vector.len() != 7 {
-            return Err(PyValueError::new_err(
-                "state_vector must have exactly 6 or 7 elements (position + velocity [+ mass])",
-            ));
-        }
-        Ok(Self {
-            position: [state_vector[0], state_vector[1], state_vector[2]],
-            velocity: [state_vector[3], state_vector[4], state_vector[5]],
-            mass_kg: state_vector.get(6).copied(),
-            additional_state: Vec::new(),
-            frame,
-            epoch,
-            state_layout: match state_vector.len() {
-                6 => "translational6".to_string(),
-                7 => "translational_mass7".to_string(),
-                _ => unreachable!("state_vector length already validated"),
-            },
-        })
-    }
-
-    pub(crate) fn from_core_state(state: CoreSpacecraftState) -> Self {
-        let epoch = match state.time {
-            TimeTag::EphemerisTime(value)
-            | TimeTag::RelativeSeconds(value)
-            | TimeTag::Nondimensional(value) => Some(value),
-        };
-        Self {
-            position: state.position,
-            velocity: state.velocity,
-            mass_kg: state.mass_kg,
-            additional_state: state.additional_state,
-            frame: state.frame.name,
-            epoch,
-            state_layout: state_layout_name(state.state_layout).to_string(),
-        }
-    }
-
-    pub(crate) fn state_vector(&self) -> Vec<f64> {
-        match self.state_layout.as_str() {
-            "translational6" => {
-                let mut state = Vec::with_capacity(6);
-                state.extend_from_slice(&self.position);
-                state.extend_from_slice(&self.velocity);
-                state
-            }
-            "translational_mass7" => {
-                let mut state = Vec::with_capacity(7);
-                state.extend_from_slice(&self.position);
-                state.extend_from_slice(&self.velocity);
-                if let Some(mass_kg) = self.mass_kg {
-                    state.push(mass_kg);
-                }
-                state
-            }
-            "variational42" => {
-                let mut state = Vec::with_capacity(42);
-                state.extend_from_slice(&self.additional_state);
-                state.extend_from_slice(&self.position);
-                state.extend_from_slice(&self.velocity);
-                state
-            }
-            _ => {
-                let mut state = Vec::with_capacity(
-                    6 + usize::from(self.mass_kg.is_some()) + self.additional_state.len(),
-                );
-                state.extend_from_slice(&self.position);
-                state.extend_from_slice(&self.velocity);
-                if let Some(mass_kg) = self.mass_kg {
-                    state.push(mass_kg);
-                }
-                state.extend_from_slice(&self.additional_state);
-                state
-            }
-        }
-    }
-
-    pub(crate) fn to_core_state(
-        &self,
-        time: TimeTag,
-        frame: CoreFrameSpec,
-    ) -> PyResult<CoreSpacecraftState> {
-        CoreSpacecraftState::from_state_vector(time, frame, self.state_vector())
-            .map_err(|err| PyValueError::new_err(err.to_string()))
-    }
-}
-
-fn state_layout_name(state_layout: StateLayout) -> &'static str {
-    match state_layout {
-        StateLayout::Translational6 => "translational6",
-        StateLayout::TranslationalMass7 => "translational_mass7",
-        StateLayout::Variational42 => "variational42",
-        StateLayout::Arbitrary => "arbitrary",
     }
 }
 
@@ -1264,8 +1073,9 @@ mod tests {
         context::Context,
         errors::LeibnizResult,
         spacecraft::{
-            FuelTank as CoreFuelTank, PropulsionSystem as CorePropulsionSystem,
-            ThrusterSpec as CoreThrusterSpec,
+            FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
+            PropulsionSystem as CorePropulsionSystem, SpacecraftState as CoreSpacecraftState,
+            ThrusterSpec as CoreThrusterSpec, TimeTag,
         },
         spice::SpiceBackend,
     };
@@ -1364,6 +1174,60 @@ mod tests {
         .expect("legacy nbody epoch alias should normalize");
 
         assert_eq!(spec.epoch_et, Some(10.0));
+    }
+
+    #[test]
+    fn py_scenario_spec_rejects_two_body_without_complete_world_metadata() {
+        Python::initialize();
+        let err = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::two_body(398600.4418),
+            Some(vec!["earth".into(), "moon".into()]),
+            None,
+            Some(0.0),
+            None,
+            "J2000".into(),
+            None,
+        )
+        .expect_err("two-body DTO without central_body should fail");
+        assert!(
+            err.to_string().contains("central_body"),
+            "unexpected error: {err}"
+        );
+
+        let err = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::two_body(398600.4418),
+            None,
+            None,
+            Some(0.0),
+            Some("earth".into()),
+            "J2000".into(),
+            None,
+        )
+        .expect_err("two-body DTO without body_names should fail");
+        assert!(
+            err.to_string().contains("body_names"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn py_scenario_spec_rejects_cr3bp_without_body_names() {
+        Python::initialize();
+        let err = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
+            None,
+            None,
+            None,
+            None,
+            "EM_ROT".into(),
+            None,
+        )
+        .expect_err("cr3bp DTO without body_names should fail");
+
+        assert!(
+            err.to_string().contains("body_names"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1470,7 +1334,6 @@ mod tests {
             12.0,
             2.2,
             1.3,
-            None,
             Some(explicit_propulsion()),
         )
         .expect("spacecraft should build");
@@ -1523,7 +1386,6 @@ mod tests {
             10.0,
             2.2,
             1.2,
-            None,
             Some(PyPropulsionTransport {
                 thrusters: vec![thruster(
                     "RCS-1",
@@ -1554,7 +1416,6 @@ mod tests {
             10.0,
             2.2,
             1.2,
-            None,
             Some(PyPropulsionTransport {
                 thrusters: Vec::new(),
                 tanks: vec![tank("main-tank", 4.0)],
@@ -1580,14 +1441,15 @@ mod tests {
         .expect("7-element state should build");
 
         let core = state
-            .to_core_state(
-                TimeTag::EphemerisTime(0.0),
-                CoreFrameSpec::physical("J2000"),
-            )
+            .to_core_state()
             .expect("7-element state should convert to core");
 
         assert_eq!(state.state_vector().len(), 7);
+        assert_eq!(state.frame_semantics, "physical_cartesian");
+        assert_eq!(state.time_tag, "ephemeris_time");
         assert_eq!(core.mass_kg, Some(450.0));
+        assert_eq!(core.time, TimeTag::EphemerisTime(0.0));
+        assert_eq!(core.frame, CoreFrameSpec::physical("J2000"));
         assert_eq!(core.to_state_vector(), state.state_vector());
     }
 
@@ -1610,6 +1472,8 @@ mod tests {
         assert_eq!(state.frame, "J2000");
         assert_eq!(state.epoch, Some(42.0));
         assert_eq!(state.state_layout, "translational_mass7");
+        assert_eq!(state.frame_semantics, "physical_cartesian");
+        assert_eq!(state.time_tag, "ephemeris_time");
         assert!(state.additional_state.is_empty());
     }
 
@@ -1633,6 +1497,8 @@ mod tests {
         assert_eq!(state.frame, "EM_ROT");
         assert_eq!(state.epoch, Some(0.25));
         assert_eq!(state.state_layout, "variational42");
+        assert_eq!(state.frame_semantics, "rotating_nondimensional");
+        assert_eq!(state.time_tag, "nondimensional");
         assert_eq!(state.additional_state.len(), 36);
         assert_eq!(state.additional_state[0], 1.0);
         assert_eq!(state.additional_state[35], 36.0);

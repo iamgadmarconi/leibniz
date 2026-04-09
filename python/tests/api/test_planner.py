@@ -6,10 +6,11 @@ import numpy as np
 import pytest
 
 import leibniz._native as _native
+from leibniz.api.context import Context
 from leibniz.api.planner import ManeuverPlan, Planner
 from leibniz.api.propagator import Propagator, PropagationResult
 from leibniz.api.scenario import Scenario
-from leibniz.api.spacecraft import Spacecraft
+from leibniz.api.spacecraft import Spacecraft, SpacecraftState
 
 
 def _leo_scenario() -> Scenario:
@@ -21,15 +22,25 @@ def _leo_scenario() -> Scenario:
 
 
 def _leo_spacecraft(name: str = "sat") -> Spacecraft:
-    sc = Spacecraft(name, mass_kg=500.0)
-    sc.set_state([6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0], epoch=0.0)
-    return sc
+    return Spacecraft(name, mass_kg=500.0)
+
+
+def _leo_state() -> SpacecraftState:
+    return SpacecraftState.translational(
+        [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        frame="J2000",
+        epoch=0.0,
+    )
+
+
+def _ctx() -> Context:
+    return Context()
 
 
 def _dummy_native_plan_result():
     native_plan = _native.PyManeuverPlan(
-        burns=[
-            _native.ImpulsiveBurn(
+        commands=[
+            _native.PyManeuverCommand.impulsive(
                 dv=[0.0, 0.1, 0.0],
                 frame="vnb",
                 epoch=3000.0,
@@ -75,6 +86,12 @@ def _dummy_native_batch_result():
 
 
 class TestPlannerSolve:
+    def test_add_objective_requires_a_typed_native_objective(self):
+        planner = Planner()
+
+        with pytest.raises(TypeError):
+            planner.add_objective({"type": "circularize"})
+
     def test_solve_returns_executable_plan_and_report_separately(self, monkeypatch):
         monkeypatch.setattr(
             _native,
@@ -82,8 +99,8 @@ class TestPlannerSolve:
             lambda *args, **kwargs: _dummy_native_plan_result(),
         )
 
-        planner = Planner().add_objective({"type": "circularize"})
-        result = planner.solve(_leo_scenario(), _leo_spacecraft())
+        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
+        result = planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
 
         assert isinstance(result.plan, ManeuverPlan)
         assert result.plan is not result.report
@@ -106,16 +123,18 @@ class TestPlannerSolve:
 
         scenario = _leo_scenario()
         spacecraft = _leo_spacecraft()
-        planner = Planner().add_objective({"type": "circularize"})
+        state = _leo_state()
+        ctx = _ctx()
+        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
 
-        planner.solve(scenario, spacecraft)
+        planner.solve(scenario, spacecraft, state, ctx=ctx)
 
         request = captured["request"]
         assert isinstance(request, _native.PyPlanningRequest)
-        assert captured["objective"] == {"type": "circularize"}
-        assert captured["constraints"] == {}
-        assert captured["strategy"] == "auto"
-        assert captured["ctx"] is scenario._ctx
+        assert isinstance(captured["objective"], _native.PyManeuverObjective)
+        assert captured["constraints"] is None
+        assert captured["strategy"] is None
+        assert captured["ctx"] is ctx.native
 
     def test_manual_burns_build_executable_maneuver_plan(self):
         planner = Planner()
@@ -139,11 +158,14 @@ class TestPlannerToPropagator:
         planner = Planner()
         planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
         prop = Propagator()
+        ctx = _ctx()
         result = prop.propagate(
             _leo_scenario(),
             _leo_spacecraft(),
+            _leo_state(),
             time_span=(0.0, 1.0),
             num_points=2,
+            ctx=ctx,
             maneuver_plan=planner.maneuver_plan,
         )
 
@@ -172,26 +194,29 @@ class TestPlannerToPropagator:
         monkeypatch.setattr(
             Spacecraft,
             "to_native_spec",
-            lambda self, *, y0=None: _native.PySpacecraftSpec(
+            lambda self: _native.PySpacecraftSpec(
                 name=self.name,
                 mass_kg=self.satellite.mass_kg,
                 area_m2=self.satellite.area_m2,
                 cd=self.satellite.cd,
                 cr=self.satellite.cr,
-                y0=y0,
             ),
         )
 
         scenario = _leo_scenario()
         spacecraft = _leo_spacecraft()
-        planner = Planner().add_objective({"type": "circularize"})
+        state = _leo_state()
+        ctx = _ctx()
+        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
 
-        plan_result = planner.solve(scenario, spacecraft)
+        plan_result = planner.solve(scenario, spacecraft, state, ctx=ctx)
         Propagator().propagate(
             scenario,
             spacecraft,
+            state,
             time_span=(0.0, 1.0),
             num_points=2,
+            ctx=ctx,
             maneuver_plan=plan_result.plan,
         )
 
@@ -225,12 +250,14 @@ class TestPlannerRecipeListing:
 
         scenario = _leo_scenario()
         spacecraft = _leo_spacecraft()
-        planner = Planner().add_objective({"type": "circularize"})
+        state = _leo_state()
+        ctx = _ctx()
+        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
 
-        recipes = planner.list_recipes(scenario, spacecraft)
+        recipes = planner.list_recipes(scenario, spacecraft, state, ctx=ctx)
 
         assert len(recipes) == 1
         assert recipes[0].name == "hohmann"
         assert isinstance(captured["request"], _native.PyPlanningRequest)
-        assert captured["objective"] == {"type": "circularize"}
-        assert captured["ctx"] is scenario._ctx
+        assert isinstance(captured["objective"], _native.PyManeuverObjective)
+        assert captured["ctx"] is ctx.native

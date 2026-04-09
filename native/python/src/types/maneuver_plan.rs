@@ -1,7 +1,7 @@
 use native_core::maneuvers::types::ManeuverPlan as CoreManeuverPlan;
 use pyo3::prelude::*;
 
-use crate::types::burn::ImpulsiveBurn;
+use crate::{bindings::py_errors::to_py_err, types::maneuver_command::PyManeuverCommand};
 
 #[pyclass(name = "PyManeuverPlan", from_py_object)]
 #[derive(Debug, Clone)]
@@ -12,15 +12,17 @@ pub struct PyManeuverPlan {
 #[pymethods]
 impl PyManeuverPlan {
     #[new]
-    #[pyo3(signature = (burns = None))]
-    fn new(burns: Option<Vec<ImpulsiveBurn>>) -> PyResult<Self> {
-        let burns = burns.unwrap_or_default();
-        let burns = burns
-            .iter()
-            .map(ImpulsiveBurn::to_core_spec)
-            .collect::<PyResult<Vec<_>>>()?;
+    #[pyo3(signature = (commands = None))]
+    fn new(commands: Option<Vec<PyManeuverCommand>>) -> PyResult<Self> {
+        let commands = commands
+            .unwrap_or_default()
+            .into_iter()
+            .map(|command| command.inner)
+            .collect();
         Ok(Self {
-            plan: CoreManeuverPlan::from_burns(burns),
+            plan: CoreManeuverPlan::new(commands)
+                .map(|validated| validated.into_inner())
+                .map_err(to_py_err)?,
         })
     }
 
@@ -63,16 +65,17 @@ impl PyManeuverPlan {
 
 #[cfg(test)]
 mod tests {
-    use native_core::maneuvers::types::ImpulsiveBurnSpec;
+    use native_core::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand};
 
     use super::*;
 
     #[test]
     fn new_builds_core_plan_immediately() {
-        let burn = ImpulsiveBurn::new([3.0, 4.0, 0.0], "inertial", Some(10.0), None, None)
-            .expect("burn should build");
+        let command =
+            PyManeuverCommand::impulsive([3.0, 4.0, 0.0], "inertial", Some(10.0), None, None)
+                .expect("command should build");
 
-        let plan = PyManeuverPlan::new(Some(vec![burn])).expect("plan should build");
+        let plan = PyManeuverPlan::new(Some(vec![command])).expect("plan should build");
 
         assert_eq!(plan.burn_count(), 1);
         assert_eq!(plan.total_delta_v(), 5.0);
@@ -83,8 +86,11 @@ mod tests {
 
     #[test]
     fn from_core_exposes_single_canonical_plan() {
-        let core_plan =
-            CoreManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(20.0, [0.0, 0.2, 0.0])]);
+        let core_plan = CoreManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::new(20.0, [0.0, 0.2, 0.0]),
+        )])
+        .expect("plan should validate")
+        .into_inner();
 
         let plan = PyManeuverPlan::from_core(&core_plan);
 

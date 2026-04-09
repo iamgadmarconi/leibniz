@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use super::{
     request::{PropagationModel, PropagationRequest},
-    service::{PreparedPropagation, PropagationResponse, PropagationService, resolve_scenario},
+    service::{PropagationResponse, PropagationService, resolve_scenario},
 };
 use crate::{
     context::Context,
@@ -104,8 +104,11 @@ fn shared_scenario(request: &PropagationRequest) -> Option<&ScenarioSpec> {
 }
 
 fn request_time_span(request: &PropagationRequest) -> [f64; 2] {
-    let start = request.t_eval.first().copied().unwrap_or(0.0);
-    let end = request.t_eval.last().copied().unwrap_or(start);
+    let inputs = request
+        .execution_inputs()
+        .expect("batch propagation requests must expose execution inputs");
+    let start = inputs.t_eval.first().copied().unwrap_or(0.0);
+    let end = inputs.t_eval.last().copied().unwrap_or(start);
     [start, end]
 }
 
@@ -129,9 +132,7 @@ fn run_work_item(work_item: BatchWorkItem, ctx: Context<'_>) -> (usize, BatchIte
             model_spec,
         } => (
             index,
-            match PreparedPropagation::from_resolved(request, environment, model_spec)
-                .and_then(PropagationService::run)
-            {
+            match PropagationService::propagate_from_resolved(request, environment, model_spec) {
                 Ok(response) => BatchItemResult::Ok(response),
                 Err(error) => BatchItemResult::Err(error),
             },
@@ -692,7 +693,10 @@ mod tests {
     fn batch_captures_individual_failures() {
         let good = two_body_request(6778.0);
         let mut bad = two_body_request(6778.0);
-        bad.y0 = vec![1.0; 3]; // dimension mismatch → validation error
+        bad.options
+            .as_mut()
+            .expect("scenario-backed request should store options")
+            .t_eval = vec![0.0]; // invalid t_eval → validation error
 
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();

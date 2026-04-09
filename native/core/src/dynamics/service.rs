@@ -281,6 +281,8 @@ mod tests {
                 ],
                 all_n_bodies: 2,
                 body_ids: vec!["earth".into(), "moon".into()],
+                body_radii: vec![6378.1363, 1737.4],
+                soi_radii: vec![924645.0, 66100.0],
                 sun_body_index: None,
                 central_body_index: Some(0),
             }),
