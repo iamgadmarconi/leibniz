@@ -108,7 +108,7 @@ fn body_fixed_point_state(
     let transform = axes_rotation_to_j2000(
         &FrameAxes::BodyFixed(body_name.to_string()),
         epoch_et,
-        Some(ctx),
+        ctx,
         None,
     )?;
 

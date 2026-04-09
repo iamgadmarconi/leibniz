@@ -31,7 +31,7 @@ use crate::{
 pub fn axes_rotation_to_j2000(
     axes: &FrameAxes,
     et: f64,
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     spacecraft_state: Option<&[f64; 6]>,
 ) -> LeibnizResult<FrameTransform> {
     match axes {
@@ -40,19 +40,16 @@ pub fn axes_rotation_to_j2000(
                 return Ok(FrameTransform::identity());
             }
             // Rotation from this inertial frame to J2000
-            let ctx = require_ctx(ctx, ia.spice_name())?;
             let m = ctx.spice().sxform(ia.spice_name(), "J2000", et)?;
             Ok(FrameTransform::from_sxform(&m))
         }
         FrameAxes::BodyFixed(body) => {
-            let ctx = require_ctx(ctx, "body-fixed")?;
             let sp = ctx.spice();
             let fixed_frame = sp.validate_body_fixed_frame(body)?;
             let m = sp.sxform(&fixed_frame, "J2000", et)?;
             Ok(FrameTransform::from_sxform(&m))
         }
         FrameAxes::Synodic { primary, secondary } => {
-            let ctx = require_ctx(ctx, "synodic")?;
             let (r, r_dot) = synodic_rotation_at(ctx, primary, secondary, et)?;
             // synodic_rotation_matrix rows are the synodic axes in J2000,
             // so R maps J2000->synodic. To go synodic->J2000, use R^T.
@@ -86,12 +83,11 @@ pub fn axes_rotation_to_j2000(
 pub fn axes_rotation_to_j2000_batch(
     axes: &FrameAxes,
     epochs: &[f64],
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     spacecraft_states: Option<&[&[f64; 6]]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
     // Body-fixed fast path: pxform_batch under single lock
     if let FrameAxes::BodyFixed(body) = axes {
-        let ctx = require_ctx(ctx, "body-fixed batch")?;
         let sp = ctx.spice();
         let fixed_frame = sp.validate_body_fixed_frame(body)?;
         // pxform(fixed_frame, "J2000") gives body_fixed->J2000
@@ -115,7 +111,7 @@ pub fn axes_rotation_to_j2000_batch(
 pub fn j2000_to_axes_rotation(
     axes: &FrameAxes,
     et: f64,
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     spacecraft_state: Option<&[f64; 6]>,
 ) -> LeibnizResult<FrameTransform> {
     axes_rotation_to_j2000(axes, et, ctx, spacecraft_state).map(|xf| xf.inverse())
@@ -129,7 +125,7 @@ pub fn rotation_between(
     source: &FrameAxes,
     target: &FrameAxes,
     et: f64,
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     spacecraft_state: Option<&[f64; 6]>,
 ) -> LeibnizResult<[[f64; 3]; 3]> {
     // Short-circuit: same axes
@@ -151,7 +147,7 @@ pub fn rotation_between_batch(
     source: &FrameAxes,
     target: &FrameAxes,
     epochs: &[f64],
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     spacecraft_states: Option<&[&[f64; 6]]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
     if source == target {
@@ -251,15 +247,6 @@ fn local_orbital_basis(lot: LocalOrbitalType, sc_state: &[f64; 6]) -> [[f64; 3];
     }
 }
 
-/// Return the context reference, or an error if `None`.
-fn require_ctx<'a>(ctx: Option<&'a Context<'_>>, label: &str) -> LeibnizResult<&'a Context<'a>> {
-    ctx.ok_or_else(|| {
-        LeibnizError::validation(format!(
-            "Context required for {label} axes but none provided"
-        ))
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -267,11 +254,68 @@ fn require_ctx<'a>(ctx: Option<&'a Context<'_>>, label: &str) -> LeibnizResult<&
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{bodies::BodyRegistry, spice::SpiceBackend};
+
+    #[derive(Clone, Copy)]
+    struct MockSpice;
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    fn context() -> Context<'static> {
+        let spice: &'static MockSpice = Box::leak(Box::new(MockSpice));
+        let bodies: &'static BodyRegistry = Box::leak(Box::new(BodyRegistry::new()));
+        Context::new(spice, bodies)
+    }
 
     #[test]
     fn j2000_to_j2000_is_identity() {
         let axes = FrameAxes::Inertial(InertialAxes::J2000);
-        let xf = axes_rotation_to_j2000(&axes, 0.0, None, None).unwrap();
+        let ctx = context();
+        let xf = axes_rotation_to_j2000(&axes, 0.0, &ctx, None).unwrap();
         assert_eq!(
             xf.rotation,
             [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
@@ -283,7 +327,8 @@ mod tests {
     #[test]
     fn icrf_to_j2000_is_identity() {
         let axes = FrameAxes::Inertial(InertialAxes::Icrf);
-        let xf = axes_rotation_to_j2000(&axes, 0.0, None, None).unwrap();
+        let ctx = context();
+        let xf = axes_rotation_to_j2000(&axes, 0.0, &ctx, None).unwrap();
         assert_eq!(
             xf.rotation,
             [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
@@ -295,7 +340,8 @@ mod tests {
     #[test]
     fn unknown_axes_errors() {
         let axes = FrameAxes::Unknown;
-        let result = axes_rotation_to_j2000(&axes, 0.0, None, None);
+        let ctx = context();
+        let result = axes_rotation_to_j2000(&axes, 0.0, &ctx, None);
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(
@@ -307,7 +353,8 @@ mod tests {
     #[test]
     fn local_orbital_requires_spacecraft_state() {
         let axes = FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh);
-        let result = axes_rotation_to_j2000(&axes, 0.0, None, None);
+        let ctx = context();
+        let result = axes_rotation_to_j2000(&axes, 0.0, &ctx, None);
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(
@@ -319,10 +366,11 @@ mod tests {
     #[test]
     fn batch_j2000_all_identity() {
         let times = [0.0, 100.0, 200.0];
+        let ctx = context();
         let result = axes_rotation_to_j2000_batch(
             &FrameAxes::Inertial(InertialAxes::J2000),
             &times,
-            None,
+            &ctx,
             None,
         )
         .unwrap();
@@ -339,10 +387,11 @@ mod tests {
 
     #[test]
     fn batch_empty_epochs() {
+        let ctx = context();
         let result = axes_rotation_to_j2000_batch(
             &FrameAxes::Inertial(InertialAxes::J2000),
             &[],
-            None,
+            &ctx,
             None,
         )
         .unwrap();
@@ -351,13 +400,14 @@ mod tests {
 
     #[test]
     fn batch_local_orbital_uses_per_epoch_state() {
+        let ctx = context();
         let sc1 = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0];
         let sc2 = [0.0, 7000.0, 0.0, -7.5, 0.0, 0.0];
         let states: Vec<&[f64; 6]> = vec![&sc1, &sc2];
         let result = axes_rotation_to_j2000_batch(
             &FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh),
             &[0.0, 100.0],
-            None,
+            &ctx,
             Some(&states),
         )
         .unwrap();
@@ -369,7 +419,8 @@ mod tests {
     #[test]
     fn rotation_between_same_axes_is_identity() {
         let axes = FrameAxes::Inertial(InertialAxes::J2000);
-        let r = rotation_between(&axes, &axes, 0.0, None, None).unwrap();
+        let ctx = context();
+        let r = rotation_between(&axes, &axes, 0.0, &ctx, None).unwrap();
         for i in 0..3 {
             for j in 0..3 {
                 let expected = if i == j { 1.0 } else { 0.0 };
@@ -380,10 +431,11 @@ mod tests {
 
     #[test]
     fn rotation_between_j2000_and_lvlh() {
+        let ctx = context();
         let sc = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0];
         let source = FrameAxes::Inertial(InertialAxes::J2000);
         let target = FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh);
-        let r = rotation_between(&source, &target, 0.0, None, Some(&sc)).unwrap();
+        let r = rotation_between(&source, &target, 0.0, &ctx, Some(&sc)).unwrap();
         // Applying to [7000, 0, 0] should give [7000, 0, 0] in LVLH (radial)
         let pos = [7000.0, 0.0, 0.0];
         let result = crate::numerics::math::mul_mat3_vec3(r, pos);
@@ -394,9 +446,10 @@ mod tests {
 
     #[test]
     fn local_orbital_lvlh_produces_rotation() {
+        let ctx = context();
         let state: [f64; 6] = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0];
         let axes = FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh);
-        let xf = axes_rotation_to_j2000(&axes, 0.0, None, Some(&state)).unwrap();
+        let xf = axes_rotation_to_j2000(&axes, 0.0, &ctx, Some(&state)).unwrap();
 
         // Should be a pure rotation (no rate, no translation)
         assert!(xf.rotation_rate.is_none());

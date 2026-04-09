@@ -126,7 +126,7 @@ impl FrameRequest {
         }
     }
 
-    pub fn execute(&self, ctx: Option<&Context<'_>>, frame: &Frame) -> LeibnizResult<FrameResult> {
+    pub fn execute(&self, ctx: &Context<'_>, frame: &Frame) -> LeibnizResult<FrameResult> {
         FrameService::execute(ctx, frame, &self.context())
     }
 }

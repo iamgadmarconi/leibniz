@@ -76,7 +76,7 @@ fn compute_ground_tracks<'py>(
         let mut results: Vec<Option<GroundTrackResult>> = Vec::with_capacity(n);
         for (states, traj_times) in all_states.iter().zip(all_traj_times.iter()) {
             let gt = GroundTrackService::compute(
-                Some(&ctx),
+                &ctx,
                 &reference_body,
                 &ephem,
                 Some(states),
@@ -109,13 +109,7 @@ fn compute_terminator<'py>(
     let reference_body = reference_body.to_owned();
 
     let result = py.detach(move || {
-        TerminatorService::compute(
-            Some(&ctx),
-            &reference_body,
-            &ephem,
-            Some(&times),
-            n_curve_points,
-        )
+        TerminatorService::compute(&ctx, &reference_body, &ephem, Some(&times), n_curve_points)
     });
 
     Ok(result.as_ref().map(terminator_to_result))

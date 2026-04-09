@@ -1,6 +1,5 @@
 use native_core::{
     coverage::{groundtrack::GroundTrack, terminator::Terminator},
-    frames::{self, BatchFrameItemResult, BatchFrameResponse},
 };
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3,
@@ -23,40 +22,6 @@ fn rows_to_array2(rows: &[Vec<f64>], label: &str) -> Result<Array2<f64>, String>
         flat.extend_from_slice(row);
     }
     Array2::from_shape_vec((n_rows, n_cols), flat).map_err(|e| e.to_string())
-}
-
-fn ephemeris_bundle_to_flat(
-    body_ephemeris: &frames::FrameBundle,
-) -> Result<(Vec<String>, Vec<f64>, usize, usize), String> {
-    let body_names = body_ephemeris.body_names();
-    let n_bodies = body_names.len();
-    let n_times = if let Some(first_name) = body_names.first() {
-        body_ephemeris
-            .body_positions(first_name)
-            .ok_or_else(|| format!("missing body '{}'", first_name))?
-            .len()
-    } else {
-        0
-    };
-
-    let mut flat = Vec::with_capacity(n_bodies * n_times * 3);
-    for name in &body_names {
-        let positions = body_ephemeris
-            .body_positions(name)
-            .ok_or_else(|| format!("missing body '{}'", name))?;
-        if positions.len() != n_times {
-            return Err(format!(
-                "body '{}' length {} != expected {}",
-                name,
-                positions.len(),
-                n_times
-            ));
-        }
-        for position in positions {
-            flat.extend_from_slice(position);
-        }
-    }
-    Ok((body_names, flat, n_bodies, n_times))
 }
 
 // ---------------------------------------------------------------------------
@@ -264,21 +229,6 @@ impl FrameOutputResult {
     }
 }
 
-impl FrameOutputResult {
-    pub(crate) fn from_core(result: frames::FrameResult) -> PyResult<Self> {
-        let (body_names, flat, n_bodies, n_times) =
-            ephemeris_bundle_to_flat(&result.body_ephemeris)
-                .map_err(|e| PyValueError::new_err(e))?;
-        Ok(Self {
-            body_names,
-            ephemeris_flat: flat,
-            n_bodies,
-            n_times,
-            trajectory_states: result.trajectory_states,
-        })
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Batch frame output result
 // ---------------------------------------------------------------------------
@@ -368,46 +318,6 @@ impl BatchFrameOutputResult {
             "BatchFrameOutputResult(success={}, failure={})",
             self.success_count, self.failure_count
         )
-    }
-}
-
-impl BatchFrameOutputResult {
-    pub(crate) fn from_core(response: BatchFrameResponse) -> PyResult<Self> {
-        let (body_names, flat, n_bodies, n_times) =
-            ephemeris_bundle_to_flat(&response.body_ephemeris)
-                .map_err(|e| PyValueError::new_err(e))?;
-
-        let mut traj_list = Vec::with_capacity(response.trajectory_results.len());
-        let mut errors = Vec::with_capacity(response.trajectory_results.len());
-        let mut success_count = 0usize;
-        let mut failure_count = 0usize;
-
-        for item in &response.trajectory_results {
-            match item {
-                BatchFrameItemResult::Ok(states) => {
-                    traj_list.push(states.clone());
-                    errors.push(None);
-                    success_count += 1;
-                }
-                BatchFrameItemResult::Err(e) => {
-                    traj_list.push(None);
-                    errors.push(Some(e.to_string()));
-                    failure_count += 1;
-                }
-            }
-        }
-
-        Ok(Self {
-            body_names,
-            ephemeris_flat: flat,
-            n_bodies,
-            n_times,
-            trajectory_states_list: traj_list,
-            errors,
-            wall_time_ms: response.wall_time_ms,
-            success_count,
-            failure_count,
-        })
     }
 }
 

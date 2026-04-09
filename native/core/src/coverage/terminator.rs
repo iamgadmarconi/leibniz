@@ -41,7 +41,7 @@ impl TerminatorService {
     /// Compute the terminator by rotating ECLIPJ2000 ephemeris to body-fixed
     /// via SPICE.  This is the general-purpose entry point.
     pub fn compute(
-        ctx: Option<&Context<'_>>,
+        ctx: &Context<'_>,
         reference_body: &str,
         body_ephemeris: &FrameBundle,
         sample_times: Option<&[f64]>,

@@ -1,16 +1,12 @@
 use super::{Frame, FrameContext, FrameResult};
-use crate::{
-    context::Context,
-    errors::{LeibnizError, LeibnizResult},
-    observability::run_observed,
-};
+use crate::{context::Context, errors::LeibnizResult, observability::run_observed};
 
 pub struct FrameService;
 
 impl FrameService {
     /// Execute a frame transformation using the composable Frame type.
     pub fn execute(
-        ctx: Option<&Context<'_>>,
+        ctx: &Context<'_>,
         frame: &Frame,
         frame_ctx: &FrameContext<'_>,
     ) -> LeibnizResult<FrameResult> {
@@ -24,55 +20,13 @@ impl FrameService {
             })
         })
     }
-
-    pub fn transform_positions_flat(
-        frame_type: &str,
-        positions_flat: &[f64],
-        ref_positions_flat: &[f64],
-        n_points: usize,
-    ) -> LeibnizResult<Vec<f64>> {
-        if positions_flat.len() != n_points * 3 || ref_positions_flat.len() != n_points * 3 {
-            return Err(LeibnizError::ValueError(format!(
-                "expected {} elements (n_points={} * 3), got positions={} ref={}",
-                n_points * 3,
-                n_points,
-                positions_flat.len(),
-                ref_positions_flat.len()
-            )));
-        }
-
-        match super::normalize_frame_type(frame_type).as_str() {
-            "sun_inertial" | "body_inertial" => Ok(super::math::body_inertial(
-                positions_flat,
-                ref_positions_flat,
-                n_points,
-            )),
-            "body_orbital_rotating" => Ok(super::math::body_rotating(
-                positions_flat,
-                ref_positions_flat,
-                n_points,
-            )),
-            other => Err(LeibnizError::ValueError(format!(
-                "frame_type '{other}' does not support flat position transforms; expected sun_inertial|body_inertial|body_orbital_rotating"
-            ))),
-        }
-    }
-}
-
-pub fn transform_positions_flat(
-    frame_type: &str,
-    positions_flat: &[f64],
-    ref_positions_flat: &[f64],
-    n_points: usize,
-) -> LeibnizResult<Vec<f64>> {
-    FrameService::transform_positions_flat(frame_type, positions_flat, ref_positions_flat, n_points)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
-    use super::{FrameService, transform_positions_flat};
+    use super::FrameService;
     use crate::{
         bodies::BodyRegistry,
         context::Context,
@@ -80,17 +34,6 @@ mod tests {
         frames::{Frame, FrameBody, FrameBundle, FrameContext},
         spice::SpiceBackend,
     };
-
-    #[test]
-    fn flat_transform_rejects_frames_without_flat_capability() {
-        let err =
-            transform_positions_flat("body_fixed_rotating", &[1.0, 0.0, 0.0], &[0.0, 0.0, 0.0], 1)
-                .expect_err("body_fixed_rotating should require full frame context");
-        assert!(
-            err.to_string()
-                .contains("does not support flat position transforms")
-        );
-    }
 
     struct MockSpice;
 
@@ -140,6 +83,12 @@ mod tests {
         }
     }
 
+    fn domain_context() -> Context<'static> {
+        let spice: &'static MockSpice = Box::leak(Box::new(MockSpice));
+        let bodies: &'static BodyRegistry = Box::leak(Box::new(BodyRegistry::new()));
+        Context::new(spice, bodies)
+    }
+
     fn sample_ephemeris() -> FrameBundle {
         FrameBundle::new(vec![
             FrameBody {
@@ -163,6 +112,7 @@ mod tests {
 
     #[test]
     fn execute_body_inertial_offsets_ephemeris_and_states() {
+        let domain_ctx = domain_context();
         let body_ephemeris = sample_ephemeris();
         let trajectory_states = vec![vec![2.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
         let frame = Frame::parse("body_inertial", "earth", &HashMap::new()).unwrap();
@@ -176,7 +126,7 @@ mod tests {
         };
 
         let result =
-            FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
+            FrameService::execute(&domain_ctx, &frame, &ctx).expect("frame transform should work");
         assert_eq!(
             result
                 .body_ephemeris
@@ -192,6 +142,7 @@ mod tests {
 
     #[test]
     fn execute_body_orbital_rotating_rotates_into_reference_frame() {
+        let domain_ctx = domain_context();
         let body_ephemeris = sample_ephemeris();
         let frame = Frame::parse("body_orbital_rotating", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
@@ -204,7 +155,7 @@ mod tests {
         };
 
         let result =
-            FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
+            FrameService::execute(&domain_ctx, &frame, &ctx).expect("frame transform should work");
         let moon_positions = result
             .body_ephemeris
             .body_positions("moon")
@@ -228,7 +179,7 @@ mod tests {
 
         let bodies = BodyRegistry::new();
         let domain_ctx = Context::new(&MockSpice, &bodies);
-        let err = FrameService::execute(Some(&domain_ctx), &frame, &ctx)
+        let err = FrameService::execute(&domain_ctx, &frame, &ctx)
             .expect_err("missing time context should fail");
         assert!(err.to_string().contains("sample_times"));
     }
@@ -236,6 +187,7 @@ mod tests {
     #[test]
     fn cr3bp_rotating_uses_explicit_primary_and_secondary_bodies() {
         use crate::frames::FrameParamValue;
+        let domain_ctx = domain_context();
         let body_ephemeris = FrameBundle::new(vec![
             FrameBody {
                 velocities: None,
@@ -279,7 +231,7 @@ mod tests {
         };
 
         let result =
-            FrameService::execute(None, &frame, &ctx).expect("frame transform should work");
+            FrameService::execute(&domain_ctx, &frame, &ctx).expect("frame transform should work");
         let moon_positions = result
             .body_ephemeris
             .body_positions("moon")

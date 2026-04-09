@@ -40,7 +40,7 @@ pub struct GroundTrackService;
 impl GroundTrackService {
     /// Compute ground track from ECLIPJ2000 states via SPICE rotation.
     pub fn compute(
-        ctx: Option<&Context<'_>>,
+        ctx: &Context<'_>,
         reference_body: &str,
         body_ephemeris: &FrameBundle,
         states: Option<&[Vec<f64>]>,
@@ -106,7 +106,7 @@ impl GroundTrackService {
 
     /// Batch: compute ground tracks for N trajectories in parallel.
     pub fn compute_batch(
-        ctx: Option<&Context<'_>>,
+        ctx: &Context<'_>,
         reference_body: &str,
         body_ephemeris: &FrameBundle,
         items: &[(&[Vec<f64>], Option<&[f64]>)],
@@ -134,12 +134,11 @@ impl GroundTrackService {
 /// reference body's positions.  Used by both ground track and terminator
 /// modules.
 pub fn body_fixed_rotations<'a>(
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     reference_body: &str,
     body_ephemeris: &'a FrameBundle,
     sample_times: Option<&'a [f64]>,
 ) -> Option<(Vec<[[f64; 3]; 3]>, &'a [[f64; 3]], &'a [f64], usize)> {
-    let ctx = ctx?;
     let sample_times = match sample_times {
         Some(t) if !t.is_empty() => t,
         _ => return None,
@@ -158,7 +157,7 @@ pub fn body_fixed_rotations<'a>(
         &source_axes,
         &target_axes,
         sample_times,
-        Some(ctx),
+        ctx,
         None,
     )
     .ok()?;
@@ -228,7 +227,70 @@ fn positions_to_ground_track(states: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>, Vec<f6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::{FrameBody, FrameBundle};
+    use crate::{
+        bodies::BodyRegistry,
+        context::Context,
+        frames::{FrameBody, FrameBundle},
+        spice::SpiceBackend,
+    };
+
+    #[derive(Clone, Copy)]
+    struct MockSpice;
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> crate::errors::LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(
+            &self,
+            body_name: &str,
+        ) -> crate::errors::LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> crate::errors::LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> crate::errors::LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> crate::errors::LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    fn context() -> Context<'static> {
+        let spice: &'static MockSpice = Box::leak(Box::new(MockSpice));
+        let bodies: &'static BodyRegistry = Box::leak(Box::new(BodyRegistry::new()));
+        Context::new(spice, bodies)
+    }
 
     #[test]
     fn from_body_fixed_converts_cartesian_to_latlon() {
@@ -247,15 +309,19 @@ mod tests {
 
     #[test]
     fn compute_returns_empty_without_states() {
+        let ctx = context();
         let ephem = FrameBundle::new(vec![FrameBody {
             name: "earth".into(),
             positions: vec![[1.0, 0.0, 0.0]],
             velocities: None,
         }])
         .unwrap();
-        let gt = GroundTrackService::compute(None, "earth", &ephem, None, Some(&[0.0]), None);
-        // No SPICE → None
-        assert!(gt.is_none());
+        let gt = GroundTrackService::compute(&ctx, "earth", &ephem, None, Some(&[0.0]), None);
+        assert!(gt.is_some());
+        let gt = gt.unwrap();
+        assert!(gt.sc_lat.is_empty());
+        assert!(gt.sc_lon.is_empty());
+        assert!(gt.sc_r.is_empty());
     }
 
     #[test]

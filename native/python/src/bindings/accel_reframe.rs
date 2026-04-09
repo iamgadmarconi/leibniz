@@ -129,7 +129,7 @@ fn reframe_accel_diagnostics<'py>(
                 reference_times: Some(&trajectory_times),
             };
 
-            batch_reframe_accel_diagnostics(Some(&ctx), &request)
+            batch_reframe_accel_diagnostics(&ctx, &request)
         })
         .map_err(to_py_err)?;
 
@@ -162,11 +162,7 @@ fn reframe_accel_spice_constant<'py>(
     let result = py
         .detach(move || {
             native_core::frames::accel_reframe::reframe_accel_constant(
-                Some(&ctx),
-                &diag,
-                &from_axes,
-                &to_axes,
-                epoch,
+                &ctx, &diag, &from_axes, &to_axes, epoch,
             )
         })
         .map_err(to_py_err)?;

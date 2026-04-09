@@ -357,12 +357,7 @@ impl<'s> FrameTransformService<'s> {
         }
 
         // Step 1: Rotate source axes → J2000
-        let r1 = orientation::axes_rotation_to_j2000(
-            &source.axes,
-            et,
-            Some(self.ctx),
-            spacecraft_state,
-        )?;
+        let r1 = orientation::axes_rotation_to_j2000(&source.axes, et, self.ctx, spacecraft_state)?;
 
         // Step 2: Translate in J2000 (ephemeris tree walk)
         let source_node = tree::EphemerisNode::from_origin(&source.origin);
@@ -370,12 +365,7 @@ impl<'s> FrameTransformService<'s> {
         let t2 = tree::translate_between(&source_node, &target_node, et, self.ctx)?;
 
         // Step 3: Rotate J2000 → target axes
-        let r3 = orientation::j2000_to_axes_rotation(
-            &target.axes,
-            et,
-            Some(self.ctx),
-            spacecraft_state,
-        )?;
+        let r3 = orientation::j2000_to_axes_rotation(&target.axes, et, self.ctx, spacecraft_state)?;
 
         // Compose: r1 → t2 → r3
         Ok(r1.then(&t2).then(&r3))

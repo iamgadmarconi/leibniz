@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub(crate) fn transform(
-    _ctx: Option<&Context<'_>>,
+    _ctx: &Context<'_>,
     frame: &crate::frames::Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {

@@ -25,7 +25,7 @@ pub(crate) use math::{
 pub use request::{
     FrameRequest, MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES, validate_len_limit,
 };
-pub use service::{FrameService, transform_positions_flat};
+pub use service::FrameService;
 pub use spec::{FrameParamValue, normalize_frame_type};
 pub use transform::{FrameTransform, FrameTransformService};
 pub(crate) use types::resolve_body_positions;

@@ -45,7 +45,7 @@ pub struct BatchAccelReframeRequest<'a> {
 /// step sizes), so matrices are computed per unique sample-time set.  In
 /// practice most simulations share a single set.
 pub fn batch_reframe_accel_diagnostics(
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     request: &BatchAccelReframeRequest<'_>,
 ) -> LeibnizResult<Vec<Option<AccelDiagnostics>>> {
     // Identity frames: clone everything unchanged.
@@ -122,7 +122,7 @@ pub fn batch_reframe_accel_diagnostics(
 /// sample in the diagnostics.  This is the right tool for fixed-orientation
 /// frame pairs (e.g. J2000 → ECLIPJ2000).
 pub fn reframe_accel_constant(
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     diagnostics: &AccelDiagnostics,
     from_axes: &FrameAxes,
     to_axes: &FrameAxes,
@@ -157,7 +157,7 @@ pub struct AccelReframeContext<'a> {
 
 /// Rotate a single trajectory's acceleration diagnostics into the target frame.
 pub fn reframe_accel_diagnostics(
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     reframe_ctx: &AccelReframeContext<'_>,
 ) -> LeibnizResult<AccelDiagnostics> {
     let diag = reframe_ctx.diagnostics;
@@ -201,7 +201,7 @@ fn is_identity_frame(frame: &Frame) -> bool {
 /// `dynamics/n_body.rs`).  Every arm must produce rotations FROM ECLIPJ2000
 /// TO the target frame.
 fn compute_rotation_matrices(
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     frame: &Frame,
     body_ephemeris: &FrameBundle,
     ephemeris_times: &[f64],
@@ -407,8 +407,15 @@ mod tests {
         }
     }
 
+    fn domain_context() -> Context<'static> {
+        let spice: &'static SynodicMockSpice = Box::leak(Box::new(SynodicMockSpice));
+        let bodies: &'static BodyRegistry = Box::leak(Box::new(BodyRegistry::new()));
+        Context::new(spice, bodies)
+    }
+
     #[test]
     fn identity_for_eclipj2000() {
+        let domain_ctx = domain_context();
         let diag = make_diagnostics(
             vec![0.0, 1.0],
             vec!["total".into()],
@@ -428,12 +435,13 @@ mod tests {
             trajectory_states: None,
             trajectory_times: None,
         };
-        let result = reframe_accel_diagnostics(None, &ctx).unwrap();
+        let result = reframe_accel_diagnostics(&domain_ctx, &ctx).unwrap();
         assert_eq!(result.values_flat, diag.values_flat);
     }
 
     #[test]
     fn j2000_inertial_uses_obliquity_rotation() {
+        let domain_ctx = domain_context();
         let diag = make_diagnostics(vec![0.0], vec!["total".into()], vec![1.0, 0.0, 0.0]);
         let bundle = FrameBundle::new(vec![]).unwrap();
         // J2000 is NOT the propagation frame — needs ECLIPJ2000→J2000 rotation
@@ -449,19 +457,14 @@ mod tests {
             trajectory_states: None,
             trajectory_times: None,
         };
-        // Without SPICE, should error (need pxform for obliquity)
-        assert!(reframe_accel_diagnostics(None, &ctx).is_err());
-        // With mock SPICE (identity pxform), should succeed
-        let mock = SynodicMockSpice;
-        let bodies = BodyRegistry::new();
-        let domain_ctx = Context::new(&mock, &bodies);
-        let result = reframe_accel_diagnostics(Some(&domain_ctx), &ctx).unwrap();
+        let result = reframe_accel_diagnostics(&domain_ctx, &ctx).unwrap();
         // Mock pxform returns identity, so values unchanged
         assert_eq!(result.values_flat, diag.values_flat);
     }
 
     #[test]
     fn batch_identity_clones_all() {
+        let domain_ctx = domain_context();
         let d1 = make_diagnostics(vec![0.0], vec!["a".into()], vec![1.0, 2.0, 3.0]);
         let d2 = make_diagnostics(vec![0.0], vec!["a".into()], vec![4.0, 5.0, 6.0]);
         let bundle = FrameBundle::new(vec![]).unwrap();
@@ -477,7 +480,7 @@ mod tests {
             reference_states: None,
             reference_times: None,
         };
-        let results = batch_reframe_accel_diagnostics(None, &req).unwrap();
+        let results = batch_reframe_accel_diagnostics(&domain_ctx, &req).unwrap();
         assert_eq!(results.len(), 3);
         assert_eq!(results[0].as_ref().unwrap().values_flat, d1.values_flat);
         assert!(results[1].is_none());
@@ -506,10 +509,8 @@ mod tests {
             reference_states: None,
             reference_times: None,
         };
-        let mock = SynodicMockSpice;
-        let bodies = BodyRegistry::new();
-        let domain_ctx = Context::new(&mock, &bodies);
-        let results = batch_reframe_accel_diagnostics(Some(&domain_ctx), &req).unwrap();
+        let domain_ctx = domain_context();
+        let results = batch_reframe_accel_diagnostics(&domain_ctx, &req).unwrap();
         assert_eq!(results.len(), 2);
         // Both should be rotated; norms preserved
         let n1 = norm3([
@@ -540,9 +541,7 @@ mod tests {
             },
         );
         let times = [100.0];
-        let mock = SynodicMockSpice;
-        let bodies = BodyRegistry::new();
-        let domain_ctx = Context::new(&mock, &bodies);
+        let domain_ctx = domain_context();
         let ctx = AccelReframeContext {
             diagnostics: &diag,
             frame: &frame,
@@ -551,7 +550,7 @@ mod tests {
             trajectory_states: None,
             trajectory_times: None,
         };
-        let result = reframe_accel_diagnostics(Some(&domain_ctx), &ctx).unwrap();
+        let result = reframe_accel_diagnostics(&domain_ctx, &ctx).unwrap();
         let rotated_norm = norm3([
             result.values_flat[0],
             result.values_flat[1],
@@ -572,6 +571,7 @@ mod tests {
 
     #[test]
     fn empty_diagnostics_returns_clone() {
+        let domain_ctx = domain_context();
         let diag = make_diagnostics(vec![], vec![], vec![]);
         let bundle = FrameBundle::new(vec![]).unwrap();
         let frame = Frame::new(
@@ -586,7 +586,7 @@ mod tests {
             trajectory_states: None,
             trajectory_times: None,
         };
-        let result = reframe_accel_diagnostics(None, &ctx).unwrap();
+        let result = reframe_accel_diagnostics(&domain_ctx, &ctx).unwrap();
         assert!(result.values_flat.is_empty());
     }
 
@@ -656,7 +656,7 @@ mod tests {
         let to = FrameAxes::Inertial(InertialAxes::EclipJ2000);
         let bodies = BodyRegistry::new();
         let domain_ctx = Context::new(&MockSpice, &bodies);
-        let result = reframe_accel_constant(Some(&domain_ctx), &diag, &from, &to, 0.0).unwrap();
+        let result = reframe_accel_constant(&domain_ctx, &diag, &from, &to, 0.0).unwrap();
 
         // [1,0,0] rotated 90 degrees about Z => [0,1,0]
         assert!((result.values_flat[0]).abs() < 1e-12);
@@ -670,7 +670,40 @@ mod tests {
     }
 
     #[test]
-    fn synodic_requires_spice() {
+    fn synodic_requires_successful_spice_lookup() {
+        struct FailingSpice;
+        impl SpiceBackend for FailingSpice {
+            fn load_kernels(&self) -> LeibnizResult<()> {
+                Ok(())
+            }
+            fn validate_body_fixed_frame(&self, _body: &str) -> LeibnizResult<String> {
+                Ok(String::new())
+            }
+            fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+                Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+            }
+            fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+                Ok([
+                    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                ])
+            }
+            fn spkezr(
+                &self,
+                _target: &str,
+                _et: f64,
+                _frame: &str,
+                _abcorr: &str,
+                _observer: &str,
+            ) -> LeibnizResult<[f64; 6]> {
+                Err(LeibnizError::runtime("spice lookup failed"))
+            }
+        }
+
         let bundle = FrameBundle::new(vec![]).unwrap();
         let frame = Frame::new(
             FrameOrigin::CentralBody("earth".into()),
@@ -688,8 +721,10 @@ mod tests {
             trajectory_states: None,
             trajectory_times: None,
         };
-        // Without SPICE, synodic reframe should fail.
-        let result = reframe_accel_diagnostics(None, &ctx);
+        let spice: &'static FailingSpice = Box::leak(Box::new(FailingSpice));
+        let bodies: &'static BodyRegistry = Box::leak(Box::new(BodyRegistry::new()));
+        let failing_ctx = Context::new(spice, bodies);
+        let result = reframe_accel_diagnostics(&failing_ctx, &ctx);
         assert!(result.is_err());
     }
 }
