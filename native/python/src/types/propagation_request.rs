@@ -1,10 +1,9 @@
 use native_core::{
-    dynamics::{ModelSpec, build_nbody_ephemeris_from_registry},
+    dynamics::build_nbody_ephemeris_from_registry,
     maneuvers::event_conditions::EventContext,
     propagation::PropagationRequest,
     scenario::DynamicsSpec as CoreDynamicsSpec,
     spacecraft::{FrameSpec as CoreFrameSpec, TimeTag},
-    units::GravParam,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -48,14 +47,6 @@ impl TwoBodyModel {
     }
 }
 
-impl TwoBodyModel {
-    pub(crate) fn to_model_spec(&self) -> ModelSpec {
-        ModelSpec::TwoBody {
-            mu: GravParam::new(self.mu),
-        }
-    }
-}
-
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cr3bpModel {
@@ -84,54 +75,22 @@ impl Cr3bpModel {
     }
 }
 
-impl Cr3bpModel {
-    pub(crate) fn to_model_spec(&self) -> ModelSpec {
-        ModelSpec::Cr3bp {
-            mu: GravParam::new(self.mu),
-            scaling: None,
-        }
-    }
-}
-
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct NBodyModel {
     pub(crate) central_mu: f64,
-    pub(crate) third_body_mus: Vec<f64>,
-    pub(crate) third_body_positions_flat: Vec<f64>,
-    pub(crate) sample_times: Vec<f64>,
     pub(crate) n_third_bodies: usize,
-    pub(crate) all_positions_flat: Option<Vec<f64>>,
-    pub(crate) all_n_bodies: Option<usize>,
-    pub(crate) sun_body_index: Option<usize>,
-    pub(crate) central_body_index: Option<usize>,
 }
 
 #[pymethods]
 impl NBodyModel {
     #[new]
-    #[pyo3(signature = (
-        central_mu,
-        third_body_mus,
-        third_body_positions_flat,
-        sample_times,
-        n_third_bodies,
-        all_positions_flat = None,
-        all_n_bodies = None,
-        sun_body_index = None,
-        central_body_index = None,
-    ))]
-    #[expect(clippy::too_many_arguments)]
     fn new(
         central_mu: f64,
         third_body_mus: Vec<f64>,
-        third_body_positions_flat: Vec<f64>,
-        sample_times: Vec<f64>,
+        _third_body_positions_flat: Vec<f64>,
+        _sample_times: Vec<f64>,
         n_third_bodies: usize,
-        all_positions_flat: Option<Vec<f64>>,
-        all_n_bodies: Option<usize>,
-        sun_body_index: Option<usize>,
-        central_body_index: Option<usize>,
     ) -> PyResult<Self> {
         if third_body_mus.len() != n_third_bodies {
             return Err(PyValueError::new_err(format!(
@@ -142,14 +101,7 @@ impl NBodyModel {
         }
         Ok(Self {
             central_mu,
-            third_body_mus,
-            third_body_positions_flat,
-            sample_times,
             n_third_bodies,
-            all_positions_flat,
-            all_n_bodies,
-            sun_body_index,
-            central_body_index,
         })
     }
 
@@ -197,14 +149,7 @@ impl NBodyModel {
 
         Ok(Self {
             central_mu: data.central_mu,
-            third_body_mus: data.third_body_mus,
-            third_body_positions_flat: data.third_body_positions_flat,
-            sample_times: data.sample_times_rel,
             n_third_bodies: data.n_third_bodies,
-            all_positions_flat: Some(data.all_positions_flat),
-            all_n_bodies: Some(data.all_n_bodies),
-            sun_body_index: data.sun_body_index,
-            central_body_index: data.central_body_index,
         })
     }
 
@@ -437,7 +382,7 @@ mod tests {
     };
 
     fn test_spacecraft() -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None, None)
+        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None)
             .expect("spacecraft should build")
     }
 
@@ -463,7 +408,6 @@ mod tests {
             Some(0.0),
             Some("earth".into()),
             "J2000".into(),
-            None,
             None,
         )
         .expect("scenario should build")
@@ -514,16 +458,6 @@ mod tests {
     }
 
     #[test]
-    fn two_body_model_to_model_spec() {
-        let m = TwoBodyModel::new(398600.4418).unwrap();
-        let spec = m.to_model_spec();
-        match spec {
-            ModelSpec::TwoBody { mu } => assert!((mu.raw() - 398600.4418).abs() < 1e-6),
-            _ => panic!("expected TwoBody variant"),
-        }
-    }
-
-    #[test]
     fn two_body_model_repr() {
         let m = TwoBodyModel::new(42.0).unwrap();
         assert!(m.__repr__().contains("42"));
@@ -552,19 +486,6 @@ mod tests {
         assert!(Cr3bpModel::new(-0.5).is_err());
     }
 
-    #[test]
-    fn cr3bp_model_to_model_spec() {
-        let m = Cr3bpModel::new(0.01215).unwrap();
-        let spec = m.to_model_spec();
-        match spec {
-            ModelSpec::Cr3bp { mu, scaling } => {
-                assert!((mu.raw() - 0.01215).abs() < 1e-10);
-                assert!(scaling.is_none());
-            }
-            _ => panic!("expected Cr3bp variant"),
-        }
-    }
-
     // ── NBodyModel ──────────────────────────────────────────────────────
 
     #[test]
@@ -575,10 +496,6 @@ mod tests {
             vec![384400.0, 0.0, 0.0],
             vec![0.0],
             1,
-            None,
-            None,
-            None,
-            None,
         )
         .unwrap();
         assert!((m.central_mu() - 398600.4418).abs() < 1e-6);
@@ -593,10 +510,6 @@ mod tests {
             vec![384400.0, 0.0, 0.0],
             vec![0.0],
             1, // but n_third_bodies = 1
-            None,
-            None,
-            None,
-            None,
         );
         assert!(result.is_err());
     }
@@ -669,7 +582,6 @@ mod tests {
                 None,
                 "EM_ROT".into(),
                 None,
-                None,
             )
             .unwrap();
             let req = PyPropagationRequest::from_parts(
@@ -717,7 +629,6 @@ mod tests {
             Some(0.0),
             Some("earth".into()),
             "J2000".into(),
-            None,
             None,
         )
         .unwrap();
@@ -849,7 +760,6 @@ mod tests {
                 Some("earth".into()),
                 "J2000".into(),
                 None,
-                None,
             )
             .expect("nbody scenario should build");
             let req = PyPropagationRequest::from_parts(
@@ -893,7 +803,6 @@ mod tests {
                 None,
                 "J2000".into(),
                 None,
-                None,
             )
             .expect("custom scenario should build");
             let spacecraft = PySpacecraftSpec::from_parts(
@@ -902,7 +811,6 @@ mod tests {
                 10.0,
                 2.2,
                 1.2,
-                None,
                 Some(vec![1.0, 0.0, 0.0, 1.0]),
             )
             .expect("spacecraft should build");
@@ -954,7 +862,6 @@ mod tests {
             Some(0.0),
             None,
             "J2000".into(),
-            None,
             None,
         )
         .expect("custom scenario should build");

@@ -1,7 +1,7 @@
 """Ground station catalog backed by NAIF station SPICE kernels."""
 
 from dataclasses import dataclass
-from typing import Any, Optional, List
+from typing import Any
 
 from leibniz._native import GroundStation as NativeGroundStation
 
@@ -65,14 +65,14 @@ _RAW_ESTRACK: dict[str, dict[str, Any]] = {
 }
 
 
-def _build_ground_station_entry(key: str, data: dict[str, Any]) -> GroundStation:
+def _build_ground_station_entry(data: dict[str, Any]) -> GroundStation:
     """Build a GroundStation from raw data."""
     return GroundStation(**data)
 
 
 def _build_ground_station_catalog() -> dict[str, GroundStation]:
     raw = {**_RAW_DSN, **_RAW_ESTRACK}
-    return {key: _build_ground_station_entry(key, data) for key, data in raw.items()}
+    return {key: _build_ground_station_entry(data) for key, data in raw.items()}
 
 
 GROUND_STATION_CATALOG: dict[str, GroundStation] = _build_ground_station_catalog()

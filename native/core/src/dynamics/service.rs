@@ -15,10 +15,6 @@ pub struct PreparedDynamics {
 }
 
 impl DynamicsService {
-    pub fn run(validated: Validated<DynamicsRequest>) -> LeibnizResult<PreparedDynamics> {
-        Self::prepare(validated)
-    }
-
     pub fn prepare(validated: Validated<DynamicsRequest>) -> LeibnizResult<PreparedDynamics> {
         run_observed("dynamics.prepare", || {
             let request = validated.into_inner();

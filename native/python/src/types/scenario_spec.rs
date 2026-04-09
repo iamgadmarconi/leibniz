@@ -18,9 +18,9 @@ use native_core::{
     },
     units::{AngleDeg, BodyRadiusKm, GravParam},
 };
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::types::{burn::ImpulsiveBurn, context::PyContext};
+use crate::types::context::PyContext;
 
 #[pyclass(name = "ScenarioZonalHarmonics", from_py_object)]
 #[derive(Debug, Clone)]
@@ -403,8 +403,6 @@ pub struct PyScenarioSpec {
     pub(crate) central_body: Option<String>,
     pub(crate) frame: String,
     pub(crate) typed_perturbations: Vec<Py<PyAny>>,
-    /// Legacy compatibility field for `propagate_scenario_batch`.
-    pub(crate) raw_compat_perturbations: Option<Py<PyDict>>,
 }
 
 #[pymethods]
@@ -423,7 +421,6 @@ impl PyScenarioSpec {
         central_body = None,
         frame = "J2000",
         perturbations = None,
-        raw_compat_perturbations = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -439,7 +436,6 @@ impl PyScenarioSpec {
         central_body: Option<String>,
         frame: &str,
         perturbations: Option<Vec<Py<PyAny>>>,
-        raw_compat_perturbations: Option<Py<PyDict>>,
     ) -> PyResult<Self> {
         Self::from_parts(
             dynamics_type,
@@ -454,7 +450,6 @@ impl PyScenarioSpec {
             central_body,
             frame.to_string(),
             perturbations,
-            raw_compat_perturbations,
         )
     }
 
@@ -474,7 +469,6 @@ pub struct PySpacecraftSpec {
     pub(crate) area_m2: f64,
     pub(crate) cd: f64,
     pub(crate) cr: f64,
-    pub(crate) burns: Vec<ImpulsiveBurn>,
     /// Optional raw state vector used for custom-dynamics requests.
     pub(crate) y0: Option<Vec<f64>>,
 }
@@ -482,17 +476,16 @@ pub struct PySpacecraftSpec {
 #[pymethods]
 impl PySpacecraftSpec {
     #[new]
-    #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, burns = None, y0 = None))]
+    #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, y0 = None))]
     fn new(
         name: String,
         mass_kg: f64,
         area_m2: f64,
         cd: f64,
         cr: f64,
-        burns: Option<Vec<ImpulsiveBurn>>,
         y0: Option<Vec<f64>>,
     ) -> PyResult<Self> {
-        Self::from_parts(name, mass_kg, area_m2, cd, cr, burns, y0)
+        Self::from_parts(name, mass_kg, area_m2, cd, cr, y0)
     }
 
     fn __repr__(&self) -> String {
@@ -544,7 +537,6 @@ impl PyScenarioSpec {
         central_body: Option<String>,
         frame: String,
         perturbations: Option<Vec<Py<PyAny>>>,
-        raw_compat_perturbations: Option<Py<PyDict>>,
     ) -> PyResult<Self> {
         match dynamics_type {
             "two_body" => {
@@ -603,14 +595,7 @@ impl PyScenarioSpec {
             central_body,
             frame,
             typed_perturbations: perturbations.unwrap_or_default(),
-            raw_compat_perturbations,
         })
-    }
-
-    pub(crate) fn perturbations_dict<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyDict>> {
-        self.raw_compat_perturbations
-            .as_ref()
-            .map(|p| p.bind(py).clone())
     }
 
     pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
@@ -631,10 +616,6 @@ impl PyScenarioSpec {
                 .iter()
                 .map(|payload| payload.clone_ref(py))
                 .collect(),
-            raw_compat_perturbations: self
-                .raw_compat_perturbations
-                .as_ref()
-                .map(|payload| payload.clone_ref(py)),
         }
     }
 
@@ -694,17 +675,12 @@ impl PyScenarioSpec {
 }
 
 impl PySpacecraftSpec {
-    pub(crate) fn has_burns(&self) -> bool {
-        !self.burns.is_empty()
-    }
-
     pub(crate) fn from_parts(
         name: String,
         mass_kg: f64,
         area_m2: f64,
         cd: f64,
         cr: f64,
-        burns: Option<Vec<ImpulsiveBurn>>,
         y0: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         if let Some(state_vector) = y0.as_ref() {
@@ -723,7 +699,6 @@ impl PySpacecraftSpec {
             area_m2,
             cd,
             cr,
-            burns: burns.unwrap_or_default(),
             y0,
         })
     }

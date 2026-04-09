@@ -10,7 +10,6 @@ use crate::dynamics::cache::TimeSampleCache;
 use crate::{
     dynamics::{
         cache::{CachePolicy, CacheSnapshot, CacheStats},
-        providers::SampledVectorProviderSpec,
         sampled::{
             interpolate_array, interpolation_segment, validate_sampled_series_len,
             validate_strictly_increasing_times,
@@ -96,18 +95,6 @@ impl EphemerisProvider {
             offset,
             cache: TimeSampleCache::new(cache_policy),
         })
-    }
-
-    pub fn from_spec(
-        spec: &SampledVectorProviderSpec,
-        cache_policy: CachePolicy,
-    ) -> LeibnizResult<Self> {
-        Self::new_with_offset_and_policy(
-            spec.positions().clone(),
-            spec.times().clone(),
-            spec.offset(),
-            cache_policy,
-        )
     }
 
     #[inline]

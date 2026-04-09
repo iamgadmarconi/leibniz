@@ -13,16 +13,12 @@ pub mod service;
 pub mod two_body;
 pub mod variational;
 
-use std::collections::HashMap;
-
 pub use catalog::{ModelDescriptor, ModelFactory, ModelId, ModelInputKind, ModelSpec};
 pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLayout};
 pub use hamiltonian::HamiltonianModel;
 pub use nbody_builder::{NBodyBodySpec, NBodyEphemerisData, build_nbody_ephemeris_from_registry};
 use perturbations::AccelTermSample;
-pub use request::{
-    DynamicsRequest, build_hamiltonian_model_spec, build_n_body_model_spec, parse_model_spec,
-};
+pub use request::{DynamicsRequest, build_hamiltonian_model_spec, build_n_body_model_spec};
 pub use service::{DynamicsService, PreparedDynamics};
 pub use variational::{
     StmPropagationOptions, StmPropagationResult, VariationalDynamics, propagate_stm,
@@ -65,17 +61,4 @@ impl<T> PropagationDynamics for T where T: DynamicsModel + AccelDiagnosticsProvi
 
 pub fn list_models() -> &'static [ModelDescriptor] {
     ModelFactory::descriptors()
-}
-
-/// Create a dynamics model from its ID and scalar parameters.
-///
-/// Models that require non-scalar data (e.g. `n_body`, which needs
-/// pre-sampled body ephemeris arrays) cannot be constructed through this
-/// factory; they are built directly via the Python bindings layer.
-pub fn create_model(
-    model_id: &str,
-    params: &HashMap<String, f64>,
-) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-    let spec = parse_model_spec(model_id, params)?;
-    DynamicsService::build_model(&spec)
 }

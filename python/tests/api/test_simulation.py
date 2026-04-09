@@ -20,16 +20,6 @@ MU_EARTH = 398600.4418
 LEO_STATE = [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]
 ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)
 
-LEGACY_PROPAGATION_BINDING_PARTS = [
-    ["integrate", "native"],
-    ["integrate", "nbody"],
-    ["integrate", "native", "with", "maneuvers"],
-    ["integrate", "nbody", "with", "maneuvers"],
-    ["integrate", "batch"],
-    ["integrate", "batch", "heterogeneous"],
-    ["propagate", "scenario", "batch"],
-]
-
 
 def _leo_scenario() -> Scenario:
     return (
@@ -75,13 +65,6 @@ def _dummy_native_batch_results(
         errors=[None] * count,
     )
 
-
-def _guard_legacy_propagation_bindings(monkeypatch):
-    def fail_legacy_binding(*args, **kwargs):
-        raise AssertionError("legacy propagation binding should not be used")
-
-    for parts in LEGACY_PROPAGATION_BINDING_PARTS:
-        monkeypatch.setattr(_native, "_".join(parts), fail_legacy_binding, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +196,7 @@ class TestSimulationWithBurns:
 
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
         monkeypatch.setattr(Spacecraft, "to_native_spec", tracking_to_native_spec)
-        _guard_legacy_propagation_bindings(monkeypatch)
+
 
         sim = Simulation(_leo_scenario())
         planner = Planner()

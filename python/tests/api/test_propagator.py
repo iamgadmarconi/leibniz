@@ -25,16 +25,6 @@ MU_EARTH = 398600.4418  # km^3/s^2
 LEO_STATE = [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]  # ~300 km circular LEO
 ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)  # period ~5580 s
 
-LEGACY_PROPAGATION_BINDING_PARTS = [
-    ["integrate", "native"],
-    ["integrate", "nbody"],
-    ["integrate", "native", "with", "maneuvers"],
-    ["integrate", "nbody", "with", "maneuvers"],
-    ["integrate", "batch"],
-    ["integrate", "batch", "heterogeneous"],
-    ["propagate", "scenario", "batch"],
-]
-
 
 def _leo_scenario() -> Scenario:
     return (
@@ -168,13 +158,6 @@ def _dummy_native_batch_results(count: int, num_points: int = 2):
     )
 
 
-def _guard_legacy_propagation_bindings(monkeypatch):
-    def fail_legacy_binding(*args, **kwargs):
-        raise AssertionError("legacy propagation binding should not be used")
-
-    for parts in LEGACY_PROPAGATION_BINDING_PARTS:
-        monkeypatch.setattr(_native, "_".join(parts), fail_legacy_binding, raising=False)
-
 
 # ---------------------------------------------------------------------------
 # Propagator.propagate() — single spacecraft, two-body
@@ -192,7 +175,7 @@ class TestPropagate:
             return _dummy_native_batch_result()
 
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
-        _guard_legacy_propagation_bindings(monkeypatch)
+
 
         prop = Propagator()
         result = prop.propagate(_leo_scenario(), _leo_spacecraft(), time_span=(0.0, 1.0), num_points=2)
@@ -272,7 +255,7 @@ class TestPropagateBatch:
             return _dummy_native_batch_results(count=2)
 
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
-        _guard_legacy_propagation_bindings(monkeypatch)
+
 
         prop = Propagator()
         results = prop.propagate_batch(
@@ -326,7 +309,7 @@ class TestPropagateBatch:
             return _dummy_native_batch_result()
 
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
-        _guard_legacy_propagation_bindings(monkeypatch)
+
 
         planner = Planner()
         planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)

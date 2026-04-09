@@ -354,7 +354,7 @@ mod tests {
     }
 
     fn test_spacecraft(name: &str) -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None, None)
+        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None)
             .expect("spacecraft should build")
     }
 
@@ -377,7 +377,6 @@ mod tests {
                 Some(0.0),
                 Some("earth".into()),
                 "J2000".into(),
-                None,
                 None,
             )
             .expect("scenario should build"),
@@ -411,7 +410,6 @@ mod tests {
                 None,
                 "EM_ROT".into(),
                 None,
-                None,
             )
             .expect("scenario should build"),
             test_spacecraft("cr3bp"),
@@ -443,7 +441,6 @@ mod tests {
                 Some(0.0),
                 Some(central_body.into()),
                 "J2000".into(),
-                None,
                 None,
             )
             .expect("scenario should build"),
@@ -482,7 +479,6 @@ mod tests {
                 None,
                 "J2000".into(),
                 None,
-                None,
             )
             .expect("custom scenario should build"),
             PySpacecraftSpec::from_parts(
@@ -491,7 +487,6 @@ mod tests {
                 10.0,
                 2.2,
                 1.2,
-                None,
                 Some(vec![1.0, 0.0, 0.0, 1.0]),
             )
             .expect("spacecraft should build"),

@@ -171,32 +171,6 @@ impl PropagationResult {
             }),
         }
     }
-
-    pub(crate) fn from_integration_result(
-        result: native_core::integrators::IntegrationResult,
-        accel_diagnostics: Option<native_core::dynamics::perturbations::AccelDiagnostics>,
-    ) -> Self {
-        Self {
-            dim: result.dim,
-            accepted_steps: result.accepted_steps,
-            rejected_steps: result.rejected_steps,
-            event_hit: result.event_hit,
-            event_time: result.event_time,
-            event_state: result.event_state,
-            event_edge: result.event_edge.map(|e| match e {
-                native_core::events::EventEdge::Rising => "rising".to_string(),
-                native_core::events::EventEdge::Falling => "falling".to_string(),
-                native_core::events::EventEdge::AtSurface => "at_surface".to_string(),
-            }),
-            event_value: result.event_value,
-            times: result.times,
-            states_flat: result.states_flat,
-            derivatives_flat: result.derivatives_flat,
-            accel_diagnostics: accel_diagnostics.map(AccelerationDiagnostics::from_core),
-            resolved_maneuver_epochs: Vec::new(),
-            trajectory: None,
-        }
-    }
 }
 
 #[pyclass(from_py_object)]
