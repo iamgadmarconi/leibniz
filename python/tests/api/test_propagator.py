@@ -1,11 +1,12 @@
-"""Tests for Propagator.propagate(), propagate_batch(), and custom-dynamics (integrate_jit)."""
+"""Tests for Propagator.propagate(), propagate_batch(), and typed custom dynamics."""
 
 import pytest
 import numpy as np
 from types import SimpleNamespace
 
 import leibniz._native as _native
-from leibniz.api.scenario import Scenario, TwoBodyDynamics, CustomDynamics
+from leibniz.api.planner import Planner
+from leibniz.api.scenario import Scenario
 from leibniz.api.spacecraft import Spacecraft
 from leibniz.api.propagator import (
     IntegratorConfig,
@@ -305,26 +306,86 @@ class TestPropagateBatch:
         )
         assert results == []
 
-    def test_burns_length_mismatch_raises(self):
+    def test_maneuver_plan_length_mismatch_raises(self):
         prop = Propagator()
         sc = _leo_spacecraft()
-        with pytest.raises(ValidationError, match="burns_per_spacecraft length"):
+        with pytest.raises(ValidationError, match="maneuver_plans_per_spacecraft length"):
             prop.propagate_batch(
                 _leo_scenario(), [sc],
                 time_span=(0, 3600),
-                burns_per_spacecraft=[None, None],
+                maneuver_plans_per_spacecraft=[None, None],
             )
+
+    def test_maneuver_plan_flows_through_typed_batch_binding(self, monkeypatch):
+        calls: dict[str, object] = {}
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            calls["requests"] = requests
+            calls["ctx"] = ctx
+            calls["max_threads"] = max_threads
+            return _dummy_native_batch_result()
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        _guard_legacy_propagation_bindings(monkeypatch)
+
+        planner = Planner()
+        planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
+
+        prop = Propagator()
+        results = prop.propagate_batch(
+            _leo_scenario(),
+            [_leo_spacecraft("sat-1")],
+            time_span=(0.0, 1.0),
+            num_points=2,
+            maneuver_plans_per_spacecraft=[planner.maneuver_plan],
+        )
+
+        requests = calls["requests"]
+        assert len(results) == 1
+        assert len(requests) == 1
+        assert isinstance(requests[0], _native.PyPropagationRequest)
+        assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
 
 
 # ---------------------------------------------------------------------------
-# Propagator — custom dynamics via integrate_jit
+# Propagator — custom dynamics via the typed request path
 # ---------------------------------------------------------------------------
 
 
 class TestCustomDynamics:
-    def test_simple_harmonic_oscillator(self):
+    def test_routes_through_typed_batch_binding(self, monkeypatch):
+        calls: dict[str, object] = {}
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            calls["requests"] = requests
+            calls["ctx"] = ctx
+            calls["max_threads"] = max_threads
+            return _dummy_native_batch_result()
+
+        def fail_integrate_jit(*args, **kwargs):
+            raise AssertionError("integrate_jit should not be used for custom dynamics")
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        monkeypatch.setattr(_native, "integrate_jit", fail_integrate_jit, raising=False)
+
         scenario = Scenario(epoch=0.0)
-        scenario._dynamics = CustomDynamics(
+        scenario.set_custom(
+            equations=["y[2]", "y[3]", "-y[0]", "-y[1]"],
+            constants={},
+        )
+        sc = Spacecraft("osc")
+        sc.set_state([1.0, 0.0, 0.0, 1.0], epoch=0.0)
+
+        prop = Propagator()
+        result = prop.propagate(scenario, sc, time_span=(0.0, 1.0), num_points=2)
+
+        requests = calls["requests"]
+        assert isinstance(result, PropagationResult)
+        assert len(requests) == 1
+        assert isinstance(requests[0], _native.PyPropagationRequest)
+
+    def test_simple_harmonic_oscillator(self):
+        scenario = Scenario(epoch=0.0).set_custom(
             equations=["y[2]", "y[3]", "-y[0]", "-y[1]"],
             constants={},
         )

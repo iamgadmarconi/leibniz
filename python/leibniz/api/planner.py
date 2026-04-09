@@ -24,7 +24,7 @@ class DeltaV:
 
 @dataclass
 class PlannedBurn:
-    epoch: float
+    epoch: Optional[float]
     delta_v: DeltaV
     magnitude: float
 
@@ -44,59 +44,78 @@ class RecipeInfo:
 
 
 class ManeuverPlan:
-    """Result of an objective planning operation."""
+    """Executable maneuver plan that can be handed directly to propagation."""
 
     def __init__(
         self,
-        burns: list[PlannedBurn],
-        total_delta_v: float,
-        converged: bool,
-        recipe_used: str,
-        steps: list[StepResult],
+        native_plan: _native.PyManeuverPlan,
+        *,
+        burns: Optional[list[PlannedBurn]] = None,
     ) -> None:
-        self._burns = burns
-        self._total_delta_v = total_delta_v
-        self._converged = converged
-        self._recipe_used = recipe_used
-        self._steps = steps
+        self._native_plan = native_plan
+        self._burns = burns or []
+
+    @property
+    def native(self) -> _native.PyManeuverPlan:
+        return self._native_plan
 
     @property
     def burns(self) -> list[PlannedBurn]:
         return list(self._burns)
 
     @property
+    def burn_count(self) -> int:
+        return int(self._native_plan.burn_count)
+
+    @property
+    def is_empty(self) -> bool:
+        return self.burn_count == 0
+
+    def __bool__(self) -> bool:
+        return not self.is_empty
+
+    def __repr__(self) -> str:
+        return f"ManeuverPlan({self.burn_count} burns)"
+
+
+@dataclass
+class PlanningReport:
+    burns: list[PlannedBurn]
+    total_delta_v: float
+    converged: bool
+    recipe_used: str
+    steps: list[StepResult]
+    primer_refined: bool = False
+
+
+@dataclass
+class PlanningResult:
+    plan: ManeuverPlan
+    report: PlanningReport
+
+    @property
+    def burns(self) -> list[PlannedBurn]:
+        return self.report.burns
+
+    @property
     def total_delta_v(self) -> float:
-        return self._total_delta_v
+        return self.report.total_delta_v
 
     @property
     def converged(self) -> bool:
-        return self._converged
+        return self.report.converged
 
     @property
     def recipe_used(self) -> str:
-        return self._recipe_used
+        return self.report.recipe_used
 
     @property
     def steps(self) -> list[StepResult]:
-        return list(self._steps)
+        return self.report.steps
 
-    def to_burn_specs(self) -> list[_native.ImpulsiveBurn]:
-        """Convert planned burns back to native ImpulsiveBurn list for re-propagation."""
-        return [
-            _native.ImpulsiveBurn(
-                dv=burn.delta_v.to_list(),
-                frame="inertial",
-                epoch=burn.epoch,
-            )
-            for burn in self._burns
-        ]
-
-    def __repr__(self) -> str:
-        status = "converged" if self._converged else "not converged"
-        return (
-            f"ManeuverPlan({status}, dv={self._total_delta_v:.4f} km/s, "
-            f"{len(self._burns)} burns, recipe={self._recipe_used!r})"
-        )
+    @property
+    def primer_refined(self) -> bool:
+        return self.report.primer_refined
 
 
 class Planner:
@@ -129,6 +148,7 @@ class Planner:
 
     def __init__(self) -> None:
         self._burns: list[_native.ImpulsiveBurn] = []
+        self._manual_plan_burns: list[PlannedBurn] = []
         self._objectives: list[dict] = []
         self._constraints: Optional[dict] = None
 
@@ -137,6 +157,13 @@ class Planner:
     @property
     def burns(self) -> list[_native.ImpulsiveBurn]:
         return list(self._burns)
+
+    @property
+    def maneuver_plan(self) -> ManeuverPlan:
+        return ManeuverPlan(
+            _native.PyManeuverPlan(burns=list(self._burns)),
+            burns=list(self._manual_plan_burns),
+        )
 
     @property
     def objectives(self) -> list[dict]:
@@ -182,10 +209,18 @@ class Planner:
                 trigger=trigger,
             )
         )
+        self._manual_plan_burns.append(
+            PlannedBurn(
+                epoch=epoch,
+                delta_v=DeltaV(dvx=dvx, dvy=dvy, dvz=dvz, frame=frame),
+                magnitude=(dvx * dvx + dvy * dvy + dvz * dvz) ** 0.5,
+            )
+        )
         return self
 
     def clear_burns(self) -> Planner:
         self._burns.clear()
+        self._manual_plan_burns.clear()
         return self
 
     # -- Objectives ----------------------------------------------------------
@@ -218,7 +253,7 @@ class Planner:
         scenario: Scenario,
         spacecraft: Spacecraft,
         strategy: str = "auto",
-    ) -> ManeuverPlan:
+    ) -> PlanningResult:
         """Solve objectives into a burn plan using the native planner.
 
         Requires at least one objective. Uses the spacecraft's current state
@@ -239,15 +274,17 @@ class Planner:
             objective_dict, context, constraints_dict, strategy,
         )
 
-        return ManeuverPlan(
-            burns=[
-                PlannedBurn(
-                    epoch=b.epoch,
-                    delta_v=DeltaV(dvx=b.delta_v[0], dvy=b.delta_v[1], dvz=b.delta_v[2]),
-                    magnitude=b.magnitude,
-                )
-                for b in result.burns
-            ],
+        burns = [
+            PlannedBurn(
+                epoch=b.epoch,
+                delta_v=DeltaV(dvx=b.delta_v[0], dvy=b.delta_v[1], dvz=b.delta_v[2]),
+                magnitude=b.magnitude,
+            )
+            for b in result.burns
+        ]
+        plan = ManeuverPlan(result.plan, burns=burns)
+        report = PlanningReport(
+            burns=burns,
             total_delta_v=result.total_delta_v,
             converged=result.converged,
             recipe_used=result.recipe_used,
@@ -259,7 +296,9 @@ class Planner:
                 )
                 for s in result.steps
             ],
+            primer_refined=getattr(result, "primer_refined", False),
         )
+        return PlanningResult(plan=plan, report=report)
 
     def list_recipes(
         self,

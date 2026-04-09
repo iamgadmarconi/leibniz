@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::{
     atmosphere::AtmosphereConfig,
     cr3bp,
@@ -6,6 +8,7 @@ use crate::{
         perturbations::{DragConfig, PerturbationConfig, srp::EclipseModel as SrpEclipseModel},
     },
     errors::{LeibnizError, LeibnizResult},
+    jit::JitSystem,
     spacecraft::Spacecraft,
     units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
 };
@@ -39,6 +42,10 @@ pub enum DynamicsSpec {
         mu: Option<GravParam>,
     },
     NBody,
+    Custom {
+        equations: Vec<String>,
+        constants: HashMap<String, f64>,
+    },
 }
 
 impl DynamicsSpec {
@@ -65,11 +72,17 @@ impl DynamicsSpec {
             Self::NBody => Err(LeibnizError::validation(
                 "n-body scenario dynamics require Context-backed ephemeris resolution",
             )),
+            Self::Custom { .. } => Err(LeibnizError::validation(
+                "custom scenario dynamics require PropagationService preparation",
+            )),
         }
     }
 
     pub fn expected_dim(&self) -> usize {
-        6
+        match self {
+            Self::TwoBody { .. } | Self::Cr3bp { .. } | Self::NBody => 6,
+            Self::Custom { equations, .. } => equations.len(),
+        }
     }
 
     fn validate(&self) -> LeibnizResult<()> {
@@ -105,6 +118,34 @@ impl DynamicsSpec {
                 Ok(())
             }
             Self::NBody => Ok(()),
+            Self::Custom {
+                equations,
+                constants,
+            } => {
+                if equations.is_empty() {
+                    return Err(LeibnizError::validation(
+                        "custom dynamics requires at least one equation",
+                    ));
+                }
+                if equations.iter().any(|equation| equation.trim().is_empty()) {
+                    return Err(LeibnizError::validation(
+                        "custom dynamics equations must be non-empty",
+                    ));
+                }
+                if constants.keys().any(|name| name.trim().is_empty()) {
+                    return Err(LeibnizError::validation(
+                        "custom dynamics constant names must be non-empty",
+                    ));
+                }
+                if constants.values().any(|value| !value.is_finite()) {
+                    return Err(LeibnizError::validation(
+                        "custom dynamics constant values must be finite",
+                    ));
+                }
+
+                let expr_refs = equations.iter().map(String::as_str).collect::<Vec<_>>();
+                JitSystem::compile(&expr_refs, constants).map(|_| ())
+            }
         }
     }
 }
@@ -293,6 +334,11 @@ impl ScenarioSpec {
                     "n-body scenario dynamics require at least one body id",
                 ));
             }
+        }
+        if matches!(self.dynamics, DynamicsSpec::Custom { .. }) && !self.perturbations.is_empty() {
+            return Err(LeibnizError::validation(
+                "custom dynamics does not support scenario perturbations",
+            ));
         }
         self.dynamics.validate()?;
         for perturbation in &self.perturbations {

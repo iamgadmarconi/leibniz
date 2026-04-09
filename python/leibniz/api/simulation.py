@@ -265,14 +265,14 @@ class Simulation:
 
         names = list(self._spacecraft.keys())
         spacecraft_list = list(self._spacecraft.values())
-        burns_per_sc = [
-            planner.burns if (planner := self._planners.get(n)) and planner.has_burns else None
+        maneuver_plans = [
+            planner.maneuver_plan if (planner := self._planners.get(n)) and planner.has_burns else None
             for n in names
         ]
 
         prop_results = self._propagator.propagate_batch(
             self._scenario, spacecraft_list, time_span, num_points,
-            burns_per_spacecraft=burns_per_sc,
+            maneuver_plans_per_spacecraft=maneuver_plans,
         )
 
         trajectories: dict[str, _native.Trajectory] = {}

@@ -8,6 +8,7 @@ import numpy as np
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
+from .planner import ManeuverPlan
 from .scenario import CustomDynamics, Scenario
 from .spacecraft import Spacecraft
 from leibniz._native import (
@@ -146,12 +147,12 @@ class Propagator:
         time_span: tuple[float, float],
         num_points: int = 1000,
         *,
-        burns: list[_native.ImpulsiveBurn] | None = None,
+        maneuver_plan: ManeuverPlan | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
     ) -> PropagationResult:
         results = self.propagate_batch(
             scenario, [spacecraft], time_span, num_points,
-            burns_per_spacecraft=[burns] if burns else None,
+            maneuver_plans_per_spacecraft=[maneuver_plan] if maneuver_plan else None,
             diagnostics=diagnostics,
         )
         return results[0]
@@ -163,25 +164,18 @@ class Propagator:
         time_span: tuple[float, float],
         num_points: int = 1000,
         *,
-        burns_per_spacecraft: list[list[_native.ImpulsiveBurn] | None] | None = None,
+        maneuver_plans_per_spacecraft: list[ManeuverPlan | None] | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
     ) -> list[PropagationResult]:
         if not spacecraft_list:
             return []
 
-        burns_list = burns_per_spacecraft or [None] * len(spacecraft_list)
-        if len(burns_list) != len(spacecraft_list):
+        maneuver_plans = maneuver_plans_per_spacecraft or [None] * len(spacecraft_list)
+        if len(maneuver_plans) != len(spacecraft_list):
             raise ValidationError(
-                f"burns_per_spacecraft length ({len(burns_list)}) "
+                f"maneuver_plans_per_spacecraft length ({len(maneuver_plans)}) "
                 f"!= spacecraft_list length ({len(spacecraft_list)})"
             )
-
-        # Custom ODE dynamics cannot use the batch path (uses integrate_jit)
-        if isinstance(scenario.dynamics, CustomDynamics):
-            return [
-                self._propagate_custom(scenario, sc, time_span, num_points, diagnostics)
-                for sc in spacecraft_list
-            ]
 
         diag_cfg = diagnostics or self._diagnostics
         max_steps = self._config.max_steps
@@ -198,19 +192,32 @@ class Propagator:
         )
         integrator = self._config.to_native(max_steps=max_steps)
         scenario_spec = scenario.to_native_spec()
-        requests = [
-            PyPropagationRequest(
-                scenario_spec,
-                sc.to_native_spec(burns=sc_burns),
-                sc.to_native_state(),
-                PyPropagationOptions(
-                    t_eval=t_eval,
-                    integrator=integrator,
-                    diagnostics=native_diag,
-                ),
+        requests = []
+        for sc, maneuver_plan in zip(spacecraft_list, maneuver_plans):
+            if sc.state is None:
+                raise ValidationError(f"Spacecraft '{sc.name}' has no state. Call set_state() first.")
+
+            native_spacecraft = sc.to_native_spec(
+                y0=sc.state.state_vector if isinstance(scenario.dynamics, CustomDynamics) else None,
             )
-            for sc, sc_burns in zip(spacecraft_list, burns_list)
-        ]
+            native_state = (
+                None
+                if isinstance(scenario.dynamics, CustomDynamics)
+                else sc.to_native_state()
+            )
+            requests.append(
+                PyPropagationRequest(
+                    scenario_spec,
+                    native_spacecraft,
+                    native_state,
+                    PyPropagationOptions(
+                        t_eval=t_eval,
+                        integrator=integrator,
+                        diagnostics=native_diag,
+                    ),
+                    maneuver_plan.native if maneuver_plan is not None else None,
+                )
+            )
 
         batch_result = _native.propagate_batch_typed(requests, self._ctx)
 
@@ -234,55 +241,6 @@ class Propagator:
             ))
 
         return results
-
-    # -- Custom ODE (cannot batch — uses integrate_jit) ----------------------
-
-    def _propagate_custom(
-        self,
-        scenario: Scenario,
-        spacecraft: Spacecraft,
-        time_span: tuple[float, float],
-        num_points: int,
-        diagnostics: AccelerationDiagnosticsConfig | None = None,
-    ) -> PropagationResult:
-        dynamics: CustomDynamics = scenario.dynamics  # type: ignore[assignment]
-        if spacecraft.state is None:
-            raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state.")
-
-        y0 = np.array(spacecraft.state.state_vector, dtype=np.float64)
-        t_eval = np.linspace(time_span[0], time_span[1], num_points)
-
-        diag_cfg = diagnostics or self._diagnostics
-        max_steps = self._config.max_steps
-        if diag_cfg and diag_cfg.enabled:
-            max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
-
-        integrator = self._config.to_native(max_steps=max_steps)
-        kwargs: dict[str, Any] = {"integrator": integrator}
-        if diag_cfg and diag_cfg.enabled:
-            kwargs["return_accel_diagnostics"] = True
-            kwargs["diag_max_points"] = diag_cfg.max_points
-
-        kwargs["epoch_et"] = scenario.epoch
-        kwargs["central_body"] = scenario.central_body or None
-        result = _native.integrate_jit(
-            dynamics.equations, dynamics.constants, y0, t_eval, **kwargs,
-        )
-        traj = result.trajectory
-        resolved_epochs = result.resolved_maneuver_epochs
-        if hasattr(resolved_epochs, "tolist"):
-            resolved_epochs = resolved_epochs.tolist()
-        if resolved_epochs and len(resolved_epochs) > 0:
-            resolved_epochs = [float(e) for e in resolved_epochs]
-        else:
-            resolved_epochs = None
-        if resolved_epochs and traj.n_points != num_points:
-            traj = traj.resample(num_points)
-        return PropagationResult(
-            trajectory=traj,
-            acceleration_diagnostics=result.accel_diagnostics,
-            resolved_maneuver_epochs=resolved_epochs,
-        )
 
     # -- Introspection -------------------------------------------------------
 

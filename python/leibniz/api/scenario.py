@@ -146,6 +146,8 @@ class Scenario:
         mu: float | None = None
         cr3bp_system: str | None = None
         cr3bp_mu: float | None = None
+        custom_equations: list[str] | None = None
+        custom_constants: dict[str, float] | None = None
         body_names: list[str] = self.body_names
         nbody_epoch: float | None = None
 
@@ -157,6 +159,9 @@ class Scenario:
         elif isinstance(dynamics, NBodyDynamics):
             body_names = list(dynamics.bodies)
             nbody_epoch = dynamics.epoch
+        elif isinstance(dynamics, CustomDynamics):
+            custom_equations = list(dynamics.equations)
+            custom_constants = dict(dynamics.constants)
 
         perturbations = self.native_perturbations
         return _native.PyScenarioSpec(
@@ -164,6 +169,8 @@ class Scenario:
             mu=mu,
             cr3bp_system=cr3bp_system,
             cr3bp_mu=cr3bp_mu,
+            custom_equations=custom_equations,
+            custom_constants=custom_constants,
             body_names=body_names,
             nbody_epoch=nbody_epoch,
             epoch_et=self.epoch,

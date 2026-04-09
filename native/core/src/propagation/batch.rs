@@ -267,7 +267,7 @@ mod tests {
                 perturbations: Vec::new(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
-                burns: Vec::new(),
+                maneuver_plan: crate::maneuvers::types::ManeuverPlan::default(),
                 event_context: crate::maneuvers::event_conditions::EventContext::default(),
             },
         )
@@ -371,7 +371,7 @@ mod tests {
             spacecraft,
             state,
             options,
-            Vec::new(),
+            crate::maneuvers::types::ManeuverPlan::default(),
             crate::maneuvers::event_conditions::EventContext::default(),
         )
         .expect("scenario-backed request should build")

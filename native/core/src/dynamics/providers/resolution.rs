@@ -195,6 +195,7 @@ fn resolve_dynamics_data(
         DynamicsSpec::Cr3bp { mu, .. } => Ok(ResolvedDynamicsData::Cr3bp {
             mass_ratio: mu.map(|value| value.raw()),
         }),
+        DynamicsSpec::Custom { .. } => Ok(ResolvedDynamicsData::None),
         DynamicsSpec::NBody => {
             let body_names: Vec<&str> =
                 scenario.body_ids.iter().map(|body| body.as_str()).collect();

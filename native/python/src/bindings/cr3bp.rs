@@ -939,7 +939,7 @@ fn propagate_periodic_orbit(
             perturbations: Vec::new(),
             event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
             diagnostics: DiagnosticsOptions::default(),
-            burns: Vec::new(),
+            maneuver_plan: native_core::maneuvers::types::ManeuverPlan::default(),
             event_context: native_core::maneuvers::event_conditions::EventContext::default(),
         },
     )?;

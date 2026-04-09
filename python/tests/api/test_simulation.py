@@ -1,4 +1,4 @@
-"""Tests for Simulation.run() with plain propagation and planner-attached burns."""
+"""Tests for Simulation.run() with plain propagation and planner-attached maneuver plans."""
 
 import pytest
 import numpy as np
@@ -191,9 +191,9 @@ class TestSimulationRun:
 
 
 class TestSimulationWithBurns:
-    def test_planner_burns_flow_through_typed_batch_binding(self, monkeypatch):
+    def test_planner_maneuver_plan_flows_through_typed_batch_binding(self, monkeypatch):
         calls: dict[str, object] = {}
-        captured_burns: dict[str, object] = {}
+        captured_kwargs: dict[str, object] = {}
 
         def fake_propagate_batch_typed(requests, ctx, max_threads=None):
             calls["requests"] = requests
@@ -207,9 +207,9 @@ class TestSimulationWithBurns:
 
         original_to_native_spec = Spacecraft.to_native_spec
 
-        def tracking_to_native_spec(self, burns=None):
-            captured_burns[self.name] = burns
-            return original_to_native_spec(self, burns=burns)
+        def tracking_to_native_spec(self, *, y0=None):
+            captured_kwargs[self.name] = {"y0": y0}
+            return original_to_native_spec(self, y0=y0)
 
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
         monkeypatch.setattr(Spacecraft, "to_native_spec", tracking_to_native_spec)
@@ -225,7 +225,8 @@ class TestSimulationWithBurns:
         requests = calls["requests"]
         assert len(requests) == 1
         assert isinstance(requests[0], _native.PyPropagationRequest)
-        assert len(captured_burns["sat"]) == 1
+        assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
+        assert captured_kwargs["sat"]["y0"] is None
         assert result.resolved_maneuver_epochs() == [3000.0]
 
     def test_planner_with_epoch_burn(self):

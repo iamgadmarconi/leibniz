@@ -9,6 +9,7 @@ pub mod cr3bp_results;
 pub mod frame_result;
 pub mod frames;
 pub mod integrator;
+pub mod maneuver_plan;
 pub mod objectives;
 pub mod perturbation;
 pub mod propagation_options;
@@ -33,6 +34,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<burn::ImpulsiveBurn>()?;
     m.add_class::<burn::BurnFrame>()?;
     m.add_class::<burn::EventCondition>()?;
+    m.add_class::<maneuver_plan::PyManeuverPlan>()?;
     m.add_class::<cr3bp::OrbitFamily>()?;
     m.add_class::<cr3bp::Zenith>()?;
     m.add_class::<cr3bp::OrbitSeed>()?;
