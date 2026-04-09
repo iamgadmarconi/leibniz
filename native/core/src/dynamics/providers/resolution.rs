@@ -1,9 +1,6 @@
 use std::sync::Arc;
 
-use super::{
-    ProviderBundleSpec, ProviderKey, SampledRotationProviderSpec, SampledVectorProviderSpec,
-    runtime::ProviderCacheStats,
-};
+use super::runtime::ProviderCacheStats;
 use crate::{
     bodies::CelestialBody,
     context::Context,
@@ -56,31 +53,24 @@ struct PerturbationRequirements {
 }
 
 impl ResolvedEnvironment {
+    pub fn new(
+        dynamics: ResolvedDynamicsData,
+        central_body: Option<CelestialBody>,
+        sun_provider: Option<Arc<EphemerisProvider>>,
+        central_body_provider: Option<Arc<EphemerisProvider>>,
+        central_body_rotation: Option<Arc<RotationProvider>>,
+    ) -> Self {
+        Self {
+            dynamics,
+            central_body,
+            sun_provider,
+            central_body_provider,
+            central_body_rotation,
+        }
+    }
+
     pub fn empty() -> Self {
         Self::default()
-    }
-
-    pub fn with_legacy_bundle(bundle: &ProviderBundleSpec) -> LeibnizResult<Self> {
-        Self::from_legacy_bundle(bundle)
-    }
-
-    pub fn from_legacy_bundle(bundle: &ProviderBundleSpec) -> LeibnizResult<Self> {
-        Ok(Self {
-            dynamics: ResolvedDynamicsData::None,
-            central_body: None,
-            sun_provider: bundle
-                .vector(ProviderKey::Sun)
-                .map(|spec| build_vector_from_spec(spec, SUN_CACHE_ID))
-                .transpose()?,
-            central_body_provider: bundle
-                .vector(ProviderKey::CentralBody)
-                .map(|spec| build_vector_from_spec(spec, CENTRAL_BODY_CACHE_ID))
-                .transpose()?,
-            central_body_rotation: bundle
-                .rotation()
-                .map(|spec| build_rotation_from_spec(spec, ROTATION_CACHE_ID))
-                .transpose()?,
-        })
     }
 
     pub fn dynamics(&self) -> &ResolvedDynamicsData {
@@ -389,26 +379,6 @@ fn build_rotation_provider(
         Arc::<[f64]>::from(sample_times_rel),
         CachePolicy::exact_time(ROTATION_CACHE_ID, CacheScope::Propagation),
     )?)))
-}
-
-fn build_vector_from_spec(
-    spec: &SampledVectorProviderSpec,
-    cache_id: &'static str,
-) -> LeibnizResult<Arc<EphemerisProvider>> {
-    Ok(Arc::new(EphemerisProvider::from_spec(
-        spec,
-        CachePolicy::exact_time(cache_id, CacheScope::Propagation),
-    )?))
-}
-
-fn build_rotation_from_spec(
-    spec: &SampledRotationProviderSpec,
-    cache_id: &'static str,
-) -> LeibnizResult<Arc<RotationProvider>> {
-    Ok(Arc::new(RotationProvider::from_spec(
-        spec,
-        CachePolicy::exact_time(cache_id, CacheScope::Propagation),
-    )?))
 }
 
 fn sample_times(t0: f64, tf: f64) -> Vec<f64> {

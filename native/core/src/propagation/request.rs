@@ -142,7 +142,6 @@ pub struct PropagationRequest {
     pub epoch_et: Option<f64>,
     /// Central body name for frame origin. `None` falls back to `"unknown"`.
     pub central_body: Option<String>,
-    legacy_environment: Option<ResolvedEnvironment>,
 }
 
 impl PropagationRequest {
@@ -203,7 +202,6 @@ impl PropagationRequest {
             event_context: params.event_context,
             epoch_et: None,
             central_body: None,
-            legacy_environment: None,
         };
         Ok(request)
     }
@@ -238,7 +236,6 @@ impl PropagationRequest {
             event_context: params.event_context,
             epoch_et: None,
             central_body: None,
-            legacy_environment: None,
         };
         Ok(request)
     }
@@ -284,7 +281,6 @@ impl PropagationRequest {
             event_context,
             epoch_et,
             central_body,
-            legacy_environment: None,
         };
         Ok(request)
     }
@@ -522,16 +518,6 @@ impl PropagationRequest {
         Ok(request)
     }
 
-    /// Temporary bridge for legacy bindings that still pre-resolve provider bundles.
-    pub fn with_legacy_environment(mut self, environment: ResolvedEnvironment) -> Self {
-        self.legacy_environment = Some(environment);
-        self
-    }
-
-    pub(crate) fn legacy_environment(&self) -> Option<ResolvedEnvironment> {
-        self.legacy_environment.clone()
-    }
-
     pub fn validate(&self) -> LeibnizResult<()> {
         let model_dim = self.model.expected_dim();
         let allows_raw_scenario_state = matches!(
@@ -633,7 +619,7 @@ impl PropagationRequest {
         if let PropagationModel::Spec(model) = &self.model {
             let dynamics_request = DynamicsRequest::new(
                 model.clone(),
-                self.legacy_environment.clone().unwrap_or_default(),
+                ResolvedEnvironment::empty(),
                 self.perturbations.clone(),
             );
             DynamicsRequest::validate(&dynamics_request)?;
@@ -702,7 +688,6 @@ mod tests {
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
             epoch_et: None,
             central_body: None,
-            legacy_environment: None,
         }
     }
 
