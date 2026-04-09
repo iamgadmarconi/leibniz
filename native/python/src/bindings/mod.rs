@@ -12,7 +12,6 @@ pub mod groundtrack;
 pub mod integrators;
 pub mod objectives;
 pub mod propagation;
-pub mod provider_inputs;
 pub mod py_arrays;
 pub mod py_callbacks;
 pub mod py_errors;

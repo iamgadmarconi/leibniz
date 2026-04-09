@@ -24,6 +24,16 @@ MU_EARTH = 398600.4418  # km^3/s^2
 LEO_STATE = [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]  # ~300 km circular LEO
 ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)  # period ~5580 s
 
+LEGACY_PROPAGATION_BINDING_PARTS = [
+    ["integrate", "native"],
+    ["integrate", "nbody"],
+    ["integrate", "native", "with", "maneuvers"],
+    ["integrate", "nbody", "with", "maneuvers"],
+    ["integrate", "batch"],
+    ["integrate", "batch", "heterogeneous"],
+    ["propagate", "scenario", "batch"],
+]
+
 
 def _leo_scenario() -> Scenario:
     return (
@@ -150,6 +160,21 @@ def _dummy_native_batch_result(num_points: int = 2):
     return SimpleNamespace(results=[native_result], errors=[None])
 
 
+def _dummy_native_batch_results(count: int, num_points: int = 2):
+    return SimpleNamespace(
+        results=[_dummy_native_batch_result(num_points).results[0] for _ in range(count)],
+        errors=[None] * count,
+    )
+
+
+def _guard_legacy_propagation_bindings(monkeypatch):
+    def fail_legacy_binding(*args, **kwargs):
+        raise AssertionError("legacy propagation binding should not be used")
+
+    for parts in LEGACY_PROPAGATION_BINDING_PARTS:
+        monkeypatch.setattr(_native, "_".join(parts), fail_legacy_binding, raising=False)
+
+
 # ---------------------------------------------------------------------------
 # Propagator.propagate() — single spacecraft, two-body
 # ---------------------------------------------------------------------------
@@ -165,13 +190,8 @@ class TestPropagate:
             calls["max_threads"] = max_threads
             return _dummy_native_batch_result()
 
-        legacy_batch_binding = "_".join(["propagate", "scenario", "batch"])
-
-        def fail_legacy_binding(*args, **kwargs):
-            raise AssertionError("legacy scenario-batch binding should not be used")
-
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
-        monkeypatch.setattr(_native, legacy_batch_binding, fail_legacy_binding, raising=False)
+        _guard_legacy_propagation_bindings(monkeypatch)
 
         prop = Propagator()
         result = prop.propagate(_leo_scenario(), _leo_spacecraft(), time_span=(0.0, 1.0), num_points=2)
@@ -241,6 +261,29 @@ class TestPropagate:
 
 
 class TestPropagateBatch:
+    def test_uses_typed_batch_binding(self, monkeypatch):
+        calls: dict[str, object] = {}
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            calls["requests"] = requests
+            calls["ctx"] = ctx
+            calls["max_threads"] = max_threads
+            return _dummy_native_batch_results(count=2)
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        _guard_legacy_propagation_bindings(monkeypatch)
+
+        prop = Propagator()
+        results = prop.propagate_batch(
+            _leo_scenario(), [_leo_spacecraft("sat-1"), _leo_spacecraft("sat-2")],
+            time_span=(0.0, 1.0), num_points=2,
+        )
+
+        requests = calls["requests"]
+        assert len(results) == 2
+        assert len(requests) == 2
+        assert all(isinstance(request, _native.PyPropagationRequest) for request in requests)
+
     def test_batch_two_spacecraft(self):
         prop = Propagator()
         sc1 = _leo_spacecraft("sat-1")
