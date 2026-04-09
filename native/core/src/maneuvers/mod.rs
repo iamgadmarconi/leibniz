@@ -1,6 +1,7 @@
 mod epoch;
 mod event;
 mod event_search;
+pub mod guidance;
 mod segment;
 
 pub mod event_conditions;
@@ -11,6 +12,7 @@ pub mod sequence;
 pub mod service;
 pub mod types;
 
+pub use guidance::{FixedGuidance, GuidanceLaw, SharedGuidanceLaw, VelocityAlignedGuidance};
 pub use primer::{
     PrimerAnalysisResult, PrimerAnalysisSpec, PrimerOptimizationResult, PrimerOptimizationSpec,
     PrimerSample, PrimerViolation,
@@ -18,6 +20,6 @@ pub use primer::{
 pub use service::ManeuverOrchestrator;
 pub use types::{
     BurnFrame, BurnTrigger, CrossingDirection, EventBodyRef, EventCondition, EventTrigger,
-    FrameOriginRef, FrameReference, ImpulsiveBurnSpec, ManeuverCommand, ManeuverLeg, ManeuverPlan,
-    ManeuverTrajectory,
+    FiniteBurnDuration, FiniteBurnSpec, FrameOriginRef, FrameReference, ImpulsiveBurnSpec,
+    ManeuverCommand, ManeuverLeg, ManeuverPlan, ManeuverTrajectory,
 };

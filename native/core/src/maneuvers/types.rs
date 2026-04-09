@@ -1,10 +1,15 @@
 /// Maneuver types for impulsive and future finite-burn trajectory planning.
-use crate::dynamics::DynamicsModel;
+use std::sync::Arc;
+
+use super::guidance::SharedGuidanceLaw;
 use crate::{
+    dynamics::DynamicsModel,
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegrationResult,
     numerics::math::norm3,
-    validation::{Validatable, Validated, require_all_finite, require_finite},
+    validation::{
+        Validatable, Validated, require_all_finite, require_finite, require_positive_finite,
+    },
 };
 
 /// Reference frame in which a burn's delta-V is specified.
@@ -249,13 +254,39 @@ impl ImpulsiveBurnSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum FiniteBurnDuration {
+    FixedSeconds(f64),
+    UntilEvent(EventCondition),
+    UntilDepletion,
+}
+
+#[derive(Debug, Clone)]
+pub struct FiniteBurnSpec {
+    pub thruster_throttles: Vec<(String, f64)>,
+    pub trigger: BurnTrigger,
+    pub duration: FiniteBurnDuration,
+    pub frame: BurnFrame,
+    pub guidance: SharedGuidanceLaw,
+}
+
+impl PartialEq for FiniteBurnSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.thruster_throttles == other.thruster_throttles
+            && self.trigger == other.trigger
+            && self.duration == other.duration
+            && self.frame == other.frame
+            && Arc::ptr_eq(&self.guidance, &other.guidance)
+    }
+}
+
 /// A single command in a maneuver plan.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ManeuverCommand {
     /// Instantaneous velocity change.
     Impulsive(ImpulsiveBurnSpec),
-    // Future variants:
-    // Finite(FiniteBurnSpec),
+    /// Continuous thrust over a duration with an associated guidance law.
+    Finite(FiniteBurnSpec),
     // LowThrust(LowThrustSpec),
 }
 
@@ -263,11 +294,23 @@ impl ManeuverCommand {
     pub fn as_impulsive(&self) -> Option<&ImpulsiveBurnSpec> {
         match self {
             Self::Impulsive(burn) => Some(burn),
+            Self::Finite(_) => None,
         }
     }
 
     pub fn is_impulsive(&self) -> bool {
         matches!(self, Self::Impulsive(_))
+    }
+
+    pub fn as_finite(&self) -> Option<&FiniteBurnSpec> {
+        match self {
+            Self::Impulsive(_) => None,
+            Self::Finite(burn) => Some(burn),
+        }
+    }
+
+    pub fn is_finite(&self) -> bool {
+        matches!(self, Self::Finite(_))
     }
 }
 
@@ -284,11 +327,7 @@ impl ManeuverPlan {
 
     pub fn from_burns(burns: Vec<ImpulsiveBurnSpec>) -> Self {
         Self {
-            commands: burns
-                .iter()
-                .cloned()
-                .map(ManeuverCommand::Impulsive)
-                .collect(),
+            commands: burns.into_iter().map(ManeuverCommand::Impulsive).collect(),
         }
     }
 
@@ -322,6 +361,7 @@ impl Validatable for ManeuverPlan {
         for (index, command) in self.commands.iter().enumerate() {
             match command {
                 ManeuverCommand::Impulsive(burn) => validate_impulsive_burn(index, burn)?,
+                ManeuverCommand::Finite(burn) => validate_finite_burn(index, burn)?,
             }
         }
 
@@ -388,6 +428,43 @@ fn validate_frame_reference(index: usize, frame: &FrameReference) -> LeibnizResu
                 )));
             }
         }
+    }
+
+    Ok(())
+}
+
+fn validate_finite_burn(index: usize, burn: &FiniteBurnSpec) -> LeibnizResult<()> {
+    if burn.thruster_throttles.is_empty() {
+        return Err(LeibnizError::validation(format!(
+            "maneuver command {index} finite burn must include at least one thruster throttle"
+        )));
+    }
+
+    validate_trigger(index, &burn.trigger)?;
+
+    for (thruster_index, (thruster_name, throttle)) in burn.thruster_throttles.iter().enumerate() {
+        if thruster_name.trim().is_empty() {
+            return Err(LeibnizError::validation(format!(
+                "maneuver command {index} finite burn thruster {thruster_index} name must not be empty"
+            )));
+        }
+        require_finite(
+            *throttle,
+            &format!("maneuver command {index} finite burn throttle {thruster_index}"),
+        )?;
+        if !(0.0..=1.0).contains(throttle) {
+            return Err(LeibnizError::validation(format!(
+                "maneuver command {index} finite burn throttle {thruster_index} must be in [0.0, 1.0]"
+            )));
+        }
+    }
+
+    match &burn.duration {
+        FiniteBurnDuration::FixedSeconds(seconds) => require_positive_finite(
+            *seconds,
+            &format!("maneuver command {index} finite burn duration"),
+        )?,
+        FiniteBurnDuration::UntilEvent(_) | FiniteBurnDuration::UntilDepletion => {}
     }
 
     Ok(())
@@ -483,8 +560,10 @@ impl ManeuverTrajectory {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::validation::Validatable;
+    use crate::{maneuvers::guidance::FixedGuidance, validation::Validatable};
 
     #[test]
     fn fixed_epoch_burn_defaults_to_integration_origin() {
@@ -514,6 +593,19 @@ mod tests {
 
         assert!(command.is_impulsive());
         assert_eq!(command.as_impulsive(), Some(&burn));
+    }
+
+    fn finite_burn_spec(throttle: f64, duration: FiniteBurnDuration) -> FiniteBurnSpec {
+        FiniteBurnSpec {
+            thruster_throttles: vec![("main".to_string(), throttle)],
+            trigger: BurnTrigger::Epoch(30.0),
+            duration,
+            frame: BurnFrame::Vnb,
+            guidance: Arc::new(FixedGuidance {
+                direction: [1.0, 0.0, 0.0],
+                throttle,
+            }),
+        }
     }
 
     #[test]
@@ -549,6 +641,22 @@ mod tests {
         let plan = validated.into_inner();
 
         assert_eq!(plan.total_delta_v(), 17.0);
+    }
+
+    #[test]
+    fn maneuver_plan_validation_accepts_mixed_impulsive_and_finite_commands() {
+        let validated = ManeuverPlan::new(vec![
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])),
+            ManeuverCommand::Finite(finite_burn_spec(
+                0.5,
+                FiniteBurnDuration::FixedSeconds(45.0),
+            )),
+        ])
+        .expect("mixed maneuver plan should validate");
+        let plan = validated.into_inner();
+
+        assert_eq!(plan.len(), 2);
+        assert!(matches!(plan.commands()[1], ManeuverCommand::Finite(_)));
     }
 
     #[test]
@@ -590,5 +698,44 @@ mod tests {
         .expect_err("event occurrence zero should fail");
 
         assert!(err.to_string().contains("occurrence"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_empty_finite_thruster_list() {
+        let err = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: Vec::new(),
+            trigger: BurnTrigger::Epoch(15.0),
+            duration: FiniteBurnDuration::FixedSeconds(20.0),
+            frame: BurnFrame::Inertial,
+            guidance: Arc::new(FixedGuidance {
+                direction: [1.0, 0.0, 0.0],
+                throttle: 0.5,
+            }),
+        })])
+        .expect_err("finite burn without thrusters should fail");
+
+        assert!(err.to_string().contains("thruster"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_out_of_range_finite_throttle() {
+        let err = ManeuverPlan::new(vec![ManeuverCommand::Finite(finite_burn_spec(
+            1.5,
+            FiniteBurnDuration::FixedSeconds(20.0),
+        ))])
+        .expect_err("finite burn throttle above one should fail");
+
+        assert!(err.to_string().contains("throttle"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_non_positive_finite_duration() {
+        let err = ManeuverPlan::new(vec![ManeuverCommand::Finite(finite_burn_spec(
+            0.5,
+            FiniteBurnDuration::FixedSeconds(0.0),
+        ))])
+        .expect_err("finite burn duration must be positive");
+
+        assert!(err.to_string().contains("duration"));
     }
 }
