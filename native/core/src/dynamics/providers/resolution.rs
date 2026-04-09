@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use super::runtime::ProviderCacheStats;
 use crate::{
@@ -10,11 +10,15 @@ use crate::{
         build_nbody_ephemeris_from_registry,
         cache::{CachePolicy, CacheScope},
         perturbations::{
-            PerturbationConfig, ephemeris::EphemerisProvider, rotation::RotationProvider,
+            PerturbationConfig, drag::omega_from_pole, ephemeris::EphemerisProvider,
+            rotation::RotationProvider,
         },
     },
     errors::{LeibnizError, LeibnizResult},
-    scenario::{DynamicsSpec, GravityModel, PerturbationSpec, ScenarioSpec},
+    scenario::{
+        DragPerturbationSpec, DynamicsSpec, GravityModel, GravityPerturbationSpec,
+        PerturbationSpec, ResolvedPerturbationSpec, ScenarioSpec, SrpPerturbationSpec,
+    },
     units::GravParam,
 };
 
@@ -38,6 +42,7 @@ pub(crate) enum ResolvedDynamicsData {
 pub(crate) struct ResolvedEnvironment {
     dynamics: ResolvedDynamicsData,
     central_body: Option<CelestialBody>,
+    perturbations: Vec<ResolvedPerturbationSpec>,
     sun_provider: Option<Arc<EphemerisProvider>>,
     central_body_provider: Option<Arc<EphemerisProvider>>,
     central_body_rotation: Option<Arc<RotationProvider>>,
@@ -54,6 +59,7 @@ impl ResolvedEnvironment {
     pub(crate) fn new(
         dynamics: ResolvedDynamicsData,
         central_body: Option<CelestialBody>,
+        perturbations: Vec<ResolvedPerturbationSpec>,
         sun_provider: Option<Arc<EphemerisProvider>>,
         central_body_provider: Option<Arc<EphemerisProvider>>,
         central_body_rotation: Option<Arc<RotationProvider>>,
@@ -61,6 +67,7 @@ impl ResolvedEnvironment {
         Self {
             dynamics,
             central_body,
+            perturbations,
             sun_provider,
             central_body_provider,
             central_body_rotation,
@@ -68,7 +75,14 @@ impl ResolvedEnvironment {
     }
 
     pub(crate) fn unresolved() -> Self {
-        Self::new(ResolvedDynamicsData::None, None, None, None, None)
+        Self::new(
+            ResolvedDynamicsData::None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn dynamics(&self) -> &ResolvedDynamicsData {
@@ -84,6 +98,20 @@ impl ResolvedEnvironment {
 
     pub(crate) fn central_body(&self) -> Option<&CelestialBody> {
         self.central_body.as_ref()
+    }
+
+    pub(crate) fn resolved_perturbations(&self) -> &[ResolvedPerturbationSpec] {
+        &self.perturbations
+    }
+
+    pub(crate) fn perturbation_configs(
+        &self,
+        spacecraft: &crate::spacecraft::Spacecraft,
+    ) -> Vec<PerturbationConfig> {
+        self.perturbations
+            .iter()
+            .map(|perturbation| perturbation.to_config(spacecraft))
+            .collect()
     }
 
     pub(crate) fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
@@ -169,6 +197,7 @@ pub(crate) fn resolve_environment(
     let central_body = resolve_central_body(scenario, ctx)?;
     let requirements = PerturbationRequirements::from_specs(&scenario.perturbations);
     let dynamics = resolve_dynamics_data(scenario, t_eval, ctx)?;
+    let perturbations = resolve_perturbations(&scenario.perturbations, ctx)?;
 
     let (sun_provider, central_body_provider) = match (&dynamics, requirements.needs_vectors()) {
         (ResolvedDynamicsData::NBody(data), true) => {
@@ -190,13 +219,14 @@ pub(crate) fn resolve_environment(
         None
     };
 
-    Ok(ResolvedEnvironment {
+    Ok(ResolvedEnvironment::new(
         dynamics,
         central_body,
+        perturbations,
         sun_provider,
         central_body_provider,
         central_body_rotation,
-    })
+    ))
 }
 
 fn resolve_dynamics_data(
@@ -258,6 +288,166 @@ fn resolve_central_body(
         LeibnizError::validation(format!("unknown central body '{}'", body_id.as_str()))
     })?;
     Ok(Some(body.clone()))
+}
+
+fn resolve_perturbations(
+    specs: &[PerturbationSpec],
+    ctx: &Context<'_>,
+) -> LeibnizResult<Vec<ResolvedPerturbationSpec>> {
+    specs
+        .iter()
+        .map(|spec| resolve_perturbation(spec, ctx))
+        .collect()
+}
+
+fn resolve_perturbation(
+    spec: &PerturbationSpec,
+    ctx: &Context<'_>,
+) -> LeibnizResult<ResolvedPerturbationSpec> {
+    match spec {
+        PerturbationSpec::ZonalGravity(decl) => {
+            let body = resolve_body(decl.body.as_str(), ctx)?;
+            if let Some(overrides) = &decl.overrides {
+                return Ok(ResolvedPerturbationSpec::Gravity(GravityPerturbationSpec {
+                    body: decl.body.clone(),
+                    body_mu: overrides.body_mu,
+                    body_radius: overrides.body_radius,
+                    model: GravityModel::Zonal {
+                        j_coeffs: overrides.j_coeffs.clone(),
+                        pole_ra: overrides.pole_ra,
+                        pole_dec: overrides.pole_dec,
+                    },
+                }));
+            }
+
+            let j_coeffs = zonal_coefficients(&body, decl.degree)?;
+            Ok(ResolvedPerturbationSpec::Gravity(GravityPerturbationSpec {
+                body: decl.body.clone(),
+                body_mu: GravParam::new(body.mu_km3_s2),
+                body_radius: crate::units::BodyRadiusKm::new(body.radius_km),
+                model: GravityModel::Zonal {
+                    j_coeffs,
+                    pole_ra: crate::units::AngleDeg::new(body.physical.pole_ra_deg),
+                    pole_dec: crate::units::AngleDeg::new(body.physical.pole_dec_deg),
+                },
+            }))
+        }
+        PerturbationSpec::Egm2008(decl) => {
+            let body = resolve_body(decl.body.as_str(), ctx)?;
+            let body_mu = decl.body_overrides.as_ref().map_or_else(
+                || GravParam::new(body.mu_km3_s2),
+                |overrides| overrides.body_mu,
+            );
+            let body_radius = decl.body_overrides.as_ref().map_or_else(
+                || crate::units::BodyRadiusKm::new(body.radius_km),
+                |overrides| overrides.body_radius,
+            );
+            let coeff_path = match &decl.coeff_path {
+                Some(path) => path.clone(),
+                None => resolve_default_egm_coeff_path(decl.body.as_str())?,
+            };
+
+            Ok(ResolvedPerturbationSpec::Gravity(GravityPerturbationSpec {
+                body: decl.body.clone(),
+                body_mu,
+                body_radius,
+                model: GravityModel::Egm2008 {
+                    coeff_path,
+                    degree: decl.degree,
+                    order: decl.order.unwrap_or(decl.degree),
+                },
+            }))
+        }
+        PerturbationSpec::Drag(decl) => {
+            let body = resolve_body(decl.body.as_str(), ctx)?;
+            let (body_radius_km, omega) = decl.overrides.as_ref().map_or_else(
+                || {
+                    (
+                        crate::units::BodyRadiusKm::new(body.radius_km),
+                        omega_from_pole(
+                            body.physical.pole_ra_deg,
+                            body.physical.pole_dec_deg,
+                            body.physical.rotation_rate_rad_s,
+                        ),
+                    )
+                },
+                |overrides| (overrides.body_radius_km, overrides.omega),
+            );
+            Ok(ResolvedPerturbationSpec::Drag(DragPerturbationSpec {
+                body: decl.body.clone(),
+                body_radius_km,
+                omega,
+                atmosphere: decl.atmosphere.clone(),
+            }))
+        }
+        PerturbationSpec::Srp(decl) => {
+            let body = resolve_body(decl.body.as_str(), ctx)?;
+            let (occulting_body_radius_km, sun_radius_km) = decl.overrides.as_ref().map_or_else(
+                || {
+                    let sun = resolve_body("sun", ctx)?;
+                    Ok::<_, LeibnizError>((
+                        crate::units::BodyRadiusKm::new(body.radius_km),
+                        crate::units::BodyRadiusKm::new(sun.radius_km),
+                    ))
+                },
+                |overrides| Ok((overrides.occulting_body_radius_km, overrides.sun_radius_km)),
+            )?;
+            Ok(ResolvedPerturbationSpec::Srp(SrpPerturbationSpec {
+                body: decl.body.clone(),
+                occulting_body_radius_km,
+                sun_radius_km,
+                eclipse_model: decl.eclipse_model,
+            }))
+        }
+    }
+}
+
+fn resolve_body(body_id: &str, ctx: &Context<'_>) -> LeibnizResult<CelestialBody> {
+    ctx.bodies()
+        .get(body_id)
+        .cloned()
+        .ok_or_else(|| LeibnizError::validation(format!("unknown body '{body_id}'")))
+}
+
+fn zonal_coefficients(body: &CelestialBody, degree: usize) -> LeibnizResult<Vec<f64>> {
+    if !(2..=4).contains(&degree) {
+        return Err(LeibnizError::validation(format!(
+            "degree {degree} exceeds available registry data (max 4 for J2/J3/J4)"
+        )));
+    }
+    let all_j = [body.physical.j2, body.physical.j3, body.physical.j4];
+    Ok(all_j[..degree - 1].to_vec())
+}
+
+const EGM_COEFF_FILES: &[(&str, &str)] = &[(
+    "earth",
+    "EGM2008_Spherical_Harmonics/EGM2008_to2190_TideFree",
+)];
+
+fn resolve_default_egm_coeff_path(body_name: &str) -> LeibnizResult<String> {
+    let key = body_name.to_ascii_lowercase();
+    let rel = EGM_COEFF_FILES
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, value)| *value)
+        .ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "no default EGM coefficient file for body '{body_name}'"
+            ))
+        })?;
+    let data_dir = std::env::var("LEIBNIZ_DATA").map_err(|_| {
+        LeibnizError::validation(
+            "LEIBNIZ_DATA environment variable not set. Set it or pass coeff_path explicitly.",
+        )
+    })?;
+    let path = PathBuf::from(data_dir).join("gravity").join(rel);
+    if !path.exists() {
+        return Err(LeibnizError::validation(format!(
+            "EGM coefficient file not found: {}",
+            path.display()
+        )));
+    }
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn resolve_spice_vector_handles(
@@ -436,11 +626,12 @@ impl PerturbationRequirements {
                     requirements.central_body = true;
                     requirements.rotation = true;
                 }
-                PerturbationSpec::Gravity(spec) => {
+                PerturbationSpec::ZonalGravity(_) => {
                     requirements.central_body = true;
-                    if matches!(spec.model, GravityModel::Egm2008 { .. }) {
-                        requirements.rotation = true;
-                    }
+                }
+                PerturbationSpec::Egm2008(_) => {
+                    requirements.central_body = true;
+                    requirements.rotation = true;
                 }
             }
         }
@@ -465,9 +656,12 @@ mod tests {
             perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
         },
         errors::{LeibnizError, LeibnizResult},
-        scenario::{BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, SrpPerturbationSpec},
+        scenario::{
+            BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec,
+            SrpPerturbationDecl,
+        },
         spice::SpiceBackend,
-        units::{BodyRadiusKm, GravParam},
+        units::GravParam,
         validation::Validated,
     };
 
@@ -556,11 +750,10 @@ mod tests {
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
             vec![BodyId::new("earth").expect("body id should build")],
-            vec![PerturbationSpec::Srp(SrpPerturbationSpec {
+            vec![PerturbationSpec::Srp(SrpPerturbationDecl {
                 body: BodyId::new("earth").expect("body id should build"),
-                occulting_body_radius_km: BodyRadiusKm::new(6378.137),
-                sun_radius_km: BodyRadiusKm::new(695700.0),
                 eclipse_model: crate::dynamics::perturbations::srp::EclipseModel::Conical,
+                overrides: None,
             })],
         )
         .expect("scenario should build")
@@ -577,11 +770,10 @@ mod tests {
                 BodyId::new("moon").expect("body id should build"),
                 BodyId::new("sun").expect("body id should build"),
             ],
-            vec![PerturbationSpec::Srp(SrpPerturbationSpec {
+            vec![PerturbationSpec::Srp(SrpPerturbationDecl {
                 body: BodyId::new("earth").expect("body id should build"),
-                occulting_body_radius_km: BodyRadiusKm::new(6378.137),
-                sun_radius_km: BodyRadiusKm::new(695700.0),
                 eclipse_model: crate::dynamics::perturbations::srp::EclipseModel::Conical,
+                overrides: None,
             })],
         )
         .expect("scenario should build")
@@ -714,5 +906,61 @@ mod tests {
             .to_model_spec()
             .expect_err("unresolved dynamics should fail conversion");
         assert!(err.to_string().contains("unresolved"));
+    }
+
+    #[test]
+    fn resolve_environment_materializes_registry_backed_zonal_gravity_specs() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
+                body: BodyId::new("earth").expect("body id should build"),
+                degree: 4,
+                overrides: None,
+            })],
+        )
+        .expect("scenario should build");
+
+        let env = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+            .expect("zonal gravity environment should resolve");
+        let perturbation = env
+            .resolved_perturbations()
+            .first()
+            .expect("resolved perturbation should exist");
+        let earth = bodies
+            .get("earth")
+            .expect("earth should exist in the default registry");
+
+        assert!(env.central_body_provider().is_some());
+        assert!(env.central_body_rotation().is_none());
+        assert!(env.sun_provider().is_none());
+        match perturbation {
+            crate::scenario::ResolvedPerturbationSpec::Gravity(spec) => {
+                assert_eq!(spec.body.as_str(), "earth");
+                assert!((spec.body_mu.raw() - 398600.435507).abs() < 1.0e-9);
+                assert!((spec.body_radius.raw() - 6378.137).abs() < 1.0e-9);
+                match &spec.model {
+                    crate::scenario::GravityModel::Zonal {
+                        j_coeffs,
+                        pole_ra,
+                        pole_dec,
+                    } => {
+                        assert_eq!(j_coeffs.len(), 3);
+                        assert!((pole_ra.raw() - earth.physical.pole_ra_deg).abs() < 1.0e-12);
+                        assert!((pole_dec.raw() - earth.physical.pole_dec_deg).abs() < 1.0e-12);
+                    }
+                    other => panic!("expected zonal model, got {other:?}"),
+                }
+            }
+            other => panic!("expected resolved gravity perturbation, got {other:?}"),
+        }
     }
 }

@@ -7,14 +7,14 @@ use super::{
 };
 use crate::{errors::LeibnizResult, observability::run_observed, validation::Validated};
 
-pub struct DynamicsService;
+pub struct DynamicsBuilder;
 
 pub(crate) struct PreparedDynamics {
     pub model: Box<dyn PropagationDynamics>,
     pub environment: ResolvedEnvironment,
 }
 
-impl DynamicsService {
+impl DynamicsBuilder {
     pub(crate) fn prepare(
         validated: Validated<DynamicsRequest>,
     ) -> LeibnizResult<PreparedDynamics> {
@@ -39,7 +39,7 @@ impl DynamicsService {
 mod tests {
     use std::sync::Arc;
 
-    use super::DynamicsService;
+    use super::DynamicsBuilder;
     use crate::{
         bodies::{BodyRegistry, CelestialBody},
         dynamics::{
@@ -94,6 +94,7 @@ mod tests {
                 central_body_index: Some(0),
             }),
             Some(earth_body()),
+            Vec::new(),
             None,
             None,
             None,
@@ -108,7 +109,7 @@ mod tests {
         let validated =
             Validatable::validate(DynamicsRequest::new(model, environment, perturbations))
                 .expect("dynamics request should validate");
-        DynamicsService::prepare(validated).expect("dynamics request should prepare")
+        DynamicsBuilder::prepare(validated).expect("dynamics request should prepare")
     }
 
     fn rhs(model: &dyn PropagationDynamics, t: f64, state: &[f64]) -> Vec<f64> {
@@ -126,6 +127,7 @@ mod tests {
             ResolvedEnvironment::new(
                 ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
                 Some(earth_body()),
+                Vec::new(),
                 None,
                 None,
                 None,
@@ -194,6 +196,7 @@ mod tests {
                     mass_ratio: 0.0121505856,
                 },
                 None,
+                Vec::new(),
                 None,
                 None,
                 None,

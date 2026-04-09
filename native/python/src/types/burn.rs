@@ -1,5 +1,5 @@
 use native_core::maneuvers::types::{
-    BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection,
+    BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection, EventBodyRef,
     EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, FrameOriginRef,
     FrameReference, ImpulsiveBurnSpec,
 };
@@ -122,11 +122,8 @@ impl EventCondition {
         }
     }
 
-    /// Convert to the core event trigger, resolving body names to indices.
-    pub(crate) fn to_core_trigger(
-        &self,
-        body_names: Option<&[String]>,
-    ) -> PyResult<CoreEventTrigger> {
+    /// Convert to the core event trigger while preserving symbolic body references.
+    pub(crate) fn to_core_trigger(&self) -> PyResult<CoreEventTrigger> {
         let condition = match &self.kind {
             EventConditionKind::Periapsis => CoreEventCondition::Periapsis,
             EventConditionKind::Apoapsis => CoreEventCondition::Apoapsis,
@@ -144,30 +141,30 @@ impl EventCondition {
             },
             EventConditionKind::ClosestApproach { body_name } => {
                 CoreEventCondition::ClosestApproach {
-                    body_index: resolve_body_index(body_name, body_names)?,
+                    body: EventBodyRef::name(body_name.clone()),
                 }
             }
             EventConditionKind::SoiEntry {
                 body_name,
                 soi_radius_km,
             } => CoreEventCondition::SoiEntry {
-                body_index: resolve_body_index(body_name, body_names)?,
+                body: EventBodyRef::name(body_name.clone()),
                 soi_radius_km: *soi_radius_km,
             },
             EventConditionKind::SoiExit {
                 body_name,
                 soi_radius_km,
             } => CoreEventCondition::SoiExit {
-                body_index: resolve_body_index(body_name, body_names)?,
+                body: EventBodyRef::name(body_name.clone()),
                 soi_radius_km: *soi_radius_km,
             },
             EventConditionKind::EclipseEntry { body_name } => CoreEventCondition::EclipseEntry {
-                occulting_body_index: resolve_body_index(body_name, body_names)?,
-                sun_index: resolve_sun_index(body_names),
+                occulting_body: EventBodyRef::name(body_name.clone()),
+                sun: EventBodyRef::name("sun"),
             },
             EventConditionKind::EclipseExit { body_name } => CoreEventCondition::EclipseExit {
-                occulting_body_index: resolve_body_index(body_name, body_names)?,
-                sun_index: resolve_sun_index(body_names),
+                occulting_body: EventBodyRef::name(body_name.clone()),
+                sun: EventBodyRef::name("sun"),
             },
         };
 
@@ -414,33 +411,8 @@ impl EventCondition {
 }
 
 // ---------------------------------------------------------------------------
-// Body-name resolution helpers
+// Body-name helpers
 // ---------------------------------------------------------------------------
-
-fn resolve_body_index(body_name: &str, body_names: Option<&[String]>) -> PyResult<usize> {
-    let names = body_names.ok_or_else(|| {
-        PyValueError::new_err(
-            "n-body dynamics required for multi-body event conditions; \
-             provide body_names in the propagation request",
-        )
-    })?;
-    let lower = body_name.to_ascii_lowercase();
-    names
-        .iter()
-        .position(|n| n.to_ascii_lowercase() == lower)
-        .ok_or_else(|| {
-            let available: Vec<_> = names.iter().map(String::as_str).collect();
-            PyValueError::new_err(format!(
-                "body '{body_name}' not found in body_names; available: {available:?}"
-            ))
-        })
-}
-
-fn resolve_sun_index(body_names: Option<&[String]>) -> usize {
-    body_names
-        .and_then(|names| names.iter().position(|n| n.to_ascii_lowercase() == "sun"))
-        .unwrap_or(0)
-}
 
 // ---------------------------------------------------------------------------
 // ImpulsiveBurn
@@ -460,7 +432,7 @@ pub struct ImpulsiveBurn {
 impl ImpulsiveBurn {
     #[new]
     #[pyo3(signature = (dv, frame, *, epoch=None, trigger=None, body=None))]
-    fn new(
+    pub(crate) fn new(
         dv: [f64; 3],
         frame: &str,
         epoch: Option<f64>,
@@ -512,13 +484,10 @@ impl ImpulsiveBurn {
 }
 
 impl ImpulsiveBurn {
-    /// Convert to the core `ImpulsiveBurnSpec`, resolving event body names to indices.
-    pub(crate) fn to_core_spec(
-        &self,
-        body_names: Option<&[String]>,
-    ) -> PyResult<ImpulsiveBurnSpec> {
+    /// Convert to the core `ImpulsiveBurnSpec`.
+    pub(crate) fn to_core_spec(&self) -> PyResult<ImpulsiveBurnSpec> {
         let trigger = if let Some(ref event) = self.trigger {
-            BurnTrigger::Event(event.to_core_trigger(body_names)?)
+            BurnTrigger::Event(event.to_core_trigger()?)
         } else {
             BurnTrigger::Epoch(self.epoch.unwrap_or(0.0))
         };
@@ -535,5 +504,50 @@ impl ImpulsiveBurn {
             frame: FrameReference::new(self.frame, frame_origin),
             resolved_epoch,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use native_core::maneuvers::types::{
+        BurnTrigger, EventBodyRef, EventCondition as CoreEventCondition,
+    };
+
+    use super::*;
+
+    #[test]
+    fn to_core_spec_preserves_named_frame_origin_without_body_lookup() {
+        let burn = ImpulsiveBurn::new([0.0, 0.1, 0.0], "vnb", Some(120.0), None, Some("moon"))
+            .expect("burn should build");
+
+        let spec = burn
+            .to_core_spec()
+            .expect("frame-origin conversion should not need body_names");
+
+        assert_eq!(spec.frame.basis, CoreBurnFrame::Vnb);
+        assert_eq!(spec.frame.origin, FrameOriginRef::Body("moon".into()));
+        assert_eq!(spec.resolved_epoch, Some(120.0));
+    }
+
+    #[test]
+    fn to_core_spec_preserves_symbolic_event_body_refs() {
+        let trigger = EventCondition::closest_approach("moon", None, None, None);
+        let burn = ImpulsiveBurn::new([0.0, 0.1, 0.0], "lvlh", None, Some(trigger), None)
+            .expect("event-triggered burn should build");
+
+        let spec = burn
+            .to_core_spec()
+            .expect("event-trigger conversion should preserve symbolic body refs");
+
+        assert_eq!(spec.frame.origin, FrameOriginRef::Body("moon".into()));
+        match spec.trigger {
+            BurnTrigger::Event(event) => match event.condition {
+                CoreEventCondition::ClosestApproach { body } => {
+                    assert_eq!(body, EventBodyRef::Name("moon".into()));
+                }
+                other => panic!("expected closest-approach trigger, got {other:?}"),
+            },
+            other => panic!("expected event trigger, got {other:?}"),
+        }
     }
 }

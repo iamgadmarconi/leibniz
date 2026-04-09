@@ -1,4 +1,5 @@
 use crate::errors::{LeibnizError, LeibnizResult};
+pub use crate::state_layout::StateLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateFrame {
@@ -12,13 +13,6 @@ pub enum UnitSystem {
     DimensionalKm,
     Nondimensional,
     Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StateLayout {
-    Translational6,
-    Variational42,
-    Arbitrary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

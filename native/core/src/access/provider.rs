@@ -120,6 +120,14 @@ fn body_fixed_point_state(
 // Impl: Trajectory
 // ---------------------------------------------------------------------------
 
+/// [`Trajectory`] implements [`StateProvider`] by delegating point queries to
+/// native-core interpolation.
+///
+/// # Out-of-bounds behavior
+///
+/// Epochs before the first trajectory knot are clamped to the first state.
+/// Epochs after the last trajectory knot are clamped to the last state.
+/// This matches [`Trajectory::sample_at`] and is explicit native-core policy.
 impl StateProvider for Trajectory {
     fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         if self.dim() < 6 {
@@ -301,6 +309,30 @@ mod tests {
         // Linear interpolation midpoint: (1000+0)/2 = 500, (0+1000)/2 = 500
         assert!((s[0] - 500.0).abs() < 1e-6);
         assert!((s[1] - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trajectory_state_at_before_time_bounds_clamps_to_first_state() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let traj = test_trajectory();
+
+        let s = traj.state_at(-10.0, &ctx).unwrap();
+
+        assert_eq!(s, [1000.0, 0.0, 0.0, 0.0, 7.5, 0.0]);
+    }
+
+    #[test]
+    fn trajectory_state_at_after_time_bounds_clamps_to_last_state() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let traj = test_trajectory();
+
+        let s = traj.state_at(150.0, &ctx).unwrap();
+
+        assert_eq!(s, [0.0, 1000.0, 0.0, -7.5, 0.0, 0.0]);
     }
 
     #[test]

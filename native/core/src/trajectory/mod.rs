@@ -564,6 +564,12 @@ impl Trajectory {
     ///
     /// The returned trajectory does **not** carry derivatives.
     ///
+    /// # Out-of-bounds behavior
+    ///
+    /// Target times before the first knot are clamped to the first state.
+    /// Target times after the last knot are clamped to the last state.
+    /// This is explicit native-core policy, not an interpolation accident.
+    ///
     /// # Errors
     ///
     /// Returns [`LeibnizError`] if `target_times` is empty.
@@ -1162,18 +1168,47 @@ mod tests {
     }
 
     #[test]
-    fn sample_at_clamps_out_of_bounds_times() {
-        let traj = sample_trajectory(); // times = [0, 1, 2], dim=6
-        let result = traj.sample_at(&[-1.0, 3.0]).unwrap();
-        assert_eq!(result.n_points(), 2);
-        // t=-1 should clamp to first state
-        let s0 = result.state_at_index(0).unwrap();
-        let first = traj.state_at_index(0).unwrap();
-        assert_eq!(s0, first);
-        // t=3 should clamp to last state
-        let s1 = result.state_at_index(1).unwrap();
-        let last = traj.state_at_index(2).unwrap();
-        assert_eq!(s1, last);
+    fn sample_at_clamps_before_first_knot_to_first_state() {
+        let traj = sample_trajectory();
+        let result = traj.sample_at(&[-1.0]).unwrap();
+
+        assert_eq!(result.n_points(), 1);
+        assert_eq!(
+            result.state_at_index(0).unwrap(),
+            traj.state_at_index(0).unwrap()
+        );
+    }
+
+    #[test]
+    fn sample_at_clamps_after_last_knot_to_last_state() {
+        let traj = sample_trajectory();
+        let result = traj.sample_at(&[3.0]).unwrap();
+
+        assert_eq!(result.n_points(), 1);
+        assert_eq!(
+            result.state_at_index(0).unwrap(),
+            traj.state_at_index(2).unwrap()
+        );
+    }
+
+    #[test]
+    fn sample_at_mixes_clamped_and_interpolated_queries() {
+        let traj = sample_trajectory();
+        let result = traj.sample_at(&[-1.0, 0.5, 3.0]).unwrap();
+
+        assert_eq!(result.n_points(), 3);
+        assert_eq!(
+            result.state_at_index(0).unwrap(),
+            traj.state_at_index(0).unwrap()
+        );
+        assert_eq!(
+            result.state_at_index(1).unwrap(),
+            &[3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        );
+        assert_eq!(
+            result.state_at_index(2).unwrap(),
+            traj.state_at_index(2).unwrap()
+        );
     }
 
     #[test]

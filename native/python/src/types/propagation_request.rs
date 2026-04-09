@@ -163,8 +163,7 @@ impl PyPropagationRequest {
         let maneuver_plan = self
             .maneuver_plan
             .as_ref()
-            .map(|plan| plan.to_core_plan(Some(self.scenario.body_names.as_slice())))
-            .transpose()?
+            .map(|plan| plan.core_plan().clone())
             .unwrap_or_default();
 
         let spacecraft = self.spacecraft.to_core_spacecraft()?;

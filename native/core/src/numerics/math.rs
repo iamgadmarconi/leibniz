@@ -185,6 +185,11 @@ pub fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
+pub fn is_finite_vec3(vector: [f64; 3]) -> bool {
+    vector[0].is_finite() && vector[1].is_finite() && vector[2].is_finite()
+}
+
+#[inline]
 pub fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     let mag = norm3(v);
     if mag <= 1.0e-15 || !mag.is_finite() {

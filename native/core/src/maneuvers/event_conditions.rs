@@ -1,4 +1,4 @@
-use super::types::EventCondition;
+use super::types::{EventBodyRef, EventCondition};
 /// Event condition functions for event-triggered burns.
 ///
 /// Each `EventCondition` maps to a scalar function g(t, y) whose zero-crossings
@@ -259,21 +259,30 @@ pub(crate) fn origin_for_named_body(
     body_name: &str,
     t: f64,
 ) -> LeibnizResult<[f64; 6]> {
-    let names = ctx.body_names.as_ref().ok_or_else(|| {
-        LeibnizError::validation(format!(
-            "frame origin body '{body_name}' requires body names in EventContext"
-        ))
-    })?;
-    let target = body_name.to_ascii_lowercase();
-    let body_index = names
-        .iter()
-        .position(|name| name.to_ascii_lowercase() == target)
-        .ok_or_else(|| {
-            LeibnizError::validation(format!(
-                "frame origin body '{body_name}' not found in EventContext"
-            ))
-        })?;
+    let body_index = resolve_body_ref(ctx, &EventBodyRef::Name(body_name.to_owned()))?;
     Ok(origin_for_body(ctx, body_index, t))
+}
+
+fn resolve_body_ref(ctx: &EventContext, body_ref: &EventBodyRef) -> LeibnizResult<usize> {
+    match body_ref {
+        EventBodyRef::Index(index) => Ok(*index),
+        EventBodyRef::Name(body_name) => {
+            let names = ctx.body_names.as_ref().ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "body '{body_name}' requires body names in EventContext"
+                ))
+            })?;
+            let target = body_name.to_ascii_lowercase();
+            names
+                .iter()
+                .position(|name| name.to_ascii_lowercase() == target)
+                .ok_or_else(|| {
+                    LeibnizError::validation(format!(
+                        "body '{body_name}' not found in EventContext"
+                    ))
+                })
+        }
+    }
 }
 
 /// Compute the relative position and velocity of the spacecraft w.r.t. the frame origin.
@@ -410,7 +419,7 @@ fn build_tier3_event(
 ) -> LeibnizResult<BuiltEventFn> {
     use crate::errors::LeibnizError;
     match condition {
-        EventCondition::ClosestApproach { body_index } => {
+        EventCondition::ClosestApproach { body } => {
             // g(t, y) = d/dt(|r_sc - r_body|)
             // Zero-crossing from negative to positive = closest approach.
             let bp = ctx
@@ -422,7 +431,7 @@ fn build_tier3_event(
                     )
                 })?
                 .clone();
-            let bi = *body_index;
+            let bi = resolve_body_ref(ctx, body)?;
             Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let bp_pos = bp.position_at(bi, t);
@@ -441,7 +450,7 @@ fn build_tier3_event(
         }
 
         EventCondition::SoiEntry {
-            body_index,
+            body,
             soi_radius_km,
         } => {
             let bp = ctx
@@ -451,7 +460,7 @@ fn build_tier3_event(
                     LeibnizError::event_config("SoiEntry requires body_positions in EventContext")
                 })?
                 .clone();
-            let bi = *body_index;
+            let bi = resolve_body_ref(ctx, body)?;
             let soi_r = *soi_radius_km;
             Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
@@ -464,7 +473,7 @@ fn build_tier3_event(
         }
 
         EventCondition::SoiExit {
-            body_index,
+            body,
             soi_radius_km,
         } => {
             let bp = ctx
@@ -474,7 +483,7 @@ fn build_tier3_event(
                     LeibnizError::event_config("SoiExit requires body_positions in EventContext")
                 })?
                 .clone();
-            let bi = *body_index;
+            let bi = resolve_body_ref(ctx, body)?;
             let soi_r = *soi_radius_km;
             Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
@@ -487,8 +496,8 @@ fn build_tier3_event(
         }
 
         EventCondition::EclipseEntry {
-            occulting_body_index,
-            sun_index,
+            occulting_body,
+            sun,
         } => {
             let bp = ctx
                 .body_positions
@@ -506,8 +515,8 @@ fn build_tier3_event(
                     LeibnizError::event_config("EclipseEntry requires body_radii in EventContext")
                 })?
                 .clone();
-            let occ_i = *occulting_body_index;
-            let sun_i = *sun_index;
+            let occ_i = resolve_body_ref(ctx, occulting_body)?;
+            let sun_i = resolve_body_ref(ctx, sun)?;
             Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let shadow = conical_shadow_factor(y, &bp, &radii, occ_i, sun_i, t);
@@ -518,8 +527,8 @@ fn build_tier3_event(
         }
 
         EventCondition::EclipseExit {
-            occulting_body_index,
-            sun_index,
+            occulting_body,
+            sun,
         } => {
             let bp = ctx
                 .body_positions
@@ -537,8 +546,8 @@ fn build_tier3_event(
                     LeibnizError::event_config("EclipseExit requires body_radii in EventContext")
                 })?
                 .clone();
-            let occ_i = *occulting_body_index;
-            let sun_i = *sun_index;
+            let occ_i = resolve_body_ref(ctx, occulting_body)?;
+            let sun_i = resolve_body_ref(ctx, sun)?;
             Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let shadow = conical_shadow_factor(y, &bp, &radii, occ_i, sun_i, t);

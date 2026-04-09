@@ -364,6 +364,8 @@ impl Trajectory {
         validate_non_empty("target_times", times.len())?;
         validate_finite_slice("target_times", times)?;
 
+        // Out-of-bounds behavior: native core clamps to boundary state.
+        // See Trajectory::sample_at() doc comment.
         let result = self.inner.sample_at(times).map_err(to_py_err)?;
         Ok(Trajectory { inner: result })
     }
@@ -383,6 +385,8 @@ impl Trajectory {
         let step = (t1 - t0) / (num_points - 1) as f64;
         let target_times: Vec<f64> = (0..num_points).map(|i| t0 + step * i as f64).collect();
 
+        // Out-of-bounds behavior: native core clamps to boundary state.
+        // See Trajectory::sample_at() doc comment.
         let result = self.inner.sample_at(&target_times).map_err(to_py_err)?;
         Ok(Trajectory { inner: result })
     }
@@ -391,6 +395,8 @@ impl Trajectory {
     ///
     /// Uses Hermite interpolation when derivative data is available.
     fn interpolate_at(&self, t: f64) -> PyResult<Vec<f64>> {
+        // Out-of-bounds behavior: native core clamps to boundary state.
+        // See Trajectory::sample_at() doc comment.
         let result = self.inner.sample_at(&[t]).map_err(to_py_err)?;
         Ok(result.states_flat().to_vec())
     }

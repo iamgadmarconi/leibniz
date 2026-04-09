@@ -30,6 +30,7 @@ pub mod recipes;
 pub mod scenario;
 pub mod spacecraft;
 pub mod spice;
+pub mod state_layout;
 pub mod trajectory;
 pub mod transfers;
 pub mod units;

@@ -45,6 +45,22 @@ impl CrossingDirection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventBodyRef {
+    Index(usize),
+    Name(String),
+}
+
+impl EventBodyRef {
+    pub fn index(index: usize) -> Self {
+        Self::Index(index)
+    }
+
+    pub fn name(name: impl Into<String>) -> Self {
+        Self::Name(name.into())
+    }
+}
+
 /// Orbital event conditions that can trigger a burn.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventCondition {
@@ -69,45 +85,38 @@ pub enum EventCondition {
 
     // --- Tier 3: Multi-body events ---
     /// Closest approach to a body (d/dt(distance) crosses zero, negative → positive).
-    ClosestApproach { body_index: usize },
+    ClosestApproach { body: EventBodyRef },
     /// Entry into a body's sphere of influence (distance drops below threshold).
     SoiEntry {
-        body_index: usize,
+        body: EventBodyRef,
         soi_radius_km: f64,
     },
     /// Exit from a body's sphere of influence (distance rises above threshold).
     SoiExit {
-        body_index: usize,
+        body: EventBodyRef,
         soi_radius_km: f64,
     },
     /// Entry into eclipse behind a body (shadow factor drops below 0.5).
     EclipseEntry {
-        occulting_body_index: usize,
-        sun_index: usize,
+        occulting_body: EventBodyRef,
+        sun: EventBodyRef,
     },
     /// Exit from eclipse (shadow factor rises above 0.5).
     EclipseExit {
-        occulting_body_index: usize,
-        sun_index: usize,
+        occulting_body: EventBodyRef,
+        sun: EventBodyRef,
     },
 }
 
 impl EventCondition {
-    /// Return the target body index for conditions that reference a specific body.
-    /// Used to compute LVLH/VNB frame origin relative to the correct body.
-    pub fn target_body_index(&self) -> Option<usize> {
+    /// Return the target body reference for conditions that reference a specific body.
+    pub fn target_body_ref(&self) -> Option<&EventBodyRef> {
         match self {
-            Self::ClosestApproach { body_index } => Some(*body_index),
-            Self::SoiEntry { body_index, .. } => Some(*body_index),
-            Self::SoiExit { body_index, .. } => Some(*body_index),
-            Self::EclipseEntry {
-                occulting_body_index,
-                ..
-            } => Some(*occulting_body_index),
-            Self::EclipseExit {
-                occulting_body_index,
-                ..
-            } => Some(*occulting_body_index),
+            Self::ClosestApproach { body } => Some(body),
+            Self::SoiEntry { body, .. } => Some(body),
+            Self::SoiExit { body, .. } => Some(body),
+            Self::EclipseEntry { occulting_body, .. } => Some(occulting_body),
+            Self::EclipseExit { occulting_body, .. } => Some(occulting_body),
             _ => None,
         }
     }
