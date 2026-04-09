@@ -22,10 +22,11 @@ pub struct Trajectory {
 fn parse_state_layout(state_layout: Option<&str>) -> PyResult<StateLayout> {
     match state_layout.unwrap_or("arbitrary") {
         "translational6" => Ok(StateLayout::Translational6),
+        "translational_mass7" => Ok(StateLayout::TranslationalMass7),
         "variational42" => Ok(StateLayout::Variational42),
         "arbitrary" => Ok(StateLayout::Arbitrary),
         other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown state_layout '{other}'; expected one of translational6, variational42, arbitrary"
+            "unknown state_layout '{other}'; expected one of translational6, translational_mass7, variational42, arbitrary"
         ))),
     }
 }
@@ -33,6 +34,7 @@ fn parse_state_layout(state_layout: Option<&str>) -> PyResult<StateLayout> {
 fn state_layout_name(state_layout: StateLayout) -> &'static str {
     match state_layout {
         StateLayout::Translational6 => "translational6",
+        StateLayout::TranslationalMass7 => "translational_mass7",
         StateLayout::Variational42 => "variational42",
         StateLayout::Arbitrary => "arbitrary",
     }

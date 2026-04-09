@@ -9,10 +9,16 @@ use crate::{
     validation::{Validatable, Validated},
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManeuverForceSpec {
+    Placeholder,
+}
+
 pub(crate) struct DynamicsRequest {
     pub model: ModelSpec,
     pub environment: ResolvedEnvironment,
     pub perturbations: Vec<PerturbationConfig>,
+    pub maneuver_forces: Vec<ManeuverForceSpec>,
 }
 
 impl DynamicsRequest {
@@ -20,11 +26,13 @@ impl DynamicsRequest {
         model: ModelSpec,
         environment: ResolvedEnvironment,
         perturbations: Vec<PerturbationConfig>,
+        maneuver_forces: Vec<ManeuverForceSpec>,
     ) -> Self {
         Self {
             model,
             environment,
             perturbations,
+            maneuver_forces,
         }
     }
 }
@@ -51,4 +59,50 @@ pub(crate) fn build_hamiltonian_model_spec(
     clmo: Vec<Vec<u32>>,
 ) -> LeibnizResult<ModelSpec> {
     hamiltonian::build_spec(jac_h, clmo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DynamicsRequest;
+    use crate::{
+        bodies::{BodyRegistry, CelestialBody},
+        dynamics::{
+            DynamicsBuilder, ModelSpec,
+            providers::{ResolvedDynamicsData, ResolvedEnvironment},
+        },
+        units::GravParam,
+        validation::Validatable,
+    };
+
+    fn earth_body() -> CelestialBody {
+        BodyRegistry::default_solar_system()
+            .get("earth")
+            .expect("earth should exist in the default catalog")
+            .clone()
+    }
+
+    #[test]
+    fn empty_maneuver_forces_validate_and_prepare_successfully() {
+        let validated = Validatable::validate(DynamicsRequest::new(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            ResolvedEnvironment::new(
+                ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                Some(earth_body()),
+                Vec::new(),
+                None,
+                None,
+                None,
+            ),
+            Vec::new(),
+            Vec::new(),
+        ))
+        .expect("dynamics request should validate");
+
+        let prepared =
+            DynamicsBuilder::prepare(validated).expect("dynamics request should prepare");
+
+        assert_eq!(prepared.model.dim(), 6);
+    }
 }

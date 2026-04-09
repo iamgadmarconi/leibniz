@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::{
+    dynamics::{DynamicsState, TranslationalState6, VariationalState42},
     errors::{LeibnizError, LeibnizResult},
     numerics::math::{add3, cross3, is_finite_vec3, norm3, normalize3, scale3},
 };
@@ -367,6 +368,10 @@ pub struct SpacecraftState {
     pub state_layout: StateLayout,
     pub position: [f64; 3],
     pub velocity: [f64; 3],
+    pub mass_kg: Option<f64>,
+    pub attitude: Option<[f64; 4]>,
+    pub angular_rate: Option<[f64; 3]>,
+    pub additional_state: Vec<f64>,
 }
 
 impl SpacecraftState {
@@ -382,6 +387,32 @@ impl SpacecraftState {
             state_layout: StateLayout::Translational6,
             position,
             velocity,
+            mass_kg: None,
+            attitude: None,
+            angular_rate: None,
+            additional_state: Vec::new(),
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub fn translational_mass(
+        time: TimeTag,
+        frame: FrameSpec,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        mass_kg: f64,
+    ) -> LeibnizResult<Self> {
+        let state = Self {
+            time,
+            frame,
+            state_layout: StateLayout::TranslationalMass7,
+            position,
+            velocity,
+            mass_kg: Some(mass_kg),
+            attitude: None,
+            angular_rate: None,
+            additional_state: Vec::new(),
         };
         state.validate()?;
         Ok(state)
@@ -392,34 +423,99 @@ impl SpacecraftState {
         frame: FrameSpec,
         state_vector: Vec<f64>,
     ) -> LeibnizResult<Self> {
-        let expected_dim = StateLayout::Translational6
-            .expected_dim()
-            .expect("Translational6 must declare a fixed state dimension");
-        if state_vector.len() != expected_dim {
-            return Err(LeibnizError::validation(format!(
-                "spacecraft state vector must have {} elements",
-                expected_dim
-            )));
+        match state_vector.len() {
+            TranslationalState6::DIM => {
+                let state = TranslationalState6::decode(&state_vector)?;
+                Self::translational(time, frame, state.position, state.velocity)
+            }
+            7 => Self::translational_mass(
+                time,
+                frame,
+                [state_vector[0], state_vector[1], state_vector[2]],
+                [state_vector[3], state_vector[4], state_vector[5]],
+                state_vector[6],
+            ),
+            VariationalState42::DIM => {
+                let state = VariationalState42::decode(&state_vector)?;
+                let spacecraft_state = Self {
+                    time,
+                    frame,
+                    state_layout: StateLayout::Variational42,
+                    position: state.base.position,
+                    velocity: state.base.velocity,
+                    mass_kg: None,
+                    attitude: None,
+                    angular_rate: None,
+                    additional_state: state.stm_flat.to_vec(),
+                };
+                spacecraft_state.validate()?;
+                Ok(spacecraft_state)
+            }
+            actual => Err(LeibnizError::validation(format!(
+                "spacecraft state vector must have 6, 7, or 42 elements, got {actual}",
+            ))),
         }
-        Self::translational(
-            time,
-            frame,
-            [state_vector[0], state_vector[1], state_vector[2]],
-            [state_vector[3], state_vector[4], state_vector[5]],
-        )
     }
 
     pub fn to_state_vector(&self) -> Vec<f64> {
-        let mut state = Vec::with_capacity(self.state_layout.expected_dim().unwrap_or(6));
-        state.extend_from_slice(&self.position);
-        state.extend_from_slice(&self.velocity);
-        state
+        match self.state_layout {
+            StateLayout::Translational6 => {
+                let mut state = Vec::with_capacity(6);
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
+                state
+            }
+            StateLayout::TranslationalMass7 => {
+                let mut state = Vec::with_capacity(7);
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
+                if let Some(mass_kg) = self.mass_kg {
+                    state.push(mass_kg);
+                }
+                state
+            }
+            StateLayout::Variational42 => {
+                let mut state = Vec::with_capacity(42);
+                state.extend_from_slice(&self.additional_state);
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
+                state
+            }
+            StateLayout::Arbitrary => {
+                let mut state = Vec::with_capacity(self.arbitrary_dim());
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
+                if let Some(mass_kg) = self.mass_kg {
+                    state.push(mass_kg);
+                }
+                if let Some(attitude) = self.attitude {
+                    state.extend_from_slice(&attitude);
+                }
+                if let Some(angular_rate) = self.angular_rate {
+                    state.extend_from_slice(&angular_rate);
+                }
+                state.extend_from_slice(&self.additional_state);
+                state
+            }
+        }
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
         self.time.validate()?;
         self.frame.validate()?;
-        for value in self.to_state_vector() {
+        self.validate_layout_fields()?;
+        let state_vector = self.to_state_vector();
+        if let Some(expected_dim) = self.state_layout.expected_dim()
+            && state_vector.len() != expected_dim
+        {
+            return Err(LeibnizError::validation(format!(
+                "{:?} requires {} encoded values, got {}",
+                self.state_layout,
+                expected_dim,
+                state_vector.len()
+            )));
+        }
+        for value in state_vector {
             if !value.is_finite() {
                 return Err(LeibnizError::validation(
                     "spacecraft state vector values must be finite",
@@ -432,12 +528,72 @@ impl SpacecraftState {
     pub fn expected_dim(&self) -> Option<usize> {
         self.state_layout.expected_dim()
     }
+
+    fn arbitrary_dim(&self) -> usize {
+        6 + usize::from(self.mass_kg.is_some())
+            + self.attitude.map_or(0, |_| 4)
+            + self.angular_rate.map_or(0, |_| 3)
+            + self.additional_state.len()
+    }
+
+    fn validate_layout_fields(&self) -> LeibnizResult<()> {
+        match self.state_layout {
+            StateLayout::Translational6 => {
+                if self.mass_kg.is_some()
+                    || self.attitude.is_some()
+                    || self.angular_rate.is_some()
+                    || !self.additional_state.is_empty()
+                {
+                    return Err(LeibnizError::validation(
+                        "Translational6 only supports position and velocity",
+                    ));
+                }
+            }
+            StateLayout::TranslationalMass7 => {
+                let mass_kg = self.mass_kg.ok_or_else(|| {
+                    LeibnizError::validation("TranslationalMass7 requires mass_kg")
+                })?;
+                if !mass_kg.is_finite() || mass_kg <= 0.0 {
+                    return Err(LeibnizError::validation(
+                        "TranslationalMass7 mass_kg must be a finite positive number",
+                    ));
+                }
+                if self.attitude.is_some()
+                    || self.angular_rate.is_some()
+                    || !self.additional_state.is_empty()
+                {
+                    return Err(LeibnizError::validation(
+                        "TranslationalMass7 only supports mass_kg beyond position and velocity",
+                    ));
+                }
+            }
+            StateLayout::Variational42 => {
+                if self.mass_kg.is_some() || self.attitude.is_some() || self.angular_rate.is_some()
+                {
+                    return Err(LeibnizError::validation(
+                        "Variational42 encodes its augmented state in additional_state only",
+                    ));
+                }
+                if self.additional_state.len() != 36 {
+                    return Err(LeibnizError::validation(format!(
+                        "Variational42 requires a 36-element additional_state, got {}",
+                        self.additional_state.len()
+                    )));
+                }
+            }
+            StateLayout::Arbitrary => {}
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trajectory::TrajectoryMetadata;
+    use crate::{
+        dynamics::{DynamicsState, TranslationalState6, VariationalState42},
+        trajectory::TrajectoryMetadata,
+    };
     const MASS_FLOW_TOLERANCE: f64 = 1.0e-12;
 
     fn physical_properties() -> PhysicalProperties {
@@ -718,5 +874,131 @@ mod tests {
         };
 
         assert_shared_layout_type(state.state_layout, metadata.state_layout);
+    }
+
+    #[test]
+    fn translational_mass_constructor_round_trips_through_state_vector() {
+        let state = SpacecraftState::translational_mass(
+            TimeTag::RelativeSeconds(15.0),
+            FrameSpec::physical("J2000"),
+            [7000.0, 1.0, -2.0],
+            [0.1, 7.4, -0.3],
+            512.5,
+        )
+        .expect("translational mass state should build");
+
+        assert_eq!(
+            state.state_layout,
+            crate::state_layout::StateLayout::TranslationalMass7
+        );
+        assert_eq!(state.mass_kg, Some(512.5));
+        assert_eq!(
+            state.to_state_vector(),
+            vec![7000.0, 1.0, -2.0, 0.1, 7.4, -0.3, 512.5]
+        );
+
+        let round_tripped = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(15.0),
+            FrameSpec::physical("J2000"),
+            state.to_state_vector(),
+        )
+        .expect("mass state should round-trip");
+
+        assert_eq!(round_tripped, state);
+    }
+
+    #[test]
+    fn from_state_vector_dispatches_supported_layouts() {
+        let translational = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        )
+        .expect("translational state should decode");
+        assert_eq!(
+            translational.state_layout,
+            crate::state_layout::StateLayout::Translational6
+        );
+        assert_eq!(translational.mass_kg, None);
+        assert!(translational.additional_state.is_empty());
+
+        let translational_mass = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 250.0],
+        )
+        .expect("translational mass state should decode");
+        assert_eq!(
+            translational_mass.state_layout,
+            crate::state_layout::StateLayout::TranslationalMass7
+        );
+        assert_eq!(translational_mass.mass_kg, Some(250.0));
+        assert!(translational_mass.additional_state.is_empty());
+
+        let variational = VariationalState42::with_identity_stm(TranslationalState6 {
+            position: [7.0, 8.0, 9.0],
+            velocity: [0.7, 0.8, 0.9],
+        });
+        let decoded = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            variational.encode(),
+        )
+        .expect("variational state should decode");
+        assert_eq!(
+            decoded.state_layout,
+            crate::state_layout::StateLayout::Variational42
+        );
+        assert_eq!(decoded.position, [7.0, 8.0, 9.0]);
+        assert_eq!(decoded.velocity, [0.7, 0.8, 0.9]);
+        assert_eq!(decoded.additional_state, variational.stm_flat.to_vec());
+    }
+
+    #[test]
+    fn validate_rejects_layout_field_mismatches() {
+        let err = SpacecraftState {
+            time: TimeTag::RelativeSeconds(0.0),
+            frame: FrameSpec::physical("J2000"),
+            state_layout: crate::state_layout::StateLayout::TranslationalMass7,
+            position: [1.0, 2.0, 3.0],
+            velocity: [4.0, 5.0, 6.0],
+            mass_kg: None,
+            attitude: None,
+            angular_rate: None,
+            additional_state: Vec::new(),
+        }
+        .validate()
+        .expect_err("missing mass should fail validation");
+        assert!(err.to_string().contains("mass"));
+
+        let err = SpacecraftState {
+            time: TimeTag::RelativeSeconds(0.0),
+            frame: FrameSpec::physical("J2000"),
+            state_layout: crate::state_layout::StateLayout::Translational6,
+            position: [1.0, 2.0, 3.0],
+            velocity: [4.0, 5.0, 6.0],
+            mass_kg: Some(100.0),
+            attitude: None,
+            angular_rate: None,
+            additional_state: Vec::new(),
+        }
+        .validate()
+        .expect_err("extra mass should fail validation for translational layout");
+        assert!(err.to_string().contains("Translational6"));
+
+        let err = SpacecraftState {
+            time: TimeTag::RelativeSeconds(0.0),
+            frame: FrameSpec::physical("J2000"),
+            state_layout: crate::state_layout::StateLayout::Variational42,
+            position: [1.0, 2.0, 3.0],
+            velocity: [4.0, 5.0, 6.0],
+            mass_kg: None,
+            attitude: None,
+            angular_rate: None,
+            additional_state: vec![0.0; 35],
+        }
+        .validate()
+        .expect_err("wrong STM length should fail validation");
+        assert!(err.to_string().contains("36"));
     }
 }

@@ -1,5 +1,5 @@
 use super::{
-    PropagationDynamics,
+    ManeuverForceSpec, PropagationDynamics,
     catalog::{ModelFactory, ModelSpec},
     perturbations::{build_many, compose_dynamics},
     providers::ResolvedEnvironment,
@@ -21,15 +21,28 @@ impl DynamicsBuilder {
         validated: Validated<DynamicsRequest>,
     ) -> LeibnizResult<PreparedDynamics> {
         run_observed("dynamics.prepare", || {
-            let request = validated.into_inner();
-            let base = Self::build_model(&request.model)?;
-            let perturbations = build_many(&request.perturbations, &request.environment)?;
-            let model = compose_dynamics(base, perturbations)?;
-            Ok(PreparedDynamics {
+            let DynamicsRequest {
                 model,
-                environment: request.environment,
-            })
+                environment,
+                perturbations,
+                maneuver_forces,
+            } = validated.into_inner();
+            let base = Self::build_model(&model)?;
+            let perturbations = build_many(&perturbations, &environment)?;
+            let model = compose_dynamics(base, perturbations)?;
+            // Future finite-thrust commands lower into maneuver force contributors
+            // here so they share the same runtime force path as drag and SRP.
+            let model = Self::compose_maneuver_forces(model, maneuver_forces)?;
+            Ok(PreparedDynamics { model, environment })
         })
+    }
+
+    fn compose_maneuver_forces(
+        model: Box<dyn PropagationDynamics>,
+        maneuver_forces: Vec<ManeuverForceSpec>,
+    ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+        let _ = maneuver_forces;
+        Ok(model)
     }
 
     pub(crate) fn build_model(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
@@ -117,9 +130,13 @@ mod tests {
         environment: ResolvedEnvironment,
         perturbations: Vec<PerturbationConfig>,
     ) -> super::PreparedDynamics {
-        let validated =
-            Validatable::validate(DynamicsRequest::new(model, environment, perturbations))
-                .expect("dynamics request should validate");
+        let validated = Validatable::validate(DynamicsRequest::new(
+            model,
+            environment,
+            perturbations,
+            Vec::new(),
+        ))
+        .expect("dynamics request should validate");
         DynamicsBuilder::prepare(validated).expect("dynamics request should prepare")
     }
 
