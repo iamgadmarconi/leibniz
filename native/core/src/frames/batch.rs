@@ -104,7 +104,7 @@ pub struct BatchFrameService;
 impl BatchFrameService {
     /// Run a batch frame transform using the global rayon pool.
     pub fn run(
-        ctx: Option<&Context<'_>>,
+        ctx: &Context<'_>,
         request: BatchFrameRequest,
         max_threads: Option<usize>,
     ) -> LeibnizResult<BatchFrameResponse> {
@@ -136,7 +136,7 @@ impl BatchFrameService {
     }
 
     fn run_inner(
-        ctx: Option<&Context<'_>>,
+        ctx: &Context<'_>,
         request: BatchFrameRequest,
         max_threads: Option<usize>,
     ) -> LeibnizResult<BatchFrameResponse> {
@@ -227,7 +227,52 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::frames::FrameBody;
+    use crate::{bodies::BodyRegistry, context::Context, frames::FrameBody, spice::SpiceBackend};
+
+    #[derive(Clone, Copy)]
+    struct MockSpice;
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    fn domain_context() -> Context<'static> {
+        let spice: &'static MockSpice = Box::leak(Box::new(MockSpice));
+        let bodies: &'static BodyRegistry = Box::leak(Box::new(BodyRegistry::new()));
+        Context::new(spice, bodies)
+    }
 
     fn sample_ephemeris() -> FrameBundle {
         FrameBundle::new(vec![
@@ -271,8 +316,8 @@ mod tests {
 
             reference_index: 0,
         };
-        let response =
-            BatchFrameService::run(None, request, None).expect("empty batch should succeed");
+        let response = BatchFrameService::run(&domain_context(), request, None)
+            .expect("empty batch should succeed");
         assert_eq!(response.trajectory_results.len(), 0);
         assert_eq!(response.wall_time_ms, 0);
     }
@@ -292,7 +337,7 @@ mod tests {
             reference_states: None,
             reference_times: None,
         };
-        let single = FrameService::execute(None, &frame, &ctx).unwrap();
+        let single = FrameService::execute(&domain_context(), &frame, &ctx).unwrap();
 
         // Batch transform (one item)
         let request = BatchFrameRequest {
@@ -306,8 +351,8 @@ mod tests {
 
             reference_index: 0,
         };
-        let batch =
-            BatchFrameService::run(None, request, None).expect("single-item batch should succeed");
+        let batch = BatchFrameService::run(&domain_context(), request, None)
+            .expect("single-item batch should succeed");
 
         assert_eq!(batch.trajectory_results.len(), 1);
         let batch_states = match &batch.trajectory_results[0] {
@@ -329,7 +374,8 @@ mod tests {
 
             reference_index: 0,
         };
-        let response = BatchFrameService::run(None, request, None).expect("batch should succeed");
+        let response =
+            BatchFrameService::run(&domain_context(), request, None).expect("batch should succeed");
 
         assert_eq!(response.trajectory_results.len(), 4);
         assert_eq!(response.success_count(), 4);
@@ -354,23 +400,20 @@ mod tests {
     #[test]
     fn batch_captures_individual_failures() {
         let good = make_trajectory(2.0);
-        // Create a trajectory with mismatched state dimension (too short to be valid
-        // for certain frames, but body_inertial is lenient). Instead, we'll test
-        // with body_fixed_rotating which requires sample_times context — triggering
-        // an error for a well-known failure path.
         let frame = Frame::parse("body_fixed_rotating", "earth", &HashMap::new()).unwrap();
         let request = BatchFrameRequest {
             body_ephemeris: sample_ephemeris(),
-            sample_times: vec![0.0, 100.0],
+            sample_times: vec![0.0],
             frame,
             items: vec![good],
 
             reference_index: 0,
         };
-        // Without SPICE loaded, body_fixed_rotating should fail for the reference trajectory.
-        // This validates that the service surfaces errors from Phase 1 correctly.
-        let err = BatchFrameService::run(None, request, None);
-        assert!(err.is_err(), "should fail without SPICE backend");
+        let err = BatchFrameService::run(&domain_context(), request, None);
+        assert!(
+            err.is_err(),
+            "should fail when sample_times length is inconsistent"
+        );
     }
 
     #[test]
@@ -386,8 +429,8 @@ mod tests {
 
             reference_index: 0,
         };
-        let err =
-            BatchFrameService::run(None, request, None).expect_err("oversized batch should fail");
+        let err = BatchFrameService::run(&domain_context(), request, None)
+            .expect_err("oversized batch should fail");
         assert!(err.to_string().contains("supported limit"));
     }
 
@@ -401,7 +444,7 @@ mod tests {
 
             reference_index: 5,
         };
-        let err = BatchFrameService::run(None, request, None)
+        let err = BatchFrameService::run(&domain_context(), request, None)
             .expect_err("out-of-range reference_index should fail");
         assert!(err.to_string().contains("reference_index"));
     }
@@ -431,9 +474,10 @@ mod tests {
             reference_index: 0,
         };
 
-        let seq =
-            BatchFrameService::run(None, seq_request, Some(1)).expect("sequential should succeed");
-        let par = BatchFrameService::run(None, par_request, None).expect("parallel should succeed");
+        let seq = BatchFrameService::run(&domain_context(), seq_request, Some(1))
+            .expect("sequential should succeed");
+        let par = BatchFrameService::run(&domain_context(), par_request, None)
+            .expect("parallel should succeed");
 
         for (i, (s, p)) in seq
             .trajectory_results
@@ -501,8 +545,8 @@ mod tests {
             reference_index: 0,
         };
 
-        let response =
-            BatchFrameService::run(None, request, None).expect("LVLH batch should succeed");
+        let response = BatchFrameService::run(&domain_context(), request, None)
+            .expect("LVLH batch should succeed");
 
         assert_eq!(response.trajectory_results.len(), 2);
         assert_eq!(response.success_count(), 2);
@@ -567,8 +611,8 @@ mod tests {
             reference_index: 1,
         };
 
-        let response =
-            BatchFrameService::run(None, request, None).expect("LVLH batch ref=1 should succeed");
+        let response = BatchFrameService::run(&domain_context(), request, None)
+            .expect("LVLH batch ref=1 should succeed");
 
         // SC1 (reference, index=1) should be at origin
         let sc1 = match &response.trajectory_results[1] {
@@ -608,7 +652,7 @@ mod tests {
             reference_states: None,
             reference_times: None,
         };
-        let single = FrameService::execute(None, &frame, &ctx).unwrap();
+        let single = FrameService::execute(&domain_context(), &frame, &ctx).unwrap();
 
         let request = BatchFrameRequest {
             body_ephemeris: ephem,
@@ -625,7 +669,7 @@ mod tests {
 
             reference_index: 0,
         };
-        let batch = BatchFrameService::run(None, request, None).unwrap();
+        let batch = BatchFrameService::run(&domain_context(), request, None).unwrap();
 
         // Body ephemeris should match the single-trajectory result (reference=item 0)
         let single_moon = single.body_ephemeris.body_positions("moon").unwrap();

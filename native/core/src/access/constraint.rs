@@ -216,7 +216,7 @@ impl ElevationConstraint {
 
 impl AccessConstraint for ElevationConstraint {
     fn g(&self, epoch_et: f64, observer: &[f64; 6], _target: &[f64; 6], ctx: &Context<'_>) -> f64 {
-        let transform = match j2000_to_axes_rotation(&self.body_axes, epoch_et, Some(ctx), None) {
+        let transform = match j2000_to_axes_rotation(&self.body_axes, epoch_et, ctx, None) {
             Ok(t) => t,
             Err(_) => return f64::INFINITY,
         };

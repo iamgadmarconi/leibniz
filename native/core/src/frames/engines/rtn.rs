@@ -12,7 +12,7 @@ use crate::{
 /// the same (r, v) decomposition.
 #[allow(dead_code)]
 pub(crate) fn transform(
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     frame: &crate::frames::Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
@@ -24,9 +24,58 @@ mod tests {
     use std::{collections::HashMap, f64::consts::PI};
 
     use super::*;
-    use crate::frames::{Frame, FrameBody, FrameBundle, FrameContext};
+    use crate::{
+        bodies::BodyRegistry,
+        frames::{Frame, FrameBody, FrameBundle, FrameContext},
+        spice::SpiceBackend,
+    };
 
     const MU: f64 = 398_600.4418;
+
+    #[derive(Clone, Copy)]
+    struct MockSpice;
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(&self, _from: &str, _to: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    fn domain_context() -> Context<'static> {
+        let spice: &'static MockSpice = Box::leak(Box::new(MockSpice));
+        let bodies: &'static BodyRegistry = Box::leak(Box::new(BodyRegistry::new()));
+        Context::new(spice, bodies)
+    }
 
     /// RTN must produce identical body-ephemeris results to LVLH (both use the
     /// RSW basis).  We compare ephemeris positions element-by-element.
@@ -71,11 +120,12 @@ mod tests {
         };
 
         let rtn_frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
-        let (rtn_bundle, _) = transform(None, &rtn_frame, &ctx).unwrap();
+        let (rtn_bundle, _) = transform(&domain_context(), &rtn_frame, &ctx).unwrap();
         let rtn_earth = rtn_bundle.body_positions("earth").unwrap();
 
         let lvlh_frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
-        let (lvlh_bundle, _) = super::super::lvlh::transform(None, &lvlh_frame, &ctx).unwrap();
+        let (lvlh_bundle, _) =
+            super::super::lvlh::transform(&domain_context(), &lvlh_frame, &ctx).unwrap();
         let lvlh_earth = lvlh_bundle.body_positions("earth").unwrap();
 
         for i in 0..n {
@@ -131,7 +181,7 @@ mod tests {
         };
 
         let frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
-        let (result_bundle, _) = transform(None, &frame, &ctx).unwrap();
+        let (result_bundle, _) = transform(&domain_context(), &frame, &ctx).unwrap();
         let earth_rtn = result_bundle.body_positions("earth").unwrap();
 
         for (i, pos) in earth_rtn.iter().enumerate() {
@@ -202,7 +252,7 @@ mod tests {
         };
 
         let frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
-        let (_, result_states) = transform(None, &frame, &ctx).unwrap();
+        let (_, result_states) = transform(&domain_context(), &frame, &ctx).unwrap();
         let traj = result_states.unwrap();
 
         assert!(

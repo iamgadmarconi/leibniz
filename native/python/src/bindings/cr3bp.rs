@@ -22,16 +22,13 @@ use native_core::{
     frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     integrators,
     propagation::{
-        NativeEventConfig, PropagationOptions, diagnostics::DiagnosticsOptions,
-        events::EventOptions, request::PropagationRequest, service::PropagationService,
+        NativeEventConfig, events::EventOptions, request::PropagationRequest,
+        service::PropagationService,
     },
-    scenario::{DynamicsSpec, ScenarioSpec},
-    spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     transfers::{
         ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
         ManifoldConnectionsSpec, TransferKind, TransferRequest, TransferService, TransferSpec,
     },
-    units::GravParam,
     validation::Validatable,
 };
 use numpy::PyReadonlyArray1;
@@ -926,36 +923,12 @@ fn propagate_periodic_orbit(
     let t_eval: Vec<f64> = (0..=propagation_steps)
         .map(|idx| period * idx as f64 / propagation_steps as f64)
         .collect();
-    let spacecraft = Spacecraft::new(PhysicalProperties::new(1.0, 0.0, 0.0, 0.0)?)?;
-    let state = SpacecraftState::from_state_vector(
-        TimeTag::Nondimensional(0.0),
-        FrameSpec::rotating_nondimensional("CR3BP_ROT"),
+    let request = PropagationRequest::from_custom_model_unvalidated(
+        Box::new(native_core::dynamics::cr3bp::Cr3bp::new(mu, None)),
         initial_state.to_vec(),
-    )?;
-    let scenario = ScenarioSpec::new(
-        DynamicsSpec::Cr3bp {
-            system: None,
-            mu: Some(GravParam::new(mu)),
-        },
-        "CR3BP_ROT",
-        None,
-        None,
-        Vec::new(),
-        Vec::new(),
-    )?;
-    let options = PropagationOptions::new(
         t_eval,
         integrator_config(),
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        DiagnosticsOptions::default(),
-    )?;
-    let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-        scenario,
-        spacecraft,
-        state,
-        options,
-        native_core::maneuvers::types::ManeuverPlan::default(),
-        native_core::maneuvers::event_conditions::EventContext::default(),
     )?;
     let prepared = PropagationService::prepare(request)?;
     let response = PropagationService::run(prepared)?;

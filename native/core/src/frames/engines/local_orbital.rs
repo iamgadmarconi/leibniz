@@ -29,7 +29,7 @@ use crate::{
 pub(crate) fn transform_local_orbital(
     frame_name: &str,
     basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
-    _ctx: Option<&Context<'_>>,
+    _ctx: &Context<'_>,
     frame: &crate::frames::Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {

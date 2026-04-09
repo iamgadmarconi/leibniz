@@ -21,7 +21,7 @@ pub(crate) mod vnb;
 pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
 
 pub(crate) fn transform_frame_data(
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     frame: &Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {

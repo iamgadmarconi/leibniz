@@ -362,6 +362,11 @@ impl PreparedPropagation {
         let request = validated.into_inner();
 
         if matches!(request.model, super::request::PropagationModel::Scenario) {
+            let ctx = ctx.ok_or_else(|| {
+                crate::errors::LeibnizError::runtime(
+                    "scenario-backed propagation requires Context-backed preparation",
+                )
+            })?;
             let scenario = request.scenario_spec().cloned().ok_or_else(|| {
                 crate::errors::LeibnizError::validation(
                     "scenario-backed propagation requires a stored scenario",
@@ -392,23 +397,7 @@ impl PreparedPropagation {
                 }
                 crate::scenario::DynamicsSpec::TwoBody { .. }
                 | crate::scenario::DynamicsSpec::Cr3bp { .. }
-                    if ctx.is_none() && scenario.perturbations.is_empty() =>
-                {
-                    let model_spec = scenario.to_model_spec()?;
-                    return Self::from_resolved(
-                        request,
-                        ResolvedEnvironment::unresolved(),
-                        model_spec,
-                    );
-                }
-                crate::scenario::DynamicsSpec::TwoBody { .. }
-                | crate::scenario::DynamicsSpec::Cr3bp { .. }
                 | crate::scenario::DynamicsSpec::NBody => {
-                    let ctx = ctx.ok_or_else(|| {
-                        crate::errors::LeibnizError::runtime(
-                            "scenario-backed propagation requires Context-backed preparation",
-                        )
-                    })?;
                     let (environment, model_spec) =
                         resolve_scenario(scenario.as_ref(), &request.t_eval, ctx)?;
                     return Self::from_resolved(request, environment, model_spec);
@@ -1032,8 +1021,11 @@ mod tests {
             EventContext::default(),
         )
         .expect("scenario-backed Hamiltonian request should build");
-        let spec_prepared =
-            PropagationService::prepare(spec_request).expect("scenario request should prepare");
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let spec_prepared = PropagationService::prepare_with_context(spec_request, ctx)
+            .expect("scenario request should prepare");
         let spec_response = PropagationService::run(spec_prepared)
             .expect("scenario Hamiltonian propagation should succeed");
 
@@ -1327,9 +1319,12 @@ mod tests {
         .expect("updated scenario should build");
         let mut request = request;
         request.scenario = Some(updated_scenario);
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
 
-        let prepared =
-            PropagationService::prepare(request).expect("updated scenario request should prepare");
+        let prepared = PropagationService::prepare_with_context(request, ctx)
+            .expect("updated scenario request should prepare");
         let response =
             PropagationService::run(prepared).expect("updated scenario propagation should succeed");
 
@@ -1338,6 +1333,36 @@ mod tests {
             response.trajectory.frame().origin,
             crate::trajectory::FrameOrigin::CentralBody("moon".into())
         );
+    }
+
+    #[test]
+    fn prepare_rejects_scenario_backed_requests_without_context() {
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 60.0]),
+            ManeuverPlan::default(),
+            EventContext::default(),
+        )
+        .expect("scenario request should build");
+
+        let err = match PropagationService::prepare(request) {
+            Ok(_) => panic!("scenario-backed prepare should require explicit Context"),
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("Context-backed preparation"));
     }
 
     #[test]

@@ -154,34 +154,6 @@ pub fn spin_angle_from_pxform(rot: &[[f64; 3]; 3]) -> f64 {
     sin_a.atan2(cos_a)
 }
 
-pub fn body_inertial(positions: &[f64], ref_positions: &[f64], n_points: usize) -> Vec<f64> {
-    let mut out = vec![0.0; n_points * 3];
-    for i in 0..n_points {
-        let base = i * 3;
-        out[base] = positions[base] - ref_positions[base];
-        out[base + 1] = positions[base + 1] - ref_positions[base + 1];
-        out[base + 2] = positions[base + 2] - ref_positions[base + 2];
-    }
-    out
-}
-
-pub fn body_rotating(positions: &[f64], ref_positions: &[f64], n_points: usize) -> Vec<f64> {
-    let mut out = vec![0.0; n_points * 3];
-    for i in 0..n_points {
-        let base = i * 3;
-        let dx = positions[base] - ref_positions[base];
-        let dy = positions[base + 1] - ref_positions[base + 1];
-        let dz = positions[base + 2] - ref_positions[base + 2];
-
-        let theta = -(ref_positions[base + 1].atan2(ref_positions[base]));
-        let (sin_t, cos_t) = theta.sin_cos();
-
-        out[base] = dx * cos_t - dy * sin_t;
-        out[base + 1] = dx * sin_t + dy * cos_t;
-        out[base + 2] = dz;
-    }
-    out
-}
 
 /// Compute RSW rotation matrix from relative position and velocity.
 /// Rows are R (radial), S (along-track), W (cross-track) unit vectors.

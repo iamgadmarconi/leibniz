@@ -47,7 +47,7 @@ pub struct LvlhResult {
 /// Returns basis matrices where `basis[i][axis]` is the axis vector (x=0, y=1, z=2)
 /// expressed in J2000 inertial coordinates.
 pub fn frame_xyz_basis(
-    ctx: Option<&Context<'_>>,
+    ctx: &Context<'_>,
     frame_type: &str,
     reference_body: &str,
     frame_params: &HashMap<String, FrameParamValue>,
@@ -269,7 +269,7 @@ impl FrameVectorsRequest {
     /// Compute frame XYZ basis and optionally LVLH.
     pub fn compute(
         self,
-        ctx: Option<&Context<'_>>,
+        ctx: &Context<'_>,
         frame_type: &str,
         reference_body: &str,
         frame_params: &HashMap<String, FrameParamValue>,

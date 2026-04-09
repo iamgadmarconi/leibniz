@@ -55,7 +55,7 @@ fn compute_frame_xyz_basis<'py>(
             };
 
             frame_xyz_basis(
-                Some(&ctx),
+                &ctx,
                 &frame_type,
                 &reference_body,
                 &frame_params_map,
@@ -188,7 +188,7 @@ fn compute_frame_vectors<'py>(
                 trajectory_times: traj_times,
             };
 
-            request.compute(Some(&ctx), &frame_type, &reference_body, &frame_params_map)
+            request.compute(&ctx, &frame_type, &reference_body, &frame_params_map)
         })
         .map_err(to_py_err)?;
 
