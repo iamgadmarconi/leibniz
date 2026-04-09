@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use super::{
     planner::{execute_steps, merge_steps, refine_with_primer},
-    types::{ManeuverObjective, ObjectiveConstraints, PlanResult, PlanningContext, SolverStrategy},
+    types::{
+        ManeuverObjective, ObjectiveConstraints, PlanningContext, PlanningReport, PlanningResult,
+        SolverStrategy,
+    },
 };
 use crate::recipes::{
     RecipeRegistry,
@@ -14,7 +17,6 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{IntegratorConfig, IntegratorMethod},
     scenario::{DynamicsSpec, ScenarioSpec},
-    transfers::mga::BodyEphemerisTable,
 };
 
 pub fn planning_context_from_scenario(
@@ -96,27 +98,14 @@ fn planner_body_ephemerides(
     scenario: &ScenarioSpec,
     state_epoch: Option<f64>,
     ctx: Context<'_>,
-) -> LeibnizResult<Option<Arc<Vec<BodyEphemerisTable>>>> {
+) -> LeibnizResult<Option<Arc<Vec<crate::transfers::mga::BodyEphemerisTable>>>> {
     if scenario.body_ids.is_empty() {
         return Ok(None);
     }
-
-    let Some(observer) = scenario.central_body.as_ref().map(|body| body.as_str()) else {
-        return Ok(None);
-    };
     let Some(epoch) = state_epoch.or(scenario.epoch_et) else {
         return Ok(None);
     };
-
-    let body_names: Vec<&str> = scenario.body_ids.iter().map(|body| body.as_str()).collect();
-    let tables = ctx.bodies().build_ephemeris_tables(
-        &body_names,
-        &[epoch],
-        observer,
-        &scenario.frame,
-        &ctx,
-    )?;
-    Ok(Some(Arc::new(tables)))
+    crate::transfers::scenario::scenario_body_ephemerides(scenario, epoch, ctx).map(Some)
 }
 
 pub struct ObjectivePlanner {
@@ -137,7 +126,7 @@ impl ObjectivePlanner {
         constraints: &ObjectiveConstraints,
         strategy: SolverStrategy,
         context: &PlanningContext,
-    ) -> LeibnizResult<PlanResult> {
+    ) -> LeibnizResult<PlanningResult> {
         // Handle Sequence objectives by recursively planning each sub-objective
         if let ManeuverObjective::Sequence { objectives } = objective {
             return self.plan_sequence(objectives, constraints, strategy, context);
@@ -153,16 +142,18 @@ impl ObjectivePlanner {
         let steps = recipe.decompose(objective, context)?;
 
         if steps.is_empty() {
-            return Ok(PlanResult {
-                burns: vec![],
-                total_delta_v: 0.0,
-                converged: true,
-                recipe_used: recipe_name,
-                steps_completed: vec![],
-                diagnostics: None,
-                primer_refined: false,
-                element_targets: None,
-                capture_body: None,
+            return Ok(PlanningResult {
+                plan: crate::maneuvers::types::ManeuverPlan::default(),
+                report: PlanningReport {
+                    total_delta_v: 0.0,
+                    converged: true,
+                    recipe_used: recipe_name,
+                    steps_completed: vec![],
+                    diagnostics: None,
+                    primer_refined: false,
+                    element_targets: None,
+                    capture_body: None,
+                },
             });
         }
 
@@ -173,7 +164,7 @@ impl ObjectivePlanner {
         let mut result = merge_steps(step_results, &recipe_name);
 
         // Extract capture body name from recipe steps for VNB frame resolution
-        result.capture_body = steps.iter().find_map(|s| {
+        result.report.capture_body = steps.iter().find_map(|s| {
             if let StepKind::Capture { body: Some(b), .. } = &s.kind {
                 Some(b.clone())
             } else {
@@ -194,7 +185,7 @@ impl ObjectivePlanner {
             .flatten()
             .collect();
         if !element_targets.is_empty() {
-            result.element_targets = Some(element_targets);
+            result.report.element_targets = Some(element_targets);
         }
 
         // Primer vector refinement (optional, requires ≥2 burns)
@@ -204,15 +195,21 @@ impl ObjectivePlanner {
 
         // Apply constraints: filter out burns exceeding budget
         if let Some(max_dv) = constraints.max_total_dv_km_s
-            && result.total_delta_v > max_dv
+            && result.report.total_delta_v > max_dv
         {
-            result.converged = false;
+            result.report.converged = false;
         }
         if let Some(max_burns) = constraints.max_burns
-            && result.burns.len() > max_burns as usize
+            && result.plan.impulsive_burns().count() > max_burns as usize
         {
-            result.burns.truncate(max_burns as usize);
-            result.total_delta_v = result.burns.iter().map(|b| b.magnitude()).sum();
+            let burns = result
+                .plan
+                .impulsive_burns()
+                .take(max_burns as usize)
+                .cloned()
+                .collect();
+            result.plan = crate::maneuvers::types::ManeuverPlan::from_burns(burns);
+            result.report.total_delta_v = result.plan.total_delta_v();
         }
 
         Ok(result)
@@ -225,7 +222,7 @@ impl ObjectivePlanner {
         constraints: &ObjectiveConstraints,
         strategy: SolverStrategy,
         context: &PlanningContext,
-    ) -> LeibnizResult<PlanResult> {
+    ) -> LeibnizResult<PlanningResult> {
         let mut all_step_results = Vec::new();
         let mut all_burns = Vec::new();
         let mut total_dv = 0.0;
@@ -236,27 +233,29 @@ impl ObjectivePlanner {
             let sub_result = self.plan(sub_objective, constraints, strategy, &current_ctx)?;
 
             // Update context for next sub-objective
-            if let Some(last_step) = sub_result.steps_completed.last() {
+            if let Some(last_step) = sub_result.report.steps_completed.last() {
                 current_ctx.state = last_step.final_state;
                 current_ctx.epoch = last_step.final_epoch;
             }
 
-            recipe_names.push(sub_result.recipe_used);
-            total_dv += sub_result.total_delta_v;
-            all_burns.extend(sub_result.burns);
-            all_step_results.extend(sub_result.steps_completed);
+            recipe_names.push(sub_result.report.recipe_used);
+            total_dv += sub_result.report.total_delta_v;
+            all_burns.extend(sub_result.plan.impulsive_burns().cloned());
+            all_step_results.extend(sub_result.report.steps_completed);
         }
 
-        let mut result = PlanResult {
-            burns: all_burns,
-            total_delta_v: total_dv,
-            converged: true,
-            recipe_used: format!("Sequence({})", recipe_names.join(", ")),
-            steps_completed: all_step_results,
-            diagnostics: None,
-            primer_refined: false,
-            element_targets: None,
-            capture_body: None,
+        let mut result = PlanningResult {
+            plan: crate::maneuvers::types::ManeuverPlan::from_burns(all_burns),
+            report: PlanningReport {
+                total_delta_v: total_dv,
+                converged: true,
+                recipe_used: format!("Sequence({})", recipe_names.join(", ")),
+                steps_completed: all_step_results,
+                diagnostics: None,
+                primer_refined: false,
+                element_targets: None,
+                capture_body: None,
+            },
         };
 
         // Primer vector refinement on the merged sequence result.

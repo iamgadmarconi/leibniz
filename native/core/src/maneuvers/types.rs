@@ -324,6 +324,11 @@ impl ManeuverPlan {
         Self { commands }.validate()
     }
 
+    pub fn try_from_burns(burns: Vec<ImpulsiveBurnSpec>) -> LeibnizResult<Self> {
+        Self::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+            .map(|validated| validated.into_inner())
+    }
+
     pub fn from_burns(burns: Vec<ImpulsiveBurnSpec>) -> Self {
         Self {
             commands: burns.into_iter().map(ManeuverCommand::Impulsive).collect(),
@@ -363,9 +368,28 @@ impl Validatable for ManeuverPlan {
                 ManeuverCommand::Finite(burn) => validate_finite_burn(index, burn)?,
             }
         }
+        validate_command_order(&self.commands)?;
 
         Ok(Validated::new(self))
     }
+}
+
+fn validate_command_order(commands: &[ManeuverCommand]) -> LeibnizResult<()> {
+    let mut last_epoch = None;
+    for (index, command) in commands.iter().enumerate() {
+        let Some(epoch) = command.as_impulsive().and_then(ImpulsiveBurnSpec::epoch) else {
+            continue;
+        };
+        if let Some(previous_epoch) = last_epoch
+            && epoch < previous_epoch
+        {
+            return Err(LeibnizError::validation(format!(
+                "maneuver command {index} epoch is out of order"
+            )));
+        }
+        last_epoch = Some(epoch);
+    }
+    Ok(())
 }
 
 fn validate_impulsive_burn(index: usize, burn: &ImpulsiveBurnSpec) -> LeibnizResult<()> {
@@ -703,6 +727,17 @@ mod tests {
         .expect_err("negative epoch should fail");
 
         assert!(err.to_string().contains("non-negative"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_out_of_order_fixed_epochs() {
+        let err = ManeuverPlan::new(vec![
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(20.0, [0.0, 0.1, 0.0])),
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])),
+        ])
+        .expect_err("out-of-order fixed epochs should fail");
+
+        assert!(err.to_string().contains("out of order"));
     }
 
     #[test]

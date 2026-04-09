@@ -4,8 +4,9 @@ import pytest
 import numpy as np
 
 import leibniz._native as _native
+from leibniz.api.context import Context
 from leibniz.api.scenario import Scenario
-from leibniz.api.spacecraft import Spacecraft
+from leibniz.api.spacecraft import Spacecraft, SpacecraftState
 from leibniz.api.propagator import Propagator
 from leibniz.api.results import TrajectoryResult
 
@@ -18,6 +19,14 @@ LEO_STATE = [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]
 ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)
 
 
+def _ctx() -> Context:
+    return Context()
+
+
+def _leo_state() -> SpacecraftState:
+    return SpacecraftState.translational(LEO_STATE, frame="J2000", epoch=0.0)
+
+
 @pytest.fixture(scope="module")
 def leo_trajectory() -> _native.Trajectory:
     scenario = (
@@ -26,9 +35,15 @@ def leo_trajectory() -> _native.Trajectory:
         .set_two_body(body="earth")
     )
     sc = Spacecraft("sat", mass_kg=500.0)
-    sc.set_state(LEO_STATE, epoch=0.0)
     prop = Propagator()
-    result = prop.propagate(scenario, sc, time_span=(0, ONE_ORBIT), num_points=500)
+    result = prop.propagate(
+        scenario,
+        sc,
+        _leo_state(),
+        time_span=(0, ONE_ORBIT),
+        num_points=500,
+        ctx=_ctx(),
+    )
     return result.trajectory
 
 

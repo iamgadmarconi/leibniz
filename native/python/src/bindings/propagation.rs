@@ -197,6 +197,7 @@ mod tests {
         context::Context,
         errors::{LeibnizError, LeibnizResult},
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverPlan},
+        spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
         spice::SpiceBackend,
     };
     use pyo3::{
@@ -299,7 +300,7 @@ mod tests {
     }
 
     fn test_spacecraft(name: &str) -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None, None)
+        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None)
             .expect("spacecraft should build")
     }
 
@@ -339,7 +340,7 @@ mod tests {
         PyPropagationRequest::from_parts(
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
-                None,
+                Some(vec!["earth".into(), "moon".into()]),
                 None,
                 None,
                 None,
@@ -348,14 +349,15 @@ mod tests {
             )
             .expect("scenario should build"),
             test_spacecraft("cr3bp"),
-            Some(
-                PySpacecraftState::from_parts(
-                    vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
-                    "EM_ROT".into(),
-                    None,
+            Some(PySpacecraftState::from_core_state(
+                CoreSpacecraftState::translational(
+                    TimeTag::Nondimensional(0.0),
+                    CoreFrameSpec::rotating_nondimensional("EM_ROT"),
+                    [0.8, 0.0, 0.05],
+                    [0.0, 0.2, 0.0],
                 )
-                .expect("state should build"),
-            ),
+                .expect("core CR3BP state should build"),
+            )),
             test_options(vec![0.0, 0.25, 0.5]),
             None,
         )
@@ -393,28 +395,34 @@ mod tests {
         PyPropagationRequest::from_parts(
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::custom(
-                    vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
+                    vec![
+                        "y[3]".into(),
+                        "y[4]".into(),
+                        "y[5]".into(),
+                        "-y[0]".into(),
+                        "-y[1]".into(),
+                        "-y[2]".into(),
+                    ],
                     HashMap::new(),
                 ),
-                None,
+                Some(vec!["earth".into()]),
                 None,
                 Some(0.0),
-                None,
+                Some("earth".into()),
                 "J2000".into(),
                 None,
             )
             .expect("custom scenario should build"),
-            PySpacecraftSpec::from_parts(
-                "custom".into(),
-                500.0,
-                10.0,
-                2.2,
-                1.2,
-                Some(vec![1.0, 0.0, 0.0, 1.0]),
-                None,
-            )
-            .expect("spacecraft should build"),
-            None,
+            PySpacecraftSpec::from_parts("custom".into(), 500.0, 10.0, 2.2, 1.2, None)
+                .expect("spacecraft should build"),
+            Some(
+                PySpacecraftState::from_parts(
+                    vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    "J2000".into(),
+                    Some(0.0),
+                )
+                .expect("state should build"),
+            ),
             test_options(vec![0.0, 0.1, 0.2]),
             None,
         )
@@ -785,7 +793,7 @@ mod tests {
             let response = result.results[0]
                 .as_ref()
                 .expect("custom propagation should succeed");
-            assert_eq!(response.trajectory.inner.dim(), 4);
+            assert_eq!(response.trajectory.inner.dim(), 6);
         });
     }
 

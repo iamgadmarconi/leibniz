@@ -9,17 +9,7 @@ from typing import Optional
 import numpy as np
 
 import leibniz._native as _native
-
-
-@dataclass
-class TypedTrajectoryState:
-    position: list[float]
-    velocity: list[float]
-    mass_kg: float | None
-    frame: str
-    epoch: float | None
-    additional_state: list[float]
-    state_layout: str
+from .spacecraft import SpacecraftState
 
 
 def _trajectory_to_dict(traj: _native.Trajectory) -> dict:
@@ -167,34 +157,15 @@ class TrajectoryResult:
 
     def typed_state_at(self, t: float):
         """Materialize the native typed spacecraft state at time *t*."""
-        if hasattr(self._traj, "state_at"):
-            return self._traj.state_at(t)
-        epoch = t if self._traj.epoch_et is None else self._traj.epoch_et + t
-        state_vector = self._traj.interpolate_at(t)
-        state_layout = getattr(self._traj, "state_layout", None)
-        if state_layout is None:
-            state_layout = "translational_mass7" if len(state_vector) == 7 else "translational6"
-        return TypedTrajectoryState(
-            position=list(state_vector[:3]),
-            velocity=list(state_vector[3:6]),
-            mass_kg=state_vector[6] if len(state_vector) > 6 else None,
-            frame=self._traj.frame,
-            epoch=epoch,
-            additional_state=[],
-            state_layout=state_layout,
-        )
+        return SpacecraftState.from_native(self._traj.state_at(t))
 
     def typed_initial_state(self):
         """Materialize the first native typed spacecraft state."""
-        if hasattr(self._traj, "state_at"):
-            return self._traj.initial_state()
-        return self.typed_state_at(float(self.times[0]))
+        return SpacecraftState.from_native(self._traj.initial_state())
 
     def typed_final_state(self):
         """Materialize the last native typed spacecraft state."""
-        if hasattr(self._traj, "state_at"):
-            return self._traj.final_state()
-        return self.typed_state_at(float(self.times[-1]))
+        return SpacecraftState.from_native(self._traj.final_state())
 
     # -- Derived quantities --------------------------------------------------
 

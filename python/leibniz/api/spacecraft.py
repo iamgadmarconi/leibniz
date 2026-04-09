@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Optional
 
 import leibniz._native as _native
 
@@ -9,9 +9,54 @@ from ..core.errors import ValidationError
 from .instruments.instrument import Instrument
 
 
+@dataclass(frozen=True)
+class ThrusterSpec:
+    name: str
+    position_b: list[float]
+    direction_b: list[float]
+    max_thrust_n: float
+    isp_s: float
+
+
+@dataclass(frozen=True)
+class FuelTank:
+    name: str
+    fuel_mass_kg: float
+
+
+@dataclass(frozen=True)
+class PropulsionSpec:
+    thrusters: list[ThrusterSpec]
+    tanks: list[FuelTank]
+    thruster_tank_map: list[int]
+
+    def to_native(self):
+        return _native.PropulsionSpec(
+            thrusters=[
+                _native.ThrusterSpec(
+                    name=thruster.name,
+                    position_b=list(thruster.position_b),
+                    direction_b=list(thruster.direction_b),
+                    max_thrust_n=thruster.max_thrust_n,
+                    isp_s=thruster.isp_s,
+                )
+                for thruster in self.thrusters
+            ],
+            tanks=[
+                _native.FuelTank(
+                    name=tank.name,
+                    fuel_mass_kg=tank.fuel_mass_kg,
+                )
+                for tank in self.tanks
+            ],
+            thruster_tank_map=list(self.thruster_tank_map),
+        )
+
+
 @dataclass
 class Satellite:
     """Spacecraft/satellite configuration for propagation simulations."""
+
     name: str = "spacecraft"
     mass_kg: float = 1000.0
     area_m2: float = 10.0
@@ -20,43 +65,163 @@ class Satellite:
     color: Optional[str] = None
 
 
-@dataclass
-class StateVector:
-    """Six-element Cartesian state [position, velocity] in a reference frame."""
-    state_vector: list[float] = field(default_factory=list)
-    frame: str = "J2000"
-    epoch: Optional[float] = None
-    native_state: _native.PySpacecraftState | None = field(
-        default=None, repr=False, compare=False,
-    )
+class SpacecraftState:
+    """Public typed state wrapper around the native spacecraft state DTO."""
+
+    def __init__(self, native_state: _native.PySpacecraftState) -> None:
+        self._native_state = native_state
+
+    @classmethod
+    def translational(
+        cls,
+        state_vector: list[float],
+        *,
+        frame: str = "J2000",
+        epoch: float,
+    ) -> SpacecraftState:
+        return cls(
+            _native.PySpacecraftState(
+                state_vector=list(state_vector),
+                frame=frame,
+                epoch=epoch,
+                state_layout="translational6",
+                frame_semantics="physical_cartesian",
+                time_tag="ephemeris_time",
+            )
+        )
+
+    @classmethod
+    def translational_mass(
+        cls,
+        state_vector: list[float],
+        *,
+        frame: str = "J2000",
+        epoch: float,
+    ) -> SpacecraftState:
+        return cls(
+            _native.PySpacecraftState(
+                state_vector=list(state_vector),
+                frame=frame,
+                epoch=epoch,
+                state_layout="translational_mass7",
+                frame_semantics="physical_cartesian",
+                time_tag="ephemeris_time",
+            )
+        )
+
+    @classmethod
+    def arbitrary(
+        cls,
+        state_vector: list[float],
+        *,
+        frame: str,
+        time_value: float,
+        time_tag: str,
+        frame_semantics: str = "physical_cartesian",
+    ) -> SpacecraftState:
+        return cls(
+            _native.PySpacecraftState(
+                state_vector=list(state_vector),
+                frame=frame,
+                epoch=time_value,
+                state_layout="arbitrary",
+                frame_semantics=frame_semantics,
+                time_tag=time_tag,
+            )
+        )
+
+    @classmethod
+    def cr3bp(
+        cls,
+        state_vector: list[float],
+        *,
+        frame: str = "EM_ROT",
+        tau: float,
+    ) -> SpacecraftState:
+        return cls(
+            _native.PySpacecraftState(
+                state_vector=list(state_vector),
+                frame=frame,
+                epoch=tau,
+                state_layout="translational6",
+                frame_semantics="rotating_nondimensional",
+                time_tag="nondimensional",
+            )
+        )
+
+    @classmethod
+    def from_native(cls, native_state: _native.PySpacecraftState) -> SpacecraftState:
+        return cls(native_state)
+
+    @property
+    def native(self) -> _native.PySpacecraftState:
+        return self._native_state
 
     @property
     def position(self) -> list[float]:
-        return self.state_vector[:3]
+        return list(self._native_state.position)
 
     @property
     def velocity(self) -> list[float]:
-        return self.state_vector[3:]
+        return list(self._native_state.velocity)
+
+    @property
+    def mass_kg(self) -> float | None:
+        return self._native_state.mass_kg
+
+    @property
+    def additional_state(self) -> list[float]:
+        return list(self._native_state.additional_state)
+
+    @property
+    def frame(self) -> str:
+        return self._native_state.frame
+
+    @property
+    def epoch(self) -> float | None:
+        return self._native_state.epoch
+
+    @property
+    def state_layout(self) -> str:
+        return self._native_state.state_layout
+
+    @property
+    def frame_semantics(self) -> str:
+        return self._native_state.frame_semantics
+
+    @property
+    def time_tag(self) -> str:
+        return self._native_state.time_tag
+
+    @property
+    def state_vector(self) -> list[float]:
+        state_layout = self.state_layout
+        if state_layout == "variational42":
+            return [
+                *self.additional_state,
+                *self.position,
+                *self.velocity,
+            ]
+        values = [*self.position, *self.velocity]
+        if self.mass_kg is not None:
+            values.append(self.mass_kg)
+        values.extend(self.additional_state)
+        return values
 
     def to_native_state(self) -> _native.PySpacecraftState:
-        if self.native_state is None:
-            raise ValidationError("Spacecraft state must have exactly 6 elements for typed propagation.")
-        return self.native_state
+        return self._native_state
+
+    def __repr__(self) -> str:
+        return (
+            "SpacecraftState("
+            f"frame={self.frame!r}, "
+            f"state_layout={self.state_layout!r}, "
+            f"time_tag={self.time_tag!r})"
+        )
 
 
 class Spacecraft:
-    """A physical spacecraft with state, properties, and instruments.
-
-    The spacecraft is a passive object — it describes *what* is being
-    simulated, not *where* (Scenario) or *how it maneuvers* (Planner).
-    Instruments are composable layers that can be added and removed at will.
-
-    Usage::
-
-        sc = Spacecraft("hubble", mass_kg=11110, area_m2=60)
-        sc.set_state([6678, 0, 0, 0, 7.73, 0], epoch=0.0)
-        sc.add_instrument(Instrument.circular("wfpc2", half_angle_deg=2.5))
-    """
+    """A physical spacecraft configuration with optional subsystem specs."""
 
     def __init__(
         self,
@@ -67,16 +232,18 @@ class Spacecraft:
         cd: float = 2.2,
         cr: float = 1.2,
         color: Optional[str] = None,
-        propulsion: Optional[dict[str, Any]] = None,
+        propulsion: Optional[PropulsionSpec] = None,
     ) -> None:
         self._satellite = Satellite(
-            name=name, mass_kg=mass_kg, area_m2=area_m2, cd=cd, cr=cr, color=color,
+            name=name,
+            mass_kg=mass_kg,
+            area_m2=area_m2,
+            cd=cd,
+            cr=cr,
+            color=color,
         )
-        self._state: Optional[StateVector] = None
         self._instruments: dict[str, Instrument] = {}
         self._propulsion = propulsion
-
-    # -- Properties ----------------------------------------------------------
 
     @property
     def name(self) -> str:
@@ -87,43 +254,10 @@ class Spacecraft:
         return self._satellite
 
     @property
-    def state(self) -> Optional[StateVector]:
-        return self._state
-
-    @property
     def instruments(self) -> dict[str, Instrument]:
         return dict(self._instruments)
 
-    # -- State ---------------------------------------------------------------
-
-    def set_state(
-        self,
-        state: list[float],
-        *,
-        frame: str = "J2000",
-        epoch: Optional[float] = None,
-    ) -> Spacecraft:
-        state_vector = list(state)
-        native_state = None
-        if len(state_vector) == 6:
-            native_state = _native.PySpacecraftState(
-                state_vector=state_vector,
-                frame=frame,
-                epoch=epoch,
-            )
-        self._state = StateVector(
-            state_vector=state_vector,
-            frame=frame,
-            epoch=epoch,
-            native_state=native_state,
-        )
-        return self
-
-    def to_native_spec(
-        self,
-        *,
-        y0: list[float] | None = None,
-    ) -> _native.PySpacecraftSpec:
+    def to_native_spec(self) -> _native.PySpacecraftSpec:
         sat = self.satellite
         try:
             return _native.PySpacecraftSpec(
@@ -132,18 +266,14 @@ class Spacecraft:
                 area_m2=sat.area_m2,
                 cd=sat.cd,
                 cr=sat.cr,
-                y0=y0,
-                propulsion=self._propulsion,
+                propulsion=(
+                    None
+                    if self._propulsion is None
+                    else self._propulsion.to_native()
+                ),
             )
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
-
-    def to_native_state(self) -> _native.PySpacecraftState:
-        if self._state is None:
-            raise ValidationError(f"Spacecraft '{self.name}' has no state. Call set_state() first.")
-        return self._state.to_native_state()
-
-    # -- Instruments ---------------------------------------------------------
 
     def add_instrument(self, instrument: Instrument) -> Spacecraft:
         self._instruments[instrument.name] = instrument
@@ -161,15 +291,10 @@ class Spacecraft:
                 f"spacecraft has {len(self._instruments)} instruments; specify name"
             )
         if name not in self._instruments:
-            raise KeyError(
-                f"no instrument '{name}' on spacecraft '{self.name}'"
-            )
+            raise KeyError(f"no instrument '{name}' on spacecraft '{self.name}'")
         return self._instruments[name]
 
-    # -- Introspection -------------------------------------------------------
-
     def __repr__(self) -> str:
-        state_str = "no state" if self._state is None else "state set"
         n_inst = len(self._instruments)
         inst_str = f", {n_inst} instrument{'s' if n_inst != 1 else ''}" if n_inst else ""
-        return f"Spacecraft({self.name!r}, {state_str}{inst_str})"
+        return f"Spacecraft({self.name!r}{inst_str})"

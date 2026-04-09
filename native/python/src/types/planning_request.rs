@@ -1,10 +1,6 @@
-use native_core::{
-    objectives::{
-        PlanningRequest,
-        types::{ManeuverObjective, ObjectiveConstraints, SolverStrategy},
-    },
-    scenario::DynamicsSpec as CoreDynamicsSpec,
-    spacecraft::{FrameSpec as CoreFrameSpec, TimeTag},
+use native_core::objectives::{
+    PlanningRequest,
+    types::{ManeuverObjective, ObjectiveConstraints, SolverStrategy},
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -23,7 +19,7 @@ pub struct PyPlanningRequest {
     pub(crate) scenario: PyScenarioSpec,
     pub(crate) spacecraft: PySpacecraftSpec,
     pub(crate) state: PySpacecraftState,
-    pub(crate) prior_burns: Option<PyManeuverPlan>,
+    pub(crate) prior_plan: Option<PyManeuverPlan>,
 }
 
 #[pymethods]
@@ -34,22 +30,22 @@ impl PyPlanningRequest {
         scenario: PyRef<'_, PyScenarioSpec>,
         spacecraft: PySpacecraftSpec,
         state: PySpacecraftState,
-        prior_burns: Option<PyManeuverPlan>,
+        prior_plan: Option<PyManeuverPlan>,
     ) -> PyResult<Self> {
-        Self::from_parts(scenario.clone_ref(py), spacecraft, state, prior_burns)
+        Self::from_parts(scenario.clone_ref(py), spacecraft, state, prior_plan)
     }
 
     #[getter]
-    fn prior_burns(&self) -> Option<PyManeuverPlan> {
-        self.prior_burns.clone()
+    fn prior_plan(&self) -> Option<PyManeuverPlan> {
+        self.prior_plan.clone()
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "PyPlanningRequest(dynamics={}, frame={}, has_prior_burns={})",
+            "PyPlanningRequest(dynamics={}, frame={}, has_prior_plan={})",
             self.scenario.dynamics.kind_name(),
             self.scenario.frame,
-            self.prior_burns.is_some()
+            self.prior_plan.is_some()
         )
     }
 }
@@ -59,7 +55,7 @@ impl PyPlanningRequest {
         scenario: PyScenarioSpec,
         spacecraft: PySpacecraftSpec,
         state: PySpacecraftState,
-        prior_burns: Option<PyManeuverPlan>,
+        prior_plan: Option<PyManeuverPlan>,
     ) -> PyResult<Self> {
         if let (Some(scenario_epoch), Some(state_epoch)) = (scenario.epoch_et, state.epoch)
             && (scenario_epoch - state_epoch).abs() > f64::EPSILON
@@ -79,7 +75,7 @@ impl PyPlanningRequest {
             scenario,
             spacecraft,
             state,
-            prior_burns,
+            prior_plan,
         })
     }
 
@@ -93,34 +89,11 @@ impl PyPlanningRequest {
     ) -> PyResult<PlanningRequest> {
         let scenario = self.scenario.to_core_scenario(py)?;
         let spacecraft = self.spacecraft.to_core_spacecraft()?;
-        let frame = match &scenario.dynamics {
-            CoreDynamicsSpec::Cr3bp { .. } => {
-                CoreFrameSpec::rotating_nondimensional(self.scenario.frame.clone())
-            }
-            CoreDynamicsSpec::TwoBody { .. }
-            | CoreDynamicsSpec::Hamiltonian { .. }
-            | CoreDynamicsSpec::NBody
-            | CoreDynamicsSpec::Custom { .. } => {
-                CoreFrameSpec::physical(self.scenario.frame.clone())
-            }
-        };
-        let epoch = self.scenario.epoch_et.or(self.state.epoch);
-        let time = if let Some(epoch) = epoch {
-            TimeTag::EphemerisTime(epoch)
-        } else {
-            match &scenario.dynamics {
-                CoreDynamicsSpec::Cr3bp { .. } => TimeTag::Nondimensional(0.0),
-                CoreDynamicsSpec::TwoBody { .. }
-                | CoreDynamicsSpec::Hamiltonian { .. }
-                | CoreDynamicsSpec::NBody
-                | CoreDynamicsSpec::Custom { .. } => TimeTag::RelativeSeconds(0.0),
-            }
-        };
-        let initial_state = self.state.to_core_state(time, frame)?;
-        let prior_burns = self
-            .prior_burns
+        let initial_state = self.state.to_core_state()?;
+        let prior_plan = self
+            .prior_plan
             .as_ref()
-            .map(|plan| plan.core_plan().impulsive_burns().cloned().collect())
+            .map(|plan| plan.core_plan().clone())
             .unwrap_or_default();
 
         PlanningRequest::from_scenario_spec_with_spacecraft_state(
@@ -130,7 +103,7 @@ impl PyPlanningRequest {
             scenario,
             spacecraft,
             initial_state,
-            prior_burns,
+            prior_plan,
             ctx.inner,
         )
         .map_err(to_py_err)
@@ -143,7 +116,7 @@ mod tests {
     use crate::types::scenario_spec::{PyDynamicsSpec, PySpacecraftSpec, PySpacecraftState};
 
     fn test_spacecraft() -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None, None)
+        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None)
             .expect("spacecraft should build")
     }
 

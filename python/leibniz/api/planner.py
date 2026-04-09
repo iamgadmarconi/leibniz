@@ -6,13 +6,15 @@ from typing import Optional
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
+from .context import Context
 from .scenario import Scenario
-from .spacecraft import Spacecraft
+from .spacecraft import Spacecraft, SpacecraftState
 
 
 @dataclass
 class DeltaV:
     """Impulsive velocity change [dvx, dvy, dvz] km/s in a reference frame."""
+
     dvx: float
     dvy: float
     dvz: float
@@ -119,65 +121,36 @@ class PlanningResult:
 
 
 class Planner:
-    """Maneuver planner for a spacecraft.
-
-    The Planner is the control layer - it manages burns (scheduled or
-    event-triggered) and objectives (high-level goals the native solver
-    resolves into burn sequences).
-
-    A Planner is associated with a specific spacecraft but is not owned
-    by it. The Simulation wires planners to spacecraft.
-
-    Objectives are plain dicts matching the native schema, e.g.::
-
-        planner.add_objective({"type": "set_apoapsis", "target_km": 500, "is_altitude": True})
-        planner.add_objective({"type": "circularize"})
-
-    Usage::
-
-        planner = Planner()
-
-        # Manual burns
-        planner.add_impulsive_burn(0.0, 0.1, 0.0)
-        planner.add_impulsive_burn(0.0, -0.05, 0.0, at_periapsis=True)
-
-        # Or objective-based planning
-        planner.add_objective({"type": "set_apoapsis", "target_km": 500, "is_altitude": True})
-        plan = planner.solve(scenario, spacecraft)
-    """
+    """Maneuver planner for a spacecraft using explicit context and typed state."""
 
     def __init__(self) -> None:
-        self._burns: list[_native.ImpulsiveBurn] = []
+        self._commands: list[_native.PyManeuverCommand] = []
         self._manual_plan_burns: list[PlannedBurn] = []
-        self._objectives: list[dict] = []
-        self._constraints: Optional[dict] = None
-
-    # -- Properties ----------------------------------------------------------
+        self._objectives: list[_native.PyManeuverObjective] = []
+        self._constraints: _native.PyObjectiveConstraints | None = None
 
     @property
-    def burns(self) -> list[_native.ImpulsiveBurn]:
-        return list(self._burns)
+    def commands(self) -> list[_native.PyManeuverCommand]:
+        return list(self._commands)
 
     @property
     def maneuver_plan(self) -> ManeuverPlan:
         return ManeuverPlan(
-            _native.PyManeuverPlan(burns=list(self._burns)),
+            _native.PyManeuverPlan(commands=list(self._commands)),
             burns=list(self._manual_plan_burns),
         )
 
     @property
-    def objectives(self) -> list[dict]:
+    def objectives(self) -> list[_native.PyManeuverObjective]:
         return list(self._objectives)
 
     @property
     def has_burns(self) -> bool:
-        return len(self._burns) > 0
+        return len(self._commands) > 0
 
     @property
     def has_objectives(self) -> bool:
         return len(self._objectives) > 0
-
-    # -- Burns ---------------------------------------------------------------
 
     def add_impulsive_burn(
         self,
@@ -197,12 +170,11 @@ class Planner:
             elif at_apoapsis:
                 trigger = _native.EventCondition.apoapsis()
 
-        # Default to epoch=0.0 if neither epoch nor trigger specified.
         if epoch is None and trigger is None:
             epoch = 0.0
 
-        self._burns.append(
-            _native.ImpulsiveBurn(
+        self._commands.append(
+            _native.PyManeuverCommand.impulsive(
                 dv=[dvx, dvy, dvz],
                 frame=frame,
                 epoch=epoch,
@@ -219,17 +191,19 @@ class Planner:
         return self
 
     def clear_burns(self) -> Planner:
-        self._burns.clear()
+        self._commands.clear()
         self._manual_plan_burns.clear()
         return self
 
-    # -- Objectives ----------------------------------------------------------
-
-    def add_objective(self, objective: dict) -> Planner:
+    def add_objective(self, objective: _native.PyManeuverObjective) -> Planner:
+        if not isinstance(objective, _native.PyManeuverObjective):
+            raise TypeError("objective must be a _native.PyManeuverObjective")
         self._objectives.append(objective)
         return self
 
-    def set_constraints(self, constraints: dict) -> Planner:
+    def set_constraints(self, constraints: _native.PyObjectiveConstraints | None) -> Planner:
+        if constraints is not None and not isinstance(constraints, _native.PyObjectiveConstraints):
+            raise TypeError("constraints must be a _native.PyObjectiveConstraints or None")
         self._constraints = constraints
         return self
 
@@ -238,49 +212,59 @@ class Planner:
         self._constraints = None
         return self
 
-    # -- Internal helpers ----------------------------------------------------
-
-    def _build_objective_dict(self) -> dict:
-        """Collapse objectives into a single dict (or sequence wrapper)."""
+    def _build_objective(self) -> _native.PyManeuverObjective:
         if len(self._objectives) == 1:
             return self._objectives[0]
-        return {"type": "sequence", "objectives": list(self._objectives)}
+        return _native.PyManeuverObjective.sequence(list(self._objectives))
 
-    # -- Solve ---------------------------------------------------------------
+    def _build_strategy(self, strategy: str) -> _native.PySolverStrategy | None:
+        normalized = strategy.lower()
+        if normalized == "auto":
+            return None
+        if normalized == "analytical":
+            return _native.PySolverStrategy.Analytical
+        if normalized == "local":
+            return _native.PySolverStrategy.Local
+        if normalized == "global":
+            return _native.PySolverStrategy.Global
+        if normalized == "hybrid":
+            return _native.PySolverStrategy.Hybrid
+        raise ValidationError(f"Unknown solver strategy '{strategy}'")
 
     def solve(
         self,
         scenario: Scenario,
         spacecraft: Spacecraft,
+        state: SpacecraftState,
+        *,
+        ctx: Context,
         strategy: str = "auto",
     ) -> PlanningResult:
-        """Solve objectives into a burn plan using the native planner.
-
-        Requires at least one objective. Uses the spacecraft's current state
-        and the scenario's dynamics as context for the solver.
-        """
         if not self._objectives:
             raise ValidationError("No objectives to solve. Call add_objective() first.")
-        if spacecraft.state is None:
-            raise ValidationError(f"Spacecraft '{spacecraft.name}' has no state.")
         if scenario.dynamics is None:
             raise ValidationError("Scenario has no dynamics set.")
 
-        request = self._build_request(scenario, spacecraft)
-        objective_dict = self._build_objective_dict()
-        constraints_dict = self._constraints or {}
-
+        request = self._build_request(scenario, spacecraft, state)
         result = _native.plan_objective(
-            request, objective_dict, constraints_dict, strategy, scenario._ctx,
+            request,
+            self._build_objective(),
+            self._constraints,
+            self._build_strategy(strategy),
+            ctx.native,
         )
 
         burns = [
             PlannedBurn(
-                epoch=b.epoch,
-                delta_v=DeltaV(dvx=b.delta_v[0], dvy=b.delta_v[1], dvz=b.delta_v[2]),
-                magnitude=b.magnitude,
+                epoch=burn.epoch,
+                delta_v=DeltaV(
+                    dvx=burn.delta_v[0],
+                    dvy=burn.delta_v[1],
+                    dvz=burn.delta_v[2],
+                ),
+                magnitude=burn.magnitude,
             )
-            for b in result.burns
+            for burn in result.burns
         ]
         plan = ManeuverPlan(result.plan, burns=burns)
         report = PlanningReport(
@@ -290,11 +274,11 @@ class Planner:
             recipe_used=result.recipe_used,
             steps=[
                 StepResult(
-                    label=s.label,
-                    delta_v=DeltaV(dvx=0.0, dvy=0.0, dvz=s.delta_v),
-                    n_burns=s.n_burns,
+                    label=step.label,
+                    delta_v=DeltaV(dvx=0.0, dvy=0.0, dvz=step.delta_v),
+                    n_burns=step.n_burns,
                 )
-                for s in result.steps
+                for step in result.steps
             ],
             primer_refined=getattr(result, "primer_refined", False),
         )
@@ -304,44 +288,41 @@ class Planner:
         self,
         scenario: Scenario,
         spacecraft: Spacecraft,
+        state: SpacecraftState,
+        *,
+        ctx: Context,
     ) -> list[RecipeInfo]:
-        """List available solver recipes for the current objectives and context."""
         if not self._objectives:
             raise ValidationError("No objectives set. Call add_objective() first.")
 
-        request = self._build_request(scenario, spacecraft)
+        request = self._build_request(scenario, spacecraft, state)
         result = _native.list_available_recipes(
-            request, self._build_objective_dict(), scenario._ctx,
+            request,
+            self._build_objective(),
+            ctx.native,
         )
         return [
             RecipeInfo(
-                name=r["name"] if isinstance(r, dict) else r.name,
-                description=r["description"] if isinstance(r, dict) else r.description,
-                score=r["score"] if isinstance(r, dict) else r.score,
+                name=item["name"] if isinstance(item, dict) else item.name,
+                description=item["description"] if isinstance(item, dict) else item.description,
+                score=item["score"] if isinstance(item, dict) else item.score,
             )
-            for r in result
+            for item in result
         ]
-
-    # -- Request builder -----------------------------------------------------
 
     def _build_request(
         self,
         scenario: Scenario,
         spacecraft: Spacecraft,
+        state: SpacecraftState,
     ) -> _native.PyPlanningRequest:
-        state = spacecraft.state
-        prior_burns = self.maneuver_plan.native if self._burns else None
+        prior_plan = self.maneuver_plan.native if self._commands else None
         return _native.PyPlanningRequest(
             scenario.to_native_spec(),
             spacecraft.to_native_spec(),
             state.to_native_state(),
-            prior_burns,
+            prior_plan,
         )
-
-    # -- Introspection -------------------------------------------------------
 
     def __repr__(self) -> str:
-        return (
-            f"Planner({len(self._burns)} burns, "
-            f"{len(self._objectives)} objectives)"
-        )
+        return f"Planner({len(self._commands)} burns, {len(self._objectives)} objectives)"

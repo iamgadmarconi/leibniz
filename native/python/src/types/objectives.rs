@@ -1,6 +1,6 @@
 use native_core::{
     maneuvers::types::{BurnFrame, FrameOriginRef, ImpulsiveBurnSpec},
-    objectives::types::{PlanResult, StepResult as CoreStepResult},
+    objectives::types::{PlanningResult, StepResult as CoreStepResult},
 };
 use pyo3::{
     prelude::*,
@@ -227,15 +227,13 @@ impl ObjectivePlanResult {
 }
 
 impl ObjectivePlanResult {
-    pub(crate) fn from_core(result: &PlanResult) -> Self {
-        let capture_body = result.capture_body.clone();
+    pub(crate) fn from_core(result: &PlanningResult) -> Self {
+        let capture_body = result.report.capture_body.clone();
         Self {
-            plan: PyManeuverPlan::from_core(
-                &native_core::maneuvers::types::ManeuverPlan::from_burns(result.burns.clone()),
-            ),
+            plan: PyManeuverPlan::from_core(&result.plan),
             burns: result
-                .burns
-                .iter()
+                .plan
+                .impulsive_burns()
                 .map(|spec| {
                     let mut burn = ObjectiveBurnResult::from_spec(spec);
                     // Tag VNB burns with the capture body for lazy frame_origin
@@ -246,15 +244,55 @@ impl ObjectivePlanResult {
                     burn
                 })
                 .collect(),
-            total_delta_v: result.total_delta_v,
-            converged: result.converged,
-            recipe_used: result.recipe_used.clone(),
+            total_delta_v: result.report.total_delta_v,
+            converged: result.report.converged,
+            recipe_used: result.report.recipe_used.clone(),
             steps: result
+                .report
                 .steps_completed
                 .iter()
                 .map(ObjectiveStepResult::from_core)
                 .collect(),
-            primer_refined: result.primer_refined,
+            primer_refined: result.report.primer_refined,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use native_core::{
+        maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+        objectives::types::{PlanningReport, PlanningResult},
+    };
+
+    use super::*;
+
+    #[test]
+    fn from_core_preserves_the_native_canonical_plan() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            20.0,
+            [0.0, 0.2, 0.0],
+        ))])
+        .expect("plan should validate")
+        .into_inner();
+        let result = PlanningResult {
+            plan: plan.clone(),
+            report: PlanningReport {
+                total_delta_v: 0.2,
+                converged: true,
+                recipe_used: "unit".into(),
+                steps_completed: Vec::new(),
+                diagnostics: None,
+                primer_refined: false,
+                element_targets: None,
+                capture_body: None,
+            },
+        };
+
+        let py_result = ObjectivePlanResult::from_core(&result);
+
+        assert_eq!(py_result.plan.core_plan(), &plan);
+        assert_eq!(py_result.total_delta_v, 0.2);
+        assert!(py_result.converged);
     }
 }

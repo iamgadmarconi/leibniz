@@ -5,6 +5,7 @@ pub(crate) mod manifold;
 pub mod mga;
 pub mod registry;
 pub mod request;
+pub mod scenario;
 pub mod service;
 pub mod tisserand;
 pub mod types;
@@ -19,6 +20,7 @@ pub use manifold::{
 };
 pub use registry::{TransferStrategyDescriptor, TransferStrategyId};
 pub use request::TransferRequest;
+pub use scenario::scenario_body_ephemerides;
 pub use service::{PreparedTransfer, TransferService};
 pub use types::{
     TransferArcSummary, TransferCandidate, TransferDiagnostics, TransferKind, TransferResult,

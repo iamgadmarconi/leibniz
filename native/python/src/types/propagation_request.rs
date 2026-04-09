@@ -1,9 +1,4 @@
-use native_core::{
-    maneuvers::event_conditions::EventContext,
-    propagation::PropagationRequest,
-    scenario::DynamicsSpec as CoreDynamicsSpec,
-    spacecraft::{FrameSpec as CoreFrameSpec, TimeTag},
-};
+use native_core::propagation::PropagationRequest;
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{
@@ -11,7 +6,8 @@ use crate::{
     types::{
         maneuver_plan::PyManeuverPlan,
         propagation_options::PyPropagationOptions,
-        scenario_spec::{PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
+        scenario_spec::PyScenarioSpec,
+        spacecraft::{PySpacecraftSpec, PySpacecraftState},
     },
 };
 
@@ -50,10 +46,11 @@ impl PyPropagationRequest {
 
     #[getter]
     fn y0<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
-        Ok(numpy::PyArray1::from_slice(
-            py,
-            &self.request_state_vector()?,
-        ))
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("typed requests require spacecraft state"))?;
+        Ok(numpy::PyArray1::from_slice(py, &state.state_vector()))
     }
 
     #[getter]
@@ -80,9 +77,9 @@ impl PyPropagationRequest {
         format!(
             "PyPropagationRequest(dynamics={}, y0_len={}, t_eval_len={}, has_maneuver_plan={})",
             self.scenario.dynamics.kind_name(),
-            self.request_state_vector()
-                .map(|state| state.len())
-                .unwrap_or(0),
+            self.state
+                .as_ref()
+                .map_or(0, |state| state.state_vector().len()),
             self.options.t_eval.len(),
             self.maneuver_plan.is_some()
         )
@@ -119,13 +116,7 @@ impl PyPropagationRequest {
             ));
         }
 
-        if scenario.dynamics.is_custom() {
-            if spacecraft.y0.as_ref().is_none_or(|state| state.is_empty()) {
-                return Err(PyValueError::new_err(
-                    "custom typed requests require spacecraft.y0",
-                ));
-            }
-        } else if state.is_none() {
+        if state.is_none() {
             return Err(PyValueError::new_err(
                 "typed requests require spacecraft state",
             ));
@@ -140,24 +131,14 @@ impl PyPropagationRequest {
         })
     }
 
-    fn request_state_vector(&self) -> PyResult<Vec<f64>> {
-        if let Some(state) = self.state.as_ref() {
-            Ok(state.state_vector())
-        } else {
-            Ok(self.spacecraft.legacy_y0()?.to_vec())
-        }
-    }
-
-    fn request_epoch(&self) -> Option<f64> {
-        self.scenario
-            .epoch_et
-            .or(self.state.as_ref().and_then(|state| state.epoch))
-    }
-
     pub(crate) fn to_core_request(&self, py: Python<'_>) -> PyResult<PropagationRequest> {
-        let request_epoch = self.request_epoch();
         let options = self.options.to_core_options()?;
         let scenario = self.scenario.to_core_scenario(py)?;
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("typed requests require spacecraft state"))?;
+        let initial_state = state.to_core_state()?;
 
         let maneuver_plan = self
             .maneuver_plan
@@ -166,61 +147,14 @@ impl PyPropagationRequest {
             .unwrap_or_default();
 
         let spacecraft = self.spacecraft.to_core_spacecraft()?;
-        match &scenario.dynamics {
-            CoreDynamicsSpec::Custom { .. } => {
-                PropagationRequest::from_custom_scenario_with_raw_state(
-                    scenario,
-                    spacecraft,
-                    self.request_state_vector()?,
-                    options,
-                    maneuver_plan,
-                    EventContext::default(),
-                )
-                .map_err(to_py_err)
-            }
-            CoreDynamicsSpec::Cr3bp { .. }
-            | CoreDynamicsSpec::TwoBody { .. }
-            | CoreDynamicsSpec::Hamiltonian { .. }
-            | CoreDynamicsSpec::NBody => {
-                let state = self.state.as_ref().ok_or_else(|| {
-                    PyValueError::new_err("typed requests require spacecraft state")
-                })?;
-                let frame = match &scenario.dynamics {
-                    CoreDynamicsSpec::Cr3bp { .. } => {
-                        CoreFrameSpec::rotating_nondimensional(self.scenario.frame.clone())
-                    }
-                    CoreDynamicsSpec::TwoBody { .. }
-                    | CoreDynamicsSpec::Hamiltonian { .. }
-                    | CoreDynamicsSpec::NBody => {
-                        CoreFrameSpec::physical(self.scenario.frame.clone())
-                    }
-                    CoreDynamicsSpec::Custom { .. } => unreachable!(),
-                };
-                let time = if let Some(epoch) = request_epoch {
-                    TimeTag::EphemerisTime(epoch)
-                } else {
-                    let t0 = options.t_eval.first().copied().unwrap_or(0.0);
-                    match &scenario.dynamics {
-                        CoreDynamicsSpec::Cr3bp { .. } => TimeTag::Nondimensional(t0),
-                        CoreDynamicsSpec::TwoBody { .. }
-                        | CoreDynamicsSpec::Hamiltonian { .. }
-                        | CoreDynamicsSpec::NBody => TimeTag::RelativeSeconds(t0),
-                        CoreDynamicsSpec::Custom { .. } => unreachable!(),
-                    }
-                };
-                let initial_state = state.to_core_state(time, frame)?;
+        let request = PropagationRequest::new(spacecraft, initial_state, scenario, options)
+            .map_err(to_py_err)?;
 
-                PropagationRequest::from_scenario_spec_with_spacecraft_state(
-                    scenario,
-                    spacecraft,
-                    initial_state,
-                    options,
-                    maneuver_plan,
-                    EventContext::default(),
-                )
-                .map_err(to_py_err)
-            }
-        }
+        Ok(if maneuver_plan.is_empty() {
+            request
+        } else {
+            request.with_plan(maneuver_plan)
+        })
     }
 }
 
@@ -228,16 +162,20 @@ impl PyPropagationRequest {
 mod tests {
     use std::collections::HashMap;
 
+    use native_core::spacecraft::{
+        FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag,
+    };
     use pyo3::prelude::*;
 
     use super::*;
     use crate::types::{
         propagation_options::{DiagnosticsConfig, PyPropagationOptions},
-        scenario_spec::{PyDynamicsSpec, PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
+        scenario_spec::{PyDynamicsSpec, PyScenarioSpec},
+        spacecraft::{PySpacecraftSpec, PySpacecraftState},
     };
 
     fn test_spacecraft() -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None, None)
+        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None)
             .expect("spacecraft should build")
     }
 
@@ -336,7 +274,7 @@ mod tests {
         Python::attach(|_py| {
             let scenario = PyScenarioSpec::from_parts(
                 PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
-                None,
+                Some(vec!["earth".into(), "moon".into()]),
                 None,
                 None,
                 None,
@@ -489,23 +427,103 @@ mod tests {
     fn py_propagation_request_uses_typed_spacecraft_and_state() {
         Python::initialize();
         Python::attach(|py| {
-            let spacecraft = test_spacecraft();
+            let scenario = PyScenarioSpec::from_parts(
+                PyDynamicsSpec::custom(
+                    vec![
+                        "y[3]".into(),
+                        "y[4]".into(),
+                        "y[5]".into(),
+                        "-y[0]".into(),
+                        "-y[1]".into(),
+                        "-y[2]".into(),
+                    ],
+                    HashMap::new(),
+                ),
+                Some(vec!["earth".into()]),
+                None,
+                Some(0.0),
+                Some("earth".into()),
+                "J2000".into(),
+                None,
+            )
+            .expect("custom scenario should build");
             let state = test_state(Some(0.0));
+            let expected_y0 = state.state_vector();
 
             let req = PyPropagationRequest::from_parts(
-                test_scenario(),
-                spacecraft,
+                scenario,
+                test_spacecraft(),
                 Some(state),
                 test_options(),
                 None,
             )
-            .unwrap();
+            .expect("custom typed request should build without spacecraft.y0");
 
-            let core_request = req.to_core_request(py).unwrap();
+            let core_request = req
+                .to_core_request(py)
+                .expect("custom typed request should convert without raw fallback");
+            let inputs = core_request
+                .execution_inputs()
+                .expect("execution inputs should derive from aggregate request state");
 
             assert!(core_request.spacecraft.is_some());
-            assert!(core_request.initial_state.is_some());
-            assert_eq!(core_request.y0, vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]);
+            assert_eq!(inputs.y0, expected_y0);
+            assert_eq!(
+                core_request
+                    .initial_state
+                    .as_ref()
+                    .expect("custom typed request should store initial_state")
+                    .to_state_vector(),
+                inputs.y0
+            );
+        });
+    }
+
+    #[test]
+    fn py_propagation_request_does_not_infer_frame_or_time_from_scenario() {
+        Python::initialize();
+        Python::attach(|py| {
+            let scenario = PyScenarioSpec::from_parts(
+                PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
+                Some(vec!["earth".into(), "moon".into()]),
+                None,
+                None,
+                None,
+                "em_rot".into(),
+                None,
+            )
+            .expect("cr3bp scenario should build");
+            let state = PySpacecraftState::from_core_state(
+                CoreSpacecraftState::translational(
+                    TimeTag::Nondimensional(0.25),
+                    CoreFrameSpec::rotating_nondimensional("EM_ROT"),
+                    [6678.0, 0.0, 0.0],
+                    [0.0, 7.72585, 0.0],
+                )
+                .expect("core state should build"),
+            );
+            let req = PyPropagationRequest::from_parts(
+                scenario,
+                test_spacecraft(),
+                Some(state),
+                test_options(),
+                None,
+            )
+            .expect("typed request should build");
+
+            let initial_state = req
+                .to_core_request(py)
+                .expect("typed request should convert")
+                .initial_state
+                .expect("typed request should preserve initial_state");
+
+            assert!(
+                matches!(initial_state.time, TimeTag::Nondimensional(value) if (value - 0.25).abs() < 1.0e-12)
+            );
+            assert_eq!(
+                initial_state.frame,
+                CoreFrameSpec::rotating_nondimensional("EM_ROT")
+            );
         });
     }
 
@@ -571,68 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn py_custom_propagation_request_uses_raw_state_vector() {
-        Python::initialize();
-        Python::attach(|py| {
-            let scenario = PyScenarioSpec::from_parts(
-                PyDynamicsSpec::custom(
-                    vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
-                    HashMap::new(),
-                ),
-                None,
-                None,
-                Some(0.0),
-                None,
-                "J2000".into(),
-                None,
-            )
-            .expect("custom scenario should build");
-            let spacecraft = PySpacecraftSpec::from_parts(
-                "osc".into(),
-                500.0,
-                10.0,
-                2.2,
-                1.2,
-                Some(vec![1.0, 0.0, 0.0, 1.0]),
-                None,
-            )
-            .expect("spacecraft should build");
-            let req = PyPropagationRequest::from_parts(
-                scenario,
-                spacecraft,
-                None,
-                PyPropagationOptions::new(
-                    vec![0.0, 0.1],
-                    None,
-                    None,
-                    None,
-                    0,
-                    0.0,
-                    0,
-                    true,
-                    1e-12,
-                    1e-12,
-                )
-                .expect("options should build"),
-                None,
-            )
-            .expect("custom typed request should build");
-
-            let core_request = req
-                .to_core_request(py)
-                .expect("custom typed request should convert");
-
-            assert!(req.state.is_none());
-            assert_eq!(core_request.y0, vec![1.0, 0.0, 0.0, 1.0]);
-            assert!(core_request.spacecraft.is_some());
-            assert!(core_request.initial_state.is_none());
-            assert!(core_request.scenario.is_some());
-            assert!(core_request.options.is_some());
-        });
-    }
-
-    #[test]
-    fn py_custom_propagation_request_requires_spacecraft_y0() {
+    fn py_custom_propagation_request_requires_typed_state() {
         let scenario = PyScenarioSpec::from_parts(
             PyDynamicsSpec::custom(vec!["y[0]".into()], HashMap::new()),
             None,
