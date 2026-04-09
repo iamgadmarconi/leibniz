@@ -8,6 +8,7 @@ use super::{
         InterpolationSegment, interpolate_series_array, interpolation_segment,
         validate_sampled_series_len, validate_strictly_increasing_times,
     },
+    state::{TranslationalState6, TypedDynamics},
 };
 use crate::{
     errors::{LeibnizError, LeibnizResult},
@@ -67,6 +68,10 @@ pub(crate) fn build_spec(
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+    Ok(Box::new(from_spec(spec)?))
+}
+
+pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<NBody> {
     let ModelSpec::NBody {
         central_mu,
         mus,
@@ -76,12 +81,7 @@ fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>>
     else {
         unreachable!("n-body descriptor received non-n-body spec")
     };
-    Ok(Box::new(NBody::new(
-        *central_mu,
-        mus,
-        positions.clone(),
-        sample_times.clone(),
-    )?))
+    NBody::new(*central_mu, mus, positions.clone(), sample_times.clone())
 }
 
 /// Indirect N-body dynamics: central-body Keplerian + third-body perturbations.
@@ -148,8 +148,8 @@ impl NBody {
 
     /// Keplerian acceleration from the central body: `-mu_0 * r / |r|^3`.
     #[inline]
-    fn keplerian_acceleration(&self, y: &[f64]) -> [f64; 3] {
-        let r = [y[0], y[1], y[2]];
+    fn keplerian_acceleration(&self, position: [f64; 3]) -> [f64; 3] {
+        let r = position;
         let r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
         if r2 <= 0.0 {
             return [0.0, 0.0, 0.0];
@@ -168,11 +168,10 @@ impl NBody {
         &self,
         body: usize,
         segment: InterpolationSegment,
-        y: &[f64],
+        position: [f64; 3],
     ) -> [f64; 3] {
         let s = self.body_position(body, segment);
-        let r_sc = [y[0], y[1], y[2]];
-        let d = sub3(s, r_sc);
+        let d = sub3(s, position);
         let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
         if d2 <= 0.0 || s2 <= 0.0 {
@@ -186,6 +185,44 @@ impl NBody {
             mu * (d[1] * d3_inv - s[1] * s3_inv),
             mu * (d[2] * d3_inv - s[2] * s3_inv),
         ]
+    }
+
+    fn fill_rhs(&self, t: f64, position: [f64; 3], velocity: [f64; 3], dy: &mut [f64]) {
+        dy[0] = velocity[0];
+        dy[1] = velocity[1];
+        dy[2] = velocity[2];
+
+        let kep = self.keplerian_acceleration(position);
+        dy[3] = kep[0];
+        dy[4] = kep[1];
+        dy[5] = kep[2];
+
+        if self.n_third_bodies > 0 {
+            let segment = interpolation_segment(&self.times, t);
+            for b in 0..self.n_third_bodies {
+                let pert = self.third_body_perturbation(b, segment, position);
+                dy[3] += pert[0];
+                dy[4] += pert[1];
+                dy[5] += pert[2];
+            }
+        }
+    }
+}
+
+impl TypedDynamics for NBody {
+    type State = TranslationalState6;
+
+    fn name(&self) -> &'static str {
+        "n_body"
+    }
+
+    fn rhs_typed(&self, t: f64, state: &Self::State, dy: &mut [f64]) -> LeibnizResult<()> {
+        self.fill_rhs(t, state.position, state.velocity, dy);
+        Ok(())
+    }
+
+    fn context(&self) -> DynamicsContext {
+        DynamicsContext::inertial_translational()
     }
 }
 
@@ -203,26 +240,7 @@ impl DynamicsModel for NBody {
     }
 
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        dy[0] = y[3];
-        dy[1] = y[4];
-        dy[2] = y[5];
-
-        // Central body Keplerian term
-        let kep = self.keplerian_acceleration(y);
-        dy[3] = kep[0];
-        dy[4] = kep[1];
-        dy[5] = kep[2];
-
-        // Third-body perturbations
-        if self.n_third_bodies > 0 {
-            let segment = interpolation_segment(&self.times, t);
-            for b in 0..self.n_third_bodies {
-                let pert = self.third_body_perturbation(b, segment, y);
-                dy[3] += pert[0];
-                dy[4] += pert[1];
-                dy[5] += pert[2];
-            }
-        }
+        self.fill_rhs(t, [y[0], y[1], y[2]], [y[3], y[4], y[5]], dy);
         Ok(())
     }
 }
@@ -239,16 +257,17 @@ impl AccelDiagnosticsProvider for NBody {
         if y.len() < 6 {
             return;
         }
+        let position = [y[0], y[1], y[2]];
         out.push(AccelTermSample::new(
             "base.n_body.keplerian",
-            self.keplerian_acceleration(y),
+            self.keplerian_acceleration(position),
         ));
         if self.n_third_bodies > 0 {
             let segment = interpolation_segment(&self.times, t);
             for b in 0..self.n_third_bodies {
                 out.push(AccelTermSample::new(
                     format!("base.n_body.third_body_{b}"),
-                    self.third_body_perturbation(b, segment, y),
+                    self.third_body_perturbation(b, segment, position),
                 ));
             }
         }

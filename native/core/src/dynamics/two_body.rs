@@ -2,6 +2,7 @@ use super::{
     AccelDiagnosticsProvider, DynamicsContext, DynamicsModel,
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
     perturbations::AccelTermSample,
+    state::{TranslationalState6, TypedDynamics},
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 
@@ -19,6 +20,10 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+    Ok(Box::new(from_spec(spec)?))
+}
+
+pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<TwoBody> {
     let ModelSpec::TwoBody { mu } = spec else {
         unreachable!("two-body descriptor received non-two-body spec")
     };
@@ -27,7 +32,7 @@ fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>>
             "mu must be finite and positive".into(),
         ));
     }
-    Ok(Box::new(TwoBody::new(mu.raw())))
+    Ok(TwoBody::new(mu.raw()))
 }
 
 /// Keplerian two-body dynamics.
@@ -48,10 +53,8 @@ impl TwoBody {
     }
 
     #[inline]
-    fn gravity_accel(&self, y: &[f64]) -> [f64; 3] {
-        let x = y[0];
-        let y_pos = y[1];
-        let z = y[2];
+    fn gravity_accel(&self, position: [f64; 3]) -> [f64; 3] {
+        let [x, y_pos, z] = position;
         let r2 = x * x + y_pos * y_pos + z * z;
         if r2 <= 0.0 {
             return [0.0, 0.0, 0.0];
@@ -59,6 +62,33 @@ impl TwoBody {
         let r = r2.sqrt();
         let factor = -self.mu / (r * r2);
         [factor * x, factor * y_pos, factor * z]
+    }
+
+    fn fill_rhs(&self, position: [f64; 3], velocity: [f64; 3], dy: &mut [f64]) {
+        let accel = self.gravity_accel(position);
+        dy[0] = velocity[0];
+        dy[1] = velocity[1];
+        dy[2] = velocity[2];
+        dy[3] = accel[0];
+        dy[4] = accel[1];
+        dy[5] = accel[2];
+    }
+}
+
+impl TypedDynamics for TwoBody {
+    type State = TranslationalState6;
+
+    fn name(&self) -> &'static str {
+        "two_body"
+    }
+
+    fn rhs_typed(&self, _t: f64, state: &Self::State, dy: &mut [f64]) -> LeibnizResult<()> {
+        self.fill_rhs(state.position, state.velocity, dy);
+        Ok(())
+    }
+
+    fn context(&self) -> DynamicsContext {
+        DynamicsContext::inertial_translational()
     }
 }
 
@@ -76,18 +106,7 @@ impl DynamicsModel for TwoBody {
     }
 
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        let (x, y_pos, z) = (y[0], y[1], y[2]);
-        let r2 = x * x + y_pos * y_pos + z * z;
-        let r = r2.sqrt();
-        let r3_inv = 1.0 / (r * r2);
-        let neg_mu_r3 = -self.mu * r3_inv;
-
-        dy[0] = y[3];
-        dy[1] = y[4];
-        dy[2] = y[5];
-        dy[3] = neg_mu_r3 * x;
-        dy[4] = neg_mu_r3 * y_pos;
-        dy[5] = neg_mu_r3 * z;
+        self.fill_rhs([y[0], y[1], y[2]], [y[3], y[4], y[5]], dy);
         Ok(())
     }
 }
@@ -103,7 +122,7 @@ impl AccelDiagnosticsProvider for TwoBody {
         }
         out.push(AccelTermSample::new(
             "base.two_body_gravity",
-            self.gravity_accel(y),
+            self.gravity_accel([y[0], y[1], y[2]]),
         ));
     }
 }

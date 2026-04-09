@@ -1,0 +1,177 @@
+use super::{AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, StateLayout};
+use crate::errors::{LeibnizError, LeibnizResult};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranslationalState6 {
+    pub position: [f64; 3],
+    pub velocity: [f64; 3],
+}
+
+pub trait DynamicsState: Clone + Send + Sync + 'static {
+    const DIM: usize;
+
+    fn layout() -> StateLayout;
+    fn decode(values: &[f64]) -> LeibnizResult<Self>;
+    fn encode(&self) -> Vec<f64>;
+}
+
+impl DynamicsState for TranslationalState6 {
+    const DIM: usize = 6;
+
+    fn layout() -> StateLayout {
+        StateLayout::Translational6
+    }
+
+    fn decode(values: &[f64]) -> LeibnizResult<Self> {
+        validate_state_len("translational state", values.len(), Self::DIM)?;
+        Ok(Self {
+            position: [values[0], values[1], values[2]],
+            velocity: [values[3], values[4], values[5]],
+        })
+    }
+
+    fn encode(&self) -> Vec<f64> {
+        vec![
+            self.position[0],
+            self.position[1],
+            self.position[2],
+            self.velocity[0],
+            self.velocity[1],
+            self.velocity[2],
+        ]
+    }
+}
+
+pub trait TypedDynamics: Send {
+    type State: DynamicsState;
+
+    fn name(&self) -> &'static str;
+    fn rhs_typed(&self, t: f64, state: &Self::State, dy: &mut [f64]) -> LeibnizResult<()>;
+    fn context(&self) -> DynamicsContext;
+}
+
+pub struct TypedDynamicsAdapter<T: TypedDynamics> {
+    inner: T,
+}
+
+impl<T: TypedDynamics> TypedDynamicsAdapter<T> {
+    pub fn new(inner: T) -> Self {
+        Self { inner }
+    }
+}
+
+impl<T: TypedDynamics> DynamicsModel for TypedDynamicsAdapter<T> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn dim(&self) -> usize {
+        T::State::DIM
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        validate_state_len("typed dynamics input state", y.len(), T::State::DIM)?;
+        validate_state_len("typed dynamics derivative buffer", dy.len(), T::State::DIM)?;
+        dy.fill(0.0);
+        let state = T::State::decode(y)?;
+        self.inner.rhs_typed(t, &state, dy)
+    }
+
+    fn context(&self) -> DynamicsContext {
+        let mut context = self.inner.context();
+        debug_assert_eq!(context.state_layout, T::State::layout());
+        context.state_layout = T::State::layout();
+        context
+    }
+}
+
+impl<T> AccelDiagnosticsProvider for TypedDynamicsAdapter<T>
+where
+    T: TypedDynamics + AccelDiagnosticsProvider,
+{
+    fn declare_accel_terms(&self, out: &mut Vec<String>) {
+        self.inner.declare_accel_terms(out);
+    }
+
+    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<super::perturbations::AccelTermSample>) {
+        self.inner.accel_terms(t, y, out);
+    }
+}
+
+fn validate_state_len(label: &str, actual: usize, expected: usize) -> LeibnizResult<()> {
+    if actual != expected {
+        return Err(LeibnizError::validation(format!(
+            "{label} must have length {expected}, got {actual}",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{DynamicsState, StateLayout, TranslationalState6, TypedDynamicsAdapter};
+    use crate::dynamics::{DynamicsModel, cr3bp::Cr3bp, n_body::NBody, two_body::TwoBody};
+
+    fn rhs(model: &dyn DynamicsModel, t: f64, state: &[f64]) -> Vec<f64> {
+        let mut dy = vec![0.0; model.dim()];
+        model.rhs(t, state, &mut dy).expect("rhs should succeed");
+        dy
+    }
+
+    #[test]
+    fn translational_state6_round_trips_through_flat_state() {
+        let state = TranslationalState6 {
+            position: [7000.0, -120.0, 35.0],
+            velocity: [0.5, 7.4, -1.2],
+        };
+
+        let encoded = state.encode();
+        let decoded = TranslationalState6::decode(&encoded).expect("state should decode");
+
+        assert_eq!(TranslationalState6::DIM, 6);
+        assert_eq!(TranslationalState6::layout(), StateLayout::Translational6);
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.encode(), encoded);
+    }
+
+    #[test]
+    fn typed_adapter_preserves_builtin_model_rhs() {
+        let two_body = TwoBody::new(398600.4418);
+        let two_body_adapter = TypedDynamicsAdapter::new(two_body.clone());
+        let two_body_state = [7000.0, 120.0, 20.0, -0.1, 7.5, 1.0];
+        assert_eq!(
+            rhs(&two_body_adapter, 0.0, &two_body_state),
+            rhs(&two_body, 0.0, &two_body_state)
+        );
+
+        let cr3bp = Cr3bp::new(
+            0.0121505856,
+            Some(crate::dynamics::Cr3bpScaling {
+                l_star: 384400.0,
+                t_star: 375200.0,
+            }),
+        );
+        let cr3bp_adapter = TypedDynamicsAdapter::new(cr3bp.clone());
+        let cr3bp_state = [0.8, 0.01, 0.05, -0.02, 0.2, 0.01];
+        assert_eq!(
+            rhs(&cr3bp_adapter, 0.25, &cr3bp_state),
+            rhs(&cr3bp, 0.25, &cr3bp_state)
+        );
+
+        let n_body = NBody::new(
+            398600.4418,
+            &[4902.800066],
+            Arc::<[f64]>::from(vec![384400.0, 0.0, 0.0, 384405.0, 10.0, -2.0]),
+            Arc::<[f64]>::from(vec![0.0, 60.0]),
+        )
+        .expect("n-body model should construct");
+        let n_body_adapter = TypedDynamicsAdapter::new(n_body.clone());
+        let n_body_state = [6678.0, 15.0, -5.0, -0.05, 7.7, 0.1];
+        assert_eq!(
+            rhs(&n_body_adapter, 10.0, &n_body_state),
+            rhs(&n_body, 10.0, &n_body_state)
+        );
+    }
+}

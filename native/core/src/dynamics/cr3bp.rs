@@ -4,6 +4,7 @@ use super::{
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
     perturbations::AccelTermSample,
     propagate_stm,
+    state::{TranslationalState6, TypedDynamics},
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 
@@ -21,6 +22,10 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+    Ok(Box::new(from_spec(spec)?))
+}
+
+pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bp> {
     let ModelSpec::Cr3bp { mu, scaling } = spec else {
         unreachable!("cr3bp descriptor received non-cr3bp spec")
     };
@@ -30,7 +35,7 @@ fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>>
         ));
     }
     let scaling = scaling.map(Cr3bpScaling::validate).transpose()?;
-    Ok(Box::new(Cr3bp::new(mu.raw(), scaling)))
+    Ok(Cr3bp::new(mu.raw(), scaling))
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +380,32 @@ impl Cr3bp {
             AccelTermSample::new("base.cr3bp.centrifugal", [x, yp, 0.0]),
             AccelTermSample::new("base.cr3bp.coriolis", [2.0 * vy, -2.0 * vx, 0.0]),
         ])
+    }
+}
+
+impl TypedDynamics for Cr3bp {
+    type State = TranslationalState6;
+
+    fn name(&self) -> &'static str {
+        "cr3bp"
+    }
+
+    fn rhs_typed(&self, _t: f64, state: &Self::State, dy: &mut [f64]) -> LeibnizResult<()> {
+        let rhs = cr3bp_accel(
+            state.position[0],
+            state.position[1],
+            state.position[2],
+            state.velocity[0],
+            state.velocity[1],
+            state.velocity[2],
+            self.mu,
+        );
+        dy[..6].copy_from_slice(&rhs);
+        Ok(())
+    }
+
+    fn context(&self) -> DynamicsContext {
+        DynamicsContext::cr3bp_rotating(self.scaling)
     }
 }
 

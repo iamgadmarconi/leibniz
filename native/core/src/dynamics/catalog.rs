@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{
-    dynamics::{context::Cr3bpScaling, cr3bp, hamiltonian, n_body, two_body},
+    dynamics::{TypedDynamicsAdapter, context::Cr3bpScaling, cr3bp, hamiltonian, n_body, two_body},
     errors::LeibnizResult,
     units::GravParam,
 };
@@ -129,12 +129,21 @@ impl ModelFactory {
     }
 
     pub(crate) fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
-        if matches!(spec, ModelSpec::Custom { .. }) {
-            return Err(crate::errors::LeibnizError::model_config(
+        match spec {
+            ModelSpec::TwoBody { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
+                two_body::from_spec(spec)?,
+            ))),
+            ModelSpec::Cr3bp { .. } => {
+                Ok(Box::new(TypedDynamicsAdapter::new(cr3bp::from_spec(spec)?)))
+            }
+            ModelSpec::NBody { .. } => Ok(Box::new(TypedDynamicsAdapter::new(n_body::from_spec(
+                spec,
+            )?))),
+            ModelSpec::Custom { .. } => Err(crate::errors::LeibnizError::model_config(
                 "custom model specs must be built by DynamicsBuilder",
-            ));
+            )),
+            ModelSpec::Hamiltonian { .. } => (Self::descriptor(spec.id()).build)(spec),
         }
-        (Self::descriptor(spec.id()).build)(spec)
     }
 }
 

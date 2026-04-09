@@ -453,16 +453,68 @@ impl PyScenarioSolarRadiationPressure {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum PyDynamicsPayload {
+    TwoBody {
+        mu: f64,
+    },
+    Cr3bp {
+        system: Option<String>,
+        mu: Option<f64>,
+    },
+    NBody,
+    Custom {
+        equations: Vec<String>,
+        constants: HashMap<String, f64>,
+    },
+}
+
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyDynamicsSpec {
+    payload: PyDynamicsPayload,
+}
+
+#[pymethods]
+impl PyDynamicsSpec {
+    #[staticmethod]
+    #[pyo3(name = "two_body")]
+    fn py_two_body(mu: f64) -> Self {
+        Self::two_body(mu)
+    }
+
+    #[staticmethod]
+    #[pyo3(name = "cr3bp")]
+    fn py_cr3bp(system: Option<String>, mu: Option<f64>) -> Self {
+        Self::cr3bp(system, mu)
+    }
+
+    #[staticmethod]
+    #[pyo3(name = "nbody")]
+    fn py_nbody() -> Self {
+        Self::nbody()
+    }
+
+    #[staticmethod]
+    #[pyo3(name = "custom")]
+    fn py_custom(equations: Vec<String>, constants: Option<HashMap<String, f64>>) -> Self {
+        Self::custom(equations, constants.unwrap_or_default())
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.kind_name()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("PyDynamicsSpec(type={})", self.kind_name())
+    }
+}
+
 #[pyclass]
 #[derive(Debug)]
 pub struct PyScenarioSpec {
-    /// "two_body" | "cr3bp" | "nbody" | "custom"
-    pub(crate) dynamics_type: String,
-    pub(crate) mu: Option<f64>,
-    pub(crate) cr3bp_system: Option<String>,
-    pub(crate) cr3bp_mu: Option<f64>,
-    pub(crate) custom_equations: Vec<String>,
-    pub(crate) custom_constants: HashMap<String, f64>,
+    pub(crate) dynamics: PyDynamicsSpec,
     pub(crate) body_names: Vec<String>,
     pub(crate) nbody_epoch: Option<f64>,
     pub(crate) epoch_et: Option<f64>,
@@ -475,12 +527,7 @@ pub struct PyScenarioSpec {
 impl PyScenarioSpec {
     #[new]
     #[pyo3(signature = (
-        dynamics_type,
-        mu = None,
-        cr3bp_system = None,
-        cr3bp_mu = None,
-        custom_equations = None,
-        custom_constants = None,
+        dynamics,
         body_names = None,
         nbody_epoch = None,
         epoch_et = None,
@@ -490,12 +537,8 @@ impl PyScenarioSpec {
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
-        dynamics_type: &str,
-        mu: Option<f64>,
-        cr3bp_system: Option<String>,
-        cr3bp_mu: Option<f64>,
-        custom_equations: Option<Vec<String>>,
-        custom_constants: Option<HashMap<String, f64>>,
+        py: Python<'_>,
+        dynamics: Py<PyDynamicsSpec>,
         body_names: Option<Vec<String>>,
         nbody_epoch: Option<f64>,
         epoch_et: Option<f64>,
@@ -504,12 +547,7 @@ impl PyScenarioSpec {
         perturbations: Option<Vec<Py<PyAny>>>,
     ) -> PyResult<Self> {
         Self::from_parts(
-            dynamics_type,
-            mu,
-            cr3bp_system,
-            cr3bp_mu,
-            custom_equations,
-            custom_constants,
+            dynamics.borrow(py).clone(),
             body_names,
             nbody_epoch,
             epoch_et,
@@ -519,10 +557,17 @@ impl PyScenarioSpec {
         )
     }
 
+    #[getter]
+    fn dynamics(&self) -> PyDynamicsSpec {
+        self.dynamics.clone()
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "PyScenarioSpec(dynamics={}, central_body={:?}, frame={})",
-            self.dynamics_type, self.central_body, self.frame
+            self.dynamics.kind_name(),
+            self.central_body,
+            self.frame
         )
     }
 }
@@ -720,12 +765,7 @@ impl PySpacecraftState {
 impl PyScenarioSpec {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
-        dynamics_type: &str,
-        mu: Option<f64>,
-        cr3bp_system: Option<String>,
-        cr3bp_mu: Option<f64>,
-        custom_equations: Option<Vec<String>>,
-        custom_constants: Option<HashMap<String, f64>>,
+        dynamics: PyDynamicsSpec,
         body_names: Option<Vec<String>>,
         nbody_epoch: Option<f64>,
         epoch_et: Option<f64>,
@@ -733,43 +773,14 @@ impl PyScenarioSpec {
         frame: String,
         perturbations: Option<Vec<Py<PyAny>>>,
     ) -> PyResult<Self> {
-        match dynamics_type {
-            "two_body" => {
-                if mu.is_none() {
-                    return Err(PyValueError::new_err("two_body dynamics requires mu"));
-                }
+        if dynamics.is_nbody() {
+            if body_names.as_ref().is_none_or(|names| names.is_empty()) {
+                return Err(PyValueError::new_err("nbody dynamics requires body_names"));
             }
-            "cr3bp" => {
-                if cr3bp_system.is_none() && cr3bp_mu.is_none() {
-                    return Err(PyValueError::new_err(
-                        "cr3bp dynamics requires cr3bp_system or cr3bp_mu",
-                    ));
-                }
-            }
-            "nbody" => {
-                if body_names.as_ref().is_none_or(|names| names.is_empty()) {
-                    return Err(PyValueError::new_err("nbody dynamics requires body_names"));
-                }
-                if central_body.is_none() {
-                    return Err(PyValueError::new_err(
-                        "nbody dynamics requires central_body",
-                    ));
-                }
-            }
-            "custom" => {
-                if custom_equations
-                    .as_ref()
-                    .is_none_or(|equations| equations.is_empty())
-                {
-                    return Err(PyValueError::new_err(
-                        "custom dynamics requires custom_equations",
-                    ));
-                }
-            }
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unsupported dynamics_type '{other}'; expected two_body, cr3bp, nbody, or custom"
-                )));
+            if central_body.is_none() {
+                return Err(PyValueError::new_err(
+                    "nbody dynamics requires central_body",
+                ));
             }
         }
 
@@ -778,12 +789,7 @@ impl PyScenarioSpec {
         }
 
         Ok(Self {
-            dynamics_type: dynamics_type.to_owned(),
-            mu,
-            cr3bp_system,
-            cr3bp_mu,
-            custom_equations: custom_equations.unwrap_or_default(),
-            custom_constants: custom_constants.unwrap_or_default(),
+            dynamics,
             body_names: body_names.unwrap_or_default(),
             nbody_epoch,
             epoch_et,
@@ -795,12 +801,7 @@ impl PyScenarioSpec {
 
     pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
         Self {
-            dynamics_type: self.dynamics_type.clone(),
-            mu: self.mu,
-            cr3bp_system: self.cr3bp_system.clone(),
-            cr3bp_mu: self.cr3bp_mu,
-            custom_equations: self.custom_equations.clone(),
-            custom_constants: self.custom_constants.clone(),
+            dynamics: self.dynamics.clone(),
             body_names: self.body_names.clone(),
             nbody_epoch: self.nbody_epoch,
             epoch_et: self.epoch_et,
@@ -830,33 +831,10 @@ impl PyScenarioSpec {
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         let perturbations = extract_scenario_perturbations(py, &self.typed_perturbations)?;
 
-        let dynamics = match self.dynamics_type.as_str() {
-            "two_body" => CoreDynamicsSpec::TwoBody {
-                mu: GravParam::new(
-                    self.mu
-                        .ok_or_else(|| PyValueError::new_err("two_body dynamics requires mu"))?,
-                ),
-            },
-            "cr3bp" => CoreDynamicsSpec::Cr3bp {
-                system: self.cr3bp_system.clone(),
-                mu: self.cr3bp_mu.map(GravParam::new),
-            },
-            "nbody" => CoreDynamicsSpec::NBody,
-            "custom" => CoreDynamicsSpec::Custom {
-                equations: self.custom_equations.clone(),
-                constants: self.custom_constants.clone(),
-            },
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unsupported dynamics_type '{other}'"
-                )));
-            }
-        };
-
         CoreScenarioSpec::new(
-            dynamics,
+            self.dynamics.to_core()?,
             self.frame.clone(),
-            if self.dynamics_type == "nbody" {
+            if self.dynamics.is_nbody() {
                 self.nbody_epoch.or(self.epoch_et)
             } else {
                 self.epoch_et
@@ -866,6 +844,72 @@ impl PyScenarioSpec {
             perturbations,
         )
         .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+}
+
+impl PyDynamicsSpec {
+    pub(crate) fn two_body(mu: f64) -> Self {
+        Self {
+            payload: PyDynamicsPayload::TwoBody { mu },
+        }
+    }
+
+    pub(crate) fn cr3bp(system: Option<String>, mu: Option<f64>) -> Self {
+        Self {
+            payload: PyDynamicsPayload::Cr3bp { system, mu },
+        }
+    }
+
+    pub(crate) fn nbody() -> Self {
+        Self {
+            payload: PyDynamicsPayload::NBody,
+        }
+    }
+
+    pub(crate) fn custom(equations: Vec<String>, constants: HashMap<String, f64>) -> Self {
+        Self {
+            payload: PyDynamicsPayload::Custom {
+                equations,
+                constants,
+            },
+        }
+    }
+
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match &self.payload {
+            PyDynamicsPayload::TwoBody { .. } => "two_body",
+            PyDynamicsPayload::Cr3bp { .. } => "cr3bp",
+            PyDynamicsPayload::NBody => "nbody",
+            PyDynamicsPayload::Custom { .. } => "custom",
+        }
+    }
+
+    pub(crate) fn is_custom(&self) -> bool {
+        matches!(self.payload, PyDynamicsPayload::Custom { .. })
+    }
+
+    pub(crate) fn is_nbody(&self) -> bool {
+        matches!(self.payload, PyDynamicsPayload::NBody)
+    }
+
+    pub(crate) fn to_core(&self) -> PyResult<CoreDynamicsSpec> {
+        Ok(match &self.payload {
+            PyDynamicsPayload::TwoBody { mu } => CoreDynamicsSpec::TwoBody {
+                mu: GravParam::new(*mu),
+            },
+            PyDynamicsPayload::Cr3bp { system, mu } => CoreDynamicsSpec::Cr3bp {
+                system: system.clone(),
+                mu: mu.map(GravParam::new),
+            },
+            PyDynamicsPayload::NBody => CoreDynamicsSpec::NBody,
+            PyDynamicsPayload::Custom {
+                equations,
+                constants,
+            } => CoreDynamicsSpec::Custom {
+                equations: equations.clone(),
+                constants: constants.clone(),
+            },
+        })
     }
 }
 

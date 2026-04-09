@@ -83,6 +83,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<propagation_options::DiagnosticsConfig>()?;
     m.add_class::<propagation_options::PyPropagationOptions>()?;
     m.add_class::<propagation_request::PyPropagationRequest>()?;
+    m.add_class::<scenario_spec::PyDynamicsSpec>()?;
     m.add_class::<scenario_spec::PyScenarioSpec>()?;
     m.add_class::<scenario_spec::PyScenarioZonalHarmonics>()?;
     m.add_class::<scenario_spec::PyScenarioEgm2008>()?;
