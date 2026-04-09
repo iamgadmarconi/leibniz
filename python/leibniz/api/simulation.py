@@ -3,7 +3,7 @@ from typing import Optional
 import leibniz._native as _native
 
 from ..core.errors import ValidationError
-from .scenario import NBodyDynamics, Scenario
+from .scenario import Scenario
 from .elements import CartesianElements, KeplerianElements, to_keplerian_series
 from .frames import Frames, GroundTrack
 from .planner import Planner

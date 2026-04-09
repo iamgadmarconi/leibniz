@@ -20,7 +20,6 @@ use crate::dynamics::cache::TimeSampleCache;
 use crate::{
     dynamics::{
         cache::{CachePolicy, CacheScope, CacheSnapshot, CacheStats},
-        providers::SampledRotationProviderSpec,
         sampled::{
             interpolate_array, interpolation_segment, validate_sampled_series_len,
             validate_strictly_increasing_times,
@@ -112,13 +111,6 @@ impl RotationProvider {
             kind: RotationProviderKind::Sampled { matrices, times },
             cache: TimeSampleCache::new(cache_policy),
         })
-    }
-
-    pub fn from_spec(
-        spec: &SampledRotationProviderSpec,
-        cache_policy: CachePolicy,
-    ) -> LeibnizResult<Self> {
-        Self::new_sampled_with_policy(spec.matrices().clone(), spec.times().clone(), cache_policy)
     }
 
     pub fn from_pole_ra_dec(pole_ra_deg: f64, pole_dec_deg: f64) -> Self {

@@ -38,10 +38,6 @@ impl SampledVectorProviderSpec {
         self.series.offset()
     }
 
-    pub fn positions_slice(&self) -> LeibnizResult<&[f64]> {
-        self.series.values_slice("vector provider")
-    }
-
     pub fn validate(&self, name: &str) -> LeibnizResult<()> {
         self.series.validate(name, MAX_PROVIDER_SAMPLE_POINTS)
     }
