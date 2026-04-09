@@ -1,15 +1,14 @@
 use native_core::{bodies::global_body_registry, context::Context, spice::global_native_spice};
+#[cfg(test)]
+use native_core::{
+    errors::{LeibnizError, LeibnizResult},
+    spice::SpiceBackend,
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{
     bindings::{bodies::PyBodyRegistry, py_errors::to_py_err},
     types::spice_result::SpiceBodyStates,
-};
-
-#[cfg(test)]
-use native_core::{
-    errors::{LeibnizError, LeibnizResult},
-    spice::SpiceBackend,
 };
 
 /// Python-visible context wrapping the core `Context<'static>`.

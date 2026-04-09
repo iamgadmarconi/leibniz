@@ -40,6 +40,12 @@ class CustomDynamics:
 Dynamics = Union[TwoBodyDynamics, CR3BPDynamics, NBodyDynamics, CustomDynamics]
 
 
+@dataclass
+class _PerturbationRecord:
+    payload: object
+    raw: dict
+
+
 class Scenario:
     """The physical universe for a simulation.
 
@@ -69,10 +75,10 @@ class Scenario:
         self._ctx = ctx if ctx is not None else _native.Context()
         self._epoch = epoch
         self._frame = frame
-        self._bodies: dict[str, _native.CelestialBody] = {}
+        self._body_names: list[str] = []
         self._dynamics: Optional[Dynamics] = None
         self._central_body: Optional[str] = None
-        self._perturbations: dict[str, dict] = {}
+        self._perturbation_records: dict[str, dict[str, _PerturbationRecord]] = {}
 
     # -- Properties ----------------------------------------------------------
 
@@ -92,11 +98,15 @@ class Scenario:
 
     @property
     def bodies(self) -> dict[str, _native.CelestialBody]:
-        return dict(self._bodies)
+        registry = self._ctx.bodies()
+        return {
+            name: registry.get(name)
+            for name in self._body_names
+        }
 
     @property
     def body_names(self) -> list[str]:
-        return list(self._bodies.keys())
+        return list(self._body_names)
 
     @property
     def dynamics(self) -> Optional[Dynamics]:
@@ -108,7 +118,24 @@ class Scenario:
 
     @property
     def perturbations(self) -> dict[str, dict]:
-        return dict(self._perturbations)
+        out: dict[str, dict] = {}
+        for body_name, records in self._perturbation_records.items():
+            out[body_name] = {
+                kind: dict(record.raw)
+                for kind, record in records.items()
+            }
+        return out
+
+    @property
+    def native_perturbations(self) -> list[object]:
+        payloads: list[object] = []
+        for body_name in self.body_names:
+            records = self._perturbation_records.get(body_name, {})
+            for kind in ("gravity", "drag", "srp"):
+                record = records.get(kind)
+                if record is not None:
+                    payloads.append(record.payload)
+        return payloads
 
     # -- Bodies --------------------------------------------------------------
 
@@ -125,7 +152,8 @@ class Scenario:
                 f"Unknown body '{name}'. "
                 f"Check registry or use add_custom_body() for non-catalog bodies."
             )
-        self._bodies[key] = entry
+        if key not in self._body_names:
+            self._body_names.append(key)
         if central:
             self._central_body = key
 
@@ -141,17 +169,21 @@ class Scenario:
 
     def get_body(self, name: str) -> _native.CelestialBody:
         key = name.strip().lower()
-        entry = self._bodies.get(key)
-        if entry is None:
+        if key not in self._body_names:
             raise ValidationError(
                 f"Body '{name}' not in scenario. Add it with add_body() first."
+            )
+        entry = self._ctx.bodies().get(key)
+        if entry is None:
+            raise ValidationError(
+                f"Body '{name}' not in body registry. Check registry contents."
             )
         return entry
 
     def set_central_body(self, name: str) -> Scenario:
         """Designate a body already in the scenario as the central body."""
         key = name.strip().lower()
-        if key not in self._bodies:
+        if key not in self._body_names:
             raise ValidationError(
                 f"Body '{name}' not in scenario. Add it with add_body() first."
             )
@@ -212,10 +244,20 @@ class Scenario:
         overrides automatic file resolution from ``$LEIBNIZ_DATA/gravity/``.
         """
         key = body_name.strip().lower()
-        if key not in self._bodies:
+        if key not in self._body_names:
             raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
-        config = self._perturbations.setdefault(key, {})
-        config["gravity"] = {"degree": degree, "model": model, "order": order, "coeff_path": coeff_path}
+        if model == "egm2008":
+            payload = _native.ScenarioEgm2008.for_body(
+                key, degree, self._ctx, order=order, coeff_path=coeff_path,
+            )
+        else:
+            payload = _native.ScenarioZonalHarmonics.for_body(key, degree, self._ctx)
+        self._set_perturbation(
+            key,
+            "gravity",
+            payload,
+            {"degree": degree, "model": model, "order": order, "coeff_path": coeff_path},
+        )
         return self
 
     def add_drag(
@@ -237,17 +279,43 @@ class Scenario:
         ``atmosphere`` is ``"exponential"`` or ``"nrlmsis21"``.
         """
         key = body_name.strip().lower()
-        if key not in self._bodies:
+        if key not in self._body_names:
             raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
-        config = self._perturbations.setdefault(key, {})
-        config["drag"] = {
-            "atmosphere": atmosphere,
-            "f107": f107, "f107a": f107a, "ap": ap,
-            "ap_history": ap_history,
-            "weather_sample_times": weather_sample_times,
-            "f107_series": f107_series, "f107a_series": f107a_series,
-            "ap_series_flat": ap_series_flat,
-        }
+        payload = _native.ScenarioAtmosphericDrag.for_body(
+            key,
+            self._ctx,
+            atmosphere=atmosphere,
+            rho0=None,
+            h0=None,
+            scale_height=None,
+            f107=f107,
+            f107a=f107a,
+            ap=ap,
+            ap_history=ap_history,
+            epoch_day=1.0,
+            epoch_utsec=0.0,
+            weather_sample_times=weather_sample_times,
+            f107_series=f107_series,
+            f107a_series=f107a_series,
+            ap_series_flat=ap_series_flat,
+            allow_fallback=False,
+        )
+        self._set_perturbation(
+            key,
+            "drag",
+            payload,
+            {
+                "atmosphere": atmosphere,
+                "f107": f107,
+                "f107a": f107a,
+                "ap": ap,
+                "ap_history": ap_history,
+                "weather_sample_times": weather_sample_times,
+                "f107_series": f107_series,
+                "f107a_series": f107a_series,
+                "ap_series_flat": ap_series_flat,
+            },
+        )
         return self
 
     def add_srp(self, body_name: str, *, eclipse: str = "cylindrical") -> Scenario:
@@ -256,11 +324,23 @@ class Scenario:
         ``eclipse`` is ``"cylindrical"`` or ``"conical"``.
         """
         key = body_name.strip().lower()
-        if key not in self._bodies:
+        if key not in self._body_names:
             raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
-        config = self._perturbations.setdefault(key, {})
-        config["srp"] = {"eclipse": eclipse}
+        payload = _native.ScenarioSolarRadiationPressure.for_body(
+            key, self._ctx, eclipse_model=eclipse,
+        )
+        self._set_perturbation(key, "srp", payload, {"eclipse": eclipse})
         return self
+
+    def _set_perturbation(
+        self,
+        body_name: str,
+        kind: str,
+        payload: object,
+        raw: dict,
+    ) -> None:
+        records = self._perturbation_records.setdefault(body_name, {})
+        records[kind] = _PerturbationRecord(payload=payload, raw=raw)
 
     # -- Introspection -------------------------------------------------------
 

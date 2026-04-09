@@ -1,0 +1,300 @@
+use std::sync::Arc;
+
+use crate::{
+    atmosphere::AtmosphereConfig,
+    cr3bp,
+    dynamics::{
+        ModelSpec, build_n_body_model_spec,
+        perturbations::{DragConfig, PerturbationConfig, srp::EclipseModel as SrpEclipseModel},
+    },
+    errors::{LeibnizError, LeibnizResult},
+    spacecraft::Spacecraft,
+    units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BodyId(String);
+
+impl BodyId {
+    pub fn new(value: impl Into<String>) -> LeibnizResult<Self> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(LeibnizError::validation(
+                "scenario body id must be non-empty",
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DynamicsSpec {
+    TwoBody {
+        mu: GravParam,
+    },
+    Cr3bp {
+        system: Option<String>,
+        mu: Option<GravParam>,
+    },
+    NBody {
+        central_mu: f64,
+        mus: Vec<f64>,
+        positions: Arc<[f64]>,
+        sample_times: Arc<[f64]>,
+        all_positions: Option<Arc<[f64]>>,
+        all_n_bodies: Option<usize>,
+        sun_body_index: Option<usize>,
+        central_body_index: Option<usize>,
+    },
+}
+
+impl DynamicsSpec {
+    pub fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
+        match self {
+            Self::TwoBody { mu } => Ok(ModelSpec::TwoBody { mu: *mu }),
+            Self::Cr3bp { system, mu } => {
+                let resolved_mu = match (system.as_deref(), mu) {
+                    (_, Some(value)) => *value,
+                    (Some(system), None) => {
+                        GravParam::new(cr3bp::systems::named_system(system)?.mu)
+                    }
+                    (None, None) => {
+                        return Err(LeibnizError::validation(
+                            "cr3bp dynamics requires a system or mu",
+                        ));
+                    }
+                };
+                Ok(ModelSpec::Cr3bp {
+                    mu: resolved_mu,
+                    scaling: None,
+                })
+            }
+            Self::NBody {
+                central_mu,
+                mus,
+                positions,
+                sample_times,
+                ..
+            } => build_n_body_model_spec(
+                *central_mu,
+                mus.clone(),
+                positions.clone(),
+                sample_times.clone(),
+            ),
+        }
+    }
+
+    fn validate(&self) -> LeibnizResult<()> {
+        match self {
+            Self::TwoBody { mu } => {
+                if !mu.raw().is_finite() || mu.raw() <= 0.0 {
+                    return Err(LeibnizError::validation(
+                        "two-body mu must be a finite positive number",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Cr3bp { system, mu } => {
+                if system.as_ref().is_none_or(|value| value.trim().is_empty()) && mu.is_none() {
+                    return Err(LeibnizError::validation(
+                        "cr3bp dynamics requires a system or mu",
+                    ));
+                }
+                if let Some(mu) = mu
+                    && (!mu.raw().is_finite() || mu.raw() <= 0.0 || mu.raw() >= 1.0)
+                {
+                    return Err(LeibnizError::validation(
+                        "cr3bp mu must be finite and in the open interval (0, 1)",
+                    ));
+                }
+                if let Some(system) = system
+                    && system.trim().is_empty()
+                {
+                    return Err(LeibnizError::validation(
+                        "cr3bp system must be non-empty when provided",
+                    ));
+                }
+                Ok(())
+            }
+            Self::NBody { .. } => self.to_model_spec().map(|_| ()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ZonalHarmonicsPerturbationSpec {
+    pub body: BodyId,
+    pub body_mu: GravParam,
+    pub body_radius: BodyRadiusKm,
+    pub j_coeffs: Vec<f64>,
+    pub pole_ra: AngleDeg,
+    pub pole_dec: AngleDeg,
+}
+
+#[derive(Debug, Clone)]
+pub struct Egm2008PerturbationSpec {
+    pub body: BodyId,
+    pub body_mu: GravParam,
+    pub body_radius: BodyRadiusKm,
+    pub coeff_path: String,
+    pub degree: usize,
+    pub order: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DragPerturbationSpec {
+    pub body: BodyId,
+    pub body_radius_km: BodyRadiusKm,
+    pub omega: [f64; 3],
+    pub atmosphere: AtmosphereConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct SrpPerturbationSpec {
+    pub body: BodyId,
+    pub occulting_body_radius_km: BodyRadiusKm,
+    pub sun_radius_km: BodyRadiusKm,
+    pub eclipse_model: SrpEclipseModel,
+}
+
+#[derive(Debug, Clone)]
+pub enum PerturbationSpec {
+    ZonalHarmonics(ZonalHarmonicsPerturbationSpec),
+    Egm2008(Egm2008PerturbationSpec),
+    Drag(DragPerturbationSpec),
+    Srp(SrpPerturbationSpec),
+}
+
+impl PerturbationSpec {
+    pub fn to_config(&self, spacecraft: &Spacecraft) -> PerturbationConfig {
+        match self {
+            Self::ZonalHarmonics(spec) => PerturbationConfig::ZonalHarmonics {
+                body_mu: spec.body_mu,
+                body_radius: spec.body_radius,
+                j_coeffs: spec.j_coeffs.clone(),
+                pole_ra: spec.pole_ra,
+                pole_dec: spec.pole_dec,
+            },
+            Self::Egm2008(spec) => PerturbationConfig::Egm2008 {
+                body_mu: spec.body_mu,
+                body_radius: spec.body_radius,
+                coeff_path: spec.coeff_path.clone(),
+                degree: spec.degree,
+                order: spec.order,
+            },
+            Self::Drag(spec) => PerturbationConfig::Drag {
+                drag: DragConfig {
+                    cd: spacecraft.physical.cd,
+                    area_m2: AreaM2::new(spacecraft.physical.area_m2),
+                    mass_kg: MassKg::new(spacecraft.physical.mass_kg),
+                    body_radius_km: spec.body_radius_km,
+                    omega: spec.omega,
+                },
+                atmosphere: spec.atmosphere.clone(),
+            },
+            Self::Srp(spec) => PerturbationConfig::Srp {
+                cr: spacecraft.physical.cr,
+                area_m2: AreaM2::new(spacecraft.physical.area_m2),
+                mass_kg: MassKg::new(spacecraft.physical.mass_kg),
+                occulting_body_radius_km: spec.occulting_body_radius_km,
+                sun_radius_km: spec.sun_radius_km,
+                eclipse_model: spec.eclipse_model,
+            },
+        }
+    }
+
+    fn validate(&self) -> LeibnizResult<()> {
+        match self {
+            Self::ZonalHarmonics(spec) => {
+                if spec.j_coeffs.is_empty() {
+                    return Err(LeibnizError::validation(
+                        "zonal harmonics perturbation requires at least one coefficient",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Egm2008(spec) => {
+                if spec.coeff_path.trim().is_empty() {
+                    return Err(LeibnizError::validation(
+                        "egm2008 perturbation requires a non-empty coeff_path",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Drag(_) | Self::Srp(_) => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScenarioSpec {
+    pub dynamics: DynamicsSpec,
+    pub frame: String,
+    pub epoch_et: Option<f64>,
+    pub central_body: Option<BodyId>,
+    pub body_ids: Vec<BodyId>,
+    pub perturbations: Vec<PerturbationSpec>,
+}
+
+impl ScenarioSpec {
+    pub fn new(
+        dynamics: DynamicsSpec,
+        frame: impl Into<String>,
+        epoch_et: Option<f64>,
+        central_body: Option<BodyId>,
+        body_ids: Vec<BodyId>,
+        perturbations: Vec<PerturbationSpec>,
+    ) -> LeibnizResult<Self> {
+        let spec = Self {
+            dynamics,
+            frame: frame.into(),
+            epoch_et,
+            central_body,
+            body_ids,
+            perturbations,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub fn validate(&self) -> LeibnizResult<()> {
+        if self.frame.trim().is_empty() {
+            return Err(LeibnizError::validation("scenario frame must be non-empty"));
+        }
+        if let Some(epoch) = self.epoch_et
+            && !epoch.is_finite()
+        {
+            return Err(LeibnizError::validation(
+                "scenario epoch_et must be finite when provided",
+            ));
+        }
+        if let Some(central_body) = &self.central_body
+            && !self.body_ids.iter().any(|body| body == central_body)
+        {
+            return Err(LeibnizError::validation(format!(
+                "scenario central body '{}' must also appear in body_ids",
+                central_body.as_str()
+            )));
+        }
+        self.dynamics.validate()?;
+        for perturbation in &self.perturbations {
+            perturbation.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
+        self.dynamics.to_model_spec()
+    }
+
+    pub fn to_perturbation_configs(&self, spacecraft: &Spacecraft) -> Vec<PerturbationConfig> {
+        self.perturbations
+            .iter()
+            .map(|perturbation| perturbation.to_config(spacecraft))
+            .collect()
+    }
+}

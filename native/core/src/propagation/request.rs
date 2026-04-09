@@ -13,6 +13,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{EventFn, IntegratorConfig, IntegratorMethod},
     maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
+    scenario::ScenarioSpec,
     spacecraft::{Spacecraft, SpacecraftState},
     trajectory::FrameOrigin,
     validation::{Validatable, Validated, require_all_finite, require_strictly_increasing},
@@ -267,6 +268,69 @@ impl PropagationRequest {
         Ok(request)
     }
 
+    pub fn from_scenario_spec_with_spacecraft_state_unvalidated(
+        scenario: ScenarioSpec,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        options: super::PropagationOptions,
+        providers: ProviderBundleSpec,
+        burns: Vec<ImpulsiveBurnSpec>,
+        event_context: EventContext,
+    ) -> LeibnizResult<Self> {
+        scenario.validate()?;
+        options.validate()?;
+
+        let epoch_et = scenario.epoch_et;
+        let central_body = scenario
+            .central_body
+            .as_ref()
+            .map(|body| body.as_str().to_string());
+        let perturbations = scenario.to_perturbation_configs(&spacecraft);
+        let model = scenario.to_model_spec()?;
+
+        let mut request = Self::from_model_spec_with_spacecraft_state_unvalidated(
+            model,
+            spacecraft,
+            initial_state,
+            PropagationParams {
+                y0: Vec::new(),
+                t_eval: options.t_eval,
+                integrator: options.integrator,
+                perturbations,
+                providers,
+                event: options.event,
+                diagnostics: options.diagnostics,
+                burns,
+                event_context,
+            },
+        )?;
+        request.epoch_et = epoch_et;
+        request.central_body = central_body;
+        Ok(request)
+    }
+
+    pub fn from_scenario_spec_with_spacecraft_state(
+        scenario: ScenarioSpec,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        options: super::PropagationOptions,
+        providers: ProviderBundleSpec,
+        burns: Vec<ImpulsiveBurnSpec>,
+        event_context: EventContext,
+    ) -> LeibnizResult<Self> {
+        let request = Self::from_scenario_spec_with_spacecraft_state_unvalidated(
+            scenario,
+            spacecraft,
+            initial_state,
+            options,
+            providers,
+            burns,
+            event_context,
+        )?;
+        Self::validate(&request)?;
+        Ok(request)
+    }
+
     /// Internal: caller is responsible for calling validate() separately.
     pub fn from_custom_model_unvalidated(
         model: Box<dyn PropagationDynamics>,
@@ -296,7 +360,8 @@ impl PropagationRequest {
         nbody: NBodyInputs,
         params: PropagationParams,
     ) -> LeibnizResult<Self> {
-        Self::build_nbody_model_spec(nbody).and_then(|model| Self::from_model_spec_unvalidated(model, params))
+        Self::build_nbody_model_spec(nbody)
+            .and_then(|model| Self::from_model_spec_unvalidated(model, params))
     }
 
     pub fn from_nbody_inputs_with_spacecraft_state_unvalidated(
@@ -409,9 +474,7 @@ impl PropagationRequest {
                 )));
             }
             if initial_state.to_state_vector() != self.y0 {
-                return Err(LeibnizError::validation(
-                    "initial_state does not match y0",
-                ));
+                return Err(LeibnizError::validation("initial_state does not match y0"));
             }
         }
         validate_t_eval(&self.t_eval)?;
@@ -471,8 +534,11 @@ mod tests {
         },
         integrators::{IntegratorConfig, IntegratorMethod},
         polynomial::{IndexTables, algebra::C64, ops},
+        scenario::{
+            BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, ZonalHarmonicsPerturbationSpec,
+        },
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
-        units::{AreaM2, BodyRadiusKm, GravParam, MassKg},
+        units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
     };
 
     fn base_request() -> PropagationRequest {
@@ -805,7 +871,10 @@ mod tests {
         .expect("typed request should build");
 
         assert_eq!(
-            request.spacecraft.as_ref().expect("spacecraft should be stored"),
+            request
+                .spacecraft
+                .as_ref()
+                .expect("spacecraft should be stored"),
             &spacecraft
         );
         assert_eq!(
@@ -816,6 +885,94 @@ mod tests {
             &state
         );
         assert_eq!(request.y0, state.to_state_vector());
+    }
+
+    #[test]
+    fn typed_request_composes_scenario_and_options() {
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            vec![PerturbationSpec::ZonalHarmonics(
+                ZonalHarmonicsPerturbationSpec {
+                    body: BodyId::new("earth").expect("body id should build"),
+                    body_mu: GravParam::new(398600.4418),
+                    body_radius: BodyRadiusKm::new(6378.0),
+                    j_coeffs: vec![1.08263e-3],
+                    pole_ra: AngleDeg::new(0.0),
+                    pole_dec: AngleDeg::new(90.0),
+                },
+            )],
+        )
+        .expect("scenario should build");
+        let options = crate::propagation::PropagationOptions::new(
+            vec![0.0, 3600.0],
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 4,
+                rtol: 1e-9,
+                atol: 1e-9,
+                max_step: 10.0,
+                min_step: 1e-12,
+                max_steps: 100,
+            },
+            NativeEventConfig::from_parts(
+                Some("plane_crossing"),
+                2,
+                0.0,
+                EventOptions {
+                    direction: -1,
+                    ..EventOptions::default()
+                },
+            ),
+            DiagnosticsOptions {
+                return_accel_diagnostics: true,
+                max_points: 50,
+            },
+        )
+        .expect("options should build");
+
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft.clone(),
+            state.clone(),
+            options,
+            ProviderBundleSpec::default(),
+            Vec::new(),
+            EventContext::default(),
+        )
+        .expect("typed scenario request should build");
+
+        assert_eq!(request.spacecraft.as_ref(), Some(&spacecraft));
+        assert_eq!(request.initial_state.as_ref(), Some(&state));
+        assert_eq!(request.y0, state.to_state_vector());
+        assert_eq!(request.epoch_et, Some(0.0));
+        assert_eq!(request.central_body.as_deref(), Some("earth"));
+        assert!(request.diagnostics.return_accel_diagnostics);
+        assert!(matches!(
+            request.event,
+            Some(EventLocator::PlaneCrossing { component: 2, value })
+                if value.abs() < 1e-12
+        ));
+        assert!(matches!(
+            request.perturbations.first(),
+            Some(PerturbationConfig::ZonalHarmonics { .. })
+        ));
     }
 
     #[test]
