@@ -649,19 +649,17 @@ impl PreparedPropagation {
 
     fn apply_environment_metadata(
         request_model: &super::request::PropagationModel,
-        scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
+        _scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
         parts: &mut PreparedRequestParts,
         environment: &ResolvedEnvironment,
     ) {
         if !matches!(request_model, super::request::PropagationModel::Scenario) {
             return;
         }
-        let Some(scenario) = scenario else {
-            return;
-        };
         let Some(nbody) = environment.nbody_ephemeris() else {
             return;
         };
+        let registry = crate::bodies::global_body_registry();
 
         parts.event_context.mu = nbody.central_mu;
         parts.event_context.central_body_index = nbody.central_body_index;
@@ -671,11 +669,17 @@ impl PreparedPropagation {
                 positions_flat: nbody.all_positions_flat.clone(),
                 n_bodies: nbody.all_n_bodies,
             });
-        parts.event_context.body_names = Some(
-            scenario
-                .body_ids
+        parts.event_context.body_names = Some(nbody.body_ids.clone());
+        parts.event_context.body_radii = Some(
+            nbody.body_ids
                 .iter()
-                .map(|body| body.as_str().to_string())
+                .map(|body_id| registry.get(body_id).map(|body| body.radius_km).unwrap_or(0.0))
+                .collect(),
+        );
+        parts.event_context.soi_radii = Some(
+            nbody.body_ids
+                .iter()
+                .map(|body_id| registry.soi_km(body_id))
                 .collect(),
         );
     }
@@ -1684,5 +1688,52 @@ mod tests {
         assert_eq!(prepared.dynamics.model.dim(), 6);
         assert!(prepared.dynamics.environment.nbody_ephemeris().is_some());
         assert_eq!(prepared.y0.len(), 6);
+    }
+
+    #[test]
+    fn scenario_backed_nbody_prepare_populates_event_context_metadata() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::NBody,
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![
+                    BodyId::new("earth").expect("body id should build"),
+                    BodyId::new("moon").expect("body id should build"),
+                    BodyId::new("sun").expect("body id should build"),
+                ],
+                Vec::new(),
+            )
+            .expect("n-body scenario should build"),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 300.0, 600.0]),
+            ManeuverPlan::default(),
+            EventContext::default(),
+        )
+        .expect("n-body scenario request should build");
+
+        let prepared = PropagationService::prepare_with_context(request, ctx)
+            .expect("n-body scenario should prepare");
+        let nbody = prepared
+            .dynamics
+            .environment
+            .nbody_ephemeris()
+            .expect("n-body environment should be present");
+
+        assert_eq!(prepared.event_context.mu, nbody.central_mu);
+        assert_eq!(prepared.event_context.central_body_index, nbody.central_body_index);
+        assert_eq!(
+            prepared.event_context.body_names.as_ref(),
+            Some(&vec!["earth".into(), "moon".into(), "sun".into()])
+        );
+        assert_eq!(
+            prepared.event_context.body_positions.as_ref().map(|provider| provider.n_bodies),
+            Some(nbody.all_n_bodies)
+        );
     }
 }

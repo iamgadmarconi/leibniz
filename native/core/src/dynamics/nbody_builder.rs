@@ -48,7 +48,8 @@ pub struct NBodyEphemerisData {
     pub all_positions_flat: Vec<f64>,
     /// Total number of bodies (including central body).
     pub all_n_bodies: usize,
-    /// Body ids in the same order used by `all_positions_flat`.
+    /// Canonical body ids in the same order used by `all_positions_flat` and
+    /// any derived per-body metadata vectors.
     pub body_ids: Vec<String>,
     /// Index of the Sun in the `bodies` input slice, if present.
     pub sun_body_index: Option<usize>,
@@ -201,6 +202,70 @@ pub fn build_nbody_ephemeris_from_registry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        bodies::BodyRegistry,
+        context::Context,
+        errors::LeibnizResult,
+        spice::SpiceBackend,
+    };
+
+    #[derive(Clone, Copy)]
+    struct MockSpice;
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            let target = target.parse::<f64>().unwrap_or(0.0);
+            let observer = observer.parse::<f64>().unwrap_or(0.0);
+            Ok([
+                target - observer + et,
+                target - observer + et,
+                target - observer + et,
+                0.0,
+                0.0,
+                0.0,
+            ])
+        }
+    }
 
     // -- compute_sample_times ------------------------------------------------
 
@@ -307,5 +372,38 @@ mod tests {
             .iter()
             .position(|b| b.name.eq_ignore_ascii_case("sun"));
         assert_eq!(sun_idx, None);
+    }
+
+    #[test]
+    fn build_nbody_ephemeris_populates_body_identity_and_layout_metadata() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let ephemeris = build_nbody_ephemeris_from_registry(
+            &["earth", "moon", "sun"],
+            "earth",
+            0.0,
+            0.0,
+            0.0,
+            1,
+            1,
+            1.0,
+            &ctx,
+        )
+        .expect("n-body ephemeris should build");
+
+        assert_eq!(ephemeris.body_ids, vec!["earth", "moon", "sun"]);
+        assert_eq!(ephemeris.all_n_bodies, 3);
+        assert_eq!(ephemeris.n_third_bodies, 2);
+        assert_eq!(ephemeris.central_body_index, Some(0));
+        assert_eq!(ephemeris.sun_body_index, Some(2));
+        assert_eq!(ephemeris.all_positions_flat.len(), 3 * 3);
+        assert_eq!(ephemeris.third_body_positions_flat.len(), 2 * 3);
+        assert_eq!(ephemeris.sample_times_rel, vec![0.0]);
+        assert_eq!(ephemeris.central_mu, bodies.get("earth").unwrap().mu_km3_s2);
+        assert_eq!(
+            ephemeris.third_body_mus,
+            vec![bodies.get("moon").unwrap().mu_km3_s2, bodies.get("sun").unwrap().mu_km3_s2]
+        );
     }
 }
