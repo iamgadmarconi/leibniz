@@ -346,12 +346,11 @@ impl Trajectory {
             ));
         }
 
-        let states_6 = match self.metadata.state_layout {
-            StateLayout::Translational6 => flat_to_states6(&self.states_flat, self.dim)?,
+        let (states_6, masses, output_dim) = match self.metadata.state_layout {
+            StateLayout::Translational6 => (flat_to_states6(&self.states_flat, self.dim)?, None, 6),
             StateLayout::TranslationalMass7 => {
-                return Err(LeibnizError::validation(
-                    "dimensionalization for TranslationalMass7 trajectories is not yet supported; convert the translational prefix separately",
-                ));
+                let (states, masses) = flat_to_states6_with_mass(&self.states_flat, self.dim)?;
+                (states, Some(masses), 7)
             }
             StateLayout::Variational42 => {
                 return Err(LeibnizError::validation(
@@ -374,7 +373,10 @@ impl Trajectory {
             scaling.t_star,
         );
 
-        let new_flat = states6_to_flat(&dim_states);
+        let new_flat = match masses.as_deref() {
+            Some(masses) => states6_with_mass_to_flat(&dim_states, masses),
+            None => states6_to_flat(&dim_states),
+        };
         let new_frame = Frame::new(
             self.frame.origin.clone(),
             FrameAxes::Inertial(InertialAxes::J2000),
@@ -389,7 +391,7 @@ impl Trajectory {
         Trajectory::new(
             dim_times,
             new_flat,
-            6,
+            output_dim,
             new_frame,
             UnitSystem::DimensionalKm,
             new_metadata,
@@ -424,12 +426,11 @@ impl Trajectory {
             LeibnizError::validation("transform_frame requires epoch_et in trajectory metadata")
         })?;
 
-        let states_6 = match self.metadata.state_layout {
-            StateLayout::Translational6 => flat_to_states6(&self.states_flat, self.dim)?,
+        let (states_6, masses, output_dim) = match self.metadata.state_layout {
+            StateLayout::Translational6 => (flat_to_states6(&self.states_flat, self.dim)?, None, 6),
             StateLayout::TranslationalMass7 => {
-                return Err(LeibnizError::validation(
-                    "frame conversion for TranslationalMass7 trajectories is not yet supported; convert the translational prefix separately",
-                ));
+                let (states, masses) = flat_to_states6_with_mass(&self.states_flat, self.dim)?;
+                (states, Some(masses), 7)
             }
             StateLayout::Variational42 => {
                 return Err(LeibnizError::validation(
@@ -465,7 +466,10 @@ impl Trajectory {
                 .collect::<LeibnizResult<Vec<_>>>()?
         };
 
-        let new_flat = states6_to_flat(&transformed);
+        let new_flat = match masses.as_deref() {
+            Some(masses) => states6_with_mass_to_flat(&transformed, masses),
+            None => states6_to_flat(&transformed),
+        };
         let new_metadata = TrajectoryMetadata {
             epoch_et: self.metadata.epoch_et,
             state_layout: self.metadata.state_layout,
@@ -476,7 +480,7 @@ impl Trajectory {
         Trajectory::new(
             self.times.clone(),
             new_flat,
-            6,
+            output_dim,
             target.clone(),
             self.units,
             new_metadata,
@@ -510,12 +514,11 @@ impl Trajectory {
             )
         })?;
 
-        let states_6 = match self.metadata.state_layout {
-            StateLayout::Translational6 => flat_to_states6(&self.states_flat, self.dim)?,
+        let (states_6, masses, output_dim) = match self.metadata.state_layout {
+            StateLayout::Translational6 => (flat_to_states6(&self.states_flat, self.dim)?, None, 6),
             StateLayout::TranslationalMass7 => {
-                return Err(LeibnizError::validation(
-                    "local orbital frame conversion for TranslationalMass7 trajectories is not yet supported; convert the translational prefix separately",
-                ));
+                let (states, masses) = flat_to_states6_with_mass(&self.states_flat, self.dim)?;
+                (states, Some(masses), 7)
             }
             StateLayout::Variational42 => {
                 return Err(LeibnizError::validation(
@@ -594,7 +597,10 @@ impl Trajectory {
             })
             .collect();
 
-        let new_flat = states6_to_flat(&transformed);
+        let new_flat = match masses.as_deref() {
+            Some(masses) => states6_with_mass_to_flat(&transformed, masses),
+            None => states6_to_flat(&transformed),
+        };
         let new_metadata = TrajectoryMetadata {
             epoch_et: self.metadata.epoch_et,
             state_layout: self.metadata.state_layout,
@@ -605,7 +611,7 @@ impl Trajectory {
         Trajectory::new(
             self.times.clone(),
             new_flat,
-            6,
+            output_dim,
             target.clone(),
             self.units,
             new_metadata,
@@ -855,11 +861,45 @@ fn flat_to_states6(flat: &[f64], dim: usize) -> LeibnizResult<Vec<[f64; 6]>> {
         .collect())
 }
 
+fn flat_to_states6_with_mass(flat: &[f64], dim: usize) -> LeibnizResult<(Vec<[f64; 6]>, Vec<f64>)> {
+    debug_assert_eq!(
+        dim, 7,
+        "TranslationalMass7 trajectories must reach flat_to_states6_with_mass with dim=7"
+    );
+    if dim != 7 {
+        return Err(LeibnizError::validation(format!(
+            "frame transforms require 7-element translational-mass states, got dim={dim}",
+        )));
+    }
+
+    let mut states = Vec::with_capacity(flat.len() / 7);
+    let mut masses = Vec::with_capacity(flat.len() / 7);
+    for chunk in flat.chunks_exact(7) {
+        states.push([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5]]);
+        masses.push(chunk[6]);
+    }
+    Ok((states, masses))
+}
+
 /// Flatten a slice of 6-element states into a contiguous `Vec<f64>`.
 fn states6_to_flat(states: &[[f64; 6]]) -> Vec<f64> {
     let mut out = Vec::with_capacity(states.len() * 6);
     for s in states {
         out.extend_from_slice(s);
+    }
+    out
+}
+
+fn states6_with_mass_to_flat(states: &[[f64; 6]], masses: &[f64]) -> Vec<f64> {
+    debug_assert_eq!(
+        states.len(),
+        masses.len(),
+        "TranslationalMass7 state and mass counts must match"
+    );
+    let mut out = Vec::with_capacity(states.len() * 7);
+    for (state, mass) in states.iter().zip(masses.iter().copied()) {
+        out.extend_from_slice(state);
+        out.push(mass);
     }
     out
 }
@@ -1730,6 +1770,39 @@ mod tests {
     }
 
     #[test]
+    fn dimensionalize_translational_mass7_preserves_mass_component() {
+        let scaling = earth_moon_scaling();
+        let traj = Trajectory::new(
+            vec![0.0],
+            vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 500.0],
+            7,
+            cr3bp_nondim_frame(),
+            UnitSystem::Nondimensional,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::TranslationalMass7,
+                accepted_steps: 10,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap();
+
+        let result = traj.dimensionalize(&scaling).unwrap();
+
+        let v_star = scaling.l_star / scaling.t_star;
+        let s = result.state_at_index(0).unwrap();
+        assert_eq!(result.dim(), 7);
+        assert_eq!(
+            result.metadata().state_layout,
+            StateLayout::TranslationalMass7
+        );
+        assert!((s[0] - scaling.l_star).abs() < 1e-6, "x position: {}", s[0]);
+        assert!((s[4] - 2.0 * v_star).abs() < 1e-6, "vy: {}", s[4]);
+        assert_eq!(s[6], 500.0);
+    }
+
+    #[test]
     fn to_target_frame_should_skip_when_not_needed() {
         let mock = MockSpice;
         let bodies = crate::bodies::BodyRegistry::new();
@@ -1780,6 +1853,39 @@ mod tests {
             traj.metadata().rejected_steps
         );
         assert!(!result.has_derivatives());
+    }
+
+    #[test]
+    fn transform_frame_translational_mass7_preserves_mass_component() {
+        let mock = MockSpice;
+        let bodies = crate::bodies::BodyRegistry::new();
+        let ctx = crate::context::Context::new(&mock, &bodies);
+        let target = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        );
+        let traj = Trajectory::new(
+            vec![0.0, 1.0],
+            vec![
+                7000.0, 10.0, 20.0, 1.0, 7.5, 0.5, 500.0, 7100.0, 11.0, 21.0, 1.5, 7.0, 0.25, 499.0,
+            ],
+            7,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::TranslationalMass7),
+            None,
+        )
+        .unwrap();
+
+        let result = traj.transform_frame(&target, &ctx).unwrap();
+
+        assert_eq!(result.dim(), 7);
+        assert_eq!(
+            result.metadata().state_layout,
+            StateLayout::TranslationalMass7
+        );
+        assert_eq!(result.state_at_index(0).unwrap()[6], 500.0);
+        assert_eq!(result.state_at_index(1).unwrap()[6], 499.0);
     }
 
     #[test]

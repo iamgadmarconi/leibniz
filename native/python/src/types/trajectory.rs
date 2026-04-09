@@ -40,6 +40,16 @@ fn state_layout_name(state_layout: StateLayout) -> &'static str {
     }
 }
 
+fn translational_offsets(state_layout: StateLayout, projection: &str) -> PyResult<(usize, usize)> {
+    match state_layout {
+        StateLayout::Translational6 | StateLayout::TranslationalMass7 => Ok((0, 3)),
+        StateLayout::Variational42 => Ok((36, 39)),
+        StateLayout::Arbitrary => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{projection} requires a concrete translational state_layout, got arbitrary"
+        ))),
+    }
+}
+
 #[pymethods]
 impl Trajectory {
     // ------------------------------------------------------------------
@@ -142,17 +152,20 @@ impl Trajectory {
     /// Raises ``ValueError`` if the state dimension is less than 3.
     #[getter]
     fn positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let (position_offset, _) =
+            translational_offsets(self.inner.metadata().state_layout, "positions")?;
         let dim = self.inner.dim();
-        if dim < 3 {
+        if dim < position_offset + 3 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "positions requires dim >= 3, but trajectory has dim={dim}"
+                "positions requires at least {} state components, but trajectory has dim={dim}",
+                position_offset + 3
             )));
         }
         let n = self.inner.n_points();
         let flat = self.inner.states_flat();
         let mut out = Vec::with_capacity(n * 3);
         for i in 0..n {
-            let base = i * dim;
+            let base = i * dim + position_offset;
             out.push(flat[base]);
             out.push(flat[base + 1]);
             out.push(flat[base + 2]);
@@ -165,17 +178,20 @@ impl Trajectory {
     /// Raises ``ValueError`` if the state dimension is less than 6.
     #[getter]
     fn velocities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let (_, velocity_offset) =
+            translational_offsets(self.inner.metadata().state_layout, "velocities")?;
         let dim = self.inner.dim();
-        if dim < 6 {
+        if dim < velocity_offset + 3 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "velocities requires dim >= 6, but trajectory has dim={dim}"
+                "velocities requires at least {} state components, but trajectory has dim={dim}",
+                velocity_offset + 3
             )));
         }
         let n = self.inner.n_points();
         let flat = self.inner.states_flat();
         let mut out = Vec::with_capacity(n * 3);
         for i in 0..n {
-            let base = i * dim + 3;
+            let base = i * dim + velocity_offset;
             out.push(flat[base]);
             out.push(flat[base + 1]);
             out.push(flat[base + 2]);
@@ -452,9 +468,15 @@ impl Trajectory {
         let d = PyDict::new(py);
         d.set_item("times", self.times(py))?;
         d.set_item("states", self.states(py)?)?;
+        if let Some(derivatives) = self.derivatives(py)? {
+            d.set_item("derivatives", derivatives)?;
+        }
         d.set_item("frame", self.frame())?;
         d.set_item("epoch_et", self.epoch_et())?;
         d.set_item("central_body", self.central_body())?;
+        d.set_item("state_layout", self.state_layout())?;
+        d.set_item("units", self.units())?;
+        d.set_item("dim", self.dim())?;
         Ok(d)
     }
 
@@ -600,7 +622,7 @@ impl PyFrame {
 
 #[cfg(test)]
 mod tests {
-    use numpy::{PyArray1, PyArray2};
+    use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{
         prelude::*,
         types::{PyDict, PyModule},
@@ -698,6 +720,80 @@ mod tests {
                 err.to_string().contains("state_layout"),
                 "error should mention state_layout, got: {err}"
             );
+        });
+    }
+
+    #[test]
+    fn positions_and_velocities_use_variational42_base_state() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let times = PyArray1::from_vec(py, vec![0.0, 1.0]);
+            let states = PyArray2::from_vec2(
+                py,
+                &[
+                    (1..=36)
+                        .map(|value| value as f64)
+                        .chain([7000.0, 10.0, 20.0, 1.0, 7.5, 0.5])
+                        .collect::<Vec<_>>(),
+                    (101..=136)
+                        .map(|value| value as f64)
+                        .chain([7100.0, 11.0, 21.0, 1.5, 7.0, 0.25])
+                        .collect::<Vec<_>>(),
+                ],
+            )
+            .expect("states should allocate");
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "variational42")
+                .expect("kwargs should accept state_layout");
+
+            let trajectory = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect("constructor should accept variational42 layout");
+
+            let positions = trajectory
+                .getattr("positions")
+                .expect("trajectory should expose positions")
+                .extract::<Bound<'_, PyArray2<f64>>>()
+                .expect("positions should extract");
+            let velocities = trajectory
+                .getattr("velocities")
+                .expect("trajectory should expose velocities")
+                .extract::<Bound<'_, PyArray2<f64>>>()
+                .expect("velocities should extract");
+
+            assert_eq!(
+                positions.readonly().as_array().to_owned().into_raw_vec(),
+                vec![7000.0, 10.0, 20.0, 7100.0, 11.0, 21.0,]
+            );
+            assert_eq!(
+                velocities.readonly().as_array().to_owned().into_raw_vec(),
+                vec![1.0, 7.5, 0.5, 1.5, 7.0, 0.25,]
+            );
+        });
+    }
+
+    #[test]
+    fn positions_and_velocities_reject_arbitrary_layout() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let (times, states) = sample_arrays(py);
+
+            let trajectory = trajectory
+                .call1((times, states))
+                .expect("constructor without state_layout should succeed");
+
+            let positions_err = trajectory
+                .getattr("positions")
+                .expect_err("positions should reject arbitrary layout");
+            let velocities_err = trajectory
+                .getattr("velocities")
+                .expect_err("velocities should reject arbitrary layout");
+
+            assert!(positions_err.to_string().contains("state_layout"));
+            assert!(velocities_err.to_string().contains("state_layout"));
         });
     }
 }

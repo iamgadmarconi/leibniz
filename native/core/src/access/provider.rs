@@ -10,7 +10,6 @@ use crate::{
     coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical},
     errors::{LeibnizError, LeibnizResult},
     frames::{FrameAxes, orientation::axes_rotation_to_j2000},
-    numerics::interpolation::{hermite_resample_matrix, resample_matrix},
     trajectory::Trajectory,
 };
 
@@ -130,24 +129,16 @@ fn body_fixed_point_state(
 /// This matches [`Trajectory::sample_at`] and is explicit native-core policy.
 impl StateProvider for Trajectory {
     fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
-        if self.dim() < 6 {
-            return Err(LeibnizError::validation(
-                "StateProvider requires translational state (dim >= 6)",
-            ));
-        }
-        let target = [epoch_et];
-        let flat = if let Some(derivs) = self.derivatives_flat() {
-            hermite_resample_matrix(
-                self.times(),
-                self.states_flat(),
-                derivs,
-                self.dim(),
-                &target,
-            )
-        } else {
-            resample_matrix(self.times(), self.states_flat(), self.dim(), &target)
-        };
-        Ok([flat[0], flat[1], flat[2], flat[3], flat[4], flat[5]])
+        let sampled = self.sample_at(&[epoch_et])?;
+        let state = sampled.typed_state_at_index(0)?;
+        Ok([
+            state.position[0],
+            state.position[1],
+            state.position[2],
+            state.velocity[0],
+            state.velocity[1],
+            state.velocity[2],
+        ])
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -333,6 +324,70 @@ mod tests {
         let s = StateProvider::state_at(&traj, 150.0, &ctx).unwrap();
 
         assert_eq!(s, [0.0, 1000.0, 0.0, -7.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn trajectory_state_at_variational42_uses_base_translational_state() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let times = vec![0.0, 10.0];
+        let mut state0 = vec![0.0; 42];
+        state0[..36].copy_from_slice(&(1..=36).map(|value| value as f64).collect::<Vec<_>>());
+        state0[36..42].copy_from_slice(&[7000.0, 10.0, 20.0, 1.0, 7.5, 0.5]);
+        let mut state1 = vec![0.0; 42];
+        state1[..36].copy_from_slice(&(101..=136).map(|value| value as f64).collect::<Vec<_>>());
+        state1[36..42].copy_from_slice(&[7100.0, 11.0, 21.0, 1.5, 7.0, 0.25]);
+        let mut states_flat = state0;
+        states_flat.extend_from_slice(&state1);
+        let traj = Trajectory::new(
+            times,
+            states_flat,
+            42,
+            Frame::body_j2000("earth"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Variational42,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap();
+
+        let s = StateProvider::state_at(&traj, 0.0, &ctx).unwrap();
+
+        assert_eq!(s, [7000.0, 10.0, 20.0, 1.0, 7.5, 0.5]);
+    }
+
+    #[test]
+    fn trajectory_state_at_rejects_arbitrary_layout_even_with_six_values() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let traj = Trajectory::new(
+            vec![0.0, 10.0],
+            vec![
+                7000.0, 10.0, 20.0, 1.0, 7.5, 0.5, 7100.0, 11.0, 21.0, 1.5, 7.0, 0.25,
+            ],
+            6,
+            Frame::body_j2000("earth"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Arbitrary,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap();
+
+        let err = StateProvider::state_at(&traj, 0.0, &ctx)
+            .expect_err("arbitrary layouts should not be treated as translational");
+
+        assert!(err.to_string().contains("Arbitrary"));
     }
 
     #[test]

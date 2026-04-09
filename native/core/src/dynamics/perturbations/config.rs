@@ -1,7 +1,10 @@
 pub use super::drag::DragParameters as DragConfig;
 use super::srp::EclipseModel;
 pub use crate::atmosphere::{AtmosphereConfig, normalize_atmosphere_name, validate_weather_series};
-use crate::units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg};
+use crate::{
+    scenario::BodyId,
+    units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PerturbationKind {
@@ -29,6 +32,7 @@ impl PerturbationKind {
 #[derive(Debug, Clone)]
 pub enum PerturbationConfig {
     ZonalHarmonics {
+        body: BodyId,
         body_mu: GravParam,
         body_radius: BodyRadiusKm,
         j_coeffs: Vec<f64>,
@@ -36,6 +40,7 @@ pub enum PerturbationConfig {
         pole_dec: AngleDeg,
     },
     Egm2008 {
+        body: BodyId,
         body_mu: GravParam,
         body_radius: BodyRadiusKm,
         coeff_path: String,
@@ -43,10 +48,12 @@ pub enum PerturbationConfig {
         order: usize,
     },
     Drag {
+        body: BodyId,
         drag: DragConfig,
         atmosphere: AtmosphereConfig,
     },
     Srp {
+        occulting_body: BodyId,
         cr: f64,
         area_m2: AreaM2,
         mass_kg: MassKg,

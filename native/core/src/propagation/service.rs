@@ -12,10 +12,10 @@ use crate::{
     errors::LeibnizResult,
     integrators::{self, IntegrationResult},
     maneuvers::{
+        PreparedFiniteCommand, PreparedImpulsiveCommand, PreparedManeuverCommand,
+        PreparedManeuverPlan,
         event_conditions::EventContext,
-        sequence::{
-            PreparedFiniteBurnModel, propagate_plan_with_models_ctx, propagate_with_maneuvers_ctx,
-        },
+        sequence::{propagate_prepared_plan_ctx, propagate_with_maneuvers_ctx},
         types::{ManeuverCommand, ManeuverPlan},
     },
     observability::run_observed,
@@ -214,17 +214,11 @@ impl PropagationService {
         let t_start = prepared.t_eval[0];
         let t_end = prepared.t_eval[prepared.t_eval.len() - 1];
         let steps_per_segment = prepared.t_eval.len().max(2);
-        let traj = if prepared
-            .maneuver_plan
-            .commands()
-            .iter()
-            .any(ManeuverCommand::is_finite)
-        {
-            propagate_plan_with_models_ctx(
+        let traj = if prepared.prepared_maneuvers.has_finite() {
+            propagate_prepared_plan_ctx(
                 prepared.dynamics.model.as_ref(),
-                &prepared.finite_burn_models,
+                &prepared.prepared_maneuvers,
                 &prepared.y0,
-                &prepared.maneuver_plan,
                 [t_start, t_end],
                 prepared.integrator,
                 steps_per_segment,
@@ -311,8 +305,8 @@ struct PreparedRequestParts {
     event_options: super::events::EventOptions,
     diagnostics: super::diagnostics::DiagnosticsOptions,
     maneuver_plan: ManeuverPlan,
-    maneuver_forces: Vec<ManeuverForceSpec>,
-    finite_burn_forces: Vec<Option<ManeuverForceSpec>>,
+    spacecraft: Option<crate::spacecraft::Spacecraft>,
+    reference_mass_kg: Option<f64>,
     event_context: EventContext,
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
@@ -337,7 +331,7 @@ pub struct PreparedPropagation {
     dynamics: PreparedDynamics,
     diagnostics: super::diagnostics::DiagnosticsOptions,
     maneuver_plan: ManeuverPlan,
-    finite_burn_models: Vec<Option<PreparedFiniteBurnModel>>,
+    prepared_maneuvers: PreparedManeuverPlan,
     event_context: EventContext,
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
@@ -414,7 +408,7 @@ impl PreparedPropagation {
                     model,
                     environment: ResolvedEnvironment::unresolved(),
                 },
-                Vec::new(),
+                PreparedManeuverPlan::new(Vec::new()),
             )),
             _ => unreachable!("non-custom models should return earlier"),
         }
@@ -465,12 +459,11 @@ impl PreparedPropagation {
                     .as_ref()
                     .map(|spacecraft| spacecraft.physical.mass_kg)
             });
-        let finite_burn_forces = Self::finite_burn_forces_from_plan(
-            &request.maneuver_plan,
-            request.spacecraft.as_ref(),
-            reference_mass_kg,
-        )?;
-        let has_finite_burn = finite_burn_forces.iter().any(Option::is_some);
+        let has_finite_burn = request
+            .maneuver_plan
+            .commands()
+            .iter()
+            .any(ManeuverCommand::is_finite);
         let mut y0 = request.y0.clone();
         if has_finite_burn && y0.len() == 6 {
             let mass_kg = reference_mass_kg.ok_or_else(|| {
@@ -491,7 +484,7 @@ impl PreparedPropagation {
         };
         let super::request::PropagationRequest {
             model,
-            spacecraft: _,
+            spacecraft,
             initial_state: _,
             scenario: _,
             options: _,
@@ -516,8 +509,8 @@ impl PreparedPropagation {
                 event_options,
                 diagnostics,
                 maneuver_plan,
-                maneuver_forces: Vec::new(),
-                finite_burn_forces,
+                spacecraft,
+                reference_mass_kg,
                 event_context,
                 epoch_et,
                 origin,
@@ -538,58 +531,20 @@ impl PreparedPropagation {
             model_spec.clone(),
             environment.clone(),
             perturbations.clone(),
-            std::mem::take(&mut parts.maneuver_forces),
+            Vec::new(),
             parts.state_layout,
         ))?;
         let prepared = DynamicsBuilder::prepare(validated_dynamics)?;
-        let finite_burn_models = Self::prepare_finite_burn_models(
-            &parts.finite_burn_forces,
+        let prepared_maneuvers = Self::prepare_maneuver_plan(
+            &parts.maneuver_plan,
+            parts.spacecraft.as_ref(),
+            parts.reference_mass_kg,
             &environment,
             &model_spec,
             &perturbations,
             parts.state_layout,
         )?;
-        Ok(Self::assemble(parts, prepared, finite_burn_models))
-    }
-
-    fn finite_burn_forces_from_plan(
-        maneuver_plan: &ManeuverPlan,
-        spacecraft: Option<&crate::spacecraft::Spacecraft>,
-        reference_mass_kg: Option<f64>,
-    ) -> LeibnizResult<Vec<Option<ManeuverForceSpec>>> {
-        let mut forces = Vec::with_capacity(maneuver_plan.len());
-        for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
-            let Some(finite_burn) = command.as_finite() else {
-                forces.push(None);
-                continue;
-            };
-            let spacecraft = spacecraft.ok_or_else(|| {
-                crate::errors::LeibnizError::validation(
-                    "finite burn propagation requires a spacecraft specification",
-                )
-            })?;
-            let propulsion = spacecraft.propulsion.clone().ok_or_else(|| {
-                crate::errors::LeibnizError::validation(
-                    "finite burn propagation requires spacecraft propulsion",
-                )
-            })?;
-            let reference_mass_kg = reference_mass_kg.ok_or_else(|| {
-                crate::errors::LeibnizError::validation(
-                    "finite burn propagation requires spacecraft mass information",
-                )
-            })?;
-            let throttles =
-                Self::resolve_finite_burn_throttles(command_index, finite_burn, &propulsion)?;
-            forces.push(Some(ManeuverForceSpec::Thrust(
-                crate::dynamics::request::ThrustForceConfig {
-                    propulsion,
-                    throttles,
-                    guidance: finite_burn.guidance.clone(),
-                    reference_mass_kg,
-                },
-            )));
-        }
-        Ok(forces)
+        Ok(Self::assemble(parts, prepared, prepared_maneuvers))
     }
 
     fn resolve_finite_burn_throttles(
@@ -618,38 +573,78 @@ impl PreparedPropagation {
         Ok(throttles)
     }
 
-    fn prepare_finite_burn_models(
-        finite_burn_forces: &[Option<ManeuverForceSpec>],
+    fn prepare_maneuver_plan(
+        maneuver_plan: &ManeuverPlan,
+        spacecraft: Option<&crate::spacecraft::Spacecraft>,
+        reference_mass_kg: Option<f64>,
         environment: &ResolvedEnvironment,
         model_spec: &ModelSpec,
         perturbations: &[PerturbationConfig],
         state_layout: StateLayout,
-    ) -> LeibnizResult<Vec<Option<PreparedFiniteBurnModel>>> {
-        finite_burn_forces
-            .iter()
-            .map(|force| {
-                let Some(force) = force.clone() else {
-                    return Ok(None);
-                };
-                let dry_mass_kg = match &force {
-                    ManeuverForceSpec::Thrust(config) => {
-                        config.reference_mass_kg - config.propulsion.total_fuel_mass()
-                    }
-                };
-                let validated = Validatable::validate(DynamicsRequest::new(
-                    model_spec.clone(),
-                    environment.clone(),
-                    perturbations.to_vec(),
-                    vec![force],
-                    state_layout,
-                ))?;
-                let prepared = DynamicsBuilder::prepare(validated)?;
-                Ok(Some(PreparedFiniteBurnModel {
-                    model: prepared.model,
-                    dry_mass_kg,
-                }))
-            })
-            .collect()
+    ) -> LeibnizResult<PreparedManeuverPlan> {
+        let mut commands = Vec::with_capacity(maneuver_plan.len());
+        for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
+            match command {
+                ManeuverCommand::Impulsive(burn) => {
+                    commands.push(PreparedManeuverCommand::Impulsive(
+                        PreparedImpulsiveCommand {
+                            command_index,
+                            burn: burn.clone(),
+                        },
+                    ));
+                }
+                ManeuverCommand::Finite(finite_burn) => {
+                    let spacecraft = spacecraft.ok_or_else(|| {
+                        crate::errors::LeibnizError::validation(
+                            "finite burn propagation requires a spacecraft specification",
+                        )
+                    })?;
+                    let propulsion = spacecraft.propulsion.clone().ok_or_else(|| {
+                        crate::errors::LeibnizError::validation(
+                            "finite burn propagation requires spacecraft propulsion",
+                        )
+                    })?;
+                    let reference_mass_kg = reference_mass_kg.ok_or_else(|| {
+                        crate::errors::LeibnizError::validation(
+                            "finite burn propagation requires spacecraft mass information",
+                        )
+                    })?;
+                    let throttles = Self::resolve_finite_burn_throttles(
+                        command_index,
+                        finite_burn,
+                        &propulsion,
+                    )?;
+                    let force =
+                        ManeuverForceSpec::Thrust(crate::dynamics::request::ThrustForceConfig {
+                            propulsion,
+                            throttles,
+                            guidance: finite_burn.guidance.clone(),
+                            reference_mass_kg,
+                        });
+                    let dry_mass_kg = match &force {
+                        ManeuverForceSpec::Thrust(config) => {
+                            config.reference_mass_kg - config.propulsion.total_fuel_mass()
+                        }
+                    };
+                    let validated = Validatable::validate(DynamicsRequest::new(
+                        model_spec.clone(),
+                        environment.clone(),
+                        perturbations.to_vec(),
+                        vec![force],
+                        state_layout,
+                    ))?;
+                    let dynamics = DynamicsBuilder::prepare(validated)?;
+                    commands.push(PreparedManeuverCommand::Finite(PreparedFiniteCommand {
+                        command_index,
+                        trigger: finite_burn.trigger.clone(),
+                        duration: finite_burn.duration.clone(),
+                        dynamics,
+                        dry_mass_kg,
+                    }));
+                }
+            }
+        }
+        Ok(PreparedManeuverPlan::new(commands))
     }
 
     fn apply_environment_metadata(
@@ -697,7 +692,7 @@ impl PreparedPropagation {
     fn assemble(
         parts: PreparedRequestParts,
         dynamics: PreparedDynamics,
-        finite_burn_models: Vec<Option<PreparedFiniteBurnModel>>,
+        prepared_maneuvers: PreparedManeuverPlan,
     ) -> Self {
         let PreparedRequestParts {
             y0,
@@ -708,8 +703,8 @@ impl PreparedPropagation {
             event_options,
             diagnostics,
             maneuver_plan,
-            maneuver_forces: _,
-            finite_burn_forces: _,
+            spacecraft: _,
+            reference_mass_kg: _,
             event_context,
             epoch_et,
             origin,
@@ -723,7 +718,7 @@ impl PreparedPropagation {
             dynamics,
             diagnostics,
             maneuver_plan,
-            finite_burn_models,
+            prepared_maneuvers,
             event_context,
             epoch_et,
             origin,
@@ -739,7 +734,7 @@ mod tests {
     use crate::{
         bodies::BodyRegistry,
         context::Context,
-        dynamics::HamiltonianModel,
+        dynamics::{HamiltonianModel, PerturbationTransform},
         errors::{LeibnizError, LeibnizResult},
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::{
@@ -755,7 +750,7 @@ mod tests {
             options::PropagationOptions,
             request::{NativeEventConfig, PropagationRequest},
         },
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec},
         spacecraft::{
             FrameSpec, FuelTank, PhysicalProperties, PropulsionSystem, Spacecraft, SpacecraftState,
             ThrusterSpec, TimeTag,
@@ -942,6 +937,49 @@ mod tests {
         })])
         .expect("finite burn plan should build")
         .into_inner()
+    }
+
+    #[test]
+    fn finite_burn_prepare_keeps_prepared_dynamics_per_command() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            propulsive_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 10.0, 20.0]),
+            finite_burn_plan("main", FiniteBurnDuration::FixedSeconds(20.0)),
+            EventContext::default(),
+        )
+        .expect("scenario request should build");
+
+        let prepared = PropagationService::prepare_with_context(request, ctx)
+            .expect("finite-burn request should prepare");
+
+        assert_eq!(prepared.prepared_maneuvers.commands().len(), 1);
+        let finite = prepared.prepared_maneuvers.commands()[0]
+            .as_finite()
+            .expect("prepared maneuver should be finite");
+        assert_eq!(finite.dynamics.model.dim(), 7);
+        assert_eq!(
+            finite.dynamics.model.context().state_layout,
+            StateLayout::TranslationalMass7
+        );
+        assert!(matches!(
+            finite.dynamics.model.context().perturbation_transform,
+            PerturbationTransform::Identity
+        ));
     }
 
     #[test]
@@ -1199,12 +1237,67 @@ mod tests {
             environment.dynamics(),
             crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { .. }
         ));
+        let earth_moon =
+            crate::cr3bp::named_system("earth_moon").expect("earth_moon should resolve");
         match model_spec {
             crate::dynamics::ModelSpec::Cr3bp { mu, scaling } => {
-                assert!((mu.raw() - 0.012150585609624).abs() < 1.0e-12);
-                assert!(scaling.is_none());
+                assert!((mu.raw() - earth_moon.mu).abs() < 1.0e-12);
+                let scaling = scaling.expect("named-system cr3bp should preserve scaling");
+                assert!((scaling.l_star - earth_moon.distance_scale_km).abs() < 1.0e-12);
+                assert!((scaling.t_star - earth_moon.time_scale_s()).abs() < 1.0e-12);
             }
             _ => panic!("expected cr3bp model spec"),
+        }
+    }
+
+    #[test]
+    fn scenario_backed_cr3bp_with_perturbations_prepares_with_named_system_scaling() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let earth = BodyId::new("earth").expect("body id should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Cr3bp {
+                system: Some("earth_moon".into()),
+                mu: None,
+            },
+            "EM_ROT",
+            Some(0.0),
+            Some(earth.clone()),
+            vec![earth.clone()],
+            vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
+                body: earth,
+                degree: 2,
+                overrides: None,
+            })],
+        )
+        .expect("cr3bp scenario should build");
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::Nondimensional(0.0),
+            FrameSpec::rotating_nondimensional("EM_ROT"),
+            vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
+        )
+        .expect("cr3bp state should build");
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            translational_spacecraft(),
+            state,
+            propagation_options(vec![0.0, 0.25, 0.5]),
+            ManeuverPlan::default(),
+            EventContext::default(),
+        )
+        .expect("scenario-backed cr3bp request should build");
+
+        let prepared = PropagationService::prepare_with_context(request, ctx)
+            .expect("cr3bp perturbation preparation should succeed");
+        let earth_moon =
+            crate::cr3bp::named_system("earth_moon").expect("earth_moon should resolve");
+        match prepared.dynamics.model.context().perturbation_transform {
+            PerturbationTransform::Cr3bpSynodicToInertial { scaling } => {
+                assert!((scaling.l_star - earth_moon.distance_scale_km).abs() < 1.0e-12);
+                assert!((scaling.t_star - earth_moon.time_scale_s()).abs() < 1.0e-12);
+            }
+            other => panic!("expected CR3BP perturbation transform, got {other:?}"),
         }
     }
 

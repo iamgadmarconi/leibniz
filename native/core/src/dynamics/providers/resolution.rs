@@ -1,4 +1,8 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use super::runtime::ProviderCacheStats;
 use crate::{
@@ -6,7 +10,7 @@ use crate::{
     context::Context,
     cr3bp::named_system,
     dynamics::{
-        ModelSpec, NBodyEphemerisData, build_n_body_model_spec,
+        Cr3bpScaling, ModelSpec, NBodyEphemerisData, build_n_body_model_spec,
         build_nbody_ephemeris_from_registry,
         cache::{CachePolicy, CacheScope},
         perturbations::{
@@ -16,7 +20,7 @@ use crate::{
     },
     errors::{LeibnizError, LeibnizResult},
     scenario::{
-        DragPerturbationSpec, DynamicsSpec, GravityModel, GravityPerturbationSpec,
+        BodyId, DragPerturbationSpec, DynamicsSpec, GravityModel, GravityPerturbationSpec,
         PerturbationSpec, ResolvedPerturbationSpec, ScenarioSpec, SrpPerturbationSpec,
     },
     units::GravParam,
@@ -29,33 +33,44 @@ const N_BODY_SAMPLES_PER_DAY: f64 = 1.0;
 const SUN_CACHE_ID: &str = "cache.providers.sun";
 const CENTRAL_BODY_CACHE_ID: &str = "cache.providers.central_body";
 const ROTATION_CACHE_ID: &str = "cache.providers.rotation";
+const BODY_VECTOR_CACHE_ID: &str = "cache.providers.body_vector";
+const BODY_ROTATION_CACHE_ID: &str = "cache.providers.body_rotation";
 
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedDynamicsData {
     None,
-    TwoBody { mu: f64 },
+    TwoBody {
+        mu: f64,
+    },
     NBody(NBodyEphemerisData),
-    Cr3bp { mass_ratio: f64 },
+    Cr3bp {
+        mass_ratio: f64,
+        scaling: Option<Cr3bpScaling>,
+    },
+}
+
+struct ResolvedEnvironmentData {
+    dynamics: ResolvedDynamicsData,
+    central_body_id: Option<BodyId>,
+    central_body: Option<CelestialBody>,
+    perturbations: Vec<ResolvedPerturbationSpec>,
+    body_providers: HashMap<BodyId, Arc<EphemerisProvider>>,
+    rotation_providers: HashMap<BodyId, Arc<RotationProvider>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct ResolvedEnvironment {
-    dynamics: ResolvedDynamicsData,
-    central_body: Option<CelestialBody>,
-    perturbations: Vec<ResolvedPerturbationSpec>,
-    sun_provider: Option<Arc<EphemerisProvider>>,
-    central_body_provider: Option<Arc<EphemerisProvider>>,
-    central_body_rotation: Option<Arc<RotationProvider>>,
+    inner: Arc<ResolvedEnvironmentData>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct PerturbationRequirements {
-    sun: bool,
-    central_body: bool,
-    rotation: bool,
+    vector_bodies: HashSet<BodyId>,
+    rotation_bodies: HashSet<BodyId>,
 }
 
 impl ResolvedEnvironment {
+    #[cfg(test)]
     pub(crate) fn new(
         dynamics: ResolvedDynamicsData,
         central_body: Option<CelestialBody>,
@@ -64,67 +79,119 @@ impl ResolvedEnvironment {
         central_body_provider: Option<Arc<EphemerisProvider>>,
         central_body_rotation: Option<Arc<RotationProvider>>,
     ) -> Self {
-        Self {
+        let central_body_id = central_body_id_from_body(central_body.as_ref());
+        let mut body_providers = HashMap::new();
+        let mut rotation_providers = HashMap::new();
+
+        if let Some(provider) = sun_provider {
+            body_providers.insert(
+                BodyId::new("sun").expect("static body ids should always be valid"),
+                provider,
+            );
+        }
+        if let (Some(body_id), Some(provider)) = (&central_body_id, central_body_provider) {
+            body_providers.insert(body_id.clone(), provider);
+        }
+        if let (Some(body_id), Some(rotation)) = (&central_body_id, central_body_rotation) {
+            rotation_providers.insert(body_id.clone(), rotation);
+        }
+
+        Self::new_with_handles(
             dynamics,
+            central_body_id,
             central_body,
             perturbations,
-            sun_provider,
-            central_body_provider,
-            central_body_rotation,
+            body_providers,
+            rotation_providers,
+        )
+    }
+
+    pub(crate) fn new_with_handles(
+        dynamics: ResolvedDynamicsData,
+        central_body_id: Option<BodyId>,
+        central_body: Option<CelestialBody>,
+        perturbations: Vec<ResolvedPerturbationSpec>,
+        body_providers: HashMap<BodyId, Arc<EphemerisProvider>>,
+        rotation_providers: HashMap<BodyId, Arc<RotationProvider>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ResolvedEnvironmentData {
+                dynamics,
+                central_body_id,
+                central_body,
+                perturbations,
+                body_providers,
+                rotation_providers,
+            }),
         }
     }
 
     pub(crate) fn unresolved() -> Self {
-        Self::new(
+        Self::new_with_handles(
             ResolvedDynamicsData::None,
             None,
+            None,
             Vec::new(),
-            None,
-            None,
-            None,
+            HashMap::new(),
+            HashMap::new(),
         )
     }
 
     pub(crate) fn dynamics(&self) -> &ResolvedDynamicsData {
-        &self.dynamics
+        &self.inner.dynamics
     }
 
     pub(crate) fn nbody_ephemeris(&self) -> Option<&NBodyEphemerisData> {
-        match &self.dynamics {
+        match &self.inner.dynamics {
             ResolvedDynamicsData::NBody(data) => Some(data),
             _ => None,
         }
     }
 
     pub(crate) fn central_body(&self) -> Option<&CelestialBody> {
-        self.central_body.as_ref()
+        self.inner.central_body.as_ref()
     }
 
     #[cfg(test)]
     pub(crate) fn resolved_perturbations(&self) -> &[ResolvedPerturbationSpec] {
-        &self.perturbations
+        &self.inner.perturbations
     }
 
     pub(crate) fn perturbation_configs(
         &self,
         spacecraft: &crate::spacecraft::Spacecraft,
     ) -> Vec<PerturbationConfig> {
-        self.perturbations
+        self.inner
+            .perturbations
             .iter()
             .map(|perturbation| perturbation.to_config(spacecraft))
             .collect()
     }
 
+    pub(crate) fn body_provider(&self, body: &BodyId) -> Option<&Arc<EphemerisProvider>> {
+        self.inner.body_providers.get(body)
+    }
+
+    pub(crate) fn rotation_provider(&self, body: &BodyId) -> Option<&Arc<RotationProvider>> {
+        self.inner.rotation_providers.get(body)
+    }
+
     pub(crate) fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
-        self.sun_provider.as_ref()
+        self.provider_for_name("sun")
     }
 
     pub(crate) fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
-        self.central_body_provider.as_ref()
+        self.inner
+            .central_body_id
+            .as_ref()
+            .and_then(|body_id| self.inner.body_providers.get(body_id))
     }
 
     pub(crate) fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>> {
-        self.central_body_rotation.as_ref()
+        self.inner
+            .central_body_id
+            .as_ref()
+            .and_then(|body_id| self.inner.rotation_providers.get(body_id))
     }
 
     pub(crate) fn validate_perturbations(
@@ -133,15 +200,36 @@ impl ResolvedEnvironment {
     ) -> LeibnizResult<()> {
         for config in configs {
             match config {
-                PerturbationConfig::Srp { .. } if self.sun_provider.is_none() => {
+                PerturbationConfig::Srp { .. } if self.sun_provider().is_none() => {
                     return Err(LeibnizError::validation(
                         "perturbations require a resolved sun provider",
                     ));
                 }
-                PerturbationConfig::Egm2008 { .. } if self.central_body_rotation.is_none() => {
+                PerturbationConfig::ZonalHarmonics { body, .. }
+                | PerturbationConfig::Drag { body, .. }
+                | PerturbationConfig::Egm2008 { body, .. }
+                    if self.body_provider(body).is_none() =>
+                {
+                    return Err(LeibnizError::validation(format!(
+                        "perturbations require a resolved provider for body '{}'",
+                        body.as_str()
+                    )));
+                }
+                PerturbationConfig::Drag { body, .. }
+                | PerturbationConfig::Egm2008 { body, .. }
+                    if self.rotation_provider(body).is_none() =>
+                {
                     return Err(LeibnizError::validation(
-                        "perturbations require a resolved central-body rotation provider",
+                        "perturbations require a resolved body rotation provider",
                     ));
+                }
+                PerturbationConfig::Srp { occulting_body, .. }
+                    if self.body_provider(occulting_body).is_none() =>
+                {
+                    return Err(LeibnizError::validation(format!(
+                        "perturbations require a resolved provider for occulting body '{}'",
+                        occulting_body.as_str()
+                    )));
                 }
                 _ => {}
             }
@@ -151,19 +239,22 @@ impl ResolvedEnvironment {
 
     pub(crate) fn cache_stats(&self) -> ProviderCacheStats {
         ProviderCacheStats {
-            sun: self
-                .sun_provider
-                .as_ref()
-                .map(|provider| provider.cache_stats()),
+            sun: self.sun_provider().map(|provider| provider.cache_stats()),
             central_body: self
-                .central_body_provider
-                .as_ref()
+                .central_body_provider()
                 .map(|provider| provider.cache_stats()),
             rotation: self
-                .central_body_rotation
-                .as_ref()
+                .central_body_rotation()
                 .map(|provider| provider.cache_stats()),
         }
+    }
+
+    fn provider_for_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>> {
+        self.inner
+            .body_providers
+            .iter()
+            .find(|(body_id, _)| body_id.as_str() == name)
+            .map(|(_, provider)| provider)
     }
 }
 
@@ -176,9 +267,12 @@ impl ResolvedDynamicsData {
             Self::TwoBody { mu } => Ok(ModelSpec::TwoBody {
                 mu: GravParam::new(*mu),
             }),
-            Self::Cr3bp { mass_ratio } => Ok(ModelSpec::Cr3bp {
+            Self::Cr3bp {
+                mass_ratio,
+                scaling,
+            } => Ok(ModelSpec::Cr3bp {
                 mu: GravParam::new(*mass_ratio),
-                scaling: None,
+                scaling: *scaling,
             }),
             Self::NBody(data) => build_n_body_model_spec(
                 data.central_mu,
@@ -196,37 +290,46 @@ pub(crate) fn resolve_environment(
     ctx: &Context<'_>,
 ) -> LeibnizResult<ResolvedEnvironment> {
     let central_body = resolve_central_body(scenario, ctx)?;
+    let central_body_id = scenario.central_body.clone();
     let requirements = PerturbationRequirements::from_specs(&scenario.perturbations);
+    let resolved_bodies = resolve_required_bodies(&requirements, ctx)?;
     let dynamics = resolve_dynamics_data(scenario, t_eval, ctx)?;
     let perturbations = resolve_perturbations(&scenario.perturbations, ctx)?;
 
-    let (sun_provider, central_body_provider) = match (&dynamics, requirements.needs_vectors()) {
+    let body_providers = match (&dynamics, requirements.needs_vectors()) {
         (ResolvedDynamicsData::NBody(data), true) => {
-            resolve_nbody_vector_handles(data, requirements, t_eval)?
+            resolve_nbody_body_handles(data, &requirements, central_body_id.as_ref(), t_eval)?
         }
-        (_, true) => resolve_spice_vector_handles(
+        (_, true) => resolve_spice_body_handles(
+            &resolved_bodies,
             central_body.as_ref(),
             scenario.epoch_et,
             t_eval,
-            requirements,
+            central_body_id.as_ref(),
             ctx,
         )?,
-        _ => (None, None),
+        _ => HashMap::new(),
     };
 
-    let central_body_rotation = if requirements.rotation {
-        build_rotation_provider(central_body.as_ref(), scenario.epoch_et, t_eval, ctx)?
+    let rotation_providers = if requirements.needs_rotations() {
+        resolve_rotation_handles(
+            &resolved_bodies,
+            scenario.epoch_et,
+            t_eval,
+            central_body_id.as_ref(),
+            ctx,
+        )?
     } else {
-        None
+        HashMap::new()
     };
 
-    Ok(ResolvedEnvironment::new(
+    Ok(ResolvedEnvironment::new_with_handles(
         dynamics,
+        central_body_id,
         central_body,
         perturbations,
-        sun_provider,
-        central_body_provider,
-        central_body_rotation,
+        body_providers,
+        rotation_providers,
     ))
 }
 
@@ -238,16 +341,24 @@ fn resolve_dynamics_data(
     match &scenario.dynamics {
         DynamicsSpec::TwoBody { mu } => Ok(ResolvedDynamicsData::TwoBody { mu: mu.raw() }),
         DynamicsSpec::Cr3bp { system, mu } => {
-            let mass_ratio = match (mu, system.as_deref()) {
+            let resolved_system = system.as_deref().map(named_system).transpose()?;
+            let scaling = resolved_system.map(|system| Cr3bpScaling {
+                l_star: system.distance_scale_km,
+                t_star: system.time_scale_s(),
+            });
+            let mass_ratio = match (mu, resolved_system) {
                 (Some(value), _) => value.raw(),
-                (None, Some(system_id)) => named_system(system_id)?.mu,
+                (None, Some(system)) => system.mu,
                 (None, None) => {
                     return Err(LeibnizError::validation(
                         "cr3bp dynamics requires a system or mu",
                     ));
                 }
             };
-            Ok(ResolvedDynamicsData::Cr3bp { mass_ratio })
+            Ok(ResolvedDynamicsData::Cr3bp {
+                mass_ratio,
+                scaling,
+            })
         }
         DynamicsSpec::Custom { .. } => Ok(ResolvedDynamicsData::None),
         DynamicsSpec::Hamiltonian { .. } => Ok(ResolvedDynamicsData::None),
@@ -290,6 +401,31 @@ fn resolve_central_body(
         LeibnizError::validation(format!("unknown central body '{}'", body_id.as_str()))
     })?;
     Ok(Some(body.clone()))
+}
+
+#[cfg(test)]
+fn central_body_id_from_body(body: Option<&CelestialBody>) -> Option<BodyId> {
+    body.map(|body| BodyId::new(body.key.clone()).expect("registry body ids should be valid"))
+}
+
+fn resolve_required_bodies(
+    requirements: &PerturbationRequirements,
+    ctx: &Context<'_>,
+) -> LeibnizResult<HashMap<BodyId, CelestialBody>> {
+    let mut bodies = HashMap::new();
+
+    for body_id in requirements
+        .vector_bodies
+        .iter()
+        .chain(requirements.rotation_bodies.iter())
+    {
+        if bodies.contains_key(body_id) {
+            continue;
+        }
+        bodies.insert(body_id.clone(), resolve_body(body_id.as_str(), ctx)?);
+    }
+
+    Ok(bodies)
 }
 
 fn resolve_perturbations(
@@ -452,37 +588,35 @@ fn resolve_default_egm_coeff_path(body_name: &str) -> LeibnizResult<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn resolve_spice_vector_handles(
+fn resolve_spice_body_handles(
+    required_bodies: &HashMap<BodyId, CelestialBody>,
     central_body: Option<&CelestialBody>,
     epoch_et: Option<f64>,
     t_eval: &[f64],
-    requirements: PerturbationRequirements,
+    central_body_id: Option<&BodyId>,
     ctx: &Context<'_>,
-) -> LeibnizResult<(
-    Option<Arc<EphemerisProvider>>,
-    Option<Arc<EphemerisProvider>>,
-)> {
-    if !requirements.needs_vectors() || t_eval.len() == 0 {
-        return Ok((None, None));
+) -> LeibnizResult<HashMap<BodyId, Arc<EphemerisProvider>>> {
+    let mut providers = HashMap::new();
+    if required_bodies.is_empty() || t_eval.len() == 0 {
+        return Ok(providers);
     }
     let Some(central_body) = central_body else {
-        return Ok((None, None));
+        return Ok(providers);
     };
     let Some(epoch_et) = epoch_et else {
-        return Ok((None, None));
+        return Ok(providers);
     };
 
     let sample_times_rel = sample_times(t_eval[0], *t_eval.last().expect("t_eval is not empty"));
     let sample_times_abs: Vec<f64> = sample_times_rel.iter().map(|&t| epoch_et + t).collect();
     let times = Arc::<[f64]>::from(sample_times_rel);
 
-    let central_is_sun = central_body.naif_id == 10;
-    let sun_provider = if requirements.sun {
-        let positions = if central_is_sun {
+    for (body_id, body) in required_bodies {
+        let positions = if body.naif_id == central_body.naif_id {
             Arc::<[f64]>::from(vec![0.0; times.len() * 3])
         } else {
             let states = ctx.spice().spkezr_batch(
-                "10",
+                &body.naif_id.to_string(),
                 &sample_times_abs,
                 "ECLIPJ2000",
                 "NONE",
@@ -494,116 +628,134 @@ fn resolve_spice_vector_handles(
             }
             Arc::<[f64]>::from(positions)
         };
-        Some(Arc::new(EphemerisProvider::new_with_offset_and_policy(
-            positions,
-            times.clone(),
-            0,
-            CachePolicy::exact_time(SUN_CACHE_ID, CacheScope::Propagation),
-        )?))
-    } else {
-        None
-    };
 
-    let central_body_provider = if requirements.central_body {
-        Some(Arc::new(EphemerisProvider::new_with_offset_and_policy(
-            Arc::<[f64]>::from(vec![0.0; times.len() * 3]),
-            times,
-            0,
-            CachePolicy::exact_time(CENTRAL_BODY_CACHE_ID, CacheScope::Propagation),
-        )?))
-    } else {
-        None
-    };
+        providers.insert(
+            body_id.clone(),
+            Arc::new(EphemerisProvider::new_with_offset_and_policy(
+                positions,
+                times.clone(),
+                0,
+                CachePolicy::exact_time(
+                    vector_cache_id(body_id, central_body_id),
+                    CacheScope::Propagation,
+                ),
+            )?),
+        );
+    }
 
-    Ok((sun_provider, central_body_provider))
+    Ok(providers)
 }
 
-fn resolve_nbody_vector_handles(
+fn resolve_nbody_body_handles(
     data: &NBodyEphemerisData,
-    requirements: PerturbationRequirements,
+    requirements: &PerturbationRequirements,
+    central_body_id: Option<&BodyId>,
     t_eval: &[f64],
-) -> LeibnizResult<(
-    Option<Arc<EphemerisProvider>>,
-    Option<Arc<EphemerisProvider>>,
-)> {
+) -> LeibnizResult<HashMap<BodyId, Arc<EphemerisProvider>>> {
+    let mut providers = HashMap::new();
     if !requirements.needs_vectors() || t_eval.len() == 0 {
-        return Ok((None, None));
+        return Ok(providers);
     }
 
     let positions = Arc::<[f64]>::from(data.all_positions_flat.clone());
     let times = Arc::<[f64]>::from(data.sample_times_rel.clone());
     let n_samples = data.sample_times_rel.len();
 
-    let sun_provider = if requirements.sun {
-        data.sun_body_index
-            .map(|body_index| {
-                Ok::<_, LeibnizError>(Arc::new(EphemerisProvider::new_with_offset_and_policy(
-                    positions.clone(),
-                    times.clone(),
-                    body_index * n_samples * 3,
-                    CachePolicy::exact_time(SUN_CACHE_ID, CacheScope::Propagation),
-                )?))
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    for body_id in &requirements.vector_bodies {
+        let body_index = data
+            .body_ids
+            .iter()
+            .position(|candidate| candidate == body_id.as_str())
+            .ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "n-body environment does not contain required body '{}'",
+                    body_id.as_str()
+                ))
+            })?;
 
-    let central_body_provider = if requirements.central_body {
-        data.central_body_index
-            .map(|body_index| {
-                Ok::<_, LeibnizError>(Arc::new(EphemerisProvider::new_with_offset_and_policy(
-                    positions.clone(),
-                    times.clone(),
-                    body_index * n_samples * 3,
-                    CachePolicy::exact_time(CENTRAL_BODY_CACHE_ID, CacheScope::Propagation),
-                )?))
-            })
-            .transpose()?
-    } else {
-        None
-    };
+        providers.insert(
+            body_id.clone(),
+            Arc::new(EphemerisProvider::new_with_offset_and_policy(
+                positions.clone(),
+                times.clone(),
+                body_index * n_samples * 3,
+                CachePolicy::exact_time(
+                    vector_cache_id(body_id, central_body_id),
+                    CacheScope::Propagation,
+                ),
+            )?),
+        );
+    }
 
-    Ok((sun_provider, central_body_provider))
+    Ok(providers)
 }
 
-fn build_rotation_provider(
-    central_body: Option<&CelestialBody>,
+fn resolve_rotation_handles(
+    required_bodies: &HashMap<BodyId, CelestialBody>,
     epoch_et: Option<f64>,
     t_eval: &[f64],
+    central_body_id: Option<&BodyId>,
     ctx: &Context<'_>,
-) -> LeibnizResult<Option<Arc<RotationProvider>>> {
-    if t_eval.len() == 0 {
-        return Ok(None);
+) -> LeibnizResult<HashMap<BodyId, Arc<RotationProvider>>> {
+    let mut providers = HashMap::new();
+    if required_bodies.is_empty() || t_eval.len() == 0 {
+        return Ok(providers);
     }
-    let Some(central_body) = central_body else {
-        return Ok(None);
-    };
     let Some(epoch_et) = epoch_et else {
-        return Ok(None);
+        return Ok(providers);
     };
 
     let sample_times_rel = sample_times(t_eval[0], *t_eval.last().expect("t_eval is not empty"));
     let sample_times_abs: Vec<f64> = sample_times_rel.iter().map(|&t| epoch_et + t).collect();
-    let fixed_frame = ctx
-        .spice()
-        .validate_body_fixed_frame(&central_body.key)
-        .unwrap_or_else(|_| format!("IAU_{}", central_body.key.to_ascii_uppercase()));
-    let matrices = ctx
-        .spice()
-        .pxform_batch("ECLIPJ2000", &fixed_frame, &sample_times_abs)?;
-    let mut flat = Vec::with_capacity(matrices.len() * 9);
-    for matrix in matrices {
-        for row in matrix {
-            flat.extend_from_slice(&row);
+    let times = Arc::<[f64]>::from(sample_times_rel);
+
+    for (body_id, body) in required_bodies {
+        let fixed_frame = ctx
+            .spice()
+            .validate_body_fixed_frame(&body.key)
+            .unwrap_or_else(|_| format!("IAU_{}", body.key.to_ascii_uppercase()));
+        let matrices = ctx
+            .spice()
+            .pxform_batch("ECLIPJ2000", &fixed_frame, &sample_times_abs)?;
+        let mut flat = Vec::with_capacity(matrices.len() * 9);
+        for matrix in matrices {
+            for row in matrix {
+                flat.extend_from_slice(&row);
+            }
         }
+
+        providers.insert(
+            body_id.clone(),
+            Arc::new(RotationProvider::new_sampled_with_policy(
+                Arc::<[f64]>::from(flat),
+                times.clone(),
+                CachePolicy::exact_time(
+                    rotation_cache_id(body_id, central_body_id),
+                    CacheScope::Propagation,
+                ),
+            )?),
+        );
     }
 
-    Ok(Some(Arc::new(RotationProvider::new_sampled_with_policy(
-        Arc::<[f64]>::from(flat),
-        Arc::<[f64]>::from(sample_times_rel),
-        CachePolicy::exact_time(ROTATION_CACHE_ID, CacheScope::Propagation),
-    )?)))
+    Ok(providers)
+}
+
+fn vector_cache_id(body_id: &BodyId, central_body_id: Option<&BodyId>) -> &'static str {
+    if body_id.as_str() == "sun" {
+        SUN_CACHE_ID
+    } else if central_body_id.is_some_and(|central| central == body_id) {
+        CENTRAL_BODY_CACHE_ID
+    } else {
+        BODY_VECTOR_CACHE_ID
+    }
+}
+
+fn rotation_cache_id(body_id: &BodyId, central_body_id: Option<&BodyId>) -> &'static str {
+    if central_body_id.is_some_and(|central| central == body_id) {
+        ROTATION_CACHE_ID
+    } else {
+        BODY_ROTATION_CACHE_ID
+    }
 }
 
 fn sample_times(t0: f64, tf: f64) -> Vec<f64> {
@@ -618,30 +770,37 @@ fn sample_times(t0: f64, tf: f64) -> Vec<f64> {
 impl PerturbationRequirements {
     fn from_specs(specs: &[PerturbationSpec]) -> Self {
         let mut requirements = Self::default();
+        let sun = BodyId::new("sun").expect("static body ids should always be valid");
+
         for spec in specs {
             match spec {
-                PerturbationSpec::Srp(_) => {
-                    requirements.sun = true;
-                    requirements.central_body = true;
+                PerturbationSpec::Srp(spec) => {
+                    requirements.vector_bodies.insert(spec.body.clone());
+                    requirements.vector_bodies.insert(sun.clone());
                 }
-                PerturbationSpec::Drag(_) => {
-                    requirements.central_body = true;
-                    requirements.rotation = true;
+                PerturbationSpec::Drag(spec) => {
+                    requirements.vector_bodies.insert(spec.body.clone());
+                    requirements.rotation_bodies.insert(spec.body.clone());
                 }
-                PerturbationSpec::ZonalGravity(_) => {
-                    requirements.central_body = true;
+                PerturbationSpec::ZonalGravity(spec) => {
+                    requirements.vector_bodies.insert(spec.body.clone());
                 }
-                PerturbationSpec::Egm2008(_) => {
-                    requirements.central_body = true;
-                    requirements.rotation = true;
+                PerturbationSpec::Egm2008(spec) => {
+                    requirements.vector_bodies.insert(spec.body.clone());
+                    requirements.rotation_bodies.insert(spec.body.clone());
                 }
             }
         }
+
         requirements
     }
 
-    fn needs_vectors(self) -> bool {
-        self.sun || self.central_body
+    fn needs_vectors(&self) -> bool {
+        !self.vector_bodies.is_empty()
+    }
+
+    fn needs_rotations(&self) -> bool {
+        !self.rotation_bodies.is_empty()
     }
 }
 
@@ -651,16 +810,18 @@ mod tests {
 
     use super::{ResolvedDynamicsData, ResolvedEnvironment, resolve_environment};
     use crate::{
+        atmosphere::AtmosphereConfig,
         bodies::BodyRegistry,
         context::Context,
+        cr3bp::named_system,
         dynamics::{
             ModelSpec,
             perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
         },
         errors::{LeibnizError, LeibnizResult},
         scenario::{
-            BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec,
-            SrpPerturbationDecl,
+            BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec,
+            ScenarioSpec, SrpPerturbationDecl,
         },
         spice::SpiceBackend,
         units::GravParam,
@@ -781,6 +942,27 @@ mod tests {
         .expect("scenario should build")
     }
 
+    fn drag_non_central_two_body_scenario() -> Validated<ScenarioSpec> {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![
+                BodyId::new("earth").expect("body id should build"),
+                BodyId::new("moon").expect("body id should build"),
+            ],
+            vec![PerturbationSpec::Drag(DragPerturbationDecl {
+                body: BodyId::new("moon").expect("body id should build"),
+                atmosphere: AtmosphereConfig::exponential(1.0e-9, 0.0, 50.0),
+                overrides: None,
+            })],
+        )
+        .expect("scenario should build")
+    }
+
     #[test]
     fn resolve_environment_builds_twobody_perturbation_handles_without_nbody_data() {
         let spice = MockSpice;
@@ -814,6 +996,20 @@ mod tests {
     }
 
     #[test]
+    fn resolve_environment_materializes_handles_for_non_central_perturbation_bodies() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let env = resolve_environment(&drag_non_central_two_body_scenario(), &[0.0, 600.0], &ctx)
+            .expect("two-body environment should resolve");
+        let moon = BodyId::new("moon").expect("body id should build");
+
+        assert!(env.body_provider(&moon).is_some());
+        assert!(env.rotation_provider(&moon).is_some());
+        assert!(env.sun_provider().is_none());
+    }
+
+    #[test]
     fn resolved_environment_accessors_borrow_runtime_handles() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
@@ -828,6 +1024,27 @@ mod tests {
         assert!(sun_provider.is_some());
         assert!(central_body_provider.is_some());
         assert!(central_body_rotation.is_none());
+    }
+
+    #[test]
+    fn resolved_environment_clone_shares_nbody_ephemeris_state() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let env = resolve_environment(&srp_nbody_scenario(), &[0.0, 600.0], &ctx)
+            .expect("n-body environment should resolve");
+        let cloned = env.clone();
+
+        let original = env
+            .nbody_ephemeris()
+            .map(|data| data as *const _)
+            .expect("original environment should expose n-body data");
+        let duplicate = cloned
+            .nbody_ephemeris()
+            .map(|data| data as *const _)
+            .expect("cloned environment should expose n-body data");
+
+        assert_eq!(original, duplicate);
     }
 
     #[test]
@@ -853,16 +1070,23 @@ mod tests {
             _ => panic!("expected two-body model spec"),
         }
 
+        let earth_moon = named_system("earth_moon").expect("earth_moon should resolve");
         let cr3bp = ResolvedDynamicsData::Cr3bp {
-            mass_ratio: 0.012150585609624,
+            mass_ratio: earth_moon.mu,
+            scaling: Some(crate::dynamics::Cr3bpScaling {
+                l_star: earth_moon.distance_scale_km,
+                t_star: earth_moon.time_scale_s(),
+            }),
         };
         let cr3bp_spec = cr3bp
             .to_model_spec()
             .expect("cr3bp dynamics should convert");
         match cr3bp_spec {
             ModelSpec::Cr3bp { mu, scaling } => {
-                assert!((mu.raw() - 0.012150585609624).abs() < 1.0e-12);
-                assert!(scaling.is_none());
+                assert!((mu.raw() - earth_moon.mu).abs() < 1.0e-12);
+                let scaling = scaling.expect("named-system cr3bp should preserve scaling");
+                assert!((scaling.l_star - earth_moon.distance_scale_km).abs() < 1.0e-12);
+                assert!((scaling.t_star - earth_moon.time_scale_s()).abs() < 1.0e-12);
             }
             _ => panic!("expected cr3bp model spec"),
         }

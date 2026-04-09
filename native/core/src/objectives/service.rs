@@ -45,7 +45,7 @@ pub fn planning_context_from_scenario(
         ),
         (
             DynamicsSpec::Cr3bp { .. },
-            crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { mass_ratio },
+            crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { mass_ratio, .. },
         ) => (
             *mass_ratio,
             crate::objectives::types::DynamicsMode::Cr3bp {

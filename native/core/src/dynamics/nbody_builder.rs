@@ -48,6 +48,8 @@ pub struct NBodyEphemerisData {
     pub all_positions_flat: Vec<f64>,
     /// Total number of bodies (including central body).
     pub all_n_bodies: usize,
+    /// Body ids in the same order used by `all_positions_flat`.
+    pub body_ids: Vec<String>,
     /// Index of the Sun in the `bodies` input slice, if present.
     pub sun_body_index: Option<usize>,
     /// Index of the central body in the `bodies` input slice.
@@ -186,6 +188,7 @@ pub fn build_nbody_ephemeris_from_registry(
         n_third_bodies: body_specs.len() - 1,
         all_positions_flat,
         all_n_bodies: body_specs.len(),
+        body_ids: body_specs.iter().map(|spec| spec.name.clone()).collect(),
         sun_body_index,
         central_body_index: Some(central_idx),
     })

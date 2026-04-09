@@ -117,6 +117,18 @@ class TestNativeConversion:
         with pytest.raises(ValidationError, match="no dynamics"):
             scenario.to_native_spec()
 
+    def test_nbody_scenario_to_native_spec_rejects_epoch_drift(self):
+        scenario = (
+            Scenario(epoch=0.0)
+            .add_body("earth", central=True)
+            .add_body("moon")
+            .set_nbody()
+        )
+        scenario.dynamics.epoch = 42.0
+
+        with pytest.raises(ValidationError, match="scenario epoch must match n-body dynamics epoch"):
+            scenario.to_native_spec()
+
     def test_spacecraft_exposes_typed_spec_and_state(self):
         sc = _leo_spacecraft()
         spec = sc.to_native_spec()

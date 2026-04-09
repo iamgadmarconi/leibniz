@@ -76,6 +76,7 @@ pub(crate) fn build(
     env: &ResolvedEnvironment,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let PerturbationConfig::Srp {
+        occulting_body,
         cr,
         area_m2,
         mass_kg,
@@ -98,7 +99,7 @@ pub(crate) fn build(
         eclipse_model,
         sun_radius_km.raw(),
         occulting_body_radius_km.raw(),
-        env.central_body_provider().cloned(),
+        env.body_provider(&occulting_body).cloned(),
     )))
 }
 

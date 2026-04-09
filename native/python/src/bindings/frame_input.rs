@@ -7,9 +7,7 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
-use crate::bindings::{
-    py_arrays::{validate_finite_slice, validate_len_limit},
-};
+use crate::bindings::py_arrays::{validate_finite_slice, validate_len_limit};
 
 pub(crate) fn extract_frame_params(
     dict: Option<&Bound<'_, PyDict>>,

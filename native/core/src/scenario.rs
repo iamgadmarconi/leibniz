@@ -4,7 +4,7 @@ use crate::{
     atmosphere::AtmosphereConfig,
     cr3bp,
     dynamics::{
-        ModelSpec,
+        Cr3bpScaling, ModelSpec,
         perturbations::{DragConfig, PerturbationConfig, srp::EclipseModel as SrpEclipseModel},
     },
     errors::{LeibnizError, LeibnizResult},
@@ -152,20 +152,26 @@ impl DynamicsSpec {
         match self {
             Self::TwoBody { mu } => Ok(ModelSpec::TwoBody { mu: *mu }),
             Self::Cr3bp { system, mu } => {
-                let resolved_mu = match (system.as_deref(), mu) {
+                let resolved_system = system
+                    .as_deref()
+                    .map(cr3bp::systems::named_system)
+                    .transpose()?;
+                let resolved_mu = match (resolved_system, mu) {
                     (_, Some(value)) => *value,
-                    (Some(system), None) => {
-                        GravParam::new(cr3bp::systems::named_system(system)?.mu)
-                    }
+                    (Some(system), None) => GravParam::new(system.mu),
                     (None, None) => {
                         return Err(LeibnizError::validation(
                             "cr3bp dynamics requires a system or mu",
                         ));
                     }
                 };
+                let scaling = resolved_system.map(|system| Cr3bpScaling {
+                    l_star: system.distance_scale_km,
+                    t_star: system.time_scale_s(),
+                });
                 Ok(ModelSpec::Cr3bp {
                     mu: resolved_mu,
-                    scaling: None,
+                    scaling,
                 })
             }
             Self::NBody => Err(LeibnizError::validation(
@@ -556,6 +562,7 @@ impl ResolvedPerturbationSpec {
                     pole_ra,
                     pole_dec,
                 } => PerturbationConfig::ZonalHarmonics {
+                    body: spec.body.clone(),
                     body_mu: spec.body_mu,
                     body_radius: spec.body_radius,
                     j_coeffs: j_coeffs.clone(),
@@ -567,6 +574,7 @@ impl ResolvedPerturbationSpec {
                     degree,
                     order,
                 } => PerturbationConfig::Egm2008 {
+                    body: spec.body.clone(),
                     body_mu: spec.body_mu,
                     body_radius: spec.body_radius,
                     coeff_path: coeff_path.clone(),
@@ -575,6 +583,7 @@ impl ResolvedPerturbationSpec {
                 },
             },
             Self::Drag(spec) => PerturbationConfig::Drag {
+                body: spec.body.clone(),
                 drag: DragConfig {
                     cd: spacecraft.physical.cd,
                     area_m2: AreaM2::new(spacecraft.physical.area_m2),
@@ -585,6 +594,7 @@ impl ResolvedPerturbationSpec {
                 atmosphere: spec.atmosphere.clone(),
             },
             Self::Srp(spec) => PerturbationConfig::Srp {
+                occulting_body: spec.body.clone(),
                 cr: spacecraft.physical.cr,
                 area_m2: AreaM2::new(spacecraft.physical.area_m2),
                 mass_kg: MassKg::new(spacecraft.physical.mass_kg),
@@ -942,6 +952,29 @@ mod tests {
                 assert!(decl.overrides.is_none());
             }
             other => panic!("expected declarative zonal gravity variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cr3bp_dynamics_preserves_named_system_scaling_in_model_spec() {
+        let earth_moon =
+            crate::cr3bp::named_system("earth_moon").expect("earth_moon should resolve");
+        let dynamics = DynamicsSpec::Cr3bp {
+            system: Some("earth_moon".into()),
+            mu: None,
+        };
+
+        match dynamics
+            .to_model_spec()
+            .expect("cr3bp dynamics should lower to an internal model spec")
+        {
+            ModelSpec::Cr3bp { mu, scaling } => {
+                assert!((mu.raw() - earth_moon.mu).abs() < 1.0e-12);
+                let scaling = scaling.expect("named-system cr3bp should preserve scaling");
+                assert!((scaling.l_star - earth_moon.distance_scale_km).abs() < 1.0e-12);
+                assert!((scaling.t_star - earth_moon.time_scale_s()).abs() < 1.0e-12);
+            }
+            other => panic!("expected cr3bp model spec, got {other:?}"),
         }
     }
 

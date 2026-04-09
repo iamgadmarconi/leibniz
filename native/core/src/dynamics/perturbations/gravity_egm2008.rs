@@ -54,6 +54,7 @@ pub(crate) fn build(
     env: &ResolvedEnvironment,
 ) -> LeibnizResult<Box<dyn super::Perturbation>> {
     let PerturbationConfig::Egm2008 {
+        body,
         body_mu,
         body_radius,
         coeff_path,
@@ -73,14 +74,14 @@ pub(crate) fn build(
         .map_err(LeibnizError::provider_config)?;
     let field = Egm2008FieldModel::new(body_mu.raw(), body_radius.raw(), coeffs)
         .map_err(LeibnizError::provider_config)?;
-    let rot = env.central_body_rotation().ok_or_else(|| {
+    let rot = env.rotation_provider(&body).ok_or_else(|| {
         LeibnizError::ValueError(
             "egm2008 perturbation requires sampled body-fixed rotation matrices".into(),
         )
     })?;
     Ok(Box::new(GravityModelPerturbation::new(
         Box::new(field),
-        env.central_body_provider().cloned(),
+        env.body_provider(&body).cloned(),
         Some(rot.clone()),
         "gravity.egm2008",
     )))

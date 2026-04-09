@@ -63,7 +63,7 @@ impl PyPropagationRequest {
 
     #[getter]
     fn epoch_et(&self) -> Option<f64> {
-        self.scenario.nbody_epoch.or(self.scenario.epoch_et)
+        self.scenario.epoch_et
     }
 
     #[getter]
@@ -150,8 +150,7 @@ impl PyPropagationRequest {
 
     fn request_epoch(&self) -> Option<f64> {
         self.scenario
-            .nbody_epoch
-            .or(self.scenario.epoch_et)
+            .epoch_et
             .or(self.state.as_ref().and_then(|state| state.epoch))
     }
 
@@ -403,6 +402,38 @@ mod tests {
             None,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn py_propagation_request_rejects_nbody_epoch_alias_mismatch_with_state() {
+        Python::initialize();
+        let scenario = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::nbody(),
+            Some(vec!["earth".into(), "moon".into()]),
+            Some(10.0),
+            None,
+            Some("earth".into()),
+            "J2000".into(),
+            None,
+        )
+        .expect("scenario should build");
+
+        let result = PyPropagationRequest::from_parts(
+            scenario,
+            test_spacecraft(),
+            Some(test_state(Some(0.0))),
+            test_options(),
+            None,
+        );
+
+        match result {
+            Ok(_) => panic!("state epoch must match canonical scenario epoch"),
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("scenario epoch_et must match spacecraft state epoch"),
+                "unexpected error: {err}"
+            ),
+        }
     }
 
     #[test]
