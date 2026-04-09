@@ -4,7 +4,10 @@ use super::{
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
     perturbations::AccelTermSample,
     propagate_stm,
-    state::{TranslationalState6, TypedDynamics},
+    state::{DynamicsState, TranslationalState6, TypedDynamics, VariationalState42},
+    variational::{
+        augmented_rhs_from_typed, initialize_variational_state42, split_variational_state42,
+    },
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 
@@ -150,15 +153,22 @@ pub fn variational_rhs(_t: f64, phi_vec: &[f64], mu: f64, out: &mut [f64]) {
         phi_vec.len() >= 42 && out.len() >= 42,
         "variational_rhs requires phi_vec and out of length >= 42"
     );
-    let (x, y, z, vx, vy, vz) = (
-        phi_vec[36],
-        phi_vec[37],
-        phi_vec[38],
-        phi_vec[39],
-        phi_vec[40],
-        phi_vec[41],
-    );
+    let mut stm_flat = [0.0; 36];
+    stm_flat.copy_from_slice(&phi_vec[..36]);
+    let state = VariationalState42 {
+        base: TranslationalState6 {
+            position: [phi_vec[36], phi_vec[37], phi_vec[38]],
+            velocity: [phi_vec[39], phi_vec[40], phi_vec[41]],
+        },
+        stm_flat,
+    };
+    write_variational_rhs(&state, mu, out);
+}
 
+fn write_variational_rhs(state: &VariationalState42, mu: f64, out: &mut [f64]) {
+    let (base, stm_flat) = state.split();
+    let (x, y, z) = (base.position[0], base.position[1], base.position[2]);
+    let (vx, vy, vz) = (base.velocity[0], base.velocity[1], base.velocity[2]);
     // Compute Jacobian F at current position
     let f = jacobian(x, y, z, mu);
 
@@ -167,7 +177,7 @@ pub fn variational_rhs(_t: f64, phi_vec: &[f64], mu: f64, out: &mut [f64]) {
         for j in 0..6 {
             let mut s = 0.0;
             for k in 0..6 {
-                s += f[i * 6 + k] * phi_vec[k * 6 + j];
+                s += f[i * 6 + k] * stm_flat[k * 6 + j];
             }
             out[i * 6 + j] = s;
         }
@@ -201,56 +211,60 @@ impl Cr3bpVariational {
     /// Build the 42-dimensional initial state with Φ(0) = I₆ and the
     /// given physical initial condition.
     pub fn initial_state(y0: &[f64; 6]) -> [f64; 42] {
+        let base = TranslationalState6 {
+            position: [y0[0], y0[1], y0[2]],
+            velocity: [y0[3], y0[4], y0[5]],
+        };
+        let encoded = VariationalState42::with_identity_stm(base).encode();
         let mut phi0 = [0.0_f64; 42];
-        // Identity STM
-        for i in 0..6 {
-            phi0[i * 6 + i] = 1.0;
-        }
-        phi0[36..42].copy_from_slice(y0);
+        phi0.copy_from_slice(&encoded);
         phi0
+    }
+}
+
+impl TypedDynamics for Cr3bpVariational {
+    type State = VariationalState42;
+
+    fn name(&self) -> &'static str {
+        "cr3bp_variational"
+    }
+
+    fn rhs_typed(&self, _t: f64, state: &Self::State, dy: &mut [f64]) -> LeibnizResult<()> {
+        write_variational_rhs(state, self.mu, dy);
+        Ok(())
+    }
+
+    fn context(&self) -> DynamicsContext {
+        DynamicsContext::variational()
     }
 }
 
 impl VariationalDynamics for Cr3bpVariational {
     fn name(&self) -> &'static str {
-        "cr3bp_variational"
+        <Self as TypedDynamics>::name(self)
     }
 
     fn state_dim(&self) -> usize {
-        6
+        TranslationalState6::DIM
     }
 
     fn augmented_dim(&self) -> usize {
-        42
+        VariationalState42::DIM
     }
 
     fn initialize_augmented_state(&self, state: &[f64]) -> LeibnizResult<Vec<f64>> {
-        let y0: &[f64; 6] = state.try_into().map_err(|_| {
-            LeibnizError::validation("cr3bp variational dynamics require a 6D initial state")
-        })?;
-        Ok(Self::initial_state(y0).to_vec())
+        initialize_variational_state42(state)
     }
 
     fn augmented_rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        variational_rhs(t, y, self.mu, dy);
-        Ok(())
+        augmented_rhs_from_typed(self, t, y, dy)
     }
 
     fn split_augmented_state(
         &self,
         augmented_state: &[f64],
     ) -> LeibnizResult<super::StmPropagationResult> {
-        if augmented_state.len() != 42 {
-            return Err(LeibnizError::validation(format!(
-                "cr3bp variational state must have length 42, got {}",
-                augmented_state.len()
-            )));
-        }
-        Ok(super::StmPropagationResult {
-            state_dim: 6,
-            state: augmented_state[36..42].to_vec(),
-            stm: augmented_state[0..36].to_vec(),
-        })
+        split_variational_state42(augmented_state)
     }
 }
 
@@ -268,8 +282,7 @@ impl DynamicsModel for Cr3bpVariational {
     }
 
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        variational_rhs(t, y, self.mu, dy);
-        Ok(())
+        augmented_rhs_from_typed(self, t, y, dy)
     }
 }
 
@@ -441,5 +454,58 @@ impl AccelDiagnosticsProvider for Cr3bp {
         if let Some(samples) = self.accel_term_samples(y) {
             out.extend(samples);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cr3bpVariational, StmPropagationOptions, propagate_stm};
+    use crate::{
+        dynamics::{
+            DynamicsModel, DynamicsState, StmPropagationResult, TypedDynamicsAdapter,
+            state::VariationalState42,
+        },
+        integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed},
+    };
+
+    #[test]
+    fn typed_variational_path_matches_variational_propagation() {
+        let dynamics = Cr3bpVariational::new(0.012150585609624);
+        let y0 = [0.82, 0.01, -0.04, -0.015, 0.21, 0.005];
+        let tf = 0.2;
+        let steps = 48;
+
+        let bridge_result = propagate_stm(
+            &dynamics,
+            &y0,
+            tf,
+            StmPropagationOptions {
+                method: FixedStepMethod::Rk4,
+                steps,
+            },
+        )
+        .expect("variational propagation should succeed");
+
+        let adapter = TypedDynamicsAdapter::new(dynamics.clone());
+        let initial = Cr3bpVariational::initial_state(&y0);
+        let mut rhs = |t: f64, y: &[f64], dy: &mut [f64]| adapter.rhs(t, y, dy);
+        let propagated = propagate_fixed(
+            &mut rhs,
+            &initial,
+            0.0,
+            tf,
+            FixedStepOptions {
+                method: FixedStepMethod::Rk4,
+                steps,
+            },
+        )
+        .expect("typed propagation should succeed");
+
+        let state = VariationalState42::decode(&propagated).expect("state should decode");
+        let typed_result = StmPropagationResult::from_variational_state(&state);
+
+        assert_eq!(typed_result.state_dim, bridge_result.state_dim);
+        assert_eq!(typed_result.state, bridge_result.state);
+        assert_eq!(typed_result.stm, bridge_result.stm);
     }
 }
