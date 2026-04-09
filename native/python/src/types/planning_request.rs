@@ -104,11 +104,7 @@ impl PyPlanningRequest {
                 CoreFrameSpec::physical(self.scenario.frame.clone())
             }
         };
-        let epoch = self
-            .state
-            .epoch
-            .or(self.scenario.epoch_et)
-            .or(self.scenario.nbody_epoch);
+        let epoch = self.scenario.epoch_et.or(self.state.epoch);
         let time = if let Some(epoch) = epoch {
             TimeTag::EphemerisTime(epoch)
         } else {
@@ -138,5 +134,50 @@ impl PyPlanningRequest {
             ctx.inner,
         )
         .map_err(to_py_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::scenario_spec::{PyDynamicsSpec, PySpacecraftSpec, PySpacecraftState};
+
+    fn test_spacecraft() -> PySpacecraftSpec {
+        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None, None)
+            .expect("spacecraft should build")
+    }
+
+    fn test_state(epoch: Option<f64>) -> PySpacecraftState {
+        PySpacecraftState::from_parts(
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            "J2000".into(),
+            epoch,
+        )
+        .expect("state should build")
+    }
+
+    #[test]
+    fn py_planning_request_rejects_nbody_epoch_alias_mismatch_with_state() {
+        Python::initialize();
+        let scenario = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::nbody(),
+            Some(vec!["earth".into(), "moon".into()]),
+            Some(10.0),
+            None,
+            Some("earth".into()),
+            "J2000".into(),
+            None,
+        )
+        .expect("scenario should build");
+
+        let err =
+            PyPlanningRequest::from_parts(scenario, test_spacecraft(), test_state(Some(0.0)), None)
+                .expect_err("state epoch must match canonical scenario epoch");
+
+        assert!(
+            err.to_string()
+                .contains("scenario epoch_et must match spacecraft state epoch"),
+            "unexpected error: {err}"
+        );
     }
 }

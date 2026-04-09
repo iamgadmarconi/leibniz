@@ -66,21 +66,27 @@ pub(crate) fn build(
     config: PerturbationConfig,
     env: &ResolvedEnvironment,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
-    let PerturbationConfig::Drag { drag, atmosphere } = config else {
+    let PerturbationConfig::Drag {
+        body,
+        drag,
+        atmosphere,
+    } = config
+    else {
         unreachable!("drag descriptor received non-drag config")
     };
-    build_drag(drag, atmosphere, env)
+    build_drag(body, drag, atmosphere, env)
 }
 
 fn build_drag(
+    body: crate::scenario::BodyId,
     drag: DragParameters,
     atmosphere: AtmosphereConfig,
     env: &ResolvedEnvironment,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     Ok(Box::new(DragWithAtmosphereModel::new(
         drag,
-        env.central_body_provider().cloned(),
-        env.central_body_rotation().cloned(),
+        env.body_provider(&body).cloned(),
+        env.rotation_provider(&body).cloned(),
         build_atmosphere(atmosphere).map_err(LeibnizError::provider_config)?,
     )))
 }

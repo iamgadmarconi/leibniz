@@ -577,8 +577,6 @@ mod tests {
                 .as_ref()
                 .expect("propagation should succeed")
                 .trajectory
-                .as_ref()
-                .expect("trajectory should exist")
                 .clone();
 
             let trajectory =
@@ -609,8 +607,6 @@ mod tests {
                 .as_ref()
                 .expect("propagation should succeed")
                 .trajectory
-                .as_ref()
-                .expect("trajectory should exist")
                 .clone();
             let expected = trajectory
                 .inner
@@ -684,8 +680,6 @@ mod tests {
                 .as_ref()
                 .expect("propagation should succeed")
                 .trajectory
-                .as_ref()
-                .expect("trajectory should exist")
                 .clone();
             let expected_initial = trajectory
                 .inner
@@ -736,6 +730,46 @@ mod tests {
     }
 
     #[test]
+    fn propagate_batch_typed_result_to_dict_includes_canonical_trajectory_payload() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![Py::new(py, two_body_request()).unwrap()];
+            let list = PyList::new(py, &requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
+
+            let response = result.results[0]
+                .as_ref()
+                .expect("propagation should succeed")
+                .clone();
+            let response = Py::new(py, response)
+                .expect("propagation result should allocate as a Python object");
+            let payload = response
+                .bind(py)
+                .call_method0("to_dict")
+                .expect("propagation result should serialize");
+
+            let trajectory = payload
+                .get_item("trajectory")
+                .expect("trajectory key lookup should succeed");
+            let has_times = payload
+                .contains("times")
+                .expect("dict membership should succeed");
+
+            assert!(
+                trajectory.get_item("times").is_ok(),
+                "trajectory payload should expose times"
+            );
+            assert!(
+                !has_times,
+                "top-level flattened times should not be primary"
+            );
+        });
+    }
+
+    #[test]
     fn propagate_batch_typed_runs_custom_request() {
         Python::initialize();
         Python::attach(|py| {
@@ -751,15 +785,7 @@ mod tests {
             let response = result.results[0]
                 .as_ref()
                 .expect("custom propagation should succeed");
-            assert_eq!(
-                response
-                    .trajectory
-                    .as_ref()
-                    .expect("trajectory should exist")
-                    .inner
-                    .dim(),
-                4
-            );
+            assert_eq!(response.trajectory.inner.dim(), 4);
         });
     }
 
@@ -777,8 +803,6 @@ mod tests {
                 .as_ref()
                 .expect("cr3bp propagation should succeed")
                 .trajectory
-                .as_ref()
-                .expect("trajectory should exist")
                 .inner;
 
             assert_eq!(
@@ -804,11 +828,7 @@ mod tests {
             let response = result.results[0]
                 .as_ref()
                 .expect("maneuver propagation should succeed");
-            let trajectory = &response
-                .trajectory
-                .as_ref()
-                .expect("trajectory should exist")
-                .inner;
+            let trajectory = &response.trajectory.inner;
 
             assert_eq!(trajectory.n_points(), 4);
             assert_eq!(trajectory.times(), [0.0, 120.0, 240.0, 360.0]);

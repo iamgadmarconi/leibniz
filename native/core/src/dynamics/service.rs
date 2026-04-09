@@ -209,10 +209,11 @@ mod tests {
             Cr3bpScaling, DynamicsRequest, ManeuverForceSpec, ModelSpec, NBodyEphemerisData,
             PropagationDynamics,
             context::StateFrame,
-            perturbations::PerturbationConfig,
+            perturbations::{PerturbationConfig, ephemeris::EphemerisProvider},
             providers::{ResolvedDynamicsData, ResolvedEnvironment},
         },
         maneuvers::FixedGuidance,
+        scenario::BodyId,
         spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
         state_layout::StateLayout,
         units::{AngleDeg, BodyRadiusKm, GravParam},
@@ -228,12 +229,34 @@ mod tests {
 
     fn zonal_perturbation() -> PerturbationConfig {
         PerturbationConfig::ZonalHarmonics {
+            body: BodyId::new("earth").expect("body id should build"),
             body_mu: GravParam::new(398600.4418),
             body_radius: BodyRadiusKm::new(6378.137),
             j_coeffs: vec![1.08262668e-3],
             pole_ra: AngleDeg::new(0.0),
             pole_dec: AngleDeg::new(90.0),
         }
+    }
+
+    fn zero_body_provider() -> Arc<EphemerisProvider> {
+        Arc::new(
+            EphemerisProvider::new(
+                Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                Arc::<[f64]>::from(vec![0.0, 60.0]),
+            )
+            .expect("test provider should build"),
+        )
+    }
+
+    fn earth_environment_with_provider(dynamics: ResolvedDynamicsData) -> ResolvedEnvironment {
+        ResolvedEnvironment::new(
+            dynamics,
+            Some(earth_body()),
+            Vec::new(),
+            None,
+            Some(zero_body_provider()),
+            None,
+        )
     }
 
     fn nbody_model_spec() -> ModelSpec {
@@ -257,13 +280,14 @@ mod tests {
                     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0,
                 ],
                 all_n_bodies: 2,
+                body_ids: vec!["earth".into(), "moon".into()],
                 sun_body_index: None,
                 central_body_index: Some(0),
             }),
             Some(earth_body()),
             Vec::new(),
             None,
-            None,
+            Some(zero_body_provider()),
             None,
         )
     }
@@ -364,7 +388,7 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            ResolvedEnvironment::unresolved(),
+            earth_environment_with_provider(ResolvedDynamicsData::TwoBody { mu: 398600.4418 }),
             vec![zonal_perturbation()],
             Vec::new(),
             StateLayout::Translational6,
@@ -391,6 +415,7 @@ mod tests {
             ResolvedEnvironment::new(
                 ResolvedDynamicsData::Cr3bp {
                     mass_ratio: 0.0121505856,
+                    scaling: None,
                 },
                 None,
                 Vec::new(),
@@ -439,7 +464,13 @@ mod tests {
                     t_star: 375200.0,
                 }),
             },
-            ResolvedEnvironment::unresolved(),
+            earth_environment_with_provider(ResolvedDynamicsData::Cr3bp {
+                mass_ratio: 0.0121505856,
+                scaling: Some(Cr3bpScaling {
+                    l_star: 384400.0,
+                    t_star: 375200.0,
+                }),
+            }),
             vec![zonal_perturbation()],
             Vec::new(),
             StateLayout::Translational6,
@@ -492,7 +523,7 @@ mod tests {
         );
         let prepared = prepare(
             nbody_model_spec(),
-            ResolvedEnvironment::unresolved(),
+            nbody_environment(),
             vec![zonal_perturbation()],
             Vec::new(),
             StateLayout::Translational6,

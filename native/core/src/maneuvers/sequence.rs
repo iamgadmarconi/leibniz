@@ -1,10 +1,11 @@
 use super::{
     event_conditions::EventContext,
     event_search::find_nth_event,
+    prepared::{PreparedFiniteCommand, PreparedManeuverCommand, PreparedManeuverPlan},
     segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
     types::{
-        BurnTrigger, FiniteBurnDuration, FiniteBurnExecution, ImpulsiveBurnSpec, ManeuverCommand,
-        ManeuverLeg, ManeuverPlan, ManeuverTrajectory,
+        BurnTrigger, FiniteBurnDuration, FiniteBurnExecution, ImpulsiveBurnSpec, ManeuverLeg,
+        ManeuverTrajectory,
     },
 };
 /// Segment-based trajectory propagation with impulsive burns.
@@ -12,7 +13,7 @@ use super::{
 /// Supports both epoch-triggered and event-triggered burns. Epoch-triggered burns
 /// use the original segment-partitioning approach. Event-triggered burns are resolved
 /// via forward-marching propagation: propagate → detect Nth event → apply burn → repeat.
-use crate::dynamics::{DynamicsModel, PropagationDynamics};
+use crate::dynamics::DynamicsModel;
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{EventFn, IntegratorConfig},
@@ -144,28 +145,22 @@ pub fn propagate_with_maneuvers_ctx(
     )
 }
 
-pub(crate) struct PreparedFiniteBurnModel {
-    pub(crate) model: Box<dyn PropagationDynamics>,
-    pub(crate) dry_mass_kg: f64,
-}
-
 enum QueueEntry<'a> {
     Epoch {
         command_index: usize,
         epoch: f64,
-        command: &'a ManeuverCommand,
+        command: &'a PreparedManeuverCommand,
     },
     Event {
         command_index: usize,
-        command: &'a ManeuverCommand,
+        command: &'a PreparedManeuverCommand,
     },
 }
 
-pub(crate) fn propagate_plan_with_models_ctx(
-    base_model: &dyn DynamicsModel,
-    finite_models: &[Option<PreparedFiniteBurnModel>],
+pub(crate) fn propagate_prepared_plan_ctx(
+    coast_dynamics: &dyn DynamicsModel,
+    plan: &PreparedManeuverPlan,
     y0: &[f64],
-    plan: &ManeuverPlan,
     t_span: [f64; 2],
     integrator: IntegratorConfig,
     steps_per_segment: usize,
@@ -173,10 +168,10 @@ pub(crate) fn propagate_plan_with_models_ctx(
     user_event_options: EventOptions,
     event_ctx: &EventContext,
 ) -> LeibnizResult<ManeuverTrajectory> {
-    if !plan.commands().iter().any(ManeuverCommand::is_finite) {
+    if !plan.has_finite() {
         let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
         return propagate_with_maneuvers_ctx(
-            base_model,
+            coast_dynamics,
             y0,
             &burns,
             t_span,
@@ -188,15 +183,7 @@ pub(crate) fn propagate_plan_with_models_ctx(
         );
     }
 
-    if finite_models.len() != plan.len() {
-        return Err(LeibnizError::validation(format!(
-            "finite maneuver model count ({}) does not match plan command count ({})",
-            finite_models.len(),
-            plan.len()
-        )));
-    }
-
-    let dim = base_model.dim();
+    let dim = coast_dynamics.dim();
     if y0.len() != dim {
         return Err(LeibnizError::validation(format!(
             "initial state length ({}) does not match model dimension ({dim})",
@@ -233,8 +220,9 @@ pub(crate) fn propagate_plan_with_models_ctx(
 
     let mut epoch_commands = Vec::new();
     let mut event_commands = Vec::new();
-    for (command_index, command) in plan.commands().iter().enumerate() {
-        match command_trigger(command) {
+    for command in plan.commands() {
+        let command_index = command.command_index();
+        match command.trigger() {
             BurnTrigger::Epoch(epoch) => {
                 if *epoch >= t_start - 1.0e-12 && *epoch <= t_end + 1.0e-12 {
                     epoch_commands.push(QueueEntry::Epoch {
@@ -295,7 +283,7 @@ pub(crate) fn propagate_plan_with_models_ctx(
 
                 if *epoch - current_time > 1.0e-14 {
                     let leg = propagate_segment(
-                        base_model,
+                        coast_dynamics,
                         &current_state,
                         current_time,
                         *epoch,
@@ -329,7 +317,7 @@ pub(crate) fn propagate_plan_with_models_ctx(
                 *epoch
             }
             QueueEntry::Event { .. } => {
-                let BurnTrigger::Event(trigger) = command_trigger(command) else {
+                let BurnTrigger::Event(trigger) = command.trigger() else {
                     unreachable!("event queue entries must carry event triggers")
                 };
 
@@ -348,7 +336,7 @@ pub(crate) fn propagate_plan_with_models_ctx(
 
                 if search_start - current_time > 1.0e-14 {
                     let leg = propagate_segment(
-                        base_model,
+                        coast_dynamics,
                         &current_state,
                         current_time,
                         search_start,
@@ -382,7 +370,7 @@ pub(crate) fn propagate_plan_with_models_ctx(
                 }
 
                 let Some((event_time, _)) = find_nth_event(
-                    base_model,
+                    coast_dynamics,
                     &current_state,
                     current_time,
                     search_end,
@@ -404,7 +392,7 @@ pub(crate) fn propagate_plan_with_models_ctx(
 
                 if offset_time - current_time > 1.0e-14 {
                     let leg = propagate_segment(
-                        base_model,
+                        coast_dynamics,
                         &current_state,
                         current_time,
                         offset_time,
@@ -442,27 +430,23 @@ pub(crate) fn propagate_plan_with_models_ctx(
         };
 
         match command {
-            ManeuverCommand::Impulsive(burn) => {
-                let burn_origin = resolve_burn_origin(&burn.frame, start_time, event_ctx)?;
-                let dv = resolve_dv(&current_state, &burn.delta_v, &burn.frame, &burn_origin);
+            PreparedManeuverCommand::Impulsive(impulsive) => {
+                let burn_origin =
+                    resolve_burn_origin(&impulsive.burn.frame, start_time, event_ctx)?;
+                let dv = resolve_dv(
+                    &current_state,
+                    &impulsive.burn.delta_v,
+                    &impulsive.burn.frame,
+                    &burn_origin,
+                );
                 apply_dv(&mut current_state, &dv);
-                let mut applied = burn.clone();
+                let mut applied = impulsive.burn.clone();
                 applied.resolved_epoch = Some(start_time);
                 applied_burns.push(applied);
             }
-            ManeuverCommand::Finite(burn) => {
-                let prepared = finite_models
-                    .get(command_index)
-                    .and_then(Option::as_ref)
-                    .ok_or_else(|| {
-                        LeibnizError::validation(format!(
-                            "maneuver command {command_index} finite burn is missing a prepared dynamics model"
-                        ))
-                    })?;
+            PreparedManeuverCommand::Finite(finite) => {
                 let executed = execute_finite_burn(
-                    command_index,
-                    prepared,
-                    burn.duration.clone(),
+                    finite,
                     integrator,
                     steps,
                     user_event.as_mut(),
@@ -493,7 +477,7 @@ pub(crate) fn propagate_plan_with_models_ctx(
 
     if current_time < t_end - 1.0e-12 && !(hit_event && user_event_options.terminal) {
         let leg = propagate_segment(
-            base_model,
+            coast_dynamics,
             &current_state,
             current_time,
             t_end,
@@ -541,17 +525,10 @@ impl QueueEntry<'_> {
         }
     }
 
-    fn command(&self) -> &ManeuverCommand {
+    fn command(&self) -> &PreparedManeuverCommand {
         match self {
             Self::Epoch { command, .. } | Self::Event { command, .. } => command,
         }
-    }
-}
-
-fn command_trigger(command: &ManeuverCommand) -> &BurnTrigger {
-    match command {
-        ManeuverCommand::Impulsive(burn) => &burn.trigger,
-        ManeuverCommand::Finite(burn) => &burn.trigger,
     }
 }
 
@@ -567,9 +544,7 @@ struct ExecutedFiniteBurn {
 }
 
 fn execute_finite_burn(
-    command_index: usize,
-    prepared: &PreparedFiniteBurnModel,
-    duration: FiniteBurnDuration,
+    finite: &PreparedFiniteCommand,
     integrator: IntegratorConfig,
     steps: usize,
     user_event: Option<&mut EventFn<'_>>,
@@ -579,14 +554,14 @@ fn execute_finite_burn(
     t_end: f64,
     start_state: &[f64],
 ) -> LeibnizResult<ExecutedFiniteBurn> {
-    let finite_end = match duration {
+    let finite_end = match &finite.duration {
         FiniteBurnDuration::FixedSeconds(seconds) => (start_time + seconds).min(t_end),
         FiniteBurnDuration::UntilEvent(condition) => find_nth_event(
-            prepared.model.as_ref(),
+            finite.dynamics.model.as_ref(),
             start_state,
             start_time,
             t_end,
-            &condition,
+            condition,
             1,
             event_ctx,
             integrator,
@@ -595,13 +570,13 @@ fn execute_finite_burn(
         .map(|(time, _)| time)
         .unwrap_or(t_end),
         FiniteBurnDuration::UntilDepletion => {
-            find_depletion_time(prepared, start_state, start_time, t_end, integrator, steps)?
+            find_depletion_time(finite, start_state, start_time, t_end, integrator, steps)?
                 .unwrap_or(t_end)
         }
     };
 
     let leg = propagate_segment(
-        prepared.model.as_ref(),
+        finite.dynamics.model.as_ref(),
         start_state,
         start_time,
         finite_end,
@@ -639,7 +614,7 @@ fn execute_finite_burn(
         },
         final_state: end_state,
         metadata: FiniteBurnExecution {
-            command_index,
+            command_index: finite.command_index,
             start_time,
             end_time: actual_end,
             actual_duration_s: (actual_end - start_time).max(0.0),
@@ -655,7 +630,7 @@ fn execute_finite_burn(
 }
 
 fn find_depletion_time(
-    prepared: &PreparedFiniteBurnModel,
+    finite: &PreparedFiniteCommand,
     start_state: &[f64],
     start_time: f64,
     t_end: f64,
@@ -667,7 +642,7 @@ fn find_depletion_time(
     }
 
     let mut depletion = |_: f64, state: &[f64]| {
-        Ok(state.get(6).copied().unwrap_or(prepared.dry_mass_kg) - prepared.dry_mass_kg)
+        Ok(state.get(6).copied().unwrap_or(finite.dry_mass_kg) - finite.dry_mass_kg)
     };
     let mut depletion_event = EventFn::Custom(&mut depletion);
     let depletion_options = EventOptions {
@@ -677,7 +652,7 @@ fn find_depletion_time(
         gtol: 1.0e-12,
     };
     let leg = propagate_segment(
-        prepared.model.as_ref(),
+        finite.dynamics.model.as_ref(),
         start_state,
         start_time,
         t_end,
@@ -706,8 +681,9 @@ mod tests {
         events::SurfaceEvent,
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::{
-            FixedGuidance,
-            types::{BurnFrame, BurnTrigger, EventCondition, EventTrigger, FiniteBurnSpec},
+            FixedGuidance, PreparedFiniteCommand, PreparedImpulsiveCommand,
+            PreparedManeuverCommand, PreparedManeuverPlan,
+            types::{BurnFrame, BurnTrigger, EventCondition, EventTrigger},
         },
         numerics::math::norm3,
         spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
@@ -747,10 +723,10 @@ mod tests {
         }
     }
 
-    fn prepare_model(
+    fn prepare_dynamics(
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
-    ) -> Box<dyn crate::dynamics::PropagationDynamics> {
+    ) -> crate::dynamics::PreparedDynamics {
         let validated = Validatable::validate(DynamicsRequest::new(
             ModelSpec::TwoBody {
                 mu: GravParam::new(MU_EARTH),
@@ -761,9 +737,7 @@ mod tests {
             state_layout,
         ))
         .expect("dynamics request should validate");
-        DynamicsBuilder::prepare(validated)
-            .expect("dynamics request should prepare")
-            .model
+        DynamicsBuilder::prepare(validated).expect("dynamics request should prepare")
     }
 
     #[test]
@@ -1253,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_impulsive_and_finite_plan_tracks_segment_boundaries_and_metadata() {
+    fn prepared_plan_execution_uses_finite_command_dynamics() {
         let r = 7000.0;
         let v = (MU_EARTH / r).sqrt();
         let y0 = [r, 0.0, 0.0, 0.0, v, 0.0, 500.0];
@@ -1267,39 +1241,29 @@ mod tests {
             }),
             reference_mass_kg: 500.0,
         });
-        let base_model = prepare_model(Vec::new(), StateLayout::TranslationalMass7);
-        let finite_models = vec![
-            Some(PreparedFiniteBurnModel {
-                model: prepare_model(vec![thrust_force], StateLayout::TranslationalMass7),
-                dry_mass_kg: 500.0 - propulsion.total_fuel_mass(),
-            }),
-            None,
-        ];
-        let plan = ManeuverPlan::new(vec![
-            ManeuverCommand::Finite(FiniteBurnSpec {
-                thruster_throttles: vec![("main".into(), 1.0)],
+        let coast_dynamics = prepare_dynamics(Vec::new(), StateLayout::TranslationalMass7);
+        let plan = PreparedManeuverPlan::new(vec![
+            PreparedManeuverCommand::Finite(PreparedFiniteCommand {
+                command_index: 0,
                 trigger: BurnTrigger::Epoch(0.0),
                 duration: FiniteBurnDuration::FixedSeconds(30.0),
-                frame: BurnFrame::Inertial,
-                guidance: Arc::new(FixedGuidance {
-                    direction: [0.0, 1.0, 0.0],
-                    throttle: 1.0,
-                }),
+                dynamics: prepare_dynamics(vec![thrust_force], StateLayout::TranslationalMass7),
+                dry_mass_kg: 500.0 - propulsion.total_fuel_mass(),
             }),
-            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])),
-        ])
-        .expect("mixed plan should validate")
-        .into_inner();
+            PreparedManeuverCommand::Impulsive(PreparedImpulsiveCommand {
+                command_index: 1,
+                burn: ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0]),
+            }),
+        ]);
         let ctx = EventContext {
             mu: MU_EARTH,
             ..Default::default()
         };
 
-        let traj = propagate_plan_with_models_ctx(
-            base_model.as_ref(),
-            &finite_models,
-            &y0,
+        let traj = propagate_prepared_plan_ctx(
+            coast_dynamics.model.as_ref(),
             &plan,
+            &y0,
             [0.0, 120.0],
             test_integrator(),
             4,

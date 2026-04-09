@@ -48,6 +48,7 @@ pub(crate) fn build_zonal_harmonics(
     env: &ResolvedEnvironment,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let PerturbationConfig::ZonalHarmonics {
+        body,
         body_mu,
         body_radius,
         j_coeffs,
@@ -69,7 +70,7 @@ pub(crate) fn build_zonal_harmonics(
     ));
     Ok(Box::new(GravityModelPerturbation::new(
         field,
-        env.central_body_provider().cloned(),
+        env.body_provider(&body).cloned(),
         Some(pole_rotation),
         "gravity.zonal",
     )))

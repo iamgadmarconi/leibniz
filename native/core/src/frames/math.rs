@@ -154,7 +154,6 @@ pub fn spin_angle_from_pxform(rot: &[[f64; 3]; 3]) -> f64 {
     sin_a.atan2(cos_a)
 }
 
-
 /// Compute RSW rotation matrix from relative position and velocity.
 /// Rows are R (radial), S (along-track), W (cross-track) unit vectors.
 pub(crate) fn rsw_basis_from_rv(r: [f64; 3], v: [f64; 3]) -> [[f64; 3]; 3] {

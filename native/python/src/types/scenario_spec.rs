@@ -517,7 +517,6 @@ impl PyDynamicsSpec {
 pub struct PyScenarioSpec {
     pub(crate) dynamics: PyDynamicsSpec,
     pub(crate) body_names: Vec<String>,
-    pub(crate) nbody_epoch: Option<f64>,
     pub(crate) epoch_et: Option<f64>,
     pub(crate) central_body: Option<String>,
     pub(crate) frame: String,
@@ -570,6 +569,25 @@ impl PyScenarioSpec {
             self.central_body,
             self.frame
         )
+    }
+}
+
+fn canonical_scenario_epoch_et(
+    nbody_epoch: Option<f64>,
+    epoch_et: Option<f64>,
+) -> PyResult<Option<f64>> {
+    match (nbody_epoch, epoch_et) {
+        (Some(nbody_epoch), Some(epoch_et))
+            if !nbody_epoch.is_finite()
+                || !epoch_et.is_finite()
+                || (nbody_epoch - epoch_et).abs() > f64::EPSILON =>
+        {
+            Err(PyValueError::new_err(
+                "scenario uses a single canonical epoch_et; nbody_epoch and epoch_et must match when both are provided",
+            ))
+        }
+        (Some(nbody_epoch), Some(_)) | (Some(nbody_epoch), None) => Ok(Some(nbody_epoch)),
+        (None, epoch_et) => Ok(epoch_et),
     }
 }
 
@@ -827,10 +845,11 @@ impl PyScenarioSpec {
             return Err(PyValueError::new_err("scenario frame must be non-empty"));
         }
 
+        let epoch_et = canonical_scenario_epoch_et(nbody_epoch, epoch_et)?;
+
         Ok(Self {
             dynamics,
             body_names: body_names.unwrap_or_default(),
-            nbody_epoch,
             epoch_et,
             central_body,
             frame,
@@ -842,7 +861,6 @@ impl PyScenarioSpec {
         Self {
             dynamics: self.dynamics.clone(),
             body_names: self.body_names.clone(),
-            nbody_epoch: self.nbody_epoch,
             epoch_et: self.epoch_et,
             central_body: self.central_body.clone(),
             frame: self.frame.clone(),
@@ -873,11 +891,7 @@ impl PyScenarioSpec {
         CoreScenarioSpec::new(
             self.dynamics.to_core()?,
             self.frame.clone(),
-            if self.dynamics.is_nbody() {
-                self.nbody_epoch.or(self.epoch_et)
-            } else {
-                self.epoch_et
-            },
+            self.epoch_et,
             central_body,
             body_ids,
             perturbations,
@@ -1314,6 +1328,42 @@ mod tests {
         PyContext {
             inner: Context::new(spice, bodies),
         }
+    }
+
+    #[test]
+    fn py_scenario_spec_rejects_conflicting_epoch_sources() {
+        Python::initialize();
+        let err = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::nbody(),
+            Some(vec!["earth".into(), "moon".into()]),
+            Some(10.0),
+            Some(20.0),
+            Some("earth".into()),
+            "J2000".into(),
+            None,
+        )
+        .expect_err("conflicting scenario epochs should fail");
+
+        assert!(
+            err.to_string().contains("single canonical epoch_et"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn py_scenario_spec_promotes_nbody_epoch_alias_to_epoch_et() {
+        let spec = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::nbody(),
+            Some(vec!["earth".into(), "moon".into()]),
+            Some(10.0),
+            None,
+            Some("earth".into()),
+            "J2000".into(),
+            None,
+        )
+        .expect("legacy nbody epoch alias should normalize");
+
+        assert_eq!(spec.epoch_et, Some(10.0));
     }
 
     #[test]

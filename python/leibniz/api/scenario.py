@@ -143,7 +143,6 @@ class Scenario:
             raise ValidationError("Scenario has no dynamics set.")
 
         body_names: list[str] = self.body_names
-        nbody_epoch: float | None = None
 
         if isinstance(dynamics, TwoBodyDynamics):
             native_dynamics = _native.PyDynamicsSpec.two_body(dynamics.mu)
@@ -151,7 +150,10 @@ class Scenario:
             native_dynamics = _native.PyDynamicsSpec.cr3bp(dynamics.system, dynamics.mu)
         elif isinstance(dynamics, NBodyDynamics):
             body_names = list(dynamics.bodies)
-            nbody_epoch = dynamics.epoch
+            if self._epoch != dynamics.epoch:
+                raise ValidationError(
+                    "scenario epoch must match n-body dynamics epoch before native conversion."
+                )
             native_dynamics = _native.PyDynamicsSpec.nbody()
         elif isinstance(dynamics, CustomDynamics):
             native_dynamics = _native.PyDynamicsSpec.custom(
@@ -163,7 +165,6 @@ class Scenario:
         return _native.PyScenarioSpec(
             dynamics=native_dynamics,
             body_names=body_names,
-            nbody_epoch=nbody_epoch,
             epoch_et=self.epoch,
             central_body=self.central_body,
             frame=self.frame,

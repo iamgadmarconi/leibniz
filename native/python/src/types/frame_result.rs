@@ -1,6 +1,4 @@
-use native_core::{
-    coverage::{groundtrack::GroundTrack, terminator::Terminator},
-};
+use native_core::coverage::{groundtrack::GroundTrack, terminator::Terminator};
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3,
     ndarray::{Array2, Array3},
