@@ -1,13 +1,123 @@
+use std::sync::Arc;
+
 use super::{
     planner::{execute_steps, merge_steps, refine_with_primer},
     types::{ManeuverObjective, ObjectiveConstraints, PlanResult, PlanningContext, SolverStrategy},
 };
-/// ObjectivePlanner: stateful entry point for objective-based maneuver planning.
-use crate::errors::{LeibnizError, LeibnizResult};
 use crate::recipes::{
     RecipeRegistry,
     types::{RecipeInfo, StepKind},
 };
+/// ObjectivePlanner: stateful entry point for objective-based maneuver planning.
+use crate::{
+    context::Context,
+    errors::{LeibnizError, LeibnizResult},
+    integrators::{IntegratorConfig, IntegratorMethod},
+    scenario::{DynamicsSpec, ScenarioSpec},
+    transfers::mga::BodyEphemerisTable,
+};
+
+pub fn planning_context_from_scenario(
+    scenario: &ScenarioSpec,
+    state: [f64; 6],
+    state_epoch: Option<f64>,
+    ctx: Context<'_>,
+) -> LeibnizResult<PlanningContext> {
+    if let (Some(scenario_epoch), Some(spacecraft_epoch)) = (scenario.epoch_et, state_epoch)
+        && (scenario_epoch - spacecraft_epoch).abs() > f64::EPSILON
+    {
+        return Err(LeibnizError::validation(
+            "scenario epoch_et must match spacecraft state epoch when both are provided",
+        ));
+    }
+
+    let epoch = state_epoch.or(scenario.epoch_et).unwrap_or(0.0);
+    let resolve_times = [epoch, epoch + 1.0];
+    let environment = ctx.resolve_environment(scenario, &resolve_times)?;
+
+    let (mu, dynamics_mode) = match (&scenario.dynamics, environment.dynamics()) {
+        (
+            DynamicsSpec::TwoBody { .. },
+            crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu },
+        ) => (
+            *mu,
+            crate::objectives::types::DynamicsMode::TwoBody { mu: *mu },
+        ),
+        (
+            DynamicsSpec::Cr3bp { .. },
+            crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { mass_ratio },
+        ) => (
+            *mass_ratio,
+            crate::objectives::types::DynamicsMode::Cr3bp {
+                mu_star: *mass_ratio,
+            },
+        ),
+        (DynamicsSpec::NBody, crate::dynamics::providers::ResolvedDynamicsData::NBody(data)) => (
+            data.central_mu,
+            crate::objectives::types::DynamicsMode::NBody,
+        ),
+        (DynamicsSpec::Hamiltonian { .. }, _) => {
+            return Err(LeibnizError::validation(
+                "objective planning does not support hamiltonian scenario dynamics",
+            ));
+        }
+        (DynamicsSpec::Custom { .. }, _) => {
+            return Err(LeibnizError::validation(
+                "objective planning does not support custom scenario dynamics",
+            ));
+        }
+        _ => {
+            return Err(LeibnizError::runtime(
+                "scenario-backed planner context could not resolve dynamics metadata",
+            ));
+        }
+    };
+
+    Ok(PlanningContext {
+        state,
+        epoch,
+        mu,
+        dynamics_mode,
+        integrator: IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 0,
+            rtol: 1.0e-10,
+            atol: 1.0e-12,
+            max_step: f64::INFINITY,
+            min_step: 1.0e-15,
+            max_steps: 100_000,
+        },
+        body_ephemerides: planner_body_ephemerides(scenario, state_epoch, ctx)?,
+        central_body_radius: environment.central_body().map(|body| body.radius_km),
+    })
+}
+
+fn planner_body_ephemerides(
+    scenario: &ScenarioSpec,
+    state_epoch: Option<f64>,
+    ctx: Context<'_>,
+) -> LeibnizResult<Option<Arc<Vec<BodyEphemerisTable>>>> {
+    if scenario.body_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let Some(observer) = scenario.central_body.as_ref().map(|body| body.as_str()) else {
+        return Ok(None);
+    };
+    let Some(epoch) = state_epoch.or(scenario.epoch_et) else {
+        return Ok(None);
+    };
+
+    let body_names: Vec<&str> = scenario.body_ids.iter().map(|body| body.as_str()).collect();
+    let tables = ctx.bodies().build_ephemeris_tables(
+        &body_names,
+        &[epoch],
+        observer,
+        &scenario.frame,
+        &ctx,
+    )?;
+    Ok(Some(Arc::new(tables)))
+}
 
 pub struct ObjectivePlanner {
     registry: RecipeRegistry,

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import leibniz._native as _native
 
@@ -67,12 +67,14 @@ class Spacecraft:
         cd: float = 2.2,
         cr: float = 1.2,
         color: Optional[str] = None,
+        propulsion: Optional[dict[str, Any]] = None,
     ) -> None:
         self._satellite = Satellite(
             name=name, mass_kg=mass_kg, area_m2=area_m2, cd=cd, cr=cr, color=color,
         )
         self._state: Optional[StateVector] = None
         self._instruments: dict[str, Instrument] = {}
+        self._propulsion = propulsion
 
     # -- Properties ----------------------------------------------------------
 
@@ -123,14 +125,18 @@ class Spacecraft:
         y0: list[float] | None = None,
     ) -> _native.PySpacecraftSpec:
         sat = self.satellite
-        return _native.PySpacecraftSpec(
-            name=self.name,
-            mass_kg=sat.mass_kg,
-            area_m2=sat.area_m2,
-            cd=sat.cd,
-            cr=sat.cr,
-            y0=y0,
-        )
+        try:
+            return _native.PySpacecraftSpec(
+                name=self.name,
+                mass_kg=sat.mass_kg,
+                area_m2=sat.area_m2,
+                cd=sat.cd,
+                cr=sat.cr,
+                y0=y0,
+                propulsion=self._propulsion,
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
 
     def to_native_state(self) -> _native.PySpacecraftState:
         if self._state is None:

@@ -100,6 +100,7 @@ impl ResolvedEnvironment {
         self.central_body.as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn resolved_perturbations(&self) -> &[ResolvedPerturbationSpec] {
         &self.perturbations
     }
@@ -249,6 +250,7 @@ fn resolve_dynamics_data(
             Ok(ResolvedDynamicsData::Cr3bp { mass_ratio })
         }
         DynamicsSpec::Custom { .. } => Ok(ResolvedDynamicsData::None),
+        DynamicsSpec::Hamiltonian { .. } => Ok(ResolvedDynamicsData::None),
         DynamicsSpec::NBody => {
             let body_names: Vec<&str> =
                 scenario.body_ids.iter().map(|body| body.as_str()).collect();

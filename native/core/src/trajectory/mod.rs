@@ -290,7 +290,7 @@ impl Trajectory {
     /// # Errors
     ///
     /// Returns an error if the trajectory is not nondimensional, not in a
-    /// synodic frame, or has a state dimension other than 6.
+    /// synodic frame, or does not use a supported translational state layout.
     pub fn dimensionalize(&self, scaling: &Cr3bpScaling) -> LeibnizResult<Trajectory> {
         if self.units != UnitSystem::Nondimensional {
             return Err(LeibnizError::validation(
@@ -303,7 +303,19 @@ impl Trajectory {
             ));
         }
 
-        let states_6 = flat_to_states6(&self.states_flat, self.dim)?;
+        let states_6 = match self.metadata.state_layout {
+            StateLayout::Translational6 => flat_to_states6(&self.states_flat, self.dim)?,
+            StateLayout::Variational42 => {
+                return Err(LeibnizError::validation(
+                    "dimensionalization for Variational42 trajectories is not yet supported; convert the translational prefix separately",
+                ));
+            }
+            StateLayout::Arbitrary => {
+                return Err(LeibnizError::validation(
+                    "dimensionalization requires a known state layout, got Arbitrary",
+                ));
+            }
+        };
         let velocity_km_s = scaling.l_star / scaling.t_star;
 
         let (dim_states, dim_times) = dimensionalize_trajectory(
@@ -347,8 +359,8 @@ impl Trajectory {
     ///
     /// # Errors
     ///
-    /// Returns an error if `epoch_et` is missing, state dimension is not 6,
-    /// or any SPICE call fails.
+    /// Returns an error if `epoch_et` is missing, the state layout does not
+    /// support full-state frame conversion, or any SPICE call fails.
     pub fn transform_frame(&self, target: &Frame, ctx: &Context<'_>) -> LeibnizResult<Trajectory> {
         if self.frame == *target {
             return Ok(self.clone());
@@ -364,7 +376,19 @@ impl Trajectory {
             LeibnizError::validation("transform_frame requires epoch_et in trajectory metadata")
         })?;
 
-        let states_6 = flat_to_states6(&self.states_flat, self.dim)?;
+        let states_6 = match self.metadata.state_layout {
+            StateLayout::Translational6 => flat_to_states6(&self.states_flat, self.dim)?,
+            StateLayout::Variational42 => {
+                return Err(LeibnizError::validation(
+                    "frame conversion for Variational42 trajectories is not yet supported; convert the translational prefix separately",
+                ));
+            }
+            StateLayout::Arbitrary => {
+                return Err(LeibnizError::validation(
+                    "frame conversion requires a known state layout, got Arbitrary",
+                ));
+            }
+        };
         let svc = FrameTransformService::new(ctx);
 
         // Check time-independence: compute at first epoch, reuse if no
@@ -433,7 +457,19 @@ impl Trajectory {
             )
         })?;
 
-        let states_6 = flat_to_states6(&self.states_flat, self.dim)?;
+        let states_6 = match self.metadata.state_layout {
+            StateLayout::Translational6 => flat_to_states6(&self.states_flat, self.dim)?,
+            StateLayout::Variational42 => {
+                return Err(LeibnizError::validation(
+                    "local orbital frame conversion for Variational42 trajectories is not yet supported; convert the translational prefix separately",
+                ));
+            }
+            StateLayout::Arbitrary => {
+                return Err(LeibnizError::validation(
+                    "local orbital frame conversion requires a known state layout, got Arbitrary",
+                ));
+            }
+        };
 
         let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
             LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
@@ -562,6 +598,15 @@ impl Trajectory {
     /// Uses Hermite interpolation when derivative data is available on this
     /// trajectory, otherwise falls back to linear interpolation.
     ///
+    /// Layout policy:
+    /// - [`StateLayout::Translational6`]: interpolate all 6 translational
+    ///   components (Hermite or linear depending on derivative availability).
+    /// - [`StateLayout::Variational42`]: interpolate all 42 components.
+    ///   This is valid for resampling, but the STM block is interpolated
+    ///   element-wise and may not preserve symplectic structure.
+    /// - [`StateLayout::Arbitrary`]: interpolate all components without
+    ///   semantic guarantees beyond numeric continuity.
+    ///
     /// The returned trajectory does **not** carry derivatives.
     ///
     /// # Out-of-bounds behavior
@@ -608,6 +653,10 @@ impl Trajectory {
 
 /// Interpret a flat state buffer as a slice of 6-element state vectors.
 fn flat_to_states6(flat: &[f64], dim: usize) -> LeibnizResult<Vec<[f64; 6]>> {
+    debug_assert_eq!(
+        dim, 6,
+        "Translational6 trajectories must reach flat_to_states6 with dim=6"
+    );
     if dim != 6 {
         return Err(LeibnizError::validation(format!(
             "frame transforms require 6-element states, got dim={dim}",
@@ -1299,6 +1348,15 @@ mod tests {
         }
     }
 
+    fn trajectory_metadata_with_layout(state_layout: StateLayout) -> TrajectoryMetadata {
+        TrajectoryMetadata {
+            epoch_et: Some(0.0),
+            state_layout,
+            accepted_steps: 10,
+            rejected_steps: 0,
+        }
+    }
+
     #[test]
     fn dimensionalize_should_scale_positions_by_l_star() {
         let scaling = earth_moon_scaling();
@@ -1403,6 +1461,87 @@ mod tests {
             traj.metadata().rejected_steps
         );
         assert!(!result.has_derivatives());
+    }
+
+    #[test]
+    fn transform_frame_rejects_variational42_layout_with_layout_specific_error() {
+        let mock = MockSpice;
+        let bodies = crate::bodies::BodyRegistry::new();
+        let ctx = crate::context::Context::new(&mock, &bodies);
+        let target = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        );
+        let traj = Trajectory::new(
+            vec![0.0],
+            (0..42).map(|value| value as f64).collect(),
+            42,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Variational42),
+            None,
+        )
+        .unwrap();
+
+        let err = traj.transform_frame(&target, &ctx).unwrap_err().to_string();
+
+        assert!(err.contains("Variational42"), "unexpected error: {err}");
+        assert!(!err.contains("dim="), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn transform_frame_rejects_arbitrary_layout_even_with_six_state_dimension() {
+        let mock = MockSpice;
+        let bodies = crate::bodies::BodyRegistry::new();
+        let ctx = crate::context::Context::new(&mock, &bodies);
+        let target = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        );
+        let traj = Trajectory::new(
+            vec![0.0, 1.0],
+            vec![
+                7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 6990.0, 100.0, 0.0, -0.1, 7.49, 0.0,
+            ],
+            6,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Arbitrary),
+            None,
+        )
+        .unwrap();
+
+        let err = traj.transform_frame(&target, &ctx).unwrap_err().to_string();
+
+        assert!(err.contains("Arbitrary"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn sample_at_succeeds_for_variational42_layout() {
+        let times = vec![0.0, 1.0];
+        let state0: Vec<f64> = (0..42).map(|value| value as f64).collect();
+        let state1: Vec<f64> = (0..42).map(|value| value as f64 + 42.0).collect();
+        let mut states_flat = state0.clone();
+        states_flat.extend_from_slice(&state1);
+
+        let traj = Trajectory::new(
+            times,
+            states_flat,
+            42,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Variational42),
+            None,
+        )
+        .unwrap();
+
+        let result = traj.sample_at(&[0.5]).unwrap();
+        let midpoint = result.state_at_index(0).unwrap();
+
+        assert_eq!(result.metadata().state_layout, StateLayout::Variational42);
+        assert_eq!(midpoint.len(), 42);
+        assert_eq!(midpoint[0], 21.0);
+        assert_eq!(midpoint[41], 62.0);
     }
 
     #[test]

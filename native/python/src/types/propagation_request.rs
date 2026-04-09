@@ -181,6 +181,7 @@ impl PyPropagationRequest {
             }
             CoreDynamicsSpec::Cr3bp { .. }
             | CoreDynamicsSpec::TwoBody { .. }
+            | CoreDynamicsSpec::Hamiltonian { .. }
             | CoreDynamicsSpec::NBody => {
                 let state = self.state.as_ref().ok_or_else(|| {
                     PyValueError::new_err("typed requests require spacecraft state")
@@ -189,7 +190,9 @@ impl PyPropagationRequest {
                     CoreDynamicsSpec::Cr3bp { .. } => {
                         CoreFrameSpec::rotating_nondimensional(self.scenario.frame.clone())
                     }
-                    CoreDynamicsSpec::TwoBody { .. } | CoreDynamicsSpec::NBody => {
+                    CoreDynamicsSpec::TwoBody { .. }
+                    | CoreDynamicsSpec::Hamiltonian { .. }
+                    | CoreDynamicsSpec::NBody => {
                         CoreFrameSpec::physical(self.scenario.frame.clone())
                     }
                     CoreDynamicsSpec::Custom { .. } => unreachable!(),
@@ -200,9 +203,9 @@ impl PyPropagationRequest {
                     let t0 = options.t_eval.first().copied().unwrap_or(0.0);
                     match &scenario.dynamics {
                         CoreDynamicsSpec::Cr3bp { .. } => TimeTag::Nondimensional(t0),
-                        CoreDynamicsSpec::TwoBody { .. } | CoreDynamicsSpec::NBody => {
-                            TimeTag::RelativeSeconds(t0)
-                        }
+                        CoreDynamicsSpec::TwoBody { .. }
+                        | CoreDynamicsSpec::Hamiltonian { .. }
+                        | CoreDynamicsSpec::NBody => TimeTag::RelativeSeconds(t0),
                         CoreDynamicsSpec::Custom { .. } => unreachable!(),
                     }
                 };
@@ -235,7 +238,7 @@ mod tests {
     };
 
     fn test_spacecraft() -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None)
+        PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None, None)
             .expect("spacecraft should build")
     }
 
@@ -506,8 +509,15 @@ mod tests {
 
             assert!(core_request.spacecraft.is_some());
             assert!(core_request.initial_state.is_some());
-            assert_eq!(core_request.central_body.as_deref(), Some("earth"));
-            assert_eq!(core_request.epoch_et, Some(0.0));
+            let scenario = core_request
+                .scenario
+                .as_ref()
+                .expect("scenario-backed request should store the scenario");
+            assert_eq!(scenario.epoch_et, Some(0.0));
+            assert_eq!(
+                scenario.central_body.as_ref().map(|body| body.as_str()),
+                Some("earth")
+            );
         });
     }
 
@@ -580,6 +590,7 @@ mod tests {
                 2.2,
                 1.2,
                 Some(vec![1.0, 0.0, 0.0, 1.0]),
+                None,
             )
             .expect("spacecraft should build");
             let req = PyPropagationRequest::from_parts(

@@ -122,6 +122,30 @@ class TestNativeConversion:
         assert isinstance(spec, _native.PySpacecraftSpec)
         assert isinstance(state, _native.PySpacecraftState)
 
+    def test_spacecraft_to_native_spec_accepts_explicit_propulsion(self):
+        sc = Spacecraft(
+            "thruster-bus",
+            mass_kg=500.0,
+            area_m2=10.0,
+            propulsion={
+                "thrusters": [
+                    {
+                        "name": "RCS-1",
+                        "position_b": [0.5, 0.0, 0.0],
+                        "direction_b": [0.0, 0.0, 1.0],
+                        "max_thrust_n": 22.0,
+                        "isp_s": 220.0,
+                    }
+                ],
+                "tanks": [{"name": "main-tank", "fuel_mass_kg": 12.0}],
+                "thruster_tank_map": [0],
+            },
+        )
+
+        spec = sc.to_native_spec()
+
+        assert isinstance(spec, _native.PySpacecraftSpec)
+
     def test_spacecraft_to_native_state_no_state_raises(self):
         sc = Spacecraft("empty")
         with pytest.raises(ValidationError, match="no state"):

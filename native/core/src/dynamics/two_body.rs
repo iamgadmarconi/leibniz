@@ -1,14 +1,9 @@
-use std::collections::HashMap;
-
 use super::{
     AccelDiagnosticsProvider, DynamicsContext, DynamicsModel,
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
     perturbations::AccelTermSample,
 };
-use crate::{
-    errors::{LeibnizError, LeibnizResult},
-    units::GravParam,
-};
+use crate::errors::{LeibnizError, LeibnizResult};
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {
@@ -19,18 +14,8 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
         state_names: &["x", "y", "z", "vx", "vy", "vz"],
         description: "Keplerian two-body dynamics with gravitational parameter mu",
         input_kind: ModelInputKind::ScalarParams,
-        parse_scalar_params,
         build,
     }
-}
-
-fn parse_scalar_params(params: &HashMap<String, f64>) -> LeibnizResult<ModelSpec> {
-    let mu = *params
-        .get("mu")
-        .ok_or_else(|| LeibnizError::model_config("missing required parameter 'mu'"))?;
-    Ok(ModelSpec::TwoBody {
-        mu: GravParam::new(mu),
-    })
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {

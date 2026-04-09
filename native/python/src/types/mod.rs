@@ -11,6 +11,7 @@ pub mod frames;
 pub mod integrator;
 pub mod maneuver_plan;
 pub mod objectives;
+pub mod planning_request;
 pub mod propagation_options;
 pub mod propagation_request;
 pub mod result;
@@ -71,6 +72,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<objectives::ObjectivePlanResult>()?;
     m.add_class::<objectives::ObjectiveBurnResult>()?;
     m.add_class::<objectives::ObjectiveStepResult>()?;
+    m.add_class::<planning_request::PyPlanningRequest>()?;
     m.add_class::<result::PropagationResult>()?;
     m.add_class::<result::ManeuverResult>()?;
     m.add_class::<result::AccelerationDiagnostics>()?;

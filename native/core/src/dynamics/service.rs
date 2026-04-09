@@ -5,7 +5,9 @@ use super::{
     providers::ResolvedEnvironment,
     request::DynamicsRequest,
 };
-use crate::{errors::LeibnizResult, observability::run_observed, validation::Validated};
+use crate::{
+    errors::LeibnizResult, jit::JitSystem, observability::run_observed, validation::Validated,
+};
 
 pub struct DynamicsBuilder;
 
@@ -30,14 +32,23 @@ impl DynamicsBuilder {
         })
     }
 
-    pub fn build_model(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-        ModelFactory::build(spec)
+    pub(crate) fn build_model(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+        match spec {
+            ModelSpec::Custom {
+                equations,
+                constants,
+            } => {
+                let expr_refs = equations.iter().map(String::as_str).collect::<Vec<_>>();
+                Ok(Box::new(JitSystem::compile(&expr_refs, constants)?))
+            }
+            _ => ModelFactory::build(spec),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::HashMap, sync::Arc};
 
     use super::DynamicsBuilder;
     use crate::{
@@ -294,5 +305,26 @@ mod tests {
                 || (perturbed_dy[4] - base_dy[4]).abs() > 1.0e-12
                 || (perturbed_dy[5] - base_dy[5]).abs() > 1.0e-12
         );
+    }
+
+    #[test]
+    fn prepares_custom_model_spec_without_bypassing_builder() {
+        let prepared = prepare(
+            ModelSpec::Custom {
+                equations: vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
+                constants: HashMap::new(),
+            },
+            ResolvedEnvironment::unresolved(),
+            Vec::new(),
+        );
+
+        let dy = rhs(prepared.model.as_ref(), 0.0, &[1.0, 0.0, 0.0, 1.0]);
+
+        assert_eq!(prepared.model.dim(), 4);
+        assert_eq!(dy, vec![0.0, 1.0, -1.0, -0.0]);
+        assert!(matches!(
+            prepared.environment.dynamics(),
+            ResolvedDynamicsData::None
+        ));
     }
 }
