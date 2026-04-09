@@ -79,7 +79,7 @@ impl PyPropagationRequest {
     fn __repr__(&self) -> String {
         format!(
             "PyPropagationRequest(dynamics={}, y0_len={}, t_eval_len={}, has_maneuver_plan={})",
-            self.scenario.dynamics_type,
+            self.scenario.dynamics.kind_name(),
             self.request_state_vector()
                 .map(|state| state.len())
                 .unwrap_or(0),
@@ -119,7 +119,7 @@ impl PyPropagationRequest {
             ));
         }
 
-        if scenario.dynamics_type == "custom" {
+        if scenario.dynamics.is_custom() {
             if spacecraft.y0.as_ref().is_none_or(|state| state.is_empty()) {
                 return Err(PyValueError::new_err(
                     "custom typed requests require spacecraft.y0",
@@ -234,7 +234,7 @@ mod tests {
     use super::*;
     use crate::types::{
         propagation_options::{DiagnosticsConfig, PyPropagationOptions},
-        scenario_spec::{PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
+        scenario_spec::{PyDynamicsSpec, PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
     };
 
     fn test_spacecraft() -> PySpacecraftSpec {
@@ -253,12 +253,7 @@ mod tests {
 
     fn test_scenario() -> PyScenarioSpec {
         PyScenarioSpec::from_parts(
-            "two_body",
-            Some(398600.4418),
-            None,
-            None,
-            None,
-            None,
+            PyDynamicsSpec::two_body(398600.4418),
             Some(vec!["earth".into()]),
             None,
             Some(0.0),
@@ -332,7 +327,7 @@ mod tests {
             assert_eq!(req.options.t_eval, options.t_eval);
             assert_eq!(req.scenario.epoch_et, Some(0.0));
             assert_eq!(req.scenario.central_body.as_deref(), Some("earth"));
-            assert_eq!(req.scenario.dynamics_type, "two_body");
+            assert_eq!(req.scenario.dynamics.kind_name(), "two_body");
         });
     }
 
@@ -341,12 +336,7 @@ mod tests {
         Python::initialize();
         Python::attach(|_py| {
             let scenario = PyScenarioSpec::from_parts(
-                "cr3bp",
-                None,
-                Some("earth_moon".into()),
-                None,
-                None,
-                None,
+                PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
                 None,
                 None,
                 None,
@@ -382,19 +372,14 @@ mod tests {
                 None,
             )
             .unwrap();
-            assert_eq!(req.scenario.dynamics_type, "cr3bp");
+            assert_eq!(req.scenario.dynamics.kind_name(), "cr3bp");
         });
     }
 
     #[test]
     fn py_propagation_request_frame_mismatch_fails() {
         let scenario = PyScenarioSpec::from_parts(
-            "two_body",
-            Some(398600.4418),
-            None,
-            None,
-            None,
-            None,
+            PyDynamicsSpec::two_body(398600.4418),
             Some(vec!["earth".into()]),
             None,
             Some(0.0),
@@ -526,12 +511,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let scenario = PyScenarioSpec::from_parts(
-                "nbody",
-                None,
-                None,
-                None,
-                None,
-                None,
+                PyDynamicsSpec::nbody(),
                 Some(vec!["earth".into(), "moon".into(), "sun".into()]),
                 Some(0.0),
                 Some(0.0),
@@ -564,17 +544,10 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let scenario = PyScenarioSpec::from_parts(
-                "custom",
-                None,
-                None,
-                None,
-                Some(vec![
-                    "y[2]".into(),
-                    "y[3]".into(),
-                    "-y[0]".into(),
-                    "-y[1]".into(),
-                ]),
-                Some(HashMap::new()),
+                PyDynamicsSpec::custom(
+                    vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
+                    HashMap::new(),
+                ),
                 None,
                 None,
                 Some(0.0),
@@ -630,12 +603,7 @@ mod tests {
     #[test]
     fn py_custom_propagation_request_requires_spacecraft_y0() {
         let scenario = PyScenarioSpec::from_parts(
-            "custom",
-            None,
-            None,
-            None,
-            Some(vec!["y[0]".into()]),
-            Some(HashMap::new()),
+            PyDynamicsSpec::custom(vec!["y[0]".into()], HashMap::new()),
             None,
             None,
             Some(0.0),

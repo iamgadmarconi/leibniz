@@ -109,6 +109,8 @@ class TestNativeConversion:
         scenario = _leo_scenario()
         spec = scenario.to_native_spec()
         assert isinstance(spec, _native.PyScenarioSpec)
+        assert isinstance(spec.dynamics, _native.PyDynamicsSpec)
+        assert spec.dynamics.kind == "two_body"
 
     def test_scenario_to_native_spec_no_dynamics_raises(self):
         scenario = Scenario(epoch=0.0).add_body("earth")

@@ -47,7 +47,7 @@ impl PyPlanningRequest {
     fn __repr__(&self) -> String {
         format!(
             "PyPlanningRequest(dynamics={}, frame={}, has_prior_burns={})",
-            self.scenario.dynamics_type,
+            self.scenario.dynamics.kind_name(),
             self.scenario.frame,
             self.prior_burns.is_some()
         )

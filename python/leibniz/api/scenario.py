@@ -142,35 +142,26 @@ class Scenario:
         if dynamics is None:
             raise ValidationError("Scenario has no dynamics set.")
 
-        dynamics_type = dynamics.type
-        mu: float | None = None
-        cr3bp_system: str | None = None
-        cr3bp_mu: float | None = None
-        custom_equations: list[str] | None = None
-        custom_constants: dict[str, float] | None = None
         body_names: list[str] = self.body_names
         nbody_epoch: float | None = None
 
         if isinstance(dynamics, TwoBodyDynamics):
-            mu = dynamics.mu
+            native_dynamics = _native.PyDynamicsSpec.two_body(dynamics.mu)
         elif isinstance(dynamics, CR3BPDynamics):
-            cr3bp_system = dynamics.system
-            cr3bp_mu = dynamics.mu
+            native_dynamics = _native.PyDynamicsSpec.cr3bp(dynamics.system, dynamics.mu)
         elif isinstance(dynamics, NBodyDynamics):
             body_names = list(dynamics.bodies)
             nbody_epoch = dynamics.epoch
+            native_dynamics = _native.PyDynamicsSpec.nbody()
         elif isinstance(dynamics, CustomDynamics):
-            custom_equations = list(dynamics.equations)
-            custom_constants = dict(dynamics.constants)
+            native_dynamics = _native.PyDynamicsSpec.custom(
+                list(dynamics.equations),
+                dict(dynamics.constants),
+            )
 
         perturbations = self.native_perturbations
         return _native.PyScenarioSpec(
-            dynamics_type=dynamics_type,
-            mu=mu,
-            cr3bp_system=cr3bp_system,
-            cr3bp_mu=cr3bp_mu,
-            custom_equations=custom_equations,
-            custom_constants=custom_constants,
+            dynamics=native_dynamics,
             body_names=body_names,
             nbody_epoch=nbody_epoch,
             epoch_et=self.epoch,

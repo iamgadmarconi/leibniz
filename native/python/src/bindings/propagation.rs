@@ -210,7 +210,7 @@ mod tests {
         maneuver_plan::PyManeuverPlan,
         propagation_options::PyPropagationOptions,
         propagation_request::PyPropagationRequest,
-        scenario_spec::{PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
+        scenario_spec::{PyDynamicsSpec, PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
     };
 
     #[derive(Clone, Copy)]
@@ -311,12 +311,7 @@ mod tests {
     fn two_body_request() -> PyPropagationRequest {
         PyPropagationRequest::from_parts(
             PyScenarioSpec::from_parts(
-                "two_body",
-                Some(398600.4418),
-                None,
-                None,
-                None,
-                None,
+                PyDynamicsSpec::two_body(398600.4418),
                 Some(vec!["earth".into()]),
                 None,
                 Some(0.0),
@@ -343,12 +338,7 @@ mod tests {
     fn cr3bp_request() -> PyPropagationRequest {
         PyPropagationRequest::from_parts(
             PyScenarioSpec::from_parts(
-                "cr3bp",
-                None,
-                Some("earth_moon".into()),
-                None,
-                None,
-                None,
+                PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
                 None,
                 None,
                 None,
@@ -375,12 +365,7 @@ mod tests {
     fn nbody_request(body_names: Vec<String>, central_body: &str) -> PyPropagationRequest {
         PyPropagationRequest::from_parts(
             PyScenarioSpec::from_parts(
-                "nbody",
-                None,
-                None,
-                None,
-                None,
-                None,
+                PyDynamicsSpec::nbody(),
                 Some(body_names),
                 Some(0.0),
                 Some(0.0),
@@ -407,17 +392,10 @@ mod tests {
     fn custom_request() -> PyPropagationRequest {
         PyPropagationRequest::from_parts(
             PyScenarioSpec::from_parts(
-                "custom",
-                None,
-                None,
-                None,
-                Some(vec![
-                    "y[2]".into(),
-                    "y[3]".into(),
-                    "-y[0]".into(),
-                    "-y[1]".into(),
-                ]),
-                Some(HashMap::new()),
+                PyDynamicsSpec::custom(
+                    vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
+                    HashMap::new(),
+                ),
                 None,
                 None,
                 Some(0.0),
@@ -448,12 +426,7 @@ mod tests {
 
         PyPropagationRequest::from_parts(
             PyScenarioSpec::from_parts(
-                "two_body",
-                Some(398600.4418),
-                None,
-                None,
-                None,
-                None,
+                PyDynamicsSpec::two_body(398600.4418),
                 Some(vec!["earth".into()]),
                 None,
                 Some(0.0),
