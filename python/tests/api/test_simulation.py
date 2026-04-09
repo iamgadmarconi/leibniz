@@ -2,6 +2,7 @@
 
 import pytest
 import numpy as np
+from types import SimpleNamespace
 
 import leibniz._native as _native
 from leibniz.api.scenario import Scenario
@@ -19,6 +20,16 @@ MU_EARTH = 398600.4418
 LEO_STATE = [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]
 ONE_ORBIT = 2 * np.pi * np.sqrt(6678.0**3 / MU_EARTH)
 
+LEGACY_PROPAGATION_BINDING_PARTS = [
+    ["integrate", "native"],
+    ["integrate", "nbody"],
+    ["integrate", "native", "with", "maneuvers"],
+    ["integrate", "nbody", "with", "maneuvers"],
+    ["integrate", "batch"],
+    ["integrate", "batch", "heterogeneous"],
+    ["propagate", "scenario", "batch"],
+]
+
 
 def _leo_scenario() -> Scenario:
     return (
@@ -32,6 +43,45 @@ def _leo_spacecraft(name: str = "sat") -> Spacecraft:
     sc = Spacecraft(name, mass_kg=500.0)
     sc.set_state(LEO_STATE, epoch=0.0)
     return sc
+
+
+def _dummy_native_batch_results(
+    count: int,
+    *,
+    num_points: int = 2,
+    resolved_maneuver_epochs: list[float] | None = None,
+):
+    trajectory = _native.Trajectory(
+        np.array([0.0, 1.0], dtype=np.float64),
+        np.array(
+            [
+                [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        central_body="earth",
+        epoch_et=0.0,
+    )
+    if num_points != 2:
+        trajectory = trajectory.resample(num_points)
+    native_result = SimpleNamespace(
+        trajectory=trajectory,
+        accel_diagnostics=None,
+        resolved_maneuver_epochs=np.array(resolved_maneuver_epochs or [], dtype=np.float64),
+    )
+    return SimpleNamespace(
+        results=[native_result for _ in range(count)],
+        errors=[None] * count,
+    )
+
+
+def _guard_legacy_propagation_bindings(monkeypatch):
+    def fail_legacy_binding(*args, **kwargs):
+        raise AssertionError("legacy propagation binding should not be used")
+
+    for parts in LEGACY_PROPAGATION_BINDING_PARTS:
+        monkeypatch.setattr(_native, "_".join(parts), fail_legacy_binding, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +191,43 @@ class TestSimulationRun:
 
 
 class TestSimulationWithBurns:
+    def test_planner_burns_flow_through_typed_batch_binding(self, monkeypatch):
+        calls: dict[str, object] = {}
+        captured_burns: dict[str, object] = {}
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            calls["requests"] = requests
+            calls["ctx"] = ctx
+            calls["max_threads"] = max_threads
+            return _dummy_native_batch_results(
+                1,
+                num_points=2,
+                resolved_maneuver_epochs=[3000.0],
+            )
+
+        original_to_native_spec = Spacecraft.to_native_spec
+
+        def tracking_to_native_spec(self, burns=None):
+            captured_burns[self.name] = burns
+            return original_to_native_spec(self, burns=burns)
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        monkeypatch.setattr(Spacecraft, "to_native_spec", tracking_to_native_spec)
+        _guard_legacy_propagation_bindings(monkeypatch)
+
+        sim = Simulation(_leo_scenario())
+        planner = Planner()
+        planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
+        sim.add_spacecraft(_leo_spacecraft(), planner=planner)
+
+        result = sim.run(time_span=(0, ONE_ORBIT), num_points=2)
+
+        requests = calls["requests"]
+        assert len(requests) == 1
+        assert isinstance(requests[0], _native.PyPropagationRequest)
+        assert len(captured_burns["sat"]) == 1
+        assert result.resolved_maneuver_epochs() == [3000.0]
+
     def test_planner_with_epoch_burn(self):
         sim = Simulation(_leo_scenario())
         planner = Planner()
