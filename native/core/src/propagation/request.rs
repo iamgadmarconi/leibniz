@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     dynamics::{
-        DynamicsRequest, DynamicsService, ModelSpec, PropagationDynamics,
+        DynamicsBuilder, DynamicsRequest, ModelSpec, PropagationDynamics,
         build_hamiltonian_model_spec, build_n_body_model_spec, perturbations::PerturbationConfig,
         providers::ResolvedEnvironment,
     },
@@ -51,7 +51,7 @@ pub enum PropagationModel {
 impl PropagationModel {
     pub fn build(self) -> LeibnizResult<Box<dyn PropagationDynamics>> {
         match self {
-            Self::Spec(spec) => DynamicsService::build_model(&spec),
+            Self::Spec(spec) => DynamicsBuilder::build_model(&spec),
             Self::Scenario(_) => Err(LeibnizError::runtime(
                 "scenario-backed propagation requires Context-backed preparation",
             )),
@@ -256,7 +256,6 @@ impl PropagationRequest {
             .central_body
             .as_ref()
             .map(|body| body.as_str().to_string());
-        let perturbations = scenario.to_perturbation_configs(&spacecraft);
         let stored_options = options.clone();
 
         let request = Self {
@@ -268,7 +267,7 @@ impl PropagationRequest {
             y0,
             t_eval: options.t_eval.clone(),
             integrator: options.integrator.clone(),
-            perturbations,
+            perturbations: Vec::new(),
             event: EventLocator::from_native(
                 options.event.event_type.as_deref(),
                 options.event.event_component,
@@ -343,7 +342,6 @@ impl PropagationRequest {
             .central_body
             .as_ref()
             .map(|body| body.as_str().to_string());
-        let perturbations = scenario.to_perturbation_configs(&spacecraft);
         let stored_options = options.clone();
 
         let mut request = Self::from_typed_parts_unvalidated(
@@ -354,7 +352,7 @@ impl PropagationRequest {
                 y0: Vec::new(),
                 t_eval: options.t_eval.clone(),
                 integrator: options.integrator.clone(),
-                perturbations,
+                perturbations: Vec::new(),
                 event: options.event.clone(),
                 diagnostics: options.diagnostics,
                 maneuver_plan,
@@ -548,11 +546,16 @@ impl PropagationRequest {
         }
         if let Some(initial_state) = &self.initial_state {
             initial_state.validate()?;
-            if initial_state.expected_dim() != model_dim {
+            let initial_state_dim = initial_state.expected_dim().ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "initial_state layout ({:?}) does not declare a fixed dimension",
+                    initial_state.state_layout
+                ))
+            })?;
+            if initial_state_dim != model_dim {
                 return Err(LeibnizError::validation(format!(
-                    "initial_state layout ({}) does not match model dimension ({})",
-                    initial_state.expected_dim(),
-                    model_dim
+                    "initial_state layout dimension ({}) does not match model dimension ({})",
+                    initial_state_dim, model_dim
                 )));
             }
             if initial_state.to_state_vector() != self.y0 {
@@ -647,12 +650,9 @@ mod tests {
         dynamics::{ModelSpec, perturbations::PerturbationConfig},
         integrators::{IntegratorConfig, IntegratorMethod},
         polynomial::{IndexTables, algebra::C64, ops},
-        scenario::{
-            BodyId, DynamicsSpec, GravityModel, GravityPerturbationSpec, PerturbationSpec,
-            ScenarioSpec,
-        },
+        scenario::{BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
-        units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
+        units::{AreaM2, BodyRadiusKm, GravParam, MassKg},
     };
 
     fn base_request() -> PropagationRequest {
@@ -987,15 +987,10 @@ mod tests {
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
             vec![BodyId::new("earth").expect("body id should build")],
-            vec![PerturbationSpec::Gravity(GravityPerturbationSpec {
+            vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
                 body: BodyId::new("earth").expect("body id should build"),
-                body_mu: GravParam::new(398600.4418),
-                body_radius: BodyRadiusKm::new(6378.0),
-                model: GravityModel::Zonal {
-                    j_coeffs: vec![1.08263e-3],
-                    pole_ra: AngleDeg::new(0.0),
-                    pole_dec: AngleDeg::new(90.0),
-                },
+                degree: 2,
+                overrides: None,
             })],
         )
         .expect("scenario should build");
@@ -1049,10 +1044,67 @@ mod tests {
             Some(EventLocator::PlaneCrossing { component: 2, value })
                 if value.abs() < 1e-12
         ));
-        assert!(matches!(
-            request.perturbations.first(),
-            Some(PerturbationConfig::ZonalHarmonics { .. })
-        ));
+        assert!(request.perturbations.is_empty());
+    }
+
+    #[test]
+    fn scenario_backed_requests_defer_perturbation_materialization_until_prepare() {
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
+                body: BodyId::new("earth").expect("body id should build"),
+                degree: 2,
+                overrides: None,
+            })],
+        )
+        .expect("scenario should build");
+        let options = crate::propagation::PropagationOptions::new(
+            vec![0.0, 3600.0],
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 4,
+                rtol: 1e-9,
+                atol: 1e-9,
+                max_step: 10.0,
+                min_step: 1e-12,
+                max_steps: 100,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            state,
+            options,
+            ManeuverPlan::default(),
+            EventContext::default(),
+        )
+        .expect("typed scenario request should build");
+
+        assert!(
+            request.perturbations.is_empty(),
+            "scenario-backed requests should defer perturbation configs until preparation"
+        );
     }
 
     #[test]

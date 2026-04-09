@@ -3,13 +3,15 @@ use std::{fmt, time::Instant};
 use rayon::prelude::*;
 
 use super::{
-    request::PropagationRequest,
-    service::{PropagationResponse, PropagationService},
+    request::{PropagationModel, PropagationRequest},
+    service::{PreparedPropagation, PropagationResponse, PropagationService, resolve_scenario},
 };
 use crate::{
     context::Context,
+    dynamics::{ModelSpec, providers::ResolvedEnvironment},
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
+    scenario::{DynamicsSpec, ScenarioSpec},
 };
 
 /// Maximum number of items in a single batch.
@@ -39,6 +41,105 @@ impl BatchItemResult {
             Self::Ok(r) => r,
             Self::Err(e) => panic!("called unwrap on BatchItemResult::Err: {e}"),
         }
+    }
+}
+
+struct ScenarioGroup {
+    scenario: ScenarioSpec,
+    t_span: [f64; 2],
+    indices: Vec<usize>,
+}
+
+enum BatchWorkItem {
+    SharedResolved {
+        index: usize,
+        request: PropagationRequest,
+        environment: ResolvedEnvironment,
+        model_spec: ModelSpec,
+    },
+    Independent {
+        index: usize,
+        request: PropagationRequest,
+    },
+}
+
+fn partition_by_scenario(requests: &[PropagationRequest]) -> Vec<ScenarioGroup> {
+    let mut groups: Vec<ScenarioGroup> = Vec::new();
+
+    for (index, request) in requests.iter().enumerate() {
+        let Some(scenario) = shared_scenario(request) else {
+            continue;
+        };
+
+        let t_span = request_time_span(request);
+        if let Some(group) = groups.iter_mut().find(|group| group.scenario == *scenario) {
+            group.t_span[0] = group.t_span[0].min(t_span[0]);
+            group.t_span[1] = group.t_span[1].max(t_span[1]);
+            group.indices.push(index);
+            continue;
+        }
+
+        groups.push(ScenarioGroup {
+            scenario: scenario.clone(),
+            t_span,
+            indices: vec![index],
+        });
+    }
+
+    groups
+}
+
+fn shared_scenario(request: &PropagationRequest) -> Option<&ScenarioSpec> {
+    match &request.model {
+        PropagationModel::Scenario(scenario)
+            if !matches!(&scenario.dynamics, DynamicsSpec::Custom { .. }) =>
+        {
+            Some(scenario.as_ref())
+        }
+        _ => None,
+    }
+}
+
+fn request_time_span(request: &PropagationRequest) -> [f64; 2] {
+    let start = request.t_eval.first().copied().unwrap_or(0.0);
+    let end = request.t_eval.last().copied().unwrap_or(start);
+    [start, end]
+}
+
+fn clone_batch_error(error: &LeibnizError) -> LeibnizError {
+    match error {
+        LeibnizError::Validation(message) => LeibnizError::validation(message.clone()),
+        LeibnizError::Config(message) => LeibnizError::config(message.clone()),
+        LeibnizError::Integration(message) => LeibnizError::integration(message.clone()),
+        LeibnizError::Runtime(message) => LeibnizError::runtime(message.clone()),
+        LeibnizError::ValueError(message) => LeibnizError::value_error(message.clone()),
+        LeibnizError::External(error) => LeibnizError::runtime(error.to_string()),
+    }
+}
+
+fn run_work_item(work_item: BatchWorkItem, ctx: Context<'_>) -> (usize, BatchItemResult) {
+    match work_item {
+        BatchWorkItem::SharedResolved {
+            index,
+            request,
+            environment,
+            model_spec,
+        } => (
+            index,
+            match PreparedPropagation::from_resolved(request, environment, model_spec)
+                .and_then(PropagationService::run)
+            {
+                Ok(response) => BatchItemResult::Ok(response),
+                Err(error) => BatchItemResult::Err(error),
+            },
+        ),
+        BatchWorkItem::Independent { index, request } => (
+            index,
+            match PropagationService::propagate(request, ctx) {
+                Ok(response) => BatchItemResult::Ok(response),
+                Err(error) => BatchItemResult::Err(error),
+            },
+        ),
     }
 }
 
@@ -133,18 +234,47 @@ impl BatchPropagationService {
         run_observed("propagation.batch", || -> LeibnizResult<_> {
             let started = Instant::now();
 
-            let run_one = |req: PropagationRequest| -> BatchItemResult {
-                match PropagationService::propagate(req, ctx) {
-                    Ok(resp) => BatchItemResult::Ok(resp),
-                    Err(e) => BatchItemResult::Err(e),
-                }
-            };
+            let groups = partition_by_scenario(&requests);
+            let mut request_slots = requests.into_iter().map(Some).collect::<Vec<_>>();
+            let mut results = (0..request_slots.len()).map(|_| None).collect::<Vec<_>>();
+            let mut work_items = Vec::new();
 
-            let results: Vec<BatchItemResult> = match max_threads {
-                Some(1) => {
-                    // Sequential fallback — useful for debugging
-                    requests.into_iter().map(run_one).collect()
+            for group in groups {
+                match resolve_scenario(&group.scenario, &group.t_span, ctx) {
+                    Ok((environment, model_spec)) => {
+                        for index in group.indices {
+                            let request = request_slots[index]
+                                .take()
+                                .expect("grouped request must be available");
+                            work_items.push(BatchWorkItem::SharedResolved {
+                                index,
+                                request,
+                                environment: environment.clone(),
+                                model_spec: model_spec.clone(),
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        for index in group.indices {
+                            request_slots[index].take();
+                            results[index] = Some(BatchItemResult::Err(clone_batch_error(&error)));
+                        }
+                    }
                 }
+            }
+
+            for (index, request) in request_slots.into_iter().enumerate() {
+                let Some(request) = request else {
+                    continue;
+                };
+                work_items.push(BatchWorkItem::Independent { index, request });
+            }
+
+            let completed_work: Vec<(usize, BatchItemResult)> = match max_threads {
+                Some(1) => work_items
+                    .into_iter()
+                    .map(|work_item| run_work_item(work_item, ctx))
+                    .collect(),
                 Some(n) => {
                     // Build a scoped thread pool with a capped thread count
                     let pool = rayon::ThreadPoolBuilder::new()
@@ -153,13 +283,27 @@ impl BatchPropagationService {
                         .map_err(|e| {
                             LeibnizError::Runtime(format!("failed to create thread pool: {e}"))
                         })?;
-                    pool.install(|| requests.into_par_iter().map(run_one).collect())
+                    pool.install(|| {
+                        work_items
+                            .into_par_iter()
+                            .map(|work_item| run_work_item(work_item, ctx))
+                            .collect()
+                    })
                 }
-                None => {
-                    // Use the global rayon pool
-                    requests.into_par_iter().map(run_one).collect()
-                }
+                None => work_items
+                    .into_par_iter()
+                    .map(|work_item| run_work_item(work_item, ctx))
+                    .collect(),
             };
+
+            for (index, item_result) in completed_work {
+                results[index] = Some(item_result);
+            }
+
+            let results = results
+                .into_iter()
+                .map(|result| result.expect("each batch item must produce a result"))
+                .collect();
 
             let wall_time_ms = started.elapsed().as_millis() as u64;
             Ok(BatchPropagationResponse {
@@ -172,6 +316,8 @@ impl BatchPropagationService {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::{
         bodies::BodyRegistry,
@@ -183,7 +329,7 @@ mod tests {
             options::PropagationOptions,
             request::{NativeEventConfig, PropagationParams, PropagationRequest},
         },
-        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        scenario::{BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, SrpPerturbationDecl},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         spice::SpiceBackend,
         units::GravParam,
@@ -317,6 +463,177 @@ mod tests {
             crate::maneuvers::event_conditions::EventContext::default(),
         )
         .expect("scenario-backed request should build")
+    }
+
+    fn scenario_backed_request_with_srp(
+        body_name: &str,
+        mu: GravParam,
+        _radius_km: f64,
+        x0: f64,
+        t_eval: Vec<f64>,
+    ) -> PropagationRequest {
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 12.0, 2.2, 1.3)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            vec![x0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody { mu },
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new(body_name).expect("body id should build")),
+            vec![BodyId::new(body_name).expect("body id should build")],
+            vec![PerturbationSpec::Srp(SrpPerturbationDecl {
+                body: BodyId::new(body_name).expect("body id should build"),
+                eclipse_model: crate::dynamics::perturbations::srp::EclipseModel::Conical,
+                overrides: None,
+            })],
+        )
+        .expect("scenario should build");
+        let options = PropagationOptions::new(
+            t_eval,
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 4,
+                rtol: 1.0e-12,
+                atol: 1.0e-12,
+                max_step: 60.0,
+                min_step: 1.0e-12,
+                max_steps: 10_000,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+        PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            state,
+            options,
+            crate::maneuvers::types::ManeuverPlan::default(),
+            crate::maneuvers::event_conditions::EventContext::default(),
+        )
+        .expect("scenario-backed request should build")
+    }
+
+    fn invalid_scenario_backed_request(t_eval: Vec<f64>) -> PropagationRequest {
+        scenario_backed_request_with_srp(
+            "not-a-body",
+            GravParam::new(398600.4418),
+            6378.137,
+            6678.0,
+            t_eval,
+        )
+    }
+
+    struct CountingSpice {
+        vector_batch_calls: AtomicUsize,
+    }
+
+    impl CountingSpice {
+        fn new() -> Self {
+            Self {
+                vector_batch_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn vector_batch_calls(&self) -> usize {
+            self.vector_batch_calls.load(Ordering::SeqCst)
+        }
+
+        fn absolute_state(target: &str, et: f64) -> crate::errors::LeibnizResult<[f64; 6]> {
+            let naif_id = target.parse::<i32>().map_err(|_| {
+                crate::errors::LeibnizError::validation(format!(
+                    "counting spice requires numeric NAIF ids, got '{target}'"
+                ))
+            })? as f64;
+            Ok([
+                naif_id * 10.0 + 1.0e-3 * et,
+                naif_id * -5.0 + 2.0e-3 * et,
+                naif_id * 2.5 - 5.0e-4 * et,
+                1.0e-3,
+                2.0e-3,
+                -5.0e-4,
+            ])
+        }
+    }
+
+    impl SpiceBackend for CountingSpice {
+        fn load_kernels(&self) -> crate::errors::LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(
+            &self,
+            body_name: &str,
+        ) -> crate::errors::LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> crate::errors::LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> crate::errors::LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> crate::errors::LeibnizResult<[f64; 6]> {
+            let target_state = Self::absolute_state(target, et)?;
+            let observer_state = Self::absolute_state(observer, et)?;
+            Ok([
+                target_state[0] - observer_state[0],
+                target_state[1] - observer_state[1],
+                target_state[2] - observer_state[2],
+                target_state[3] - observer_state[3],
+                target_state[4] - observer_state[4],
+                target_state[5] - observer_state[5],
+            ])
+        }
+
+        fn spkezr_batch(
+            &self,
+            target: &str,
+            ets: &[f64],
+            frame: &str,
+            abcorr: &str,
+            observer: &str,
+        ) -> crate::errors::LeibnizResult<Vec<[f64; 6]>> {
+            self.vector_batch_calls.fetch_add(1, Ordering::SeqCst);
+            ets.iter()
+                .map(|&et| self.spkezr(target, et, frame, abcorr, observer))
+                .collect()
+        }
     }
 
     #[test]
@@ -471,5 +788,181 @@ mod tests {
 
         assert_eq!(response.success_count(), 2);
         assert_eq!(response.failure_count(), 0);
+    }
+
+    #[test]
+    fn groups_equal_scenarios_by_union_span_and_original_index() {
+        let requests = vec![
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6678.0,
+                vec![0.0, 60.0],
+            ),
+            scenario_backed_request_with_srp(
+                "moon",
+                GravParam::new(4902.800066),
+                1737.4,
+                1837.4,
+                vec![30.0, 90.0],
+            ),
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6978.0,
+                vec![180.0, 240.0, 300.0],
+            ),
+        ];
+
+        let groups = partition_by_scenario(&requests);
+
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].indices, vec![0, 2]);
+        assert_eq!(groups[0].t_span, [0.0, 300.0]);
+        assert_eq!(groups[1].indices, vec![1]);
+        assert_eq!(groups[1].t_span, [30.0, 90.0]);
+    }
+
+    #[test]
+    fn batch_shares_environment_resolution_for_equal_scenarios() {
+        let requests = vec![
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6678.0,
+                vec![0.0, 60.0],
+            ),
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6778.0,
+                vec![30.0, 120.0],
+            ),
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6878.0,
+                vec![90.0, 180.0],
+            ),
+        ];
+        let spice = CountingSpice::new();
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let response = BatchPropagationService::run_with_parallelism(requests, ctx, Some(1))
+            .expect("shared-scenario batch should succeed");
+
+        assert_eq!(response.success_count(), 3);
+        assert_eq!(response.failure_count(), 0);
+        assert_eq!(spice.vector_batch_calls(), 1);
+    }
+
+    #[test]
+    fn batch_resolves_distinct_scenarios_in_separate_groups() {
+        let requests = vec![
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6678.0,
+                vec![0.0, 120.0],
+            ),
+            scenario_backed_request_with_srp(
+                "moon",
+                GravParam::new(4902.800066),
+                1737.4,
+                1837.4,
+                vec![0.0, 120.0],
+            ),
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6978.0,
+                vec![60.0, 180.0],
+            ),
+        ];
+        let spice = CountingSpice::new();
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let response = BatchPropagationService::run_with_parallelism(requests, ctx, Some(1))
+            .expect("multi-scenario batch should succeed");
+
+        assert_eq!(response.success_count(), 3);
+        assert_eq!(response.failure_count(), 0);
+        assert_eq!(spice.vector_batch_calls(), 2);
+    }
+
+    #[test]
+    fn batch_mixes_scenario_backed_and_spec_backed_requests() {
+        let requests = vec![
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6678.0,
+                vec![0.0, 120.0],
+            ),
+            two_body_request(6778.0),
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6878.0,
+                vec![60.0, 180.0],
+            ),
+        ];
+        let spice = CountingSpice::new();
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let response = BatchPropagationService::run_with_parallelism(requests, ctx, Some(1))
+            .expect("mixed batch should succeed");
+
+        assert_eq!(response.success_count(), 3);
+        assert_eq!(response.failure_count(), 0);
+        assert_eq!(spice.vector_batch_calls(), 1);
+    }
+
+    #[test]
+    fn batch_group_resolution_failure_is_isolated_to_the_affected_group() {
+        let requests = vec![
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6678.0,
+                vec![0.0, 120.0],
+            ),
+            invalid_scenario_backed_request(vec![0.0, 120.0]),
+            scenario_backed_request_with_srp(
+                "earth",
+                GravParam::new(398600.4418),
+                6378.137,
+                6878.0,
+                vec![60.0, 180.0],
+            ),
+            invalid_scenario_backed_request(vec![60.0, 180.0]),
+        ];
+        let spice = CountingSpice::new();
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let response = BatchPropagationService::run_with_parallelism(requests, ctx, Some(1))
+            .expect("batch envelope should succeed");
+
+        assert!(response.results[0].is_ok());
+        assert!(response.results[1].is_err());
+        assert!(response.results[2].is_ok());
+        assert!(response.results[3].is_err());
+        assert_eq!(response.success_count(), 2);
+        assert_eq!(response.failure_count(), 2);
+        assert_eq!(spice.vector_batch_calls(), 1);
     }
 }

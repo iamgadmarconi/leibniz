@@ -20,7 +20,8 @@ pub use nbody_builder::{NBodyBodySpec, NBodyEphemerisData, build_nbody_ephemeris
 use perturbations::AccelTermSample;
 pub(crate) use request::DynamicsRequest;
 pub use request::{build_hamiltonian_model_spec, build_n_body_model_spec};
-pub use service::DynamicsService;
+pub use service::DynamicsBuilder;
+pub(crate) use service::PreparedDynamics;
 pub use variational::{
     StmPropagationOptions, StmPropagationResult, VariationalDynamics, propagate_stm,
 };

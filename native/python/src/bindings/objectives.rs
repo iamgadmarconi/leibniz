@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use native_core::{
     integrators::{IntegratorConfig, IntegratorMethod},
-    maneuvers::{CrossingDirection, EventCondition, ImpulsiveBurnSpec},
+    maneuvers::{CrossingDirection, EventBodyRef, EventCondition, ImpulsiveBurnSpec},
     objectives::{ObjectivePlanner, types::*},
     transfers::mga::BodyEphemerisTable,
 };
@@ -202,13 +202,15 @@ fn parse_event_condition(cond: &str, dict: &Bound<'_, PyDict>) -> PyResult<Event
         }
         "closest_approach" => {
             let idx = get_opt_u32(dict, "body_index")?.unwrap_or(0) as usize;
-            Ok(EventCondition::ClosestApproach { body_index: idx })
+            Ok(EventCondition::ClosestApproach {
+                body: EventBodyRef::index(idx),
+            })
         }
         "soi_entry" => {
             let idx = get_opt_u32(dict, "body_index")?.unwrap_or(0) as usize;
             let soi_r = get_f64(dict, "soi_radius_km")?;
             Ok(EventCondition::SoiEntry {
-                body_index: idx,
+                body: EventBodyRef::index(idx),
                 soi_radius_km: soi_r,
             })
         }
@@ -216,7 +218,7 @@ fn parse_event_condition(cond: &str, dict: &Bound<'_, PyDict>) -> PyResult<Event
             let idx = get_opt_u32(dict, "body_index")?.unwrap_or(0) as usize;
             let soi_r = get_f64(dict, "soi_radius_km")?;
             Ok(EventCondition::SoiExit {
-                body_index: idx,
+                body: EventBodyRef::index(idx),
                 soi_radius_km: soi_r,
             })
         }
@@ -224,16 +226,16 @@ fn parse_event_condition(cond: &str, dict: &Bound<'_, PyDict>) -> PyResult<Event
             let occ = get_opt_u32(dict, "body_index")?.unwrap_or(0) as usize;
             let sun = get_opt_u32(dict, "sun_index")?.unwrap_or(0) as usize;
             Ok(EventCondition::EclipseEntry {
-                occulting_body_index: occ,
-                sun_index: sun,
+                occulting_body: EventBodyRef::index(occ),
+                sun: EventBodyRef::index(sun),
             })
         }
         "eclipse_exit" => {
             let occ = get_opt_u32(dict, "body_index")?.unwrap_or(0) as usize;
             let sun = get_opt_u32(dict, "sun_index")?.unwrap_or(0) as usize;
             Ok(EventCondition::EclipseExit {
-                occulting_body_index: occ,
-                sun_index: sun,
+                occulting_body: EventBodyRef::index(occ),
+                sun: EventBodyRef::index(sun),
             })
         }
         other => Err(PyValueError::new_err(format!(

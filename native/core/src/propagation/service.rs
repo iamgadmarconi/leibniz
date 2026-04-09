@@ -2,7 +2,7 @@ use super::{diagnostics::collect_requested_accel_diagnostics, request::Propagati
 use crate::{
     context::Context,
     dynamics::{
-        DynamicsRequest, DynamicsService, ModelSpec, PropagationDynamics,
+        DynamicsBuilder, DynamicsRequest, ModelSpec, PreparedDynamics, PropagationDynamics,
         cache::CacheStats,
         context::StateFrame,
         perturbations::{AccelDiagnostics, PerturbationConfig, egm_service::egm_cache_snapshot},
@@ -136,7 +136,8 @@ impl PropagationService {
     }
 
     fn run_continuous(mut prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
-        let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
+        let mut rhs_cb =
+            |t: f64, y: &[f64], out: &mut [f64]| prepared.dynamics.model.rhs(t, y, out);
         let result = integrators::dispatch(
             prepared.integrator,
             &mut rhs_cb,
@@ -151,15 +152,15 @@ impl PropagationService {
         let accel_diagnostics = collect_requested_accel_diagnostics(
             prepared.diagnostics,
             &result,
-            prepared.model.as_ref(),
+            prepared.dynamics.model.as_ref(),
         );
         let (trajectory, event) = build_trajectory_owned(
             result,
-            prepared.model.as_ref(),
+            prepared.dynamics.model.as_ref(),
             prepared.epoch_et,
             prepared.origin,
         )?;
-        let provider_cache_stats = prepared.environment.cache_stats();
+        let provider_cache_stats = prepared.dynamics.environment.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
             trajectory,
@@ -182,7 +183,7 @@ impl PropagationService {
             .collect::<Vec<_>>();
 
         let traj = propagate_with_maneuvers_ctx(
-            prepared.model.as_ref(),
+            prepared.dynamics.model.as_ref(),
             &prepared.y0,
             &burns,
             [t_start, t_end],
@@ -214,20 +215,20 @@ impl PropagationService {
             })
             .collect();
 
-        let result = traj.to_integration_result(prepared.model.as_ref());
+        let result = traj.to_integration_result(prepared.dynamics.model.as_ref());
         // Collect diagnostics before consuming the integration result.
         let accel_diagnostics = collect_requested_accel_diagnostics(
             prepared.diagnostics,
             &result,
-            prepared.model.as_ref(),
+            prepared.dynamics.model.as_ref(),
         );
         let (trajectory, event) = build_trajectory_owned(
             result,
-            prepared.model.as_ref(),
+            prepared.dynamics.model.as_ref(),
             prepared.epoch_et,
             prepared.origin,
         )?;
-        let provider_cache_stats = prepared.environment.cache_stats();
+        let provider_cache_stats = prepared.dynamics.environment.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
             trajectory,
@@ -253,7 +254,7 @@ struct PreparedRequestParts {
     origin: FrameOrigin,
 }
 
-fn resolve_scenario(
+pub(crate) fn resolve_scenario(
     scenario: &crate::scenario::ScenarioSpec,
     t_eval: &[f64],
     ctx: Context<'_>,
@@ -269,9 +270,8 @@ pub struct PreparedPropagation {
     integrator: crate::integrators::IntegratorConfig,
     event: Option<crate::integrators::EventFn<'static>>,
     event_options: super::events::EventOptions,
-    model: Box<dyn PropagationDynamics>,
+    dynamics: PreparedDynamics,
     diagnostics: super::diagnostics::DiagnosticsOptions,
-    environment: ResolvedEnvironment,
     maneuver_plan: ManeuverPlan,
     event_context: EventContext,
     epoch_et: Option<f64>,
@@ -312,8 +312,10 @@ impl PreparedPropagation {
                     let (_, _, parts) = Self::split_request(request)?;
                     return Ok(Self::assemble(
                         parts,
-                        Box::new(model),
-                        ResolvedEnvironment::unresolved(),
+                        PreparedDynamics {
+                            model: Box::new(model),
+                            environment: ResolvedEnvironment::unresolved(),
+                        },
                     ));
                 }
                 crate::scenario::DynamicsSpec::TwoBody { .. }
@@ -335,8 +337,10 @@ impl PreparedPropagation {
         match model {
             super::request::PropagationModel::Custom(model) => Ok(Self::assemble(
                 parts,
-                model,
-                ResolvedEnvironment::unresolved(),
+                PreparedDynamics {
+                    model,
+                    environment: ResolvedEnvironment::unresolved(),
+                },
             )),
             _ => unreachable!("non-custom models should return earlier"),
         }
@@ -348,7 +352,14 @@ impl PreparedPropagation {
         model_spec: ModelSpec,
     ) -> LeibnizResult<Self> {
         let validated = Validatable::validate(request)?;
-        let (model, perturbations, parts) = Self::split_request(validated.into_inner())?;
+        let request = validated.into_inner();
+        let perturbations = match (&request.model, request.spacecraft.as_ref()) {
+            (super::request::PropagationModel::Scenario(_), Some(spacecraft)) => {
+                environment.perturbation_configs(spacecraft)
+            }
+            _ => request.perturbations.clone(),
+        };
+        let (model, _, parts) = Self::split_request(request)?;
         Self::prepare_resolved_parts(&model, parts, environment, model_spec, perturbations)
     }
 
@@ -409,8 +420,8 @@ impl PreparedPropagation {
         Self::apply_environment_metadata(request_model, &mut parts, &environment);
         let validated_dynamics =
             Validatable::validate(DynamicsRequest::new(model_spec, environment, perturbations))?;
-        let prepared = DynamicsService::prepare(validated_dynamics)?;
-        Ok(Self::assemble(parts, prepared.model, prepared.environment))
+        let prepared = DynamicsBuilder::prepare(validated_dynamics)?;
+        Ok(Self::assemble(parts, prepared))
     }
 
     fn apply_environment_metadata(
@@ -442,11 +453,7 @@ impl PreparedPropagation {
         );
     }
 
-    fn assemble(
-        parts: PreparedRequestParts,
-        model: Box<dyn PropagationDynamics>,
-        environment: ResolvedEnvironment,
-    ) -> Self {
+    fn assemble(parts: PreparedRequestParts, dynamics: PreparedDynamics) -> Self {
         let PreparedRequestParts {
             y0,
             t_eval,
@@ -465,9 +472,8 @@ impl PreparedPropagation {
             integrator,
             event,
             event_options,
-            model,
+            dynamics,
             diagnostics,
-            environment,
             maneuver_plan,
             event_context,
             epoch_et,
@@ -914,8 +920,8 @@ mod tests {
         let prepared = PropagationService::prepare_with_context(request, ctx)
             .expect("n-body scenario should prepare");
 
-        assert_eq!(prepared.model.dim(), 6);
-        assert!(prepared.environment.nbody_ephemeris().is_some());
+        assert_eq!(prepared.dynamics.model.dim(), 6);
+        assert!(prepared.dynamics.environment.nbody_ephemeris().is_some());
         assert_eq!(prepared.y0.len(), 6);
     }
 }

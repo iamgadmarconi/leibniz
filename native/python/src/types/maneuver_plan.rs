@@ -6,42 +6,32 @@ use crate::types::burn::ImpulsiveBurn;
 #[pyclass(name = "PyManeuverPlan", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyManeuverPlan {
-    pub(crate) burns: Vec<ImpulsiveBurn>,
-    pub(crate) core_plan: Option<CoreManeuverPlan>,
+    pub(crate) plan: CoreManeuverPlan,
 }
 
 #[pymethods]
 impl PyManeuverPlan {
     #[new]
     #[pyo3(signature = (burns = None))]
-    fn new(burns: Option<Vec<ImpulsiveBurn>>) -> Self {
-        Self {
-            burns: burns.unwrap_or_default(),
-            core_plan: None,
-        }
+    fn new(burns: Option<Vec<ImpulsiveBurn>>) -> PyResult<Self> {
+        let burns = burns.unwrap_or_default();
+        let burns = burns
+            .iter()
+            .map(ImpulsiveBurn::to_core_spec)
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(Self {
+            plan: CoreManeuverPlan::from_burns(burns),
+        })
     }
 
     #[getter]
     fn burn_count(&self) -> usize {
-        self.core_plan
-            .as_ref()
-            .map_or(self.burns.len(), CoreManeuverPlan::len)
+        self.plan.len()
     }
 
     #[getter]
     fn total_delta_v(&self) -> f64 {
-        self.core_plan.as_ref().map_or_else(
-            || {
-                self.burns
-                    .iter()
-                    .map(|burn| {
-                        let [x, y, z] = burn.dv;
-                        (x * x + y * y + z * z).sqrt()
-                    })
-                    .sum()
-            },
-            |plan| plan.total_delta_v(),
-        )
+        self.plan.total_delta_v()
     }
 
     fn __bool__(&self) -> bool {
@@ -59,29 +49,51 @@ impl PyManeuverPlan {
 
 impl PyManeuverPlan {
     pub(crate) fn from_core(plan: &CoreManeuverPlan) -> Self {
-        Self {
-            burns: Vec::new(),
-            core_plan: Some(plan.clone()),
-        }
+        Self { plan: plan.clone() }
     }
 
-    pub(crate) fn to_core_plan(&self, body_names: Option<&[String]>) -> PyResult<CoreManeuverPlan> {
-        if let Some(plan) = &self.core_plan {
-            return Ok(plan.clone());
-        }
-
-        let burns = self
-            .burns
-            .iter()
-            .map(|burn| burn.to_core_spec(body_names))
-            .collect::<PyResult<Vec<_>>>()?;
-        Ok(CoreManeuverPlan::from_burns(burns))
+    pub(crate) fn core_plan(&self) -> &CoreManeuverPlan {
+        &self.plan
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.core_plan
-            .as_ref()
-            .is_none_or(CoreManeuverPlan::is_empty)
-            && self.burns.is_empty()
+        self.plan.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use native_core::maneuvers::types::ImpulsiveBurnSpec;
+
+    use super::*;
+
+    #[test]
+    fn new_builds_core_plan_immediately() {
+        let burn = ImpulsiveBurn::new([3.0, 4.0, 0.0], "inertial", Some(10.0), None, None)
+            .expect("burn should build");
+
+        let plan = PyManeuverPlan::new(Some(vec![burn])).expect("plan should build");
+
+        assert_eq!(plan.burn_count(), 1);
+        assert_eq!(plan.total_delta_v(), 5.0);
+        assert!(!plan.is_empty());
+        assert_eq!(plan.core_plan().len(), 1);
+        assert_eq!(plan.core_plan().total_delta_v(), 5.0);
+    }
+
+    #[test]
+    fn from_core_exposes_single_canonical_plan() {
+        let core_plan =
+            CoreManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(20.0, [0.0, 0.2, 0.0])]);
+
+        let plan = PyManeuverPlan::from_core(&core_plan);
+
+        assert_eq!(plan.burn_count(), 1);
+        assert_eq!(plan.total_delta_v(), 0.2);
+        assert_eq!(plan.core_plan(), &core_plan);
+        assert_eq!(
+            plan.__repr__(),
+            "PyManeuverPlan(n_burns=1, total_delta_v=0.200000)"
+        );
     }
 }

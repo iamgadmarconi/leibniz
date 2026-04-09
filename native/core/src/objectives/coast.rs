@@ -6,7 +6,7 @@ use std::f64::consts::PI;
 /// occurrence of an orbital event, using sampling + bisection root-finding.
 use crate::errors::LeibnizResult;
 use crate::{
-    maneuvers::EventCondition,
+    maneuvers::{EventBodyRef, EventCondition},
     numerics::math::{dot3, join_state, norm3, sub3},
     objectives::types::{PlanningContext, StepResult},
     transfers::kepler::{ic2par_ta, propagate_kep},
@@ -135,8 +135,8 @@ fn build_coast_event_fn<'a>(
         }
 
         // Tier 3 — body-relative events
-        EventCondition::ClosestApproach { body_index } => {
-            let idx = *body_index;
+        EventCondition::ClosestApproach { body } => {
+            let idx = resolve_body_ref(ctx, body).unwrap_or(usize::MAX);
             let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
@@ -160,10 +160,10 @@ fn build_coast_event_fn<'a>(
             )
         }
         EventCondition::SoiEntry {
-            body_index,
+            body,
             soi_radius_km,
         } => {
-            let idx = *body_index;
+            let idx = resolve_body_ref(ctx, body).unwrap_or(usize::MAX);
             let soi_r = *soi_radius_km;
             let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
@@ -185,10 +185,10 @@ fn build_coast_event_fn<'a>(
             )
         }
         EventCondition::SoiExit {
-            body_index,
+            body,
             soi_radius_km,
         } => {
-            let idx = *body_index;
+            let idx = resolve_body_ref(ctx, body).unwrap_or(usize::MAX);
             let soi_r = *soi_radius_km;
             let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
@@ -210,11 +210,11 @@ fn build_coast_event_fn<'a>(
             )
         }
         EventCondition::EclipseEntry {
-            occulting_body_index,
-            sun_index,
+            occulting_body,
+            sun,
         } => {
-            let occ_idx = *occulting_body_index;
-            let s_idx = *sun_index;
+            let occ_idx = resolve_body_ref(ctx, occulting_body).unwrap_or(usize::MAX);
+            let s_idx = resolve_body_ref(ctx, sun).unwrap_or(usize::MAX);
             let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
@@ -239,11 +239,11 @@ fn build_coast_event_fn<'a>(
             )
         }
         EventCondition::EclipseExit {
-            occulting_body_index,
-            sun_index,
+            occulting_body,
+            sun,
         } => {
-            let occ_idx = *occulting_body_index;
-            let s_idx = *sun_index;
+            let occ_idx = resolve_body_ref(ctx, occulting_body).unwrap_or(usize::MAX);
+            let s_idx = resolve_body_ref(ctx, sun).unwrap_or(usize::MAX);
             let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
@@ -267,6 +267,17 @@ fn build_coast_event_fn<'a>(
                 }),
             )
         }
+    }
+}
+
+fn resolve_body_ref(ctx: &PlanningContext, body_ref: &EventBodyRef) -> Option<usize> {
+    match body_ref {
+        EventBodyRef::Index(index) => Some(*index),
+        EventBodyRef::Name(body_name) => ctx.body_ephemerides.as_ref().and_then(|tables| {
+            tables
+                .iter()
+                .position(|table| table.body_id.eq_ignore_ascii_case(body_name))
+        }),
     }
 }
 
