@@ -1,12 +1,16 @@
 use super::{
-    ManeuverForceSpec, PropagationDynamics,
+    AccelDiagnosticsProvider, DynamicsContext, ManeuverForceSpec, PropagationDynamics,
     catalog::{ModelFactory, ModelSpec},
-    perturbations::{build_many, compose_dynamics},
+    perturbations::{Perturbation, build_many, compose_dynamics, thrust::ThrustPerturbation},
     providers::ResolvedEnvironment,
     request::DynamicsRequest,
 };
 use crate::{
-    errors::LeibnizResult, jit::JitSystem, observability::run_observed, validation::Validated,
+    errors::{LeibnizError, LeibnizResult},
+    jit::JitSystem,
+    observability::run_observed,
+    state_layout::StateLayout,
+    validation::Validated,
 };
 
 pub struct DynamicsBuilder;
@@ -14,6 +18,113 @@ pub struct DynamicsBuilder;
 pub(crate) struct PreparedDynamics {
     pub model: Box<dyn PropagationDynamics>,
     pub environment: ResolvedEnvironment,
+}
+
+struct MassAugmentedDynamics {
+    base: Box<dyn PropagationDynamics>,
+    context: DynamicsContext,
+}
+
+struct DeclaredLayoutDynamics {
+    base: Box<dyn PropagationDynamics>,
+    context: DynamicsContext,
+}
+
+impl MassAugmentedDynamics {
+    fn new(base: Box<dyn PropagationDynamics>) -> LeibnizResult<Self> {
+        let base_context = base.context();
+        if base_context.state_layout != StateLayout::Translational6 || base.dim() != 6 {
+            return Err(LeibnizError::validation(
+                "mass augmentation requires a translational 6-state base dynamics model",
+            ));
+        }
+
+        Ok(Self {
+            base,
+            context: DynamicsContext {
+                state_layout: StateLayout::TranslationalMass7,
+                ..base_context
+            },
+        })
+    }
+}
+
+impl DeclaredLayoutDynamics {
+    fn new(base: Box<dyn PropagationDynamics>, state_layout: StateLayout) -> Self {
+        Self {
+            context: DynamicsContext {
+                state_layout,
+                ..base.context()
+            },
+            base,
+        }
+    }
+}
+
+impl super::DynamicsModel for MassAugmentedDynamics {
+    fn name(&self) -> &'static str {
+        self.base.name()
+    }
+
+    fn dim(&self) -> usize {
+        7
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        if y.len() != 7 || dy.len() != 7 {
+            return Err(LeibnizError::validation(
+                "mass-augmented dynamics requires 7-element state and derivative buffers",
+            ));
+        }
+        dy.fill(0.0);
+        self.base.rhs(t, &y[..6], &mut dy[..6])?;
+        Ok(())
+    }
+
+    fn context(&self) -> DynamicsContext {
+        self.context
+    }
+}
+
+impl AccelDiagnosticsProvider for MassAugmentedDynamics {
+    fn declare_accel_terms(&self, out: &mut Vec<String>) {
+        self.base.declare_accel_terms(out);
+    }
+
+    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<super::perturbations::AccelTermSample>) {
+        if y.len() < 6 {
+            return;
+        }
+        self.base.accel_terms(t, &y[..6], out);
+    }
+}
+
+impl super::DynamicsModel for DeclaredLayoutDynamics {
+    fn name(&self) -> &'static str {
+        self.base.name()
+    }
+
+    fn dim(&self) -> usize {
+        self.base.dim()
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        self.base.rhs(t, y, dy)
+    }
+
+    fn context(&self) -> DynamicsContext {
+        self.context
+    }
+}
+
+impl AccelDiagnosticsProvider for DeclaredLayoutDynamics {
+    fn declare_accel_terms(&self, out: &mut Vec<String>) {
+        self.base.declare_accel_terms(out);
+    }
+
+    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<super::perturbations::AccelTermSample>) {
+        self.base.accel_terms(t, y, out);
+    }
 }
 
 impl DynamicsBuilder {
@@ -26,23 +137,51 @@ impl DynamicsBuilder {
                 environment,
                 perturbations,
                 maneuver_forces,
+                state_layout,
             } = validated.into_inner();
-            let base = Self::build_model(&model)?;
-            let perturbations = build_many(&perturbations, &environment)?;
+            let base = Self::align_state_layout(Self::build_model(&model)?, state_layout)?;
+            let mut perturbations = build_many(&perturbations, &environment)?;
+            perturbations.extend(Self::build_maneuver_force_perturbations(maneuver_forces)?);
             let model = compose_dynamics(base, perturbations)?;
-            // Future finite-thrust commands lower into maneuver force contributors
-            // here so they share the same runtime force path as drag and SRP.
-            let model = Self::compose_maneuver_forces(model, maneuver_forces)?;
             Ok(PreparedDynamics { model, environment })
         })
     }
 
-    fn compose_maneuver_forces(
+    fn align_state_layout(
         model: Box<dyn PropagationDynamics>,
-        maneuver_forces: Vec<ManeuverForceSpec>,
+        state_layout: StateLayout,
     ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-        let _ = maneuver_forces;
-        Ok(model)
+        match (model.context().state_layout, state_layout) {
+            (current, requested) if current == requested => Ok(model),
+            (StateLayout::Translational6, StateLayout::TranslationalMass7) => {
+                Ok(Box::new(MassAugmentedDynamics::new(model)?))
+            }
+            (StateLayout::Arbitrary, requested)
+                if !matches!(
+                    requested,
+                    StateLayout::Arbitrary | StateLayout::TranslationalMass7
+                ) =>
+            {
+                Ok(Box::new(DeclaredLayoutDynamics::new(model, requested)))
+            }
+            (_, StateLayout::Arbitrary) => Ok(model),
+            (current, requested) => Err(LeibnizError::validation(format!(
+                "requested state layout {:?} is incompatible with model layout {:?}",
+                requested, current
+            ))),
+        }
+    }
+
+    fn build_maneuver_force_perturbations(
+        maneuver_forces: Vec<ManeuverForceSpec>,
+    ) -> LeibnizResult<Vec<Box<dyn Perturbation>>> {
+        maneuver_forces
+            .into_iter()
+            .map(|force| {
+                Ok(Box::new(ThrustPerturbation::from_maneuver_force(force)?)
+                    as Box<dyn Perturbation>)
+            })
+            .collect()
     }
 
     pub(crate) fn build_model(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
@@ -67,11 +206,15 @@ mod tests {
     use crate::{
         bodies::{BodyRegistry, CelestialBody},
         dynamics::{
-            Cr3bpScaling, DynamicsRequest, ModelSpec, NBodyEphemerisData, PropagationDynamics,
+            Cr3bpScaling, DynamicsRequest, ManeuverForceSpec, ModelSpec, NBodyEphemerisData,
+            PropagationDynamics,
             context::StateFrame,
             perturbations::PerturbationConfig,
             providers::{ResolvedDynamicsData, ResolvedEnvironment},
         },
+        maneuvers::FixedGuidance,
+        spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
+        state_layout::StateLayout,
         units::{AngleDeg, BodyRadiusKm, GravParam},
         validation::Validatable,
     };
@@ -125,16 +268,36 @@ mod tests {
         )
     }
 
+    fn propulsion_system(fuel_mass_kg: f64, max_thrust_n: f64, isp_s: f64) -> PropulsionSystem {
+        PropulsionSystem {
+            tanks: vec![FuelTank {
+                name: "main".into(),
+                fuel_mass_kg,
+            }],
+            thrusters: vec![ThrusterSpec {
+                name: "main".into(),
+                position_b: [0.0, 0.0, 0.0],
+                direction_b: [1.0, 0.0, 0.0],
+                max_thrust_n,
+                isp_s,
+            }],
+            thruster_tank_map: vec![0],
+        }
+    }
+
     fn prepare(
         model: ModelSpec,
         environment: ResolvedEnvironment,
         perturbations: Vec<PerturbationConfig>,
+        maneuver_forces: Vec<ManeuverForceSpec>,
+        state_layout: StateLayout,
     ) -> super::PreparedDynamics {
         let validated = Validatable::validate(DynamicsRequest::new(
             model,
             environment,
             perturbations,
-            Vec::new(),
+            maneuver_forces,
+            state_layout,
         ))
         .expect("dynamics request should validate");
         DynamicsBuilder::prepare(validated).expect("dynamics request should prepare")
@@ -161,6 +324,8 @@ mod tests {
                 None,
             ),
             Vec::new(),
+            Vec::new(),
+            StateLayout::Translational6,
         );
 
         let dy = rhs(
@@ -192,6 +357,8 @@ mod tests {
             },
             ResolvedEnvironment::unresolved(),
             Vec::new(),
+            Vec::new(),
+            StateLayout::Translational6,
         );
         let prepared = prepare(
             ModelSpec::TwoBody {
@@ -199,6 +366,8 @@ mod tests {
             },
             ResolvedEnvironment::unresolved(),
             vec![zonal_perturbation()],
+            Vec::new(),
+            StateLayout::Translational6,
         );
 
         let state = [7000.0, 500.0, 300.0, -0.2, 7.4, 1.1];
@@ -230,6 +399,8 @@ mod tests {
                 None,
             ),
             Vec::new(),
+            Vec::new(),
+            StateLayout::Translational6,
         );
 
         let dy = rhs(
@@ -257,6 +428,8 @@ mod tests {
             },
             ResolvedEnvironment::unresolved(),
             Vec::new(),
+            Vec::new(),
+            StateLayout::Translational6,
         );
         let prepared = prepare(
             ModelSpec::Cr3bp {
@@ -268,6 +441,8 @@ mod tests {
             },
             ResolvedEnvironment::unresolved(),
             vec![zonal_perturbation()],
+            Vec::new(),
+            StateLayout::Translational6,
         );
 
         let state = [0.8, 0.02, 0.05, 0.0, 0.2, 0.01];
@@ -283,7 +458,13 @@ mod tests {
 
     #[test]
     fn prepares_nbody_without_perturbations_and_exposes_environment_data() {
-        let prepared = prepare(nbody_model_spec(), nbody_environment(), Vec::new());
+        let prepared = prepare(
+            nbody_model_spec(),
+            nbody_environment(),
+            Vec::new(),
+            Vec::new(),
+            StateLayout::Translational6,
+        );
 
         let dy = rhs(
             prepared.model.as_ref(),
@@ -306,11 +487,15 @@ mod tests {
             nbody_model_spec(),
             ResolvedEnvironment::unresolved(),
             Vec::new(),
+            Vec::new(),
+            StateLayout::Translational6,
         );
         let prepared = prepare(
             nbody_model_spec(),
             ResolvedEnvironment::unresolved(),
             vec![zonal_perturbation()],
+            Vec::new(),
+            StateLayout::Translational6,
         );
 
         let state = [6678.0, 20.0, 50.0, -0.05, 7.7, 0.1];
@@ -333,6 +518,8 @@ mod tests {
             },
             ResolvedEnvironment::unresolved(),
             Vec::new(),
+            Vec::new(),
+            StateLayout::Arbitrary,
         );
 
         let dy = rhs(prepared.model.as_ref(), 0.0, &[1.0, 0.0, 0.0, 1.0]);
@@ -343,5 +530,126 @@ mod tests {
             prepared.environment.dynamics(),
             ResolvedDynamicsData::None
         ));
+    }
+
+    #[test]
+    fn prepares_translational_mass_state_with_thrust_force_and_mass_flow() {
+        let thrust_force = ManeuverForceSpec::Thrust(super::super::request::ThrustForceConfig {
+            propulsion: propulsion_system(10.0, 2000.0, 200.0),
+            throttles: vec![1.0],
+            guidance: Arc::new(FixedGuidance {
+                direction: [0.0, 1.0, 0.0],
+                throttle: 1.0,
+            }),
+            reference_mass_kg: 100.0,
+        });
+        let base = prepare(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            ResolvedEnvironment::unresolved(),
+            Vec::new(),
+            Vec::new(),
+            StateLayout::TranslationalMass7,
+        );
+        let prepared = prepare(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            ResolvedEnvironment::unresolved(),
+            Vec::new(),
+            vec![thrust_force],
+            StateLayout::TranslationalMass7,
+        );
+
+        let state = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 95.0];
+        let base_dy = rhs(base.model.as_ref(), 0.0, &state);
+        let dy = rhs(prepared.model.as_ref(), 0.0, &state);
+        let expected_accel_y = (2000.0 / 95.0) * 1.0e-3;
+        let expected_mass_flow = -(2000.0 / (200.0 * 9.80665));
+
+        assert_eq!(prepared.model.dim(), 7);
+        assert_eq!(
+            prepared.model.context().state_layout,
+            StateLayout::TranslationalMass7
+        );
+        assert!(
+            (dy[4] - base_dy[4] - expected_accel_y).abs() < 1.0e-12,
+            "base_dy={base_dy:?}, dy={dy:?}, expected_accel_y={expected_accel_y}"
+        );
+        assert!(
+            (dy[6] - expected_mass_flow).abs() < 1.0e-12,
+            "dy={dy:?}, expected_mass_flow={expected_mass_flow}"
+        );
+    }
+
+    #[test]
+    fn translational6_thrust_force_uses_reference_mass_without_mass_depletion() {
+        let prepared = prepare(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            ResolvedEnvironment::unresolved(),
+            Vec::new(),
+            vec![ManeuverForceSpec::Thrust(
+                super::super::request::ThrustForceConfig {
+                    propulsion: propulsion_system(10.0, 2000.0, 200.0),
+                    throttles: vec![1.0],
+                    guidance: Arc::new(FixedGuidance {
+                        direction: [0.0, 1.0, 0.0],
+                        throttle: 1.0,
+                    }),
+                    reference_mass_kg: 100.0,
+                },
+            )],
+            StateLayout::Translational6,
+        );
+
+        let dy = rhs(
+            prepared.model.as_ref(),
+            0.0,
+            &[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+        );
+
+        assert_eq!(prepared.model.dim(), 6);
+        assert!((dy[4] - 0.02).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn thrust_force_cuts_off_when_available_fuel_is_depleted() {
+        let thrust_force = ManeuverForceSpec::Thrust(super::super::request::ThrustForceConfig {
+            propulsion: propulsion_system(10.0, 2000.0, 200.0),
+            throttles: vec![1.0],
+            guidance: Arc::new(FixedGuidance {
+                direction: [0.0, 1.0, 0.0],
+                throttle: 1.0,
+            }),
+            reference_mass_kg: 100.0,
+        });
+        let base = prepare(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            ResolvedEnvironment::unresolved(),
+            Vec::new(),
+            Vec::new(),
+            StateLayout::TranslationalMass7,
+        );
+        let prepared = prepare(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            ResolvedEnvironment::unresolved(),
+            Vec::new(),
+            vec![thrust_force],
+            StateLayout::TranslationalMass7,
+        );
+
+        let state = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 90.0];
+        let base_dy = rhs(base.model.as_ref(), 0.0, &state);
+        let dy = rhs(prepared.model.as_ref(), 0.0, &state);
+
+        assert_eq!(dy, base_dy);
+        assert!(dy[6].abs() < 1.0e-12);
     }
 }

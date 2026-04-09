@@ -6,12 +6,63 @@ use super::{
 };
 use crate::{
     errors::LeibnizResult,
+    maneuvers::SharedGuidanceLaw,
+    spacecraft::PropulsionSystem,
+    state_layout::StateLayout,
     validation::{Validatable, Validated},
 };
 
+#[derive(Debug, Clone)]
+pub struct ThrustForceConfig {
+    pub propulsion: PropulsionSystem,
+    pub throttles: Vec<f64>,
+    pub guidance: SharedGuidanceLaw,
+    pub reference_mass_kg: f64,
+}
+
+impl PartialEq for ThrustForceConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.propulsion == other.propulsion
+            && self.throttles == other.throttles
+            && Arc::ptr_eq(&self.guidance, &other.guidance)
+            && self.reference_mass_kg == other.reference_mass_kg
+    }
+}
+
+impl Eq for ThrustForceConfig {}
+
+impl ThrustForceConfig {
+    pub fn validate(&self) -> LeibnizResult<()> {
+        self.propulsion.validate()?;
+        if self.throttles.len() != self.propulsion.thrusters.len() {
+            return Err(crate::errors::LeibnizError::validation(
+                "thrust force throttles length must match propulsion thrusters length",
+            ));
+        }
+        for (index, throttle) in self.throttles.iter().enumerate() {
+            if !throttle.is_finite() || !(0.0..=1.0).contains(throttle) {
+                return Err(crate::errors::LeibnizError::validation(format!(
+                    "thrust force throttle {index} must be finite and in [0.0, 1.0]"
+                )));
+            }
+        }
+        if !self.reference_mass_kg.is_finite() || self.reference_mass_kg <= 0.0 {
+            return Err(crate::errors::LeibnizError::validation(
+                "thrust force reference_mass_kg must be a finite positive number",
+            ));
+        }
+        if self.propulsion.total_fuel_mass() > self.reference_mass_kg {
+            return Err(crate::errors::LeibnizError::validation(
+                "thrust force reference_mass_kg must be greater than or equal to total fuel mass",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManeuverForceSpec {
-    Placeholder,
+    Thrust(ThrustForceConfig),
 }
 
 pub(crate) struct DynamicsRequest {
@@ -19,6 +70,7 @@ pub(crate) struct DynamicsRequest {
     pub environment: ResolvedEnvironment,
     pub perturbations: Vec<PerturbationConfig>,
     pub maneuver_forces: Vec<ManeuverForceSpec>,
+    pub state_layout: StateLayout,
 }
 
 impl DynamicsRequest {
@@ -27,12 +79,14 @@ impl DynamicsRequest {
         environment: ResolvedEnvironment,
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
+        state_layout: StateLayout,
     ) -> Self {
         Self {
             model,
             environment,
             perturbations,
             maneuver_forces,
+            state_layout,
         }
     }
 }
@@ -41,6 +95,11 @@ impl Validatable for DynamicsRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
         self.environment
             .validate_perturbations(&self.perturbations)?;
+        for force in &self.maneuver_forces {
+            match force {
+                ManeuverForceSpec::Thrust(config) => config.validate()?,
+            }
+        }
         Ok(Validated::new(self))
     }
 }
@@ -97,6 +156,7 @@ mod tests {
             ),
             Vec::new(),
             Vec::new(),
+            crate::state_layout::StateLayout::Translational6,
         ))
         .expect("dynamics request should validate");
 

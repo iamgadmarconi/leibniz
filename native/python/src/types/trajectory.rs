@@ -10,7 +10,7 @@ use crate::{
         py_arrays::{flat_to_pyarray2, validate_finite_slice, validate_non_empty},
         py_errors::to_py_err,
     },
-    types::context::PyContext,
+    types::{context::PyContext, scenario_spec::PySpacecraftState},
 };
 
 #[pyclass(from_py_object)]
@@ -256,7 +256,7 @@ impl Trajectory {
 
     /// First state vector as a flat list.
     #[getter]
-    fn initial_state(&self) -> PyResult<Vec<f64>> {
+    fn initial_state_vector(&self) -> PyResult<Vec<f64>> {
         self.inner
             .state_at_index(0)
             .map(|s| s.to_vec())
@@ -265,7 +265,7 @@ impl Trajectory {
 
     /// Last state vector as a flat list.
     #[getter]
-    fn final_state(&self) -> PyResult<Vec<f64>> {
+    fn final_state_vector(&self) -> PyResult<Vec<f64>> {
         let n = self.inner.n_points();
         if n == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -276,6 +276,24 @@ impl Trajectory {
             .state_at_index(n - 1)
             .map(|s| s.to_vec())
             .map_err(to_py_err)
+    }
+
+    /// Materialize the full logical spacecraft state at time ``t``.
+    fn state_at(&self, t: f64) -> PyResult<PySpacecraftState> {
+        let state = self.inner.state_at(t).map_err(to_py_err)?;
+        Ok(PySpacecraftState::from_core_state(state))
+    }
+
+    /// Materialize the first trajectory knot as a typed spacecraft state.
+    fn initial_state(&self) -> PyResult<PySpacecraftState> {
+        let state = self.inner.initial_state().map_err(to_py_err)?;
+        Ok(PySpacecraftState::from_core_state(state))
+    }
+
+    /// Materialize the last trajectory knot as a typed spacecraft state.
+    fn final_state(&self) -> PyResult<PySpacecraftState> {
+        let state = self.inner.final_state().map_err(to_py_err)?;
+        Ok(PySpacecraftState::from_core_state(state))
     }
 
     // ------------------------------------------------------------------
@@ -417,8 +435,8 @@ impl Trajectory {
     ///
     /// Uses Hermite interpolation when derivative data is available.
     ///
-    /// Transitional raw-vector API. A typed point-query surface will replace
-    /// this binding in a later session.
+    /// Raw-vector compatibility API. Use ``state_at(t)`` for the typed
+    /// ``PySpacecraftState`` point-query surface.
     fn interpolate_at(&self, t: f64) -> PyResult<Vec<f64>> {
         // Out-of-bounds behavior: native core clamps to boundary state.
         // See Trajectory::sample_at() doc comment.

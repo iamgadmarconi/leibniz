@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import cached_property
 from typing import Optional
 
 import numpy as np
 
 import leibniz._native as _native
+
+
+@dataclass
+class TypedTrajectoryState:
+    position: list[float]
+    velocity: list[float]
+    mass_kg: float | None
+    frame: str
+    epoch: float | None
+    additional_state: list[float]
+    state_layout: str
 
 
 def _trajectory_to_dict(traj: _native.Trajectory) -> dict:
@@ -109,12 +121,18 @@ class TrajectoryResult:
     @property
     def initial_state(self) -> np.ndarray:
         """(dim,) initial state vector."""
-        return np.asarray(self._traj.initial_state, dtype=np.float64)
+        raw_state = getattr(self._traj, "initial_state_vector", None)
+        if raw_state is None:
+            raw_state = self._traj.initial_state
+        return np.asarray(raw_state, dtype=np.float64)
 
     @property
     def final_state(self) -> np.ndarray:
         """(dim,) final state vector."""
-        return np.asarray(self._traj.final_state, dtype=np.float64)
+        raw_state = getattr(self._traj, "final_state_vector", None)
+        if raw_state is None:
+            raw_state = self._traj.final_state
+        return np.asarray(raw_state, dtype=np.float64)
 
     # -- Convenience metadata properties ------------------------------------
 
@@ -146,6 +164,37 @@ class TrajectoryResult:
     def velocity_at(self, t: float) -> np.ndarray:
         """Interpolate the velocity at time *t*."""
         return self.state_at(t)[3:6]
+
+    def typed_state_at(self, t: float):
+        """Materialize the native typed spacecraft state at time *t*."""
+        if hasattr(self._traj, "state_at"):
+            return self._traj.state_at(t)
+        epoch = t if self._traj.epoch_et is None else self._traj.epoch_et + t
+        state_vector = self._traj.interpolate_at(t)
+        state_layout = getattr(self._traj, "state_layout", None)
+        if state_layout is None:
+            state_layout = "translational_mass7" if len(state_vector) == 7 else "translational6"
+        return TypedTrajectoryState(
+            position=list(state_vector[:3]),
+            velocity=list(state_vector[3:6]),
+            mass_kg=state_vector[6] if len(state_vector) > 6 else None,
+            frame=self._traj.frame,
+            epoch=epoch,
+            additional_state=[],
+            state_layout=state_layout,
+        )
+
+    def typed_initial_state(self):
+        """Materialize the first native typed spacecraft state."""
+        if hasattr(self._traj, "state_at"):
+            return self._traj.initial_state()
+        return self.typed_state_at(float(self.times[0]))
+
+    def typed_final_state(self):
+        """Materialize the last native typed spacecraft state."""
+        if hasattr(self._traj, "state_at"):
+            return self._traj.final_state()
+        return self.typed_state_at(float(self.times[-1]))
 
     # -- Derived quantities --------------------------------------------------
 
@@ -211,6 +260,7 @@ class TrajectoryResult:
             sliced_states,
             central_body=self._traj.central_body,
             epoch_et=self._traj.epoch_et,
+            state_layout=self._traj.state_layout,
         )
         return TrajectoryResult(native_sliced)
 

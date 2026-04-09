@@ -595,6 +595,147 @@ mod tests {
     }
 
     #[test]
+    fn propagate_batch_typed_exposes_typed_trajectory_state_at() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![Py::new(py, two_body_request()).unwrap()];
+            let list = PyList::new(py, &requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
+
+            let trajectory = result.results[0]
+                .as_ref()
+                .expect("propagation should succeed")
+                .trajectory
+                .as_ref()
+                .expect("trajectory should exist")
+                .clone();
+            let expected = trajectory
+                .inner
+                .state_at(120.0)
+                .expect("core typed state should materialize");
+            let trajectory =
+                Py::new(py, trajectory).expect("trajectory should allocate as a Python object");
+            let state = trajectory
+                .bind(py)
+                .call_method1("state_at", (120.0,))
+                .expect("trajectory should expose typed state_at");
+
+            let position: Vec<f64> = state
+                .getattr("position")
+                .expect("typed state should expose position")
+                .extract()
+                .expect("position should extract");
+            let velocity: Vec<f64> = state
+                .getattr("velocity")
+                .expect("typed state should expose velocity")
+                .extract()
+                .expect("velocity should extract");
+            let mass_kg: Option<f64> = state
+                .getattr("mass_kg")
+                .expect("typed state should expose mass_kg")
+                .extract()
+                .expect("mass_kg should extract");
+            let frame: String = state
+                .getattr("frame")
+                .expect("typed state should expose frame")
+                .extract()
+                .expect("frame should extract");
+            let epoch: Option<f64> = state
+                .getattr("epoch")
+                .expect("typed state should expose epoch")
+                .extract()
+                .expect("epoch should extract");
+            let additional_state: Vec<f64> = state
+                .getattr("additional_state")
+                .expect("typed state should expose additional_state")
+                .extract()
+                .expect("additional_state should extract");
+            let state_layout: String = state
+                .getattr("state_layout")
+                .expect("typed state should expose state_layout")
+                .extract()
+                .expect("state_layout should extract");
+
+            assert_eq!(position, expected.position);
+            assert_eq!(velocity, expected.velocity);
+            assert_eq!(mass_kg, expected.mass_kg);
+            assert_eq!(frame, expected.frame.name);
+            assert_eq!(epoch, Some(120.0));
+            assert!(additional_state.is_empty());
+            assert_eq!(state_layout, "translational6");
+        });
+    }
+
+    #[test]
+    fn propagate_batch_typed_exposes_typed_trajectory_boundary_queries() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![Py::new(py, two_body_request()).unwrap()];
+            let list = PyList::new(py, &requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
+
+            let trajectory = result.results[0]
+                .as_ref()
+                .expect("propagation should succeed")
+                .trajectory
+                .as_ref()
+                .expect("trajectory should exist")
+                .clone();
+            let expected_initial = trajectory
+                .inner
+                .initial_state()
+                .expect("core initial state should materialize");
+            let expected_final = trajectory
+                .inner
+                .final_state()
+                .expect("core final state should materialize");
+            let trajectory =
+                Py::new(py, trajectory).expect("trajectory should allocate as a Python object");
+
+            let initial_state = trajectory
+                .bind(py)
+                .call_method0("initial_state")
+                .expect("trajectory should expose typed initial_state");
+            let final_state = trajectory
+                .bind(py)
+                .call_method0("final_state")
+                .expect("trajectory should expose typed final_state");
+
+            let initial_position: Vec<f64> = initial_state
+                .getattr("position")
+                .expect("initial state should expose position")
+                .extract()
+                .expect("initial position should extract");
+            let initial_velocity: Vec<f64> = initial_state
+                .getattr("velocity")
+                .expect("initial state should expose velocity")
+                .extract()
+                .expect("initial velocity should extract");
+            let final_position: Vec<f64> = final_state
+                .getattr("position")
+                .expect("final state should expose position")
+                .extract()
+                .expect("final position should extract");
+            let final_velocity: Vec<f64> = final_state
+                .getattr("velocity")
+                .expect("final state should expose velocity")
+                .extract()
+                .expect("final velocity should extract");
+
+            assert_eq!(initial_position, expected_initial.position);
+            assert_eq!(initial_velocity, expected_initial.velocity);
+            assert_eq!(final_position, expected_final.position);
+            assert_eq!(final_velocity, expected_final.velocity);
+        });
+    }
+
+    #[test]
     fn propagate_batch_typed_runs_custom_request() {
         Python::initialize();
         Python::attach(|py| {

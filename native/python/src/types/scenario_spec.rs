@@ -22,6 +22,7 @@ use native_core::{
         Spacecraft as CoreSpacecraft, SpacecraftState as CoreSpacecraftState,
         ThrusterSpec as CoreThrusterSpec, TimeTag,
     },
+    state_layout::StateLayout,
     units::{AngleDeg, BodyRadiusKm, GravParam},
     validation::Validated,
 };
@@ -743,8 +744,10 @@ pub struct PySpacecraftState {
     pub(crate) position: [f64; 3],
     pub(crate) velocity: [f64; 3],
     pub(crate) mass_kg: Option<f64>,
+    pub(crate) additional_state: Vec<f64>,
     pub(crate) frame: String,
     pub(crate) epoch: Option<f64>,
+    pub(crate) state_layout: String,
 }
 
 #[pymethods]
@@ -760,6 +763,41 @@ impl PySpacecraftState {
             "PySpacecraftState(frame={}, epoch={:?})",
             self.frame, self.epoch
         )
+    }
+
+    #[getter]
+    fn position(&self) -> Vec<f64> {
+        self.position.to_vec()
+    }
+
+    #[getter]
+    fn velocity(&self) -> Vec<f64> {
+        self.velocity.to_vec()
+    }
+
+    #[getter]
+    fn mass_kg(&self) -> Option<f64> {
+        self.mass_kg
+    }
+
+    #[getter]
+    fn additional_state(&self) -> Vec<f64> {
+        self.additional_state.clone()
+    }
+
+    #[getter]
+    fn frame(&self) -> String {
+        self.frame.clone()
+    }
+
+    #[getter]
+    fn epoch(&self) -> Option<f64> {
+        self.epoch
+    }
+
+    #[getter]
+    fn state_layout(&self) -> String {
+        self.state_layout.clone()
     }
 }
 
@@ -996,19 +1034,71 @@ impl PySpacecraftState {
             position: [state_vector[0], state_vector[1], state_vector[2]],
             velocity: [state_vector[3], state_vector[4], state_vector[5]],
             mass_kg: state_vector.get(6).copied(),
+            additional_state: Vec::new(),
             frame,
             epoch,
+            state_layout: match state_vector.len() {
+                6 => "translational6".to_string(),
+                7 => "translational_mass7".to_string(),
+                _ => unreachable!("state_vector length already validated"),
+            },
         })
     }
 
-    pub(crate) fn state_vector(&self) -> Vec<f64> {
-        let mut state = Vec::with_capacity(6 + usize::from(self.mass_kg.is_some()));
-        state.extend_from_slice(&self.position);
-        state.extend_from_slice(&self.velocity);
-        if let Some(mass_kg) = self.mass_kg {
-            state.push(mass_kg);
+    pub(crate) fn from_core_state(state: CoreSpacecraftState) -> Self {
+        let epoch = match state.time {
+            TimeTag::EphemerisTime(value)
+            | TimeTag::RelativeSeconds(value)
+            | TimeTag::Nondimensional(value) => Some(value),
+        };
+        Self {
+            position: state.position,
+            velocity: state.velocity,
+            mass_kg: state.mass_kg,
+            additional_state: state.additional_state,
+            frame: state.frame.name,
+            epoch,
+            state_layout: state_layout_name(state.state_layout).to_string(),
         }
-        state
+    }
+
+    pub(crate) fn state_vector(&self) -> Vec<f64> {
+        match self.state_layout.as_str() {
+            "translational6" => {
+                let mut state = Vec::with_capacity(6);
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
+                state
+            }
+            "translational_mass7" => {
+                let mut state = Vec::with_capacity(7);
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
+                if let Some(mass_kg) = self.mass_kg {
+                    state.push(mass_kg);
+                }
+                state
+            }
+            "variational42" => {
+                let mut state = Vec::with_capacity(42);
+                state.extend_from_slice(&self.additional_state);
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
+                state
+            }
+            _ => {
+                let mut state = Vec::with_capacity(
+                    6 + usize::from(self.mass_kg.is_some()) + self.additional_state.len(),
+                );
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
+                if let Some(mass_kg) = self.mass_kg {
+                    state.push(mass_kg);
+                }
+                state.extend_from_slice(&self.additional_state);
+                state
+            }
+        }
     }
 
     pub(crate) fn to_core_state(
@@ -1018,6 +1108,15 @@ impl PySpacecraftState {
     ) -> PyResult<CoreSpacecraftState> {
         CoreSpacecraftState::from_state_vector(time, frame, self.state_vector())
             .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+}
+
+fn state_layout_name(state_layout: StateLayout) -> &'static str {
+    match state_layout {
+        StateLayout::Translational6 => "translational6",
+        StateLayout::TranslationalMass7 => "translational_mass7",
+        StateLayout::Variational42 => "variational42",
+        StateLayout::Arbitrary => "arbitrary",
     }
 }
 
@@ -1440,5 +1539,52 @@ mod tests {
         assert_eq!(state.state_vector().len(), 7);
         assert_eq!(core.mass_kg, Some(450.0));
         assert_eq!(core.to_state_vector(), state.state_vector());
+    }
+
+    #[test]
+    fn py_spacecraft_state_from_core_state_preserves_mass_layout_and_epoch() {
+        let core = CoreSpacecraftState::translational_mass(
+            TimeTag::EphemerisTime(42.0),
+            CoreFrameSpec::physical("J2000"),
+            [7000.0, 1.0, 2.0],
+            [0.1, 7.5, 0.2],
+            450.0,
+        )
+        .expect("core state should build");
+
+        let state = PySpacecraftState::from_core_state(core);
+
+        assert_eq!(state.position, [7000.0, 1.0, 2.0]);
+        assert_eq!(state.velocity, [0.1, 7.5, 0.2]);
+        assert_eq!(state.mass_kg, Some(450.0));
+        assert_eq!(state.frame, "J2000");
+        assert_eq!(state.epoch, Some(42.0));
+        assert_eq!(state.state_layout, "translational_mass7");
+        assert!(state.additional_state.is_empty());
+    }
+
+    #[test]
+    fn py_spacecraft_state_from_core_state_preserves_variational_additional_state() {
+        let mut state_vector = Vec::with_capacity(42);
+        state_vector.extend((1..=36).map(|value| value as f64));
+        state_vector.extend([7000.0, 0.0, 10.0, 0.0, 7.5, 0.0]);
+        let core = CoreSpacecraftState::from_state_vector(
+            TimeTag::Nondimensional(0.25),
+            CoreFrameSpec::rotating_nondimensional("EM_ROT"),
+            state_vector,
+        )
+        .expect("variational core state should build");
+
+        let state = PySpacecraftState::from_core_state(core);
+
+        assert_eq!(state.position, [7000.0, 0.0, 10.0]);
+        assert_eq!(state.velocity, [0.0, 7.5, 0.0]);
+        assert_eq!(state.mass_kg, None);
+        assert_eq!(state.frame, "EM_ROT");
+        assert_eq!(state.epoch, Some(0.25));
+        assert_eq!(state.state_layout, "variational42");
+        assert_eq!(state.additional_state.len(), 36);
+        assert_eq!(state.additional_state[0], 1.0);
+        assert_eq!(state.additional_state[35], 36.0);
     }
 }

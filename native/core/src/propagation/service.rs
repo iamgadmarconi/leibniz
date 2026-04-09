@@ -5,7 +5,7 @@ use crate::{
         DynamicsBuilder, DynamicsRequest, ManeuverForceSpec, ModelSpec, PreparedDynamics,
         PropagationDynamics,
         cache::CacheStats,
-        context::StateFrame,
+        context::{StateFrame, StateLayout},
         perturbations::{AccelDiagnostics, PerturbationConfig, egm_service::egm_cache_snapshot},
         providers::{ProviderCacheStats, ResolvedEnvironment},
     },
@@ -280,6 +280,7 @@ impl PropagationService {
 
 struct PreparedRequestParts {
     y0: Vec<f64>,
+    state_layout: StateLayout,
     t_eval: Vec<f64>,
     integrator: crate::integrators::IntegratorConfig,
     event: Option<crate::integrators::EventFn<'static>>,
@@ -439,6 +440,11 @@ impl PreparedPropagation {
         let event = request.build_event_fn()?;
         let epoch_et = request.scenario_epoch_et();
         let maneuver_forces = Self::maneuver_forces_from_plan(&request.maneuver_plan);
+        let state_layout = request
+            .initial_state
+            .as_ref()
+            .map(|state| state.state_layout)
+            .unwrap_or_else(|| Self::infer_state_layout(&request.y0));
         let super::request::PropagationRequest {
             model,
             spacecraft: _,
@@ -459,6 +465,7 @@ impl PreparedPropagation {
             model,
             PreparedRequestParts {
                 y0,
+                state_layout,
                 t_eval,
                 integrator,
                 event,
@@ -487,6 +494,7 @@ impl PreparedPropagation {
             environment,
             perturbations,
             std::mem::take(&mut parts.maneuver_forces),
+            parts.state_layout,
         ))?;
         let prepared = DynamicsBuilder::prepare(validated_dynamics)?;
         Ok(Self::assemble(parts, prepared))
@@ -529,9 +537,19 @@ impl PreparedPropagation {
         );
     }
 
+    fn infer_state_layout(y0: &[f64]) -> StateLayout {
+        match y0.len() {
+            6 => StateLayout::Translational6,
+            7 => StateLayout::TranslationalMass7,
+            42 => StateLayout::Variational42,
+            _ => StateLayout::Arbitrary,
+        }
+    }
+
     fn assemble(parts: PreparedRequestParts, dynamics: PreparedDynamics) -> Self {
         let PreparedRequestParts {
             y0,
+            state_layout: _,
             t_eval,
             integrator,
             event,
