@@ -137,6 +137,41 @@ class Scenario:
                     payloads.append(record.payload)
         return payloads
 
+    def to_native_spec(self) -> _native.PyScenarioSpec:
+        dynamics = self.dynamics
+        if dynamics is None:
+            raise ValidationError("Scenario has no dynamics set.")
+
+        dynamics_type = dynamics.type
+        mu: float | None = None
+        cr3bp_system: str | None = None
+        cr3bp_mu: float | None = None
+        body_names: list[str] = self.body_names
+        nbody_epoch: float | None = None
+
+        if isinstance(dynamics, TwoBodyDynamics):
+            mu = dynamics.mu
+        elif isinstance(dynamics, CR3BPDynamics):
+            cr3bp_system = dynamics.system
+            cr3bp_mu = dynamics.mu
+        elif isinstance(dynamics, NBodyDynamics):
+            body_names = list(dynamics.bodies)
+            nbody_epoch = dynamics.epoch
+
+        perturbations = self.native_perturbations
+        return _native.PyScenarioSpec(
+            dynamics_type=dynamics_type,
+            mu=mu,
+            cr3bp_system=cr3bp_system,
+            cr3bp_mu=cr3bp_mu,
+            body_names=body_names,
+            nbody_epoch=nbody_epoch,
+            epoch_et=self.epoch,
+            central_body=self.central_body,
+            frame=self.frame,
+            perturbations=perturbations or None,
+        )
+
     # -- Bodies --------------------------------------------------------------
 
     def add_body(self, name: str, *, central: bool = False) -> Scenario:
@@ -208,7 +243,7 @@ class Scenario:
 
     def set_nbody(self, *, frame: Optional[str] = None) -> Scenario:
         """N-body dynamics using all bodies in the scenario."""
-        if not self._bodies:
+        if not self._body_names:
             raise ValidationError("Add at least one body before setting n-body dynamics.")
         if self._epoch is None:
             raise ValidationError("N-body dynamics requires an epoch on the scenario.")
@@ -348,11 +383,11 @@ class Scenario:
         parts = [f"frame={self._frame}"]
         if self._epoch is not None:
             parts.append(f"epoch={self._epoch}")
-        parts.append(f"{len(self._bodies)} bodies")
+        parts.append(f"{len(self._body_names)} bodies")
         if self._dynamics is not None:
             parts.append(f"dynamics={self._dynamics.type}")
         if self._central_body is not None:
             parts.append(f"central_body={self._central_body}")
-        if self._perturbations:
-            parts.append(f"perturbations={list(self._perturbations.keys())}")
+        if self._perturbation_records:
+            parts.append(f"perturbations={list(self._perturbation_records.keys())}")
         return f"Scenario({', '.join(parts)})"

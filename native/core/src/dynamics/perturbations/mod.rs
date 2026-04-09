@@ -19,7 +19,6 @@ pub use config::{DragConfig, PerturbationConfig, PerturbationKind};
 pub use diagnostics::{
     AccelDiagnostics, AccelTermSample, collect_accel_diagnostics, decimated_indices,
 };
-pub(crate) use registry::required_providers;
 
 /// A perturbation contributes an additive acceleration in an inertial,
 /// dimensional (km, km/s) coordinate system.

@@ -6,7 +6,13 @@
 //! call site, avoids hidden global state, and keeps providers lightweight (no
 //! `Arc` ownership required).
 
-use crate::{bodies::BodyRegistry, spice::SpiceBackend};
+use crate::{
+    bodies::BodyRegistry,
+    dynamics::providers::{ResolvedEnvironment, resolve_environment},
+    errors::LeibnizResult,
+    scenario::ScenarioSpec,
+    spice::SpiceBackend,
+};
 
 /// Shared, immutable context for domain computations.
 ///
@@ -38,5 +44,14 @@ impl<'a> Context<'a> {
     /// The celestial body registry.
     pub fn bodies(&self) -> &BodyRegistry {
         self.bodies
+    }
+
+    /// Resolve runtime environment state for a symbolic scenario over the request span.
+    pub fn resolve_environment(
+        &self,
+        scenario: &ScenarioSpec,
+        t_eval: &[f64],
+    ) -> LeibnizResult<ResolvedEnvironment> {
+        resolve_environment(scenario, t_eval, self)
     }
 }

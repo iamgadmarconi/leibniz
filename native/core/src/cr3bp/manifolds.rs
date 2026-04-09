@@ -23,7 +23,6 @@ use crate::{
         service::PropagationService,
     },
     transfers::manifold::{TrajectoryStateSamples, TrajectoryTimeDirection},
-    validation::Validatable,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,8 +233,8 @@ fn propagate_variational_samples(
         integrator_config(request),
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
     )?;
-    let validated = Validatable::validate(req)?;
-    let result = PropagationService::run(validated)?;
+    let prepared = PropagationService::prepare(req)?;
+    let result = PropagationService::run(prepared)?;
     unpack_states::<42>(result.trajectory.states_flat())
 }
 
@@ -258,8 +257,8 @@ fn propagate_branch(
         integrator_config(request),
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
     )?;
-    let validated = Validatable::validate(req)?;
-    let result = PropagationService::run(validated)?;
+    let prepared = PropagationService::prepare(req)?;
+    let result = PropagationService::run(prepared)?;
     let states = unpack_states::<6>(result.trajectory.states_flat())?;
     let times = result.trajectory.times().to_vec();
     Ok(TrajectoryStateSamples { times, states })

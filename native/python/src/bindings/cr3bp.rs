@@ -937,15 +937,14 @@ fn propagate_periodic_orbit(
             t_eval,
             integrator: integrator_config(),
             perturbations: Vec::new(),
-            providers: dynamics::providers::ProviderBundleSpec::default(),
             event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
             diagnostics: DiagnosticsOptions::default(),
             burns: Vec::new(),
             event_context: native_core::maneuvers::event_conditions::EventContext::default(),
         },
     )?;
-    let validated = Validatable::validate(request)?;
-    let response = PropagationService::run(validated)?;
+    let prepared = PropagationService::prepare(request)?;
+    let response = PropagationService::run(prepared)?;
     unpack_states(response.trajectory.states_flat())
 }
 

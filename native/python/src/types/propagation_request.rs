@@ -1,6 +1,5 @@
 use native_core::{
-    context::Context,
-    dynamics::{ModelSpec, build_nbody_ephemeris_from_registry, providers::ProviderBundleSpec},
+    dynamics::{ModelSpec, build_nbody_ephemeris_from_registry},
     maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
     propagation::PropagationRequest,
     scenario::DynamicsSpec as CoreDynamicsSpec,
@@ -10,10 +9,7 @@ use native_core::{
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{
-    bindings::{
-        provider_inputs::{build_nbody_provider_bundle, build_provider_bundle_from_spice},
-        py_errors::to_py_err,
-    },
+    bindings::py_errors::to_py_err,
     types::{
         context::PyContext,
         propagation_options::PyPropagationOptions,
@@ -256,7 +252,7 @@ impl PyPropagationRequest {
 
     #[getter]
     fn epoch_et(&self) -> Option<f64> {
-        self.scenario.epoch_et
+        self.scenario.nbody_epoch.or(self.scenario.epoch_et)
     }
 
     #[getter]
@@ -306,16 +302,14 @@ impl PyPropagationRequest {
             options,
         })
     }
-    pub(crate) fn to_core_request(
-        &self,
-        py: Python<'_>,
-        ctx: &PyContext,
-    ) -> PyResult<PropagationRequest> {
-        let request_epoch = self.scenario.epoch_et.or(self.state.epoch);
-        let options = self.options.to_core_options()?;
-        let scenario = self
+    pub(crate) fn to_core_request(&self, py: Python<'_>) -> PyResult<PropagationRequest> {
+        let request_epoch = self
             .scenario
-            .to_core_scenario(py, &ctx.inner, &options.t_eval)?;
+            .nbody_epoch
+            .or(self.scenario.epoch_et)
+            .or(self.state.epoch);
+        let options = self.options.to_core_options()?;
+        let scenario = self.scenario.to_core_scenario(py)?;
 
         let burn_specs: Vec<ImpulsiveBurnSpec> = self
             .spacecraft
@@ -329,7 +323,7 @@ impl PyPropagationRequest {
             CoreDynamicsSpec::Cr3bp { .. } => {
                 CoreFrameSpec::rotating_nondimensional(self.scenario.frame.clone())
             }
-            CoreDynamicsSpec::TwoBody { .. } | CoreDynamicsSpec::NBody { .. } => {
+            CoreDynamicsSpec::TwoBody { .. } | CoreDynamicsSpec::NBody => {
                 CoreFrameSpec::physical(self.scenario.frame.clone())
             }
         };
@@ -339,84 +333,22 @@ impl PyPropagationRequest {
             let t0 = options.t_eval.first().copied().unwrap_or(0.0);
             match &scenario.dynamics {
                 CoreDynamicsSpec::Cr3bp { .. } => TimeTag::Nondimensional(t0),
-                CoreDynamicsSpec::TwoBody { .. } | CoreDynamicsSpec::NBody { .. } => {
+                CoreDynamicsSpec::TwoBody { .. } | CoreDynamicsSpec::NBody => {
                     TimeTag::RelativeSeconds(t0)
                 }
             }
         };
         let initial_state = self.state.to_core_state(time, frame)?;
 
-        let providers = match &scenario.dynamics {
-            CoreDynamicsSpec::TwoBody { .. } => self.resolve_twobody_providers(
-                &scenario,
-                &ctx.inner,
-                request_epoch,
-                &options.t_eval,
-            )?,
-            CoreDynamicsSpec::Cr3bp { .. } => ProviderBundleSpec::default(),
-            CoreDynamicsSpec::NBody {
-                positions,
-                sample_times,
-                all_positions,
-                all_n_bodies,
-                sun_body_index,
-                central_body_index,
-                mus,
-                ..
-            } => {
-                let provider_positions = all_positions.clone().unwrap_or_else(|| positions.clone());
-                let provider_n_bodies = all_n_bodies.unwrap_or(mus.len());
-                build_nbody_provider_bundle(
-                    provider_positions,
-                    sample_times.clone(),
-                    sample_times.len(),
-                    provider_n_bodies,
-                    *sun_body_index,
-                    *central_body_index,
-                    None,
-                    None,
-                )?
-            }
-        };
-
         PropagationRequest::from_scenario_spec_with_spacecraft_state(
             scenario,
             spacecraft,
             initial_state,
             options,
-            providers,
             burn_specs,
             EventContext::default(),
         )
         .map_err(to_py_err)
-    }
-
-    fn resolve_twobody_providers(
-        &self,
-        scenario: &native_core::scenario::ScenarioSpec,
-        ctx: &Context<'_>,
-        epoch_et: Option<f64>,
-        t_eval: &[f64],
-    ) -> PyResult<ProviderBundleSpec> {
-        if let (Some(central_body), Some(epoch_et)) = (scenario.central_body.as_ref(), epoch_et) {
-            if !scenario.perturbations.is_empty() && !t_eval.is_empty() {
-                let body = ctx.bodies().get(central_body.as_str()).ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "Unknown central body '{}' — not found in body registry",
-                        central_body.as_str()
-                    ))
-                })?;
-                let spice_id = body.naif_id.to_string();
-                return build_provider_bundle_from_spice(
-                    &spice_id,
-                    epoch_et,
-                    t_eval[0],
-                    *t_eval.last().expect("t_eval already checked"),
-                    ctx.spice(),
-                );
-            }
-        }
-        Ok(ProviderBundleSpec::default())
     }
 }
 
@@ -426,7 +358,6 @@ mod tests {
 
     use super::*;
     use crate::types::{
-        context::PyContext,
         propagation_options::{DiagnosticsConfig, PyPropagationOptions},
         scenario_spec::{PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
     };
@@ -768,8 +699,7 @@ mod tests {
             )
             .unwrap();
 
-            let ctx = PyContext::for_test();
-            let core_request = req.to_core_request(py, &ctx).unwrap();
+            let core_request = req.to_core_request(py).unwrap();
 
             assert!(core_request.spacecraft.is_some());
             assert!(core_request.initial_state.is_some());
@@ -788,13 +718,48 @@ mod tests {
         Python::attach(|py| {
             let req =
                 PyPropagationRequest::from_parts(scenario, spacecraft, state, options).unwrap();
-            let ctx = PyContext::for_test();
-            let core_request = req.to_core_request(py, &ctx).unwrap();
+            let core_request = req.to_core_request(py).unwrap();
 
             assert!(core_request.spacecraft.is_some());
             assert!(core_request.initial_state.is_some());
             assert_eq!(core_request.central_body.as_deref(), Some("earth"));
             assert_eq!(core_request.epoch_et, Some(0.0));
+        });
+    }
+
+    #[test]
+    fn py_nbody_propagation_request_converts_without_binding_side_ephemeris_sampling() {
+        Python::initialize();
+        Python::attach(|py| {
+            let scenario = PyScenarioSpec::from_parts(
+                "nbody",
+                None,
+                None,
+                None,
+                Some(vec!["earth".into(), "moon".into(), "sun".into()]),
+                Some(0.0),
+                Some(0.0),
+                Some("earth".into()),
+                "J2000".into(),
+                None,
+                None,
+            )
+            .expect("nbody scenario should build");
+            let req = PyPropagationRequest::from_parts(
+                scenario,
+                test_spacecraft(),
+                test_state(Some(0.0)),
+                test_options(),
+            )
+            .expect("typed nbody request should build");
+            let core_request = req.to_core_request(py).expect(
+                "nbody typed request should convert without SPICE sampling in the binding layer",
+            );
+
+            assert!(core_request.spacecraft.is_some());
+            assert!(core_request.initial_state.is_some());
+            assert!(core_request.scenario.is_some());
+            assert!(core_request.options.is_some());
         });
     }
 }

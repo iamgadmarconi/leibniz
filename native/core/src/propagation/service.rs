@@ -1,11 +1,12 @@
 use super::{diagnostics::collect_requested_accel_diagnostics, request::PropagationRequest};
 use crate::{
+    context::Context,
     dynamics::{
-        DynamicsRequest, DynamicsService, PropagationDynamics,
+        DynamicsRequest, DynamicsService, PropagationDynamics, build_n_body_model_spec,
         cache::CacheStats,
         context::StateFrame,
         perturbations::{AccelDiagnostics, egm_service::egm_cache_snapshot},
-        providers::{ProviderCacheStats, ProviderRuntimeSet},
+        providers::{ProviderCacheStats, ResolvedEnvironment},
     },
     errors::LeibnizResult,
     integrators::{self, IntegrationResult},
@@ -100,12 +101,31 @@ fn build_trajectory_owned(
 pub struct PropagationService;
 
 impl PropagationService {
-    pub fn run(validated: Validated<PropagationRequest>) -> LeibnizResult<PropagationResponse> {
+    pub fn propagate(
+        request: PropagationRequest,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<PropagationResponse> {
+        let prepared = Self::prepare_with_context(request, ctx)?;
+        Self::run(prepared)
+    }
+
+    pub fn prepare(request: PropagationRequest) -> LeibnizResult<PreparedPropagation> {
+        let validated = Validatable::validate(request)?;
+        PreparedPropagation::from_request(validated)
+    }
+
+    pub fn prepare_with_context(
+        request: PropagationRequest,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<PreparedPropagation> {
+        let validated = Validatable::validate(request)?;
+        PreparedPropagation::from_request_with_context(validated, ctx)
+    }
+
+    pub fn run(prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
         run_observed(
             "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
-                let prepared = Self::prepare(validated)?;
-
                 if prepared.burns.is_empty() {
                     Self::run_continuous(prepared)
                 } else {
@@ -113,10 +133,6 @@ impl PropagationService {
                 }
             },
         )
-    }
-
-    pub fn prepare(validated: Validated<PropagationRequest>) -> LeibnizResult<PreparedPropagation> {
-        PreparedPropagation::from_request(validated)
     }
 
     fn run_continuous(mut prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
@@ -143,7 +159,7 @@ impl PropagationService {
             prepared.epoch_et,
             prepared.origin,
         )?;
-        let provider_cache_stats = prepared.providers.cache_stats();
+        let provider_cache_stats = prepared.environment.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
             trajectory,
@@ -206,7 +222,7 @@ impl PropagationService {
             prepared.epoch_et,
             prepared.origin,
         )?;
-        let provider_cache_stats = prepared.providers.cache_stats();
+        let provider_cache_stats = prepared.environment.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
             trajectory,
@@ -227,7 +243,7 @@ pub struct PreparedPropagation {
     event_options: super::events::EventOptions,
     model: Box<dyn PropagationDynamics>,
     diagnostics: super::diagnostics::DiagnosticsOptions,
-    providers: ProviderRuntimeSet,
+    environment: ResolvedEnvironment,
     burns: Vec<ImpulsiveBurnSpec>,
     event_context: EventContext,
     epoch_et: Option<f64>,
@@ -236,7 +252,22 @@ pub struct PreparedPropagation {
 
 impl PreparedPropagation {
     fn from_request(validated: Validated<PropagationRequest>) -> LeibnizResult<Self> {
+        Self::from_request_inner(validated, None)
+    }
+
+    fn from_request_with_context(
+        validated: Validated<PropagationRequest>,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<Self> {
+        Self::from_request_inner(validated, Some(ctx))
+    }
+
+    fn from_request_inner(
+        validated: Validated<PropagationRequest>,
+        ctx: Option<Context<'_>>,
+    ) -> LeibnizResult<Self> {
         let request = validated.into_inner();
+        let legacy_environment = request.legacy_environment();
         let event = request.build_event_fn()?;
         let epoch_et = request.epoch_et;
         let origin = request.frame_origin();
@@ -244,11 +275,12 @@ impl PreparedPropagation {
             model,
             spacecraft: _,
             initial_state: _,
+            scenario: _,
+            options: _,
             y0,
             t_eval,
             integrator,
             perturbations,
-            providers,
             event: _,
             event_options,
             diagnostics,
@@ -256,19 +288,52 @@ impl PreparedPropagation {
             event_context,
             epoch_et: _,
             central_body: _,
+            ..
         } = request;
-        let (model, providers) = match model {
+        let (model, environment) = match model {
             super::request::PropagationModel::Spec(model_spec) => {
                 let validated_dynamics = Validatable::validate(DynamicsRequest::new(
                     model_spec,
-                    providers,
+                    legacy_environment.unwrap_or_default(),
                     perturbations,
                 ))?;
                 let prepared = DynamicsService::prepare(validated_dynamics)?;
-                (prepared.model, prepared.providers)
+                (prepared.model, prepared.environment)
+            }
+            super::request::PropagationModel::Scenario(scenario) => {
+                let ctx = ctx.ok_or_else(|| {
+                    crate::errors::LeibnizError::runtime(
+                        "scenario-backed propagation requires Context-backed preparation",
+                    )
+                })?;
+                let environment = ctx.resolve_environment(&scenario, &t_eval)?;
+                let model_spec = match &scenario.dynamics {
+                    crate::scenario::DynamicsSpec::TwoBody { .. }
+                    | crate::scenario::DynamicsSpec::Cr3bp { .. } => scenario.to_model_spec()?,
+                    crate::scenario::DynamicsSpec::NBody => {
+                        let nbody = environment.nbody_ephemeris().ok_or_else(|| {
+                            crate::errors::LeibnizError::runtime(
+                                "n-body environment resolution did not produce ephemeris data",
+                            )
+                        })?;
+                        build_n_body_model_spec(
+                            nbody.central_mu,
+                            nbody.third_body_mus.clone(),
+                            std::sync::Arc::<[f64]>::from(nbody.third_body_positions_flat.clone()),
+                            std::sync::Arc::<[f64]>::from(nbody.sample_times_rel.clone()),
+                        )?
+                    }
+                };
+                let validated_dynamics = Validatable::validate(DynamicsRequest::new(
+                    model_spec,
+                    environment,
+                    perturbations,
+                ))?;
+                let prepared = DynamicsService::prepare(validated_dynamics)?;
+                (prepared.model, prepared.environment)
             }
             super::request::PropagationModel::Custom(model) => {
-                (model, ProviderRuntimeSet::default())
+                (model, ResolvedEnvironment::empty())
             }
         };
         Ok(Self {
@@ -279,7 +344,7 @@ impl PreparedPropagation {
             event_options,
             model,
             diagnostics,
-            providers,
+            environment,
             burns,
             event_context,
             epoch_et,
@@ -290,17 +355,37 @@ impl PreparedPropagation {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::PropagationService;
     use crate::{
-        dynamics::HamiltonianModel,
+        bodies::BodyRegistry,
+        context::Context,
+        dynamics::{
+            HamiltonianModel, NBodyEphemerisData, build_nbody_ephemeris_from_registry,
+            perturbations::srp::EclipseModel,
+            providers::{
+                ProviderBundleSpec, ProviderKey, ProviderSpec, ResolvedEnvironment,
+                SampledVectorProviderSpec,
+            },
+        },
+        errors::{LeibnizError, LeibnizResult},
         integrators::{IntegratorConfig, IntegratorMethod},
+        maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
         polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
         propagation::{
             diagnostics::DiagnosticsOptions,
             events::EventOptions,
-            request::{HamiltonianInputs, PropagationModel, PropagationParams, PropagationRequest},
+            options::PropagationOptions,
+            request::{
+                HamiltonianInputs, NBodyInputs, NativeEventConfig, PropagationParams,
+                PropagationRequest,
+            },
         },
-        validation::Validatable,
+        scenario::{BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, SrpPerturbationSpec},
+        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        spice::SpiceBackend,
+        units::{BodyRadiusKm, GravParam},
     };
 
     fn harmonic_oscillator_model() -> HamiltonianModel {
@@ -339,28 +424,275 @@ mod tests {
         (tail[0], tail[3])
     }
 
+    #[derive(Clone, Copy)]
+    struct MockSpice;
+
+    impl MockSpice {
+        fn absolute_state(target: &str, et: f64) -> LeibnizResult<[f64; 6]> {
+            let naif_id = target.parse::<i32>().map_err(|_| {
+                LeibnizError::validation(format!(
+                    "mock spice requires numeric NAIF ids, got '{target}'"
+                ))
+            })? as f64;
+            Ok([
+                naif_id * 10.0 + 1.0e-3 * et,
+                naif_id * -5.0 + 2.0e-3 * et,
+                naif_id * 2.5 - 5.0e-4 * et,
+                1.0e-3,
+                2.0e-3,
+                -5.0e-4,
+            ])
+        }
+    }
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            let target_state = Self::absolute_state(target, et)?;
+            let observer_state = Self::absolute_state(observer, et)?;
+            Ok([
+                target_state[0] - observer_state[0],
+                target_state[1] - observer_state[1],
+                target_state[2] - observer_state[2],
+                target_state[3] - observer_state[3],
+                target_state[4] - observer_state[4],
+                target_state[5] - observer_state[5],
+            ])
+        }
+    }
+
+    fn propagation_options(t_eval: Vec<f64>) -> PropagationOptions {
+        PropagationOptions::new(
+            t_eval,
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 4,
+                rtol: 1.0e-12,
+                atol: 1.0e-12,
+                max_step: 120.0,
+                min_step: 1.0e-12,
+                max_steps: 10_000,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("propagation options should build")
+    }
+
+    fn translational_spacecraft() -> Spacecraft {
+        Spacecraft::new(
+            PhysicalProperties::new(500.0, 12.0, 2.2, 1.3)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build")
+    }
+
+    fn translational_state(epoch_et: f64) -> SpacecraftState {
+        SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(epoch_et),
+            FrameSpec::physical("J2000"),
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("spacecraft state should build")
+    }
+
+    fn srp_two_body_scenario() -> ScenarioSpec {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            vec![PerturbationSpec::Srp(SrpPerturbationSpec {
+                body: BodyId::new("earth").expect("body id should build"),
+                occulting_body_radius_km: BodyRadiusKm::new(6378.137),
+                sun_radius_km: BodyRadiusKm::new(695700.0),
+                eclipse_model: EclipseModel::Conical,
+            })],
+        )
+        .expect("two-body SRP scenario should build")
+    }
+
+    fn symbolic_nbody_scenario() -> ScenarioSpec {
+        ScenarioSpec::new(
+            DynamicsSpec::NBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![
+                BodyId::new("earth").expect("body id should build"),
+                BodyId::new("moon").expect("body id should build"),
+                BodyId::new("sun").expect("body id should build"),
+            ],
+            Vec::new(),
+        )
+        .expect("symbolic n-body scenario should build")
+    }
+
+    fn legacy_spice_provider_bundle(
+        central_body_spice_id: &str,
+        epoch_et: f64,
+        t_span: (f64, f64),
+        spice: &dyn SpiceBackend,
+    ) -> ProviderBundleSpec {
+        const SPICE_PROVIDER_SAMPLES: usize = 200;
+
+        let sample_times_rel: Vec<f64> = if SPICE_PROVIDER_SAMPLES <= 1 {
+            vec![t_span.0]
+        } else {
+            (0..SPICE_PROVIDER_SAMPLES)
+                .map(|i| {
+                    t_span.0
+                        + (t_span.1 - t_span.0) * (i as f64) / ((SPICE_PROVIDER_SAMPLES - 1) as f64)
+                })
+                .collect()
+        };
+        let sample_times_abs: Vec<f64> = sample_times_rel.iter().map(|&t| epoch_et + t).collect();
+        let times = Arc::<[f64]>::from(sample_times_rel);
+
+        let mut providers = ProviderBundleSpec::default();
+        if central_body_spice_id == "10" {
+            let zeros = Arc::<[f64]>::from(vec![0.0; SPICE_PROVIDER_SAMPLES * 3]);
+            providers.insert(
+                ProviderKey::Sun,
+                ProviderSpec::Vector(SampledVectorProviderSpec::new(zeros.clone(), times.clone())),
+            );
+            providers.insert(
+                ProviderKey::CentralBody,
+                ProviderSpec::Vector(SampledVectorProviderSpec::new(zeros, times)),
+            );
+            return providers;
+        }
+
+        let sun_states = spice
+            .spkezr_batch(
+                "10",
+                &sample_times_abs,
+                "ECLIPJ2000",
+                "NONE",
+                central_body_spice_id,
+            )
+            .expect("mock spice should provide Sun states");
+        let mut sun_positions = Vec::with_capacity(sun_states.len() * 3);
+        for state in &sun_states {
+            sun_positions.extend_from_slice(&state[..3]);
+        }
+
+        providers.insert(
+            ProviderKey::Sun,
+            ProviderSpec::Vector(SampledVectorProviderSpec::new(
+                Arc::<[f64]>::from(sun_positions),
+                times.clone(),
+            )),
+        );
+        providers.insert(
+            ProviderKey::CentralBody,
+            ProviderSpec::Vector(SampledVectorProviderSpec::new(
+                Arc::<[f64]>::from(vec![0.0; SPICE_PROVIDER_SAMPLES * 3]),
+                times,
+            )),
+        );
+        providers
+    }
+
+    fn legacy_nbody_provider_bundle(data: &NBodyEphemerisData) -> ProviderBundleSpec {
+        let positions = Arc::<[f64]>::from(data.all_positions_flat.clone());
+        let times = Arc::<[f64]>::from(data.sample_times_rel.clone());
+        let n_samples = data.sample_times_rel.len();
+        let mut providers = ProviderBundleSpec::default();
+
+        if let Some(sun_body_index) = data.sun_body_index {
+            providers.insert(
+                ProviderKey::Sun,
+                ProviderSpec::Vector(
+                    SampledVectorProviderSpec::new(positions.clone(), times.clone())
+                        .with_offset(sun_body_index * n_samples * 3),
+                ),
+            );
+        }
+
+        if let Some(central_body_index) = data.central_body_index {
+            providers.insert(
+                ProviderKey::CentralBody,
+                ProviderSpec::Vector(
+                    SampledVectorProviderSpec::new(positions, times)
+                        .with_offset(central_body_index * n_samples * 3),
+                ),
+            );
+        }
+
+        providers
+    }
+
+    fn final_state(response: &super::PropagationResponse) -> [f64; 6] {
+        let states = response.trajectory.states_flat();
+        let tail = &states[states.len() - 6..];
+        [tail[0], tail[1], tail[2], tail[3], tail[4], tail[5]]
+    }
+
+    fn assert_state_close(lhs: [f64; 6], rhs: [f64; 6], tol: f64) {
+        for (left, right) in lhs.into_iter().zip(rhs) {
+            assert!(
+                (left - right).abs() <= tol,
+                "state mismatch: left={left}, right={right}, tol={tol}"
+            );
+        }
+    }
+
     #[test]
     fn runs_custom_hamiltonian_model_through_propagation_service() {
-        let request = PropagationRequest {
-            model: PropagationModel::Custom(Box::new(harmonic_oscillator_model())),
-            spacecraft: None,
-            initial_state: None,
-            y0: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            t_eval: vec![0.0, 0.1],
-            integrator: integrator_config(),
-            perturbations: Vec::new(),
-            providers: crate::dynamics::providers::ProviderBundleSpec::default(),
-            event: None,
-            event_options: EventOptions::default(),
-            diagnostics: DiagnosticsOptions::default(),
-            burns: Vec::new(),
-            event_context: crate::maneuvers::event_conditions::EventContext::default(),
-            epoch_et: None,
-            central_body: None,
-        };
+        let request = PropagationRequest::from_custom_model_unvalidated(
+            Box::new(harmonic_oscillator_model()),
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.1],
+            integrator_config(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        )
+        .expect("request should build");
 
-        let validated = Validatable::validate(request).expect("request should validate");
-        let response = PropagationService::run(validated)
+        let prepared = PropagationService::prepare(request).expect("request should prepare");
+        let response = PropagationService::run(prepared)
             .expect("custom Hamiltonian propagation should succeed");
         let (q0, p0) = final_q0_p0(&response);
 
@@ -374,28 +706,17 @@ mod tests {
     #[test]
     fn spec_hamiltonian_path_matches_custom_path() {
         let system = harmonic_oscillator_system();
-        let custom_request = PropagationRequest {
-            model: PropagationModel::Custom(Box::new(HamiltonianModel::from_polynomial_system(
-                system.clone(),
-            ))),
-            spacecraft: None,
-            initial_state: None,
-            y0: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            t_eval: vec![0.0, 0.1],
-            integrator: integrator_config(),
-            perturbations: Vec::new(),
-            providers: crate::dynamics::providers::ProviderBundleSpec::default(),
-            event: None,
-            event_options: EventOptions::default(),
-            diagnostics: DiagnosticsOptions::default(),
-            burns: Vec::new(),
-            event_context: crate::maneuvers::event_conditions::EventContext::default(),
-            epoch_et: None,
-            central_body: None,
-        };
-        let custom_validated =
-            Validatable::validate(custom_request).expect("custom request should validate");
-        let custom_response = PropagationService::run(custom_validated)
+        let custom_request = PropagationRequest::from_custom_model_unvalidated(
+            Box::new(HamiltonianModel::from_polynomial_system(system.clone())),
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.1],
+            integrator_config(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        )
+        .expect("custom request should build");
+        let custom_prepared =
+            PropagationService::prepare(custom_request).expect("custom request should prepare");
+        let custom_response = PropagationService::run(custom_prepared)
             .expect("custom Hamiltonian propagation should succeed");
 
         let spec_request = PropagationRequest::from_hamiltonian_inputs(
@@ -408,7 +729,6 @@ mod tests {
                 t_eval: vec![0.0, 0.1],
                 integrator: integrator_config(),
                 perturbations: Vec::new(),
-                providers: crate::dynamics::providers::ProviderBundleSpec::default(),
                 event: crate::propagation::request::NativeEventConfig::from_parts(
                     None,
                     0,
@@ -421,9 +741,9 @@ mod tests {
             },
         )
         .expect("descriptor-backed Hamiltonian request should build");
-        let spec_validated =
-            Validatable::validate(spec_request).expect("spec request should validate");
-        let spec_response = PropagationService::run(spec_validated)
+        let spec_prepared =
+            PropagationService::prepare(spec_request).expect("spec request should prepare");
+        let spec_response = PropagationService::run(spec_prepared)
             .expect("spec Hamiltonian propagation should succeed");
 
         let (custom_q0, custom_p0) = final_q0_p0(&custom_response);
@@ -439,6 +759,187 @@ mod tests {
         assert_eq!(
             custom_response.trajectory.dim(),
             spec_response.trajectory.dim()
+        );
+    }
+
+    #[test]
+    fn scenario_backed_two_body_matches_legacy_provider_bundle_path() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let scenario = srp_two_body_scenario();
+        let spacecraft = translational_spacecraft();
+        let state = translational_state(0.0);
+        let legacy_options = propagation_options(vec![0.0, 600.0, 1200.0]);
+        let scenario_options = propagation_options(vec![0.0, 600.0, 1200.0]);
+
+        let legacy_request = PropagationRequest::from_model_spec_with_spacecraft_state_unvalidated(
+            scenario
+                .to_model_spec()
+                .expect("two-body model should build"),
+            spacecraft.clone(),
+            state.clone(),
+            PropagationParams {
+                y0: Vec::new(),
+                t_eval: legacy_options.t_eval.clone(),
+                integrator: legacy_options.integrator,
+                perturbations: scenario.to_perturbation_configs(&spacecraft),
+                event: legacy_options.event,
+                diagnostics: legacy_options.diagnostics,
+                burns: Vec::<ImpulsiveBurnSpec>::new(),
+                event_context: EventContext::default(),
+            },
+        )
+        .expect("legacy request should build")
+        .with_legacy_environment(
+            ResolvedEnvironment::from_legacy_bundle(&legacy_spice_provider_bundle(
+                "399",
+                0.0,
+                (0.0, 1200.0),
+                &spice,
+            ))
+            .expect("legacy environment should build"),
+        );
+        let legacy_response = PropagationService::run(
+            PropagationService::prepare(legacy_request).expect("legacy request should prepare"),
+        )
+        .expect("legacy propagation should succeed");
+
+        let scenario_request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            state,
+            scenario_options,
+            Vec::new(),
+            EventContext::default(),
+        )
+        .expect("scenario-backed request should build");
+        let scenario_response = PropagationService::propagate(scenario_request, ctx)
+            .expect("scenario-backed propagation should succeed");
+
+        assert_state_close(
+            final_state(&legacy_response),
+            final_state(&scenario_response),
+            1.0e-9,
+        );
+    }
+
+    #[test]
+    fn scenario_backed_cr3bp_runs_through_canonical_entrypoint() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let spacecraft = translational_spacecraft();
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::Nondimensional(0.0),
+            FrameSpec::rotating_nondimensional("EM_ROT"),
+            vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
+        )
+        .expect("cr3bp state should build");
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::Cr3bp {
+                    system: Some("earth_moon".into()),
+                    mu: None,
+                },
+                "EM_ROT",
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("cr3bp scenario should build"),
+            spacecraft,
+            state,
+            propagation_options(vec![0.0, 0.25, 0.5]),
+            Vec::new(),
+            EventContext::default(),
+        )
+        .expect("scenario-backed cr3bp request should build");
+
+        let response =
+            PropagationService::propagate(request, ctx).expect("cr3bp propagation should succeed");
+
+        assert_eq!(response.trajectory.n_points(), 3);
+        assert_eq!(response.trajectory.dim(), 6);
+        assert!(matches!(
+            response.trajectory.frame().origin,
+            crate::trajectory::FrameOrigin::SystemBarycenter { .. }
+        ));
+    }
+
+    #[test]
+    fn scenario_backed_nbody_matches_legacy_ephemeris_bundle_path() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let spacecraft = translational_spacecraft();
+        let state = translational_state(0.0);
+        let legacy_options = propagation_options(vec![0.0, 300.0, 600.0]);
+        let scenario_options = propagation_options(vec![0.0, 300.0, 600.0]);
+        let data = build_nbody_ephemeris_from_registry(
+            &["earth", "moon", "sun"],
+            "earth",
+            0.0,
+            0.0,
+            600.0,
+            256,
+            8192,
+            1.0,
+            &ctx,
+        )
+        .expect("legacy n-body ephemeris should build");
+
+        let legacy_request =
+            PropagationRequest::from_nbody_inputs_with_spacecraft_state_unvalidated(
+                NBodyInputs {
+                    central_mu: data.central_mu,
+                    mus: data.third_body_mus.clone(),
+                    positions: Arc::<[f64]>::from(data.third_body_positions_flat.clone()),
+                    sample_times: Arc::<[f64]>::from(data.sample_times_rel.clone()),
+                },
+                spacecraft.clone(),
+                state.clone(),
+                PropagationParams {
+                    y0: Vec::new(),
+                    t_eval: legacy_options.t_eval.clone(),
+                    integrator: legacy_options.integrator,
+                    perturbations: Vec::new(),
+                    event: legacy_options.event,
+                    diagnostics: legacy_options.diagnostics,
+                    burns: Vec::<ImpulsiveBurnSpec>::new(),
+                    event_context: EventContext::default(),
+                },
+            )
+            .expect("legacy n-body request should build")
+            .with_legacy_environment(
+                ResolvedEnvironment::from_legacy_bundle(&legacy_nbody_provider_bundle(&data))
+                    .expect("legacy environment should build"),
+            );
+        let legacy_response = PropagationService::run(
+            PropagationService::prepare(legacy_request)
+                .expect("legacy n-body request should prepare"),
+        )
+        .expect("legacy n-body propagation should succeed");
+
+        let scenario_request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            symbolic_nbody_scenario(),
+            spacecraft,
+            state,
+            scenario_options,
+            Vec::new(),
+            EventContext::default(),
+        )
+        .expect("scenario-backed n-body request should build");
+        let scenario_response = PropagationService::propagate(scenario_request, ctx)
+            .expect("scenario-backed n-body propagation should succeed");
+
+        assert_state_close(
+            final_state(&legacy_response),
+            final_state(&scenario_response),
+            1.0e-9,
         );
     }
 }

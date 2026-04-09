@@ -5,6 +5,7 @@ from typing import Optional
 
 import leibniz._native as _native
 
+from ..core.errors import ValidationError
 from .instruments.instrument import Instrument
 
 
@@ -36,6 +37,11 @@ class StateVector:
     @property
     def velocity(self) -> list[float]:
         return self.state_vector[3:]
+
+    def to_native_state(self) -> _native.PySpacecraftState:
+        if self.native_state is None:
+            raise ValidationError("Spacecraft state must have exactly 6 elements for typed propagation.")
+        return self.native_state
 
 
 class Spacecraft:
@@ -110,6 +116,26 @@ class Spacecraft:
             native_state=native_state,
         )
         return self
+
+    def to_native_spec(
+        self,
+        *,
+        burns: list[_native.ImpulsiveBurn] | None = None,
+    ) -> _native.PySpacecraftSpec:
+        sat = self.satellite
+        return _native.PySpacecraftSpec(
+            name=self.name,
+            mass_kg=sat.mass_kg,
+            area_m2=sat.area_m2,
+            cd=sat.cd,
+            cr=sat.cr,
+            burns=burns,
+        )
+
+    def to_native_state(self) -> _native.PySpacecraftState:
+        if self._state is None:
+            raise ValidationError(f"Spacecraft '{self.name}' has no state. Call set_state() first.")
+        return self._state.to_native_state()
 
     # -- Instruments ---------------------------------------------------------
 
