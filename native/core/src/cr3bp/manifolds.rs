@@ -9,7 +9,8 @@ use super::{
 };
 use crate::{
     dynamics::{
-        AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics,
+        AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, DynamicsState,
+        PropagationDynamics, VariationalState42,
         cr3bp::{Cr3bp, Cr3bpVariational},
     },
     errors::{LeibnizError, LeibnizResult},
@@ -268,21 +269,26 @@ fn final_monodromy(samples: &[[f64; 42]]) -> LeibnizResult<[f64; 36]> {
     let last = samples.last().ok_or_else(|| {
         LeibnizError::Runtime("variational propagation returned no samples".into())
     })?;
-    let mut monodromy = [0.0; 36];
-    monodromy.copy_from_slice(&last[..36]);
-    Ok(monodromy)
+    sample_stm(last)
 }
 
 fn sample_stm(sample: &[f64; 42]) -> LeibnizResult<[f64; 36]> {
-    let mut stm = [0.0; 36];
-    stm.copy_from_slice(&sample[..36]);
-    Ok(stm)
+    let state = VariationalState42::decode(sample)?;
+    let (_, stm) = state.split();
+    Ok(*stm)
 }
 
 fn physical_state(sample: &[f64; 42]) -> LeibnizResult<[f64; 6]> {
-    let mut state = [0.0; 6];
-    state.copy_from_slice(&sample[36..42]);
-    Ok(state)
+    let state = VariationalState42::decode(sample)?;
+    let (base, _) = state.split();
+    Ok([
+        base.position[0],
+        base.position[1],
+        base.position[2],
+        base.velocity[0],
+        base.velocity[1],
+        base.velocity[2],
+    ])
 }
 
 fn select_manifold_eigenvector(

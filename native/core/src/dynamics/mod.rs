@@ -23,7 +23,9 @@ use perturbations::AccelTermSample;
 pub(crate) use request::{DynamicsRequest, build_n_body_model_spec};
 pub use service::DynamicsBuilder;
 pub(crate) use service::PreparedDynamics;
-pub use state::{DynamicsState, TranslationalState6, TypedDynamics, TypedDynamicsAdapter};
+pub use state::{
+    DynamicsState, TranslationalState6, TypedDynamics, TypedDynamicsAdapter, VariationalState42,
+};
 pub use variational::{
     StmPropagationOptions, StmPropagationResult, VariationalDynamics, propagate_stm,
 };

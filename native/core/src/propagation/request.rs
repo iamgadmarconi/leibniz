@@ -34,18 +34,9 @@ pub fn validate_t_eval(t_eval: &[f64]) -> LeibnizResult<()> {
 }
 
 pub enum PropagationModel {
-    Scenario(Validated<ScenarioSpec>),
+    Scenario,
     /// Internal native-only escape hatch for pre-built dynamics models.
     Custom(Box<dyn PropagationDynamics>),
-}
-
-impl PropagationModel {
-    pub fn expected_dim(&self) -> usize {
-        match self {
-            Self::Scenario(scenario) => scenario.expected_dim(),
-            Self::Custom(model) => model.dim(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -105,14 +96,23 @@ pub struct PropagationRequest {
 
 impl PropagationRequest {
     pub(crate) fn scenario_spec(&self) -> Option<&Validated<ScenarioSpec>> {
-        match &self.model {
-            PropagationModel::Scenario(scenario) => Some(scenario),
-            PropagationModel::Custom(_) => self.scenario.as_ref(),
-        }
+        self.scenario.as_ref()
     }
 
     pub(crate) fn scenario_epoch_et(&self) -> Option<f64> {
         self.scenario_spec().and_then(|scenario| scenario.epoch_et)
+    }
+
+    fn model_dim(&self) -> LeibnizResult<usize> {
+        match &self.model {
+            PropagationModel::Scenario => self
+                .scenario_spec()
+                .map(|scenario| scenario.expected_dim())
+                .ok_or_else(|| {
+                    LeibnizError::validation("scenario-backed requests must store a scenario")
+                }),
+            PropagationModel::Custom(model) => Ok(model.dim()),
+        }
     }
 
     fn scenario_central_body_name(&self) -> Option<&str> {
@@ -130,18 +130,19 @@ impl PropagationRequest {
             .scenario_central_body_name()
             .map(str::to_string)
             .unwrap_or_else(|| "unknown".into());
-        match &self.model {
-            PropagationModel::Scenario(scenario) => match &scenario.dynamics {
-                crate::scenario::DynamicsSpec::TwoBody { .. }
-                | crate::scenario::DynamicsSpec::NBody
-                | crate::scenario::DynamicsSpec::Hamiltonian { .. }
-                | crate::scenario::DynamicsSpec::Custom { .. } => FrameOrigin::CentralBody(body),
-                crate::scenario::DynamicsSpec::Cr3bp { .. } => FrameOrigin::SystemBarycenter {
-                    primary: body,
-                    secondary: "unknown".into(),
-                },
+        match self.scenario_spec().map(|scenario| &scenario.dynamics) {
+            Some(crate::scenario::DynamicsSpec::TwoBody { .. })
+            | Some(crate::scenario::DynamicsSpec::NBody)
+            | Some(crate::scenario::DynamicsSpec::Hamiltonian { .. })
+            | Some(crate::scenario::DynamicsSpec::Custom { .. }) => FrameOrigin::CentralBody(body),
+            Some(crate::scenario::DynamicsSpec::Cr3bp { .. }) => FrameOrigin::SystemBarycenter {
+                primary: body,
+                secondary: "unknown".into(),
             },
-            PropagationModel::Custom(_) => FrameOrigin::CentralBody(body),
+            None => match &self.model {
+                PropagationModel::Scenario => FrameOrigin::CentralBody(body),
+                PropagationModel::Custom(_) => FrameOrigin::CentralBody(body),
+            },
         }
     }
 
@@ -216,7 +217,7 @@ impl PropagationRequest {
         let stored_options = options.clone();
 
         let request = Self {
-            model: PropagationModel::Scenario(scenario.clone()),
+            model: PropagationModel::Scenario,
             spacecraft: Some(spacecraft),
             initial_state: None,
             scenario: Some(scenario),
@@ -249,7 +250,7 @@ impl PropagationRequest {
         let stored_options = options.clone();
 
         let mut request = Self::from_typed_parts_unvalidated(
-            PropagationModel::Scenario(scenario.clone()),
+            PropagationModel::Scenario,
             spacecraft,
             initial_state,
             PropagationParams {
@@ -330,10 +331,10 @@ impl PropagationRequest {
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
-        let model_dim = self.model.expected_dim();
+        let model_dim = self.model_dim()?;
         let allows_raw_scenario_state = matches!(
-            &self.model,
-            PropagationModel::Scenario(scenario)
+            (&self.model, self.scenario_spec()),
+            (PropagationModel::Scenario, Some(scenario))
                 if matches!(&scenario.dynamics, crate::scenario::DynamicsSpec::Custom { .. })
         );
         match (&self.spacecraft, &self.initial_state) {
@@ -388,7 +389,10 @@ impl PropagationRequest {
             }
             (None, None) => {}
         }
-        if let PropagationModel::Scenario(scenario) = &self.model {
+        if matches!(self.model, PropagationModel::Scenario) {
+            let scenario = self.scenario_spec().ok_or_else(|| {
+                LeibnizError::validation("scenario-backed requests must store a scenario")
+            })?;
             let has_required_state = if matches!(
                 &scenario.dynamics,
                 crate::scenario::DynamicsSpec::Custom { .. }
@@ -435,7 +439,7 @@ impl PropagationRequest {
     pub fn build_event_fn(&self) -> LeibnizResult<Option<EventFn<'static>>> {
         self.event
             .as_ref()
-            .map(|event| event.build_event_fn(self.model.expected_dim()))
+            .map(|event| event.build_event_fn(self.model_dim()?))
             .transpose()
     }
 }
@@ -818,6 +822,30 @@ mod tests {
     }
 
     #[test]
+    fn scenario_metadata_comes_from_stored_request_scenario() {
+        let mut request = base_request();
+        let updated_scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody {
+                mu: GravParam::new(4902.800066),
+            },
+            "J2000",
+            Some(123.0),
+            Some(BodyId::new("moon").expect("body id should build")),
+            vec![BodyId::new("moon").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("updated scenario should build");
+
+        request.scenario = Some(updated_scenario);
+
+        assert_eq!(request.scenario_epoch_et(), Some(123.0));
+        assert!(matches!(
+            request.frame_origin(),
+            FrameOrigin::CentralBody(body) if body == "moon"
+        ));
+    }
+
+    #[test]
     fn scenario_backed_requests_defer_perturbation_materialization_until_prepare() {
         let spacecraft = Spacecraft::new(
             PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
@@ -934,10 +962,10 @@ mod tests {
         assert!(request.scenario.is_some());
         assert!(request.options.is_some());
         assert_eq!(request.y0, state.to_state_vector());
+        assert!(matches!(request.model, PropagationModel::Scenario));
         assert!(matches!(
-            request.model,
-            PropagationModel::Scenario(scenario)
-                if matches!(scenario.dynamics, DynamicsSpec::Cr3bp { .. })
+            request.scenario.as_ref().map(|scenario| &scenario.dynamics),
+            Some(DynamicsSpec::Cr3bp { .. })
         ));
     }
 

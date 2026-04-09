@@ -90,8 +90,8 @@ fn partition_by_scenario(requests: &[PropagationRequest]) -> Vec<ScenarioGroup> 
 }
 
 fn shared_scenario(request: &PropagationRequest) -> Option<&ScenarioSpec> {
-    match &request.model {
-        PropagationModel::Scenario(scenario)
+    match (&request.model, request.scenario_spec()) {
+        (PropagationModel::Scenario, Some(scenario))
             if !matches!(
                 &scenario.dynamics,
                 DynamicsSpec::Custom { .. } | DynamicsSpec::Hamiltonian { .. }

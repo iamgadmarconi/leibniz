@@ -51,20 +51,17 @@ enum PreparedFrameOrigin {
 
 impl PreparedFrameOrigin {
     fn resolve(request: &PropagationRequest) -> LeibnizResult<Self> {
-        match &request.model {
-            super::request::PropagationModel::Scenario(scenario) => match &scenario.dynamics {
-                crate::scenario::DynamicsSpec::Cr3bp {
-                    system: Some(system),
-                    ..
-                } => {
-                    let system = crate::cr3bp::systems::named_system(system)?;
-                    Ok(Self::Cr3bpSystemBarycenter {
-                        primary: system.primary.to_string(),
-                        secondary: system.secondary.to_string(),
-                    })
-                }
-                _ => Ok(Self::Fixed(request.frame_origin())),
-            },
+        match request.scenario_spec().map(|scenario| &scenario.dynamics) {
+            Some(crate::scenario::DynamicsSpec::Cr3bp {
+                system: Some(system),
+                ..
+            }) => {
+                let system = crate::cr3bp::systems::named_system(system)?;
+                Ok(Self::Cr3bpSystemBarycenter {
+                    primary: system.primary.to_string(),
+                    secondary: system.secondary.to_string(),
+                })
+            }
             _ => Ok(Self::Fixed(request.frame_origin())),
         }
     }
@@ -335,7 +332,12 @@ impl PreparedPropagation {
     ) -> LeibnizResult<Self> {
         let request = validated.into_inner();
 
-        if let super::request::PropagationModel::Scenario(scenario) = &request.model {
+        if matches!(request.model, super::request::PropagationModel::Scenario) {
+            let scenario = request.scenario_spec().cloned().ok_or_else(|| {
+                crate::errors::LeibnizError::validation(
+                    "scenario-backed propagation requires a stored scenario",
+                )
+            })?;
             match &scenario.dynamics {
                 crate::scenario::DynamicsSpec::Custom {
                     equations,
@@ -379,7 +381,7 @@ impl PreparedPropagation {
                         )
                     })?;
                     let (environment, model_spec) =
-                        resolve_scenario(scenario, &request.t_eval, ctx)?;
+                        resolve_scenario(scenario.as_ref(), &request.t_eval, ctx)?;
                     return Self::from_resolved(request, environment, model_spec);
                 }
             }
@@ -407,14 +409,25 @@ impl PreparedPropagation {
         let validated = Validatable::validate(request)?;
         let request = validated.into_inner();
         let origin = PreparedFrameOrigin::resolve(&request)?;
-        let perturbations = match (&request.model, request.spacecraft.as_ref()) {
-            (super::request::PropagationModel::Scenario(_), Some(spacecraft)) => {
-                environment.perturbation_configs(spacecraft)
-            }
-            _ => Vec::new(),
+        let scenario = request.scenario_spec().cloned();
+        let perturbations = if matches!(request.model, super::request::PropagationModel::Scenario) {
+            request
+                .spacecraft
+                .as_ref()
+                .map(|spacecraft| environment.perturbation_configs(spacecraft))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let (model, parts) = Self::split_request(request, origin)?;
-        Self::prepare_resolved_parts(&model, parts, environment, model_spec, perturbations)
+        Self::prepare_resolved_parts(
+            &model,
+            scenario.as_ref(),
+            parts,
+            environment,
+            model_spec,
+            perturbations,
+        )
     }
 
     fn split_request(
@@ -458,12 +471,13 @@ impl PreparedPropagation {
 
     fn prepare_resolved_parts(
         request_model: &super::request::PropagationModel,
+        scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
         mut parts: PreparedRequestParts,
         environment: ResolvedEnvironment,
         model_spec: ModelSpec,
         perturbations: Vec<PerturbationConfig>,
     ) -> LeibnizResult<Self> {
-        Self::apply_environment_metadata(request_model, &mut parts, &environment);
+        Self::apply_environment_metadata(request_model, scenario, &mut parts, &environment);
         let validated_dynamics =
             Validatable::validate(DynamicsRequest::new(model_spec, environment, perturbations))?;
         let prepared = DynamicsBuilder::prepare(validated_dynamics)?;
@@ -472,10 +486,14 @@ impl PreparedPropagation {
 
     fn apply_environment_metadata(
         request_model: &super::request::PropagationModel,
+        scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
         parts: &mut PreparedRequestParts,
         environment: &ResolvedEnvironment,
     ) {
-        let super::request::PropagationModel::Scenario(scenario) = request_model else {
+        if !matches!(request_model, super::request::PropagationModel::Scenario) {
+            return;
+        }
+        let Some(scenario) = scenario else {
             return;
         };
         let Some(nbody) = environment.nbody_ephemeris() else {
@@ -1031,8 +1049,6 @@ mod tests {
         )
         .expect("updated scenario should build");
         let mut request = request;
-        request.model =
-            crate::propagation::request::PropagationModel::Scenario(updated_scenario.clone());
         request.scenario = Some(updated_scenario);
 
         let prepared =

@@ -7,6 +7,12 @@ pub struct TranslationalState6 {
     pub velocity: [f64; 3],
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariationalState42 {
+    pub base: TranslationalState6,
+    pub stm_flat: [f64; 36],
+}
+
 pub trait DynamicsState: Clone + Send + Sync + 'static {
     const DIM: usize;
 
@@ -39,6 +45,48 @@ impl DynamicsState for TranslationalState6 {
             self.velocity[1],
             self.velocity[2],
         ]
+    }
+}
+
+impl DynamicsState for VariationalState42 {
+    const DIM: usize = 42;
+
+    fn layout() -> StateLayout {
+        StateLayout::Variational42
+    }
+
+    fn decode(values: &[f64]) -> LeibnizResult<Self> {
+        validate_state_len("variational state", values.len(), Self::DIM)?;
+        let mut stm_flat = [0.0; 36];
+        stm_flat.copy_from_slice(&values[..36]);
+        Ok(Self {
+            base: TranslationalState6 {
+                position: [values[36], values[37], values[38]],
+                velocity: [values[39], values[40], values[41]],
+            },
+            stm_flat,
+        })
+    }
+
+    fn encode(&self) -> Vec<f64> {
+        let mut values = Vec::with_capacity(Self::DIM);
+        values.extend_from_slice(&self.stm_flat);
+        values.extend_from_slice(&self.base.encode());
+        values
+    }
+}
+
+impl VariationalState42 {
+    pub fn with_identity_stm(base: TranslationalState6) -> Self {
+        let mut stm_flat = [0.0; 36];
+        for i in 0..6 {
+            stm_flat[i * 6 + i] = 1.0;
+        }
+        Self { base, stm_flat }
+    }
+
+    pub fn split(&self) -> (&TranslationalState6, &[f64; 36]) {
+        (&self.base, &self.stm_flat)
     }
 }
 
@@ -111,7 +159,9 @@ fn validate_state_len(label: &str, actual: usize, expected: usize) -> LeibnizRes
 mod tests {
     use std::sync::Arc;
 
-    use super::{DynamicsState, StateLayout, TranslationalState6, TypedDynamicsAdapter};
+    use super::{
+        DynamicsState, StateLayout, TranslationalState6, TypedDynamicsAdapter, VariationalState42,
+    };
     use crate::dynamics::{DynamicsModel, cr3bp::Cr3bp, n_body::NBody, two_body::TwoBody};
 
     fn rhs(model: &dyn DynamicsModel, t: f64, state: &[f64]) -> Vec<f64> {
@@ -132,6 +182,25 @@ mod tests {
 
         assert_eq!(TranslationalState6::DIM, 6);
         assert_eq!(TranslationalState6::layout(), StateLayout::Translational6);
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.encode(), encoded);
+    }
+
+    #[test]
+    fn variational_state42_round_trips_through_flat_state() {
+        let state = VariationalState42 {
+            base: TranslationalState6 {
+                position: [0.8, -0.02, 0.1],
+                velocity: [0.01, 0.22, -0.03],
+            },
+            stm_flat: std::array::from_fn(|index| index as f64 / 10.0),
+        };
+
+        let encoded = state.encode();
+        let decoded = VariationalState42::decode(&encoded).expect("state should decode");
+
+        assert_eq!(VariationalState42::DIM, 42);
+        assert_eq!(VariationalState42::layout(), StateLayout::Variational42);
         assert_eq!(decoded, state);
         assert_eq!(decoded.encode(), encoded);
     }
