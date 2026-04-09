@@ -78,9 +78,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<result::TrajectoryQuantities>()?;
     m.add_class::<result::ModelInfo>()?;
     m.add_class::<result::ObjectiveRecipeInfo>()?;
-    m.add_class::<propagation_request::TwoBodyModel>()?;
-    m.add_class::<propagation_request::Cr3bpModel>()?;
-    m.add_class::<propagation_request::NBodyModel>()?;
     m.add_class::<propagation_options::DiagnosticsConfig>()?;
     m.add_class::<propagation_options::PyPropagationOptions>()?;
     m.add_class::<propagation_request::PyPropagationRequest>()?;

@@ -1,4 +1,4 @@
-pub const MAX_PROVIDER_SAMPLE_POINTS: usize = 250_000;
+pub(crate) const MAX_PROVIDER_SAMPLE_POINTS: usize = 250_000;
 
 #[cfg(test)]
 mod tests {

@@ -231,7 +231,6 @@ impl PyScenarioAtmosphericDrag {
                     h0,
                     scale_height,
                 },
-                native_core::dynamics::providers::MAX_PROVIDER_SAMPLE_POINTS,
             )
             .map_err(|err| PyValueError::new_err(err.to_string()))?
         } else {
