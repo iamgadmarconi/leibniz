@@ -9,10 +9,9 @@ use super::PerturbationStepContext;
 /// interpolated for propagation performance (millions of evaluations per
 /// integration).
 ///
-/// The matrices originate from SPICE `pxform` calls made during setup
-/// (see `SampledRotationProviderSpec`), which is the same source the
-/// orientation module uses. The caching layer here avoids per-step SPICE
-/// FFI overhead.
+/// The matrices originate from SPICE `pxform` calls made during setup,
+/// which is the same source the orientation module uses. The caching
+/// layer here avoids per-step SPICE FFI overhead.
 ///
 /// Matrices are inertial->fixed 3x3 transforms sampled over time and linearly
 /// interpolated component-wise.

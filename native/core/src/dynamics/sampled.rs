@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::errors::{LeibnizError, LeibnizResult};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,79 +75,6 @@ pub fn validate_finite_slice(values: &[f64], label: &str) -> LeibnizResult<()> {
         )));
     }
     Ok(())
-}
-
-#[derive(Debug, Clone)]
-pub struct SampledSeries {
-    values: Arc<[f64]>,
-    times: Arc<[f64]>,
-    stride: usize,
-    offset: usize,
-}
-
-impl SampledSeries {
-    pub fn new(values: Arc<[f64]>, times: Arc<[f64]>, stride: usize) -> Self {
-        Self {
-            values,
-            times,
-            stride,
-            offset: 0,
-        }
-    }
-
-    pub fn with_offset(mut self, offset: usize) -> Self {
-        self.offset = offset;
-        self
-    }
-
-    pub fn values(&self) -> &Arc<[f64]> {
-        &self.values
-    }
-
-    pub fn times(&self) -> &Arc<[f64]> {
-        &self.times
-    }
-
-    pub fn sample_count(&self) -> usize {
-        self.times.len()
-    }
-
-    pub fn stride(&self) -> usize {
-        self.stride
-    }
-
-    pub fn offset(&self) -> usize {
-        self.offset
-    }
-
-    pub fn values_slice(&self, label: &str) -> LeibnizResult<&[f64]> {
-        let len = self.sample_count().saturating_mul(self.stride);
-        let end = self.offset.saturating_add(len);
-        self.values.get(self.offset..end).ok_or_else(|| {
-            LeibnizError::ValueError(format!(
-                "{label} slice [{}, {}) is out of bounds for backing array length {}",
-                self.offset,
-                end,
-                self.values.len()
-            ))
-        })
-    }
-
-    pub fn validate(&self, label: &str, max_points: usize) -> LeibnizResult<()> {
-        validate_non_empty_sample_times(&self.times, &format!("{label} times"), max_points)?;
-        let expected_len = self.sample_count().saturating_mul(self.stride);
-        let end = self.offset.saturating_add(expected_len);
-        if end > self.values.len() {
-            return Err(LeibnizError::ValueError(format!(
-                "{label} values length ({}) with offset {} must cover sample_count * stride ({})",
-                self.values.len(),
-                self.offset,
-                expected_len
-            )));
-        }
-        validate_finite_slice(self.values_slice(label)?, &format!("{label} values"))?;
-        Ok(())
-    }
 }
 
 pub fn interpolation_segment(times: &[f64], t: f64) -> InterpolationSegment {
