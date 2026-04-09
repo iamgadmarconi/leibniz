@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use native_core::{
     atmosphere::{
@@ -390,11 +390,13 @@ impl PyScenarioSolarRadiationPressure {
 #[pyclass]
 #[derive(Debug)]
 pub struct PyScenarioSpec {
-    /// "two_body" | "cr3bp" | "nbody"
+    /// "two_body" | "cr3bp" | "nbody" | "custom"
     pub(crate) dynamics_type: String,
     pub(crate) mu: Option<f64>,
     pub(crate) cr3bp_system: Option<String>,
     pub(crate) cr3bp_mu: Option<f64>,
+    pub(crate) custom_equations: Vec<String>,
+    pub(crate) custom_constants: HashMap<String, f64>,
     pub(crate) body_names: Vec<String>,
     pub(crate) nbody_epoch: Option<f64>,
     pub(crate) epoch_et: Option<f64>,
@@ -413,6 +415,8 @@ impl PyScenarioSpec {
         mu = None,
         cr3bp_system = None,
         cr3bp_mu = None,
+        custom_equations = None,
+        custom_constants = None,
         body_names = None,
         nbody_epoch = None,
         epoch_et = None,
@@ -427,6 +431,8 @@ impl PyScenarioSpec {
         mu: Option<f64>,
         cr3bp_system: Option<String>,
         cr3bp_mu: Option<f64>,
+        custom_equations: Option<Vec<String>>,
+        custom_constants: Option<HashMap<String, f64>>,
         body_names: Option<Vec<String>>,
         nbody_epoch: Option<f64>,
         epoch_et: Option<f64>,
@@ -440,6 +446,8 @@ impl PyScenarioSpec {
             mu,
             cr3bp_system,
             cr3bp_mu,
+            custom_equations,
+            custom_constants,
             body_names,
             nbody_epoch,
             epoch_et,
@@ -467,7 +475,7 @@ pub struct PySpacecraftSpec {
     pub(crate) cd: f64,
     pub(crate) cr: f64,
     pub(crate) burns: Vec<ImpulsiveBurn>,
-    /// Legacy compatibility field for `propagate_scenario_batch`.
+    /// Optional raw state vector used for custom-dynamics requests.
     pub(crate) y0: Option<Vec<f64>>,
 }
 
@@ -528,6 +536,8 @@ impl PyScenarioSpec {
         mu: Option<f64>,
         cr3bp_system: Option<String>,
         cr3bp_mu: Option<f64>,
+        custom_equations: Option<Vec<String>>,
+        custom_constants: Option<HashMap<String, f64>>,
         body_names: Option<Vec<String>>,
         nbody_epoch: Option<f64>,
         epoch_et: Option<f64>,
@@ -559,9 +569,19 @@ impl PyScenarioSpec {
                     ));
                 }
             }
+            "custom" => {
+                if custom_equations
+                    .as_ref()
+                    .is_none_or(|equations| equations.is_empty())
+                {
+                    return Err(PyValueError::new_err(
+                        "custom dynamics requires custom_equations",
+                    ));
+                }
+            }
             other => {
                 return Err(PyValueError::new_err(format!(
-                    "unsupported dynamics_type '{other}'; expected two_body, cr3bp, or nbody"
+                    "unsupported dynamics_type '{other}'; expected two_body, cr3bp, nbody, or custom"
                 )));
             }
         }
@@ -575,6 +595,8 @@ impl PyScenarioSpec {
             mu,
             cr3bp_system,
             cr3bp_mu,
+            custom_equations: custom_equations.unwrap_or_default(),
+            custom_constants: custom_constants.unwrap_or_default(),
             body_names: body_names.unwrap_or_default(),
             nbody_epoch,
             epoch_et,
@@ -597,6 +619,8 @@ impl PyScenarioSpec {
             mu: self.mu,
             cr3bp_system: self.cr3bp_system.clone(),
             cr3bp_mu: self.cr3bp_mu,
+            custom_equations: self.custom_equations.clone(),
+            custom_constants: self.custom_constants.clone(),
             body_names: self.body_names.clone(),
             nbody_epoch: self.nbody_epoch,
             epoch_et: self.epoch_et,
@@ -642,6 +666,10 @@ impl PyScenarioSpec {
                 mu: self.cr3bp_mu.map(GravParam::new),
             },
             "nbody" => CoreDynamicsSpec::NBody,
+            "custom" => CoreDynamicsSpec::Custom {
+                equations: self.custom_equations.clone(),
+                constants: self.custom_constants.clone(),
+            },
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unsupported dynamics_type '{other}'"
@@ -680,10 +708,13 @@ impl PySpacecraftSpec {
         y0: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         if let Some(state_vector) = y0.as_ref() {
-            if state_vector.len() < 6 {
+            if state_vector.is_empty() {
                 return Err(PyValueError::new_err(
-                    "y0 must have at least 6 elements (position + velocity)",
+                    "y0 must contain at least one state value",
                 ));
+            }
+            if state_vector.iter().any(|value| !value.is_finite()) {
+                return Err(PyValueError::new_err("y0 must contain only finite values"));
             }
         }
         Ok(Self {
@@ -706,7 +737,7 @@ impl PySpacecraftSpec {
     pub(crate) fn legacy_y0(&self) -> PyResult<&[f64]> {
         self.y0.as_deref().ok_or_else(|| {
             PyValueError::new_err(
-                "spacecraft y0 is only available on the propagate_scenario_batch compatibility path",
+                "spacecraft y0 is required when the typed request omits a typed spacecraft state",
             )
         })
     }

@@ -10,9 +10,9 @@ use crate::{
     },
     errors::LeibnizResult,
     integrators::{self, IntegrationResult},
+    jit::JitSystem,
     maneuvers::{
-        event_conditions::EventContext, sequence::propagate_with_maneuvers_ctx,
-        types::ImpulsiveBurnSpec,
+        event_conditions::EventContext, sequence::propagate_with_maneuvers_ctx, types::ManeuverPlan,
     },
     observability::run_observed,
     trajectory::{Frame, FrameAxes, FrameOrigin, InertialAxes, Trajectory, TrajectoryMetadata},
@@ -126,7 +126,7 @@ impl PropagationService {
         run_observed(
             "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
-                if prepared.burns.is_empty() {
+                if prepared.maneuver_plan.is_empty() {
                     Self::run_continuous(prepared)
                 } else {
                     Self::run_with_maneuvers(prepared)
@@ -179,7 +179,7 @@ impl PropagationService {
         let traj = propagate_with_maneuvers_ctx(
             prepared.model.as_ref(),
             &prepared.y0,
-            &prepared.burns,
+            prepared.maneuver_plan.burns(),
             [t_start, t_end],
             prepared.integrator,
             steps_per_segment,
@@ -190,7 +190,8 @@ impl PropagationService {
 
         // Build resolved epoch list matching original burn order
         let resolved_maneuver_epochs: Vec<f64> = prepared
-            .burns
+            .maneuver_plan
+            .burns()
             .iter()
             .map(|orig| {
                 use crate::maneuvers::types::BurnTrigger;
@@ -244,7 +245,7 @@ pub struct PreparedPropagation {
     model: Box<dyn PropagationDynamics>,
     diagnostics: super::diagnostics::DiagnosticsOptions,
     environment: ResolvedEnvironment,
-    burns: Vec<ImpulsiveBurnSpec>,
+    maneuver_plan: ManeuverPlan,
     event_context: EventContext,
     epoch_et: Option<f64>,
     origin: crate::trajectory::FrameOrigin,
@@ -284,7 +285,7 @@ impl PreparedPropagation {
             event: _,
             event_options,
             diagnostics,
-            burns,
+            maneuver_plan,
             event_context,
             epoch_et: _,
             central_body: _,
@@ -300,38 +301,56 @@ impl PreparedPropagation {
                 let prepared = DynamicsService::prepare(validated_dynamics)?;
                 (prepared.model, prepared.environment)
             }
-            super::request::PropagationModel::Scenario(scenario) => {
-                let ctx = ctx.ok_or_else(|| {
-                    crate::errors::LeibnizError::runtime(
-                        "scenario-backed propagation requires Context-backed preparation",
-                    )
-                })?;
-                let environment = ctx.resolve_environment(&scenario, &t_eval)?;
-                let model_spec = match &scenario.dynamics {
-                    crate::scenario::DynamicsSpec::TwoBody { .. }
-                    | crate::scenario::DynamicsSpec::Cr3bp { .. } => scenario.to_model_spec()?,
-                    crate::scenario::DynamicsSpec::NBody => {
-                        let nbody = environment.nbody_ephemeris().ok_or_else(|| {
-                            crate::errors::LeibnizError::runtime(
-                                "n-body environment resolution did not produce ephemeris data",
-                            )
-                        })?;
-                        build_n_body_model_spec(
-                            nbody.central_mu,
-                            nbody.third_body_mus.clone(),
-                            std::sync::Arc::<[f64]>::from(nbody.third_body_positions_flat.clone()),
-                            std::sync::Arc::<[f64]>::from(nbody.sample_times_rel.clone()),
-                        )?
-                    }
-                };
-                let validated_dynamics = Validatable::validate(DynamicsRequest::new(
-                    model_spec,
-                    environment,
-                    perturbations,
-                ))?;
-                let prepared = DynamicsService::prepare(validated_dynamics)?;
-                (prepared.model, prepared.environment)
-            }
+            super::request::PropagationModel::Scenario(scenario) => match &scenario.dynamics {
+                crate::scenario::DynamicsSpec::Custom {
+                    equations,
+                    constants,
+                } => {
+                    let expr_refs = equations.iter().map(String::as_str).collect::<Vec<_>>();
+                    let model = JitSystem::compile(&expr_refs, constants)?;
+                    let model: Box<dyn PropagationDynamics> = Box::new(model);
+                    (model, ResolvedEnvironment::empty())
+                }
+                crate::scenario::DynamicsSpec::TwoBody { .. }
+                | crate::scenario::DynamicsSpec::Cr3bp { .. }
+                | crate::scenario::DynamicsSpec::NBody => {
+                    let ctx = ctx.ok_or_else(|| {
+                        crate::errors::LeibnizError::runtime(
+                            "scenario-backed propagation requires Context-backed preparation",
+                        )
+                    })?;
+                    let environment = ctx.resolve_environment(&scenario, &t_eval)?;
+                    let model_spec = match &scenario.dynamics {
+                        crate::scenario::DynamicsSpec::TwoBody { .. }
+                        | crate::scenario::DynamicsSpec::Cr3bp { .. } => {
+                            scenario.to_model_spec()?
+                        }
+                        crate::scenario::DynamicsSpec::NBody => {
+                            let nbody = environment.nbody_ephemeris().ok_or_else(|| {
+                                crate::errors::LeibnizError::runtime(
+                                    "n-body environment resolution did not produce ephemeris data",
+                                )
+                            })?;
+                            build_n_body_model_spec(
+                                nbody.central_mu,
+                                nbody.third_body_mus.clone(),
+                                std::sync::Arc::<[f64]>::from(
+                                    nbody.third_body_positions_flat.clone(),
+                                ),
+                                std::sync::Arc::<[f64]>::from(nbody.sample_times_rel.clone()),
+                            )?
+                        }
+                        crate::scenario::DynamicsSpec::Custom { .. } => unreachable!(),
+                    };
+                    let validated_dynamics = Validatable::validate(DynamicsRequest::new(
+                        model_spec,
+                        environment,
+                        perturbations,
+                    ))?;
+                    let prepared = DynamicsService::prepare(validated_dynamics)?;
+                    (prepared.model, prepared.environment)
+                }
+            },
             super::request::PropagationModel::Custom(model) => {
                 (model, ResolvedEnvironment::empty())
             }
@@ -345,7 +364,7 @@ impl PreparedPropagation {
             model,
             diagnostics,
             environment,
-            burns,
+            maneuver_plan,
             event_context,
             epoch_et,
             origin,
@@ -355,7 +374,7 @@ impl PreparedPropagation {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::HashMap, sync::Arc};
 
     use super::PropagationService;
     use crate::{
@@ -371,7 +390,7 @@ mod tests {
         },
         errors::{LeibnizError, LeibnizResult},
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
+        maneuvers::{event_conditions::EventContext, types::ManeuverPlan},
         polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
         propagation::{
             diagnostics::DiagnosticsOptions,
@@ -736,7 +755,7 @@ mod tests {
                     EventOptions::default(),
                 ),
                 diagnostics: DiagnosticsOptions::default(),
-                burns: Vec::new(),
+                maneuver_plan: ManeuverPlan::default(),
                 event_context: crate::maneuvers::event_conditions::EventContext::default(),
             },
         )
@@ -760,6 +779,46 @@ mod tests {
             custom_response.trajectory.dim(),
             spec_response.trajectory.dim()
         );
+    }
+
+    #[test]
+    fn scenario_backed_custom_dynamics_runs_through_canonical_entrypoint() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let spacecraft = translational_spacecraft();
+        let request = PropagationRequest::from_custom_scenario_with_raw_state(
+            ScenarioSpec::new(
+                DynamicsSpec::Custom {
+                    equations: vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
+                    constants: HashMap::new(),
+                },
+                "J2000",
+                Some(0.0),
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("custom scenario should build"),
+            spacecraft,
+            vec![1.0, 0.0, 0.0, 1.0],
+            propagation_options(vec![0.0, 0.1]),
+            ManeuverPlan::default(),
+            EventContext::default(),
+        )
+        .expect("custom scenario request should build");
+
+        let response = PropagationService::propagate(request, ctx)
+            .expect("custom scenario propagation should succeed");
+        let states = response.trajectory.states_flat();
+        let tail = &states[states.len() - 4..];
+
+        assert!((tail[0] - 0.9950041652780258).abs() < 1e-6);
+        assert!((tail[1] - 0.09983341664682815).abs() < 1e-6);
+        assert!((tail[2] + 0.09983341664682815).abs() < 1e-6);
+        assert!((tail[3] - 0.9950041652780258).abs() < 1e-6);
+        assert_eq!(response.trajectory.dim(), 4);
+        assert_eq!(response.trajectory.n_points(), 2);
     }
 
     #[test]
@@ -787,7 +846,7 @@ mod tests {
                 perturbations: scenario.to_perturbation_configs(&spacecraft),
                 event: legacy_options.event,
                 diagnostics: legacy_options.diagnostics,
-                burns: Vec::<ImpulsiveBurnSpec>::new(),
+                maneuver_plan: ManeuverPlan::default(),
                 event_context: EventContext::default(),
             },
         )
@@ -811,7 +870,7 @@ mod tests {
             spacecraft,
             state,
             scenario_options,
-            Vec::new(),
+            ManeuverPlan::default(),
             EventContext::default(),
         )
         .expect("scenario-backed request should build");
@@ -853,7 +912,7 @@ mod tests {
             spacecraft,
             state,
             propagation_options(vec![0.0, 0.25, 0.5]),
-            Vec::new(),
+            ManeuverPlan::default(),
             EventContext::default(),
         )
         .expect("scenario-backed cr3bp request should build");
@@ -909,7 +968,7 @@ mod tests {
                     perturbations: Vec::new(),
                     event: legacy_options.event,
                     diagnostics: legacy_options.diagnostics,
-                    burns: Vec::<ImpulsiveBurnSpec>::new(),
+                    maneuver_plan: ManeuverPlan::default(),
                     event_context: EventContext::default(),
                 },
             )
@@ -929,7 +988,7 @@ mod tests {
             spacecraft,
             state,
             scenario_options,
-            Vec::new(),
+            ManeuverPlan::default(),
             EventContext::default(),
         )
         .expect("scenario-backed n-body request should build");

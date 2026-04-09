@@ -219,7 +219,7 @@ impl ImpulsiveBurnSpec {
 }
 
 /// A planned sequence of impulsive burns.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ManeuverPlan {
     /// Ordered list of burns.
     pub burns: Vec<ImpulsiveBurnSpec>,
@@ -228,12 +228,28 @@ pub struct ManeuverPlan {
 }
 
 impl ManeuverPlan {
+    pub fn new(burns: Vec<ImpulsiveBurnSpec>) -> Self {
+        Self::from_burns(burns)
+    }
+
     pub fn from_burns(burns: Vec<ImpulsiveBurnSpec>) -> Self {
         let total_delta_v = burns.iter().map(|b| b.magnitude()).sum();
         Self {
             burns,
             total_delta_v,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.burns.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.burns.len()
+    }
+
+    pub fn burns(&self) -> &[ImpulsiveBurnSpec] {
+        &self.burns
     }
 }
 

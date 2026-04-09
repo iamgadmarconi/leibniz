@@ -7,6 +7,8 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
+use crate::types::maneuver_plan::PyManeuverPlan;
+
 /// Typed result of a single planning step.
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
@@ -139,6 +141,7 @@ impl ObjectiveBurnResult {
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ObjectivePlanResult {
+    pub(crate) plan: PyManeuverPlan,
     pub(crate) burns: Vec<ObjectiveBurnResult>,
     pub(crate) total_delta_v: f64,
     pub(crate) converged: bool,
@@ -149,6 +152,11 @@ pub struct ObjectivePlanResult {
 
 #[pymethods]
 impl ObjectivePlanResult {
+    #[getter]
+    fn plan(&self) -> PyManeuverPlan {
+        self.plan.clone()
+    }
+
     #[getter]
     fn burns(&self) -> Vec<ObjectiveBurnResult> {
         self.burns.clone()
@@ -187,6 +195,7 @@ impl ObjectivePlanResult {
         for burn in &self.burns {
             burns_list.append(burn.to_dict(py)?)?;
         }
+        d.set_item("plan", self.plan.clone())?;
         d.set_item("burns", burns_list)?;
         d.set_item("total_delta_v", self.total_delta_v)?;
         d.set_item("converged", self.converged)?;
@@ -218,6 +227,9 @@ impl ObjectivePlanResult {
     pub(crate) fn from_core(result: &PlanResult) -> Self {
         let capture_body = result.capture_body.clone();
         Self {
+            plan: PyManeuverPlan::from_core(
+                &native_core::maneuvers::types::ManeuverPlan::from_burns(result.burns.clone()),
+            ),
             burns: result
                 .burns
                 .iter()

@@ -120,7 +120,7 @@ class Spacecraft:
     def to_native_spec(
         self,
         *,
-        burns: list[_native.ImpulsiveBurn] | None = None,
+        y0: list[float] | None = None,
     ) -> _native.PySpacecraftSpec:
         sat = self.satellite
         return _native.PySpacecraftSpec(
@@ -129,7 +129,7 @@ class Spacecraft:
             area_m2=sat.area_m2,
             cd=sat.cd,
             cr=sat.cr,
-            burns=burns,
+            y0=y0,
         )
 
     def to_native_state(self) -> _native.PySpacecraftState:

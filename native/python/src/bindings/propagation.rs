@@ -1,11 +1,7 @@
 use native_core::{
-    dynamics,
-    jit,
+    dynamics, jit,
     numerics::interpolation::resample_matrix,
-    propagation::{
-        BatchItemResult, BatchPropagationService, EventOptions, NativeEventConfig,
-        PropagationRequest, PropagationService,
-    },
+    propagation::{BatchItemResult, BatchPropagationService, PropagationRequest},
 };
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
@@ -16,120 +12,13 @@ use pyo3::{
 use crate::{
     bindings::{
         common::{extract_params, to_py_err},
-        py_arrays::{flat_to_pyarray2, read_vec1_bounded},
+        py_arrays::flat_to_pyarray2,
     },
     types::{
         context::PyContext,
-        integrator::Integrator,
-        result::{
-            BatchPropagationResult, ModelInfo, PropagationResult, TrajectoryQuantities,
-        },
+        result::{BatchPropagationResult, ModelInfo, PropagationResult, TrajectoryQuantities},
     },
 };
-
-const MAX_STATE_VECTOR_LEN: usize = 4096;
-
-fn read_state_and_times<'py>(
-    y0: PyReadonlyArray1<'py, f64>,
-    t_eval: PyReadonlyArray1<'py, f64>,
-) -> PyResult<(Vec<f64>, Vec<f64>)> {
-    Ok((
-        read_vec1_bounded("y0", y0, true, MAX_STATE_VECTOR_LEN)?,
-        read_vec1_bounded(
-            "t_eval",
-            t_eval,
-            true,
-            native_core::propagation::MAX_T_EVAL_POINTS,
-        )?,
-    ))
-}
-
-fn make_native_event_config(
-    event_type: Option<&str>,
-    event_component: usize,
-    event_value: f64,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
-) -> NativeEventConfig {
-    NativeEventConfig::from_parts(
-        event_type,
-        event_component,
-        event_value,
-        EventOptions {
-            direction,
-            terminal,
-            xtol,
-            gtol,
-        },
-    )
-}
-
-#[pyfunction]
-#[pyo3(signature = (
-    equations,
-    constants,
-    y0,
-    t_eval,
-    integrator,
-    event_type = None,
-    event_component = 0,
-    event_value = 0.0,
-    direction = 0,
-    terminal = true,
-    xtol = 1e-12,
-    gtol = 1e-12,
-    epoch_et = None,
-    central_body = None,
-))]
-fn integrate_jit<'py>(
-    py: Python<'py>,
-    equations: Vec<String>,
-    constants: &Bound<'py, PyDict>,
-    y0: PyReadonlyArray1<'py, f64>,
-    t_eval: PyReadonlyArray1<'py, f64>,
-    integrator: &Integrator,
-    event_type: Option<&str>,
-    event_component: usize,
-    event_value: f64,
-    direction: i32,
-    terminal: bool,
-    xtol: f64,
-    gtol: f64,
-    epoch_et: Option<f64>,
-    central_body: Option<&str>,
-) -> PyResult<PropagationResult> {
-    let event = make_native_event_config(
-        event_type,
-        event_component,
-        event_value,
-        direction,
-        terminal,
-        xtol,
-        gtol,
-    );
-
-    let const_map = extract_params(constants)?;
-    let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
-    let system = jit::JitSystem::compile(&expr_refs, &const_map).map_err(to_py_err)?;
-    let (y0_vec, t_vec) = read_state_and_times(y0, t_eval)?;
-
-    let mut request = PropagationRequest::from_custom_model_unvalidated(
-        Box::new(system),
-        y0_vec,
-        t_vec,
-        integrator.config,
-        event,
-    )
-    .map_err(to_py_err)?;
-    request.epoch_et = epoch_et;
-    request.central_body = central_body.map(String::from);
-    let result = py
-        .detach(move || PropagationService::prepare(request).and_then(PropagationService::run))
-        .map_err(to_py_err)?;
-    Ok(PropagationResult::from_response(result))
-}
 
 #[pyfunction]
 #[pyo3(signature = ())]
@@ -241,7 +130,9 @@ fn propagate_batch_typed<'py>(
             None
         };
         request_metadata.push((
-            !req.spacecraft.burns.is_empty(),
+            req.maneuver_plan
+                .as_ref()
+                .is_some_and(|plan| !plan.is_empty()),
             req.options.t_eval.len(),
             cr3bp_bodies,
         ));
@@ -321,7 +212,6 @@ fn propagate_batch_typed<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resample_trajectory, m)?)?;
     m.add_function(wrap_pyfunction!(trajectory_derived_quantities, m)?)?;
-    m.add_function(wrap_pyfunction!(integrate_jit, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_batch_typed, m)?)?;
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
     m.add_function(wrap_pyfunction!(validate_equations, m)?)?;
@@ -332,7 +222,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 const EXPECTED_EXPORTS: &[&str] = &[
     "resample_trajectory",
     "trajectory_derived_quantities",
-    "integrate_jit",
     "propagate_batch_typed",
     "list_models",
     "validate_equations",
@@ -346,6 +235,7 @@ const REMOVED_LEGACY_EXPORT_PARTS: &[&[&str]] = &[
     &["integrate", "nbody", "with", "maneuvers"],
     &["integrate", "batch"],
     &["integrate", "batch", "heterogeneous"],
+    &["integrate", "jit"],
     &["parse", "batch", "request"],
     &["parse", "burns"],
     &["parse", "event", "trigger"],
@@ -357,6 +247,8 @@ const REMOVED_LEGACY_EXPORT_PARTS: &[&[&str]] = &[
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use native_core::{
         bodies::BodyRegistry,
         context::Context,
@@ -478,6 +370,8 @@ mod tests {
                 Some(398600.4418),
                 None,
                 None,
+                None,
+                None,
                 Some(vec!["earth".into()]),
                 None,
                 Some(0.0),
@@ -488,13 +382,16 @@ mod tests {
             )
             .expect("scenario should build"),
             test_spacecraft("two-body"),
-            PySpacecraftState::from_parts(
-                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
-                "J2000".into(),
-                Some(0.0),
-            )
-            .expect("state should build"),
+            Some(
+                PySpacecraftState::from_parts(
+                    vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                    "J2000".into(),
+                    Some(0.0),
+                )
+                .expect("state should build"),
+            ),
             test_options(vec![0.0, 120.0, 240.0]),
+            None,
         )
         .expect("request should build")
     }
@@ -510,19 +407,24 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
                 "EM_ROT".into(),
                 None,
                 None,
             )
             .expect("scenario should build"),
             test_spacecraft("cr3bp"),
-            PySpacecraftState::from_parts(
-                vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
-                "EM_ROT".into(),
-                None,
-            )
-            .expect("state should build"),
+            Some(
+                PySpacecraftState::from_parts(
+                    vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
+                    "EM_ROT".into(),
+                    None,
+                )
+                .expect("state should build"),
+            ),
             test_options(vec![0.0, 0.25, 0.5]),
+            None,
         )
         .expect("request should build")
     }
@@ -531,6 +433,8 @@ mod tests {
         PyPropagationRequest::from_parts(
             PyScenarioSpec::from_parts(
                 "nbody",
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -544,15 +448,58 @@ mod tests {
             )
             .expect("scenario should build"),
             test_spacecraft("nbody"),
-            PySpacecraftState::from_parts(
-                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
-                "J2000".into(),
-                Some(0.0),
-            )
-            .expect("state should build"),
+            Some(
+                PySpacecraftState::from_parts(
+                    vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                    "J2000".into(),
+                    Some(0.0),
+                )
+                .expect("state should build"),
+            ),
             test_options(vec![0.0, 60.0, 120.0]),
+            None,
         )
         .expect("request should build")
+    }
+
+    fn custom_request() -> PyPropagationRequest {
+        PyPropagationRequest::from_parts(
+            PyScenarioSpec::from_parts(
+                "custom",
+                None,
+                None,
+                None,
+                Some(vec![
+                    "y[2]".into(),
+                    "y[3]".into(),
+                    "-y[0]".into(),
+                    "-y[1]".into(),
+                ]),
+                Some(HashMap::new()),
+                None,
+                None,
+                Some(0.0),
+                None,
+                "J2000".into(),
+                None,
+                None,
+            )
+            .expect("custom scenario should build"),
+            PySpacecraftSpec::from_parts(
+                "custom".into(),
+                500.0,
+                10.0,
+                2.2,
+                1.2,
+                None,
+                Some(vec![1.0, 0.0, 0.0, 1.0]),
+            )
+            .expect("spacecraft should build"),
+            None,
+            test_options(vec![0.0, 0.1, 0.2]),
+            None,
+        )
+        .expect("custom request should build")
     }
 
     #[test]
@@ -612,6 +559,20 @@ mod tests {
     }
 
     #[test]
+    fn removed_custom_jit_export_is_not_available() {
+        Python::initialize();
+        Python::attach(|py| {
+            let m = PyModule::new(py, "_test_removed_custom_jit_export").unwrap();
+            register(&m.as_borrowed()).unwrap();
+            let removed_name = ["integrate", "jit"].join("_");
+            assert!(
+                m.getattr(&removed_name).is_err(),
+                "removed custom JIT export should not be available"
+            );
+        });
+    }
+
+    #[test]
     fn register_does_not_export_removed_legacy_names() {
         Python::initialize();
         Python::attach(|py| {
@@ -650,6 +611,34 @@ mod tests {
             assert_eq!(result.failure_count, 0);
             assert!(result.results.iter().all(Option::is_some));
             assert!(result.errors.iter().all(Option::is_none));
+        });
+    }
+
+    #[test]
+    fn propagate_batch_typed_runs_custom_request() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![Py::new(py, custom_request()).unwrap()];
+            let list = PyList::new(py, &requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("custom batch should run");
+
+            assert_eq!(result.success_count, 1);
+            assert_eq!(result.failure_count, 0);
+            let response = result.results[0]
+                .as_ref()
+                .expect("custom propagation should succeed");
+            assert_eq!(
+                response
+                    .trajectory
+                    .as_ref()
+                    .expect("trajectory should exist")
+                    .inner
+                    .dim(),
+                4
+            );
         });
     }
 

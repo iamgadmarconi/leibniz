@@ -12,7 +12,7 @@ use crate::{
     },
     errors::{LeibnizError, LeibnizResult},
     integrators::{EventFn, IntegratorConfig, IntegratorMethod},
-    maneuvers::{event_conditions::EventContext, types::ImpulsiveBurnSpec},
+    maneuvers::{event_conditions::EventContext, types::ManeuverPlan},
     scenario::ScenarioSpec,
     spacecraft::{Spacecraft, SpacecraftState},
     trajectory::FrameOrigin,
@@ -114,8 +114,8 @@ pub struct PropagationParams {
     pub perturbations: Vec<PerturbationConfig>,
     pub event: NativeEventConfig,
     pub diagnostics: DiagnosticsOptions,
-    /// Impulsive burns to apply during propagation. Empty = no maneuvers.
-    pub burns: Vec<ImpulsiveBurnSpec>,
+    /// Executable maneuver plan to apply during propagation.
+    pub maneuver_plan: ManeuverPlan,
     /// Context for event-triggered burns (mu, body radii, SOI radii).
     pub event_context: EventContext,
 }
@@ -133,8 +133,8 @@ pub struct PropagationRequest {
     pub event: Option<EventLocator>,
     pub event_options: EventOptions,
     pub diagnostics: DiagnosticsOptions,
-    /// Impulsive burns to apply during propagation. Empty = continuous propagation.
-    pub burns: Vec<ImpulsiveBurnSpec>,
+    /// Executable maneuver plan to apply during propagation.
+    pub maneuver_plan: ManeuverPlan,
     /// Context for event-triggered burns (mu, body radii, SOI radii).
     pub event_context: EventContext,
     /// Epoch in Ephemeris Time (TDB seconds past J2000). `None` for relative
@@ -166,7 +166,8 @@ impl PropagationRequest {
             },
             PropagationModel::Scenario(scenario) => match &scenario.dynamics {
                 crate::scenario::DynamicsSpec::TwoBody { .. }
-                | crate::scenario::DynamicsSpec::NBody => FrameOrigin::CentralBody(body),
+                | crate::scenario::DynamicsSpec::NBody
+                | crate::scenario::DynamicsSpec::Custom { .. } => FrameOrigin::CentralBody(body),
                 crate::scenario::DynamicsSpec::Cr3bp { .. } => FrameOrigin::SystemBarycenter {
                     primary: body,
                     secondary: "unknown".into(),
@@ -198,7 +199,7 @@ impl PropagationRequest {
             )?,
             event_options: params.event.options,
             diagnostics: params.diagnostics,
-            burns: params.burns,
+            maneuver_plan: params.maneuver_plan,
             event_context: params.event_context,
             epoch_et: None,
             central_body: None,
@@ -233,10 +234,56 @@ impl PropagationRequest {
             )?,
             event_options: params.event.options,
             diagnostics: params.diagnostics,
-            burns: params.burns,
+            maneuver_plan: params.maneuver_plan,
             event_context: params.event_context,
             epoch_et: None,
             central_body: None,
+            legacy_environment: None,
+        };
+        Ok(request)
+    }
+
+    fn from_scenario_raw_state_unvalidated(
+        scenario: ScenarioSpec,
+        spacecraft: Spacecraft,
+        y0: Vec<f64>,
+        options: super::PropagationOptions,
+        maneuver_plan: ManeuverPlan,
+        event_context: EventContext,
+    ) -> LeibnizResult<Self> {
+        scenario.validate()?;
+        spacecraft.validate()?;
+        options.validate()?;
+
+        let epoch_et = scenario.epoch_et;
+        let central_body = scenario
+            .central_body
+            .as_ref()
+            .map(|body| body.as_str().to_string());
+        let perturbations = scenario.to_perturbation_configs(&spacecraft);
+        let stored_options = options.clone();
+
+        let request = Self {
+            model: PropagationModel::Scenario(scenario.clone()),
+            spacecraft: Some(spacecraft),
+            initial_state: None,
+            scenario: Some(scenario),
+            options: Some(stored_options),
+            y0,
+            t_eval: options.t_eval.clone(),
+            integrator: options.integrator.clone(),
+            perturbations,
+            event: EventLocator::from_native(
+                options.event.event_type.as_deref(),
+                options.event.event_component,
+                options.event.event_value,
+            )?,
+            event_options: options.event.options,
+            diagnostics: options.diagnostics,
+            maneuver_plan,
+            event_context,
+            epoch_et,
+            central_body,
             legacy_environment: None,
         };
         Ok(request)
@@ -291,7 +338,7 @@ impl PropagationRequest {
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
         options: super::PropagationOptions,
-        burns: Vec<ImpulsiveBurnSpec>,
+        maneuver_plan: ManeuverPlan,
         event_context: EventContext,
     ) -> LeibnizResult<Self> {
         scenario.validate()?;
@@ -316,7 +363,7 @@ impl PropagationRequest {
                 perturbations,
                 event: options.event.clone(),
                 diagnostics: options.diagnostics,
-                burns,
+                maneuver_plan,
                 event_context,
             },
         )?;
@@ -332,7 +379,7 @@ impl PropagationRequest {
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
         options: super::PropagationOptions,
-        burns: Vec<ImpulsiveBurnSpec>,
+        maneuver_plan: ManeuverPlan,
         event_context: EventContext,
     ) -> LeibnizResult<Self> {
         let request = Self::from_scenario_spec_with_spacecraft_state_unvalidated(
@@ -340,7 +387,27 @@ impl PropagationRequest {
             spacecraft,
             initial_state,
             options,
-            burns,
+            maneuver_plan,
+            event_context,
+        )?;
+        Self::validate(&request)?;
+        Ok(request)
+    }
+
+    pub fn from_custom_scenario_with_raw_state(
+        scenario: ScenarioSpec,
+        spacecraft: Spacecraft,
+        y0: Vec<f64>,
+        options: super::PropagationOptions,
+        maneuver_plan: ManeuverPlan,
+        event_context: EventContext,
+    ) -> LeibnizResult<Self> {
+        let request = Self::from_scenario_raw_state_unvalidated(
+            scenario,
+            spacecraft,
+            y0,
+            options,
+            maneuver_plan,
             event_context,
         )?;
         Self::validate(&request)?;
@@ -364,7 +431,7 @@ impl PropagationRequest {
                 perturbations: Vec::new(),
                 event,
                 diagnostics: DiagnosticsOptions::default(),
-                burns: Vec::new(),
+                maneuver_plan: ManeuverPlan::default(),
                 event_context: EventContext::default(),
             },
         )
@@ -467,11 +534,19 @@ impl PropagationRequest {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         let model_dim = self.model.expected_dim();
+        let allows_raw_scenario_state = matches!(
+            &self.model,
+            PropagationModel::Scenario(ScenarioSpec {
+                dynamics: crate::scenario::DynamicsSpec::Custom { .. },
+                ..
+            })
+        );
         match (&self.spacecraft, &self.initial_state) {
             (Some(_), Some(_)) | (None, None) => {}
+            (Some(_), None) if allows_raw_scenario_state => {}
             (Some(_), None) | (None, Some(_)) => {
                 return Err(LeibnizError::validation(
-                    "spacecraft and initial_state must be provided together",
+                    "spacecraft and initial_state must be provided together unless the scenario uses custom dynamics",
                 ));
             }
         }
@@ -515,9 +590,26 @@ impl PropagationRequest {
         }
         if let PropagationModel::Scenario(scenario) = &self.model {
             scenario.validate()?;
-            if self.spacecraft.is_none() || self.initial_state.is_none() {
+            let has_required_state = if matches!(
+                scenario.dynamics,
+                crate::scenario::DynamicsSpec::Custom { .. }
+            ) {
+                self.spacecraft.is_some()
+            } else {
+                self.spacecraft.is_some() && self.initial_state.is_some()
+            };
+            if !has_required_state {
                 return Err(LeibnizError::validation(
-                    "scenario-backed requests require spacecraft and initial_state",
+                    "scenario-backed requests require spacecraft plus a compatible initial state",
+                ));
+            }
+            if matches!(
+                scenario.dynamics,
+                crate::scenario::DynamicsSpec::Custom { .. }
+            ) && !self.maneuver_plan.is_empty()
+            {
+                return Err(LeibnizError::validation(
+                    "custom dynamics does not support maneuver plans on the typed request path",
                 ));
             }
         }
@@ -567,6 +659,8 @@ impl Validatable for PropagationRequest {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use crate::{
         dynamics::{ModelSpec, perturbations::PerturbationConfig},
@@ -604,7 +698,7 @@ mod tests {
             event: None,
             event_options: EventOptions::default(),
             diagnostics: DiagnosticsOptions::default(),
-            burns: Vec::new(),
+            maneuver_plan: ManeuverPlan::default(),
             event_context: crate::maneuvers::event_conditions::EventContext::default(),
             epoch_et: None,
             central_body: None,
@@ -682,7 +776,7 @@ mod tests {
                     EventOptions::default(),
                 ),
                 diagnostics: DiagnosticsOptions::default(),
-                burns: Vec::new(),
+                maneuver_plan: ManeuverPlan::default(),
                 event_context: EventContext::default(),
             },
         ) {
@@ -713,7 +807,7 @@ mod tests {
                 perturbations: Vec::new(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
-                burns: Vec::new(),
+                maneuver_plan: ManeuverPlan::default(),
                 event_context: EventContext::default(),
             },
         ) {
@@ -743,7 +837,7 @@ mod tests {
                 perturbations: Vec::new(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
-                burns: Vec::new(),
+                maneuver_plan: ManeuverPlan::default(),
                 event_context: EventContext::default(),
             },
         )
@@ -773,7 +867,7 @@ mod tests {
                 perturbations: Vec::new(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
-                burns: Vec::new(),
+                maneuver_plan: ManeuverPlan::default(),
                 event_context: EventContext::default(),
             },
         ) {
@@ -869,7 +963,7 @@ mod tests {
                 perturbations: Vec::new(),
                 event: NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 diagnostics: DiagnosticsOptions::default(),
-                burns: Vec::new(),
+                maneuver_plan: ManeuverPlan::default(),
                 event_context: EventContext::default(),
             },
         )
@@ -957,7 +1051,7 @@ mod tests {
             spacecraft.clone(),
             state.clone(),
             options,
-            Vec::new(),
+            ManeuverPlan::default(),
             EventContext::default(),
         )
         .expect("typed scenario request should build");
@@ -1027,7 +1121,7 @@ mod tests {
             spacecraft,
             state.clone(),
             options,
-            Vec::new(),
+            ManeuverPlan::default(),
             EventContext::default(),
         )
         .expect("typed cr3bp request should build");
@@ -1042,6 +1136,58 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn custom_scenario_request_accepts_raw_state_without_typed_spacecraft_state() {
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Custom {
+                equations: vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
+                constants: HashMap::new(),
+            },
+            "J2000",
+            Some(0.0),
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("custom scenario should build");
+        let options = crate::propagation::PropagationOptions::new(
+            vec![0.0, 0.1],
+            IntegratorConfig {
+                method: IntegratorMethod::Rk45,
+                order: 4,
+                rtol: 1e-9,
+                atol: 1e-9,
+                max_step: 0.1,
+                min_step: 1e-12,
+                max_steps: 1_000,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+
+        let request = PropagationRequest::from_custom_scenario_with_raw_state(
+            scenario,
+            spacecraft,
+            vec![1.0, 0.0, 0.0, 1.0],
+            options,
+            ManeuverPlan::default(),
+            EventContext::default(),
+        )
+        .expect("custom scenario request should build");
+
+        assert!(request.spacecraft.is_some());
+        assert!(request.initial_state.is_none());
+        assert!(request.scenario.is_some());
+        assert!(request.options.is_some());
+        assert_eq!(request.y0, vec![1.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]
