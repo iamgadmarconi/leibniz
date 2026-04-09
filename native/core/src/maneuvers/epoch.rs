@@ -99,6 +99,7 @@ pub(super) fn propagate_epoch_only(
             legs.push(ManeuverLeg {
                 times: result.times,
                 states_flat: result.states_flat,
+                derivatives_flat: result.derivatives_flat,
             });
 
             if event_options.terminal {
@@ -111,6 +112,7 @@ pub(super) fn propagate_epoch_only(
             legs.push(ManeuverLeg {
                 times: result.times,
                 states_flat: result.states_flat,
+                derivatives_flat: result.derivatives_flat,
             });
         }
 
@@ -138,5 +140,6 @@ pub(super) fn propagate_epoch_only(
         event_edge: hit_event_edge,
         event_value: hit_event_value,
         unresolved_burns: Vec::new(),
+        finite_burns: Vec::new(),
     })
 }

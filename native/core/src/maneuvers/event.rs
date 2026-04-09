@@ -123,6 +123,7 @@ pub(super) fn propagate_with_events(
                     legs.push(ManeuverLeg {
                         times: leg.times,
                         states_flat: leg.states_flat,
+                        derivatives_flat: leg.derivatives_flat,
                     });
 
                     if leg.event_hit && user_event_options.terminal {
@@ -180,6 +181,7 @@ pub(super) fn propagate_with_events(
                     legs.push(ManeuverLeg {
                         times: leg.times,
                         states_flat: leg.states_flat,
+                        derivatives_flat: leg.derivatives_flat,
                     });
 
                     if leg.event_hit && user_event_options.terminal {
@@ -231,6 +233,7 @@ pub(super) fn propagate_with_events(
                         legs.push(ManeuverLeg {
                             times: leg.times,
                             states_flat: leg.states_flat,
+                            derivatives_flat: leg.derivatives_flat,
                         });
 
                         if leg.event_hit && user_event_options.terminal {
@@ -276,6 +279,7 @@ pub(super) fn propagate_with_events(
         legs.push(ManeuverLeg {
             times: leg.times,
             states_flat: leg.states_flat,
+            derivatives_flat: leg.derivatives_flat,
         });
     }
 
@@ -292,5 +296,6 @@ pub(super) fn propagate_with_events(
         event_edge: hit_event_edge,
         event_value: hit_event_value,
         unresolved_burns: unresolved,
+        finite_burns: Vec::new(),
     })
 }

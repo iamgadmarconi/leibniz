@@ -1,16 +1,22 @@
 use super::{
     event_conditions::EventContext,
-    types::{BurnTrigger, ImpulsiveBurnSpec, ManeuverTrajectory},
+    event_search::find_nth_event,
+    segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
+    types::{
+        BurnTrigger, FiniteBurnDuration, FiniteBurnExecution, ImpulsiveBurnSpec, ManeuverCommand,
+        ManeuverLeg, ManeuverPlan, ManeuverTrajectory,
+    },
 };
 /// Segment-based trajectory propagation with impulsive burns.
 ///
 /// Supports both epoch-triggered and event-triggered burns. Epoch-triggered burns
 /// use the original segment-partitioning approach. Event-triggered burns are resolved
 /// via forward-marching propagation: propagate → detect Nth event → apply burn → repeat.
-use crate::dynamics::DynamicsModel;
+use crate::dynamics::{DynamicsModel, PropagationDynamics};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{EventFn, IntegratorConfig},
+    numerics::math::norm3,
     propagation::EventOptions,
 };
 
@@ -138,19 +144,576 @@ pub fn propagate_with_maneuvers_ctx(
     )
 }
 
+pub(crate) struct PreparedFiniteBurnModel {
+    pub(crate) model: Box<dyn PropagationDynamics>,
+    pub(crate) dry_mass_kg: f64,
+}
+
+enum QueueEntry<'a> {
+    Epoch {
+        command_index: usize,
+        epoch: f64,
+        command: &'a ManeuverCommand,
+    },
+    Event {
+        command_index: usize,
+        command: &'a ManeuverCommand,
+    },
+}
+
+pub(crate) fn propagate_plan_with_models_ctx(
+    base_model: &dyn DynamicsModel,
+    finite_models: &[Option<PreparedFiniteBurnModel>],
+    y0: &[f64],
+    plan: &ManeuverPlan,
+    t_span: [f64; 2],
+    integrator: IntegratorConfig,
+    steps_per_segment: usize,
+    mut user_event: Option<EventFn<'_>>,
+    user_event_options: EventOptions,
+    event_ctx: &EventContext,
+) -> LeibnizResult<ManeuverTrajectory> {
+    if !plan.commands().iter().any(ManeuverCommand::is_finite) {
+        let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
+        return propagate_with_maneuvers_ctx(
+            base_model,
+            y0,
+            &burns,
+            t_span,
+            integrator,
+            steps_per_segment,
+            user_event,
+            user_event_options,
+            event_ctx,
+        );
+    }
+
+    if finite_models.len() != plan.len() {
+        return Err(LeibnizError::validation(format!(
+            "finite maneuver model count ({}) does not match plan command count ({})",
+            finite_models.len(),
+            plan.len()
+        )));
+    }
+
+    let dim = base_model.dim();
+    if y0.len() != dim {
+        return Err(LeibnizError::validation(format!(
+            "initial state length ({}) does not match model dimension ({dim})",
+            y0.len()
+        )));
+    }
+    if dim < 6 {
+        return Err(LeibnizError::validation(
+            "model dimension must be >= 6 for maneuver propagation",
+        ));
+    }
+
+    let t_start = t_span[0];
+    let t_end = t_span[1];
+    if t_end <= t_start {
+        return Err(LeibnizError::validation(
+            "t_span[1] must be greater than t_span[0]",
+        ));
+    }
+
+    let steps = steps_per_segment.max(2);
+    let mut current_state = y0.to_vec();
+    let mut current_time = t_start;
+    let mut legs = Vec::new();
+    let mut applied_burns = Vec::new();
+    let mut finite_burns = Vec::new();
+    let mut unresolved_burns = Vec::new();
+
+    let mut hit_event = false;
+    let mut hit_event_time: Option<f64> = None;
+    let mut hit_event_state: Option<Vec<f64>> = None;
+    let mut hit_event_edge: Option<crate::events::EventEdge> = None;
+    let mut hit_event_value: Option<f64> = None;
+
+    let mut epoch_commands = Vec::new();
+    let mut event_commands = Vec::new();
+    for (command_index, command) in plan.commands().iter().enumerate() {
+        match command_trigger(command) {
+            BurnTrigger::Epoch(epoch) => {
+                if *epoch >= t_start - 1.0e-12 && *epoch <= t_end + 1.0e-12 {
+                    epoch_commands.push(QueueEntry::Epoch {
+                        command_index,
+                        epoch: *epoch,
+                        command,
+                    });
+                }
+            }
+            BurnTrigger::Event(_) => event_commands.push(QueueEntry::Event {
+                command_index,
+                command,
+            }),
+        }
+    }
+    epoch_commands.sort_by(|left, right| {
+        let QueueEntry::Epoch {
+            epoch: left_epoch, ..
+        } = left
+        else {
+            unreachable!("epoch command queue should only contain epoch entries")
+        };
+        let QueueEntry::Epoch {
+            epoch: right_epoch, ..
+        } = right
+        else {
+            unreachable!("epoch command queue should only contain epoch entries")
+        };
+        left_epoch
+            .partial_cmp(right_epoch)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    epoch_commands.extend(event_commands);
+
+    for entry in epoch_commands {
+        if current_time >= t_end - 1.0e-12 {
+            if matches!(&entry, QueueEntry::Event { .. }) {
+                unresolved_burns.push(entry.command_index());
+            }
+            continue;
+        }
+        if hit_event && user_event_options.terminal {
+            if matches!(&entry, QueueEntry::Event { .. }) {
+                unresolved_burns.push(entry.command_index());
+            }
+            continue;
+        }
+
+        let command_index = entry.command_index();
+        let command = entry.command();
+        let start_time = match &entry {
+            QueueEntry::Epoch { epoch, .. } => {
+                if *epoch < current_time - 1.0e-12 {
+                    return Err(LeibnizError::validation(format!(
+                        "maneuver command {command_index} starts at epoch {epoch}, which overlaps an earlier active segment ending at {current_time}"
+                    )));
+                }
+
+                if *epoch - current_time > 1.0e-14 {
+                    let leg = propagate_segment(
+                        base_model,
+                        &current_state,
+                        current_time,
+                        *epoch,
+                        integrator,
+                        steps,
+                        user_event.as_mut(),
+                        &user_event_options,
+                    )?;
+                    current_state = leg.final_state;
+                    current_time = if leg.event_hit && user_event_options.terminal {
+                        leg.event_time.unwrap_or(*epoch)
+                    } else {
+                        *epoch
+                    };
+                    if leg.event_hit {
+                        hit_event = true;
+                        hit_event_time = leg.event_time;
+                        hit_event_state = leg.event_state.clone();
+                        hit_event_edge = leg.event_edge;
+                        hit_event_value = leg.event_value;
+                    }
+                    legs.push(ManeuverLeg {
+                        times: leg.times,
+                        states_flat: leg.states_flat,
+                        derivatives_flat: leg.derivatives_flat,
+                    });
+                    if hit_event && user_event_options.terminal {
+                        continue;
+                    }
+                }
+                *epoch
+            }
+            QueueEntry::Event { .. } => {
+                let BurnTrigger::Event(trigger) = command_trigger(command) else {
+                    unreachable!("event queue entries must carry event triggers")
+                };
+
+                let search_start = trigger
+                    .window
+                    .map(|window| window[0].max(current_time))
+                    .unwrap_or(current_time);
+                let search_end = trigger
+                    .window
+                    .map(|window| window[1].min(t_end))
+                    .unwrap_or(t_end);
+                if search_start >= search_end {
+                    unresolved_burns.push(command_index);
+                    continue;
+                }
+
+                if search_start - current_time > 1.0e-14 {
+                    let leg = propagate_segment(
+                        base_model,
+                        &current_state,
+                        current_time,
+                        search_start,
+                        integrator,
+                        steps,
+                        user_event.as_mut(),
+                        &user_event_options,
+                    )?;
+                    current_state = leg.final_state;
+                    current_time = if leg.event_hit && user_event_options.terminal {
+                        leg.event_time.unwrap_or(search_start)
+                    } else {
+                        search_start
+                    };
+                    if leg.event_hit {
+                        hit_event = true;
+                        hit_event_time = leg.event_time;
+                        hit_event_state = leg.event_state.clone();
+                        hit_event_edge = leg.event_edge;
+                        hit_event_value = leg.event_value;
+                    }
+                    legs.push(ManeuverLeg {
+                        times: leg.times,
+                        states_flat: leg.states_flat,
+                        derivatives_flat: leg.derivatives_flat,
+                    });
+                    if hit_event && user_event_options.terminal {
+                        unresolved_burns.push(command_index);
+                        continue;
+                    }
+                }
+
+                let Some((event_time, _)) = find_nth_event(
+                    base_model,
+                    &current_state,
+                    current_time,
+                    search_end,
+                    &trigger.condition,
+                    trigger.occurrence,
+                    event_ctx,
+                    integrator,
+                    steps,
+                )?
+                else {
+                    unresolved_burns.push(command_index);
+                    continue;
+                };
+                let offset_time = event_time + trigger.offset;
+                if offset_time > search_end + 1.0e-12 || offset_time < current_time - 1.0e-12 {
+                    unresolved_burns.push(command_index);
+                    continue;
+                }
+
+                if offset_time - current_time > 1.0e-14 {
+                    let leg = propagate_segment(
+                        base_model,
+                        &current_state,
+                        current_time,
+                        offset_time,
+                        integrator,
+                        steps,
+                        user_event.as_mut(),
+                        &user_event_options,
+                    )?;
+                    current_state = leg.final_state;
+                    current_time = if leg.event_hit && user_event_options.terminal {
+                        leg.event_time.unwrap_or(offset_time)
+                    } else {
+                        offset_time
+                    };
+                    if leg.event_hit {
+                        hit_event = true;
+                        hit_event_time = leg.event_time;
+                        hit_event_state = leg.event_state.clone();
+                        hit_event_edge = leg.event_edge;
+                        hit_event_value = leg.event_value;
+                    }
+                    legs.push(ManeuverLeg {
+                        times: leg.times,
+                        states_flat: leg.states_flat,
+                        derivatives_flat: leg.derivatives_flat,
+                    });
+                    if hit_event && user_event_options.terminal {
+                        unresolved_burns.push(command_index);
+                        continue;
+                    }
+                }
+
+                current_time
+            }
+        };
+
+        match command {
+            ManeuverCommand::Impulsive(burn) => {
+                let burn_origin = resolve_burn_origin(&burn.frame, start_time, event_ctx)?;
+                let dv = resolve_dv(&current_state, &burn.delta_v, &burn.frame, &burn_origin);
+                apply_dv(&mut current_state, &dv);
+                let mut applied = burn.clone();
+                applied.resolved_epoch = Some(start_time);
+                applied_burns.push(applied);
+            }
+            ManeuverCommand::Finite(burn) => {
+                let prepared = finite_models
+                    .get(command_index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| {
+                        LeibnizError::validation(format!(
+                            "maneuver command {command_index} finite burn is missing a prepared dynamics model"
+                        ))
+                    })?;
+                let executed = execute_finite_burn(
+                    command_index,
+                    prepared,
+                    burn.duration.clone(),
+                    integrator,
+                    steps,
+                    user_event.as_mut(),
+                    &user_event_options,
+                    event_ctx,
+                    current_time,
+                    t_end,
+                    &current_state,
+                )?;
+                current_state = executed.final_state;
+                current_time = executed.metadata.end_time;
+                if executed.event_hit {
+                    hit_event = true;
+                    hit_event_time = executed.event_time;
+                    hit_event_state = executed.event_state.clone();
+                    hit_event_edge = executed.event_edge;
+                    hit_event_value = executed.event_value;
+                }
+                finite_burns.push(executed.metadata);
+                legs.push(ManeuverLeg {
+                    times: executed.leg.times,
+                    states_flat: executed.leg.states_flat,
+                    derivatives_flat: executed.leg.derivatives_flat,
+                });
+            }
+        }
+    }
+
+    if current_time < t_end - 1.0e-12 && !(hit_event && user_event_options.terminal) {
+        let leg = propagate_segment(
+            base_model,
+            &current_state,
+            current_time,
+            t_end,
+            integrator,
+            steps,
+            user_event.as_mut(),
+            &user_event_options,
+        )?;
+        if leg.event_hit {
+            hit_event = true;
+            hit_event_time = leg.event_time;
+            hit_event_state = leg.event_state.clone();
+            hit_event_edge = leg.event_edge;
+            hit_event_value = leg.event_value;
+        }
+        current_state = leg.final_state;
+        legs.push(ManeuverLeg {
+            times: leg.times,
+            states_flat: leg.states_flat,
+            derivatives_flat: leg.derivatives_flat,
+        });
+    }
+
+    let total_delta_v = applied_burns.iter().map(ImpulsiveBurnSpec::magnitude).sum();
+
+    Ok(ManeuverTrajectory {
+        legs,
+        burns: applied_burns,
+        total_delta_v,
+        final_state: current_state,
+        event_hit: hit_event,
+        event_time: hit_event_time,
+        event_state: hit_event_state,
+        event_edge: hit_event_edge,
+        event_value: hit_event_value,
+        unresolved_burns,
+        finite_burns,
+    })
+}
+
+impl QueueEntry<'_> {
+    fn command_index(&self) -> usize {
+        match self {
+            Self::Epoch { command_index, .. } | Self::Event { command_index, .. } => *command_index,
+        }
+    }
+
+    fn command(&self) -> &ManeuverCommand {
+        match self {
+            Self::Epoch { command, .. } | Self::Event { command, .. } => command,
+        }
+    }
+}
+
+fn command_trigger(command: &ManeuverCommand) -> &BurnTrigger {
+    match command {
+        ManeuverCommand::Impulsive(burn) => &burn.trigger,
+        ManeuverCommand::Finite(burn) => &burn.trigger,
+    }
+}
+
+struct ExecutedFiniteBurn {
+    leg: ManeuverLeg,
+    final_state: Vec<f64>,
+    metadata: FiniteBurnExecution,
+    event_hit: bool,
+    event_time: Option<f64>,
+    event_state: Option<Vec<f64>>,
+    event_edge: Option<crate::events::EventEdge>,
+    event_value: Option<f64>,
+}
+
+fn execute_finite_burn(
+    command_index: usize,
+    prepared: &PreparedFiniteBurnModel,
+    duration: FiniteBurnDuration,
+    integrator: IntegratorConfig,
+    steps: usize,
+    user_event: Option<&mut EventFn<'_>>,
+    user_event_options: &EventOptions,
+    event_ctx: &EventContext,
+    start_time: f64,
+    t_end: f64,
+    start_state: &[f64],
+) -> LeibnizResult<ExecutedFiniteBurn> {
+    let finite_end = match duration {
+        FiniteBurnDuration::FixedSeconds(seconds) => (start_time + seconds).min(t_end),
+        FiniteBurnDuration::UntilEvent(condition) => find_nth_event(
+            prepared.model.as_ref(),
+            start_state,
+            start_time,
+            t_end,
+            &condition,
+            1,
+            event_ctx,
+            integrator,
+            steps,
+        )?
+        .map(|(time, _)| time)
+        .unwrap_or(t_end),
+        FiniteBurnDuration::UntilDepletion => {
+            find_depletion_time(prepared, start_state, start_time, t_end, integrator, steps)?
+                .unwrap_or(t_end)
+        }
+    };
+
+    let leg = propagate_segment(
+        prepared.model.as_ref(),
+        start_state,
+        start_time,
+        finite_end,
+        integrator,
+        steps,
+        user_event,
+        user_event_options,
+    )?;
+    let actual_end = if leg.event_hit && user_event_options.terminal {
+        leg.event_time.unwrap_or(finite_end)
+    } else {
+        finite_end
+    };
+    let end_state = leg.final_state.clone();
+    let fuel_consumed_kg = if start_state.len() >= 7 && end_state.len() >= 7 {
+        (start_state[6] - end_state[6]).max(0.0)
+    } else {
+        0.0
+    };
+    let achieved_delta_v = if start_state.len() >= 6 && end_state.len() >= 6 {
+        norm3([
+            end_state[3] - start_state[3],
+            end_state[4] - start_state[4],
+            end_state[5] - start_state[5],
+        ])
+    } else {
+        0.0
+    };
+
+    Ok(ExecutedFiniteBurn {
+        leg: ManeuverLeg {
+            times: leg.times,
+            states_flat: leg.states_flat,
+            derivatives_flat: leg.derivatives_flat,
+        },
+        final_state: end_state,
+        metadata: FiniteBurnExecution {
+            command_index,
+            start_time,
+            end_time: actual_end,
+            actual_duration_s: (actual_end - start_time).max(0.0),
+            fuel_consumed_kg,
+            achieved_delta_v,
+        },
+        event_hit: leg.event_hit,
+        event_time: leg.event_time,
+        event_state: leg.event_state,
+        event_edge: leg.event_edge,
+        event_value: leg.event_value,
+    })
+}
+
+fn find_depletion_time(
+    prepared: &PreparedFiniteBurnModel,
+    start_state: &[f64],
+    start_time: f64,
+    t_end: f64,
+    integrator: IntegratorConfig,
+    steps: usize,
+) -> LeibnizResult<Option<f64>> {
+    if start_state.len() < 7 {
+        return Ok(None);
+    }
+
+    let mut depletion = |_: f64, state: &[f64]| {
+        Ok(state.get(6).copied().unwrap_or(prepared.dry_mass_kg) - prepared.dry_mass_kg)
+    };
+    let mut depletion_event = EventFn::Custom(&mut depletion);
+    let depletion_options = EventOptions {
+        direction: -1,
+        terminal: true,
+        xtol: 1.0e-12,
+        gtol: 1.0e-12,
+    };
+    let leg = propagate_segment(
+        prepared.model.as_ref(),
+        start_state,
+        start_time,
+        t_end,
+        integrator,
+        steps,
+        Some(&mut depletion_event),
+        &depletion_options,
+    )?;
+    Ok(leg.event_time)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{
-        dynamics::two_body::TwoBody,
+        dynamics::{
+            DynamicsBuilder, DynamicsRequest, ManeuverForceSpec, ModelSpec,
+            providers::ResolvedEnvironment, request::ThrustForceConfig, two_body::TwoBody,
+        },
         events::SurfaceEvent,
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::types::{BurnFrame, BurnTrigger, EventCondition, EventTrigger},
+        maneuvers::{
+            FixedGuidance,
+            types::{BurnFrame, BurnTrigger, EventCondition, EventTrigger, FiniteBurnSpec},
+        },
         numerics::math::norm3,
+        spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
+        state_layout::StateLayout,
+        units::GravParam,
+        validation::Validatable,
     };
 
     const MU_EARTH: f64 = 398_600.4418;
@@ -165,6 +728,42 @@ mod tests {
             min_step: 1.0e-15,
             max_steps: 100_000,
         }
+    }
+
+    fn propulsion_system() -> PropulsionSystem {
+        PropulsionSystem {
+            tanks: vec![FuelTank {
+                name: "main".into(),
+                fuel_mass_kg: 10.0,
+            }],
+            thrusters: vec![ThrusterSpec {
+                name: "main".into(),
+                position_b: [0.0, 0.0, 0.0],
+                direction_b: [1.0, 0.0, 0.0],
+                max_thrust_n: 2000.0,
+                isp_s: 200.0,
+            }],
+            thruster_tank_map: vec![0],
+        }
+    }
+
+    fn prepare_model(
+        maneuver_forces: Vec<ManeuverForceSpec>,
+        state_layout: StateLayout,
+    ) -> Box<dyn crate::dynamics::PropagationDynamics> {
+        let validated = Validatable::validate(DynamicsRequest::new(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(MU_EARTH),
+            },
+            ResolvedEnvironment::unresolved(),
+            Vec::new(),
+            maneuver_forces,
+            state_layout,
+        ))
+        .expect("dynamics request should validate");
+        DynamicsBuilder::prepare(validated)
+            .expect("dynamics request should prepare")
+            .model
     }
 
     #[test]
@@ -651,5 +1250,73 @@ mod tests {
 
         assert_eq!(traj.burns.len(), 2, "both burns should have been applied");
         assert!(traj.unresolved_burns.is_empty());
+    }
+
+    #[test]
+    fn mixed_impulsive_and_finite_plan_tracks_segment_boundaries_and_metadata() {
+        let r = 7000.0;
+        let v = (MU_EARTH / r).sqrt();
+        let y0 = [r, 0.0, 0.0, 0.0, v, 0.0, 500.0];
+        let propulsion = propulsion_system();
+        let thrust_force = ManeuverForceSpec::Thrust(ThrustForceConfig {
+            propulsion: propulsion.clone(),
+            throttles: vec![1.0],
+            guidance: Arc::new(FixedGuidance {
+                direction: [0.0, 1.0, 0.0],
+                throttle: 1.0,
+            }),
+            reference_mass_kg: 500.0,
+        });
+        let base_model = prepare_model(Vec::new(), StateLayout::TranslationalMass7);
+        let finite_models = vec![
+            Some(PreparedFiniteBurnModel {
+                model: prepare_model(vec![thrust_force], StateLayout::TranslationalMass7),
+                dry_mass_kg: 500.0 - propulsion.total_fuel_mass(),
+            }),
+            None,
+        ];
+        let plan = ManeuverPlan::new(vec![
+            ManeuverCommand::Finite(FiniteBurnSpec {
+                thruster_throttles: vec![("main".into(), 1.0)],
+                trigger: BurnTrigger::Epoch(0.0),
+                duration: FiniteBurnDuration::FixedSeconds(30.0),
+                frame: BurnFrame::Inertial,
+                guidance: Arc::new(FixedGuidance {
+                    direction: [0.0, 1.0, 0.0],
+                    throttle: 1.0,
+                }),
+            }),
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])),
+        ])
+        .expect("mixed plan should validate")
+        .into_inner();
+        let ctx = EventContext {
+            mu: MU_EARTH,
+            ..Default::default()
+        };
+
+        let traj = propagate_plan_with_models_ctx(
+            base_model.as_ref(),
+            &finite_models,
+            &y0,
+            &plan,
+            [0.0, 120.0],
+            test_integrator(),
+            4,
+            None,
+            EventOptions::default(),
+            &ctx,
+        )
+        .expect("mixed finite/impulsive plan should propagate");
+
+        assert_eq!(traj.legs.len(), 3);
+        assert!((traj.legs[0].times[traj.legs[0].times.len() - 1] - 30.0).abs() < 1.0e-12);
+        assert!((traj.legs[1].times[traj.legs[1].times.len() - 1] - 60.0).abs() < 1.0e-12);
+        assert!((traj.legs[2].times[traj.legs[2].times.len() - 1] - 120.0).abs() < 1.0e-12);
+        assert_eq!(traj.burns.len(), 1);
+        assert_eq!(traj.finite_burns.len(), 1);
+        assert!((traj.finite_burns[0].actual_duration_s - 30.0).abs() < 1.0e-12);
+        assert!(traj.finite_burns[0].fuel_consumed_kg > 0.0);
+        assert!(traj.finite_burns[0].achieved_delta_v > 0.0);
     }
 }
