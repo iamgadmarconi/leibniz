@@ -9,6 +9,8 @@ import numpy as np
 
 import leibniz._native as _native
 
+from .context import Context
+
 
 @dataclass
 class GroundTrack:
@@ -37,14 +39,15 @@ class Frames:
 
     Usage::
 
+        ctx = Context()
         frames = Frames("earth")
 
         # Transform a full trajectory
-        lvlh_traj = frames.transform(trajectory, "lvlh")
-        rotating = frames.transform(trajectory, "body_fixed_rotating")
+        lvlh_traj = frames.transform(trajectory, "lvlh", ctx=ctx)
+        rotating = frames.transform(trajectory, "body_fixed_rotating", ctx=ctx)
 
         # Compute basis vectors at each point
-        basis = frames.basis_vectors(trajectory, "body_orbital_rotating")
+        basis = frames.basis_vectors(trajectory, "body_orbital_rotating", ctx=ctx)
 
         # LVLH basis from spacecraft state
         lvlh = frames.lvlh_basis(trajectory)
@@ -53,7 +56,6 @@ class Frames:
     def __init__(self, reference_body: str, **frame_params: Any) -> None:
         self._reference_body = reference_body.strip().lower()
         self._frame_params = frame_params
-        self._ctx = _native.Context()
 
     @property
     def reference_body(self) -> str:
@@ -65,6 +67,8 @@ class Frames:
         self,
         trajectory: Any,
         frame_type: str,
+        *,
+        ctx: Context,
     ) -> _native.Trajectory:
         """Transform a trajectory into a different reference frame.
 
@@ -73,7 +77,7 @@ class Frames:
         repacking needed.
         """
         target = self._resolve_frame(frame_type)
-        return trajectory.to_frame(target, self._ctx)
+        return trajectory.to_frame(target, ctx.native)
 
     # -- Basis vectors -------------------------------------------------------
 
@@ -82,6 +86,7 @@ class Frames:
         trajectory: Any,
         frame_type: str,
         *,
+        ctx: Context,
         epoch_et: Optional[float] = None,
     ) -> dict[str, Any]:
         """Compute XYZ basis vectors for a frame at each trajectory point.
@@ -99,7 +104,7 @@ class Frames:
             frame_type,
             self._reference_body,
             np.asarray(times, dtype=np.float64),
-            self._ctx,
+            ctx.native,
             self._frame_params or {},
         )
 
@@ -131,6 +136,7 @@ class Frames:
         self,
         trajectory: Any,
         *,
+        ctx: Context,
         epoch_et: Optional[float] = None,
         n_curve_points: int = 181,
     ) -> GroundTrack:
@@ -150,7 +156,7 @@ class Frames:
         raw = _native.compute_terminator(
             reference_body=self._reference_body,
             sample_times=sample_times,
-            ctx=self._ctx,
+            ctx=ctx.native,
             n_curve_points=n_curve_points,
         )
 

@@ -268,6 +268,24 @@ class TestSimulationResultKeplerian:
         # Semi-major axis should be ~6678 km for a circular LEO
         assert abs(elems[0].a - 6678.0) < 10.0
 
+    def test_in_frame_uses_bound_context(self):
+        sim = Simulation(_leo_scenario(), ctx=_ctx())
+        sim.add_spacecraft(_leo_spacecraft(), _leo_state())
+        result = sim.run(time_span=(0, 3600), num_points=25)
+
+        transformed = result.in_frame("lvlh")
+
+        assert transformed.num_points == 25
+
+    def test_ground_track_uses_bound_context(self):
+        sim = Simulation(_leo_scenario(), ctx=_ctx())
+        sim.add_spacecraft(_leo_spacecraft(), _leo_state())
+        result = sim.run(time_span=(0, 3600), num_points=25)
+
+        ground_track = result.ground_track()
+
+        assert hasattr(ground_track, "latitudes")
+
 
 # ---------------------------------------------------------------------------
 # SimulationResult — repr
