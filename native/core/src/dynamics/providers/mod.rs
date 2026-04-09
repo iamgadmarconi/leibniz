@@ -4,4 +4,4 @@ mod spec;
 
 pub use resolution::{ResolvedDynamicsData, ResolvedEnvironment, resolve_environment};
 pub use runtime::ProviderCacheStats;
-pub use spec::MAX_PROVIDER_SAMPLE_POINTS;
+pub(crate) use spec::MAX_PROVIDER_SAMPLE_POINTS;

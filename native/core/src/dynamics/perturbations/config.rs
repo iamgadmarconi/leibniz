@@ -90,7 +90,6 @@ mod tests {
             &[1.0, 1.0],
             &[1.0, 1.0],
             &[0.0; WEATHER_AP_STRIDE],
-            10,
         )
         .expect_err("ap stride mismatch should fail");
         assert!(err.to_string().contains("ap_series_flat length"));

@@ -92,9 +92,6 @@ impl BatchPropagationService {
     /// initial condition, etc. Results are returned in the same order as the
     /// input. Individual failures do not abort the batch — they are captured
     /// as `BatchItemResult::Err`.
-    pub fn run(requests: Vec<PropagationRequest>) -> LeibnizResult<BatchPropagationResponse> {
-        Self::run_without_context_with_parallelism(requests, None)
-    }
 
     /// Run a batch with an explicit cap on the number of rayon threads.
     ///
@@ -113,13 +110,6 @@ impl BatchPropagationService {
         ctx: Context<'_>,
     ) -> LeibnizResult<BatchPropagationResponse> {
         Self::run_with_parallelism(requests, ctx, None)
-    }
-
-    pub fn run_without_context_with_parallelism(
-        requests: Vec<PropagationRequest>,
-        max_threads: Option<usize>,
-    ) -> LeibnizResult<BatchPropagationResponse> {
-        Self::run_without_context_inner(requests, max_threads)
     }
 
     fn run_with_context_inner(
@@ -169,54 +159,6 @@ impl BatchPropagationService {
                     // Use the global rayon pool
                     requests.into_par_iter().map(run_one).collect()
                 }
-            };
-
-            let wall_time_ms = started.elapsed().as_millis() as u64;
-            Ok(BatchPropagationResponse {
-                results,
-                wall_time_ms,
-            })
-        })
-    }
-
-    fn run_without_context_inner(
-        requests: Vec<PropagationRequest>,
-        max_threads: Option<usize>,
-    ) -> LeibnizResult<BatchPropagationResponse> {
-        if requests.is_empty() {
-            return Ok(BatchPropagationResponse {
-                results: Vec::new(),
-                wall_time_ms: 0,
-            });
-        }
-        if requests.len() > MAX_BATCH_SIZE {
-            return Err(LeibnizError::validation(format!(
-                "batch size ({}) exceeds the supported limit of {MAX_BATCH_SIZE}",
-                requests.len()
-            )));
-        }
-
-        run_observed("propagation.batch", || -> LeibnizResult<_> {
-            let started = Instant::now();
-            let run_one = |req: PropagationRequest| -> BatchItemResult {
-                match PropagationService::prepare(req).and_then(PropagationService::run) {
-                    Ok(resp) => BatchItemResult::Ok(resp),
-                    Err(e) => BatchItemResult::Err(e),
-                }
-            };
-
-            let results: Vec<BatchItemResult> = match max_threads {
-                Some(1) => requests.into_iter().map(run_one).collect(),
-                Some(n) => {
-                    let pool = rayon::ThreadPoolBuilder::new()
-                        .num_threads(n)
-                        .build()
-                        .map_err(|e| {
-                            LeibnizError::Runtime(format!("failed to create thread pool: {e}"))
-                        })?;
-                    pool.install(|| requests.into_par_iter().map(run_one).collect())
-                }
-                None => requests.into_par_iter().map(run_one).collect(),
             };
 
             let wall_time_ms = started.elapsed().as_millis() as u64;
@@ -383,8 +325,12 @@ mod tests {
             .map(|i| two_body_request(6778.0 + i as f64 * 100.0))
             .collect();
         let n = requests.len();
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
 
-        let response = BatchPropagationService::run(requests).expect("batch should succeed");
+        let response =
+            BatchPropagationService::run_with_context(requests, ctx).expect("batch should succeed");
 
         assert_eq!(response.results.len(), n);
         assert_eq!(response.success_count(), n);
@@ -406,8 +352,12 @@ mod tests {
         let mut bad = two_body_request(6778.0);
         bad.y0 = vec![1.0; 3]; // dimension mismatch → validation error
 
-        let response =
-            BatchPropagationService::run(vec![good, bad]).expect("batch itself should succeed");
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let response = BatchPropagationService::run_with_context(vec![good, bad], ctx)
+            .expect("batch itself should succeed");
 
         assert_eq!(response.results.len(), 2);
         assert!(response.results[0].is_ok());
@@ -416,7 +366,12 @@ mod tests {
 
     #[test]
     fn batch_empty_is_instant() {
-        let response = BatchPropagationService::run(vec![]).expect("empty batch should succeed");
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let response = BatchPropagationService::run_with_context(vec![], ctx)
+            .expect("empty batch should succeed");
         assert_eq!(response.results.len(), 0);
     }
 
@@ -425,7 +380,12 @@ mod tests {
         let requests: Vec<_> = (0..MAX_BATCH_SIZE + 1)
             .map(|_| two_body_request(6778.0))
             .collect();
-        let err = BatchPropagationService::run(requests).expect_err("oversized batch should fail");
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let err = BatchPropagationService::run_with_context(requests, ctx)
+            .expect_err("oversized batch should fail");
         assert!(err.to_string().contains("supported limit"));
     }
 
@@ -472,7 +432,8 @@ mod tests {
 
         let seq = BatchPropagationService::run_with_parallelism(make_requests(), ctx, Some(1))
             .expect("sequential should succeed");
-        let par = BatchPropagationService::run(make_requests()).expect("parallel should succeed");
+        let par = BatchPropagationService::run_with_context(make_requests(), ctx)
+            .expect("parallel should succeed");
 
         for (s, p) in seq.results.iter().zip(par.results.iter()) {
             let s = match s {

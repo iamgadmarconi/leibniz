@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
+    dynamics::providers::MAX_PROVIDER_SAMPLE_POINTS,
     errors::{LeibnizError, LeibnizResult},
     validation::require_strictly_increasing,
 };
@@ -42,13 +43,12 @@ pub fn validate_weather_series(
     f107: &[f64],
     f107a: &[f64],
     ap_flat: &[f64],
-    max_points: usize,
 ) -> LeibnizResult<()> {
-    if sample_times.len() > max_points {
+    if sample_times.len() > MAX_PROVIDER_SAMPLE_POINTS {
         return Err(LeibnizError::validation(format!(
             "weather_sample_times length {} exceeds the supported limit of {}",
             sample_times.len(),
-            max_points
+            MAX_PROVIDER_SAMPLE_POINTS
         )));
     }
     if f107.len() != sample_times.len() {
@@ -93,7 +93,6 @@ impl Nrlmsis21Config {
         ap_series_flat: Option<Arc<[f64]>>,
         allow_fallback: bool,
         fallback: ExponentialAtmosphereConfig,
-        max_points: usize,
     ) -> LeibnizResult<Self> {
         match (
             weather_sample_times.as_deref(),
@@ -102,13 +101,7 @@ impl Nrlmsis21Config {
             ap_series_flat.as_deref(),
         ) {
             (Some(sample_times), Some(f107_series), Some(f107a_series), Some(ap_series_flat)) => {
-                validate_weather_series(
-                    sample_times,
-                    f107_series,
-                    f107a_series,
-                    ap_series_flat,
-                    max_points,
-                )?;
+                validate_weather_series(sample_times, f107_series, f107a_series, ap_series_flat)?;
             }
             (None, None, None, None) => {}
             _ => {
@@ -164,7 +157,6 @@ impl AtmosphereConfig {
         ap_series_flat: Option<Arc<[f64]>>,
         allow_fallback: bool,
         fallback: ExponentialAtmosphereConfig,
-        max_points: usize,
     ) -> LeibnizResult<Self> {
         Ok(Self::Nrlmsis21(Nrlmsis21Config::from_inputs(
             f107,
@@ -179,7 +171,6 @@ impl AtmosphereConfig {
             ap_series_flat,
             allow_fallback,
             fallback,
-            max_points,
         )?))
     }
 }

@@ -535,15 +535,6 @@ mod tests {
         .expect("spacecraft should build")
     }
 
-    fn translational_state(epoch_et: f64) -> SpacecraftState {
-        SpacecraftState::from_state_vector(
-            TimeTag::EphemerisTime(epoch_et),
-            FrameSpec::physical("J2000"),
-            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
-        )
-        .expect("spacecraft state should build")
-    }
-
     #[test]
     fn runs_custom_hamiltonian_model_through_propagation_service() {
         let request = PropagationRequest::from_custom_model_unvalidated(

@@ -1,9 +1,4 @@
 use native_core::{bodies::global_body_registry, context::Context, spice::global_native_spice};
-#[cfg(test)]
-use native_core::{
-    errors::{LeibnizError, LeibnizResult},
-    spice::SpiceBackend,
-};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{
@@ -154,65 +149,5 @@ impl PyContext {
 
     fn __repr__(&self) -> &'static str {
         "Context()"
-    }
-}
-
-impl PyContext {
-    /// Test-only constructor that bypasses `#[pymethods]` visibility.
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        let spice: &'static dyn SpiceBackend = match global_native_spice() {
-            Ok(spice) => spice,
-            Err(_) => &NULL_SPICE,
-        };
-        let bodies = global_body_registry();
-        Self {
-            inner: Context::new(spice, bodies),
-        }
-    }
-}
-
-#[cfg(test)]
-struct NullSpice;
-
-#[cfg(test)]
-static NULL_SPICE: NullSpice = NullSpice;
-
-#[cfg(test)]
-impl SpiceBackend for NullSpice {
-    fn load_kernels(&self) -> LeibnizResult<()> {
-        Ok(())
-    }
-
-    fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
-        Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
-    }
-
-    fn pxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
-        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
-    }
-
-    fn sxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
-        Ok([
-            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-        ])
-    }
-
-    fn spkezr(
-        &self,
-        _target: &str,
-        _et: f64,
-        _frame: &str,
-        _abcorr: &str,
-        _observer: &str,
-    ) -> LeibnizResult<[f64; 6]> {
-        Err(LeibnizError::runtime(
-            "NullSpice backend does not provide ephemeris states",
-        ))
     }
 }
