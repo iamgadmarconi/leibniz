@@ -37,7 +37,7 @@ pub(super) fn coast_to_event(
     let dt_step = max_dt / n_samples as f64;
 
     // Build event function g(t) and crossing direction
-    let (ascending, event_fn) = build_coast_event_fn(r, v, ctx, event);
+    let (ascending, event_fn) = build_coast_event_fn(r, v, ctx, event)?;
 
     // Scan for the target crossing
     let target_occ = occurrence.max(1) as usize;
@@ -70,8 +70,8 @@ fn build_coast_event_fn<'a>(
     v: [f64; 3],
     ctx: &'a PlanningContext,
     event: &'a EventCondition,
-) -> (bool, Box<dyn Fn(f64) -> f64 + 'a>) {
-    match event {
+) -> LeibnizResult<(bool, Box<dyn Fn(f64) -> f64 + 'a>)> {
+    Ok(match event {
         // Tier 1
         EventCondition::Periapsis => (
             true, // rdot: negative -> positive
@@ -137,53 +137,67 @@ fn build_coast_event_fn<'a>(
         // Tier 3 — body-relative events
         EventCondition::ClosestApproach { body } => {
             let epoch = ctx.epoch;
+            if ctx.body_state_by_ref(body, epoch).is_none() {
+                return Err(crate::errors::LeibnizError::validation(format!(
+                    "{event:?} requires prepared body state access"
+                )));
+            }
             (
                 true, // d/dt(distance): negative -> positive
                 Box::new(move |dt| {
                     let (rr, vv) = propagate_kep(r, v, dt, ctx.mu);
-                    if let Some(body_state) = ctx.body_state_by_ref(body, epoch + dt) {
-                        let dr = sub3(rr, [body_state[0], body_state[1], body_state[2]]);
-                        let dv = sub3(vv, [body_state[3], body_state[4], body_state[5]]);
-                        dot3(dr, dv)
-                    } else {
-                        0.0
-                    }
+                    let body_state = ctx
+                        .body_state_by_ref(body, epoch + dt)
+                        .expect("validated planning context must keep body state access");
+                    let dr = sub3(rr, [body_state[0], body_state[1], body_state[2]]);
+                    let dv = sub3(vv, [body_state[3], body_state[4], body_state[5]]);
+                    dot3(dr, dv)
                 }),
             )
         }
         EventCondition::SoiEntry { body } => {
             let epoch = ctx.epoch;
+            if ctx.body_state_by_ref(body, epoch).is_none()
+                || ctx.body_soi_radius_by_ref(body).is_none()
+            {
+                return Err(crate::errors::LeibnizError::validation(format!(
+                    "{event:?} requires prepared body state and SOI metadata"
+                )));
+            }
             (
                 false, // distance drops below SOI
                 Box::new(move |dt| {
                     let (rr, _) = propagate_kep(r, v, dt, ctx.mu);
-                    if let (Some(body_state), Some(soi_radius_km)) = (
-                        ctx.body_state_by_ref(body, epoch + dt),
-                        ctx.body_soi_radius_by_ref(body),
-                    ) {
-                        norm3(sub3(rr, [body_state[0], body_state[1], body_state[2]]))
-                            - soi_radius_km
-                    } else {
-                        0.0
-                    }
+                    let body_state = ctx
+                        .body_state_by_ref(body, epoch + dt)
+                        .expect("validated planning context must keep body state access");
+                    let soi_radius_km = ctx
+                        .body_soi_radius_by_ref(body)
+                        .expect("validated planning context must keep SOI metadata");
+                    norm3(sub3(rr, [body_state[0], body_state[1], body_state[2]])) - soi_radius_km
                 }),
             )
         }
         EventCondition::SoiExit { body } => {
             let epoch = ctx.epoch;
+            if ctx.body_state_by_ref(body, epoch).is_none()
+                || ctx.body_soi_radius_by_ref(body).is_none()
+            {
+                return Err(crate::errors::LeibnizError::validation(format!(
+                    "{event:?} requires prepared body state and SOI metadata"
+                )));
+            }
             (
                 true, // distance rises above SOI
                 Box::new(move |dt| {
                     let (rr, _) = propagate_kep(r, v, dt, ctx.mu);
-                    if let (Some(body_state), Some(soi_radius_km)) = (
-                        ctx.body_state_by_ref(body, epoch + dt),
-                        ctx.body_soi_radius_by_ref(body),
-                    ) {
-                        norm3(sub3(rr, [body_state[0], body_state[1], body_state[2]]))
-                            - soi_radius_km
-                    } else {
-                        0.0
-                    }
+                    let body_state = ctx
+                        .body_state_by_ref(body, epoch + dt)
+                        .expect("validated planning context must keep body state access");
+                    let soi_radius_km = ctx
+                        .body_soi_radius_by_ref(body)
+                        .expect("validated planning context must keep SOI metadata");
+                    norm3(sub3(rr, [body_state[0], body_state[1], body_state[2]])) - soi_radius_km
                 }),
             )
         }
@@ -192,21 +206,30 @@ fn build_coast_event_fn<'a>(
             sun,
         } => {
             let epoch = ctx.epoch;
+            if ctx.body_state_by_ref(occulting_body, epoch).is_none()
+                || ctx.body_state_by_ref(sun, epoch).is_none()
+                || ctx.body_radius_by_ref(occulting_body).is_none()
+            {
+                return Err(crate::errors::LeibnizError::validation(format!(
+                    "{event:?} requires prepared occulting-body and sun metadata"
+                )));
+            }
             (
                 false, // shadow factor drops
                 Box::new(move |dt| {
                     let (rr, _) = propagate_kep(r, v, dt, ctx.mu);
-                    if let (Some(occ_state), Some(sun_state), Some(occ_r)) = (
-                        ctx.body_state_by_ref(occulting_body, epoch + dt),
-                        ctx.body_state_by_ref(sun, epoch + dt),
-                        ctx.body_radius_by_ref(occulting_body),
-                    ) {
-                        let occ_pos = [occ_state[0], occ_state[1], occ_state[2]];
-                        let sun_pos = [sun_state[0], sun_state[1], sun_state[2]];
-                        simple_shadow_factor(rr, sun_pos, occ_pos, occ_r) - 0.5
-                    } else {
-                        0.0
-                    }
+                    let occ_state = ctx
+                        .body_state_by_ref(occulting_body, epoch + dt)
+                        .expect("validated planning context must keep occulting-body state access");
+                    let sun_state = ctx
+                        .body_state_by_ref(sun, epoch + dt)
+                        .expect("validated planning context must keep sun state access");
+                    let occ_r = ctx.body_radius_by_ref(occulting_body).expect(
+                        "validated planning context must keep occulting-body radius metadata",
+                    );
+                    let occ_pos = [occ_state[0], occ_state[1], occ_state[2]];
+                    let sun_pos = [sun_state[0], sun_state[1], sun_state[2]];
+                    simple_shadow_factor(rr, sun_pos, occ_pos, occ_r) - 0.5
                 }),
             )
         }
@@ -215,25 +238,34 @@ fn build_coast_event_fn<'a>(
             sun,
         } => {
             let epoch = ctx.epoch;
+            if ctx.body_state_by_ref(occulting_body, epoch).is_none()
+                || ctx.body_state_by_ref(sun, epoch).is_none()
+                || ctx.body_radius_by_ref(occulting_body).is_none()
+            {
+                return Err(crate::errors::LeibnizError::validation(format!(
+                    "{event:?} requires prepared occulting-body and sun metadata"
+                )));
+            }
             (
                 true, // shadow factor rises
                 Box::new(move |dt| {
                     let (rr, _) = propagate_kep(r, v, dt, ctx.mu);
-                    if let (Some(occ_state), Some(sun_state), Some(occ_r)) = (
-                        ctx.body_state_by_ref(occulting_body, epoch + dt),
-                        ctx.body_state_by_ref(sun, epoch + dt),
-                        ctx.body_radius_by_ref(occulting_body),
-                    ) {
-                        let occ_pos = [occ_state[0], occ_state[1], occ_state[2]];
-                        let sun_pos = [sun_state[0], sun_state[1], sun_state[2]];
-                        simple_shadow_factor(rr, sun_pos, occ_pos, occ_r) - 0.5
-                    } else {
-                        0.0
-                    }
+                    let occ_state = ctx
+                        .body_state_by_ref(occulting_body, epoch + dt)
+                        .expect("validated planning context must keep occulting-body state access");
+                    let sun_state = ctx
+                        .body_state_by_ref(sun, epoch + dt)
+                        .expect("validated planning context must keep sun state access");
+                    let occ_r = ctx.body_radius_by_ref(occulting_body).expect(
+                        "validated planning context must keep occulting-body radius metadata",
+                    );
+                    let occ_pos = [occ_state[0], occ_state[1], occ_state[2]];
+                    let sun_pos = [sun_state[0], sun_state[1], sun_state[2]];
+                    simple_shadow_factor(rr, sun_pos, occ_pos, occ_r) - 0.5
                 }),
             )
         }
-    }
+    })
 }
 
 /// Scan uniformly-spaced samples for zero-crossings and bisect to refine.

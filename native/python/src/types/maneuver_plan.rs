@@ -41,6 +41,15 @@ impl PyManeuverPlan {
         self.plan.total_delta_v()
     }
 
+    #[getter]
+    fn commands(&self) -> Vec<PyManeuverCommand> {
+        self.plan
+            .commands()
+            .iter()
+            .map(PyManeuverCommand::from_core)
+            .collect()
+    }
+
     fn __bool__(&self) -> bool {
         !self.is_empty()
     }
@@ -81,6 +90,7 @@ mod tests {
             [3.0, 4.0, 0.0],
             "inertial",
             PyBurnTrigger::epoch(10.0).expect("epoch trigger should build"),
+            None,
             None,
         )
         .expect("burn should build");

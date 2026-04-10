@@ -7,7 +7,7 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
-use crate::types::maneuver_plan::PyManeuverPlan;
+use crate::types::{maneuver_command::PyManeuverCommand, maneuver_plan::PyManeuverPlan};
 
 /// Typed result of a single planning step.
 #[pyclass(from_py_object)]
@@ -69,6 +69,7 @@ pub struct ObjectiveBurnResult {
     pub(crate) delta_v: [f64; 3],
     pub(crate) magnitude: f64,
     pub(crate) frame: String,
+    pub(crate) frame_origin: Option<String>,
     /// Body name for lazy frame_origin resolution in the propagator.
     /// When set, the propagator looks up this body's state via SPICE at
     /// the burn epoch and uses it as the VNB/LVLH frame origin.
@@ -101,6 +102,9 @@ impl ObjectiveBurnResult {
         )?;
         d.set_item("magnitude", self.magnitude)?;
         d.set_item("frame", &self.frame)?;
+        if let Some(ref origin) = self.frame_origin {
+            d.set_item("frame_origin", origin)?;
+        }
         if let Some(ref body) = self.frame_origin_body {
             d.set_item("frame_origin_body", body)?;
         }
@@ -127,14 +131,20 @@ impl ObjectiveBurnResult {
             delta_v: spec.delta_v,
             magnitude: spec.magnitude(),
             frame: frame.to_string(),
+            frame_origin: match &spec.frame.origin {
+                FrameOriginRef::IntegrationOrigin => None,
+                FrameOriginRef::CentralBody => Some("central_body".to_string()),
+                FrameOriginRef::Body(_) => Some("body".to_string()),
+            },
             frame_origin_body: match &spec.frame.origin {
                 FrameOriginRef::Body(body) => Some(body.clone()),
-                _ => None,
+                FrameOriginRef::CentralBody | FrameOriginRef::IntegrationOrigin => None,
             },
         }
     }
 
     pub(crate) fn with_frame_origin_body(mut self, body: Option<String>) -> Self {
+        self.frame_origin = body.as_ref().map(|_| "body".to_string());
         self.frame_origin_body = body;
         self
     }
@@ -145,6 +155,7 @@ impl ObjectiveBurnResult {
 #[derive(Debug, Clone)]
 pub struct ObjectivePlanResult {
     pub(crate) plan: PyManeuverPlan,
+    pub(crate) commands: Vec<PyManeuverCommand>,
     pub(crate) burns: Vec<ObjectiveBurnResult>,
     pub(crate) total_delta_v: f64,
     pub(crate) converged: bool,
@@ -158,6 +169,11 @@ impl ObjectivePlanResult {
     #[getter]
     fn plan(&self) -> PyManeuverPlan {
         self.plan.clone()
+    }
+
+    #[getter]
+    fn commands(&self) -> Vec<PyManeuverCommand> {
+        self.commands.clone()
     }
 
     #[getter]
@@ -199,6 +215,7 @@ impl ObjectivePlanResult {
             burns_list.append(burn.to_dict(py)?)?;
         }
         d.set_item("plan", self.plan.clone())?;
+        d.set_item("commands", self.commands.clone())?;
         d.set_item("burns", burns_list)?;
         d.set_item("total_delta_v", self.total_delta_v)?;
         d.set_item("converged", self.converged)?;
@@ -231,6 +248,12 @@ impl ObjectivePlanResult {
         let capture_body = result.report.capture_body.clone();
         Self {
             plan: PyManeuverPlan::from_core(&result.plan),
+            commands: result
+                .plan
+                .commands()
+                .iter()
+                .map(PyManeuverCommand::from_core)
+                .collect(),
             burns: result
                 .plan
                 .impulsive_burns()
@@ -299,6 +322,10 @@ mod tests {
         let py_result = ObjectivePlanResult::from_core(&result);
 
         assert_eq!(py_result.plan.core_plan(), &plan);
+        assert!(matches!(
+            py_result.commands[0].inner,
+            native_core::maneuvers::types::ManeuverCommand::Impulsive(_)
+        ));
         assert_eq!(py_result.total_delta_v, 0.2);
         assert!(py_result.converged);
         assert_eq!(py_result.steps[0].n_burns, 1);

@@ -1,6 +1,6 @@
 from typing import Optional
 
-from ..core.errors import ValidationError
+from ..core.errors import NativeError, ValidationError
 from .context import Context
 from .planner import Planner
 from .propagator import PropagationResponse, Propagator
@@ -99,6 +99,8 @@ class Simulation:
         self,
         time_span: tuple[float, float],
         num_points: int = 1000,
+        *,
+        max_threads: int | None = None,
     ) -> dict[str, PropagationResponse]:
         """Propagate all spacecraft and return canonical responses keyed by name."""
         if not self._spacecraft:
@@ -120,6 +122,7 @@ class Simulation:
             num_points,
             ctx=self._ctx,
             maneuver_plans_per_spacecraft=maneuver_plans,
+            max_threads=max_threads,
         )
 
         failures = [
@@ -129,7 +132,7 @@ class Simulation:
         ]
         if failures:
             failure_text = ", ".join(f"{name}: {error}" for name, error in failures)
-            raise ValidationError(f"Simulation propagation failed for {failure_text}")
+            raise NativeError(f"Simulation propagation failed for {failure_text}")
 
         return {
             name: item.response

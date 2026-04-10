@@ -2,6 +2,7 @@
 pub enum TransferStrategyId {
     ManifoldConnections,
     LambertBodyLookup,
+    LambertTrajectoryLookup,
     LambertPorkchopBodyLookup,
     FlybyBodyLookup,
     TisserandBodyLookup,
@@ -13,6 +14,7 @@ impl TransferStrategyId {
         match self {
             Self::ManifoldConnections => "manifold_connections",
             Self::LambertBodyLookup => "lambert_body_lookup",
+            Self::LambertTrajectoryLookup => "lambert_trajectory_lookup",
             Self::LambertPorkchopBodyLookup => "lambert_porkchop_body_lookup",
             Self::FlybyBodyLookup => "flyby_body_lookup",
             Self::TisserandBodyLookup => "tisserand_body_lookup",
@@ -31,7 +33,7 @@ pub struct TransferStrategyDescriptor {
 pub struct TransferStrategyRegistry;
 
 impl TransferStrategyRegistry {
-    const DESCRIPTORS: [TransferStrategyDescriptor; 6] = [
+    const DESCRIPTORS: [TransferStrategyDescriptor; 7] = [
         TransferStrategyDescriptor {
             id: TransferStrategyId::ManifoldConnections,
             display_name: "Manifold Connections",
@@ -41,6 +43,11 @@ impl TransferStrategyRegistry {
             id: TransferStrategyId::LambertBodyLookup,
             display_name: "Named-Body Lambert",
             description: "Context-backed Lambert preparation for body-name and epoch transfer requests.",
+        },
+        TransferStrategyDescriptor {
+            id: TransferStrategyId::LambertTrajectoryLookup,
+            display_name: "Trajectory-Backed Lambert",
+            description: "Shared-input Lambert preparation over canonical trajectory history and explicit gravitational semantics.",
         },
         TransferStrategyDescriptor {
             id: TransferStrategyId::LambertPorkchopBodyLookup,
@@ -83,7 +90,7 @@ mod tests {
     #[test]
     fn descriptors_cover_known_transfer_strategies() {
         let descriptors = TransferStrategyRegistry::descriptors();
-        assert_eq!(descriptors.len(), 6);
+        assert_eq!(descriptors.len(), 7);
         assert_eq!(
             TransferStrategyRegistry::descriptor(TransferStrategyId::ManifoldConnections).id,
             TransferStrategyId::ManifoldConnections
@@ -91,6 +98,10 @@ mod tests {
         assert_eq!(
             TransferStrategyRegistry::descriptor(TransferStrategyId::LambertBodyLookup).id,
             TransferStrategyId::LambertBodyLookup
+        );
+        assert_eq!(
+            TransferStrategyRegistry::descriptor(TransferStrategyId::LambertTrajectoryLookup).id,
+            TransferStrategyId::LambertTrajectoryLookup
         );
         assert_eq!(
             TransferStrategyRegistry::descriptor(TransferStrategyId::LambertPorkchopBodyLookup).id,

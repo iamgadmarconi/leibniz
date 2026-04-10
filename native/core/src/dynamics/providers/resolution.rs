@@ -569,6 +569,63 @@ impl ResolvedEnvironment {
             .find(|(body_id, _)| body_id.as_str() == name)
             .map(|(_, provider)| provider)
     }
+
+    fn validate_addressable_body(&self, body_id: &BodyId, label: &str) -> LeibnizResult<()> {
+        if self.resolved_body(body_id).is_none() {
+            return Err(LeibnizError::validation(format!(
+                "{label} '{}' is missing resolved body metadata",
+                body_id.as_str()
+            )));
+        }
+        if self.body_provider(body_id).is_none() {
+            return Err(LeibnizError::validation(format!(
+                "{label} '{}' is missing a resolved ephemeris provider",
+                body_id.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_complete_for_scenario(&self, scenario: &ScenarioSpec) -> LeibnizResult<()> {
+        for body_id in self.body_order() {
+            self.validate_addressable_body(body_id, "prepared environment body_order entry")?;
+        }
+
+        if scenario.epoch_et().is_some()
+            && !matches!(
+                scenario.dynamics(),
+                DynamicsSpec::Custom { .. } | DynamicsSpec::Hamiltonian { .. }
+            )
+        {
+            for body_id in scenario.body_ids() {
+                self.validate_addressable_body(body_id, "scenario body")?;
+            }
+        }
+
+        for perturbation in &self.inner.perturbations {
+            match perturbation {
+                ResolvedPerturbationSpec::Gravity(spec) => {
+                    self.validate_addressable_body(&spec.body, "gravity perturbation body")?;
+                }
+                ResolvedPerturbationSpec::Drag(spec) => {
+                    self.validate_addressable_body(&spec.body, "drag perturbation body")?;
+                    if self.rotation_provider(&spec.body).is_none() {
+                        return Err(LeibnizError::validation(format!(
+                            "drag perturbation body '{}' is missing a resolved rotation provider",
+                            spec.body.as_str()
+                        )));
+                    }
+                }
+                ResolvedPerturbationSpec::Srp(spec) => {
+                    self.validate_addressable_body(&spec.body, "srp occulting body")?;
+                    let sun = BodyId::new("sun").expect("static body ids should always be valid");
+                    self.validate_addressable_body(&sun, "srp sun body")?;
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl ResolvedDynamicsData {
@@ -603,12 +660,12 @@ pub(crate) fn resolve_environment(
     ctx: &Context<'_>,
 ) -> LeibnizResult<ResolvedEnvironment> {
     let central_body = resolve_central_body(scenario, ctx)?;
-    let central_body_id = scenario.central_body.clone();
+    let central_body_id = scenario.central_body().cloned();
     let requirements =
-        PerturbationRequirements::from_specs(&scenario.perturbations, &scenario.body_ids);
+        PerturbationRequirements::from_specs(scenario.perturbations(), scenario.body_ids());
     let resolved_bodies = resolve_required_bodies(&requirements, ctx)?;
     let dynamics = resolve_dynamics_data(scenario, t_eval, ctx)?;
-    let perturbations = resolve_perturbations(&scenario.perturbations, ctx)?;
+    let perturbations = resolve_perturbations(scenario.perturbations(), ctx)?;
 
     let body_providers = match (&dynamics, requirements.needs_vectors()) {
         (ResolvedDynamicsData::NBody(data), true) => {
@@ -617,18 +674,24 @@ pub(crate) fn resolve_environment(
         (_, true) => resolve_spice_body_handles(
             &resolved_bodies,
             central_body.as_ref(),
-            scenario.epoch_et,
+            scenario.epoch_et(),
             t_eval,
             central_body_id.as_ref(),
             ctx,
         )?,
         _ => HashMap::new(),
     };
+    let body_order = scenario
+        .body_ids()
+        .iter()
+        .filter(|body_id| body_providers.contains_key(*body_id))
+        .cloned()
+        .collect::<Vec<_>>();
 
     let rotation_providers = if requirements.needs_rotations() {
         resolve_rotation_handles(
             &resolved_bodies,
-            scenario.epoch_et,
+            scenario.epoch_et(),
             t_eval,
             central_body_id.as_ref(),
             ctx,
@@ -637,16 +700,18 @@ pub(crate) fn resolve_environment(
         HashMap::new()
     };
 
-    Ok(ResolvedEnvironment::new_with_handles(
+    let environment = ResolvedEnvironment::new_with_handles(
         dynamics,
         central_body_id,
         central_body,
         perturbations,
-        scenario.body_ids.clone(),
+        body_order,
         resolved_bodies,
         body_providers,
         rotation_providers,
-    ))
+    );
+    environment.validate_complete_for_scenario(scenario)?;
+    Ok(environment)
 }
 
 fn resolve_dynamics_data(
@@ -654,11 +719,10 @@ fn resolve_dynamics_data(
     t_eval: &[f64],
     ctx: &Context<'_>,
 ) -> LeibnizResult<ResolvedDynamicsData> {
-    match &scenario.dynamics {
+    match scenario.dynamics() {
         DynamicsSpec::TwoBody => {
             let central_body = scenario
-                .central_body
-                .as_ref()
+                .central_body()
                 .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
             let body = resolve_body(central_body.as_str(), ctx)?;
             Ok(ResolvedDynamicsData::TwoBody { mu: body.mu_km3_s2 })
@@ -686,14 +750,16 @@ fn resolve_dynamics_data(
         DynamicsSpec::Custom { .. } => Ok(ResolvedDynamicsData::None),
         DynamicsSpec::Hamiltonian { .. } => Ok(ResolvedDynamicsData::None),
         DynamicsSpec::NBody => {
-            let body_names: Vec<&str> =
-                scenario.body_ids.iter().map(|body| body.as_str()).collect();
+            let body_names: Vec<&str> = scenario
+                .body_ids()
+                .iter()
+                .map(|body| body.as_str())
+                .collect();
             let central_body = scenario
-                .central_body
-                .as_ref()
+                .central_body()
                 .expect("n-body scenario validation guarantees central_body");
             let epoch_et = scenario
-                .epoch_et
+                .epoch_et()
                 .expect("n-body scenario validation guarantees epoch_et");
             let t0 = t_eval.first().copied().unwrap_or(0.0);
             let tf = t_eval.last().copied().unwrap_or(t0);
@@ -717,7 +783,7 @@ fn resolve_central_body(
     scenario: &ScenarioSpec,
     ctx: &Context<'_>,
 ) -> LeibnizResult<Option<CelestialBody>> {
-    let Some(body_id) = scenario.central_body.as_ref() else {
+    let Some(body_id) = scenario.central_body() else {
         return Ok(None);
     };
     let body = ctx.bodies().get(body_id.as_str()).ok_or_else(|| {
@@ -1331,6 +1397,39 @@ mod tests {
         assert!(env.body_provider(&moon).is_some());
         assert!(env.rotation_provider(&moon).is_some());
         assert!(env.sun_provider().is_none());
+    }
+
+    #[test]
+    fn resolve_environment_rejects_incomplete_noncentral_perturbation_resolution() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            None,
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![
+                BodyId::new("earth").expect("body id should build"),
+                BodyId::new("moon").expect("body id should build"),
+            ],
+            vec![PerturbationSpec::Drag(DragPerturbationDecl {
+                body: BodyId::new("moon").expect("body id should build"),
+                atmosphere: AtmosphereConfig::exponential(1.0e-9, 0.0, 50.0),
+            })],
+        )
+        .expect("scenario should build");
+
+        let err = match resolve_environment(&scenario, &[0.0, 600.0], &ctx) {
+            Ok(_) => panic!("missing epoch must fail before returning an incomplete environment"),
+            Err(err) => err,
+        };
+
+        assert!(
+            err.to_string()
+                .contains("missing a resolved ephemeris provider"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -1,8 +1,6 @@
-use native_core::frames::Frame;
-use numpy::PyArray1;
 use pyo3::{prelude::*, types::PyDict};
 
-use super::trajectory::{PyFrame, Trajectory};
+use super::trajectory::Trajectory;
 
 // ---------------------------------------------------------------------------
 // 1. System info
@@ -180,64 +178,11 @@ impl Cr3bpStateGeometry {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Converted output (rotating → inertial)
+// 3. Libration point (individual)
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen, from_py_object)]
-#[derive(Debug, Clone)]
-pub struct Cr3bpConvertedOutput {
-    pub(crate) times_s: Vec<f64>,
-    pub(crate) states_km: Vec<Vec<f64>>,
-    pub(crate) frame: Frame,
-    pub(crate) primary_name: String,
-    pub(crate) secondary_name: String,
-    pub(crate) primary_positions_km: Vec<Vec<f64>>,
-    pub(crate) secondary_positions_km: Vec<Vec<f64>>,
-}
-
-#[pymethods]
-impl Cr3bpConvertedOutput {
-    #[getter]
-    fn times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.times_s.clone())
-    }
-
-    #[getter]
-    fn states(&self) -> Vec<Vec<f64>> {
-        self.states_km.clone()
-    }
-
-    #[getter]
-    fn frame(&self) -> PyFrame {
-        PyFrame {
-            inner: self.frame.clone(),
-        }
-    }
-
-    /// Body ephemeris as a dict keyed by body name, matching the original API.
-    fn body_ephem<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item(&self.primary_name, self.primary_positions_km.clone())?;
-        d.set_item(&self.secondary_name, self.secondary_positions_km.clone())?;
-        Ok(d)
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("times", self.times(py))?;
-        d.set_item("states", self.states())?;
-        d.set_item("frame", self.frame.to_string())?;
-        d.set_item("body_ephem", self.body_ephem(py)?)?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        format!("Cr3bpConvertedOutput(n_points={})", self.times_s.len())
-    }
-}
-
 // ---------------------------------------------------------------------------
-// 4. Libration point (individual)
+// 4. Libration point set
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -289,7 +234,7 @@ impl Cr3bpLibrationPoint {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Libration point set
+// 5. Initial condition
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -350,7 +295,7 @@ impl Cr3bpLibrationPointSet {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Initial condition
+// 6. Orbit family result
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -417,7 +362,7 @@ impl Cr3bpInitialConditionResult {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Orbit family result
+// 7. Manifold result
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -492,7 +437,7 @@ impl Cr3bpOrbitFamilyResult {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Manifold result
+// 8. Coefficient term (center manifold normal form)
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -562,7 +507,7 @@ impl Cr3bpManifoldResult {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Coefficient term (center manifold normal form)
+// 9. Center manifold result
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -599,7 +544,7 @@ impl Cr3bpCoefficientTerm {
 }
 
 // ---------------------------------------------------------------------------
-// 11. Center manifold result
+// 10. Center manifold map result
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -671,7 +616,7 @@ impl Cr3bpCenterManifoldResult {
 }
 
 // ---------------------------------------------------------------------------
-// 12. Center manifold map result
+// 11. Lift point result
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -762,7 +707,7 @@ impl Cr3bpCenterManifoldMapResult {
 }
 
 // ---------------------------------------------------------------------------
-// 13. Lift point result
+// 11. Lift point result
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -829,7 +774,7 @@ impl Cr3bpLiftPointResult {
 }
 
 // ---------------------------------------------------------------------------
-// 14. Connection candidate (heteroclinic)
+// 12. Connection candidate (heteroclinic)
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -914,7 +859,7 @@ impl Cr3bpConnectionCandidate {
 }
 
 // ---------------------------------------------------------------------------
-// 15. Heteroclinic connections result
+// 13. Heteroclinic connections result
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]

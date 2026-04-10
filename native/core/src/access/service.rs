@@ -68,7 +68,11 @@ fn resolve_endpoint(
 }
 
 fn require_body_in_scenario(body: &BodyId, scenario: &ScenarioSpec) -> LeibnizResult<()> {
-    if scenario.body_ids.iter().any(|candidate| candidate == body) {
+    if scenario
+        .body_ids()
+        .iter()
+        .any(|candidate| candidate == body)
+    {
         return Ok(());
     }
     Err(LeibnizError::validation(format!(

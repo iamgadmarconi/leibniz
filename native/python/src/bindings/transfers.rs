@@ -6,7 +6,8 @@ use native_core::{
     optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
     transfers::{
         LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
-        TransferPath, TransferRequest, TransferService, TransferSpec, TransferStrategySpec,
+        TransferOutcome, TransferPath, TransferRequest, TransferService, TransferSpec,
+        TransferStrategySpec,
         flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby},
         kepler::{ic2par_ta, par2ic, true_anomaly_to_eccentric_anomaly},
         mga::{
@@ -213,36 +214,28 @@ fn solve_lambert_transfer(
     let result = py
         .detach(move || TransferService::run_with_context(request, ctx.inner))
         .map_err(to_py_err)?;
-    let solution = result.lambert_solution().ok_or_else(|| {
-        PyValueError::new_err("transfer service did not return a Lambert solution")
-    })?;
-    let departure_state = result.resolved_departure_state().ok_or_else(|| {
-        PyValueError::new_err("transfer service did not return a departure state")
-    })?;
-    let arrival_state = result
-        .resolved_arrival_state()
-        .ok_or_else(|| PyValueError::new_err("transfer service did not return an arrival state"))?;
-    let mu = result.resolved_mu().ok_or_else(|| {
-        PyValueError::new_err("transfer service did not return a gravitational parameter")
-    })?;
-    let central_body = result
-        .resolved_central_body()
-        .ok_or_else(|| PyValueError::new_err("transfer service did not return a central body"))?
-        .to_owned();
+    let payload = match result.outcome() {
+        TransferOutcome::LambertBodyLookup(payload) => payload,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "transfer service returned unexpected outcome for named-body Lambert: {other:?}"
+            )));
+        }
+    };
 
     Ok(LambertTransferSolution {
-        v1: solution.v1,
-        v2: solution.v2,
-        extremal_distances: solution.extremal_distances,
-        solver: solution.solver.as_str().to_owned(),
+        v1: payload.solution.v1,
+        v2: payload.solution.v2,
+        extremal_distances: payload.solution.extremal_distances,
+        solver: payload.solution.solver.as_str().to_owned(),
         prograde,
         path: path.as_str().to_owned(),
         branch: branch.as_str().to_owned(),
         revolutions,
-        departure_state,
-        arrival_state,
-        mu,
-        central_body,
+        departure_state: payload.departure_state,
+        arrival_state: payload.arrival_state,
+        mu: payload.mu,
+        central_body: payload.central_body.clone(),
     })
 }
 
@@ -294,22 +287,27 @@ fn solve_porkchop_transfer<'py>(
     let result = py
         .detach(move || TransferService::run_with_context(request, ctx.inner))
         .map_err(to_py_err)?;
-    let solution = result.lambert_porkchop_solution().ok_or_else(|| {
-        PyValueError::new_err("transfer service did not return a porkchop solution")
-    })?;
+    let payload = match result.outcome() {
+        TransferOutcome::LambertPorkchopBodyLookup(payload) => payload,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "transfer service returned unexpected outcome for porkchop transfer: {other:?}"
+            )));
+        }
+    };
 
     Ok(PorkchopResult {
-        c3_departure_flat: solution.c3_departure_grid.clone(),
-        v_inf_arrival_flat: solution.v_inf_arrival_grid.clone(),
-        tof_days_flat: solution.tof_days_grid.clone(),
-        n_departures: solution.n_departures,
-        n_arrivals: solution.n_arrivals,
-        feasible_count: solution.feasible_count,
-        best_departure_index: solution.best_departure_index,
-        best_arrival_index: solution.best_arrival_index,
-        best_c3_departure: solution.best_c3_departure,
-        best_v_inf_arrival: solution.best_v_inf_arrival,
-        best_tof_days: solution.best_tof_days,
+        c3_departure_flat: payload.solution.c3_departure_grid.clone(),
+        v_inf_arrival_flat: payload.solution.v_inf_arrival_grid.clone(),
+        tof_days_flat: payload.solution.tof_days_grid.clone(),
+        n_departures: payload.solution.n_departures,
+        n_arrivals: payload.solution.n_arrivals,
+        feasible_count: payload.solution.feasible_count,
+        best_departure_index: payload.solution.best_departure_index,
+        best_arrival_index: payload.solution.best_arrival_index,
+        best_c3_departure: payload.solution.best_c3_departure,
+        best_v_inf_arrival: payload.solution.best_v_inf_arrival,
+        best_tof_days: payload.solution.best_tof_days,
     })
 }
 
@@ -332,9 +330,14 @@ fn compute_flyby_transfer<'py>(
     ))
     .map_err(to_py_err)?;
     let result = TransferService::run_with_context(request, ctx.inner).map_err(to_py_err)?;
-    let flyby = result
-        .flyby_result()
-        .ok_or_else(|| PyValueError::new_err("transfer service did not return a flyby result"))?;
+    let flyby = match result.outcome() {
+        TransferOutcome::FlybyBodyLookup(payload) => payload,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "transfer service returned unexpected outcome for flyby transfer: {other:?}"
+            )));
+        }
+    };
 
     Ok(FlybyResult {
         v_inf_mag: norm3(v_inf),
@@ -369,9 +372,14 @@ fn compute_tisserand_grids_transfer<'py>(
     let result = py
         .detach(move || TransferService::run_with_context(request, ctx.inner))
         .map_err(to_py_err)?;
-    let grids = result
-        .tisserand_grids()
-        .ok_or_else(|| PyValueError::new_err("transfer service did not return Tisserand grids"))?;
+    let grids = match result.outcome() {
+        TransferOutcome::TisserandBodyLookup(grids) => grids.as_slice(),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "transfer service returned unexpected outcome for Tisserand transfer: {other:?}"
+            )));
+        }
+    };
 
     let mut out = Vec::new();
     for (idx, grid) in grids.iter().enumerate() {
@@ -1095,17 +1103,17 @@ fn solve_mga_transfer<'py>(
     let result = py
         .detach(move || TransferService::run_with_context(request, ctx.inner))
         .map_err(to_py_err)?;
-    let optimization = result.mga_optimization().ok_or_else(|| {
-        PyValueError::new_err("transfer service did not return an MGA optimization result")
-    })?;
-    let ephemeris = result.mga_ephemeris_tables().ok_or_else(|| {
-        PyValueError::new_err("transfer service did not retain MGA ephemeris metadata")
-    })?;
-    let sequence_body_ids = result.mga_sequence_body_ids().ok_or_else(|| {
-        PyValueError::new_err("transfer service did not retain MGA sequence identifiers")
-    })?;
+    let payload = match result.outcome() {
+        TransferOutcome::MgaNamedSequence(payload) => payload,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "transfer service returned unexpected outcome for MGA transfer: {other:?}"
+            )));
+        }
+    };
 
-    let mut feasible_results = optimization
+    let mut feasible_results = payload
+        .optimization
         .results
         .iter()
         .filter(|candidate| candidate.feasible)
@@ -1119,26 +1127,33 @@ fn solve_mga_transfer<'py>(
     let solutions = feasible_results
         .iter()
         .take(20)
-        .map(|candidate| build_mga_solution(candidate, sequence_body_ids, ephemeris, true))
+        .map(|candidate| {
+            build_mga_solution(
+                candidate,
+                payload.sequence_body_ids.as_slice(),
+                payload.ephemeris_tables.as_slice(),
+                true,
+            )
+        })
         .collect::<Vec<_>>();
 
     Ok(MgaOptimizeResult {
-        sequence: sequence_body_ids.to_vec(),
+        sequence: payload.sequence_body_ids.clone(),
         trajectory_model: trajectory_model.as_str().to_owned(),
         mission_mode: feasible_results
             .first()
             .map(|candidate| candidate.mission_mode.as_str())
             .unwrap_or(mission_mode.as_str())
             .to_owned(),
-        algorithm_used: optimization.algorithm_used.clone(),
+        algorithm_used: payload.optimization.algorithm_used.clone(),
         solutions,
         best_dv: feasible_results
             .first()
             .map(|candidate| candidate.total_dv)
             .unwrap_or(f64::INFINITY),
-        f_evals: optimization.f_evals,
-        family_assignments_considered: optimization.family_assignments_considered,
-        converged: optimization.converged && !feasible_results.is_empty(),
+        f_evals: payload.optimization.f_evals,
+        family_assignments_considered: payload.optimization.family_assignments_considered,
+        converged: payload.optimization.converged && !feasible_results.is_empty(),
     })
 }
 

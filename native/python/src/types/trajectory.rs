@@ -357,6 +357,12 @@ impl Trajectory {
         Ok(PySpacecraftState::from_core_state(state))
     }
 
+    /// Materialize a typed spacecraft state at a trajectory knot index.
+    fn typed_state_at_index(&self, index: usize) -> PyResult<PySpacecraftState> {
+        let state = self.inner.typed_state_at_index(index).map_err(to_py_err)?;
+        Ok(PySpacecraftState::from_core_state(state))
+    }
+
     /// Materialize the last trajectory knot as a typed spacecraft state.
     fn final_state(&self) -> PyResult<PySpacecraftState> {
         let state = self.inner.final_state().map_err(to_py_err)?;
@@ -587,16 +593,6 @@ impl Trajectory {
     /// Extract a time window using the canonical trajectory windowing path.
     fn slice(&self, t_start: f64, t_end: f64) -> PyResult<Trajectory> {
         self.window(t_start, t_end)
-    }
-
-    /// Interpolate the state at a single time value ``t``.
-    ///
-    /// Uses Hermite interpolation when derivative data is available.
-    ///
-    /// Raw-vector compatibility API. Use ``state_at(t)`` for the typed
-    /// ``PySpacecraftState`` point-query surface.
-    fn interpolate_at(&self, t: f64) -> PyResult<Vec<f64>> {
-        self.inner.interpolate_at(t).map_err(to_py_err)
     }
 
     // ------------------------------------------------------------------

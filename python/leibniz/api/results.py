@@ -12,19 +12,7 @@ import leibniz._native as _native
 
 def _trajectory_to_dict(traj: _native.Trajectory) -> dict:
     """Serialize a native Trajectory to a JSON-compatible dict."""
-    times = traj.times
-    states = traj.states
-    return {
-        "times": times.tolist() if hasattr(times, "tolist") else list(times),
-        "states": states.tolist() if hasattr(states, "tolist") else list(states),
-        "frame": traj.frame,
-        "epoch_offset": {"value": traj.epoch_et, "unit": "et_seconds"} if traj.epoch_et is not None else None,
-        "central_body": traj.central_body,
-        "state_layout": traj.state_layout,
-        "units": traj.units,
-        "accepted_steps": traj.accepted_steps,
-        "rejected_steps": traj.rejected_steps,
-    }
+    return traj.to_dict()
 
 
 def _epoch_dict(et: float | None) -> dict | None:

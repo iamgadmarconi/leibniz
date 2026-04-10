@@ -15,14 +15,14 @@ impl CoverageService {
         let reference_body = request
             .reference_body
             .as_ref()
-            .or(request.scenario.central_body.as_ref())
+            .or(request.scenario.central_body())
             .ok_or_else(|| {
                 LeibnizError::validation("coverage ground track requires a reference body")
             })?;
         let sample_times = request.trajectory.times();
         let body_names: Vec<&str> = request
             .scenario
-            .body_ids
+            .body_ids()
             .iter()
             .map(|body| body.as_str())
             .collect();

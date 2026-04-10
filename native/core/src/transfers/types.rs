@@ -8,6 +8,7 @@ use super::{
     registry::TransferStrategyId,
     tisserand::TisserandGrid,
 };
+use crate::trajectory::Trajectory;
 
 #[derive(Debug, Clone)]
 pub struct TransferSpec {
@@ -40,6 +41,33 @@ impl TransferSpec {
                 departure_et,
                 arrival_et,
                 central_body,
+                revolutions,
+                prograde,
+                path,
+                branch,
+            },
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn lambert_trajectory_lookup(
+        departure_trajectory: Trajectory,
+        arrival_trajectory: Trajectory,
+        departure_epoch_et: f64,
+        arrival_epoch_et: f64,
+        mu: f64,
+        revolutions: usize,
+        prograde: bool,
+        path: super::TransferPath,
+        branch: super::MultiRevBranch,
+    ) -> Self {
+        Self {
+            strategy: TransferStrategySpec::LambertTrajectoryLookup {
+                departure_trajectory,
+                arrival_trajectory,
+                departure_epoch_et,
+                arrival_epoch_et,
+                mu,
                 revolutions,
                 prograde,
                 path,
@@ -117,6 +145,17 @@ pub enum TransferStrategySpec {
         departure_et: f64,
         arrival_et: f64,
         central_body: Option<String>,
+        revolutions: usize,
+        prograde: bool,
+        path: super::TransferPath,
+        branch: super::MultiRevBranch,
+    },
+    LambertTrajectoryLookup {
+        departure_trajectory: Trajectory,
+        arrival_trajectory: Trajectory,
+        departure_epoch_et: f64,
+        arrival_epoch_et: f64,
+        mu: f64,
         revolutions: usize,
         prograde: bool,
         path: super::TransferPath,
@@ -200,19 +239,48 @@ pub struct TransferDiagnostics {
     pub metadata: BTreeMap<String, usize>,
 }
 
-#[derive(Debug, Clone, Default)]
-struct TransferArtifacts {
-    lambert_solution: Option<LambertSolution>,
-    lambert_porkchop_solution: Option<LambertPorkchopSolution>,
-    flyby_result: Option<FlybyResult>,
-    tisserand_grids: Option<Vec<TisserandGrid>>,
-    mga_optimization: Option<MgaOptimizationResult>,
-    mga_ephemeris_tables: Option<Vec<BodyEphemerisTable>>,
-    mga_sequence_body_ids: Option<Vec<String>>,
-    resolved_central_body: Option<String>,
-    resolved_mu: Option<f64>,
-    resolved_departure_state: Option<[f64; 6]>,
-    resolved_arrival_state: Option<[f64; 6]>,
+#[derive(Debug, Clone)]
+pub struct LambertBodyLookupTransferResult {
+    pub solution: LambertSolution,
+    pub central_body: String,
+    pub mu: f64,
+    pub departure_state: [f64; 6],
+    pub arrival_state: [f64; 6],
+}
+
+#[derive(Debug, Clone)]
+pub struct LambertTrajectoryLookupTransferResult {
+    pub solution: LambertSolution,
+    pub mu: f64,
+    pub departure_state: [f64; 6],
+    pub arrival_state: [f64; 6],
+}
+
+#[derive(Debug, Clone)]
+pub struct LambertPorkchopBodyLookupTransferResult {
+    pub solution: LambertPorkchopSolution,
+    pub central_body: String,
+    pub mu: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MgaNamedSequenceTransferResult {
+    pub optimization: MgaOptimizationResult,
+    pub ephemeris_tables: Vec<BodyEphemerisTable>,
+    pub sequence_body_ids: Vec<String>,
+    pub central_body: String,
+    pub mu: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum TransferOutcome {
+    ManifoldConnections,
+    LambertBodyLookup(LambertBodyLookupTransferResult),
+    LambertTrajectoryLookup(LambertTrajectoryLookupTransferResult),
+    LambertPorkchopBodyLookup(LambertPorkchopBodyLookupTransferResult),
+    FlybyBodyLookup(FlybyResult),
+    TisserandBodyLookup(Vec<TisserandGrid>),
+    MgaNamedSequence(MgaNamedSequenceTransferResult),
 }
 
 #[derive(Debug, Clone)]
@@ -223,11 +291,11 @@ pub struct TransferResult {
     pub target_points2d: Vec<[f64; 2]>,
     pub projection_labels: Option<(String, String)>,
     pub diagnostics: TransferDiagnostics,
-    artifacts: TransferArtifacts,
+    outcome: TransferOutcome,
 }
 
 impl TransferResult {
-    pub(crate) fn empty(strategy: TransferStrategyId) -> Self {
+    pub(crate) fn new(strategy: TransferStrategyId, outcome: TransferOutcome) -> Self {
         Self {
             strategy,
             candidates: Vec::new(),
@@ -235,7 +303,7 @@ impl TransferResult {
             target_points2d: Vec::new(),
             projection_labels: None,
             diagnostics: TransferDiagnostics::default(),
-            artifacts: TransferArtifacts::default(),
+            outcome,
         }
     }
 
@@ -246,13 +314,33 @@ impl TransferResult {
         departure_state: [f64; 6],
         arrival_state: [f64; 6],
     ) -> Self {
-        let mut result = Self::empty(TransferStrategyId::LambertBodyLookup);
-        result.artifacts.lambert_solution = Some(solution);
-        result.artifacts.resolved_central_body = Some(central_body);
-        result.artifacts.resolved_mu = Some(mu);
-        result.artifacts.resolved_departure_state = Some(departure_state);
-        result.artifacts.resolved_arrival_state = Some(arrival_state);
-        result
+        Self::new(
+            TransferStrategyId::LambertBodyLookup,
+            TransferOutcome::LambertBodyLookup(LambertBodyLookupTransferResult {
+                solution,
+                central_body,
+                mu,
+                departure_state,
+                arrival_state,
+            }),
+        )
+    }
+
+    pub(crate) fn with_lambert_trajectory_lookup(
+        solution: LambertSolution,
+        mu: f64,
+        departure_state: [f64; 6],
+        arrival_state: [f64; 6],
+    ) -> Self {
+        Self::new(
+            TransferStrategyId::LambertTrajectoryLookup,
+            TransferOutcome::LambertTrajectoryLookup(LambertTrajectoryLookupTransferResult {
+                solution,
+                mu,
+                departure_state,
+                arrival_state,
+            }),
+        )
     }
 
     pub(crate) fn with_lambert_porkchop_body_lookup(
@@ -260,23 +348,28 @@ impl TransferResult {
         central_body: String,
         mu: f64,
     ) -> Self {
-        let mut result = Self::empty(TransferStrategyId::LambertPorkchopBodyLookup);
-        result.artifacts.lambert_porkchop_solution = Some(solution);
-        result.artifacts.resolved_central_body = Some(central_body);
-        result.artifacts.resolved_mu = Some(mu);
-        result
+        Self::new(
+            TransferStrategyId::LambertPorkchopBodyLookup,
+            TransferOutcome::LambertPorkchopBodyLookup(LambertPorkchopBodyLookupTransferResult {
+                solution,
+                central_body,
+                mu,
+            }),
+        )
     }
 
     pub(crate) fn with_flyby_body_lookup(result_payload: FlybyResult) -> Self {
-        let mut result = Self::empty(TransferStrategyId::FlybyBodyLookup);
-        result.artifacts.flyby_result = Some(result_payload);
-        result
+        Self::new(
+            TransferStrategyId::FlybyBodyLookup,
+            TransferOutcome::FlybyBodyLookup(result_payload),
+        )
     }
 
     pub(crate) fn with_tisserand_body_lookup(grids: Vec<TisserandGrid>) -> Self {
-        let mut result = Self::empty(TransferStrategyId::TisserandBodyLookup);
-        result.artifacts.tisserand_grids = Some(grids);
-        result
+        Self::new(
+            TransferStrategyId::TisserandBodyLookup,
+            TransferOutcome::TisserandBodyLookup(grids),
+        )
     }
 
     pub(crate) fn with_mga_named_sequence(
@@ -286,56 +379,19 @@ impl TransferResult {
         central_body: String,
         mu: f64,
     ) -> Self {
-        let mut result = Self::empty(TransferStrategyId::MgaNamedSequence);
-        result.artifacts.mga_optimization = Some(optimization);
-        result.artifacts.mga_ephemeris_tables = Some(ephemeris_tables);
-        result.artifacts.mga_sequence_body_ids = Some(sequence_body_ids);
-        result.artifacts.resolved_central_body = Some(central_body);
-        result.artifacts.resolved_mu = Some(mu);
-        result
+        Self::new(
+            TransferStrategyId::MgaNamedSequence,
+            TransferOutcome::MgaNamedSequence(MgaNamedSequenceTransferResult {
+                optimization,
+                ephemeris_tables,
+                sequence_body_ids,
+                central_body,
+                mu,
+            }),
+        )
     }
 
-    pub fn lambert_solution(&self) -> Option<&LambertSolution> {
-        self.artifacts.lambert_solution.as_ref()
-    }
-
-    pub fn lambert_porkchop_solution(&self) -> Option<&LambertPorkchopSolution> {
-        self.artifacts.lambert_porkchop_solution.as_ref()
-    }
-
-    pub fn flyby_result(&self) -> Option<&FlybyResult> {
-        self.artifacts.flyby_result.as_ref()
-    }
-
-    pub fn tisserand_grids(&self) -> Option<&[TisserandGrid]> {
-        self.artifacts.tisserand_grids.as_deref()
-    }
-
-    pub fn mga_optimization(&self) -> Option<&MgaOptimizationResult> {
-        self.artifacts.mga_optimization.as_ref()
-    }
-
-    pub fn mga_ephemeris_tables(&self) -> Option<&[BodyEphemerisTable]> {
-        self.artifacts.mga_ephemeris_tables.as_deref()
-    }
-
-    pub fn mga_sequence_body_ids(&self) -> Option<&[String]> {
-        self.artifacts.mga_sequence_body_ids.as_deref()
-    }
-
-    pub fn resolved_central_body(&self) -> Option<&str> {
-        self.artifacts.resolved_central_body.as_deref()
-    }
-
-    pub fn resolved_mu(&self) -> Option<f64> {
-        self.artifacts.resolved_mu
-    }
-
-    pub fn resolved_departure_state(&self) -> Option<[f64; 6]> {
-        self.artifacts.resolved_departure_state
-    }
-
-    pub fn resolved_arrival_state(&self) -> Option<[f64; 6]> {
-        self.artifacts.resolved_arrival_state
+    pub fn outcome(&self) -> &TransferOutcome {
+        &self.outcome
     }
 }

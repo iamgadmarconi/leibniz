@@ -358,7 +358,7 @@ mod tests {
     }
 
     fn test_spacecraft(name: &str) -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None)
+        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None, None)
             .expect("spacecraft should build")
     }
 
@@ -464,7 +464,7 @@ mod tests {
                 None,
             )
             .expect("custom scenario should build"),
-            PySpacecraftSpec::from_parts("custom".into(), 500.0, 10.0, 2.2, 1.2, None)
+            PySpacecraftSpec::from_parts("custom".into(), 500.0, 10.0, 2.2, 1.2, None, None)
                 .expect("spacecraft should build"),
             PySpacecraftState::from_core_state(
                 CoreSpacecraftState::arbitrary(
@@ -833,6 +833,51 @@ mod tests {
             assert_eq!(initial_velocity, expected_initial.velocity);
             assert_eq!(final_position, expected_final.position);
             assert_eq!(final_velocity, expected_final.velocity);
+        });
+    }
+
+    #[test]
+    fn propagate_batch_typed_exposes_typed_trajectory_knot_queries() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![two_body_request()];
+            let list = PyList::new(py, requests).unwrap();
+
+            let result =
+                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
+
+            let trajectory = result.results[0]
+                .response
+                .as_ref()
+                .expect("propagation should succeed")
+                .trajectory
+                .clone();
+            let expected = trajectory
+                .inner
+                .typed_state_at_index(1)
+                .expect("core typed state should materialize");
+            let trajectory =
+                Py::new(py, trajectory).expect("trajectory should allocate as a Python object");
+
+            let state = trajectory
+                .bind(py)
+                .call_method1("typed_state_at_index", (1usize,))
+                .expect("trajectory should expose typed_state_at_index");
+
+            let position: Vec<f64> = state
+                .getattr("position")
+                .expect("typed state should expose position")
+                .extract()
+                .expect("position should extract");
+            let velocity: Vec<f64> = state
+                .getattr("velocity")
+                .expect("typed state should expose velocity")
+                .extract()
+                .expect("velocity should extract");
+
+            assert_eq!(position, expected.position);
+            assert_eq!(velocity, expected.velocity);
         });
     }
 

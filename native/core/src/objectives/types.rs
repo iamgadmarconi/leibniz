@@ -334,9 +334,13 @@ impl fmt::Debug for PreparedPlanningContext {
 
 impl PreparedPlanningContext {
     /// Resolve an `AltitudeOrRadius` to an absolute radius.
-    /// Falls back to treating altitude as radius if no central-body radius is prepared.
-    pub fn resolve_radius(&self, aor: &AltitudeOrRadius) -> f64 {
-        aor.to_radius(self.central_body_radius().unwrap_or(0.0))
+    pub fn resolve_radius(&self, aor: &AltitudeOrRadius) -> crate::errors::LeibnizResult<f64> {
+        let central_body_radius = self.central_body_radius().ok_or_else(|| {
+            crate::errors::LeibnizError::validation(
+                "prepared planning context is missing central-body radius metadata",
+            )
+        })?;
+        Ok(aor.to_radius(central_body_radius))
     }
 
     pub fn central_body_radius(&self) -> Option<f64> {

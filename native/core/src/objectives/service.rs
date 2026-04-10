@@ -51,7 +51,7 @@ impl PlanningService {
             .to_state_vector()
             .try_into()
             .expect("translational planning state must have six elements");
-        if let (Some(scenario_epoch), Some(spacecraft_epoch)) = (scenario.epoch_et, state_epoch)
+        if let (Some(scenario_epoch), Some(spacecraft_epoch)) = (scenario.epoch_et(), state_epoch)
             && (scenario_epoch - spacecraft_epoch).abs() > f64::EPSILON
         {
             return Err(LeibnizError::validation(
@@ -59,7 +59,7 @@ impl PlanningService {
             ));
         }
         if !scenario
-            .frame
+            .frame()
             .eq_ignore_ascii_case(&initial_state.frame.name)
         {
             return Err(LeibnizError::validation(
@@ -67,11 +67,9 @@ impl PlanningService {
             ));
         }
 
-        let epoch = state_epoch.or(scenario.epoch_et).unwrap_or(0.0);
-        let time_origin_epoch = scenario.epoch_et.unwrap_or(epoch);
-        let seed_environment =
-            ctx.resolve_environment(scenario, &[epoch, epoch + MIN_PREPARED_PLANNING_SPAN_S])?;
-        let (planning_mu, _) = planning_dynamics_mode(&scenario.dynamics, &seed_environment)?;
+        let epoch = state_epoch.or(scenario.epoch_et()).unwrap_or(0.0);
+        let time_origin_epoch = scenario.epoch_et().unwrap_or(epoch);
+        let planning_mu = planning_seed_mu(scenario, ctx)?;
         let planning_window = derive_planning_window(
             objective,
             constraints,
@@ -82,7 +80,7 @@ impl PlanningService {
         );
         let resolve_times = planning_window_bounds(&planning_window);
         let environment = ctx.resolve_environment(scenario, &resolve_times)?;
-        let (mu, dynamics_mode) = planning_dynamics_mode(&scenario.dynamics, &environment)?;
+        let (mu, dynamics_mode) = planning_dynamics_mode(scenario.dynamics(), &environment)?;
 
         let integrator = planning_integrator();
         let mut context = PreparedPlanningContext {
@@ -112,6 +110,36 @@ impl PlanningService {
         }
 
         Ok(context)
+    }
+}
+
+fn planning_seed_mu(scenario: &Validated<ScenarioSpec>, ctx: Context<'_>) -> LeibnizResult<f64> {
+    match scenario.dynamics() {
+        DynamicsSpec::TwoBody | DynamicsSpec::NBody => {
+            let central_body = scenario
+                .central_body()
+                .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
+            let body = ctx.bodies().get(central_body.as_str()).ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "unknown central body '{}'",
+                    central_body.as_str()
+                ))
+            })?;
+            Ok(body.mu_km3_s2)
+        }
+        DynamicsSpec::Cr3bp { system, mu, .. } => match (system.as_deref(), mu.as_ref()) {
+            (Some(system_id), _) => Ok(crate::cr3bp::named_system(system_id)?.mu),
+            (None, Some(mass_ratio)) => Ok(mass_ratio.raw()),
+            (None, None) => Err(LeibnizError::validation(
+                "cr3bp dynamics requires a system or mu",
+            )),
+        },
+        DynamicsSpec::Hamiltonian { .. } => Err(LeibnizError::validation(
+            "objective planning does not support hamiltonian scenario dynamics",
+        )),
+        DynamicsSpec::Custom { .. } => Err(LeibnizError::validation(
+            "objective planning does not support custom scenario dynamics",
+        )),
     }
 }
 
