@@ -197,8 +197,6 @@ pub struct ImpulsiveBurnSpec {
     pub delta_v: [f64; 3],
     /// Complete frame specification for `delta_v`.
     pub frame: FrameReference,
-    /// Epoch resolved during propagation (filled for event-triggered burns).
-    pub resolved_epoch: Option<f64>,
 }
 
 impl ImpulsiveBurnSpec {
@@ -208,7 +206,6 @@ impl ImpulsiveBurnSpec {
             trigger: BurnTrigger::Epoch(epoch),
             delta_v,
             frame: FrameReference::integration_origin(BurnFrame::Inertial),
-            resolved_epoch: Some(epoch),
         }
     }
 
@@ -218,7 +215,6 @@ impl ImpulsiveBurnSpec {
             trigger: BurnTrigger::Epoch(epoch),
             delta_v,
             frame: FrameReference::integration_origin(frame),
-            resolved_epoch: Some(epoch),
         }
     }
 
@@ -228,13 +224,15 @@ impl ImpulsiveBurnSpec {
             trigger: BurnTrigger::Event(trigger),
             delta_v,
             frame: FrameReference::integration_origin(frame),
-            resolved_epoch: None,
         }
     }
 
-    /// Return the epoch if already known (fixed or resolved).
+    /// Return the explicit epoch for epoch-triggered burns.
     pub fn epoch(&self) -> Option<f64> {
-        self.resolved_epoch
+        match &self.trigger {
+            BurnTrigger::Epoch(epoch) => Some(*epoch),
+            BurnTrigger::Event(_) => None,
+        }
     }
 
     /// Delta-V magnitude (km/s).
@@ -394,16 +392,8 @@ fn validate_command_order(commands: &[ManeuverCommand]) -> LeibnizResult<()> {
 
 fn validate_impulsive_burn(index: usize, burn: &ImpulsiveBurnSpec) -> LeibnizResult<()> {
     require_all_finite(&burn.delta_v, &format!("maneuver command {index} delta_v"))?;
-    require_optional_epoch(index, burn)?;
     validate_trigger(index, &burn.trigger)?;
     validate_frame_reference(index, &burn.frame)?;
-    Ok(())
-}
-
-fn require_optional_epoch(index: usize, burn: &ImpulsiveBurnSpec) -> LeibnizResult<()> {
-    if let Some(epoch) = burn.resolved_epoch {
-        require_finite(epoch, &format!("maneuver command {index} resolved_epoch"))?;
-    }
     Ok(())
 }
 
@@ -538,8 +528,10 @@ pub struct FiniteBurnExecution {
 pub struct ManeuverTrajectory {
     /// Trajectory legs between burns.
     pub legs: Vec<ManeuverLeg>,
-    /// Burns that were applied (with resolved_epoch filled in).
+    /// Symbolic burn commands that were applied.
     pub burns: Vec<ImpulsiveBurnSpec>,
+    /// Execution epochs matching `burns` by index.
+    pub burn_epochs: Vec<f64>,
     /// Total delta-V (km/s).
     pub total_delta_v: f64,
     /// State vector after all propagation and burns are applied.
@@ -631,6 +623,21 @@ mod tests {
                 basis: BurnFrame::Vnb,
                 origin: FrameOriginRef::IntegrationOrigin,
             }
+        );
+    }
+
+    #[test]
+    fn impulsive_burn_debug_output_stays_symbolic() {
+        let burn = ImpulsiveBurnSpec::new(120.0, [0.0, 0.1, 0.0]);
+
+        let debug = format!("{burn:?}");
+
+        assert!(debug.contains("trigger"));
+        assert!(debug.contains("delta_v"));
+        assert!(debug.contains("frame"));
+        assert!(
+            !debug.contains("resolved_epoch"),
+            "declarative maneuver grammar must not expose runtime-only resolved epochs: {debug}"
         );
     }
 

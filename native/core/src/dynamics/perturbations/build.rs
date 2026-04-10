@@ -19,3 +19,77 @@ pub(crate) fn build_many(
         .map(|config| build(config, env))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::build_many;
+    use crate::{
+        bodies::{BodyRegistry, CelestialBody},
+        dynamics::{
+            perturbations::{PerturbationConfig, ephemeris::EphemerisProvider, srp::EclipseModel},
+            providers::{ResolvedDynamicsData, ResolvedEnvironment},
+        },
+        scenario::BodyId,
+        units::{AreaM2, BodyRadiusKm, MassKg},
+    };
+
+    fn earth_body() -> CelestialBody {
+        BodyRegistry::default_solar_system()
+            .get("earth")
+            .expect("earth should exist in the default catalog")
+            .clone()
+    }
+
+    fn zero_provider() -> Arc<EphemerisProvider> {
+        Arc::new(
+            EphemerisProvider::new(
+                Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                Arc::<[f64]>::from(vec![0.0, 60.0]),
+            )
+            .expect("test provider should build"),
+        )
+    }
+
+    fn srp_config() -> PerturbationConfig {
+        PerturbationConfig::Srp {
+            occulting_body: BodyId::new("earth").expect("body id should build"),
+            cr: 1.2,
+            area_m2: AreaM2::new(12.0),
+            mass_kg: MassKg::new(150.0),
+            occulting_body_radius_km: BodyRadiusKm::new(6378.137),
+            sun_radius_km: BodyRadiusKm::new(696_340.0),
+            eclipse_model: EclipseModel::Cylindrical,
+        }
+    }
+
+    fn resolved_environment_with_sun_and_earth() -> ResolvedEnvironment {
+        ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            Some(earth_body()),
+            Vec::new(),
+            Some(zero_provider()),
+            Some(zero_provider()),
+            None,
+        )
+    }
+
+    #[test]
+    fn build_many_builds_srp_from_resolved_environment() {
+        let perturbations = build_many(&[srp_config()], &resolved_environment_with_sun_and_earth())
+            .expect("resolved environment should satisfy SRP builder requirements");
+
+        assert_eq!(perturbations.len(), 1);
+    }
+
+    #[test]
+    fn build_many_rejects_srp_without_required_resolved_handles() {
+        let err = match build_many(&[srp_config()], &ResolvedEnvironment::unresolved()) {
+            Ok(_) => panic!("missing resolved providers should fail the SRP builder"),
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("sun ephemeris"));
+    }
+}

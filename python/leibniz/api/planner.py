@@ -162,24 +162,29 @@ class Planner:
         epoch: Optional[float] = None,
         at_periapsis: bool = False,
         at_apoapsis: bool = False,
-        trigger: Optional[_native.EventCondition] = None,
+        trigger: Optional[_native.PyEventTrigger] = None,
     ) -> Planner:
         if trigger is None:
             if at_periapsis:
-                trigger = _native.EventCondition.periapsis()
+                trigger = _native.PyEventTrigger.periapsis()
             elif at_apoapsis:
-                trigger = _native.EventCondition.apoapsis()
+                trigger = _native.PyEventTrigger.apoapsis()
 
         if epoch is None and trigger is None:
             epoch = 0.0
 
+        burn_trigger = (
+            _native.PyBurnTrigger.event(trigger)
+            if trigger is not None
+            else _native.PyBurnTrigger.epoch(epoch)
+        )
+        burn = _native.PyImpulsiveBurn(
+            dv=[dvx, dvy, dvz],
+            frame=frame,
+            trigger=burn_trigger,
+        )
         self._commands.append(
-            _native.PyManeuverCommand.impulsive(
-                dv=[dvx, dvy, dvz],
-                frame=frame,
-                epoch=epoch,
-                trigger=trigger,
-            )
+            _native.PyManeuverCommand.impulsive(burn=burn)
         )
         self._manual_plan_burns.append(
             PlannedBurn(

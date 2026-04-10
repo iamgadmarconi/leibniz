@@ -22,6 +22,8 @@ def _trajectory_to_dict(traj: _native.Trajectory) -> dict:
         "frame": traj.frame,
         "epoch_offset": {"value": traj.epoch_et, "unit": "et_seconds"} if traj.epoch_et is not None else None,
         "central_body": traj.central_body,
+        "state_layout": traj.state_layout,
+        "units": traj.units,
     }
 
 
@@ -141,19 +143,26 @@ class TrajectoryResult:
         """Reference frame string."""
         return self._traj.frame
 
+    @property
+    def state_layout(self) -> str:
+        """Declared state-layout semantics for the trajectory."""
+        return self._traj.state_layout
+
     # -- Interpolation -------------------------------------------------------
 
     def state_at(self, t: float) -> np.ndarray:
-        """Interpolate the state vector at time *t* using native Hermite/linear."""
+        """Interpolate the full logical state vector at time *t*."""
         return np.asarray(self._traj.interpolate_at(t), dtype=np.float64)
 
     def position_at(self, t: float) -> np.ndarray:
-        """Interpolate the position at time *t*."""
-        return self.state_at(t)[:3]
+        """Project the interpolated state onto position components at time *t*."""
+        state = self.typed_state_at(t)
+        return np.asarray(state.position, dtype=np.float64)
 
     def velocity_at(self, t: float) -> np.ndarray:
-        """Interpolate the velocity at time *t*."""
-        return self.state_at(t)[3:6]
+        """Project the interpolated state onto velocity components at time *t*."""
+        state = self.typed_state_at(t)
+        return np.asarray(state.velocity, dtype=np.float64)
 
     def typed_state_at(self, t: float):
         """Materialize the native typed spacecraft state at time *t*."""
@@ -173,7 +182,13 @@ class TrajectoryResult:
         """Compute all derived quantities in one native call, cache the result."""
         if self._derived is not None:
             return
-        self._derived = _native.trajectory_derived_quantities(self.states)
+        self._derived = _native.trajectory_derived_quantities(self._translational_states())
+
+    def _translational_states(self) -> np.ndarray:
+        """Build an explicit translational projection for layout-aware diagnostics."""
+        positions = np.asarray(self._traj.positions, dtype=np.float64)
+        velocities = np.asarray(self._traj.velocities, dtype=np.float64)
+        return np.ascontiguousarray(np.concatenate((positions, velocities), axis=1))
 
     def radius(self) -> np.ndarray:
         """(n,) orbital radius magnitude in km."""
@@ -187,7 +202,7 @@ class TrajectoryResult:
 
     def specific_energy(self, mu: float) -> np.ndarray:
         """(n,) specific orbital energy [km^2/s^2]."""
-        result = _native.trajectory_derived_quantities(self.states, mu=mu)
+        result = _native.trajectory_derived_quantities(self._translational_states(), mu=mu)
         return result.specific_energy
 
     def angular_momentum(self) -> np.ndarray:

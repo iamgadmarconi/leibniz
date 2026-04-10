@@ -383,7 +383,6 @@ mod tests {
             state,
             options,
             crate::maneuvers::types::ManeuverPlan::default(),
-            crate::maneuvers::event_conditions::EventContext::default(),
         )
         .expect("two-body request should build")
     }
@@ -486,7 +485,6 @@ mod tests {
             state,
             options,
             crate::maneuvers::types::ManeuverPlan::default(),
-            crate::maneuvers::event_conditions::EventContext::default(),
         )
         .expect("scenario-backed request should build")
     }
@@ -543,7 +541,6 @@ mod tests {
             state,
             options,
             crate::maneuvers::types::ManeuverPlan::default(),
-            crate::maneuvers::event_conditions::EventContext::default(),
         )
         .expect("scenario-backed request should build")
     }

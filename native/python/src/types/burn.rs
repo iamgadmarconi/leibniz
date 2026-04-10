@@ -82,19 +82,19 @@ pub(crate) enum EventConditionKind {
 }
 
 // ---------------------------------------------------------------------------
-// EventCondition (standalone reusable PyO3 type)
+// PyEventTrigger
 // ---------------------------------------------------------------------------
 
-#[pyclass(from_py_object)]
+#[pyclass(name = "PyEventTrigger", from_py_object)]
 #[derive(Debug, Clone)]
-pub struct EventCondition {
+pub struct PyEventTrigger {
     pub(crate) kind: EventConditionKind,
     pub(crate) occurrence: u32,
     pub(crate) offset: f64,
     pub(crate) window: Option<[f64; 2]>,
 }
 
-impl EventCondition {
+impl PyEventTrigger {
     /// Shared helper for simple (no extra data) factory constructors.
     fn new_simple(
         kind: EventConditionKind,
@@ -107,18 +107,6 @@ impl EventCondition {
             occurrence: occurrence.unwrap_or(1),
             offset: offset.unwrap_or(0.0),
             window,
-        }
-    }
-
-    /// Extract the body name from multi-body condition kinds.
-    pub(crate) fn body_name(&self) -> Option<&str> {
-        match &self.kind {
-            EventConditionKind::ClosestApproach { body_name }
-            | EventConditionKind::SoiEntry { body_name, .. }
-            | EventConditionKind::SoiExit { body_name, .. }
-            | EventConditionKind::EclipseEntry { body_name }
-            | EventConditionKind::EclipseExit { body_name } => Some(body_name),
-            _ => None,
         }
     }
 
@@ -178,7 +166,7 @@ impl EventCondition {
 }
 
 #[pymethods]
-impl EventCondition {
+impl PyEventTrigger {
     #[staticmethod]
     #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
     fn periapsis(occurrence: Option<u32>, offset: Option<f64>, window: Option<[f64; 2]>) -> Self {
@@ -401,64 +389,129 @@ impl EventCondition {
         };
         if self.occurrence > 1 {
             format!(
-                "EventCondition({kind_name}, occurrence={})",
+                "PyEventTrigger({kind_name}, occurrence={})",
                 self.occurrence
             )
         } else {
-            format!("EventCondition({kind_name})")
+            format!("PyEventTrigger({kind_name})")
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Body-name helpers
+// PyBurnTrigger
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// ImpulsiveBurn
-// ---------------------------------------------------------------------------
-
-#[pyclass(from_py_object)]
+#[pyclass(name = "PyBurnTrigger", from_py_object)]
 #[derive(Debug, Clone)]
-pub struct ImpulsiveBurn {
+pub struct PyBurnTrigger {
+    pub(crate) inner: BurnTrigger,
+}
+
+impl PyBurnTrigger {
+    pub(crate) fn to_core(&self) -> BurnTrigger {
+        self.inner.clone()
+    }
+
+    pub(crate) fn body_name(&self) -> Option<&str> {
+        let BurnTrigger::Event(trigger) = &self.inner else {
+            return None;
+        };
+
+        match &trigger.condition {
+            CoreEventCondition::ClosestApproach { body }
+            | CoreEventCondition::SoiEntry { body, .. }
+            | CoreEventCondition::SoiExit { body, .. } => body_name_from_ref(body),
+            CoreEventCondition::EclipseEntry { occulting_body, .. }
+            | CoreEventCondition::EclipseExit { occulting_body, .. } => {
+                body_name_from_ref(occulting_body)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[pymethods]
+impl PyBurnTrigger {
+    #[staticmethod]
+    pub(crate) fn epoch(epoch: f64) -> PyResult<Self> {
+        if !epoch.is_finite() || epoch < 0.0 {
+            return Err(PyValueError::new_err(
+                "epoch must be finite and non-negative",
+            ));
+        }
+        Ok(Self {
+            inner: BurnTrigger::Epoch(epoch),
+        })
+    }
+
+    #[staticmethod]
+    pub(crate) fn event(trigger: PyEventTrigger) -> PyResult<Self> {
+        Ok(Self {
+            inner: BurnTrigger::Event(trigger.to_core_trigger()?),
+        })
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        match &self.inner {
+            BurnTrigger::Epoch(_) => "epoch",
+            BurnTrigger::Event(_) => "event",
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.inner {
+            BurnTrigger::Epoch(epoch) => format!("PyBurnTrigger(epoch={epoch})"),
+            BurnTrigger::Event(trigger) => format!(
+                "PyBurnTrigger(event=occurrence:{} offset:{})",
+                trigger.occurrence, trigger.offset
+            ),
+        }
+    }
+}
+
+fn body_name_from_ref(body: &EventBodyRef) -> Option<&str> {
+    match body {
+        EventBodyRef::Name(name) => Some(name.as_str()),
+        EventBodyRef::Index(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PyImpulsiveBurn
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "PyImpulsiveBurn", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyImpulsiveBurn {
     pub(crate) dv: [f64; 3],
     pub(crate) frame: CoreBurnFrame,
-    pub(crate) epoch: Option<f64>,
-    pub(crate) trigger: Option<EventCondition>,
+    pub(crate) trigger: PyBurnTrigger,
     pub(crate) frame_body: Option<String>,
 }
 
 #[pymethods]
-impl ImpulsiveBurn {
+impl PyImpulsiveBurn {
     #[new]
-    #[pyo3(signature = (dv, frame, *, epoch=None, trigger=None, body=None))]
+    #[pyo3(signature = (dv, frame, trigger, *, body=None))]
     pub(crate) fn new(
         dv: [f64; 3],
         frame: &str,
-        epoch: Option<f64>,
-        trigger: Option<EventCondition>,
+        trigger: PyBurnTrigger,
         body: Option<&str>,
     ) -> PyResult<Self> {
-        if epoch.is_some() == trigger.is_some() {
-            return Err(PyValueError::new_err(
-                "exactly one of 'epoch' or 'trigger' must be set",
-            ));
-        }
-
         let parsed_frame = parse_frame(frame)?;
 
         // Auto-infer frame_body from the trigger's body name when not explicitly provided.
         let frame_body = match body {
             Some(b) => Some(b.to_owned()),
-            None => trigger
-                .as_ref()
-                .and_then(|t| t.body_name().map(str::to_owned)),
+            None => trigger.body_name().map(str::to_owned),
         };
 
         Ok(Self {
             dv,
             frame: parsed_frame,
-            epoch,
             trigger,
             frame_body,
         })
@@ -479,30 +532,22 @@ impl ImpulsiveBurn {
     }
 
     fn __repr__(&self) -> String {
-        format!("ImpulsiveBurn(dv={:?}, frame={:?})", self.dv, self.frame)
+        format!("PyImpulsiveBurn(dv={:?}, frame={:?})", self.dv, self.frame)
     }
 }
 
-impl ImpulsiveBurn {
+impl PyImpulsiveBurn {
     /// Convert to the core `ImpulsiveBurnSpec`.
     pub(crate) fn to_core_spec(&self) -> PyResult<ImpulsiveBurnSpec> {
-        let trigger = if let Some(ref event) = self.trigger {
-            BurnTrigger::Event(event.to_core_trigger()?)
-        } else {
-            BurnTrigger::Epoch(self.epoch.unwrap_or(0.0))
-        };
-
-        let resolved_epoch = self.epoch;
         let frame_origin = match &self.frame_body {
             Some(body) => FrameOriginRef::Body(body.clone()),
             None => FrameOriginRef::IntegrationOrigin,
         };
 
         Ok(ImpulsiveBurnSpec {
-            trigger,
+            trigger: self.trigger.to_core(),
             delta_v: self.dv,
             frame: FrameReference::new(self.frame, frame_origin),
-            resolved_epoch,
         })
     }
 }
@@ -517,8 +562,13 @@ mod tests {
 
     #[test]
     fn to_core_spec_preserves_named_frame_origin_without_body_lookup() {
-        let burn = ImpulsiveBurn::new([0.0, 0.1, 0.0], "vnb", Some(120.0), None, Some("moon"))
-            .expect("burn should build");
+        let burn = PyImpulsiveBurn::new(
+            [0.0, 0.1, 0.0],
+            "vnb",
+            PyBurnTrigger::epoch(120.0).expect("epoch trigger should build"),
+            Some("moon"),
+        )
+        .expect("burn should build");
 
         let spec = burn
             .to_core_spec()
@@ -526,20 +576,30 @@ mod tests {
 
         assert_eq!(spec.frame.basis, CoreBurnFrame::Vnb);
         assert_eq!(spec.frame.origin, FrameOriginRef::Body("moon".into()));
-        assert_eq!(spec.resolved_epoch, Some(120.0));
+        assert_eq!(spec.epoch(), Some(120.0));
+        assert!(
+            !format!("{spec:?}").contains("resolved_epoch"),
+            "binding DTO round-trip must not leak runtime-only maneuver state"
+        );
     }
 
     #[test]
     fn to_core_spec_preserves_symbolic_event_body_refs() {
-        let trigger = EventCondition::closest_approach("moon", None, None, None);
-        let burn = ImpulsiveBurn::new([0.0, 0.1, 0.0], "lvlh", None, Some(trigger), None)
-            .expect("event-triggered burn should build");
+        let trigger = PyEventTrigger::closest_approach("moon", None, None, None);
+        let burn = PyImpulsiveBurn::new(
+            [0.0, 0.1, 0.0],
+            "lvlh",
+            PyBurnTrigger::event(trigger).expect("event trigger should build"),
+            None,
+        )
+        .expect("event-triggered burn should build");
 
         let spec = burn
             .to_core_spec()
             .expect("event-trigger conversion should preserve symbolic body refs");
 
         assert_eq!(spec.frame.origin, FrameOriginRef::Body("moon".into()));
+        assert!(spec.epoch().is_none());
         match spec.trigger {
             BurnTrigger::Event(event) => match event.condition {
                 CoreEventCondition::ClosestApproach { body } => {

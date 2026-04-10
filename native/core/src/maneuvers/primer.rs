@@ -490,10 +490,10 @@ pub fn analyze_primer(
     let mut dv_hats = Vec::with_capacity(n_burns);
 
     for (i, burn) in trajectory.burns.iter().enumerate() {
-        let epoch = burn
-            .resolved_epoch
-            .or(burn.epoch())
-            .ok_or_else(|| LeibnizError::validation(format!("burn {i} has no resolved epoch")))?;
+        let epoch =
+            trajectory.burn_epochs.get(i).copied().ok_or_else(|| {
+                LeibnizError::validation(format!("burn {i} has no resolved epoch"))
+            })?;
         burn_epochs.push(epoch);
 
         let dv_hat = normalize3(burn.delta_v)

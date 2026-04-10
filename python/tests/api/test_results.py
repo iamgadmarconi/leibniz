@@ -168,6 +168,78 @@ class TestTrajectoryResultTypedStateQueries:
         assert len(final_state.velocity) == 3
 
 
+class TestTrajectoryResultLayoutMatrix:
+    def test_variational42_position_and_velocity_queries_use_explicit_translational_projection(self):
+        trajectory = _native.Trajectory(
+            np.asarray([0.0, 1.0], dtype=np.float64),
+            np.asarray(
+                [
+                    list(range(36)) + [7000.0, 10.0, 20.0, 1.0, 7.5, 0.5],
+                    list(range(42, 78)) + [7100.0, 11.0, 21.0, 1.5, 7.0, 0.25],
+                ],
+                dtype=np.float64,
+            ),
+            central_body="earth",
+            epoch_et=0.0,
+            state_layout="variational42",
+        )
+        result = TrajectoryResult(trajectory)
+
+        np.testing.assert_allclose(result.position_at(0.5), [7050.0, 10.5, 20.5], atol=1e-9)
+        np.testing.assert_allclose(result.velocity_at(0.5), [1.25, 7.25, 0.375], atol=1e-9)
+
+    def test_state_at_rejects_arbitrary_layout_without_explicit_materializer(self):
+        trajectory = _native.Trajectory(
+            np.asarray([0.0, 1.0], dtype=np.float64),
+            np.asarray(
+                [
+                    [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+                    [6990.0, 100.0, 0.0, -0.1, 7.49, 0.0],
+                ],
+                dtype=np.float64,
+            ),
+            central_body="earth",
+            epoch_et=0.0,
+            state_layout="arbitrary",
+        )
+        result = TrajectoryResult(trajectory)
+
+        with pytest.raises(ValueError, match="Arbitrary|arbitrary"):
+            result.state_at(0.5)
+
+    def test_variational42_diagnostics_use_layout_aware_translational_projection(self):
+        trajectory = _native.Trajectory(
+            np.asarray([0.0], dtype=np.float64),
+            np.asarray(
+                [list(range(36)) + [7000.0, 10.0, 20.0, 1.0, 7.5, 0.5]],
+                dtype=np.float64,
+            ),
+            central_body="earth",
+            epoch_et=0.0,
+            state_layout="variational42",
+        )
+        result = TrajectoryResult(trajectory)
+
+        radius = result.radius()
+        speed = result.speed()
+
+        np.testing.assert_allclose(radius, [np.sqrt(7000.0**2 + 10.0**2 + 20.0**2)], atol=1e-9)
+        np.testing.assert_allclose(speed, [np.sqrt(1.0**2 + 7.5**2 + 0.5**2)], atol=1e-9)
+
+    def test_arbitrary_layout_diagnostics_reject_translational_assumptions(self):
+        trajectory = _native.Trajectory(
+            np.asarray([0.0], dtype=np.float64),
+            np.asarray([[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]], dtype=np.float64),
+            central_body="earth",
+            epoch_et=0.0,
+            state_layout="arbitrary",
+        )
+        result = TrajectoryResult(trajectory)
+
+        with pytest.raises(ValueError, match="state_layout"):
+            result.radius()
+
+
 # ---------------------------------------------------------------------------
 # Derived quantities
 # ---------------------------------------------------------------------------

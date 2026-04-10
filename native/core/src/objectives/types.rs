@@ -343,29 +343,27 @@ impl PlanningContext {
 
             let epoch = match &burn.trigger {
                 BurnTrigger::Epoch(epoch) => *epoch,
-                BurnTrigger::Event(_) => burn.resolved_epoch.ok_or_else(|| {
-                    LeibnizError::validation(format!(
-                        "prior maneuver command {index} must have a resolved epoch for planning context advancement"
-                    ))
-                })?,
+                BurnTrigger::Event(_) => {
+                    return Err(LeibnizError::validation(format!(
+                        "prior maneuver command {index} is event-triggered and is not yet supported by planning context advancement"
+                    )));
+                }
             };
 
-            let mut resolved = burn.clone();
-            resolved.resolved_epoch = Some(epoch);
-            resolved_burns.push(resolved);
+            resolved_burns.push((burn.clone(), epoch));
         }
 
         resolved_burns.sort_by(|a, b| {
-            let ea = a.epoch().unwrap_or(0.0);
-            let eb = b.epoch().unwrap_or(0.0);
+            let ea = a.1;
+            let eb = b.1;
             ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
         });
 
         let (mut r, mut v) = split_pos_vel(&self.state);
         let mut t = self.epoch;
 
-        for burn in &resolved_burns {
-            let burn_epoch = burn.epoch().unwrap_or(t);
+        for (burn, burn_epoch) in &resolved_burns {
+            let burn_epoch = *burn_epoch;
 
             let dt = burn_epoch - t;
             if dt > 1.0e-10 {

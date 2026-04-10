@@ -6,7 +6,7 @@ use crate::{
     dynamics::PropagationDynamics,
     errors::{LeibnizError, LeibnizResult},
     integrators::{EventFn, IntegratorConfig, IntegratorMethod},
-    maneuvers::{event_conditions::EventContext, types::ManeuverPlan},
+    maneuvers::types::ManeuverPlan,
     scenario::ScenarioSpec,
     spacecraft::{Spacecraft, SpacecraftState},
     trajectory::FrameOrigin,
@@ -71,16 +71,6 @@ pub(crate) struct CustomExecutionOptions {
     pub diagnostics: DiagnosticsOptions,
 }
 
-pub struct PropagationParams {
-    pub y0: Vec<f64>,
-    pub t_eval: Vec<f64>,
-    pub integrator: IntegratorConfig,
-    pub event: NativeEventConfig,
-    pub diagnostics: DiagnosticsOptions,
-    pub maneuver_plan: ManeuverPlan,
-    pub event_context: EventContext,
-}
-
 #[derive(Debug, Clone)]
 pub struct PropagationExecutionInputs {
     pub y0: Vec<f64>,
@@ -92,23 +82,14 @@ pub struct PropagationExecutionInputs {
 }
 
 pub struct PropagationRequest {
-    pub model: PropagationModel,
     pub spacecraft: Option<Spacecraft>,
     pub initial_state: Option<SpacecraftState>,
     pub scenario: Option<Validated<ScenarioSpec>>,
+    pub maneuver_plan: ManeuverPlan,
     pub options: Option<super::PropagationOptions>,
-    pub y0: Vec<f64>,
-    pub t_eval: Vec<f64>,
-    pub integrator: IntegratorConfig,
-    pub event: Option<EventLocator>,
-    pub event_options: EventOptions,
-    pub diagnostics: DiagnosticsOptions,
+    pub(crate) model: PropagationModel,
     pub(crate) raw_state: Option<Vec<f64>>,
     pub(crate) custom_execution: Option<CustomExecutionOptions>,
-    /// Executable maneuver plan to apply during propagation.
-    pub maneuver_plan: ManeuverPlan,
-    /// Context for event-triggered burns (mu, body radii, SOI radii).
-    pub event_context: EventContext,
 }
 
 impl PropagationRequest {
@@ -124,7 +105,6 @@ impl PropagationRequest {
             initial_state,
             options,
             ManeuverPlan::default(),
-            EventContext::default(),
         )
     }
 
@@ -245,7 +225,6 @@ impl PropagationRequest {
         y0: Vec<f64>,
         options: super::PropagationOptions,
         maneuver_plan: ManeuverPlan,
-        event_context: EventContext,
     ) -> LeibnizResult<Self> {
         spacecraft.validate()?;
         options.validate()?;
@@ -256,21 +235,10 @@ impl PropagationRequest {
             spacecraft: Some(spacecraft),
             initial_state: None,
             scenario: Some(scenario),
+            maneuver_plan,
             options: Some(stored_options),
-            y0: y0.clone(),
-            t_eval: options.t_eval.clone(),
-            integrator: options.integrator.clone(),
-            event: EventLocator::from_native(
-                options.event.event_type.as_deref(),
-                options.event.event_component,
-                options.event.event_value,
-            )?,
-            event_options: options.event.options,
-            diagnostics: options.diagnostics,
             raw_state: Some(y0),
             custom_execution: None,
-            maneuver_plan,
-            event_context,
         };
         Ok(request)
     }
@@ -281,7 +249,6 @@ impl PropagationRequest {
         initial_state: SpacecraftState,
         options: super::PropagationOptions,
         maneuver_plan: ManeuverPlan,
-        event_context: EventContext,
     ) -> LeibnizResult<Self> {
         spacecraft.validate()?;
         initial_state.validate()?;
@@ -291,23 +258,12 @@ impl PropagationRequest {
         Ok(Self {
             model: PropagationModel::Scenario,
             spacecraft: Some(spacecraft),
-            y0: initial_state.to_state_vector(),
-            t_eval: options.t_eval.clone(),
-            integrator: options.integrator.clone(),
-            event: EventLocator::from_native(
-                options.event.event_type.as_deref(),
-                options.event.event_component,
-                options.event.event_value,
-            )?,
-            event_options: options.event.options,
-            diagnostics: options.diagnostics,
             initial_state: Some(initial_state),
             scenario: Some(scenario),
+            maneuver_plan,
             options: Some(stored_options),
             raw_state: None,
             custom_execution: None,
-            maneuver_plan,
-            event_context,
         })
     }
 
@@ -317,7 +273,6 @@ impl PropagationRequest {
         initial_state: SpacecraftState,
         options: super::PropagationOptions,
         maneuver_plan: ManeuverPlan,
-        event_context: EventContext,
     ) -> LeibnizResult<Self> {
         let request = Self::from_scenario_spec_with_spacecraft_state_unvalidated(
             scenario,
@@ -325,7 +280,6 @@ impl PropagationRequest {
             initial_state,
             options,
             maneuver_plan,
-            event_context,
         )?;
         Self::validate(&request)?;
         Ok(request)
@@ -337,7 +291,6 @@ impl PropagationRequest {
         y0: Vec<f64>,
         options: super::PropagationOptions,
         maneuver_plan: ManeuverPlan,
-        event_context: EventContext,
     ) -> LeibnizResult<Self> {
         let request = Self::from_scenario_raw_state_unvalidated(
             scenario,
@@ -345,7 +298,6 @@ impl PropagationRequest {
             y0,
             options,
             maneuver_plan,
-            event_context,
         )?;
         Self::validate(&request)?;
         Ok(request)
@@ -364,17 +316,8 @@ impl PropagationRequest {
             spacecraft: None,
             initial_state: None,
             scenario: None,
+            maneuver_plan: ManeuverPlan::default(),
             options: None,
-            y0: y0.clone(),
-            t_eval: t_eval.clone(),
-            integrator: integrator.clone(),
-            event: EventLocator::from_native(
-                event.event_type.as_deref(),
-                event.event_component,
-                event.event_value,
-            )?,
-            event_options: event.options,
-            diagnostics: DiagnosticsOptions::default(),
             raw_state: Some(y0),
             custom_execution: Some(CustomExecutionOptions {
                 t_eval,
@@ -382,8 +325,6 @@ impl PropagationRequest {
                 event,
                 diagnostics: DiagnosticsOptions::default(),
             }),
-            maneuver_plan: ManeuverPlan::default(),
-            event_context: EventContext::default(),
         })
     }
 
@@ -624,7 +565,6 @@ mod tests {
                 DiagnosticsOptions::default(),
             ),
             ManeuverPlan::default(),
-            crate::maneuvers::event_conditions::EventContext::default(),
         )
         .expect("base request should build")
     }
@@ -739,7 +679,6 @@ mod tests {
                 DiagnosticsOptions::default(),
             ),
             ManeuverPlan::default(),
-            EventContext::default(),
         ) {
             Ok(_) => panic!("out-of-range event component should fail"),
             Err(err) => err,
@@ -836,7 +775,6 @@ mod tests {
             initial_state,
             options,
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("hamiltonian scenario request should build");
 
@@ -897,7 +835,6 @@ mod tests {
                 DiagnosticsOptions::default(),
             ),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .unwrap();
 
@@ -925,7 +862,6 @@ mod tests {
                 DiagnosticsOptions::default(),
             ),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("typed request should build");
 
@@ -971,7 +907,6 @@ mod tests {
                 DiagnosticsOptions::default(),
             ),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("typed request should accept a translational mass state");
 
@@ -1043,7 +978,6 @@ mod tests {
             state.clone(),
             options,
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("typed scenario request should build");
 
@@ -1140,7 +1074,6 @@ mod tests {
             state,
             options,
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("typed scenario request should build");
 
@@ -1205,7 +1138,6 @@ mod tests {
             state.clone(),
             options,
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("typed cr3bp request should build");
 
@@ -1263,7 +1195,6 @@ mod tests {
             vec![1.0, 0.0, 0.0, 1.0],
             options,
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("custom scenario request should build");
 
@@ -1321,7 +1252,6 @@ mod tests {
                 DiagnosticsOptions::default(),
             ),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("custom scenario should accept a typed arbitrary initial state");
 

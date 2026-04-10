@@ -29,9 +29,10 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<context::PyContext>()?;
     m.add_class::<integrator::Integrator>()?;
     m.add_class::<integrator::IntegrationMethod>()?;
-    m.add_class::<burn::ImpulsiveBurn>()?;
+    m.add_class::<burn::PyImpulsiveBurn>()?;
     m.add_class::<burn::BurnFrame>()?;
-    m.add_class::<burn::EventCondition>()?;
+    m.add_class::<burn::PyEventTrigger>()?;
+    m.add_class::<burn::PyBurnTrigger>()?;
     m.add_class::<maneuver_command::PyManeuverCommand>()?;
     m.add_class::<maneuver_plan::PyManeuverPlan>()?;
     m.add_class::<objective_spec::PyManeuverObjective>()?;
@@ -153,6 +154,29 @@ mod tests {
             assert!(
                 module.getattr("PyManeuverCommand").is_ok(),
                 "types::register should export PyManeuverCommand"
+            );
+        });
+    }
+
+    #[test]
+    fn register_exports_symbolic_maneuver_dtos() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module =
+                PyModule::new(py, "_test_symbolic_maneuvers").expect("module should build");
+            register(&module).expect("type registration should succeed");
+
+            assert!(
+                module.getattr("PyEventTrigger").is_ok(),
+                "types::register should export the canonical event-trigger DTO"
+            );
+            assert!(
+                module.getattr("PyBurnTrigger").is_ok(),
+                "types::register should export the canonical burn-trigger DTO"
+            );
+            assert!(
+                module.getattr("PyImpulsiveBurn").is_ok(),
+                "types::register should export the canonical impulsive-burn DTO"
             );
         });
     }

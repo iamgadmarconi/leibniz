@@ -45,15 +45,6 @@ impl PyPropagationRequest {
     }
 
     #[getter]
-    fn y0<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
-        let state = self
-            .state
-            .as_ref()
-            .ok_or_else(|| PyValueError::new_err("typed requests require spacecraft state"))?;
-        Ok(numpy::PyArray1::from_slice(py, &state.state_vector()))
-    }
-
-    #[getter]
     fn t_eval<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
         Ok(numpy::PyArray1::from_slice(py, &self.options.t_eval))
     }
@@ -75,11 +66,8 @@ impl PyPropagationRequest {
 
     fn __repr__(&self) -> String {
         format!(
-            "PyPropagationRequest(dynamics={}, y0_len={}, t_eval_len={}, has_maneuver_plan={})",
+            "PyPropagationRequest(dynamics={}, t_eval_len={}, has_maneuver_plan={})",
             self.scenario.dynamics.kind_name(),
-            self.state
-                .as_ref()
-                .map_or(0, |state| state.state_vector().len()),
             self.options.t_eval.len(),
             self.maneuver_plan.is_some()
         )
@@ -410,6 +398,51 @@ mod tests {
                 6
             );
             assert_eq!(req.options.t_eval.len(), 3);
+        });
+    }
+
+    #[test]
+    fn py_propagation_request_repr_omits_runtime_vector_metadata() {
+        Python::initialize();
+        Python::attach(|_py| {
+            let req = PyPropagationRequest::from_parts(
+                test_scenario(),
+                test_spacecraft(),
+                Some(test_state(Some(0.0))),
+                test_options(),
+                None,
+            )
+            .expect("typed request should build");
+
+            assert_eq!(
+                req.__repr__(),
+                "PyPropagationRequest(dynamics=two_body, t_eval_len=2, has_maneuver_plan=false)"
+            );
+        });
+    }
+
+    #[test]
+    fn py_propagation_request_does_not_expose_y0_getter() {
+        Python::initialize();
+        Python::attach(|py| {
+            let req = PyPropagationRequest::from_parts(
+                test_scenario(),
+                test_spacecraft(),
+                Some(test_state(Some(0.0))),
+                test_options(),
+                None,
+            )
+            .expect("typed request should build");
+            let py_req = Py::new(py, req).expect("py request should allocate");
+
+            assert!(
+                py_req.bind(py).getattr("y0").is_err(),
+                "typed request should expose spacecraft state, not a raw y0 getter"
+            );
+            assert!(
+                py_req.bind(py).getattr("t_eval").is_ok(),
+                "declarative option getters should remain available"
+            );
         });
     }
 

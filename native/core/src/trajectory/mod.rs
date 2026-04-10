@@ -202,6 +202,41 @@ impl Trajectory {
         self.decode_spacecraft_state(&flat_state, t)
     }
 
+    /// Interpolate the full logical state vector at trajectory time `t`.
+    ///
+    /// Uses the same interpolation kernel choice as [`Trajectory::state_at`],
+    /// but returns the raw full-state vector for layouts with an explicit
+    /// materialization contract.
+    ///
+    /// Layout policy:
+    /// - [`StateLayout::Translational6`]: return all 6 translational
+    ///   components.
+    /// - [`StateLayout::TranslationalMass7`]: return the translational state
+    ///   plus mass.
+    /// - [`StateLayout::Variational42`]: return the full augmented state.
+    /// - [`StateLayout::Arbitrary`]: reject until an explicit materializer is
+    ///   implemented for the layout.
+    pub fn interpolate_at(&self, t: f64) -> LeibnizResult<Vec<f64>> {
+        let flat_state = self.interpolate_state_vector_at(t)?;
+        match self.metadata.state_layout {
+            StateLayout::Translational6 => {
+                self.ensure_layout_dimension(StateLayout::Translational6, flat_state.len())?;
+                Ok(flat_state)
+            }
+            StateLayout::TranslationalMass7 => {
+                self.ensure_layout_dimension(StateLayout::TranslationalMass7, flat_state.len())?;
+                Ok(flat_state)
+            }
+            StateLayout::Variational42 => {
+                self.ensure_layout_dimension(StateLayout::Variational42, flat_state.len())?;
+                Ok(flat_state)
+            }
+            StateLayout::Arbitrary => Err(LeibnizError::validation(
+                "trajectory point queries require a concrete supported state layout, got Arbitrary",
+            )),
+        }
+    }
+
     /// Materialize the first trajectory knot as a typed spacecraft state.
     pub fn initial_state(&self) -> LeibnizResult<SpacecraftState> {
         self.typed_state_at_index(0)
@@ -665,6 +700,8 @@ impl Trajectory {
     /// Layout policy:
     /// - [`StateLayout::Translational6`]: interpolate all 6 translational
     ///   components (Hermite or linear depending on derivative availability).
+    /// - [`StateLayout::TranslationalMass7`]: interpolate the translational
+    ///   prefix and preserve the mass column.
     /// - [`StateLayout::Variational42`]: interpolate all 42 components.
     ///   This is valid for resampling, but the STM block is interpolated
     ///   element-wise and may not preserve symplectic structure.
@@ -1136,6 +1173,77 @@ mod tests {
             state.to_state_vector(),
             (21..=62).map(|value| value as f64).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn interpolate_at_returns_full_translational_mass7_state_vector() {
+        let traj = Trajectory::new(
+            vec![0.0, 1.0],
+            vec![
+                7000.0, 10.0, -5.0, 0.1, 7.4, -0.2, 500.0, 6995.0, 20.0, -7.0, -0.1, 7.3, -0.3,
+                497.5,
+            ],
+            7,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::TranslationalMass7),
+            None,
+        )
+        .unwrap();
+
+        let state = traj
+            .interpolate_at(0.5)
+            .expect("midpoint query should preserve the full translational-mass layout");
+
+        assert_eq!(state, vec![6997.5, 15.0, -6.0, 0.0, 7.35, -0.25, 498.75]);
+    }
+
+    #[test]
+    fn interpolate_at_returns_full_variational42_state_vector() {
+        let times = vec![0.0, 1.0];
+        let state0: Vec<f64> = (0..42).map(|value| value as f64).collect();
+        let state1: Vec<f64> = (0..42).map(|value| value as f64 + 42.0).collect();
+        let mut states_flat = state0.clone();
+        states_flat.extend_from_slice(&state1);
+        let traj = Trajectory::new(
+            times,
+            states_flat,
+            42,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Variational42),
+            None,
+        )
+        .unwrap();
+
+        let state = traj
+            .interpolate_at(0.5)
+            .expect("variational midpoint should preserve the full augmented state");
+
+        assert_eq!(
+            state,
+            (21..=62).map(|value| value as f64).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn interpolate_at_rejects_arbitrary_layout_without_explicit_materializer() {
+        let traj = Trajectory::new(
+            vec![0.0, 1.0],
+            vec![
+                7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 6990.0, 100.0, 0.0, -0.1, 7.49, 0.0,
+            ],
+            6,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Arbitrary),
+            None,
+        )
+        .unwrap();
+
+        let err = traj.interpolate_at(0.5).unwrap_err().to_string();
+
+        assert!(err.contains("Arbitrary"), "unexpected error: {err}");
     }
 
     #[test]

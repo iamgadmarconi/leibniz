@@ -110,6 +110,35 @@ class TestFrameTransform:
         assert transformed == "transformed"
         assert captured["ctx"] is ctx.native
 
+    def test_variational42_transform_rejects_layout_in_python_surface(self):
+        frames = Frames("earth")
+        trajectory = _native.Trajectory(
+            np.asarray([0.0], dtype=np.float64),
+            np.asarray(
+                [list(range(36)) + [7000.0, 10.0, 20.0, 1.0, 7.5, 0.5]],
+                dtype=np.float64,
+            ),
+            central_body="earth",
+            epoch_et=0.0,
+            state_layout="variational42",
+        )
+
+        with pytest.raises(ValueError, match="Variational42"):
+            frames.transform(trajectory, "lvlh", ctx=_ctx())
+
+    def test_arbitrary_transform_rejects_layout_in_python_surface(self):
+        frames = Frames("earth")
+        trajectory = _native.Trajectory(
+            np.asarray([0.0], dtype=np.float64),
+            np.asarray([[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]], dtype=np.float64),
+            central_body="earth",
+            epoch_et=0.0,
+            state_layout="arbitrary",
+        )
+
+        with pytest.raises(ValueError, match="Arbitrary"):
+            frames.transform(trajectory, "lvlh", ctx=_ctx())
+
 
 # ---------------------------------------------------------------------------
 # Frame transforms via TrajectoryResult wrapper

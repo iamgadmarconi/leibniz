@@ -22,7 +22,7 @@ pub struct EventContext {
     pub mu: f64,
     /// Static frame origin state [x,y,z,vx,vy,vz] of the central body.
     /// Used for body-centered integrations (two-body, CR3BP). Zero by default.
-    pub frame_origin: [f64; 6],
+    pub fallback_origin_state: [f64; 6],
     /// For n-body mode: index of the central body in `body_positions`.
     /// When set, event functions compute a dynamic frame origin at each time step.
     pub central_body_index: Option<usize>,
@@ -53,7 +53,7 @@ impl EventContext {
         let mu = body_mus.get(cb_idx).copied().unwrap_or(398_600.4418);
         Self {
             mu,
-            frame_origin: [0.0; 6],
+            fallback_origin_state: [0.0; 6],
             central_body_index: Some(cb_idx),
             body_positions: Some(BodyPositionProvider {
                 sample_times,
@@ -71,7 +71,7 @@ impl Default for EventContext {
     fn default() -> Self {
         Self {
             mu: 398_600.4418,
-            frame_origin: [0.0; 6],
+            fallback_origin_state: [0.0; 6],
             central_body_index: None,
             body_positions: None,
             body_radii: None,
@@ -215,7 +215,7 @@ fn body_state_at(provider: &BodyPositionProvider, body_index: usize, t: f64) -> 
 pub(crate) fn resolve_frame_origin(ctx: &EventContext, sc_state: &[f64], t: f64) -> [f64; 6] {
     let provider = match &ctx.body_positions {
         Some(bp) => bp,
-        None => return ctx.frame_origin,
+        None => return ctx.fallback_origin_state,
     };
 
     // With SOI radii: find the dominant body
@@ -236,21 +236,21 @@ pub(crate) fn resolve_frame_origin(ctx: &EventContext, sc_state: &[f64], t: f64)
         return body_state_at(provider, ci, t);
     }
 
-    ctx.frame_origin
+    ctx.fallback_origin_state
 }
 
 /// Compute the frame origin for a specific body at a given time.
 pub(crate) fn origin_for_body(ctx: &EventContext, body_index: usize, t: f64) -> [f64; 6] {
     match &ctx.body_positions {
         Some(bp) => body_state_at(bp, body_index, t),
-        None => ctx.frame_origin,
+        None => ctx.fallback_origin_state,
     }
 }
 
 pub(crate) fn origin_for_central_body(ctx: &EventContext, t: f64) -> [f64; 6] {
     match ctx.central_body_index {
         Some(body_index) => origin_for_body(ctx, body_index, t),
-        None => ctx.frame_origin,
+        None => ctx.fallback_origin_state,
     }
 }
 
