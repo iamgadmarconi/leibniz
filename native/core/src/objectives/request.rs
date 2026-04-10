@@ -100,7 +100,7 @@ mod tests {
         },
         propagation::{
             DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-            PropagationRequest, PropagationService,
+            PropagationRequest, PropagationResponse, PropagationService,
         },
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
@@ -222,9 +222,7 @@ mod tests {
 
     fn two_body_scenario() -> crate::validation::Validated<ScenarioSpec> {
         ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: crate::units::GravParam::new(398600.4418),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
@@ -301,77 +299,57 @@ mod tests {
             prior_plan.clone(),
         )
         .expect("propagation replay request should build");
-        let discovery = PropagationService::propagate_maneuver_plan(request, context())
-            .expect("canonical maneuver replay should succeed");
-        let replay_epoch = *discovery
-            .burn_epochs
-            .last()
+        let discovery = PropagationService::propagate(request, context())
+            .expect("canonical replay should succeed");
+        let replay_epoch = discovery
+            .maneuver_report
+            .as_ref()
+            .and_then(|report| report.outcomes.last())
+            .and_then(|outcome| outcome.completed_epoch_et)
             .expect("impulsive replay should resolve an execution epoch");
         let materialize_end = replay_epoch + 1.0e-6;
-        let materialized = PropagationService::propagate_maneuver_plan(
+        let materialized = PropagationService::propagate(
             PropagationRequest::from_scenario_spec_with_spacecraft_state(
                 scenario,
                 spacecraft,
                 initial_state,
-                propagation_options(vec![0.0, materialize_end]),
+                propagation_options(vec![0.0, replay_epoch, materialize_end]),
                 prior_plan,
             )
             .expect("materialized replay request should build"),
             context(),
         )
         .expect("materialized replay should succeed");
-        let materialized_epoch = *materialized
-            .burn_epochs
-            .last()
-            .expect("materialized replay should preserve the impulsive execution epoch");
+        let materialized_epoch = replay_epoch;
 
         (
-            maneuver_state_at_epoch(&materialized, materialized_epoch, materialize_end),
+            propagation_state_at_epoch(&materialized, materialized_epoch),
             materialized_epoch,
         )
     }
 
-    fn maneuver_state_at_epoch(
-        trajectory: &crate::maneuvers::types::ManeuverTrajectory,
-        epoch: f64,
-        replay_end: f64,
-    ) -> [f64; 6] {
+    fn propagation_state_at_epoch(response: &PropagationResponse, epoch: f64) -> [f64; 6] {
         const REPLAY_EPOCH_TOL_S: f64 = 1.0e-6;
 
-        for leg in &trajectory.legs {
-            if let Some(first_time) = leg.times.first().copied()
-                && (first_time - epoch).abs() <= REPLAY_EPOCH_TOL_S
-            {
-                let dim = leg.states_flat.len() / leg.times.len();
-                return leg.states_flat[..dim]
-                    .get(..6)
-                    .expect("maneuver leg should expose a translational state prefix")
-                    .try_into()
-                    .expect("state prefix should have six components");
-            }
-        }
+        let state_index = response
+            .trajectory
+            .times()
+            .iter()
+            .position(|time| (*time - epoch).abs() <= REPLAY_EPOCH_TOL_S)
+            .expect("propagation response should preserve the replay epoch on the requested grid");
+        let state = response
+            .trajectory
+            .typed_state_at_index(state_index)
+            .expect("replay epoch should materialize a typed spacecraft state");
 
-        if (replay_end - epoch).abs() <= REPLAY_EPOCH_TOL_S {
-            return trajectory.final_state[..6]
-                .try_into()
-                .expect("final maneuver state should have six components");
-        }
-
-        for leg in &trajectory.legs {
-            if let Some(last_time) = leg.times.last().copied()
-                && (last_time - epoch).abs() <= REPLAY_EPOCH_TOL_S
-            {
-                let dim = leg.states_flat.len() / leg.times.len();
-                let start = leg.states_flat.len() - dim;
-                return leg.states_flat[start..]
-                    .get(..6)
-                    .expect("maneuver leg tail should expose a translational state prefix")
-                    .try_into()
-                    .expect("state prefix should have six components");
-            }
-        }
-
-        panic!("could not materialize maneuver state at epoch {epoch}");
+        [
+            state.position[0],
+            state.position[1],
+            state.position[2],
+            state.velocity[0],
+            state.velocity[1],
+            state.velocity[2],
+        ]
     }
 
     #[test]
@@ -392,8 +370,17 @@ mod tests {
 
         assert_eq!(request.context.state, [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]);
         assert_eq!(request.context.epoch, 0.0);
-        assert!((request.context.mu - 398600.4418).abs() < 1.0e-12);
-        assert!(request.context.central_body_radius.is_some());
+        assert!(
+            (request.context.mu
+                - context()
+                    .bodies()
+                    .get("earth")
+                    .expect("earth should exist in the default registry")
+                    .mu_km3_s2)
+                .abs()
+                < 1.0e-12
+        );
+        assert!(request.context.central_body_radius().is_some());
     }
 
     #[test]
@@ -484,11 +471,6 @@ mod tests {
         )
         .expect("prior-plan-aware typed planning request should build");
 
-        let moon = request
-            .context
-            .find_body("moon")
-            .expect("prepared context should expose moon ephemeris");
-
         assert!(
             request.context.planning_window.latest >= 100_000.0,
             "prior maneuver timing should expand the prepared planning window"
@@ -498,12 +480,15 @@ mod tests {
             "prior maneuver replay should advance the prepared context epoch"
         );
         assert!(
-            moon.times.last().copied().unwrap_or_default() >= request.context.epoch,
+            request
+                .context
+                .body_state("moon", request.context.epoch)
+                .is_some(),
             "prepared body access should span the replayed planning epoch"
         );
         assert_ne!(
-            moon.position_at(0.0),
-            moon.position_at(request.context.epoch),
+            request.context.body_state("moon", 0.0),
+            request.context.body_state("moon", request.context.epoch),
             "prior-plan-aware preparation must keep body motion available through replay"
         );
     }
@@ -552,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn planning_request_builds_body_ephemerides_for_nbody_scenarios() {
+    fn planning_request_derives_provider_backed_body_access_for_nbody_scenarios() {
         let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
             ManeuverObjective::Circularize {
                 at: CircularizeLocation::Optimal,
@@ -567,11 +552,11 @@ mod tests {
         )
         .expect("typed planning request should build");
 
-        assert!(request.context.body_ephemerides.is_some());
+        assert!(request.context.body_state("moon", 0.0).is_some());
     }
 
     #[test]
-    fn planning_request_prepares_time_varying_body_ephemerides_for_rendezvous_windows() {
+    fn planning_request_prepares_time_varying_body_access_for_rendezvous_windows() {
         let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
             ManeuverObjective::Rendezvous {
                 body: "moon".into(),
@@ -590,29 +575,23 @@ mod tests {
         )
         .expect("typed planning request should build");
 
-        let moon = request
-            .context
-            .find_body("moon")
-            .expect("prepared context should expose moon ephemeris");
-
         assert!(
-            moon.times.len() > 1,
-            "rendezvous planning should prepare a multi-epoch body table"
+            request.context.body_state("moon", 0.0).is_some(),
+            "prepared body access should include the request epoch"
         );
-        assert_eq!(moon.times.first().copied(), Some(0.0));
         assert!(
-            moon.times.last().copied().unwrap_or_default() >= 86_400.0,
+            request.context.body_state("moon", 86_400.0).is_some(),
             "prepared body access should span the objective window"
         );
         assert_ne!(
-            moon.position_at(0.0),
-            moon.position_at(86_400.0),
+            request.context.body_state("moon", 0.0),
+            request.context.body_state("moon", 86_400.0),
             "body motion over the planning horizon must remain time-varying"
         );
     }
 
     #[test]
-    fn planning_request_prepares_time_varying_body_ephemerides_for_flyby_windows() {
+    fn planning_request_prepares_time_varying_body_access_for_flyby_windows() {
         let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
             ManeuverObjective::Flyby {
                 body: "moon".into(),
@@ -632,24 +611,23 @@ mod tests {
         )
         .expect("typed planning request should build");
 
-        let moon = request
-            .context
-            .find_body("moon")
-            .expect("prepared context should expose moon ephemeris");
-
         assert!(
-            moon.times.last().copied().unwrap_or_default() >= 43_200.0,
+            request.context.body_state("moon", 7_200.0).is_some(),
+            "flyby planning should prepare body access at the window start"
+        );
+        assert!(
+            request.context.body_state("moon", 43_200.0).is_some(),
             "flyby planning should prepare body access through the arrival window"
         );
         assert_ne!(
-            moon.state_at(7_200.0),
-            moon.state_at(43_200.0),
+            request.context.body_state("moon", 7_200.0),
+            request.context.body_state("moon", 43_200.0),
             "flyby planning must not freeze body state at the request epoch"
         );
     }
 
     #[test]
-    fn planning_request_prepares_time_varying_body_ephemerides_for_soi_waits() {
+    fn planning_request_prepares_time_varying_body_access_for_soi_waits() {
         let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
             ManeuverObjective::WaitFor {
                 condition: WaitCondition::Event {
@@ -669,18 +647,15 @@ mod tests {
         )
         .expect("typed planning request should build");
 
-        let moon = request
-            .context
-            .find_body("moon")
-            .expect("prepared context should expose moon ephemeris");
-
         assert!(
-            moon.times.len() > 1,
-            "event-oriented planning should prepare time-varying body motion"
+            request.context.body_state("moon", 0.0).is_some(),
+            "event-oriented planning should prepare body access at the request epoch"
         );
         assert_ne!(
-            moon.position_at(0.0),
-            moon.position_at(moon.times.last().copied().unwrap_or_default()),
+            request.context.body_state("moon", 0.0),
+            request
+                .context
+                .body_state("moon", request.context.planning_window.latest),
             "SOI searches must see body motion over the prepared planning horizon"
         );
     }

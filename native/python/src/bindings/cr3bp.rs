@@ -20,8 +20,6 @@ use native_core::{
     errors::{LeibnizError, LeibnizResult},
     events::SurfaceEvent,
     frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
-    integrators,
-    propagation::{NativeEventConfig, events::EventOptions, service::PropagationService},
     transfers::{
         ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
         ManifoldConnectionsSpec, TransferKind, TransferRequest, TransferService, TransferSpec,
@@ -917,48 +915,12 @@ fn propagate_periodic_orbit(
     period: f64,
     propagation_steps: usize,
 ) -> LeibnizResult<Vec<[f64; 6]>> {
-    let t_eval: Vec<f64> = (0..=propagation_steps)
-        .map(|idx| period * idx as f64 / propagation_steps as f64)
-        .collect();
-    let prepared = PropagationService::prepare_custom_model(
-        Box::new(native_core::dynamics::cr3bp::Cr3bp::new(mu, None)),
-        initial_state.to_vec(),
-        t_eval,
-        integrator_config(),
-        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        native_core::propagation::DiagnosticsOptions::default(),
-        native_core::maneuvers::types::ManeuverPlan::default(),
-    )?;
-    let response = PropagationService::run(prepared)?;
-    unpack_states(response.trajectory.states_flat())
-}
-
-fn integrator_config() -> integrators::IntegratorConfig {
-    integrators::IntegratorConfig {
-        method: integrators::IntegratorMethod::Dop853,
-        order: 8,
-        rtol: 1.0e-10,
-        atol: 1.0e-10,
-        max_step: 1.0e-2,
-        min_step: 1.0e-12,
-        max_steps: native_core::propagation::MAX_INTEGRATOR_STEPS,
-    }
-}
-
-fn unpack_states(flat: &[f64]) -> LeibnizResult<Vec<[f64; 6]>> {
-    if flat.len() % 6 != 0 {
-        return Err(native_core::errors::LeibnizError::Runtime(
-            "state history is not 6D".into(),
-        ));
-    }
-    Ok(flat
-        .chunks_exact(6)
-        .map(|chunk| {
-            let mut out = [0.0; 6];
-            out.copy_from_slice(chunk);
-            out
-        })
-        .collect())
+    native_core::cr3bp::propagate_periodic_orbit(
+        mu,
+        slice6(initial_state)?,
+        period,
+        propagation_steps,
+    )
 }
 
 fn trajectory_overlay(

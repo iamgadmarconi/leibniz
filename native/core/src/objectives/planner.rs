@@ -144,8 +144,7 @@ fn execute_step(
                     ))
                 })?;
 
-                let body_mu = body_table.mu;
-                let body_radius = body_table.radius_km;
+                let body_mu = body_table.mu();
                 let body_state = body_table.state_at(ctx.epoch);
 
                 // Convert spacecraft state to body-relative
@@ -165,7 +164,6 @@ fn execute_step(
                     DynamicsMode::NBody => DynamicsMode::NBody,
                     _ => DynamicsMode::TwoBody { mu: body_mu },
                 };
-                capture_ctx.central_body_radius = Some(body_radius);
 
                 // Use analytical capture for hyperbolic approach, NLP for bound orbits
                 let (r_rel, v_rel) = split_pos_vel(&capture_ctx.state);
@@ -348,13 +346,7 @@ fn coast_propagate(
 
     match ctx.dynamics_mode {
         DynamicsMode::NBody => {
-            if let Some(ephem) = ctx.body_ephemerides.as_deref() {
-                let model = super::problems::transfer::build_nbody_from_ephemerides(
-                    ephem,
-                    ctx.epoch,
-                    ctx.epoch + dt,
-                    ctx.mu,
-                )?;
+            if let Some(model) = ctx.build_nbody_model(ctx.epoch, ctx.epoch + dt)? {
                 let y0 = join_state(r, v);
                 let t_eval = [0.0, dt];
                 let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
@@ -401,23 +393,10 @@ pub(crate) fn build_dynamics_model(
             // CR3BP propagation will be used when the full service layer is involved.
             Ok(Box::new(TwoBody::new(ctx.mu)))
         }
-        DynamicsMode::NBody => {
-            // Build a real NBody model from body ephemerides when available.
-            if let Some(ephem) = ctx.body_ephemerides.as_deref() {
-                let t_end = ephem
-                    .iter()
-                    .filter_map(|t| t.times.last().copied())
-                    .fold(f64::MAX, f64::min);
-                match super::problems::transfer::build_nbody_from_ephemerides(
-                    ephem, ctx.epoch, t_end, ctx.mu,
-                ) {
-                    Ok(model) => Ok(Box::new(model) as Box<dyn PropagationDynamics>),
-                    Err(_) => Ok(Box::new(TwoBody::new(ctx.mu))),
-                }
-            } else {
-                Ok(Box::new(TwoBody::new(ctx.mu)))
-            }
-        }
+        DynamicsMode::NBody => match ctx.build_nbody_model(ctx.epoch, ctx.planning_window.latest) {
+            Ok(Some(model)) => Ok(Box::new(model) as Box<dyn PropagationDynamics>),
+            Ok(None) | Err(_) => Ok(Box::new(TwoBody::new(ctx.mu))),
+        },
     }
 }
 
@@ -721,8 +700,8 @@ mod tests {
                     earliest: 0.0,
                     latest: 10.0,
                 },
-                body_ephemerides: None,
-                central_body_radius: None,
+                time_origin_epoch: 0.0,
+                environment: crate::dynamics::providers::ResolvedEnvironment::unresolved(),
             },
             IntegratorConfig {
                 method: IntegratorMethod::Dop853,

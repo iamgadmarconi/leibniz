@@ -60,7 +60,6 @@ mod tests {
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         spice::SpiceBackend,
         trajectory::{Frame, Trajectory, TrajectoryMetadata},
-        units::GravParam,
     };
 
     #[derive(Clone, Copy)]
@@ -152,9 +151,7 @@ mod tests {
 
     fn two_body_scenario() -> crate::validation::Validated<ScenarioSpec> {
         ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(body("earth")),

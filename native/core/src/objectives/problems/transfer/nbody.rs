@@ -178,10 +178,7 @@ pub(super) fn propagate_coast(
 ) -> ([f64; 3], [f64; 3]) {
     match ctx.dynamics_mode {
         DynamicsMode::NBody => {
-            let Some(ephem) = ctx.body_ephemerides.as_deref() else {
-                return propagate_kep(r, v, dt, ctx.mu);
-            };
-            let Ok(model) = build_nbody_from_ephemerides(ephem, epoch, epoch + dt, ctx.mu) else {
+            let Ok(Some(model)) = ctx.build_nbody_model(epoch, epoch + dt) else {
                 return propagate_kep(r, v, dt, ctx.mu);
             };
 
@@ -239,13 +236,7 @@ pub(super) fn coast_to_periapsis(
     match ctx.dynamics_mode {
         DynamicsMode::NBody => {
             let max_dt = dt_kepler.abs() * 1.5 + 3600.0;
-            let Some(ephem) = ctx.body_ephemerides.as_deref() else {
-                let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
-                return (rp, vp, dt_kepler);
-            };
-            let Ok(model) =
-                build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + max_dt, ctx.mu)
-            else {
+            let Ok(Some(model)) = ctx.build_nbody_model(ctx.epoch, ctx.epoch + max_dt) else {
                 let (rp, vp) = propagate_kep(r, v, dt_kepler, ctx.mu);
                 return (rp, vp, dt_kepler);
             };

@@ -232,15 +232,28 @@ impl PropagationRequest {
         spacecraft.validate()?;
         initial_state.validate()?;
         if let Some(scenario_epoch) = scenario.epoch_et {
-            let state_epoch = match initial_state.time {
-                crate::spacecraft::TimeTag::EphemerisTime(value)
-                | crate::spacecraft::TimeTag::RelativeSeconds(value)
-                | crate::spacecraft::TimeTag::Nondimensional(value) => value,
-            };
-            if (scenario_epoch - state_epoch).abs() > f64::EPSILON {
-                return Err(LeibnizError::validation(
-                    "scenario epoch_et must match spacecraft state epoch when both are provided",
-                ));
+            match &initial_state.time {
+                crate::spacecraft::TimeTag::EphemerisTime(state_epoch) => {
+                    if (scenario_epoch - state_epoch).abs() > f64::EPSILON {
+                        return Err(LeibnizError::validation(
+                            "scenario epoch_et must match spacecraft state epoch when both are provided",
+                        ));
+                    }
+                }
+                crate::spacecraft::TimeTag::RelativeSeconds(state_offset) => {
+                    if state_offset.abs() > f64::EPSILON {
+                        return Err(LeibnizError::validation(
+                            "scenario epoch_et requires RelativeSeconds initial_state.time to be 0.0 at the request boundary",
+                        ));
+                    }
+                }
+                crate::spacecraft::TimeTag::Nondimensional(state_tau) => {
+                    if state_tau.abs() > f64::EPSILON {
+                        return Err(LeibnizError::validation(
+                            "scenario epoch_et requires Nondimensional initial_state.time to be 0.0 at the request boundary",
+                        ));
+                    }
+                }
             }
         }
         if !scenario
@@ -339,7 +352,6 @@ mod tests {
         polynomial::{IndexTables, algebra::C64, ops},
         scenario::{BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
-        units::GravParam,
     };
 
     fn spacecraft() -> Spacecraft {
@@ -352,7 +364,7 @@ mod tests {
 
     fn state(state_vector: Vec<f64>) -> SpacecraftState {
         SpacecraftState::from_state_vector(
-            TimeTag::RelativeSeconds(0.0),
+            TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
             crate::state_layout::StateLayout::Translational6,
             state_vector,
@@ -360,11 +372,9 @@ mod tests {
         .expect("state should build")
     }
 
-    fn two_body_scenario(mu: f64) -> Validated<ScenarioSpec> {
+    fn two_body_scenario(_mu: f64) -> Validated<ScenarioSpec> {
         ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(mu),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
@@ -536,10 +546,12 @@ mod tests {
     #[test]
     fn builder_rejects_state_dimension_mismatch() {
         let initial_state = SpacecraftState::arbitrary(
-            TimeTag::RelativeSeconds(0.0),
+            TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
+            None,
+            None,
             None,
             vec![2.0, 3.0],
         )
@@ -680,7 +692,13 @@ mod tests {
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             scenario,
             spacecraft(),
-            state(vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0]),
+            SpacecraftState::from_state_vector(
+                TimeTag::Nondimensional(0.0),
+                FrameSpec::rotating_nondimensional("EM_ROT"),
+                crate::state_layout::StateLayout::Translational6,
+                vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
+            )
+            .expect("cr3bp state should build"),
             options(
                 vec![0.0, 1.0],
                 NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
@@ -741,7 +759,7 @@ mod tests {
     fn typed_request_accepts_translational_mass_state_for_standard_dynamics() {
         let spacecraft = spacecraft();
         let state = SpacecraftState::translational_mass(
-            TimeTag::RelativeSeconds(0.0),
+            TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
             [6678.0, 0.0, 0.0],
             [0.0, 7.72585, 0.0],
@@ -773,7 +791,7 @@ mod tests {
     fn scenario_backed_custom_dynamics_requires_typed_initial_state() {
         let spacecraft = spacecraft();
         let initial_state = SpacecraftState::translational_mass(
-            TimeTag::RelativeSeconds(0.0),
+            TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
@@ -838,9 +856,7 @@ mod tests {
         )
         .expect("state should build");
         let scenario = ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
@@ -910,9 +926,7 @@ mod tests {
     fn scenario_metadata_comes_from_stored_request_scenario() {
         let mut request = base_request();
         let updated_scenario = ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(4902.800066),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(123.0),
             Some(BodyId::new("moon").expect("body id should build")),
@@ -945,9 +959,7 @@ mod tests {
         )
         .expect("state should build");
         let scenario = ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
@@ -1063,7 +1075,7 @@ mod tests {
     #[test]
     fn custom_scenario_accepts_typed_arbitrary_state_without_legacy_y0() {
         let initial_state = SpacecraftState {
-            time: TimeTag::RelativeSeconds(0.0),
+            time: TimeTag::EphemerisTime(0.0),
             frame: FrameSpec::physical("J2000"),
             state_layout: crate::state_layout::StateLayout::Arbitrary,
             position: [1.0, 2.0, 3.0],
@@ -1111,6 +1123,88 @@ mod tests {
         assert_eq!(
             request.execution_inputs().expect("inputs should derive").y0,
             initial_state.to_state_vector()
+        );
+    }
+
+    #[test]
+    fn relative_seconds_state_is_not_validated_by_raw_scenario_epoch_equality() {
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(123.0),
+            FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("relative-seconds state should build");
+
+        let err = match PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody,
+                "J2000",
+                Some(123.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            spacecraft(),
+            state,
+            options(
+                vec![0.0, 3600.0],
+                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                DiagnosticsOptions::default(),
+            ),
+            ManeuverPlan::default(),
+        ) {
+            Ok(_) => {
+                panic!("relative-seconds state should not compare directly to scenario epoch_et")
+            }
+            Err(err) => err,
+        };
+
+        assert!(
+            err.to_string().contains("RelativeSeconds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn nondimensional_state_is_not_validated_by_raw_scenario_epoch_equality() {
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::Nondimensional(123.0),
+            FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("nondimensional state should build");
+
+        let err = match PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody,
+                "J2000",
+                Some(123.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            spacecraft(),
+            state,
+            options(
+                vec![0.0, 3600.0],
+                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                DiagnosticsOptions::default(),
+            ),
+            ManeuverPlan::default(),
+        ) {
+            Ok(_) => {
+                panic!("nondimensional state should not compare directly to scenario epoch_et")
+            }
+            Err(err) => err,
+        };
+
+        assert!(
+            err.to_string().contains("Nondimensional"),
+            "unexpected error: {err}"
         );
     }
 

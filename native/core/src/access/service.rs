@@ -95,7 +95,6 @@ mod tests {
         errors::{LeibnizError, LeibnizResult},
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         spice::SpiceBackend,
-        units::GravParam,
     };
 
     #[derive(Clone, Copy)]
@@ -187,9 +186,7 @@ mod tests {
 
     fn two_body_scenario() -> crate::validation::Validated<ScenarioSpec> {
         ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(body("earth")),

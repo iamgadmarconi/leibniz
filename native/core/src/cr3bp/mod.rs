@@ -10,7 +10,7 @@ pub use equilibria::{
 };
 pub use families::{
     Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest, corrected_initial_condition,
-    halo_seed, lyapunov_seed, vertical_seed,
+    halo_seed, lyapunov_seed, propagate_periodic_orbit, vertical_seed,
 };
 pub use manifolds::{
     Cr3bpManifoldDirection, Cr3bpManifoldRequest, Cr3bpManifoldResult, GeneratedTrajectory,

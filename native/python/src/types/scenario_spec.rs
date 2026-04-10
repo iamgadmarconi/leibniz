@@ -4,7 +4,6 @@ use native_core::{
     atmosphere::{
         AtmosphereConfig, ExponentialAtmosphereConfig, WEATHER_AP_STRIDE, normalize_atmosphere_name,
     },
-    bodies::BodyRegistry,
     dynamics::perturbations::srp::EclipseModel as CoreEclipseModel,
     scenario::{
         BodyId as CoreBodyId, DragPerturbationDecl as CoreDragPerturbationDecl,
@@ -269,9 +268,7 @@ impl PyScenarioSolarRadiationPressure {
 
 #[derive(Debug, Clone, PartialEq)]
 enum PyDynamicsPayload {
-    TwoBody {
-        mu: Option<f64>,
-    },
+    TwoBody,
     Cr3bp {
         system: Option<String>,
         primary_body: Option<String>,
@@ -294,9 +291,9 @@ pub struct PyDynamicsSpec {
 #[pymethods]
 impl PyDynamicsSpec {
     #[staticmethod]
-    #[pyo3(name = "two_body", signature = (mu = None))]
-    fn py_two_body(mu: Option<f64>) -> Self {
-        mu.map_or_else(Self::symbolic_two_body, Self::two_body)
+    #[pyo3(name = "two_body")]
+    fn py_two_body() -> Self {
+        Self::two_body()
     }
 
     #[staticmethod]
@@ -516,7 +513,7 @@ impl PyScenarioSpec {
         let perturbations = extract_scenario_perturbations(py, &self.typed_perturbations)?;
 
         CoreScenarioSpec::new(
-            self.dynamics.to_core(self.central_body.as_deref())?,
+            self.dynamics.to_core()?,
             self.frame.clone(),
             self.epoch_et,
             central_body,
@@ -528,15 +525,9 @@ impl PyScenarioSpec {
 }
 
 impl PyDynamicsSpec {
-    pub(crate) fn two_body(mu: f64) -> Self {
+    pub(crate) fn two_body() -> Self {
         Self {
-            payload: PyDynamicsPayload::TwoBody { mu: Some(mu) },
-        }
-    }
-
-    pub(crate) fn symbolic_two_body() -> Self {
-        Self {
-            payload: PyDynamicsPayload::TwoBody { mu: None },
+            payload: PyDynamicsPayload::TwoBody,
         }
     }
 
@@ -577,7 +568,7 @@ impl PyDynamicsSpec {
 
     pub(crate) fn kind_name(&self) -> &'static str {
         match &self.payload {
-            PyDynamicsPayload::TwoBody { .. } => "two_body",
+            PyDynamicsPayload::TwoBody => "two_body",
             PyDynamicsPayload::Cr3bp { .. } => "cr3bp",
             PyDynamicsPayload::NBody => "nbody",
             PyDynamicsPayload::Custom { .. } => "custom",
@@ -589,20 +580,12 @@ impl PyDynamicsSpec {
     }
 
     pub(crate) fn is_two_body(&self) -> bool {
-        matches!(self.payload, PyDynamicsPayload::TwoBody { .. })
+        matches!(self.payload, PyDynamicsPayload::TwoBody)
     }
 
-    pub(crate) fn to_core(&self, central_body: Option<&str>) -> PyResult<CoreDynamicsSpec> {
+    pub(crate) fn to_core(&self) -> PyResult<CoreDynamicsSpec> {
         Ok(match &self.payload {
-            PyDynamicsPayload::TwoBody { mu } => {
-                let mu = match mu {
-                    Some(value) => *value,
-                    None => resolve_two_body_mu(central_body)?,
-                };
-                CoreDynamicsSpec::TwoBody {
-                    mu: GravParam::new(mu),
-                }
-            }
+            PyDynamicsPayload::TwoBody => CoreDynamicsSpec::TwoBody,
             PyDynamicsPayload::Cr3bp {
                 system,
                 primary_body,
@@ -647,19 +630,6 @@ impl PyDynamicsSpec {
             },
         })
     }
-}
-
-fn resolve_two_body_mu(central_body: Option<&str>) -> PyResult<f64> {
-    let body_name = central_body.ok_or_else(|| {
-        PyValueError::new_err("two_body dynamics without mu requires central_body")
-    })?;
-    let registry = BodyRegistry::default_solar_system();
-    let body = registry.get(body_name).ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "unknown central body '{body_name}' for symbolic two_body dynamics"
-        ))
-    })?;
-    Ok(body.mu_km3_s2)
 }
 
 fn extract_scenario_perturbations(
@@ -721,9 +691,9 @@ mod tests {
         },
         state_layout::StateLayout,
     };
-    use crate::types::spacecraft::{PySpacecraftSpec, PySpacecraftState};
 
     use super::*;
+    use crate::types::spacecraft::{PySpacecraftSpec, PySpacecraftState};
 
     #[test]
     fn py_scenario_spec_rejects_conflicting_epoch_sources() {
@@ -765,7 +735,7 @@ mod tests {
     fn py_scenario_spec_rejects_two_body_without_complete_world_metadata() {
         Python::initialize();
         let err = PyScenarioSpec::from_parts(
-            PyDynamicsSpec::two_body(398600.4418),
+            PyDynamicsSpec::two_body(),
             Some(vec!["earth".into(), "moon".into()]),
             None,
             Some(0.0),
@@ -780,7 +750,7 @@ mod tests {
         );
 
         let err = PyScenarioSpec::from_parts(
-            PyDynamicsSpec::two_body(398600.4418),
+            PyDynamicsSpec::two_body(),
             None,
             None,
             Some(0.0),
@@ -861,9 +831,9 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_two_body_dynamics_resolve_through_native_conversion() {
+    fn symbolic_two_body_dynamics_stay_symbolic_through_native_conversion() {
         let scenario = PyScenarioSpec::from_parts(
-            PyDynamicsSpec::symbolic_two_body(),
+            PyDynamicsSpec::two_body(),
             Some(vec!["earth".into()]),
             None,
             Some(0.0),
@@ -878,12 +848,15 @@ mod tests {
             let core = scenario
                 .to_core_scenario(py)
                 .expect("symbolic two-body scenario should convert");
-            match &core.dynamics {
-                CoreDynamicsSpec::TwoBody { mu } => {
-                    assert!((mu.raw() - 398600.4418).abs() < 1.0);
-                }
-                other => panic!("expected two-body dynamics, got {other:?}"),
-            }
+            let dynamics_debug = format!("{:?}", core.dynamics);
+            assert!(
+                dynamics_debug.contains("TwoBody"),
+                "expected two-body dynamics, got {dynamics_debug}"
+            );
+            assert!(
+                !dynamics_debug.contains("398600"),
+                "symbolic two-body DTO conversion should remain declarative until native preparation: {dynamics_debug}"
+            );
         });
     }
 

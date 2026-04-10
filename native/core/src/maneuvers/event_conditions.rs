@@ -164,15 +164,24 @@ pub(crate) fn prepare_frame_resolver(
 ) -> LeibnizResult<PreparedFrameResolver> {
     match &frame.origin {
         FrameOriginRef::IntegrationOrigin => Ok(PreparedFrameResolver::Fixed([0.0; 6])),
-        FrameOriginRef::CentralBody => Ok(match environment {
-            Some(environment) => environment
+        FrameOriginRef::CentralBody => {
+            let environment = environment.ok_or_else(|| {
+                LeibnizError::validation(
+                    "central-body frame origin requires a scenario-backed prepared environment",
+                )
+            })?;
+            let provider = environment
                 .central_body_provider()
                 .cloned()
-                .map(PreparedBodyStateSource::Provider)
-                .map(PreparedFrameResolver::Body)
-                .unwrap_or(PreparedFrameResolver::Fixed([0.0; 6])),
-            None => PreparedFrameResolver::Fixed([0.0; 6]),
-        }),
+                .ok_or_else(|| {
+                    LeibnizError::validation(
+                        "prepared environment does not expose a central-body provider",
+                    )
+                })?;
+            Ok(PreparedFrameResolver::Body(
+                PreparedBodyStateSource::Provider(provider),
+            ))
+        }
         FrameOriginRef::Body(body_name) => {
             let environment = environment.ok_or_else(|| {
                 LeibnizError::validation(format!(
@@ -189,31 +198,47 @@ pub(crate) fn prepare_event_condition(
     condition: &EventCondition,
     environment: Option<&ResolvedEnvironment>,
 ) -> LeibnizResult<PreparedEventCondition> {
-    let default_frame = prepare_default_event_frame(environment);
-    let mu = prepared_event_mu(environment);
     match condition {
         EventCondition::Periapsis => Ok(PreparedEventCondition::Periapsis {
-            frame: default_frame,
+            frame: prepare_default_event_frame(
+                condition,
+                require_environment(condition, environment)?,
+            )?,
         }),
         EventCondition::Apoapsis => Ok(PreparedEventCondition::Apoapsis {
-            frame: default_frame,
+            frame: prepare_default_event_frame(
+                condition,
+                require_environment(condition, environment)?,
+            )?,
         }),
         EventCondition::AscendingNode => Ok(PreparedEventCondition::AscendingNode {
-            frame: default_frame,
+            frame: prepare_default_event_frame(
+                condition,
+                require_environment(condition, environment)?,
+            )?,
         }),
         EventCondition::DescendingNode => Ok(PreparedEventCondition::DescendingNode {
-            frame: default_frame,
+            frame: prepare_default_event_frame(
+                condition,
+                require_environment(condition, environment)?,
+            )?,
         }),
         EventCondition::TrueAnomaly { angle_deg } => Ok(PreparedEventCondition::TrueAnomaly {
-            frame: default_frame,
-            mu,
+            frame: prepare_default_event_frame(
+                condition,
+                require_environment(condition, environment)?,
+            )?,
+            mu: prepared_event_mu(condition, require_environment(condition, environment)?)?,
             target_rad: angle_deg.to_radians(),
         }),
         EventCondition::Radius {
             radius_km,
             direction,
         } => Ok(PreparedEventCondition::Radius {
-            frame: default_frame,
+            frame: prepare_default_event_frame(
+                condition,
+                require_environment(condition, environment)?,
+            )?,
             radius_km: *radius_km,
             direction: direction.to_direction_int(),
         }),
@@ -445,11 +470,10 @@ fn require_environment<'a>(
     })
 }
 
-fn prepare_default_event_frame(environment: Option<&ResolvedEnvironment>) -> PreparedFrameResolver {
-    let Some(environment) = environment else {
-        return PreparedFrameResolver::Fixed([0.0; 6]);
-    };
-
+fn prepare_default_event_frame(
+    condition: &EventCondition,
+    environment: &ResolvedEnvironment,
+) -> LeibnizResult<PreparedFrameResolver> {
     let bodies = environment
         .body_order()
         .iter()
@@ -465,7 +489,9 @@ fn prepare_default_event_frame(environment: Option<&ResolvedEnvironment>) -> Pre
         .collect::<Vec<_>>();
 
     if bodies.is_empty() {
-        return PreparedFrameResolver::Fixed([0.0; 6]);
+        return Err(LeibnizError::validation(format!(
+            "{condition:?} requires a prepared environment with resolved body providers"
+        )));
     }
 
     let central_body_index = environment.central_body_id().and_then(|central_body_id| {
@@ -476,21 +502,30 @@ fn prepare_default_event_frame(environment: Option<&ResolvedEnvironment>) -> Pre
             .position(|body_id| body_id == central_body_id)
     });
 
-    PreparedFrameResolver::Dominant(PreparedDominantBodyResolver {
-        fallback_origin_state: [0.0; 6],
-        central_body_index,
-        bodies: Arc::from(bodies),
-    })
+    Ok(PreparedFrameResolver::Dominant(
+        PreparedDominantBodyResolver {
+            fallback_origin_state: [0.0; 6],
+            central_body_index,
+            bodies: Arc::from(bodies),
+        },
+    ))
 }
 
-fn prepared_event_mu(environment: Option<&ResolvedEnvironment>) -> f64 {
-    match environment.map(ResolvedEnvironment::dynamics) {
-        Some(crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu }) => *mu,
-        Some(crate::dynamics::providers::ResolvedDynamicsData::NBody(data)) => data.central_mu,
-        Some(crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { mass_ratio, .. }) => {
-            *mass_ratio
+fn prepared_event_mu(
+    condition: &EventCondition,
+    environment: &ResolvedEnvironment,
+) -> LeibnizResult<f64> {
+    match environment.dynamics() {
+        crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu } => Ok(*mu),
+        crate::dynamics::providers::ResolvedDynamicsData::NBody(data) => Ok(data.central_mu),
+        crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
+            Ok(*mass_ratio)
         }
-        _ => 398_600.4418,
+        crate::dynamics::providers::ResolvedDynamicsData::None => {
+            Err(LeibnizError::validation(format!(
+                "{condition:?} requires a prepared environment with resolved gravitational semantics"
+            )))
+        }
     }
 }
 
@@ -707,7 +742,9 @@ fn conical_shadow_factor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maneuvers::CrossingDirection;
+    use crate::maneuvers::{
+        BurnFrame, CrossingDirection, EventCondition, FrameOriginRef, FrameReference,
+    };
 
     const MU_EARTH: f64 = 398_600.4418;
 
@@ -760,5 +797,39 @@ mod tests {
         let v = (MU_EARTH / r).sqrt() * 1.1;
         let nu = true_anomaly_from_rv([r, 0.0, 0.0], [0.0, v, 0.0], MU_EARTH);
         assert!(nu.abs() < 0.01 || (nu - std::f64::consts::TAU).abs() < 0.01);
+    }
+
+    #[test]
+    fn prepare_frame_resolver_rejects_central_body_origin_without_environment() {
+        let err = match prepare_frame_resolver(
+            &FrameReference::new(BurnFrame::Vnb, FrameOriginRef::CentralBody),
+            None,
+        ) {
+            Ok(_) => panic!("central-body frame origin should require a prepared environment"),
+            Err(err) => err.to_string(),
+        };
+
+        assert!(err.contains("scenario-backed prepared environment"));
+    }
+
+    #[test]
+    fn prepare_event_condition_rejects_periapsis_without_environment() {
+        let err = match prepare_event_condition(&EventCondition::Periapsis, None) {
+            Ok(_) => panic!("periapsis should require a prepared environment"),
+            Err(err) => err.to_string(),
+        };
+
+        assert!(err.contains("scenario-backed prepared environment"));
+    }
+
+    #[test]
+    fn prepare_event_condition_rejects_true_anomaly_without_environment() {
+        let err =
+            match prepare_event_condition(&EventCondition::TrueAnomaly { angle_deg: 45.0 }, None) {
+                Ok(_) => panic!("true anomaly should require a prepared environment"),
+                Err(err) => err.to_string(),
+            };
+
+        assert!(err.contains("scenario-backed prepared environment"));
     }
 }

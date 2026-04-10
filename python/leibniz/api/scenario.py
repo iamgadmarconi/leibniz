@@ -17,7 +17,6 @@ class TwoBodyDynamics:
     """Keplerian two-body dynamics around a central body."""
 
     type: str = "two_body"
-    mu: Optional[float] = None
 
 
 @dataclass
@@ -108,10 +107,7 @@ class Scenario:
 
         body_names = self.body_names
         if isinstance(self._dynamics, TwoBodyDynamics):
-            if self._dynamics.mu is None:
-                native_dynamics = _native.PyDynamicsSpec.two_body()
-            else:
-                native_dynamics = _native.PyDynamicsSpec.two_body(self._dynamics.mu)
+            native_dynamics = _native.PyDynamicsSpec.two_body()
         elif isinstance(self._dynamics, CR3BPDynamics):
             native_dynamics = _native.PyDynamicsSpec.cr3bp(self._dynamics.system, self._dynamics.mu)
         elif isinstance(self._dynamics, NBodyDynamics):
@@ -179,15 +175,16 @@ class Scenario:
         self._central_body = key
         return self
 
-    def set_two_body(self, *, mu: Optional[float] = None, body: Optional[str] = None) -> Scenario:
-        if body is not None:
-            self.get_body(body)
-            if self._central_body is None:
-                self._central_body = body.strip().lower()
-        if mu is None:
-            if body is None:
-                raise ValidationError("Provide either mu or a body name for two-body dynamics.")
-        self._dynamics = TwoBodyDynamics(mu=mu)
+    def set_two_body(self, *, body: Optional[str] = None) -> Scenario:
+        resolved_body = body.strip().lower() if body is not None else self._central_body
+        if resolved_body is None:
+            raise ValidationError(
+                "Provide a body name for declarative two-body dynamics or set central_body first."
+            )
+        self.get_body(resolved_body)
+        if self._central_body is None:
+            self._central_body = resolved_body
+        self._dynamics = TwoBodyDynamics()
         return self
 
     def set_nbody(self, *, frame: Optional[str] = None) -> Scenario:

@@ -8,7 +8,10 @@ use crate::{
     dynamics::{Cr3bpScaling, DynamicsModel, cr3bp::Cr3bp},
     errors::{LeibnizError, LeibnizResult},
     events::SurfaceEvent,
+    integrators::{IntegratorConfig, IntegratorMethod},
+    maneuvers::types::ManeuverPlan,
     poincare::singlehit::{SingleHitSearchSpec, find_crossing_in_window},
+    propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationService},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,6 +378,34 @@ pub fn corrected_initial_condition(
     })
 }
 
+pub fn propagate_periodic_orbit(
+    mu: f64,
+    initial_state: [f64; 6],
+    period: f64,
+    propagation_steps: usize,
+) -> LeibnizResult<Vec<[f64; 6]>> {
+    if propagation_steps == 0 {
+        return Err(LeibnizError::validation(
+            "propagation_steps must be greater than zero",
+        ));
+    }
+
+    let t_eval: Vec<f64> = (0..=propagation_steps)
+        .map(|idx| period * idx as f64 / propagation_steps as f64)
+        .collect();
+    let prepared = PropagationService::prepare_custom_model(
+        Box::new(Cr3bp::new(mu, None)),
+        initial_state.to_vec(),
+        t_eval,
+        periodic_orbit_integrator_config(),
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+        ManeuverPlan::default(),
+    )?;
+    let response = PropagationService::run(prepared)?;
+    unpack_periodic_orbit_states(response.trajectory.states_flat())
+}
+
 pub fn initial_seed(request: OrbitFamilySeedRequest) -> LeibnizResult<[f64; 6]> {
     match request.family {
         Cr3bpPeriodicOrbitFamily::Halo => halo_seed(
@@ -426,6 +457,32 @@ pub fn correction_spec(
         spec.line_search.enabled = false;
     }
     Ok(spec)
+}
+
+fn periodic_orbit_integrator_config() -> IntegratorConfig {
+    IntegratorConfig {
+        method: IntegratorMethod::Dop853,
+        order: 8,
+        rtol: 1.0e-10,
+        atol: 1.0e-10,
+        max_step: 1.0e-2,
+        min_step: 1.0e-12,
+        max_steps: crate::propagation::MAX_INTEGRATOR_STEPS,
+    }
+}
+
+fn unpack_periodic_orbit_states(flat: &[f64]) -> LeibnizResult<Vec<[f64; 6]>> {
+    if flat.len() % 6 != 0 {
+        return Err(LeibnizError::Runtime("state history is not 6D".into()));
+    }
+    Ok(flat
+        .chunks_exact(6)
+        .map(|chunk| {
+            let mut out = [0.0; 6];
+            out.copy_from_slice(chunk);
+            out
+        })
+        .collect())
 }
 
 struct CollinearThirdOrderCoefficients {
