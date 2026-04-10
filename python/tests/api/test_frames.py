@@ -5,11 +5,10 @@ import numpy as np
 
 import leibniz._native as _native
 from leibniz.api.context import Context
-from leibniz.api.scenario import Scenario
-from leibniz.api.spacecraft import Spacecraft, SpacecraftState
 from leibniz.api.propagator import Propagator
 from leibniz.api.frames import Frames, GroundTrack
-from leibniz.api.results import TrajectoryResult
+from leibniz.api.scenario import Scenario
+from leibniz.api.spacecraft import Spacecraft, SpacecraftState
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -141,17 +140,16 @@ class TestFrameTransform:
 
 
 # ---------------------------------------------------------------------------
-# Frame transforms via TrajectoryResult wrapper
+# Frame transforms via canonical Trajectory
 # ---------------------------------------------------------------------------
 
 
-class TestFrameTransformWrapped:
+class TestFrameTransformCanonicalTrajectory:
     def test_lvlh_result_type(self, leo_trajectory):
         frames = Frames("earth")
         transformed = frames.transform(leo_trajectory, "lvlh", ctx=_ctx())
-        result = TrajectoryResult(transformed)
-        assert isinstance(result, TrajectoryResult)
-        assert result.num_points == 200
+        assert isinstance(transformed, _native.Trajectory)
+        assert transformed.n_points == 200
 
     def test_transformed_states_differ(self, leo_trajectory):
         frames = Frames("earth")

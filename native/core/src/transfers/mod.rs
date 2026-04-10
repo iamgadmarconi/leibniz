@@ -15,7 +15,7 @@ pub use lambert::{
 };
 pub use manifold::{
     ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
-    ManifoldConnectionsSpec, TrajectoryStateSamples, TrajectoryTimeDirection,
+    ManifoldConnectionsSpec, TrajectoryTimeDirection,
 };
 pub use registry::{TransferStrategyDescriptor, TransferStrategyId};
 pub use request::TransferRequest;

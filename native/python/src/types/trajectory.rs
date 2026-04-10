@@ -50,6 +50,35 @@ fn translational_offsets(state_layout: StateLayout, projection: &str) -> PyResul
     }
 }
 
+fn translational_projection_flat(
+    trajectory: &CoreTrajectory,
+    projection: &str,
+) -> PyResult<Vec<f64>> {
+    let (position_offset, velocity_offset) =
+        translational_offsets(trajectory.metadata().state_layout, projection)?;
+    let dim = trajectory.dim();
+    if dim < velocity_offset + 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{projection} requires at least {} state components, but trajectory has dim={dim}",
+            velocity_offset + 3
+        )));
+    }
+
+    let n = trajectory.n_points();
+    let flat = trajectory.states_flat();
+    let mut out = Vec::with_capacity(n * 6);
+    for i in 0..n {
+        let base = i * dim;
+        out.push(flat[base + position_offset]);
+        out.push(flat[base + position_offset + 1]);
+        out.push(flat[base + position_offset + 2]);
+        out.push(flat[base + velocity_offset]);
+        out.push(flat[base + velocity_offset + 1]);
+        out.push(flat[base + velocity_offset + 2]);
+    }
+    Ok(out)
+}
+
 #[pymethods]
 impl Trajectory {
     // ------------------------------------------------------------------
@@ -310,6 +339,18 @@ impl Trajectory {
         Ok(PySpacecraftState::from_core_state(state))
     }
 
+    /// Project the interpolated state onto position components at time ``t``.
+    fn position_at<'py>(&self, py: Python<'py>, t: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let state = self.inner.state_at(t).map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, state.position.to_vec()))
+    }
+
+    /// Project the interpolated state onto velocity components at time ``t``.
+    fn velocity_at<'py>(&self, py: Python<'py>, t: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let state = self.inner.state_at(t).map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, state.velocity.to_vec()))
+    }
+
     /// Materialize the first trajectory knot as a typed spacecraft state.
     fn initial_state(&self) -> PyResult<PySpacecraftState> {
         let state = self.inner.initial_state().map_err(to_py_err)?;
@@ -320,6 +361,81 @@ impl Trajectory {
     fn final_state(&self) -> PyResult<PySpacecraftState> {
         let state = self.inner.final_state().map_err(to_py_err)?;
         Ok(PySpacecraftState::from_core_state(state))
+    }
+
+    /// Radius magnitude over the trajectory's translational projection.
+    fn radius<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let projection = translational_projection_flat(&self.inner, "radius")?;
+        let quantities = native_core::trajectory::compute_trajectory_quantities(
+            &projection,
+            self.inner.n_points(),
+            None,
+        );
+        Ok(PyArray1::from_vec(py, quantities.radius))
+    }
+
+    /// Speed magnitude over the trajectory's translational projection.
+    fn speed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let projection = translational_projection_flat(&self.inner, "speed")?;
+        let quantities = native_core::trajectory::compute_trajectory_quantities(
+            &projection,
+            self.inner.n_points(),
+            None,
+        );
+        Ok(PyArray1::from_vec(py, quantities.speed))
+    }
+
+    /// Specific orbital energy over the trajectory's translational projection.
+    fn specific_energy<'py>(
+        &self,
+        py: Python<'py>,
+        mu: f64,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let projection = translational_projection_flat(&self.inner, "specific_energy")?;
+        let quantities = native_core::trajectory::compute_trajectory_quantities(
+            &projection,
+            self.inner.n_points(),
+            Some(mu),
+        );
+        let energy = quantities.specific_energy.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "specific_energy requires an explicit gravitational parameter mu",
+            )
+        })?;
+        Ok(PyArray1::from_vec(py, energy))
+    }
+
+    /// Angular momentum vectors over the trajectory's translational projection.
+    fn angular_momentum<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let projection = translational_projection_flat(&self.inner, "angular_momentum")?;
+        let quantities = native_core::trajectory::compute_trajectory_quantities(
+            &projection,
+            self.inner.n_points(),
+            None,
+        );
+        flat_to_pyarray2(
+            py,
+            quantities.angular_momentum_flat,
+            self.inner.n_points(),
+            3,
+        )
+    }
+
+    /// Angular momentum magnitude over the trajectory's translational projection.
+    fn angular_momentum_magnitude<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let projection = translational_projection_flat(&self.inner, "angular_momentum_magnitude")?;
+        let quantities = native_core::trajectory::compute_trajectory_quantities(
+            &projection,
+            self.inner.n_points(),
+            None,
+        );
+        Ok(PyArray1::from_vec(
+            py,
+            quantities.angular_momentum_magnitude,
+        ))
     }
 
     // ------------------------------------------------------------------
@@ -436,6 +552,11 @@ impl Trajectory {
         Ok(Trajectory { inner: result })
     }
 
+    /// Resample the trajectory at explicit target times.
+    fn resample_at(&self, target_times: PyReadonlyArray1<'_, f64>) -> PyResult<Trajectory> {
+        self.sample_at(target_times)
+    }
+
     /// Resample the trajectory to ``num_points`` uniformly-spaced time values.
     ///
     /// Uses Hermite interpolation when derivative data is available.
@@ -461,6 +582,11 @@ impl Trajectory {
     fn window(&self, t_start: f64, t_end: f64) -> PyResult<Trajectory> {
         let result = self.inner.window(t_start, t_end).map_err(to_py_err)?;
         Ok(Trajectory { inner: result })
+    }
+
+    /// Extract a time window using the canonical trajectory windowing path.
+    fn slice(&self, t_start: f64, t_end: f64) -> PyResult<Trajectory> {
+        self.window(t_start, t_end)
     }
 
     /// Interpolate the state at a single time value ``t``.
@@ -502,6 +628,10 @@ impl Trajectory {
             self.inner.dim(),
             self.inner.frame(),
         )
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.n_points()
     }
 }
 
@@ -785,6 +915,43 @@ mod tests {
             assert_eq!(
                 velocities.readonly().as_array().to_owned().into_raw_vec(),
                 vec![1.0, 7.5, 0.5, 1.5, 7.0, 0.25,]
+            );
+        });
+    }
+
+    #[test]
+    fn position_at_and_velocity_at_return_numpy_vectors() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let (times, states) = sample_arrays(py);
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "translational6")
+                .expect("kwargs should accept state_layout");
+
+            let trajectory = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect("constructor should accept translational6 layout");
+
+            let position = trajectory
+                .call_method1("position_at", (0.0,))
+                .expect("trajectory should expose position_at")
+                .extract::<Bound<'_, PyArray1<f64>>>()
+                .expect("position_at should return a numpy array");
+            let velocity = trajectory
+                .call_method1("velocity_at", (0.0,))
+                .expect("trajectory should expose velocity_at")
+                .extract::<Bound<'_, PyArray1<f64>>>()
+                .expect("velocity_at should return a numpy array");
+
+            assert_eq!(
+                position.readonly().as_array().to_owned().into_raw_vec(),
+                vec![1.0, 2.0, 3.0]
+            );
+            assert_eq!(
+                velocity.readonly().as_array().to_owned().into_raw_vec(),
+                vec![4.0, 5.0, 6.0]
             );
         });
     }

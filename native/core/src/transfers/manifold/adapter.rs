@@ -6,6 +6,7 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     events::{SectionHit, SurfaceEvent},
     poincare::synodic::{TrajectorySamples, detect_trajectories},
+    trajectory::Trajectory,
 };
 
 #[derive(Debug, Clone)]
@@ -13,6 +14,13 @@ pub(crate) struct SectionData {
     pub points: Vec<[f64; 2]>,
     pub states: Vec<[f64; 6]>,
     pub trajectory_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedTrajectorySamples {
+    times: Vec<f64>,
+    states: Vec<[f64; 6]>,
+    trajectory_index: usize,
 }
 
 pub(crate) fn extract_sections(
@@ -32,18 +40,44 @@ fn extract_branch_section(
         &section.surface,
         corrected_direction(section.surface.direction(), branch.time_direction),
     );
-    let trajectories = branch
+    let prepared = branch
         .trajectories
         .iter()
         .enumerate()
-        .map(|(trajectory_index, trajectory)| TrajectorySamples {
+        .map(|(trajectory_index, trajectory)| {
+            prepare_trajectory_samples(trajectory, trajectory_index)
+        })
+        .collect::<LeibnizResult<Vec<_>>>()?;
+    let trajectories = prepared
+        .iter()
+        .map(|trajectory| TrajectorySamples {
             times: &trajectory.times,
             states: &trajectory.states,
-            trajectory_index,
+            trajectory_index: trajectory.trajectory_index,
         })
         .collect::<Vec<_>>();
     let hits = detect_trajectories(&trajectories, &corrected_surface, section.detection)?;
     section_data_from_hits(&hits)
+}
+
+fn prepare_trajectory_samples(
+    trajectory: &Trajectory,
+    trajectory_index: usize,
+) -> LeibnizResult<PreparedTrajectorySamples> {
+    let states = trajectory
+        .states_flat()
+        .chunks_exact(6)
+        .map(|chunk| {
+            let mut state = [0.0; 6];
+            state.copy_from_slice(chunk);
+            state
+        })
+        .collect();
+    Ok(PreparedTrajectorySamples {
+        times: trajectory.times().to_vec(),
+        states,
+        trajectory_index,
+    })
 }
 
 fn corrected_direction(
@@ -101,7 +135,33 @@ fn section_data_from_hits(hits: &[SectionHit]) -> LeibnizResult<SectionData> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::poincare::synodic::{SampleInterpolation, SynodicDetectionSpec};
+    use crate::{
+        dynamics::context::{StateLayout, UnitSystem},
+        poincare::synodic::{SampleInterpolation, SynodicDetectionSpec},
+        trajectory::{Frame, Trajectory, TrajectoryMetadata},
+    };
+
+    fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> Trajectory {
+        let mut flat = Vec::with_capacity(12);
+        for state in states {
+            flat.extend_from_slice(&state);
+        }
+        Trajectory::new(
+            times.to_vec(),
+            flat,
+            6,
+            Frame::cr3bp_synodic("earth", "moon"),
+            UnitSystem::Nondimensional,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("test trajectory should build")
+    }
 
     fn section_spec() -> ManifoldConnectionsSectionSpec {
         ManifoldConnectionsSectionSpec {
@@ -122,13 +182,13 @@ mod tests {
     #[test]
     fn flips_direction_for_backward_branches() {
         let branch = ManifoldConnectionsBranchSpec {
-            trajectories: vec![super::super::types::TrajectoryStateSamples {
-                times: vec![0.0, 1.0],
-                states: vec![
+            trajectories: vec![trajectory(
+                [0.0, 1.0],
+                [
                     [1.0, 2.0, 0.0, 0.0, 3.0, 0.0],
                     [-1.0, 4.0, 0.0, 0.0, 5.0, 0.0],
                 ],
-            }],
+            )],
             time_direction: TrajectoryTimeDirection::Backward,
         };
         let data = extract_branch_section(&branch, &section_spec()).unwrap();

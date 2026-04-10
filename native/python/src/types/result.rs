@@ -166,44 +166,215 @@ impl ManeuverExecutionReport {
     }
 }
 
-#[pyclass(from_py_object)]
+#[pyclass(name = "EventOutcome", from_py_object)]
 #[derive(Debug, Clone)]
-pub struct PropagationResult {
-    pub(crate) event_hit: bool,
-    pub(crate) event_time: Option<f64>,
-    pub(crate) event_state: Option<Vec<f64>>,
-    pub(crate) event_edge: Option<String>,
-    pub(crate) event_value: Option<f64>,
-    pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
-    pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
-    pub(crate) trajectory: Trajectory,
+pub struct PyEventOutcome {
+    pub(crate) time: f64,
+    pub(crate) state: Vec<f64>,
+    pub(crate) edge: String,
+    pub(crate) value: f64,
 }
 
 #[pymethods]
-impl PropagationResult {
+impl PyEventOutcome {
     #[getter]
-    fn event_hit(&self) -> bool {
-        self.event_hit
-    }
-    #[getter]
-    fn event_time(&self) -> Option<f64> {
-        self.event_time
+    fn time(&self) -> f64 {
+        self.time
     }
 
     #[getter]
-    fn event_state<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
-        self.event_state
-            .as_ref()
-            .map(|v| PyArray1::from_vec(py, v.clone()))
+    fn state<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.state.clone())
     }
 
     #[getter]
-    fn event_edge(&self) -> Option<String> {
-        self.event_edge.clone()
+    fn edge(&self) -> String {
+        self.edge.clone()
     }
+
     #[getter]
-    fn event_value(&self) -> Option<f64> {
-        self.event_value
+    fn value(&self) -> f64 {
+        self.value
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("time", self.time)?;
+        d.set_item("state", self.state(py))?;
+        d.set_item("edge", self.edge.clone())?;
+        d.set_item("value", self.value)?;
+        Ok(d)
+    }
+}
+
+impl PyEventOutcome {
+    fn from_core(event: native_core::propagation::service::EventOutcome) -> Self {
+        Self {
+            time: event.time,
+            state: event.state,
+            edge: match event.edge {
+                native_core::events::EventEdge::Rising => "rising".to_string(),
+                native_core::events::EventEdge::Falling => "falling".to_string(),
+                native_core::events::EventEdge::AtSurface => "at_surface".to_string(),
+            },
+            value: event.value,
+        }
+    }
+}
+
+#[pyclass(name = "CacheStats", from_py_object)]
+#[derive(Debug, Clone, Copy)]
+pub struct PyCacheStats {
+    pub(crate) hits: usize,
+    pub(crate) misses: usize,
+    pub(crate) evictions: usize,
+    pub(crate) entries: usize,
+}
+
+#[pymethods]
+impl PyCacheStats {
+    #[getter]
+    fn hits(&self) -> usize {
+        self.hits
+    }
+
+    #[getter]
+    fn misses(&self) -> usize {
+        self.misses
+    }
+
+    #[getter]
+    fn evictions(&self) -> usize {
+        self.evictions
+    }
+
+    #[getter]
+    fn entries(&self) -> usize {
+        self.entries
+    }
+
+    fn total_lookups(&self) -> usize {
+        self.hits + self.misses
+    }
+
+    fn hit_rate(&self) -> f64 {
+        let total = self.total_lookups();
+        if total == 0 {
+            0.0
+        } else {
+            self.hits as f64 / total as f64
+        }
+    }
+
+    fn miss_rate(&self) -> f64 {
+        let total = self.total_lookups();
+        if total == 0 {
+            0.0
+        } else {
+            self.misses as f64 / total as f64
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.hits == 0 && self.misses == 0
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("hits", self.hits)?;
+        d.set_item("misses", self.misses)?;
+        d.set_item("evictions", self.evictions)?;
+        d.set_item("entries", self.entries)?;
+        d.set_item("total_lookups", self.total_lookups())?;
+        d.set_item("hit_rate", self.hit_rate())?;
+        d.set_item("miss_rate", self.miss_rate())?;
+        Ok(d)
+    }
+}
+
+impl PyCacheStats {
+    fn from_core(stats: native_core::dynamics::cache::CacheStats) -> Self {
+        Self {
+            hits: stats.hits,
+            misses: stats.misses,
+            evictions: stats.evictions,
+            entries: stats.entries,
+        }
+    }
+}
+
+#[pyclass(name = "ProviderCacheStats", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyProviderCacheStats {
+    pub(crate) sun: Option<PyCacheStats>,
+    pub(crate) central_body: Option<PyCacheStats>,
+    pub(crate) rotation: Option<PyCacheStats>,
+}
+
+#[pymethods]
+impl PyProviderCacheStats {
+    #[getter]
+    fn sun(&self) -> Option<PyCacheStats> {
+        self.sun
+    }
+
+    #[getter]
+    fn central_body(&self) -> Option<PyCacheStats> {
+        self.central_body
+    }
+
+    #[getter]
+    fn rotation(&self) -> Option<PyCacheStats> {
+        self.rotation
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        if let Some(stats) = self.sun {
+            d.set_item("sun", stats.to_dict(py)?)?;
+        }
+        if let Some(stats) = self.central_body {
+            d.set_item("central_body", stats.to_dict(py)?)?;
+        }
+        if let Some(stats) = self.rotation {
+            d.set_item("rotation", stats.to_dict(py)?)?;
+        }
+        Ok(d)
+    }
+}
+
+impl PyProviderCacheStats {
+    fn from_core(stats: native_core::dynamics::providers::ProviderCacheStats) -> Self {
+        Self {
+            sun: stats.sun.map(PyCacheStats::from_core),
+            central_body: stats.central_body.map(PyCacheStats::from_core),
+            rotation: stats.rotation.map(PyCacheStats::from_core),
+        }
+    }
+}
+
+#[pyclass(name = "PropagationResponse", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PropagationResponse {
+    pub(crate) trajectory: Trajectory,
+    pub(crate) event: Option<PyEventOutcome>,
+    pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
+    pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
+    pub(crate) resolved_maneuver_epochs: Vec<f64>,
+    pub(crate) provider_cache_stats: PyProviderCacheStats,
+    pub(crate) egm_cache_stats: PyCacheStats,
+}
+
+#[pymethods]
+impl PropagationResponse {
+    #[getter]
+    fn trajectory(&self) -> Trajectory {
+        self.trajectory.clone()
+    }
+
+    #[getter]
+    fn event(&self) -> Option<PyEventOutcome> {
+        self.event.clone()
     }
 
     #[getter]
@@ -217,64 +388,81 @@ impl PropagationResult {
     }
 
     #[getter]
-    fn trajectory(&self) -> Trajectory {
-        self.trajectory.clone()
+    fn resolved_maneuver_epochs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.resolved_maneuver_epochs.clone())
     }
 
-    /// Escape hatch for JSON serialization in server routes.
+    #[getter]
+    fn provider_cache_stats(&self) -> PyProviderCacheStats {
+        self.provider_cache_stats.clone()
+    }
+
+    #[getter]
+    fn egm_cache_stats(&self) -> PyCacheStats {
+        self.egm_cache_stats
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         let trajectory = Py::new(py, self.trajectory.clone())?;
         d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
-        d.set_item("event_hit", self.event_hit)?;
-        d.set_item("event_time", self.event_time)?;
-        d.set_item("event_state", self.event_state(py))?;
-        d.set_item("event_edge", &self.event_edge)?;
-        d.set_item("event_value", self.event_value)?;
+        if let Some(event) = &self.event {
+            d.set_item("event", event.to_dict(py)?)?;
+        }
         if let Some(report) = &self.maneuver_report {
             d.set_item("maneuver_report", report.to_dict(py)?)?;
         }
         if let Some(diag) = &self.accel_diagnostics {
             d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
         }
+        d.set_item(
+            "resolved_maneuver_epochs",
+            self.resolved_maneuver_epochs(py),
+        )?;
+        d.set_item(
+            "provider_cache_stats",
+            self.provider_cache_stats.to_dict(py)?,
+        )?;
+        d.set_item("egm_cache_stats", self.egm_cache_stats.to_dict(py)?)?;
         Ok(d)
     }
 
     fn __repr__(&self) -> String {
+        let diag = if self.accel_diagnostics.is_some() {
+            "with diagnostics"
+        } else {
+            "no diagnostics"
+        };
+        let maneuvers = self
+            .maneuver_report
+            .as_ref()
+            .map(|report| format!(", {} maneuver outcomes", report.outcomes.len()))
+            .unwrap_or_default();
         format!(
-            "PropagationResult(n_points={}, dim={})",
+            "PropagationResponse({} points, {}{})",
             self.trajectory.inner.n_points(),
-            self.trajectory.inner.dim()
+            diag,
+            maneuvers
         )
     }
 }
 
-impl PropagationResult {
+impl PropagationResponse {
     pub(crate) fn from_response(
         resp: native_core::propagation::service::PropagationResponse,
     ) -> Self {
-        let event_hit = resp.event.is_some();
-        let event_time = resp.event.as_ref().map(|e| e.time);
-        let event_edge = resp.event.as_ref().map(|e| match e.edge {
-            native_core::events::EventEdge::Rising => "rising".to_string(),
-            native_core::events::EventEdge::Falling => "falling".to_string(),
-            native_core::events::EventEdge::AtSurface => "at_surface".to_string(),
-        });
-        let event_value = resp.event.as_ref().map(|e| e.value);
-        let event_state = resp.event.map(|e| e.state);
         Self {
-            event_hit,
-            event_time,
-            event_state,
-            event_edge,
-            event_value,
+            trajectory: Trajectory {
+                inner: resp.trajectory,
+            },
+            event: resp.event.map(PyEventOutcome::from_core),
             maneuver_report: resp.maneuver_report.map(ManeuverExecutionReport::from_core),
             accel_diagnostics: resp
                 .accel_diagnostics
                 .map(AccelerationDiagnostics::from_core),
-            trajectory: Trajectory {
-                inner: resp.trajectory,
-            },
+            resolved_maneuver_epochs: resp.resolved_maneuver_epochs,
+            provider_cache_stats: PyProviderCacheStats::from_core(resp.provider_cache_stats),
+            egm_cache_stats: PyCacheStats::from_core(resp.egm_cache_stats),
         }
     }
 }
@@ -474,25 +662,65 @@ impl AccelerationDiagnostics {
 // Batch propagation result
 // ---------------------------------------------------------------------------
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(name = "BatchItemResult", frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
-pub struct BatchPropagationResult {
-    pub(crate) results: Vec<Option<PropagationResult>>,
-    pub(crate) errors: Vec<Option<String>>,
+pub struct BatchItemResult {
+    pub(crate) response: Option<PropagationResponse>,
+    pub(crate) error: Option<String>,
+}
+
+#[pymethods]
+impl BatchItemResult {
+    #[getter]
+    fn response(&self) -> Option<PropagationResponse> {
+        self.response.clone()
+    }
+
+    #[getter]
+    fn error(&self) -> Option<String> {
+        self.error.clone()
+    }
+
+    fn is_ok(&self) -> bool {
+        self.response.is_some()
+    }
+
+    fn is_err(&self) -> bool {
+        self.error.is_some()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        if let Some(response) = &self.response {
+            d.set_item("response", response.to_dict(py)?)?;
+        }
+        d.set_item("error", self.error.clone())?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        match (&self.response, &self.error) {
+            (Some(_), None) => "BatchItemResult(ok)".to_string(),
+            (None, Some(error)) => format!("BatchItemResult(err={error})"),
+            _ => "BatchItemResult(empty)".to_string(),
+        }
+    }
+}
+
+#[pyclass(name = "BatchPropagationResponse", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct BatchPropagationResponse {
+    pub(crate) results: Vec<BatchItemResult>,
     pub(crate) wall_time_ms: f64,
     pub(crate) success_count: usize,
     pub(crate) failure_count: usize,
 }
 
 #[pymethods]
-impl BatchPropagationResult {
+impl BatchPropagationResponse {
     #[getter]
-    fn results(&self) -> Vec<Option<PropagationResult>> {
+    fn results(&self) -> Vec<BatchItemResult> {
         self.results.clone()
-    }
-    #[getter]
-    fn errors(&self) -> Vec<Option<String>> {
-        self.errors.clone()
     }
     #[getter]
     fn wall_time_ms(&self) -> f64 {
@@ -509,22 +737,11 @@ impl BatchPropagationResult {
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let results_list = pyo3::types::PyList::empty(py);
-        for r in &self.results {
-            match r {
-                Some(item) => results_list.append(item.to_dict(py)?)?,
-                None => results_list.append(py.None())?,
-            }
-        }
-        let errors_list = pyo3::types::PyList::empty(py);
-        for e in &self.errors {
-            match e {
-                Some(s) => errors_list.append(s)?,
-                None => errors_list.append(py.None())?,
-            }
+        for item in &self.results {
+            results_list.append(item.to_dict(py)?)?;
         }
         let d = PyDict::new(py);
         d.set_item("results", results_list)?;
-        d.set_item("errors", errors_list)?;
         d.set_item("wall_time_ms", self.wall_time_ms)?;
         d.set_item("success_count", self.success_count)?;
         d.set_item("failure_count", self.failure_count)?;
@@ -533,7 +750,7 @@ impl BatchPropagationResult {
 
     fn __repr__(&self) -> String {
         format!(
-            "BatchPropagationResult(success={}, failure={})",
+            "BatchPropagationResponse(success={}, failure={})",
             self.success_count, self.failure_count
         )
     }

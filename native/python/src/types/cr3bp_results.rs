@@ -2,7 +2,7 @@ use native_core::frames::Frame;
 use numpy::PyArray1;
 use pyo3::{prelude::*, types::PyDict};
 
-use super::trajectory::PyFrame;
+use super::trajectory::{PyFrame, Trajectory};
 
 // ---------------------------------------------------------------------------
 // 1. System info
@@ -417,65 +417,7 @@ impl Cr3bpInitialConditionResult {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Trajectory overlay (used inside family/manifold results)
-// ---------------------------------------------------------------------------
-
-#[pyclass(frozen, from_py_object)]
-#[derive(Debug, Clone)]
-pub struct Cr3bpTrajectoryOverlay {
-    pub(crate) id: String,
-    pub(crate) states_rot_km: Vec<Vec<f64>>,
-    pub(crate) frame: Frame,
-    pub(crate) period_nd: Option<f64>,
-    pub(crate) jacobi: Option<f64>,
-}
-
-#[pymethods]
-impl Cr3bpTrajectoryOverlay {
-    #[getter]
-    fn id(&self) -> &str {
-        &self.id
-    }
-    #[getter]
-    fn states_rot_km(&self) -> Vec<Vec<f64>> {
-        self.states_rot_km.clone()
-    }
-    #[getter]
-    fn frame(&self) -> PyFrame {
-        PyFrame {
-            inner: self.frame.clone(),
-        }
-    }
-    #[getter]
-    fn period_nd(&self) -> Option<f64> {
-        self.period_nd
-    }
-    #[getter]
-    fn jacobi(&self) -> Option<f64> {
-        self.jacobi
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("id", &self.id)?;
-        d.set_item("states_rot_km", self.states_rot_km.clone())?;
-        d.set_item("frame", self.frame.to_string())?;
-        d.set_item("period_nd", self.period_nd)?;
-        d.set_item("jacobi", self.jacobi)?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "Cr3bpTrajectoryOverlay(id='{}', n_states={})",
-            self.id,
-            self.states_rot_km.len()
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 8. Orbit family result
+// 7. Orbit family result
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -488,7 +430,7 @@ pub struct Cr3bpOrbitFamilyResult {
     pub(crate) rejected_count: usize,
     pub(crate) success_rate: f64,
     pub(crate) iterations: usize,
-    pub(crate) trajectories: Vec<Cr3bpTrajectoryOverlay>,
+    pub(crate) trajectories: Vec<Trajectory>,
 }
 
 #[pymethods]
@@ -522,7 +464,7 @@ impl Cr3bpOrbitFamilyResult {
         self.iterations
     }
     #[getter]
-    fn trajectories(&self) -> Vec<Cr3bpTrajectoryOverlay> {
+    fn trajectories(&self) -> Vec<Trajectory> {
         self.trajectories.clone()
     }
 
@@ -535,12 +477,7 @@ impl Cr3bpOrbitFamilyResult {
         d.set_item("rejected_count", self.rejected_count)?;
         d.set_item("success_rate", self.success_rate)?;
         d.set_item("iterations", self.iterations)?;
-        let trajs: Vec<_> = self
-            .trajectories
-            .iter()
-            .map(|t| t.to_dict(py))
-            .collect::<PyResult<_>>()?;
-        d.set_item("trajectories", trajs)?;
+        d.set_item("trajectories", self.trajectories.clone())?;
         Ok(d)
     }
 
@@ -555,7 +492,7 @@ impl Cr3bpOrbitFamilyResult {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Manifold result
+// 8. Manifold result
 // ---------------------------------------------------------------------------
 
 #[pyclass(frozen, from_py_object)]
@@ -567,7 +504,7 @@ pub struct Cr3bpManifoldResult {
     pub(crate) stable: bool,
     pub(crate) direction: String,
     pub(crate) success_rate: f64,
-    pub(crate) trajectories: Vec<Cr3bpTrajectoryOverlay>,
+    pub(crate) trajectories: Vec<Trajectory>,
 }
 
 #[pymethods]
@@ -597,7 +534,7 @@ impl Cr3bpManifoldResult {
         self.success_rate
     }
     #[getter]
-    fn trajectories(&self) -> Vec<Cr3bpTrajectoryOverlay> {
+    fn trajectories(&self) -> Vec<Trajectory> {
         self.trajectories.clone()
     }
 
@@ -609,12 +546,7 @@ impl Cr3bpManifoldResult {
         d.set_item("stable", self.stable)?;
         d.set_item("direction", &self.direction)?;
         d.set_item("success_rate", self.success_rate)?;
-        let trajs: Vec<_> = self
-            .trajectories
-            .iter()
-            .map(|t| t.to_dict(py))
-            .collect::<PyResult<_>>()?;
-        d.set_item("trajectories", trajs)?;
+        d.set_item("trajectories", self.trajectories.clone())?;
         Ok(d)
     }
 

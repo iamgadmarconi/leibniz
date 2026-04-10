@@ -11,7 +11,7 @@ from leibniz.api.planner import Planner
 from leibniz.api.propagator import (
     AccelerationDiagnosticsConfig,
     IntegratorConfig,
-    PropagationResult,
+    PropagationResponse,
     Propagator,
 )
 from leibniz.api.scenario import Scenario
@@ -74,25 +74,39 @@ def _dummy_native_batch_result(num_points: int = 2):
     )
     if num_points != 2:
         trajectory = trajectory.resample(num_points)
-    native_result = SimpleNamespace(
-        accepted_steps=2,
-        rejected_steps=0,
-        event_hit=False,
-        event_time=None,
-        event_state=None,
-        event_edge=None,
-        event_value=None,
+    native_response = SimpleNamespace(
         trajectory=trajectory,
+        event=None,
         accel_diagnostics=None,
         maneuver_report=None,
+        resolved_maneuver_epochs=np.array([], dtype=np.float64),
+        provider_cache_stats=SimpleNamespace(
+            sun=None,
+            central_body=None,
+            rotation=None,
+        ),
+        egm_cache_stats=SimpleNamespace(
+            hits=0,
+            misses=0,
+            evictions=0,
+            entries=0,
+        ),
     )
-    return SimpleNamespace(results=[native_result], errors=[None])
+    return SimpleNamespace(
+        results=[SimpleNamespace(response=native_response, error=None)],
+        wall_time_ms=0.0,
+        success_count=1,
+        failure_count=0,
+    )
 
 
 def _dummy_native_batch_results(count: int, num_points: int = 2):
+    batch = _dummy_native_batch_result(num_points)
     return SimpleNamespace(
-        results=[_dummy_native_batch_result(num_points).results[0] for _ in range(count)],
-        errors=[None] * count,
+        results=[batch.results[0] for _ in range(count)],
+        wall_time_ms=0.0,
+        success_count=count,
+        failure_count=0,
     )
 
 
@@ -211,7 +225,7 @@ class TestPropagate:
             ctx=_ctx(),
         )
 
-        assert isinstance(result, PropagationResult)
+        assert hasattr(result, "trajectory")
 
     def test_uses_typed_batch_binding(self, monkeypatch):
         calls: dict[str, object] = {}
@@ -234,7 +248,7 @@ class TestPropagate:
         )
 
         requests = calls["requests"]
-        assert isinstance(result, PropagationResult)
+        assert isinstance(result, PropagationResponse)
         assert len(requests) == 1
         assert not hasattr(_native, "PyPropagationRequest")
         scenario_spec, spacecraft_spec, state, options, maneuver_plan = requests[0]
@@ -253,7 +267,7 @@ class TestPropagate:
             ctx=_ctx(),
         )
 
-        assert isinstance(result, PropagationResult)
+        assert isinstance(result, PropagationResponse)
         assert result.trajectory.n_points > 0
 
     def test_returns_correct_point_count(self):
@@ -292,7 +306,7 @@ class TestPropagate:
             ctx=_ctx(),
         )
 
-        assert isinstance(result, PropagationResult)
+        assert isinstance(result, PropagationResponse)
         assert result.trajectory.n_points == 60
         assert np.isfinite(np.asarray(result.trajectory.states)).all()
 
@@ -311,17 +325,32 @@ class TestPropagate:
         assert "50 points" in repr(result)
         assert "no diagnostics" in repr(result)
 
-    def test_propagation_result_exposes_native_maneuver_report(self, monkeypatch):
+    def test_propagation_response_exposes_response_level_metadata(self, monkeypatch):
         report = SimpleNamespace(
             outcomes=[],
             total_delta_v_mps=120.0,
             unresolved_command_count=0,
         )
+        resolved_maneuver_epochs = np.array([120.0, 240.0], dtype=np.float64)
+        provider_cache_stats = SimpleNamespace(
+            sun=SimpleNamespace(hits=1, misses=2, evictions=0, entries=3),
+            central_body=None,
+            rotation=None,
+        )
+        egm_cache_stats = SimpleNamespace(hits=4, misses=5, evictions=0, entries=6)
 
         def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            native_result = _dummy_native_batch_result().results[0]
-            native_result.maneuver_report = report
-            return SimpleNamespace(results=[native_result], errors=[None])
+            native_response = _dummy_native_batch_result().results[0].response
+            native_response.maneuver_report = report
+            native_response.resolved_maneuver_epochs = resolved_maneuver_epochs
+            native_response.provider_cache_stats = provider_cache_stats
+            native_response.egm_cache_stats = egm_cache_stats
+            return SimpleNamespace(
+                results=[SimpleNamespace(response=native_response, error=None)],
+                wall_time_ms=0.0,
+                success_count=1,
+                failure_count=0,
+            )
 
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
 
@@ -335,7 +364,10 @@ class TestPropagate:
         )
 
         assert result.maneuver_report is report
-        assert not hasattr(result, "resolved_maneuver_epochs")
+        np.testing.assert_allclose(result.resolved_maneuver_epochs, resolved_maneuver_epochs)
+        assert result.provider_cache_stats is provider_cache_stats
+        assert result.egm_cache_stats is egm_cache_stats
+        assert not hasattr(result, "event_hit")
 
     def test_propagation_result_moves_step_counts_under_trajectory(self, monkeypatch):
         monkeypatch.setattr(
@@ -403,8 +435,9 @@ class TestPropagateBatch:
         )
         assert len(batch_result.results) == 2
         for result in batch_result.results:
-            assert result is not None
-            assert result.trajectory.n_points == 100
+            assert result.response is not None
+            assert result.error is None
+            assert result.response.trajectory.n_points == 100
 
     def test_empty_list_returns_empty(self):
         batch_result = Propagator().propagate_batch(
@@ -415,7 +448,8 @@ class TestPropagateBatch:
             ctx=_ctx(),
         )
         assert batch_result.results == []
-        assert batch_result.errors == []
+        assert batch_result.success_count == 0
+        assert batch_result.failure_count == 0
 
     def test_state_length_mismatch_raises(self):
         with pytest.raises(ValidationError, match="states length"):
@@ -468,10 +502,15 @@ class TestPropagateBatch:
 
     def test_preserves_partial_success_envelope(self, monkeypatch):
         def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            success = _dummy_native_batch_result().results[0]
+            success = _dummy_native_batch_result().results[0].response
             return SimpleNamespace(
-                results=[success, None],
-                errors=[None, "Propagation failed for 'sat-2'"],
+                results=[
+                    SimpleNamespace(response=success, error=None),
+                    SimpleNamespace(response=None, error="Propagation failed for 'sat-2'"),
+                ],
+                wall_time_ms=0.0,
+                success_count=1,
+                failure_count=1,
             )
 
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
@@ -485,9 +524,11 @@ class TestPropagateBatch:
             ctx=_ctx(),
         )
 
-        assert batch_result.results[0] is not None
-        assert batch_result.results[1] is None
-        assert batch_result.errors[1] == "Propagation failed for 'sat-2'"
+        assert batch_result.results[0].response is not None
+        assert batch_result.results[0].error is None
+        assert batch_result.results[1].response is None
+        assert batch_result.results[1].error == "Propagation failed for 'sat-2'"
+        assert not hasattr(batch_result, "errors")
 
 
 class TestCustomDynamics:
@@ -531,7 +572,7 @@ class TestCustomDynamics:
         )
 
         requests = calls["requests"]
-        assert isinstance(result, PropagationResult)
+        assert hasattr(result, "trajectory")
         assert len(requests) == 1
         assert not hasattr(_native, "PyPropagationRequest")
         scenario_spec, spacecraft_spec, state_spec, options, maneuver_plan = requests[0]

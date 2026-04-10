@@ -47,7 +47,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<cr3bp_results::Cr3bpLibrationPoint>()?;
     m.add_class::<cr3bp_results::Cr3bpLibrationPointSet>()?;
     m.add_class::<cr3bp_results::Cr3bpInitialConditionResult>()?;
-    m.add_class::<cr3bp_results::Cr3bpTrajectoryOverlay>()?;
     m.add_class::<cr3bp_results::Cr3bpOrbitFamilyResult>()?;
     m.add_class::<cr3bp_results::Cr3bpManifoldResult>()?;
     m.add_class::<cr3bp_results::Cr3bpCoefficientTerm>()?;
@@ -80,9 +79,13 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<objectives::ObjectiveStepResult>()?;
     m.add_class::<result::ManeuverOutcome>()?;
     m.add_class::<result::ManeuverExecutionReport>()?;
-    m.add_class::<result::PropagationResult>()?;
+    m.add_class::<result::PyEventOutcome>()?;
+    m.add_class::<result::PyCacheStats>()?;
+    m.add_class::<result::PyProviderCacheStats>()?;
+    m.add_class::<result::PropagationResponse>()?;
     m.add_class::<result::AccelerationDiagnostics>()?;
-    m.add_class::<result::BatchPropagationResult>()?;
+    m.add_class::<result::BatchItemResult>()?;
+    m.add_class::<result::BatchPropagationResponse>()?;
     m.add_class::<result::TrajectoryQuantities>()?;
     m.add_class::<result::ModelInfo>()?;
     m.add_class::<result::ObjectiveRecipeInfo>()?;

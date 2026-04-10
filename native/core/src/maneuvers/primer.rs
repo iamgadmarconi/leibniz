@@ -1,6 +1,6 @@
 use super::{
     segment::linspace,
-    types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan, ManeuverTrajectory},
+    types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
 };
 /// Primer vector theory for fuel-optimal impulsive trajectory analysis.
 ///
@@ -16,13 +16,17 @@ use super::{
 /// Violations of these conditions indicate how to improve the trajectory:
 /// add burns where |p| > 1 on coasts, remove burns where |p| < 1, or
 /// shift burn times where d|p|/dt != 0.
-use crate::dynamics::DynamicsModel;
+use crate::dynamics::{AccelDiagnosticsProvider, DynamicsModel};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{self, IntegratorConfig},
     linalg,
     numerics::math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3},
-    propagation::{EventOptions, PropagationService},
+    propagation::{
+        DiagnosticsOptions, EventOptions, ManeuverExecutionReport, ManeuverOutcomeKind,
+        ManeuverOutcomeStatus, NativeEventConfig, PropagationResponse, PropagationService,
+    },
+    trajectory::Trajectory,
 };
 
 // ---------------------------------------------------------------------------
@@ -411,56 +415,161 @@ fn solve_primer_bvp(
 }
 
 // ---------------------------------------------------------------------------
-// Helper: extract post-burn state from trajectory legs
+// Helper: canonical maneuver-response adaptation
 // ---------------------------------------------------------------------------
 
-/// Find the trajectory leg that covers the coast arc between two burn epochs,
-/// and return the post-burn state (first state of that leg).
-///
-/// The legs in a `ManeuverTrajectory` are ordered sequentially. Each interior
-/// burn creates a leg boundary: the burn is applied between two consecutive
-/// legs. Burns at t_start are applied before leg[0], so leg[0]'s first state
-/// is already the post-burn state.
-fn find_coast_arc_state(
-    trajectory: &ManeuverTrajectory,
-    burn_epoch: f64,
-    next_burn_epoch: f64,
-) -> LeibnizResult<[f64; 6]> {
-    // Find the leg whose time range best matches [burn_epoch, next_burn_epoch]
-    for leg in &trajectory.legs {
-        let t0 = leg.times.first().copied().unwrap_or(f64::NAN);
-        let t1 = leg.times.last().copied().unwrap_or(f64::NAN);
-        if (t0 - burn_epoch).abs() < 10.0
-            && (t1 - next_burn_epoch).abs() < 10.0
-            && leg.states_flat.len() >= 6
-        {
-            let mut state = [0.0; 6];
-            state.copy_from_slice(&leg.states_flat[..6]);
-            return Ok(state);
-        }
+const BURN_EPOCH_TOL_S: f64 = 1.0e-6;
+
+struct BorrowedPropagationModel<'a> {
+    model: &'a (dyn DynamicsModel + Sync),
+}
+
+impl DynamicsModel for BorrowedPropagationModel<'_> {
+    fn name(&self) -> &'static str {
+        self.model.name()
     }
 
-    // Fallback: find leg whose start time is closest to burn_epoch
-    let mut best_leg = None;
-    let mut best_dt = f64::INFINITY;
-    for leg in &trajectory.legs {
-        let t0 = leg.times.first().copied().unwrap_or(f64::NAN);
-        let dt = (t0 - burn_epoch).abs();
-        if dt < best_dt && leg.states_flat.len() >= 6 {
-            best_dt = dt;
-            best_leg = Some(leg);
-        }
+    fn dim(&self) -> usize {
+        self.model.dim()
     }
 
-    if let Some(leg) = best_leg {
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        self.model.rhs(t, y, dy)
+    }
+
+    fn context(&self) -> crate::dynamics::DynamicsContext {
+        self.model.context()
+    }
+}
+
+impl AccelDiagnosticsProvider for BorrowedPropagationModel<'_> {}
+
+struct ExecutedImpulsiveBurn<'a> {
+    burn: &'a ImpulsiveBurnSpec,
+    executed_epoch: f64,
+}
+
+fn translational_state_prefix(state: &[f64]) -> LeibnizResult<[f64; 6]> {
+    if state.len() < 6 {
+        return Err(LeibnizError::validation(format!(
+            "primer analysis requires a translational state prefix, got {} elements",
+            state.len()
+        )));
+    }
+
+    let mut prefix = [0.0; 6];
+    prefix.copy_from_slice(&state[..6]);
+    Ok(prefix)
+}
+
+pub(crate) fn primer_output_grid(
+    plan: &ManeuverPlan,
+    t_span: [f64; 2],
+    steps_per_segment: usize,
+) -> Vec<f64> {
+    let mut times = linspace(t_span[0], t_span[1], steps_per_segment.max(2));
+    times.extend(
+        plan.impulsive_burns()
+            .filter_map(ImpulsiveBurnSpec::epoch)
+            .filter(|epoch| *epoch >= t_span[0] - 1.0e-12 && *epoch <= t_span[1] + 1.0e-12),
+    );
+    times.sort_by(|left, right| left.total_cmp(right));
+    times.dedup_by(|left, right| (*left - *right).abs() <= 1.0e-12);
+    times
+}
+
+fn propagate_plan_response(
+    model: &(dyn DynamicsModel + Sync),
+    y0: &[f64],
+    plan: &ManeuverPlan,
+    t_span: [f64; 2],
+    integrator: IntegratorConfig,
+    steps_per_segment: usize,
+) -> LeibnizResult<PropagationResponse> {
+    let prepared = PropagationService::prepare_custom_model(
+        Box::new(BorrowedPropagationModel { model }),
+        y0.to_vec(),
+        primer_output_grid(plan, t_span, steps_per_segment),
+        integrator,
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+        plan.clone(),
+    )?;
+    PropagationService::run(prepared)
+}
+
+fn executed_impulsive_burns<'a>(
+    plan: &'a ManeuverPlan,
+    report: &'a ManeuverExecutionReport,
+) -> LeibnizResult<Vec<ExecutedImpulsiveBurn<'a>>> {
+    let mut executed = Vec::new();
+    for outcome in &report.outcomes {
+        if outcome.kind != ManeuverOutcomeKind::Impulsive {
+            continue;
+        }
+        if outcome.status != ManeuverOutcomeStatus::Executed {
+            continue;
+        }
+
+        let burn = plan
+            .commands()
+            .get(outcome.command_index)
+            .and_then(ManeuverCommand::as_impulsive)
+            .ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "maneuver report outcome {} does not map to an impulsive command",
+                    outcome.command_index
+                ))
+            })?;
+        let executed_epoch = outcome
+            .executed_epoch_et
+            .or(outcome.scheduled_epoch_et)
+            .ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "maneuver report outcome {} is missing an execution epoch",
+                    outcome.command_index
+                ))
+            })?;
+        executed.push(ExecutedImpulsiveBurn {
+            burn,
+            executed_epoch,
+        });
+    }
+    Ok(executed)
+}
+
+/// Find the first post-burn state sample retained on the canonical trajectory.
+fn find_coast_arc_state(trajectory: &Trajectory, burn_epoch: f64) -> LeibnizResult<[f64; 6]> {
+    if let Some(index) = trajectory
+        .times()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &time)| {
+            ((time - burn_epoch).abs() <= BURN_EPOCH_TOL_S).then_some(index)
+        })
+        .last()
+    {
+        return translational_state_prefix(trajectory.state_at_index(index)?);
+    }
+
+    if let Some(index) = trajectory
+        .times()
+        .iter()
+        .enumerate()
+        .find_map(|(index, &time)| (time > burn_epoch + BURN_EPOCH_TOL_S).then_some(index))
+    {
+        return translational_state_prefix(trajectory.state_at_index(index)?);
+    }
+
+    if let Some(index) = trajectory.n_points().checked_sub(1) {
         let mut state = [0.0; 6];
-        state.copy_from_slice(&leg.states_flat[..6]);
-        Ok(state)
-    } else {
-        Err(LeibnizError::integration(
-            "could not find coast arc state in trajectory legs",
-        ))
+        state.copy_from_slice(&trajectory.state_at_index(index)?[..6]);
+        return Ok(state);
     }
+
+    Err(LeibnizError::integration(
+        "could not find post-burn state on the canonical trajectory",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -473,14 +582,19 @@ fn find_coast_arc_state(
 /// consecutive burns, the primer BVP is solved and the primer history is
 /// evaluated against Lawden's optimality conditions.
 pub(crate) fn analyze_primer(
-    model: &dyn DynamicsModel,
-    trajectory: &ManeuverTrajectory,
+    model: &(dyn DynamicsModel + Sync),
+    response: &PropagationResponse,
+    plan: &ManeuverPlan,
     spec: &PrimerAnalysisSpec,
 ) -> LeibnizResult<PrimerAnalysisResult> {
-    let n_burns = trajectory.burns.len();
+    let report = response.maneuver_report.as_ref().ok_or_else(|| {
+        LeibnizError::validation("primer analysis requires a canonical maneuver execution report")
+    })?;
+    let executed_burns = executed_impulsive_burns(plan, report)?;
+    let n_burns = executed_burns.len();
     if n_burns < 2 {
         return Err(LeibnizError::validation(
-            "primer vector analysis requires at least 2 burns",
+            "primer vector analysis requires at least 2 executed impulsive burns",
         ));
     }
 
@@ -488,14 +602,9 @@ pub(crate) fn analyze_primer(
     let mut burn_epochs = Vec::with_capacity(n_burns);
     let mut dv_hats = Vec::with_capacity(n_burns);
 
-    for (i, burn) in trajectory.burns.iter().enumerate() {
-        let epoch =
-            trajectory.burn_epochs.get(i).copied().ok_or_else(|| {
-                LeibnizError::validation(format!("burn {i} has no resolved epoch"))
-            })?;
-        burn_epochs.push(epoch);
-
-        let dv_hat = normalize3(burn.delta_v)
+    for (i, executed) in executed_burns.iter().enumerate() {
+        burn_epochs.push(executed.executed_epoch);
+        let dv_hat = normalize3(executed.burn.delta_v)
             .ok_or_else(|| LeibnizError::validation(format!("burn {i} has zero delta-v")))?;
         dv_hats.push(dv_hat);
     }
@@ -513,15 +622,17 @@ pub(crate) fn analyze_primer(
     ];
 
     // Determine trajectory time boundaries
-    let traj_t0 = trajectory
-        .legs
+    let traj_t0 = response
+        .trajectory
+        .times()
         .first()
-        .and_then(|l| l.times.first().copied())
+        .copied()
         .ok_or_else(|| LeibnizError::integration("empty trajectory"))?;
-    let traj_tf = trajectory
-        .legs
+    let traj_tf = response
+        .trajectory
+        .times()
         .last()
-        .and_then(|l| l.times.last().copied())
+        .copied()
         .ok_or_else(|| LeibnizError::integration("empty trajectory"))?;
 
     // Solve primer BVP for each inter-burn coast arc
@@ -534,7 +645,7 @@ pub(crate) fn analyze_primer(
         }
 
         // Post-burn-i state: first state of the leg covering [t1, t2]
-        let post_burn_state = find_coast_arc_state(trajectory, t1, t2)?;
+        let post_burn_state = find_coast_arc_state(&response.trajectory, t1)?;
 
         let (p0, q0) = solve_primer_bvp(
             model,
@@ -573,29 +684,22 @@ pub(crate) fn analyze_primer(
     // before the first burn (i.e., first burn is not at trajectory start)
     if burn_epochs[0] - traj_t0 > 1.0 {
         let bp0 = &burn_primers[0];
-        if bp0.magnitude > 1.0e-15
-            && let Some(first_leg) = trajectory.legs.first()
-        {
-            let t0 = first_leg.times.first().copied().unwrap_or(traj_t0);
-            if first_leg.states_flat.len() >= 6 {
-                let mut state0 = [0.0; 6];
-                state0.copy_from_slice(&first_leg.states_flat[..6]);
-
-                if let Ok(samples) =
-                    propagate_primer_arc(model, &state0, bp0.p, bp0.q, t0, burn_epochs[0], spec)
-                {
-                    let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
-                    arc_histories.insert(
-                        0,
-                        ArcPrimerHistory {
-                            arc_index: 0,
-                            samples,
-                            max_magnitude: max_mag,
-                            max_magnitude_time: max_time,
-                            max_magnitude_direction: max_dir,
-                        },
-                    );
-                }
+        if bp0.magnitude > 1.0e-15 {
+            let state0 = translational_state_prefix(response.trajectory.state_at_index(0)?)?;
+            if let Ok(samples) =
+                propagate_primer_arc(model, &state0, bp0.p, bp0.q, traj_t0, burn_epochs[0], spec)
+            {
+                let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
+                arc_histories.insert(
+                    0,
+                    ArcPrimerHistory {
+                        arc_index: 0,
+                        samples,
+                        max_magnitude: max_mag,
+                        max_magnitude_time: max_time,
+                        max_magnitude_direction: max_dir,
+                    },
+                );
             }
         }
     }
@@ -605,34 +709,24 @@ pub(crate) fn analyze_primer(
     if traj_tf - burn_epochs[n_burns - 1] > 1.0 {
         let bp_last = &burn_primers[n_burns - 1];
         if bp_last.magnitude > 1.0e-15 {
-            // Find the leg that starts near the last burn's epoch
-            for leg in trajectory.legs.iter().rev() {
-                let lt0 = leg.times.first().copied().unwrap_or(f64::NAN);
-                if (lt0 - burn_epochs[n_burns - 1]).abs() < 10.0 && leg.states_flat.len() >= 6 {
-                    let mut post_state = [0.0; 6];
-                    post_state.copy_from_slice(&leg.states_flat[..6]);
-                    let lt1 = leg.times.last().copied().unwrap_or(traj_tf);
-
-                    if let Ok(samples) = propagate_primer_arc(
-                        model,
-                        &post_state,
-                        bp_last.p,
-                        bp_last.q,
-                        lt0,
-                        lt1,
-                        spec,
-                    ) {
-                        let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
-                        arc_histories.push(ArcPrimerHistory {
-                            arc_index: n_burns,
-                            samples,
-                            max_magnitude: max_mag,
-                            max_magnitude_time: max_time,
-                            max_magnitude_direction: max_dir,
-                        });
-                    }
-                    break;
-                }
+            let post_state = find_coast_arc_state(&response.trajectory, burn_epochs[n_burns - 1])?;
+            if let Ok(samples) = propagate_primer_arc(
+                model,
+                &post_state,
+                bp_last.p,
+                bp_last.q,
+                burn_epochs[n_burns - 1],
+                traj_tf,
+                spec,
+            ) {
+                let (max_mag, max_time, max_dir) = find_max_magnitude(&samples);
+                arc_histories.push(ArcPrimerHistory {
+                    arc_index: n_burns,
+                    samples,
+                    max_magnitude: max_mag,
+                    max_magnitude_time: max_time,
+                    max_magnitude_direction: max_dir,
+                });
             }
         }
     }
@@ -773,10 +867,10 @@ pub fn violations_to_burn_mutations(analysis: &PrimerAnalysisResult) -> PrimerMu
 
 /// Perform one iteration of primer-based trajectory improvement.
 fn improve_trajectory(
-    trajectory: &ManeuverTrajectory,
+    plan: &ManeuverPlan,
     analysis: &PrimerAnalysisResult,
 ) -> LeibnizResult<ManeuverPlan> {
-    let mut burns: Vec<ImpulsiveBurnSpec> = trajectory.burns.clone();
+    let mut burns: Vec<ImpulsiveBurnSpec> = plan.impulsive_burns().cloned().collect();
     let mut indices_to_remove: Vec<usize> = Vec::new();
     let mut burns_to_add: Vec<ImpulsiveBurnSpec> = Vec::new();
 
@@ -853,7 +947,7 @@ fn improve_trajectory(
 /// with primer vector theory and improve it by adding, removing, or shifting
 /// burns until Lawden's conditions are satisfied or convergence is reached.
 pub(crate) fn optimize_primer(
-    model: &dyn DynamicsModel,
+    model: &(dyn DynamicsModel + Sync),
     y0: &[f64],
     initial_plan: &ManeuverPlan,
     t_span: [f64; 2],
@@ -886,19 +980,17 @@ pub(crate) fn optimize_primer(
                 .collect(),
         )?
         .into_inner();
-        let trajectory = PropagationService::propagate_maneuver_plan_with_model_ref(
+        let response = propagate_plan_response(
             model,
             y0,
-            prepared_plan,
+            &prepared_plan,
             t_span,
             spec.analysis.integrator,
             spec.steps_per_segment,
-            None,
-            EventOptions::default(),
         )?;
 
         // Analyze primer
-        let analysis = analyze_primer(model, &trajectory, &spec.analysis)?;
+        let analysis = analyze_primer(model, &response, &prepared_plan, &spec.analysis)?;
 
         if analysis.is_optimal {
             converged = true;
@@ -920,7 +1012,7 @@ pub(crate) fn optimize_primer(
         }
 
         // Improve
-        let new_plan = improve_trajectory(&trajectory, &analysis)?;
+        let new_plan = improve_trajectory(&prepared_plan, &analysis)?;
         let dv_new = new_plan.total_delta_v();
         dv_history.push(dv_new);
 
@@ -949,17 +1041,16 @@ pub(crate) fn optimize_primer(
                     .collect(),
             )?
             .into_inner();
-            let traj_final = PropagationService::propagate_maneuver_plan_with_model_ref(
+            let response_final = propagate_plan_response(
                 model,
                 y0,
-                prepared_plan,
+                &prepared_plan,
                 t_span,
                 spec.analysis.integrator,
                 spec.steps_per_segment,
-                None,
-                EventOptions::default(),
             )?;
-            let analysis_final = analyze_primer(model, &traj_final, &spec.analysis)?;
+            let analysis_final =
+                analyze_primer(model, &response_final, &prepared_plan, &spec.analysis)?;
             converged = analysis_final.is_optimal;
             final_analysis = Some(analysis_final);
             break;
@@ -1272,22 +1363,22 @@ mod tests {
         let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
         let t_end = burns.last().unwrap().epoch().unwrap();
 
-        let trajectory = PropagationService::propagate_maneuver_plan_with_model_ref(
-            &model,
-            &y0,
+        let analysis_plan =
             ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
                 .expect("analysis plan should validate")
-                .into_inner(),
+                .into_inner();
+        let response = propagate_plan_response(
+            &model,
+            &y0,
+            &analysis_plan,
             [0.0, t_end],
             test_integrator(),
             200,
-            None,
-            EventOptions::default(),
         )
         .unwrap();
 
         let spec = test_analysis_spec();
-        let result = analyze_primer(&model, &trajectory, &spec).unwrap();
+        let result = analyze_primer(&model, &response, &analysis_plan, &spec).unwrap();
 
         // Hohmann transfer is optimal for coplanar circular orbits
         assert!(
@@ -1322,22 +1413,22 @@ mod tests {
             ImpulsiveBurnSpec::new(3600.0, [0.0, 0.3, 0.0]), // tangential
         ];
 
-        let trajectory = PropagationService::propagate_maneuver_plan_with_model_ref(
-            &model,
-            &y0,
+        let analysis_plan =
             ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
                 .expect("analysis plan should validate")
-                .into_inner(),
+                .into_inner();
+        let response = propagate_plan_response(
+            &model,
+            &y0,
+            &analysis_plan,
             [0.0, 3600.0],
             test_integrator(),
             200,
-            None,
-            EventOptions::default(),
         )
         .unwrap();
 
         let spec = test_analysis_spec();
-        let result = analyze_primer(&model, &trajectory, &spec).unwrap();
+        let result = analyze_primer(&model, &response, &analysis_plan, &spec).unwrap();
 
         // This should not be optimal — we expect some violations
         // (the primer won't satisfy all Lawden conditions for arbitrary burns)

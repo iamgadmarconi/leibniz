@@ -1,10 +1,4 @@
-use native_core::{
-    dynamics::perturbations::AccelDiagnostics,
-    frames::{
-        FrameAxes,
-        accel_reframe::{BatchAccelReframeRequest, batch_reframe_accel_diagnostics},
-    },
-};
+use native_core::{dynamics::perturbations::AccelDiagnostics, frames::FrameService};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
@@ -112,24 +106,16 @@ fn reframe_accel_diagnostics<'py>(
     // GIL released: SPICE queries + batch reframe computation.
     let results = py
         .detach(move || {
-            let frame =
-                native_core::frames::Frame::parse(&frame_type, &reference_body, &frame_params_map)?;
-            let body_names = frame.required_body_names();
-            let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-            let bundle = ctx
-                .bodies()
-                .build_frame_bundle(&name_refs, &sample_times, &ctx)?;
-
-            let request = BatchAccelReframeRequest {
-                frame: &frame,
-                body_ephemeris: &bundle,
-                ephemeris_times: &sample_times,
-                diagnostics_list: &parsed,
-                reference_states: ref_states.as_deref(),
-                reference_times: Some(&trajectory_times),
-            };
-
-            batch_reframe_accel_diagnostics(&ctx, &request)
+            FrameService::reframe_accel_diagnostics(
+                &ctx,
+                &frame_type,
+                &reference_body,
+                &frame_params_map,
+                &sample_times,
+                &parsed,
+                ref_states.as_deref(),
+                Some(&trajectory_times),
+            )
         })
         .map_err(to_py_err)?;
 
@@ -157,12 +143,16 @@ fn reframe_accel_spice_constant<'py>(
 ) -> PyResult<crate::types::result::AccelerationDiagnostics> {
     let ctx = ctx.inner;
     let diag = parse_accel_dict(diagnostics)?;
-    let from_axes = FrameAxes::from_spice_name(from_frame).map_err(to_py_err)?;
-    let to_axes = FrameAxes::from_spice_name(to_frame).map_err(to_py_err)?;
+    let from_frame = from_frame.to_owned();
+    let to_frame = to_frame.to_owned();
     let result = py
         .detach(move || {
-            native_core::frames::accel_reframe::reframe_accel_constant(
-                &ctx, &diag, &from_axes, &to_axes, epoch,
+            FrameService::reframe_constant_accel_diagnostics(
+                &ctx,
+                &diag,
+                &from_frame,
+                &to_frame,
+                epoch,
             )
         })
         .map_err(to_py_err)?;
@@ -173,4 +163,42 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reframe_accel_diagnostics, m)?)?;
     m.add_function(wrap_pyfunction!(reframe_accel_spice_constant, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn source_routes_accel_reframe_through_frame_service() {
+        let source = include_str!("accel_reframe.rs");
+
+        let frame_parse = ["Frame::", "parse"].concat();
+        let build_bundle = ["build_frame_", "bundle"].concat();
+        let batch_helper = ["batch_", "reframe_", "accel_", "diagnostics"].concat();
+        let constant_helper = ["reframe_", "accel_", "constant"].concat();
+
+        assert!(
+            source.contains("FrameService::reframe_accel_diagnostics"),
+            "binding should call the canonical frame service boundary",
+        );
+        assert!(
+            source.contains("FrameService::reframe_constant_accel_diagnostics"),
+            "constant accel reframe should call the canonical frame service boundary",
+        );
+        assert!(
+            !source.contains(&frame_parse),
+            "binding should not parse frames directly",
+        );
+        assert!(
+            !source.contains(&build_bundle),
+            "binding should not build frame bundles directly",
+        );
+        assert!(
+            !source.contains(&batch_helper),
+            "binding should not call deep accel reframe helpers directly",
+        );
+        assert!(
+            !source.contains(&constant_helper),
+            "binding should not call the constant accel helper directly",
+        );
+    }
 }

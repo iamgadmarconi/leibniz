@@ -8,7 +8,7 @@ import pytest
 import leibniz._native as _native
 from leibniz.api.context import Context
 from leibniz.api.planner import ManeuverPlan, Planner
-from leibniz.api.propagator import Propagator, PropagationResult
+from leibniz.api.propagator import Propagator
 from leibniz.api.scenario import Scenario
 from leibniz.api.spacecraft import Spacecraft, SpacecraftState
 
@@ -78,12 +78,21 @@ def _dummy_native_batch_result():
         central_body="earth",
         epoch_et=0.0,
     )
-    native_result = SimpleNamespace(
+    native_response = SimpleNamespace(
         trajectory=trajectory,
+        event=None,
         accel_diagnostics=None,
         maneuver_report=None,
+        resolved_maneuver_epochs=np.array([], dtype=np.float64),
+        provider_cache_stats=SimpleNamespace(sun=None, central_body=None, rotation=None),
+        egm_cache_stats=SimpleNamespace(hits=0, misses=0, evictions=0, entries=0),
     )
-    return SimpleNamespace(results=[native_result], errors=[None])
+    return SimpleNamespace(
+        results=[SimpleNamespace(response=native_response, error=None)],
+        wall_time_ms=0.0,
+        success_count=1,
+        failure_count=0,
+    )
 
 
 class TestPlannerSolve:
@@ -206,7 +215,7 @@ class TestPlannerToPropagator:
         )
 
         requests = calls["requests"]
-        assert isinstance(result, PropagationResult)
+        assert hasattr(result, "trajectory")
         assert len(requests) == 1
         assert not hasattr(_native, "PyPropagationRequest")
         assert isinstance(requests[0][4], _native.PyManeuverPlan)

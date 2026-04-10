@@ -495,25 +495,42 @@ mod tests {
     use crate::{
         bodies::BodyRegistry,
         context::Context,
+        dynamics::context::{StateLayout, UnitSystem},
         errors::LeibnizResult,
         events::SurfaceEvent,
         poincare::synodic::SynodicDetectionSpec,
         spice::SpiceBackend,
+        trajectory::{Frame, Trajectory, TrajectoryMetadata},
         transfers::{
             ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
             ManifoldConnectionsSectionSpec, ManifoldConnectionsSpec, MultiRevBranch,
-            TrajectoryStateSamples, TrajectoryTimeDirection, TransferPath,
+            TrajectoryTimeDirection, TransferPath,
             registry::TransferStrategyId,
             request::TransferRequest,
             types::{TransferKind, TransferSpec},
         },
     };
 
-    fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> TrajectoryStateSamples {
-        TrajectoryStateSamples {
-            times: times.to_vec(),
-            states: states.to_vec(),
+    fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> Trajectory {
+        let mut flat = Vec::with_capacity(12);
+        for state in states {
+            flat.extend_from_slice(&state);
         }
+        Trajectory::new(
+            times.to_vec(),
+            flat,
+            6,
+            Frame::cr3bp_synodic("earth", "moon"),
+            UnitSystem::Nondimensional,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("test trajectory should build")
     }
 
     struct MockSpice;

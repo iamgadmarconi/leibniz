@@ -5,17 +5,63 @@ use super::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan};
 /// Uses the SQP solver from `crate::optimization` with finite-difference
 /// gradients. Decision variables are `[t_1, dvx_1, dvy_1, dvz_1, ...]` for
 /// each burn.
-use crate::dynamics::DynamicsModel;
+use crate::dynamics::{AccelDiagnosticsProvider, DynamicsModel};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
     numerics::math::norm3,
     optimization::{Bounds, LocalSolver, NlpProblem},
-    propagation::{EventOptions, PropagationService},
+    propagation::{
+        DiagnosticsOptions, EventOptions, PropagationService, request::NativeEventConfig,
+    },
 };
 
 const PROPAGATION_STEPS: usize = 100;
 const INFEASIBLE_PENALTY: f64 = 1.0e10;
+
+struct BorrowedPropagationModel<'a> {
+    model: &'a (dyn DynamicsModel + Sync),
+}
+
+impl DynamicsModel for BorrowedPropagationModel<'_> {
+    fn name(&self) -> &'static str {
+        self.model.name()
+    }
+
+    fn dim(&self) -> usize {
+        self.model.dim()
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        self.model.rhs(t, y, dy)
+    }
+
+    fn context(&self) -> crate::dynamics::DynamicsContext {
+        self.model.context()
+    }
+}
+
+impl AccelDiagnosticsProvider for BorrowedPropagationModel<'_> {}
+
+fn propagate_final_state(
+    model: &(dyn DynamicsModel + Sync),
+    y0: &[f64],
+    plan: &ManeuverPlan,
+    t_end: f64,
+    integrator: IntegratorConfig,
+) -> LeibnizResult<Vec<f64>> {
+    let prepared = PropagationService::prepare_custom_model(
+        Box::new(BorrowedPropagationModel { model }),
+        y0.to_vec(),
+        super::primer::primer_output_grid(plan, [0.0, t_end], PROPAGATION_STEPS),
+        integrator,
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+        plan.clone(),
+    )?;
+    let response = PropagationService::run(prepared)?;
+    response.trajectory.interpolate_at(t_end)
+}
 
 fn build_burns(x: &[f64], n_burns: usize) -> Vec<ImpulsiveBurnSpec> {
     (0..n_burns)
@@ -38,7 +84,7 @@ fn build_burns(x: &[f64], n_burns: usize) -> Vec<ImpulsiveBurnSpec> {
 /// `integrator`: integrator configuration for propagation
 /// `solver`: local optimizer (e.g. `SqpSolver`, or `MbhSolver` for global search)
 pub fn optimize_maneuvers(
-    model: &dyn DynamicsModel,
+    model: &(dyn DynamicsModel + Sync),
     y0: &[f64],
     target_state: &[f64],
     target_mask: &[bool],
@@ -111,25 +157,13 @@ pub fn optimize_maneuvers(
                 Ok(validated) => validated.into_inner(),
                 Err(_) => return vec![INFEASIBLE_PENALTY; n_constrained],
             };
-        match PropagationService::propagate_maneuver_plan_with_model_ref(
-            model,
-            &y0_owned,
-            plan,
-            [0.0, t_end],
-            integrator,
-            PROPAGATION_STEPS,
-            None,
-            EventOptions::default(),
-        ) {
-            Ok(traj) => {
-                let fs = &traj.final_state;
-                mask_owned
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| **m)
-                    .map(|(i, _)| fs[i] - target_owned[i])
-                    .collect()
-            }
+        match propagate_final_state(model, &y0_owned, &plan, t_end, integrator) {
+            Ok(fs) => mask_owned
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| **m)
+                .map(|(i, _)| fs[i] - target_owned[i])
+                .collect(),
             Err(_) => vec![INFEASIBLE_PENALTY; n_constrained],
         }
     };

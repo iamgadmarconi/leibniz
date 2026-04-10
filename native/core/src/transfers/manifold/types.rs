@@ -1,7 +1,9 @@
 use crate::{
+    dynamics::context::{StateLayout, UnitSystem},
     errors::{LeibnizError, LeibnizResult},
     events::SurfaceEvent,
     poincare::synodic::SynodicDetectionSpec,
+    trajectory::Trajectory,
     validation::{
         require_all_finite, require_finite, require_positive_finite, require_strictly_increasing,
     },
@@ -16,35 +18,9 @@ pub enum TrajectoryTimeDirection {
     Backward,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrajectoryStateSamples {
-    pub times: Vec<f64>,
-    pub states: Vec<[f64; STATE_DIM]>,
-}
-
-impl TrajectoryStateSamples {
-    fn validate(&self) -> LeibnizResult<()> {
-        if self.times.len() != self.states.len() {
-            return Err(LeibnizError::validation(
-                "trajectory times and states must have the same length",
-            ));
-        }
-        if self.times.len() < 2 {
-            return Err(LeibnizError::validation(
-                "each trajectory must contain at least two samples",
-            ));
-        }
-        require_strictly_increasing(&self.times, "trajectory times")?;
-        for state in &self.states {
-            require_all_finite(state, "trajectory states")?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ManifoldConnectionsBranchSpec {
-    pub trajectories: Vec<TrajectoryStateSamples>,
+    pub trajectories: Vec<Trajectory>,
     pub time_direction: TrajectoryTimeDirection,
 }
 
@@ -56,10 +32,42 @@ impl ManifoldConnectionsBranchSpec {
             )));
         }
         for trajectory in &self.trajectories {
-            trajectory.validate()?;
+            validate_branch_trajectory(trajectory)?;
         }
         Ok(())
     }
+}
+
+fn validate_branch_trajectory(trajectory: &Trajectory) -> LeibnizResult<()> {
+    if trajectory.n_points() < 2 {
+        return Err(LeibnizError::validation(
+            "each trajectory must contain at least two samples",
+        ));
+    }
+    require_all_finite(trajectory.times(), "trajectory times")?;
+    require_strictly_increasing(trajectory.times(), "trajectory times")?;
+    require_all_finite(trajectory.states_flat(), "trajectory states")?;
+    if trajectory.dim() != STATE_DIM {
+        return Err(LeibnizError::validation(
+            "manifold-connection trajectories must remain 6D translational histories",
+        ));
+    }
+    if trajectory.metadata().state_layout != StateLayout::Translational6 {
+        return Err(LeibnizError::validation(
+            "manifold-connection trajectories must use Translational6 layout",
+        ));
+    }
+    if trajectory.units() != UnitSystem::Nondimensional {
+        return Err(LeibnizError::validation(
+            "manifold-connection trajectories must remain nondimensional",
+        ));
+    }
+    if !trajectory.frame().is_synodic() {
+        return Err(LeibnizError::validation(
+            "manifold-connection trajectories must stay in a CR3BP synodic frame",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -195,15 +203,27 @@ fn validate_surface(surface: &SurfaceEvent) -> LeibnizResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        dynamics::context::{StateLayout, UnitSystem},
+        trajectory::{Frame, Trajectory, TrajectoryMetadata},
+    };
 
-    fn sample_trajectory() -> TrajectoryStateSamples {
-        TrajectoryStateSamples {
-            times: vec![0.0, 1.0],
-            states: vec![
-                [-1.0, 2.0, 0.0, 0.0, 3.0, 0.0],
-                [1.0, 4.0, 0.0, 0.0, 5.0, 0.0],
-            ],
-        }
+    fn sample_trajectory() -> Trajectory {
+        Trajectory::new(
+            vec![0.0, 1.0],
+            vec![-1.0, 2.0, 0.0, 0.0, 3.0, 0.0, 1.0, 4.0, 0.0, 0.0, 5.0, 0.0],
+            6,
+            Frame::cr3bp_synodic("earth", "moon"),
+            UnitSystem::Nondimensional,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("test trajectory should build")
     }
 
     #[test]

@@ -373,7 +373,7 @@ fn coast_propagate(
 /// Build a dynamics model from the planning context.
 pub(crate) fn build_dynamics_model(
     ctx: &PlanningContext,
-) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+) -> LeibnizResult<Box<dyn PropagationDynamics + Sync>> {
     match ctx.dynamics_mode {
         DynamicsMode::TwoBody { mu } => Ok(Box::new(TwoBody::new(mu))),
         DynamicsMode::Cr3bp { mu_star: _ } => {
@@ -382,7 +382,7 @@ pub(crate) fn build_dynamics_model(
             Ok(Box::new(TwoBody::new(ctx.mu)))
         }
         DynamicsMode::NBody => match ctx.build_nbody_model(ctx.epoch, ctx.planning_window.latest) {
-            Ok(Some(model)) => Ok(Box::new(model) as Box<dyn PropagationDynamics>),
+            Ok(Some(model)) => Ok(Box::new(model) as Box<dyn PropagationDynamics + Sync>),
             Ok(None) | Err(_) => Ok(Box::new(TwoBody::new(ctx.mu))),
         },
     }
@@ -466,8 +466,10 @@ pub fn refine_with_primer(
     integrator: IntegratorConfig,
 ) -> PlanningResult {
     use crate::{
-        maneuvers::primer::{PrimerAnalysisSpec, PrimerOptimizationSpec},
-        propagation::{EventOptions, PropagationService, request::NativeEventConfig},
+        maneuvers::primer::{PrimerAnalysisSpec, PrimerOptimizationSpec, primer_output_grid},
+        propagation::{
+            DiagnosticsOptions, EventOptions, PropagationService, request::NativeEventConfig,
+        },
     };
 
     if result.plan.impulsive_burns().count() < 2 {
@@ -539,16 +541,18 @@ pub fn refine_with_primer(
     };
 
     // Phase 1: propagate and analyze — check if already optimal.
-    let trajectory = match PropagationService::propagate_maneuver_plan_with_custom_model(
+    let response = match PropagationService::prepare_custom_model(
         propagation_model,
         ctx.state.to_vec(),
-        plan.clone(),
-        t_span,
+        primer_output_grid(&plan, t_span, 200),
         integrator,
-        200,
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-    ) {
-        Ok(t) => t,
+        DiagnosticsOptions::default(),
+        plan.clone(),
+    )
+    .and_then(PropagationService::run)
+    {
+        Ok(response) => response,
         Err(e) => {
             tracing::debug!("primer refinement skipped: propagation failed: {e}");
             return result.clone();
@@ -557,7 +561,8 @@ pub fn refine_with_primer(
 
     let analysis = match crate::maneuvers::primer::analyze_primer(
         analysis_model.as_ref(),
-        &trajectory,
+        &response,
+        &plan,
         &analysis_spec,
     ) {
         Ok(a) => a,

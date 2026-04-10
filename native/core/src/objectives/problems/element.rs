@@ -7,7 +7,10 @@ use std::f64::consts::{PI, TAU};
 use crate::{
     errors::LeibnizResult,
     integrators::IntegratorConfig,
-    maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+    maneuvers::{
+        primer::primer_output_grid,
+        types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+    },
     numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity},
     objectives::{
         planner::build_dynamics_model,
@@ -20,7 +23,9 @@ use crate::{
         mbh::MbhOptions,
         types::{Bounds, OptimizationResult, SqpOptions},
     },
-    propagation::{EventOptions, PropagationService, request::NativeEventConfig},
+    propagation::{
+        DiagnosticsOptions, EventOptions, PropagationService, request::NativeEventConfig,
+    },
     transfers::kepler::ic2par_ta,
 };
 
@@ -815,18 +820,24 @@ pub fn solve_element_targeting_with_primer_loop(
 
         // Propagate and analyze
         let propagation_model = build_dynamics_model(ctx)?;
-        let trajectory = PropagationService::propagate_maneuver_plan_with_custom_model(
+        let response = PropagationService::prepare_custom_model(
             propagation_model,
             ctx.state.to_vec(),
-            best.plan.clone(),
-            t_span,
+            primer_output_grid(&best.plan, t_span, 200),
             integrator,
-            200,
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        )?;
+            DiagnosticsOptions::default(),
+            best.plan.clone(),
+        )
+        .and_then(PropagationService::run)?;
 
         let analysis_model = build_dynamics_model(ctx)?;
-        let analysis = analyze_primer(analysis_model.as_ref(), &trajectory, &analysis_spec)?;
+        let analysis = analyze_primer(
+            analysis_model.as_ref(),
+            &response,
+            &best.plan,
+            &analysis_spec,
+        )?;
 
         if analysis.is_optimal {
             return Ok(best);
