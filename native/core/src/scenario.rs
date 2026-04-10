@@ -313,7 +313,7 @@ pub enum GravityModel {
         pole_dec: AngleDeg,
     },
     Egm2008 {
-        coeff_path: String,
+        coefficients_file: String,
         degree: usize,
         order: usize,
     },
@@ -340,17 +340,17 @@ impl PartialEq for GravityModel {
             }
             (
                 Self::Egm2008 {
-                    coeff_path: lhs_coeff_path,
+                    coefficients_file: lhs_coefficients_file,
                     degree: lhs_degree,
                     order: lhs_order,
                 },
                 Self::Egm2008 {
-                    coeff_path: rhs_coeff_path,
+                    coefficients_file: rhs_coefficients_file,
                     degree: rhs_degree,
                     order: rhs_order,
                 },
             ) => {
-                lhs_coeff_path == rhs_coeff_path
+                lhs_coefficients_file == rhs_coefficients_file
                     && lhs_degree == rhs_degree
                     && lhs_order == rhs_order
             }
@@ -362,83 +362,14 @@ impl PartialEq for GravityModel {
 impl Eq for GravityModel {}
 
 #[derive(Debug, Clone)]
-pub struct ZonalGravityOverrides {
-    pub body_mu: GravParam,
-    pub body_radius: BodyRadiusKm,
-    pub j_coeffs: Vec<f64>,
-    pub pole_ra: AngleDeg,
-    pub pole_dec: AngleDeg,
-}
-
-impl PartialEq for ZonalGravityOverrides {
-    fn eq(&self, other: &Self) -> bool {
-        eq_f64(self.body_mu.raw(), other.body_mu.raw())
-            && eq_f64(self.body_radius.raw(), other.body_radius.raw())
-            && eq_f64_slice(&self.j_coeffs, &other.j_coeffs)
-            && eq_f64(self.pole_ra.raw(), other.pole_ra.raw())
-            && eq_f64(self.pole_dec.raw(), other.pole_dec.raw())
-    }
-}
-
-impl Eq for ZonalGravityOverrides {}
-
-#[derive(Debug, Clone)]
-pub struct GravityBodyOverrides {
-    pub body_mu: GravParam,
-    pub body_radius: BodyRadiusKm,
-}
-
-impl PartialEq for GravityBodyOverrides {
-    fn eq(&self, other: &Self) -> bool {
-        eq_f64(self.body_mu.raw(), other.body_mu.raw())
-            && eq_f64(self.body_radius.raw(), other.body_radius.raw())
-    }
-}
-
-impl Eq for GravityBodyOverrides {}
-
-#[derive(Debug, Clone)]
-pub struct DragResolutionOverrides {
-    pub body_radius_km: BodyRadiusKm,
-    pub omega: [f64; 3],
-}
-
-impl PartialEq for DragResolutionOverrides {
-    fn eq(&self, other: &Self) -> bool {
-        eq_f64(self.body_radius_km.raw(), other.body_radius_km.raw())
-            && eq_f64_array(&self.omega, &other.omega)
-    }
-}
-
-impl Eq for DragResolutionOverrides {}
-
-#[derive(Debug, Clone)]
-pub struct SrpResolutionOverrides {
-    pub occulting_body_radius_km: BodyRadiusKm,
-    pub sun_radius_km: BodyRadiusKm,
-}
-
-impl PartialEq for SrpResolutionOverrides {
-    fn eq(&self, other: &Self) -> bool {
-        eq_f64(
-            self.occulting_body_radius_km.raw(),
-            other.occulting_body_radius_km.raw(),
-        ) && eq_f64(self.sun_radius_km.raw(), other.sun_radius_km.raw())
-    }
-}
-
-impl Eq for SrpResolutionOverrides {}
-
-#[derive(Debug, Clone)]
 pub struct GravityPerturbationDecl {
     pub body: BodyId,
     pub degree: usize,
-    pub overrides: Option<ZonalGravityOverrides>,
 }
 
 impl PartialEq for GravityPerturbationDecl {
     fn eq(&self, other: &Self) -> bool {
-        self.body == other.body && self.degree == other.degree && self.overrides == other.overrides
+        self.body == other.body && self.degree == other.degree
     }
 }
 
@@ -449,17 +380,11 @@ pub struct Egm2008PerturbationDecl {
     pub body: BodyId,
     pub degree: usize,
     pub order: Option<usize>,
-    pub coeff_path: Option<String>,
-    pub body_overrides: Option<GravityBodyOverrides>,
 }
 
 impl PartialEq for Egm2008PerturbationDecl {
     fn eq(&self, other: &Self) -> bool {
-        self.body == other.body
-            && self.degree == other.degree
-            && self.order == other.order
-            && self.coeff_path == other.coeff_path
-            && self.body_overrides == other.body_overrides
+        self.body == other.body && self.degree == other.degree && self.order == other.order
     }
 }
 
@@ -469,14 +394,11 @@ impl Eq for Egm2008PerturbationDecl {}
 pub struct DragPerturbationDecl {
     pub body: BodyId,
     pub atmosphere: AtmosphereConfig,
-    pub overrides: Option<DragResolutionOverrides>,
 }
 
 impl PartialEq for DragPerturbationDecl {
     fn eq(&self, other: &Self) -> bool {
-        self.body == other.body
-            && eq_atmosphere(&self.atmosphere, &other.atmosphere)
-            && self.overrides == other.overrides
+        self.body == other.body && eq_atmosphere(&self.atmosphere, &other.atmosphere)
     }
 }
 
@@ -486,14 +408,11 @@ impl Eq for DragPerturbationDecl {}
 pub struct SrpPerturbationDecl {
     pub body: BodyId,
     pub eclipse_model: SrpEclipseModel,
-    pub overrides: Option<SrpResolutionOverrides>,
 }
 
 impl PartialEq for SrpPerturbationDecl {
     fn eq(&self, other: &Self) -> bool {
-        self.body == other.body
-            && self.eclipse_model == other.eclipse_model
-            && self.overrides == other.overrides
+        self.body == other.body && self.eclipse_model == other.eclipse_model
     }
 }
 
@@ -604,17 +523,17 @@ impl ResolvedPerturbationSpec {
                     pole_dec: *pole_dec,
                 },
                 GravityModel::Egm2008 {
-                    coeff_path,
+                    coefficients_file,
                     degree,
                     order,
-                } => PerturbationConfig::Egm2008 {
-                    body: spec.body.clone(),
-                    body_mu: spec.body_mu,
-                    body_radius: spec.body_radius,
-                    coeff_path: coeff_path.clone(),
-                    degree: *degree,
-                    order: *order,
-                },
+                } => PerturbationConfig::resolved_egm2008(
+                    spec.body.clone(),
+                    spec.body_mu,
+                    spec.body_radius,
+                    coefficients_file.clone(),
+                    *degree,
+                    *order,
+                ),
             },
             Self::Drag(spec) => PerturbationConfig::Drag {
                 body: spec.body.clone(),
@@ -680,18 +599,6 @@ impl PerturbationSpec {
                         "zonal harmonics perturbation degree must be at least 2",
                     ));
                 }
-                if let Some(overrides) = &spec.overrides {
-                    if overrides.j_coeffs.is_empty() {
-                        return Err(LeibnizError::validation(
-                            "zonal harmonics perturbation requires at least one coefficient",
-                        ));
-                    }
-                    if spec.degree != overrides.j_coeffs.len() + 1 {
-                        return Err(LeibnizError::validation(
-                            "zonal harmonics perturbation degree must match the explicit coefficient count",
-                        ));
-                    }
-                }
                 Ok(())
             }
             Self::Egm2008(spec) => {
@@ -705,13 +612,6 @@ impl PerturbationSpec {
                 {
                     return Err(LeibnizError::validation(
                         "egm2008 perturbation order must be less than or equal to degree",
-                    ));
-                }
-                if let Some(coeff_path) = &spec.coeff_path
-                    && coeff_path.trim().is_empty()
-                {
-                    return Err(LeibnizError::validation(
-                        "egm2008 perturbation requires a non-empty coeff_path when provided",
                     ));
                 }
                 Ok(())
@@ -923,7 +823,6 @@ mod tests {
         PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
             body: body(body_id),
             degree: 2,
-            overrides: None,
         })
     }
 
@@ -931,7 +830,6 @@ mod tests {
         PerturbationSpec::Drag(DragPerturbationDecl {
             body: body(body_id),
             atmosphere: AtmosphereConfig::exponential(1.225, 0.0, 8.5),
-            overrides: None,
         })
     }
 
@@ -939,7 +837,6 @@ mod tests {
         PerturbationSpec::Srp(SrpPerturbationDecl {
             body: body(body_id),
             eclipse_model: SrpEclipseModel::Conical,
-            overrides: None,
         })
     }
 
@@ -1111,14 +1008,12 @@ mod tests {
         let spec = PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
             body: body("earth"),
             degree: 4,
-            overrides: None,
         });
 
         match spec {
             PerturbationSpec::ZonalGravity(decl) => {
                 assert_eq!(decl.body, body("earth"));
                 assert_eq!(decl.degree, 4);
-                assert!(decl.overrides.is_none());
             }
             other => panic!("expected declarative zonal gravity variant, got {other:?}"),
         }

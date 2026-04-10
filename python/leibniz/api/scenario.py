@@ -17,7 +17,7 @@ class TwoBodyDynamics:
     """Keplerian two-body dynamics around a central body."""
 
     type: str = "two_body"
-    mu: float = 0.0
+    mu: Optional[float] = None
 
 
 @dataclass
@@ -65,7 +65,7 @@ class Scenario:
         self._body_names: list[str] = []
         self._dynamics: Optional[Dynamics] = None
         self._central_body: Optional[str] = None
-        self._perturbation_records: dict[str, dict[str, dict]] = {}
+        self._typed_perturbations: dict[tuple[str, str], object] = {}
 
     @property
     def epoch(self) -> Optional[float]:
@@ -99,11 +99,8 @@ class Scenario:
         return self._central_body
 
     @property
-    def perturbations(self) -> dict[str, dict]:
-        return {
-            body_name: {kind: dict(record) for kind, record in records.items()}
-            for body_name, records in self._perturbation_records.items()
-        }
+    def perturbations(self) -> list[object]:
+        return self._native_perturbations()
 
     def to_native_spec(self) -> _native.PyScenarioSpec:
         if self._dynamics is None:
@@ -111,7 +108,10 @@ class Scenario:
 
         body_names = self.body_names
         if isinstance(self._dynamics, TwoBodyDynamics):
-            native_dynamics = _native.PyDynamicsSpec.two_body(self._dynamics.mu)
+            if self._dynamics.mu is None:
+                native_dynamics = _native.PyDynamicsSpec.two_body()
+            else:
+                native_dynamics = _native.PyDynamicsSpec.two_body(self._dynamics.mu)
         elif isinstance(self._dynamics, CR3BPDynamics):
             native_dynamics = _native.PyDynamicsSpec.cr3bp(self._dynamics.system, self._dynamics.mu)
         elif isinstance(self._dynamics, NBodyDynamics):
@@ -180,15 +180,13 @@ class Scenario:
         return self
 
     def set_two_body(self, *, mu: Optional[float] = None, body: Optional[str] = None) -> Scenario:
-        if mu is None and body is not None:
-            resolved = self.get_body(body)
-            if resolved.mu is None:
-                raise ValidationError(f"Body '{body}' has no mu in catalog.")
-            mu = resolved.mu
+        if body is not None:
+            self.get_body(body)
             if self._central_body is None:
                 self._central_body = body.strip().lower()
         if mu is None:
-            raise ValidationError("Provide either mu or a body name to resolve mu from.")
+            if body is None:
+                raise ValidationError("Provide either mu or a body name for two-body dynamics.")
         self._dynamics = TwoBodyDynamics(mu=mu)
         return self
 
@@ -228,16 +226,16 @@ class Scenario:
         degree: int = 2,
         model: str = "zonal",
         order: int | None = None,
-        coeff_path: str | None = None,
     ) -> Scenario:
         key = body_name.strip().lower()
         if key not in self._body_names:
             raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
-        self._set_perturbation(
-            key,
-            "gravity",
-            {"degree": degree, "model": model, "order": order, "coeff_path": coeff_path},
-        )
+        payload: object
+        if model == "egm2008":
+            payload = _native.ScenarioEgm2008.declarative(key, degree, order=order)
+        else:
+            payload = _native.ScenarioZonalHarmonics.declarative(key, degree)
+        self._set_perturbation(key, "gravity", payload)
         return self
 
     def add_drag(
@@ -260,17 +258,24 @@ class Scenario:
         self._set_perturbation(
             key,
             "drag",
-            {
-                "atmosphere": atmosphere,
-                "f107": f107,
-                "f107a": f107a,
-                "ap": ap,
-                "ap_history": ap_history,
-                "weather_sample_times": weather_sample_times,
-                "f107_series": f107_series,
-                "f107a_series": f107a_series,
-                "ap_series_flat": ap_series_flat,
-            },
+            _native.ScenarioAtmosphericDrag.declarative(
+                key,
+                atmosphere=atmosphere,
+                rho0=1.225,
+                h0=0.0,
+                scale_height=8.5,
+                f107=f107 if f107 is not None else 150.0,
+                f107a=f107a,
+                ap=ap if ap is not None else 4.0,
+                ap_history=ap_history,
+                epoch_day=1.0,
+                epoch_utsec=0.0,
+                weather_sample_times=weather_sample_times,
+                f107_series=f107_series,
+                f107a_series=f107a_series,
+                ap_series_flat=ap_series_flat,
+                allow_fallback=False,
+            ),
         )
         return self
 
@@ -278,67 +283,23 @@ class Scenario:
         key = body_name.strip().lower()
         if key not in self._body_names:
             raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
-        self._set_perturbation(key, "srp", {"eclipse": eclipse})
+        self._set_perturbation(
+            key,
+            "srp",
+            _native.ScenarioSolarRadiationPressure.declarative(key, eclipse_model=eclipse),
+        )
         return self
 
-    def _set_perturbation(self, body_name: str, kind: str, raw: dict) -> None:
-        records = self._perturbation_records.setdefault(body_name, {})
-        records[kind] = dict(raw)
+    def _set_perturbation(self, body_name: str, kind: str, payload: object) -> None:
+        self._typed_perturbations[(body_name, kind)] = payload
 
     def _native_perturbations(self) -> list[object]:
         payloads: list[object] = []
         for body_name in self.body_names:
-            records = self._perturbation_records.get(body_name, {})
-            gravity = records.get("gravity")
-            if gravity is not None:
-                if gravity["model"] == "egm2008":
-                    payloads.append(
-                        _native.ScenarioEgm2008.declarative(
-                            body_name,
-                            gravity["degree"],
-                            order=gravity.get("order"),
-                            coeff_path=gravity.get("coeff_path"),
-                        )
-                    )
-                else:
-                    payloads.append(
-                        _native.ScenarioZonalHarmonics.declarative(
-                            body_name,
-                            gravity["degree"],
-                        )
-                    )
-
-            drag = records.get("drag")
-            if drag is not None:
-                payloads.append(
-                    _native.ScenarioAtmosphericDrag.declarative(
-                        body_name,
-                        atmosphere=drag.get("atmosphere", "exponential"),
-                        rho0=1.225,
-                        h0=0.0,
-                        scale_height=8.5,
-                        f107=drag.get("f107"),
-                        f107a=drag.get("f107a"),
-                        ap=drag.get("ap"),
-                        ap_history=drag.get("ap_history"),
-                        epoch_day=1.0,
-                        epoch_utsec=0.0,
-                        weather_sample_times=drag.get("weather_sample_times"),
-                        f107_series=drag.get("f107_series"),
-                        f107a_series=drag.get("f107a_series"),
-                        ap_series_flat=drag.get("ap_series_flat"),
-                        allow_fallback=False,
-                    )
-                )
-
-            srp = records.get("srp")
-            if srp is not None:
-                payloads.append(
-                    _native.ScenarioSolarRadiationPressure.declarative(
-                        body_name,
-                        eclipse_model=srp.get("eclipse", "cylindrical"),
-                    )
-                )
+            for kind in ("gravity", "drag", "srp"):
+                payload = self._typed_perturbations.get((body_name, kind))
+                if payload is not None:
+                    payloads.append(payload)
         return payloads
 
     def __repr__(self) -> str:
@@ -350,6 +311,8 @@ class Scenario:
             parts.append(f"dynamics={self._dynamics.type}")
         if self._central_body is not None:
             parts.append(f"central_body={self._central_body}")
-        if self._perturbation_records:
-            parts.append(f"perturbations={list(self._perturbation_records.keys())}")
+        if self._typed_perturbations:
+            parts.append(
+                f"perturbations={sorted({body_name for body_name, _ in self._typed_perturbations})}"
+            )
         return f"Scenario({', '.join(parts)})"

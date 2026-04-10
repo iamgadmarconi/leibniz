@@ -1,16 +1,20 @@
-use native_core::objectives::{
-    PlanningRequest,
-    types::{ManeuverObjective, ObjectiveConstraints, SolverStrategy},
+use native_core::{
+    context::Context,
+    errors::LeibnizResult,
+    maneuvers::types::ManeuverPlan,
+    objectives::{
+        PlanningRequest,
+        types::{ManeuverObjective, ObjectiveConstraints, SolverStrategy},
+    },
+    scenario::ScenarioSpec,
+    spacecraft::{Spacecraft, SpacecraftState},
+    validation::Validated,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::{
-    bindings::py_errors::to_py_err,
-    types::{
-        context::PyContext,
-        maneuver_plan::PyManeuverPlan,
-        scenario_spec::{PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
-    },
+use crate::types::{
+    maneuver_plan::PyManeuverPlan,
+    scenario_spec::{PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
 };
 
 #[pyclass]
@@ -20,6 +24,14 @@ pub struct PyPlanningRequest {
     pub(crate) spacecraft: PySpacecraftSpec,
     pub(crate) state: PySpacecraftState,
     pub(crate) prior_plan: Option<PyManeuverPlan>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PlanningTransport {
+    pub(crate) scenario: Validated<ScenarioSpec>,
+    pub(crate) spacecraft: Spacecraft,
+    pub(crate) initial_state: SpacecraftState,
+    pub(crate) prior_plan: ManeuverPlan,
 }
 
 #[pymethods]
@@ -79,39 +91,45 @@ impl PyPlanningRequest {
         })
     }
 
-    pub(crate) fn to_core_request(
-        &self,
-        py: Python<'_>,
-        ctx: &PyContext,
+    pub(crate) fn to_transport(&self, py: Python<'_>) -> PyResult<PlanningTransport> {
+        Ok(PlanningTransport {
+            scenario: self.scenario.to_core_scenario(py)?,
+            spacecraft: self.spacecraft.to_core_spacecraft()?,
+            initial_state: self.state.to_core_state()?,
+            prior_plan: self
+                .prior_plan
+                .as_ref()
+                .map(|plan| plan.core_plan().clone())
+                .unwrap_or_default(),
+        })
+    }
+}
+
+impl PlanningTransport {
+    pub(crate) fn into_core_request(
+        self,
         objective: ManeuverObjective,
         constraints: ObjectiveConstraints,
         strategy: SolverStrategy,
-    ) -> PyResult<PlanningRequest> {
-        let scenario = self.scenario.to_core_scenario(py)?;
-        let spacecraft = self.spacecraft.to_core_spacecraft()?;
-        let initial_state = self.state.to_core_state()?;
-        let prior_plan = self
-            .prior_plan
-            .as_ref()
-            .map(|plan| plan.core_plan().clone())
-            .unwrap_or_default();
-
+        ctx: Context<'_>,
+    ) -> LeibnizResult<PlanningRequest> {
         PlanningRequest::from_scenario_spec_with_spacecraft_state(
             objective,
             constraints,
             strategy,
-            scenario,
-            spacecraft,
-            initial_state,
-            prior_plan,
-            ctx.inner,
+            self.scenario,
+            self.spacecraft,
+            self.initial_state,
+            self.prior_plan,
+            ctx,
         )
-        .map_err(to_py_err)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use native_core::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan};
+
     use super::*;
     use crate::types::scenario_spec::{PyDynamicsSpec, PySpacecraftSpec, PySpacecraftState};
 
@@ -127,6 +145,19 @@ mod tests {
             epoch,
         )
         .expect("state should build")
+    }
+
+    fn test_scenario(epoch_et: Option<f64>) -> PyScenarioSpec {
+        PyScenarioSpec::from_parts(
+            PyDynamicsSpec::two_body(398600.4418),
+            Some(vec!["earth".into()]),
+            None,
+            epoch_et,
+            Some("earth".into()),
+            "J2000".into(),
+            None,
+        )
+        .expect("scenario should build")
     }
 
     #[test]
@@ -152,5 +183,35 @@ mod tests {
                 .contains("scenario epoch_et must match spacecraft state epoch"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn py_planning_request_builds_transport_without_context_preparation() {
+        Python::initialize();
+        Python::attach(|py| {
+            let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+                ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0]),
+            )])
+            .expect("prior plan should validate")
+            .into_inner();
+            let request = PyPlanningRequest::from_parts(
+                test_scenario(Some(0.0)),
+                test_spacecraft(),
+                test_state(Some(0.0)),
+                Some(PyManeuverPlan::from_core(&prior_plan)),
+            )
+            .expect("planning request should build");
+
+            let transport = request
+                .to_transport(py)
+                .expect("typed planning transport should build");
+
+            assert_eq!(transport.scenario.frame, "J2000");
+            assert_eq!(
+                transport.initial_state.to_state_vector(),
+                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]
+            );
+            assert_eq!(transport.prior_plan.commands().len(), 1);
+        });
     }
 }

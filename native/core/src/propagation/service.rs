@@ -1,4 +1,7 @@
-use super::{diagnostics::collect_requested_accel_diagnostics, request::PropagationRequest};
+use super::{
+    diagnostics::collect_requested_accel_diagnostics, events::EventLocator,
+    request::PropagationRequest,
+};
 use crate::{
     context::Context,
     dynamics::{
@@ -10,12 +13,14 @@ use crate::{
         providers::{ProviderCacheStats, ResolvedEnvironment},
     },
     errors::LeibnizResult,
-    integrators::{self, IntegrationResult},
+    integrators::{self, IntegrationResult, IntegratorMethod},
     maneuvers::{
         PreparedBurnTrigger, PreparedEventTrigger, PreparedFiniteBurnDuration,
         PreparedFiniteCommand, PreparedImpulsiveCommand, PreparedManeuverCommand,
         PreparedManeuverPlan,
-        event_conditions::{prepare_event_condition, prepare_frame_resolver},
+        event_conditions::{
+            PreparedFrameResolver, prepare_event_condition, prepare_frame_resolver,
+        },
         event_search::find_nth_event,
         segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
         types::{ManeuverCommand, ManeuverPlan, ManeuverTrajectory},
@@ -364,6 +369,26 @@ impl PropagationService {
         PreparedPropagation::from_request_with_context(validated, ctx)
     }
 
+    pub fn prepare_custom_model(
+        model: Box<dyn PropagationDynamics>,
+        y0: Vec<f64>,
+        t_eval: Vec<f64>,
+        integrator: crate::integrators::IntegratorConfig,
+        event: super::request::NativeEventConfig,
+        diagnostics: super::diagnostics::DiagnosticsOptions,
+        maneuver_plan: ManeuverPlan,
+    ) -> LeibnizResult<PreparedPropagation> {
+        PreparedPropagation::from_custom_model(
+            model,
+            y0,
+            t_eval,
+            integrator,
+            event,
+            diagnostics,
+            maneuver_plan,
+        )
+    }
+
     pub(crate) fn prepare_from_resolved(
         request: PropagationRequest,
         environment: ResolvedEnvironment,
@@ -390,15 +415,15 @@ impl PropagationService {
         steps_per_segment: usize,
         event: super::request::NativeEventConfig,
     ) -> LeibnizResult<ManeuverTrajectory> {
-        let request = PropagationRequest::from_custom_model_unvalidated(
+        let prepared = PreparedPropagation::from_custom_model(
             model,
             y0,
             Self::custom_t_eval(t_span, steps_per_segment),
             integrator,
             event,
-        )?
-        .with_plan(maneuver_plan);
-        let prepared = Self::prepare(request)?;
+            super::diagnostics::DiagnosticsOptions::default(),
+            maneuver_plan,
+        )?;
         Self::run_maneuver_trajectory(prepared, steps_per_segment)
     }
 
@@ -1228,83 +1253,69 @@ pub struct PreparedPropagation {
 
 impl PreparedPropagation {
     fn from_request(validated: Validated<PropagationRequest>) -> LeibnizResult<Self> {
-        Self::from_request_inner(validated, None)
+        let request = validated.into_inner();
+        let scenario = request.scenario_spec().cloned().ok_or_else(|| {
+            crate::errors::LeibnizError::validation(
+                "scenario-backed propagation requires a stored scenario",
+            )
+        })?;
+        match &scenario.dynamics {
+            crate::scenario::DynamicsSpec::Custom {
+                equations,
+                constants,
+            } => {
+                let model_spec = ModelSpec::Custom {
+                    equations: equations.clone(),
+                    constants: constants.clone(),
+                };
+                Self::from_resolved(request, ResolvedEnvironment::unresolved(), model_spec)
+            }
+            crate::scenario::DynamicsSpec::Hamiltonian { .. } => {
+                let model_spec = scenario.to_model_spec()?;
+                Self::from_resolved(request, ResolvedEnvironment::unresolved(), model_spec)
+            }
+            crate::scenario::DynamicsSpec::TwoBody { .. }
+            | crate::scenario::DynamicsSpec::Cr3bp { .. }
+            | crate::scenario::DynamicsSpec::NBody => Err(crate::errors::LeibnizError::validation(
+                "scenario-backed propagation requires Context-backed preparation via PropagationService::prepare_with_context(...)",
+            )),
+        }
     }
 
     fn from_request_with_context(
         validated: Validated<PropagationRequest>,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
-        Self::from_request_inner(validated, Some(ctx))
-    }
-
-    fn from_request_inner(
-        validated: Validated<PropagationRequest>,
-        ctx: Option<Context<'_>>,
-    ) -> LeibnizResult<Self> {
         let request = validated.into_inner();
 
-        if matches!(request.model, super::request::PropagationModel::Scenario) {
-            let ctx = ctx.ok_or_else(|| {
-                crate::errors::LeibnizError::runtime(
-                    "scenario-backed propagation requires Context-backed preparation",
-                )
-            })?;
-            let scenario = request.scenario_spec().cloned().ok_or_else(|| {
-                crate::errors::LeibnizError::validation(
-                    "scenario-backed propagation requires a stored scenario",
-                )
-            })?;
-            match &scenario.dynamics {
-                crate::scenario::DynamicsSpec::Custom {
-                    equations,
-                    constants,
-                } => {
-                    let model_spec = ModelSpec::Custom {
-                        equations: equations.clone(),
-                        constants: constants.clone(),
-                    };
-                    return Self::from_resolved(
-                        request,
-                        ResolvedEnvironment::unresolved(),
-                        model_spec,
-                    );
-                }
-                crate::scenario::DynamicsSpec::Hamiltonian { .. } => {
-                    let model_spec = scenario.to_model_spec()?;
-                    return Self::from_resolved(
-                        request,
-                        ResolvedEnvironment::unresolved(),
-                        model_spec,
-                    );
-                }
-                crate::scenario::DynamicsSpec::TwoBody { .. }
-                | crate::scenario::DynamicsSpec::Cr3bp { .. }
-                | crate::scenario::DynamicsSpec::NBody => {
-                    let inputs = request.execution_inputs()?;
-                    let (environment, model_spec) =
-                        resolve_scenario(scenario.as_ref(), &inputs.t_eval, ctx)?;
-                    return Self::from_resolved(request, environment, model_spec);
-                }
+        let scenario = request.scenario_spec().cloned().ok_or_else(|| {
+            crate::errors::LeibnizError::validation(
+                "scenario-backed propagation requires a stored scenario",
+            )
+        })?;
+        match &scenario.dynamics {
+            crate::scenario::DynamicsSpec::Custom {
+                equations,
+                constants,
+            } => {
+                let model_spec = ModelSpec::Custom {
+                    equations: equations.clone(),
+                    constants: constants.clone(),
+                };
+                Self::from_resolved(request, ResolvedEnvironment::unresolved(), model_spec)
             }
-        }
-
-        let origin = PreparedFrameOrigin::resolve(&request)?;
-        let (model, parts) = Self::split_request(request, origin)?;
-        match model {
-            super::request::PropagationModel::Custom(model) => {
-                let prepared_maneuvers =
-                    Self::prepare_custom_model_maneuver_plan(&parts.maneuver_plan)?;
-                Ok(Self::assemble(
-                    parts,
-                    PreparedDynamics {
-                        model,
-                        environment: ResolvedEnvironment::unresolved(),
-                    },
-                    prepared_maneuvers,
-                ))
+            crate::scenario::DynamicsSpec::Hamiltonian { .. } => {
+                let model_spec = scenario.to_model_spec()?;
+                Self::from_resolved(request, ResolvedEnvironment::unresolved(), model_spec)
             }
-            _ => unreachable!("non-custom models should return earlier"),
+            crate::scenario::DynamicsSpec::TwoBody { .. }
+            | crate::scenario::DynamicsSpec::Cr3bp { .. }
+            | crate::scenario::DynamicsSpec::NBody => {
+                let inputs = request.execution_inputs()?;
+                let (environment, model_spec) =
+                    resolve_scenario(scenario.as_ref(), &inputs.t_eval, ctx)?;
+                Self::from_resolved(request, environment, model_spec)
+            }
         }
     }
 
@@ -1316,31 +1327,19 @@ impl PreparedPropagation {
         let validated = Validatable::validate(request)?;
         let request = validated.into_inner();
         let origin = PreparedFrameOrigin::resolve(&request)?;
-        let scenario = request.scenario_spec().cloned();
-        let perturbations = if matches!(request.model, super::request::PropagationModel::Scenario) {
-            request
-                .spacecraft
-                .as_ref()
-                .map(|spacecraft| environment.perturbation_configs(spacecraft))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let (model, parts) = Self::split_request(request, origin)?;
-        Self::prepare_resolved_parts(
-            &model,
-            scenario.as_ref(),
-            parts,
-            environment,
-            model_spec,
-            perturbations,
-        )
+        let perturbations = request
+            .spacecraft
+            .as_ref()
+            .map(|spacecraft| environment.perturbation_configs(spacecraft))
+            .unwrap_or_default();
+        let parts = Self::split_request(request, origin)?;
+        Self::prepare_resolved_parts(parts, environment, model_spec, perturbations)
     }
 
     fn split_request(
         request: PropagationRequest,
         origin: PreparedFrameOrigin,
-    ) -> LeibnizResult<(super::request::PropagationModel, PreparedRequestParts)> {
+    ) -> LeibnizResult<PreparedRequestParts> {
         let inputs = request.execution_inputs()?;
         let event = request.build_event_fn()?;
         let epoch_et = request.scenario_epoch_et();
@@ -1377,39 +1376,23 @@ impl PreparedPropagation {
                 .map(|state| state.state_layout)
                 .unwrap_or_else(|| Self::infer_state_layout(&y0))
         };
-        let super::request::PropagationRequest {
-            model,
-            spacecraft,
-            initial_state: _,
-            scenario: _,
-            options: _,
-            raw_state: _,
-            custom_execution: _,
-            maneuver_plan,
-            ..
-        } = request;
-        Ok((
-            model,
-            PreparedRequestParts {
-                y0,
-                state_layout,
-                t_eval: inputs.t_eval,
-                integrator: inputs.integrator,
-                event,
-                event_options: inputs.event_options,
-                diagnostics: inputs.diagnostics,
-                maneuver_plan,
-                spacecraft,
-                reference_mass_kg,
-                epoch_et,
-                origin,
-            },
-        ))
+        Ok(PreparedRequestParts {
+            y0,
+            state_layout,
+            t_eval: inputs.t_eval,
+            integrator: inputs.integrator,
+            event,
+            event_options: inputs.event_options,
+            diagnostics: inputs.diagnostics,
+            maneuver_plan: request.maneuver_plan,
+            spacecraft: request.spacecraft,
+            reference_mass_kg,
+            epoch_et,
+            origin,
+        })
     }
 
     fn prepare_resolved_parts(
-        _request_model: &super::request::PropagationModel,
-        _scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
         parts: PreparedRequestParts,
         environment: ResolvedEnvironment,
         model_spec: ModelSpec,
@@ -1585,12 +1568,33 @@ impl PreparedPropagation {
         for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
             match command {
                 ManeuverCommand::Impulsive(burn) => {
+                    let trigger = match &burn.trigger {
+                        crate::maneuvers::types::BurnTrigger::Epoch(epoch) => {
+                            PreparedBurnTrigger::Epoch(*epoch)
+                        }
+                        crate::maneuvers::types::BurnTrigger::Event(_) => {
+                            return Err(crate::errors::LeibnizError::validation(format!(
+                                "custom-model maneuver propagation without Context-backed preparation only supports epoch-triggered impulsive commands; maneuver command {command_index} is event-triggered"
+                            )));
+                        }
+                    };
+                    let frame_resolver = match &burn.frame.origin {
+                        crate::maneuvers::types::FrameOriginRef::IntegrationOrigin => {
+                            PreparedFrameResolver::Fixed([0.0; 6])
+                        }
+                        crate::maneuvers::types::FrameOriginRef::CentralBody
+                        | crate::maneuvers::types::FrameOriginRef::Body(_) => {
+                            return Err(crate::errors::LeibnizError::validation(format!(
+                                "custom-model maneuver propagation without Context-backed preparation only supports integration-origin frame semantics; maneuver command {command_index} requires scenario-backed frame resolution"
+                            )));
+                        }
+                    };
                     commands.push(PreparedManeuverCommand::Impulsive(
                         PreparedImpulsiveCommand {
                             command_index,
                             burn: burn.clone(),
-                            trigger: Self::prepare_trigger(&burn.trigger, None)?,
-                            frame_resolver: prepare_frame_resolver(&burn.frame, None)?,
+                            trigger,
+                            frame_resolver,
                         },
                     ));
                 }
@@ -1602,6 +1606,87 @@ impl PreparedPropagation {
             }
         }
         Ok(PreparedManeuverPlan::new(commands))
+    }
+
+    fn from_custom_model(
+        model: Box<dyn PropagationDynamics>,
+        y0: Vec<f64>,
+        t_eval: Vec<f64>,
+        integrator: crate::integrators::IntegratorConfig,
+        event: super::request::NativeEventConfig,
+        diagnostics: super::diagnostics::DiagnosticsOptions,
+        maneuver_plan: ManeuverPlan,
+    ) -> LeibnizResult<Self> {
+        if y0.is_empty() {
+            return Err(crate::errors::LeibnizError::validation(
+                "y0 must be non-empty",
+            ));
+        }
+        crate::validation::require_all_finite(&y0, "y0")?;
+        if y0.len() != model.dim() {
+            return Err(crate::errors::LeibnizError::validation(format!(
+                "y0 length ({}) does not match model dimension ({})",
+                y0.len(),
+                model.dim()
+            )));
+        }
+        super::request::validate_t_eval(&t_eval)?;
+        if matches!(integrator.method, IntegratorMethod::Fixed)
+            && !matches!(integrator.order, 4 | 6 | 8)
+        {
+            return Err(crate::errors::LeibnizError::validation(
+                "order must be 4, 6, or 8",
+            ));
+        }
+        if integrator.max_steps == 0 || integrator.max_steps > super::request::MAX_INTEGRATOR_STEPS
+        {
+            return Err(crate::errors::LeibnizError::validation(format!(
+                "max_steps must be in 1..={}",
+                super::request::MAX_INTEGRATOR_STEPS
+            )));
+        }
+        event.options.validate()?;
+        diagnostics.validate()?;
+        super::diagnostics::validate_history_budget(
+            diagnostics,
+            integrator.max_steps,
+            model.dim(),
+        )?;
+        let locator = EventLocator::from_native(
+            event.event_type.as_deref(),
+            event.event_component,
+            event.event_value,
+        )?;
+        if let Some(locator) = &locator {
+            locator.validate_for_dim(model.dim())?;
+        }
+        let prepared_event = locator
+            .as_ref()
+            .map(|locator| locator.build_event_fn(model.dim()))
+            .transpose()?;
+        let parts = PreparedRequestParts {
+            state_layout: Self::infer_state_layout(&y0),
+            y0,
+            t_eval,
+            integrator,
+            event: prepared_event,
+            event_options: event.options,
+            diagnostics,
+            maneuver_plan,
+            spacecraft: None,
+            reference_mass_kg: None,
+            epoch_et: None,
+            origin: PreparedFrameOrigin::Fixed(FrameOrigin::CentralBody("unknown".into())),
+        };
+        let prepared_maneuvers = Self::prepare_custom_model_maneuver_plan(&parts.maneuver_plan)?;
+        Ok(Self::assemble(
+            parts,
+            PreparedDynamics {
+                model,
+                environment: ResolvedEnvironment::unresolved(),
+            },
+            prepared_maneuvers,
+        ))
     }
 
     fn infer_state_layout(y0: &[f64]) -> StateLayout {
@@ -1663,7 +1748,7 @@ mod tests {
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::{
             BurnFrame, BurnTrigger, EventCondition, EventTrigger, FiniteBurnDuration,
-            FiniteBurnSpec, FixedGuidance, ManeuverCommand,
+            FiniteBurnSpec, FixedGuidance, FrameOriginRef, FrameReference, ManeuverCommand,
             types::{ImpulsiveBurnSpec, ManeuverPlan},
         },
         polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
@@ -1909,16 +1994,16 @@ mod tests {
 
     #[test]
     fn runs_custom_hamiltonian_model_through_propagation_service() {
-        let request = PropagationRequest::from_custom_model_unvalidated(
+        let prepared = PropagationService::prepare_custom_model(
             Box::new(harmonic_oscillator_model()),
             vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             vec![0.0, 0.1],
             integrator_config(),
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+            ManeuverPlan::default(),
         )
-        .expect("request should build");
-
-        let prepared = PropagationService::prepare(request).expect("request should prepare");
+        .expect("custom model should prepare");
         let response = PropagationService::run(prepared)
             .expect("custom Hamiltonian propagation should succeed");
         let (q0, p0) = final_q0_p0(&response);
@@ -1933,16 +2018,16 @@ mod tests {
     #[test]
     fn scenario_hamiltonian_path_matches_custom_path() {
         let system = harmonic_oscillator_system();
-        let custom_request = PropagationRequest::from_custom_model_unvalidated(
+        let custom_prepared = PropagationService::prepare_custom_model(
             Box::new(HamiltonianModel::from_polynomial_system(system.clone())),
             vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             vec![0.0, 0.1],
             integrator_config(),
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+            ManeuverPlan::default(),
         )
-        .expect("custom request should build");
-        let custom_prepared =
-            PropagationService::prepare(custom_request).expect("custom request should prepare");
+        .expect("custom request should prepare");
         let custom_response = PropagationService::run(custom_prepared)
             .expect("custom Hamiltonian propagation should succeed");
 
@@ -2009,21 +2094,16 @@ mod tests {
 
     #[test]
     fn custom_model_prepare_lowers_impulsive_commands_into_prepared_plan() {
-        let request = PropagationRequest::from_custom_model_unvalidated(
+        let prepared = PropagationService::prepare_custom_model(
             Box::new(crate::dynamics::two_body::TwoBody::new(398600.4418)),
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
             vec![0.0, 60.0, 120.0],
             integrator_config(),
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
         )
-        .expect("custom request should build")
-        .with_plan(ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(
-            60.0,
-            [0.0, 0.05, 0.0],
-        )]));
-
-        let prepared =
-            PropagationService::prepare(request).expect("custom maneuver request should prepare");
+        .expect("custom maneuver request should prepare");
 
         assert_eq!(prepared.prepared_maneuvers.commands().len(), 1);
         assert!(
@@ -2032,6 +2112,68 @@ mod tests {
                 crate::maneuvers::PreparedManeuverCommand::Impulsive(_)
             ),
             "custom-model prepare should lower impulsive commands into PreparedManeuverPlan"
+        );
+    }
+
+    #[test]
+    fn custom_model_prepare_rejects_event_triggered_impulses_without_context() {
+        let result = PropagationService::prepare_custom_model(
+            Box::new(crate::dynamics::two_body::TwoBody::new(398600.4418)),
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            vec![0.0, 60.0, 120.0],
+            integrator_config(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+            ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+                ImpulsiveBurnSpec::event_triggered(
+                    EventTrigger {
+                        condition: EventCondition::Apoapsis,
+                        occurrence: 1,
+                        window: None,
+                        offset: 0.0,
+                    },
+                    [0.0, 0.05, 0.0],
+                    BurnFrame::Inertial,
+                ),
+            )])
+            .expect("maneuver plan should validate")
+            .into_inner(),
+        );
+
+        let err = match result {
+            Ok(_) => panic!("custom-model prepare should reject event-triggered maneuvers"),
+            Err(err) => err.to_string(),
+        };
+
+        assert!(
+            err.contains("epoch-triggered impulsive commands") && err.contains("Context"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn custom_model_prepare_rejects_central_body_frame_origin_without_context() {
+        let mut burn = ImpulsiveBurnSpec::with_frame(60.0, [0.0, 0.05, 0.0], BurnFrame::Vnb);
+        burn.frame = FrameReference::new(BurnFrame::Vnb, FrameOriginRef::CentralBody);
+
+        let result = PropagationService::prepare_custom_model(
+            Box::new(crate::dynamics::two_body::TwoBody::new(398600.4418)),
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            vec![0.0, 60.0, 120.0],
+            integrator_config(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+            ManeuverPlan::from_burns(vec![burn]),
+        );
+
+        let err = match result {
+            Ok(_) => panic!("custom-model prepare should reject central-body frame origins"),
+            Err(err) => err.to_string(),
+        };
+
+        assert!(
+            err.contains("integration-origin frame") && err.contains("Context"),
+            "unexpected error: {err}"
         );
     }
 
@@ -2058,10 +2200,28 @@ mod tests {
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let spacecraft = translational_spacecraft();
-        let request = PropagationRequest::from_custom_scenario_with_raw_state(
+        let state = SpacecraftState::arbitrary(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0],
+            None,
+            vec![7.0, 8.0],
+        )
+        .expect("custom typed state should build");
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
                 DynamicsSpec::Custom {
-                    equations: vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
+                    equations: vec![
+                        "0.0".into(),
+                        "0.0".into(),
+                        "0.0".into(),
+                        "0.0".into(),
+                        "0.0".into(),
+                        "0.0".into(),
+                        "0.0".into(),
+                        "0.0".into(),
+                    ],
                     constants: HashMap::new(),
                 },
                 "J2000",
@@ -2072,7 +2232,7 @@ mod tests {
             )
             .expect("custom scenario should build"),
             spacecraft,
-            vec![1.0, 0.0, 0.0, 1.0],
+            state,
             propagation_options(vec![0.0, 0.1]),
             ManeuverPlan::default(),
         )
@@ -2081,13 +2241,10 @@ mod tests {
         let response = PropagationService::propagate(request, ctx)
             .expect("custom scenario propagation should succeed");
         let states = response.trajectory.states_flat();
-        let tail = &states[states.len() - 4..];
+        let tail = &states[states.len() - 8..];
 
-        assert!((tail[0] - 0.9950041652780258).abs() < 1e-6);
-        assert!((tail[1] - 0.09983341664682815).abs() < 1e-6);
-        assert!((tail[2] + 0.09983341664682815).abs() < 1e-6);
-        assert!((tail[3] - 0.9950041652780258).abs() < 1e-6);
-        assert_eq!(response.trajectory.dim(), 4);
+        assert_eq!(tail, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(response.trajectory.dim(), 8);
         assert_eq!(response.trajectory.n_points(), 2);
     }
 
@@ -2254,7 +2411,6 @@ mod tests {
             vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
                 body: earth,
                 degree: 2,
-                overrides: None,
             })],
         )
         .expect("cr3bp scenario should build");

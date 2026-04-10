@@ -3,7 +3,7 @@ use std::{fmt, time::Instant};
 use rayon::prelude::*;
 
 use super::{
-    request::{PropagationModel, PropagationRequest},
+    request::PropagationRequest,
     service::{PropagationResponse, PropagationService, resolve_scenario},
 };
 use crate::{
@@ -90,17 +90,14 @@ fn partition_by_scenario(requests: &[PropagationRequest]) -> Vec<ScenarioGroup> 
 }
 
 fn shared_scenario(request: &PropagationRequest) -> Option<&ScenarioSpec> {
-    match (&request.model, request.scenario_spec()) {
-        (PropagationModel::Scenario, Some(scenario))
-            if !matches!(
-                &scenario.dynamics,
-                DynamicsSpec::Custom { .. } | DynamicsSpec::Hamiltonian { .. }
-            ) =>
-        {
-            Some(scenario.as_ref())
-        }
-        _ => None,
+    let scenario = request.scenario_spec()?;
+    if matches!(
+        &scenario.dynamics,
+        DynamicsSpec::Custom { .. } | DynamicsSpec::Hamiltonian { .. }
+    ) {
+        return None;
     }
+    Some(scenario.as_ref())
 }
 
 fn request_time_span(request: &PropagationRequest) -> [f64; 2] {
@@ -516,7 +513,6 @@ mod tests {
             vec![PerturbationSpec::Srp(SrpPerturbationDecl {
                 body: BodyId::new(body_name).expect("body id should build"),
                 eclipse_model: crate::dynamics::perturbations::srp::EclipseModel::Conical,
-                overrides: None,
             })],
         )
         .expect("scenario should build");

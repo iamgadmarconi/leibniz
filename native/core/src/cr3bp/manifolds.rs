@@ -16,13 +16,10 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{IntegratorConfig, IntegratorMethod},
     linalg,
+    maneuvers::types::ManeuverPlan,
     numerics::math::{add_scaled6, mul_mat6_vec6, normalize6},
     propagation,
-    propagation::{
-        events::EventOptions,
-        request::{NativeEventConfig, PropagationRequest},
-        service::PropagationService,
-    },
+    propagation::{events::EventOptions, request::NativeEventConfig, service::PropagationService},
     transfers::manifold::{TrajectoryStateSamples, TrajectoryTimeDirection},
 };
 
@@ -227,14 +224,15 @@ fn propagate_variational_samples(
         inner: Cr3bpVariational::new(mu),
     });
     let y0 = Cr3bpVariational::initial_state(&initial_state).to_vec();
-    let req = PropagationRequest::from_custom_model_unvalidated(
+    let prepared = PropagationService::prepare_custom_model(
         model,
         y0,
         t_eval.to_vec(),
         integrator_config(request),
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        crate::propagation::diagnostics::DiagnosticsOptions::default(),
+        ManeuverPlan::default(),
     )?;
-    let prepared = PropagationService::prepare(req)?;
     let result = PropagationService::run(prepared)?;
     unpack_states::<42>(result.trajectory.states_flat())
 }
@@ -251,14 +249,15 @@ fn propagate_branch(
     } else {
         Box::new(Cr3bp::new(mu, None))
     };
-    let req = PropagationRequest::from_custom_model_unvalidated(
+    let prepared = PropagationService::prepare_custom_model(
         model,
         y0.to_vec(),
         t_eval.to_vec(),
         integrator_config(request),
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        crate::propagation::diagnostics::DiagnosticsOptions::default(),
+        ManeuverPlan::default(),
     )?;
-    let prepared = PropagationService::prepare(req)?;
     let result = PropagationService::run(prepared)?;
     let states = unpack_states::<6>(result.trajectory.states_flat())?;
     let times = result.trajectory.times().to_vec();

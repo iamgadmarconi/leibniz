@@ -21,10 +21,7 @@ use native_core::{
     events::SurfaceEvent,
     frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     integrators,
-    propagation::{
-        NativeEventConfig, events::EventOptions, request::PropagationRequest,
-        service::PropagationService,
-    },
+    propagation::{NativeEventConfig, events::EventOptions, service::PropagationService},
     transfers::{
         ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
         ManifoldConnectionsSpec, TransferKind, TransferRequest, TransferService, TransferSpec,
@@ -923,14 +920,15 @@ fn propagate_periodic_orbit(
     let t_eval: Vec<f64> = (0..=propagation_steps)
         .map(|idx| period * idx as f64 / propagation_steps as f64)
         .collect();
-    let request = PropagationRequest::from_custom_model_unvalidated(
+    let prepared = PropagationService::prepare_custom_model(
         Box::new(native_core::dynamics::cr3bp::Cr3bp::new(mu, None)),
         initial_state.to_vec(),
         t_eval,
         integrator_config(),
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        native_core::propagation::DiagnosticsOptions::default(),
+        native_core::maneuvers::types::ManeuverPlan::default(),
     )?;
-    let prepared = PropagationService::prepare(request)?;
     let response = PropagationService::run(prepared)?;
     unpack_states(response.trajectory.states_flat())
 }
