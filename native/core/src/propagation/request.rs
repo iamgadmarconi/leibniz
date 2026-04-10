@@ -231,6 +231,26 @@ impl PropagationRequest {
         }
         spacecraft.validate()?;
         initial_state.validate()?;
+        if let Some(scenario_epoch) = scenario.epoch_et {
+            let state_epoch = match initial_state.time {
+                crate::spacecraft::TimeTag::EphemerisTime(value)
+                | crate::spacecraft::TimeTag::RelativeSeconds(value)
+                | crate::spacecraft::TimeTag::Nondimensional(value) => value,
+            };
+            if (scenario_epoch - state_epoch).abs() > f64::EPSILON {
+                return Err(LeibnizError::validation(
+                    "scenario epoch_et must match spacecraft state epoch when both are provided",
+                ));
+            }
+        }
+        if !scenario
+            .frame
+            .eq_ignore_ascii_case(&initial_state.frame.name)
+        {
+            return Err(LeibnizError::validation(
+                "scenario frame must match spacecraft state frame",
+            ));
+        }
         let initial_state_vector = initial_state.to_state_vector();
         let initial_state_dim = match initial_state.expected_dim() {
             Some(dim) => dim,

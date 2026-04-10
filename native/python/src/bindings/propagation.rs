@@ -6,7 +6,7 @@ use native_core::{
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
     prelude::*,
-    types::{PyDict, PyList, PyModule},
+    types::{PyDict, PyList, PyModule, PyTuple},
 };
 
 use crate::{
@@ -16,9 +16,45 @@ use crate::{
     },
     types::{
         context::PyContext,
+        maneuver_plan::PyManeuverPlan,
+        propagation_options::PyPropagationOptions,
         result::{BatchPropagationResult, ModelInfo, PropagationResult, TrajectoryQuantities},
+        scenario_spec::PyScenarioSpec,
+        spacecraft::{PySpacecraftSpec, PySpacecraftState},
     },
 };
+
+type PropagationTransport = (
+    PyScenarioSpec,
+    PySpacecraftSpec,
+    PySpacecraftState,
+    PyPropagationOptions,
+    Option<PyManeuverPlan>,
+);
+
+fn core_request_from_transport(
+    py: Python<'_>,
+    transport: PropagationTransport,
+) -> PyResult<PropagationRequest> {
+    let (scenario, spacecraft, state, options, maneuver_plan) = transport;
+    let scenario = scenario.to_core_scenario(py)?;
+    let spacecraft = spacecraft.to_core_spacecraft()?;
+    let initial_state = state.to_core_state()?;
+    let options = options.to_core_options()?;
+    let maneuver_plan = maneuver_plan
+        .as_ref()
+        .map(|plan| plan.core_plan().clone())
+        .unwrap_or_default();
+
+    native_core::propagation::PropagationRequest::from_scenario_spec_with_spacecraft_state(
+        scenario,
+        spacecraft,
+        initial_state,
+        options,
+        maneuver_plan,
+    )
+    .map_err(to_py_err)
+}
 
 #[pyfunction]
 #[pyo3(signature = ())]
@@ -108,13 +144,26 @@ fn propagate_batch_typed<'py>(
     ctx: &PyContext,
     max_threads: Option<usize>,
 ) -> PyResult<BatchPropagationResult> {
-    use crate::types::propagation_request::PyPropagationRequest;
-
     let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
 
     for item in requests.iter() {
-        let req: PyRef<'_, PyPropagationRequest> = item.extract()?;
-        rust_requests.push(req.to_core_request(py)?);
+        let tuple = item.cast::<PyTuple>()?;
+        if tuple.len() != 5 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "typed batch requests must be 5-tuples of (scenario, spacecraft, state, options, maneuver_plan)",
+            ));
+        }
+        let transport: PropagationTransport = (
+            tuple
+                .get_item(0)?
+                .extract::<PyRef<'_, PyScenarioSpec>>()?
+                .clone_ref(py),
+            tuple.get_item(1)?.extract()?,
+            tuple.get_item(2)?.extract()?,
+            tuple.get_item(3)?.extract()?,
+            tuple.get_item(4)?.extract()?,
+        );
+        rust_requests.push(core_request_from_transport(py, transport)?);
     }
 
     let batch_response = py
@@ -205,13 +254,16 @@ mod tests {
         types::{PyList, PyModule},
     };
 
-    use super::{EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS, propagate_batch_typed, register};
+    use super::{
+        EXPECTED_EXPORTS, PropagationTransport, REMOVED_LEGACY_EXPORT_PARTS, propagate_batch_typed,
+        register,
+    };
     use crate::types::{
         context::PyContext,
         maneuver_plan::PyManeuverPlan,
         propagation_options::PyPropagationOptions,
-        propagation_request::PyPropagationRequest,
-        scenario_spec::{PyDynamicsSpec, PyScenarioSpec, PySpacecraftSpec, PySpacecraftState},
+        scenario_spec::{PyDynamicsSpec, PyScenarioSpec},
+        spacecraft::{PySpacecraftSpec, PySpacecraftState},
     };
 
     #[derive(Clone, Copy)]
@@ -309,8 +361,8 @@ mod tests {
             .expect("options should build")
     }
 
-    fn two_body_request() -> PyPropagationRequest {
-        PyPropagationRequest::from_parts(
+    fn two_body_request() -> PropagationTransport {
+        (
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::two_body(398600.4418),
                 Some(vec!["earth".into()]),
@@ -322,22 +374,19 @@ mod tests {
             )
             .expect("scenario should build"),
             test_spacecraft("two-body"),
-            Some(
-                PySpacecraftState::from_parts(
-                    vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
-                    "J2000".into(),
-                    Some(0.0),
-                )
-                .expect("state should build"),
-            ),
+            PySpacecraftState::from_parts(
+                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                "J2000".into(),
+                Some(0.0),
+            )
+            .expect("state should build"),
             test_options(vec![0.0, 120.0, 240.0]),
             None,
         )
-        .expect("request should build")
     }
 
-    fn cr3bp_request() -> PyPropagationRequest {
-        PyPropagationRequest::from_parts(
+    fn cr3bp_request() -> PropagationTransport {
+        (
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
                 Some(vec!["earth".into(), "moon".into()]),
@@ -349,7 +398,7 @@ mod tests {
             )
             .expect("scenario should build"),
             test_spacecraft("cr3bp"),
-            Some(PySpacecraftState::from_core_state(
+            PySpacecraftState::from_core_state(
                 CoreSpacecraftState::translational(
                     TimeTag::Nondimensional(0.0),
                     CoreFrameSpec::rotating_nondimensional("EM_ROT"),
@@ -357,15 +406,14 @@ mod tests {
                     [0.0, 0.2, 0.0],
                 )
                 .expect("core CR3BP state should build"),
-            )),
+            ),
             test_options(vec![0.0, 0.25, 0.5]),
             None,
         )
-        .expect("request should build")
     }
 
-    fn nbody_request(body_names: Vec<String>, central_body: &str) -> PyPropagationRequest {
-        PyPropagationRequest::from_parts(
+    fn nbody_request(body_names: Vec<String>, central_body: &str) -> PropagationTransport {
+        (
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::nbody(),
                 Some(body_names),
@@ -377,22 +425,19 @@ mod tests {
             )
             .expect("scenario should build"),
             test_spacecraft("nbody"),
-            Some(
-                PySpacecraftState::from_parts(
-                    vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
-                    "J2000".into(),
-                    Some(0.0),
-                )
-                .expect("state should build"),
-            ),
+            PySpacecraftState::from_parts(
+                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                "J2000".into(),
+                Some(0.0),
+            )
+            .expect("state should build"),
             test_options(vec![0.0, 60.0, 120.0]),
             None,
         )
-        .expect("request should build")
     }
 
-    fn custom_request() -> PyPropagationRequest {
-        PyPropagationRequest::from_parts(
+    fn custom_request() -> PropagationTransport {
+        (
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::custom(
                     vec![
@@ -415,7 +460,7 @@ mod tests {
             .expect("custom scenario should build"),
             PySpacecraftSpec::from_parts("custom".into(), 500.0, 10.0, 2.2, 1.2, None)
                 .expect("spacecraft should build"),
-            Some(PySpacecraftState::from_core_state(
+            PySpacecraftState::from_core_state(
                 CoreSpacecraftState::arbitrary(
                     TimeTag::EphemerisTime(0.0),
                     CoreFrameSpec::physical("J2000"),
@@ -425,14 +470,13 @@ mod tests {
                     Vec::new(),
                 )
                 .expect("arbitrary custom state should build"),
-            )),
+            ),
             test_options(vec![0.0, 0.1, 0.2]),
             None,
         )
-        .expect("custom request should build")
     }
 
-    fn maneuver_request() -> PyPropagationRequest {
+    fn maneuver_request() -> PropagationTransport {
         let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
             180.0,
             [0.0, 0.05, 0.0],
@@ -440,7 +484,7 @@ mod tests {
         .expect("plan should build")
         .into_inner();
 
-        PyPropagationRequest::from_parts(
+        (
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::two_body(398600.4418),
                 Some(vec!["earth".into()]),
@@ -452,18 +496,15 @@ mod tests {
             )
             .expect("scenario should build"),
             test_spacecraft("maneuver"),
-            Some(
-                PySpacecraftState::from_parts(
-                    vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
-                    "J2000".into(),
-                    Some(0.0),
-                )
-                .expect("state should build"),
-            ),
+            PySpacecraftState::from_parts(
+                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+                "J2000".into(),
+                Some(0.0),
+            )
+            .expect("state should build"),
             test_options(vec![0.0, 120.0, 240.0, 360.0]),
             Some(PyManeuverPlan::from_core(&plan)),
         )
-        .expect("maneuver request should build")
     }
 
     #[test]
@@ -558,15 +599,11 @@ mod tests {
         Python::attach(|py| {
             let ctx = test_context();
             let requests = vec![
-                Py::new(py, two_body_request()).unwrap(),
-                Py::new(py, cr3bp_request()).unwrap(),
-                Py::new(
-                    py,
-                    nbody_request(vec!["earth".into(), "moon".into(), "sun".into()], "earth"),
-                )
-                .unwrap(),
+                two_body_request(),
+                cr3bp_request(),
+                nbody_request(vec!["earth".into(), "moon".into(), "sun".into()], "earth"),
             ];
-            let list = PyList::new(py, &requests).unwrap();
+            let list = PyList::new(py, requests).unwrap();
 
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
@@ -583,8 +620,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let requests = vec![Py::new(py, two_body_request()).unwrap()];
-            let list = PyList::new(py, &requests).unwrap();
+            let requests = vec![two_body_request()];
+            let list = PyList::new(py, requests).unwrap();
 
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
@@ -613,8 +650,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let requests = vec![Py::new(py, two_body_request()).unwrap()];
-            let list = PyList::new(py, &requests).unwrap();
+            let requests = vec![two_body_request()];
+            let list = PyList::new(py, requests).unwrap();
 
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
@@ -686,8 +723,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let requests = vec![Py::new(py, two_body_request()).unwrap()];
-            let list = PyList::new(py, &requests).unwrap();
+            let requests = vec![two_body_request()];
+            let list = PyList::new(py, requests).unwrap();
 
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
@@ -750,8 +787,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let requests = vec![Py::new(py, two_body_request()).unwrap()];
-            let list = PyList::new(py, &requests).unwrap();
+            let requests = vec![two_body_request()];
+            let list = PyList::new(py, requests).unwrap();
 
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
@@ -804,8 +841,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let requests = vec![Py::new(py, custom_request()).unwrap()];
-            let list = PyList::new(py, &requests).unwrap();
+            let requests = vec![custom_request()];
+            let list = PyList::new(py, requests).unwrap();
 
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("custom batch should run");
@@ -824,8 +861,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let requests = vec![Py::new(py, cr3bp_request()).unwrap()];
-            let list = PyList::new(py, &requests).unwrap();
+            let requests = vec![cr3bp_request()];
+            let list = PyList::new(py, requests).unwrap();
 
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
@@ -850,8 +887,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let requests = vec![Py::new(py, maneuver_request()).unwrap()];
-            let list = PyList::new(py, &requests).unwrap();
+            let requests = vec![maneuver_request()];
+            let list = PyList::new(py, requests).unwrap();
 
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
@@ -878,21 +915,17 @@ mod tests {
         Python::attach(|py| {
             let ctx = test_context();
             let requests = vec![
-                Py::new(py, two_body_request()).unwrap(),
-                Py::new(
-                    py,
-                    nbody_request(
-                        vec![
-                            "earth".into(),
-                            "moon".into(),
-                            "definitely_not_a_body".into(),
-                        ],
-                        "earth",
-                    ),
-                )
-                .unwrap(),
+                two_body_request(),
+                nbody_request(
+                    vec![
+                        "earth".into(),
+                        "moon".into(),
+                        "definitely_not_a_body".into(),
+                    ],
+                    "earth",
+                ),
             ];
-            let list = PyList::new(py, &requests).unwrap();
+            let list = PyList::new(py, requests).unwrap();
 
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("batch call should succeed");

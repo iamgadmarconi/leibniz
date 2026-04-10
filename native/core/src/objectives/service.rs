@@ -65,6 +65,14 @@ impl PlanningService {
                 "scenario epoch_et must match spacecraft state epoch when both are provided",
             ));
         }
+        if !scenario
+            .frame
+            .eq_ignore_ascii_case(&initial_state.frame.name)
+        {
+            return Err(LeibnizError::validation(
+                "scenario frame must match spacecraft state frame",
+            ));
+        }
 
         let epoch = state_epoch.or(scenario.epoch_et).unwrap_or(0.0);
         let planning_mu = seed_mu_for_planning_window(scenario, ctx)?;

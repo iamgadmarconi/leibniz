@@ -72,6 +72,49 @@ class TestSpacecraftState:
         assert state.state_layout == "arbitrary"
         assert state.additional_state == [7.0, 8.0]
 
+    def test_arbitrary_state_preserves_mass_attitude_and_angular_rate(self):
+        state = SpacecraftState.arbitrary(
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            frame="BODY_FIXED",
+            time_value=12.0,
+            time_tag="relative_seconds",
+            mass_kg=75.0,
+            attitude=[1.0, 0.0, 0.0, 0.0],
+            angular_rate=[0.1, 0.2, 0.3],
+            additional_state=[9.0, 10.0],
+        )
+
+        native = state.to_native_state()
+        roundtrip = SpacecraftState.from_native(native)
+
+        assert isinstance(native, _native.PySpacecraftState)
+        assert state.mass_kg == 75.0
+        assert state.attitude == [1.0, 0.0, 0.0, 0.0]
+        assert state.angular_rate == [0.1, 0.2, 0.3]
+        assert state.additional_state == [9.0, 10.0]
+        assert roundtrip.mass_kg == 75.0
+        assert roundtrip.attitude == [1.0, 0.0, 0.0, 0.0]
+        assert roundtrip.angular_rate == [0.1, 0.2, 0.3]
+        assert roundtrip.additional_state == [9.0, 10.0]
+        assert roundtrip.state_vector == [
+            1.0,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+            75.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.1,
+            0.2,
+            0.3,
+            9.0,
+            10.0,
+        ]
+
 
 class TestSpacecraftSpec:
     def test_spacecraft_accepts_typed_propulsion_spec(self, monkeypatch):

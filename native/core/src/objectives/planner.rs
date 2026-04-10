@@ -261,10 +261,10 @@ fn execute_step(
 
         StepKind::MgaTour { .. } => {
             // MGA tour delegation: requires the MGA optimizer infrastructure.
-            // For now return a placeholder; full integration with the MGA module
-            // will be added when the Python service layer wires up ephemeris.
+            // For now return a placeholder; full integration will land once the
+            // planner owns the remaining ephemeris-backed MGA optimization path.
             Err(LeibnizError::validation(
-                "MGA tour objectives require the Python service layer for ephemeris",
+                "MGA tour objectives require ephemeris-backed MGA optimization support",
             ))
         }
 
@@ -631,8 +631,15 @@ pub fn refine_with_primer(
 
 #[cfg(test)]
 mod tests {
-    use super::merge_steps;
-    use crate::{maneuvers::types::ImpulsiveBurnSpec, objectives::types::StepResult};
+    use super::{execute_step, merge_steps};
+    use crate::{
+        integrators::{IntegratorConfig, IntegratorMethod},
+        maneuvers::types::ImpulsiveBurnSpec,
+        objectives::types::{
+            DynamicsMode, PreparedPlanningContext, SolverStrategy, StepResult, TimeWindow,
+        },
+        recipes::types::{RecipeStep, StepConstraints, StepKind},
+    };
 
     fn step_result(label: &str, burns: Vec<ImpulsiveBurnSpec>, final_epoch: f64) -> StepResult {
         let delta_v = burns.iter().map(ImpulsiveBurnSpec::magnitude).sum();
@@ -686,5 +693,50 @@ mod tests {
         .expect_err("planner output should reject non-monotone fixed epochs");
 
         assert!(err.to_string().contains("out of order"));
+    }
+
+    #[test]
+    fn mga_tour_error_message_is_transport_neutral() {
+        let err = execute_step(
+            &RecipeStep {
+                kind: StepKind::MgaTour { legs: Vec::new() },
+                label: "mga".to_string(),
+                constraints: StepConstraints::default(),
+            },
+            &PreparedPlanningContext {
+                state: [0.0; 6],
+                epoch: 0.0,
+                mu: 398600.4418,
+                dynamics_mode: DynamicsMode::TwoBody { mu: 398600.4418 },
+                integrator: IntegratorConfig {
+                    method: IntegratorMethod::Dop853,
+                    order: 0,
+                    rtol: 1.0e-10,
+                    atol: 1.0e-12,
+                    max_step: 3600.0,
+                    min_step: 1.0e-6,
+                    max_steps: 1000,
+                },
+                planning_window: TimeWindow {
+                    earliest: 0.0,
+                    latest: 10.0,
+                },
+                body_ephemerides: None,
+                central_body_radius: None,
+            },
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 0,
+                rtol: 1.0e-10,
+                atol: 1.0e-12,
+                max_step: 3600.0,
+                min_step: 1.0e-6,
+                max_steps: 1000,
+            },
+            SolverStrategy::Auto,
+        )
+        .expect_err("mga tour should remain unavailable");
+
+        assert!(!err.to_string().contains("Python service layer"));
     }
 }

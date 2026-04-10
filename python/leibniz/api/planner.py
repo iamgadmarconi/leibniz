@@ -302,9 +302,14 @@ class Planner:
         if scenario.dynamics is None:
             raise ValidationError("Scenario has no dynamics set.")
 
-        request = self._build_request(scenario, spacecraft, state)
+        scenario_spec, spacecraft_spec, state_spec, prior_plan = self._transport_inputs(
+            scenario, spacecraft, state
+        )
         result = _native.plan_objective(
-            request,
+            scenario_spec,
+            spacecraft_spec,
+            state_spec,
+            prior_plan,
             self._build_objective(),
             self._constraints,
             self._build_strategy(strategy),
@@ -352,9 +357,14 @@ class Planner:
         if not self._objectives:
             raise ValidationError("No objectives set. Call add_objective() first.")
 
-        request = self._build_request(scenario, spacecraft, state)
+        scenario_spec, spacecraft_spec, state_spec, prior_plan = self._transport_inputs(
+            scenario, spacecraft, state
+        )
         result = _native.list_available_recipes(
-            request,
+            scenario_spec,
+            spacecraft_spec,
+            state_spec,
+            prior_plan,
             self._build_objective(),
             ctx.native,
         )
@@ -367,14 +377,19 @@ class Planner:
             for item in result
         ]
 
-    def _build_request(
+    def _transport_inputs(
         self,
         scenario: Scenario,
         spacecraft: Spacecraft,
         state: SpacecraftState,
-    ) -> _native.PyPlanningRequest:
+    ) -> tuple[
+        _native.PyScenarioSpec,
+        _native.PySpacecraftSpec,
+        _native.PySpacecraftState,
+        _native.PyManeuverPlan | None,
+    ]:
         prior_plan = self.maneuver_plan.native if self._commands else None
-        return _native.PyPlanningRequest(
+        return (
             scenario.to_native_spec(),
             spacecraft.to_native_spec(),
             state.to_native_state(),

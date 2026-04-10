@@ -112,8 +112,20 @@ class TestPlannerSolve:
     def test_solve_passes_typed_planning_request(self, monkeypatch):
         captured: dict[str, object] = {}
 
-        def fake_plan_objective(request, objective, constraints, strategy, ctx):
-            captured["request"] = request
+        def fake_plan_objective(
+            scenario,
+            spacecraft,
+            state,
+            prior_plan,
+            objective,
+            constraints,
+            strategy,
+            ctx,
+        ):
+            captured["scenario"] = scenario
+            captured["spacecraft"] = spacecraft
+            captured["state"] = state
+            captured["prior_plan"] = prior_plan
             captured["objective"] = objective
             captured["constraints"] = constraints
             captured["strategy"] = strategy
@@ -130,8 +142,11 @@ class TestPlannerSolve:
 
         planner.solve(scenario, spacecraft, state, ctx=ctx)
 
-        request = captured["request"]
-        assert isinstance(request, _native.PyPlanningRequest)
+        assert not hasattr(_native, "PyPlanningRequest")
+        assert isinstance(captured["scenario"], _native.PyScenarioSpec)
+        assert isinstance(captured["spacecraft"], _native.PySpacecraftSpec)
+        assert isinstance(captured["state"], _native.PySpacecraftState)
+        assert captured["prior_plan"] is None
         assert isinstance(captured["objective"], _native.PyManeuverObjective)
         assert captured["constraints"] is None
         assert captured["strategy"] is None
@@ -188,8 +203,8 @@ class TestPlannerToPropagator:
         requests = calls["requests"]
         assert isinstance(result, PropagationResult)
         assert len(requests) == 1
-        assert isinstance(requests[0], _native.PyPropagationRequest)
-        assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
+        assert not hasattr(_native, "PyPropagationRequest")
+        assert isinstance(requests[0][4], _native.PyManeuverPlan)
 
     def test_add_command_accepts_native_canonical_command_objects(self):
         planner = Planner()
@@ -262,8 +277,11 @@ class TestPlannerRecipeListing:
     def test_list_recipes_passes_typed_planning_request(self, monkeypatch):
         captured: dict[str, object] = {}
 
-        def fake_list_available_recipes(request, objective, ctx):
-            captured["request"] = request
+        def fake_list_available_recipes(scenario, spacecraft, state, prior_plan, objective, ctx):
+            captured["scenario"] = scenario
+            captured["spacecraft"] = spacecraft
+            captured["state"] = state
+            captured["prior_plan"] = prior_plan
             captured["objective"] = objective
             captured["ctx"] = ctx
             return [
@@ -290,6 +308,10 @@ class TestPlannerRecipeListing:
 
         assert len(recipes) == 1
         assert recipes[0].name == "hohmann"
-        assert isinstance(captured["request"], _native.PyPlanningRequest)
+        assert not hasattr(_native, "PyPlanningRequest")
+        assert isinstance(captured["scenario"], _native.PyScenarioSpec)
+        assert isinstance(captured["spacecraft"], _native.PySpacecraftSpec)
+        assert isinstance(captured["state"], _native.PySpacecraftState)
+        assert captured["prior_plan"] is None
         assert isinstance(captured["objective"], _native.PyManeuverObjective)
         assert captured["ctx"] is ctx.native
