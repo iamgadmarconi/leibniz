@@ -210,6 +210,10 @@ mod tests {
             mu,
             dynamics_mode: DynamicsMode::TwoBody { mu },
             integrator: test_integrator(),
+            planning_window: crate::objectives::types::TimeWindow {
+                earliest: 0.0,
+                latest: 86_400.0,
+            },
             body_ephemerides: None,
             central_body_radius: None,
         }
@@ -404,6 +408,7 @@ mod tests {
             body_id: "test".into(),
             mu: 1.0e5,
             radius_km: 1000.0,
+            soi_radius_km: 10_000.0,
             min_flyby_altitude_km: 100.0,
             times: vec![0.0, 100.0, 110.0, 120.0],
             positions: vec![

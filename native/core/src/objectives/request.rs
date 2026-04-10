@@ -3,13 +3,11 @@ use crate::{
     context::Context,
     errors::LeibnizResult,
     maneuvers::types::ManeuverPlan,
-    objectives::{
-        ObjectivePlanner, service::planning_context_from_scenario, types::PlanningResult,
-    },
+    objectives::{ObjectivePlanner, PlanningService, types::PlanningResult},
     recipes::types::RecipeInfo,
     scenario::ScenarioSpec,
     spacecraft::{Spacecraft, SpacecraftState, TimeTag},
-    validation::{Validatable, Validated},
+    validation::Validated,
 };
 
 /// Typed request boundary for objective-based maneuver planning.
@@ -63,11 +61,15 @@ impl PlanningRequest {
             .try_into()
             .expect("translational state must have 6 elements");
 
-        let mut context = planning_context_from_scenario(&scenario, state, state_epoch, ctx)?;
-        if !prior_plan.is_empty() {
-            prior_plan.clone().validate()?;
-            context.advance_through_plan(&prior_plan)?;
-        }
+        let context = PlanningService::prepare(
+            &objective,
+            &constraints,
+            &scenario,
+            state,
+            state_epoch,
+            &prior_plan,
+            ctx,
+        )?;
 
         Ok(Self::new(
             objective,
@@ -99,12 +101,12 @@ mod tests {
         context::Context,
         errors::LeibnizResult,
         maneuvers::types::{
-            BurnFrame, EventCondition, EventTrigger, ImpulsiveBurnSpec, ManeuverCommand,
-            ManeuverPlan,
+            BurnFrame, EventBodyRef, EventCondition, EventTrigger, ImpulsiveBurnSpec,
+            ManeuverCommand, ManeuverPlan,
         },
         objectives::{
             CircularizeLocation, ManeuverObjective, ObjectiveConstraints, PlanningRequest,
-            SolverStrategy,
+            SolverStrategy, TimeWindow, WaitCondition,
         },
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
@@ -113,6 +115,24 @@ mod tests {
 
     #[derive(Clone, Copy)]
     struct StubSpice;
+
+    impl StubSpice {
+        fn absolute_state(target: &str, et: f64) -> LeibnizResult<[f64; 6]> {
+            let naif_id = target.parse::<i32>().map_err(|_| {
+                crate::errors::LeibnizError::validation(format!(
+                    "stub spice requires numeric NAIF ids, got '{target}'"
+                ))
+            })? as f64;
+            Ok([
+                naif_id * 10.0 + naif_id * 1.0e-3 * et,
+                naif_id * -5.0 + naif_id * 2.0e-3 * et,
+                naif_id * 2.5 - naif_id * 5.0e-4 * et,
+                naif_id * 1.0e-3,
+                naif_id * 2.0e-3,
+                -naif_id * 5.0e-4,
+            ])
+        }
+    }
 
     impl SpiceBackend for StubSpice {
         fn load_kernels(&self) -> LeibnizResult<()> {
@@ -150,13 +170,22 @@ mod tests {
 
         fn spkezr(
             &self,
-            _target: &str,
-            _et: f64,
+            target: &str,
+            et: f64,
             _frame: &str,
             _abcorr: &str,
-            _observer: &str,
+            observer: &str,
         ) -> LeibnizResult<[f64; 6]> {
-            Ok([0.0; 6])
+            let target_state = Self::absolute_state(target, et)?;
+            let observer_state = Self::absolute_state(observer, et)?;
+            Ok([
+                target_state[0] - observer_state[0],
+                target_state[1] - observer_state[1],
+                target_state[2] - observer_state[2],
+                target_state[3] - observer_state[3],
+                target_state[4] - observer_state[4],
+                target_state[5] - observer_state[5],
+            ])
         }
     }
 
@@ -275,6 +304,121 @@ mod tests {
     }
 
     #[test]
+    fn planning_request_prepares_time_varying_body_ephemerides_for_rendezvous_windows() {
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Rendezvous {
+                body: "moon".into(),
+                window: TimeWindow {
+                    earliest: 3_600.0,
+                    latest: 86_400.0,
+                },
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            nbody_scenario(),
+            spacecraft(),
+            state(),
+            ManeuverPlan::default(),
+            context(),
+        )
+        .expect("typed planning request should build");
+
+        let moon = request
+            .context
+            .find_body("moon")
+            .expect("prepared context should expose moon ephemeris");
+
+        assert!(
+            moon.times.len() > 1,
+            "rendezvous planning should prepare a multi-epoch body table"
+        );
+        assert_eq!(moon.times.first().copied(), Some(0.0));
+        assert!(
+            moon.times.last().copied().unwrap_or_default() >= 86_400.0,
+            "prepared body access should span the objective window"
+        );
+        assert_ne!(
+            moon.position_at(0.0),
+            moon.position_at(86_400.0),
+            "body motion over the planning horizon must remain time-varying"
+        );
+    }
+
+    #[test]
+    fn planning_request_prepares_time_varying_body_ephemerides_for_flyby_windows() {
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Flyby {
+                body: "moon".into(),
+                periapsis_km: 100.0,
+                window: TimeWindow {
+                    earliest: 7_200.0,
+                    latest: 43_200.0,
+                },
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            nbody_scenario(),
+            spacecraft(),
+            state(),
+            ManeuverPlan::default(),
+            context(),
+        )
+        .expect("typed planning request should build");
+
+        let moon = request
+            .context
+            .find_body("moon")
+            .expect("prepared context should expose moon ephemeris");
+
+        assert!(
+            moon.times.last().copied().unwrap_or_default() >= 43_200.0,
+            "flyby planning should prepare body access through the arrival window"
+        );
+        assert_ne!(
+            moon.state_at(7_200.0),
+            moon.state_at(43_200.0),
+            "flyby planning must not freeze body state at the request epoch"
+        );
+    }
+
+    #[test]
+    fn planning_request_prepares_time_varying_body_ephemerides_for_soi_waits() {
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::WaitFor {
+                condition: WaitCondition::Event {
+                    event: EventCondition::SoiEntry {
+                        body: EventBodyRef::name("moon"),
+                    },
+                    occurrence: 1,
+                },
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            nbody_scenario(),
+            spacecraft(),
+            state(),
+            ManeuverPlan::default(),
+            context(),
+        )
+        .expect("typed planning request should build");
+
+        let moon = request
+            .context
+            .find_body("moon")
+            .expect("prepared context should expose moon ephemeris");
+
+        assert!(
+            moon.times.len() > 1,
+            "event-oriented planning should prepare time-varying body motion"
+        );
+        assert_ne!(
+            moon.position_at(0.0),
+            moon.position_at(moon.times.last().copied().unwrap_or_default()),
+            "SOI searches must see body motion over the prepared planning horizon"
+        );
+    }
+
+    #[test]
     fn planning_request_rejects_unresolved_event_triggered_prior_command() {
         let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
             ImpulsiveBurnSpec::event_triggered(
@@ -305,6 +449,6 @@ mod tests {
         )
         .expect_err("unresolved prior commands should fail");
 
-        assert!(err.to_string().contains("resolved epoch"));
+        assert!(err.to_string().contains("event-triggered"));
     }
 }

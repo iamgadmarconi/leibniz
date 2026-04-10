@@ -15,8 +15,8 @@ use crate::{
         PreparedFiniteCommand, PreparedImpulsiveCommand, PreparedManeuverCommand,
         PreparedManeuverPlan,
         event_conditions::EventContext,
-        sequence::{propagate_prepared_plan_ctx, propagate_with_maneuvers_ctx},
-        types::{ManeuverCommand, ManeuverPlan},
+        sequence::propagate_prepared_plan_ctx,
+        types::{ManeuverCommand, ManeuverPlan, ManeuverTrajectory},
     },
     observability::run_observed,
     trajectory::{Frame, FrameAxes, FrameOrigin, InertialAxes, Trajectory, TrajectoryMetadata},
@@ -165,16 +165,105 @@ impl PropagationService {
         Self::run(prepared)
     }
 
+    pub(crate) fn propagate_maneuver_plan_with_custom_model(
+        model: Box<dyn PropagationDynamics>,
+        y0: Vec<f64>,
+        maneuver_plan: ManeuverPlan,
+        t_span: [f64; 2],
+        integrator: crate::integrators::IntegratorConfig,
+        steps_per_segment: usize,
+        event: super::request::NativeEventConfig,
+    ) -> LeibnizResult<ManeuverTrajectory> {
+        let request = PropagationRequest::from_custom_model_unvalidated(
+            model,
+            y0,
+            Self::custom_t_eval(t_span, steps_per_segment),
+            integrator,
+            event,
+        )?
+        .with_plan(maneuver_plan);
+        let prepared = Self::prepare(request)?;
+        Self::run_maneuver_trajectory(prepared, steps_per_segment)
+    }
+
     pub fn run(prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
         run_observed(
             "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
-                if prepared.maneuver_plan.is_empty() {
+                if prepared.prepared_maneuvers.is_empty() {
                     Self::run_continuous(prepared)
                 } else {
                     Self::run_with_maneuvers(prepared)
                 }
             },
+        )
+    }
+
+    fn custom_t_eval(t_span: [f64; 2], steps_per_segment: usize) -> Vec<f64> {
+        let steps = steps_per_segment.max(2);
+        if steps == 2 {
+            return vec![t_span[0], t_span[1]];
+        }
+        let dt = (t_span[1] - t_span[0]) / (steps - 1) as f64;
+        (0..steps)
+            .map(|index| t_span[0] + dt * index as f64)
+            .collect()
+    }
+
+    fn execute_prepared_maneuvers(
+        model: &dyn crate::dynamics::DynamicsModel,
+        prepared_maneuvers: &PreparedManeuverPlan,
+        y0: &[f64],
+        t_span: [f64; 2],
+        integrator: crate::integrators::IntegratorConfig,
+        steps_per_segment: usize,
+        event: Option<crate::integrators::EventFn<'static>>,
+        event_options: super::events::EventOptions,
+        event_context: &EventContext,
+    ) -> LeibnizResult<ManeuverTrajectory> {
+        propagate_prepared_plan_ctx(
+            model,
+            prepared_maneuvers,
+            y0,
+            t_span,
+            integrator,
+            steps_per_segment.max(2),
+            event,
+            event_options,
+            event_context,
+        )
+    }
+
+    fn run_maneuver_trajectory(
+        prepared: PreparedPropagation,
+        steps_per_segment: usize,
+    ) -> LeibnizResult<ManeuverTrajectory> {
+        let PreparedPropagation {
+            y0,
+            t_eval,
+            integrator,
+            event,
+            event_options,
+            dynamics,
+            diagnostics: _,
+            _maneuver_plan: _,
+            prepared_maneuvers,
+            event_context,
+            epoch_et: _,
+            origin: _,
+        } = prepared;
+        let t_start = t_eval[0];
+        let t_end = t_eval[t_eval.len() - 1];
+        Self::execute_prepared_maneuvers(
+            dynamics.model.as_ref(),
+            &prepared_maneuvers,
+            &y0,
+            [t_start, t_end],
+            integrator,
+            steps_per_segment,
+            event,
+            event_options,
+            &event_context,
         )
     }
 
@@ -216,45 +305,40 @@ impl PropagationService {
     }
 
     fn run_with_maneuvers(prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
-        let t_start = prepared.t_eval[0];
-        let t_end = prepared.t_eval[prepared.t_eval.len() - 1];
         let steps_per_segment = prepared.t_eval.len().max(2);
-        let traj = if prepared.prepared_maneuvers.has_finite() {
-            propagate_prepared_plan_ctx(
-                prepared.dynamics.model.as_ref(),
-                &prepared.prepared_maneuvers,
-                &prepared.y0,
-                [t_start, t_end],
-                prepared.integrator,
-                steps_per_segment,
-                prepared.event,
-                prepared.event_options,
-                &prepared.event_context,
-            )?
-        } else {
-            let burns = prepared
-                .maneuver_plan
-                .impulsive_burns()
-                .cloned()
-                .collect::<Vec<_>>();
-
-            propagate_with_maneuvers_ctx(
-                prepared.dynamics.model.as_ref(),
-                &prepared.y0,
-                &burns,
-                [t_start, t_end],
-                prepared.integrator,
-                steps_per_segment,
-                prepared.event,
-                prepared.event_options,
-                &prepared.event_context,
-            )?
-        };
+        let PreparedPropagation {
+            y0,
+            t_eval,
+            integrator,
+            event,
+            event_options,
+            dynamics,
+            diagnostics,
+            _maneuver_plan: _,
+            prepared_maneuvers,
+            event_context,
+            epoch_et,
+            origin,
+        } = prepared;
+        let t_start = t_eval[0];
+        let t_end = t_eval[t_eval.len() - 1];
+        let traj = Self::execute_prepared_maneuvers(
+            dynamics.model.as_ref(),
+            &prepared_maneuvers,
+            &y0,
+            [t_start, t_end],
+            integrator,
+            steps_per_segment,
+            event,
+            event_options,
+            &event_context,
+        )?;
 
         // Build resolved epoch list matching original burn order
-        let resolved_maneuver_epochs: Vec<f64> = prepared
-            .maneuver_plan
-            .impulsive_burns()
+        let resolved_maneuver_epochs: Vec<f64> = prepared_maneuvers
+            .commands()
+            .iter()
+            .filter_map(|command| command.as_impulsive().map(|impulsive| &impulsive.burn))
             .map(|orig| {
                 use crate::maneuvers::types::BurnTrigger;
                 if let BurnTrigger::Epoch(ep) = &orig.trigger {
@@ -275,21 +359,14 @@ impl PropagationService {
 
         let result = traj.to_integration_result();
         // Collect diagnostics before consuming the integration result.
-        let accel_diagnostics = collect_requested_accel_diagnostics(
-            prepared.diagnostics,
-            &result,
-            prepared.dynamics.model.as_ref(),
-        );
-        let (mut trajectory, event) = build_trajectory_owned(
-            result,
-            prepared.dynamics.model.as_ref(),
-            prepared.epoch_et,
-            prepared.origin,
-        )?;
-        if should_resample_maneuver_output_to_grid(&trajectory, &prepared.t_eval) {
-            trajectory = trajectory.sample_at(&prepared.t_eval)?;
+        let accel_diagnostics =
+            collect_requested_accel_diagnostics(diagnostics, &result, dynamics.model.as_ref());
+        let (mut trajectory, event) =
+            build_trajectory_owned(result, dynamics.model.as_ref(), epoch_et, origin)?;
+        if should_resample_maneuver_output_to_grid(&trajectory, &t_eval) {
+            trajectory = trajectory.sample_at(&t_eval)?;
         }
-        let provider_cache_stats = prepared.dynamics.environment.cache_stats();
+        let provider_cache_stats = dynamics.environment.cache_stats();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
             trajectory,
@@ -335,7 +412,7 @@ pub struct PreparedPropagation {
     event_options: super::events::EventOptions,
     dynamics: PreparedDynamics,
     diagnostics: super::diagnostics::DiagnosticsOptions,
-    maneuver_plan: ManeuverPlan,
+    _maneuver_plan: ManeuverPlan,
     prepared_maneuvers: PreparedManeuverPlan,
     event_context: EventContext,
     epoch_et: Option<f64>,
@@ -408,15 +485,19 @@ impl PreparedPropagation {
         let origin = PreparedFrameOrigin::resolve(&request)?;
         let (model, parts) = Self::split_request(request, origin)?;
         match model {
-            super::request::PropagationModel::Custom(model) => Ok(Self::assemble(
-                parts,
-                PreparedDynamics {
-                    model,
-                    environment: ResolvedEnvironment::unresolved(),
-                },
-                PreparedManeuverPlan::new(Vec::new()),
-                EventContext::default(),
-            )),
+            super::request::PropagationModel::Custom(model) => {
+                let prepared_maneuvers =
+                    Self::prepare_custom_model_maneuver_plan(&parts.maneuver_plan)?;
+                Ok(Self::assemble(
+                    parts,
+                    PreparedDynamics {
+                        model,
+                        environment: ResolvedEnvironment::unresolved(),
+                    },
+                    prepared_maneuvers,
+                    EventContext::default(),
+                ))
+            }
             _ => unreachable!("non-custom models should return earlier"),
         }
     }
@@ -654,6 +735,30 @@ impl PreparedPropagation {
         Ok(PreparedManeuverPlan::new(commands))
     }
 
+    fn prepare_custom_model_maneuver_plan(
+        maneuver_plan: &ManeuverPlan,
+    ) -> LeibnizResult<PreparedManeuverPlan> {
+        let mut commands = Vec::with_capacity(maneuver_plan.len());
+        for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
+            match command {
+                ManeuverCommand::Impulsive(burn) => {
+                    commands.push(PreparedManeuverCommand::Impulsive(
+                        PreparedImpulsiveCommand {
+                            command_index,
+                            burn: burn.clone(),
+                        },
+                    ));
+                }
+                ManeuverCommand::Finite(_) => {
+                    return Err(crate::errors::LeibnizError::validation(format!(
+                        "custom-model maneuver propagation does not support finite maneuver command {command_index} without scenario-backed preparation"
+                    )));
+                }
+            }
+        }
+        Ok(PreparedManeuverPlan::new(commands))
+    }
+
     fn build_event_context(
         request_model: &super::request::PropagationModel,
         _scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
@@ -662,23 +767,68 @@ impl PreparedPropagation {
         if !matches!(request_model, super::request::PropagationModel::Scenario) {
             return EventContext::default();
         }
-        let Some(nbody) = environment.nbody_ephemeris() else {
-            return EventContext::default();
+        let mut event_context = match environment.dynamics() {
+            crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu } => EventContext {
+                mu: *mu,
+                ..Default::default()
+            },
+            crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
+                EventContext {
+                    mu: *mass_ratio,
+                    ..Default::default()
+                }
+            }
+            crate::dynamics::providers::ResolvedDynamicsData::NBody(nbody) => {
+                return EventContext {
+                    mu: nbody.central_mu,
+                    fallback_origin_state: [0.0; 6],
+                    central_body_index: nbody.central_body_index,
+                    body_positions: Some(
+                        crate::maneuvers::event_conditions::BodyPositionProvider::from_samples(
+                            nbody.sample_times_rel.clone(),
+                            nbody.all_positions_flat.clone(),
+                            nbody.all_n_bodies,
+                        ),
+                    ),
+                    body_radii: Some(nbody.body_radii.clone()),
+                    soi_radii: Some(nbody.soi_radii.clone()),
+                    body_names: Some(nbody.body_ids.clone()),
+                };
+            }
+            crate::dynamics::providers::ResolvedDynamicsData::None => EventContext::default(),
         };
 
-        EventContext {
-            mu: nbody.central_mu,
-            fallback_origin_state: [0.0; 6],
-            central_body_index: nbody.central_body_index,
-            body_positions: Some(crate::maneuvers::event_conditions::BodyPositionProvider {
-                sample_times: nbody.sample_times_rel.clone(),
-                positions_flat: nbody.all_positions_flat.clone(),
-                n_bodies: nbody.all_n_bodies,
-            }),
-            body_radii: Some(nbody.body_radii.clone()),
-            soi_radii: Some(nbody.soi_radii.clone()),
-            body_names: Some(nbody.body_ids.clone()),
+        let mut body_names = Vec::with_capacity(environment.body_order().len());
+        let mut body_radii = Vec::with_capacity(environment.body_order().len());
+        let mut soi_radii = Vec::with_capacity(environment.body_order().len());
+        let mut providers = Vec::with_capacity(environment.body_order().len());
+
+        for body_id in environment.body_order() {
+            let Some(provider) = environment.body_provider(body_id).cloned() else {
+                return event_context;
+            };
+            let Some(body) = environment.resolved_body(body_id) else {
+                return event_context;
+            };
+            providers.push(provider);
+            body_names.push(body_id.as_str().to_string());
+            body_radii.push(body.radius_km);
+            soi_radii.push(environment.soi_radius_km(body_id).unwrap_or(0.0));
         }
+
+        event_context.central_body_index = environment.central_body_id().and_then(|central_body| {
+            environment
+                .body_order()
+                .iter()
+                .position(|body| body == central_body)
+        });
+        event_context.body_positions = Some(
+            crate::maneuvers::event_conditions::BodyPositionProvider::from_providers(providers),
+        );
+        event_context.body_names = Some(body_names);
+        event_context.body_radii = Some(body_radii);
+        event_context.soi_radii = Some(soi_radii);
+        event_context
     }
 
     fn infer_state_layout(y0: &[f64]) -> StateLayout {
@@ -718,7 +868,7 @@ impl PreparedPropagation {
             event_options,
             dynamics,
             diagnostics,
-            maneuver_plan,
+            _maneuver_plan: maneuver_plan,
             prepared_maneuvers,
             event_context,
             epoch_et,
@@ -968,9 +1118,11 @@ mod tests {
             .expect("finite-burn request should prepare");
 
         assert_eq!(prepared.prepared_maneuvers.commands().len(), 1);
-        let finite = prepared.prepared_maneuvers.commands()[0]
-            .as_finite()
-            .expect("prepared maneuver should be finite");
+        let crate::maneuvers::PreparedManeuverCommand::Finite(finite) =
+            &prepared.prepared_maneuvers.commands()[0]
+        else {
+            panic!("prepared maneuver should be finite");
+        };
         assert_eq!(finite.dynamics.model.dim(), 7);
         assert_eq!(
             finite.dynamics.model.context().state_layout,
@@ -1080,6 +1232,50 @@ mod tests {
             custom_response.trajectory.dim(),
             spec_response.trajectory.dim()
         );
+    }
+
+    #[test]
+    fn custom_model_prepare_lowers_impulsive_commands_into_prepared_plan() {
+        let request = PropagationRequest::from_custom_model_unvalidated(
+            Box::new(crate::dynamics::two_body::TwoBody::new(398600.4418)),
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            vec![0.0, 60.0, 120.0],
+            integrator_config(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        )
+        .expect("custom request should build")
+        .with_plan(ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(
+            60.0,
+            [0.0, 0.05, 0.0],
+        )]));
+
+        let prepared =
+            PropagationService::prepare(request).expect("custom maneuver request should prepare");
+
+        assert_eq!(prepared.prepared_maneuvers.commands().len(), 1);
+        assert!(
+            prepared.prepared_maneuvers.commands()[0]
+                .as_impulsive()
+                .is_some(),
+            "custom-model prepare should lower impulsive commands into PreparedManeuverPlan"
+        );
+    }
+
+    #[test]
+    fn custom_model_maneuver_helper_executes_prepared_impulses() {
+        let traj = PropagationService::propagate_maneuver_plan_with_custom_model(
+            Box::new(crate::dynamics::two_body::TwoBody::new(398600.4418)),
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
+            [0.0, 120.0],
+            integrator_config(),
+            8,
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        )
+        .expect("custom-model maneuver helper should run through the canonical service");
+
+        assert_eq!(traj.burns.len(), 1);
+        assert_eq!(traj.burn_epochs, vec![60.0]);
     }
 
     #[test]
@@ -1502,6 +1698,42 @@ mod tests {
     }
 
     #[test]
+    fn impulsive_runs_use_prepared_maneuvers_after_prepare() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 120.0, 240.0, 360.0]),
+            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
+        )
+        .expect("scenario request should build");
+
+        let mut prepared = PropagationService::prepare_with_context(request, ctx)
+            .expect("impulsive maneuver request should prepare");
+        assert_eq!(prepared.prepared_maneuvers.commands().len(), 1);
+
+        prepared._maneuver_plan = ManeuverPlan::default();
+
+        let response = PropagationService::run(prepared)
+            .expect("prepared impulsive maneuver propagation should still succeed");
+
+        assert_eq!(response.resolved_maneuver_epochs, vec![180.0]);
+    }
+
+    #[test]
     fn maneuver_output_is_resampled_when_time_grid_differs_at_same_length() {
         let trajectory = Trajectory::new(
             vec![0.0, 1.0],
@@ -1523,6 +1755,55 @@ mod tests {
             &trajectory,
             &[0.0, 2.0]
         ));
+    }
+
+    #[test]
+    fn mixed_maneuver_plans_run_through_prepared_propagation() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let mixed_plan = ManeuverPlan::new(vec![
+            ManeuverCommand::Finite(FiniteBurnSpec {
+                thruster_throttles: vec![("main".to_string(), 1.0)],
+                trigger: BurnTrigger::Epoch(0.0),
+                duration: FiniteBurnDuration::FixedSeconds(30.0),
+                frame: BurnFrame::Inertial,
+                guidance: Arc::new(FixedGuidance {
+                    direction: [0.0, 1.0, 0.0],
+                    throttle: 1.0,
+                }),
+            }),
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])),
+        ])
+        .expect("mixed maneuver plan should build")
+        .into_inner();
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            propulsive_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 30.0, 60.0, 90.0]),
+            mixed_plan,
+        )
+        .expect("scenario request should build");
+
+        let response = PropagationService::propagate(request, ctx)
+            .expect("mixed maneuver propagation should succeed");
+
+        assert_eq!(
+            response.trajectory.metadata().state_layout,
+            StateLayout::TranslationalMass7
+        );
+        assert_eq!(response.resolved_maneuver_epochs, vec![60.0]);
     }
 
     #[test]
@@ -1830,5 +2111,228 @@ mod tests {
             prepared.event_context.soi_radii.as_ref(),
             Some(&nbody.soi_radii)
         );
+    }
+
+    #[test]
+    fn scenario_backed_nbody_prepare_supports_symbolic_named_body_soi_and_frame_origin_runtime() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::NBody,
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![
+                    BodyId::new("earth").expect("body id should build"),
+                    BodyId::new("moon").expect("body id should build"),
+                    BodyId::new("sun").expect("body id should build"),
+                ],
+                Vec::new(),
+            )
+            .expect("n-body scenario should build"),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 300.0, 600.0]),
+            ManeuverPlan::default(),
+        )
+        .expect("n-body scenario request should build");
+
+        let prepared = PropagationService::prepare_with_context(request, ctx)
+            .expect("n-body scenario should prepare");
+        let event_ctx = &prepared.event_context;
+        let provider = event_ctx
+            .body_positions
+            .as_ref()
+            .expect("prepared event runtime should expose body positions");
+        let moon_index = event_ctx
+            .body_names
+            .as_ref()
+            .expect("prepared event runtime should expose body names")
+            .iter()
+            .position(|name| name == "moon")
+            .expect("moon should be present in prepared event runtime");
+        let moon_position = provider.position_at(moon_index, 0.0);
+        let moon_soi = event_ctx
+            .soi_radii
+            .as_ref()
+            .expect("prepared event runtime should expose SOI radii")[moon_index];
+
+        let mut closest = crate::maneuvers::event_conditions::build_event_fn(
+            &crate::maneuvers::types::EventCondition::ClosestApproach {
+                body: crate::maneuvers::types::EventBodyRef::name("moon"),
+            },
+            event_ctx,
+        )
+        .expect("named-body closest-approach trigger should build from prepared runtime");
+        let closest_value = (closest.func)(
+            0.0,
+            &[
+                moon_position[0] + moon_soi + 25.0,
+                moon_position[1],
+                moon_position[2],
+                0.0,
+                0.0,
+                0.0,
+            ],
+        )
+        .expect("named-body closest-approach trigger should evaluate");
+        assert!(closest_value.is_finite());
+
+        let mut soi_entry = crate::maneuvers::event_conditions::build_event_fn(
+            &crate::maneuvers::types::EventCondition::SoiEntry {
+                body: crate::maneuvers::types::EventBodyRef::name("moon"),
+            },
+            event_ctx,
+        )
+        .expect("symbolic SOI-entry trigger should build from prepared runtime");
+        let outside_value = (soi_entry.func)(
+            0.0,
+            &[
+                moon_position[0] + moon_soi + 10.0,
+                moon_position[1],
+                moon_position[2],
+                0.0,
+                0.0,
+                0.0,
+            ],
+        )
+        .expect("SOI-entry trigger should evaluate outside the SOI");
+        let inside_value = (soi_entry.func)(
+            0.0,
+            &[
+                moon_position[0] + moon_soi - 10.0,
+                moon_position[1],
+                moon_position[2],
+                0.0,
+                0.0,
+                0.0,
+            ],
+        )
+        .expect("SOI-entry trigger should evaluate inside the SOI");
+        assert!(outside_value > 0.0);
+        assert!(inside_value < 0.0);
+
+        let mut soi_exit = crate::maneuvers::event_conditions::build_event_fn(
+            &crate::maneuvers::types::EventCondition::SoiExit {
+                body: crate::maneuvers::types::EventBodyRef::name("moon"),
+            },
+            event_ctx,
+        )
+        .expect("symbolic SOI-exit trigger should build from prepared runtime");
+        let soi_exit_value = (soi_exit.func)(
+            0.0,
+            &[
+                moon_position[0] + moon_soi + 5.0,
+                moon_position[1],
+                moon_position[2],
+                0.0,
+                0.0,
+                0.0,
+            ],
+        )
+        .expect("SOI-exit trigger should evaluate");
+        assert!(soi_exit_value.is_finite());
+
+        let moon_origin =
+            crate::maneuvers::event_conditions::origin_for_named_body(event_ctx, "moon", 0.0)
+                .expect("named-body frame origin should resolve from prepared runtime");
+        assert_eq!(moon_origin[0], moon_position[0]);
+        assert_eq!(moon_origin[1], moon_position[1]);
+        assert_eq!(moon_origin[2], moon_position[2]);
+    }
+
+    #[test]
+    fn scenario_backed_nbody_prepare_supports_symbolic_eclipse_runtime() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::NBody,
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![
+                    BodyId::new("earth").expect("body id should build"),
+                    BodyId::new("moon").expect("body id should build"),
+                    BodyId::new("sun").expect("body id should build"),
+                ],
+                Vec::new(),
+            )
+            .expect("n-body scenario should build"),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 300.0, 600.0]),
+            ManeuverPlan::default(),
+        )
+        .expect("n-body scenario request should build");
+
+        let prepared = PropagationService::prepare_with_context(request, ctx)
+            .expect("n-body scenario should prepare");
+        let event_ctx = &prepared.event_context;
+        let provider = event_ctx
+            .body_positions
+            .as_ref()
+            .expect("prepared event runtime should expose body positions");
+        let body_names = event_ctx
+            .body_names
+            .as_ref()
+            .expect("prepared event runtime should expose body names");
+        let moon_index = body_names
+            .iter()
+            .position(|name| name == "moon")
+            .expect("moon should be present in prepared event runtime");
+        let sun_index = body_names
+            .iter()
+            .position(|name| name == "sun")
+            .expect("sun should be present in prepared event runtime");
+        let moon_position = provider.position_at(moon_index, 0.0);
+        let sun_position = provider.position_at(sun_index, 0.0);
+        let occulting_radius = event_ctx
+            .body_radii
+            .as_ref()
+            .expect("prepared event runtime should expose body radii")[moon_index];
+        let axis = [
+            moon_position[0] - sun_position[0],
+            moon_position[1] - sun_position[1],
+            moon_position[2] - sun_position[2],
+        ];
+        let axis_norm = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
+            .sqrt()
+            .max(1.0);
+        let spacecraft_state = [
+            moon_position[0] + axis[0] * (occulting_radius + 10.0) / axis_norm,
+            moon_position[1] + axis[1] * (occulting_radius + 10.0) / axis_norm,
+            moon_position[2] + axis[2] * (occulting_radius + 10.0) / axis_norm,
+            0.0,
+            0.0,
+            0.0,
+        ];
+
+        let mut eclipse_entry = crate::maneuvers::event_conditions::build_event_fn(
+            &crate::maneuvers::types::EventCondition::EclipseEntry {
+                occulting_body: crate::maneuvers::types::EventBodyRef::name("moon"),
+                sun: crate::maneuvers::types::EventBodyRef::name("sun"),
+            },
+            event_ctx,
+        )
+        .expect("eclipse-entry trigger should build from prepared runtime");
+        let entry_value = (eclipse_entry.func)(0.0, &spacecraft_state)
+            .expect("eclipse-entry trigger should evaluate");
+        assert!(entry_value.is_finite());
+
+        let mut eclipse_exit = crate::maneuvers::event_conditions::build_event_fn(
+            &crate::maneuvers::types::EventCondition::EclipseExit {
+                occulting_body: crate::maneuvers::types::EventBodyRef::name("moon"),
+                sun: crate::maneuvers::types::EventBodyRef::name("sun"),
+            },
+            event_ctx,
+        )
+        .expect("eclipse-exit trigger should build from prepared runtime");
+        let exit_value = (eclipse_exit.func)(0.0, &spacecraft_state)
+            .expect("eclipse-exit trigger should evaluate");
+        assert!(exit_value.is_finite());
     }
 }

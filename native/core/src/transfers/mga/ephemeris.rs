@@ -11,6 +11,8 @@ pub struct BodyEphemerisTable {
     pub mu: f64,
     /// Equatorial radius (km).
     pub radius_km: f64,
+    /// Sphere-of-influence radius (km).
+    pub soi_radius_km: f64,
     /// Minimum safe flyby altitude (km).
     pub min_flyby_altitude_km: f64,
     /// Epoch times (ET seconds) at which positions/velocities are tabulated.

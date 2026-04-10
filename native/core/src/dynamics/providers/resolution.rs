@@ -49,11 +49,19 @@ pub(crate) enum ResolvedDynamicsData {
     },
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedBodyInfo {
+    body: CelestialBody,
+    soi_radius_km: f64,
+}
+
 struct ResolvedEnvironmentData {
     dynamics: ResolvedDynamicsData,
     central_body_id: Option<BodyId>,
     central_body: Option<CelestialBody>,
     perturbations: Vec<ResolvedPerturbationSpec>,
+    body_order: Vec<BodyId>,
+    resolved_bodies: HashMap<BodyId, ResolvedBodyInfo>,
     body_providers: HashMap<BodyId, Arc<EphemerisProvider>>,
     rotation_providers: HashMap<BodyId, Arc<RotationProvider>>,
 }
@@ -82,6 +90,8 @@ impl ResolvedEnvironment {
         let central_body_id = central_body_id_from_body(central_body.as_ref());
         let mut body_providers = HashMap::new();
         let mut rotation_providers = HashMap::new();
+        let mut body_order = Vec::new();
+        let mut resolved_bodies = HashMap::new();
 
         if let Some(provider) = sun_provider {
             body_providers.insert(
@@ -95,12 +105,24 @@ impl ResolvedEnvironment {
         if let (Some(body_id), Some(rotation)) = (&central_body_id, central_body_rotation) {
             rotation_providers.insert(body_id.clone(), rotation);
         }
+        if let (Some(body_id), Some(body)) = (&central_body_id, &central_body) {
+            body_order.push(body_id.clone());
+            resolved_bodies.insert(
+                body_id.clone(),
+                ResolvedBodyInfo {
+                    body: body.clone(),
+                    soi_radius_km: 0.0,
+                },
+            );
+        }
 
         Self::new_with_handles(
             dynamics,
             central_body_id,
             central_body,
             perturbations,
+            body_order,
+            resolved_bodies,
             body_providers,
             rotation_providers,
         )
@@ -111,6 +133,8 @@ impl ResolvedEnvironment {
         central_body_id: Option<BodyId>,
         central_body: Option<CelestialBody>,
         perturbations: Vec<ResolvedPerturbationSpec>,
+        body_order: Vec<BodyId>,
+        resolved_bodies: HashMap<BodyId, ResolvedBodyInfo>,
         body_providers: HashMap<BodyId, Arc<EphemerisProvider>>,
         rotation_providers: HashMap<BodyId, Arc<RotationProvider>>,
     ) -> Self {
@@ -120,6 +144,8 @@ impl ResolvedEnvironment {
                 central_body_id,
                 central_body,
                 perturbations,
+                body_order,
+                resolved_bodies,
                 body_providers,
                 rotation_providers,
             }),
@@ -132,6 +158,8 @@ impl ResolvedEnvironment {
             None,
             None,
             Vec::new(),
+            Vec::new(),
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
         )
@@ -150,6 +178,28 @@ impl ResolvedEnvironment {
 
     pub(crate) fn central_body(&self) -> Option<&CelestialBody> {
         self.inner.central_body.as_ref()
+    }
+
+    pub(crate) fn central_body_id(&self) -> Option<&BodyId> {
+        self.inner.central_body_id.as_ref()
+    }
+
+    pub(crate) fn body_order(&self) -> &[BodyId] {
+        &self.inner.body_order
+    }
+
+    pub(crate) fn resolved_body(&self, body_id: &BodyId) -> Option<&CelestialBody> {
+        self.inner
+            .resolved_bodies
+            .get(body_id)
+            .map(|info| &info.body)
+    }
+
+    pub(crate) fn soi_radius_km(&self, body_id: &BodyId) -> Option<f64> {
+        self.inner
+            .resolved_bodies
+            .get(body_id)
+            .map(|info| info.soi_radius_km)
     }
 
     #[cfg(test)]
@@ -291,7 +341,8 @@ pub(crate) fn resolve_environment(
 ) -> LeibnizResult<ResolvedEnvironment> {
     let central_body = resolve_central_body(scenario, ctx)?;
     let central_body_id = scenario.central_body.clone();
-    let requirements = PerturbationRequirements::from_specs(&scenario.perturbations);
+    let requirements =
+        PerturbationRequirements::from_specs(&scenario.perturbations, &scenario.body_ids);
     let resolved_bodies = resolve_required_bodies(&requirements, ctx)?;
     let dynamics = resolve_dynamics_data(scenario, t_eval, ctx)?;
     let perturbations = resolve_perturbations(&scenario.perturbations, ctx)?;
@@ -328,6 +379,8 @@ pub(crate) fn resolve_environment(
         central_body_id,
         central_body,
         perturbations,
+        scenario.body_ids.clone(),
+        resolved_bodies,
         body_providers,
         rotation_providers,
     ))
@@ -411,7 +464,7 @@ fn central_body_id_from_body(body: Option<&CelestialBody>) -> Option<BodyId> {
 fn resolve_required_bodies(
     requirements: &PerturbationRequirements,
     ctx: &Context<'_>,
-) -> LeibnizResult<HashMap<BodyId, CelestialBody>> {
+) -> LeibnizResult<HashMap<BodyId, ResolvedBodyInfo>> {
     let mut bodies = HashMap::new();
 
     for body_id in requirements
@@ -422,7 +475,13 @@ fn resolve_required_bodies(
         if bodies.contains_key(body_id) {
             continue;
         }
-        bodies.insert(body_id.clone(), resolve_body(body_id.as_str(), ctx)?);
+        bodies.insert(
+            body_id.clone(),
+            ResolvedBodyInfo {
+                body: resolve_body(body_id.as_str(), ctx)?,
+                soi_radius_km: ctx.bodies().soi_km(body_id.as_str()),
+            },
+        );
     }
 
     Ok(bodies)
@@ -589,7 +648,7 @@ fn resolve_default_egm_coeff_path(body_name: &str) -> LeibnizResult<String> {
 }
 
 fn resolve_spice_body_handles(
-    required_bodies: &HashMap<BodyId, CelestialBody>,
+    required_bodies: &HashMap<BodyId, ResolvedBodyInfo>,
     central_body: Option<&CelestialBody>,
     epoch_et: Option<f64>,
     t_eval: &[f64],
@@ -612,11 +671,11 @@ fn resolve_spice_body_handles(
     let times = Arc::<[f64]>::from(sample_times_rel);
 
     for (body_id, body) in required_bodies {
-        let positions = if body.naif_id == central_body.naif_id {
+        let positions = if body.body.naif_id == central_body.naif_id {
             Arc::<[f64]>::from(vec![0.0; times.len() * 3])
         } else {
             let states = ctx.spice().spkezr_batch(
-                &body.naif_id.to_string(),
+                &body.body.naif_id.to_string(),
                 &sample_times_abs,
                 "ECLIPJ2000",
                 "NONE",
@@ -691,7 +750,7 @@ fn resolve_nbody_body_handles(
 }
 
 fn resolve_rotation_handles(
-    required_bodies: &HashMap<BodyId, CelestialBody>,
+    required_bodies: &HashMap<BodyId, ResolvedBodyInfo>,
     epoch_et: Option<f64>,
     t_eval: &[f64],
     central_body_id: Option<&BodyId>,
@@ -712,8 +771,8 @@ fn resolve_rotation_handles(
     for (body_id, body) in required_bodies {
         let fixed_frame = ctx
             .spice()
-            .validate_body_fixed_frame(&body.key)
-            .unwrap_or_else(|_| format!("IAU_{}", body.key.to_ascii_uppercase()));
+            .validate_body_fixed_frame(&body.body.key)
+            .unwrap_or_else(|_| format!("IAU_{}", body.body.key.to_ascii_uppercase()));
         let matrices = ctx
             .spice()
             .pxform_batch("ECLIPJ2000", &fixed_frame, &sample_times_abs)?;
@@ -768,9 +827,13 @@ fn sample_times(t0: f64, tf: f64) -> Vec<f64> {
 }
 
 impl PerturbationRequirements {
-    fn from_specs(specs: &[PerturbationSpec]) -> Self {
+    fn from_specs(specs: &[PerturbationSpec], scenario_body_ids: &[BodyId]) -> Self {
         let mut requirements = Self::default();
         let sun = BodyId::new("sun").expect("static body ids should always be valid");
+
+        for body_id in scenario_body_ids {
+            requirements.vector_bodies.insert(body_id.clone());
+        }
 
         for spec in specs {
             match spec {

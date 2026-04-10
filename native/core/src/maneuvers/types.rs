@@ -91,15 +91,9 @@ pub enum EventCondition {
     /// Closest approach to a body (d/dt(distance) crosses zero, negative → positive).
     ClosestApproach { body: EventBodyRef },
     /// Entry into a body's sphere of influence (distance drops below threshold).
-    SoiEntry {
-        body: EventBodyRef,
-        soi_radius_km: f64,
-    },
+    SoiEntry { body: EventBodyRef },
     /// Exit from a body's sphere of influence (distance rises above threshold).
-    SoiExit {
-        body: EventBodyRef,
-        soi_radius_km: f64,
-    },
+    SoiExit { body: EventBodyRef },
     /// Entry into eclipse behind a body (shadow factor drops below 0.5).
     EclipseEntry {
         occulting_body: EventBodyRef,
@@ -117,8 +111,8 @@ impl EventCondition {
     pub fn target_body_ref(&self) -> Option<&EventBodyRef> {
         match self {
             Self::ClosestApproach { body } => Some(body),
-            Self::SoiEntry { body, .. } => Some(body),
-            Self::SoiExit { body, .. } => Some(body),
+            Self::SoiEntry { body } => Some(body),
+            Self::SoiExit { body } => Some(body),
             Self::EclipseEntry { occulting_body, .. } => Some(occulting_body),
             Self::EclipseExit { occulting_body, .. } => Some(occulting_body),
             _ => None,

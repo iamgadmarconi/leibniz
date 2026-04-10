@@ -54,6 +54,7 @@ fn circular_table(
         body_id: body_id.to_string(),
         mu: mu_body,
         radius_km,
+        soi_radius_km: semi_major_axis_km,
         min_flyby_altitude_km,
         times,
         positions,
