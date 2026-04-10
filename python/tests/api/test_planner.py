@@ -38,13 +38,14 @@ def _ctx() -> Context:
 
 
 def _dummy_native_plan_result():
+    burn = _native.PyImpulsiveBurn(
+        dv=[0.0, 0.1, 0.0],
+        frame="vnb",
+        trigger=_native.PyBurnTrigger.epoch(3000.0),
+    )
     native_plan = _native.PyManeuverPlan(
         commands=[
-            _native.PyManeuverCommand.impulsive(
-                dv=[0.0, 0.1, 0.0],
-                frame="vnb",
-                epoch=3000.0,
-            )
+            _native.PyManeuverCommand.impulsive(burn=burn)
         ]
     )
     return SimpleNamespace(

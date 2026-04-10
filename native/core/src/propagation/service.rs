@@ -262,12 +262,13 @@ impl PropagationService {
                 }
                 traj.burns
                     .iter()
-                    .find(|ab| {
-                        ab.delta_v == orig.delta_v
-                            && ab.frame == orig.frame
-                            && ab.is_event_trigger()
+                    .zip(traj.burn_epochs.iter())
+                    .find_map(|(ab, epoch)| {
+                        ((ab.delta_v == orig.delta_v)
+                            && (ab.frame == orig.frame)
+                            && ab.is_event_trigger())
+                        .then_some(*epoch)
                     })
-                    .and_then(|ab| ab.resolved_epoch)
                     .unwrap_or(f64::NAN)
             })
             .collect();
@@ -312,7 +313,6 @@ struct PreparedRequestParts {
     maneuver_plan: ManeuverPlan,
     spacecraft: Option<crate::spacecraft::Spacecraft>,
     reference_mass_kg: Option<f64>,
-    event_context: EventContext,
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
 }
@@ -415,6 +415,7 @@ impl PreparedPropagation {
                     environment: ResolvedEnvironment::unresolved(),
                 },
                 PreparedManeuverPlan::new(Vec::new()),
+                EventContext::default(),
             )),
             _ => unreachable!("non-custom models should return earlier"),
         }
@@ -498,7 +499,6 @@ impl PreparedPropagation {
             raw_state: _,
             custom_execution: _,
             maneuver_plan,
-            event_context,
             ..
         } = request;
         Ok((
@@ -514,7 +514,6 @@ impl PreparedPropagation {
                 maneuver_plan,
                 spacecraft,
                 reference_mass_kg,
-                event_context,
                 epoch_et,
                 origin,
             },
@@ -524,12 +523,12 @@ impl PreparedPropagation {
     fn prepare_resolved_parts(
         request_model: &super::request::PropagationModel,
         scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
-        mut parts: PreparedRequestParts,
+        parts: PreparedRequestParts,
         environment: ResolvedEnvironment,
         model_spec: ModelSpec,
         perturbations: Vec<PerturbationConfig>,
     ) -> LeibnizResult<Self> {
-        Self::apply_environment_metadata(request_model, scenario, &mut parts, &environment);
+        let event_context = Self::build_event_context(request_model, scenario, &environment);
         let validated_dynamics = Validatable::validate(DynamicsRequest::new(
             model_spec.clone(),
             environment.clone(),
@@ -547,7 +546,12 @@ impl PreparedPropagation {
             &perturbations,
             parts.state_layout,
         )?;
-        Ok(Self::assemble(parts, prepared, prepared_maneuvers))
+        Ok(Self::assemble(
+            parts,
+            prepared,
+            prepared_maneuvers,
+            event_context,
+        ))
     }
 
     fn resolve_finite_burn_throttles(
@@ -650,30 +654,31 @@ impl PreparedPropagation {
         Ok(PreparedManeuverPlan::new(commands))
     }
 
-    fn apply_environment_metadata(
+    fn build_event_context(
         request_model: &super::request::PropagationModel,
         _scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
-        parts: &mut PreparedRequestParts,
         environment: &ResolvedEnvironment,
-    ) {
+    ) -> EventContext {
         if !matches!(request_model, super::request::PropagationModel::Scenario) {
-            return;
+            return EventContext::default();
         }
         let Some(nbody) = environment.nbody_ephemeris() else {
-            return;
+            return EventContext::default();
         };
 
-        parts.event_context.mu = nbody.central_mu;
-        parts.event_context.central_body_index = nbody.central_body_index;
-        parts.event_context.body_positions =
-            Some(crate::maneuvers::event_conditions::BodyPositionProvider {
+        EventContext {
+            mu: nbody.central_mu,
+            fallback_origin_state: [0.0; 6],
+            central_body_index: nbody.central_body_index,
+            body_positions: Some(crate::maneuvers::event_conditions::BodyPositionProvider {
                 sample_times: nbody.sample_times_rel.clone(),
                 positions_flat: nbody.all_positions_flat.clone(),
                 n_bodies: nbody.all_n_bodies,
-            });
-        parts.event_context.body_names = Some(nbody.body_ids.clone());
-        parts.event_context.body_radii = Some(nbody.body_radii.clone());
-        parts.event_context.soi_radii = Some(nbody.soi_radii.clone());
+            }),
+            body_radii: Some(nbody.body_radii.clone()),
+            soi_radii: Some(nbody.soi_radii.clone()),
+            body_names: Some(nbody.body_ids.clone()),
+        }
     }
 
     fn infer_state_layout(y0: &[f64]) -> StateLayout {
@@ -689,6 +694,7 @@ impl PreparedPropagation {
         parts: PreparedRequestParts,
         dynamics: PreparedDynamics,
         prepared_maneuvers: PreparedManeuverPlan,
+        event_context: EventContext,
     ) -> Self {
         let PreparedRequestParts {
             y0,
@@ -701,7 +707,6 @@ impl PreparedPropagation {
             maneuver_plan,
             spacecraft: _,
             reference_mass_kg: _,
-            event_context,
             epoch_et,
             origin,
         } = parts;
@@ -736,7 +741,6 @@ mod tests {
         maneuvers::{
             BurnFrame, BurnTrigger, FiniteBurnDuration, FiniteBurnSpec, FixedGuidance,
             ManeuverCommand,
-            event_conditions::EventContext,
             types::{ImpulsiveBurnSpec, ManeuverPlan},
         },
         polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
@@ -957,7 +961,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 10.0, 20.0]),
             finite_burn_plan("main", FiniteBurnDuration::FixedSeconds(20.0)),
-            EventContext::default(),
         )
         .expect("scenario request should build");
 
@@ -1053,7 +1056,6 @@ mod tests {
             )
             .expect("hamiltonian propagation options should build"),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("scenario-backed Hamiltonian request should build");
         let spice = MockSpice;
@@ -1103,7 +1105,6 @@ mod tests {
             vec![1.0, 0.0, 0.0, 1.0],
             propagation_options(vec![0.0, 0.1]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("custom scenario request should build");
 
@@ -1154,7 +1155,6 @@ mod tests {
             state,
             propagation_options(vec![0.0, 0.25, 0.5]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("scenario-backed cr3bp request should build");
 
@@ -1203,7 +1203,6 @@ mod tests {
             state,
             propagation_options(vec![0.0, 0.25, 0.5]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("scenario-backed cr3bp request should build");
 
@@ -1301,7 +1300,6 @@ mod tests {
             state,
             propagation_options(vec![0.0, 0.25, 0.5]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("scenario-backed cr3bp request should build");
 
@@ -1339,7 +1337,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 60.0]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("scenario request should build");
 
@@ -1373,7 +1370,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 60.0, 120.0]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("scenario request should build");
 
@@ -1413,7 +1409,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 60.0]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("scenario request should build");
         let updated_scenario = ScenarioSpec::new(
@@ -1463,7 +1458,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 60.0]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("scenario request should build");
 
@@ -1496,7 +1490,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 120.0, 240.0, 360.0]),
             ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
-            EventContext::default(),
         )
         .expect("scenario request should build");
 
@@ -1553,7 +1546,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 10.0, 20.0, 30.0]),
             finite_burn_plan("main", FiniteBurnDuration::FixedSeconds(30.0)),
-            EventContext::default(),
         )
         .expect("scenario request should build");
 
@@ -1597,7 +1589,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 30.0, 60.0]),
             finite_burn_plan("main", FiniteBurnDuration::FixedSeconds(60.0)),
-            EventContext::default(),
         )
         .expect("scenario request should build");
 
@@ -1637,7 +1628,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 10.0]),
             finite_burn_plan("missing", FiniteBurnDuration::FixedSeconds(10.0)),
-            EventContext::default(),
         )
         .expect("scenario request should build");
 
@@ -1673,7 +1663,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 200.0, 400.0]),
             finite_burn_plan("main", FiniteBurnDuration::UntilDepletion),
-            EventContext::default(),
         )
         .expect("scenario request should build");
 
@@ -1715,7 +1704,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 300.0, 600.0]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("n-body scenario request should build");
 
@@ -1750,7 +1738,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 300.0, 600.0]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("n-body scenario request should build");
         let inputs = request.execution_inputs().expect("inputs should derive");
@@ -1795,7 +1782,6 @@ mod tests {
             inertial_translational_state(),
             propagation_options(vec![0.0, 300.0, 600.0]),
             ManeuverPlan::default(),
-            EventContext::default(),
         )
         .expect("n-body scenario request should build");
 

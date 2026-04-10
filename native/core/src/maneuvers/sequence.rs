@@ -209,6 +209,7 @@ pub(crate) fn propagate_prepared_plan_ctx(
     let mut current_time = t_start;
     let mut legs = Vec::new();
     let mut applied_burns = Vec::new();
+    let mut applied_burn_epochs = Vec::new();
     let mut finite_burns = Vec::new();
     let mut unresolved_burns = Vec::new();
 
@@ -440,9 +441,8 @@ pub(crate) fn propagate_prepared_plan_ctx(
                     &burn_origin,
                 );
                 apply_dv(&mut current_state, &dv);
-                let mut applied = impulsive.burn.clone();
-                applied.resolved_epoch = Some(start_time);
-                applied_burns.push(applied);
+                applied_burns.push(impulsive.burn.clone());
+                applied_burn_epochs.push(start_time);
             }
             PreparedManeuverCommand::Finite(finite) => {
                 let executed = execute_finite_burn(
@@ -506,6 +506,7 @@ pub(crate) fn propagate_prepared_plan_ctx(
     Ok(ManeuverTrajectory {
         legs,
         burns: applied_burns,
+        burn_epochs: applied_burn_epochs,
         total_delta_v,
         final_state: current_state,
         event_hit: hit_event,
@@ -1070,10 +1071,10 @@ mod tests {
 
         assert_eq!(traj.burns.len(), 1, "one burn should have been applied");
         assert!(
-            traj.burns[0].resolved_epoch.is_some(),
-            "burn should have a resolved epoch"
+            traj.burn_epochs.len() == 1,
+            "burn execution should record one resolved epoch"
         );
-        let burn_time = traj.burns[0].resolved_epoch.unwrap();
+        let burn_time = traj.burn_epochs[0];
         // Apoapsis should be roughly at half-period
         assert!(
             burn_time > period * 0.3 && burn_time < period * 0.7,
@@ -1123,7 +1124,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(traj.burns.len(), 1);
-        let burn_time = traj.burns[0].resolved_epoch.unwrap();
+        let burn_time = traj.burn_epochs[0];
         // Periapsis should be near half-period from apoapsis
         assert!(
             burn_time > period * 0.3 && burn_time < period * 0.7,
@@ -1171,7 +1172,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(traj.burns.len(), 1);
-        let burn_time = traj.burns[0].resolved_epoch.unwrap();
+        let burn_time = traj.burn_epochs[0];
         // 2nd apoapsis should be near 1.5 * period
         assert!(
             burn_time > period * 1.2 && burn_time < period * 1.8,

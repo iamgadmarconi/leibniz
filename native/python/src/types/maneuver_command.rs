@@ -1,7 +1,7 @@
 use native_core::maneuvers::types::ManeuverCommand;
 use pyo3::prelude::*;
 
-use crate::types::burn::{EventCondition, ImpulsiveBurn};
+use crate::types::burn::PyImpulsiveBurn;
 
 #[pyclass(name = "PyManeuverCommand", from_py_object)]
 #[derive(Debug, Clone)]
@@ -12,15 +12,8 @@ pub struct PyManeuverCommand {
 #[pymethods]
 impl PyManeuverCommand {
     #[staticmethod]
-    #[pyo3(signature = (dv, frame, *, epoch = None, trigger = None, body = None))]
-    pub(crate) fn impulsive(
-        dv: [f64; 3],
-        frame: &str,
-        epoch: Option<f64>,
-        trigger: Option<EventCondition>,
-        body: Option<&str>,
-    ) -> PyResult<Self> {
-        let burn = ImpulsiveBurn::new(dv, frame, epoch, trigger, body)?;
+    #[pyo3(signature = (burn))]
+    pub(crate) fn impulsive(burn: PyImpulsiveBurn) -> PyResult<Self> {
         Ok(Self {
             inner: ManeuverCommand::Impulsive(burn.to_core_spec()?),
         })
@@ -28,7 +21,7 @@ impl PyManeuverCommand {
 
     #[getter]
     fn kind(&self) -> &'static str {
-        match self.inner {
+        match &self.inner {
             ManeuverCommand::Impulsive(_) => "impulsive",
             ManeuverCommand::Finite(_) => "finite",
         }

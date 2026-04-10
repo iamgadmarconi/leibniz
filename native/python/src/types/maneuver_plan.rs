@@ -68,12 +68,18 @@ mod tests {
     use native_core::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand};
 
     use super::*;
+    use crate::types::burn::{PyBurnTrigger, PyImpulsiveBurn};
 
     #[test]
     fn new_builds_core_plan_immediately() {
-        let command =
-            PyManeuverCommand::impulsive([3.0, 4.0, 0.0], "inertial", Some(10.0), None, None)
-                .expect("command should build");
+        let burn = PyImpulsiveBurn::new(
+            [3.0, 4.0, 0.0],
+            "inertial",
+            PyBurnTrigger::epoch(10.0).expect("epoch trigger should build"),
+            None,
+        )
+        .expect("burn should build");
+        let command = PyManeuverCommand::impulsive(burn).expect("command should build");
 
         let plan = PyManeuverPlan::new(Some(vec![command])).expect("plan should build");
 

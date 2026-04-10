@@ -36,6 +36,7 @@ pub(super) fn propagate_with_events(
     let mut current_time = t_start;
     let mut legs = Vec::new();
     let mut applied_burns: Vec<ImpulsiveBurnSpec> = Vec::new();
+    let mut applied_burn_epochs: Vec<f64> = Vec::new();
     let mut unresolved: Vec<usize> = Vec::new();
 
     let mut hit_event = false;
@@ -76,6 +77,7 @@ pub(super) fn propagate_with_events(
             let dv = resolve_dv(&current_state, &burn.delta_v, &burn.frame, &burn_origin);
             apply_dv(&mut current_state, &dv);
             applied_burns.push(burn);
+            applied_burn_epochs.push(t_start);
         }
     }
 
@@ -137,8 +139,9 @@ pub(super) fn propagate_with_events(
                 apply_dv(&mut current_state, &dv);
                 current_time = ep;
                 applied_burns.push(burn);
+                applied_burn_epochs.push(ep);
             }
-            QueueEntry::Event(orig_idx, mut burn) => {
+            QueueEntry::Event(orig_idx, burn) => {
                 let trigger = match &burn.trigger {
                     BurnTrigger::Event(trig) => trig.clone(),
                     _ => unreachable!(),
@@ -243,12 +246,12 @@ pub(super) fn propagate_with_events(
                     }
 
                     // Apply the burn. Frame origin uses event target body or dominant body.
-                    burn.resolved_epoch = Some(t_with_offset);
                     let burn_origin = resolve_burn_origin(&burn.frame, t_with_offset, event_ctx)?;
                     let dv = resolve_dv(&current_state, &burn.delta_v, &burn.frame, &burn_origin);
                     apply_dv(&mut current_state, &dv);
                     current_time = t_with_offset;
                     applied_burns.push(burn);
+                    applied_burn_epochs.push(t_with_offset);
                 } else {
                     unresolved.push(orig_idx);
                 }
@@ -288,6 +291,7 @@ pub(super) fn propagate_with_events(
     Ok(ManeuverTrajectory {
         legs,
         burns: applied_burns,
+        burn_epochs: applied_burn_epochs,
         total_delta_v,
         final_state: current_state,
         event_hit: hit_event,

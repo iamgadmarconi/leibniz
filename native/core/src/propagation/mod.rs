@@ -13,7 +13,6 @@ pub use diagnostics::{
 pub use events::{EventLocator, EventOptions, validate_direction, validate_event_tolerances};
 pub use options::PropagationOptions;
 pub use request::{
-    MAX_INTEGRATOR_STEPS, MAX_T_EVAL_POINTS, NativeEventConfig, PropagationParams,
-    PropagationRequest, validate_t_eval,
+    MAX_INTEGRATOR_STEPS, MAX_T_EVAL_POINTS, NativeEventConfig, PropagationRequest, validate_t_eval,
 };
 pub use service::{EventOutcome, PreparedPropagation, PropagationResponse, PropagationService};

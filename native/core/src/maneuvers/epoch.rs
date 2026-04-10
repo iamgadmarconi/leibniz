@@ -128,10 +128,15 @@ pub(super) fn propagate_epoch_only(
     }
 
     let total_delta_v = sorted_burns.iter().map(|b| b.magnitude()).sum();
+    let burn_epochs = sorted_burns
+        .iter()
+        .filter_map(ImpulsiveBurnSpec::epoch)
+        .collect();
 
     Ok(ManeuverTrajectory {
         legs,
         burns: sorted_burns.to_vec(),
+        burn_epochs,
         total_delta_v,
         final_state: current_state,
         event_hit: hit_event,

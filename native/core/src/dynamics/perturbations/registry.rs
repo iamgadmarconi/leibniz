@@ -47,6 +47,19 @@ pub(crate) fn parse_kind(value: &str) -> Option<PerturbationKind> {
 #[cfg(test)]
 mod tests {
     use super::{descriptors, supported_ids};
+    use crate::{
+        dynamics::{
+            perturbations::{Perturbation, config::PerturbationConfig},
+            providers::ResolvedEnvironment,
+        },
+        errors::LeibnizResult,
+    };
+
+    fn assert_resolved_environment_builder(
+        build: fn(PerturbationConfig, &ResolvedEnvironment) -> LeibnizResult<Box<dyn Perturbation>>,
+    ) {
+        let _ = build;
+    }
 
     #[test]
     fn supported_ids_are_descriptor_driven() {
@@ -57,5 +70,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             supported_ids()
         );
+    }
+
+    #[test]
+    fn descriptor_builders_consume_resolved_environment() {
+        for descriptor in descriptors() {
+            assert_resolved_environment_builder(descriptor.build);
+        }
     }
 }

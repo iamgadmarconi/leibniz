@@ -454,10 +454,7 @@ impl Trajectory {
     /// Raw-vector compatibility API. Use ``state_at(t)`` for the typed
     /// ``PySpacecraftState`` point-query surface.
     fn interpolate_at(&self, t: f64) -> PyResult<Vec<f64>> {
-        // Out-of-bounds behavior: native core clamps to boundary state.
-        // See Trajectory::sample_at() doc comment.
-        let result = self.inner.sample_at(&[t]).map_err(to_py_err)?;
-        Ok(result.states_flat().to_vec())
+        self.inner.interpolate_at(t).map_err(to_py_err)
     }
 
     // ------------------------------------------------------------------
