@@ -861,13 +861,90 @@ mod tests {
             Cr3bpOrbitFamilyTarget as CoreOrbitFamilyTarget, Cr3bpService, named_system,
         },
         dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
-        spice::global_native_spice,
+        errors::{LeibnizError, LeibnizResult},
+        spice::SpiceBackend,
     };
 
     use super::*;
 
+    #[derive(Clone, Copy)]
+    struct MockSpice;
+
+    impl MockSpice {
+        fn absolute_state(target: &str, et: f64) -> LeibnizResult<[f64; 6]> {
+            let naif_id = target.parse::<i32>().map_err(|_| {
+                LeibnizError::validation(format!(
+                    "mock spice requires numeric NAIF ids, got '{target}'"
+                ))
+            })? as f64;
+            Ok([
+                naif_id * 10.0 + 1.0e-3 * et,
+                naif_id * -5.0 + 2.0e-3 * et,
+                naif_id * 2.5 - 5.0e-4 * et,
+                1.0e-3,
+                2.0e-3,
+                -5.0e-4,
+            ])
+        }
+    }
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            let target_state = Self::absolute_state(target, et)?;
+            let observer_state = Self::absolute_state(observer, et)?;
+            Ok([
+                target_state[0] - observer_state[0],
+                target_state[1] - observer_state[1],
+                target_state[2] - observer_state[2],
+                target_state[3] - observer_state[3],
+                target_state[4] - observer_state[4],
+                target_state[5] - observer_state[5],
+            ])
+        }
+    }
+
     fn test_context() -> PyContext {
-        let spice = global_native_spice().expect("native spice should initialize for tests");
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(MockSpice));
         let bodies = global_body_registry();
         PyContext {
             inner: Context::new(spice, bodies),

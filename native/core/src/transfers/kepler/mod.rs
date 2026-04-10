@@ -144,6 +144,10 @@ pub fn signed_time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
         // Gudermannian mean anomaly: M = e·tan(G) − ln(tan(G/2 + π/4))
         let m_hyp = e * g.tan() - (0.5 * g + FRAC_PI_4).tan().ln();
 
+        if m_hyp.abs() < 1.0e-12 {
+            return 0.0;
+        }
+
         // m_hyp > 0 on outbound (past periapsis), < 0 on inbound (before).
         // Negate so the return value is positive when periapsis is ahead.
         -m_hyp / n
@@ -557,6 +561,26 @@ mod tests {
                 "velocity[{i}] should be unchanged for dt=0",
             );
         }
+    }
+
+    #[test]
+    fn signed_time_to_periapsis_stays_non_negative_at_hyperbolic_periapsis() {
+        let mu_mars = 4.282_837_362_069_91e4_f64;
+        let v_inf = 3.0_f64;
+        let r_peri = 3600.0_f64;
+        let v_peri = (v_inf * v_inf + 2.0 * mu_mars / r_peri).sqrt();
+        let elements = ic2par_ta([r_peri, 0.0, 0.0], [0.0, v_peri, 0.0], mu_mars);
+
+        let dt = signed_time_to_periapsis(&elements, mu_mars);
+
+        assert!(
+            dt >= 0.0,
+            "exact periapsis should not return a negative coast time, got {dt:e}",
+        );
+        assert!(
+            dt < 1.0e-9,
+            "exact periapsis should return an effectively zero coast time, got {dt:e}",
+        );
     }
 
     #[test]

@@ -1153,7 +1153,10 @@ pub(crate) fn resolve_scenario(
     ctx: Context<'_>,
 ) -> LeibnizResult<(ResolvedEnvironment, ModelSpec)> {
     let environment = ctx.resolve_environment(scenario, t_eval)?;
-    let model_spec = environment.dynamics().to_model_spec()?;
+    let model_spec = match &scenario.dynamics {
+        crate::scenario::DynamicsSpec::Hamiltonian { .. } => scenario.to_model_spec()?,
+        _ => environment.dynamics().to_model_spec()?,
+    };
     Ok((environment, model_spec))
 }
 
@@ -2492,6 +2495,41 @@ mod tests {
                 assert!((scaling.t_star - earth_moon.time_scale_s()).abs() < 1.0e-12);
             }
             _ => panic!("expected cr3bp model spec"),
+        }
+    }
+
+    #[test]
+    fn hamiltonian_scenario_resolution_uses_declared_model_spec() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let system = harmonic_oscillator_system();
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Hamiltonian {
+                jac_h: system.jac_h.clone(),
+                clmo: system.clmo.clone(),
+            },
+            "CANONICAL",
+            None,
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("Hamiltonian scenario should build");
+
+        let (environment, model_spec) = super::resolve_scenario(&scenario, &[0.0, 0.25, 0.5], ctx)
+            .expect("Hamiltonian scenario should resolve");
+
+        assert!(matches!(
+            environment.dynamics(),
+            crate::dynamics::providers::ResolvedDynamicsData::None
+        ));
+        match model_spec {
+            crate::dynamics::ModelSpec::Hamiltonian { jac_h, clmo } => {
+                assert_eq!(jac_h, system.jac_h);
+                assert_eq!(clmo, system.clmo);
+            }
+            _ => panic!("expected Hamiltonian model spec"),
         }
     }
 
