@@ -268,6 +268,8 @@ pub struct PySpacecraftState {
     pub(crate) position: [f64; 3],
     pub(crate) velocity: [f64; 3],
     pub(crate) mass_kg: Option<f64>,
+    pub(crate) attitude: Option<[f64; 4]>,
+    pub(crate) angular_rate: Option<[f64; 3]>,
     pub(crate) additional_state: Vec<f64>,
     pub(crate) frame: String,
     pub(crate) epoch: Option<f64>,
@@ -286,7 +288,11 @@ impl PySpacecraftState {
         *,
         state_layout = None,
         frame_semantics = None,
-        time_tag = None
+        time_tag = None,
+        mass_kg = None,
+        attitude = None,
+        angular_rate = None,
+        additional_state = None
     ))]
     fn new(
         state_vector: Vec<f64>,
@@ -295,6 +301,10 @@ impl PySpacecraftState {
         state_layout: Option<&str>,
         frame_semantics: Option<&str>,
         time_tag: Option<&str>,
+        mass_kg: Option<f64>,
+        attitude: Option<[f64; 4]>,
+        angular_rate: Option<[f64; 3]>,
+        additional_state: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         Self::from_constructed_parts(
             state_vector,
@@ -303,6 +313,10 @@ impl PySpacecraftState {
             state_layout.map(str::to_string),
             frame_semantics.map(str::to_string),
             time_tag.map(str::to_string),
+            mass_kg,
+            attitude,
+            angular_rate,
+            additional_state,
         )
     }
 
@@ -326,6 +340,16 @@ impl PySpacecraftState {
     #[getter]
     fn mass_kg(&self) -> Option<f64> {
         self.mass_kg
+    }
+
+    #[getter]
+    fn attitude(&self) -> Option<Vec<f64>> {
+        self.attitude.map(|attitude| attitude.to_vec())
+    }
+
+    #[getter]
+    fn angular_rate(&self) -> Option<Vec<f64>> {
+        self.angular_rate.map(|angular_rate| angular_rate.to_vec())
     }
 
     #[getter]
@@ -365,7 +389,18 @@ impl PySpacecraftState {
         frame: String,
         epoch: Option<f64>,
     ) -> PyResult<Self> {
-        Self::from_constructed_parts(state_vector, frame, epoch, None, None, None)
+        Self::from_constructed_parts(
+            state_vector,
+            frame,
+            epoch,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     fn from_constructed_parts(
@@ -375,6 +410,10 @@ impl PySpacecraftState {
         state_layout: Option<String>,
         frame_semantics: Option<String>,
         time_tag: Option<String>,
+        mass_kg: Option<f64>,
+        attitude: Option<[f64; 4]>,
+        angular_rate: Option<[f64; 3]>,
+        additional_state: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         if frame.trim().is_empty() {
             return Err(PyValueError::new_err(
@@ -391,6 +430,36 @@ impl PySpacecraftState {
         if state_vector.iter().any(|value| !value.is_finite()) {
             return Err(PyValueError::new_err(
                 "typed spacecraft state vector values must be finite",
+            ));
+        }
+        if mass_kg.is_some_and(|value| !value.is_finite()) {
+            return Err(PyValueError::new_err(
+                "typed spacecraft state mass_kg must be finite",
+            ));
+        }
+        if attitude
+            .as_ref()
+            .is_some_and(|values| values.iter().any(|value| !value.is_finite()))
+        {
+            return Err(PyValueError::new_err(
+                "typed spacecraft state attitude values must be finite",
+            ));
+        }
+        if angular_rate
+            .as_ref()
+            .is_some_and(|values| values.iter().any(|value| !value.is_finite()))
+        {
+            return Err(PyValueError::new_err(
+                "typed spacecraft state angular_rate values must be finite",
+            ));
+        }
+        let explicit_additional_state = additional_state.unwrap_or_default();
+        if explicit_additional_state
+            .iter()
+            .any(|value| !value.is_finite())
+        {
+            return Err(PyValueError::new_err(
+                "typed spacecraft state additional_state values must be finite",
             ));
         }
 
@@ -412,69 +481,136 @@ impl PySpacecraftState {
         let frame_semantics =
             frame_semantics.unwrap_or_else(|| FRAME_SEMANTICS_PHYSICAL_CARTESIAN.to_string());
 
-        let (position, velocity, mass_kg, additional_state) = match parsed_layout {
-            StateLayout::Translational6 => {
-                if state_vector.len() != 6 {
-                    return Err(PyValueError::new_err(format!(
-                        "translational6 requires exactly 6 state values, got {}",
-                        state_vector.len()
-                    )));
+        let (position, velocity, mass_kg, attitude, angular_rate, additional_state) =
+            match parsed_layout {
+                StateLayout::Translational6 => {
+                    if mass_kg.is_some()
+                        || attitude.is_some()
+                        || angular_rate.is_some()
+                        || !explicit_additional_state.is_empty()
+                    {
+                        return Err(PyValueError::new_err(
+                            "translational6 only supports position and velocity",
+                        ));
+                    }
+                    if state_vector.len() != 6 {
+                        return Err(PyValueError::new_err(format!(
+                            "translational6 requires exactly 6 state values, got {}",
+                            state_vector.len()
+                        )));
+                    }
+                    (
+                        [state_vector[0], state_vector[1], state_vector[2]],
+                        [state_vector[3], state_vector[4], state_vector[5]],
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                    )
                 }
-                (
-                    [state_vector[0], state_vector[1], state_vector[2]],
-                    [state_vector[3], state_vector[4], state_vector[5]],
-                    None,
-                    Vec::new(),
-                )
-            }
-            StateLayout::TranslationalMass7 => {
-                if state_vector.len() != 7 {
-                    return Err(PyValueError::new_err(format!(
-                        "translational_mass7 requires exactly 7 state values, got {}",
-                        state_vector.len()
-                    )));
+                StateLayout::TranslationalMass7 => {
+                    if attitude.is_some()
+                        || angular_rate.is_some()
+                        || !explicit_additional_state.is_empty()
+                    {
+                        return Err(PyValueError::new_err(
+                            "translational_mass7 only supports mass_kg beyond position and velocity",
+                        ));
+                    }
+                    if state_vector.len() != 7 && !(state_vector.len() == 6 && mass_kg.is_some()) {
+                        return Err(PyValueError::new_err(format!(
+                            "translational_mass7 requires 7 state values or 6 translational values plus mass_kg, got {}",
+                            state_vector.len()
+                        )));
+                    }
+                    let encoded_mass = (state_vector.len() == 7).then_some(state_vector[6]);
+                    let resolved_mass = match (encoded_mass, mass_kg) {
+                        (Some(encoded_mass), Some(explicit_mass))
+                            if (encoded_mass - explicit_mass).abs() > f64::EPSILON =>
+                        {
+                            return Err(PyValueError::new_err(
+                                "translational_mass7 mass_kg must match the encoded state vector value",
+                            ));
+                        }
+                        (Some(encoded_mass), Some(_)) | (Some(encoded_mass), None) => encoded_mass,
+                        (None, Some(explicit_mass)) => explicit_mass,
+                        (None, None) => {
+                            return Err(PyValueError::new_err(
+                                "translational_mass7 requires mass_kg",
+                            ));
+                        }
+                    };
+                    (
+                        [state_vector[0], state_vector[1], state_vector[2]],
+                        [state_vector[3], state_vector[4], state_vector[5]],
+                        Some(resolved_mass),
+                        None,
+                        None,
+                        Vec::new(),
+                    )
                 }
-                (
-                    [state_vector[0], state_vector[1], state_vector[2]],
-                    [state_vector[3], state_vector[4], state_vector[5]],
-                    Some(state_vector[6]),
-                    Vec::new(),
-                )
-            }
-            StateLayout::Variational42 => {
-                if state_vector.len() != 42 {
-                    return Err(PyValueError::new_err(format!(
-                        "variational42 requires exactly 42 state values, got {}",
-                        state_vector.len()
-                    )));
+                StateLayout::Variational42 => {
+                    if mass_kg.is_some()
+                        || attitude.is_some()
+                        || angular_rate.is_some()
+                        || !explicit_additional_state.is_empty()
+                    {
+                        return Err(PyValueError::new_err(
+                            "variational42 encodes augmented state in the state vector only",
+                        ));
+                    }
+                    if state_vector.len() != 42 {
+                        return Err(PyValueError::new_err(format!(
+                            "variational42 requires exactly 42 state values, got {}",
+                            state_vector.len()
+                        )));
+                    }
+                    (
+                        [state_vector[36], state_vector[37], state_vector[38]],
+                        [state_vector[39], state_vector[40], state_vector[41]],
+                        None,
+                        None,
+                        None,
+                        state_vector[..36].to_vec(),
+                    )
                 }
-                (
-                    [state_vector[36], state_vector[37], state_vector[38]],
-                    [state_vector[39], state_vector[40], state_vector[41]],
-                    None,
-                    state_vector[..36].to_vec(),
-                )
-            }
-            StateLayout::Arbitrary => {
-                if state_vector.len() < 6 {
-                    return Err(PyValueError::new_err(format!(
-                        "arbitrary typed spacecraft state requires at least 6 state values, got {}",
-                        state_vector.len()
-                    )));
+                StateLayout::Arbitrary => {
+                    if state_vector.len() < 6 {
+                        return Err(PyValueError::new_err(format!(
+                            "arbitrary typed spacecraft state requires at least 6 state values, got {}",
+                            state_vector.len()
+                        )));
+                    }
+                    let use_explicit_components = mass_kg.is_some()
+                        || attitude.is_some()
+                        || angular_rate.is_some()
+                        || !explicit_additional_state.is_empty();
+                    if use_explicit_components && state_vector.len() != 6 {
+                        return Err(PyValueError::new_err(
+                            "arbitrary typed spacecraft state with explicit mass_kg, attitude, angular_rate, or additional_state requires exactly 6 translational state values",
+                        ));
+                    }
+                    (
+                        [state_vector[0], state_vector[1], state_vector[2]],
+                        [state_vector[3], state_vector[4], state_vector[5]],
+                        mass_kg,
+                        attitude,
+                        angular_rate,
+                        if use_explicit_components {
+                            explicit_additional_state
+                        } else {
+                            state_vector[6..].to_vec()
+                        },
+                    )
                 }
-                (
-                    [state_vector[0], state_vector[1], state_vector[2]],
-                    [state_vector[3], state_vector[4], state_vector[5]],
-                    None,
-                    state_vector[6..].to_vec(),
-                )
-            }
-        };
+            };
 
         Ok(Self {
             position,
             velocity,
             mass_kg,
+            attitude,
+            angular_rate,
             additional_state,
             frame,
             epoch,
@@ -495,6 +631,8 @@ impl PySpacecraftState {
             position: state.position,
             velocity: state.velocity,
             mass_kg: state.mass_kg,
+            attitude: state.attitude,
+            angular_rate: state.angular_rate,
             additional_state: state.additional_state,
             frame: name,
             epoch,
@@ -530,12 +668,21 @@ impl PySpacecraftState {
             }
             _ => {
                 let mut state = Vec::with_capacity(
-                    6 + usize::from(self.mass_kg.is_some()) + self.additional_state.len(),
+                    6 + usize::from(self.mass_kg.is_some())
+                        + self.attitude.map_or(0, |_| 4)
+                        + self.angular_rate.map_or(0, |_| 3)
+                        + self.additional_state.len(),
                 );
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
                 if let Some(mass_kg) = self.mass_kg {
                     state.push(mass_kg);
+                }
+                if let Some(attitude) = self.attitude {
+                    state.extend_from_slice(&attitude);
+                }
+                if let Some(angular_rate) = self.angular_rate {
+                    state.extend_from_slice(&angular_rate);
                 }
                 state.extend_from_slice(&self.additional_state);
                 state
@@ -569,15 +716,23 @@ impl PySpacecraftState {
                 self.state_vector(),
             )
             .map_err(|err| PyValueError::new_err(err.to_string())),
-            StateLayout::Arbitrary => CoreSpacecraftState::arbitrary(
-                time,
-                frame,
-                self.position,
-                self.velocity,
-                self.mass_kg,
-                self.additional_state.clone(),
-            )
-            .map_err(|err| PyValueError::new_err(err.to_string())),
+            StateLayout::Arbitrary => {
+                let state = CoreSpacecraftState {
+                    time,
+                    frame,
+                    state_layout: StateLayout::Arbitrary,
+                    position: self.position,
+                    velocity: self.velocity,
+                    mass_kg: self.mass_kg,
+                    attitude: self.attitude,
+                    angular_rate: self.angular_rate,
+                    additional_state: self.additional_state.clone(),
+                };
+                state
+                    .validate()
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                Ok(state)
+            }
         }
     }
 }
@@ -741,6 +896,34 @@ mod tests {
         assert_eq!(
             parse_state_layout_name(&state.state_layout).unwrap(),
             StateLayout::Variational42
+        );
+    }
+
+    #[test]
+    fn py_spacecraft_state_from_core_state_preserves_arbitrary_attitude_and_rates() {
+        let mut core = CoreSpacecraftState::arbitrary(
+            TimeTag::RelativeSeconds(12.0),
+            CoreFrameSpec::physical("BODY_FIXED"),
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0],
+            Some(75.0),
+            vec![9.0, 10.0],
+        )
+        .expect("arbitrary core state should build");
+        core.attitude = Some([1.0, 0.0, 0.0, 0.0]);
+        core.angular_rate = Some([0.1, 0.2, 0.3]);
+        core.validate().expect("core state should remain valid");
+
+        let state = PySpacecraftState::from_core_state(core);
+
+        assert_eq!(state.state_layout, "arbitrary");
+        assert_eq!(state.mass_kg, Some(75.0));
+        assert_eq!(state.additional_state, vec![9.0, 10.0]);
+        assert_eq!(
+            state.state_vector(),
+            vec![
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 75.0, 1.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3, 9.0, 10.0,
+            ]
         );
     }
 }

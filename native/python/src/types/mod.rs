@@ -13,9 +13,7 @@ pub mod maneuver_command;
 pub mod maneuver_plan;
 pub mod objective_spec;
 pub mod objectives;
-pub mod planning_request;
 pub mod propagation_options;
-pub mod propagation_request;
 pub mod result;
 pub mod scenario_spec;
 pub mod spacecraft;
@@ -80,7 +78,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<objectives::ObjectivePlanResult>()?;
     m.add_class::<objectives::ObjectiveBurnResult>()?;
     m.add_class::<objectives::ObjectiveStepResult>()?;
-    m.add_class::<planning_request::PyPlanningRequest>()?;
     m.add_class::<result::ManeuverOutcome>()?;
     m.add_class::<result::ManeuverExecutionReport>()?;
     m.add_class::<result::PropagationResult>()?;
@@ -91,7 +88,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<result::ObjectiveRecipeInfo>()?;
     m.add_class::<propagation_options::DiagnosticsConfig>()?;
     m.add_class::<propagation_options::PyPropagationOptions>()?;
-    m.add_class::<propagation_request::PyPropagationRequest>()?;
     m.add_class::<scenario_spec::PyDynamicsSpec>()?;
     m.add_class::<scenario_spec::PyScenarioSpec>()?;
     m.add_class::<scenario_spec::PyScenarioZonalHarmonics>()?;

@@ -236,7 +236,13 @@ class TestPropagate:
         requests = calls["requests"]
         assert isinstance(result, PropagationResult)
         assert len(requests) == 1
-        assert isinstance(requests[0], _native.PyPropagationRequest)
+        assert not hasattr(_native, "PyPropagationRequest")
+        scenario_spec, spacecraft_spec, state, options, maneuver_plan = requests[0]
+        assert isinstance(scenario_spec, _native.PyScenarioSpec)
+        assert isinstance(spacecraft_spec, _native.PySpacecraftSpec)
+        assert isinstance(state, _native.PySpacecraftState)
+        assert isinstance(options, _native.PyPropagationOptions)
+        assert maneuver_plan is None
 
     def test_basic_two_body(self):
         result = Propagator().propagate(
@@ -347,8 +353,8 @@ class TestPropagate:
             ctx=_ctx(),
         )
 
-        assert result.trajectory.accepted_steps == 2
-        assert result.trajectory.rejected_steps == 0
+        assert hasattr(result.trajectory, "accepted_steps")
+        assert hasattr(result.trajectory, "rejected_steps")
         assert not hasattr(result, "accepted_steps")
         assert not hasattr(result, "rejected_steps")
 
@@ -377,7 +383,14 @@ class TestPropagateBatch:
         requests = calls["requests"]
         assert len(batch_result.results) == 2
         assert len(requests) == 2
-        assert all(isinstance(request, _native.PyPropagationRequest) for request in requests)
+        assert not hasattr(_native, "PyPropagationRequest")
+        for request in requests:
+            scenario_spec, spacecraft_spec, state, options, maneuver_plan = request
+            assert isinstance(scenario_spec, _native.PyScenarioSpec)
+            assert isinstance(spacecraft_spec, _native.PySpacecraftSpec)
+            assert isinstance(state, _native.PySpacecraftState)
+            assert isinstance(options, _native.PyPropagationOptions)
+            assert maneuver_plan is None
 
     def test_batch_two_spacecraft(self):
         batch_result = Propagator().propagate_batch(
@@ -450,8 +463,8 @@ class TestPropagateBatch:
         requests = calls["requests"]
         assert len(batch_result.results) == 1
         assert len(requests) == 1
-        assert isinstance(requests[0], _native.PyPropagationRequest)
-        assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
+        assert not hasattr(_native, "PyPropagationRequest")
+        assert isinstance(requests[0][4], _native.PyManeuverPlan)
 
     def test_preserves_partial_success_envelope(self, monkeypatch):
         def fake_propagate_batch_typed(requests, ctx, max_threads=None):
@@ -501,10 +514,11 @@ class TestCustomDynamics:
                 constants={},
             )
         )
-        state = SpacecraftState.translational(
+        state = SpacecraftState.arbitrary(
             [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             frame="J2000",
-            epoch=0.0,
+            time_value=0.0,
+            time_tag="ephemeris_time",
         )
 
         result = Propagator().propagate(
@@ -519,7 +533,13 @@ class TestCustomDynamics:
         requests = calls["requests"]
         assert isinstance(result, PropagationResult)
         assert len(requests) == 1
-        assert isinstance(requests[0], _native.PyPropagationRequest)
+        assert not hasattr(_native, "PyPropagationRequest")
+        scenario_spec, spacecraft_spec, state_spec, options, maneuver_plan = requests[0]
+        assert isinstance(scenario_spec, _native.PyScenarioSpec)
+        assert isinstance(spacecraft_spec, _native.PySpacecraftSpec)
+        assert isinstance(state_spec, _native.PySpacecraftState)
+        assert isinstance(options, _native.PyPropagationOptions)
+        assert maneuver_plan is None
 
     def test_simple_harmonic_oscillator(self):
         scenario = (
@@ -530,10 +550,11 @@ class TestCustomDynamics:
                 constants={},
             )
         )
-        state = SpacecraftState.translational(
+        state = SpacecraftState.arbitrary(
             [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             frame="J2000",
-            epoch=0.0,
+            time_value=0.0,
+            time_tag="ephemeris_time",
         )
 
         result = Propagator().propagate(

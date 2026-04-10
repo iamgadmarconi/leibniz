@@ -16,7 +16,6 @@ from leibniz._native import (
     Integrator as NativeIntegrator,
     DiagnosticsConfig as NativeDiagnosticsConfig,
     PyPropagationOptions,
-    PyPropagationRequest,
 )
 
 # Must match native/core propagation::diagnostics::MAX_DIAGNOSTIC_STATE_VALUES
@@ -334,7 +333,7 @@ class Propagator:
             native_spacecraft = sc.to_native_spec()
             native_state = state.to_native_state()
             requests.append(
-                PyPropagationRequest(
+                (
                     scenario_spec,
                     native_spacecraft,
                     native_state,

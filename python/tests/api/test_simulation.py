@@ -242,8 +242,8 @@ class TestSimulationWithBurns:
 
         requests = calls["requests"]
         assert len(requests) == 1
-        assert isinstance(requests[0], _native.PyPropagationRequest)
-        assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
+        assert not hasattr(_native, "PyPropagationRequest")
+        assert isinstance(requests[0][4], _native.PyManeuverPlan)
         assert captured_kwargs["sat"] is True
         assert result.maneuver_report() is report
         assert not hasattr(result, "resolved_maneuver_epochs")

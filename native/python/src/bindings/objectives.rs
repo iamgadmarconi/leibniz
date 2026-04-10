@@ -8,10 +8,12 @@ use crate::{
     bindings::py_errors::to_py_err,
     types::{
         context::PyContext,
+        maneuver_plan::PyManeuverPlan,
         objective_spec::{PyManeuverObjective, PyObjectiveConstraints, PySolverStrategy},
         objectives::ObjectivePlanResult,
-        planning_request::PyPlanningRequest,
         result::ObjectiveRecipeInfo,
+        scenario_spec::PyScenarioSpec,
+        spacecraft::{PySpacecraftSpec, PySpacecraftState},
     },
 };
 
@@ -34,24 +36,41 @@ fn objective_recipe_infos_to_python(
 #[pyfunction]
 fn plan_objective(
     py: Python<'_>,
-    request: PyRef<'_, PyPlanningRequest>,
+    scenario: PyRef<'_, PyScenarioSpec>,
+    spacecraft: PySpacecraftSpec,
+    state: PySpacecraftState,
+    prior_plan: Option<PyManeuverPlan>,
     objective: PyRef<'_, PyManeuverObjective>,
     constraints: Option<PyRef<'_, PyObjectiveConstraints>>,
     strategy: Option<PySolverStrategy>,
     ctx: &PyContext,
 ) -> PyResult<ObjectivePlanResult> {
-    let transport = request.to_transport(py)?;
     let objective = objective.inner.clone();
     let constraints = constraints
         .map(|value| value.inner.clone())
         .unwrap_or_default();
     let strategy = strategy.unwrap_or(PySolverStrategy::Auto).to_core();
+    let scenario = scenario.clone_ref(py).to_core_scenario(py)?;
+    let spacecraft = spacecraft.to_core_spacecraft()?;
+    let initial_state = state.to_core_state()?;
+    let prior_plan = prior_plan
+        .as_ref()
+        .map(|plan| plan.core_plan().clone())
+        .unwrap_or_default();
     let ctx = ctx.inner;
     let result = py
         .detach(move || {
-            transport
-                .into_core_request(objective, constraints, strategy, ctx)?
-                .plan()
+            native_core::objectives::PlanningRequest::from_scenario_spec_with_spacecraft_state(
+                objective,
+                constraints,
+                strategy,
+                scenario,
+                spacecraft,
+                initial_state,
+                prior_plan,
+                ctx,
+            )?
+            .plan()
         })
         .map_err(to_py_err)?;
 
@@ -61,24 +80,36 @@ fn plan_objective(
 #[pyfunction]
 fn list_available_recipes(
     py: Python<'_>,
-    request: PyRef<'_, PyPlanningRequest>,
+    scenario: PyRef<'_, PyScenarioSpec>,
+    spacecraft: PySpacecraftSpec,
+    state: PySpacecraftState,
+    prior_plan: Option<PyManeuverPlan>,
     objective: PyRef<'_, PyManeuverObjective>,
     ctx: &PyContext,
 ) -> PyResult<Py<PyAny>> {
-    let transport = request.to_transport(py)?;
     let objective = objective.inner.clone();
+    let scenario = scenario.clone_ref(py).to_core_scenario(py)?;
+    let spacecraft = spacecraft.to_core_spacecraft()?;
+    let initial_state = state.to_core_state()?;
+    let prior_plan = prior_plan
+        .as_ref()
+        .map(|plan| plan.core_plan().clone())
+        .unwrap_or_default();
     let ctx = ctx.inner;
     let recipes = py
         .detach(move || {
             Ok::<_, native_core::errors::LeibnizError>(
-                transport
-                    .into_core_request(
-                        objective,
-                        native_core::objectives::types::ObjectiveConstraints::default(),
-                        native_core::objectives::types::SolverStrategy::Auto,
-                        ctx,
-                    )?
-                    .list_available_recipes(),
+                native_core::objectives::PlanningRequest::from_scenario_spec_with_spacecraft_state(
+                    objective,
+                    native_core::objectives::types::ObjectiveConstraints::default(),
+                    native_core::objectives::types::SolverStrategy::Auto,
+                    scenario,
+                    spacecraft,
+                    initial_state,
+                    prior_plan,
+                    ctx,
+                )?
+                .list_available_recipes(),
             )
         })
         .map_err(to_py_err)?;

@@ -118,6 +118,10 @@ class SpacecraftState:
         time_value: float,
         time_tag: str,
         frame_semantics: str = "physical_cartesian",
+        mass_kg: float | None = None,
+        attitude: list[float] | None = None,
+        angular_rate: list[float] | None = None,
+        additional_state: list[float] | None = None,
     ) -> SpacecraftState:
         return cls(
             _native.PySpacecraftState(
@@ -127,6 +131,10 @@ class SpacecraftState:
                 state_layout="arbitrary",
                 frame_semantics=frame_semantics,
                 time_tag=time_tag,
+                mass_kg=mass_kg,
+                attitude=attitude,
+                angular_rate=angular_rate,
+                additional_state=additional_state,
             )
         )
 
@@ -170,6 +178,16 @@ class SpacecraftState:
         return self._native_state.mass_kg
 
     @property
+    def attitude(self) -> list[float] | None:
+        attitude = self._native_state.attitude
+        return None if attitude is None else list(attitude)
+
+    @property
+    def angular_rate(self) -> list[float] | None:
+        angular_rate = self._native_state.angular_rate
+        return None if angular_rate is None else list(angular_rate)
+
+    @property
     def additional_state(self) -> list[float]:
         return list(self._native_state.additional_state)
 
@@ -205,6 +223,10 @@ class SpacecraftState:
         values = [*self.position, *self.velocity]
         if self.mass_kg is not None:
             values.append(self.mass_kg)
+        if self.attitude is not None:
+            values.extend(self.attitude)
+        if self.angular_rate is not None:
+            values.extend(self.angular_rate)
         values.extend(self.additional_state)
         return values
 

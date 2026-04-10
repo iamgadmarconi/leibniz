@@ -20,7 +20,6 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 
 #[cfg(test)]
 use crate::types::spacecraft::{PyFuelTankTransport, PyPropulsionTransport, PyThrusterTransport};
-pub use crate::types::spacecraft::{PySpacecraftSpec, PySpacecraftState};
 
 #[pyclass(name = "ScenarioZonalHarmonics", from_py_object)]
 #[derive(Debug, Clone)]
@@ -722,6 +721,7 @@ mod tests {
         },
         state_layout::StateLayout,
     };
+    use crate::types::spacecraft::{PySpacecraftSpec, PySpacecraftState};
 
     use super::*;
 
