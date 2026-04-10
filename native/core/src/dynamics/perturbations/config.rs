@@ -72,6 +72,24 @@ impl PerturbationConfig {
             Self::Srp { .. } => PerturbationKind::Srp,
         }
     }
+
+    pub fn resolved_egm2008(
+        body: BodyId,
+        body_mu: GravParam,
+        body_radius: BodyRadiusKm,
+        coefficients_file: String,
+        degree: usize,
+        order: usize,
+    ) -> Self {
+        Self::Egm2008 {
+            body,
+            body_mu,
+            body_radius,
+            coeff_path: coefficients_file,
+            degree,
+            order,
+        }
+    }
 }
 
 #[cfg(test)]

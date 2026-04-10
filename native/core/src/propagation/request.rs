@@ -3,7 +3,6 @@ use super::{
     events::{EventLocator, EventOptions},
 };
 use crate::{
-    dynamics::PropagationDynamics,
     errors::{LeibnizError, LeibnizResult},
     integrators::{EventFn, IntegratorConfig, IntegratorMethod},
     maneuvers::types::ManeuverPlan,
@@ -33,12 +32,6 @@ pub fn validate_t_eval(t_eval: &[f64]) -> LeibnizResult<()> {
     Ok(())
 }
 
-pub enum PropagationModel {
-    Scenario,
-    /// Internal native-only escape hatch for pre-built dynamics models.
-    Custom(Box<dyn PropagationDynamics>),
-}
-
 #[derive(Debug, Clone)]
 pub struct NativeEventConfig {
     pub event_type: Option<String>,
@@ -64,14 +57,6 @@ impl NativeEventConfig {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CustomExecutionOptions {
-    pub t_eval: Vec<f64>,
-    pub integrator: IntegratorConfig,
-    pub event: NativeEventConfig,
-    pub diagnostics: DiagnosticsOptions,
-}
-
-#[derive(Debug, Clone)]
 pub struct PropagationExecutionInputs {
     pub y0: Vec<f64>,
     pub t_eval: Vec<f64>,
@@ -87,9 +72,6 @@ pub struct PropagationRequest {
     pub scenario: Option<Validated<ScenarioSpec>>,
     pub maneuver_plan: ManeuverPlan,
     pub options: Option<super::PropagationOptions>,
-    pub(crate) model: PropagationModel,
-    pub(crate) raw_state: Option<Vec<f64>>,
-    pub(crate) custom_execution: Option<CustomExecutionOptions>,
 }
 
 impl PropagationRequest {
@@ -122,72 +104,37 @@ impl PropagationRequest {
     }
 
     pub fn execution_inputs(&self) -> LeibnizResult<PropagationExecutionInputs> {
-        match &self.model {
-            PropagationModel::Scenario => {
-                let options = self.options.as_ref().ok_or_else(|| {
-                    LeibnizError::validation("scenario-backed requests must store options")
-                })?;
-                let y0 = match &self.initial_state {
-                    Some(initial_state) => initial_state.to_state_vector(),
-                    None => self.raw_state.clone().ok_or_else(|| {
-                        LeibnizError::validation(
-                            "scenario-backed custom dynamics requests require raw_state",
-                        )
-                    })?,
-                };
-                Ok(PropagationExecutionInputs {
-                    y0,
-                    t_eval: options.t_eval.clone(),
-                    integrator: options.integrator.clone(),
-                    event: EventLocator::from_native(
-                        options.event.event_type.as_deref(),
-                        options.event.event_component,
-                        options.event.event_value,
-                    )?,
-                    event_options: options.event.options,
-                    diagnostics: options.diagnostics,
-                })
-            }
-            PropagationModel::Custom(_) => {
-                let runtime = self.custom_execution.as_ref().ok_or_else(|| {
-                    LeibnizError::validation(
-                        "custom-model requests must store explicit execution inputs",
-                    )
-                })?;
-                Ok(PropagationExecutionInputs {
-                    y0: self.raw_state.clone().ok_or_else(|| {
-                        LeibnizError::validation("custom-model requests must store raw_state")
-                    })?,
-                    t_eval: runtime.t_eval.clone(),
-                    integrator: runtime.integrator.clone(),
-                    event: EventLocator::from_native(
-                        runtime.event.event_type.as_deref(),
-                        runtime.event.event_component,
-                        runtime.event.event_value,
-                    )?,
-                    event_options: runtime.event.options,
-                    diagnostics: runtime.diagnostics,
-                })
-            }
-        }
+        let options = self.options.as_ref().ok_or_else(|| {
+            LeibnizError::validation("scenario-backed requests must store options")
+        })?;
+        let initial_state = self.initial_state.as_ref().ok_or_else(|| {
+            LeibnizError::validation("scenario-backed requests must store a typed initial_state")
+        })?;
+        Ok(PropagationExecutionInputs {
+            y0: initial_state.to_state_vector(),
+            t_eval: options.t_eval.clone(),
+            integrator: options.integrator.clone(),
+            event: EventLocator::from_native(
+                options.event.event_type.as_deref(),
+                options.event.event_component,
+                options.event.event_value,
+            )?,
+            event_options: options.event.options,
+            diagnostics: options.diagnostics,
+        })
     }
 
     fn model_dim(&self) -> LeibnizResult<usize> {
-        let declared_dim = match &self.model {
-            PropagationModel::Scenario => self
-                .scenario_spec()
-                .map(|scenario| scenario.expected_dim())
-                .ok_or_else(|| {
-                    LeibnizError::validation("scenario-backed requests must store a scenario")
-                }),
-            PropagationModel::Custom(model) => Ok(model.dim()),
-        }?;
+        let declared_dim = self
+            .scenario_spec()
+            .map(|scenario| scenario.expected_dim())
+            .ok_or_else(|| {
+                LeibnizError::validation("scenario-backed requests must store a scenario")
+            })?;
 
-        if matches!(self.model, PropagationModel::Scenario)
-            && self.initial_state.as_ref().is_some_and(|state| {
-                state.state_layout == crate::state_layout::StateLayout::TranslationalMass7
-            })
-            && declared_dim == 6
+        if self.initial_state.as_ref().is_some_and(|state| {
+            state.state_layout == crate::state_layout::StateLayout::TranslationalMass7
+        }) && declared_dim == 6
         {
             return Ok(7);
         }
@@ -219,30 +166,6 @@ impl PropagationRequest {
         }
     }
 
-    fn from_scenario_raw_state_unvalidated(
-        scenario: Validated<ScenarioSpec>,
-        spacecraft: Spacecraft,
-        y0: Vec<f64>,
-        options: super::PropagationOptions,
-        maneuver_plan: ManeuverPlan,
-    ) -> LeibnizResult<Self> {
-        spacecraft.validate()?;
-        options.validate()?;
-        let stored_options = options.clone();
-
-        let request = Self {
-            model: PropagationModel::Scenario,
-            spacecraft: Some(spacecraft),
-            initial_state: None,
-            scenario: Some(scenario),
-            maneuver_plan,
-            options: Some(stored_options),
-            raw_state: Some(y0),
-            custom_execution: None,
-        };
-        Ok(request)
-    }
-
     pub fn from_scenario_spec_with_spacecraft_state_unvalidated(
         scenario: Validated<ScenarioSpec>,
         spacecraft: Spacecraft,
@@ -256,14 +179,11 @@ impl PropagationRequest {
         let stored_options = options.clone();
 
         Ok(Self {
-            model: PropagationModel::Scenario,
             spacecraft: Some(spacecraft),
             initial_state: Some(initial_state),
             scenario: Some(scenario),
             maneuver_plan,
             options: Some(stored_options),
-            raw_state: None,
-            custom_execution: None,
         })
     }
 
@@ -285,67 +205,19 @@ impl PropagationRequest {
         Ok(request)
     }
 
-    pub fn from_custom_scenario_with_raw_state(
-        scenario: Validated<ScenarioSpec>,
-        spacecraft: Spacecraft,
-        y0: Vec<f64>,
-        options: super::PropagationOptions,
-        maneuver_plan: ManeuverPlan,
-    ) -> LeibnizResult<Self> {
-        let request = Self::from_scenario_raw_state_unvalidated(
-            scenario,
-            spacecraft,
-            y0,
-            options,
-            maneuver_plan,
-        )?;
-        Self::validate(&request)?;
-        Ok(request)
-    }
-
-    /// Internal: caller is responsible for calling validate() separately.
-    pub fn from_custom_model_unvalidated(
-        model: Box<dyn PropagationDynamics>,
-        y0: Vec<f64>,
-        t_eval: Vec<f64>,
-        integrator: IntegratorConfig,
-        event: NativeEventConfig,
-    ) -> LeibnizResult<Self> {
-        Ok(Self {
-            model: PropagationModel::Custom(model),
-            spacecraft: None,
-            initial_state: None,
-            scenario: None,
-            maneuver_plan: ManeuverPlan::default(),
-            options: None,
-            raw_state: Some(y0),
-            custom_execution: Some(CustomExecutionOptions {
-                t_eval,
-                integrator,
-                event,
-                diagnostics: DiagnosticsOptions::default(),
-            }),
-        })
-    }
-
     pub fn validate(&self) -> LeibnizResult<()> {
         let model_dim = self.model_dim()?;
-        let allows_raw_scenario_state = matches!(
-            (&self.model, self.scenario_spec()),
-            (PropagationModel::Scenario, Some(scenario))
-                if matches!(&scenario.dynamics, crate::scenario::DynamicsSpec::Custom { .. })
-        );
         let inputs = self.execution_inputs()?;
         self.maneuver_plan.clone().validate()?;
-        match (&self.spacecraft, &self.initial_state) {
-            (Some(_), Some(_)) | (None, None) => {}
-            (Some(_), None) if allows_raw_scenario_state => {}
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(LeibnizError::validation(
-                    "spacecraft and initial_state must be provided together unless the scenario uses custom dynamics",
-                ));
-            }
-        }
+        let spacecraft = self.spacecraft.as_ref().ok_or_else(|| {
+            LeibnizError::validation("scenario-backed requests must store spacecraft")
+        })?;
+        let initial_state = self.initial_state.as_ref().ok_or_else(|| {
+            LeibnizError::validation("scenario-backed requests must store a typed initial_state")
+        })?;
+        let scenario = self.scenario_spec().ok_or_else(|| {
+            LeibnizError::validation("scenario-backed requests must store a scenario")
+        })?;
         if inputs.y0.is_empty() {
             return Err(LeibnizError::validation("y0 must be non-empty"));
         }
@@ -357,97 +229,47 @@ impl PropagationRequest {
                 model_dim
             )));
         }
-        if let Some(spacecraft) = &self.spacecraft {
-            spacecraft.validate()?;
-        }
-        if let Some(initial_state) = &self.initial_state {
-            initial_state.validate()?;
-            let initial_state_vector = initial_state.to_state_vector();
-            let initial_state_dim = match initial_state.expected_dim() {
-                Some(dim) => dim,
-                None if matches!(
-                    self.scenario_spec().map(|scenario| &scenario.dynamics),
-                    Some(crate::scenario::DynamicsSpec::Custom { .. })
-                ) =>
-                {
-                    initial_state_vector.len()
-                }
-                None => {
-                    return Err(LeibnizError::validation(format!(
-                        "initial_state layout ({:?}) does not declare a fixed dimension",
-                        initial_state.state_layout
-                    )));
-                }
-            };
-            if initial_state_dim != model_dim {
+        spacecraft.validate()?;
+        initial_state.validate()?;
+        let initial_state_vector = initial_state.to_state_vector();
+        let initial_state_dim = match initial_state.expected_dim() {
+            Some(dim) => dim,
+            None if matches!(
+                &scenario.dynamics,
+                crate::scenario::DynamicsSpec::Custom { .. }
+            ) =>
+            {
+                initial_state_vector.len()
+            }
+            None => {
                 return Err(LeibnizError::validation(format!(
-                    "initial_state layout dimension ({}) does not match model dimension ({})",
-                    initial_state_dim, model_dim
+                    "initial_state layout ({:?}) does not declare a fixed dimension",
+                    initial_state.state_layout
                 )));
             }
-            if initial_state_vector != inputs.y0 {
-                return Err(LeibnizError::validation("initial_state does not match y0"));
-            }
+        };
+        if initial_state_dim != model_dim {
+            return Err(LeibnizError::validation(format!(
+                "initial_state layout dimension ({}) does not match model dimension ({})",
+                initial_state_dim, model_dim
+            )));
         }
-        match &self.model {
-            PropagationModel::Scenario => {
-                match (&self.scenario, &self.options, &self.custom_execution) {
-                    (Some(_), Some(options), None) => {
-                        options.validate()?;
-                    }
-                    (Some(_), None, _) | (None, Some(_), _) => {
-                        return Err(LeibnizError::validation(
-                            "scenario-backed requests must store both scenario and options",
-                        ));
-                    }
-                    (_, _, Some(_)) => {
-                        return Err(LeibnizError::validation(
-                            "scenario-backed requests must not store custom execution inputs",
-                        ));
-                    }
-                    (None, None, None) => {}
-                }
-            }
-            PropagationModel::Custom(_) => {
-                if self.scenario.is_some() || self.options.is_some() {
-                    return Err(LeibnizError::validation(
-                        "custom-model requests must not store scenario-backed inputs",
-                    ));
-                }
-                if self.custom_execution.is_none() {
-                    return Err(LeibnizError::validation(
-                        "custom-model requests must store explicit execution inputs",
-                    ));
-                }
-            }
+        if initial_state_vector != inputs.y0 {
+            return Err(LeibnizError::validation("initial_state does not match y0"));
         }
-        if matches!(&self.model, PropagationModel::Scenario) {
-            let scenario = self.scenario_spec().ok_or_else(|| {
-                LeibnizError::validation("scenario-backed requests must store a scenario")
-            })?;
-            scenario.origin()?;
-            let has_required_state = if matches!(
-                &scenario.dynamics,
-                crate::scenario::DynamicsSpec::Custom { .. }
-            ) {
-                self.spacecraft.is_some()
-            } else {
-                self.spacecraft.is_some() && self.initial_state.is_some()
-            };
-            if !has_required_state {
-                return Err(LeibnizError::validation(
-                    "scenario-backed requests require spacecraft plus a compatible initial state",
-                ));
-            }
-            if matches!(
-                &scenario.dynamics,
-                crate::scenario::DynamicsSpec::Custom { .. }
-            ) && !self.maneuver_plan.is_empty()
-            {
-                return Err(LeibnizError::validation(
-                    "custom dynamics does not support maneuver plans on the typed request path",
-                ));
-            }
+        self.options
+            .as_ref()
+            .expect("execution_inputs requires options")
+            .validate()?;
+        scenario.origin()?;
+        if matches!(
+            &scenario.dynamics,
+            crate::scenario::DynamicsSpec::Custom { .. }
+        ) && !self.maneuver_plan.is_empty()
+        {
+            return Err(LeibnizError::validation(
+                "custom dynamics does not support maneuver plans on the typed request path",
+            ));
         }
         validate_t_eval(&inputs.t_eval)?;
         if matches!(inputs.integrator.method, IntegratorMethod::Fixed)
@@ -492,7 +314,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        dynamics::two_body::TwoBody,
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::types::ImpulsiveBurnSpec,
         polynomial::{IndexTables, algebra::C64, ops},
@@ -688,27 +509,31 @@ mod tests {
 
     #[test]
     fn builder_rejects_state_dimension_mismatch() {
-        let mut request = PropagationRequest::from_custom_model_unvalidated(
-            Box::new(TwoBody::new(1.0)),
-            vec![1.0; 6],
-            vec![0.0, 0.1],
-            IntegratorConfig {
-                method: IntegratorMethod::Rk45,
-                order: 4,
-                rtol: 1.0e-9,
-                atol: 1.0e-9,
-                max_step: 1.0,
-                min_step: 1.0e-12,
-                max_steps: 100,
-            },
-            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        let initial_state = SpacecraftState::arbitrary(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            None,
+            vec![2.0, 3.0],
         )
-        .expect("custom model request should build");
-        request.raw_state = Some(vec![1.0; 5]);
+        .expect("arbitrary state should build");
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state_unvalidated(
+            two_body_scenario(1.0),
+            spacecraft(),
+            initial_state,
+            options(
+                vec![0.0, 0.1],
+                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                DiagnosticsOptions::default(),
+            ),
+            ManeuverPlan::default(),
+        )
+        .expect("request should build without immediate validation");
 
         let err =
             PropagationRequest::validate(&request).expect_err("dimension mismatch should fail");
-        assert!(err.to_string().contains("model dimension"));
+        assert!(err.to_string().contains("y0 length"));
     }
 
     #[test]
@@ -918,6 +743,60 @@ mod tests {
     }
 
     #[test]
+    fn scenario_backed_custom_dynamics_requires_typed_initial_state() {
+        let spacecraft = spacecraft();
+        let initial_state = SpacecraftState::translational_mass(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            500.0,
+        )
+        .expect("custom state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Custom {
+                equations: vec![
+                    "y[3]".into(),
+                    "y[4]".into(),
+                    "y[5]".into(),
+                    "-y[0]".into(),
+                    "-y[1]".into(),
+                    "-y[2]".into(),
+                    "0.0".into(),
+                ],
+                constants: HashMap::new(),
+            },
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("custom scenario should build");
+        let mut request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            initial_state,
+            options(
+                vec![0.0, 0.1],
+                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                DiagnosticsOptions::default(),
+            ),
+            ManeuverPlan::default(),
+        )
+        .expect("custom typed request should build");
+
+        request.initial_state = None;
+
+        let err = PropagationRequest::validate(&request)
+            .expect_err("custom scenario requests must keep their typed initial_state");
+        assert!(
+            err.to_string().contains("typed initial_state"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn typed_request_composes_scenario_and_options() {
         let spacecraft = Spacecraft::new(
             PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
@@ -941,7 +820,6 @@ mod tests {
             vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
                 body: BodyId::new("earth").expect("body id should build"),
                 degree: 2,
-                overrides: None,
             })],
         )
         .expect("scenario should build");
@@ -1048,7 +926,6 @@ mod tests {
             vec![PerturbationSpec::ZonalGravity(GravityPerturbationDecl {
                 body: BodyId::new("earth").expect("body id should build"),
                 degree: 2,
-                overrides: None,
             })],
         )
         .expect("scenario should build");
@@ -1147,65 +1024,10 @@ mod tests {
             request.execution_inputs().expect("inputs should derive").y0,
             state.to_state_vector()
         );
-        assert!(matches!(request.model, PropagationModel::Scenario));
         assert!(matches!(
             request.scenario.as_ref().map(|scenario| &scenario.dynamics),
             Some(DynamicsSpec::Cr3bp { .. })
         ));
-    }
-
-    #[test]
-    fn custom_scenario_request_accepts_raw_state_without_typed_spacecraft_state() {
-        let spacecraft = Spacecraft::new(
-            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
-                .expect("physical properties should build"),
-        )
-        .expect("spacecraft should build");
-        let scenario = ScenarioSpec::new(
-            DynamicsSpec::Custom {
-                equations: vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
-                constants: HashMap::new(),
-            },
-            "J2000",
-            Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
-            vec![BodyId::new("earth").expect("body id should build")],
-            Vec::new(),
-        )
-        .expect("custom scenario should build");
-        let options = crate::propagation::PropagationOptions::new(
-            vec![0.0, 0.1],
-            IntegratorConfig {
-                method: IntegratorMethod::Rk45,
-                order: 4,
-                rtol: 1e-9,
-                atol: 1e-9,
-                max_step: 0.1,
-                min_step: 1e-12,
-                max_steps: 1_000,
-            },
-            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-            DiagnosticsOptions::default(),
-        )
-        .expect("options should build");
-
-        let request = PropagationRequest::from_custom_scenario_with_raw_state(
-            scenario,
-            spacecraft,
-            vec![1.0, 0.0, 0.0, 1.0],
-            options,
-            ManeuverPlan::default(),
-        )
-        .expect("custom scenario request should build");
-
-        assert!(request.spacecraft.is_some());
-        assert!(request.initial_state.is_none());
-        assert!(request.scenario.is_some());
-        assert!(request.options.is_some());
-        assert_eq!(
-            request.execution_inputs().expect("inputs should derive").y0,
-            vec![1.0, 0.0, 0.0, 1.0]
-        );
     }
 
     #[test]

@@ -143,6 +143,20 @@ class TestNativeConversion:
 
         assert not hasattr(scenario, "_ctx")
 
+    def test_two_body_body_selection_stays_symbolic_in_python(self):
+        scenario = _leo_scenario()
+
+        assert scenario.dynamics is not None
+        assert scenario.dynamics.mu is None
+
+    def test_scenario_perturbations_are_typed_wrappers(self):
+        scenario = _leo_srp_scenario()
+
+        perturbations = scenario.perturbations
+
+        assert len(perturbations) == 1
+        assert isinstance(perturbations[0], _native.ScenarioSolarRadiationPressure)
+
     def test_scenario_exposes_typed_spec(self):
         spec = _leo_scenario().to_native_spec()
         assert isinstance(spec, _native.PyScenarioSpec)

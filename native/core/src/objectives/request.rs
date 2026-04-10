@@ -459,6 +459,48 @@ mod tests {
     }
 
     #[test]
+    fn planning_request_extends_prepared_body_access_through_prior_plan_window() {
+        let prior_plan =
+            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(100_000.0, [0.0, 0.1, 0.0])]);
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            nbody_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan,
+            context(),
+        )
+        .expect("prior-plan-aware typed planning request should build");
+
+        let moon = request
+            .context
+            .find_body("moon")
+            .expect("prepared context should expose moon ephemeris");
+
+        assert!(
+            request.context.planning_window.latest >= 100_000.0,
+            "prior maneuver timing should expand the prepared planning window"
+        );
+        assert!(
+            request.context.epoch >= 100_000.0,
+            "prior maneuver replay should advance the prepared context epoch"
+        );
+        assert!(
+            moon.times.last().copied().unwrap_or_default() >= request.context.epoch,
+            "prepared body access should span the replayed planning epoch"
+        );
+        assert_ne!(
+            moon.position_at(0.0),
+            moon.position_at(request.context.epoch),
+            "prior-plan-aware preparation must keep body motion available through replay"
+        );
+    }
+
+    #[test]
     fn planning_request_replays_event_triggered_prior_burns_with_propagation_parity() {
         let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
             ImpulsiveBurnSpec::event_triggered(

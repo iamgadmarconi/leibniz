@@ -15,6 +15,7 @@ use crate::recipes::{
 /// ObjectivePlanner: stateful entry point for objective-based maneuver planning.
 use crate::{
     context::Context,
+    dynamics::providers::{ResolvedDynamicsData, ResolvedEnvironment},
     errors::{LeibnizError, LeibnizResult},
     integrators::{IntegratorConfig, IntegratorMethod},
     maneuvers::types::{
@@ -28,6 +29,7 @@ use crate::{
     scenario::{DynamicsSpec, ScenarioSpec},
     spacecraft::{Spacecraft, SpacecraftState, TimeTag},
     transfers::kepler::ic2par_ta,
+    transfers::mga::BodyEphemerisTable,
     validation::{Validatable, Validated},
 };
 
@@ -35,6 +37,8 @@ const DEFAULT_EVENT_SEARCH_WINDOW_S: f64 = 86_400.0;
 const MIN_PREPARED_PLANNING_SPAN_S: f64 = 1.0;
 const DEFAULT_PLANNING_MAX_BURNS: u32 = 2;
 const PRIOR_PLAN_REPLAY_POST_COMMAND_EPS_S: f64 = 1.0e-6;
+const PLANNING_EPHEMERIS_SAMPLES: usize = 200;
+const MIN_PLANNING_EPHEMERIS_SPAN_S: f64 = 1.0;
 
 pub struct PlanningService;
 
@@ -63,7 +67,7 @@ impl PlanningService {
         }
 
         let epoch = state_epoch.or(scenario.epoch_et).unwrap_or(0.0);
-        let planning_mu = planning_reference_mu(scenario, ctx)?;
+        let planning_mu = seed_mu_for_planning_window(scenario, ctx)?;
         let planning_window = derive_planning_window(
             objective,
             constraints,
@@ -74,41 +78,7 @@ impl PlanningService {
         );
         let resolve_times = planning_window_bounds(&planning_window);
         let environment = ctx.resolve_environment(scenario, &resolve_times)?;
-
-        let (mu, dynamics_mode) = match (&scenario.dynamics, environment.dynamics()) {
-            (
-                DynamicsSpec::TwoBody { .. },
-                crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu },
-            ) => (*mu, DynamicsMode::TwoBody { mu: *mu }),
-            (
-                DynamicsSpec::Cr3bp { .. },
-                crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { mass_ratio, .. },
-            ) => (
-                *mass_ratio,
-                DynamicsMode::Cr3bp {
-                    mu_star: *mass_ratio,
-                },
-            ),
-            (
-                DynamicsSpec::NBody,
-                crate::dynamics::providers::ResolvedDynamicsData::NBody(data),
-            ) => (data.central_mu, DynamicsMode::NBody),
-            (DynamicsSpec::Hamiltonian { .. }, _) => {
-                return Err(LeibnizError::validation(
-                    "objective planning does not support hamiltonian scenario dynamics",
-                ));
-            }
-            (DynamicsSpec::Custom { .. }, _) => {
-                return Err(LeibnizError::validation(
-                    "objective planning does not support custom scenario dynamics",
-                ));
-            }
-            _ => {
-                return Err(LeibnizError::runtime(
-                    "scenario-backed planner context could not resolve dynamics metadata",
-                ));
-            }
-        };
+        let (mu, dynamics_mode) = planning_dynamics_mode(&scenario.dynamics, &environment)?;
 
         let integrator = planning_integrator();
         let mut context = PreparedPlanningContext {
@@ -118,7 +88,12 @@ impl PlanningService {
             dynamics_mode,
             integrator: integrator.clone(),
             planning_window,
-            body_ephemerides: planner_body_ephemerides(scenario, planning_window, ctx)?,
+            body_ephemerides: prepare_planning_body_access(
+                &environment,
+                &scenario.frame,
+                planning_window,
+                ctx,
+            )?,
             central_body_radius: environment.central_body().map(|body| body.radius_km),
         };
 
@@ -141,15 +116,136 @@ impl PlanningService {
     }
 }
 
-fn planner_body_ephemerides(
-    scenario: &ScenarioSpec,
+fn planning_dynamics_mode(
+    scenario_dynamics: &DynamicsSpec,
+    environment: &ResolvedEnvironment,
+) -> LeibnizResult<(f64, DynamicsMode)> {
+    match (scenario_dynamics, environment.dynamics()) {
+        (DynamicsSpec::TwoBody { .. }, ResolvedDynamicsData::TwoBody { mu }) => {
+            Ok((*mu, DynamicsMode::TwoBody { mu: *mu }))
+        }
+        (DynamicsSpec::Cr3bp { .. }, ResolvedDynamicsData::Cr3bp { mass_ratio, .. }) => Ok((
+            *mass_ratio,
+            DynamicsMode::Cr3bp {
+                mu_star: *mass_ratio,
+            },
+        )),
+        (DynamicsSpec::NBody, ResolvedDynamicsData::NBody(data)) => {
+            Ok((data.central_mu, DynamicsMode::NBody))
+        }
+        (DynamicsSpec::Hamiltonian { .. }, _) => Err(LeibnizError::validation(
+            "objective planning does not support hamiltonian scenario dynamics",
+        )),
+        (DynamicsSpec::Custom { .. }, _) => Err(LeibnizError::validation(
+            "objective planning does not support custom scenario dynamics",
+        )),
+        _ => Err(LeibnizError::runtime(
+            "scenario-backed planner context could not resolve dynamics metadata",
+        )),
+    }
+}
+
+fn seed_mu_for_planning_window(scenario: &ScenarioSpec, ctx: Context<'_>) -> LeibnizResult<f64> {
+    match &scenario.dynamics {
+        DynamicsSpec::TwoBody { mu } => Ok(mu.raw()),
+        DynamicsSpec::Cr3bp { system, mu, .. } => {
+            if let Some(mu) = mu {
+                Ok(mu.raw())
+            } else if let Some(system_id) = system {
+                Ok(crate::cr3bp::named_system(system_id)?.mu)
+            } else {
+                Err(LeibnizError::validation(
+                    "cr3bp dynamics requires a system or mu",
+                ))
+            }
+        }
+        DynamicsSpec::NBody => {
+            let central_body = scenario
+                .central_body
+                .as_ref()
+                .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
+            ctx.bodies()
+                .get(central_body.as_str())
+                .map(|body| body.mu_km3_s2)
+                .ok_or_else(|| {
+                    LeibnizError::validation(format!(
+                        "unknown central body '{}'",
+                        central_body.as_str()
+                    ))
+                })
+        }
+        DynamicsSpec::Hamiltonian { .. } => Err(LeibnizError::validation(
+            "objective planning does not support hamiltonian scenario dynamics",
+        )),
+        DynamicsSpec::Custom { .. } => Err(LeibnizError::validation(
+            "objective planning does not support custom scenario dynamics",
+        )),
+    }
+}
+
+fn prepare_planning_body_access(
+    environment: &ResolvedEnvironment,
+    frame: &str,
     planning_window: TimeWindow,
     ctx: Context<'_>,
-) -> LeibnizResult<Option<Arc<Vec<crate::transfers::mga::BodyEphemerisTable>>>> {
-    if scenario.body_ids.is_empty() {
+) -> LeibnizResult<Option<Arc<Vec<BodyEphemerisTable>>>> {
+    if environment.body_order().is_empty() {
         return Ok(None);
     }
-    crate::transfers::scenario::scenario_body_ephemerides(scenario, planning_window, ctx).map(Some)
+    let observer = environment
+        .central_body()
+        .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
+    let observer_id = observer.naif_id.to_string();
+    let sample_times = planning_sample_times(planning_window);
+    let mut tables = Vec::with_capacity(environment.body_order().len());
+
+    for body_id in environment.body_order() {
+        let body = environment.resolved_body(body_id).ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "planning preparation requires resolved body metadata for '{}'",
+                body_id.as_str()
+            ))
+        })?;
+        let (positions, velocities) = if body.naif_id == observer.naif_id {
+            (
+                vec![0.0; sample_times.len() * 3],
+                vec![0.0; sample_times.len() * 3],
+            )
+        } else {
+            let states = ctx.spice().spkezr_batch(
+                &body.naif_id.to_string(),
+                &sample_times,
+                frame,
+                "NONE",
+                &observer_id,
+            )?;
+            let mut positions = Vec::with_capacity(states.len() * 3);
+            let mut velocities = Vec::with_capacity(states.len() * 3);
+            for state in &states {
+                positions.extend_from_slice(&state[..3]);
+                velocities.extend_from_slice(&state[3..]);
+            }
+            (positions, velocities)
+        };
+
+        tables.push(BodyEphemerisTable {
+            body_id: body.key.clone(),
+            mu: body.mu_km3_s2,
+            radius_km: body.radius_km,
+            soi_radius_km: environment.soi_radius_km(body_id).ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "planning preparation requires SOI metadata for '{}'",
+                    body_id.as_str()
+                ))
+            })?,
+            min_flyby_altitude_km: body.physical.min_flyby_altitude_km,
+            times: sample_times.clone(),
+            positions,
+            velocities,
+        });
+    }
+
+    Ok(Some(Arc::new(tables)))
 }
 
 fn planning_integrator() -> IntegratorConfig {
@@ -352,44 +448,6 @@ fn extract_replayed_state(
     Err(LeibnizError::validation(format!(
         "prior maneuver replay could not materialize the replayed state at epoch {replay_epoch}"
     )))
-}
-
-fn planning_reference_mu(scenario: &ScenarioSpec, ctx: Context<'_>) -> LeibnizResult<f64> {
-    match &scenario.dynamics {
-        DynamicsSpec::TwoBody { mu } => Ok(mu.raw()),
-        DynamicsSpec::Cr3bp { system, mu, .. } => {
-            if let Some(mu) = mu {
-                Ok(mu.raw())
-            } else if let Some(system_id) = system {
-                Ok(crate::cr3bp::named_system(system_id)?.mu)
-            } else {
-                Err(LeibnizError::validation(
-                    "cr3bp dynamics requires a system or mu",
-                ))
-            }
-        }
-        DynamicsSpec::NBody => {
-            let central_body = scenario
-                .central_body
-                .as_ref()
-                .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
-            ctx.bodies()
-                .get(central_body.as_str())
-                .map(|body| body.mu_km3_s2)
-                .ok_or_else(|| {
-                    LeibnizError::validation(format!(
-                        "unknown central body '{}'",
-                        central_body.as_str()
-                    ))
-                })
-        }
-        DynamicsSpec::Hamiltonian { .. } => Err(LeibnizError::validation(
-            "objective planning does not support hamiltonian scenario dynamics",
-        )),
-        DynamicsSpec::Custom { .. } => Err(LeibnizError::validation(
-            "objective planning does not support custom scenario dynamics",
-        )),
-    }
 }
 
 fn derive_planning_window(
@@ -624,6 +682,23 @@ fn planning_window_bounds(planning_window: &TimeWindow) -> [f64; 2] {
         .latest
         .max(planning_window.earliest + MIN_PREPARED_PLANNING_SPAN_S);
     [start, end]
+}
+
+fn planning_sample_times(planning_window: TimeWindow) -> Vec<f64> {
+    let start = planning_window.earliest;
+    let end = planning_window
+        .latest
+        .max(planning_window.earliest + MIN_PLANNING_EPHEMERIS_SPAN_S);
+
+    if PLANNING_EPHEMERIS_SAMPLES <= 1 {
+        return vec![start];
+    }
+
+    (0..PLANNING_EPHEMERIS_SAMPLES)
+        .map(|index| {
+            start + (end - start) * (index as f64) / ((PLANNING_EPHEMERIS_SAMPLES - 1) as f64)
+        })
+        .collect()
 }
 
 pub struct ObjectivePlanner {

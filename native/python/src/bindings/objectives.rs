@@ -40,17 +40,20 @@ fn plan_objective(
     strategy: Option<PySolverStrategy>,
     ctx: &PyContext,
 ) -> PyResult<ObjectivePlanResult> {
-    let request = request.to_core_request(
-        py,
-        ctx,
-        objective.inner.clone(),
-        constraints
-            .map(|value| value.inner.clone())
-            .unwrap_or_default(),
-        strategy.unwrap_or(PySolverStrategy::Auto).to_core(),
-    )?;
-
-    let result = py.detach(move || request.plan()).map_err(to_py_err)?;
+    let transport = request.to_transport(py)?;
+    let objective = objective.inner.clone();
+    let constraints = constraints
+        .map(|value| value.inner.clone())
+        .unwrap_or_default();
+    let strategy = strategy.unwrap_or(PySolverStrategy::Auto).to_core();
+    let ctx = ctx.inner;
+    let result = py
+        .detach(move || {
+            transport
+                .into_core_request(objective, constraints, strategy, ctx)?
+                .plan()
+        })
+        .map_err(to_py_err)?;
 
     Ok(ObjectivePlanResult::from_core(&result))
 }
@@ -62,14 +65,23 @@ fn list_available_recipes(
     objective: PyRef<'_, PyManeuverObjective>,
     ctx: &PyContext,
 ) -> PyResult<Py<PyAny>> {
-    let request = request.to_core_request(
-        py,
-        ctx,
-        objective.inner.clone(),
-        native_core::objectives::types::ObjectiveConstraints::default(),
-        native_core::objectives::types::SolverStrategy::Auto,
-    )?;
-    let recipes = request.list_available_recipes();
+    let transport = request.to_transport(py)?;
+    let objective = objective.inner.clone();
+    let ctx = ctx.inner;
+    let recipes = py
+        .detach(move || {
+            Ok::<_, native_core::errors::LeibnizError>(
+                transport
+                    .into_core_request(
+                        objective,
+                        native_core::objectives::types::ObjectiveConstraints::default(),
+                        native_core::objectives::types::SolverStrategy::Auto,
+                        ctx,
+                    )?
+                    .list_available_recipes(),
+            )
+        })
+        .map_err(to_py_err)?;
 
     objective_recipe_infos_to_python(py, recipes)
 }
