@@ -349,9 +349,7 @@ mod tests {
         )
         .expect("state should build");
         let scenario = ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
@@ -453,9 +451,7 @@ mod tests {
         )
         .expect("state should build");
         let scenario = ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
@@ -490,7 +486,7 @@ mod tests {
 
     fn scenario_backed_request_with_srp(
         body_name: &str,
-        mu: GravParam,
+        _mu: GravParam,
         _radius_km: f64,
         x0: f64,
         t_eval: Vec<f64>,
@@ -508,7 +504,7 @@ mod tests {
         )
         .expect("state should build");
         let scenario = ScenarioSpec::new(
-            DynamicsSpec::TwoBody { mu },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(BodyId::new(body_name).expect("body id should build")),

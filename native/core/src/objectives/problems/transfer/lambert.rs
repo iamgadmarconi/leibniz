@@ -3,7 +3,6 @@
 use super::{
     super::targeting::{TransferShootingOperator, shooting_convergence, shooting_line_search},
     lambert_departure_metadata,
-    nbody::build_nbody_from_ephemerides,
 };
 use crate::{
     correctors::newton,
@@ -188,10 +187,11 @@ fn solve_lambert_arc_nbody(
     )?;
 
     // Step 2: Build the n-body dynamics model from ephemerides.
-    let ephem = ctx.body_ephemerides.as_deref().ok_or_else(|| {
-        LeibnizError::validation("n-body Lambert arc requires body ephemerides in context")
-    })?;
-    let model = build_nbody_from_ephemerides(ephem, ctx.epoch, ctx.epoch + tof, ctx.mu)?;
+    let model = ctx
+        .build_nbody_model(ctx.epoch, ctx.epoch + tof)?
+        .ok_or_else(|| {
+            LeibnizError::validation("n-body Lambert arc requires prepared body access")
+        })?;
 
     // Step 3: Refine with single-shooting differential correction.
     let operator = TransferShootingOperator {

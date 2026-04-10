@@ -17,6 +17,7 @@ pub struct ManeuverOutcome {
     pub(crate) status: String,
     pub(crate) scheduled_epoch_et: Option<f64>,
     pub(crate) executed_epoch_et: Option<f64>,
+    pub(crate) completed_epoch_et: Option<f64>,
     pub(crate) delta_v_mps: Option<[f64; 3]>,
     pub(crate) mass_delta_kg: Option<f64>,
     pub(crate) message: Option<String>,
@@ -50,6 +51,11 @@ impl ManeuverOutcome {
     }
 
     #[getter]
+    fn completed_epoch_et(&self) -> Option<f64> {
+        self.completed_epoch_et
+    }
+
+    #[getter]
     fn delta_v_mps<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
         self.delta_v_mps
             .map(|delta_v| PyArray1::from_vec(py, delta_v.to_vec()))
@@ -72,6 +78,7 @@ impl ManeuverOutcome {
         d.set_item("status", self.status.clone())?;
         d.set_item("scheduled_epoch_et", self.scheduled_epoch_et)?;
         d.set_item("executed_epoch_et", self.executed_epoch_et)?;
+        d.set_item("completed_epoch_et", self.completed_epoch_et)?;
         d.set_item("mass_delta_kg", self.mass_delta_kg)?;
         d.set_item("message", self.message.clone())?;
         if self.delta_v_mps.is_some() {
@@ -98,6 +105,7 @@ impl ManeuverOutcome {
             },
             scheduled_epoch_et: outcome.scheduled_epoch_et,
             executed_epoch_et: outcome.executed_epoch_et,
+            completed_epoch_et: outcome.completed_epoch_et,
             delta_v_mps: outcome.delta_v_mps,
             mass_delta_kg: outcome.mass_delta_kg,
             message: outcome.message,

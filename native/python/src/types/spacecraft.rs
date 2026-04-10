@@ -463,11 +463,19 @@ impl PySpacecraftState {
             ));
         }
 
-        let inferred_layout = match state_vector.len() {
-            6 => "translational6",
-            7 => "translational_mass7",
-            42 => "variational42",
-            _ => "arbitrary",
+        let inferred_layout = if mass_kg.is_some()
+            || attitude.is_some()
+            || angular_rate.is_some()
+            || !explicit_additional_state.is_empty()
+        {
+            "arbitrary"
+        } else {
+            match state_vector.len() {
+                6 => "translational6",
+                7 => "translational_mass7",
+                42 => "variational42",
+                _ => "arbitrary",
+            }
         };
         let state_layout = state_layout.unwrap_or_else(|| inferred_layout.to_string());
         let parsed_layout = parse_state_layout_name(&state_layout)?;
@@ -716,23 +724,17 @@ impl PySpacecraftState {
                 self.state_vector(),
             )
             .map_err(|err| PyValueError::new_err(err.to_string())),
-            StateLayout::Arbitrary => {
-                let state = CoreSpacecraftState {
-                    time,
-                    frame,
-                    state_layout: StateLayout::Arbitrary,
-                    position: self.position,
-                    velocity: self.velocity,
-                    mass_kg: self.mass_kg,
-                    attitude: self.attitude,
-                    angular_rate: self.angular_rate,
-                    additional_state: self.additional_state.clone(),
-                };
-                state
-                    .validate()
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                Ok(state)
-            }
+            StateLayout::Arbitrary => CoreSpacecraftState::arbitrary(
+                time,
+                frame,
+                self.position,
+                self.velocity,
+                self.mass_kg,
+                self.attitude,
+                self.angular_rate,
+                self.additional_state.clone(),
+            )
+            .map_err(|err| PyValueError::new_err(err.to_string())),
         }
     }
 }
@@ -875,6 +877,34 @@ mod tests {
     }
 
     #[test]
+    fn py_spacecraft_state_infers_arbitrary_layout_from_explicit_logical_fields() {
+        let state = PySpacecraftState::from_constructed_parts(
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "BODY_FIXED".into(),
+            Some(12.0),
+            None,
+            Some(FRAME_SEMANTICS_PHYSICAL_CARTESIAN.into()),
+            Some(TIME_TAG_RELATIVE_SECONDS.into()),
+            Some(75.0),
+            Some([1.0, 0.0, 0.0, 0.0]),
+            Some([0.1, 0.2, 0.3]),
+            Some(vec![9.0, 10.0]),
+        )
+        .expect("explicit logical arbitrary state should build");
+
+        let core = state
+            .to_core_state()
+            .expect("explicit logical arbitrary state should convert");
+
+        assert_eq!(state.state_layout, "arbitrary");
+        assert_eq!(core.state_layout, StateLayout::Arbitrary);
+        assert_eq!(core.mass_kg, Some(75.0));
+        assert_eq!(core.attitude, Some([1.0, 0.0, 0.0, 0.0]));
+        assert_eq!(core.angular_rate, Some([0.1, 0.2, 0.3]));
+        assert_eq!(core.additional_state, vec![9.0, 10.0]);
+    }
+
+    #[test]
     fn py_spacecraft_state_from_core_state_preserves_variational_additional_state() {
         let mut state_vector = Vec::with_capacity(42);
         state_vector.extend((1..=36).map(|value| value as f64));
@@ -901,18 +931,17 @@ mod tests {
 
     #[test]
     fn py_spacecraft_state_from_core_state_preserves_arbitrary_attitude_and_rates() {
-        let mut core = CoreSpacecraftState::arbitrary(
+        let core = CoreSpacecraftState::arbitrary(
             TimeTag::RelativeSeconds(12.0),
             CoreFrameSpec::physical("BODY_FIXED"),
             [1.0, 2.0, 3.0],
             [4.0, 5.0, 6.0],
             Some(75.0),
+            Some([1.0, 0.0, 0.0, 0.0]),
+            Some([0.1, 0.2, 0.3]),
             vec![9.0, 10.0],
         )
         .expect("arbitrary core state should build");
-        core.attitude = Some([1.0, 0.0, 0.0, 0.0]);
-        core.angular_rate = Some([0.1, 0.2, 0.3]);
-        core.validate().expect("core state should remain valid");
 
         let state = PySpacecraftState::from_core_state(core);
 

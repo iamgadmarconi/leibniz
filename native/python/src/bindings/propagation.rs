@@ -255,8 +255,8 @@ mod tests {
     };
 
     use super::{
-        EXPECTED_EXPORTS, PropagationTransport, REMOVED_LEGACY_EXPORT_PARTS, propagate_batch_typed,
-        register,
+        EXPECTED_EXPORTS, PropagationTransport, REMOVED_LEGACY_EXPORT_PARTS,
+        core_request_from_transport, propagate_batch_typed, register,
     };
     use crate::types::{
         context::PyContext,
@@ -364,7 +364,7 @@ mod tests {
     fn two_body_request() -> PropagationTransport {
         (
             PyScenarioSpec::from_parts(
-                PyDynamicsSpec::two_body(398600.4418),
+                PyDynamicsSpec::two_body(),
                 Some(vec!["earth".into()]),
                 None,
                 Some(0.0),
@@ -467,6 +467,8 @@ mod tests {
                     [1.0, 0.0, 0.0],
                     [1.0, 0.0, 0.0],
                     None,
+                    None,
+                    None,
                     Vec::new(),
                 )
                 .expect("arbitrary custom state should build"),
@@ -486,7 +488,7 @@ mod tests {
 
         (
             PyScenarioSpec::from_parts(
-                PyDynamicsSpec::two_body(398600.4418),
+                PyDynamicsSpec::two_body(),
                 Some(vec!["earth".into()]),
                 None,
                 Some(0.0),
@@ -545,6 +547,49 @@ mod tests {
             assert!(
                 func.is_callable(),
                 "propagate_batch_typed should be callable"
+            );
+        });
+    }
+
+    #[test]
+    fn core_request_from_transport_rejects_relative_seconds_when_scenario_epoch_is_present() {
+        Python::initialize();
+        Python::attach(|py| {
+            let transport = (
+                PyScenarioSpec::from_parts(
+                    PyDynamicsSpec::two_body(),
+                    Some(vec!["earth".into()]),
+                    None,
+                    Some(123.0),
+                    Some("earth".into()),
+                    "J2000".into(),
+                    None,
+                )
+                .expect("scenario should build"),
+                test_spacecraft("two-body-relative-seconds"),
+                PySpacecraftState::from_core_state(
+                    CoreSpacecraftState::translational(
+                        TimeTag::RelativeSeconds(123.0),
+                        CoreFrameSpec::physical("J2000"),
+                        [6678.0, 0.0, 0.0],
+                        [0.0, 7.72585, 0.0],
+                    )
+                    .expect("state should build"),
+                ),
+                test_options(vec![0.0, 120.0, 240.0]),
+                None,
+            );
+
+            let err = match core_request_from_transport(py, transport) {
+                Ok(_) => panic!(
+                    "relative-seconds transport state should not compare directly to scenario epoch_et"
+                ),
+                Err(err) => err,
+            };
+
+            assert!(
+                err.to_string().contains("RelativeSeconds"),
+                "unexpected error: {err}"
             );
         });
     }

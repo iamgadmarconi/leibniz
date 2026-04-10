@@ -8,9 +8,7 @@ use super::{
     },
     arrival_metadata, build_capture_burn,
     burns::solve_tangential_burn,
-    capture_sma_from_targets,
-    nbody::build_nbody_from_ephemerides,
-    tangential_burn,
+    capture_sma_from_targets, tangential_burn,
 };
 use crate::{
     correctors::newton,
@@ -129,15 +127,10 @@ fn solve_hyperbolic_capture_nbody(
     // following the GMAT DifferentialCorrector pattern.
     let dt_peri_abs = dt_to_peri.abs();
     let twobody_model = TwoBody::new(mu);
-    let nbody_model = ctx.body_ephemerides.as_deref().and_then(|ephem| {
-        build_nbody_from_ephemerides(
-            ephem,
-            ctx.epoch,
-            ctx.epoch + dt_peri_abs * 1.5 + 3600.0,
-            ctx.mu,
-        )
+    let nbody_model = ctx
+        .build_nbody_model(ctx.epoch, ctx.epoch + dt_peri_abs * 1.5 + 3600.0)
         .ok()
-    });
+        .flatten();
     let model: &dyn DynamicsModel = match nbody_model {
         Some(ref m) => m,
         None => &twobody_model,
@@ -328,60 +321,48 @@ pub fn solve_multi_burn_insertion(
 
         let (r_apo, v_apo) = match ctx.dynamics_mode {
             DynamicsMode::NBody => {
-                if let Some(ephem) = ctx.body_ephemerides.as_deref() {
-                    match build_nbody_from_ephemerides(
-                        ephem,
-                        current_epoch,
-                        current_epoch + half_period * 1.2,
-                        ctx.mu,
-                    ) {
-                        Ok(nbody) => {
-                            // Use apoapsis event detection (r·v = 0, descending)
-                            let y0 = join_state(r_cap, v_cap);
-                            let t_eval = [0.0, half_period * 1.2];
-                            let mut rdot_fn = |_t: f64, y: &[f64]| -> LeibnizResult<f64> {
-                                Ok(y[0] * y[3] + y[1] * y[4] + y[2] * y[5])
-                            };
-                            let mut event_fn = integrators::EventFn::Custom(&mut rdot_fn);
-                            let event_opts = EventOptions {
-                                direction: -1, // descending: positive → negative = apoapsis
-                                terminal: true,
-                                xtol: 1.0e-10,
-                                gtol: 1.0e-12,
-                            };
-                            let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| nbody.rhs(t, y, out);
-                            let result = integrators::dispatch(
-                                ctx.integrator,
-                                &mut rhs,
-                                &y0,
-                                &t_eval,
-                                false,
-                                Some(&mut event_fn),
-                                &event_opts,
-                            )?;
+                if let Ok(Some(nbody)) =
+                    ctx.build_nbody_model(current_epoch, current_epoch + half_period * 1.2)
+                {
+                    // Use apoapsis event detection (r·v = 0, descending)
+                    let y0 = join_state(r_cap, v_cap);
+                    let t_eval = [0.0, half_period * 1.2];
+                    let mut rdot_fn = |_t: f64, y: &[f64]| -> LeibnizResult<f64> {
+                        Ok(y[0] * y[3] + y[1] * y[4] + y[2] * y[5])
+                    };
+                    let mut event_fn = integrators::EventFn::Custom(&mut rdot_fn);
+                    let event_opts = EventOptions {
+                        direction: -1, // descending: positive → negative = apoapsis
+                        terminal: true,
+                        xtol: 1.0e-10,
+                        gtol: 1.0e-12,
+                    };
+                    let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| nbody.rhs(t, y, out);
+                    let result = integrators::dispatch(
+                        ctx.integrator,
+                        &mut rhs,
+                        &y0,
+                        &t_eval,
+                        false,
+                        Some(&mut event_fn),
+                        &event_opts,
+                    )?;
 
-                            if result.event_hit {
-                                if let (Some(t_apo), Some(state)) =
-                                    (result.event_time, result.event_state)
-                                {
-                                    current_epoch += t_apo;
-                                    (
-                                        [state[0], state[1], state[2]],
-                                        [state[3], state[4], state[5]],
-                                    )
-                                } else {
-                                    current_epoch += half_period;
-                                    propagate_kep(r_cap, v_cap, half_period, mu)
-                                }
-                            } else {
-                                current_epoch += half_period;
-                                propagate_kep(r_cap, v_cap, half_period, mu)
-                            }
-                        }
-                        Err(_) => {
+                    if result.event_hit {
+                        if let (Some(t_apo), Some(state)) = (result.event_time, result.event_state)
+                        {
+                            current_epoch += t_apo;
+                            (
+                                [state[0], state[1], state[2]],
+                                [state[3], state[4], state[5]],
+                            )
+                        } else {
                             current_epoch += half_period;
                             propagate_kep(r_cap, v_cap, half_period, mu)
                         }
+                    } else {
+                        current_epoch += half_period;
+                        propagate_kep(r_cap, v_cap, half_period, mu)
                     }
                 } else {
                     current_epoch += half_period;
@@ -435,17 +416,9 @@ pub fn solve_multi_burn_insertion(
                     DynamicsMode::NBody => {
                         let dt_est = signed_time_to_periapsis(&el_transfer, mu).abs();
                         let max_dt = dt_est * 1.5 + 3600.0;
-                        ctx.body_ephemerides
-                            .as_deref()
-                            .and_then(|ephem| {
-                                build_nbody_from_ephemerides(
-                                    ephem,
-                                    current_epoch,
-                                    current_epoch + max_dt,
-                                    ctx.mu,
-                                )
-                                .ok()
-                            })
+                        ctx.build_nbody_model(current_epoch, current_epoch + max_dt)
+                            .ok()
+                            .flatten()
                             .and_then(|nbody| {
                                 super::nbody::propagate_to_periapsis_nbody(
                                     r_trans,

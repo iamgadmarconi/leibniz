@@ -424,6 +424,8 @@ impl SpacecraftState {
         position: [f64; 3],
         velocity: [f64; 3],
         mass_kg: Option<f64>,
+        attitude: Option<[f64; 4]>,
+        angular_rate: Option<[f64; 3]>,
         additional_state: Vec<f64>,
     ) -> LeibnizResult<Self> {
         let state = Self {
@@ -433,8 +435,8 @@ impl SpacecraftState {
             position,
             velocity,
             mass_kg,
-            attitude: None,
-            angular_rate: None,
+            attitude,
+            angular_rate,
             additional_state,
         };
         state.validate()?;
@@ -943,6 +945,8 @@ mod tests {
             [7000.0, 1.0, -2.0],
             [0.1, 7.4, -0.3],
             None,
+            None,
+            None,
             vec![9.0, 10.0],
         )
         .expect("arbitrary state should build");
@@ -954,6 +958,38 @@ mod tests {
         assert_eq!(
             state.to_state_vector(),
             vec![7000.0, 1.0, -2.0, 0.1, 7.4, -0.3, 9.0, 10.0]
+        );
+        assert_eq!(state.expected_dim(), None);
+    }
+
+    #[test]
+    fn arbitrary_constructor_supports_full_logical_state_surface() {
+        let state = SpacecraftState::arbitrary(
+            TimeTag::RelativeSeconds(15.0),
+            FrameSpec::physical("BODY_FIXED"),
+            [7000.0, 1.0, -2.0],
+            [0.1, 7.4, -0.3],
+            Some(512.5),
+            Some([1.0, 0.0, 0.0, 0.0]),
+            Some([0.1, 0.2, 0.3]),
+            vec![9.0, 10.0],
+        )
+        .expect("full logical arbitrary state should build");
+
+        assert_eq!(
+            state.state_layout,
+            crate::state_layout::StateLayout::Arbitrary
+        );
+        assert_eq!(state.mass_kg, Some(512.5));
+        assert_eq!(state.attitude, Some([1.0, 0.0, 0.0, 0.0]));
+        assert_eq!(state.angular_rate, Some([0.1, 0.2, 0.3]));
+        assert_eq!(state.additional_state, vec![9.0, 10.0]);
+        assert_eq!(
+            state.to_state_vector(),
+            vec![
+                7000.0, 1.0, -2.0, 0.1, 7.4, -0.3, 512.5, 1.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3, 9.0,
+                10.0,
+            ]
         );
         assert_eq!(state.expected_dim(), None);
     }

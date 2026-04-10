@@ -66,6 +66,7 @@ pub struct ManeuverOutcome {
     pub status: ManeuverOutcomeStatus,
     pub scheduled_epoch_et: Option<f64>,
     pub executed_epoch_et: Option<f64>,
+    pub completed_epoch_et: Option<f64>,
     pub delta_v_mps: Option<[f64; 3]>,
     pub mass_delta_kg: Option<f64>,
     pub message: Option<String>,
@@ -303,44 +304,55 @@ fn build_maneuver_report(
         let command_index = command.command_index();
         let kind = maneuver_outcome_kind(command);
         let scheduled_epoch_et = maneuver_scheduled_epoch_et(command);
-        let (status, executed_epoch_et, delta_v_mps, mass_delta_kg, message, delta_v_contrib_mps) =
-            match outcome {
-                PreparedCommandOutcome::ImpulsiveExecuted { burn, epoch } => (
-                    ManeuverOutcomeStatus::Executed,
-                    Some(*epoch),
-                    Some(delta_v_vector_mps(burn.delta_v)),
+        let (
+            status,
+            executed_epoch_et,
+            completed_epoch_et,
+            delta_v_mps,
+            mass_delta_kg,
+            message,
+            delta_v_contrib_mps,
+        ) = match outcome {
+            PreparedCommandOutcome::ImpulsiveExecuted { burn, epoch } => (
+                ManeuverOutcomeStatus::Executed,
+                Some(*epoch),
+                Some(*epoch),
+                Some(delta_v_vector_mps(burn.delta_v)),
+                None,
+                None,
+                delta_v_scalar_mps(burn.magnitude()),
+            ),
+            PreparedCommandOutcome::FiniteExecuted(metadata) => (
+                ManeuverOutcomeStatus::Executed,
+                Some(metadata.start_time),
+                Some(metadata.end_time),
+                None,
+                Some(-metadata.fuel_consumed_kg),
+                None,
+                delta_v_scalar_mps(metadata.achieved_delta_v),
+            ),
+            PreparedCommandOutcome::Unresolved { message } => {
+                unresolved_command_count += 1;
+                (
+                    ManeuverOutcomeStatus::Unresolved,
                     None,
-                    None,
-                    delta_v_scalar_mps(burn.magnitude()),
-                ),
-                PreparedCommandOutcome::FiniteExecuted(metadata) => (
-                    ManeuverOutcomeStatus::Executed,
-                    Some(metadata.start_time),
-                    None,
-                    Some(-metadata.fuel_consumed_kg),
-                    None,
-                    delta_v_scalar_mps(metadata.achieved_delta_v),
-                ),
-                PreparedCommandOutcome::Unresolved { message } => {
-                    unresolved_command_count += 1;
-                    (
-                        ManeuverOutcomeStatus::Unresolved,
-                        None,
-                        None,
-                        None,
-                        message.clone(),
-                        0.0,
-                    )
-                }
-                PreparedCommandOutcome::Skipped { message } => (
-                    ManeuverOutcomeStatus::Skipped,
                     None,
                     None,
                     None,
                     message.clone(),
                     0.0,
-                ),
-            };
+                )
+            }
+            PreparedCommandOutcome::Skipped { message } => (
+                ManeuverOutcomeStatus::Skipped,
+                None,
+                None,
+                None,
+                None,
+                message.clone(),
+                0.0,
+            ),
+        };
         total_delta_v_mps += delta_v_contrib_mps;
         outcomes.push(ManeuverOutcome {
             command_index,
@@ -348,6 +360,7 @@ fn build_maneuver_report(
             status,
             scheduled_epoch_et,
             executed_epoch_et,
+            completed_epoch_et,
             delta_v_mps,
             mass_delta_kg,
             message,
@@ -390,11 +403,6 @@ impl PropagationService {
         Self::run(prepared)
     }
 
-    pub fn prepare(request: PropagationRequest) -> LeibnizResult<PreparedPropagation> {
-        let validated = Validatable::validate(request)?;
-        PreparedPropagation::from_request(validated)
-    }
-
     pub fn prepare_with_context(
         request: PropagationRequest,
         ctx: Context<'_>,
@@ -403,7 +411,7 @@ impl PropagationService {
         PreparedPropagation::from_request_with_context(validated, ctx)
     }
 
-    pub fn prepare_custom_model(
+    pub(crate) fn prepare_custom_model(
         model: Box<dyn PropagationDynamics>,
         y0: Vec<f64>,
         t_eval: Vec<f64>,
@@ -458,18 +466,6 @@ impl PropagationService {
             super::diagnostics::DiagnosticsOptions::default(),
             maneuver_plan,
         )?;
-        Self::run_maneuver_trajectory(prepared, steps_per_segment)
-    }
-
-    pub(crate) fn propagate_maneuver_plan(
-        request: PropagationRequest,
-        ctx: Context<'_>,
-    ) -> LeibnizResult<ManeuverTrajectory> {
-        // Prior-plan replay and other internal maneuver callers can provide a
-        // minimal `t_eval`, so keep event searches and segment histories
-        // numerically stable with a denser default than the raw output grid.
-        let steps_per_segment = request.execution_inputs()?.t_eval.len().max(200);
-        let prepared = Self::prepare_with_context(request, ctx)?;
         Self::run_maneuver_trajectory(prepared, steps_per_segment)
     }
 
@@ -1224,36 +1220,6 @@ pub struct PreparedPropagation {
 }
 
 impl PreparedPropagation {
-    fn from_request(validated: Validated<PropagationRequest>) -> LeibnizResult<Self> {
-        let request = validated.into_inner();
-        let scenario = request.scenario_spec().cloned().ok_or_else(|| {
-            crate::errors::LeibnizError::validation(
-                "scenario-backed propagation requires a stored scenario",
-            )
-        })?;
-        match &scenario.dynamics {
-            crate::scenario::DynamicsSpec::Custom {
-                equations,
-                constants,
-            } => {
-                let model_spec = ModelSpec::Custom {
-                    equations: equations.clone(),
-                    constants: constants.clone(),
-                };
-                Self::from_resolved(request, ResolvedEnvironment::unresolved(), model_spec)
-            }
-            crate::scenario::DynamicsSpec::Hamiltonian { .. } => {
-                let model_spec = scenario.to_model_spec()?;
-                Self::from_resolved(request, ResolvedEnvironment::unresolved(), model_spec)
-            }
-            crate::scenario::DynamicsSpec::TwoBody { .. }
-            | crate::scenario::DynamicsSpec::Cr3bp { .. }
-            | crate::scenario::DynamicsSpec::NBody => Err(crate::errors::LeibnizError::validation(
-                "scenario-backed propagation requires Context-backed preparation via PropagationService::prepare_with_context(...)",
-            )),
-        }
-    }
-
     fn from_request_with_context(
         validated: Validated<PropagationRequest>,
         ctx: Context<'_>,
@@ -1280,7 +1246,7 @@ impl PreparedPropagation {
                 let model_spec = scenario.to_model_spec()?;
                 Self::from_resolved(request, ResolvedEnvironment::unresolved(), model_spec)
             }
-            crate::scenario::DynamicsSpec::TwoBody { .. }
+            crate::scenario::DynamicsSpec::TwoBody
             | crate::scenario::DynamicsSpec::Cr3bp { .. }
             | crate::scenario::DynamicsSpec::NBody => {
                 let inputs = request.execution_inputs()?;
@@ -1760,7 +1726,6 @@ mod tests {
         spice::SpiceBackend,
         state_layout::StateLayout,
         trajectory::{Frame, Trajectory, TrajectoryMetadata},
-        units::GravParam,
     };
 
     fn harmonic_oscillator_model() -> HamiltonianModel {
@@ -1956,9 +1921,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -2126,6 +2089,72 @@ mod tests {
     }
 
     #[test]
+    fn scenario_hamiltonian_prepare_with_context_rejects_true_anomaly_trigger_defaults() {
+        let system = harmonic_oscillator_system();
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Hamiltonian {
+                jac_h: system.jac_h,
+                clmo: system.clmo,
+            },
+            "CANONICAL",
+            None,
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("scenario-backed Hamiltonian dynamics should validate");
+        let state = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("CANONICAL"),
+            StateLayout::Translational6,
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("canonical six-state should build");
+        let trigger = EventTrigger {
+            condition: EventCondition::TrueAnomaly { angle_deg: 45.0 },
+            occurrence: 1,
+            window: None,
+            offset: 0.0,
+        };
+        let maneuver_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::event_triggered(trigger, [0.0, 0.01, 0.0], BurnFrame::Inertial),
+        )])
+        .expect("maneuver plan should validate")
+        .into_inner();
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            translational_spacecraft(),
+            state,
+            PropagationOptions::new(
+                vec![0.0, 0.1],
+                integrator_config(),
+                crate::propagation::request::NativeEventConfig::from_parts(
+                    None,
+                    0,
+                    0.0,
+                    EventOptions::default(),
+                ),
+                DiagnosticsOptions::default(),
+            )
+            .expect("hamiltonian propagation options should build"),
+            maneuver_plan,
+        )
+        .expect("scenario-backed Hamiltonian request should build");
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let err = match PropagationService::prepare_with_context(request, ctx) {
+            Ok(_) => {
+                panic!("Hamiltonian prepare_with_context should reject fabricated trigger defaults")
+            }
+            Err(err) => err.to_string(),
+        };
+
+        assert!(err.contains("prepared environment"));
+    }
+
+    #[test]
     fn custom_model_prepare_lowers_impulsive_commands_into_prepared_plan() {
         let prepared = PropagationService::prepare_custom_model(
             Box::new(crate::dynamics::two_body::TwoBody::new(398600.4418)),
@@ -2267,10 +2296,12 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let spacecraft = translational_spacecraft();
         let state = SpacecraftState::arbitrary(
-            TimeTag::RelativeSeconds(0.0),
+            TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
             [1.0, 2.0, 3.0],
             [4.0, 5.0, 6.0],
+            None,
+            None,
             None,
             vec![7.0, 8.0],
         )
@@ -2518,9 +2549,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -2551,9 +2580,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -2590,9 +2617,7 @@ mod tests {
     fn scenario_backed_request_uses_current_scenario_for_metadata() {
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -2607,9 +2632,7 @@ mod tests {
         )
         .expect("scenario request should build");
         let updated_scenario = ScenarioSpec::new(
-            DynamicsSpec::TwoBody {
-                mu: GravParam::new(4902.800066),
-            },
+            DynamicsSpec::TwoBody,
             "J2000",
             Some(123.0),
             Some(BodyId::new("moon").expect("body id should build")),
@@ -2619,6 +2642,15 @@ mod tests {
         .expect("updated scenario should build");
         let mut request = request;
         request.scenario = Some(updated_scenario);
+        request.initial_state = Some(
+            crate::spacecraft::SpacecraftState::from_state_vector(
+                crate::spacecraft::TimeTag::EphemerisTime(123.0),
+                crate::spacecraft::FrameSpec::physical("J2000"),
+                crate::state_layout::StateLayout::Translational6,
+                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            )
+            .expect("updated state should build"),
+        );
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -2636,44 +2668,13 @@ mod tests {
     }
 
     #[test]
-    fn prepare_rejects_scenario_backed_requests_without_context() {
-        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-            ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
-                "J2000",
-                Some(0.0),
-                Some(BodyId::new("earth").expect("body id should build")),
-                vec![BodyId::new("earth").expect("body id should build")],
-                Vec::new(),
-            )
-            .expect("scenario should build"),
-            translational_spacecraft(),
-            inertial_translational_state(),
-            propagation_options(vec![0.0, 60.0]),
-            ManeuverPlan::default(),
-        )
-        .expect("scenario request should build");
-
-        let err = match PropagationService::prepare(request) {
-            Ok(_) => panic!("scenario-backed prepare should require explicit Context"),
-            Err(err) => err,
-        };
-
-        assert!(err.to_string().contains("Context-backed preparation"));
-    }
-
-    #[test]
     fn maneuver_propagation_resamples_to_requested_output_grid() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -2703,9 +2704,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -2746,9 +2745,7 @@ mod tests {
             .collect();
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -2848,9 +2845,7 @@ mod tests {
             .collect();
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -2947,9 +2942,7 @@ mod tests {
             .collect();
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -3027,9 +3020,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -3099,9 +3090,7 @@ mod tests {
         .into_inner();
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -3133,9 +3122,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -3176,9 +3163,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -3215,9 +3200,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),
@@ -3250,9 +3233,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
-                DynamicsSpec::TwoBody {
-                    mu: GravParam::new(398600.4418),
-                },
+                DynamicsSpec::TwoBody,
                 "J2000",
                 Some(0.0),
                 Some(BodyId::new("earth").expect("body id should build")),

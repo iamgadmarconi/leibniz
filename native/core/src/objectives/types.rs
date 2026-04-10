@@ -3,13 +3,14 @@
 /// An *objective* is a declarative description of what the user wants to achieve
 /// (e.g., "raise apoapsis to 42 164 km"). The planning system decomposes it into
 /// concrete impulsive burns via recipes and solvers.
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use crate::{
+    bodies::CelestialBody,
+    dynamics::{n_body::NBody, providers::ResolvedEnvironment},
     integrators::IntegratorConfig,
-    maneuvers::types::{EventCondition, ImpulsiveBurnSpec, ManeuverPlan},
+    maneuvers::types::{EventBodyRef, EventCondition, ImpulsiveBurnSpec, ManeuverPlan},
     optimization::types::TerminationReason,
-    transfers::mga::BodyEphemerisTable,
 };
 
 // ---------------------------------------------------------------------------
@@ -275,8 +276,24 @@ pub enum DynamicsMode {
     NBody,
 }
 
+pub(crate) struct PreparedPlanningBody<'a> {
+    provider: &'a Arc<crate::dynamics::perturbations::ephemeris::EphemerisProvider>,
+    body: &'a CelestialBody,
+    time_origin_epoch: f64,
+}
+
+impl PreparedPlanningBody<'_> {
+    pub(crate) fn mu(&self) -> f64 {
+        self.body.mu_km3_s2
+    }
+
+    pub(crate) fn state_at(&self, epoch_et: f64) -> [f64; 6] {
+        self.provider.state_at(epoch_et - self.time_origin_epoch)
+    }
+}
+
 /// Everything the planner needs to formulate an optimization problem.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PreparedPlanningContext {
     /// Current spacecraft state [x, y, z, vx, vy, vz] (km, km/s).
     pub state: [f64; 6],
@@ -290,26 +307,221 @@ pub struct PreparedPlanningContext {
     pub integrator: IntegratorConfig,
     /// Planning window prepared for time-varying body access.
     pub planning_window: TimeWindow,
-    /// Pre-computed body ephemerides for body-relative objectives.
-    /// Wrapped in `Arc` so cloning the context (e.g. when threading state
-    /// through planning steps) is cheap even with large ephemeris tables.
-    pub body_ephemerides: Option<Arc<Vec<BodyEphemerisTable>>>,
+    /// Scenario epoch used as the relative-time origin for prepared body access.
+    /// Canonical prepared environment projection for planning.
+    pub(crate) time_origin_epoch: f64,
     /// Central body equatorial radius (km), for altitude ↔ radius conversion.
-    pub central_body_radius: Option<f64>,
+    pub(crate) environment: ResolvedEnvironment,
+}
+
+impl fmt::Debug for PreparedPlanningContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedPlanningContext")
+            .field("state", &self.state)
+            .field("epoch", &self.epoch)
+            .field("mu", &self.mu)
+            .field("dynamics_mode", &self.dynamics_mode)
+            .field("integrator", &self.integrator)
+            .field("planning_window", &self.planning_window)
+            .field("time_origin_epoch", &self.time_origin_epoch)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedPlanningContext {
     /// Resolve an `AltitudeOrRadius` to an absolute radius.
-    /// Falls back to treating altitude as radius if `central_body_radius` is not set.
+    /// Falls back to treating altitude as radius if no central-body radius is prepared.
     pub fn resolve_radius(&self, aor: &AltitudeOrRadius) -> f64 {
-        aor.to_radius(self.central_body_radius.unwrap_or(0.0))
+        aor.to_radius(self.central_body_radius().unwrap_or(0.0))
     }
 
-    /// Look up a body ephemeris table by name.
-    pub fn find_body(&self, name: &str) -> Option<&BodyEphemerisTable> {
-        self.body_ephemerides
-            .as_ref()
-            .and_then(|tables| tables.iter().find(|t| t.body_id == name))
+    pub fn central_body_radius(&self) -> Option<f64> {
+        self.environment.central_body().map(|body| body.radius_km)
+    }
+
+    pub fn has_body(&self, name: &str) -> bool {
+        self.environment.body_provider_by_name(name).is_some()
+    }
+
+    pub(crate) fn find_body(&self, name: &str) -> Option<PreparedPlanningBody<'_>> {
+        Some(PreparedPlanningBody {
+            provider: self.environment.body_provider_by_name(name)?,
+            body: self.environment.resolved_body_by_name(name)?,
+            time_origin_epoch: self.time_origin_epoch,
+        })
+    }
+
+    pub fn body_state(&self, name: &str, epoch_et: f64) -> Option<[f64; 6]> {
+        let sample_time = self.relative_time(epoch_et);
+        self.environment
+            .body_provider_by_name(name)
+            .map(|provider| provider.state_at(sample_time))
+    }
+
+    pub fn body_position(&self, name: &str, epoch_et: f64) -> Option<[f64; 3]> {
+        let sample_time = self.relative_time(epoch_et);
+        self.environment
+            .body_provider_by_name(name)
+            .map(|provider| provider.position_at(sample_time))
+    }
+
+    pub fn body_velocity(&self, name: &str, epoch_et: f64) -> Option<[f64; 3]> {
+        let sample_time = self.relative_time(epoch_et);
+        self.environment
+            .body_provider_by_name(name)
+            .map(|provider| provider.velocity_at(sample_time))
+    }
+
+    pub fn body_mu(&self, name: &str) -> Option<f64> {
+        self.environment
+            .resolved_body_by_name(name)
+            .map(|body| body.mu_km3_s2)
+    }
+
+    pub fn body_radius(&self, name: &str) -> Option<f64> {
+        self.environment
+            .resolved_body_by_name(name)
+            .map(|body| body.radius_km)
+    }
+
+    pub fn body_soi_radius(&self, name: &str) -> Option<f64> {
+        self.environment.soi_radius_km_by_name(name)
+    }
+
+    pub fn minimum_flyby_radius(&self, name: &str) -> Option<f64> {
+        self.environment
+            .resolved_body_by_name(name)
+            .map(|body| body.radius_km + body.physical.min_flyby_altitude_km)
+    }
+
+    pub(crate) fn body_state_by_ref(
+        &self,
+        body_ref: &EventBodyRef,
+        epoch_et: f64,
+    ) -> Option<[f64; 6]> {
+        let sample_time = self.relative_time(epoch_et);
+        match body_ref {
+            EventBodyRef::Index(index) => self
+                .environment
+                .body_order()
+                .get(*index)
+                .and_then(|body_id| self.environment.body_provider(body_id))
+                .map(|provider| provider.state_at(sample_time)),
+            EventBodyRef::Name(name) => self
+                .environment
+                .body_provider_by_name(name)
+                .map(|provider| provider.state_at(sample_time)),
+        }
+    }
+
+    pub(crate) fn body_radius_by_ref(&self, body_ref: &EventBodyRef) -> Option<f64> {
+        match body_ref {
+            EventBodyRef::Index(index) => self
+                .environment
+                .body_order()
+                .get(*index)
+                .and_then(|body_id| self.environment.resolved_body(body_id))
+                .map(|body| body.radius_km),
+            EventBodyRef::Name(name) => self.body_radius(name),
+        }
+    }
+
+    pub(crate) fn body_soi_radius_by_ref(&self, body_ref: &EventBodyRef) -> Option<f64> {
+        match body_ref {
+            EventBodyRef::Index(index) => self
+                .environment
+                .body_order()
+                .get(*index)
+                .and_then(|body_id| self.environment.soi_radius_km(body_id)),
+            EventBodyRef::Name(name) => self.body_soi_radius(name),
+        }
+    }
+
+    pub(crate) fn build_nbody_model(
+        &self,
+        start_epoch_et: f64,
+        end_epoch_et: f64,
+    ) -> crate::errors::LeibnizResult<Option<NBody>> {
+        let Some(ephemeris) = self.environment.nbody_ephemeris() else {
+            return Ok(None);
+        };
+
+        let start_rel = self.relative_time(start_epoch_et);
+        let end_rel = self.relative_time(end_epoch_et);
+        if !start_rel.is_finite() || !end_rel.is_finite() || end_rel <= start_rel {
+            return Err(crate::errors::LeibnizError::validation(
+                "prepared n-body planning intervals must be finite and increasing",
+            ));
+        }
+
+        let data_start = *ephemeris.sample_times_rel.first().ok_or_else(|| {
+            crate::errors::LeibnizError::runtime(
+                "prepared n-body environment is missing sample times",
+            )
+        })?;
+        let data_end = *ephemeris.sample_times_rel.last().ok_or_else(|| {
+            crate::errors::LeibnizError::runtime(
+                "prepared n-body environment is missing sample times",
+            )
+        })?;
+        let clamped_start = start_rel.max(data_start);
+        let clamped_end = end_rel.min(data_end);
+        if clamped_end <= clamped_start {
+            return Err(crate::errors::LeibnizError::validation(
+                "prepared n-body body access does not overlap the requested planning interval",
+            ));
+        }
+
+        let mut sample_times_rel: Vec<f64> = ephemeris
+            .sample_times_rel
+            .iter()
+            .copied()
+            .filter(|time| *time > clamped_start && *time < clamped_end)
+            .collect();
+        sample_times_rel.insert(0, clamped_start);
+        if sample_times_rel
+            .last()
+            .copied()
+            .is_none_or(|time| (time - clamped_end).abs() > 1.0e-12)
+        {
+            sample_times_rel.push(clamped_end);
+        }
+
+        let mut positions =
+            Vec::with_capacity(ephemeris.n_third_bodies * sample_times_rel.len() * 3);
+        for (index, body_id) in ephemeris.body_ids.iter().enumerate() {
+            if ephemeris.central_body_index == Some(index) {
+                continue;
+            }
+            let provider = self
+                .environment
+                .body_provider_by_name(body_id)
+                .ok_or_else(|| {
+                    crate::errors::LeibnizError::runtime(format!(
+                        "prepared n-body planning environment is missing body provider for '{body_id}'"
+                    ))
+                })?;
+            for sample_time in &sample_times_rel {
+                positions.extend_from_slice(&provider.position_at(*sample_time));
+            }
+        }
+
+        Ok(Some(NBody::new(
+            ephemeris.central_mu,
+            &ephemeris.third_body_mus,
+            Arc::<[f64]>::from(positions),
+            Arc::<[f64]>::from(
+                sample_times_rel
+                    .into_iter()
+                    .map(|time| time - clamped_start)
+                    .collect::<Vec<_>>(),
+            ),
+        )?))
+    }
+
+    fn relative_time(&self, epoch_et: f64) -> f64 {
+        epoch_et - self.time_origin_epoch
     }
 }
 

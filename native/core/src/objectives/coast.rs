@@ -6,7 +6,7 @@ use std::f64::consts::PI;
 /// occurrence of an orbital event, using sampling + bisection root-finding.
 use crate::errors::LeibnizResult;
 use crate::{
-    maneuvers::{EventBodyRef, EventCondition},
+    maneuvers::EventCondition,
     numerics::math::{dot3, join_state, norm3, sub3},
     objectives::types::{PlanningContext, StepResult},
     transfers::kepler::{ic2par_ta, propagate_kep},
@@ -15,7 +15,7 @@ use crate::{
 /// Coast to the Nth occurrence of an orbital event via sampling + bisection.
 ///
 /// Supports all EventCondition tiers. Tier 3 events (ClosestApproach, SOI, Eclipse)
-/// require body ephemerides in the planning context.
+/// require prepared time-varying body access on the planning context.
 pub(super) fn coast_to_event(
     r: [f64; 3],
     v: [f64; 3],
@@ -69,7 +69,7 @@ fn build_coast_event_fn<'a>(
     r: [f64; 3],
     v: [f64; 3],
     ctx: &'a PlanningContext,
-    event: &EventCondition,
+    event: &'a EventCondition,
 ) -> (bool, Box<dyn Fn(f64) -> f64 + 'a>) {
     match event {
         // Tier 1
@@ -136,23 +136,15 @@ fn build_coast_event_fn<'a>(
 
         // Tier 3 — body-relative events
         EventCondition::ClosestApproach { body } => {
-            let idx = resolve_body_ref(ctx, body).unwrap_or(usize::MAX);
-            let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
                 true, // d/dt(distance): negative -> positive
                 Box::new(move |dt| {
                     let (rr, vv) = propagate_kep(r, v, dt, ctx.mu);
-                    if let Some(ref tabs) = tables {
-                        if let Some(tab) = tabs.get(idx) {
-                            let bp = tab.position_at(epoch + dt);
-                            let dr = sub3(rr, bp);
-                            let bv = tab.velocity_at(epoch + dt);
-                            let dv = sub3(vv, bv);
-                            dot3(dr, dv) // radial rate to body
-                        } else {
-                            0.0
-                        }
+                    if let Some(body_state) = ctx.body_state_by_ref(body, epoch + dt) {
+                        let dr = sub3(rr, [body_state[0], body_state[1], body_state[2]]);
+                        let dv = sub3(vv, [body_state[3], body_state[4], body_state[5]]);
+                        dot3(dr, dv)
                     } else {
                         0.0
                     }
@@ -160,20 +152,17 @@ fn build_coast_event_fn<'a>(
             )
         }
         EventCondition::SoiEntry { body } => {
-            let idx = resolve_body_ref(ctx, body).unwrap_or(usize::MAX);
-            let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
                 false, // distance drops below SOI
                 Box::new(move |dt| {
                     let (rr, _) = propagate_kep(r, v, dt, ctx.mu);
-                    if let Some(ref tabs) = tables {
-                        if let Some(tab) = tabs.get(idx) {
-                            let bp = tab.position_at(epoch + dt);
-                            norm3(sub3(rr, bp)) - tab.soi_radius_km
-                        } else {
-                            0.0
-                        }
+                    if let (Some(body_state), Some(soi_radius_km)) = (
+                        ctx.body_state_by_ref(body, epoch + dt),
+                        ctx.body_soi_radius_by_ref(body),
+                    ) {
+                        norm3(sub3(rr, [body_state[0], body_state[1], body_state[2]]))
+                            - soi_radius_km
                     } else {
                         0.0
                     }
@@ -181,20 +170,17 @@ fn build_coast_event_fn<'a>(
             )
         }
         EventCondition::SoiExit { body } => {
-            let idx = resolve_body_ref(ctx, body).unwrap_or(usize::MAX);
-            let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
                 true, // distance rises above SOI
                 Box::new(move |dt| {
                     let (rr, _) = propagate_kep(r, v, dt, ctx.mu);
-                    if let Some(ref tabs) = tables {
-                        if let Some(tab) = tabs.get(idx) {
-                            let bp = tab.position_at(epoch + dt);
-                            norm3(sub3(rr, bp)) - tab.soi_radius_km
-                        } else {
-                            0.0
-                        }
+                    if let (Some(body_state), Some(soi_radius_km)) = (
+                        ctx.body_state_by_ref(body, epoch + dt),
+                        ctx.body_soi_radius_by_ref(body),
+                    ) {
+                        norm3(sub3(rr, [body_state[0], body_state[1], body_state[2]]))
+                            - soi_radius_km
                     } else {
                         0.0
                     }
@@ -205,24 +191,18 @@ fn build_coast_event_fn<'a>(
             occulting_body,
             sun,
         } => {
-            let occ_idx = resolve_body_ref(ctx, occulting_body).unwrap_or(usize::MAX);
-            let s_idx = resolve_body_ref(ctx, sun).unwrap_or(usize::MAX);
-            let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
                 false, // shadow factor drops
                 Box::new(move |dt| {
                     let (rr, _) = propagate_kep(r, v, dt, ctx.mu);
-                    if let Some(ref tabs) = tables {
-                        let occ_pos = tabs
-                            .get(occ_idx)
-                            .map(|t| t.position_at(epoch + dt))
-                            .unwrap_or([0.0; 3]);
-                        let sun_pos = tabs
-                            .get(s_idx)
-                            .map(|t| t.position_at(epoch + dt))
-                            .unwrap_or([0.0; 3]);
-                        let occ_r = tabs.get(occ_idx).map(|t| t.radius_km).unwrap_or(0.0);
+                    if let (Some(occ_state), Some(sun_state), Some(occ_r)) = (
+                        ctx.body_state_by_ref(occulting_body, epoch + dt),
+                        ctx.body_state_by_ref(sun, epoch + dt),
+                        ctx.body_radius_by_ref(occulting_body),
+                    ) {
+                        let occ_pos = [occ_state[0], occ_state[1], occ_state[2]];
+                        let sun_pos = [sun_state[0], sun_state[1], sun_state[2]];
                         simple_shadow_factor(rr, sun_pos, occ_pos, occ_r) - 0.5
                     } else {
                         0.0
@@ -234,24 +214,18 @@ fn build_coast_event_fn<'a>(
             occulting_body,
             sun,
         } => {
-            let occ_idx = resolve_body_ref(ctx, occulting_body).unwrap_or(usize::MAX);
-            let s_idx = resolve_body_ref(ctx, sun).unwrap_or(usize::MAX);
-            let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
                 true, // shadow factor rises
                 Box::new(move |dt| {
                     let (rr, _) = propagate_kep(r, v, dt, ctx.mu);
-                    if let Some(ref tabs) = tables {
-                        let occ_pos = tabs
-                            .get(occ_idx)
-                            .map(|t| t.position_at(epoch + dt))
-                            .unwrap_or([0.0; 3]);
-                        let sun_pos = tabs
-                            .get(s_idx)
-                            .map(|t| t.position_at(epoch + dt))
-                            .unwrap_or([0.0; 3]);
-                        let occ_r = tabs.get(occ_idx).map(|t| t.radius_km).unwrap_or(0.0);
+                    if let (Some(occ_state), Some(sun_state), Some(occ_r)) = (
+                        ctx.body_state_by_ref(occulting_body, epoch + dt),
+                        ctx.body_state_by_ref(sun, epoch + dt),
+                        ctx.body_radius_by_ref(occulting_body),
+                    ) {
+                        let occ_pos = [occ_state[0], occ_state[1], occ_state[2]];
+                        let sun_pos = [sun_state[0], sun_state[1], sun_state[2]];
                         simple_shadow_factor(rr, sun_pos, occ_pos, occ_r) - 0.5
                     } else {
                         0.0
@@ -259,17 +233,6 @@ fn build_coast_event_fn<'a>(
                 }),
             )
         }
-    }
-}
-
-fn resolve_body_ref(ctx: &PlanningContext, body_ref: &EventBodyRef) -> Option<usize> {
-    match body_ref {
-        EventBodyRef::Index(index) => Some(*index),
-        EventBodyRef::Name(body_name) => ctx.body_ephemerides.as_ref().and_then(|tables| {
-            tables
-                .iter()
-                .position(|table| table.body_id.eq_ignore_ascii_case(body_name))
-        }),
     }
 }
 
@@ -298,7 +261,6 @@ fn scan_for_crossing(
         if crossing {
             found_count += 1;
             if found_count >= target_occ {
-                // Bisect to refine
                 let mut lo = t - dt_step;
                 let mut hi = t;
                 for _ in 0..50 {
@@ -328,19 +290,11 @@ fn simple_shadow_factor(sc: [f64; 3], sun: [f64; 3], occ: [f64; 3], occ_radius: 
     if d < 1.0e-10 || sun_d < 1.0e-10 {
         return 1.0;
     }
-    // Angle between sc-occ and sun-occ
     let cos_angle = dot3(sc_occ, sun_occ) / (d * sun_d);
-    // If spacecraft is on the sun-side of the body, fully lit
     if cos_angle > 0.0 {
         return 1.0;
     }
-    // Angular radius of the occulting body as seen from the spacecraft
     let angular_r = (occ_radius / d).asin();
-    // Angular separation from the anti-sun direction
     let separation = PI - cos_angle.acos();
-    if separation > angular_r {
-        1.0 // outside shadow cone
-    } else {
-        0.0 // inside shadow cone
-    }
+    if separation > angular_r { 1.0 } else { 0.0 }
 }

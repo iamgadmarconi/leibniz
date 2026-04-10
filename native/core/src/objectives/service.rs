@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use super::{
     planner::{execute_steps, merge_steps, refine_with_primer},
     types::{
@@ -18,9 +16,7 @@ use crate::{
     dynamics::providers::{ResolvedDynamicsData, ResolvedEnvironment},
     errors::{LeibnizError, LeibnizResult},
     integrators::{IntegratorConfig, IntegratorMethod},
-    maneuvers::types::{
-        BurnTrigger, FiniteBurnDuration, ManeuverCommand, ManeuverPlan, ManeuverTrajectory,
-    },
+    maneuvers::types::{BurnTrigger, FiniteBurnDuration, ManeuverCommand, ManeuverPlan},
     numerics::math::{orbital_period, split_pos_vel},
     propagation::{
         DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
@@ -29,7 +25,6 @@ use crate::{
     scenario::{DynamicsSpec, ScenarioSpec},
     spacecraft::{Spacecraft, SpacecraftState, TimeTag},
     transfers::kepler::ic2par_ta,
-    transfers::mga::BodyEphemerisTable,
     validation::{Validatable, Validated},
 };
 
@@ -37,8 +32,6 @@ const DEFAULT_EVENT_SEARCH_WINDOW_S: f64 = 86_400.0;
 const MIN_PREPARED_PLANNING_SPAN_S: f64 = 1.0;
 const DEFAULT_PLANNING_MAX_BURNS: u32 = 2;
 const PRIOR_PLAN_REPLAY_POST_COMMAND_EPS_S: f64 = 1.0e-6;
-const PLANNING_EPHEMERIS_SAMPLES: usize = 200;
-const MIN_PLANNING_EPHEMERIS_SPAN_S: f64 = 1.0;
 
 pub struct PlanningService;
 
@@ -75,7 +68,10 @@ impl PlanningService {
         }
 
         let epoch = state_epoch.or(scenario.epoch_et).unwrap_or(0.0);
-        let planning_mu = seed_mu_for_planning_window(scenario, ctx)?;
+        let time_origin_epoch = scenario.epoch_et.unwrap_or(epoch);
+        let seed_environment =
+            ctx.resolve_environment(scenario, &[epoch, epoch + MIN_PREPARED_PLANNING_SPAN_S])?;
+        let (planning_mu, _) = planning_dynamics_mode(&scenario.dynamics, &seed_environment)?;
         let planning_window = derive_planning_window(
             objective,
             constraints,
@@ -96,13 +92,8 @@ impl PlanningService {
             dynamics_mode,
             integrator: integrator.clone(),
             planning_window,
-            body_ephemerides: prepare_planning_body_access(
-                &environment,
-                &scenario.frame,
-                planning_window,
-                ctx,
-            )?,
-            central_body_radius: environment.central_body().map(|body| body.radius_km),
+            time_origin_epoch,
+            environment,
         };
 
         if !prior_plan.is_empty() {
@@ -129,7 +120,7 @@ fn planning_dynamics_mode(
     environment: &ResolvedEnvironment,
 ) -> LeibnizResult<(f64, DynamicsMode)> {
     match (scenario_dynamics, environment.dynamics()) {
-        (DynamicsSpec::TwoBody { .. }, ResolvedDynamicsData::TwoBody { mu }) => {
+        (DynamicsSpec::TwoBody, ResolvedDynamicsData::TwoBody { mu }) => {
             Ok((*mu, DynamicsMode::TwoBody { mu: *mu }))
         }
         (DynamicsSpec::Cr3bp { .. }, ResolvedDynamicsData::Cr3bp { mass_ratio, .. }) => Ok((
@@ -151,109 +142,6 @@ fn planning_dynamics_mode(
             "scenario-backed planner context could not resolve dynamics metadata",
         )),
     }
-}
-
-fn seed_mu_for_planning_window(scenario: &ScenarioSpec, ctx: Context<'_>) -> LeibnizResult<f64> {
-    match &scenario.dynamics {
-        DynamicsSpec::TwoBody { mu } => Ok(mu.raw()),
-        DynamicsSpec::Cr3bp { system, mu, .. } => {
-            if let Some(mu) = mu {
-                Ok(mu.raw())
-            } else if let Some(system_id) = system {
-                Ok(crate::cr3bp::named_system(system_id)?.mu)
-            } else {
-                Err(LeibnizError::validation(
-                    "cr3bp dynamics requires a system or mu",
-                ))
-            }
-        }
-        DynamicsSpec::NBody => {
-            let central_body = scenario
-                .central_body
-                .as_ref()
-                .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
-            ctx.bodies()
-                .get(central_body.as_str())
-                .map(|body| body.mu_km3_s2)
-                .ok_or_else(|| {
-                    LeibnizError::validation(format!(
-                        "unknown central body '{}'",
-                        central_body.as_str()
-                    ))
-                })
-        }
-        DynamicsSpec::Hamiltonian { .. } => Err(LeibnizError::validation(
-            "objective planning does not support hamiltonian scenario dynamics",
-        )),
-        DynamicsSpec::Custom { .. } => Err(LeibnizError::validation(
-            "objective planning does not support custom scenario dynamics",
-        )),
-    }
-}
-
-fn prepare_planning_body_access(
-    environment: &ResolvedEnvironment,
-    frame: &str,
-    planning_window: TimeWindow,
-    ctx: Context<'_>,
-) -> LeibnizResult<Option<Arc<Vec<BodyEphemerisTable>>>> {
-    if environment.body_order().is_empty() {
-        return Ok(None);
-    }
-    let observer = environment
-        .central_body()
-        .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
-    let observer_id = observer.naif_id.to_string();
-    let sample_times = planning_sample_times(planning_window);
-    let mut tables = Vec::with_capacity(environment.body_order().len());
-
-    for body_id in environment.body_order() {
-        let body = environment.resolved_body(body_id).ok_or_else(|| {
-            LeibnizError::runtime(format!(
-                "planning preparation requires resolved body metadata for '{}'",
-                body_id.as_str()
-            ))
-        })?;
-        let (positions, velocities) = if body.naif_id == observer.naif_id {
-            (
-                vec![0.0; sample_times.len() * 3],
-                vec![0.0; sample_times.len() * 3],
-            )
-        } else {
-            let states = ctx.spice().spkezr_batch(
-                &body.naif_id.to_string(),
-                &sample_times,
-                frame,
-                "NONE",
-                &observer_id,
-            )?;
-            let mut positions = Vec::with_capacity(states.len() * 3);
-            let mut velocities = Vec::with_capacity(states.len() * 3);
-            for state in &states {
-                positions.extend_from_slice(&state[..3]);
-                velocities.extend_from_slice(&state[3..]);
-            }
-            (positions, velocities)
-        };
-
-        tables.push(BodyEphemerisTable {
-            body_id: body.key.clone(),
-            mu: body.mu_km3_s2,
-            radius_km: body.radius_km,
-            soi_radius_km: environment.soi_radius_km(body_id).ok_or_else(|| {
-                LeibnizError::runtime(format!(
-                    "planning preparation requires SOI metadata for '{}'",
-                    body_id.as_str()
-                ))
-            })?,
-            min_flyby_altitude_km: body.physical.min_flyby_altitude_km,
-            times: sample_times.clone(),
-            positions,
-            velocities,
-        });
-    }
-
-    Ok(Some(Arc::new(tables)))
 }
 
 fn planning_integrator() -> IntegratorConfig {
@@ -317,14 +205,14 @@ fn replay_prior_plan(
     if discovery_report
         .outcomes
         .iter()
-        .any(|outcome| outcome.executed_epoch_et.is_none())
+        .any(|outcome| outcome.completed_epoch_et.is_none())
     {
         return Err(LeibnizError::validation(format!(
             "prior maneuver replay left unresolved commands: {:?}",
             discovery_report
                 .outcomes
                 .iter()
-                .filter(|outcome| outcome.executed_epoch_et.is_none())
+                .filter(|outcome| outcome.completed_epoch_et.is_none())
                 .map(|outcome| outcome.command_index)
                 .collect::<Vec<_>>()
         )));
@@ -333,7 +221,7 @@ fn replay_prior_plan(
     let replay_epoch = discovery_report
         .outcomes
         .iter()
-        .filter_map(|outcome| outcome.executed_epoch_et)
+        .filter_map(|outcome| outcome.completed_epoch_et)
         .max_by(|left, right| left.total_cmp(right))
         .ok_or_else(|| {
             LeibnizError::validation(
@@ -341,36 +229,20 @@ fn replay_prior_plan(
             )
         })?;
     let materialize_end = replay_epoch + PRIOR_PLAN_REPLAY_POST_COMMAND_EPS_S;
-    let materialized = PropagationService::propagate_maneuver_plan(
+    let materialized = PropagationService::propagate(
         prior_plan_replay_request(
             scenario,
             spacecraft,
             initial_state,
             prior_plan,
-            vec![start_epoch, materialize_end],
+            replay_materialization_grid(start_epoch, replay_epoch, materialize_end),
             integrator.clone(),
         )?,
         ctx,
     )?;
-    let materialized_epoch = materialized
-        .burn_epochs
-        .iter()
-        .copied()
-        .filter(|epoch| epoch.is_finite())
-        .max_by(|left, right| left.total_cmp(right))
-        .or_else(|| {
-            materialized
-                .finite_burns
-                .iter()
-                .map(|burn| burn.end_time)
-                .filter(|epoch| epoch.is_finite())
-                .max_by(|left, right| left.total_cmp(right))
-        })
-        .unwrap_or(replay_epoch);
-    let replayed_state =
-        extract_replayed_state(&materialized, materialized_epoch, materialize_end)?;
+    let replayed_state = extract_replayed_state(&materialized, replay_epoch)?;
 
-    Ok((replayed_state, materialized_epoch))
+    Ok((replayed_state, replay_epoch))
 }
 
 fn prior_plan_replay_request(
@@ -421,41 +293,44 @@ fn translational_state_prefix(state: &[f64]) -> LeibnizResult<[f64; 6]> {
         })
 }
 
+fn replay_materialization_grid(start_epoch: f64, replay_epoch: f64, replay_end: f64) -> Vec<f64> {
+    let mut t_eval = vec![start_epoch];
+    if (replay_epoch - start_epoch).abs() > f64::EPSILON {
+        t_eval.push(replay_epoch);
+    }
+    if (replay_end - replay_epoch).abs() > f64::EPSILON {
+        t_eval.push(replay_end);
+    }
+    t_eval
+}
+
 fn extract_replayed_state(
-    trajectory: &ManeuverTrajectory,
+    response: &crate::propagation::PropagationResponse,
     replay_epoch: f64,
-    replay_end: f64,
 ) -> LeibnizResult<[f64; 6]> {
     const REPLAY_EPOCH_TOL_S: f64 = 1.0e-6;
 
-    for leg in &trajectory.legs {
-        let Some(first_time) = leg.times.first().copied() else {
-            continue;
-        };
-        if (first_time - replay_epoch).abs() <= REPLAY_EPOCH_TOL_S {
-            let dim = leg.states_flat.len() / leg.times.len();
-            return translational_state_prefix(&leg.states_flat[..dim]);
-        }
-    }
+    let state_index = response
+        .trajectory
+        .times()
+        .iter()
+        .position(|time| (*time - replay_epoch).abs() <= REPLAY_EPOCH_TOL_S)
+        .ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "prior maneuver replay did not preserve a trajectory sample at epoch {replay_epoch}"
+            ))
+        })?;
+    let state = response.trajectory.typed_state_at_index(state_index)?;
+    let flat_state = [
+        state.position[0],
+        state.position[1],
+        state.position[2],
+        state.velocity[0],
+        state.velocity[1],
+        state.velocity[2],
+    ];
 
-    if (replay_end - replay_epoch).abs() <= REPLAY_EPOCH_TOL_S {
-        return translational_state_prefix(&trajectory.final_state);
-    }
-
-    for leg in &trajectory.legs {
-        let Some(last_time) = leg.times.last().copied() else {
-            continue;
-        };
-        if (last_time - replay_epoch).abs() <= REPLAY_EPOCH_TOL_S {
-            let dim = leg.states_flat.len() / leg.times.len();
-            let start = leg.states_flat.len() - dim;
-            return translational_state_prefix(&leg.states_flat[start..]);
-        }
-    }
-
-    Err(LeibnizError::validation(format!(
-        "prior maneuver replay could not materialize the replayed state at epoch {replay_epoch}"
-    )))
+    translational_state_prefix(&flat_state)
 }
 
 fn derive_planning_window(
@@ -690,23 +565,6 @@ fn planning_window_bounds(planning_window: &TimeWindow) -> [f64; 2] {
         .latest
         .max(planning_window.earliest + MIN_PREPARED_PLANNING_SPAN_S);
     [start, end]
-}
-
-fn planning_sample_times(planning_window: TimeWindow) -> Vec<f64> {
-    let start = planning_window.earliest;
-    let end = planning_window
-        .latest
-        .max(planning_window.earliest + MIN_PLANNING_EPHEMERIS_SPAN_S);
-
-    if PLANNING_EPHEMERIS_SAMPLES <= 1 {
-        return vec![start];
-    }
-
-    (0..PLANNING_EPHEMERIS_SAMPLES)
-        .map(|index| {
-            start + (end - start) * (index as f64) / ((PLANNING_EPHEMERIS_SAMPLES - 1) as f64)
-        })
-        .collect()
 }
 
 pub struct ObjectivePlanner {

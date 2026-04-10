@@ -37,6 +37,28 @@ impl EphemerisProvider {
         interpolate_array::<3>(self.values_slice(), interpolation_segment(&self.times, t))
     }
 
+    #[inline]
+    fn interpolate_velocity(&self, t: f64) -> [f64; 3] {
+        if self.n_samples <= 1 {
+            return [0.0; 3];
+        }
+
+        let segment = interpolation_segment(&self.times, t);
+        let dt = self.times[segment.hi] - self.times[segment.lo];
+        if dt.abs() <= f64::EPSILON {
+            return [0.0; 3];
+        }
+
+        let values = self.values_slice();
+        let start = segment.lo * 3;
+        let end = segment.hi * 3;
+        [
+            (values[end] - values[start]) / dt,
+            (values[end + 1] - values[start + 1]) / dt,
+            (values[end + 2] - values[start + 2]) / dt,
+        ]
+    }
+
     pub fn new(positions: Arc<[f64]>, times: Arc<[f64]>) -> LeibnizResult<Self> {
         Self::new_with_offset_and_policy(
             positions,
@@ -103,6 +125,25 @@ impl EphemerisProvider {
     }
 
     #[inline]
+    pub fn velocity_at(&self, t: f64) -> [f64; 3] {
+        self.interpolate_velocity(t)
+    }
+
+    #[inline]
+    pub fn state_at(&self, t: f64) -> [f64; 6] {
+        let position = self.position_at(t);
+        let velocity = self.velocity_at(t);
+        [
+            position[0],
+            position[1],
+            position[2],
+            velocity[0],
+            velocity[1],
+            velocity[2],
+        ]
+    }
+
+    #[inline]
     pub fn position_at_in_step(&self, t: f64, step: &mut PerturbationStepContext) -> [f64; 3] {
         // Step-local memoization already deduplicates repeated stage-time lookups, so
         // bypass the provider cache here to avoid paying lock and telemetry overhead
@@ -143,5 +184,28 @@ mod tests {
         assert_eq!(provider.cache_stats().hits, 0);
         assert_eq!(provider.cache_stats().misses, 0);
         assert_eq!(provider.cache_stats().evictions, 0);
+    }
+
+    #[test]
+    fn velocity_sampling_uses_segment_slope() {
+        let provider = EphemerisProvider::new(
+            Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 4.0, 6.0, 8.0, 10.0, 18.0, 26.0]),
+            Arc::<[f64]>::from(vec![0.0, 2.0, 5.0]),
+        )
+        .expect("provider should build");
+
+        assert_eq!(provider.velocity_at(0.5), [2.0, 3.0, 4.0]);
+        assert_eq!(provider.velocity_at(3.0), [2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn state_sampling_combines_position_and_velocity() {
+        let provider = EphemerisProvider::new(
+            Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 4.0, 6.0, 8.0]),
+            Arc::<[f64]>::from(vec![0.0, 2.0]),
+        )
+        .expect("provider should build");
+
+        assert_eq!(provider.state_at(1.0), [2.0, 3.0, 4.0, 2.0, 3.0, 4.0]);
     }
 }
