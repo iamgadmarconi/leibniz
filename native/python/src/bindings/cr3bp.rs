@@ -10,7 +10,6 @@ use native_core::{
         Cr3bpPeriodicOrbitFamily, Cr3bpService, Cr3bpZenith, OrbitFamilySeedRequest,
         libration_points, list_named_systems, named_system,
     },
-    errors::{LeibnizError, LeibnizResult},
     frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     transfers::TransferKind,
 };
@@ -27,8 +26,9 @@ use crate::{
             Cr3bpConnectionCandidate, Cr3bpConvertedOutput, Cr3bpHeteroclinicConnectionsResult,
             Cr3bpInitialConditionResult, Cr3bpLibrationPoint, Cr3bpLibrationPointSet,
             Cr3bpLiftPointResult, Cr3bpManifoldResult, Cr3bpOrbitFamilyResult, Cr3bpStateGeometry,
-            Cr3bpSystemInfo, Cr3bpTrajectoryOverlay,
+            Cr3bpSystemInfo,
         },
+        trajectory::Trajectory,
     },
 };
 
@@ -318,19 +318,10 @@ fn generate_cr3bp_orbit_family(
     let trajectories = result
         .members
         .iter()
-        .map(|member| {
-            Ok(trajectory_overlay(
-                &member.id,
-                unpack_states6(member.trajectory.states_flat())?,
-                system.distance_scale_km,
-                system.primary,
-                system.secondary,
-                Some(member.period_nd),
-                Some(member.jacobi),
-            ))
+        .map(|member| Trajectory {
+            inner: member.trajectory.clone(),
         })
-        .collect::<LeibnizResult<Vec<_>>>()
-        .map_err(to_py_err)?;
+        .collect();
     Ok(Cr3bpOrbitFamilyResult {
         system: system.id.as_str().to_string(),
         family: family.as_str().to_string(),
@@ -377,34 +368,22 @@ fn generate_cr3bp_manifold(
         order: config.order,
         propagation_steps: config.propagation_steps,
     };
-    let (success_rate, trajectories) = py
-        .detach(move || -> LeibnizResult<_> {
-            let result = Cr3bpService::run_manifold(request)?;
-            let trajectories: Vec<_> = result
-                .trajectories
-                .iter()
-                .map(|traj| {
-                    trajectory_overlay(
-                        &traj.id,
-                        traj.samples.states.clone(),
-                        system.distance_scale_km,
-                        system.primary,
-                        system.secondary,
-                        None,
-                        Some(result.corrected_orbit.jacobi),
-                    )
-                })
-                .collect();
-            Ok((result.success_rate, trajectories))
-        })
+    let result = py
+        .detach(move || Cr3bpService::run_manifold(request))
         .map_err(to_py_err)?;
+    let trajectories = result
+        .trajectories
+        .iter()
+        .cloned()
+        .map(|inner| Trajectory { inner })
+        .collect();
     Ok(Cr3bpManifoldResult {
         system: system.id.as_str().to_string(),
         family: family.as_str().to_string(),
         libration_point: libration_point.index(),
         stable,
         direction: direction_str,
-        success_rate,
+        success_rate: result.success_rate,
         trajectories,
     })
 }
@@ -793,53 +772,6 @@ fn parse_orbit_family_target(value: &str) -> PyResult<Cr3bpOrbitFamilyTarget> {
     }
 }
 
-fn unpack_states6(flat: &[f64]) -> LeibnizResult<Vec<[f64; 6]>> {
-    if !flat.len().is_multiple_of(6) {
-        return Err(LeibnizError::Runtime(format!(
-            "trajectory state history length {} is not divisible by 6",
-            flat.len()
-        )));
-    }
-    Ok(flat
-        .chunks_exact(6)
-        .map(|chunk| {
-            let mut state = [0.0; 6];
-            state.copy_from_slice(chunk);
-            state
-        })
-        .collect())
-}
-
-fn trajectory_overlay(
-    id: &str,
-    states_nd: Vec<[f64; 6]>,
-    distance_scale_km: f64,
-    primary: &str,
-    secondary: &str,
-    period_nd: Option<f64>,
-    jacobi: Option<f64>,
-) -> Cr3bpTrajectoryOverlay {
-    Cr3bpTrajectoryOverlay {
-        id: id.to_string(),
-        states_rot_km: states_nd
-            .iter()
-            .map(|state| {
-                vec![
-                    state[0] * distance_scale_km,
-                    state[1] * distance_scale_km,
-                    state[2] * distance_scale_km,
-                    state[3] * distance_scale_km,
-                    state[4] * distance_scale_km,
-                    state[5] * distance_scale_km,
-                ]
-            })
-            .collect(),
-        frame: Frame::cr3bp_synodic(primary, secondary),
-        period_nd,
-        jacobi,
-    }
-}
-
 fn coefficients_to_rows(
     poly: &native_core::polynomial::Poly,
     tables: &native_core::polynomial::IndexTables,
@@ -922,11 +854,13 @@ mod tests {
     use native_core::{
         bodies::global_body_registry,
         context::Context,
+        coordinates::cr3bp::rotating_to_inertial,
         cr3bp::{
             Cr3bpCenterManifoldMapRequest as CoreCenterManifoldMapRequest,
             Cr3bpOrbitFamilyRequest as CoreOrbitFamilyRequest,
             Cr3bpOrbitFamilyTarget as CoreOrbitFamilyTarget, Cr3bpService, named_system,
         },
+        dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
         spice::global_native_spice,
     };
 
@@ -990,10 +924,81 @@ mod tests {
                 core_result.continuation.accepted_count
             );
             assert_eq!(binding_result.trajectories.len(), core_result.members.len());
+            assert_eq!(
+                binding_result.trajectories[0].inner.units(),
+                UnitSystem::Nondimensional
+            );
+            assert_eq!(
+                binding_result.trajectories[0].inner.metadata().state_layout,
+                StateLayout::Translational6
+            );
             assert!(matches!(
-                binding_result.trajectories[0].frame.origin,
+                binding_result.trajectories[0].inner.frame().origin,
                 FrameOrigin::SystemBarycenter { .. }
             ));
+        });
+    }
+
+    #[test]
+    fn generate_cr3bp_manifold_returns_canonical_history_with_distinct_scaling() {
+        Python::initialize();
+        Python::attach(|py| {
+            let seed = OrbitSeed {
+                family: crate::types::cr3bp::OrbitFamily::Lyapunov,
+                libration_point: 1,
+                amplitude_x: Some(0.01),
+                amplitude_y: None,
+                amplitude_z: None,
+                zenith: crate::types::cr3bp::Zenith::Northern,
+                target_jacobi: None,
+            };
+            let config = ManifoldConfig {
+                stable: false,
+                direction: "positive".to_string(),
+                step: 0.5,
+                integration_fraction: 0.1,
+                eigenvector_index: 1,
+                displacement: 1.0e-6,
+                dt: 1.0e-2,
+                method: "adaptive".to_string(),
+                order: 8,
+                propagation_steps: 200,
+            };
+
+            let binding_result = generate_cr3bp_manifold(py, "earth_moon", &seed, &config)
+                .expect("binding manifold call should succeed");
+            let system = named_system("earth_moon").expect("earth_moon should resolve");
+            let trajectory = &binding_result.trajectories[0].inner;
+
+            assert_eq!(trajectory.units(), UnitSystem::Nondimensional);
+            assert_eq!(
+                trajectory.metadata().state_layout,
+                StateLayout::Translational6
+            );
+            assert!(trajectory.frame().is_synodic());
+
+            let state: [f64; 6] = trajectory
+                .state_at_index(0)
+                .expect("trajectory should expose first state")
+                .try_into()
+                .expect("trajectory state should stay 6D");
+            let inertial = rotating_to_inertial(&state, trajectory.times()[0]);
+            let dimensionalized = trajectory
+                .dimensionalize(&Cr3bpScaling {
+                    l_star: system.distance_scale_km,
+                    t_star: system.time_scale_s(),
+                })
+                .expect("canonical trajectory should dimensionalize");
+            let dim_state = dimensionalized
+                .state_at_index(0)
+                .expect("dimensionalized trajectory should expose first state");
+
+            assert!((dim_state[0] - inertial[0] * system.distance_scale_km).abs() < 1.0e-9);
+            assert!((dim_state[1] - inertial[1] * system.distance_scale_km).abs() < 1.0e-9);
+            assert!((dim_state[2] - inertial[2] * system.distance_scale_km).abs() < 1.0e-9);
+            assert!((dim_state[3] - inertial[3] * system.velocity_scale_km_s()).abs() < 1.0e-9);
+            assert!((dim_state[4] - inertial[4] * system.velocity_scale_km_s()).abs() < 1.0e-9);
+            assert!((dim_state[5] - inertial[5] * system.velocity_scale_km_s()).abs() < 1.0e-9);
         });
     }
 

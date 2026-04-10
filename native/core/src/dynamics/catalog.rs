@@ -140,7 +140,7 @@ impl ModelFactory {
                 spec,
             )?))),
             ModelSpec::Custom { .. } => Err(crate::errors::LeibnizError::model_config(
-                "custom model specs must be built by DynamicsBuilder",
+                "custom model specs must be prepared through native dynamics preparation",
             )),
             ModelSpec::Hamiltonian { .. } => (Self::descriptor(spec.id()).build)(spec),
         }

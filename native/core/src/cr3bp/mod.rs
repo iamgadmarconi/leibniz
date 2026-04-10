@@ -14,8 +14,7 @@ pub use families::{
     halo_seed, lyapunov_seed, vertical_seed,
 };
 pub use manifolds::{
-    Cr3bpManifoldDirection, Cr3bpManifoldRequest, Cr3bpManifoldResult, GeneratedTrajectory,
-    generate_manifold,
+    Cr3bpManifoldDirection, Cr3bpManifoldRequest, Cr3bpManifoldResult, generate_manifold,
 };
 pub use normal_form::PreparedCr3bpCenterManifold;
 pub use service::{

@@ -1,7 +1,9 @@
 use native_core::{
     dynamics, jit,
     numerics::interpolation::resample_matrix,
-    propagation::{BatchItemResult, BatchPropagationService, PropagationRequest},
+    propagation::{
+        BatchItemResult as CoreBatchItemResult, BatchPropagationService, PropagationRequest,
+    },
 };
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
@@ -18,7 +20,10 @@ use crate::{
         context::PyContext,
         maneuver_plan::PyManeuverPlan,
         propagation_options::PyPropagationOptions,
-        result::{BatchPropagationResult, ModelInfo, PropagationResult, TrajectoryQuantities},
+        result::{
+            BatchItemResult, BatchPropagationResponse, ModelInfo, PropagationResponse,
+            TrajectoryQuantities,
+        },
         scenario_spec::PyScenarioSpec,
         spacecraft::{PySpacecraftSpec, PySpacecraftState},
     },
@@ -143,7 +148,7 @@ fn propagate_batch_typed<'py>(
     requests: &Bound<'py, PyList>,
     ctx: &PyContext,
     max_threads: Option<usize>,
-) -> PyResult<BatchPropagationResult> {
+) -> PyResult<BatchPropagationResponse> {
     let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
 
     for item in requests.iter() {
@@ -177,24 +182,25 @@ fn propagate_batch_typed<'py>(
     let failure_count = batch_response.failure_count();
 
     let mut results = Vec::with_capacity(batch_response.results.len());
-    let mut errors = Vec::with_capacity(batch_response.results.len());
-
     for item in batch_response.results {
         match item {
-            BatchItemResult::Ok(resp) => {
-                results.push(Some(PropagationResult::from_response(resp)));
-                errors.push(None);
+            CoreBatchItemResult::Ok(resp) => {
+                results.push(BatchItemResult {
+                    response: Some(PropagationResponse::from_response(resp)),
+                    error: None,
+                });
             }
-            BatchItemResult::Err(e) => {
-                results.push(None);
-                errors.push(Some(e.to_string()));
+            CoreBatchItemResult::Err(e) => {
+                results.push(BatchItemResult {
+                    response: None,
+                    error: Some(e.to_string()),
+                });
             }
         }
     }
 
-    Ok(BatchPropagationResult {
+    Ok(BatchPropagationResponse {
         results,
-        errors,
         wall_time_ms: wall_time_ms as f64,
         success_count,
         failure_count,
@@ -655,8 +661,8 @@ mod tests {
 
             assert_eq!(result.success_count, 3);
             assert_eq!(result.failure_count, 0);
-            assert!(result.results.iter().all(Option::is_some));
-            assert!(result.errors.iter().all(Option::is_none));
+            assert!(result.results.iter().all(|item| item.response.is_some()));
+            assert!(result.results.iter().all(|item| item.error.is_none()));
         });
     }
 
@@ -672,6 +678,7 @@ mod tests {
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
 
             let trajectory = result.results[0]
+                .response
                 .as_ref()
                 .expect("propagation should succeed")
                 .trajectory
@@ -702,6 +709,7 @@ mod tests {
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
 
             let trajectory = result.results[0]
+                .response
                 .as_ref()
                 .expect("propagation should succeed")
                 .trajectory
@@ -775,6 +783,7 @@ mod tests {
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
 
             let trajectory = result.results[0]
+                .response
                 .as_ref()
                 .expect("propagation should succeed")
                 .trajectory
@@ -839,6 +848,7 @@ mod tests {
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
 
             let response = result.results[0]
+                .response
                 .as_ref()
                 .expect("propagation should succeed")
                 .clone();
@@ -892,9 +902,10 @@ mod tests {
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("custom batch should run");
 
-            assert_eq!(result.success_count, 1, "errors: {:?}", result.errors);
+            assert_eq!(result.success_count, 1);
             assert_eq!(result.failure_count, 0);
             let response = result.results[0]
+                .response
                 .as_ref()
                 .expect("custom propagation should succeed");
             assert_eq!(response.trajectory.inner.dim(), 6);
@@ -912,6 +923,7 @@ mod tests {
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
             let trajectory = &result.results[0]
+                .response
                 .as_ref()
                 .expect("cr3bp propagation should succeed")
                 .trajectory
@@ -938,6 +950,7 @@ mod tests {
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("typed batch should run");
             let response = result.results[0]
+                .response
                 .as_ref()
                 .expect("maneuver propagation should succeed");
             let trajectory = &response.trajectory.inner;
@@ -977,10 +990,11 @@ mod tests {
 
             assert_eq!(result.success_count, 1);
             assert_eq!(result.failure_count, 1);
-            assert!(result.results[0].is_some());
-            assert!(result.results[1].is_none());
+            assert!(result.results[0].response.is_some());
+            assert!(result.results[1].response.is_none());
             assert!(
-                result.errors[1]
+                result.results[1]
+                    .error
                     .as_ref()
                     .is_some_and(|error| error.contains("definitely_not_a_body"))
             );

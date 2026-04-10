@@ -14,10 +14,8 @@ use crate::{
     validation::Validated,
 };
 
-pub struct DynamicsBuilder;
-
-pub(crate) struct PreparedDynamics {
-    pub model: Box<dyn PropagationDynamics>,
+pub(crate) struct PreparedDynamics<'a> {
+    pub model: Box<dyn PropagationDynamics + 'a>,
     pub environment: ResolvedEnvironment,
 }
 
@@ -102,66 +100,63 @@ impl AccelDiagnosticsProvider for MassAugmentedDynamics {
     }
 }
 
-impl DynamicsBuilder {
-    pub(crate) fn prepare(
-        validated: Validated<DynamicsRequest>,
-    ) -> LeibnizResult<PreparedDynamics> {
-        run_observed("dynamics.prepare", || {
-            let DynamicsRequest {
-                model,
-                environment,
-                perturbations,
-                maneuver_forces,
-                state_layout,
-            } = validated.into_inner();
-            let base = Self::align_state_layout(Self::build_model(&model)?, state_layout)?;
-            let mut perturbations = build_many(&perturbations, &environment)?;
-            perturbations.extend(Self::build_maneuver_force_perturbations(maneuver_forces)?);
-            let model = compose_dynamics(base, perturbations)?;
-            Ok(PreparedDynamics { model, environment })
+pub(crate) fn prepare_dynamics(
+    validated: Validated<DynamicsRequest>,
+) -> LeibnizResult<PreparedDynamics<'static>> {
+    run_observed("dynamics.prepare", || {
+        let DynamicsRequest {
+            model,
+            environment,
+            perturbations,
+            maneuver_forces,
+            state_layout,
+        } = validated.into_inner();
+        let base = align_state_layout(build_model(&model)?, state_layout)?;
+        let mut perturbations = build_many(&perturbations, &environment)?;
+        perturbations.extend(build_maneuver_force_perturbations(maneuver_forces)?);
+        let model = compose_dynamics(base, perturbations)?;
+        Ok(PreparedDynamics { model, environment })
+    })
+}
+
+fn align_state_layout(
+    model: Box<dyn PropagationDynamics>,
+    state_layout: StateLayout,
+) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+    match (model.context().state_layout, state_layout) {
+        (current, requested) if current == requested => Ok(model),
+        (StateLayout::Translational6, StateLayout::TranslationalMass7) => {
+            Ok(Box::new(MassAugmentedDynamics::new(model)?))
+        }
+        (_, StateLayout::Arbitrary) => Ok(model),
+        (current, requested) => Err(LeibnizError::validation(format!(
+            "requested state layout {:?} is incompatible with model layout {:?}",
+            requested, current
+        ))),
+    }
+}
+
+fn build_maneuver_force_perturbations(
+    maneuver_forces: Vec<ManeuverForceSpec>,
+) -> LeibnizResult<Vec<Box<dyn Perturbation>>> {
+    maneuver_forces
+        .into_iter()
+        .map(|force| {
+            Ok(Box::new(ThrustPerturbation::from_maneuver_force(force)?) as Box<dyn Perturbation>)
         })
-    }
+        .collect()
+}
 
-    fn align_state_layout(
-        model: Box<dyn PropagationDynamics>,
-        state_layout: StateLayout,
-    ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-        match (model.context().state_layout, state_layout) {
-            (current, requested) if current == requested => Ok(model),
-            (StateLayout::Translational6, StateLayout::TranslationalMass7) => {
-                Ok(Box::new(MassAugmentedDynamics::new(model)?))
-            }
-            (_, StateLayout::Arbitrary) => Ok(model),
-            (current, requested) => Err(LeibnizError::validation(format!(
-                "requested state layout {:?} is incompatible with model layout {:?}",
-                requested, current
-            ))),
+fn build_model(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+    match spec {
+        ModelSpec::Custom {
+            equations,
+            constants,
+        } => {
+            let expr_refs = equations.iter().map(String::as_str).collect::<Vec<_>>();
+            Ok(Box::new(JitSystem::compile(&expr_refs, constants)?))
         }
-    }
-
-    fn build_maneuver_force_perturbations(
-        maneuver_forces: Vec<ManeuverForceSpec>,
-    ) -> LeibnizResult<Vec<Box<dyn Perturbation>>> {
-        maneuver_forces
-            .into_iter()
-            .map(|force| {
-                Ok(Box::new(ThrustPerturbation::from_maneuver_force(force)?)
-                    as Box<dyn Perturbation>)
-            })
-            .collect()
-    }
-
-    pub(crate) fn build_model(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-        match spec {
-            ModelSpec::Custom {
-                equations,
-                constants,
-            } => {
-                let expr_refs = equations.iter().map(String::as_str).collect::<Vec<_>>();
-                Ok(Box::new(JitSystem::compile(&expr_refs, constants)?))
-            }
-            _ => ModelFactory::build(spec),
-        }
+        _ => ModelFactory::build(spec),
     }
 }
 
@@ -169,7 +164,7 @@ impl DynamicsBuilder {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use super::DynamicsBuilder;
+    use super::prepare_dynamics;
     use crate::{
         bodies::{BodyRegistry, CelestialBody},
         dynamics::{
@@ -284,7 +279,7 @@ mod tests {
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
-    ) -> super::PreparedDynamics {
+    ) -> super::PreparedDynamics<'static> {
         let validated = Validatable::validate(DynamicsRequest::new(
             model,
             environment,
@@ -293,7 +288,7 @@ mod tests {
             state_layout,
         ))
         .expect("dynamics request should validate");
-        DynamicsBuilder::prepare(validated).expect("dynamics request should prepare")
+        prepare_dynamics(validated).expect("dynamics request should prepare")
     }
 
     fn rhs(model: &dyn PropagationDynamics, t: f64, state: &[f64]) -> Vec<f64> {
@@ -553,7 +548,7 @@ mod tests {
         ))
         .expect("dynamics request should validate");
 
-        let err = match DynamicsBuilder::prepare(validated) {
+        let err = match prepare_dynamics(validated) {
             Ok(_) => panic!("arbitrary models should not relabel into Translational6"),
             Err(err) => err,
         };
@@ -589,7 +584,7 @@ mod tests {
         ))
         .expect("dynamics request should validate");
 
-        let err = match DynamicsBuilder::prepare(validated) {
+        let err = match prepare_dynamics(validated) {
             Ok(_) => panic!("arbitrary-layout maneuver force should be rejected"),
             Err(err) => err,
         };

@@ -306,19 +306,11 @@ impl Cr3bpService {
         detection.segment_refine = 4;
         let spec = ManifoldConnectionsSpec {
             source: ManifoldConnectionsBranchSpec {
-                trajectories: source
-                    .trajectories
-                    .iter()
-                    .map(|traj| traj.samples.clone())
-                    .collect(),
+                trajectories: source.trajectories.clone(),
                 time_direction: source.time_direction,
             },
             target: ManifoldConnectionsBranchSpec {
-                trajectories: target
-                    .trajectories
-                    .iter()
-                    .map(|traj| traj.samples.clone())
-                    .collect(),
+                trajectories: target.trajectories.clone(),
                 time_direction: target.time_direction,
             },
             section: ManifoldConnectionsSectionSpec {

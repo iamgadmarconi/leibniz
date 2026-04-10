@@ -21,8 +21,7 @@ pub use hamiltonian::HamiltonianModel;
 pub use nbody_builder::{NBodyBodySpec, NBodyEphemerisData, build_nbody_ephemeris_from_registry};
 use perturbations::AccelTermSample;
 pub(crate) use request::{DynamicsRequest, ManeuverForceSpec, build_n_body_model_spec};
-pub use service::DynamicsBuilder;
-pub(crate) use service::PreparedDynamics;
+pub(crate) use service::{PreparedDynamics, prepare_dynamics};
 pub use state::{
     DynamicsState, TranslationalMassState7, TranslationalState6, TypedDynamics,
     TypedDynamicsAdapter, VariationalState42,
@@ -66,4 +65,24 @@ impl<T> PropagationDynamics for T where T: DynamicsModel + AccelDiagnosticsProvi
 
 pub fn list_models() -> &'static [ModelDescriptor] {
     ModelFactory::descriptors()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn source_avoids_reserved_builder_naming_for_dynamics_preparation() {
+        let reserved = ["Dynamics", "Builder"].concat();
+
+        for source in [
+            include_str!("mod.rs"),
+            include_str!("service.rs"),
+            include_str!("request.rs"),
+            include_str!("catalog.rs"),
+        ] {
+            assert!(
+                !source.contains(&reserved),
+                "dynamics preparation should not use the reserved builder name",
+            );
+        }
+    }
 }

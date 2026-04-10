@@ -4,7 +4,6 @@ use std::sync::Arc;
 use super::guidance::SharedGuidanceLaw;
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    integrators::IntegrationResult,
     numerics::math::norm3,
     validation::{
         Validatable, Validated, require_all_finite, require_finite, require_positive_finite,
@@ -514,113 +513,6 @@ impl PartialEq<BurnFrame> for FrameReference {
 impl PartialEq<FrameReference> for BurnFrame {
     fn eq(&self, other: &FrameReference) -> bool {
         *self == other.basis
-    }
-}
-
-/// A single leg of a propagated maneuver trajectory (between two burns).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ManeuverLeg {
-    /// Time points (seconds) for this leg.
-    pub(crate) times: Vec<f64>,
-    /// Flattened state vectors (length = times.len() * dim).
-    pub(crate) states_flat: Vec<f64>,
-    /// Flattened derivatives aligned with `states_flat`.
-    pub(crate) derivatives_flat: Vec<f64>,
-}
-
-/// Summary of a finite burn execution inside a maneuver sequence.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct FiniteBurnExecution {
-    /// Command index within the original maneuver plan.
-    pub(crate) command_index: usize,
-    /// Epoch at which the finite burn started.
-    pub(crate) start_time: f64,
-    /// Epoch at which the finite burn ended.
-    pub(crate) end_time: f64,
-    /// Actual integrated burn duration in seconds.
-    pub(crate) actual_duration_s: f64,
-    /// Propellant consumed during the burn.
-    pub(crate) fuel_consumed_kg: f64,
-    /// Achieved inertial delta-v magnitude across the burn segment.
-    pub(crate) achieved_delta_v: f64,
-}
-
-/// Result of propagating a trajectory with maneuvers.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ManeuverTrajectory {
-    /// Trajectory legs between burns.
-    pub(crate) legs: Vec<ManeuverLeg>,
-    /// Symbolic burn commands that were applied.
-    pub(crate) burns: Vec<ImpulsiveBurnSpec>,
-    /// Execution epochs matching `burns` by index.
-    pub(crate) burn_epochs: Vec<f64>,
-    /// Total delta-V (km/s).
-    pub(crate) total_delta_v: f64,
-    /// State vector after all propagation and burns are applied.
-    pub(crate) final_state: Vec<f64>,
-    /// Whether an event was detected during propagation.
-    pub(crate) event_hit: bool,
-    /// Time at which the event was detected (if any).
-    pub(crate) event_time: Option<f64>,
-    /// State at the event crossing (if any).
-    pub(crate) event_state: Option<Vec<f64>>,
-    /// Edge direction of the event crossing (if any).
-    pub(crate) event_edge: Option<crate::events::EventEdge>,
-    /// Switching function value at the event crossing (if any).
-    pub(crate) event_value: Option<f64>,
-    /// Accepted integration steps accumulated across maneuver segments.
-    pub(crate) accepted_steps: usize,
-    /// Rejected integration steps accumulated across maneuver segments.
-    pub(crate) rejected_steps: usize,
-    /// Indices of burns whose event triggers were never resolved.
-    pub(crate) unresolved_burns: Vec<usize>,
-    /// Metadata for executed finite burns.
-    pub(crate) finite_burns: Vec<FiniteBurnExecution>,
-}
-
-impl ManeuverTrajectory {
-    /// Convert to IntegrationResult for compatibility with integrator output format.
-    pub(crate) fn to_integration_result(&self) -> IntegrationResult {
-        let dim = self
-            .legs
-            .iter()
-            .find_map(|leg| {
-                if leg.times.is_empty() {
-                    None
-                } else {
-                    Some(leg.states_flat.len() / leg.times.len())
-                }
-            })
-            .unwrap_or(self.final_state.len());
-        let mut times = Vec::new();
-        let mut states_flat = Vec::new();
-        let mut derivatives_flat = Vec::new();
-
-        for leg in &self.legs {
-            for (i, &t) in leg.times.iter().enumerate() {
-                times.push(t);
-                let state_start = i * dim;
-                let state_end = state_start + dim;
-                states_flat.extend_from_slice(&leg.states_flat[state_start..state_end]);
-                derivatives_flat.extend_from_slice(&leg.derivatives_flat[state_start..state_end]);
-            }
-        }
-
-        IntegrationResult {
-            dim,
-            times,
-            states_flat,
-            derivatives_flat,
-            internal_times: None,
-            internal_states_flat: None,
-            accepted_steps: self.accepted_steps,
-            rejected_steps: self.rejected_steps,
-            event_hit: self.event_hit,
-            event_time: self.event_time,
-            event_state: self.event_state.clone(),
-            event_edge: self.event_edge,
-            event_value: self.event_value,
-        }
     }
 }
 

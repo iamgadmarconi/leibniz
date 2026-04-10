@@ -75,6 +75,6 @@ pub(crate) struct PreparedFiniteCommand {
     pub(crate) command_index: usize,
     pub(crate) trigger: PreparedBurnTrigger,
     pub(crate) duration: PreparedFiniteBurnDuration,
-    pub(crate) dynamics: PreparedDynamics,
+    pub(crate) dynamics: PreparedDynamics<'static>,
     pub(crate) dry_mass_kg: f64,
 }

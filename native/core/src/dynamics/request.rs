@@ -126,7 +126,7 @@ mod tests {
     use crate::{
         bodies::{BodyRegistry, CelestialBody},
         dynamics::{
-            DynamicsBuilder, ModelSpec,
+            ModelSpec, prepare_dynamics,
             providers::{ResolvedDynamicsData, ResolvedEnvironment},
         },
         units::GravParam,
@@ -160,8 +160,7 @@ mod tests {
         ))
         .expect("dynamics request should validate");
 
-        let prepared =
-            DynamicsBuilder::prepare(validated).expect("dynamics request should prepare");
+        let prepared = prepare_dynamics(validated).expect("dynamics request should prepare");
 
         assert_eq!(prepared.model.dim(), 6);
     }

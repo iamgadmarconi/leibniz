@@ -20,7 +20,8 @@ use crate::{
     numerics::math::{add_scaled6, mul_mat6_vec6, normalize6},
     propagation,
     propagation::{events::EventOptions, request::NativeEventConfig, service::PropagationService},
-    transfers::manifold::{TrajectoryStateSamples, TrajectoryTimeDirection},
+    trajectory::Trajectory,
+    transfers::manifold::TrajectoryTimeDirection,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,15 +68,9 @@ pub struct Cr3bpManifoldRequest {
 }
 
 #[derive(Debug, Clone)]
-pub struct GeneratedTrajectory {
-    pub id: String,
-    pub samples: TrajectoryStateSamples,
-}
-
-#[derive(Debug, Clone)]
 pub struct Cr3bpManifoldResult {
     pub corrected_orbit: CorrectedInitialCondition,
-    pub trajectories: Vec<GeneratedTrajectory>,
+    pub trajectories: Vec<Trajectory>,
     pub success_rate: f64,
     pub time_direction: TrajectoryTimeDirection,
 }
@@ -111,7 +106,7 @@ pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpMa
     };
 
     let mut trajectories = Vec::new();
-    for (index, sample) in variational_samples.iter().enumerate() {
+    for sample in &variational_samples {
         let state = physical_state(sample)?;
         let stm = sample_stm(sample)?;
         let transported = normalize6(mul_mat6_vec6(&stm, &eigenvector));
@@ -120,17 +115,14 @@ pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpMa
             &transported,
             request.direction.sign() * request.displacement,
         );
-        let samples = propagate_branch(
+        let trajectory = propagate_branch(
             request.mu,
             perturbed,
             &branch_times,
             request.stable,
             request,
         )?;
-        trajectories.push(GeneratedTrajectory {
-            id: format!("M{}", index + 1),
-            samples,
-        });
+        trajectories.push(trajectory);
     }
 
     let success_rate = if fractions.is_empty() {
@@ -243,7 +235,7 @@ fn propagate_branch(
     t_eval: &[f64],
     reversed_time: bool,
     request: Cr3bpManifoldRequest,
-) -> LeibnizResult<TrajectoryStateSamples> {
+) -> LeibnizResult<Trajectory> {
     let model: Box<dyn PropagationDynamics> = if reversed_time {
         Box::new(TimeReversedCr3bp { mu })
     } else {
@@ -259,9 +251,7 @@ fn propagate_branch(
         ManeuverPlan::default(),
     )?;
     let result = PropagationService::run(prepared)?;
-    let states = unpack_states::<6>(result.trajectory.states_flat())?;
-    let times = result.trajectory.times().to_vec();
-    Ok(TrajectoryStateSamples { times, states })
+    Ok(result.trajectory)
 }
 
 fn final_monodromy(samples: &[[f64; 42]]) -> LeibnizResult<[f64; 36]> {
@@ -398,11 +388,12 @@ impl AccelDiagnosticsProvider for VariationalPropagationModel {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{dynamics::context::UnitSystem, state_layout::StateLayout};
 
     const MU: f64 = 0.012150585609624;
 
     #[test]
-    fn manifold_generation_runs_for_simple_lyapunov_case() {
+    fn manifold_generation_returns_canonical_trajectory_history() {
         let result = generate_manifold(Cr3bpManifoldRequest {
             mu: MU,
             family: Cr3bpPeriodicOrbitFamily::Lyapunov,
@@ -424,5 +415,13 @@ mod tests {
         })
         .unwrap();
         assert!(!result.trajectories.is_empty());
+        let trajectory = &result.trajectories[0];
+        assert_eq!(trajectory.units(), UnitSystem::Nondimensional);
+        assert_eq!(
+            trajectory.metadata().state_layout,
+            StateLayout::Translational6
+        );
+        assert!(trajectory.frame().is_synodic());
+        assert!(trajectory.n_points() >= 2);
     }
 }

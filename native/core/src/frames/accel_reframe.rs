@@ -21,7 +21,7 @@ use crate::{
 /// Rotation matrices depend on the frame and body ephemeris (or the
 /// reference trajectory for LVLH), **not** on per-spacecraft diagnostics.
 /// The batch function computes them once and applies to every trajectory.
-pub struct BatchAccelReframeRequest<'a> {
+pub(crate) struct BatchAccelReframeRequest<'a> {
     pub frame: &'a Frame,
     pub body_ephemeris: &'a FrameBundle,
     pub ephemeris_times: &'a [f64],
@@ -44,7 +44,7 @@ pub struct BatchAccelReframeRequest<'a> {
 /// Each spacecraft may have different sample times (e.g. different adaptive
 /// step sizes), so matrices are computed per unique sample-time set.  In
 /// practice most simulations share a single set.
-pub fn batch_reframe_accel_diagnostics(
+pub(crate) fn batch_reframe_accel_diagnostics(
     ctx: &Context<'_>,
     request: &BatchAccelReframeRequest<'_>,
 ) -> LeibnizResult<Vec<Option<AccelDiagnostics>>> {
@@ -121,7 +121,7 @@ pub fn batch_reframe_accel_diagnostics(
 /// once via [`orientation::rotation_between`], then applies it to every
 /// sample in the diagnostics.  This is the right tool for fixed-orientation
 /// frame pairs (e.g. J2000 → ECLIPJ2000).
-pub fn reframe_accel_constant(
+pub(crate) fn reframe_accel_constant(
     ctx: &Context<'_>,
     diagnostics: &AccelDiagnostics,
     from_axes: &FrameAxes,
