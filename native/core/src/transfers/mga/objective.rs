@@ -1,26 +1,26 @@
 use super::{
-    domain::MgaMissionMode, ephemeris::BodyEphemerisTable, problem::MgaKernelProblem,
-    results::MgaResult, variables::MgaVariables,
+    domain::MgaMissionMode, problem::MgaKernelProblem, results::MgaResult, variables::MgaVariables,
 };
 
 pub(super) fn terminal_arrival_cost(
     v_inf_arrival: f64,
-    arrival_body: &BodyEphemerisTable,
+    arrival_mu: f64,
+    arrival_radius_km: f64,
     problem: &MgaKernelProblem,
 ) -> Option<f64> {
     match problem.mission_mode {
         MgaMissionMode::OrbitInsertion | MgaMissionMode::TotalDvOrbitInsertion => {
-            let rp_target = arrival_body.radius_km + *problem.arrival_altitude_km;
+            let rp_target = arrival_radius_km + *problem.arrival_altitude_km;
             let e_target = problem.arrival_eccentricity;
             if !rp_target.is_finite()
-                || rp_target <= arrival_body.radius_km
+                || rp_target <= arrival_radius_km
                 || !(0.0..1.0).contains(&e_target)
             {
                 return None;
             }
-            let v_per = (v_inf_arrival * v_inf_arrival + 2.0 * arrival_body.mu / rp_target).sqrt();
+            let v_per = (v_inf_arrival * v_inf_arrival + 2.0 * arrival_mu / rp_target).sqrt();
             let capture_term =
-                2.0 * arrival_body.mu / rp_target - arrival_body.mu / rp_target * (1.0 - e_target);
+                2.0 * arrival_mu / rp_target - arrival_mu / rp_target * (1.0 - e_target);
             if capture_term <= 0.0 || !capture_term.is_finite() {
                 return None;
             }

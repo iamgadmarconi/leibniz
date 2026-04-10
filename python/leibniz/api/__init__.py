@@ -7,7 +7,7 @@ from .transfers import Transfer
 from .cr3bp import CR3BP
 from .frames import Frames
 from .objectives import circularize, constraints, set_apoapsis, set_periapsis
-from .planner import Planner
+from .planner import BurnTrigger, EventTrigger, ImpulsiveBurn, ManeuverCommand, ManeuverPlan, Planner
 from .elements import KeplerianElements
 
 __all__ = [
@@ -28,5 +28,10 @@ __all__ = [
     "set_apoapsis",
     "set_periapsis",
     "Planner",
+    "ManeuverPlan",
+    "ManeuverCommand",
+    "BurnTrigger",
+    "EventTrigger",
+    "ImpulsiveBurn",
     "KeplerianElements",
 ]

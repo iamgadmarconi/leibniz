@@ -142,19 +142,23 @@ pub(super) fn evaluate_mga_trajectory(
     let Some(last_body_idx) = sequence.body_indices.last() else {
         return infeasible_result(vars, problem);
     };
-    let arr_body = match provider.body(*last_body_idx) {
-        Ok(body) => body,
-        Err(_) => return infeasible_result(vars, problem),
+    let (arrival_body_id, arrival_mu, arrival_radius_km) = match provider.body(*last_body_idx) {
+        Ok(body) => (body.body_id.as_str(), body.mu, body.radius_km),
+        Err(_) => match problem.custom_target.as_ref() {
+            Some(target) => (target.body_id.as_str(), target.mu, target.radius_km),
+            None => return infeasible_result(vars, problem),
+        },
     };
     if problem.mission_mode == MgaMissionMode::AsteroidTarget
-        && !is_asteroid_body_id(&arr_body.body_id)
+        && !is_asteroid_body_id(arrival_body_id)
     {
         return infeasible_result(vars, problem);
     }
-    let arrival_dv = match terminal_arrival_cost(v_inf_arrival, arr_body, problem) {
-        Some(cost) => cost,
-        None => return infeasible_result(vars, problem),
-    };
+    let arrival_dv =
+        match terminal_arrival_cost(v_inf_arrival, arrival_mu, arrival_radius_km, problem) {
+            Some(cost) => cost,
+            None => return infeasible_result(vars, problem),
+        };
     let onboard_dv = total_flyby_dv + arrival_dv;
 
     let mut objective_penalty = flyby_penalty;

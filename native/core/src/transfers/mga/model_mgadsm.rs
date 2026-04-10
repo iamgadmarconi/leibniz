@@ -81,10 +81,6 @@ pub(super) fn evaluate_mgadsm_trajectory(
             Err(_) => return infeasible_result(vars, problem),
         };
         let arr_body_idx = sequence.body_indices[i + 1];
-        let arr_body = match provider.body(arr_body_idx) {
-            Ok(body) => body,
-            Err(_) => return infeasible_result(vars, problem),
-        };
         let arr_body_state = match provider.state_at(arr_body_idx, encounter_epochs[i + 1]) {
             Ok(state) => state,
             Err(_) => return infeasible_result(vars, problem),
@@ -110,6 +106,10 @@ pub(super) fn evaluate_mgadsm_trajectory(
         total_dsm_dv += leg_result.dsm_dv_mag;
 
         if i < n_flybys {
+            let arr_body = match provider.body(arr_body_idx) {
+                Ok(body) => body,
+                Err(_) => return infeasible_result(vars, problem),
+            };
             let periapsis_radius = vars.rp[i].raw();
             if periapsis_radius < arr_body.minimum_flyby_radius() {
                 return infeasible_result(vars, problem);
@@ -172,19 +172,33 @@ pub(super) fn evaluate_mgadsm_trajectory(
     let Some(last_body_idx) = sequence.body_indices.last() else {
         return infeasible_result(vars, problem);
     };
-    let arr_body = match provider.body(*last_body_idx) {
-        Ok(body) => body,
-        Err(_) => return infeasible_result(vars, problem),
-    };
+    let (arrival_body_id, arrival_mu, arrival_radius_km, arrival_minimum_flyby_radius) =
+        match provider.body(*last_body_idx) {
+            Ok(body) => (
+                body.body_id.as_str(),
+                body.mu,
+                body.radius_km,
+                body.minimum_flyby_radius(),
+            ),
+            Err(_) => match problem.custom_target.as_ref() {
+                Some(target) => (
+                    target.body_id.as_str(),
+                    target.mu,
+                    target.radius_km,
+                    target.radius_km + target.min_flyby_altitude_km,
+                ),
+                None => return infeasible_result(vars, problem),
+            },
+        };
     if problem.mission_mode == MgaMissionMode::AsteroidTarget
-        && !is_asteroid_body_id(&arr_body.body_id)
+        && !is_asteroid_body_id(arrival_body_id)
     {
         return infeasible_result(vars, problem);
-    }
+    };
 
     let arrival_dv = match problem.mission_mode {
         MgaMissionMode::TimeToAus => 0.0,
-        _ => match terminal_arrival_cost(v_inf_arrival, arr_body, problem) {
+        _ => match terminal_arrival_cost(v_inf_arrival, arrival_mu, arrival_radius_km, problem) {
             Some(cost) => cost,
             None => return infeasible_result(vars, problem),
         },
@@ -213,7 +227,8 @@ pub(super) fn evaluate_mgadsm_trajectory(
             workspace,
             &leg_results,
             &dv_breakdown,
-            arr_body,
+            arrival_mu,
+            arrival_minimum_flyby_radius,
             n_flybys,
         ) {
             Ok(value) => value,
@@ -252,7 +267,8 @@ fn evaluate_time_to_aus(
     workspace: &MgaEvaluationWorkspace,
     leg_results: &[super::results::MgaLegResult],
     dv_breakdown: &[f64],
-    arrival_body: &super::ephemeris::BodyEphemerisTable,
+    arrival_mu: f64,
+    arrival_minimum_flyby_radius: f64,
     n_flybys: usize,
 ) -> Result<f64, ()> {
     let Some(config) = problem.time_to_aus else {
@@ -265,7 +281,7 @@ fn evaluate_time_to_aus(
         final_body_state[5],
     ];
     let terminal_rp = vars.rp[n_flybys].raw();
-    if terminal_rp < arrival_body.minimum_flyby_radius() {
+    if terminal_rp < arrival_minimum_flyby_radius {
         return Err(());
     }
     let terminal_flyby = match flyby::unpowered_flyby_gtop(
@@ -276,7 +292,7 @@ fn evaluate_time_to_aus(
         final_body_velocity,
         terminal_rp,
         vars.gamma[n_flybys],
-        arrival_body.mu,
+        arrival_mu,
     ) {
         Ok(result) => result,
         Err(_) => return Err(()),

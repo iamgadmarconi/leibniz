@@ -81,20 +81,72 @@ class AccelerationDiagnosticsConfig:
 class PropagationResult:
     """Result of a single propagation: trajectory + optional diagnostics."""
 
-    def __init__(
-        self,
-        trajectory: _native.Trajectory,
-        acceleration_diagnostics: _native.AccelerationDiagnostics | None = None,
-        resolved_maneuver_epochs: list[float] | None = None,
-    ) -> None:
-        self.trajectory = trajectory
-        self.acceleration_diagnostics = acceleration_diagnostics
-        self.resolved_maneuver_epochs = resolved_maneuver_epochs
+    def __init__(self, native_result) -> None:
+        self._native_result = native_result
+
+    @property
+    def native(self):
+        return self._native_result
+
+    @property
+    def trajectory(self) -> _native.Trajectory:
+        return self._native_result.trajectory
+
+    @property
+    def acceleration_diagnostics(self):
+        return getattr(self._native_result, "accel_diagnostics", None)
+
+    @property
+    def maneuver_report(self):
+        return getattr(self._native_result, "maneuver_report", None)
+
+    @property
+    def accepted_steps(self) -> int:
+        return int(getattr(self._native_result, "accepted_steps", 0))
+
+    @property
+    def rejected_steps(self) -> int:
+        return int(getattr(self._native_result, "rejected_steps", 0))
+
+    @property
+    def event_hit(self) -> bool:
+        return bool(getattr(self._native_result, "event_hit", False))
+
+    @property
+    def event_time(self) -> float | None:
+        return getattr(self._native_result, "event_time", None)
+
+    @property
+    def event_state(self):
+        return getattr(self._native_result, "event_state", None)
+
+    @property
+    def event_edge(self):
+        return getattr(self._native_result, "event_edge", None)
+
+    @property
+    def event_value(self):
+        return getattr(self._native_result, "event_value", None)
+
+    @property
+    def resolved_maneuver_epochs(self) -> list[float] | None:
+        resolved_epochs = getattr(self._native_result, "resolved_maneuver_epochs", None)
+        if resolved_epochs is None:
+            return None
+        if hasattr(resolved_epochs, "tolist"):
+            resolved_epochs = resolved_epochs.tolist()
+        if not resolved_epochs:
+            return None
+        return [float(epoch) for epoch in resolved_epochs]
 
     def __repr__(self) -> str:
         diag = "with diagnostics" if self.acceleration_diagnostics else "no diagnostics"
-        burns = f", {len(self.resolved_maneuver_epochs)} burns" if self.resolved_maneuver_epochs else ""
-        return f"PropagationResult({self.trajectory.n_points} points, {diag}{burns})"
+        maneuvers = (
+            f", {len(self.resolved_maneuver_epochs)} maneuvers"
+            if self.resolved_maneuver_epochs
+            else ""
+        )
+        return f"PropagationResult({self.trajectory.n_points} points, {diag}{maneuvers})"
 
 class Propagator:
     """Stateless propagation engine.
@@ -231,18 +283,7 @@ class Propagator:
             if native_result is None:
                 error_msg = batch_result.errors[idx]
                 raise ValidationError(f"Propagation failed for '{sc.name}': {error_msg}")
-            resolved_epochs = native_result.resolved_maneuver_epochs
-            if hasattr(resolved_epochs, "tolist"):
-                resolved_epochs = resolved_epochs.tolist()
-            if resolved_epochs and len(resolved_epochs) > 0:
-                resolved_epochs = [float(e) for e in resolved_epochs]
-            else:
-                resolved_epochs = None
-            results.append(PropagationResult(
-                trajectory=native_result.trajectory,
-                acceleration_diagnostics=native_result.accel_diagnostics,
-                resolved_maneuver_epochs=resolved_epochs,
-            ))
+            results.append(PropagationResult(native_result))
 
         return results
 

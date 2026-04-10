@@ -8,6 +8,12 @@ pub struct TranslationalState6 {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TranslationalMassState7 {
+    pub translational: TranslationalState6,
+    pub mass_kg: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct VariationalState42 {
     pub base: TranslationalState6,
     pub stm_flat: [f64; 36],
@@ -44,6 +50,37 @@ impl DynamicsState for TranslationalState6 {
             self.velocity[0],
             self.velocity[1],
             self.velocity[2],
+        ]
+    }
+}
+
+impl DynamicsState for TranslationalMassState7 {
+    const DIM: usize = 7;
+
+    fn layout() -> StateLayout {
+        StateLayout::TranslationalMass7
+    }
+
+    fn decode(values: &[f64]) -> LeibnizResult<Self> {
+        validate_state_len("translational mass state", values.len(), Self::DIM)?;
+        Ok(Self {
+            translational: TranslationalState6 {
+                position: [values[0], values[1], values[2]],
+                velocity: [values[3], values[4], values[5]],
+            },
+            mass_kg: values[6],
+        })
+    }
+
+    fn encode(&self) -> Vec<f64> {
+        vec![
+            self.translational.position[0],
+            self.translational.position[1],
+            self.translational.position[2],
+            self.translational.velocity[0],
+            self.translational.velocity[1],
+            self.translational.velocity[2],
+            self.mass_kg,
         ]
     }
 }
@@ -160,7 +197,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        DynamicsState, StateLayout, TranslationalState6, TypedDynamicsAdapter, VariationalState42,
+        DynamicsState, StateLayout, TranslationalMassState7, TranslationalState6,
+        TypedDynamicsAdapter, VariationalState42,
     };
     use crate::dynamics::{DynamicsModel, cr3bp::Cr3bp, n_body::NBody, two_body::TwoBody};
 
@@ -201,6 +239,28 @@ mod tests {
 
         assert_eq!(VariationalState42::DIM, 42);
         assert_eq!(VariationalState42::layout(), StateLayout::Variational42);
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.encode(), encoded);
+    }
+
+    #[test]
+    fn translational_mass_state7_round_trips_through_flat_state() {
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [7000.0, -120.0, 35.0],
+                velocity: [0.5, 7.4, -1.2],
+            },
+            mass_kg: 523.5,
+        };
+
+        let encoded = state.encode();
+        let decoded = TranslationalMassState7::decode(&encoded).expect("state should decode");
+
+        assert_eq!(TranslationalMassState7::DIM, 7);
+        assert_eq!(
+            TranslationalMassState7::layout(),
+            StateLayout::TranslationalMass7
+        );
         assert_eq!(decoded, state);
         assert_eq!(decoded.encode(), encoded);
     }

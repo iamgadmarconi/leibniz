@@ -75,8 +75,16 @@ def _dummy_native_batch_result(num_points: int = 2):
     if num_points != 2:
         trajectory = trajectory.resample(num_points)
     native_result = SimpleNamespace(
+        accepted_steps=2,
+        rejected_steps=0,
+        event_hit=False,
+        event_time=None,
+        event_state=None,
+        event_edge=None,
+        event_value=None,
         trajectory=trajectory,
         accel_diagnostics=None,
+        maneuver_report=None,
         resolved_maneuver_epochs=np.array([], dtype=np.float64),
     )
     return SimpleNamespace(results=[native_result], errors=[None])
@@ -283,6 +291,33 @@ class TestPropagate:
         )
         assert "50 points" in repr(result)
         assert "no diagnostics" in repr(result)
+
+    def test_propagation_result_exposes_native_maneuver_report(self, monkeypatch):
+        report = SimpleNamespace(
+            outcomes=[],
+            total_delta_v_mps=120.0,
+            unresolved_command_count=0,
+        )
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            native_result = _dummy_native_batch_result().results[0]
+            native_result.maneuver_report = report
+            native_result.resolved_maneuver_epochs = np.array([3000.0], dtype=np.float64)
+            return SimpleNamespace(results=[native_result], errors=[None])
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+
+        result = Propagator().propagate(
+            _leo_scenario(),
+            _leo_spacecraft(),
+            _leo_state(),
+            time_span=(0.0, 1.0),
+            num_points=2,
+            ctx=_ctx(),
+        )
+
+        assert result.maneuver_report is report
+        assert result.resolved_maneuver_epochs == [3000.0]
 
 
 class TestPropagateBatch:

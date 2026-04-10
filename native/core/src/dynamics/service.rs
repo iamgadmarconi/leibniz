@@ -4,6 +4,7 @@ use super::{
     perturbations::{Perturbation, build_many, compose_dynamics, thrust::ThrustPerturbation},
     providers::ResolvedEnvironment,
     request::DynamicsRequest,
+    state::{DynamicsState, TranslationalMassState7},
 };
 use crate::{
     errors::{LeibnizError, LeibnizResult},
@@ -71,13 +72,24 @@ impl super::DynamicsModel for MassAugmentedDynamics {
     }
 
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        if y.len() != 7 || dy.len() != 7 {
+        let state = TranslationalMassState7::decode(y)?;
+        if dy.len() != TranslationalMassState7::DIM {
             return Err(LeibnizError::validation(
-                "mass-augmented dynamics requires 7-element state and derivative buffers",
+                "mass-augmented dynamics requires a 7-element derivative buffer",
             ));
         }
         dy.fill(0.0);
-        self.base.rhs(t, &y[..6], &mut dy[..6])?;
+        let base_state = [
+            state.translational.position[0],
+            state.translational.position[1],
+            state.translational.position[2],
+            state.translational.velocity[0],
+            state.translational.velocity[1],
+            state.translational.velocity[2],
+        ];
+        let mut translational_dy = [0.0; 6];
+        self.base.rhs(t, &base_state, &mut translational_dy)?;
+        dy[..6].copy_from_slice(&translational_dy);
         Ok(())
     }
 
@@ -92,10 +104,18 @@ impl AccelDiagnosticsProvider for MassAugmentedDynamics {
     }
 
     fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<super::perturbations::AccelTermSample>) {
-        if y.len() < 6 {
+        let Ok(state) = TranslationalMassState7::decode(y) else {
             return;
-        }
-        self.base.accel_terms(t, &y[..6], out);
+        };
+        let base_state = [
+            state.translational.position[0],
+            state.translational.position[1],
+            state.translational.position[2],
+            state.translational.velocity[0],
+            state.translational.velocity[1],
+            state.translational.velocity[2],
+        ];
+        self.base.accel_terms(t, &base_state, out);
     }
 }
 
@@ -563,6 +583,42 @@ mod tests {
             prepared.environment.dynamics(),
             ResolvedDynamicsData::None
         ));
+    }
+
+    #[test]
+    fn maneuver_force_rejects_arbitrary_layout_models() {
+        let validated = Validatable::validate(DynamicsRequest::new(
+            ModelSpec::Custom {
+                equations: vec!["y[1]".into(), "-y[0]".into()],
+                constants: HashMap::new(),
+            },
+            ResolvedEnvironment::unresolved(),
+            Vec::new(),
+            vec![ManeuverForceSpec::Thrust(
+                super::super::request::ThrustForceConfig {
+                    propulsion: propulsion_system(10.0, 2000.0, 200.0),
+                    throttles: vec![1.0],
+                    guidance: Arc::new(FixedGuidance {
+                        direction: [0.0, 1.0, 0.0],
+                        throttle: 1.0,
+                    }),
+                    reference_mass_kg: 100.0,
+                },
+            )],
+            StateLayout::Arbitrary,
+        ))
+        .expect("dynamics request should validate");
+
+        let err = match DynamicsBuilder::prepare(validated) {
+            Ok(_) => panic!("arbitrary-layout maneuver force should be rejected"),
+            Err(err) => err,
+        };
+
+        assert!(
+            err.to_string()
+                .contains("translational 6-state or translational-mass 7-state model"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

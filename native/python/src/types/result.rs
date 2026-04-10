@@ -1,10 +1,162 @@
 use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array3};
-use pyo3::{prelude::*, types::PyDict};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyList},
+};
 
 use crate::{
     bindings::{py_arrays::flat_to_pyarray2, py_errors::to_py_err},
     types::{context::PyContext, trajectory::Trajectory},
 };
+
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct ManeuverOutcome {
+    pub(crate) command_index: usize,
+    pub(crate) kind: String,
+    pub(crate) status: String,
+    pub(crate) scheduled_epoch_et: Option<f64>,
+    pub(crate) executed_epoch_et: Option<f64>,
+    pub(crate) delta_v_mps: Option<[f64; 3]>,
+    pub(crate) mass_delta_kg: Option<f64>,
+    pub(crate) message: Option<String>,
+}
+
+#[pymethods]
+impl ManeuverOutcome {
+    #[getter]
+    fn command_index(&self) -> usize {
+        self.command_index
+    }
+
+    #[getter]
+    fn kind(&self) -> String {
+        self.kind.clone()
+    }
+
+    #[getter]
+    fn status(&self) -> String {
+        self.status.clone()
+    }
+
+    #[getter]
+    fn scheduled_epoch_et(&self) -> Option<f64> {
+        self.scheduled_epoch_et
+    }
+
+    #[getter]
+    fn executed_epoch_et(&self) -> Option<f64> {
+        self.executed_epoch_et
+    }
+
+    #[getter]
+    fn delta_v_mps<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.delta_v_mps
+            .map(|delta_v| PyArray1::from_vec(py, delta_v.to_vec()))
+    }
+
+    #[getter]
+    fn mass_delta_kg(&self) -> Option<f64> {
+        self.mass_delta_kg
+    }
+
+    #[getter]
+    fn message(&self) -> Option<String> {
+        self.message.clone()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("command_index", self.command_index)?;
+        d.set_item("kind", self.kind.clone())?;
+        d.set_item("status", self.status.clone())?;
+        d.set_item("scheduled_epoch_et", self.scheduled_epoch_et)?;
+        d.set_item("executed_epoch_et", self.executed_epoch_et)?;
+        d.set_item("mass_delta_kg", self.mass_delta_kg)?;
+        d.set_item("message", self.message.clone())?;
+        if self.delta_v_mps.is_some() {
+            d.set_item("delta_v_mps", self.delta_v_mps(py))?;
+        }
+        Ok(d)
+    }
+}
+
+impl ManeuverOutcome {
+    fn from_core(outcome: native_core::propagation::ManeuverOutcome) -> Self {
+        Self {
+            command_index: outcome.command_index,
+            kind: match outcome.kind {
+                native_core::propagation::ManeuverOutcomeKind::Impulsive => "impulsive".to_string(),
+                native_core::propagation::ManeuverOutcomeKind::Finite => "finite".to_string(),
+            },
+            status: match outcome.status {
+                native_core::propagation::ManeuverOutcomeStatus::Executed => "executed".to_string(),
+                native_core::propagation::ManeuverOutcomeStatus::Unresolved => {
+                    "unresolved".to_string()
+                }
+                native_core::propagation::ManeuverOutcomeStatus::Skipped => "skipped".to_string(),
+            },
+            scheduled_epoch_et: outcome.scheduled_epoch_et,
+            executed_epoch_et: outcome.executed_epoch_et,
+            delta_v_mps: outcome.delta_v_mps,
+            mass_delta_kg: outcome.mass_delta_kg,
+            message: outcome.message,
+        }
+    }
+}
+
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct ManeuverExecutionReport {
+    pub(crate) outcomes: Vec<ManeuverOutcome>,
+    pub(crate) total_delta_v_mps: f64,
+    pub(crate) unresolved_command_count: usize,
+}
+
+#[pymethods]
+impl ManeuverExecutionReport {
+    #[getter]
+    fn outcomes(&self) -> Vec<ManeuverOutcome> {
+        self.outcomes.clone()
+    }
+
+    #[getter]
+    fn total_delta_v_mps(&self) -> f64 {
+        self.total_delta_v_mps
+    }
+
+    #[getter]
+    fn unresolved_command_count(&self) -> usize {
+        self.unresolved_command_count
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        let outcomes = PyList::empty(py);
+        for outcome in &self.outcomes {
+            let outcome = Py::new(py, outcome.clone())?;
+            outcomes.append(outcome.bind(py).call_method0("to_dict")?)?;
+        }
+        d.set_item("outcomes", outcomes)?;
+        d.set_item("total_delta_v_mps", self.total_delta_v_mps)?;
+        d.set_item("unresolved_command_count", self.unresolved_command_count)?;
+        Ok(d)
+    }
+}
+
+impl ManeuverExecutionReport {
+    fn from_core(report: native_core::propagation::ManeuverExecutionReport) -> Self {
+        Self {
+            outcomes: report
+                .outcomes
+                .into_iter()
+                .map(ManeuverOutcome::from_core)
+                .collect(),
+            total_delta_v_mps: report.total_delta_v_mps,
+            unresolved_command_count: report.unresolved_command_count,
+        }
+    }
+}
 
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
@@ -16,6 +168,7 @@ pub struct PropagationResult {
     pub(crate) event_state: Option<Vec<f64>>,
     pub(crate) event_edge: Option<String>,
     pub(crate) event_value: Option<f64>,
+    pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
     pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
     pub(crate) resolved_maneuver_epochs: Vec<f64>,
     pub(crate) trajectory: Trajectory,
@@ -88,6 +241,11 @@ impl PropagationResult {
     }
 
     #[getter]
+    fn maneuver_report(&self) -> Option<ManeuverExecutionReport> {
+        self.maneuver_report.clone()
+    }
+
+    #[getter]
     fn dim(&self) -> usize {
         self.trajectory.inner.dim()
     }
@@ -119,6 +277,9 @@ impl PropagationResult {
         d.set_item("event_state", self.event_state(py))?;
         d.set_item("event_edge", &self.event_edge)?;
         d.set_item("event_value", self.event_value)?;
+        if let Some(report) = &self.maneuver_report {
+            d.set_item("maneuver_report", report.to_dict(py)?)?;
+        }
         if let Some(diag) = &self.accel_diagnostics {
             d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
         }
@@ -163,6 +324,7 @@ impl PropagationResult {
             event_state,
             event_edge,
             event_value,
+            maneuver_report: resp.maneuver_report.map(ManeuverExecutionReport::from_core),
             accel_diagnostics: resp
                 .accel_diagnostics
                 .map(AccelerationDiagnostics::from_core),
@@ -222,6 +384,10 @@ impl ManeuverResult {
     #[getter]
     fn event_value(&self) -> Option<f64> {
         self.propagation.event_value
+    }
+    #[getter]
+    fn maneuver_report(&self) -> Option<ManeuverExecutionReport> {
+        self.propagation.maneuver_report.clone()
     }
     #[getter]
     fn dim(&self) -> usize {

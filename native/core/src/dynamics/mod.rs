@@ -24,7 +24,8 @@ pub(crate) use request::{DynamicsRequest, ManeuverForceSpec, build_n_body_model_
 pub use service::DynamicsBuilder;
 pub(crate) use service::PreparedDynamics;
 pub use state::{
-    DynamicsState, TranslationalState6, TypedDynamics, TypedDynamicsAdapter, VariationalState42,
+    DynamicsState, TranslationalMassState7, TranslationalState6, TypedDynamics,
+    TypedDynamicsAdapter, VariationalState42,
 };
 pub use variational::{
     StmPropagationOptions, StmPropagationResult, VariationalDynamics, propagate_stm,

@@ -15,7 +15,7 @@ use crate::{
         PreparedFiniteCommand, PreparedImpulsiveCommand, PreparedManeuverCommand,
         PreparedManeuverPlan,
         event_conditions::EventContext,
-        sequence::propagate_prepared_plan_ctx,
+        sequence::{PreparedCommandOutcome, PreparedPlanExecution, propagate_prepared_plan_ctx},
         types::{ManeuverCommand, ManeuverPlan, ManeuverTrajectory},
     },
     observability::run_observed,
@@ -39,9 +39,42 @@ pub struct EventOutcome {
     pub value: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManeuverOutcomeKind {
+    Impulsive,
+    Finite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManeuverOutcomeStatus {
+    Executed,
+    Unresolved,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManeuverOutcome {
+    pub command_index: usize,
+    pub kind: ManeuverOutcomeKind,
+    pub status: ManeuverOutcomeStatus,
+    pub scheduled_epoch_et: Option<f64>,
+    pub executed_epoch_et: Option<f64>,
+    pub delta_v_mps: Option<[f64; 3]>,
+    pub mass_delta_kg: Option<f64>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManeuverExecutionReport {
+    pub outcomes: Vec<ManeuverOutcome>,
+    pub total_delta_v_mps: f64,
+    pub unresolved_command_count: usize,
+}
+
 pub struct PropagationResponse {
     pub trajectory: Trajectory,
     pub event: Option<EventOutcome>,
+    pub maneuver_report: Option<ManeuverExecutionReport>,
     pub accel_diagnostics: Option<AccelDiagnostics>,
     pub resolved_maneuver_epochs: Vec<f64>,
     pub provider_cache_stats: ProviderCacheStats,
@@ -124,6 +157,120 @@ fn should_resample_maneuver_output_to_grid(trajectory: &Trajectory, t_eval: &[f6
     t_eval.len() >= 2 && trajectory.times() != t_eval
 }
 
+fn delta_v_vector_mps(delta_v_kmps: [f64; 3]) -> [f64; 3] {
+    delta_v_kmps.map(|component| component * 1000.0)
+}
+
+fn delta_v_scalar_mps(delta_v_kmps: f64) -> f64 {
+    delta_v_kmps * 1000.0
+}
+
+fn maneuver_outcome_kind(command: &PreparedManeuverCommand) -> ManeuverOutcomeKind {
+    match command {
+        PreparedManeuverCommand::Impulsive(_) => ManeuverOutcomeKind::Impulsive,
+        PreparedManeuverCommand::Finite(_) => ManeuverOutcomeKind::Finite,
+    }
+}
+
+fn maneuver_scheduled_epoch_et(command: &PreparedManeuverCommand) -> Option<f64> {
+    match command.trigger() {
+        crate::maneuvers::types::BurnTrigger::Epoch(epoch) => Some(*epoch),
+        crate::maneuvers::types::BurnTrigger::Event(_) => None,
+    }
+}
+
+fn build_maneuver_report(
+    prepared_maneuvers: &PreparedManeuverPlan,
+    command_outcomes: &[PreparedCommandOutcome],
+) -> ManeuverExecutionReport {
+    let mut outcomes = Vec::with_capacity(prepared_maneuvers.commands().len());
+    let mut total_delta_v_mps = 0.0;
+    let mut unresolved_command_count = 0usize;
+
+    for (command_index, (command, outcome)) in prepared_maneuvers
+        .commands()
+        .iter()
+        .zip(command_outcomes.iter())
+        .enumerate()
+    {
+        let kind = maneuver_outcome_kind(command);
+        let scheduled_epoch_et = maneuver_scheduled_epoch_et(command);
+        let (status, executed_epoch_et, delta_v_mps, mass_delta_kg, message, delta_v_contrib_mps) =
+            match outcome {
+                PreparedCommandOutcome::ImpulsiveExecuted { burn, epoch } => (
+                    ManeuverOutcomeStatus::Executed,
+                    Some(*epoch),
+                    Some(delta_v_vector_mps(burn.delta_v)),
+                    None,
+                    None,
+                    delta_v_scalar_mps(burn.magnitude()),
+                ),
+                PreparedCommandOutcome::FiniteExecuted(metadata) => (
+                    ManeuverOutcomeStatus::Executed,
+                    Some(metadata.start_time),
+                    None,
+                    Some(-metadata.fuel_consumed_kg),
+                    None,
+                    delta_v_scalar_mps(metadata.achieved_delta_v),
+                ),
+                PreparedCommandOutcome::Unresolved { message } => {
+                    unresolved_command_count += 1;
+                    (
+                        ManeuverOutcomeStatus::Unresolved,
+                        None,
+                        None,
+                        None,
+                        message.clone(),
+                        0.0,
+                    )
+                }
+                PreparedCommandOutcome::Skipped { message } => (
+                    ManeuverOutcomeStatus::Skipped,
+                    None,
+                    None,
+                    None,
+                    message.clone(),
+                    0.0,
+                ),
+            };
+        total_delta_v_mps += delta_v_contrib_mps;
+        outcomes.push(ManeuverOutcome {
+            command_index,
+            kind,
+            status,
+            scheduled_epoch_et,
+            executed_epoch_et,
+            delta_v_mps,
+            mass_delta_kg,
+            message,
+        });
+    }
+
+    ManeuverExecutionReport {
+        outcomes,
+        total_delta_v_mps,
+        unresolved_command_count,
+    }
+}
+
+fn derive_resolved_maneuver_epochs(report: &ManeuverExecutionReport) -> Vec<f64> {
+    report
+        .outcomes
+        .iter()
+        .filter(|outcome| outcome.kind == ManeuverOutcomeKind::Impulsive)
+        .map(|outcome| {
+            if outcome.status == ManeuverOutcomeStatus::Executed {
+                outcome
+                    .executed_epoch_et
+                    .or(outcome.scheduled_epoch_et)
+                    .unwrap_or(f64::NAN)
+            } else {
+                f64::NAN
+            }
+        })
+        .collect()
+}
+
 pub struct PropagationService;
 
 impl PropagationService {
@@ -186,6 +333,18 @@ impl PropagationService {
         Self::run_maneuver_trajectory(prepared, steps_per_segment)
     }
 
+    pub(crate) fn propagate_maneuver_plan(
+        request: PropagationRequest,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<ManeuverTrajectory> {
+        // Prior-plan replay and other internal maneuver callers can provide a
+        // minimal `t_eval`, so keep event searches and segment histories
+        // numerically stable with a denser default than the raw output grid.
+        let steps_per_segment = request.execution_inputs()?.t_eval.len().max(200);
+        let prepared = Self::prepare_with_context(request, ctx)?;
+        Self::run_maneuver_trajectory(prepared, steps_per_segment)
+    }
+
     pub fn run(prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
         run_observed(
             "propagation.run",
@@ -220,7 +379,7 @@ impl PropagationService {
         event: Option<crate::integrators::EventFn<'static>>,
         event_options: super::events::EventOptions,
         event_context: &EventContext,
-    ) -> LeibnizResult<ManeuverTrajectory> {
+    ) -> LeibnizResult<PreparedPlanExecution> {
         propagate_prepared_plan_ctx(
             model,
             prepared_maneuvers,
@@ -265,6 +424,7 @@ impl PropagationService {
             event_options,
             &event_context,
         )
+        .map(|execution| execution.trajectory)
     }
 
     fn run_continuous(mut prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
@@ -297,6 +457,7 @@ impl PropagationService {
         Ok(PropagationResponse {
             trajectory,
             event,
+            maneuver_report: None,
             accel_diagnostics,
             resolved_maneuver_epochs: Vec::new(),
             provider_cache_stats,
@@ -322,7 +483,7 @@ impl PropagationService {
         } = prepared;
         let t_start = t_eval[0];
         let t_end = t_eval[t_eval.len() - 1];
-        let traj = Self::execute_prepared_maneuvers(
+        let execution = Self::execute_prepared_maneuvers(
             dynamics.model.as_ref(),
             &prepared_maneuvers,
             &y0,
@@ -333,31 +494,10 @@ impl PropagationService {
             event_options,
             &event_context,
         )?;
-
-        // Build resolved epoch list matching original burn order
-        let resolved_maneuver_epochs: Vec<f64> = prepared_maneuvers
-            .commands()
-            .iter()
-            .filter_map(|command| command.as_impulsive().map(|impulsive| &impulsive.burn))
-            .map(|orig| {
-                use crate::maneuvers::types::BurnTrigger;
-                if let BurnTrigger::Epoch(ep) = &orig.trigger {
-                    return *ep;
-                }
-                traj.burns
-                    .iter()
-                    .zip(traj.burn_epochs.iter())
-                    .find_map(|(ab, epoch)| {
-                        ((ab.delta_v == orig.delta_v)
-                            && (ab.frame == orig.frame)
-                            && ab.is_event_trigger())
-                        .then_some(*epoch)
-                    })
-                    .unwrap_or(f64::NAN)
-            })
-            .collect();
-
-        let result = traj.to_integration_result();
+        let maneuver_report =
+            build_maneuver_report(&prepared_maneuvers, &execution.command_outcomes);
+        let resolved_maneuver_epochs = derive_resolved_maneuver_epochs(&maneuver_report);
+        let result = execution.trajectory.to_integration_result();
         // Collect diagnostics before consuming the integration result.
         let accel_diagnostics =
             collect_requested_accel_diagnostics(diagnostics, &result, dynamics.model.as_ref());
@@ -371,6 +511,7 @@ impl PropagationService {
         Ok(PropagationResponse {
             trajectory,
             event,
+            maneuver_report: Some(maneuver_report),
             accel_diagnostics,
             resolved_maneuver_epochs,
             provider_cache_stats,
@@ -881,7 +1022,9 @@ impl PreparedPropagation {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use super::{PropagationService, should_resample_maneuver_output_to_grid};
+    use super::{
+        ManeuverOutcomeStatus, PropagationService, should_resample_maneuver_output_to_grid,
+    };
     use crate::{
         bodies::BodyRegistry,
         context::Context,
@@ -889,8 +1032,8 @@ mod tests {
         errors::{LeibnizError, LeibnizResult},
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::{
-            BurnFrame, BurnTrigger, FiniteBurnDuration, FiniteBurnSpec, FixedGuidance,
-            ManeuverCommand,
+            BurnFrame, BurnTrigger, EventCondition, EventTrigger, FiniteBurnDuration,
+            FiniteBurnSpec, FixedGuidance, ManeuverCommand,
             types::{ImpulsiveBurnSpec, ManeuverPlan},
         },
         polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
@@ -1731,6 +1874,238 @@ mod tests {
             .expect("prepared impulsive maneuver propagation should still succeed");
 
         assert_eq!(response.resolved_maneuver_epochs, vec![180.0]);
+    }
+
+    #[test]
+    fn maneuver_report_preserves_command_identity_for_matching_event_triggered_impulses() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let r: f64 = 7000.0;
+        let v = (398600.4418 / r).sqrt() * 1.3;
+        let a = r / (2.0 - r * v * v / 398600.4418);
+        let period = 2.0 * std::f64::consts::PI * (a.powi(3) / 398600.4418).sqrt();
+        let t_eval: Vec<f64> = (0..=16)
+            .map(|index| 2.5 * period * index as f64 / 16.0)
+            .collect();
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            translational_spacecraft(),
+            SpacecraftState::from_state_vector(
+                TimeTag::EphemerisTime(0.0),
+                FrameSpec::physical("J2000"),
+                vec![r, 0.0, 0.0, 0.0, v, 0.0],
+            )
+            .expect("eccentric state should build"),
+            PropagationOptions::new(
+                t_eval,
+                IntegratorConfig {
+                    method: IntegratorMethod::Dop853,
+                    order: 4,
+                    rtol: 1.0e-12,
+                    atol: 1.0e-12,
+                    max_step: 120.0,
+                    min_step: 1.0e-12,
+                    max_steps: 10_000,
+                },
+                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                DiagnosticsOptions::default(),
+            )
+            .expect("propagation options should build"),
+            ManeuverPlan::new(vec![
+                ManeuverCommand::Impulsive(ImpulsiveBurnSpec::event_triggered(
+                    EventTrigger {
+                        condition: EventCondition::Apoapsis,
+                        occurrence: 1,
+                        window: None,
+                        offset: 0.0,
+                    },
+                    [0.0, 0.05, 0.0],
+                    BurnFrame::Inertial,
+                )),
+                ManeuverCommand::Impulsive(ImpulsiveBurnSpec::event_triggered(
+                    EventTrigger {
+                        condition: EventCondition::Apoapsis,
+                        occurrence: 2,
+                        window: None,
+                        offset: 0.0,
+                    },
+                    [0.0, 0.05, 0.0],
+                    BurnFrame::Inertial,
+                )),
+            ])
+            .expect("maneuver plan should build")
+            .into_inner(),
+        )
+        .expect("scenario request should build");
+
+        let response =
+            PropagationService::propagate(request, ctx).expect("maneuver propagation should run");
+
+        let report = response
+            .maneuver_report
+            .expect("maneuvered propagation should produce a maneuver report");
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[0].command_index, 0);
+        assert_eq!(report.outcomes[1].command_index, 1);
+        assert_eq!(report.outcomes[0].status, ManeuverOutcomeStatus::Executed);
+        assert_eq!(report.outcomes[1].status, ManeuverOutcomeStatus::Executed);
+        let first_epoch = report.outcomes[0]
+            .executed_epoch_et
+            .expect("first event command should execute");
+        let second_epoch = report.outcomes[1]
+            .executed_epoch_et
+            .expect("second event command should execute");
+        assert!(
+            second_epoch > first_epoch + 0.5 * period,
+            "matching event-triggered commands must keep distinct execution epochs"
+        );
+        assert_eq!(
+            response.resolved_maneuver_epochs,
+            vec![first_epoch, second_epoch]
+        );
+        assert!((report.total_delta_v_mps - 100.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn maneuver_report_distinguishes_unresolved_and_skipped_commands() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let r: f64 = 7000.0;
+        let v = (398600.4418 / r).sqrt() * 1.3;
+        let a = r / (2.0 - r * v * v / 398600.4418);
+        let period = 2.0 * std::f64::consts::PI * (a.powi(3) / 398600.4418).sqrt();
+        let t_eval: Vec<f64> = (0..=16)
+            .map(|index| 2.0 * period * index as f64 / 16.0)
+            .collect();
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            translational_spacecraft(),
+            SpacecraftState::from_state_vector(
+                TimeTag::EphemerisTime(0.0),
+                FrameSpec::physical("J2000"),
+                vec![r, 0.0, 0.0, 0.0, v, 0.0],
+            )
+            .expect("eccentric state should build"),
+            PropagationOptions::new(
+                t_eval,
+                IntegratorConfig {
+                    method: IntegratorMethod::Dop853,
+                    order: 4,
+                    rtol: 1.0e-12,
+                    atol: 1.0e-12,
+                    max_step: 120.0,
+                    min_step: 1.0e-12,
+                    max_steps: 10_000,
+                },
+                NativeEventConfig::from_parts(
+                    Some("plane_crossing"),
+                    1,
+                    1000.0,
+                    EventOptions::default(),
+                ),
+                DiagnosticsOptions::default(),
+            )
+            .expect("propagation options should build"),
+            ManeuverPlan::new(vec![
+                ManeuverCommand::Impulsive(ImpulsiveBurnSpec {
+                    trigger: BurnTrigger::Event(EventTrigger {
+                        condition: EventCondition::Apoapsis,
+                        occurrence: 1,
+                        window: Some([0.0, 10.0]),
+                        offset: 0.0,
+                    }),
+                    delta_v: [0.0, 0.05, 0.0],
+                    frame: Default::default(),
+                }),
+                ManeuverCommand::Impulsive(ImpulsiveBurnSpec::event_triggered(
+                    EventTrigger {
+                        condition: EventCondition::Apoapsis,
+                        occurrence: 1,
+                        window: None,
+                        offset: 0.0,
+                    },
+                    [0.0, 0.05, 0.0],
+                    BurnFrame::Inertial,
+                )),
+            ])
+            .expect("maneuver plan should build")
+            .into_inner(),
+        )
+        .expect("scenario request should build");
+
+        let response =
+            PropagationService::propagate(request, ctx).expect("maneuver propagation should run");
+
+        let report = response
+            .maneuver_report
+            .expect("maneuvered propagation should produce a maneuver report");
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[0].command_index, 0);
+        assert_eq!(report.outcomes[0].status, ManeuverOutcomeStatus::Unresolved);
+        assert_eq!(report.outcomes[1].command_index, 1);
+        assert_eq!(report.outcomes[1].status, ManeuverOutcomeStatus::Skipped);
+        assert_eq!(report.unresolved_command_count, 1);
+        assert!(
+            response
+                .resolved_maneuver_epochs
+                .iter()
+                .all(|epoch| epoch.is_nan())
+        );
+    }
+
+    #[test]
+    fn maneuvered_runs_preserve_step_counts_on_trajectory_metadata() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 120.0, 240.0, 360.0]),
+            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
+        )
+        .expect("scenario request should build");
+
+        let response =
+            PropagationService::propagate(request, ctx).expect("maneuver propagation should run");
+
+        assert!(
+            response.trajectory.metadata().accepted_steps > 0,
+            "maneuvered propagation must preserve accepted step counts on the canonical response path"
+        );
     }
 
     #[test]

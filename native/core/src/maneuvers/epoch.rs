@@ -33,6 +33,8 @@ pub(super) fn propagate_epoch_only(
     let mut hit_event_state: Option<Vec<f64>> = None;
     let mut hit_event_edge: Option<crate::events::EventEdge> = None;
     let mut hit_event_value: Option<f64> = None;
+    let mut accepted_steps = 0usize;
+    let mut rejected_steps = 0usize;
 
     // Apply burns at t_start immediately
     for burn in sorted_burns {
@@ -95,6 +97,8 @@ pub(super) fn propagate_epoch_only(
             hit_event_state = result.event_state.clone();
             hit_event_edge = result.event_edge;
             hit_event_value = result.event_value;
+            accepted_steps += result.accepted_steps;
+            rejected_steps += result.rejected_steps;
 
             legs.push(ManeuverLeg {
                 times: result.times,
@@ -108,6 +112,8 @@ pub(super) fn propagate_epoch_only(
         } else {
             let n_states = result.times.len();
             current_state = result.states_flat[(n_states - 1) * dim..n_states * dim].to_vec();
+            accepted_steps += result.accepted_steps;
+            rejected_steps += result.rejected_steps;
 
             legs.push(ManeuverLeg {
                 times: result.times,
@@ -144,6 +150,8 @@ pub(super) fn propagate_epoch_only(
         event_state: hit_event_state,
         event_edge: hit_event_edge,
         event_value: hit_event_value,
+        accepted_steps,
+        rejected_steps,
         unresolved_burns: Vec::new(),
         finite_burns: Vec::new(),
     })

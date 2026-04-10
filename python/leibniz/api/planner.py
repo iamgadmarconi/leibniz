@@ -10,6 +10,11 @@ from .context import Context
 from .scenario import Scenario
 from .spacecraft import Spacecraft, SpacecraftState
 
+BurnTrigger = _native.PyBurnTrigger
+EventTrigger = _native.PyEventTrigger
+ImpulsiveBurn = _native.PyImpulsiveBurn
+ManeuverCommand = _native.PyManeuverCommand
+
 
 @dataclass
 class DeltaV:
@@ -70,6 +75,10 @@ class ManeuverPlan:
         return int(self._native_plan.burn_count)
 
     @property
+    def command_count(self) -> int:
+        return self.burn_count
+
+    @property
     def is_empty(self) -> bool:
         return self.burn_count == 0
 
@@ -77,7 +86,7 @@ class ManeuverPlan:
         return not self.is_empty
 
     def __repr__(self) -> str:
-        return f"ManeuverPlan({self.burn_count} burns)"
+        return f"ManeuverPlan({self.command_count} commands)"
 
 
 @dataclass
@@ -193,6 +202,49 @@ class Planner:
                 magnitude=(dvx * dvx + dvy * dvy + dvz * dvz) ** 0.5,
             )
         )
+        return self
+
+    def add_finite_burn(
+        self,
+        *,
+        thruster_throttles: list[tuple[str, float]],
+        frame: str = "vnb",
+        epoch: Optional[float] = None,
+        trigger: Optional[_native.PyEventTrigger] = None,
+        guidance: str = "fixed",
+        direction: Optional[list[float]] = None,
+        throttle: float = 1.0,
+        duration_seconds: Optional[float] = None,
+        stop_trigger: Optional[_native.PyEventTrigger] = None,
+        until_depletion: bool = False,
+    ) -> Planner:
+        if trigger is None and epoch is None:
+            epoch = 0.0
+
+        burn_trigger = (
+            _native.PyBurnTrigger.event(trigger)
+            if trigger is not None
+            else _native.PyBurnTrigger.epoch(epoch)
+        )
+        self._commands.append(
+            _native.PyManeuverCommand.finite(
+                thruster_throttles=list(thruster_throttles),
+                trigger=burn_trigger,
+                frame=frame,
+                guidance=guidance,
+                direction=direction,
+                throttle=throttle,
+                duration_seconds=duration_seconds,
+                stop_trigger=stop_trigger,
+                until_depletion=until_depletion,
+            )
+        )
+        return self
+
+    def add_command(self, command: _native.PyManeuverCommand) -> Planner:
+        if not isinstance(command, _native.PyManeuverCommand):
+            raise TypeError("command must be a _native.PyManeuverCommand")
+        self._commands.append(command)
         return self
 
     def clear_burns(self) -> Planner:

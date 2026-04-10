@@ -32,7 +32,7 @@ impl BurnFrame {
 // Frame string parsing
 // ---------------------------------------------------------------------------
 
-fn parse_frame(s: &str) -> PyResult<CoreBurnFrame> {
+pub(crate) fn parse_frame(s: &str) -> PyResult<CoreBurnFrame> {
     match s.to_ascii_lowercase().as_str() {
         "inertial" => Ok(CoreBurnFrame::Inertial),
         "lvlh" | "rsw" => Ok(CoreBurnFrame::Lvlh),
@@ -106,9 +106,8 @@ impl PyEventTrigger {
         }
     }
 
-    /// Convert to the core event trigger while preserving symbolic body references.
-    pub(crate) fn to_core_trigger(&self) -> PyResult<CoreEventTrigger> {
-        let condition = match &self.kind {
+    pub(crate) fn to_core_condition(&self) -> CoreEventCondition {
+        match &self.kind {
             EventConditionKind::Periapsis => CoreEventCondition::Periapsis,
             EventConditionKind::Apoapsis => CoreEventCondition::Apoapsis,
             EventConditionKind::AscendingNode => CoreEventCondition::AscendingNode,
@@ -142,10 +141,13 @@ impl PyEventTrigger {
                 occulting_body: EventBodyRef::name(body_name.clone()),
                 sun: EventBodyRef::name("sun"),
             },
-        };
+        }
+    }
 
+    /// Convert to the core event trigger while preserving symbolic body references.
+    pub(crate) fn to_core_trigger(&self) -> PyResult<CoreEventTrigger> {
         Ok(CoreEventTrigger {
-            condition,
+            condition: self.to_core_condition(),
             occurrence: self.occurrence,
             window: self.window,
             offset: self.offset,
@@ -157,19 +159,27 @@ impl PyEventTrigger {
 impl PyEventTrigger {
     #[staticmethod]
     #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
-    fn periapsis(occurrence: Option<u32>, offset: Option<f64>, window: Option<[f64; 2]>) -> Self {
+    pub(crate) fn periapsis(
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
         Self::new_simple(EventConditionKind::Periapsis, occurrence, offset, window)
     }
 
     #[staticmethod]
     #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
-    fn apoapsis(occurrence: Option<u32>, offset: Option<f64>, window: Option<[f64; 2]>) -> Self {
+    pub(crate) fn apoapsis(
+        occurrence: Option<u32>,
+        offset: Option<f64>,
+        window: Option<[f64; 2]>,
+    ) -> Self {
         Self::new_simple(EventConditionKind::Apoapsis, occurrence, offset, window)
     }
 
     #[staticmethod]
     #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
-    fn ascending_node(
+    pub(crate) fn ascending_node(
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
@@ -184,7 +194,7 @@ impl PyEventTrigger {
 
     #[staticmethod]
     #[pyo3(signature = (*, occurrence=None, offset=None, window=None))]
-    fn descending_node(
+    pub(crate) fn descending_node(
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
@@ -199,7 +209,7 @@ impl PyEventTrigger {
 
     #[staticmethod]
     #[pyo3(signature = (angle_deg, *, occurrence=None, offset=None, window=None))]
-    fn true_anomaly(
+    pub(crate) fn true_anomaly(
         angle_deg: f64,
         occurrence: Option<u32>,
         offset: Option<f64>,
@@ -215,7 +225,7 @@ impl PyEventTrigger {
 
     #[staticmethod]
     #[pyo3(signature = (radius_km, *, direction="either", occurrence=None, offset=None, window=None))]
-    fn radius(
+    pub(crate) fn radius(
         radius_km: f64,
         direction: &str,
         occurrence: Option<u32>,
@@ -243,7 +253,7 @@ impl PyEventTrigger {
 
     #[staticmethod]
     #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
-    fn closest_approach(
+    pub(crate) fn closest_approach(
         body: &str,
         occurrence: Option<u32>,
         offset: Option<f64>,
@@ -261,7 +271,7 @@ impl PyEventTrigger {
 
     #[staticmethod]
     #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
-    fn soi_entry(
+    pub(crate) fn soi_entry(
         body: &str,
         occurrence: Option<u32>,
         offset: Option<f64>,
@@ -279,7 +289,7 @@ impl PyEventTrigger {
 
     #[staticmethod]
     #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
-    fn soi_exit(
+    pub(crate) fn soi_exit(
         body: &str,
         occurrence: Option<u32>,
         offset: Option<f64>,
@@ -297,7 +307,7 @@ impl PyEventTrigger {
 
     #[staticmethod]
     #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
-    fn eclipse_entry(
+    pub(crate) fn eclipse_entry(
         body: &str,
         occurrence: Option<u32>,
         offset: Option<f64>,
@@ -315,7 +325,7 @@ impl PyEventTrigger {
 
     #[staticmethod]
     #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
-    fn eclipse_exit(
+    pub(crate) fn eclipse_exit(
         body: &str,
         occurrence: Option<u32>,
         offset: Option<f64>,

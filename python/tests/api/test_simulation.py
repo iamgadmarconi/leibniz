@@ -63,8 +63,16 @@ def _dummy_native_batch_results(
     if num_points != 2:
         trajectory = trajectory.resample(num_points)
     native_result = SimpleNamespace(
+        accepted_steps=2,
+        rejected_steps=0,
+        event_hit=False,
+        event_time=None,
+        event_state=None,
+        event_edge=None,
+        event_value=None,
         trajectory=trajectory,
         accel_diagnostics=None,
+        maneuver_report=None,
         resolved_maneuver_epochs=np.array(resolved_maneuver_epochs or [], dtype=np.float64),
     )
     return SimpleNamespace(
@@ -223,6 +231,29 @@ class TestSimulationWithBurns:
         assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
         assert captured_kwargs["sat"] is True
         assert result.resolved_maneuver_epochs() == [3000.0]
+
+    def test_maneuver_report_is_available_per_spacecraft(self, monkeypatch):
+        report = SimpleNamespace(
+            outcomes=[],
+            total_delta_v_mps=50.0,
+            unresolved_command_count=0,
+        )
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            native_result = _dummy_native_batch_results(1).results[0]
+            native_result.maneuver_report = report
+            return SimpleNamespace(results=[native_result], errors=[None])
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+
+        sim = Simulation(_leo_scenario(), ctx=_ctx())
+        planner = Planner()
+        planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
+        sim.add_spacecraft(_leo_spacecraft(), _leo_state(), planner=planner)
+
+        result = sim.run(time_span=(0, ONE_ORBIT), num_points=2)
+
+        assert result.maneuver_report() is report
 
     def test_planner_with_epoch_burn(self):
         sim = Simulation(_leo_scenario(), ctx=_ctx())

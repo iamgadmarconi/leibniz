@@ -540,6 +540,10 @@ pub struct ManeuverTrajectory {
     pub event_edge: Option<crate::events::EventEdge>,
     /// Switching function value at the event crossing (if any).
     pub event_value: Option<f64>,
+    /// Accepted integration steps accumulated across maneuver segments.
+    pub accepted_steps: usize,
+    /// Rejected integration steps accumulated across maneuver segments.
+    pub rejected_steps: usize,
     /// Indices of burns whose event triggers were never resolved.
     pub unresolved_burns: Vec<usize>,
     /// Metadata for executed finite burns.
@@ -581,8 +585,8 @@ impl ManeuverTrajectory {
             derivatives_flat,
             internal_times: None,
             internal_states_flat: None,
-            accepted_steps: 0,
-            rejected_steps: 0,
+            accepted_steps: self.accepted_steps,
+            rejected_steps: self.rejected_steps,
             event_hit: self.event_hit,
             event_time: self.event_time,
             event_state: self.event_state.clone(),
