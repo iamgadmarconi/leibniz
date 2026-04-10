@@ -24,9 +24,116 @@ _MODEL_DIM = 6
 _MAX_DIAGNOSTIC_POINTS = _MAX_DIAGNOSTIC_STATE_VALUES // _MODEL_DIM
 
 
-PropagationResponse = _native.PropagationResponse
-BatchItemResult = _native.BatchItemResult
-BatchPropagationResponse = _native.BatchPropagationResponse
+class PropagationResponse:
+    def __init__(self, native_response: object) -> None:
+        self._native_response = native_response
+
+    @property
+    def trajectory(self):
+        return self._native_response.trajectory
+
+    @property
+    def event(self):
+        return self._native_response.event
+
+    @property
+    def maneuver_report(self):
+        return self._native_response.maneuver_report
+
+    @property
+    def accel_diagnostics(self):
+        return self._native_response.accel_diagnostics
+
+    @property
+    def resolved_maneuver_epochs(self):
+        return self._native_response.resolved_maneuver_epochs
+
+    @property
+    def provider_cache_stats(self):
+        return self._native_response.provider_cache_stats
+
+    @property
+    def egm_cache_stats(self):
+        return self._native_response.egm_cache_stats
+
+    def to_dict(self):
+        if hasattr(self._native_response, "to_dict"):
+            return self._native_response.to_dict()
+        return {
+            "trajectory": self.trajectory,
+            "event": self.event,
+            "maneuver_report": self.maneuver_report,
+            "accel_diagnostics": self.accel_diagnostics,
+            "resolved_maneuver_epochs": self.resolved_maneuver_epochs,
+            "provider_cache_stats": self.provider_cache_stats,
+            "egm_cache_stats": self.egm_cache_stats,
+        }
+
+    def __getattr__(self, name: str):
+        return getattr(self._native_response, name)
+
+    def __repr__(self) -> str:
+        return repr(self._native_response)
+
+
+class BatchItemResult:
+    def __init__(self, native_item: object) -> None:
+        self._native_item = native_item
+        response = getattr(native_item, "response", None)
+        self._response = None if response is None else PropagationResponse(response)
+        error = getattr(native_item, "error", None)
+        self._error = None if error is None else str(error)
+
+    @property
+    def response(self) -> PropagationResponse | None:
+        return self._response
+
+    @property
+    def error(self) -> str | None:
+        return self._error
+
+    def is_ok(self) -> bool:
+        return self._response is not None
+
+    def is_err(self) -> bool:
+        return self._error is not None
+
+    def __getattr__(self, name: str):
+        return getattr(self._native_item, name)
+
+    def __repr__(self) -> str:
+        return repr(self._native_item)
+
+
+class BatchPropagationResponse:
+    def __init__(self, native_batch: object) -> None:
+        self._native_batch = native_batch
+        self._results = [BatchItemResult(item) for item in getattr(native_batch, "results", [])]
+        self._wall_time_ms = float(getattr(native_batch, "wall_time_ms", 0.0))
+        self._success_count = int(getattr(native_batch, "success_count", 0))
+        self._failure_count = int(getattr(native_batch, "failure_count", 0))
+
+    @property
+    def results(self) -> list[BatchItemResult]:
+        return self._results
+
+    @property
+    def wall_time_ms(self) -> float:
+        return self._wall_time_ms
+
+    @property
+    def success_count(self) -> int:
+        return self._success_count
+
+    @property
+    def failure_count(self) -> int:
+        return self._failure_count
+
+    def __getattr__(self, name: str):
+        return getattr(self._native_batch, name)
+
+    def __repr__(self) -> str:
+        return repr(self._native_batch)
 
 
 def _batch_item_response(item):
@@ -222,7 +329,7 @@ class Propagator:
                 )
             )
 
-        return _native.propagate_batch_typed(requests, ctx.native)
+        return BatchPropagationResponse(_native.propagate_batch_typed(requests, ctx.native))
 
     # -- Introspection -------------------------------------------------------
 

@@ -381,6 +381,11 @@ impl PySpacecraftState {
     fn time_tag(&self) -> String {
         self.time_tag.clone()
     }
+
+    #[getter(state_vector)]
+    fn get_state_vector(&self) -> Vec<f64> {
+        self.state_vector()
+    }
 }
 
 impl PySpacecraftState {
