@@ -1,7 +1,4 @@
-use super::{
-    sequence::propagate_with_maneuvers,
-    types::{ImpulsiveBurnSpec, ManeuverPlan},
-};
+use super::types::{ImpulsiveBurnSpec, ManeuverPlan};
 /// Trajectory optimization: find optimal impulsive burn parameters to reach
 /// a target state while minimizing total delta-V.
 ///
@@ -14,7 +11,7 @@ use crate::{
     integrators::IntegratorConfig,
     numerics::math::norm3,
     optimization::{Bounds, LocalSolver, NlpProblem},
-    propagation::EventOptions,
+    propagation::{EventOptions, PropagationService},
 };
 
 const PROPAGATION_STEPS: usize = 100;
@@ -109,10 +106,10 @@ pub fn optimize_maneuvers(
     // Equality constraints: final state components must match target
     let constraints = move |x: &[f64]| -> Vec<f64> {
         let burns = build_burns(x, n_burns);
-        match propagate_with_maneuvers(
+        match PropagationService::propagate_maneuver_plan_with_model_ref(
             model,
             &y0_owned,
-            &burns,
+            ManeuverPlan::from_burns(burns),
             [0.0, t_end],
             integrator,
             PROPAGATION_STEPS,

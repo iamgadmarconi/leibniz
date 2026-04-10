@@ -1,6 +1,6 @@
 use super::{
-    event_conditions::{EventContext, origin_for_central_body, origin_for_named_body},
-    types::{BurnFrame, FrameOriginRef, FrameReference},
+    event_conditions::{PreparedFrameResolver, resolve_frame_origin},
+    types::{BurnFrame, FrameReference},
 };
 use crate::{
     dynamics::DynamicsModel,
@@ -11,21 +11,21 @@ use crate::{
     propagation::EventOptions,
 };
 
-pub(super) struct SegmentResult {
-    pub(super) times: Vec<f64>,
-    pub(super) states_flat: Vec<f64>,
-    pub(super) derivatives_flat: Vec<f64>,
-    pub(super) final_state: Vec<f64>,
-    pub(super) accepted_steps: usize,
-    pub(super) rejected_steps: usize,
-    pub(super) event_hit: bool,
-    pub(super) event_time: Option<f64>,
-    pub(super) event_state: Option<Vec<f64>>,
-    pub(super) event_edge: Option<crate::events::EventEdge>,
-    pub(super) event_value: Option<f64>,
+pub(crate) struct SegmentResult {
+    pub(crate) times: Vec<f64>,
+    pub(crate) states_flat: Vec<f64>,
+    pub(crate) derivatives_flat: Vec<f64>,
+    pub(crate) final_state: Vec<f64>,
+    pub(crate) accepted_steps: usize,
+    pub(crate) rejected_steps: usize,
+    pub(crate) event_hit: bool,
+    pub(crate) event_time: Option<f64>,
+    pub(crate) event_state: Option<Vec<f64>>,
+    pub(crate) event_edge: Option<crate::events::EventEdge>,
+    pub(crate) event_value: Option<f64>,
 }
 
-pub(super) fn propagate_segment(
+pub(crate) fn propagate_segment(
     model: &dyn DynamicsModel,
     y0: &[f64],
     t_start: f64,
@@ -79,20 +79,17 @@ pub(super) fn propagate_segment(
 /// Priority:
 /// 1. If the burn's event condition references a specific body, use that body.
 /// 2. Otherwise, use `resolve_frame_origin` (dominant SOI → central body → static).
-pub(super) fn resolve_burn_origin(
-    frame: &FrameReference,
+pub(crate) fn resolve_burn_origin(
+    resolver: &PreparedFrameResolver,
+    state: &[f64],
     t: f64,
-    ctx: &EventContext,
+    _frame: &FrameReference,
 ) -> LeibnizResult<[f64; 6]> {
-    match &frame.origin {
-        FrameOriginRef::IntegrationOrigin => Ok([0.0; 6]),
-        FrameOriginRef::CentralBody => Ok(origin_for_central_body(ctx, t)),
-        FrameOriginRef::Body(body_name) => origin_for_named_body(ctx, body_name, t),
-    }
+    Ok(resolve_frame_origin(resolver, state, t))
 }
 
 /// Rotate delta-V from the specified burn frame into the inertial frame.
-pub(super) fn resolve_dv(
+pub(crate) fn resolve_dv(
     state: &[f64],
     dv: &[f64; 3],
     frame: &FrameReference,
@@ -135,13 +132,13 @@ pub(super) fn resolve_dv(
     }
 }
 
-pub(super) fn apply_dv(state: &mut [f64], dv: &[f64; 3]) {
+pub(crate) fn apply_dv(state: &mut [f64], dv: &[f64; 3]) {
     state[3] += dv[0];
     state[4] += dv[1];
     state[5] += dv[2];
 }
 
-pub(super) fn linspace(start: f64, end: f64, n: usize) -> Vec<f64> {
+pub(crate) fn linspace(start: f64, end: f64, n: usize) -> Vec<f64> {
     let n = n.max(2);
     let step = (end - start) / (n - 1) as f64;
     (0..n).map(|i| start + i as f64 * step).collect()

@@ -1,4 +1,7 @@
-use super::types::{BurnTrigger, FiniteBurnDuration, ImpulsiveBurnSpec};
+use super::{
+    event_conditions::{PreparedEventCondition, PreparedFrameResolver},
+    types::ImpulsiveBurnSpec,
+};
 use crate::dynamics::PreparedDynamics;
 
 pub(crate) struct PreparedManeuverPlan {
@@ -32,30 +35,46 @@ impl PreparedManeuverCommand {
         }
     }
 
-    pub(crate) fn as_impulsive(&self) -> Option<&PreparedImpulsiveCommand> {
+    pub(crate) fn trigger(&self) -> &PreparedBurnTrigger {
         match self {
-            Self::Impulsive(command) => Some(command),
-            Self::Finite(_) => None,
-        }
-    }
-
-    pub(crate) fn trigger(&self) -> &BurnTrigger {
-        match self {
-            Self::Impulsive(command) => &command.burn.trigger,
+            Self::Impulsive(command) => &command.trigger,
             Self::Finite(command) => &command.trigger,
         }
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum PreparedBurnTrigger {
+    Epoch(f64),
+    Event(PreparedEventTrigger),
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedEventTrigger {
+    pub(crate) condition: PreparedEventCondition,
+    pub(crate) occurrence: u32,
+    pub(crate) window: Option<[f64; 2]>,
+    pub(crate) offset: f64,
+}
+
+#[derive(Clone)]
+pub(crate) enum PreparedFiniteBurnDuration {
+    FixedSeconds(f64),
+    UntilEvent(PreparedEventCondition),
+    UntilDepletion,
+}
+
 pub(crate) struct PreparedImpulsiveCommand {
     pub(crate) command_index: usize,
     pub(crate) burn: ImpulsiveBurnSpec,
+    pub(crate) trigger: PreparedBurnTrigger,
+    pub(crate) frame_resolver: PreparedFrameResolver,
 }
 
 pub(crate) struct PreparedFiniteCommand {
     pub(crate) command_index: usize,
-    pub(crate) trigger: BurnTrigger,
-    pub(crate) duration: FiniteBurnDuration,
+    pub(crate) trigger: PreparedBurnTrigger,
+    pub(crate) duration: PreparedFiniteBurnDuration,
     pub(crate) dynamics: PreparedDynamics,
     pub(crate) dry_mass_kg: f64,
 }

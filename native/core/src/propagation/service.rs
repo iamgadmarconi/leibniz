@@ -12,10 +12,12 @@ use crate::{
     errors::LeibnizResult,
     integrators::{self, IntegrationResult},
     maneuvers::{
+        PreparedBurnTrigger, PreparedEventTrigger, PreparedFiniteBurnDuration,
         PreparedFiniteCommand, PreparedImpulsiveCommand, PreparedManeuverCommand,
         PreparedManeuverPlan,
-        event_conditions::EventContext,
-        sequence::{PreparedCommandOutcome, PreparedPlanExecution, propagate_prepared_plan_ctx},
+        event_conditions::{prepare_event_condition, prepare_frame_resolver},
+        event_search::find_nth_event,
+        segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
         types::{ManeuverCommand, ManeuverPlan, ManeuverTrajectory},
     },
     observability::run_observed,
@@ -79,6 +81,73 @@ pub struct PropagationResponse {
     pub resolved_maneuver_epochs: Vec<f64>,
     pub provider_cache_stats: ProviderCacheStats,
     pub egm_cache_stats: CacheStats,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PreparedCommandOutcome {
+    ImpulsiveExecuted {
+        burn: crate::maneuvers::types::ImpulsiveBurnSpec,
+        epoch: f64,
+    },
+    FiniteExecuted(crate::maneuvers::types::FiniteBurnExecution),
+    Unresolved {
+        message: Option<String>,
+    },
+    Skipped {
+        message: Option<String>,
+    },
+}
+
+struct PreparedPlanExecution {
+    trajectory: ManeuverTrajectory,
+    command_outcomes: Vec<PreparedCommandOutcome>,
+}
+
+enum QueueEntry<'a> {
+    Epoch {
+        command_index: usize,
+        epoch: f64,
+        command: &'a PreparedManeuverCommand,
+    },
+    Event {
+        command_index: usize,
+        command: &'a PreparedManeuverCommand,
+    },
+}
+
+impl QueueEntry<'_> {
+    fn command_index(&self) -> usize {
+        match self {
+            Self::Epoch { command_index, .. } | Self::Event { command_index, .. } => *command_index,
+        }
+    }
+
+    fn command(&self) -> &PreparedManeuverCommand {
+        match self {
+            Self::Epoch { command, .. } | Self::Event { command, .. } => command,
+        }
+    }
+}
+
+struct ExecutedFiniteBurn {
+    leg: crate::maneuvers::types::ManeuverLeg,
+    final_state: Vec<f64>,
+    metadata: crate::maneuvers::types::FiniteBurnExecution,
+    accepted_steps: usize,
+    rejected_steps: usize,
+    event_hit: bool,
+    event_time: Option<f64>,
+    event_state: Option<Vec<f64>>,
+    event_edge: Option<crate::events::EventEdge>,
+    event_value: Option<f64>,
+}
+
+fn record_command_outcome(
+    command_outcomes: &mut [Option<PreparedCommandOutcome>],
+    command_index: usize,
+    outcome: PreparedCommandOutcome,
+) {
+    command_outcomes[command_index] = Some(outcome);
 }
 
 #[derive(Debug, Clone)]
@@ -174,8 +243,8 @@ fn maneuver_outcome_kind(command: &PreparedManeuverCommand) -> ManeuverOutcomeKi
 
 fn maneuver_scheduled_epoch_et(command: &PreparedManeuverCommand) -> Option<f64> {
     match command.trigger() {
-        crate::maneuvers::types::BurnTrigger::Epoch(epoch) => Some(*epoch),
-        crate::maneuvers::types::BurnTrigger::Event(_) => None,
+        PreparedBurnTrigger::Epoch(epoch) => Some(*epoch),
+        PreparedBurnTrigger::Event(_) => None,
     }
 }
 
@@ -187,12 +256,12 @@ fn build_maneuver_report(
     let mut total_delta_v_mps = 0.0;
     let mut unresolved_command_count = 0usize;
 
-    for (command_index, (command, outcome)) in prepared_maneuvers
+    for (command, outcome) in prepared_maneuvers
         .commands()
         .iter()
         .zip(command_outcomes.iter())
-        .enumerate()
     {
+        let command_index = command.command_index();
         let kind = maneuver_outcome_kind(command);
         let scheduled_epoch_et = maneuver_scheduled_epoch_et(command);
         let (status, executed_epoch_et, delta_v_mps, mass_delta_kg, message, delta_v_contrib_mps) =
@@ -345,6 +414,31 @@ impl PropagationService {
         Self::run_maneuver_trajectory(prepared, steps_per_segment)
     }
 
+    pub(crate) fn propagate_maneuver_plan_with_model_ref<'event>(
+        model: &dyn crate::dynamics::DynamicsModel,
+        y0: &[f64],
+        maneuver_plan: ManeuverPlan,
+        t_span: [f64; 2],
+        integrator: crate::integrators::IntegratorConfig,
+        steps_per_segment: usize,
+        event: Option<crate::integrators::EventFn<'event>>,
+        event_options: super::events::EventOptions,
+    ) -> LeibnizResult<ManeuverTrajectory> {
+        let prepared_maneuvers =
+            PreparedPropagation::prepare_custom_model_maneuver_plan(&maneuver_plan)?;
+        Ok(Self::execute_prepared_plan(
+            model,
+            &prepared_maneuvers,
+            y0,
+            t_span,
+            integrator,
+            steps_per_segment,
+            event,
+            event_options,
+        )?
+        .trajectory)
+    }
+
     pub fn run(prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
         run_observed(
             "propagation.run",
@@ -352,7 +446,58 @@ impl PropagationService {
                 if prepared.prepared_maneuvers.is_empty() {
                     Self::run_continuous(prepared)
                 } else {
-                    Self::run_with_maneuvers(prepared)
+                    let steps_per_segment = prepared.t_eval.len().max(2);
+                    let PreparedPropagation {
+                        y0,
+                        t_eval,
+                        integrator,
+                        event,
+                        event_options,
+                        dynamics,
+                        diagnostics,
+                        _maneuver_plan: _,
+                        prepared_maneuvers,
+                        epoch_et,
+                        origin,
+                    } = prepared;
+                    let t_start = t_eval[0];
+                    let t_end = t_eval[t_eval.len() - 1];
+                    let execution = Self::execute_prepared_plan(
+                        dynamics.model.as_ref(),
+                        &prepared_maneuvers,
+                        &y0,
+                        [t_start, t_end],
+                        integrator,
+                        steps_per_segment,
+                        event,
+                        event_options,
+                    )?;
+                    let maneuver_report =
+                        build_maneuver_report(&prepared_maneuvers, &execution.command_outcomes);
+                    let resolved_maneuver_epochs =
+                        derive_resolved_maneuver_epochs(&maneuver_report);
+                    let result = execution.trajectory.to_integration_result();
+                    let accel_diagnostics = collect_requested_accel_diagnostics(
+                        diagnostics,
+                        &result,
+                        dynamics.model.as_ref(),
+                    );
+                    let (mut trajectory, event) =
+                        build_trajectory_owned(result, dynamics.model.as_ref(), epoch_et, origin)?;
+                    if should_resample_maneuver_output_to_grid(&trajectory, &t_eval) {
+                        trajectory = trajectory.sample_at(&t_eval)?;
+                    }
+                    let provider_cache_stats = dynamics.environment.cache_stats();
+                    let egm_cache_stats = egm_cache_snapshot().stats;
+                    Ok(PropagationResponse {
+                        trajectory,
+                        event,
+                        maneuver_report: Some(maneuver_report),
+                        accel_diagnostics,
+                        resolved_maneuver_epochs,
+                        provider_cache_stats,
+                        egm_cache_stats,
+                    })
                 }
             },
         )
@@ -369,28 +514,606 @@ impl PropagationService {
             .collect()
     }
 
-    fn execute_prepared_maneuvers(
-        model: &dyn crate::dynamics::DynamicsModel,
-        prepared_maneuvers: &PreparedManeuverPlan,
+    fn execute_prepared_plan<'event>(
+        coast_dynamics: &dyn crate::dynamics::DynamicsModel,
+        plan: &PreparedManeuverPlan,
         y0: &[f64],
         t_span: [f64; 2],
         integrator: crate::integrators::IntegratorConfig,
         steps_per_segment: usize,
-        event: Option<crate::integrators::EventFn<'static>>,
-        event_options: super::events::EventOptions,
-        event_context: &EventContext,
+        mut user_event: Option<crate::integrators::EventFn<'event>>,
+        user_event_options: super::events::EventOptions,
     ) -> LeibnizResult<PreparedPlanExecution> {
-        propagate_prepared_plan_ctx(
-            model,
-            prepared_maneuvers,
-            y0,
-            t_span,
+        let dim = coast_dynamics.dim();
+        if y0.len() != dim {
+            return Err(crate::errors::LeibnizError::validation(format!(
+                "initial state length ({}) does not match model dimension ({dim})",
+                y0.len()
+            )));
+        }
+        if dim < 6 {
+            return Err(crate::errors::LeibnizError::validation(
+                "model dimension must be >= 6 for maneuver propagation",
+            ));
+        }
+
+        let t_start = t_span[0];
+        let t_end = t_span[1];
+        if t_end <= t_start {
+            return Err(crate::errors::LeibnizError::validation(
+                "t_span[1] must be greater than t_span[0]",
+            ));
+        }
+
+        let steps = steps_per_segment.max(2);
+        let mut current_state = y0.to_vec();
+        let mut current_time = t_start;
+        let mut legs = Vec::new();
+        let mut applied_burns = Vec::new();
+        let mut applied_burn_epochs = Vec::new();
+        let mut finite_burns = Vec::new();
+        let mut unresolved_burns = Vec::new();
+        let mut accepted_steps = 0usize;
+        let mut rejected_steps = 0usize;
+        let mut command_outcomes: Vec<Option<PreparedCommandOutcome>> =
+            std::iter::repeat_with(|| None)
+                .take(plan.commands().len())
+                .collect();
+
+        let mut hit_event = false;
+        let mut hit_event_time: Option<f64> = None;
+        let mut hit_event_state: Option<Vec<f64>> = None;
+        let mut hit_event_edge: Option<crate::events::EventEdge> = None;
+        let mut hit_event_value: Option<f64> = None;
+
+        let mut epoch_commands = Vec::new();
+        let mut event_commands = Vec::new();
+        for command in plan.commands() {
+            let command_index = command.command_index();
+            match command.trigger() {
+                PreparedBurnTrigger::Epoch(epoch) => {
+                    if *epoch >= t_start - 1.0e-12 && *epoch <= t_end + 1.0e-12 {
+                        epoch_commands.push(QueueEntry::Epoch {
+                            command_index,
+                            epoch: *epoch,
+                            command,
+                        });
+                    } else {
+                        record_command_outcome(
+                            &mut command_outcomes,
+                            command_index,
+                            PreparedCommandOutcome::Skipped {
+                                message: Some(
+                                    "epoch-triggered maneuver lies outside the requested propagation span"
+                                        .to_string(),
+                                ),
+                            },
+                        );
+                    }
+                }
+                PreparedBurnTrigger::Event(_) => event_commands.push(QueueEntry::Event {
+                    command_index,
+                    command,
+                }),
+            }
+        }
+        epoch_commands.sort_by(|left, right| {
+            let QueueEntry::Epoch {
+                epoch: left_epoch, ..
+            } = left
+            else {
+                unreachable!("epoch queue should contain only epoch entries")
+            };
+            let QueueEntry::Epoch {
+                epoch: right_epoch, ..
+            } = right
+            else {
+                unreachable!("epoch queue should contain only epoch entries")
+            };
+            left_epoch
+                .partial_cmp(right_epoch)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        epoch_commands.extend(event_commands);
+
+        for entry in epoch_commands {
+            let command_index = entry.command_index();
+            if current_time >= t_end - 1.0e-12 {
+                record_command_outcome(
+                    &mut command_outcomes,
+                    command_index,
+                    PreparedCommandOutcome::Skipped {
+                        message: Some(
+                            "propagation ended before the maneuver command could execute"
+                                .to_string(),
+                        ),
+                    },
+                );
+                continue;
+            }
+            if hit_event && user_event_options.terminal {
+                record_command_outcome(
+                    &mut command_outcomes,
+                    command_index,
+                    PreparedCommandOutcome::Skipped {
+                        message: Some(
+                            "propagation stopped at a terminal event before the maneuver command could execute"
+                                .to_string(),
+                        ),
+                    },
+                );
+                continue;
+            }
+
+            let command = entry.command();
+            let start_time = match &entry {
+                QueueEntry::Epoch { epoch, .. } => {
+                    if *epoch < current_time - 1.0e-12 {
+                        return Err(crate::errors::LeibnizError::validation(format!(
+                            "maneuver command {command_index} starts at epoch {epoch}, which overlaps an earlier active segment ending at {current_time}"
+                        )));
+                    }
+
+                    if *epoch - current_time > 1.0e-14 {
+                        let leg = propagate_segment(
+                            coast_dynamics,
+                            &current_state,
+                            current_time,
+                            *epoch,
+                            integrator,
+                            steps,
+                            user_event.as_mut(),
+                            &user_event_options,
+                        )?;
+                        current_state = leg.final_state;
+                        current_time = if leg.event_hit && user_event_options.terminal {
+                            leg.event_time.unwrap_or(*epoch)
+                        } else {
+                            *epoch
+                        };
+                        accepted_steps += leg.accepted_steps;
+                        rejected_steps += leg.rejected_steps;
+                        if leg.event_hit {
+                            hit_event = true;
+                            hit_event_time = leg.event_time;
+                            hit_event_state = leg.event_state.clone();
+                            hit_event_edge = leg.event_edge;
+                            hit_event_value = leg.event_value;
+                        }
+                        legs.push(crate::maneuvers::types::ManeuverLeg {
+                            times: leg.times,
+                            states_flat: leg.states_flat,
+                            derivatives_flat: leg.derivatives_flat,
+                        });
+                        if hit_event && user_event_options.terminal {
+                            record_command_outcome(
+                                &mut command_outcomes,
+                                command_index,
+                                PreparedCommandOutcome::Skipped {
+                                    message: Some(
+                                        "propagation stopped at a terminal event before the maneuver command could execute"
+                                            .to_string(),
+                                    ),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    *epoch
+                }
+                QueueEntry::Event { .. } => {
+                    let PreparedBurnTrigger::Event(trigger) = command.trigger() else {
+                        unreachable!("event queue entries must carry event triggers")
+                    };
+
+                    let search_start = trigger
+                        .window
+                        .map(|window| window[0].max(current_time))
+                        .unwrap_or(current_time);
+                    let search_end = trigger
+                        .window
+                        .map(|window| window[1].min(t_end))
+                        .unwrap_or(t_end);
+                    if search_start >= search_end {
+                        record_command_outcome(
+                            &mut command_outcomes,
+                            command_index,
+                            PreparedCommandOutcome::Unresolved {
+                                message: Some(
+                                    "event-triggered maneuver search window does not overlap the remaining propagation span"
+                                        .to_string(),
+                                ),
+                            },
+                        );
+                        unresolved_burns.push(command_index);
+                        continue;
+                    }
+
+                    if search_start - current_time > 1.0e-14 {
+                        let leg = propagate_segment(
+                            coast_dynamics,
+                            &current_state,
+                            current_time,
+                            search_start,
+                            integrator,
+                            steps,
+                            user_event.as_mut(),
+                            &user_event_options,
+                        )?;
+                        current_state = leg.final_state;
+                        current_time = if leg.event_hit && user_event_options.terminal {
+                            leg.event_time.unwrap_or(search_start)
+                        } else {
+                            search_start
+                        };
+                        accepted_steps += leg.accepted_steps;
+                        rejected_steps += leg.rejected_steps;
+                        if leg.event_hit {
+                            hit_event = true;
+                            hit_event_time = leg.event_time;
+                            hit_event_state = leg.event_state.clone();
+                            hit_event_edge = leg.event_edge;
+                            hit_event_value = leg.event_value;
+                        }
+                        legs.push(crate::maneuvers::types::ManeuverLeg {
+                            times: leg.times,
+                            states_flat: leg.states_flat,
+                            derivatives_flat: leg.derivatives_flat,
+                        });
+                        if hit_event && user_event_options.terminal {
+                            record_command_outcome(
+                                &mut command_outcomes,
+                                command_index,
+                                PreparedCommandOutcome::Skipped {
+                                    message: Some(
+                                        "propagation stopped at a terminal event before the maneuver command could execute"
+                                            .to_string(),
+                                    ),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+
+                    let Some((event_time, _)) = find_nth_event(
+                        coast_dynamics,
+                        &current_state,
+                        current_time,
+                        search_end,
+                        &trigger.condition,
+                        trigger.occurrence,
+                        integrator,
+                        steps,
+                    )?
+                    else {
+                        record_command_outcome(
+                            &mut command_outcomes,
+                            command_index,
+                            PreparedCommandOutcome::Unresolved {
+                                message: Some(
+                                    "event-triggered maneuver condition was not resolved within the search window"
+                                        .to_string(),
+                                ),
+                            },
+                        );
+                        unresolved_burns.push(command_index);
+                        continue;
+                    };
+                    let offset_time = event_time + trigger.offset;
+                    if offset_time > search_end + 1.0e-12 || offset_time < current_time - 1.0e-12 {
+                        record_command_outcome(
+                            &mut command_outcomes,
+                            command_index,
+                            PreparedCommandOutcome::Unresolved {
+                                message: Some(
+                                    "event-triggered maneuver offset fell outside the valid execution window"
+                                        .to_string(),
+                                ),
+                            },
+                        );
+                        unresolved_burns.push(command_index);
+                        continue;
+                    }
+
+                    if offset_time - current_time > 1.0e-14 {
+                        let leg = propagate_segment(
+                            coast_dynamics,
+                            &current_state,
+                            current_time,
+                            offset_time,
+                            integrator,
+                            steps,
+                            user_event.as_mut(),
+                            &user_event_options,
+                        )?;
+                        current_state = leg.final_state;
+                        current_time = if leg.event_hit && user_event_options.terminal {
+                            leg.event_time.unwrap_or(offset_time)
+                        } else {
+                            offset_time
+                        };
+                        accepted_steps += leg.accepted_steps;
+                        rejected_steps += leg.rejected_steps;
+                        if leg.event_hit {
+                            hit_event = true;
+                            hit_event_time = leg.event_time;
+                            hit_event_state = leg.event_state.clone();
+                            hit_event_edge = leg.event_edge;
+                            hit_event_value = leg.event_value;
+                        }
+                        legs.push(crate::maneuvers::types::ManeuverLeg {
+                            times: leg.times,
+                            states_flat: leg.states_flat,
+                            derivatives_flat: leg.derivatives_flat,
+                        });
+                        if hit_event && user_event_options.terminal {
+                            record_command_outcome(
+                                &mut command_outcomes,
+                                command_index,
+                                PreparedCommandOutcome::Skipped {
+                                    message: Some(
+                                        "propagation stopped at a terminal event before the maneuver command could execute"
+                                            .to_string(),
+                                    ),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+
+                    current_time
+                }
+            };
+
+            match command {
+                PreparedManeuverCommand::Impulsive(impulsive) => {
+                    let burn_origin = resolve_burn_origin(
+                        &impulsive.frame_resolver,
+                        &current_state,
+                        start_time,
+                        &impulsive.burn.frame,
+                    )?;
+                    let dv = resolve_dv(
+                        &current_state,
+                        &impulsive.burn.delta_v,
+                        &impulsive.burn.frame,
+                        &burn_origin,
+                    );
+                    apply_dv(&mut current_state, &dv);
+                    record_command_outcome(
+                        &mut command_outcomes,
+                        command_index,
+                        PreparedCommandOutcome::ImpulsiveExecuted {
+                            burn: impulsive.burn.clone(),
+                            epoch: start_time,
+                        },
+                    );
+                    applied_burns.push(impulsive.burn.clone());
+                    applied_burn_epochs.push(start_time);
+                }
+                PreparedManeuverCommand::Finite(finite) => {
+                    let executed = Self::execute_finite_burn(
+                        finite,
+                        integrator,
+                        steps,
+                        user_event.as_mut(),
+                        &user_event_options,
+                        current_time,
+                        t_end,
+                        &current_state,
+                    )?;
+                    current_state = executed.final_state;
+                    current_time = executed.metadata.end_time;
+                    if executed.event_hit {
+                        hit_event = true;
+                        hit_event_time = executed.event_time;
+                        hit_event_state = executed.event_state.clone();
+                        hit_event_edge = executed.event_edge;
+                        hit_event_value = executed.event_value;
+                    }
+                    accepted_steps += executed.accepted_steps;
+                    rejected_steps += executed.rejected_steps;
+                    record_command_outcome(
+                        &mut command_outcomes,
+                        command_index,
+                        PreparedCommandOutcome::FiniteExecuted(executed.metadata.clone()),
+                    );
+                    finite_burns.push(executed.metadata);
+                    legs.push(executed.leg);
+                }
+            }
+        }
+
+        if current_time < t_end - 1.0e-12 && !(hit_event && user_event_options.terminal) {
+            let leg = propagate_segment(
+                coast_dynamics,
+                &current_state,
+                current_time,
+                t_end,
+                integrator,
+                steps,
+                user_event.as_mut(),
+                &user_event_options,
+            )?;
+            if leg.event_hit {
+                hit_event = true;
+                hit_event_time = leg.event_time;
+                hit_event_state = leg.event_state.clone();
+                hit_event_edge = leg.event_edge;
+                hit_event_value = leg.event_value;
+            }
+            current_state = leg.final_state;
+            accepted_steps += leg.accepted_steps;
+            rejected_steps += leg.rejected_steps;
+            legs.push(crate::maneuvers::types::ManeuverLeg {
+                times: leg.times,
+                states_flat: leg.states_flat,
+                derivatives_flat: leg.derivatives_flat,
+            });
+        }
+
+        let total_delta_v = applied_burns
+            .iter()
+            .map(crate::maneuvers::types::ImpulsiveBurnSpec::magnitude)
+            .sum();
+
+        let command_outcomes = command_outcomes
+            .into_iter()
+            .enumerate()
+            .map(|(command_index, outcome)| {
+                outcome.unwrap_or(PreparedCommandOutcome::Skipped {
+                    message: Some(format!(
+                        "maneuver command {command_index} did not record an execution outcome"
+                    )),
+                })
+            })
+            .collect();
+
+        Ok(PreparedPlanExecution {
+            trajectory: ManeuverTrajectory {
+                legs,
+                burns: applied_burns,
+                burn_epochs: applied_burn_epochs,
+                total_delta_v,
+                final_state: current_state,
+                event_hit: hit_event,
+                event_time: hit_event_time,
+                event_state: hit_event_state,
+                event_edge: hit_event_edge,
+                event_value: hit_event_value,
+                accepted_steps,
+                rejected_steps,
+                unresolved_burns,
+                finite_burns,
+            },
+            command_outcomes,
+        })
+    }
+
+    fn execute_finite_burn(
+        finite: &PreparedFiniteCommand,
+        integrator: crate::integrators::IntegratorConfig,
+        steps: usize,
+        user_event: Option<&mut crate::integrators::EventFn<'_>>,
+        user_event_options: &super::events::EventOptions,
+        start_time: f64,
+        t_end: f64,
+        start_state: &[f64],
+    ) -> LeibnizResult<ExecutedFiniteBurn> {
+        let finite_end = match &finite.duration {
+            PreparedFiniteBurnDuration::FixedSeconds(seconds) => (start_time + seconds).min(t_end),
+            PreparedFiniteBurnDuration::UntilEvent(condition) => find_nth_event(
+                finite.dynamics.model.as_ref(),
+                start_state,
+                start_time,
+                t_end,
+                condition,
+                1,
+                integrator,
+                steps,
+            )?
+            .map(|(time, _)| time)
+            .unwrap_or(t_end),
+            PreparedFiniteBurnDuration::UntilDepletion => Self::find_depletion_time(
+                finite,
+                start_state,
+                start_time,
+                t_end,
+                integrator,
+                steps,
+            )?
+            .unwrap_or(t_end),
+        };
+
+        let leg = propagate_segment(
+            finite.dynamics.model.as_ref(),
+            start_state,
+            start_time,
+            finite_end,
             integrator,
-            steps_per_segment.max(2),
-            event,
-            event_options,
-            event_context,
-        )
+            steps,
+            user_event,
+            user_event_options,
+        )?;
+        let actual_end = if leg.event_hit && user_event_options.terminal {
+            leg.event_time.unwrap_or(finite_end)
+        } else {
+            finite_end
+        };
+        let end_state = leg.final_state.clone();
+        let fuel_consumed_kg = if start_state.len() >= 7 && end_state.len() >= 7 {
+            (start_state[6] - end_state[6]).max(0.0)
+        } else {
+            0.0
+        };
+        let achieved_delta_v = if start_state.len() >= 6 && end_state.len() >= 6 {
+            crate::numerics::math::norm3([
+                end_state[3] - start_state[3],
+                end_state[4] - start_state[4],
+                end_state[5] - start_state[5],
+            ])
+        } else {
+            0.0
+        };
+
+        Ok(ExecutedFiniteBurn {
+            leg: crate::maneuvers::types::ManeuverLeg {
+                times: leg.times,
+                states_flat: leg.states_flat,
+                derivatives_flat: leg.derivatives_flat,
+            },
+            final_state: end_state,
+            metadata: crate::maneuvers::types::FiniteBurnExecution {
+                command_index: finite.command_index,
+                start_time,
+                end_time: actual_end,
+                actual_duration_s: (actual_end - start_time).max(0.0),
+                fuel_consumed_kg,
+                achieved_delta_v,
+            },
+            accepted_steps: leg.accepted_steps,
+            rejected_steps: leg.rejected_steps,
+            event_hit: leg.event_hit,
+            event_time: leg.event_time,
+            event_state: leg.event_state,
+            event_edge: leg.event_edge,
+            event_value: leg.event_value,
+        })
+    }
+
+    fn find_depletion_time(
+        finite: &PreparedFiniteCommand,
+        start_state: &[f64],
+        start_time: f64,
+        t_end: f64,
+        integrator: crate::integrators::IntegratorConfig,
+        steps: usize,
+    ) -> LeibnizResult<Option<f64>> {
+        if start_state.len() < 7 {
+            return Ok(None);
+        }
+
+        let mut depletion = |_: f64, state: &[f64]| {
+            Ok(state.get(6).copied().unwrap_or(finite.dry_mass_kg) - finite.dry_mass_kg)
+        };
+        let mut depletion_event = crate::integrators::EventFn::Custom(&mut depletion);
+        let depletion_options = super::events::EventOptions {
+            direction: -1,
+            terminal: true,
+            xtol: 1.0e-12,
+            gtol: 1.0e-12,
+        };
+        let leg = propagate_segment(
+            finite.dynamics.model.as_ref(),
+            start_state,
+            start_time,
+            t_end,
+            integrator,
+            steps,
+            Some(&mut depletion_event),
+            &depletion_options,
+        )?;
+        Ok(leg.event_time)
     }
 
     fn run_maneuver_trajectory(
@@ -407,13 +1130,12 @@ impl PropagationService {
             diagnostics: _,
             _maneuver_plan: _,
             prepared_maneuvers,
-            event_context,
             epoch_et: _,
             origin: _,
         } = prepared;
         let t_start = t_eval[0];
         let t_end = t_eval[t_eval.len() - 1];
-        Self::execute_prepared_maneuvers(
+        Self::execute_prepared_plan(
             dynamics.model.as_ref(),
             &prepared_maneuvers,
             &y0,
@@ -422,7 +1144,6 @@ impl PropagationService {
             steps_per_segment,
             event,
             event_options,
-            &event_context,
         )
         .map(|execution| execution.trajectory)
     }
@@ -464,60 +1185,6 @@ impl PropagationService {
             egm_cache_stats,
         })
     }
-
-    fn run_with_maneuvers(prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
-        let steps_per_segment = prepared.t_eval.len().max(2);
-        let PreparedPropagation {
-            y0,
-            t_eval,
-            integrator,
-            event,
-            event_options,
-            dynamics,
-            diagnostics,
-            _maneuver_plan: _,
-            prepared_maneuvers,
-            event_context,
-            epoch_et,
-            origin,
-        } = prepared;
-        let t_start = t_eval[0];
-        let t_end = t_eval[t_eval.len() - 1];
-        let execution = Self::execute_prepared_maneuvers(
-            dynamics.model.as_ref(),
-            &prepared_maneuvers,
-            &y0,
-            [t_start, t_end],
-            integrator,
-            steps_per_segment,
-            event,
-            event_options,
-            &event_context,
-        )?;
-        let maneuver_report =
-            build_maneuver_report(&prepared_maneuvers, &execution.command_outcomes);
-        let resolved_maneuver_epochs = derive_resolved_maneuver_epochs(&maneuver_report);
-        let result = execution.trajectory.to_integration_result();
-        // Collect diagnostics before consuming the integration result.
-        let accel_diagnostics =
-            collect_requested_accel_diagnostics(diagnostics, &result, dynamics.model.as_ref());
-        let (mut trajectory, event) =
-            build_trajectory_owned(result, dynamics.model.as_ref(), epoch_et, origin)?;
-        if should_resample_maneuver_output_to_grid(&trajectory, &t_eval) {
-            trajectory = trajectory.sample_at(&t_eval)?;
-        }
-        let provider_cache_stats = dynamics.environment.cache_stats();
-        let egm_cache_stats = egm_cache_snapshot().stats;
-        Ok(PropagationResponse {
-            trajectory,
-            event,
-            maneuver_report: Some(maneuver_report),
-            accel_diagnostics,
-            resolved_maneuver_epochs,
-            provider_cache_stats,
-            egm_cache_stats,
-        })
-    }
 }
 
 struct PreparedRequestParts {
@@ -555,7 +1222,6 @@ pub struct PreparedPropagation {
     diagnostics: super::diagnostics::DiagnosticsOptions,
     _maneuver_plan: ManeuverPlan,
     prepared_maneuvers: PreparedManeuverPlan,
-    event_context: EventContext,
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
 }
@@ -636,7 +1302,6 @@ impl PreparedPropagation {
                         environment: ResolvedEnvironment::unresolved(),
                     },
                     prepared_maneuvers,
-                    EventContext::default(),
                 ))
             }
             _ => unreachable!("non-custom models should return earlier"),
@@ -743,14 +1408,13 @@ impl PreparedPropagation {
     }
 
     fn prepare_resolved_parts(
-        request_model: &super::request::PropagationModel,
-        scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
+        _request_model: &super::request::PropagationModel,
+        _scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
         parts: PreparedRequestParts,
         environment: ResolvedEnvironment,
         model_spec: ModelSpec,
         perturbations: Vec<PerturbationConfig>,
     ) -> LeibnizResult<Self> {
-        let event_context = Self::build_event_context(request_model, scenario, &environment);
         let validated_dynamics = Validatable::validate(DynamicsRequest::new(
             model_spec.clone(),
             environment.clone(),
@@ -768,12 +1432,7 @@ impl PreparedPropagation {
             &perturbations,
             parts.state_layout,
         )?;
-        Ok(Self::assemble(
-            parts,
-            prepared,
-            prepared_maneuvers,
-            event_context,
-        ))
+        Ok(Self::assemble(parts, prepared, prepared_maneuvers))
     }
 
     fn resolve_finite_burn_throttles(
@@ -802,6 +1461,44 @@ impl PreparedPropagation {
         Ok(throttles)
     }
 
+    fn prepare_trigger(
+        trigger: &crate::maneuvers::types::BurnTrigger,
+        environment: Option<&ResolvedEnvironment>,
+    ) -> LeibnizResult<PreparedBurnTrigger> {
+        match trigger {
+            crate::maneuvers::types::BurnTrigger::Epoch(epoch) => {
+                Ok(PreparedBurnTrigger::Epoch(*epoch))
+            }
+            crate::maneuvers::types::BurnTrigger::Event(event) => {
+                Ok(PreparedBurnTrigger::Event(PreparedEventTrigger {
+                    condition: prepare_event_condition(&event.condition, environment)?,
+                    occurrence: event.occurrence,
+                    window: event.window,
+                    offset: event.offset,
+                }))
+            }
+        }
+    }
+
+    fn prepare_finite_burn_duration(
+        duration: &crate::maneuvers::types::FiniteBurnDuration,
+        environment: Option<&ResolvedEnvironment>,
+    ) -> LeibnizResult<PreparedFiniteBurnDuration> {
+        match duration {
+            crate::maneuvers::types::FiniteBurnDuration::FixedSeconds(seconds) => {
+                Ok(PreparedFiniteBurnDuration::FixedSeconds(*seconds))
+            }
+            crate::maneuvers::types::FiniteBurnDuration::UntilEvent(condition) => {
+                Ok(PreparedFiniteBurnDuration::UntilEvent(
+                    prepare_event_condition(condition, environment)?,
+                ))
+            }
+            crate::maneuvers::types::FiniteBurnDuration::UntilDepletion => {
+                Ok(PreparedFiniteBurnDuration::UntilDepletion)
+            }
+        }
+    }
+
     fn prepare_maneuver_plan(
         maneuver_plan: &ManeuverPlan,
         spacecraft: Option<&crate::spacecraft::Spacecraft>,
@@ -819,6 +1516,8 @@ impl PreparedPropagation {
                         PreparedImpulsiveCommand {
                             command_index,
                             burn: burn.clone(),
+                            trigger: Self::prepare_trigger(&burn.trigger, Some(environment))?,
+                            frame_resolver: prepare_frame_resolver(&burn.frame, Some(environment))?,
                         },
                     ));
                 }
@@ -865,8 +1564,11 @@ impl PreparedPropagation {
                     let dynamics = DynamicsBuilder::prepare(validated)?;
                     commands.push(PreparedManeuverCommand::Finite(PreparedFiniteCommand {
                         command_index,
-                        trigger: finite_burn.trigger.clone(),
-                        duration: finite_burn.duration.clone(),
+                        trigger: Self::prepare_trigger(&finite_burn.trigger, Some(environment))?,
+                        duration: Self::prepare_finite_burn_duration(
+                            &finite_burn.duration,
+                            Some(environment),
+                        )?,
                         dynamics,
                         dry_mass_kg,
                     }));
@@ -887,6 +1589,8 @@ impl PreparedPropagation {
                         PreparedImpulsiveCommand {
                             command_index,
                             burn: burn.clone(),
+                            trigger: Self::prepare_trigger(&burn.trigger, None)?,
+                            frame_resolver: prepare_frame_resolver(&burn.frame, None)?,
                         },
                     ));
                 }
@@ -898,78 +1602,6 @@ impl PreparedPropagation {
             }
         }
         Ok(PreparedManeuverPlan::new(commands))
-    }
-
-    fn build_event_context(
-        request_model: &super::request::PropagationModel,
-        _scenario: Option<&Validated<crate::scenario::ScenarioSpec>>,
-        environment: &ResolvedEnvironment,
-    ) -> EventContext {
-        if !matches!(request_model, super::request::PropagationModel::Scenario) {
-            return EventContext::default();
-        }
-        let mut event_context = match environment.dynamics() {
-            crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu } => EventContext {
-                mu: *mu,
-                ..Default::default()
-            },
-            crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
-                EventContext {
-                    mu: *mass_ratio,
-                    ..Default::default()
-                }
-            }
-            crate::dynamics::providers::ResolvedDynamicsData::NBody(nbody) => {
-                return EventContext {
-                    mu: nbody.central_mu,
-                    fallback_origin_state: [0.0; 6],
-                    central_body_index: nbody.central_body_index,
-                    body_positions: Some(
-                        crate::maneuvers::event_conditions::BodyPositionProvider::from_samples(
-                            nbody.sample_times_rel.clone(),
-                            nbody.all_positions_flat.clone(),
-                            nbody.all_n_bodies,
-                        ),
-                    ),
-                    body_radii: Some(nbody.body_radii.clone()),
-                    soi_radii: Some(nbody.soi_radii.clone()),
-                    body_names: Some(nbody.body_ids.clone()),
-                };
-            }
-            crate::dynamics::providers::ResolvedDynamicsData::None => EventContext::default(),
-        };
-
-        let mut body_names = Vec::with_capacity(environment.body_order().len());
-        let mut body_radii = Vec::with_capacity(environment.body_order().len());
-        let mut soi_radii = Vec::with_capacity(environment.body_order().len());
-        let mut providers = Vec::with_capacity(environment.body_order().len());
-
-        for body_id in environment.body_order() {
-            let Some(provider) = environment.body_provider(body_id).cloned() else {
-                return event_context;
-            };
-            let Some(body) = environment.resolved_body(body_id) else {
-                return event_context;
-            };
-            providers.push(provider);
-            body_names.push(body_id.as_str().to_string());
-            body_radii.push(body.radius_km);
-            soi_radii.push(environment.soi_radius_km(body_id).unwrap_or(0.0));
-        }
-
-        event_context.central_body_index = environment.central_body_id().and_then(|central_body| {
-            environment
-                .body_order()
-                .iter()
-                .position(|body| body == central_body)
-        });
-        event_context.body_positions = Some(
-            crate::maneuvers::event_conditions::BodyPositionProvider::from_providers(providers),
-        );
-        event_context.body_names = Some(body_names);
-        event_context.body_radii = Some(body_radii);
-        event_context.soi_radii = Some(soi_radii);
-        event_context
     }
 
     fn infer_state_layout(y0: &[f64]) -> StateLayout {
@@ -985,7 +1617,6 @@ impl PreparedPropagation {
         parts: PreparedRequestParts,
         dynamics: PreparedDynamics,
         prepared_maneuvers: PreparedManeuverPlan,
-        event_context: EventContext,
     ) -> Self {
         let PreparedRequestParts {
             y0,
@@ -1011,7 +1642,6 @@ impl PreparedPropagation {
             diagnostics,
             _maneuver_plan: maneuver_plan,
             prepared_maneuvers,
-            event_context,
             epoch_et,
             origin,
         }
@@ -1397,9 +2027,10 @@ mod tests {
 
         assert_eq!(prepared.prepared_maneuvers.commands().len(), 1);
         assert!(
-            prepared.prepared_maneuvers.commands()[0]
-                .as_impulsive()
-                .is_some(),
+            matches!(
+                prepared.prepared_maneuvers.commands()[0],
+                crate::maneuvers::PreparedManeuverCommand::Impulsive(_)
+            ),
             "custom-model prepare should lower impulsive commands into PreparedManeuverPlan"
         );
     }
@@ -2416,7 +3047,7 @@ mod tests {
     }
 
     #[test]
-    fn scenario_backed_nbody_prepare_populates_event_context_metadata() {
+    fn scenario_backed_nbody_prepare_resolves_named_body_soi_and_frame_origin_runtime() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -2437,131 +3068,55 @@ mod tests {
             translational_spacecraft(),
             inertial_translational_state(),
             propagation_options(vec![0.0, 300.0, 600.0]),
-            ManeuverPlan::default(),
+            ManeuverPlan::new(vec![ManeuverCommand::Impulsive({
+                let mut burn = ImpulsiveBurnSpec::event_triggered(
+                    EventTrigger {
+                        condition: EventCondition::SoiEntry {
+                            body: crate::maneuvers::EventBodyRef::name("moon"),
+                        },
+                        occurrence: 1,
+                        window: None,
+                        offset: 0.0,
+                    },
+                    [0.0, 0.05, 0.0],
+                    BurnFrame::Vnb,
+                );
+                burn.frame = crate::maneuvers::FrameReference {
+                    basis: BurnFrame::Vnb,
+                    origin: crate::maneuvers::FrameOriginRef::Body("moon".into()),
+                };
+                burn
+            })])
+            .expect("maneuver plan should build")
+            .into_inner(),
         )
         .expect("n-body scenario request should build");
 
         let prepared = PropagationService::prepare_with_context(request, ctx)
             .expect("n-body scenario should prepare");
-        let nbody = prepared
+        let moon = BodyId::new("moon").expect("body id should build");
+        let moon_position = prepared
             .dynamics
             .environment
-            .nbody_ephemeris()
-            .expect("n-body environment should be present");
-        let expected_body_radii = vec![
-            bodies.get("earth").expect("earth should exist").radius_km,
-            bodies.get("moon").expect("moon should exist").radius_km,
-            bodies.get("sun").expect("sun should exist").radius_km,
-        ];
-        let expected_soi_radii = vec![
-            bodies.soi_km("earth"),
-            bodies.soi_km("moon"),
-            bodies.soi_km("sun"),
-        ];
+            .body_provider(&moon)
+            .expect("prepared environment should expose moon provider")
+            .position_at(0.0);
+        let moon_soi = prepared
+            .dynamics
+            .environment
+            .soi_radius_km(&moon)
+            .expect("prepared environment should expose moon SOI");
 
-        assert_eq!(prepared.event_context.mu, nbody.central_mu);
-        assert_eq!(
-            prepared.event_context.central_body_index,
-            nbody.central_body_index
-        );
-        assert_eq!(
-            prepared.event_context.body_names.as_ref(),
-            Some(&vec!["earth".into(), "moon".into(), "sun".into()])
-        );
-        assert_eq!(
-            prepared
-                .event_context
-                .body_positions
-                .as_ref()
-                .map(|provider| provider.n_bodies),
-            Some(nbody.all_n_bodies)
-        );
-        assert_eq!(nbody.body_radii, expected_body_radii);
-        assert_eq!(nbody.soi_radii, expected_soi_radii);
-        assert_eq!(
-            prepared.event_context.body_radii.as_ref(),
-            Some(&nbody.body_radii)
-        );
-        assert_eq!(
-            prepared.event_context.soi_radii.as_ref(),
-            Some(&nbody.soi_radii)
-        );
-    }
-
-    #[test]
-    fn scenario_backed_nbody_prepare_supports_symbolic_named_body_soi_and_frame_origin_runtime() {
-        let spice = MockSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let ctx = Context::new(&spice, &bodies);
-        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-            ScenarioSpec::new(
-                DynamicsSpec::NBody,
-                "J2000",
-                Some(0.0),
-                Some(BodyId::new("earth").expect("body id should build")),
-                vec![
-                    BodyId::new("earth").expect("body id should build"),
-                    BodyId::new("moon").expect("body id should build"),
-                    BodyId::new("sun").expect("body id should build"),
-                ],
-                Vec::new(),
-            )
-            .expect("n-body scenario should build"),
-            translational_spacecraft(),
-            inertial_translational_state(),
-            propagation_options(vec![0.0, 300.0, 600.0]),
-            ManeuverPlan::default(),
-        )
-        .expect("n-body scenario request should build");
-
-        let prepared = PropagationService::prepare_with_context(request, ctx)
-            .expect("n-body scenario should prepare");
-        let event_ctx = &prepared.event_context;
-        let provider = event_ctx
-            .body_positions
-            .as_ref()
-            .expect("prepared event runtime should expose body positions");
-        let moon_index = event_ctx
-            .body_names
-            .as_ref()
-            .expect("prepared event runtime should expose body names")
-            .iter()
-            .position(|name| name == "moon")
-            .expect("moon should be present in prepared event runtime");
-        let moon_position = provider.position_at(moon_index, 0.0);
-        let moon_soi = event_ctx
-            .soi_radii
-            .as_ref()
-            .expect("prepared event runtime should expose SOI radii")[moon_index];
-
-        let mut closest = crate::maneuvers::event_conditions::build_event_fn(
-            &crate::maneuvers::types::EventCondition::ClosestApproach {
-                body: crate::maneuvers::types::EventBodyRef::name("moon"),
-            },
-            event_ctx,
-        )
-        .expect("named-body closest-approach trigger should build from prepared runtime");
-        let closest_value = (closest.func)(
-            0.0,
-            &[
-                moon_position[0] + moon_soi + 25.0,
-                moon_position[1],
-                moon_position[2],
-                0.0,
-                0.0,
-                0.0,
-            ],
-        )
-        .expect("named-body closest-approach trigger should evaluate");
-        assert!(closest_value.is_finite());
-
-        let mut soi_entry = crate::maneuvers::event_conditions::build_event_fn(
-            &crate::maneuvers::types::EventCondition::SoiEntry {
-                body: crate::maneuvers::types::EventBodyRef::name("moon"),
-            },
-            event_ctx,
-        )
-        .expect("symbolic SOI-entry trigger should build from prepared runtime");
+        let crate::maneuvers::PreparedManeuverCommand::Impulsive(impulsive) =
+            &prepared.prepared_maneuvers.commands()[0]
+        else {
+            panic!("prepared maneuver should be impulsive");
+        };
+        let crate::maneuvers::PreparedBurnTrigger::Event(trigger) = &impulsive.trigger else {
+            panic!("prepared maneuver should keep an event trigger");
+        };
+        let mut soi_entry = crate::maneuvers::event_conditions::build_event_fn(&trigger.condition)
+            .expect("prepared SOI-entry trigger should build");
         let outside_value = (soi_entry.func)(
             0.0,
             &[
@@ -2573,7 +3128,7 @@ mod tests {
                 0.0,
             ],
         )
-        .expect("SOI-entry trigger should evaluate outside the SOI");
+        .expect("prepared SOI-entry trigger should evaluate outside the SOI");
         let inside_value = (soi_entry.func)(
             0.0,
             &[
@@ -2585,19 +3140,12 @@ mod tests {
                 0.0,
             ],
         )
-        .expect("SOI-entry trigger should evaluate inside the SOI");
+        .expect("prepared SOI-entry trigger should evaluate inside the SOI");
         assert!(outside_value > 0.0);
         assert!(inside_value < 0.0);
 
-        let mut soi_exit = crate::maneuvers::event_conditions::build_event_fn(
-            &crate::maneuvers::types::EventCondition::SoiExit {
-                body: crate::maneuvers::types::EventBodyRef::name("moon"),
-            },
-            event_ctx,
-        )
-        .expect("symbolic SOI-exit trigger should build from prepared runtime");
-        let soi_exit_value = (soi_exit.func)(
-            0.0,
+        let moon_origin = crate::maneuvers::event_conditions::resolve_frame_origin(
+            &impulsive.frame_resolver,
             &[
                 moon_position[0] + moon_soi + 5.0,
                 moon_position[1],
@@ -2606,20 +3154,15 @@ mod tests {
                 0.0,
                 0.0,
             ],
-        )
-        .expect("SOI-exit trigger should evaluate");
-        assert!(soi_exit_value.is_finite());
-
-        let moon_origin =
-            crate::maneuvers::event_conditions::origin_for_named_body(event_ctx, "moon", 0.0)
-                .expect("named-body frame origin should resolve from prepared runtime");
+            0.0,
+        );
         assert_eq!(moon_origin[0], moon_position[0]);
         assert_eq!(moon_origin[1], moon_position[1]);
         assert_eq!(moon_origin[2], moon_position[2]);
     }
 
     #[test]
-    fn scenario_backed_nbody_prepare_supports_symbolic_eclipse_runtime() {
+    fn scenario_backed_nbody_prepare_resolves_symbolic_eclipse_runtime() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -2646,29 +3189,26 @@ mod tests {
 
         let prepared = PropagationService::prepare_with_context(request, ctx)
             .expect("n-body scenario should prepare");
-        let event_ctx = &prepared.event_context;
-        let provider = event_ctx
-            .body_positions
-            .as_ref()
-            .expect("prepared event runtime should expose body positions");
-        let body_names = event_ctx
-            .body_names
-            .as_ref()
-            .expect("prepared event runtime should expose body names");
-        let moon_index = body_names
-            .iter()
-            .position(|name| name == "moon")
-            .expect("moon should be present in prepared event runtime");
-        let sun_index = body_names
-            .iter()
-            .position(|name| name == "sun")
-            .expect("sun should be present in prepared event runtime");
-        let moon_position = provider.position_at(moon_index, 0.0);
-        let sun_position = provider.position_at(sun_index, 0.0);
-        let occulting_radius = event_ctx
-            .body_radii
-            .as_ref()
-            .expect("prepared event runtime should expose body radii")[moon_index];
+        let moon = BodyId::new("moon").expect("body id should build");
+        let sun = BodyId::new("sun").expect("body id should build");
+        let moon_position = prepared
+            .dynamics
+            .environment
+            .body_provider(&moon)
+            .expect("prepared environment should expose moon provider")
+            .position_at(0.0);
+        let sun_position = prepared
+            .dynamics
+            .environment
+            .body_provider(&sun)
+            .expect("prepared environment should expose sun provider")
+            .position_at(0.0);
+        let occulting_radius = prepared
+            .dynamics
+            .environment
+            .resolved_body(&moon)
+            .expect("prepared environment should expose moon metadata")
+            .radius_km;
         let axis = [
             moon_position[0] - sun_position[0],
             moon_position[1] - sun_position[1],
@@ -2686,28 +3226,32 @@ mod tests {
             0.0,
         ];
 
-        let mut eclipse_entry = crate::maneuvers::event_conditions::build_event_fn(
+        let prepared_entry = crate::maneuvers::event_conditions::prepare_event_condition(
             &crate::maneuvers::types::EventCondition::EclipseEntry {
                 occulting_body: crate::maneuvers::types::EventBodyRef::name("moon"),
                 sun: crate::maneuvers::types::EventBodyRef::name("sun"),
             },
-            event_ctx,
+            Some(&prepared.dynamics.environment),
         )
-        .expect("eclipse-entry trigger should build from prepared runtime");
+        .expect("prepared eclipse-entry trigger should resolve");
+        let mut eclipse_entry = crate::maneuvers::event_conditions::build_event_fn(&prepared_entry)
+            .expect("prepared eclipse-entry trigger should build");
         let entry_value = (eclipse_entry.func)(0.0, &spacecraft_state)
-            .expect("eclipse-entry trigger should evaluate");
+            .expect("prepared eclipse-entry trigger should evaluate");
         assert!(entry_value.is_finite());
 
-        let mut eclipse_exit = crate::maneuvers::event_conditions::build_event_fn(
+        let prepared_exit = crate::maneuvers::event_conditions::prepare_event_condition(
             &crate::maneuvers::types::EventCondition::EclipseExit {
                 occulting_body: crate::maneuvers::types::EventBodyRef::name("moon"),
                 sun: crate::maneuvers::types::EventBodyRef::name("sun"),
             },
-            event_ctx,
+            Some(&prepared.dynamics.environment),
         )
-        .expect("eclipse-exit trigger should build from prepared runtime");
+        .expect("prepared eclipse-exit trigger should resolve");
+        let mut eclipse_exit = crate::maneuvers::event_conditions::build_event_fn(&prepared_exit)
+            .expect("prepared eclipse-exit trigger should build");
         let exit_value = (eclipse_exit.func)(0.0, &spacecraft_state)
-            .expect("eclipse-exit trigger should evaluate");
+            .expect("prepared eclipse-exit trigger should evaluate");
         assert!(exit_value.is_finite());
     }
 }

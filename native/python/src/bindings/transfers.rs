@@ -2246,7 +2246,10 @@ mod tests {
             Some(&custom_target),
         )
         .expect("custom target should resolve as a distinct sequence slot");
-        assert_eq!(body_ids, vec!["earth".to_string(), "custom_target".to_string()]);
+        assert_eq!(
+            body_ids,
+            vec!["earth".to_string(), "custom_target".to_string()]
+        );
         assert_eq!(sequence.body_indices, vec![0, 1]);
 
         let provider = PyExactStateProvider::new(ephemeris, Some(custom_target.clone()));
