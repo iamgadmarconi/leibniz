@@ -1,6 +1,5 @@
 use super::{
     segment::linspace,
-    sequence::propagate_with_maneuvers,
     types::{ImpulsiveBurnSpec, ManeuverPlan, ManeuverTrajectory},
 };
 /// Primer vector theory for fuel-optimal impulsive trajectory analysis.
@@ -23,7 +22,7 @@ use crate::{
     integrators::{self, IntegratorConfig},
     linalg,
     numerics::math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3},
-    propagation::EventOptions,
+    propagation::{EventOptions, PropagationService},
 };
 
 // ---------------------------------------------------------------------------
@@ -879,10 +878,10 @@ pub fn optimize_primer(
 
         // Propagate trajectory with current plan
         let current_burns = current_plan.impulsive_burns().cloned().collect::<Vec<_>>();
-        let trajectory = propagate_with_maneuvers(
+        let trajectory = PropagationService::propagate_maneuver_plan_with_model_ref(
             model,
             y0,
-            &current_burns,
+            ManeuverPlan::from_burns(current_burns),
             t_span,
             spec.analysis.integrator,
             spec.steps_per_segment,
@@ -935,10 +934,10 @@ pub fn optimize_primer(
 
             // Re-analyze final state
             let current_burns = current_plan.impulsive_burns().cloned().collect::<Vec<_>>();
-            let traj_final = propagate_with_maneuvers(
+            let traj_final = PropagationService::propagate_maneuver_plan_with_model_ref(
                 model,
                 y0,
-                &current_burns,
+                ManeuverPlan::from_burns(current_burns),
                 t_span,
                 spec.analysis.integrator,
                 spec.steps_per_segment,
@@ -998,7 +997,7 @@ mod tests {
     use crate::{
         dynamics::two_body::TwoBody,
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::{impulsive, sequence::propagate_with_maneuvers},
+        maneuvers::impulsive,
     };
 
     const MU_EARTH: f64 = 398_600.4418;
@@ -1258,10 +1257,10 @@ mod tests {
         let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
         let t_end = burns.last().unwrap().epoch().unwrap();
 
-        let trajectory = propagate_with_maneuvers(
+        let trajectory = PropagationService::propagate_maneuver_plan_with_model_ref(
             &model,
             &y0,
-            &burns,
+            ManeuverPlan::from_burns(burns),
             [0.0, t_end],
             test_integrator(),
             200,
@@ -1306,10 +1305,10 @@ mod tests {
             ImpulsiveBurnSpec::new(3600.0, [0.0, 0.3, 0.0]), // tangential
         ];
 
-        let trajectory = propagate_with_maneuvers(
+        let trajectory = PropagationService::propagate_maneuver_plan_with_model_ref(
             &model,
             &y0,
-            &burns,
+            ManeuverPlan::from_burns(burns),
             [0.0, 3600.0],
             test_integrator(),
             200,
