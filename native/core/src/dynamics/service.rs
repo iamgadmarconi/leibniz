@@ -26,11 +26,6 @@ struct MassAugmentedDynamics {
     context: DynamicsContext,
 }
 
-struct DeclaredLayoutDynamics {
-    base: Box<dyn PropagationDynamics>,
-    context: DynamicsContext,
-}
-
 impl MassAugmentedDynamics {
     fn new(base: Box<dyn PropagationDynamics>) -> LeibnizResult<Self> {
         let base_context = base.context();
@@ -47,18 +42,6 @@ impl MassAugmentedDynamics {
                 ..base_context
             },
         })
-    }
-}
-
-impl DeclaredLayoutDynamics {
-    fn new(base: Box<dyn PropagationDynamics>, state_layout: StateLayout) -> Self {
-        Self {
-            context: DynamicsContext {
-                state_layout,
-                ..base.context()
-            },
-            base,
-        }
     }
 }
 
@@ -119,34 +102,6 @@ impl AccelDiagnosticsProvider for MassAugmentedDynamics {
     }
 }
 
-impl super::DynamicsModel for DeclaredLayoutDynamics {
-    fn name(&self) -> &'static str {
-        self.base.name()
-    }
-
-    fn dim(&self) -> usize {
-        self.base.dim()
-    }
-
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        self.base.rhs(t, y, dy)
-    }
-
-    fn context(&self) -> DynamicsContext {
-        self.context
-    }
-}
-
-impl AccelDiagnosticsProvider for DeclaredLayoutDynamics {
-    fn declare_accel_terms(&self, out: &mut Vec<String>) {
-        self.base.declare_accel_terms(out);
-    }
-
-    fn accel_terms(&self, t: f64, y: &[f64], out: &mut Vec<super::perturbations::AccelTermSample>) {
-        self.base.accel_terms(t, y, out);
-    }
-}
-
 impl DynamicsBuilder {
     pub(crate) fn prepare(
         validated: Validated<DynamicsRequest>,
@@ -175,14 +130,6 @@ impl DynamicsBuilder {
             (current, requested) if current == requested => Ok(model),
             (StateLayout::Translational6, StateLayout::TranslationalMass7) => {
                 Ok(Box::new(MassAugmentedDynamics::new(model)?))
-            }
-            (StateLayout::Arbitrary, requested)
-                if !matches!(
-                    requested,
-                    StateLayout::Arbitrary | StateLayout::TranslationalMass7
-                ) =>
-            {
-                Ok(Box::new(DeclaredLayoutDynamics::new(model, requested)))
             }
             (_, StateLayout::Arbitrary) => Ok(model),
             (current, requested) => Err(LeibnizError::validation(format!(
@@ -583,6 +530,39 @@ mod tests {
             prepared.environment.dynamics(),
             ResolvedDynamicsData::None
         ));
+    }
+
+    #[test]
+    fn rejects_declaring_fixed_layout_for_arbitrary_six_state_custom_model() {
+        let validated = Validatable::validate(DynamicsRequest::new(
+            ModelSpec::Custom {
+                equations: vec![
+                    "y[3]".into(),
+                    "y[4]".into(),
+                    "y[5]".into(),
+                    "-y[0]".into(),
+                    "-y[1]".into(),
+                    "-y[2]".into(),
+                ],
+                constants: HashMap::new(),
+            },
+            ResolvedEnvironment::unresolved(),
+            Vec::new(),
+            Vec::new(),
+            StateLayout::Translational6,
+        ))
+        .expect("dynamics request should validate");
+
+        let err = match DynamicsBuilder::prepare(validated) {
+            Ok(_) => panic!("arbitrary models should not relabel into Translational6"),
+            Err(err) => err,
+        };
+
+        assert!(
+            err.to_string()
+                .contains("requested state layout Translational6 is incompatible"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::{
-    dynamics::{DynamicsState, TranslationalState6, VariationalState42},
+    dynamics::{DynamicsState, TranslationalMassState7, TranslationalState6, VariationalState42},
     errors::{LeibnizError, LeibnizResult},
     numerics::math::{add3, cross3, is_finite_vec3, norm3, normalize3, scale3},
 };
@@ -444,21 +444,25 @@ impl SpacecraftState {
     pub fn from_state_vector(
         time: TimeTag,
         frame: FrameSpec,
+        state_layout: StateLayout,
         state_vector: Vec<f64>,
     ) -> LeibnizResult<Self> {
-        match state_vector.len() {
-            TranslationalState6::DIM => {
+        match state_layout {
+            StateLayout::Translational6 => {
                 let state = TranslationalState6::decode(&state_vector)?;
                 Self::translational(time, frame, state.position, state.velocity)
             }
-            7 => Self::translational_mass(
-                time,
-                frame,
-                [state_vector[0], state_vector[1], state_vector[2]],
-                [state_vector[3], state_vector[4], state_vector[5]],
-                state_vector[6],
-            ),
-            VariationalState42::DIM => {
+            StateLayout::TranslationalMass7 => {
+                let state = TranslationalMassState7::decode(&state_vector)?;
+                Self::translational_mass(
+                    time,
+                    frame,
+                    state.translational.position,
+                    state.translational.velocity,
+                    state.mass_kg,
+                )
+            }
+            StateLayout::Variational42 => {
                 let state = VariationalState42::decode(&state_vector)?;
                 let spacecraft_state = Self {
                     time,
@@ -474,9 +478,9 @@ impl SpacecraftState {
                 spacecraft_state.validate()?;
                 Ok(spacecraft_state)
             }
-            actual => Err(LeibnizError::validation(format!(
-                "spacecraft state vector must have 6, 7, or 42 elements, got {actual}",
-            ))),
+            StateLayout::Arbitrary => Err(LeibnizError::validation(
+                "Arbitrary state layout requires explicit SpacecraftState::arbitrary(...) construction",
+            )),
         }
     }
 
@@ -923,6 +927,7 @@ mod tests {
         let round_tripped = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(15.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::TranslationalMass7,
             state.to_state_vector(),
         )
         .expect("mass state should round-trip");
@@ -954,10 +959,11 @@ mod tests {
     }
 
     #[test]
-    fn from_state_vector_dispatches_supported_layouts() {
+    fn from_state_vector_decodes_supported_layouts_explicitly() {
         let translational = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
         )
         .expect("translational state should decode");
@@ -971,6 +977,7 @@ mod tests {
         let translational_mass = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::TranslationalMass7,
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 250.0],
         )
         .expect("translational mass state should decode");
@@ -988,6 +995,7 @@ mod tests {
         let decoded = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Variational42,
             variational.encode(),
         )
         .expect("variational state should decode");
@@ -998,6 +1006,19 @@ mod tests {
         assert_eq!(decoded.position, [7.0, 8.0, 9.0]);
         assert_eq!(decoded.velocity, [0.7, 0.8, 0.9]);
         assert_eq!(decoded.additional_state, variational.stm_flat.to_vec());
+    }
+
+    #[test]
+    fn from_state_vector_rejects_arbitrary_layout_without_explicit_decoder() {
+        let err = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Arbitrary,
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        )
+        .expect_err("arbitrary raw vectors should require an explicit constructor");
+
+        assert!(err.to_string().contains("Arbitrary"));
     }
 
     #[test]

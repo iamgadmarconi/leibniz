@@ -315,7 +315,7 @@ mod tests {
     use super::*;
     use crate::{
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::types::ImpulsiveBurnSpec,
+        maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand},
         polynomial::{IndexTables, algebra::C64, ops},
         scenario::{BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
@@ -334,6 +334,7 @@ mod tests {
         SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             state_vector,
         )
         .expect("state should build")
@@ -416,7 +417,12 @@ mod tests {
 
     #[test]
     fn aggregate_builder_with_plan_sets_maneuver_plan() {
-        let plan = ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])]);
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            10.0,
+            [0.0, 0.1, 0.0],
+        ))])
+        .expect("plan should build")
+        .into_inner();
         let request = PropagationRequest::new(
             spacecraft(),
             state(vec![1.0; 6]),
@@ -566,6 +572,7 @@ mod tests {
         let initial_state = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(0.0),
             FrameSpec::physical("CANONICAL"),
+            crate::state_layout::StateLayout::Translational6,
             vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         )
         .expect("state should build");
@@ -806,6 +813,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
         )
         .expect("state should build");
@@ -912,6 +920,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
         )
         .expect("state should build");
@@ -973,6 +982,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::Nondimensional(0.0),
             FrameSpec::rotating_nondimensional("EM_ROT"),
+            crate::state_layout::StateLayout::Translational6,
             vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
         )
         .expect("state should build");
@@ -1089,9 +1099,10 @@ mod tests {
         let err = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             vec![1.0, 2.0, 3.0, 4.0, 5.0],
         )
         .expect_err("five-element translational state should fail");
-        assert!(err.to_string().contains("state vector"));
+        assert!(err.to_string().contains("length 6"));
     }
 }

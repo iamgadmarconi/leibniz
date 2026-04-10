@@ -562,10 +562,13 @@ impl PySpacecraftState {
                     .ok_or_else(|| PyValueError::new_err("translational_mass7 requires mass_kg"))?,
             )
             .map_err(|err| PyValueError::new_err(err.to_string())),
-            StateLayout::Variational42 => {
-                CoreSpacecraftState::from_state_vector(time, frame, self.state_vector())
-                    .map_err(|err| PyValueError::new_err(err.to_string()))
-            }
+            StateLayout::Variational42 => CoreSpacecraftState::from_state_vector(
+                time,
+                frame,
+                StateLayout::Variational42,
+                self.state_vector(),
+            )
+            .map_err(|err| PyValueError::new_err(err.to_string())),
             StateLayout::Arbitrary => CoreSpacecraftState::arbitrary(
                 time,
                 frame,
@@ -724,6 +727,7 @@ mod tests {
         let core = CoreSpacecraftState::from_state_vector(
             TimeTag::Nondimensional(0.25),
             CoreFrameSpec::rotating_nondimensional("EM_ROT"),
+            StateLayout::Variational42,
             state_vector,
         )
         .expect("variational core state should build");

@@ -37,16 +37,6 @@ impl StmPropagationResult {
     }
 }
 
-pub trait VariationalDynamics: Send {
-    fn name(&self) -> &'static str;
-    fn state_dim(&self) -> usize;
-    fn augmented_dim(&self) -> usize;
-    fn initialize_augmented_state(&self, state: &[f64]) -> LeibnizResult<Vec<f64>>;
-    fn augmented_rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()>;
-    fn split_augmented_state(&self, augmented_state: &[f64])
-    -> LeibnizResult<StmPropagationResult>;
-}
-
 pub(crate) fn initialize_variational_state42(state: &[f64]) -> LeibnizResult<Vec<f64>> {
     let base = TranslationalState6::decode(state)?;
     Ok(VariationalState42::with_identity_stm(base).encode())
@@ -78,19 +68,17 @@ pub(crate) fn split_variational_state42(
     Ok(StmPropagationResult::from_variational_state(&state))
 }
 
-pub fn propagate_stm(
-    dynamics: &dyn VariationalDynamics,
+pub fn propagate_stm<T>(
+    dynamics: &T,
     state0: &[f64],
     tf: f64,
     options: StmPropagationOptions,
-) -> LeibnizResult<StmPropagationResult> {
-    let augmented0 = dynamics.initialize_augmented_state(state0)?;
-    validate_len(
-        "variational augmented initial state",
-        augmented0.len(),
-        dynamics.augmented_dim(),
-    )?;
-    let mut rhs = |t: f64, y: &[f64], dy: &mut [f64]| dynamics.augmented_rhs(t, y, dy);
+) -> LeibnizResult<StmPropagationResult>
+where
+    T: TypedDynamics<State = VariationalState42>,
+{
+    let augmented0 = initialize_variational_state42(state0)?;
+    let mut rhs = |t: f64, y: &[f64], dy: &mut [f64]| augmented_rhs_from_typed(dynamics, t, y, dy);
     let propagated = propagate_fixed(
         &mut rhs,
         &augmented0,
@@ -101,7 +89,7 @@ pub fn propagate_stm(
             steps: options.steps,
         },
     )?;
-    dynamics.split_augmented_state(&propagated)
+    split_variational_state42(&propagated)
 }
 
 fn validate_len(label: &str, actual: usize, expected: usize) -> LeibnizResult<()> {

@@ -754,7 +754,7 @@ impl ObjectivePlanner {
         let step_results = execute_steps(&steps, context, context.integrator, strategy)?;
 
         // Merge into final result
-        let mut result = merge_steps(step_results, &recipe_name);
+        let mut result = merge_steps(step_results, &recipe_name)?;
 
         // Extract capture body name from recipe steps for VNB frame resolution
         result.report.capture_body = steps.iter().find_map(|s| {
@@ -795,13 +795,16 @@ impl ObjectivePlanner {
         if let Some(max_burns) = constraints.max_burns
             && result.plan.impulsive_burns().count() > max_burns as usize
         {
-            let burns = result
+            let burns: Vec<_> = result
                 .plan
                 .impulsive_burns()
                 .take(max_burns as usize)
                 .cloned()
                 .collect();
-            result.plan = crate::maneuvers::types::ManeuverPlan::from_burns(burns);
+            result.plan = crate::maneuvers::types::ManeuverPlan::new(
+                burns.into_iter().map(ManeuverCommand::Impulsive).collect(),
+            )?
+            .into_inner();
             result.report.total_delta_v = result.plan.total_delta_v();
         }
 
@@ -838,7 +841,13 @@ impl ObjectivePlanner {
         }
 
         let mut result = PlanningResult {
-            plan: crate::maneuvers::types::ManeuverPlan::from_burns(all_burns),
+            plan: crate::maneuvers::types::ManeuverPlan::new(
+                all_burns
+                    .into_iter()
+                    .map(ManeuverCommand::Impulsive)
+                    .collect(),
+            )?
+            .into_inner(),
             report: PlanningReport {
                 total_delta_v: total_dv,
                 converged: true,

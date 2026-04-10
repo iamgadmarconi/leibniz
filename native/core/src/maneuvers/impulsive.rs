@@ -2,7 +2,7 @@
 /// and Lambert-based two-impulse transfers.
 use std::f64::consts::PI;
 
-use super::types::{ImpulsiveBurnSpec, ManeuverPlan};
+use super::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan};
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath},
@@ -62,7 +62,8 @@ pub fn hohmann_transfer(r1: f64, r2: f64, mu: f64) -> LeibnizResult<ManeuverPlan
         ImpulsiveBurnSpec::new(tof, [0.0, dv2, 0.0]),
     ];
 
-    Ok(ManeuverPlan::from_burns(burns))
+    ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+        .map(|validated| validated.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -118,7 +119,8 @@ pub fn bielliptic_transfer(r1: f64, r2: f64, r_b: f64, mu: f64) -> LeibnizResult
         ImpulsiveBurnSpec::new(tof1 + tof2, [0.0, dv3, 0.0]),
     ];
 
-    Ok(ManeuverPlan::from_burns(burns))
+    ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+        .map(|validated| validated.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +142,8 @@ pub fn plane_change(v: f64, delta_inclination: f64) -> LeibnizResult<ManeuverPla
     let dv_z = v * delta_inclination.sin();
 
     let burns = vec![ImpulsiveBurnSpec::new(0.0, [0.0, dv_y, dv_z])];
-    Ok(ManeuverPlan::from_burns(burns))
+    ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+        .map(|validated| validated.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -191,7 +194,8 @@ pub fn general_two_impulse(
         ImpulsiveBurnSpec::new(tof, dv2),
     ];
 
-    Ok(ManeuverPlan::from_burns(burns))
+    ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+        .map(|validated| validated.into_inner())
 }
 
 // ---------------------------------------------------------------------------

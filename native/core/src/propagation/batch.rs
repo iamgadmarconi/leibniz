@@ -344,6 +344,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             vec![x0, 0.0, 0.0, 0.0, 7.67, 0.0],
         )
         .expect("state should build");
@@ -447,6 +448,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
         )
         .expect("state should build");
@@ -501,6 +503,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             vec![x0, 0.0, 0.0, 0.0, 7.72585, 0.0],
         )
         .expect("state should build");

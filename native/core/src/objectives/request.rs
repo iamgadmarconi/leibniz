@@ -202,6 +202,7 @@ mod tests {
         SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
         )
         .expect("state should build")
@@ -213,6 +214,7 @@ mod tests {
         SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
             vec![radius_km, 0.0, 0.0, 0.0, circular_speed_km_s * 1.3, 0.0],
         )
         .expect("eccentric state should build")
@@ -396,8 +398,11 @@ mod tests {
 
     #[test]
     fn planning_request_advances_context_through_prior_burns() {
-        let prior_plan =
-            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])]);
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0]),
+        )])
+        .expect("prior plan should build")
+        .into_inner();
         let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
             ManeuverObjective::Circularize {
                 at: CircularizeLocation::Optimal,
@@ -460,8 +465,11 @@ mod tests {
 
     #[test]
     fn planning_request_extends_prepared_body_access_through_prior_plan_window() {
-        let prior_plan =
-            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(100_000.0, [0.0, 0.1, 0.0])]);
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::new(100_000.0, [0.0, 0.1, 0.0]),
+        )])
+        .expect("prior plan should build")
+        .into_inner();
         let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
             ManeuverObjective::Circularize {
                 at: CircularizeLocation::Optimal,

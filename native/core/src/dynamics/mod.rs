@@ -27,9 +27,7 @@ pub use state::{
     DynamicsState, TranslationalMassState7, TranslationalState6, TypedDynamics,
     TypedDynamicsAdapter, VariationalState42,
 };
-pub use variational::{
-    StmPropagationOptions, StmPropagationResult, VariationalDynamics, propagate_stm,
-};
+pub use variational::{StmPropagationOptions, StmPropagationResult, propagate_stm};
 
 use crate::errors::LeibnizResult;
 
