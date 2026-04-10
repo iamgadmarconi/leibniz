@@ -24,6 +24,8 @@ def _trajectory_to_dict(traj: _native.Trajectory) -> dict:
         "central_body": traj.central_body,
         "state_layout": traj.state_layout,
         "units": traj.units,
+        "accepted_steps": traj.accepted_steps,
+        "rejected_steps": traj.rejected_steps,
     }
 
 
@@ -142,6 +144,16 @@ class TrajectoryResult:
         """Declared state-layout semantics for the trajectory."""
         return self._traj.state_layout
 
+    @property
+    def accepted_steps(self) -> int:
+        """Accepted integrator steps recorded on the underlying trajectory."""
+        return int(self._traj.accepted_steps)
+
+    @property
+    def rejected_steps(self) -> int:
+        """Rejected integrator steps recorded on the underlying trajectory."""
+        return int(self._traj.rejected_steps)
+
     # -- Interpolation -------------------------------------------------------
 
     def state_at(self, t: float) -> SpacecraftState:
@@ -231,18 +243,7 @@ class TrajectoryResult:
 
     def slice(self, t_start: float, t_end: float) -> TrajectoryResult:
         """Extract a time window from the trajectory."""
-        times = self.times
-        mask = (times >= t_start) & (times <= t_end)
-        sliced_times = np.ascontiguousarray(times[mask])
-        sliced_states = np.ascontiguousarray(self.states[mask])
-        native_sliced = _native.Trajectory(
-            sliced_times,
-            sliced_states,
-            central_body=self._traj.central_body,
-            epoch_et=self._traj.epoch_et,
-            state_layout=self._traj.state_layout,
-        )
-        return TrajectoryResult(native_sliced)
+        return TrajectoryResult(self._traj.window(t_start, t_end))
 
     # -- Introspection -------------------------------------------------------
 

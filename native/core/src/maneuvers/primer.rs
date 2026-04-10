@@ -472,7 +472,7 @@ fn find_coast_arc_state(
 /// The trajectory must have at least 2 burns. For each coast arc between
 /// consecutive burns, the primer BVP is solved and the primer history is
 /// evaluated against Lawden's optimality conditions.
-pub fn analyze_primer(
+pub(crate) fn analyze_primer(
     model: &dyn DynamicsModel,
     trajectory: &ManeuverTrajectory,
     spec: &PrimerAnalysisSpec,
@@ -852,7 +852,7 @@ fn improve_trajectory(
 /// Starting from an initial maneuver plan, repeatedly analyze the trajectory
 /// with primer vector theory and improve it by adding, removing, or shifting
 /// burns until Lawden's conditions are satisfied or convergence is reached.
-pub fn optimize_primer(
+pub(crate) fn optimize_primer(
     model: &dyn DynamicsModel,
     y0: &[f64],
     initial_plan: &ManeuverPlan,

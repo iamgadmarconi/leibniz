@@ -418,20 +418,28 @@ fn build_nlp(
                 Ok(validated) => validated.into_inner(),
                 Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
             };
-        let traj = match PropagationService::propagate_maneuver_plan_with_custom_model(
+        let response = match PropagationService::prepare_custom_model(
             model,
             ctx_con.state.to_vec(),
-            plan,
-            [0.0, t_end],
+            crate::maneuvers::segment::linspace(0.0, t_end, PROPAGATION_STEPS),
             integrator,
-            PROPAGATION_STEPS,
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        ) {
-            Ok(t) => t,
+            crate::propagation::DiagnosticsOptions::default(),
+            plan,
+        )
+        .and_then(PropagationService::run)
+        {
+            Ok(response) => response,
             Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
         };
 
-        let fs = &traj.final_state;
+        let fs = match response
+            .trajectory
+            .state_at_index(response.trajectory.n_points().saturating_sub(1))
+        {
+            Ok(state) => state,
+            Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
+        };
         let (r_f, v_f) = split_pos_vel(fs);
         if !r_f.iter().chain(v_f.iter()).all(|x| x.is_finite()) {
             return vec![INFEASIBLE_PENALTY; n_constraints];
@@ -617,19 +625,22 @@ fn extract_result(
                         .collect(),
                 )?
                 .into_inner();
-                PropagationService::propagate_maneuver_plan_with_custom_model(
+                PropagationService::prepare_custom_model(
                     model,
                     ctx.state.to_vec(),
-                    plan,
-                    [0.0, t_end],
+                    crate::maneuvers::segment::linspace(0.0, t_end, PROPAGATION_STEPS),
                     integrator,
-                    PROPAGATION_STEPS,
                     NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                    crate::propagation::DiagnosticsOptions::default(),
+                    plan,
                 )
+                .and_then(PropagationService::run)
             })
-            .map(|traj| {
-                let fs = &traj.final_state;
-                join_state(position(fs), velocity(fs))
+            .and_then(|response| {
+                let fs = response
+                    .trajectory
+                    .state_at_index(response.trajectory.n_points().saturating_sub(1))?;
+                Ok(join_state(position(fs), velocity(fs)))
             })
             .unwrap_or(ctx.state)
     } else {

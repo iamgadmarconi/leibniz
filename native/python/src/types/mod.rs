@@ -84,7 +84,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<result::ManeuverOutcome>()?;
     m.add_class::<result::ManeuverExecutionReport>()?;
     m.add_class::<result::PropagationResult>()?;
-    m.add_class::<result::ManeuverResult>()?;
     m.add_class::<result::AccelerationDiagnostics>()?;
     m.add_class::<result::BatchPropagationResult>()?;
     m.add_class::<result::TrajectoryQuantities>()?;

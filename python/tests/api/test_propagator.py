@@ -85,7 +85,6 @@ def _dummy_native_batch_result(num_points: int = 2):
         trajectory=trajectory,
         accel_diagnostics=None,
         maneuver_report=None,
-        resolved_maneuver_epochs=np.array([], dtype=np.float64),
     )
     return SimpleNamespace(results=[native_result], errors=[None])
 
@@ -316,7 +315,6 @@ class TestPropagate:
         def fake_propagate_batch_typed(requests, ctx, max_threads=None):
             native_result = _dummy_native_batch_result().results[0]
             native_result.maneuver_report = report
-            native_result.resolved_maneuver_epochs = np.array([3000.0], dtype=np.float64)
             return SimpleNamespace(results=[native_result], errors=[None])
 
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
@@ -331,7 +329,28 @@ class TestPropagate:
         )
 
         assert result.maneuver_report is report
-        assert result.resolved_maneuver_epochs == [3000.0]
+        assert not hasattr(result, "resolved_maneuver_epochs")
+
+    def test_propagation_result_moves_step_counts_under_trajectory(self, monkeypatch):
+        monkeypatch.setattr(
+            _native,
+            "propagate_batch_typed",
+            lambda *args, **kwargs: _dummy_native_batch_result(),
+        )
+
+        result = Propagator().propagate(
+            _leo_scenario(),
+            _leo_spacecraft(),
+            _leo_state(),
+            time_span=(0.0, 1.0),
+            num_points=2,
+            ctx=_ctx(),
+        )
+
+        assert result.trajectory.accepted_steps == 2
+        assert result.trajectory.rejected_steps == 0
+        assert not hasattr(result, "accepted_steps")
+        assert not hasattr(result, "rejected_steps")
 
 
 class TestPropagateBatch:
@@ -346,7 +365,7 @@ class TestPropagateBatch:
 
         monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
 
-        results = Propagator().propagate_batch(
+        batch_result = Propagator().propagate_batch(
             _leo_scenario(),
             [_leo_spacecraft("sat-1"), _leo_spacecraft("sat-2")],
             [_leo_state(), _leo_state()],
@@ -356,12 +375,12 @@ class TestPropagateBatch:
         )
 
         requests = calls["requests"]
-        assert len(results) == 2
+        assert len(batch_result.results) == 2
         assert len(requests) == 2
         assert all(isinstance(request, _native.PyPropagationRequest) for request in requests)
 
     def test_batch_two_spacecraft(self):
-        results = Propagator().propagate_batch(
+        batch_result = Propagator().propagate_batch(
             _leo_scenario(),
             [_leo_spacecraft("sat-1"), _leo_spacecraft("sat-2")],
             [_leo_state(), _leo_state()],
@@ -369,20 +388,21 @@ class TestPropagateBatch:
             num_points=100,
             ctx=_ctx(),
         )
-        assert len(results) == 2
-        for result in results:
-            assert isinstance(result, PropagationResult)
+        assert len(batch_result.results) == 2
+        for result in batch_result.results:
+            assert result is not None
             assert result.trajectory.n_points == 100
 
     def test_empty_list_returns_empty(self):
-        results = Propagator().propagate_batch(
+        batch_result = Propagator().propagate_batch(
             _leo_scenario(),
             [],
             [],
             time_span=(0, 3600),
             ctx=_ctx(),
         )
-        assert results == []
+        assert batch_result.results == []
+        assert batch_result.errors == []
 
     def test_state_length_mismatch_raises(self):
         with pytest.raises(ValidationError, match="states length"):
@@ -417,7 +437,7 @@ class TestPropagateBatch:
         planner = Planner()
         planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
 
-        results = Propagator().propagate_batch(
+        batch_result = Propagator().propagate_batch(
             _leo_scenario(),
             [_leo_spacecraft("sat-1")],
             [_leo_state()],
@@ -428,10 +448,33 @@ class TestPropagateBatch:
         )
 
         requests = calls["requests"]
-        assert len(results) == 1
+        assert len(batch_result.results) == 1
         assert len(requests) == 1
         assert isinstance(requests[0], _native.PyPropagationRequest)
         assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
+
+    def test_preserves_partial_success_envelope(self, monkeypatch):
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            success = _dummy_native_batch_result().results[0]
+            return SimpleNamespace(
+                results=[success, None],
+                errors=[None, "Propagation failed for 'sat-2'"],
+            )
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+
+        batch_result = Propagator().propagate_batch(
+            _leo_scenario(),
+            [_leo_spacecraft("sat-1"), _leo_spacecraft("sat-2")],
+            [_leo_state(), _leo_state()],
+            time_span=(0.0, 1.0),
+            num_points=2,
+            ctx=_ctx(),
+        )
+
+        assert batch_result.results[0] is not None
+        assert batch_result.results[1] is None
+        assert batch_result.errors[1] == "Propagation failed for 'sat-2'"
 
 
 class TestCustomDynamics:
