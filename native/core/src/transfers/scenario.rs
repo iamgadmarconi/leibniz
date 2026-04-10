@@ -3,13 +3,17 @@ use std::sync::Arc;
 use crate::{
     context::Context,
     errors::{LeibnizError, LeibnizResult},
+    objectives::types::TimeWindow,
     scenario::ScenarioSpec,
     transfers::mga::BodyEphemerisTable,
 };
 
+const PLANNING_EPHEMERIS_SAMPLES: usize = 200;
+const MIN_PLANNING_EPHEMERIS_SPAN_S: f64 = 1.0;
+
 pub fn scenario_body_ephemerides(
     scenario: &ScenarioSpec,
-    epoch_et: f64,
+    planning_window: TimeWindow,
     ctx: Context<'_>,
 ) -> LeibnizResult<Arc<Vec<BodyEphemerisTable>>> {
     let observer = scenario
@@ -18,14 +22,32 @@ pub fn scenario_body_ephemerides(
         .map(|body| body.as_str())
         .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
     let body_names: Vec<&str> = scenario.body_ids.iter().map(|body| body.as_str()).collect();
+    let sample_times = planning_sample_times(planning_window);
     let tables = ctx.bodies().build_ephemeris_tables(
         &body_names,
-        &[epoch_et],
+        &sample_times,
         observer,
         &scenario.frame,
         &ctx,
     )?;
     Ok(Arc::new(tables))
+}
+
+fn planning_sample_times(planning_window: TimeWindow) -> Vec<f64> {
+    let start = planning_window.earliest;
+    let end = planning_window
+        .latest
+        .max(planning_window.earliest + MIN_PLANNING_EPHEMERIS_SPAN_S);
+
+    if PLANNING_EPHEMERIS_SAMPLES <= 1 {
+        return vec![start];
+    }
+
+    (0..PLANNING_EPHEMERIS_SAMPLES)
+        .map(|index| {
+            start + (end - start) * (index as f64) / ((PLANNING_EPHEMERIS_SAMPLES - 1) as f64)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -138,11 +160,21 @@ mod tests {
         )
         .expect("scenario should build");
 
-        let tables = scenario_body_ephemerides(&scenario, 0.0, ctx)
-            .expect("scenario ephemerides should resolve");
+        let tables = scenario_body_ephemerides(
+            &scenario,
+            crate::objectives::types::TimeWindow {
+                earliest: 0.0,
+                latest: 86_400.0,
+            },
+            ctx,
+        )
+        .expect("scenario ephemerides should resolve");
 
         assert!(tables.iter().any(|table| table.body_id == "earth"));
         assert!(tables.iter().any(|table| table.body_id == "moon"));
         assert!(tables.iter().any(|table| table.body_id == "sun"));
+        assert_eq!(tables[0].times.first().copied(), Some(0.0));
+        assert!(tables[0].times.len() > 1);
+        assert!(tables[0].times.last().copied().unwrap_or_default() >= 86_400.0);
     }
 }

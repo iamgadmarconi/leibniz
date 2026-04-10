@@ -336,6 +336,7 @@ impl PropagationRequest {
                 if matches!(&scenario.dynamics, crate::scenario::DynamicsSpec::Custom { .. })
         );
         let inputs = self.execution_inputs()?;
+        self.maneuver_plan.clone().validate()?;
         match (&self.spacecraft, &self.initial_state) {
             (Some(_), Some(_)) | (None, None) => {}
             (Some(_), None) if allows_raw_scenario_state => {}
@@ -425,7 +426,6 @@ impl PropagationRequest {
                 LeibnizError::validation("scenario-backed requests must store a scenario")
             })?;
             scenario.origin()?;
-            self.maneuver_plan.clone().validate()?;
             let has_required_state = if matches!(
                 &scenario.dynamics,
                 crate::scenario::DynamicsSpec::Custom { .. }

@@ -10,20 +10,12 @@ impl PreparedManeuverPlan {
         Self { commands }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
     pub(crate) fn commands(&self) -> &[PreparedManeuverCommand] {
         &self.commands
-    }
-
-    pub(crate) fn has_finite(&self) -> bool {
-        self.commands
-            .iter()
-            .any(|command| command.as_finite().is_some())
-    }
-
-    pub(crate) fn impulsive_burns(&self) -> impl Iterator<Item = &ImpulsiveBurnSpec> {
-        self.commands
-            .iter()
-            .filter_map(|command| command.as_impulsive().map(|impulsive| &impulsive.burn))
     }
 }
 
@@ -44,13 +36,6 @@ impl PreparedManeuverCommand {
         match self {
             Self::Impulsive(command) => Some(command),
             Self::Finite(_) => None,
-        }
-    }
-
-    pub(crate) fn as_finite(&self) -> Option<&PreparedFiniteCommand> {
-        match self {
-            Self::Impulsive(_) => None,
-            Self::Finite(command) => Some(command),
         }
     }
 

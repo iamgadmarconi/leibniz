@@ -1,11 +1,16 @@
-use super::types::{EventBodyRef, EventCondition};
 /// Event condition functions for event-triggered burns.
 ///
 /// Each `EventCondition` maps to a scalar function g(t, y) whose zero-crossings
 /// define the orbital event. The integrator's existing Brent refinement detects
 /// these crossings.
-use crate::errors::{LeibnizError, LeibnizResult};
-use crate::numerics::math::{cross3, dot3, norm3};
+use std::sync::Arc;
+
+use super::types::{EventBodyRef, EventCondition};
+use crate::{
+    dynamics::perturbations::ephemeris::EphemerisProvider,
+    errors::{LeibnizError, LeibnizResult},
+    numerics::math::{cross3, dot3, norm3},
+};
 
 /// A built event function: the closure g(t, y) -> f64 and the integrator direction.
 pub struct BuiltEventFn {
@@ -55,11 +60,11 @@ impl EventContext {
             mu,
             fallback_origin_state: [0.0; 6],
             central_body_index: Some(cb_idx),
-            body_positions: Some(BodyPositionProvider {
+            body_positions: Some(BodyPositionProvider::from_samples(
                 sample_times,
                 positions_flat,
                 n_bodies,
-            }),
+            )),
             body_radii,
             soi_radii,
             body_names,
@@ -91,6 +96,7 @@ pub struct BodyPositionProvider {
     pub positions_flat: Vec<f64>,
     /// Number of bodies.
     pub n_bodies: usize,
+    providers: Option<Vec<Arc<EphemerisProvider>>>,
 }
 
 impl std::fmt::Debug for BodyPositionProvider {
@@ -103,8 +109,33 @@ impl std::fmt::Debug for BodyPositionProvider {
 }
 
 impl BodyPositionProvider {
+    pub fn from_samples(sample_times: Vec<f64>, positions_flat: Vec<f64>, n_bodies: usize) -> Self {
+        Self {
+            sample_times,
+            positions_flat,
+            n_bodies,
+            providers: None,
+        }
+    }
+
+    pub fn from_providers(providers: Vec<Arc<EphemerisProvider>>) -> Self {
+        Self {
+            sample_times: Vec::new(),
+            positions_flat: Vec::new(),
+            n_bodies: providers.len(),
+            providers: Some(providers),
+        }
+    }
+
     /// Interpolate body position at time t.
     pub fn position_at(&self, body_index: usize, t: f64) -> [f64; 3] {
+        if let Some(providers) = &self.providers {
+            return providers
+                .get(body_index)
+                .map(|provider| provider.position_at(t))
+                .unwrap_or([0.0; 3]);
+        }
+
         let n_samples = self.sample_times.len();
         if n_samples == 0 {
             return [0.0; 3];
@@ -285,6 +316,29 @@ fn resolve_body_ref(ctx: &EventContext, body_ref: &EventBodyRef) -> LeibnizResul
     }
 }
 
+fn resolve_soi_radius(ctx: &EventContext, body_index: usize) -> LeibnizResult<f64> {
+    let soi_radii = ctx.soi_radii.as_ref().ok_or_else(|| {
+        LeibnizError::event_config("SOI events require prepared SOI radii in EventContext")
+    })?;
+    let soi_radius = *soi_radii.get(body_index).ok_or_else(|| {
+        LeibnizError::event_config(format!(
+            "SOI radius missing for prepared body index {body_index}"
+        ))
+    })?;
+    if soi_radius <= 0.0 {
+        let body_name = ctx
+            .body_names
+            .as_ref()
+            .and_then(|names| names.get(body_index))
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        return Err(LeibnizError::event_config(format!(
+            "SOI radius for prepared body '{body_name}' is unavailable"
+        )));
+    }
+    Ok(soi_radius)
+}
+
 /// Compute the relative position and velocity of the spacecraft w.r.t. the frame origin.
 #[inline]
 fn relative_state(y: &[f64], origin: &[f64; 6]) -> ([f64; 3], [f64; 3]) {
@@ -449,10 +503,7 @@ fn build_tier3_event(
             })
         }
 
-        EventCondition::SoiEntry {
-            body,
-            soi_radius_km,
-        } => {
+        EventCondition::SoiEntry { body } => {
             let bp = ctx
                 .body_positions
                 .as_ref()
@@ -461,7 +512,7 @@ fn build_tier3_event(
                 })?
                 .clone();
             let bi = resolve_body_ref(ctx, body)?;
-            let soi_r = *soi_radius_km;
+            let soi_r = resolve_soi_radius(ctx, bi)?;
             Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let bp_pos = bp.position_at(bi, t);
@@ -472,10 +523,7 @@ fn build_tier3_event(
             })
         }
 
-        EventCondition::SoiExit {
-            body,
-            soi_radius_km,
-        } => {
+        EventCondition::SoiExit { body } => {
             let bp = ctx
                 .body_positions
                 .as_ref()
@@ -484,7 +532,7 @@ fn build_tier3_event(
                 })?
                 .clone();
             let bi = resolve_body_ref(ctx, body)?;
-            let soi_r = *soi_radius_km;
+            let soi_r = resolve_soi_radius(ctx, bi)?;
             Ok(BuiltEventFn {
                 func: Box::new(move |t, y| {
                     let bp_pos = bp.position_at(bi, t);
@@ -645,8 +693,8 @@ fn conical_shadow_factor(
     }
 
     // Apparent angular radii
-    let alpha_sun = (r_sun / dist_sun).asin();
-    let alpha_occ = (r_occ / dist_sc).asin();
+    let alpha_sun = (r_sun / dist_sun).clamp(-1.0, 1.0).asin();
+    let alpha_occ = (r_occ / dist_sc).clamp(-1.0, 1.0).asin();
 
     // Angular separation between sun and occulting body as seen from spacecraft
     let _cos_sep = dot3(

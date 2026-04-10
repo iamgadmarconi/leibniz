@@ -1,14 +1,11 @@
 use super::{
-    impulsive, optimizer, primer, sequence,
+    impulsive, optimizer, primer,
     types::{ManeuverPlan, ManeuverTrajectory},
 };
 /// Orchestration entry point for the maneuvers module.
-use crate::dynamics::DynamicsModel;
 use crate::{
-    errors::LeibnizResult,
-    integrators::{EventFn, IntegratorConfig},
+    dynamics::DynamicsModel, errors::LeibnizResult, integrators::IntegratorConfig,
     optimization::LocalSolver,
-    propagation::EventOptions,
 };
 
 pub struct ManeuverOrchestrator;
@@ -39,30 +36,6 @@ impl ManeuverOrchestrator {
         mu: f64,
     ) -> LeibnizResult<ManeuverPlan> {
         impulsive::general_two_impulse(r1, v1, r2, v2, tof, mu)
-    }
-
-    /// Execute a maneuver plan by propagating the trajectory with burns.
-    pub fn execute(
-        model: &dyn DynamicsModel,
-        y0: &[f64],
-        plan: &ManeuverPlan,
-        t_span: [f64; 2],
-        integrator: IntegratorConfig,
-        steps_per_segment: usize,
-        event: Option<EventFn<'_>>,
-        event_options: EventOptions,
-    ) -> LeibnizResult<ManeuverTrajectory> {
-        let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
-        sequence::propagate_with_maneuvers(
-            model,
-            y0,
-            &burns,
-            t_span,
-            integrator,
-            steps_per_segment,
-            event,
-            event_options,
-        )
     }
 
     /// Optimize a maneuver sequence to reach a target state with minimum delta-V.

@@ -5,8 +5,6 @@ use native_core::maneuvers::types::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::types::context::PyContext;
-
 // ---------------------------------------------------------------------------
 // BurnFrame (kept as-is for backward compatibility)
 // ---------------------------------------------------------------------------
@@ -67,11 +65,9 @@ pub(crate) enum EventConditionKind {
     },
     SoiEntry {
         body_name: String,
-        soi_radius_km: f64,
     },
     SoiExit {
         body_name: String,
-        soi_radius_km: f64,
     },
     EclipseEntry {
         body_name: String,
@@ -132,19 +128,11 @@ impl PyEventTrigger {
                     body: EventBodyRef::name(body_name.clone()),
                 }
             }
-            EventConditionKind::SoiEntry {
-                body_name,
-                soi_radius_km,
-            } => CoreEventCondition::SoiEntry {
+            EventConditionKind::SoiEntry { body_name } => CoreEventCondition::SoiEntry {
                 body: EventBodyRef::name(body_name.clone()),
-                soi_radius_km: *soi_radius_km,
             },
-            EventConditionKind::SoiExit {
-                body_name,
-                soi_radius_km,
-            } => CoreEventCondition::SoiExit {
+            EventConditionKind::SoiExit { body_name } => CoreEventCondition::SoiExit {
                 body: EventBodyRef::name(body_name.clone()),
-                soi_radius_km: *soi_radius_km,
             },
             EventConditionKind::EclipseEntry { body_name } => CoreEventCondition::EclipseEntry {
                 occulting_body: EventBodyRef::name(body_name.clone()),
@@ -272,55 +260,39 @@ impl PyEventTrigger {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (body, ctx, *, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
     fn soi_entry(
         body: &str,
-        ctx: &PyContext,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> PyResult<Self> {
-        let soi_radius_km = ctx.inner.bodies().soi_km(body);
-        if soi_radius_km <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "SOI radius for '{body}' is unknown or zero"
-            )));
-        }
-        Ok(Self::new_simple(
+    ) -> Self {
+        Self::new_simple(
             EventConditionKind::SoiEntry {
                 body_name: body.to_owned(),
-                soi_radius_km,
             },
             occurrence,
             offset,
             window,
-        ))
+        )
     }
 
     #[staticmethod]
-    #[pyo3(signature = (body, ctx, *, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
     fn soi_exit(
         body: &str,
-        ctx: &PyContext,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
-    ) -> PyResult<Self> {
-        let soi_radius_km = ctx.inner.bodies().soi_km(body);
-        if soi_radius_km <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "SOI radius for '{body}' is unknown or zero"
-            )));
-        }
-        Ok(Self::new_simple(
+    ) -> Self {
+        Self::new_simple(
             EventConditionKind::SoiExit {
                 body_name: body.to_owned(),
-                soi_radius_km,
             },
             occurrence,
             offset,
             window,
-        ))
+        )
     }
 
     #[staticmethod]
@@ -420,8 +392,8 @@ impl PyBurnTrigger {
 
         match &trigger.condition {
             CoreEventCondition::ClosestApproach { body }
-            | CoreEventCondition::SoiEntry { body, .. }
-            | CoreEventCondition::SoiExit { body, .. } => body_name_from_ref(body),
+            | CoreEventCondition::SoiEntry { body }
+            | CoreEventCondition::SoiExit { body } => body_name_from_ref(body),
             CoreEventCondition::EclipseEntry { occulting_body, .. }
             | CoreEventCondition::EclipseExit { occulting_body, .. } => {
                 body_name_from_ref(occulting_body)
@@ -608,6 +580,21 @@ mod tests {
                 other => panic!("expected closest-approach trigger, got {other:?}"),
             },
             other => panic!("expected event trigger, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn soi_trigger_to_core_preserves_symbolic_body_without_context() {
+        let trigger = PyEventTrigger::soi_entry("moon", None, None, None);
+        let core = trigger
+            .to_core_trigger()
+            .expect("symbolic SOI trigger should convert without context");
+
+        match core.condition {
+            CoreEventCondition::SoiEntry { body } => {
+                assert_eq!(body, EventBodyRef::Name("moon".into()));
+            }
+            other => panic!("expected symbolic SOI entry trigger, got {other:?}"),
         }
     }
 }

@@ -6,12 +6,12 @@ pub mod seeds;
 pub mod service;
 pub mod types;
 
-pub use service::{ObjectivePlanner, planning_context_from_scenario};
+pub use service::{ObjectivePlanner, PlanningService};
 pub use types::{
     AltitudeOrRadius, ArrivalType, BurnTimingHint, C3OrVinf, CircularizeLocation,
     DepartureDirection, DynamicsMode, ElementRepr, ElementTarget, EpochRef, ManeuverObjective,
     ObjectiveConstraints, OrbitalElement, PlanningContext, PlanningReport, PlanningResult,
-    SolverStrategy, TimeWindow, TourLeg, WaitCondition,
+    PreparedPlanningContext, SolverStrategy, TimeWindow, TourLeg, WaitCondition,
 };
 
 pub use self::request::PlanningRequest;

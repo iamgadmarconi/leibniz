@@ -282,7 +282,7 @@ pub enum DynamicsMode {
 
 /// Everything the planner needs to formulate an optimization problem.
 #[derive(Debug, Clone)]
-pub struct PlanningContext {
+pub struct PreparedPlanningContext {
     /// Current spacecraft state [x, y, z, vx, vy, vz] (km, km/s).
     pub state: [f64; 6],
     /// Current epoch (ET seconds).
@@ -293,6 +293,8 @@ pub struct PlanningContext {
     pub dynamics_mode: DynamicsMode,
     /// Integrator configuration for trajectory propagation.
     pub integrator: IntegratorConfig,
+    /// Planning window prepared for time-varying body access.
+    pub planning_window: TimeWindow,
     /// Pre-computed body ephemerides for body-relative objectives.
     /// Wrapped in `Arc` so cloning the context (e.g. when threading state
     /// through planning steps) is cheap even with large ephemeris tables.
@@ -301,7 +303,7 @@ pub struct PlanningContext {
     pub central_body_radius: Option<f64>,
 }
 
-impl PlanningContext {
+impl PreparedPlanningContext {
     /// Resolve an `AltitudeOrRadius` to an absolute radius.
     /// Falls back to treating altitude as radius if `central_body_radius` is not set.
     pub fn resolve_radius(&self, aor: &AltitudeOrRadius) -> f64 {
@@ -390,6 +392,8 @@ impl PlanningContext {
             .and_then(|tables| tables.iter().find(|t| t.body_id == name))
     }
 }
+
+pub type PlanningContext = PreparedPlanningContext;
 
 /// Hint for how the optimizer should handle burn timing.
 #[derive(Debug, Clone, PartialEq)]

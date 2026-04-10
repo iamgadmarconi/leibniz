@@ -14,9 +14,8 @@ use super::{
 /// The planner iterates over `RecipeStep`s from a recipe, dispatching each
 /// to the appropriate problem solver. State is threaded from one step to
 /// the next so that each sub-problem starts from the output of the prior one.
-use crate::dynamics::DynamicsModel;
 use crate::{
-    dynamics::two_body::TwoBody,
+    dynamics::{DynamicsModel, PropagationDynamics, two_body::TwoBody},
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
     numerics::math::{join_state, position, split_pos_vel},
@@ -60,15 +59,7 @@ fn execute_step(
         StepKind::Coast { until } => execute_coast(until, ctx, integrator),
 
         StepKind::ElementTarget { targets, max_burns } => {
-            let model = build_dynamics_model(ctx)?;
-            solve_element_targeting(
-                model.as_ref(),
-                ctx,
-                targets,
-                *max_burns,
-                integrator,
-                strategy,
-            )
+            solve_element_targeting(ctx, targets, *max_burns, integrator, strategy)
         }
 
         StepKind::AnalyticalHohmann { target_radius } => solve_hohmann(ctx, *target_radius),
@@ -225,9 +216,7 @@ fn execute_step(
                         let mut phase2_ctx = capture_ctx;
                         phase2_ctx.state = capture_result.final_state;
                         phase2_ctx.epoch = capture_result.final_epoch;
-                        let model = build_dynamics_model(&phase2_ctx)?;
                         let refine = solve_element_targeting(
-                            model.as_ref(),
                             &phase2_ctx,
                             &angular_targets,
                             2,
@@ -248,15 +237,7 @@ fn execute_step(
                     capture_result
                 } else {
                     // Already in bound orbit → NLP element targeting directly
-                    let model = build_dynamics_model(&capture_ctx)?;
-                    solve_element_targeting(
-                        model.as_ref(),
-                        &capture_ctx,
-                        target_elements,
-                        2,
-                        integrator,
-                        strategy,
-                    )?
+                    solve_element_targeting(&capture_ctx, target_elements, 2, integrator, strategy)?
                 };
 
                 // Convert final state back to heliocentric
@@ -273,15 +254,7 @@ fn execute_step(
                 Ok(result)
             } else {
                 // Generic capture (no body switch) — same frame/mu
-                let model = build_dynamics_model(ctx)?;
-                solve_element_targeting(
-                    model.as_ref(),
-                    ctx,
-                    target_elements,
-                    2,
-                    integrator,
-                    strategy,
-                )
+                solve_element_targeting(ctx, target_elements, 2, integrator, strategy)
             }
         }
 
@@ -417,7 +390,9 @@ fn coast_propagate(
 }
 
 /// Build a dynamics model from the planning context.
-fn build_dynamics_model(ctx: &PlanningContext) -> LeibnizResult<Box<dyn DynamicsModel>> {
+pub(crate) fn build_dynamics_model(
+    ctx: &PlanningContext,
+) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     match ctx.dynamics_mode {
         DynamicsMode::TwoBody { mu } => Ok(Box::new(TwoBody::new(mu))),
         DynamicsMode::Cr3bp { mu_star: _ } => {
@@ -435,7 +410,7 @@ fn build_dynamics_model(ctx: &PlanningContext) -> LeibnizResult<Box<dyn Dynamics
                 match super::problems::transfer::build_nbody_from_ephemerides(
                     ephem, ctx.epoch, t_end, ctx.mu,
                 ) {
-                    Ok(model) => Ok(Box::new(model) as Box<dyn DynamicsModel>),
+                    Ok(model) => Ok(Box::new(model) as Box<dyn PropagationDynamics>),
                     Err(_) => Ok(Box::new(TwoBody::new(ctx.mu))),
                 }
             } else {
@@ -487,21 +462,25 @@ pub fn refine_with_primer(
     integrator: IntegratorConfig,
 ) -> PlanningResult {
     use crate::{
-        maneuvers::{
-            primer::{PrimerAnalysisSpec, PrimerOptimizationSpec},
-            sequence::propagate_with_maneuvers,
-        },
-        propagation::EventOptions,
+        maneuvers::primer::{PrimerAnalysisSpec, PrimerOptimizationSpec},
+        propagation::{EventOptions, PropagationService, request::NativeEventConfig},
     };
 
     if result.plan.impulsive_burns().count() < 2 {
         return result.clone();
     }
 
-    let model = match build_dynamics_model(ctx) {
+    let propagation_model = match build_dynamics_model(ctx) {
         Ok(m) => m,
         Err(e) => {
             tracing::debug!("primer refinement skipped: dynamics model build failed: {e}");
+            return result.clone();
+        }
+    };
+    let analysis_model = match build_dynamics_model(ctx) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::debug!("primer refinement skipped: analysis model build failed: {e}");
             return result.clone();
         }
     };
@@ -515,7 +494,6 @@ pub fn refine_with_primer(
     {
         let last_step = result.report.steps_completed.last().unwrap();
         match solve_element_targeting_with_primer_loop(
-            model.as_ref(),
             ctx,
             targets,
             last_step,
@@ -558,16 +536,14 @@ pub fn refine_with_primer(
     };
 
     // Phase 1: propagate and analyze — check if already optimal.
-    let plan_burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
-    let trajectory = match propagate_with_maneuvers(
-        model.as_ref(),
-        &ctx.state,
-        &plan_burns,
+    let trajectory = match PropagationService::propagate_maneuver_plan_with_custom_model(
+        propagation_model,
+        ctx.state.to_vec(),
+        plan.clone(),
         t_span,
         integrator,
         200,
-        None,
-        EventOptions::default(),
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -576,15 +552,17 @@ pub fn refine_with_primer(
         }
     };
 
-    let analysis =
-        match crate::maneuvers::primer::analyze_primer(model.as_ref(), &trajectory, &analysis_spec)
-        {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::debug!("primer refinement skipped: analysis failed: {e}");
-                return result.clone();
-            }
-        };
+    let analysis = match crate::maneuvers::primer::analyze_primer(
+        analysis_model.as_ref(),
+        &trajectory,
+        &analysis_spec,
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::debug!("primer refinement skipped: analysis failed: {e}");
+            return result.clone();
+        }
+    };
 
     if analysis.is_optimal {
         let mut confirmed = result.clone();
@@ -602,7 +580,7 @@ pub fn refine_with_primer(
     };
 
     let primer_result = match crate::maneuvers::primer::optimize_primer(
-        model.as_ref(),
+        analysis_model.as_ref(),
         &ctx.state,
         &plan,
         t_span,

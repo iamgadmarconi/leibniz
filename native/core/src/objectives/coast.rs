@@ -159,12 +159,8 @@ fn build_coast_event_fn<'a>(
                 }),
             )
         }
-        EventCondition::SoiEntry {
-            body,
-            soi_radius_km,
-        } => {
+        EventCondition::SoiEntry { body } => {
             let idx = resolve_body_ref(ctx, body).unwrap_or(usize::MAX);
-            let soi_r = *soi_radius_km;
             let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
@@ -174,7 +170,7 @@ fn build_coast_event_fn<'a>(
                     if let Some(ref tabs) = tables {
                         if let Some(tab) = tabs.get(idx) {
                             let bp = tab.position_at(epoch + dt);
-                            norm3(sub3(rr, bp)) - soi_r
+                            norm3(sub3(rr, bp)) - tab.soi_radius_km
                         } else {
                             0.0
                         }
@@ -184,12 +180,8 @@ fn build_coast_event_fn<'a>(
                 }),
             )
         }
-        EventCondition::SoiExit {
-            body,
-            soi_radius_km,
-        } => {
+        EventCondition::SoiExit { body } => {
             let idx = resolve_body_ref(ctx, body).unwrap_or(usize::MAX);
-            let soi_r = *soi_radius_km;
             let tables = ctx.body_ephemerides.clone();
             let epoch = ctx.epoch;
             (
@@ -199,7 +191,7 @@ fn build_coast_event_fn<'a>(
                     if let Some(ref tabs) = tables {
                         if let Some(tab) = tabs.get(idx) {
                             let bp = tab.position_at(epoch + dt);
-                            norm3(sub3(rr, bp)) - soi_r
+                            norm3(sub3(rr, bp)) - tab.soi_radius_km
                         } else {
                             0.0
                         }

@@ -34,7 +34,7 @@ use crate::{
 /// `steps_per_segment`: number of output points per segment (minimum 2)
 /// `event`: optional event function for user-level zero-crossing detection
 /// `event_options`: direction, terminal flag, and tolerances for user events
-pub fn propagate_with_maneuvers(
+pub(crate) fn propagate_with_maneuvers(
     model: &dyn DynamicsModel,
     y0: &[f64],
     burns: &[ImpulsiveBurnSpec],
@@ -58,7 +58,7 @@ pub fn propagate_with_maneuvers(
 }
 
 /// Propagate with maneuvers, with an explicit `EventContext` for event-triggered burns.
-pub fn propagate_with_maneuvers_ctx(
+pub(crate) fn propagate_with_maneuvers_ctx(
     model: &dyn DynamicsModel,
     y0: &[f64],
     burns: &[ImpulsiveBurnSpec],
@@ -168,21 +168,6 @@ pub(crate) fn propagate_prepared_plan_ctx(
     user_event_options: EventOptions,
     event_ctx: &EventContext,
 ) -> LeibnizResult<ManeuverTrajectory> {
-    if !plan.has_finite() {
-        let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
-        return propagate_with_maneuvers_ctx(
-            coast_dynamics,
-            y0,
-            &burns,
-            t_span,
-            integrator,
-            steps_per_segment,
-            user_event,
-            user_event_options,
-            event_ctx,
-        );
-    }
-
     let dim = coast_dynamics.dim();
     if y0.len() != dim {
         return Err(LeibnizError::validation(format!(

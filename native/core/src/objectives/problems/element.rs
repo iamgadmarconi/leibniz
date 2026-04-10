@@ -5,12 +5,12 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::{
-    dynamics::DynamicsModel,
     errors::LeibnizResult,
     integrators::IntegratorConfig,
-    maneuvers::{sequence::propagate_with_maneuvers, types::ImpulsiveBurnSpec},
+    maneuvers::types::{ImpulsiveBurnSpec, ManeuverPlan},
     numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity},
     objectives::{
+        planner::build_dynamics_model,
         seeds::{seed_element_target, seed_element_target_gve, seed_multi_element_gve},
         types::{ElementTarget, OrbitalElement, PlanningContext, SolverStrategy, StepResult},
     },
@@ -20,7 +20,7 @@ use crate::{
         mbh::MbhOptions,
         types::{Bounds, OptimizationResult, SqpOptions},
     },
-    propagation::EventOptions,
+    propagation::{EventOptions, PropagationService, request::NativeEventConfig},
     transfers::kepler::ic2par_ta,
 };
 
@@ -375,19 +375,16 @@ fn make_bielliptic_candidate(
 // ---------------------------------------------------------------------------
 
 /// Build the NLP problem (objective + equality constraints).
-fn build_nlp<'a>(
-    model: &'a dyn DynamicsModel,
-    y0: &[f64],
+fn build_nlp(
+    ctx: &PlanningContext,
     targets: &[ElementTarget],
     n_burns: usize,
     t_end: f64,
-    mu: f64,
     integrator: IntegratorConfig,
     bounds: Vec<Bounds>,
-) -> NlpProblem<'a> {
+) -> NlpProblem<'static> {
     let n_constraints = targets.len();
-    let _y0_obj = y0.to_vec();
-    let y0_con = y0.to_vec();
+    let ctx_con = ctx.clone();
     let targets_con = targets.to_vec();
 
     let objective = move |x: &[f64]| -> f64 {
@@ -412,15 +409,18 @@ fn build_nlp<'a>(
             .map(|i| ImpulsiveBurnSpec::new(x[4 * i], [x[4 * i + 1], x[4 * i + 2], x[4 * i + 3]]))
             .collect();
 
-        let traj = match propagate_with_maneuvers(
+        let model = match build_dynamics_model(&ctx_con) {
+            Ok(model) => model,
+            Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
+        };
+        let traj = match PropagationService::propagate_maneuver_plan_with_custom_model(
             model,
-            &y0_con,
-            &burns,
+            ctx_con.state.to_vec(),
+            ManeuverPlan::from_burns(burns),
             [0.0, t_end],
             integrator,
             PROPAGATION_STEPS,
-            None,
-            EventOptions::default(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         ) {
             Ok(t) => t,
             Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
@@ -432,7 +432,7 @@ fn build_nlp<'a>(
             return vec![INFEASIBLE_PENALTY; n_constraints];
         }
 
-        let el_f = ic2par_ta(r_f, v_f, mu);
+        let el_f = ic2par_ta(r_f, v_f, ctx_con.mu);
         targets_con
             .iter()
             .map(|t| {
@@ -574,7 +574,6 @@ fn dispatch_solver(
 /// Convert optimizer result into burns and propagate final state.
 fn extract_result(
     result: &OptimizationResult,
-    model: &dyn DynamicsModel,
     ctx: &PlanningContext,
     targets: &[ElementTarget],
     n_burns: usize,
@@ -602,21 +601,24 @@ fn extract_result(
     let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
 
     let final_state = if !burns.is_empty() {
-        propagate_with_maneuvers(
-            model,
-            &ctx.state,
-            &burns,
-            [0.0, t_end],
-            integrator,
-            PROPAGATION_STEPS,
-            None,
-            EventOptions::default(),
-        )
-        .map(|traj| {
-            let fs = &traj.final_state;
-            join_state(position(fs), velocity(fs))
-        })
-        .unwrap_or(ctx.state)
+        let model = build_dynamics_model(ctx);
+        model
+            .and_then(|model| {
+                PropagationService::propagate_maneuver_plan_with_custom_model(
+                    model,
+                    ctx.state.to_vec(),
+                    ManeuverPlan::from_burns(burns.clone()),
+                    [0.0, t_end],
+                    integrator,
+                    PROPAGATION_STEPS,
+                    NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                )
+            })
+            .map(|traj| {
+                let fs = &traj.final_state;
+                join_state(position(fs), velocity(fs))
+            })
+            .unwrap_or(ctx.state)
     } else {
         ctx.state
     };
@@ -641,7 +643,6 @@ fn extract_result(
 /// Objective: minimize total Δv.
 /// Equality constraints: target elements must match.
 pub fn solve_element_targeting(
-    model: &dyn DynamicsModel,
     ctx: &PlanningContext,
     targets: &[ElementTarget],
     max_burns: usize,
@@ -656,16 +657,7 @@ pub fn solve_element_targeting(
     let (x0, optimal_burn_time) = build_initial_guess(ctx, targets, max_burns, period);
     let burn_window = optimal_burn_time.map(|t| (t, period * 0.15));
     let bounds = build_bounds(max_burns, t_end, burn_window);
-    let mut problem = build_nlp(
-        model,
-        &ctx.state,
-        targets,
-        max_burns,
-        t_end,
-        ctx.mu,
-        integrator,
-        bounds.clone(),
-    );
+    let mut problem = build_nlp(ctx, targets, max_burns, t_end, integrator, bounds.clone());
 
     // Generate multi-start candidates from GVE analysis
     let multistart = generate_multistart_candidates(ctx, targets, max_burns, period, t_end);
@@ -744,7 +736,7 @@ pub fn solve_element_targeting(
     };
 
     Ok(extract_result(
-        &result, model, ctx, targets, max_burns, t_end, integrator,
+        &result, ctx, targets, max_burns, t_end, integrator,
     ))
 }
 
@@ -758,7 +750,6 @@ pub fn solve_element_targeting(
 /// violations, then adjusts the burn count (add/remove) and re-solves the NLP.
 /// Accepts only improvements; aborts if delta-v exceeds 2x initial.
 pub fn solve_element_targeting_with_primer_loop(
-    model: &dyn DynamicsModel,
     ctx: &PlanningContext,
     targets: &[ElementTarget],
     initial_result: &StepResult,
@@ -766,9 +757,8 @@ pub fn solve_element_targeting_with_primer_loop(
     strategy: SolverStrategy,
     max_primer_iterations: usize,
 ) -> LeibnizResult<StepResult> {
-    use crate::maneuvers::{
-        primer::{PrimerAnalysisSpec, analyze_primer, violations_to_burn_mutations},
-        sequence::propagate_with_maneuvers,
+    use crate::maneuvers::primer::{
+        PrimerAnalysisSpec, analyze_primer, violations_to_burn_mutations,
     };
 
     let mut best = initial_result.clone();
@@ -806,18 +796,19 @@ pub fn solve_element_targeting_with_primer_loop(
         let t_span = [ctx.epoch, t_end_prop];
 
         // Propagate and analyze
-        let trajectory = propagate_with_maneuvers(
-            model,
-            &ctx.state,
-            &best.burns,
+        let propagation_model = build_dynamics_model(ctx)?;
+        let trajectory = PropagationService::propagate_maneuver_plan_with_custom_model(
+            propagation_model,
+            ctx.state.to_vec(),
+            ManeuverPlan::from_burns(best.burns.clone()),
             t_span,
             integrator,
             200,
-            None,
-            EventOptions::default(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         )?;
 
-        let analysis = analyze_primer(model, &trajectory, &analysis_spec)?;
+        let analysis_model = build_dynamics_model(ctx)?;
+        let analysis = analyze_primer(analysis_model.as_ref(), &trajectory, &analysis_spec)?;
 
         if analysis.is_optimal {
             return Ok(best);
@@ -880,19 +871,10 @@ pub fn solve_element_targeting_with_primer_loop(
 
         // Build and solve new NLP
         let bounds = build_bounds(n_burns, t_end, None);
-        let mut problem = build_nlp(
-            model,
-            &ctx.state,
-            targets,
-            n_burns,
-            t_end,
-            ctx.mu,
-            integrator,
-            bounds.clone(),
-        );
+        let mut problem = build_nlp(ctx, targets, n_burns, t_end, integrator, bounds.clone());
 
         let result = dispatch_solver(strategy, &mut problem, &warm_x0, &bounds);
-        let step = extract_result(&result, model, ctx, targets, n_burns, t_end, integrator);
+        let step = extract_result(&result, ctx, targets, n_burns, t_end, integrator);
 
         // Guard: abort if dv > 2x initial
         if step.delta_v > 2.0 * initial_dv {
