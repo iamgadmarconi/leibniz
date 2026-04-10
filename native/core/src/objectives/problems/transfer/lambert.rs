@@ -152,16 +152,13 @@ fn solve_lambert_arc_twobody(
         burns.push(ImpulsiveBurnSpec::new(ctx.epoch + tof, dv2));
     }
 
-    let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
-
-    Ok(StepResult {
-        label: "Lambert arc".into(),
+    StepResult::from_impulsive_burns(
+        "Lambert arc".to_string(),
         burns,
-        delta_v: total_dv,
-        final_state: join_state(target_position, solution.v2),
-        final_epoch: ctx.epoch + tof,
-        metadata: Some(lambert_departure_metadata(dv1, v_inf_arr)),
-    })
+        join_state(target_position, solution.v2),
+        ctx.epoch + tof,
+        Some(lambert_departure_metadata(dv1, v_inf_arr)),
+    )
 }
 
 /// N-body Lambert arc: Lambert initial guess → single-shooting correction.
@@ -249,19 +246,16 @@ fn solve_lambert_arc_nbody(
         burns.push(ImpulsiveBurnSpec::new(ctx.epoch + tof, dv2));
     }
 
-    let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
-
     let tag = if correction_applied {
         "n-body corrected"
     } else {
         "two-body fallback"
     };
-    Ok(StepResult {
-        label: format!("Lambert arc [{tag}]"),
+    StepResult::from_impulsive_burns(
+        format!("Lambert arc [{tag}]"),
         burns,
-        delta_v: total_dv,
-        final_state: join_state(target_position, v2_arrival),
-        final_epoch: ctx.epoch + tof,
-        metadata: Some(lambert_departure_metadata(dv1, v_inf_arr)),
-    })
+        join_state(target_position, v2_arrival),
+        ctx.epoch + tof,
+        Some(lambert_departure_metadata(dv1, v_inf_arr)),
+    )
 }

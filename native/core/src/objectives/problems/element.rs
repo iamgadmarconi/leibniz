@@ -405,7 +405,7 @@ fn build_nlp(
         if x.iter().any(|v| !v.is_finite()) {
             return vec![INFEASIBLE_PENALTY; n_constraints];
         }
-        let burns: Vec<ImpulsiveBurnSpec> = (0..n_burns)
+        let burns: Vec<_> = (0..n_burns)
             .map(|i| ImpulsiveBurnSpec::new(x[4 * i], [x[4 * i + 1], x[4 * i + 2], x[4 * i + 3]]))
             .collect();
 
@@ -592,8 +592,8 @@ fn extract_result(
     n_burns: usize,
     t_end: f64,
     integrator: IntegratorConfig,
-) -> StepResult {
-    let burns: Vec<ImpulsiveBurnSpec> = (0..n_burns)
+) -> LeibnizResult<StepResult> {
+    let burns: Vec<_> = (0..n_burns)
         .map(|i| {
             ImpulsiveBurnSpec::new(
                 ctx.epoch + result.x[4 * i],
@@ -610,8 +610,6 @@ fn extract_result(
                 && b.delta_v.iter().all(|v| v.is_finite())
         })
         .collect();
-
-    let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
 
     let final_state = if !burns.is_empty() {
         let model = build_dynamics_model(ctx);
@@ -647,14 +645,13 @@ fn extract_result(
         ctx.state
     };
 
-    StepResult {
-        label: format!("Element targeting ({} targets)", targets.len()),
+    StepResult::from_impulsive_burns(
+        format!("Element targeting ({} targets)", targets.len()),
         burns,
-        delta_v: total_dv,
         final_state,
-        final_epoch: ctx.epoch + t_end,
-        metadata: None,
-    }
+        ctx.epoch + t_end,
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -759,9 +756,7 @@ pub fn solve_element_targeting(
         }
     };
 
-    Ok(extract_result(
-        &result, ctx, targets, max_burns, t_end, integrator,
-    ))
+    extract_result(&result, ctx, targets, max_burns, t_end, integrator)
 }
 
 // ---------------------------------------------------------------------------
@@ -801,18 +796,17 @@ pub fn solve_element_targeting_with_primer_loop(
     };
 
     for _iter in 0..max_primer_iterations {
-        if best.burns.len() < 2 {
+        let best_burns = best.plan.impulsive_burns().cloned().collect::<Vec<_>>();
+        if best_burns.len() < 2 {
             break;
         }
 
         // Determine time span
-        let first_epoch = best
-            .burns
+        let first_epoch = best_burns
             .first()
             .and_then(|b| b.epoch())
             .unwrap_or(ctx.epoch);
-        let last_epoch = best
-            .burns
+        let last_epoch = best_burns
             .last()
             .and_then(|b| b.epoch())
             .unwrap_or(ctx.epoch);
@@ -821,18 +815,10 @@ pub fn solve_element_targeting_with_primer_loop(
 
         // Propagate and analyze
         let propagation_model = build_dynamics_model(ctx)?;
-        let plan = ManeuverPlan::new(
-            best.burns
-                .clone()
-                .into_iter()
-                .map(ManeuverCommand::Impulsive)
-                .collect(),
-        )?
-        .into_inner();
         let trajectory = PropagationService::propagate_maneuver_plan_with_custom_model(
             propagation_model,
             ctx.state.to_vec(),
-            plan,
+            best.plan.clone(),
             t_span,
             integrator,
             200,
@@ -852,13 +838,13 @@ pub fn solve_element_targeting_with_primer_loop(
         // Compute new burn count
         let added = mutations.additions.len();
         let removed = mutations.removals.len();
-        let n_burns = (best.burns.len() + added).saturating_sub(removed).max(1);
+        let n_burns = (best_burns.len() + added).saturating_sub(removed).max(1);
 
         // Build warm-start from current solution + mutations
         let t_end = period * (n_burns as f64 + 1.0);
         let mut warm_x0 = Vec::with_capacity(4 * n_burns);
 
-        for (i, burn) in best.burns.iter().enumerate() {
+        for (i, burn) in best_burns.iter().enumerate() {
             if mutations.removals.contains(&i) {
                 continue;
             }
@@ -906,7 +892,7 @@ pub fn solve_element_targeting_with_primer_loop(
         let mut problem = build_nlp(ctx, targets, n_burns, t_end, integrator, bounds.clone());
 
         let result = dispatch_solver(strategy, &mut problem, &warm_x0, &bounds);
-        let step = extract_result(&result, ctx, targets, n_burns, t_end, integrator);
+        let step = extract_result(&result, ctx, targets, n_burns, t_end, integrator)?;
 
         // Guard: abort if dv > 2x initial
         if step.delta_v > 2.0 * initial_dv {

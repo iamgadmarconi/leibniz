@@ -212,6 +212,7 @@ class CR3BP:
         step_size: float = 0.01,
         max_members: int = 30,
         propagation_steps: int = 1000,
+        ctx: Optional[Context] = None,
     ):
         """Compute a family of periodic orbits via numerical continuation."""
 
@@ -220,9 +221,11 @@ class CR3BP:
             amplitude_x, amplitude_y, amplitude_z,
             zenith, target_jacobi,
         )
+        native_ctx = (ctx or Context()).native
         return _native.generate_cr3bp_orbit_family(
             self._system,
             seed,
+            native_ctx,
             target_axis, target_parameter,
             step_size, max_members, propagation_steps,
         )

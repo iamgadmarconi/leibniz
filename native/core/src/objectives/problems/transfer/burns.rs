@@ -58,14 +58,13 @@ pub fn solve_tangential_burn(ctx: &PlanningContext, target_sma: f64) -> LeibnizR
 
     let v_final = add3(v, dv);
 
-    Ok(StepResult {
-        label: format!("Tangential burn (target SMA = {target_sma:.1} km, Δv = {dv_mag:+.4} km/s)"),
+    StepResult::from_impulsive_burns(
+        format!("Tangential burn (target SMA = {target_sma:.1} km, Δv = {dv_mag:+.4} km/s)"),
         burns,
-        delta_v: dv_mag.abs(),
-        final_state: join_state(r, v_final),
-        final_epoch: ctx.epoch,
-        metadata: None,
-    })
+        join_state(r, v_final),
+        ctx.epoch,
+        None,
+    )
 }
 
 /// Single burn to circularize at the current radius.
@@ -120,18 +119,15 @@ pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult
     let burn2 = ImpulsiveBurnSpec::with_frame(ctx.epoch + tof, [dv2_mag, 0.0, 0.0], BurnFrame::Vnb);
 
     let burns = vec![burn1, burn2];
-    let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
-
     let v_final = add3(v2_pre, dv2);
 
-    Ok(StepResult {
-        label: format!("Hohmann transfer to r = {target_radius:.1} km"),
+    StepResult::from_impulsive_burns(
+        format!("Hohmann transfer to r = {target_radius:.1} km"),
         burns,
-        delta_v: total_dv,
-        final_state: join_state(r2_actual, v_final),
-        final_epoch: ctx.epoch + tof,
-        metadata: None,
-    })
+        join_state(r2_actual, v_final),
+        ctx.epoch + tof,
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -196,16 +192,13 @@ pub fn solve_bielliptic(
     let v_final = add3(v_at_r2, dv3);
 
     let burns = vec![burn1, burn2, burn3];
-    let total_dv: f64 = burns.iter().map(|b| b.magnitude()).sum();
-
-    Ok(StepResult {
-        label: format!("Bi-elliptic transfer to r = {target_radius:.1} km"),
+    StepResult::from_impulsive_burns(
+        format!("Bi-elliptic transfer to r = {target_radius:.1} km"),
         burns,
-        delta_v: total_dv,
-        final_state: join_state(r_at_r2, v_final),
-        final_epoch: ctx.epoch + tof1 + tof2,
-        metadata: None,
-    })
+        join_state(r_at_r2, v_final),
+        ctx.epoch + tof1 + tof2,
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -253,18 +246,15 @@ pub fn solve_plane_change(ctx: &PlanningContext, delta_inc_rad: f64) -> LeibnizR
         [dv_along, dv_normal, 0.0],
         BurnFrame::Vnb,
     )];
-    let total_dv = norm3(dv);
-
     let v_final = add3(v, dv);
 
-    Ok(StepResult {
-        label: format!("Plane change Δi = {:.2}°", delta_inc_rad.to_degrees()),
+    StepResult::from_impulsive_burns(
+        format!("Plane change Δi = {:.2}°", delta_inc_rad.to_degrees()),
         burns,
-        delta_v: total_dv,
-        final_state: join_state(r, v_final),
-        final_epoch: ctx.epoch,
-        metadata: None,
-    })
+        join_state(r, v_final),
+        ctx.epoch,
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -309,27 +299,25 @@ pub fn solve_match_plane(
             let v_hat = scale3(v, 1.0 / v_mag);
             let dv = scale3(v_hat, -dv_mag);
             let v_final = add3(v, dv);
-            return Ok(StepResult {
-                label: "Plane change 180°".to_string(),
-                burns: vec![ImpulsiveBurnSpec::with_frame(
+            return StepResult::from_impulsive_burns(
+                "Plane change 180°".to_string(),
+                vec![ImpulsiveBurnSpec::with_frame(
                     ctx.epoch,
                     [-dv_mag, 0.0, 0.0],
                     BurnFrame::Vnb,
                 )],
-                delta_v: dv_mag,
-                final_state: join_state(r, v_final),
-                final_epoch: ctx.epoch,
-                metadata: None,
-            });
+                join_state(r, v_final),
+                ctx.epoch,
+                None,
+            );
         }
-        return Ok(StepResult {
-            label: "Plane change (already aligned)".to_string(),
-            burns: vec![],
-            delta_v: 0.0,
-            final_state: ctx.state,
-            final_epoch: ctx.epoch,
-            metadata: None,
-        });
+        return StepResult::from_impulsive_burns(
+            "Plane change (already aligned)".to_string(),
+            vec![],
+            ctx.state,
+            ctx.epoch,
+            None,
+        );
     }
 
     let theta = cos_theta.acos();
@@ -341,25 +329,22 @@ pub fn solve_match_plane(
     let v_new = rodrigues_rotation(v, k, cos_theta, theta.sin());
 
     let dv = sub3(v_new, v);
-    let total_dv = norm3(dv);
-
     // Decompose dv into VNB components
     let v_hat_vnb = scale3(v, 1.0 / v_mag);
     let b_hat_vnb = cross3(v_hat_vnb, h1);
     let dv_vnb = [dot3(dv, v_hat_vnb), dot3(dv, h1), dot3(dv, b_hat_vnb)];
 
-    Ok(StepResult {
-        label: format!("Match orbital plane (Δθ = {:.2}°)", theta.to_degrees()),
-        burns: vec![ImpulsiveBurnSpec::with_frame(
+    StepResult::from_impulsive_burns(
+        format!("Match orbital plane (Δθ = {:.2}°)", theta.to_degrees()),
+        vec![ImpulsiveBurnSpec::with_frame(
             ctx.epoch,
             dv_vnb,
             BurnFrame::Vnb,
         )],
-        delta_v: total_dv,
-        final_state: join_state(r, v_new),
-        final_epoch: ctx.epoch,
-        metadata: None,
-    })
+        join_state(r, v_new),
+        ctx.epoch,
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -401,14 +386,13 @@ pub fn solve_escape(
     // Vis-viva: v² = 2μ/r + C3
     let v_needed_sq = 2.0 * mu / r_peri_mag + c3;
     if v_needed_sq <= 0.0 {
-        return Ok(StepResult {
-            label: "Escape (already on escape trajectory)".into(),
-            burns: vec![],
-            delta_v: 0.0,
-            final_state: ctx.state,
-            final_epoch: ctx.epoch,
-            metadata: None,
-        });
+        return StepResult::from_impulsive_burns(
+            "Escape (already on escape trajectory)".to_string(),
+            vec![],
+            ctx.state,
+            ctx.epoch,
+            None,
+        );
     }
 
     let v_needed = v_needed_sq.sqrt();
@@ -470,7 +454,6 @@ pub fn solve_escape(
         dv_vnb,
         BurnFrame::Vnb,
     )];
-    let total_dv = norm3(dv_inertial);
     let v_post = add3(v_peri, dv_inertial);
 
     // Build departure metadata.
@@ -485,13 +468,12 @@ pub fn solve_escape(
     };
     let (dla, rla) = v_inf_dep.map(dla_rla).unwrap_or((None, None));
 
-    Ok(StepResult {
-        label: format!("Escape burn at periapsis (C3 = {c3:.2} km²/s²)"),
+    StepResult::from_impulsive_burns(
+        format!("Escape burn at periapsis (C3 = {c3:.2} km²/s²)"),
         burns,
-        delta_v: total_dv,
-        final_state: join_state(r_peri, v_post),
-        final_epoch: peri_epoch,
-        metadata: Some(TransferMetadata {
+        join_state(r_peri, v_post),
+        peri_epoch,
+        Some(TransferMetadata {
             c3_departure: Some(c3),
             v_inf_departure: v_inf_dep,
             dla,
@@ -499,5 +481,5 @@ pub fn solve_escape(
             e_departure: e_dep,
             ..Default::default()
         }),
-    })
+    )
 }

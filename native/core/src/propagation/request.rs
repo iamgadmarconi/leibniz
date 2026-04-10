@@ -264,12 +264,22 @@ impl PropagationRequest {
                 "scenario frame must match spacecraft state frame",
             ));
         }
+        if matches!(
+            &scenario.dynamics,
+            crate::scenario::DynamicsSpec::Hamiltonian { .. }
+        ) && initial_state.state_layout != crate::state_layout::StateLayout::Arbitrary
+        {
+            return Err(LeibnizError::validation(
+                "hamiltonian scenario-backed propagation requires an arbitrary initial_state layout until a dedicated Hamiltonian state family exists",
+            ));
+        }
         let initial_state_vector = initial_state.to_state_vector();
         let initial_state_dim = match initial_state.expected_dim() {
             Some(dim) => dim,
             None if matches!(
                 &scenario.dynamics,
                 crate::scenario::DynamicsSpec::Custom { .. }
+                    | crate::scenario::DynamicsSpec::Hamiltonian { .. }
             ) =>
             {
                 initial_state_vector.len()
@@ -594,7 +604,69 @@ mod tests {
     }
 
     #[test]
-    fn hamiltonian_scenario_request_validates() {
+    fn hamiltonian_scenario_request_accepts_arbitrary_initial_state() {
+        let (jac_h, clmo) = harmonic_oscillator_payload();
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let initial_state = SpacecraftState::arbitrary(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("CANONICAL"),
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Hamiltonian { jac_h, clmo },
+            "CANONICAL",
+            None,
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("scenario should build");
+        let options = crate::propagation::PropagationOptions::new(
+            vec![0.0, 0.1],
+            IntegratorConfig {
+                method: IntegratorMethod::Rk45,
+                order: 4,
+                rtol: 1.0e-9,
+                atol: 1.0e-9,
+                max_step: 1.0,
+                min_step: 1.0e-12,
+                max_steps: 100,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            initial_state.clone(),
+            options,
+            ManeuverPlan::default(),
+        )
+        .expect("hamiltonian scenario request should build");
+
+        assert_eq!(request.initial_state.as_ref(), Some(&initial_state));
+        assert_eq!(
+            request.execution_inputs().expect("inputs should derive").y0,
+            initial_state.to_state_vector()
+        );
+        PropagationRequest::validate(&request)
+            .expect("hamiltonian scenario request should validate");
+    }
+
+    #[test]
+    fn hamiltonian_scenario_request_rejects_translational_initial_state() {
         let (jac_h, clmo) = harmonic_oscillator_payload();
         let spacecraft = Spacecraft::new(
             PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
@@ -633,17 +705,18 @@ mod tests {
         )
         .expect("options should build");
 
-        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+        let err = match PropagationRequest::from_scenario_spec_with_spacecraft_state(
             scenario,
             spacecraft,
             initial_state,
             options,
             ManeuverPlan::default(),
-        )
-        .expect("hamiltonian scenario request should build");
+        ) {
+            Ok(_) => panic!("hamiltonian scenario should reject translational initial state"),
+            Err(err) => err.to_string(),
+        };
 
-        PropagationRequest::validate(&request)
-            .expect("hamiltonian scenario request should validate");
+        assert!(err.contains("arbitrary"), "unexpected error: {err}");
     }
 
     #[test]

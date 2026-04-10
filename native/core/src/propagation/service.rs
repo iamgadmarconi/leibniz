@@ -1242,11 +1242,8 @@ impl PreparedPropagation {
                 };
                 Self::from_resolved(request, ResolvedEnvironment::unresolved(), model_spec)
             }
-            crate::scenario::DynamicsSpec::Hamiltonian { .. } => {
-                let model_spec = scenario.to_model_spec()?;
-                Self::from_resolved(request, ResolvedEnvironment::unresolved(), model_spec)
-            }
             crate::scenario::DynamicsSpec::TwoBody
+            | crate::scenario::DynamicsSpec::Hamiltonian { .. }
             | crate::scenario::DynamicsSpec::Cr3bp { .. }
             | crate::scenario::DynamicsSpec::NBody => {
                 let inputs = request.execution_inputs()?;
@@ -2011,7 +2008,7 @@ mod tests {
     }
 
     #[test]
-    fn scenario_hamiltonian_path_matches_custom_path() {
+    fn scenario_hamiltonian_path_uses_shared_boundary_and_keeps_opaque_history() {
         let system = harmonic_oscillator_system();
         let custom_prepared = PropagationService::prepare_custom_model(
             Box::new(HamiltonianModel::from_polynomial_system(system.clone())),
@@ -2038,13 +2035,17 @@ mod tests {
             Vec::new(),
         )
         .expect("scenario-backed Hamiltonian dynamics should validate");
-        let state = SpacecraftState::from_state_vector(
+        let state = SpacecraftState::arbitrary(
             TimeTag::RelativeSeconds(0.0),
             FrameSpec::physical("CANONICAL"),
-            StateLayout::Translational6,
-            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+            None,
+            Vec::new(),
         )
-        .expect("canonical six-state should build");
+        .expect("opaque Hamiltonian state should build");
         let spec_request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             scenario,
             translational_spacecraft(),
@@ -2086,6 +2087,32 @@ mod tests {
             custom_response.trajectory.dim(),
             spec_response.trajectory.dim()
         );
+        assert_eq!(
+            custom_response.trajectory.metadata().state_layout,
+            StateLayout::Arbitrary
+        );
+        assert_eq!(
+            spec_response.trajectory.metadata().state_layout,
+            StateLayout::Arbitrary
+        );
+
+        let state_err = spec_response
+            .trajectory
+            .state_at(0.05)
+            .expect_err("opaque Hamiltonian history should reject typed translational state");
+        assert!(state_err.to_string().contains("Arbitrary"));
+
+        let interpolate_err = spec_response
+            .trajectory
+            .interpolate_at(0.05)
+            .expect_err("opaque Hamiltonian history should reject translational point queries");
+        assert!(interpolate_err.to_string().contains("Arbitrary"));
+
+        let resampled = spec_response
+            .trajectory
+            .sample_at(&[0.0, 0.05, 0.1])
+            .expect("resampling should preserve canonical trajectory ownership");
+        assert_eq!(resampled.metadata().state_layout, StateLayout::Arbitrary);
     }
 
     #[test]
@@ -2103,13 +2130,17 @@ mod tests {
             Vec::new(),
         )
         .expect("scenario-backed Hamiltonian dynamics should validate");
-        let state = SpacecraftState::from_state_vector(
+        let state = SpacecraftState::arbitrary(
             TimeTag::RelativeSeconds(0.0),
             FrameSpec::physical("CANONICAL"),
-            StateLayout::Translational6,
-            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+            None,
+            Vec::new(),
         )
-        .expect("canonical six-state should build");
+        .expect("opaque Hamiltonian state should build");
         let trigger = EventTrigger {
             condition: EventCondition::TrueAnomaly { angle_deg: 45.0 },
             occurrence: 1,

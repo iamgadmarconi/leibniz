@@ -2,9 +2,10 @@ use super::{
     bounds::MgaVariableBounds,
     constraints::{MgaConstraintDefinition, validate_constraints_for_mission},
     domain::{MgaMissionMode, MgaOptimizeOptions, MgaTrajectoryModel},
+    ephemeris::BodyEphemerisTable,
     family::MgaLambertMode,
     model,
-    provider::SharedStateProvider,
+    provider::{ExactStateProvider, SharedStateProvider},
     results::MgaResult,
     sequence::SequenceSpec,
     variables::{MgaVariableLayout, MgaVariables},
@@ -91,6 +92,21 @@ pub struct MgaProblemDefinition {
 }
 
 impl MgaProblemDefinition {
+    pub fn from_explicit_ephemeris(
+        sequence: SequenceSpec,
+        options: MgaOptimizeOptions,
+        variable_bounds: MgaVariableBounds,
+        constraints: MgaConstraintDefinition,
+        ephemeris: Vec<BodyEphemerisTable>,
+        custom_target: Option<MgaCustomTargetSpec>,
+    ) -> LeibnizResult<Self> {
+        let mut kernel: MgaKernelProblem = (sequence, options).into();
+        kernel.custom_target = custom_target.clone();
+        let provider: SharedStateProvider =
+            std::sync::Arc::new(ExactStateProvider::new(ephemeris, custom_target));
+        Self::new(kernel, variable_bounds, constraints, provider)
+    }
+
     pub fn new(
         kernel: MgaKernelProblem,
         variable_bounds: MgaVariableBounds,

@@ -53,34 +53,20 @@ class RecipeInfo:
 class ManeuverPlan:
     """Executable maneuver plan that can be handed directly to propagation."""
 
-    def __init__(
-        self,
-        native_plan: _native.PyManeuverPlan,
-        *,
-        burns: Optional[list[PlannedBurn]] = None,
-    ) -> None:
+    def __init__(self, native_plan: _native.PyManeuverPlan) -> None:
         self._native_plan = native_plan
-        self._burns = burns or []
 
     @property
     def native(self) -> _native.PyManeuverPlan:
         return self._native_plan
 
     @property
-    def burns(self) -> list[PlannedBurn]:
-        return list(self._burns)
-
-    @property
-    def burn_count(self) -> int:
-        return int(self._native_plan.burn_count)
-
-    @property
     def command_count(self) -> int:
-        return self.burn_count
+        return int(self._native_plan.command_count)
 
     @property
     def is_empty(self) -> bool:
-        return self.burn_count == 0
+        return self.command_count == 0
 
     def __bool__(self) -> bool:
         return not self.is_empty
@@ -134,7 +120,6 @@ class Planner:
 
     def __init__(self) -> None:
         self._commands: list[_native.PyManeuverCommand] = []
-        self._manual_plan_burns: list[PlannedBurn] = []
         self._objectives: list[_native.PyManeuverObjective] = []
         self._constraints: _native.PyObjectiveConstraints | None = None
 
@@ -144,10 +129,7 @@ class Planner:
 
     @property
     def maneuver_plan(self) -> ManeuverPlan:
-        return ManeuverPlan(
-            _native.PyManeuverPlan(commands=list(self._commands)),
-            burns=list(self._manual_plan_burns),
-        )
+        return ManeuverPlan(_native.PyManeuverPlan(commands=list(self._commands)))
 
     @property
     def objectives(self) -> list[_native.PyManeuverObjective]:
@@ -194,13 +176,6 @@ class Planner:
         )
         self._commands.append(
             _native.PyManeuverCommand.impulsive(burn=burn)
-        )
-        self._manual_plan_burns.append(
-            PlannedBurn(
-                epoch=epoch,
-                delta_v=DeltaV(dvx=dvx, dvy=dvy, dvz=dvz, frame=frame),
-                magnitude=(dvx * dvx + dvy * dvy + dvz * dvz) ** 0.5,
-            )
         )
         return self
 
@@ -249,7 +224,6 @@ class Planner:
 
     def clear_burns(self) -> Planner:
         self._commands.clear()
-        self._manual_plan_burns.clear()
         return self
 
     def add_objective(self, objective: _native.PyManeuverObjective) -> Planner:
@@ -328,7 +302,7 @@ class Planner:
             )
             for burn in result.burns
         ]
-        plan = ManeuverPlan(result.plan, burns=burns)
+        plan = ManeuverPlan(result.plan)
         report = PlanningReport(
             burns=burns,
             total_delta_v=result.total_delta_v,

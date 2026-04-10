@@ -21,7 +21,7 @@ pub struct PreparedCr3bpCenterManifold {
     pub generating_functions: Vec<Poly>,
 }
 
-pub fn prepare_center_manifold_runtime(
+pub(crate) fn prepare_center_manifold_runtime(
     mu: f64,
     libration_point: Cr3bpLibrationPointId,
     degree: usize,

@@ -108,6 +108,9 @@ class TestPlannerSolve:
         assert result.report.converged is True
         assert result.report.recipe_used == "hohmann"
         assert result.report.total_delta_v == pytest.approx(0.1)
+        assert result.plan.command_count == 1
+        assert not hasattr(result.plan, "burns")
+        assert len(result.report.burns) == 1
 
     def test_solve_passes_typed_planning_request(self, monkeypatch):
         captured: dict[str, object] = {}
@@ -159,6 +162,8 @@ class TestPlannerSolve:
         plan = planner.maneuver_plan
 
         assert isinstance(plan, ManeuverPlan)
+        assert plan.command_count == 1
+        assert not hasattr(plan, "burns")
 
     def test_manual_finite_burns_build_native_finite_commands(self):
         planner = Planner()

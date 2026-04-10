@@ -56,7 +56,7 @@ impl ObjectiveStepResult {
         Self {
             label: step.label.clone(),
             delta_v: step.delta_v,
-            n_burns: step.burns.len(),
+            n_burns: step.burn_count(),
         }
     }
 }
@@ -262,7 +262,7 @@ impl ObjectivePlanResult {
 mod tests {
     use native_core::{
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
-        objectives::types::{PlanningReport, PlanningResult},
+        objectives::types::{PlanningReport, PlanningResult, StepResult},
     };
 
     use super::*;
@@ -281,7 +281,14 @@ mod tests {
                 total_delta_v: 0.2,
                 converged: true,
                 recipe_used: "unit".into(),
-                steps_completed: Vec::new(),
+                steps_completed: vec![StepResult {
+                    label: "unit-step".into(),
+                    plan: plan.clone(),
+                    delta_v: 0.2,
+                    final_state: [0.0; 6],
+                    final_epoch: 20.0,
+                    metadata: None,
+                }],
                 diagnostics: None,
                 primer_refined: false,
                 element_targets: None,
@@ -294,5 +301,6 @@ mod tests {
         assert_eq!(py_result.plan.core_plan(), &plan);
         assert_eq!(py_result.total_delta_v, 0.2);
         assert!(py_result.converged);
+        assert_eq!(py_result.steps[0].n_burns, 1);
     }
 }

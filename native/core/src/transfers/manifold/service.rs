@@ -26,14 +26,13 @@ pub(crate) fn run_manifold_connections(
         ballistic_tol: request.spec.options.ballistic_tol,
     });
 
-    Ok(TransferResult {
-        strategy: TransferStrategyId::ManifoldConnections,
-        candidates: response.candidates,
-        source_points2d,
-        target_points2d,
-        projection_labels: Some(request.spec.section.labels.clone()),
-        diagnostics: response.diagnostics,
-    })
+    let mut result = TransferResult::empty(TransferStrategyId::ManifoldConnections);
+    result.candidates = response.candidates;
+    result.source_points2d = source_points2d;
+    result.target_points2d = target_points2d;
+    result.projection_labels = Some(request.spec.section.labels.clone());
+    result.diagnostics = response.diagnostics;
+    Ok(result)
 }
 
 #[cfg(test)]

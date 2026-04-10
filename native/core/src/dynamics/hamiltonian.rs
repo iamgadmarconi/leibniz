@@ -20,7 +20,7 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
         dim: STATE_DIM,
         param_names: &["jac_h", "clmo"],
         state_names: &["q0", "q1", "q2", "p0", "p1", "p2"],
-        description: "Fixed 6D canonical Hamiltonian dynamics built from typed polynomial gradient data.",
+        description: "6D canonical [q, p] Hamiltonian dynamics built from typed polynomial gradient data.",
         input_kind: ModelInputKind::HamiltonianPolynomial,
         build,
     }
@@ -162,7 +162,7 @@ impl DynamicsModel for HamiltonianModel {
         DynamicsContext {
             frame: StateFrame::Unknown,
             units: UnitSystem::Unknown,
-            state_layout: StateLayout::Translational6,
+            state_layout: StateLayout::Arbitrary,
             perturbation_transform: PerturbationTransform::Unsupported {
                 reason: "hamiltonian dynamics does not support translational perturbation composition",
             },
