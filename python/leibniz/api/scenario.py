@@ -17,6 +17,7 @@ class TwoBodyDynamics:
     """Keplerian two-body dynamics around a central body."""
 
     type: str = "two_body"
+    mu: Optional[float] = None
 
 
 @dataclass
