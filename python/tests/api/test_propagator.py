@@ -22,7 +22,7 @@ from leibniz.api.spacecraft import (
     SpacecraftState,
     ThrusterSpec,
 )
-from leibniz.core.errors import ValidationError
+from leibniz.core.errors import NativeError, ValidationError
 
 
 MU_EARTH = 398600.4418
@@ -369,6 +369,28 @@ class TestPropagate:
         assert result.egm_cache_stats is egm_cache_stats
         assert not hasattr(result, "event_hit")
 
+    def test_single_item_failure_preserves_native_error_type(self, monkeypatch):
+        monkeypatch.setattr(
+            _native,
+            "propagate_batch_typed",
+            lambda *args, **kwargs: SimpleNamespace(
+                results=[SimpleNamespace(response=None, error="native failure")],
+                wall_time_ms=0.0,
+                success_count=0,
+                failure_count=1,
+            ),
+        )
+
+        with pytest.raises(NativeError, match="native failure"):
+            Propagator().propagate(
+                _leo_scenario(),
+                _leo_spacecraft(),
+                _leo_state(),
+                time_span=(0.0, 1.0),
+                num_points=2,
+                ctx=_ctx(),
+            )
+
     def test_propagation_result_moves_step_counts_under_trajectory(self, monkeypatch):
         monkeypatch.setattr(
             _native,
@@ -500,6 +522,27 @@ class TestPropagateBatch:
         assert not hasattr(_native, "PyPropagationRequest")
         assert isinstance(requests[0][4], _native.PyManeuverPlan)
 
+    def test_batch_forwards_max_threads(self, monkeypatch):
+        calls: dict[str, object] = {}
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            calls["max_threads"] = max_threads
+            return _dummy_native_batch_result()
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+
+        Propagator().propagate_batch(
+            _leo_scenario(),
+            [_leo_spacecraft("sat-1")],
+            [_leo_state()],
+            time_span=(0.0, 1.0),
+            num_points=2,
+            ctx=_ctx(),
+            max_threads=3,
+        )
+
+        assert calls["max_threads"] == 3
+
     def test_preserves_partial_success_envelope(self, monkeypatch):
         def fake_propagate_batch_typed(requests, ctx, max_threads=None):
             success = _dummy_native_batch_result().results[0].response
@@ -581,6 +624,41 @@ class TestCustomDynamics:
         assert isinstance(state_spec, _native.PySpacecraftState)
         assert isinstance(options, _native.PyPropagationOptions)
         assert maneuver_plan is None
+
+
+class TestDiagnosticsPolicy:
+    def test_python_does_not_clamp_max_steps_when_diagnostics_enabled(self, monkeypatch):
+        calls: dict[str, object] = {}
+        recorded: dict[str, object] = {}
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            calls["requests"] = requests
+            return _dummy_native_batch_result()
+
+        original_to_native = IntegratorConfig.to_native
+
+        def tracking_to_native(self, *, max_steps=None):
+            recorded["max_steps_arg"] = max_steps
+            return original_to_native(self, max_steps=max_steps)
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        monkeypatch.setattr(IntegratorConfig, "to_native", tracking_to_native)
+
+        propagator = Propagator(
+            config=IntegratorConfig(max_steps=12345),
+            diagnostics=AccelerationDiagnosticsConfig(enabled=True, max_points=10),
+        )
+        propagator.propagate(
+            _leo_scenario(),
+            _leo_spacecraft(),
+            _leo_state(),
+            time_span=(0.0, 1.0),
+            num_points=2,
+            ctx=_ctx(),
+        )
+
+        assert calls["requests"]
+        assert recorded["max_steps_arg"] is None
 
     def test_simple_harmonic_oscillator(self):
         scenario = (

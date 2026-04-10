@@ -1,16 +1,13 @@
 use native_core::{
     center_manifold::types::{CenterManifoldSeedingStrategy, CenterSectionCoord},
-    coordinates::cr3bp::{
-        crtbp_energy, energy_to_jacobi, primary_distance, rotating_to_inertial, secondary_distance,
-    },
+    coordinates::cr3bp::{primary_distance, secondary_distance},
     cr3bp::{
         Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldMapRequest, Cr3bpCenterManifoldRequest,
         Cr3bpHeteroclinicConnectionsRequest, Cr3bpLibrationPointId, Cr3bpManifoldDirection,
-        Cr3bpManifoldRequest, Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyTarget,
-        Cr3bpPeriodicOrbitFamily, Cr3bpService, Cr3bpZenith, OrbitFamilySeedRequest,
-        libration_points, list_named_systems, named_system,
+        Cr3bpManifoldRequest, Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyTarget, Cr3bpService,
+        Cr3bpZenith, libration_points, list_named_systems, named_system,
+        service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
     },
-    frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     transfers::TransferKind,
 };
 use numpy::PyReadonlyArray1;
@@ -23,7 +20,7 @@ use crate::{
         cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed},
         cr3bp_results::{
             Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldResult, Cr3bpCoefficientTerm,
-            Cr3bpConnectionCandidate, Cr3bpConvertedOutput, Cr3bpHeteroclinicConnectionsResult,
+            Cr3bpConnectionCandidate, Cr3bpHeteroclinicConnectionsResult,
             Cr3bpInitialConditionResult, Cr3bpLibrationPoint, Cr3bpLibrationPointSet,
             Cr3bpLiftPointResult, Cr3bpManifoldResult, Cr3bpOrbitFamilyResult, Cr3bpStateGeometry,
             Cr3bpSystemInfo,
@@ -107,91 +104,6 @@ fn cr3bp_state_geometry<'py>(
 }
 
 #[pyfunction]
-fn convert_cr3bp_output(
-    system_id: &str,
-    output_times: Vec<f64>,
-    output_states: Vec<Vec<f64>>,
-) -> PyResult<Cr3bpConvertedOutput> {
-    let system = named_system(system_id).map_err(to_py_err)?;
-    let mut converted_states = Vec::with_capacity(output_states.len());
-    for (idx, state) in output_states.iter().enumerate() {
-        let tau = *output_times
-            .get(idx)
-            .ok_or_else(|| PyValueError::new_err("output_times must match output_states length"))?;
-        if state.len() < 3 {
-            return Err(PyValueError::new_err(
-                "each CR3BP output state must have at least 3 components",
-            ));
-        }
-        let mut full = [0.0; 6];
-        for (state_idx, value) in state.iter().take(6).enumerate() {
-            full[state_idx] = *value;
-        }
-        let inertial = rotating_to_inertial(&full, tau);
-        let mut row = vec![
-            inertial[0] * system.distance_scale_km,
-            inertial[1] * system.distance_scale_km,
-            inertial[2] * system.distance_scale_km,
-        ];
-        if state.len() >= 6 {
-            row.extend_from_slice(&[
-                inertial[3] * system.velocity_scale_km_s(),
-                inertial[4] * system.velocity_scale_km_s(),
-                inertial[5] * system.velocity_scale_km_s(),
-            ]);
-        }
-        converted_states.push(row);
-    }
-
-    let output_times_s: Vec<f64> = output_times
-        .iter()
-        .map(|time| time * system.time_scale_s())
-        .collect();
-    let primary_positions: Vec<Vec<f64>> = output_times
-        .iter()
-        .map(|tau| {
-            let ct = tau.cos();
-            let st = tau.sin();
-            vec![
-                -system.mu * ct * system.distance_scale_km,
-                -system.mu * st * system.distance_scale_km,
-                0.0,
-            ]
-        })
-        .collect();
-    let secondary_positions: Vec<Vec<f64>> = output_times
-        .iter()
-        .map(|tau| {
-            let ct = tau.cos();
-            let st = tau.sin();
-            vec![
-                (1.0 - system.mu) * ct * system.distance_scale_km,
-                (1.0 - system.mu) * st * system.distance_scale_km,
-                0.0,
-            ]
-        })
-        .collect();
-
-    let frame = Frame {
-        origin: FrameOrigin::SystemBarycenter {
-            primary: system.primary.to_string(),
-            secondary: system.secondary.to_string(),
-        },
-        axes: FrameAxes::Inertial(InertialAxes::J2000),
-    };
-
-    Ok(Cr3bpConvertedOutput {
-        times_s: output_times_s,
-        states_km: converted_states,
-        frame,
-        primary_name: system.primary.to_string(),
-        secondary_name: system.secondary.to_string(),
-        primary_positions_km: primary_positions,
-        secondary_positions_km: secondary_positions,
-    })
-}
-
-#[pyfunction]
 fn generate_cr3bp_libration_points(system_id: &str) -> PyResult<Cr3bpLibrationPointSet> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let points = libration_points(system.mu).map_err(to_py_err)?;
@@ -234,54 +146,29 @@ fn generate_cr3bp_initial_condition(
 ) -> PyResult<Cr3bpInitialConditionResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
-    if family.trim().eq_ignore_ascii_case("lissajous") {
-        if target_jacobi.is_some() {
-            return Err(PyValueError::new_err(
-                "target_jacobi is not supported for lissajous seeds",
-            ));
-        }
-        let state = native_core::cr3bp::families::lissajous_seed(
-            system.mu,
-            libration_point,
-            amplitude_y
-                .ok_or_else(|| PyValueError::new_err("lissajous seeds require amplitude_y"))?,
-            amplitude_z
-                .ok_or_else(|| PyValueError::new_err("lissajous seeds require amplitude_z"))?,
-            phi,
-            psi,
-        )
-        .map_err(to_py_err)?;
-        return Ok(Cr3bpInitialConditionResult {
-            system: system.id.as_str().to_string(),
-            family: "lissajous".to_string(),
-            libration_point: libration_point.index(),
-            mu: system.mu,
-            initial_state: state.to_vec(),
-            period_nd: None,
-            jacobi: Some(energy_to_jacobi(crtbp_energy(&state, system.mu))),
-        });
-    }
-
-    let family = Cr3bpPeriodicOrbitFamily::parse(family).map_err(to_py_err)?;
+    let family = parse_initial_condition_family(family).map_err(to_py_err)?;
     let zenith = parse_zenith(zenith)?;
-    let result = native_core::cr3bp::corrected_initial_condition(OrbitFamilySeedRequest {
-        mu: system.mu,
+    let family_name = family.as_str().to_string();
+    let result = Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
+        system,
         family,
         libration_point,
         amplitude_x,
-        amplitude_y: None,
+        amplitude_y,
         amplitude_z,
         zenith,
         target_jacobi,
+        phi,
+        psi,
     })
     .map_err(to_py_err)?;
     Ok(Cr3bpInitialConditionResult {
         system: system.id.as_str().to_string(),
-        family: family.as_str().to_string(),
+        family: family_name,
         libration_point: libration_point.index(),
         mu: system.mu,
         initial_state: result.initial_state.to_vec(),
-        period_nd: Some(result.period_nd),
+        period_nd: result.period_nd,
         jacobi: Some(result.jacobi),
     })
 }
@@ -300,7 +187,7 @@ fn generate_cr3bp_orbit_family(
     propagation_steps: usize,
 ) -> PyResult<Cr3bpOrbitFamilyResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
-    let seed_request = seed.to_seed_request(system.mu)?;
+    let seed_request = seed.to_seed_request(system)?;
     let family = seed_request.family;
     let libration_point = seed_request.libration_point;
     let request = Cr3bpOrbitFamilyRequest {
@@ -343,14 +230,14 @@ fn generate_cr3bp_manifold(
     config: &ManifoldConfig,
 ) -> PyResult<Cr3bpManifoldResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
-    let seed_request = seed.to_seed_request(system.mu)?;
+    let seed_request = seed.to_seed_request(system)?;
     let family = seed_request.family;
     let libration_point = seed_request.libration_point;
     let direction = config.parse_direction()?;
     let stable = config.stable;
     let direction_str = direction.as_str().to_string();
     let request = Cr3bpManifoldRequest {
-        mu: system.mu,
+        system,
         family,
         libration_point,
         amplitude_x: seed_request.amplitude_x,
@@ -555,12 +442,12 @@ fn generate_cr3bp_heteroclinic_connections(
     section: &HeteroclinicSectionConfig,
 ) -> PyResult<Cr3bpHeteroclinicConnectionsResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
-    let source_seed_request = source_seed.to_seed_request(system.mu)?;
-    let target_seed_request = target_seed.to_seed_request(system.mu)?;
+    let source_seed_request = source_seed.to_seed_request(system)?;
+    let target_seed_request = target_seed.to_seed_request(system)?;
 
     // Extract all data from borrowed Python types before releasing the GIL
     let source_request = Cr3bpManifoldRequest {
-        mu: system.mu,
+        system,
         family: source_seed_request.family,
         libration_point: source_seed_request.libration_point,
         amplitude_x: source_seed_request.amplitude_x,
@@ -579,7 +466,7 @@ fn generate_cr3bp_heteroclinic_connections(
         propagation_steps: config.propagation_steps,
     };
     let target_request = Cr3bpManifoldRequest {
-        mu: system.mu,
+        system,
         family: target_seed_request.family,
         libration_point: target_seed_request.libration_point,
         amplitude_x: target_seed_request.amplitude_x,
@@ -694,6 +581,17 @@ fn parse_zenith(value: &str) -> PyResult<Cr3bpZenith> {
             "zenith must be 'northern' or 'southern'",
         )),
     }
+}
+
+fn parse_initial_condition_family(
+    value: &str,
+) -> native_core::errors::LeibnizResult<Cr3bpInitialConditionFamily> {
+    if value.trim().eq_ignore_ascii_case("lissajous") {
+        return Ok(Cr3bpInitialConditionFamily::Lissajous);
+    }
+    Ok(Cr3bpInitialConditionFamily::Periodic(
+        native_core::cr3bp::Cr3bpPeriodicOrbitFamily::parse(value)?,
+    ))
 }
 
 fn parse_manifold_direction(value: &str) -> PyResult<Cr3bpManifoldDirection> {
@@ -834,7 +732,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cr3bp_mu_for_system, m)?)?;
     m.add_function(wrap_pyfunction!(cr3bp_system_info, m)?)?;
     m.add_function(wrap_pyfunction!(cr3bp_state_geometry, m)?)?;
-    m.add_function(wrap_pyfunction!(convert_cr3bp_output, m)?)?;
     m.add_function(wrap_pyfunction!(generate_cr3bp_libration_points, m)?)?;
     m.add_function(wrap_pyfunction!(generate_cr3bp_initial_condition, m)?)?;
     m.add_function(wrap_pyfunction!(generate_cr3bp_orbit_family, m)?)?;
@@ -856,12 +753,15 @@ mod tests {
         context::Context,
         coordinates::cr3bp::rotating_to_inertial,
         cr3bp::{
-            Cr3bpCenterManifoldMapRequest as CoreCenterManifoldMapRequest,
+            Cr3bpCenterManifoldMapRequest as CoreCenterManifoldMapRequest, Cr3bpLibrationPointId,
             Cr3bpOrbitFamilyRequest as CoreOrbitFamilyRequest,
-            Cr3bpOrbitFamilyTarget as CoreOrbitFamilyTarget, Cr3bpService, named_system,
+            Cr3bpOrbitFamilyTarget as CoreOrbitFamilyTarget, Cr3bpPeriodicOrbitFamily,
+            Cr3bpService, Cr3bpZenith, named_system,
+            service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
         },
         dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
         errors::{LeibnizError, LeibnizResult},
+        frames::FrameOrigin,
         spice::SpiceBackend,
     };
 
@@ -952,6 +852,61 @@ mod tests {
     }
 
     #[test]
+    fn register_omits_legacy_cr3bp_converter_export() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "_test_cr3bp_exports").unwrap();
+            register(&module.as_borrowed()).unwrap();
+            let legacy_export = ["convert", "cr3bp", "output"].join("_");
+            assert!(
+                module.getattr(&legacy_export).is_err(),
+                "legacy converter export should be removed from the public CR3BP module"
+            );
+        });
+    }
+
+    #[test]
+    fn generate_cr3bp_initial_condition_matches_core_service() {
+        let binding_result = generate_cr3bp_initial_condition(
+            "earth_moon",
+            "halo",
+            1,
+            None,
+            None,
+            Some(0.01),
+            "northern",
+            None,
+            0.0,
+            0.0,
+        )
+        .expect("binding initial-condition call should succeed");
+
+        let system = named_system("earth_moon").expect("earth_moon should resolve");
+        let core_result = Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
+            system,
+            family: Cr3bpInitialConditionFamily::Periodic(Cr3bpPeriodicOrbitFamily::Halo),
+            libration_point: Cr3bpLibrationPointId::L1,
+            amplitude_x: None,
+            amplitude_y: None,
+            amplitude_z: Some(0.01),
+            zenith: Cr3bpZenith::Northern,
+            target_jacobi: None,
+            phi: 0.0,
+            psi: 0.0,
+        })
+        .expect("core initial-condition service should succeed");
+
+        assert_eq!(binding_result.family, "halo");
+        assert_eq!(binding_result.libration_point, 1);
+        assert_eq!(
+            binding_result.initial_state,
+            core_result.initial_state.to_vec()
+        );
+        assert_eq!(binding_result.period_nd, core_result.period_nd);
+        assert_eq!(binding_result.jacobi, Some(core_result.jacobi));
+    }
+
+    #[test]
     fn generate_cr3bp_orbit_family_matches_core_service() {
         Python::initialize();
         Python::attach(|py| {
@@ -984,7 +939,7 @@ mod tests {
                 CoreOrbitFamilyRequest {
                     system,
                     seed: seed
-                        .to_seed_request(system.mu)
+                        .to_seed_request(system)
                         .expect("seed should convert to core request"),
                     target: CoreOrbitFamilyTarget::Auto,
                     target_parameter: None,

@@ -39,7 +39,7 @@ class PlannedBurn:
 @dataclass
 class StepResult:
     label: str
-    delta_v: DeltaV
+    delta_v: float
     n_burns: int
 
 
@@ -77,6 +77,7 @@ class ManeuverPlan:
 
 @dataclass
 class PlanningReport:
+    commands: list[_native.PyManeuverCommand]
     burns: list[PlannedBurn]
     total_delta_v: float
     converged: bool
@@ -303,7 +304,9 @@ class Planner:
             for burn in result.burns
         ]
         plan = ManeuverPlan(result.plan)
+        commands = list(getattr(result, "commands", getattr(result.plan, "commands", [])))
         report = PlanningReport(
+            commands=commands,
             burns=burns,
             total_delta_v=result.total_delta_v,
             converged=result.converged,
@@ -311,7 +314,7 @@ class Planner:
             steps=[
                 StepResult(
                     label=step.label,
-                    delta_v=DeltaV(dvx=0.0, dvy=0.0, dvz=step.delta_v),
+                    delta_v=step.delta_v,
                     n_burns=step.n_burns,
                 )
                 for step in result.steps

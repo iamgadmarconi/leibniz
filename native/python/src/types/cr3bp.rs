@@ -1,6 +1,6 @@
 use native_core::cr3bp::{
-    Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
-    OrbitFamilySeedRequest,
+    Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpPeriodicOrbitFamily, Cr3bpSystemDescriptor,
+    Cr3bpZenith, OrbitFamilySeedRequest,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -112,11 +112,14 @@ impl OrbitSeed {
 }
 
 impl OrbitSeed {
-    pub(crate) fn to_seed_request(&self, mu: f64) -> PyResult<OrbitFamilySeedRequest> {
+    pub(crate) fn to_seed_request(
+        &self,
+        system: Cr3bpSystemDescriptor,
+    ) -> PyResult<OrbitFamilySeedRequest> {
         let libration_point = Cr3bpLibrationPointId::parse(self.libration_point)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(OrbitFamilySeedRequest {
-            mu,
+            mu: system.mu,
             family: self.family.to_core(),
             libration_point,
             amplitude_x: self.amplitude_x,

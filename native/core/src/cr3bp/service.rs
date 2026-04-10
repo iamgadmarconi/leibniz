@@ -1,6 +1,6 @@
 use super::{
     Cr3bpLibrationPointId, Cr3bpManifoldRequest, Cr3bpManifoldResult, Cr3bpPeriodicOrbitFamily,
-    Cr3bpSystemDescriptor, OrbitFamilySeedRequest, PreparedCr3bpCenterManifold,
+    Cr3bpSystemDescriptor, Cr3bpZenith, OrbitFamilySeedRequest, PreparedCr3bpCenterManifold,
     corrected_initial_condition, families, manifolds, normal_form::prepare_center_manifold_runtime,
 };
 use crate::{
@@ -37,6 +37,42 @@ pub enum Cr3bpOrbitFamilyTarget {
     Y,
     Z,
     Jacobi,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Cr3bpInitialConditionFamily {
+    Lissajous,
+    Periodic(Cr3bpPeriodicOrbitFamily),
+}
+
+impl Cr3bpInitialConditionFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lissajous => "lissajous",
+            Self::Periodic(family) => family.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Cr3bpInitialConditionRequest {
+    pub system: Cr3bpSystemDescriptor,
+    pub family: Cr3bpInitialConditionFamily,
+    pub libration_point: Cr3bpLibrationPointId,
+    pub amplitude_x: Option<f64>,
+    pub amplitude_y: Option<f64>,
+    pub amplitude_z: Option<f64>,
+    pub zenith: Cr3bpZenith,
+    pub target_jacobi: Option<f64>,
+    pub phi: f64,
+    pub psi: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Cr3bpInitialConditionResult {
+    pub initial_state: [f64; 6],
+    pub period_nd: Option<f64>,
+    pub jacobi: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +165,56 @@ pub struct Cr3bpHeteroclinicConnectionsRequest {
 pub struct Cr3bpService;
 
 impl Cr3bpService {
+    pub fn generate_initial_condition(
+        request: Cr3bpInitialConditionRequest,
+    ) -> LeibnizResult<Cr3bpInitialConditionResult> {
+        match request.family {
+            Cr3bpInitialConditionFamily::Lissajous => {
+                if request.target_jacobi.is_some() {
+                    return Err(LeibnizError::validation(
+                        "target_jacobi is not supported for lissajous seeds",
+                    ));
+                }
+                let state = families::lissajous_seed(
+                    request.system.mu,
+                    request.libration_point,
+                    request.amplitude_y.ok_or_else(|| {
+                        LeibnizError::validation("lissajous seeds require amplitude_y")
+                    })?,
+                    request.amplitude_z.ok_or_else(|| {
+                        LeibnizError::validation("lissajous seeds require amplitude_z")
+                    })?,
+                    request.phi,
+                    request.psi,
+                )?;
+                Ok(Cr3bpInitialConditionResult {
+                    initial_state: state,
+                    period_nd: None,
+                    jacobi: crate::coordinates::cr3bp::energy_to_jacobi(
+                        crate::coordinates::cr3bp::crtbp_energy(&state, request.system.mu),
+                    ),
+                })
+            }
+            Cr3bpInitialConditionFamily::Periodic(family) => {
+                let corrected = corrected_initial_condition(OrbitFamilySeedRequest {
+                    mu: request.system.mu,
+                    family,
+                    libration_point: request.libration_point,
+                    amplitude_x: request.amplitude_x,
+                    amplitude_y: None,
+                    amplitude_z: request.amplitude_z,
+                    zenith: request.zenith,
+                    target_jacobi: request.target_jacobi,
+                })?;
+                Ok(Cr3bpInitialConditionResult {
+                    initial_state: corrected.initial_state,
+                    period_nd: Some(corrected.period_nd),
+                    jacobi: corrected.jacobi,
+                })
+            }
+        }
+    }
+
     pub fn generate_orbit_family(
         request: Cr3bpOrbitFamilyRequest,
         ctx: Context<'_>,
@@ -482,4 +568,56 @@ fn reduced_to_synodic(
     Ok(crate::hamiltonian::transforms::local_to_synodic_collinear(
         &point, &local,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest, Cr3bpService};
+    use crate::cr3bp::{
+        Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, named_system,
+    };
+
+    #[test]
+    fn generate_initial_condition_service_supports_lissajous_and_periodic_seeds() {
+        let system = named_system("earth_moon").expect("earth_moon should resolve");
+
+        let lissajous = Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
+            system,
+            family: Cr3bpInitialConditionFamily::Lissajous,
+            libration_point: Cr3bpLibrationPointId::L1,
+            amplitude_x: None,
+            amplitude_y: Some(0.01),
+            amplitude_z: Some(0.01),
+            zenith: Cr3bpZenith::Northern,
+            target_jacobi: None,
+            phi: 0.0,
+            psi: 0.0,
+        })
+        .expect("lissajous request should run through the service boundary");
+        assert!(
+            lissajous
+                .initial_state
+                .iter()
+                .all(|value| value.is_finite())
+        );
+        assert!(lissajous.period_nd.is_none());
+        assert!(lissajous.jacobi.is_finite());
+
+        let halo = Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
+            system,
+            family: Cr3bpInitialConditionFamily::Periodic(Cr3bpPeriodicOrbitFamily::Halo),
+            libration_point: Cr3bpLibrationPointId::L1,
+            amplitude_x: None,
+            amplitude_y: None,
+            amplitude_z: Some(0.01),
+            zenith: Cr3bpZenith::Northern,
+            target_jacobi: None,
+            phi: 0.0,
+            psi: 0.0,
+        })
+        .expect("periodic request should run through the service boundary");
+        assert!(halo.initial_state.iter().all(|value| value.is_finite()));
+        assert!(halo.period_nd.is_some());
+        assert!(halo.jacobi.is_finite());
+    }
 }

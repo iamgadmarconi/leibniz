@@ -7,7 +7,7 @@ import numpy as np
 
 import leibniz._native as _native
 
-from ..core.errors import ValidationError
+from ..core.errors import NativeError, ValidationError
 from .context import Context
 from .planner import ManeuverPlan
 from .scenario import Scenario
@@ -253,6 +253,7 @@ class Propagator:
         ctx: Context,
         maneuver_plan: ManeuverPlan | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
+        max_threads: int | None = None,
     ) -> PropagationResponse:
         batch_result = self.propagate_batch(
             scenario,
@@ -263,13 +264,14 @@ class Propagator:
             ctx=ctx,
             maneuver_plans_per_spacecraft=[maneuver_plan] if maneuver_plan else None,
             diagnostics=diagnostics,
+            max_threads=max_threads,
         )
         result = _batch_item_response(batch_result.results[0])
         if result is None:
             error_msg = _batch_item_error(batch_result.results[0]) or (
                 f"Propagation failed for '{spacecraft.name}'"
             )
-            raise ValidationError(error_msg)
+            raise NativeError(error_msg)
         return result
 
     def propagate_batch(
@@ -283,6 +285,7 @@ class Propagator:
         ctx: Context,
         maneuver_plans_per_spacecraft: list[ManeuverPlan | None] | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
+        max_threads: int | None = None,
     ) -> BatchPropagationResponse:
         if len(states) != len(spacecraft_list):
             raise ValidationError(
@@ -297,19 +300,16 @@ class Propagator:
             )
 
         diag_cfg = diagnostics or self._diagnostics
-        max_steps = self._config.max_steps
         native_diag = None
         if diag_cfg is not None:
             native_diag = diag_cfg.to_native()
-            if diag_cfg.enabled:
-                max_steps = min(max_steps, _MAX_DIAGNOSTIC_POINTS)
 
         t_eval = (
             [time_span[0]]
             if num_points < 2
             else np.linspace(time_span[0], time_span[1], num_points, dtype=np.float64).tolist()
         )
-        integrator = self._config.to_native(max_steps=max_steps)
+        integrator = self._config.to_native()
         scenario_spec = scenario.to_native_spec()
         requests = []
         for sc, state, maneuver_plan in zip(spacecraft_list, states, maneuver_plans):
@@ -329,7 +329,9 @@ class Propagator:
                 )
             )
 
-        return BatchPropagationResponse(_native.propagate_batch_typed(requests, ctx.native))
+        return BatchPropagationResponse(
+            _native.propagate_batch_typed(requests, ctx.native, max_threads)
+        )
 
     # -- Introspection -------------------------------------------------------
 

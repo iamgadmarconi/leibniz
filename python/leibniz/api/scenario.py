@@ -40,6 +40,15 @@ class NBodyDynamics:
 
 
 @dataclass
+class HamiltonianDynamics:
+    """Polynomial Hamiltonian dynamics in canonical [q, p] coordinates."""
+
+    type: str = "hamiltonian"
+    jac_h: list[list[list[float]]] = field(default_factory=list)
+    clmo: list[list[int]] = field(default_factory=list)
+
+
+@dataclass
 class CustomDynamics:
     """User-defined dynamics via symbolic equations."""
 
@@ -48,7 +57,7 @@ class CustomDynamics:
     constants: dict[str, float] = field(default_factory=dict)
 
 
-Dynamics = Union[TwoBodyDynamics, CR3BPDynamics, NBodyDynamics, CustomDynamics]
+Dynamics = Union[TwoBodyDynamics, CR3BPDynamics, NBodyDynamics, HamiltonianDynamics, CustomDynamics]
 
 
 class Scenario:
@@ -118,6 +127,11 @@ class Scenario:
                     "scenario epoch must match n-body dynamics epoch before native conversion."
                 )
             native_dynamics = _native.PyDynamicsSpec.nbody()
+        elif isinstance(self._dynamics, HamiltonianDynamics):
+            native_dynamics = _native.PyDynamicsSpec.hamiltonian(
+                self._dynamics.jac_h,
+                self._dynamics.clmo,
+            )
         else:
             native_dynamics = _native.PyDynamicsSpec.custom(
                 list(self._dynamics.equations),
@@ -215,6 +229,14 @@ class Scenario:
         constants: Optional[dict[str, float]] = None,
     ) -> Scenario:
         self._dynamics = CustomDynamics(equations=equations, constants=constants or {})
+        return self
+
+    def set_hamiltonian(
+        self,
+        jac_h: list[list[list[float]]],
+        clmo: list[list[int]],
+    ) -> Scenario:
+        self._dynamics = HamiltonianDynamics(jac_h=jac_h, clmo=clmo)
         return self
 
     def add_gravity(

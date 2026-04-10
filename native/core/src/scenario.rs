@@ -418,14 +418,23 @@ impl PerturbationSpec {
     }
 }
 
+/// Declarative scenario value object validated at construction.
+///
+/// ```compile_fail
+/// use native_core::scenario::ScenarioSpec;
+///
+/// fn mutate(spec: &mut ScenarioSpec) {
+///     spec.frame = "ICRF".into();
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct ScenarioSpec {
-    pub dynamics: DynamicsSpec,
-    pub frame: String,
-    pub epoch_et: Option<f64>,
-    pub central_body: Option<BodyId>,
-    pub body_ids: Vec<BodyId>,
-    pub perturbations: Vec<PerturbationSpec>,
+    dynamics: DynamicsSpec,
+    frame: String,
+    epoch_et: Option<f64>,
+    central_body: Option<BodyId>,
+    body_ids: Vec<BodyId>,
+    perturbations: Vec<PerturbationSpec>,
 }
 
 impl PartialEq for ScenarioSpec {
@@ -536,6 +545,30 @@ impl ScenarioSpec {
             perturbation.validate()?;
         }
         Ok(())
+    }
+
+    pub fn dynamics(&self) -> &DynamicsSpec {
+        &self.dynamics
+    }
+
+    pub fn frame(&self) -> &str {
+        &self.frame
+    }
+
+    pub fn epoch_et(&self) -> Option<f64> {
+        self.epoch_et
+    }
+
+    pub fn central_body(&self) -> Option<&BodyId> {
+        self.central_body.as_ref()
+    }
+
+    pub fn body_ids(&self) -> &[BodyId] {
+        &self.body_ids
+    }
+
+    pub fn perturbations(&self) -> &[PerturbationSpec] {
+        &self.perturbations
     }
 
     pub(crate) fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {

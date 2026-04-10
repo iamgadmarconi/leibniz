@@ -92,7 +92,7 @@ impl Recipe for SetApoapsisRecipe {
         let ManeuverObjective::SetApoapsis { target } = obj else {
             unreachable!()
         };
-        let target_radius = ctx.resolve_radius(target);
+        let target_radius = ctx.resolve_radius(target)?;
         let el = keplerian(ctx);
         let r_pe = current_periapsis(&el);
 
@@ -135,7 +135,7 @@ impl Recipe for SetPeriapsisRecipe {
         let ManeuverObjective::SetPeriapsis { target } = obj else {
             unreachable!()
         };
-        let target_radius = ctx.resolve_radius(target);
+        let target_radius = ctx.resolve_radius(target)?;
         let el = keplerian(ctx);
         let r_ap = current_apoapsis(&el);
         let new_a = (target_radius + r_ap) / 2.0;

@@ -5,7 +5,10 @@ use super::{
 };
 use crate::{
     errors::LeibnizResult,
-    transfers::{registry::TransferStrategyId, types::TransferResult},
+    transfers::{
+        registry::TransferStrategyId,
+        types::{TransferOutcome, TransferResult},
+    },
 };
 
 pub(crate) fn run_manifold_connections(
@@ -26,7 +29,10 @@ pub(crate) fn run_manifold_connections(
         ballistic_tol: request.spec.options.ballistic_tol,
     });
 
-    let mut result = TransferResult::empty(TransferStrategyId::ManifoldConnections);
+    let mut result = TransferResult::new(
+        TransferStrategyId::ManifoldConnections,
+        TransferOutcome::ManifoldConnections,
+    );
     result.candidates = response.candidates;
     result.source_points2d = source_points2d;
     result.target_points2d = target_points2d;

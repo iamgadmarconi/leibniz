@@ -282,7 +282,7 @@ class Spacecraft:
     def to_native_spec(self) -> _native.PySpacecraftSpec:
         sat = self.satellite
         try:
-            return _native.PySpacecraftSpec(
+            kwargs = dict(
                 name=self.name,
                 mass_kg=sat.mass_kg,
                 area_m2=sat.area_m2,
@@ -294,6 +294,10 @@ class Spacecraft:
                     else self._propulsion.to_native()
                 ),
             )
+            payload_names = list(self._instruments.keys())
+            if payload_names:
+                kwargs["payloads"] = payload_names
+            return _native.PySpacecraftSpec(**kwargs)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
 

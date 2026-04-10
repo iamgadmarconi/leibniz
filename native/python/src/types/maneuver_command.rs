@@ -14,6 +14,14 @@ pub struct PyManeuverCommand {
     pub(crate) inner: ManeuverCommand,
 }
 
+impl PyManeuverCommand {
+    pub(crate) fn from_core(command: &ManeuverCommand) -> Self {
+        Self {
+            inner: command.clone(),
+        }
+    }
+}
+
 #[pymethods]
 impl PyManeuverCommand {
     #[staticmethod]
@@ -134,6 +142,7 @@ mod tests {
             [0.0, 0.1, 0.0],
             "vnb",
             PyBurnTrigger::epoch(15.0).expect("epoch trigger should build"),
+            None,
             None,
         )
         .expect("burn should build");

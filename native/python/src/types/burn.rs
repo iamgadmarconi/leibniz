@@ -470,32 +470,66 @@ pub struct PyImpulsiveBurn {
     pub(crate) dv: [f64; 3],
     pub(crate) frame: CoreBurnFrame,
     pub(crate) trigger: PyBurnTrigger,
-    pub(crate) frame_body: Option<String>,
+    pub(crate) frame_origin: FrameOriginRef,
 }
 
 #[pymethods]
 impl PyImpulsiveBurn {
     #[new]
-    #[pyo3(signature = (dv, frame, trigger, *, body=None))]
+    #[pyo3(signature = (dv, frame, trigger, *, body=None, frame_origin=None))]
     pub(crate) fn new(
         dv: [f64; 3],
         frame: &str,
         trigger: PyBurnTrigger,
         body: Option<&str>,
+        frame_origin: Option<&str>,
     ) -> PyResult<Self> {
         let parsed_frame = parse_frame(frame)?;
-
-        // Auto-infer frame_body from the trigger's body name when not explicitly provided.
-        let frame_body = match body {
-            Some(b) => Some(b.to_owned()),
-            None => trigger.body_name().map(str::to_owned),
+        let parsed_origin = match frame_origin.map(|value| value.to_ascii_lowercase()) {
+            Some(origin) if origin == "central_body" => {
+                if body.is_some() {
+                    return Err(PyValueError::new_err(
+                        "body and frame_origin='central_body' are mutually exclusive",
+                    ));
+                }
+                FrameOriginRef::CentralBody
+            }
+            Some(origin) if origin == "integration_origin" => {
+                if body.is_some() {
+                    return Err(PyValueError::new_err(
+                        "body and frame_origin='integration_origin' are mutually exclusive",
+                    ));
+                }
+                FrameOriginRef::IntegrationOrigin
+            }
+            Some(origin) if origin == "body" => FrameOriginRef::Body(
+                body.map(str::to_owned)
+                    .or_else(|| trigger.body_name().map(str::to_owned))
+                    .ok_or_else(|| {
+                        PyValueError::new_err(
+                            "frame_origin='body' requires an explicit body or body-backed trigger",
+                        )
+                    })?,
+            ),
+            Some(other) => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown frame_origin '{other}'; expected 'integration_origin', 'central_body', or 'body'"
+                )));
+            }
+            None => match body {
+                Some(body) => FrameOriginRef::Body(body.to_owned()),
+                None => trigger
+                    .body_name()
+                    .map(|name| FrameOriginRef::Body(name.to_owned()))
+                    .unwrap_or(FrameOriginRef::IntegrationOrigin),
+            },
         };
 
         Ok(Self {
             dv,
             frame: parsed_frame,
             trigger,
-            frame_body,
+            frame_origin: parsed_origin,
         })
     }
 
@@ -521,15 +555,10 @@ impl PyImpulsiveBurn {
 impl PyImpulsiveBurn {
     /// Convert to the core `ImpulsiveBurnSpec`.
     pub(crate) fn to_core_spec(&self) -> PyResult<ImpulsiveBurnSpec> {
-        let frame_origin = match &self.frame_body {
-            Some(body) => FrameOriginRef::Body(body.clone()),
-            None => FrameOriginRef::IntegrationOrigin,
-        };
-
         Ok(ImpulsiveBurnSpec {
             trigger: self.trigger.to_core(),
             delta_v: self.dv,
-            frame: FrameReference::new(self.frame, frame_origin),
+            frame: FrameReference::new(self.frame, self.frame_origin.clone()),
         })
     }
 }
@@ -549,6 +578,7 @@ mod tests {
             "vnb",
             PyBurnTrigger::epoch(120.0).expect("epoch trigger should build"),
             Some("moon"),
+            None,
         )
         .expect("burn should build");
 
@@ -566,12 +596,29 @@ mod tests {
     }
 
     #[test]
+    fn to_core_spec_preserves_central_body_frame_origin() {
+        let burn = PyImpulsiveBurn::new(
+            [0.0, 0.1, 0.0],
+            "vnb",
+            PyBurnTrigger::epoch(120.0).expect("epoch trigger should build"),
+            None,
+            Some("central_body"),
+        )
+        .expect("burn should build");
+
+        let spec = burn.to_core_spec().expect("burn should convert");
+
+        assert_eq!(spec.frame.origin, FrameOriginRef::CentralBody);
+    }
+
+    #[test]
     fn to_core_spec_preserves_symbolic_event_body_refs() {
         let trigger = PyEventTrigger::closest_approach("moon", None, None, None);
         let burn = PyImpulsiveBurn::new(
             [0.0, 0.1, 0.0],
             "lvlh",
             PyBurnTrigger::event(trigger).expect("event trigger should build"),
+            None,
             None,
         )
         .expect("event-triggered burn should build");

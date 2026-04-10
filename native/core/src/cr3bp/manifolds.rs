@@ -6,6 +6,7 @@ use super::{
         CorrectedInitialCondition, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
         corrected_initial_condition,
     },
+    systems::Cr3bpSystemDescriptor,
 };
 use crate::{
     dynamics::{
@@ -48,7 +49,7 @@ impl Cr3bpManifoldDirection {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Cr3bpManifoldRequest {
-    pub mu: f64,
+    pub system: Cr3bpSystemDescriptor,
     pub family: Cr3bpPeriodicOrbitFamily,
     pub libration_point: Cr3bpLibrationPointId,
     pub amplitude_x: Option<f64>,
@@ -78,7 +79,7 @@ pub struct Cr3bpManifoldResult {
 pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpManifoldResult> {
     validate_request(&request)?;
     let corrected = corrected_initial_condition(OrbitFamilySeedRequest {
-        mu: request.mu,
+        mu: request.system.mu,
         family: request.family,
         libration_point: request.libration_point,
         amplitude_x: request.amplitude_x,
@@ -92,8 +93,12 @@ pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpMa
         .iter()
         .map(|fraction| fraction * corrected.period_nd)
         .collect();
-    let variational_samples =
-        propagate_variational_samples(request.mu, corrected.initial_state, &orbit_times, request)?;
+    let variational_samples = propagate_variational_samples(
+        request.system.mu,
+        corrected.initial_state,
+        &orbit_times,
+        request,
+    )?;
     let monodromy = final_monodromy(&variational_samples)?;
     let eigenvector =
         select_manifold_eigenvector(monodromy, request.stable, request.eigenvector_index)?;
@@ -116,7 +121,7 @@ pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpMa
             request.direction.sign() * request.displacement,
         );
         let trajectory = propagate_branch(
-            request.mu,
+            request.system.mu,
             perturbed,
             &branch_times,
             request.stable,
@@ -388,14 +393,26 @@ impl AccelDiagnosticsProvider for VariationalPropagationModel {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dynamics::context::UnitSystem, state_layout::StateLayout};
+    use crate::{
+        cr3bp::{Cr3bpSystemDescriptor, Cr3bpSystemId},
+        dynamics::context::UnitSystem,
+        state_layout::StateLayout,
+    };
 
     const MU: f64 = 0.012150585609624;
 
     #[test]
     fn manifold_generation_returns_canonical_trajectory_history() {
         let result = generate_manifold(Cr3bpManifoldRequest {
-            mu: MU,
+            system: Cr3bpSystemDescriptor {
+                id: Cr3bpSystemId::EarthMoon,
+                primary: "earth",
+                secondary: "moon",
+                mu_primary: 398600.435507,
+                mu_secondary: 4902.800066,
+                mu: MU,
+                distance_scale_km: 384400.0,
+            },
             family: Cr3bpPeriodicOrbitFamily::Lyapunov,
             libration_point: Cr3bpLibrationPointId::L1,
             amplitude_x: Some(0.01),

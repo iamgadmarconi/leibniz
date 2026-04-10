@@ -276,6 +276,10 @@ enum PyDynamicsPayload {
         mu: Option<f64>,
     },
     NBody,
+    Hamiltonian {
+        jac_h: Vec<Vec<Vec<f64>>>,
+        clmo: Vec<Vec<u32>>,
+    },
     Custom {
         equations: Vec<String>,
         constants: HashMap<String, f64>,
@@ -314,6 +318,12 @@ impl PyDynamicsSpec {
     #[pyo3(name = "nbody")]
     fn py_nbody() -> Self {
         Self::nbody()
+    }
+
+    #[staticmethod]
+    #[pyo3(name = "hamiltonian")]
+    fn py_hamiltonian(jac_h: Vec<Vec<Vec<f64>>>, clmo: Vec<Vec<u32>>) -> Self {
+        Self::hamiltonian(jac_h, clmo)
     }
 
     #[staticmethod]
@@ -557,6 +567,12 @@ impl PyDynamicsSpec {
         }
     }
 
+    pub(crate) fn hamiltonian(jac_h: Vec<Vec<Vec<f64>>>, clmo: Vec<Vec<u32>>) -> Self {
+        Self {
+            payload: PyDynamicsPayload::Hamiltonian { jac_h, clmo },
+        }
+    }
+
     pub(crate) fn custom(equations: Vec<String>, constants: HashMap<String, f64>) -> Self {
         Self {
             payload: PyDynamicsPayload::Custom {
@@ -571,6 +587,7 @@ impl PyDynamicsSpec {
             PyDynamicsPayload::TwoBody => "two_body",
             PyDynamicsPayload::Cr3bp { .. } => "cr3bp",
             PyDynamicsPayload::NBody => "nbody",
+            PyDynamicsPayload::Hamiltonian { .. } => "hamiltonian",
             PyDynamicsPayload::Custom { .. } => "custom",
         }
     }
@@ -621,6 +638,10 @@ impl PyDynamicsSpec {
                 }
             }
             PyDynamicsPayload::NBody => CoreDynamicsSpec::NBody,
+            PyDynamicsPayload::Hamiltonian { jac_h, clmo } => CoreDynamicsSpec::Hamiltonian {
+                jac_h: jac_h.clone(),
+                clmo: clmo.clone(),
+            },
             PyDynamicsPayload::Custom {
                 equations,
                 constants,
@@ -684,6 +705,7 @@ fn extract_scenario_perturbations(
 #[cfg(test)]
 mod tests {
     use native_core::{
+        polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
         spacecraft::{
             FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
             PropulsionSystem as CorePropulsionSystem, SpacecraftState as CoreSpacecraftState,
@@ -694,6 +716,22 @@ mod tests {
 
     use super::*;
     use crate::types::spacecraft::{PySpacecraftSpec, PySpacecraftState};
+
+    fn harmonic_oscillator_payload() -> (Vec<Vec<Vec<f64>>>, Vec<Vec<u32>>) {
+        let tables = IndexTables::new(2);
+        let q0 = ops::poly_variable(0, 2, &tables);
+        let p0 = ops::poly_variable(3, 2, &tables);
+        let q0_sq = ops::power(&q0, 2, 2, &tables);
+        let p0_sq = ops::power(&p0, 2, 2, &tables);
+
+        let mut h = ops::zero_list(2, &tables);
+        ops::add_inplace(&mut h, &q0_sq, C64::new(0.5, 0.0), Some(2));
+        ops::add_inplace(&mut h, &p0_sq, C64::new(0.5, 0.0), Some(2));
+
+        let system = PolynomialSystem::from_poly(&h, &tables, 1.0e-12)
+            .expect("harmonic oscillator should build");
+        (system.jac_h, system.clmo)
+    }
 
     #[test]
     fn py_scenario_spec_rejects_conflicting_epoch_sources() {
@@ -848,7 +886,7 @@ mod tests {
             let core = scenario
                 .to_core_scenario(py)
                 .expect("symbolic two-body scenario should convert");
-            let dynamics_debug = format!("{:?}", core.dynamics);
+            let dynamics_debug = format!("{:?}", core.dynamics());
             assert!(
                 dynamics_debug.contains("TwoBody"),
                 "expected two-body dynamics, got {dynamics_debug}"
@@ -857,6 +895,32 @@ mod tests {
                 !dynamics_debug.contains("398600"),
                 "symbolic two-body DTO conversion should remain declarative until native preparation: {dynamics_debug}"
             );
+        });
+    }
+
+    #[test]
+    fn hamiltonian_dynamics_convert_through_typed_transport() {
+        let (jac_h, clmo) = harmonic_oscillator_payload();
+        let scenario = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::hamiltonian(jac_h, clmo),
+            None,
+            None,
+            None,
+            None,
+            "CANONICAL".into(),
+            None,
+        )
+        .expect("hamiltonian scenario should build");
+
+        Python::initialize();
+        Python::attach(|py| {
+            let core = scenario
+                .to_core_scenario(py)
+                .expect("hamiltonian scenario should convert");
+            assert!(matches!(
+                core.dynamics(),
+                CoreDynamicsSpec::Hamiltonian { .. }
+            ));
         });
     }
 
@@ -927,6 +991,7 @@ mod tests {
             2.2,
             1.3,
             Some(explicit_propulsion()),
+            None,
         )
         .expect("spacecraft should build");
 
@@ -989,6 +1054,7 @@ mod tests {
                 tanks: vec![tank("main-tank", 4.0)],
                 thruster_tank_map: vec![1],
             }),
+            None,
         )
         .expect("spacecraft should build");
 
@@ -1013,6 +1079,7 @@ mod tests {
                 tanks: vec![tank("main-tank", 4.0)],
                 thruster_tank_map: Vec::new(),
             }),
+            None,
         )
         .expect("spacecraft should build");
 

@@ -36,7 +36,7 @@ impl Recipe for HohmannTransferRecipe {
         let ManeuverObjective::HohmannTransfer { target } = obj else {
             unreachable!()
         };
-        let target_radius = ctx.resolve_radius(target);
+        let target_radius = ctx.resolve_radius(target)?;
         Ok(vec![RecipeStep {
             kind: StepKind::AnalyticalHohmann { target_radius },
             label: format!("Hohmann transfer to r = {target_radius:.1} km"),
@@ -76,8 +76,8 @@ impl Recipe for BiEllipticTransferRecipe {
         else {
             unreachable!()
         };
-        let target_radius = ctx.resolve_radius(target);
-        let intermediate_radius = ctx.resolve_radius(intermediate);
+        let target_radius = ctx.resolve_radius(target)?;
+        let intermediate_radius = ctx.resolve_radius(intermediate)?;
         Ok(vec![RecipeStep {
             kind: StepKind::AnalyticalBiElliptic {
                 target_radius,

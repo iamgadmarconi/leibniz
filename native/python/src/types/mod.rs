@@ -43,7 +43,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<cr3bp::HeteroclinicSectionConfig>()?;
     m.add_class::<cr3bp_results::Cr3bpSystemInfo>()?;
     m.add_class::<cr3bp_results::Cr3bpStateGeometry>()?;
-    m.add_class::<cr3bp_results::Cr3bpConvertedOutput>()?;
     m.add_class::<cr3bp_results::Cr3bpLibrationPoint>()?;
     m.add_class::<cr3bp_results::Cr3bpLibrationPointSet>()?;
     m.add_class::<cr3bp_results::Cr3bpInitialConditionResult>()?;

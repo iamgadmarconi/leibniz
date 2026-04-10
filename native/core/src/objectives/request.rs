@@ -86,6 +86,11 @@ impl PlanningRequest {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use crate::{
         bodies::BodyRegistry,
         context::Context,
@@ -183,11 +188,95 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct CountingSpice {
+        spkezr_batch_calls: Arc<AtomicUsize>,
+    }
+
+    impl SpiceBackend for CountingSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            let target_state = StubSpice::absolute_state(target, et)?;
+            let observer_state = StubSpice::absolute_state(observer, et)?;
+            Ok([
+                target_state[0] - observer_state[0],
+                target_state[1] - observer_state[1],
+                target_state[2] - observer_state[2],
+                target_state[3] - observer_state[3],
+                target_state[4] - observer_state[4],
+                target_state[5] - observer_state[5],
+            ])
+        }
+
+        fn spkezr_batch(
+            &self,
+            target: &str,
+            ets: &[f64],
+            frame: &str,
+            abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<Vec<[f64; 6]>> {
+            self.spkezr_batch_calls.fetch_add(1, Ordering::SeqCst);
+            ets.iter()
+                .map(|&et| self.spkezr(target, et, frame, abcorr, observer))
+                .collect()
+        }
+    }
+
     fn context() -> Context<'static> {
         let spice: &'static StubSpice = Box::leak(Box::new(StubSpice));
         let bodies: &'static BodyRegistry =
             Box::leak(Box::new(BodyRegistry::default_solar_system()));
         Context::new(spice, bodies)
+    }
+
+    fn counting_context() -> (Context<'static>, Arc<AtomicUsize>) {
+        let spkezr_batch_calls = Arc::new(AtomicUsize::new(0));
+        let spice: &'static CountingSpice = Box::leak(Box::new(CountingSpice {
+            spkezr_batch_calls: spkezr_batch_calls.clone(),
+        }));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        (Context::new(spice, bodies), spkezr_batch_calls)
     }
 
     fn spacecraft() -> Spacecraft {
@@ -587,6 +676,38 @@ mod tests {
             request.context.body_state("moon", 0.0),
             request.context.body_state("moon", 86_400.0),
             "body motion over the planning horizon must remain time-varying"
+        );
+    }
+
+    #[test]
+    fn planning_request_resolves_scenario_once_for_prepared_context() {
+        let (ctx, spkezr_batch_calls) = counting_context();
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Rendezvous {
+                body: "moon".into(),
+                window: TimeWindow {
+                    earliest: 3_600.0,
+                    latest: 86_400.0,
+                },
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            nbody_scenario(),
+            spacecraft(),
+            state(),
+            ManeuverPlan::default(),
+            ctx,
+        )
+        .expect("typed planning request should build");
+
+        assert!(
+            request.context.body_state("moon", 86_400.0).is_some(),
+            "prepared body access should still span the planning window",
+        );
+        assert_eq!(
+            spkezr_batch_calls.load(Ordering::SeqCst),
+            2,
+            "canonical planning preparation should resolve the scenario once",
         );
     }
 

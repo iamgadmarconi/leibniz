@@ -1,9 +1,9 @@
 use native_core::{
     spacecraft::{
         FrameSemantics as CoreFrameSemantics, FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
-        PhysicalProperties as CorePhysicalProperties, PropulsionSystem as CorePropulsionSystem,
-        Spacecraft as CoreSpacecraft, SpacecraftState as CoreSpacecraftState,
-        ThrusterSpec as CoreThrusterSpec, TimeTag,
+        PayloadSpec as CorePayloadSpec, PhysicalProperties as CorePhysicalProperties,
+        PropulsionSystem as CorePropulsionSystem, Spacecraft as CoreSpacecraft,
+        SpacecraftState as CoreSpacecraftState, ThrusterSpec as CoreThrusterSpec, TimeTag,
     },
     state_layout::StateLayout,
 };
@@ -190,12 +190,13 @@ pub struct PySpacecraftSpec {
     pub(crate) cd: f64,
     pub(crate) cr: f64,
     pub(crate) propulsion: Option<PyPropulsionSpec>,
+    pub(crate) payloads: Vec<String>,
 }
 
 #[pymethods]
 impl PySpacecraftSpec {
     #[new]
-    #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, propulsion = None))]
+    #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, propulsion = None, payloads = None))]
     fn new(
         name: String,
         mass_kg: f64,
@@ -203,15 +204,22 @@ impl PySpacecraftSpec {
         cd: f64,
         cr: f64,
         propulsion: Option<PyPropulsionSpec>,
+        payloads: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        Self::from_parts(name, mass_kg, area_m2, cd, cr, propulsion)
+        Self::from_parts(name, mass_kg, area_m2, cd, cr, propulsion, payloads)
+    }
+
+    #[getter]
+    fn payloads(&self) -> Vec<String> {
+        self.payloads.clone()
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "PySpacecraftSpec(name={}, has_propulsion={})",
+            "PySpacecraftSpec(name={}, has_propulsion={}, n_payloads={})",
             self.name,
-            self.propulsion.is_some()
+            self.propulsion.is_some(),
+            self.payloads.len()
         )
     }
 }
@@ -224,6 +232,7 @@ impl PySpacecraftSpec {
         cd: f64,
         cr: f64,
         propulsion: Option<PyPropulsionSpec>,
+        payloads: Option<Vec<String>>,
     ) -> PyResult<Self> {
         Ok(Self {
             name,
@@ -232,6 +241,7 @@ impl PySpacecraftSpec {
             cd,
             cr,
             propulsion,
+            payloads: payloads.unwrap_or_default(),
         })
     }
 
@@ -254,6 +264,15 @@ impl PySpacecraftSpec {
             CoreSpacecraft::new(physical).map_err(|err| PyValueError::new_err(err.to_string()))?;
         if let Some(propulsion) = self.to_core_propulsion()? {
             spacecraft = spacecraft.with_propulsion(propulsion);
+        }
+        if !self.payloads.is_empty() {
+            spacecraft = spacecraft.with_payloads(
+                self.payloads
+                    .iter()
+                    .cloned()
+                    .map(|name| CorePayloadSpec { name })
+                    .collect(),
+            );
         }
         spacecraft
             .validate()
@@ -796,6 +815,7 @@ mod tests {
             2.2,
             1.3,
             Some(explicit_propulsion()),
+            None,
         )
         .expect("spacecraft should build");
 
@@ -828,6 +848,7 @@ mod tests {
                 tanks: vec![tank("main-tank", 4.0)],
                 thruster_tank_map: vec![1],
             }),
+            None,
         )
         .expect("spacecraft should build");
 
@@ -851,6 +872,7 @@ mod tests {
                 tanks: vec![tank("main-tank", 4.0)],
                 thruster_tank_map: Vec::new(),
             }),
+            None,
         )
         .expect("spacecraft should build");
 
@@ -859,6 +881,29 @@ mod tests {
             .expect_err("empty thruster list should fail");
 
         assert!(err.to_string().contains("at least one thruster"));
+    }
+
+    #[test]
+    fn py_spacecraft_spec_transports_payload_names_into_core_spacecraft() {
+        let spec = PySpacecraftSpec::from_parts(
+            "orbiter".into(),
+            500.0,
+            10.0,
+            2.2,
+            1.2,
+            None,
+            Some(vec!["camera".into(), "sar".into()]),
+        )
+        .expect("spacecraft should build");
+
+        let spacecraft = spec
+            .to_core_spacecraft()
+            .expect("payload-bearing spacecraft should convert");
+
+        assert_eq!(spec.payloads(), &["camera".to_string(), "sar".to_string()]);
+        assert_eq!(spacecraft.payloads.len(), 2);
+        assert_eq!(spacecraft.payloads[0].name, "camera");
+        assert_eq!(spacecraft.payloads[1].name, "sar");
     }
 
     #[test]

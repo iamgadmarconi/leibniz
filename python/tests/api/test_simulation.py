@@ -14,7 +14,7 @@ from leibniz.api.propagator import Propagator
 from leibniz.api.scenario import Scenario
 from leibniz.api.simulation import Simulation
 from leibniz.api.spacecraft import Spacecraft, SpacecraftState
-from leibniz.core.errors import ValidationError
+from leibniz.core.errors import NativeError, ValidationError
 
 
 MU_EARTH = 398600.4418
@@ -153,7 +153,7 @@ class TestSimulationRun:
         assert responses["sat-1"].trajectory.n_points == 80
         assert responses["sat-2"].trajectory.n_points == 80
 
-    def test_failures_raise_validation_error(self, monkeypatch):
+    def test_failures_raise_native_error(self, monkeypatch):
         def fake_propagate_batch_typed(requests, ctx, max_threads=None):
             success = _dummy_native_batch_results(1).results[0].response
             return SimpleNamespace(
@@ -172,8 +172,24 @@ class TestSimulationRun:
         simulation.add_spacecraft(_leo_spacecraft("sat-1"), _leo_state())
         simulation.add_spacecraft(_leo_spacecraft("sat-2"), _leo_state())
 
-        with pytest.raises(ValidationError, match="sat-2"):
+        with pytest.raises(NativeError, match="sat-2"):
             simulation.run(time_span=(0, 3600), num_points=2)
+
+    def test_run_forwards_max_threads(self, monkeypatch):
+        calls: dict[str, object] = {}
+
+        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
+            calls["max_threads"] = max_threads
+            return _dummy_native_batch_results(1, num_points=2)
+
+        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+
+        simulation.run(time_span=(0, 3600), num_points=2, max_threads=4)
+
+        assert calls["max_threads"] == 4
 
 
 class TestSimulationWithBurns:

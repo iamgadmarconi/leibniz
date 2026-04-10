@@ -1153,7 +1153,7 @@ pub(crate) fn resolve_scenario(
     ctx: Context<'_>,
 ) -> LeibnizResult<(ResolvedEnvironment, ModelSpec)> {
     let environment = ctx.resolve_environment(scenario, t_eval)?;
-    let model_spec = match &scenario.dynamics {
+    let model_spec = match scenario.dynamics() {
         crate::scenario::DynamicsSpec::Hamiltonian { .. } => scenario.to_model_spec()?,
         _ => environment.dynamics().to_model_spec()?,
     };
@@ -1181,12 +1181,8 @@ impl<'a> PreparedPropagation<'a> {
     ) -> LeibnizResult<Self> {
         let request = validated.into_inner();
 
-        let scenario = request.scenario_spec().cloned().ok_or_else(|| {
-            crate::errors::LeibnizError::validation(
-                "scenario-backed propagation requires a stored scenario",
-            )
-        })?;
-        match &scenario.dynamics {
+        let scenario = request.scenario_spec().clone();
+        match scenario.dynamics() {
             crate::scenario::DynamicsSpec::Custom {
                 equations,
                 constants,
@@ -1217,11 +1213,7 @@ impl<'a> PreparedPropagation<'a> {
         let validated = Validatable::validate(request)?;
         let request = validated.into_inner();
         let origin = PreparedFrameOrigin::resolve(&request)?;
-        let perturbations = request
-            .spacecraft
-            .as_ref()
-            .map(|spacecraft| environment.perturbation_configs(spacecraft))
-            .unwrap_or_default();
+        let perturbations = environment.perturbation_configs(request.spacecraft());
         let parts = Self::split_request(request, origin)?;
         Self::prepare_resolved_parts(parts, environment, model_spec, perturbations)
     }
@@ -1233,30 +1225,13 @@ impl<'a> PreparedPropagation<'a> {
         let inputs = request.execution_inputs()?;
         let event = request.build_event_fn()?;
         let epoch_et = request.scenario_epoch_et();
-        let reference_mass_kg = request
-            .initial_state
-            .as_ref()
-            .and_then(|state| state.mass_kg)
-            .or_else(|| {
-                request
-                    .spacecraft
-                    .as_ref()
-                    .map(|spacecraft| spacecraft.physical.mass_kg)
-            });
-        let has_finite_burn = request
-            .maneuver_plan
+        let (spacecraft, initial_state, _scenario, maneuver_plan, _options) = request.into_parts();
+        let reference_mass_kg = initial_state.mass_kg.or(Some(spacecraft.physical.mass_kg));
+        let has_finite_burn = maneuver_plan
             .commands()
             .iter()
             .any(ManeuverCommand::is_finite);
-        let initial_state_layout = request
-            .initial_state
-            .as_ref()
-            .map(|state| state.state_layout)
-            .ok_or_else(|| {
-                crate::errors::LeibnizError::validation(
-                    "scenario-backed propagation requires a typed initial_state",
-                )
-            })?;
+        let initial_state_layout = initial_state.state_layout;
         let mut y0 = inputs.y0;
         if has_finite_burn && y0.len() == 6 {
             let mass_kg = reference_mass_kg.ok_or_else(|| {
@@ -1288,8 +1263,8 @@ impl<'a> PreparedPropagation<'a> {
             event,
             event_options: inputs.event_options,
             diagnostics: inputs.diagnostics,
-            maneuver_plan: request.maneuver_plan,
-            spacecraft: request.spacecraft,
+            maneuver_plan,
+            spacecraft: Some(spacecraft),
             reference_mass_kg,
             epoch_et,
             origin,
@@ -1302,14 +1277,13 @@ impl<'a> PreparedPropagation<'a> {
         model_spec: ModelSpec,
         perturbations: Vec<PerturbationConfig>,
     ) -> LeibnizResult<Self> {
-        let validated_dynamics = Validatable::validate(DynamicsRequest::new(
+        let prepared = Self::prepare_resolved_dynamics(
             model_spec.clone(),
             environment.clone(),
             perturbations.clone(),
             Vec::new(),
             parts.state_layout,
-        ))?;
-        let prepared = prepare_dynamics(validated_dynamics)?;
+        )?;
         let prepared_maneuvers = Self::prepare_maneuver_plan(
             &parts.maneuver_plan,
             parts.spacecraft.as_ref(),
@@ -1320,6 +1294,23 @@ impl<'a> PreparedPropagation<'a> {
             parts.state_layout,
         )?;
         Ok(Self::assemble(parts, prepared, prepared_maneuvers))
+    }
+
+    fn prepare_resolved_dynamics(
+        model_spec: ModelSpec,
+        environment: ResolvedEnvironment,
+        perturbations: Vec<PerturbationConfig>,
+        maneuver_forces: Vec<ManeuverForceSpec>,
+        state_layout: StateLayout,
+    ) -> LeibnizResult<PreparedDynamics<'static>> {
+        let validated_dynamics = Validatable::validate(DynamicsRequest::new(
+            model_spec,
+            environment,
+            perturbations,
+            maneuver_forces,
+            state_layout,
+        ))?;
+        prepare_dynamics(validated_dynamics)
     }
 
     fn resolve_finite_burn_throttles(
@@ -1441,14 +1432,13 @@ impl<'a> PreparedPropagation<'a> {
                             config.reference_mass_kg - config.propulsion.total_fuel_mass()
                         }
                     };
-                    let validated = Validatable::validate(DynamicsRequest::new(
+                    let dynamics = Self::prepare_resolved_dynamics(
                         model_spec.clone(),
                         environment.clone(),
                         perturbations.to_vec(),
                         vec![force],
                         state_layout,
-                    ))?;
-                    let dynamics = prepare_dynamics(validated)?;
+                    )?;
                     commands.push(PreparedManeuverCommand::Finite(PreparedFiniteCommand {
                         command_index,
                         trigger: Self::prepare_trigger(&finite_burn.trigger, Some(environment))?,
@@ -1677,7 +1667,7 @@ mod tests {
         },
         spice::SpiceBackend,
         state_layout::StateLayout,
-        trajectory::{Frame, Trajectory, TrajectoryMetadata},
+        trajectory::{Frame, FrameOrigin, Trajectory, TrajectoryMetadata},
     };
 
     fn harmonic_oscillator_model() -> HamiltonianModel {
@@ -1892,7 +1882,7 @@ mod tests {
     }
 
     #[test]
-    fn finite_burn_prepare_keeps_prepared_dynamics_per_command() {
+    fn finite_burn_prepare_uses_shared_prepared_dynamics_path() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -2163,6 +2153,65 @@ mod tests {
         };
 
         assert!(err.contains("prepared environment"));
+    }
+
+    #[test]
+    fn scenario_hamiltonian_path_accepts_missing_central_body_metadata() {
+        let system = harmonic_oscillator_system();
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Hamiltonian {
+                jac_h: system.jac_h,
+                clmo: system.clmo,
+            },
+            "CANONICAL",
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("scenario-backed Hamiltonian dynamics should validate");
+        let state = SpacecraftState::arbitrary(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("CANONICAL"),
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("opaque Hamiltonian state should build");
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            translational_spacecraft(),
+            state,
+            PropagationOptions::new(
+                vec![0.0, 0.1],
+                integrator_config(),
+                crate::propagation::request::NativeEventConfig::from_parts(
+                    None,
+                    0,
+                    0.0,
+                    EventOptions::default(),
+                ),
+                DiagnosticsOptions::default(),
+            )
+            .expect("hamiltonian propagation options should build"),
+            ManeuverPlan::default(),
+        )
+        .expect("scenario-backed Hamiltonian request should build");
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let response = PropagationService::propagate(request, ctx)
+            .expect("scenario Hamiltonian propagation should succeed");
+
+        assert_eq!(response.trajectory.frame().origin, FrameOrigin::Sun);
+        assert_eq!(
+            response.trajectory.metadata().state_layout,
+            StateLayout::Arbitrary
+        );
     }
 
     #[test]
@@ -2686,17 +2735,22 @@ mod tests {
             Vec::new(),
         )
         .expect("updated scenario should build");
-        let mut request = request;
-        request.scenario = Some(updated_scenario);
-        request.initial_state = Some(
-            crate::spacecraft::SpacecraftState::from_state_vector(
-                crate::spacecraft::TimeTag::EphemerisTime(123.0),
-                crate::spacecraft::FrameSpec::physical("J2000"),
-                crate::state_layout::StateLayout::Translational6,
-                vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
-            )
-            .expect("updated state should build"),
-        );
+        let updated_state = crate::spacecraft::SpacecraftState::from_state_vector(
+            crate::spacecraft::TimeTag::EphemerisTime(123.0),
+            crate::spacecraft::FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Translational6,
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+        )
+        .expect("updated state should build");
+        let (spacecraft, _initial_state, _scenario, maneuver_plan, options) = request.into_parts();
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            updated_scenario,
+            spacecraft,
+            updated_state,
+            options,
+            maneuver_plan,
+        )
+        .expect("updated scenario request should rebuild");
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -3450,15 +3504,9 @@ mod tests {
         )
         .expect("n-body scenario request should build");
         let inputs = request.execution_inputs().expect("inputs should derive");
-        let (environment, model_spec) = super::resolve_scenario(
-            request
-                .scenario_spec()
-                .expect("scenario should be stored")
-                .as_ref(),
-            &inputs.t_eval,
-            ctx,
-        )
-        .expect("scenario should resolve");
+        let (environment, model_spec) =
+            super::resolve_scenario(request.scenario_spec().as_ref(), &inputs.t_eval, ctx)
+                .expect("scenario should resolve");
 
         let response =
             PropagationService::propagate_from_resolved(request, environment, model_spec)

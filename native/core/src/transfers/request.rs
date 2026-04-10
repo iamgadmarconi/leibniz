@@ -5,7 +5,10 @@ use super::{
     types::{TransferSpec, TransferStrategySpec},
 };
 use crate::{
+    dynamics::context::UnitSystem,
     errors::{LeibnizError, LeibnizResult},
+    state_layout::StateLayout,
+    trajectory::Trajectory,
     validation::{
         require_all_finite, require_optional_positive_finite, require_positive_finite,
         require_strictly_increasing,
@@ -21,6 +24,7 @@ pub struct TransferRequest {
 pub(crate) enum PreparedTransferRequest {
     ManifoldConnections(ManifoldConnectionsRequest),
     LambertBodyLookup(LambertBodyLookupRequest),
+    LambertTrajectoryLookup(LambertTrajectoryLookupRequest),
     LambertPorkchopBodyLookup(LambertPorkchopBodyLookupRequest),
     FlybyBodyLookup(FlybyBodyLookupRequest),
     TisserandBodyLookup(TisserandBodyLookupRequest),
@@ -34,6 +38,19 @@ pub(crate) struct LambertBodyLookupRequest {
     pub departure_et: f64,
     pub arrival_et: f64,
     pub central_body: Option<String>,
+    pub revolutions: usize,
+    pub prograde: bool,
+    pub path: TransferPath,
+    pub branch: MultiRevBranch,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LambertTrajectoryLookupRequest {
+    pub departure_trajectory: Trajectory,
+    pub arrival_trajectory: Trajectory,
+    pub departure_epoch_et: f64,
+    pub arrival_epoch_et: f64,
+    pub mu: f64,
     pub revolutions: usize,
     pub prograde: bool,
     pub path: TransferPath,
@@ -113,6 +130,53 @@ impl LambertBodyLookupRequest {
             self.arrival_et - self.departure_et,
             "Lambert transfer time of flight",
         )?;
+        Ok(())
+    }
+}
+
+fn validate_lambert_trajectory_input(trajectory: &Trajectory, label: &str) -> LeibnizResult<()> {
+    if trajectory.n_points() == 0 {
+        return Err(LeibnizError::validation(format!(
+            "{label} must contain at least one trajectory sample"
+        )));
+    }
+    if trajectory.metadata().epoch_et.is_none() {
+        return Err(LeibnizError::validation(format!(
+            "{label} requires trajectory metadata.epoch_et for absolute Lambert epochs"
+        )));
+    }
+    if trajectory.units() != UnitSystem::DimensionalKm {
+        return Err(LeibnizError::validation(format!(
+            "{label} requires a dimensional-km trajectory"
+        )));
+    }
+    if !trajectory.frame().is_inertial() {
+        return Err(LeibnizError::validation(format!(
+            "{label} requires an inertial trajectory frame"
+        )));
+    }
+    if trajectory.metadata().state_layout == StateLayout::Arbitrary {
+        return Err(LeibnizError::validation(format!(
+            "{label} requires a typed trajectory layout"
+        )));
+    }
+    Ok(())
+}
+
+impl LambertTrajectoryLookupRequest {
+    fn validate(&self) -> LeibnizResult<()> {
+        require_positive_finite(
+            self.arrival_epoch_et - self.departure_epoch_et,
+            "Lambert trajectory transfer time of flight",
+        )?;
+        require_positive_finite(self.mu, "mu")?;
+        validate_lambert_trajectory_input(&self.departure_trajectory, "departure_trajectory")?;
+        validate_lambert_trajectory_input(&self.arrival_trajectory, "arrival_trajectory")?;
+        if self.departure_trajectory.frame() != self.arrival_trajectory.frame() {
+            return Err(LeibnizError::validation(
+                "Lambert trajectory lookup requires departure and arrival trajectories in the same frame",
+            ));
+        }
         Ok(())
     }
 }
@@ -256,6 +320,29 @@ impl TransferRequest {
                     path,
                     branch,
                 }),
+                TransferStrategySpec::LambertTrajectoryLookup {
+                    departure_trajectory,
+                    arrival_trajectory,
+                    departure_epoch_et,
+                    arrival_epoch_et,
+                    mu,
+                    revolutions,
+                    prograde,
+                    path,
+                    branch,
+                } => PreparedTransferRequest::LambertTrajectoryLookup(
+                    LambertTrajectoryLookupRequest {
+                        departure_trajectory,
+                        arrival_trajectory,
+                        departure_epoch_et,
+                        arrival_epoch_et,
+                        mu,
+                        revolutions,
+                        prograde,
+                        path,
+                        branch,
+                    },
+                ),
                 TransferStrategySpec::LambertPorkchopBodyLookup {
                     departure_body,
                     arrival_body,
@@ -373,6 +460,7 @@ impl TransferRequest {
         match &self.strategy {
             PreparedTransferRequest::ManifoldConnections(request) => request.validate(),
             PreparedTransferRequest::LambertBodyLookup(request) => request.validate(),
+            PreparedTransferRequest::LambertTrajectoryLookup(request) => request.validate(),
             PreparedTransferRequest::LambertPorkchopBodyLookup(request) => request.validate(),
             PreparedTransferRequest::FlybyBodyLookup(request) => request.validate(),
             PreparedTransferRequest::TisserandBodyLookup(request) => request.validate(),
