@@ -5,6 +5,7 @@ use crate::{
     dynamics::{
         AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel,
         PerturbationTransform, PropagationDynamics, StateLayout,
+        state::{DynamicsState, TranslationalMassState7, TranslationalState6},
     },
     errors::{LeibnizError, LeibnizResult},
 };
@@ -36,6 +37,78 @@ impl CompatibleDynamics {
             perturbations,
             transform,
             state_layout,
+        }
+    }
+
+    fn write_translational_state<'a>(
+        &self,
+        y: &[f64],
+        out: &'a mut [f64; 7],
+    ) -> LeibnizResult<&'a [f64]> {
+        match self.state_layout {
+            StateLayout::Translational6 => {
+                let state = TranslationalState6::decode(y)?;
+                out[..3].copy_from_slice(&state.position);
+                out[3..6].copy_from_slice(&state.velocity);
+                Ok(&out[..6])
+            }
+            StateLayout::TranslationalMass7 => {
+                let state = TranslationalMassState7::decode(y)?;
+                out[..3].copy_from_slice(&state.translational.position);
+                out[3..6].copy_from_slice(&state.translational.velocity);
+                out[6] = state.mass_kg;
+                Ok(&out[..7])
+            }
+            _ => Err(LeibnizError::validation(
+                "compatible dynamics requires an explicit translational state layout",
+            )),
+        }
+    }
+
+    fn write_inertial_state<'a>(
+        &self,
+        y: &[f64],
+        t: f64,
+        scaling: Cr3bpScaling,
+        out: &'a mut [f64; 7],
+    ) -> LeibnizResult<&'a [f64]> {
+        match self.state_layout {
+            StateLayout::Translational6 => {
+                let state = TranslationalState6::decode(y)?;
+                let translational = [
+                    state.position[0],
+                    state.position[1],
+                    state.position[2],
+                    state.velocity[0],
+                    state.velocity[1],
+                    state.velocity[2],
+                ];
+                let (r_in, v_in) =
+                    synodic_to_inertial(&translational, t, scaling.l_star, scaling.t_star);
+                out[..3].copy_from_slice(&r_in);
+                out[3..6].copy_from_slice(&v_in);
+                Ok(&out[..6])
+            }
+            StateLayout::TranslationalMass7 => {
+                let state = TranslationalMassState7::decode(y)?;
+                let translational = [
+                    state.translational.position[0],
+                    state.translational.position[1],
+                    state.translational.position[2],
+                    state.translational.velocity[0],
+                    state.translational.velocity[1],
+                    state.translational.velocity[2],
+                ];
+                let (r_in, v_in) =
+                    synodic_to_inertial(&translational, t, scaling.l_star, scaling.t_star);
+                out[..3].copy_from_slice(&r_in);
+                out[3..6].copy_from_slice(&v_in);
+                out[6] = state.mass_kg;
+                Ok(&out[..7])
+            }
+            _ => Err(LeibnizError::validation(
+                "compatible dynamics requires an explicit translational state layout",
+            )),
         }
     }
 }
@@ -105,62 +178,50 @@ impl DynamicsModel for CompatibleDynamics {
             return Ok(());
         }
 
-        if let CompatibilityTransform::Cr3bpSynodic { scaling } = self.transform {
-            let (r_in, v_in) = synodic_to_inertial(y, t, scaling.l_star, scaling.t_star);
-            let mut a_pert = [0.0; 3];
-            let mut dm_dt = 0.0;
-            let mut step = PerturbationStepContext::default();
-            let mut state = [0.0; 7];
-            state[..3].copy_from_slice(&r_in);
-            state[3..6].copy_from_slice(&v_in);
-            if self.state_layout == StateLayout::TranslationalMass7 {
-                state[6] = y[6];
-            }
-            let state = &state[..if self.state_layout == StateLayout::TranslationalMass7 {
-                7
-            } else {
-                6
-            }];
-            for p in &self.perturbations {
-                p.acceleration_for_state_with_context(
+        let mut state_buffer = [0.0; 7];
+        let (state, perturbation_time, mass_scale, acceleration_scale, rotate_back) =
+            match self.transform {
+                CompatibilityTransform::Identity => (
+                    self.write_translational_state(y, &mut state_buffer)?,
+                    t,
+                    1.0,
+                    1.0,
+                    false,
+                ),
+                CompatibilityTransform::Cr3bpSynodic { scaling } => (
+                    self.write_inertial_state(y, t, scaling, &mut state_buffer)?,
                     t * scaling.t_star,
-                    state,
-                    &mut step,
-                    &mut a_pert,
-                );
-                if self.state_layout == StateLayout::TranslationalMass7 {
-                    dm_dt += p.mass_derivative_for_state_with_context(
-                        t * scaling.t_star,
-                        state,
-                        &mut step,
-                    );
-                }
+                    scaling.t_star,
+                    scaling.t_star * scaling.t_star / scaling.l_star,
+                    true,
+                ),
+            };
+
+        let mut a_pert = [0.0; 3];
+        let mut dm_dt = 0.0;
+        let mut step = PerturbationStepContext::default();
+        for p in &self.perturbations {
+            p.acceleration_for_state_with_context(perturbation_time, state, &mut step, &mut a_pert);
+            if self.state_layout == StateLayout::TranslationalMass7 {
+                dm_dt +=
+                    p.mass_derivative_for_state_with_context(perturbation_time, state, &mut step);
             }
-            let scale = scaling.t_star * scaling.t_star / scaling.l_star;
+        }
+
+        if rotate_back {
             let cos_t = t.cos();
             let sin_t = t.sin();
-            dy[3] += (cos_t * a_pert[0] + sin_t * a_pert[1]) * scale;
-            dy[4] += (-sin_t * a_pert[0] + cos_t * a_pert[1]) * scale;
-            dy[5] += a_pert[2] * scale;
-            if self.state_layout == StateLayout::TranslationalMass7 {
-                dy[6] += dm_dt * scaling.t_star;
-            }
+            dy[3] += (cos_t * a_pert[0] + sin_t * a_pert[1]) * acceleration_scale;
+            dy[4] += (-sin_t * a_pert[0] + cos_t * a_pert[1]) * acceleration_scale;
+            dy[5] += a_pert[2] * acceleration_scale;
         } else {
-            let mut a_pert = [0.0; 3];
-            let mut dm_dt = 0.0;
-            let mut step = PerturbationStepContext::default();
-            for p in &self.perturbations {
-                p.acceleration_for_state_with_context(t, y, &mut step, &mut a_pert);
-                if self.state_layout == StateLayout::TranslationalMass7 {
-                    dm_dt += p.mass_derivative_for_state_with_context(t, y, &mut step);
-                }
-            }
             dy[3] += a_pert[0];
             dy[4] += a_pert[1];
             dy[5] += a_pert[2];
-            if self.state_layout == StateLayout::TranslationalMass7 {
-                dy[6] += dm_dt;
-            }
+        }
+
+        if self.state_layout == StateLayout::TranslationalMass7 {
+            dy[6] += dm_dt * mass_scale;
         }
         Ok(())
     }
@@ -181,47 +242,41 @@ impl AccelDiagnosticsProvider for CompatibleDynamics {
             return;
         }
 
-        if let CompatibilityTransform::Cr3bpSynodic { scaling } = self.transform {
-            // CR3BP rotating non-dimensional -> inertial dimensional
-            let (r_in, v_in) = synodic_to_inertial(y, t, scaling.l_star, scaling.t_star);
-            let scale = scaling.t_star * scaling.t_star / scaling.l_star;
-            let cos_t = t.cos();
-            let sin_t = t.sin();
-            let mut step = PerturbationStepContext::default();
-            let mut state = [0.0; 7];
-            state[..3].copy_from_slice(&r_in);
-            state[3..6].copy_from_slice(&v_in);
-            if self.state_layout == StateLayout::TranslationalMass7 && y.len() >= 7 {
-                state[6] = y[6];
-            }
-            let state = &state[..if self.state_layout == StateLayout::TranslationalMass7 {
-                7
-            } else {
-                6
-            }];
-            for (idx, p) in self.perturbations.iter().enumerate() {
-                let mut a_dim = [0.0; 3];
-                p.acceleration_for_state_with_context(
-                    t * scaling.t_star,
-                    state,
-                    &mut step,
-                    &mut a_dim,
-                );
-                let ax = (cos_t * a_dim[0] + sin_t * a_dim[1]) * scale;
-                let ay = (-sin_t * a_dim[0] + cos_t * a_dim[1]) * scale;
-                let az = a_dim[2] * scale;
-                out.push(AccelTermSample::new(
-                    format!("pert.{}.{}", p.term_id(), idx),
-                    [ax, ay, az],
-                ));
-            }
-            return;
-        }
+        let mut state_buffer = [0.0; 7];
+        let (state, perturbation_time, acceleration_scale, rotate_back) = match self.transform {
+            CompatibilityTransform::Identity => (
+                match self.write_translational_state(y, &mut state_buffer) {
+                    Ok(state) => state,
+                    Err(_) => return,
+                },
+                t,
+                1.0,
+                false,
+            ),
+            CompatibilityTransform::Cr3bpSynodic { scaling } => (
+                match self.write_inertial_state(y, t, scaling, &mut state_buffer) {
+                    Ok(state) => state,
+                    Err(_) => return,
+                },
+                t * scaling.t_star,
+                scaling.t_star * scaling.t_star / scaling.l_star,
+                true,
+            ),
+        };
 
         let mut step = PerturbationStepContext::default();
         for (idx, p) in self.perturbations.iter().enumerate() {
             let mut a = [0.0; 3];
-            p.acceleration_for_state_with_context(t, y, &mut step, &mut a);
+            p.acceleration_for_state_with_context(perturbation_time, state, &mut step, &mut a);
+            if rotate_back {
+                let cos_t = t.cos();
+                let sin_t = t.sin();
+                a = [
+                    (cos_t * a[0] + sin_t * a[1]) * acceleration_scale,
+                    (-sin_t * a[0] + cos_t * a[1]) * acceleration_scale,
+                    a[2] * acceleration_scale,
+                ];
+            }
             out.push(AccelTermSample::new(
                 format!("pert.{}.{}", p.term_id(), idx),
                 a,

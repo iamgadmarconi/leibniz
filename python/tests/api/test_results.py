@@ -86,12 +86,12 @@ class TestTrajectoryResultProperties:
 
     def test_initial_state(self, traj_result):
         s = traj_result.initial_state
-        assert s.shape == (6,)
-        np.testing.assert_allclose(s[:3], LEO_STATE[:3], atol=1e-3)
+        assert s.state_layout == "translational6"
+        np.testing.assert_allclose(s.position, LEO_STATE[:3], atol=1e-3)
 
     def test_final_state(self, traj_result):
         s = traj_result.final_state
-        assert s.shape == (6,)
+        assert s.state_layout == "translational6"
 
     def test_times_lazy_cache(self, traj_result):
         t1 = traj_result.times
@@ -126,8 +126,8 @@ class TestTrajectoryResultInterpolation:
     def test_state_at_midpoint(self, traj_result):
         t_mid = traj_result.times[250]
         state = traj_result.state_at(t_mid)
-        assert state.shape == (6,)
-        assert np.all(np.isfinite(state))
+        assert state.state_layout == "translational6"
+        assert np.all(np.isfinite(state.state_vector))
 
     def test_position_at(self, traj_result):
         t_mid = traj_result.times[100]
@@ -143,23 +143,23 @@ class TestTrajectoryResultInterpolation:
         t0 = traj_result.times[0]
         state_interp = traj_result.state_at(t0)
         state_direct = traj_result.initial_state
-        np.testing.assert_allclose(state_interp, state_direct, atol=1e-6)
+        np.testing.assert_allclose(state_interp.state_vector, state_direct.state_vector, atol=1e-6)
 
 
 class TestTrajectoryResultTypedStateQueries:
     def test_state_at_returns_typed_spacecraft_state(self, traj_result):
         t_mid = float(traj_result.times[100])
-        state = traj_result.typed_state_at(t_mid)
+        state = traj_result.state_at(t_mid)
 
         assert state.state_layout == "translational6"
         assert state.mass_kg is None
         assert state.additional_state == []
-        np.testing.assert_allclose(state.position, traj_result.state_at(t_mid)[:3], atol=1e-9)
-        np.testing.assert_allclose(state.velocity, traj_result.state_at(t_mid)[3:6], atol=1e-9)
+        np.testing.assert_allclose(state.position, state.state_vector[:3], atol=1e-9)
+        np.testing.assert_allclose(state.velocity, state.state_vector[3:6], atol=1e-9)
 
     def test_initial_and_final_state_return_typed_spacecraft_states(self, traj_result):
-        initial_state = traj_result.typed_initial_state()
-        final_state = traj_result.typed_final_state()
+        initial_state = traj_result.initial_state
+        final_state = traj_result.final_state
 
         assert initial_state.state_layout == "translational6"
         assert final_state.state_layout == "translational6"

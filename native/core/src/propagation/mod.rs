@@ -15,4 +15,7 @@ pub use options::PropagationOptions;
 pub use request::{
     MAX_INTEGRATOR_STEPS, MAX_T_EVAL_POINTS, NativeEventConfig, PropagationRequest, validate_t_eval,
 };
-pub use service::{EventOutcome, PreparedPropagation, PropagationResponse, PropagationService};
+pub use service::{
+    EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
+    ManeuverOutcomeStatus, PreparedPropagation, PropagationResponse, PropagationService,
+};

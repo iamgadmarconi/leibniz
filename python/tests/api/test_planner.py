@@ -145,6 +145,21 @@ class TestPlannerSolve:
 
         assert isinstance(plan, ManeuverPlan)
 
+    def test_manual_finite_burns_build_native_finite_commands(self):
+        planner = Planner()
+        planner.add_finite_burn(
+            thruster_throttles=[("main", 0.5)],
+            frame="vnb",
+            epoch=120.0,
+            guidance="fixed",
+            direction=[0.0, 1.0, 0.0],
+            throttle=0.25,
+            duration_seconds=45.0,
+        )
+
+        assert planner.commands[0].kind == "finite"
+        assert isinstance(planner.maneuver_plan, ManeuverPlan)
+
 
 class TestPlannerToPropagator:
     def test_planner_plan_flows_to_propagator_without_burn_conversion(self, monkeypatch):
@@ -175,6 +190,22 @@ class TestPlannerToPropagator:
         assert len(requests) == 1
         assert isinstance(requests[0], _native.PyPropagationRequest)
         assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
+
+    def test_add_command_accepts_native_canonical_command_objects(self):
+        planner = Planner()
+        command = _native.PyManeuverCommand.finite(
+            thruster_throttles=[("main", 0.4)],
+            trigger=_native.PyBurnTrigger.epoch(45.0),
+            frame="vnb",
+            guidance="velocity_aligned",
+            throttle=0.3,
+            duration_seconds=15.0,
+        )
+
+        planner.add_command(command)
+
+        assert planner.commands[0].kind == "finite"
+        assert planner.has_burns is True
 
     def test_same_scenario_typed_spec_is_used_for_planning_and_propagation(self, monkeypatch):
         original_to_native_spec = Scenario.to_native_spec

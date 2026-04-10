@@ -157,6 +157,19 @@ enum QueueEntry<'a> {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PreparedCommandOutcome {
+    ImpulsiveExecuted { burn: ImpulsiveBurnSpec, epoch: f64 },
+    FiniteExecuted(FiniteBurnExecution),
+    Unresolved { message: Option<String> },
+    Skipped { message: Option<String> },
+}
+
+pub(crate) struct PreparedPlanExecution {
+    pub(crate) trajectory: ManeuverTrajectory,
+    pub(crate) command_outcomes: Vec<PreparedCommandOutcome>,
+}
+
 pub(crate) fn propagate_prepared_plan_ctx(
     coast_dynamics: &dyn DynamicsModel,
     plan: &PreparedManeuverPlan,
@@ -167,7 +180,7 @@ pub(crate) fn propagate_prepared_plan_ctx(
     mut user_event: Option<EventFn<'_>>,
     user_event_options: EventOptions,
     event_ctx: &EventContext,
-) -> LeibnizResult<ManeuverTrajectory> {
+) -> LeibnizResult<PreparedPlanExecution> {
     let dim = coast_dynamics.dim();
     if y0.len() != dim {
         return Err(LeibnizError::validation(format!(
@@ -197,6 +210,11 @@ pub(crate) fn propagate_prepared_plan_ctx(
     let mut applied_burn_epochs = Vec::new();
     let mut finite_burns = Vec::new();
     let mut unresolved_burns = Vec::new();
+    let mut accepted_steps = 0usize;
+    let mut rejected_steps = 0usize;
+    let mut command_outcomes: Vec<Option<PreparedCommandOutcome>> = std::iter::repeat_with(|| None)
+        .take(plan.commands().len())
+        .collect();
 
     let mut hit_event = false;
     let mut hit_event_time: Option<f64> = None;
@@ -216,6 +234,17 @@ pub(crate) fn propagate_prepared_plan_ctx(
                         epoch: *epoch,
                         command,
                     });
+                } else {
+                    record_command_outcome(
+                        &mut command_outcomes,
+                        command_index,
+                        PreparedCommandOutcome::Skipped {
+                            message: Some(
+                                "epoch-triggered maneuver lies outside the requested propagation span"
+                                    .to_string(),
+                            ),
+                        },
+                    );
                 }
             }
             BurnTrigger::Event(_) => event_commands.push(QueueEntry::Event {
@@ -244,20 +273,33 @@ pub(crate) fn propagate_prepared_plan_ctx(
     epoch_commands.extend(event_commands);
 
     for entry in epoch_commands {
+        let command_index = entry.command_index();
         if current_time >= t_end - 1.0e-12 {
-            if matches!(&entry, QueueEntry::Event { .. }) {
-                unresolved_burns.push(entry.command_index());
-            }
+            record_command_outcome(
+                &mut command_outcomes,
+                command_index,
+                PreparedCommandOutcome::Skipped {
+                    message: Some(
+                        "propagation ended before the maneuver command could execute".to_string(),
+                    ),
+                },
+            );
             continue;
         }
         if hit_event && user_event_options.terminal {
-            if matches!(&entry, QueueEntry::Event { .. }) {
-                unresolved_burns.push(entry.command_index());
-            }
+            record_command_outcome(
+                &mut command_outcomes,
+                command_index,
+                PreparedCommandOutcome::Skipped {
+                    message: Some(
+                        "propagation stopped at a terminal event before the maneuver command could execute"
+                            .to_string(),
+                    ),
+                },
+            );
             continue;
         }
 
-        let command_index = entry.command_index();
         let command = entry.command();
         let start_time = match &entry {
             QueueEntry::Epoch { epoch, .. } => {
@@ -284,6 +326,8 @@ pub(crate) fn propagate_prepared_plan_ctx(
                     } else {
                         *epoch
                     };
+                    accepted_steps += leg.accepted_steps;
+                    rejected_steps += leg.rejected_steps;
                     if leg.event_hit {
                         hit_event = true;
                         hit_event_time = leg.event_time;
@@ -297,6 +341,16 @@ pub(crate) fn propagate_prepared_plan_ctx(
                         derivatives_flat: leg.derivatives_flat,
                     });
                     if hit_event && user_event_options.terminal {
+                        record_command_outcome(
+                            &mut command_outcomes,
+                            command_index,
+                            PreparedCommandOutcome::Skipped {
+                                message: Some(
+                                    "propagation stopped at a terminal event before the maneuver command could execute"
+                                        .to_string(),
+                                ),
+                            },
+                        );
                         continue;
                     }
                 }
@@ -316,6 +370,16 @@ pub(crate) fn propagate_prepared_plan_ctx(
                     .map(|window| window[1].min(t_end))
                     .unwrap_or(t_end);
                 if search_start >= search_end {
+                    record_command_outcome(
+                        &mut command_outcomes,
+                        command_index,
+                        PreparedCommandOutcome::Unresolved {
+                            message: Some(
+                                "event-triggered maneuver search window does not overlap the remaining propagation span"
+                                    .to_string(),
+                            ),
+                        },
+                    );
                     unresolved_burns.push(command_index);
                     continue;
                 }
@@ -337,6 +401,8 @@ pub(crate) fn propagate_prepared_plan_ctx(
                     } else {
                         search_start
                     };
+                    accepted_steps += leg.accepted_steps;
+                    rejected_steps += leg.rejected_steps;
                     if leg.event_hit {
                         hit_event = true;
                         hit_event_time = leg.event_time;
@@ -350,7 +416,16 @@ pub(crate) fn propagate_prepared_plan_ctx(
                         derivatives_flat: leg.derivatives_flat,
                     });
                     if hit_event && user_event_options.terminal {
-                        unresolved_burns.push(command_index);
+                        record_command_outcome(
+                            &mut command_outcomes,
+                            command_index,
+                            PreparedCommandOutcome::Skipped {
+                                message: Some(
+                                    "propagation stopped at a terminal event before the maneuver command could execute"
+                                        .to_string(),
+                                ),
+                            },
+                        );
                         continue;
                     }
                 }
@@ -367,11 +442,31 @@ pub(crate) fn propagate_prepared_plan_ctx(
                     steps,
                 )?
                 else {
+                    record_command_outcome(
+                        &mut command_outcomes,
+                        command_index,
+                        PreparedCommandOutcome::Unresolved {
+                            message: Some(
+                                "event-triggered maneuver condition was not resolved within the search window"
+                                    .to_string(),
+                            ),
+                        },
+                    );
                     unresolved_burns.push(command_index);
                     continue;
                 };
                 let offset_time = event_time + trigger.offset;
                 if offset_time > search_end + 1.0e-12 || offset_time < current_time - 1.0e-12 {
+                    record_command_outcome(
+                        &mut command_outcomes,
+                        command_index,
+                        PreparedCommandOutcome::Unresolved {
+                            message: Some(
+                                "event-triggered maneuver offset fell outside the valid execution window"
+                                    .to_string(),
+                            ),
+                        },
+                    );
                     unresolved_burns.push(command_index);
                     continue;
                 }
@@ -393,6 +488,8 @@ pub(crate) fn propagate_prepared_plan_ctx(
                     } else {
                         offset_time
                     };
+                    accepted_steps += leg.accepted_steps;
+                    rejected_steps += leg.rejected_steps;
                     if leg.event_hit {
                         hit_event = true;
                         hit_event_time = leg.event_time;
@@ -406,7 +503,16 @@ pub(crate) fn propagate_prepared_plan_ctx(
                         derivatives_flat: leg.derivatives_flat,
                     });
                     if hit_event && user_event_options.terminal {
-                        unresolved_burns.push(command_index);
+                        record_command_outcome(
+                            &mut command_outcomes,
+                            command_index,
+                            PreparedCommandOutcome::Skipped {
+                                message: Some(
+                                    "propagation stopped at a terminal event before the maneuver command could execute"
+                                        .to_string(),
+                                ),
+                            },
+                        );
                         continue;
                     }
                 }
@@ -426,6 +532,14 @@ pub(crate) fn propagate_prepared_plan_ctx(
                     &burn_origin,
                 );
                 apply_dv(&mut current_state, &dv);
+                record_command_outcome(
+                    &mut command_outcomes,
+                    command_index,
+                    PreparedCommandOutcome::ImpulsiveExecuted {
+                        burn: impulsive.burn.clone(),
+                        epoch: start_time,
+                    },
+                );
                 applied_burns.push(impulsive.burn.clone());
                 applied_burn_epochs.push(start_time);
             }
@@ -450,6 +564,13 @@ pub(crate) fn propagate_prepared_plan_ctx(
                     hit_event_edge = executed.event_edge;
                     hit_event_value = executed.event_value;
                 }
+                accepted_steps += executed.accepted_steps;
+                rejected_steps += executed.rejected_steps;
+                record_command_outcome(
+                    &mut command_outcomes,
+                    command_index,
+                    PreparedCommandOutcome::FiniteExecuted(executed.metadata.clone()),
+                );
                 finite_burns.push(executed.metadata);
                 legs.push(ManeuverLeg {
                     times: executed.leg.times,
@@ -479,6 +600,8 @@ pub(crate) fn propagate_prepared_plan_ctx(
             hit_event_value = leg.event_value;
         }
         current_state = leg.final_state;
+        accepted_steps += leg.accepted_steps;
+        rejected_steps += leg.rejected_steps;
         legs.push(ManeuverLeg {
             times: leg.times,
             states_flat: leg.states_flat,
@@ -488,19 +611,36 @@ pub(crate) fn propagate_prepared_plan_ctx(
 
     let total_delta_v = applied_burns.iter().map(ImpulsiveBurnSpec::magnitude).sum();
 
-    Ok(ManeuverTrajectory {
-        legs,
-        burns: applied_burns,
-        burn_epochs: applied_burn_epochs,
-        total_delta_v,
-        final_state: current_state,
-        event_hit: hit_event,
-        event_time: hit_event_time,
-        event_state: hit_event_state,
-        event_edge: hit_event_edge,
-        event_value: hit_event_value,
-        unresolved_burns,
-        finite_burns,
+    let command_outcomes = command_outcomes
+        .into_iter()
+        .enumerate()
+        .map(|(command_index, outcome)| {
+            outcome.unwrap_or(PreparedCommandOutcome::Skipped {
+                message: Some(format!(
+                    "maneuver command {command_index} did not record an execution outcome"
+                )),
+            })
+        })
+        .collect();
+
+    Ok(PreparedPlanExecution {
+        trajectory: ManeuverTrajectory {
+            legs,
+            burns: applied_burns,
+            burn_epochs: applied_burn_epochs,
+            total_delta_v,
+            final_state: current_state,
+            event_hit: hit_event,
+            event_time: hit_event_time,
+            event_state: hit_event_state,
+            event_edge: hit_event_edge,
+            event_value: hit_event_value,
+            accepted_steps,
+            rejected_steps,
+            unresolved_burns,
+            finite_burns,
+        },
+        command_outcomes,
     })
 }
 
@@ -522,6 +662,8 @@ struct ExecutedFiniteBurn {
     leg: ManeuverLeg,
     final_state: Vec<f64>,
     metadata: FiniteBurnExecution,
+    accepted_steps: usize,
+    rejected_steps: usize,
     event_hit: bool,
     event_time: Option<f64>,
     event_state: Option<Vec<f64>>,
@@ -607,6 +749,8 @@ fn execute_finite_burn(
             fuel_consumed_kg,
             achieved_delta_v,
         },
+        accepted_steps: leg.accepted_steps,
+        rejected_steps: leg.rejected_steps,
         event_hit: leg.event_hit,
         event_time: leg.event_time,
         event_state: leg.event_state,
@@ -648,6 +792,14 @@ fn find_depletion_time(
         &depletion_options,
     )?;
     Ok(leg.event_time)
+}
+
+fn record_command_outcome(
+    command_outcomes: &mut [Option<PreparedCommandOutcome>],
+    command_index: usize,
+    outcome: PreparedCommandOutcome,
+) {
+    command_outcomes[command_index] = Some(outcome);
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,7 +1398,7 @@ mod tests {
             ..Default::default()
         };
 
-        let traj = propagate_prepared_plan_ctx(
+        let execution = propagate_prepared_plan_ctx(
             coast_dynamics.model.as_ref(),
             &plan,
             &y0,
@@ -1258,6 +1410,7 @@ mod tests {
             &ctx,
         )
         .expect("mixed finite/impulsive plan should propagate");
+        let traj = execution.trajectory;
 
         assert_eq!(traj.legs.len(), 3);
         assert!((traj.legs[0].times[traj.legs[0].times.len() - 1] - 30.0).abs() < 1.0e-12);

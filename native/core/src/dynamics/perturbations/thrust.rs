@@ -1,6 +1,8 @@
 use super::Perturbation;
 use crate::{
-    dynamics::{ManeuverForceSpec, request::ThrustForceConfig},
+    dynamics::{
+        DynamicsState, ManeuverForceSpec, TranslationalMassState7, request::ThrustForceConfig,
+    },
     errors::LeibnizResult,
     numerics::math::{norm3, normalize3, scale3},
 };
@@ -37,7 +39,9 @@ impl ThrustPerturbation {
     }
 
     fn current_mass_kg(&self, state: &[f64]) -> f64 {
-        state.get(6).copied().unwrap_or(self.reference_mass_kg)
+        TranslationalMassState7::decode(state)
+            .map(|mass_state| mass_state.mass_kg)
+            .unwrap_or(self.reference_mass_kg)
     }
 
     fn fuel_depleted(&self, current_mass_kg: f64) -> bool {
@@ -91,7 +95,7 @@ impl ThrustPerturbation {
     }
 
     fn mass_flow_from_state(&self, t: f64, state: &[f64]) -> f64 {
-        if state.len() < 7 {
+        if TranslationalMassState7::decode(state).is_err() {
             return 0.0;
         }
 
@@ -143,7 +147,10 @@ mod tests {
 
     use super::ThrustPerturbation;
     use crate::{
-        dynamics::{ManeuverForceSpec, perturbations::Perturbation, request::ThrustForceConfig},
+        dynamics::{
+            DynamicsState, ManeuverForceSpec, TranslationalMassState7, TranslationalState6,
+            perturbations::Perturbation, request::ThrustForceConfig,
+        },
         maneuvers::FixedGuidance,
         spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
     };
@@ -183,7 +190,15 @@ mod tests {
         let thrust = thrust(100.0, 10.0);
         let mut accel = [0.0_f64; 3];
 
-        thrust.acceleration_for_state(0.0, &[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 95.0], &mut accel);
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [7000.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 95.0,
+        };
+
+        thrust.acceleration_for_state(0.0, &state.encode(), &mut accel);
 
         assert!((accel[0] - 0.0).abs() < 1.0e-12);
         assert!((accel[1] - (2000.0 / 95.0) * 1.0e-3).abs() < 1.0e-12);
@@ -193,9 +208,15 @@ mod tests {
     #[test]
     fn mass_derivative_matches_propulsion_flow_rate() {
         let thrust = thrust(100.0, 10.0);
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [7000.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 95.0,
+        };
 
-        let mass_dot =
-            thrust.mass_derivative_for_state(0.0, &[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 95.0]);
+        let mass_dot = thrust.mass_derivative_for_state(0.0, &state.encode());
 
         assert!((mass_dot + 2000.0 / (200.0 * 9.80665)).abs() < 1.0e-12);
     }
@@ -204,10 +225,16 @@ mod tests {
     fn zero_fuel_cutoff_disables_acceleration_and_mass_flow() {
         let thrust = thrust(100.0, 10.0);
         let mut accel = [0.0_f64; 3];
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [7000.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 90.0,
+        };
 
-        thrust.acceleration_for_state(0.0, &[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 90.0], &mut accel);
-        let mass_dot =
-            thrust.mass_derivative_for_state(0.0, &[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 90.0]);
+        thrust.acceleration_for_state(0.0, &state.encode(), &mut accel);
+        let mass_dot = thrust.mass_derivative_for_state(0.0, &state.encode());
 
         assert_eq!(accel, [0.0; 3]);
         assert_eq!(mass_dot, 0.0);

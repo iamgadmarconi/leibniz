@@ -81,6 +81,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<objectives::ObjectiveBurnResult>()?;
     m.add_class::<objectives::ObjectiveStepResult>()?;
     m.add_class::<planning_request::PyPlanningRequest>()?;
+    m.add_class::<result::ManeuverOutcome>()?;
+    m.add_class::<result::ManeuverExecutionReport>()?;
     m.add_class::<result::PropagationResult>()?;
     m.add_class::<result::ManeuverResult>()?;
     m.add_class::<result::AccelerationDiagnostics>()?;

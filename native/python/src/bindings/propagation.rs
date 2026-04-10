@@ -841,6 +841,12 @@ mod tests {
             assert_eq!(trajectory.n_points(), 4);
             assert_eq!(trajectory.times(), [0.0, 120.0, 240.0, 360.0]);
             assert_eq!(response.resolved_maneuver_epochs, vec![180.0]);
+            let report = response
+                .maneuver_report
+                .as_ref()
+                .expect("maneuver propagation should expose the canonical maneuver report");
+            assert_eq!(report.outcomes.len(), 1);
+            assert_eq!(report.unresolved_command_count, 0);
         });
     }
 

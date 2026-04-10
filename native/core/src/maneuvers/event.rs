@@ -38,6 +38,8 @@ pub(super) fn propagate_with_events(
     let mut applied_burns: Vec<ImpulsiveBurnSpec> = Vec::new();
     let mut applied_burn_epochs: Vec<f64> = Vec::new();
     let mut unresolved: Vec<usize> = Vec::new();
+    let mut accepted_steps = 0usize;
+    let mut rejected_steps = 0usize;
 
     let mut hit_event = false;
     let mut hit_event_time: Option<f64> = None;
@@ -122,6 +124,8 @@ pub(super) fn propagate_with_events(
                     }
 
                     current_state = leg.final_state;
+                    accepted_steps += leg.accepted_steps;
+                    rejected_steps += leg.rejected_steps;
                     legs.push(ManeuverLeg {
                         times: leg.times,
                         states_flat: leg.states_flat,
@@ -181,6 +185,8 @@ pub(super) fn propagate_with_events(
 
                     current_state = leg.final_state;
                     current_time = search_start;
+                    accepted_steps += leg.accepted_steps;
+                    rejected_steps += leg.rejected_steps;
                     legs.push(ManeuverLeg {
                         times: leg.times,
                         states_flat: leg.states_flat,
@@ -233,6 +239,8 @@ pub(super) fn propagate_with_events(
                         }
 
                         current_state = leg.final_state;
+                        accepted_steps += leg.accepted_steps;
+                        rejected_steps += leg.rejected_steps;
                         legs.push(ManeuverLeg {
                             times: leg.times,
                             states_flat: leg.states_flat,
@@ -279,6 +287,8 @@ pub(super) fn propagate_with_events(
         }
 
         current_state = leg.final_state;
+        accepted_steps += leg.accepted_steps;
+        rejected_steps += leg.rejected_steps;
         legs.push(ManeuverLeg {
             times: leg.times,
             states_flat: leg.states_flat,
@@ -299,6 +309,8 @@ pub(super) fn propagate_with_events(
         event_state: hit_event_state,
         event_edge: hit_event_edge,
         event_value: hit_event_value,
+        accepted_steps,
+        rejected_steps,
         unresolved_burns: unresolved,
         finite_burns: Vec::new(),
     })

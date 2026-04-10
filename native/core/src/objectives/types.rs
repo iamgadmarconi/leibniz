@@ -6,15 +6,10 @@
 use std::sync::Arc;
 
 use crate::{
-    errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
-    maneuvers::types::{
-        BurnFrame, BurnTrigger, EventCondition, FrameOriginRef, ImpulsiveBurnSpec, ManeuverCommand,
-        ManeuverPlan,
-    },
-    numerics::math::{add3, join_state, split_pos_vel},
+    maneuvers::types::{EventCondition, ImpulsiveBurnSpec, ManeuverPlan},
     optimization::types::TerminationReason,
-    transfers::{kepler::propagate_kep, mga::BodyEphemerisTable},
+    transfers::mga::BodyEphemerisTable,
 };
 
 // ---------------------------------------------------------------------------
@@ -308,81 +303,6 @@ impl PreparedPlanningContext {
     /// Falls back to treating altitude as radius if `central_body_radius` is not set.
     pub fn resolve_radius(&self, aor: &AltitudeOrRadius) -> f64 {
         aor.to_radius(self.central_body_radius.unwrap_or(0.0))
-    }
-
-    /// Advance the context state through a prior maneuver plan using Keplerian
-    /// propagation.
-    ///
-    /// Only impulsive commands with fully-resolved inertial semantics are
-    /// supported here. Unsupported prior commands fail explicitly rather than
-    /// being silently degraded.
-    pub fn advance_through_plan(&mut self, plan: &ManeuverPlan) -> LeibnizResult<()> {
-        if plan.is_empty() {
-            return Ok(());
-        }
-
-        let mut resolved_burns = Vec::new();
-        for (index, command) in plan.commands().iter().enumerate() {
-            let burn = match command {
-                ManeuverCommand::Impulsive(burn) => burn,
-                ManeuverCommand::Finite(_) => {
-                    return Err(LeibnizError::validation(format!(
-                        "prior maneuver command {index} is finite-burn and is not yet supported by planning context advancement"
-                    )));
-                }
-            };
-
-            if burn.frame.basis != BurnFrame::Inertial {
-                return Err(LeibnizError::validation(format!(
-                    "prior maneuver command {index} uses a non-inertial burn frame that planning context advancement does not support"
-                )));
-            }
-            if burn.frame.origin != FrameOriginRef::IntegrationOrigin {
-                return Err(LeibnizError::validation(format!(
-                    "prior maneuver command {index} uses a non-integration frame origin that planning context advancement does not support"
-                )));
-            }
-
-            let epoch = match &burn.trigger {
-                BurnTrigger::Epoch(epoch) => *epoch,
-                BurnTrigger::Event(_) => {
-                    return Err(LeibnizError::validation(format!(
-                        "prior maneuver command {index} is event-triggered and is not yet supported by planning context advancement"
-                    )));
-                }
-            };
-
-            resolved_burns.push((burn.clone(), epoch));
-        }
-
-        resolved_burns.sort_by(|a, b| {
-            let ea = a.1;
-            let eb = b.1;
-            ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let (mut r, mut v) = split_pos_vel(&self.state);
-        let mut t = self.epoch;
-
-        for (burn, burn_epoch) in &resolved_burns {
-            let burn_epoch = *burn_epoch;
-
-            let dt = burn_epoch - t;
-            if dt > 1.0e-10 {
-                let (r_new, v_new) = propagate_kep(r, v, dt, self.mu);
-                r = r_new;
-                v = v_new;
-                t = burn_epoch;
-            }
-
-            v = add3(v, burn.delta_v);
-        }
-
-        let (r_final, v_final) = propagate_kep(r, v, 1.0, self.mu);
-
-        self.state = join_state(r_final, v_final);
-        self.epoch = t + 1.0;
-        Ok(())
     }
 
     /// Look up a body ephemeris table by name.

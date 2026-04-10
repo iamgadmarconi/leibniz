@@ -7,7 +7,7 @@ use numpy::{PyArray1, PyArray2};
 use pyo3::{exceptions::PyKeyError, prelude::*, types::PyDict};
 
 use crate::{
-    bindings::py_errors::to_py_err,
+    bindings::{body_ephemeris::body_ephemeris_table_to_py_dict, py_errors::to_py_err},
     types::{context::PyContext, spice_result::SpiceSpinAngles},
 };
 
@@ -436,14 +436,9 @@ impl PyBodyRegistry {
 
         let mut result = Vec::with_capacity(tables.len());
         for table in tables {
-            let dict = PyDict::new(py);
-            dict.set_item("body_id", &table.body_id)?;
-            dict.set_item("mu", table.mu)?;
-            dict.set_item("radius_km", table.radius_km)?;
-            dict.set_item("min_flyby_altitude_km", table.min_flyby_altitude_km)?;
-            dict.set_item("times", &table.times)?;
-            dict.set_item("positions", &table.positions)?;
-            dict.set_item("velocities", &table.velocities)?;
+            // Keep the exported body ephemeris schema symmetric with transfer parsing,
+            // including required `soi_radius_km` metadata for real bodies.
+            let dict = body_ephemeris_table_to_py_dict(py, &table)?;
             result.push(dict.into_any().unbind());
         }
         Ok(result)

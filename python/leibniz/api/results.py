@@ -111,20 +111,14 @@ class TrajectoryResult:
         return self._traj.n_points
 
     @property
-    def initial_state(self) -> np.ndarray:
-        """(dim,) initial state vector."""
-        raw_state = getattr(self._traj, "initial_state_vector", None)
-        if raw_state is None:
-            raw_state = self._traj.initial_state
-        return np.asarray(raw_state, dtype=np.float64)
+    def initial_state(self) -> SpacecraftState:
+        """First sampled state as a typed spacecraft state."""
+        return SpacecraftState.from_native(self._traj.initial_state())
 
     @property
-    def final_state(self) -> np.ndarray:
-        """(dim,) final state vector."""
-        raw_state = getattr(self._traj, "final_state_vector", None)
-        if raw_state is None:
-            raw_state = self._traj.final_state
-        return np.asarray(raw_state, dtype=np.float64)
+    def final_state(self) -> SpacecraftState:
+        """Last sampled state as a typed spacecraft state."""
+        return SpacecraftState.from_native(self._traj.final_state())
 
     # -- Convenience metadata properties ------------------------------------
 
@@ -150,31 +144,31 @@ class TrajectoryResult:
 
     # -- Interpolation -------------------------------------------------------
 
-    def state_at(self, t: float) -> np.ndarray:
-        """Interpolate the full logical state vector at time *t*."""
-        return np.asarray(self._traj.interpolate_at(t), dtype=np.float64)
+    def state_at(self, t: float) -> SpacecraftState:
+        """Interpolate the full logical state at time *t*."""
+        return SpacecraftState.from_native(self._traj.state_at(t))
 
     def position_at(self, t: float) -> np.ndarray:
         """Project the interpolated state onto position components at time *t*."""
-        state = self.typed_state_at(t)
+        state = self.state_at(t)
         return np.asarray(state.position, dtype=np.float64)
 
     def velocity_at(self, t: float) -> np.ndarray:
         """Project the interpolated state onto velocity components at time *t*."""
-        state = self.typed_state_at(t)
+        state = self.state_at(t)
         return np.asarray(state.velocity, dtype=np.float64)
 
     def typed_state_at(self, t: float):
         """Materialize the native typed spacecraft state at time *t*."""
-        return SpacecraftState.from_native(self._traj.state_at(t))
+        return self.state_at(t)
 
     def typed_initial_state(self):
         """Materialize the first native typed spacecraft state."""
-        return SpacecraftState.from_native(self._traj.initial_state())
+        return self.initial_state
 
     def typed_final_state(self):
         """Materialize the last native typed spacecraft state."""
-        return SpacecraftState.from_native(self._traj.final_state())
+        return self.final_state
 
     # -- Derived quantities --------------------------------------------------
 

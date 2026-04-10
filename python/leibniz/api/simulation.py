@@ -23,20 +23,20 @@ class SimulationResult:
 
     def __init__(
         self,
-        trajectories: dict[str, _native.Trajectory],
+        propagation_results: dict[str, PropagationResult],
         scenario: Scenario,
         ctx: Context,
-        acceleration_diagnostics: Optional[dict[str, _native.AccelerationDiagnostics]] = None,
-        resolved_maneuver_epochs: Optional[dict[str, list[float]]] = None,
     ) -> None:
-        self._trajectories = trajectories
+        self._propagation_results = propagation_results
+        self._trajectories = {
+            name: result.trajectory for name, result in propagation_results.items()
+        }
         self._results: dict[str, TrajectoryResult] = {
-            name: TrajectoryResult(traj) for name, traj in trajectories.items()
+            name: TrajectoryResult(result.trajectory)
+            for name, result in propagation_results.items()
         }
         self._scenario = scenario
         self._ctx = ctx
-        self._accel_diagnostics = acceleration_diagnostics or {}
-        self._resolved_maneuver_epochs = resolved_maneuver_epochs or {}
 
     @property
     def trajectories(self) -> dict[str, TrajectoryResult]:
@@ -67,13 +67,38 @@ class SimulationResult:
     def acceleration_diagnostics(self, name: Optional[str] = None) -> Optional[_native.AccelerationDiagnostics]:
         """Get acceleration diagnostics for a spacecraft, if available."""
         if name is not None:
-            return self._accel_diagnostics.get(name)
-        if len(self._accel_diagnostics) == 1:
-            return next(iter(self._accel_diagnostics.values()))
-        if not self._accel_diagnostics:
+            result = self._propagation_results.get(name)
+            return None if result is None else result.acceleration_diagnostics
+        available = {
+            key: result.acceleration_diagnostics
+            for key, result in self._propagation_results.items()
+            if result.acceleration_diagnostics is not None
+        }
+        if len(available) == 1:
+            return next(iter(available.values()))
+        if not available:
             return None
         raise ValueError(
-            f"Multiple spacecraft have diagnostics ({list(self._accel_diagnostics.keys())}). "
+            f"Multiple spacecraft have diagnostics ({list(available.keys())}). "
+            f"Specify a name."
+        )
+
+    def maneuver_report(self, name: Optional[str] = None):
+        """Get the canonical maneuver execution report for a spacecraft, if available."""
+        if name is not None:
+            result = self._propagation_results.get(name)
+            return None if result is None else result.maneuver_report
+        available = {
+            key: result.maneuver_report
+            for key, result in self._propagation_results.items()
+            if result.maneuver_report is not None
+        }
+        if len(available) == 1:
+            return next(iter(available.values()))
+        if not available:
+            return None
+        raise ValueError(
+            f"Multiple spacecraft have maneuver reports ({list(available.keys())}). "
             f"Specify a name."
         )
 
@@ -82,13 +107,19 @@ class SimulationResult:
     def resolved_maneuver_epochs(self, name: Optional[str] = None) -> Optional[list[float]]:
         """Get resolved burn epochs for a spacecraft (actual ET seconds when burns fired)."""
         if name is not None:
-            return self._resolved_maneuver_epochs.get(name)
-        if len(self._resolved_maneuver_epochs) == 1:
-            return next(iter(self._resolved_maneuver_epochs.values()))
-        if not self._resolved_maneuver_epochs:
+            result = self._propagation_results.get(name)
+            return None if result is None else result.resolved_maneuver_epochs
+        available = {
+            key: result.resolved_maneuver_epochs
+            for key, result in self._propagation_results.items()
+            if result.resolved_maneuver_epochs is not None
+        }
+        if len(available) == 1:
+            return next(iter(available.values()))
+        if not available:
             return None
         raise ValueError(
-            f"Multiple spacecraft have maneuver epochs ({list(self._resolved_maneuver_epochs.keys())}). "
+            f"Multiple spacecraft have maneuver epochs ({list(available.keys())}). "
             f"Specify a name."
         )
 
@@ -289,19 +320,10 @@ class Simulation:
             maneuver_plans_per_spacecraft=maneuver_plans,
         )
 
-        trajectories: dict[str, _native.Trajectory] = {}
-        accel_diagnostics: dict[str, _native.AccelerationDiagnostics] = {}
-        resolved_epochs: dict[str, list[float]] = {}
-        for name, prop_result in zip(names, prop_results):
-            trajectories[name] = prop_result.trajectory
-            if prop_result.acceleration_diagnostics is not None:
-                accel_diagnostics[name] = prop_result.acceleration_diagnostics
-            if prop_result.resolved_maneuver_epochs is not None:
-                resolved_epochs[name] = prop_result.resolved_maneuver_epochs
-
         return SimulationResult(
-            trajectories, self._scenario, self._ctx, accel_diagnostics,
-            resolved_epochs or None,
+            dict(zip(names, prop_results)),
+            self._scenario,
+            self._ctx,
         )
 
     # -- Introspection -------------------------------------------------------

@@ -6,7 +6,7 @@ use crate::{
     objectives::{ObjectivePlanner, PlanningService, types::PlanningResult},
     recipes::types::RecipeInfo,
     scenario::ScenarioSpec,
-    spacecraft::{Spacecraft, SpacecraftState, TimeTag},
+    spacecraft::{Spacecraft, SpacecraftState},
     validation::Validated,
 };
 
@@ -51,22 +51,12 @@ impl PlanningRequest {
         spacecraft.validate()?;
         initial_state.validate()?;
 
-        let state_epoch = match initial_state.time {
-            TimeTag::EphemerisTime(epoch)
-            | TimeTag::RelativeSeconds(epoch)
-            | TimeTag::Nondimensional(epoch) => Some(epoch),
-        };
-        let state = initial_state
-            .to_state_vector()
-            .try_into()
-            .expect("translational state must have 6 elements");
-
         let context = PlanningService::prepare(
             &objective,
             &constraints,
             &scenario,
-            state,
-            state_epoch,
+            &spacecraft,
+            &initial_state,
             &prior_plan,
             ctx,
         )?;
@@ -101,12 +91,16 @@ mod tests {
         context::Context,
         errors::LeibnizResult,
         maneuvers::types::{
-            BurnFrame, EventBodyRef, EventCondition, EventTrigger, ImpulsiveBurnSpec,
-            ManeuverCommand, ManeuverPlan,
+            BurnFrame, EventBodyRef, EventCondition, EventTrigger, FrameOriginRef,
+            ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
         },
         objectives::{
             CircularizeLocation, ManeuverObjective, ObjectiveConstraints, PlanningRequest,
             SolverStrategy, TimeWindow, WaitCondition,
+        },
+        propagation::{
+            DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
+            PropagationRequest, PropagationService,
         },
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
@@ -213,6 +207,17 @@ mod tests {
         .expect("state should build")
     }
 
+    fn eccentric_state() -> SpacecraftState {
+        let radius_km: f64 = 7000.0;
+        let circular_speed_km_s = (398600.4418 / radius_km).sqrt();
+        SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            vec![radius_km, 0.0, 0.0, 0.0, circular_speed_km_s * 1.3, 0.0],
+        )
+        .expect("eccentric state should build")
+    }
+
     fn two_body_scenario() -> crate::validation::Validated<ScenarioSpec> {
         ScenarioSpec::new(
             DynamicsSpec::TwoBody {
@@ -243,6 +248,130 @@ mod tests {
         .expect("scenario should build")
     }
 
+    fn propagation_options(t_eval: Vec<f64>) -> PropagationOptions {
+        PropagationOptions::new(
+            t_eval,
+            crate::integrators::IntegratorConfig {
+                method: crate::integrators::IntegratorMethod::Dop853,
+                order: 0,
+                rtol: 1.0e-10,
+                atol: 1.0e-12,
+                max_step: f64::INFINITY,
+                min_step: 1.0e-15,
+                max_steps: 100_000,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("propagation options should build")
+    }
+
+    fn assert_state_close(actual: [f64; 6], expected: [f64; 6]) {
+        for (index, (actual_component, expected_component)) in
+            actual.iter().zip(expected.iter()).enumerate()
+        {
+            assert!(
+                (actual_component - expected_component).abs() < 1.0e-6,
+                "state component {index} mismatch: expected {expected_component}, got {actual_component}"
+            );
+        }
+    }
+
+    fn assert_epoch_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1.0e-6,
+            "epoch mismatch: expected {expected}, got {actual}"
+        );
+    }
+
+    fn expected_impulsive_replay(
+        scenario: crate::validation::Validated<ScenarioSpec>,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        prior_plan: ManeuverPlan,
+        t_eval: Vec<f64>,
+    ) -> ([f64; 6], f64) {
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario.clone(),
+            spacecraft.clone(),
+            initial_state.clone(),
+            propagation_options(t_eval),
+            prior_plan.clone(),
+        )
+        .expect("propagation replay request should build");
+        let discovery = PropagationService::propagate_maneuver_plan(request, context())
+            .expect("canonical maneuver replay should succeed");
+        let replay_epoch = *discovery
+            .burn_epochs
+            .last()
+            .expect("impulsive replay should resolve an execution epoch");
+        let materialize_end = replay_epoch + 1.0e-6;
+        let materialized = PropagationService::propagate_maneuver_plan(
+            PropagationRequest::from_scenario_spec_with_spacecraft_state(
+                scenario,
+                spacecraft,
+                initial_state,
+                propagation_options(vec![0.0, materialize_end]),
+                prior_plan,
+            )
+            .expect("materialized replay request should build"),
+            context(),
+        )
+        .expect("materialized replay should succeed");
+        let materialized_epoch = *materialized
+            .burn_epochs
+            .last()
+            .expect("materialized replay should preserve the impulsive execution epoch");
+
+        (
+            maneuver_state_at_epoch(&materialized, materialized_epoch, materialize_end),
+            materialized_epoch,
+        )
+    }
+
+    fn maneuver_state_at_epoch(
+        trajectory: &crate::maneuvers::types::ManeuverTrajectory,
+        epoch: f64,
+        replay_end: f64,
+    ) -> [f64; 6] {
+        const REPLAY_EPOCH_TOL_S: f64 = 1.0e-6;
+
+        for leg in &trajectory.legs {
+            if let Some(first_time) = leg.times.first().copied()
+                && (first_time - epoch).abs() <= REPLAY_EPOCH_TOL_S
+            {
+                let dim = leg.states_flat.len() / leg.times.len();
+                return leg.states_flat[..dim]
+                    .get(..6)
+                    .expect("maneuver leg should expose a translational state prefix")
+                    .try_into()
+                    .expect("state prefix should have six components");
+            }
+        }
+
+        if (replay_end - epoch).abs() <= REPLAY_EPOCH_TOL_S {
+            return trajectory.final_state[..6]
+                .try_into()
+                .expect("final maneuver state should have six components");
+        }
+
+        for leg in &trajectory.legs {
+            if let Some(last_time) = leg.times.last().copied()
+                && (last_time - epoch).abs() <= REPLAY_EPOCH_TOL_S
+            {
+                let dim = leg.states_flat.len() / leg.times.len();
+                let start = leg.states_flat.len() - dim;
+                return leg.states_flat[start..]
+                    .get(..6)
+                    .expect("maneuver leg tail should expose a translational state prefix")
+                    .try_into()
+                    .expect("state prefix should have six components");
+            }
+        }
+
+        panic!("could not materialize maneuver state at epoch {epoch}");
+    }
+
     #[test]
     fn planning_request_builds_context_from_typed_scenario_and_spacecraft() {
         let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
@@ -267,6 +396,8 @@ mod tests {
 
     #[test]
     fn planning_request_advances_context_through_prior_burns() {
+        let prior_plan =
+            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])]);
         let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
             ManeuverObjective::Circularize {
                 at: CircularizeLocation::Optimal,
@@ -276,12 +407,98 @@ mod tests {
             two_body_scenario(),
             spacecraft(),
             state(),
-            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])]),
+            prior_plan.clone(),
             context(),
         )
         .expect("typed planning request should build");
 
-        assert!(request.context.epoch > 0.0);
+        let (expected_state, expected_epoch) = expected_impulsive_replay(
+            two_body_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan,
+            vec![0.0, 120.0],
+        );
+
+        assert_epoch_close(request.context.epoch, expected_epoch);
+        assert_state_close(request.context.state, expected_state);
+    }
+
+    #[test]
+    fn planning_request_replays_body_origin_prior_burns_with_propagation_parity() {
+        let mut burn = ImpulsiveBurnSpec::with_frame(10.0, [0.05, 0.0, 0.0], BurnFrame::Vnb);
+        burn.frame.origin = FrameOriginRef::Body("moon".into());
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(burn)])
+            .expect("prior plan should build")
+            .into_inner();
+
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            nbody_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan.clone(),
+            context(),
+        )
+        .expect("body-origin prior plan should replay");
+
+        let (expected_state, expected_epoch) = expected_impulsive_replay(
+            nbody_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan,
+            vec![0.0, 120.0],
+        );
+
+        assert_epoch_close(request.context.epoch, expected_epoch);
+        assert_state_close(request.context.state, expected_state);
+    }
+
+    #[test]
+    fn planning_request_replays_event_triggered_prior_burns_with_propagation_parity() {
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::event_triggered(
+                EventTrigger {
+                    condition: EventCondition::Apoapsis,
+                    occurrence: 1,
+                    window: Some([0.0, 50_000.0]),
+                    offset: 0.0,
+                },
+                [0.0, 0.1, 0.0],
+                BurnFrame::Inertial,
+            ),
+        )])
+        .expect("prior plan should build")
+        .into_inner();
+
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            two_body_scenario(),
+            spacecraft(),
+            eccentric_state(),
+            prior_plan.clone(),
+            context(),
+        )
+        .expect("event-triggered prior plan should replay");
+
+        let (expected_state, expected_epoch) = expected_impulsive_replay(
+            two_body_scenario(),
+            spacecraft(),
+            eccentric_state(),
+            prior_plan,
+            vec![0.0, 50_000.0],
+        );
+
+        assert_epoch_close(request.context.epoch, expected_epoch);
+        assert_state_close(request.context.state, expected_state);
     }
 
     #[test]
@@ -425,7 +642,7 @@ mod tests {
                 EventTrigger {
                     condition: EventCondition::Apoapsis,
                     occurrence: 1,
-                    window: None,
+                    window: Some([0.0, 10.0]),
                     offset: 0.0,
                 },
                 [0.0, 0.1, 0.0],
@@ -449,6 +666,6 @@ mod tests {
         )
         .expect_err("unresolved prior commands should fail");
 
-        assert!(err.to_string().contains("event-triggered"));
+        assert!(err.to_string().contains("unresolved"));
     }
 }
