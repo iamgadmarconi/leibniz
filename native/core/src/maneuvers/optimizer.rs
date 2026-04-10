@@ -1,4 +1,4 @@
-use super::types::{ImpulsiveBurnSpec, ManeuverPlan};
+use super::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan};
 /// Trajectory optimization: find optimal impulsive burn parameters to reach
 /// a target state while minimizing total delta-V.
 ///
@@ -106,10 +106,15 @@ pub fn optimize_maneuvers(
     // Equality constraints: final state components must match target
     let constraints = move |x: &[f64]| -> Vec<f64> {
         let burns = build_burns(x, n_burns);
+        let plan =
+            match ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect()) {
+                Ok(validated) => validated.into_inner(),
+                Err(_) => return vec![INFEASIBLE_PENALTY; n_constrained],
+            };
         match PropagationService::propagate_maneuver_plan_with_model_ref(
             model,
             &y0_owned,
-            ManeuverPlan::from_burns(burns),
+            plan,
             [0.0, t_end],
             integrator,
             PROPAGATION_STEPS,
@@ -141,7 +146,8 @@ pub fn optimize_maneuvers(
 
     let result = solver.solve_local(&mut problem, &x0);
     let burns = build_burns(&result.x, n_burns);
-    Ok(ManeuverPlan::from_burns(burns))
+    ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+        .map(|validated| validated.into_inner())
 }
 
 // ---------------------------------------------------------------------------

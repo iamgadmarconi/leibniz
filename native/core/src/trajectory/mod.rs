@@ -821,7 +821,12 @@ impl Trajectory {
             }
             StateLayout::Variational42 => {
                 self.ensure_layout_dimension(StateLayout::Variational42, flat_state.len())?;
-                SpacecraftState::from_state_vector(time, frame, flat_state.to_vec())
+                SpacecraftState::from_state_vector(
+                    time,
+                    frame,
+                    StateLayout::Variational42,
+                    flat_state.to_vec(),
+                )
             }
             StateLayout::Arbitrary => Err(LeibnizError::validation(
                 "typed trajectory state queries require a concrete supported state layout, got Arbitrary",

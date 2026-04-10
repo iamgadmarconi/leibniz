@@ -18,6 +18,7 @@ use crate::{
     dynamics::{DynamicsModel, PropagationDynamics, two_body::TwoBody},
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
+    maneuvers::types::{ManeuverCommand, ManeuverPlan},
     numerics::math::{join_state, position, split_pos_vel},
     objectives::types::{
         DynamicsMode, PlanningContext, PlanningResult, SolverStrategy, StepResult,
@@ -421,7 +422,7 @@ pub(crate) fn build_dynamics_model(
 }
 
 /// Merge step results into a final PlanningResult.
-pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> PlanningResult {
+pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> LeibnizResult<PlanningResult> {
     let mut all_burns = Vec::new();
     let mut total_dv = 0.0;
 
@@ -431,9 +432,16 @@ pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> PlanningResult 
     }
 
     let converged = !all_burns.is_empty() || steps.iter().all(|s| s.delta_v == 0.0);
+    let plan = ManeuverPlan::new(
+        all_burns
+            .into_iter()
+            .map(ManeuverCommand::Impulsive)
+            .collect(),
+    )?
+    .into_inner();
 
-    PlanningResult {
-        plan: crate::maneuvers::types::ManeuverPlan::from_burns(all_burns),
+    Ok(PlanningResult {
+        plan,
         report: crate::objectives::types::PlanningReport {
             total_delta_v: total_dv,
             converged,
@@ -444,7 +452,7 @@ pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> PlanningResult 
             element_targets: None,
             capture_body: None,
         },
-    }
+    })
 }
 
 /// Refine a plan using primer vector theory.
@@ -503,12 +511,26 @@ pub fn refine_with_primer(
         ) {
             Ok(refined_step) => {
                 if refined_step.delta_v <= result.report.total_delta_v + 1e-10 {
-                    let mut refined = result.clone();
-                    refined.plan =
-                        crate::maneuvers::types::ManeuverPlan::from_burns(refined_step.burns);
-                    refined.report.total_delta_v = refined_step.delta_v;
-                    refined.report.primer_refined = true;
-                    return refined;
+                    match ManeuverPlan::new(
+                        refined_step
+                            .burns
+                            .into_iter()
+                            .map(ManeuverCommand::Impulsive)
+                            .collect(),
+                    ) {
+                        Ok(validated) => {
+                            let mut refined = result.clone();
+                            refined.plan = validated.into_inner();
+                            refined.report.total_delta_v = refined_step.delta_v;
+                            refined.report.primer_refined = true;
+                            return refined;
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "primer-in-the-loop NLP re-solve produced an invalid maneuver plan: {e}"
+                            );
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -604,5 +626,65 @@ pub fn refine_with_primer(
         refined
     } else {
         result.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_steps;
+    use crate::{maneuvers::types::ImpulsiveBurnSpec, objectives::types::StepResult};
+
+    fn step_result(label: &str, burns: Vec<ImpulsiveBurnSpec>, final_epoch: f64) -> StepResult {
+        let delta_v = burns.iter().map(ImpulsiveBurnSpec::magnitude).sum();
+        StepResult {
+            label: label.to_string(),
+            burns,
+            delta_v,
+            final_state: [0.0; 6],
+            final_epoch,
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn merge_steps_preserves_step_burn_declaration_order() {
+        let first = ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0]);
+        let second = ImpulsiveBurnSpec::new(20.0, [0.0, 0.2, 0.0]);
+
+        let result = merge_steps(
+            vec![
+                step_result("first", vec![first.clone()], 10.0),
+                step_result("second", vec![second.clone()], 20.0),
+            ],
+            "sequence",
+        )
+        .expect("planner output should validate");
+
+        assert_eq!(
+            result.plan.impulsive_burns().cloned().collect::<Vec<_>>(),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn merge_steps_rejects_non_monotone_fixed_epoch_burns() {
+        let err = merge_steps(
+            vec![
+                step_result(
+                    "later",
+                    vec![ImpulsiveBurnSpec::new(20.0, [0.0, 0.1, 0.0])],
+                    20.0,
+                ),
+                step_result(
+                    "earlier",
+                    vec![ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])],
+                    10.0,
+                ),
+            ],
+            "sequence",
+        )
+        .expect_err("planner output should reject non-monotone fixed epochs");
+
+        assert!(err.to_string().contains("out of order"));
     }
 }

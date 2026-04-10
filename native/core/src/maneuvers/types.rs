@@ -303,6 +303,28 @@ impl ManeuverCommand {
     pub fn is_finite(&self) -> bool {
         matches!(self, Self::Finite(_))
     }
+
+    fn fixed_epoch(&self) -> Option<f64> {
+        match self {
+            Self::Impulsive(burn) => burn.epoch(),
+            Self::Finite(burn) => match &burn.trigger {
+                BurnTrigger::Epoch(epoch) => Some(*epoch),
+                BurnTrigger::Event(_) => None,
+            },
+        }
+    }
+
+    fn deterministic_end_epoch(&self) -> Option<f64> {
+        match self {
+            Self::Impulsive(burn) => burn.epoch(),
+            Self::Finite(burn) => match (&burn.trigger, &burn.duration) {
+                (BurnTrigger::Epoch(epoch), FiniteBurnDuration::FixedSeconds(duration)) => {
+                    Some(*epoch + *duration)
+                }
+                _ => None,
+            },
+        }
+    }
 }
 
 /// A planned sequence of maneuver commands.
@@ -314,17 +336,6 @@ pub struct ManeuverPlan {
 impl ManeuverPlan {
     pub fn new(commands: Vec<ManeuverCommand>) -> LeibnizResult<Validated<Self>> {
         Self { commands }.validate()
-    }
-
-    pub fn try_from_burns(burns: Vec<ImpulsiveBurnSpec>) -> LeibnizResult<Self> {
-        Self::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
-            .map(|validated| validated.into_inner())
-    }
-
-    pub fn from_burns(burns: Vec<ImpulsiveBurnSpec>) -> Self {
-        Self {
-            commands: burns.into_iter().map(ManeuverCommand::Impulsive).collect(),
-        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -367,19 +378,36 @@ impl Validatable for ManeuverPlan {
 }
 
 fn validate_command_order(commands: &[ManeuverCommand]) -> LeibnizResult<()> {
-    let mut last_epoch = None;
+    let mut last_fixed_epoch: Option<f64> = None;
+    let mut active_segment_end: Option<f64> = None;
     for (index, command) in commands.iter().enumerate() {
-        let Some(epoch) = command.as_impulsive().and_then(ImpulsiveBurnSpec::epoch) else {
+        let Some(epoch) = command.fixed_epoch() else {
+            if let Some(segment_end) = command.deterministic_end_epoch() {
+                active_segment_end = Some(
+                    active_segment_end.map_or(segment_end, |current| current.max(segment_end)),
+                );
+            }
             continue;
         };
-        if let Some(previous_epoch) = last_epoch
+        if let Some(previous_epoch) = last_fixed_epoch
             && epoch < previous_epoch
         {
             return Err(LeibnizError::validation(format!(
                 "maneuver command {index} epoch is out of order"
             )));
         }
-        last_epoch = Some(epoch);
+        if let Some(segment_end) = active_segment_end
+            && epoch < segment_end - 1.0e-12
+        {
+            return Err(LeibnizError::validation(format!(
+                "maneuver command {index} starts at epoch {epoch}, which overlaps an earlier active segment ending at {segment_end}"
+            )));
+        }
+        last_fixed_epoch = Some(epoch);
+        if let Some(segment_end) = command.deterministic_end_epoch() {
+            active_segment_end =
+                Some(active_segment_end.map_or(segment_end, |current| current.max(segment_end)));
+        }
     }
     Ok(())
 }
@@ -601,7 +629,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{maneuvers::guidance::FixedGuidance, validation::Validatable};
+    use crate::maneuvers::guidance::FixedGuidance;
 
     #[test]
     fn fixed_epoch_burn_defaults_to_integration_origin() {
@@ -668,9 +696,14 @@ mod tests {
             ImpulsiveBurnSpec::new(20.0, [0.0, 0.2, 0.0]),
         ];
 
-        let validated = ManeuverPlan::from_burns(burns.clone())
-            .validate()
-            .expect("burn-based plan should validate");
+        let validated = ManeuverPlan::new(
+            burns
+                .clone()
+                .into_iter()
+                .map(ManeuverCommand::Impulsive)
+                .collect(),
+        )
+        .expect("burn-based plan should validate");
         let plan = validated.into_inner();
 
         assert_eq!(plan.len(), 2);
@@ -743,6 +776,34 @@ mod tests {
         .expect_err("out-of-order fixed epochs should fail");
 
         assert!(err.to_string().contains("out of order"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_out_of_order_fixed_epochs_across_command_kinds() {
+        let mut finite = finite_burn_spec(0.5, FiniteBurnDuration::FixedSeconds(20.0));
+        finite.trigger = BurnTrigger::Epoch(20.0);
+
+        let err = ManeuverPlan::new(vec![
+            ManeuverCommand::Finite(finite),
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0])),
+        ])
+        .expect_err("out-of-order fixed epochs across command kinds should fail");
+
+        assert!(err.to_string().contains("out of order"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_fixed_epoch_overlap_from_finite_duration() {
+        let err = ManeuverPlan::new(vec![
+            ManeuverCommand::Finite(finite_burn_spec(
+                0.5,
+                FiniteBurnDuration::FixedSeconds(20.0),
+            )),
+            ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(40.0, [0.0, 0.1, 0.0])),
+        ])
+        .expect_err("fixed epoch during an active finite burn should fail");
+
+        assert!(err.to_string().contains("overlaps"));
     }
 
     #[test]

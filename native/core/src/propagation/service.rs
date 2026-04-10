@@ -591,14 +591,13 @@ impl PropagationService {
         let mut hit_event_edge: Option<crate::events::EventEdge> = None;
         let mut hit_event_value: Option<f64> = None;
 
-        let mut epoch_commands = Vec::new();
-        let mut event_commands = Vec::new();
+        let mut queued_commands = Vec::with_capacity(plan.commands().len());
         for command in plan.commands() {
             let command_index = command.command_index();
             match command.trigger() {
                 PreparedBurnTrigger::Epoch(epoch) => {
                     if *epoch >= t_start - 1.0e-12 && *epoch <= t_end + 1.0e-12 {
-                        epoch_commands.push(QueueEntry::Epoch {
+                        queued_commands.push(QueueEntry::Epoch {
                             command_index,
                             epoch: *epoch,
                             command,
@@ -616,32 +615,14 @@ impl PropagationService {
                         );
                     }
                 }
-                PreparedBurnTrigger::Event(_) => event_commands.push(QueueEntry::Event {
+                PreparedBurnTrigger::Event(_) => queued_commands.push(QueueEntry::Event {
                     command_index,
                     command,
                 }),
             }
         }
-        epoch_commands.sort_by(|left, right| {
-            let QueueEntry::Epoch {
-                epoch: left_epoch, ..
-            } = left
-            else {
-                unreachable!("epoch queue should contain only epoch entries")
-            };
-            let QueueEntry::Epoch {
-                epoch: right_epoch, ..
-            } = right
-            else {
-                unreachable!("epoch queue should contain only epoch entries")
-            };
-            left_epoch
-                .partial_cmp(right_epoch)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        epoch_commands.extend(event_commands);
 
-        for entry in epoch_commands {
+        for entry in queued_commands {
             let command_index = entry.command_index();
             if current_time >= t_end - 1.0e-12 {
                 record_command_outcome(
@@ -1358,6 +1339,15 @@ impl PreparedPropagation {
             .commands()
             .iter()
             .any(ManeuverCommand::is_finite);
+        let initial_state_layout = request
+            .initial_state
+            .as_ref()
+            .map(|state| state.state_layout)
+            .ok_or_else(|| {
+                crate::errors::LeibnizError::validation(
+                    "scenario-backed propagation requires a typed initial_state",
+                )
+            })?;
         let mut y0 = inputs.y0;
         if has_finite_burn && y0.len() == 6 {
             let mass_kg = reference_mass_kg.ok_or_else(|| {
@@ -1368,13 +1358,18 @@ impl PreparedPropagation {
             y0.push(mass_kg);
         }
         let state_layout = if has_finite_burn {
+            if !matches!(
+                initial_state_layout,
+                StateLayout::Translational6 | StateLayout::TranslationalMass7
+            ) {
+                return Err(crate::errors::LeibnizError::validation(format!(
+                    "finite burn propagation requires a translational initial_state layout, got {:?}",
+                    initial_state_layout
+                )));
+            }
             StateLayout::TranslationalMass7
         } else {
-            request
-                .initial_state
-                .as_ref()
-                .map(|state| state.state_layout)
-                .unwrap_or_else(|| Self::infer_state_layout(&y0))
+            initial_state_layout
         };
         Ok(PreparedRequestParts {
             y0,
@@ -1622,6 +1617,17 @@ impl PreparedPropagation {
                 "y0 must be non-empty",
             ));
         }
+        let state_layout = model.context().state_layout;
+        if let Some(expected_dim) = state_layout.expected_dim()
+            && expected_dim != model.dim()
+        {
+            return Err(crate::errors::LeibnizError::validation(format!(
+                "custom model declares {:?} with fixed dimension {}, but model dimension is {}",
+                state_layout,
+                expected_dim,
+                model.dim()
+            )));
+        }
         crate::validation::require_all_finite(&y0, "y0")?;
         if y0.len() != model.dim() {
             return Err(crate::errors::LeibnizError::validation(format!(
@@ -1665,7 +1671,7 @@ impl PreparedPropagation {
             .map(|locator| locator.build_event_fn(model.dim()))
             .transpose()?;
         let parts = PreparedRequestParts {
-            state_layout: Self::infer_state_layout(&y0),
+            state_layout,
             y0,
             t_eval,
             integrator,
@@ -1687,15 +1693,6 @@ impl PreparedPropagation {
             },
             prepared_maneuvers,
         ))
-    }
-
-    fn infer_state_layout(y0: &[f64]) -> StateLayout {
-        match y0.len() {
-            6 => StateLayout::Translational6,
-            7 => StateLayout::TranslationalMass7,
-            42 => StateLayout::Variational42,
-            _ => StateLayout::Arbitrary,
-        }
     }
 
     fn assemble(
@@ -1746,6 +1743,7 @@ mod tests {
         dynamics::{HamiltonianModel, PerturbationTransform, context::UnitSystem},
         errors::{LeibnizError, LeibnizResult},
         integrators::{IntegratorConfig, IntegratorMethod},
+        jit::JitSystem,
         maneuvers::{
             BurnFrame, BurnTrigger, EventCondition, EventTrigger, FiniteBurnDuration,
             FiniteBurnSpec, FixedGuidance, FrameOriginRef, FrameReference, ManeuverCommand,
@@ -1928,6 +1926,7 @@ mod tests {
         SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
+            StateLayout::Translational6,
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
         )
         .expect("translational state should build")
@@ -1946,6 +1945,12 @@ mod tests {
         })])
         .expect("finite burn plan should build")
         .into_inner()
+    }
+
+    fn impulsive_plan(burns: Vec<ImpulsiveBurnSpec>) -> ManeuverPlan {
+        ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+            .expect("impulsive maneuver plan should build")
+            .into_inner()
     }
 
     #[test]
@@ -2016,6 +2021,37 @@ mod tests {
     }
 
     #[test]
+    fn custom_six_state_model_keeps_arbitrary_layout_metadata() {
+        let prepared = PropagationService::prepare_custom_model(
+            Box::new(
+                JitSystem::compile(
+                    &["y[3]", "y[4]", "y[5]", "-y[0]", "-y[1]", "-y[2]"],
+                    &HashMap::new(),
+                )
+                .expect("custom six-state system should compile"),
+            ),
+            vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            vec![0.0, 0.1],
+            integrator_config(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+            ManeuverPlan::default(),
+        )
+        .expect("custom model should prepare");
+        let response =
+            PropagationService::run(prepared).expect("custom six-state propagation should succeed");
+
+        assert_eq!(
+            response.trajectory.metadata().state_layout,
+            StateLayout::Arbitrary
+        );
+        assert!(
+            response.trajectory.state_at(0.05).is_err(),
+            "arbitrary six-state trajectories should not materialize a typed fixed layout"
+        );
+    }
+
+    #[test]
     fn scenario_hamiltonian_path_matches_custom_path() {
         let system = harmonic_oscillator_system();
         let custom_prepared = PropagationService::prepare_custom_model(
@@ -2046,6 +2082,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(0.0),
             FrameSpec::physical("CANONICAL"),
+            StateLayout::Translational6,
             vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         )
         .expect("canonical six-state should build");
@@ -2101,7 +2138,7 @@ mod tests {
             integrator_config(),
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
             DiagnosticsOptions::default(),
-            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
+            impulsive_plan(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
         )
         .expect("custom maneuver request should prepare");
 
@@ -2163,7 +2200,7 @@ mod tests {
             integrator_config(),
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
             DiagnosticsOptions::default(),
-            ManeuverPlan::from_burns(vec![burn]),
+            impulsive_plan(vec![burn]),
         );
 
         let err = match result {
@@ -2182,7 +2219,7 @@ mod tests {
         let traj = PropagationService::propagate_maneuver_plan_with_custom_model(
             Box::new(crate::dynamics::two_body::TwoBody::new(398600.4418)),
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
-            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
+            impulsive_plan(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
             [0.0, 120.0],
             integrator_config(),
             8,
@@ -2257,6 +2294,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::Nondimensional(0.0),
             FrameSpec::rotating_nondimensional("EM_ROT"),
+            StateLayout::Translational6,
             vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
         )
         .expect("cr3bp state should build");
@@ -2305,6 +2343,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::Nondimensional(0.0),
             FrameSpec::rotating_nondimensional("EM_ROT"),
+            StateLayout::Translational6,
             vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
         )
         .expect("cr3bp state should build");
@@ -2417,6 +2456,7 @@ mod tests {
         let state = SpacecraftState::from_state_vector(
             TimeTag::Nondimensional(0.0),
             FrameSpec::rotating_nondimensional("EM_ROT"),
+            StateLayout::Translational6,
             vec![0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
         )
         .expect("cr3bp state should build");
@@ -2615,7 +2655,7 @@ mod tests {
             translational_spacecraft(),
             inertial_translational_state(),
             propagation_options(vec![0.0, 120.0, 240.0, 360.0]),
-            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
+            impulsive_plan(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
         )
         .expect("scenario request should build");
 
@@ -2647,7 +2687,7 @@ mod tests {
             translational_spacecraft(),
             inertial_translational_state(),
             propagation_options(vec![0.0, 120.0, 240.0, 360.0]),
-            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
+            impulsive_plan(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
         )
         .expect("scenario request should build");
 
@@ -2691,6 +2731,7 @@ mod tests {
             SpacecraftState::from_state_vector(
                 TimeTag::EphemerisTime(0.0),
                 FrameSpec::physical("J2000"),
+                StateLayout::Translational6,
                 vec![r, 0.0, 0.0, 0.0, v, 0.0],
             )
             .expect("eccentric state should build"),
@@ -2792,6 +2833,7 @@ mod tests {
             SpacecraftState::from_state_vector(
                 TimeTag::EphemerisTime(0.0),
                 FrameSpec::physical("J2000"),
+                StateLayout::Translational6,
                 vec![r, 0.0, 0.0, 0.0, v, 0.0],
             )
             .expect("eccentric state should build"),
@@ -2882,7 +2924,7 @@ mod tests {
             translational_spacecraft(),
             inertial_translational_state(),
             propagation_options(vec![0.0, 120.0, 240.0, 360.0]),
-            ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
+            impulsive_plan(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
         )
         .expect("scenario request should build");
 

@@ -7,7 +7,7 @@ use std::f64::consts::{PI, TAU};
 use crate::{
     errors::LeibnizResult,
     integrators::IntegratorConfig,
-    maneuvers::types::{ImpulsiveBurnSpec, ManeuverPlan},
+    maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
     numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity},
     objectives::{
         planner::build_dynamics_model,
@@ -413,10 +413,15 @@ fn build_nlp(
             Ok(model) => model,
             Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
         };
+        let plan =
+            match ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect()) {
+                Ok(validated) => validated.into_inner(),
+                Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
+            };
         let traj = match PropagationService::propagate_maneuver_plan_with_custom_model(
             model,
             ctx_con.state.to_vec(),
-            ManeuverPlan::from_burns(burns),
+            plan,
             [0.0, t_end],
             integrator,
             PROPAGATION_STEPS,
@@ -604,10 +609,18 @@ fn extract_result(
         let model = build_dynamics_model(ctx);
         model
             .and_then(|model| {
+                let plan = ManeuverPlan::new(
+                    burns
+                        .clone()
+                        .into_iter()
+                        .map(ManeuverCommand::Impulsive)
+                        .collect(),
+                )?
+                .into_inner();
                 PropagationService::propagate_maneuver_plan_with_custom_model(
                     model,
                     ctx.state.to_vec(),
-                    ManeuverPlan::from_burns(burns.clone()),
+                    plan,
                     [0.0, t_end],
                     integrator,
                     PROPAGATION_STEPS,
@@ -797,10 +810,18 @@ pub fn solve_element_targeting_with_primer_loop(
 
         // Propagate and analyze
         let propagation_model = build_dynamics_model(ctx)?;
+        let plan = ManeuverPlan::new(
+            best.burns
+                .clone()
+                .into_iter()
+                .map(ManeuverCommand::Impulsive)
+                .collect(),
+        )?
+        .into_inner();
         let trajectory = PropagationService::propagate_maneuver_plan_with_custom_model(
             propagation_model,
             ctx.state.to_vec(),
-            ManeuverPlan::from_burns(best.burns.clone()),
+            plan,
             t_span,
             integrator,
             200,

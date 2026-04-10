@@ -1,13 +1,10 @@
 use super::{
     AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, StmPropagationOptions,
-    VariationalDynamics,
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
     perturbations::AccelTermSample,
     propagate_stm,
     state::{DynamicsState, TranslationalState6, TypedDynamics, VariationalState42},
-    variational::{
-        augmented_rhs_from_typed, initialize_variational_state42, split_variational_state42,
-    },
+    variational::augmented_rhs_from_typed,
 };
 use crate::errors::{LeibnizError, LeibnizResult};
 
@@ -236,35 +233,6 @@ impl TypedDynamics for Cr3bpVariational {
 
     fn context(&self) -> DynamicsContext {
         DynamicsContext::variational()
-    }
-}
-
-impl VariationalDynamics for Cr3bpVariational {
-    fn name(&self) -> &'static str {
-        <Self as TypedDynamics>::name(self)
-    }
-
-    fn state_dim(&self) -> usize {
-        TranslationalState6::DIM
-    }
-
-    fn augmented_dim(&self) -> usize {
-        VariationalState42::DIM
-    }
-
-    fn initialize_augmented_state(&self, state: &[f64]) -> LeibnizResult<Vec<f64>> {
-        initialize_variational_state42(state)
-    }
-
-    fn augmented_rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        augmented_rhs_from_typed(self, t, y, dy)
-    }
-
-    fn split_augmented_state(
-        &self,
-        augmented_state: &[f64],
-    ) -> LeibnizResult<super::StmPropagationResult> {
-        split_variational_state42(augmented_state)
     }
 }
 

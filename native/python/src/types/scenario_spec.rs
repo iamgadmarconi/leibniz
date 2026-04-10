@@ -714,10 +714,13 @@ fn extract_scenario_perturbations(
 
 #[cfg(test)]
 mod tests {
-    use native_core::spacecraft::{
-        FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
-        PropulsionSystem as CorePropulsionSystem, SpacecraftState as CoreSpacecraftState,
-        ThrusterSpec as CoreThrusterSpec, TimeTag,
+    use native_core::{
+        spacecraft::{
+            FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
+            PropulsionSystem as CorePropulsionSystem, SpacecraftState as CoreSpacecraftState,
+            ThrusterSpec as CoreThrusterSpec, TimeTag,
+        },
+        state_layout::StateLayout,
     };
 
     use super::*;
@@ -1101,6 +1104,7 @@ mod tests {
         let core = CoreSpacecraftState::from_state_vector(
             TimeTag::Nondimensional(0.25),
             CoreFrameSpec::rotating_nondimensional("EM_ROT"),
+            StateLayout::Variational42,
             state_vector,
         )
         .expect("variational core state should build");

@@ -1,10 +1,12 @@
 use super::{
     AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics,
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
+    context::{PerturbationTransform, StateFrame, UnitSystem},
 };
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     polynomial::{IndexTables, Poly, PolynomialSystem},
+    state_layout::StateLayout,
 };
 
 const N_DOF: usize = 3;
@@ -157,7 +159,14 @@ impl DynamicsModel for HamiltonianModel {
     }
 
     fn context(&self) -> DynamicsContext {
-        DynamicsContext::arbitrary()
+        DynamicsContext {
+            frame: StateFrame::Unknown,
+            units: UnitSystem::Unknown,
+            state_layout: StateLayout::Translational6,
+            perturbation_transform: PerturbationTransform::Unsupported {
+                reason: "hamiltonian dynamics does not support translational perturbation composition",
+            },
+        }
     }
 }
 

@@ -196,7 +196,7 @@ mod tests {
         bodies::BodyRegistry,
         context::Context,
         errors::{LeibnizError, LeibnizResult},
-        maneuvers::types::{ImpulsiveBurnSpec, ManeuverPlan},
+        maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
         spice::SpiceBackend,
     };
@@ -430,7 +430,12 @@ mod tests {
     }
 
     fn maneuver_request() -> PyPropagationRequest {
-        let plan = ManeuverPlan::from_burns(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]);
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            180.0,
+            [0.0, 0.05, 0.0],
+        ))])
+        .expect("plan should build")
+        .into_inner();
 
         PyPropagationRequest::from_parts(
             PyScenarioSpec::from_parts(

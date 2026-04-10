@@ -1,6 +1,6 @@
 use super::{
     segment::linspace,
-    types::{ImpulsiveBurnSpec, ManeuverPlan, ManeuverTrajectory},
+    types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan, ManeuverTrajectory},
 };
 /// Primer vector theory for fuel-optimal impulsive trajectory analysis.
 ///
@@ -839,7 +839,8 @@ fn improve_trajectory(
         ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    Ok(ManeuverPlan::from_burns(burns))
+    ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+        .map(|validated| validated.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -878,10 +879,17 @@ pub fn optimize_primer(
 
         // Propagate trajectory with current plan
         let current_burns = current_plan.impulsive_burns().cloned().collect::<Vec<_>>();
+        let prepared_plan = ManeuverPlan::new(
+            current_burns
+                .into_iter()
+                .map(ManeuverCommand::Impulsive)
+                .collect(),
+        )?
+        .into_inner();
         let trajectory = PropagationService::propagate_maneuver_plan_with_model_ref(
             model,
             y0,
-            ManeuverPlan::from_burns(current_burns),
+            prepared_plan,
             t_span,
             spec.analysis.integrator,
             spec.steps_per_segment,
@@ -934,10 +942,17 @@ pub fn optimize_primer(
 
             // Re-analyze final state
             let current_burns = current_plan.impulsive_burns().cloned().collect::<Vec<_>>();
+            let prepared_plan = ManeuverPlan::new(
+                current_burns
+                    .into_iter()
+                    .map(ManeuverCommand::Impulsive)
+                    .collect(),
+            )?
+            .into_inner();
             let traj_final = PropagationService::propagate_maneuver_plan_with_model_ref(
                 model,
                 y0,
-                ManeuverPlan::from_burns(current_burns),
+                prepared_plan,
                 t_span,
                 spec.analysis.integrator,
                 spec.steps_per_segment,
@@ -1260,7 +1275,9 @@ mod tests {
         let trajectory = PropagationService::propagate_maneuver_plan_with_model_ref(
             &model,
             &y0,
-            ManeuverPlan::from_burns(burns),
+            ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+                .expect("analysis plan should validate")
+                .into_inner(),
             [0.0, t_end],
             test_integrator(),
             200,
@@ -1308,7 +1325,9 @@ mod tests {
         let trajectory = PropagationService::propagate_maneuver_plan_with_model_ref(
             &model,
             &y0,
-            ManeuverPlan::from_burns(burns),
+            ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+                .expect("analysis plan should validate")
+                .into_inner(),
             [0.0, 3600.0],
             test_integrator(),
             200,
