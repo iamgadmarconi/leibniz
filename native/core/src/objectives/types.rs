@@ -8,8 +8,11 @@ use std::{fmt, sync::Arc};
 use crate::{
     bodies::CelestialBody,
     dynamics::{n_body::NBody, providers::ResolvedEnvironment},
+    errors::LeibnizResult,
     integrators::IntegratorConfig,
-    maneuvers::types::{EventBodyRef, EventCondition, ImpulsiveBurnSpec, ManeuverPlan},
+    maneuvers::types::{
+        EventBodyRef, EventCondition, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
+    },
     optimization::types::TerminationReason,
 };
 
@@ -636,13 +639,55 @@ pub struct BPlaneInfo {
 #[derive(Debug, Clone)]
 pub struct StepResult {
     pub label: String,
-    pub burns: Vec<ImpulsiveBurnSpec>,
+    pub plan: ManeuverPlan,
     pub delta_v: f64,
     pub final_state: [f64; 6],
     pub final_epoch: f64,
     /// Transfer characterization data (C3, DLA, RLA, v_inf, B-plane).
     /// Populated by escape, Lambert, and capture solvers; `None` otherwise.
     pub metadata: Option<TransferMetadata>,
+}
+
+impl StepResult {
+    pub(crate) fn from_plan(
+        label: impl Into<String>,
+        plan: ManeuverPlan,
+        final_state: [f64; 6],
+        final_epoch: f64,
+        metadata: Option<TransferMetadata>,
+    ) -> Self {
+        let delta_v = plan.total_delta_v();
+        Self {
+            label: label.into(),
+            plan,
+            delta_v,
+            final_state,
+            final_epoch,
+            metadata,
+        }
+    }
+
+    pub(crate) fn from_impulsive_burns(
+        label: impl Into<String>,
+        burns: impl IntoIterator<Item = ImpulsiveBurnSpec>,
+        final_state: [f64; 6],
+        final_epoch: f64,
+        metadata: Option<TransferMetadata>,
+    ) -> LeibnizResult<Self> {
+        let plan = ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())?
+            .into_inner();
+        Ok(Self::from_plan(
+            label,
+            plan,
+            final_state,
+            final_epoch,
+            metadata,
+        ))
+    }
+
+    pub fn burn_count(&self) -> usize {
+        self.plan.impulsive_burns().count()
+    }
 }
 
 /// Structured report for objective planning.

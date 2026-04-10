@@ -118,12 +118,7 @@ fn execute_step(
             if let Some(body_name) = body
                 && ctx.find_body(body_name).is_some()
             {
-                for burn in &mut result.burns {
-                    if burn.frame.basis == crate::maneuvers::types::BurnFrame::Vnb {
-                        burn.frame.origin =
-                            crate::maneuvers::types::FrameOriginRef::Body(body_name.to_string());
-                    }
-                }
+                retarget_step_plan_vnb_origins(&mut result, body_name)?;
             }
 
             Ok(result)
@@ -194,13 +189,7 @@ fn execute_step(
                     };
 
                     // Tag VNB capture burns with the body's state at each burn's epoch
-                    for burn in &mut capture_result.burns {
-                        if burn.frame.basis == crate::maneuvers::types::BurnFrame::Vnb {
-                            burn.frame.origin = crate::maneuvers::types::FrameOriginRef::Body(
-                                body_name.to_string(),
-                            );
-                        }
-                    }
+                    retarget_step_plan_vnb_origins(&mut capture_result, body_name)?;
 
                     // NLP only for remaining angular targets (if any)
                     let angular_targets: Vec<_> = target_elements
@@ -222,13 +211,12 @@ fn execute_step(
                             integrator,
                             strategy,
                         )?;
-                        capture_result.burns.extend(refine.burns);
-                        capture_result.delta_v += refine.delta_v;
+                        append_step_plan(&mut capture_result, &refine)?;
                         capture_result.final_state = refine.final_state;
                         capture_result.final_epoch = refine.final_epoch;
                         capture_result.label = format!(
                             "Capture + orbit adjust ({} burns, Δv {:.3} km/s)",
-                            capture_result.burns.len(),
+                            capture_result.burn_count(),
                             capture_result.delta_v,
                         );
                     }
@@ -276,7 +264,7 @@ fn execute_step(
             // actual optimization. Return a no-op result.
             Ok(StepResult {
                 label: step.label.clone(),
-                burns: vec![],
+                plan: ManeuverPlan::default(),
                 delta_v: 0.0,
                 final_state: ctx.state,
                 final_epoch: ctx.epoch,
@@ -304,7 +292,7 @@ fn execute_coast(
             let (r_f, v_f) = coast_propagate(r, v, *dt, ctx, integrator)?;
             Ok(StepResult {
                 label: format!("Coast {dt:.1} s"),
-                burns: vec![],
+                plan: ManeuverPlan::default(),
                 delta_v: 0.0,
                 final_state: join_state(r_f, v_f),
                 final_epoch: ctx.epoch + dt,
@@ -319,7 +307,7 @@ fn execute_coast(
             let (r_f, v_f) = coast_propagate(r, v, dt, ctx, integrator)?;
             Ok(StepResult {
                 label: format!("Coast to epoch {t:.1} s"),
-                burns: vec![],
+                plan: ManeuverPlan::default(),
                 delta_v: 0.0,
                 final_state: join_state(r_f, v_f),
                 final_epoch: *t,
@@ -400,24 +388,53 @@ pub(crate) fn build_dynamics_model(
     }
 }
 
+fn retarget_step_plan_vnb_origins(result: &mut StepResult, body_name: &str) -> LeibnizResult<()> {
+    let commands = result
+        .plan
+        .commands()
+        .iter()
+        .cloned()
+        .map(|command| match command {
+            ManeuverCommand::Impulsive(mut burn)
+                if burn.frame.basis == crate::maneuvers::types::BurnFrame::Vnb =>
+            {
+                burn.frame.origin =
+                    crate::maneuvers::types::FrameOriginRef::Body(body_name.to_string());
+                ManeuverCommand::Impulsive(burn)
+            }
+            other => other,
+        })
+        .collect();
+    result.plan = ManeuverPlan::new(commands)?.into_inner();
+    result.delta_v = result.plan.total_delta_v();
+    Ok(())
+}
+
+fn append_step_plan(target: &mut StepResult, source: &StepResult) -> LeibnizResult<()> {
+    let commands = target
+        .plan
+        .commands()
+        .iter()
+        .cloned()
+        .chain(source.plan.commands().iter().cloned())
+        .collect();
+    target.plan = ManeuverPlan::new(commands)?.into_inner();
+    target.delta_v = target.plan.total_delta_v();
+    Ok(())
+}
+
 /// Merge step results into a final PlanningResult.
 pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> LeibnizResult<PlanningResult> {
-    let mut all_burns = Vec::new();
+    let mut all_commands = Vec::new();
     let mut total_dv = 0.0;
 
     for step in &steps {
-        all_burns.extend(step.burns.clone());
+        all_commands.extend(step.plan.commands().iter().cloned());
         total_dv += step.delta_v;
     }
 
-    let converged = !all_burns.is_empty() || steps.iter().all(|s| s.delta_v == 0.0);
-    let plan = ManeuverPlan::new(
-        all_burns
-            .into_iter()
-            .map(ManeuverCommand::Impulsive)
-            .collect(),
-    )?
-    .into_inner();
+    let converged = !all_commands.is_empty() || steps.iter().all(|s| s.delta_v == 0.0);
+    let plan = ManeuverPlan::new(all_commands)?.into_inner();
 
     Ok(PlanningResult {
         plan,
@@ -490,26 +507,11 @@ pub fn refine_with_primer(
         ) {
             Ok(refined_step) => {
                 if refined_step.delta_v <= result.report.total_delta_v + 1e-10 {
-                    match ManeuverPlan::new(
-                        refined_step
-                            .burns
-                            .into_iter()
-                            .map(ManeuverCommand::Impulsive)
-                            .collect(),
-                    ) {
-                        Ok(validated) => {
-                            let mut refined = result.clone();
-                            refined.plan = validated.into_inner();
-                            refined.report.total_delta_v = refined_step.delta_v;
-                            refined.report.primer_refined = true;
-                            return refined;
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                "primer-in-the-loop NLP re-solve produced an invalid maneuver plan: {e}"
-                            );
-                        }
-                    }
+                    let mut refined = result.clone();
+                    refined.plan = refined_step.plan;
+                    refined.report.total_delta_v = refined_step.delta_v;
+                    refined.report.primer_refined = true;
+                    return refined;
                 }
             }
             Err(e) => {
@@ -613,19 +615,25 @@ mod tests {
     use super::{execute_step, merge_steps};
     use crate::{
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::types::ImpulsiveBurnSpec,
+        maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         objectives::types::{
             DynamicsMode, PreparedPlanningContext, SolverStrategy, StepResult, TimeWindow,
         },
         recipes::types::{RecipeStep, StepConstraints, StepKind},
     };
 
-    fn step_result(label: &str, burns: Vec<ImpulsiveBurnSpec>, final_epoch: f64) -> StepResult {
-        let delta_v = burns.iter().map(ImpulsiveBurnSpec::magnitude).sum();
+    fn step_result(
+        label: &str,
+        burns: impl IntoIterator<Item = ImpulsiveBurnSpec>,
+        final_epoch: f64,
+    ) -> StepResult {
+        let plan = ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
+            .expect("step plan should validate")
+            .into_inner();
         StepResult {
             label: label.to_string(),
-            burns,
-            delta_v,
+            plan: plan.clone(),
+            delta_v: plan.total_delta_v(),
             final_state: [0.0; 6],
             final_epoch,
             metadata: None,
@@ -633,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_steps_preserves_step_burn_declaration_order() {
+    fn merge_steps_preserves_step_plan_declaration_order() {
         let first = ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0]);
         let second = ImpulsiveBurnSpec::new(20.0, [0.0, 0.2, 0.0]);
 
@@ -653,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_steps_rejects_non_monotone_fixed_epoch_burns() {
+    fn merge_steps_rejects_non_monotone_fixed_epoch_step_plan() {
         let err = merge_steps(
             vec![
                 step_result(

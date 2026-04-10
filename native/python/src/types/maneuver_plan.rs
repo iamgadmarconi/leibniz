@@ -32,6 +32,11 @@ impl PyManeuverPlan {
     }
 
     #[getter]
+    fn command_count(&self) -> usize {
+        self.plan.len()
+    }
+
+    #[getter]
     fn total_delta_v(&self) -> f64 {
         self.plan.total_delta_v()
     }
@@ -42,8 +47,8 @@ impl PyManeuverPlan {
 
     fn __repr__(&self) -> String {
         format!(
-            "PyManeuverPlan(n_burns={}, total_delta_v={:.6})",
-            self.burn_count(),
+            "PyManeuverPlan(n_commands={}, total_delta_v={:.6})",
+            self.command_count(),
             self.total_delta_v()
         )
     }
@@ -84,6 +89,7 @@ mod tests {
         let plan = PyManeuverPlan::new(Some(vec![command])).expect("plan should build");
 
         assert_eq!(plan.burn_count(), 1);
+        assert_eq!(plan.command_count(), 1);
         assert_eq!(plan.total_delta_v(), 5.0);
         assert!(!plan.is_empty());
         assert_eq!(plan.core_plan().len(), 1);
@@ -101,11 +107,12 @@ mod tests {
         let plan = PyManeuverPlan::from_core(&core_plan);
 
         assert_eq!(plan.burn_count(), 1);
+        assert_eq!(plan.command_count(), 1);
         assert_eq!(plan.total_delta_v(), 0.2);
         assert_eq!(plan.core_plan(), &core_plan);
         assert_eq!(
             plan.__repr__(),
-            "PyManeuverPlan(n_burns=1, total_delta_v=0.200000)"
+            "PyManeuverPlan(n_commands=1, total_delta_v=0.200000)"
         );
     }
 }

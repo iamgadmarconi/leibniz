@@ -1,12 +1,22 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferStrategyId {
     ManifoldConnections,
+    LambertBodyLookup,
+    LambertPorkchopBodyLookup,
+    FlybyBodyLookup,
+    TisserandBodyLookup,
+    MgaNamedSequence,
 }
 
 impl TransferStrategyId {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ManifoldConnections => "manifold_connections",
+            Self::LambertBodyLookup => "lambert_body_lookup",
+            Self::LambertPorkchopBodyLookup => "lambert_porkchop_body_lookup",
+            Self::FlybyBodyLookup => "flyby_body_lookup",
+            Self::TisserandBodyLookup => "tisserand_body_lookup",
+            Self::MgaNamedSequence => "mga_named_sequence",
         }
     }
 }
@@ -21,11 +31,38 @@ pub struct TransferStrategyDescriptor {
 pub struct TransferStrategyRegistry;
 
 impl TransferStrategyRegistry {
-    const DESCRIPTORS: [TransferStrategyDescriptor; 1] = [TransferStrategyDescriptor {
-        id: TransferStrategyId::ManifoldConnections,
-        display_name: "Manifold Connections",
-        description: "CR3BP manifold-to-manifold transfer search on a shared synodic section.",
-    }];
+    const DESCRIPTORS: [TransferStrategyDescriptor; 6] = [
+        TransferStrategyDescriptor {
+            id: TransferStrategyId::ManifoldConnections,
+            display_name: "Manifold Connections",
+            description: "CR3BP manifold-to-manifold transfer search on a shared synodic section.",
+        },
+        TransferStrategyDescriptor {
+            id: TransferStrategyId::LambertBodyLookup,
+            display_name: "Named-Body Lambert",
+            description: "Context-backed Lambert preparation for body-name and epoch transfer requests.",
+        },
+        TransferStrategyDescriptor {
+            id: TransferStrategyId::LambertPorkchopBodyLookup,
+            display_name: "Named-Body Porkchop",
+            description: "Context-backed porkchop preparation for body-name and epoch transfer grids.",
+        },
+        TransferStrategyDescriptor {
+            id: TransferStrategyId::FlybyBodyLookup,
+            display_name: "Named-Body Flyby",
+            description: "Context-backed flyby preparation for named-body transfer requests.",
+        },
+        TransferStrategyDescriptor {
+            id: TransferStrategyId::TisserandBodyLookup,
+            display_name: "Named-Body Tisserand",
+            description: "Context-backed Tisserand grid preparation for named-body transfer requests.",
+        },
+        TransferStrategyDescriptor {
+            id: TransferStrategyId::MgaNamedSequence,
+            display_name: "Named-Body MGA",
+            description: "Context-backed MGA transfer preparation for named-body sequence requests.",
+        },
+    ];
 
     pub fn descriptors() -> Vec<TransferStrategyDescriptor> {
         Self::DESCRIPTORS.to_vec()
@@ -46,10 +83,30 @@ mod tests {
     #[test]
     fn descriptors_cover_known_transfer_strategies() {
         let descriptors = TransferStrategyRegistry::descriptors();
-        assert_eq!(descriptors.len(), 1);
+        assert_eq!(descriptors.len(), 6);
         assert_eq!(
             TransferStrategyRegistry::descriptor(TransferStrategyId::ManifoldConnections).id,
             TransferStrategyId::ManifoldConnections
+        );
+        assert_eq!(
+            TransferStrategyRegistry::descriptor(TransferStrategyId::LambertBodyLookup).id,
+            TransferStrategyId::LambertBodyLookup
+        );
+        assert_eq!(
+            TransferStrategyRegistry::descriptor(TransferStrategyId::LambertPorkchopBodyLookup).id,
+            TransferStrategyId::LambertPorkchopBodyLookup
+        );
+        assert_eq!(
+            TransferStrategyRegistry::descriptor(TransferStrategyId::FlybyBodyLookup).id,
+            TransferStrategyId::FlybyBodyLookup
+        );
+        assert_eq!(
+            TransferStrategyRegistry::descriptor(TransferStrategyId::TisserandBodyLookup).id,
+            TransferStrategyId::TisserandBodyLookup
+        );
+        assert_eq!(
+            TransferStrategyRegistry::descriptor(TransferStrategyId::MgaNamedSequence).id,
+            TransferStrategyId::MgaNamedSequence
         );
     }
 }

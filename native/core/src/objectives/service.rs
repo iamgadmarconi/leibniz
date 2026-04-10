@@ -661,16 +661,25 @@ impl ObjectivePlanner {
         if let Some(max_burns) = constraints.max_burns
             && result.plan.impulsive_burns().count() > max_burns as usize
         {
-            let burns: Vec<_> = result
+            let mut kept_impulsive = 0usize;
+            let commands = result
                 .plan
-                .impulsive_burns()
-                .take(max_burns as usize)
+                .commands()
+                .iter()
                 .cloned()
+                .take_while(|command| match command {
+                    ManeuverCommand::Impulsive(_) => {
+                        if kept_impulsive >= max_burns as usize {
+                            false
+                        } else {
+                            kept_impulsive += 1;
+                            true
+                        }
+                    }
+                    ManeuverCommand::Finite(_) => true,
+                })
                 .collect();
-            result.plan = crate::maneuvers::types::ManeuverPlan::new(
-                burns.into_iter().map(ManeuverCommand::Impulsive).collect(),
-            )?
-            .into_inner();
+            result.plan = crate::maneuvers::types::ManeuverPlan::new(commands)?.into_inner();
             result.report.total_delta_v = result.plan.total_delta_v();
         }
 
@@ -686,7 +695,7 @@ impl ObjectivePlanner {
         context: &PlanningContext,
     ) -> LeibnizResult<PlanningResult> {
         let mut all_step_results = Vec::new();
-        let mut all_burns = Vec::new();
+        let mut all_commands = Vec::new();
         let mut total_dv = 0.0;
         let mut current_ctx = context.clone();
         let mut recipe_names = Vec::new();
@@ -702,18 +711,12 @@ impl ObjectivePlanner {
 
             recipe_names.push(sub_result.report.recipe_used);
             total_dv += sub_result.report.total_delta_v;
-            all_burns.extend(sub_result.plan.impulsive_burns().cloned());
+            all_commands.extend(sub_result.plan.commands().iter().cloned());
             all_step_results.extend(sub_result.report.steps_completed);
         }
 
         let mut result = PlanningResult {
-            plan: crate::maneuvers::types::ManeuverPlan::new(
-                all_burns
-                    .into_iter()
-                    .map(ManeuverCommand::Impulsive)
-                    .collect(),
-            )?
-            .into_inner(),
+            plan: crate::maneuvers::types::ManeuverPlan::new(all_commands)?.into_inner(),
             report: PlanningReport {
                 total_delta_v: total_dv,
                 converged: true,

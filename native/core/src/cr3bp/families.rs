@@ -378,7 +378,7 @@ pub fn corrected_initial_condition(
     })
 }
 
-pub fn propagate_periodic_orbit(
+pub(crate) fn propagate_periodic_orbit(
     mu: f64,
     initial_state: [f64; 6],
     period: f64,
@@ -406,7 +406,7 @@ pub fn propagate_periodic_orbit(
     unpack_periodic_orbit_states(response.trajectory.states_flat())
 }
 
-pub fn initial_seed(request: OrbitFamilySeedRequest) -> LeibnizResult<[f64; 6]> {
+pub(crate) fn initial_seed(request: OrbitFamilySeedRequest) -> LeibnizResult<[f64; 6]> {
     match request.family {
         Cr3bpPeriodicOrbitFamily::Halo => halo_seed(
             request.mu,
@@ -433,7 +433,7 @@ pub fn initial_seed(request: OrbitFamilySeedRequest) -> LeibnizResult<[f64; 6]> 
     }
 }
 
-pub fn correction_spec(
+pub(crate) fn correction_spec(
     request: OrbitFamilySeedRequest,
     initial_state: [f64; 6],
 ) -> LeibnizResult<Cr3bpPeriodicOrbitCorrectionSpec> {

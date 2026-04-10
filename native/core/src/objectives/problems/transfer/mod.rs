@@ -141,7 +141,7 @@ pub(super) fn build_capture_burn(
     peri_epoch: f64,
     a_capture: f64,
     mu: f64,
-) -> LeibnizResult<(Vec<ImpulsiveBurnSpec>, f64, [f64; 3])> {
+) -> LeibnizResult<(Box<[ImpulsiveBurnSpec]>, f64, [f64; 3])> {
     let r_peri_mag = norm3(r_peri);
     let v_peri_mag = norm3(v_peri);
 
@@ -161,8 +161,9 @@ pub(super) fn build_capture_burn(
             [dv_mag, 0.0, 0.0],
             BurnFrame::Vnb,
         )]
+        .into_boxed_slice()
     } else {
-        vec![]
+        Vec::new().into_boxed_slice()
     };
 
     let dv_inertial = tangential_burn(v_peri, dv_mag);
@@ -242,8 +243,9 @@ mod tests {
             result.delta_v,
             expected_dv,
         );
-        assert_eq!(result.burns.len(), 1);
-        assert_eq!(result.burns[0].frame.basis, BurnFrame::Vnb);
+        let burns = result.plan.impulsive_burns().collect::<Vec<_>>();
+        assert_eq!(burns.len(), 1);
+        assert_eq!(burns[0].frame.basis, BurnFrame::Vnb);
     }
 
     #[test]
@@ -258,8 +260,9 @@ mod tests {
 
         let result = solve_escape(&ctx, c3, Some(asymptote)).unwrap();
 
-        assert_eq!(result.burns.len(), 1);
-        let burn = &result.burns[0];
+        let burns = result.plan.impulsive_burns().collect::<Vec<_>>();
+        assert_eq!(burns.len(), 1);
+        let burn = burns[0];
 
         // Reconstruct inertial dv from VNB burn components
         let (r_p, v_p) = split_pos_vel(&[r_park, 0.0, 0.0, 0.0, v_circ, 0.0]);
@@ -304,8 +307,9 @@ mod tests {
 
         let result = solve_hyperbolic_capture(&ctx, &targets).unwrap();
 
-        assert!(!result.burns.is_empty(), "should produce a capture burn");
-        let burn = &result.burns[0];
+        let burns = result.plan.impulsive_burns().collect::<Vec<_>>();
+        assert!(!burns.is_empty(), "should produce a capture burn");
+        let burn = burns[0];
         assert_eq!(burn.frame.basis, BurnFrame::Vnb);
         // Capture = deceleration → V-component should be negative
         assert!(
@@ -331,11 +335,12 @@ mod tests {
         let tof = 1.5e7; // ~174 days
 
         let result = solve_lambert_arc(&ctx, target_pos, None, tof, 0, true).unwrap();
-        assert!(!result.burns.is_empty());
+        let burns = result.plan.impulsive_burns().collect::<Vec<_>>();
+        assert!(!burns.is_empty());
 
         // Apply departure burn and propagate — should reach target_pos
         let (r0, v0) = split_pos_vel(&ctx.state);
-        let v_post = add3(v0, result.burns[0].delta_v);
+        let v_post = add3(v0, burns[0].delta_v);
         let (r_final, _) = propagate_kep(r0, v_post, tof, MU_SUN);
 
         let pos_err = norm3(sub3(r_final, target_pos));
@@ -370,11 +375,12 @@ mod tests {
         ];
 
         let result = solve_multi_burn_insertion(&ctx, &targets).unwrap();
+        let burns = result.plan.impulsive_burns().collect::<Vec<_>>();
 
         assert!(
-            result.burns.len() >= 2,
+            burns.len() >= 2,
             "multi-burn insertion should produce at least 2 burns, got {}",
-            result.burns.len(),
+            burns.len(),
         );
 
         // Final orbit should be roughly circular at target SMA

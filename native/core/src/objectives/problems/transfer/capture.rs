@@ -15,7 +15,7 @@ use crate::{
     dynamics::{DynamicsModel, two_body::TwoBody},
     errors::{LeibnizError, LeibnizResult},
     integrators,
-    maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
+    maneuvers::types::{BurnFrame, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
     numerics::math::{add3, join_state, norm3, split_pos_vel},
     objectives::types::{DynamicsMode, OrbitalElement, PlanningContext, StepResult},
     propagation::EventOptions,
@@ -74,14 +74,13 @@ fn solve_hyperbolic_capture_twobody(
     let a_capture = capture_sma_from_targets(targets, r_peri_mag)?;
     let (burns, dv_abs, v_post) = build_capture_burn(r_peri, v_peri, peri_epoch, a_capture, mu)?;
 
-    Ok(StepResult {
-        label: format!("Capture burn at periapsis (Δv {:.3} km/s)", dv_abs),
+    StepResult::from_impulsive_burns(
+        format!("Capture burn at periapsis (Δv {:.3} km/s)", dv_abs),
         burns,
-        delta_v: dv_abs,
-        final_state: join_state(r_peri, v_post),
-        final_epoch: peri_epoch,
-        metadata: arrival_metadata(r, v, mu),
-    })
+        join_state(r_peri, v_post),
+        peri_epoch,
+        arrival_metadata(r, v, mu),
+    )
 }
 
 /// N-body capture: use the two-body solution as initial guess, then refine
@@ -202,14 +201,13 @@ fn solve_hyperbolic_capture_nbody(
     } else {
         "two-body fallback"
     };
-    Ok(StepResult {
-        label: format!("Capture burn at periapsis [{tag}] (Δv {dv_abs:.3} km/s)"),
+    StepResult::from_impulsive_burns(
+        format!("Capture burn at periapsis [{tag}] (Δv {dv_abs:.3} km/s)"),
         burns,
-        delta_v: dv_abs,
-        final_state: join_state(r_peri_c, v_post),
-        final_epoch: peri_epoch,
-        metadata: arrival_metadata(r, v_corrected, mu),
-    })
+        join_state(r_peri_c, v_post),
+        peri_epoch,
+        arrival_metadata(r, v_corrected, mu),
+    )
 }
 
 /// Capture from hyperbolic approach and adjust SMA at periapsis.
@@ -232,22 +230,28 @@ pub fn solve_capture_and_circularize(
     };
     let sma_burn = solve_tangential_burn(&peri_ctx, target_sma)?;
 
-    let mut burns = capture.burns;
-    burns.extend(sma_burn.burns);
-    let total_dv = capture.delta_v + sma_burn.delta_v;
+    let plan = ManeuverPlan::new(
+        capture
+            .plan
+            .commands()
+            .iter()
+            .cloned()
+            .chain(sma_burn.plan.commands().iter().cloned())
+            .collect(),
+    )?
+    .into_inner();
 
-    Ok(StepResult {
-        label: format!(
+    Ok(StepResult::from_plan(
+        format!(
             "Capture + circularize ({} burns, Δv {:.3} km/s)",
-            burns.len(),
-            total_dv,
+            plan.impulsive_burns().count(),
+            plan.total_delta_v(),
         ),
-        burns,
-        delta_v: total_dv,
-        final_state: sma_burn.final_state,
-        final_epoch: sma_burn.final_epoch,
-        metadata: None,
-    })
+        plan,
+        sma_burn.final_state,
+        sma_burn.final_epoch,
+        None,
+    ))
 }
 
 /// Multi-burn orbit insertion from a hyperbolic approach.
@@ -305,8 +309,7 @@ pub fn solve_multi_burn_insertion(
     }];
     let capture = solve_hyperbolic_capture(ctx, &capture_targets)?;
 
-    let mut all_burns = capture.burns;
-    let mut total_dv = capture.delta_v;
+    let mut all_commands = capture.plan.commands().iter().cloned().collect::<Vec<_>>();
     let mut current_state = capture.final_state;
     let mut current_epoch = capture.final_epoch;
 
@@ -392,12 +395,11 @@ pub fn solve_multi_burn_insertion(
             if dv2_abs > 1.0e-10 {
                 let dv2 = tangential_burn(v_apo, dv2_mag);
                 // frame_origin/frame_body set by planner post-solve (planner.rs:197-201).
-                all_burns.push(ImpulsiveBurnSpec::with_frame(
+                all_commands.push(ManeuverCommand::Impulsive(ImpulsiveBurnSpec::with_frame(
                     current_epoch,
                     [dv2_mag, 0.0, 0.0],
                     BurnFrame::Vnb,
-                ));
-                total_dv += dv2_abs;
+                )));
 
                 let v_post_apo = add3(v_apo, dv2);
                 current_state = join_state(r_apo, v_post_apo);
@@ -451,12 +453,11 @@ pub fn solve_multi_burn_insertion(
 
                 if dv3_abs > 1.0e-10 {
                     // frame_origin/frame_body set by planner post-solve (planner.rs:197-201).
-                    all_burns.push(ImpulsiveBurnSpec::with_frame(
+                    all_commands.push(ManeuverCommand::Impulsive(ImpulsiveBurnSpec::with_frame(
                         current_epoch,
                         [dv3_mag, 0.0, 0.0],
                         BurnFrame::Vnb,
-                    ));
-                    total_dv += dv3_abs;
+                    )));
 
                     let dv3_inertial = tangential_burn(v_peri2, dv3_mag);
                     let v_post = add3(v_peri2, dv3_inertial);
@@ -468,16 +469,17 @@ pub fn solve_multi_burn_insertion(
         }
     }
 
-    Ok(StepResult {
-        label: format!(
+    let plan = ManeuverPlan::new(all_commands)?.into_inner();
+
+    Ok(StepResult::from_plan(
+        format!(
             "Multi-burn insertion ({} burns, Δv {:.3} km/s)",
-            all_burns.len(),
-            total_dv,
+            plan.impulsive_burns().count(),
+            plan.total_delta_v(),
         ),
-        burns: all_burns,
-        delta_v: total_dv,
-        final_state: current_state,
-        final_epoch: current_epoch,
-        metadata: None,
-    })
+        plan,
+        current_state,
+        current_epoch,
+        None,
+    ))
 }

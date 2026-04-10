@@ -1,23 +1,19 @@
-use std::{cmp::Ordering, collections::HashMap, sync::Arc};
+use std::{cmp::Ordering, collections::HashMap};
 
 use native_core::{
-    errors::{LeibnizError, LeibnizResult},
+    errors::LeibnizResult,
     numerics::math::norm3,
     optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
     transfers::{
         LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
-        TransferPath,
+        TransferPath, TransferRequest, TransferService, TransferSpec, TransferStrategySpec,
         flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby},
-        kepler::{
-            ic2par_ta, par2ic, propagate_keplerian_elements, true_anomaly_to_eccentric_anomaly,
-        },
+        kepler::{ic2par_ta, par2ic, true_anomaly_to_eccentric_anomaly},
         mga::{
-            BodyEphemerisTable, EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions,
-            MgaConstraintDefinition, MgaCustomTargetSpec, MgaFamilySearchOptions, MgaMissionMode,
-            MgaOptimizeOptions, MgaProblemDefinition, MgaResult, MgaStateProvider,
-            MgaTrajectoryModel, MgaVariableBounds, SequenceSpec, SharedStateProvider,
-            advanced::MgaKernelProblem, enumerate_sequences, optimize_problem_with_provider,
-            propagation::sample_two_body_segment,
+            EnumerationConfig, MgaAlgorithmKind, MgaAlgorithmOptions, MgaConstraintDefinition,
+            MgaFamilySearchOptions, MgaMissionMode, MgaOptimizeOptions, MgaProblemDefinition,
+            MgaTrajectoryModel, MgaVariableBounds, enumerate_sequences,
+            optimize_problem_with_provider, propagation::sample_two_body_segment,
         },
         tisserand::{TisserandBodySpec, compute_multi_body_grids},
     },
@@ -30,18 +26,18 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 
+use super::transfer_mga::{
+    build_mga_solution, parse_custom_target_spec, parse_ephemeris_tables, sequence_from_indices,
+    sequence_from_names,
+};
 use crate::{
-    bindings::{
-        body_ephemeris::py_dict_to_body_ephemeris_table, common::to_py_err,
-        py_arrays::flat_to_pyarray2,
-    },
+    bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
     types::{
         context::PyContext,
         transfer::{
             DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution, LambertTransferSolution,
-            MgaDecisionVector, MgaGlobalResult, MgaLeg, MgaOptimizeResult, MgaPropagationResult,
-            MgaSequenceEnumResult, MgaSolution, MgaSolutionFlyby, PorkchopResult,
-            TisserandBodyGrid, TisserandContour,
+            MgaGlobalResult, MgaOptimizeResult, MgaPropagationResult, MgaSequenceEnumResult,
+            MgaSolution, PorkchopResult, TisserandBodyGrid, TisserandContour,
         },
     },
 };
@@ -103,7 +99,7 @@ fn read_state_vec6(label: &str, values: &[f64]) -> PyResult<[f64; 6]> {
     Ok(out)
 }
 
-fn normalize_body_id(value: &str) -> String {
+pub(super) fn normalize_body_id(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }
 
@@ -123,318 +119,8 @@ fn extract_optional_vec_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Opt
     }
 }
 
-fn sequence_from_names(
-    sequence: Vec<String>,
-    ephemeris: &[BodyEphemerisTable],
-    custom_target: Option<&PyCustomTargetState>,
-) -> PyResult<(SequenceSpec, Vec<String>)> {
-    let normalized: Vec<String> = sequence
-        .into_iter()
-        .map(|body| normalize_body_id(&body))
-        .collect();
-    if normalized.len() < 2 {
-        return Err(PyValueError::new_err(
-            "sequence must have at least 2 bodies",
-        ));
-    }
-
-    let mut index_by_body = HashMap::with_capacity(ephemeris.len());
-    for (idx, table) in ephemeris.iter().enumerate() {
-        index_by_body.insert(normalize_body_id(&table.body_id), idx);
-    }
-    if let Some(custom_target) = custom_target {
-        index_by_body.insert(custom_target.spec.body_id.clone(), custom_target.body_index);
-        index_by_body.insert("custom_target".to_string(), custom_target.body_index);
-    }
-
-    let mut body_indices = Vec::with_capacity(normalized.len());
-    for body in &normalized {
-        let idx = index_by_body.get(body).copied().ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "sequence body '{body}' missing from ephemeris tables"
-            ))
-        })?;
-        body_indices.push(idx);
-    }
-
-    Ok((SequenceSpec { body_indices }, normalized))
-}
-
-fn sequence_from_indices(
-    body_indices: Vec<usize>,
-    ephemeris: &[BodyEphemerisTable],
-    custom_target: Option<&PyCustomTargetState>,
-) -> PyResult<(SequenceSpec, Vec<String>)> {
-    if body_indices.len() < 2 {
-        return Err(PyValueError::new_err(
-            "sequence must have at least 2 bodies",
-        ));
-    }
-
-    let mut body_ids = Vec::with_capacity(body_indices.len());
-    for &idx in &body_indices {
-        if let Some(table) = ephemeris.get(idx) {
-            body_ids.push(normalize_body_id(&table.body_id));
-            continue;
-        }
-        if let Some(custom_target) = custom_target
-            && idx == custom_target.body_index
-        {
-            body_ids.push(custom_target.spec.body_id.clone());
-            continue;
-        }
-        return Err(PyValueError::new_err(format!(
-            "sequence body index {idx} is out of range"
-        )));
-    }
-
-    Ok((SequenceSpec { body_indices }, body_ids))
-}
-
-#[derive(Debug, Clone)]
-struct PyExactStateProvider {
-    bodies: Vec<BodyEphemerisTable>,
-    custom_target: Option<PyCustomTargetState>,
-}
-
-#[derive(Debug, Clone)]
-struct CustomTargetOrbit {
-    epoch: f64,
-    keplerian: [f64; 6],
-}
-
-impl CustomTargetOrbit {
-    fn state_at(&self, et: f64) -> [f64; 6] {
-        const AU_KM: f64 = 149_597_870.66;
-        const MU_SUN: f64 = 1.327_124_28e11;
-        const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
-
-        let a_km = self.keplerian[0] * AU_KM;
-        let e = self.keplerian[1];
-        let i = self.keplerian[2] * DEG2RAD;
-        let raan = self.keplerian[3] * DEG2RAD;
-        let aop = self.keplerian[4] * DEG2RAD;
-        let mean_anomaly_0 = self.keplerian[5] * DEG2RAD;
-        let dt = et - self.epoch;
-
-        let (r, v) =
-            propagate_keplerian_elements(a_km, e, i, raan, aop, mean_anomaly_0, dt, MU_SUN);
-        [r[0], r[1], r[2], v[0], v[1], v[2]]
-    }
-}
-
-#[derive(Debug, Clone)]
-struct PyCustomTargetState {
-    spec: MgaCustomTargetSpec,
-    orbit: CustomTargetOrbit,
-    body_index: usize,
-}
-
-impl PyExactStateProvider {
-    fn new(bodies: Vec<BodyEphemerisTable>, custom_target: Option<PyCustomTargetState>) -> Self {
-        Self {
-            bodies,
-            custom_target,
-        }
-    }
-
-    fn has_tabulated_state(body: &BodyEphemerisTable) -> bool {
-        let n = body.times.len();
-        n > 0 && body.positions.len() == n * 3 && body.velocities.len() == n * 3
-    }
-}
-
-impl MgaStateProvider for PyExactStateProvider {
-    fn body(&self, idx: usize) -> LeibnizResult<&BodyEphemerisTable> {
-        self.bodies
-            .get(idx)
-            .ok_or_else(|| LeibnizError::validation(format!("body index {idx} is out of range")))
-    }
-
-    fn state_at(&self, idx: usize, et: f64) -> LeibnizResult<[f64; 6]> {
-        if let Some(custom_target) = &self.custom_target
-            && idx == custom_target.body_index
-        {
-            return Ok(custom_target.orbit.state_at(et));
-        }
-
-        let body = self.body(idx)?;
-        if Self::has_tabulated_state(body) {
-            return Ok(body.state_at(et));
-        }
-
-        let body_id = body.body_id.clone();
-        Python::attach(|py| -> LeibnizResult<[f64; 6]> {
-            let astro = PyModule::import(py, "leibniz.astro")
-                .map_err(|e| LeibnizError::External(Box::new(e)))?;
-            let raw = astro
-                .getattr("get_body_state")
-                .map_err(|e| LeibnizError::External(Box::new(e)))?
-                .call1((body_id.as_str(), et))
-                .map_err(|e| LeibnizError::External(Box::new(e)))?;
-            let values = raw
-                .extract::<Vec<f64>>()
-                .map_err(|e| LeibnizError::External(Box::new(e)))?;
-            if values.len() != 6 || values.iter().any(|value| !value.is_finite()) {
-                return Err(LeibnizError::validation(
-                    "get_body_state() must return 6 finite values",
-                ));
-            }
-            Ok([
-                values[0], values[1], values[2], values[3], values[4], values[5],
-            ])
-        })
-    }
-}
-
 fn seconds_bounds_from_days(bounds_days: [f64; 2]) -> [f64; 2] {
     [bounds_days[0] * 86_400.0, bounds_days[1] * 86_400.0]
-}
-
-fn build_mga_solution(
-    result: &MgaResult,
-    sequence_body_ids: &[String],
-    ephemeris: &[BodyEphemerisTable],
-    feasible: bool,
-) -> MgaSolution {
-    let is_mgadsm = matches!(result.trajectory_model, MgaTrajectoryModel::Mgadsm);
-
-    let tof_days: Vec<f64> = result
-        .decision
-        .tof
-        .iter()
-        .map(|tof| tof.raw() / 86_400.0)
-        .collect();
-    let total_tof_days = tof_days.iter().sum::<f64>();
-
-    let decision = if is_mgadsm {
-        MgaDecisionVector {
-            t0: Some(result.decision.t0.raw()),
-            launch_vinf: Some(result.decision.launch_vinf.raw()),
-            launch_dir_u: Some(result.decision.launch_dir_u),
-            launch_dir_v: Some(result.decision.launch_dir_v),
-            tof_days: tof_days.clone(),
-            alpha: Some(result.decision.alpha.clone()),
-            periapsis_radius_km: Some(result.decision.rp.iter().map(|v| v.raw()).collect()),
-            gamma_rad: Some(result.decision.gamma.clone()),
-        }
-    } else {
-        MgaDecisionVector {
-            t0: Some(result.decision.t0.raw()),
-            launch_vinf: None,
-            launch_dir_u: None,
-            launch_dir_v: None,
-            tof_days: tof_days.clone(),
-            alpha: None,
-            periapsis_radius_km: None,
-            gamma_rad: None,
-        }
-    };
-
-    let legs: Vec<MgaLeg> = result
-        .legs
-        .iter()
-        .enumerate()
-        .map(|(idx, leg)| {
-            let (dsm_epoch, alpha, dsm_state_pre, dsm_state_post, dsm_delta_v) = if is_mgadsm {
-                (
-                    Some(leg.dsm_epoch),
-                    Some(leg.alpha),
-                    Some(leg.dsm_state_pre.to_vec()),
-                    Some(leg.dsm_state_post.to_vec()),
-                    Some(leg.dsm_delta_v.to_vec()),
-                )
-            } else {
-                (None, None, None, None, None)
-            };
-            MgaLeg {
-                departure_body: sequence_body_ids.get(idx).cloned().unwrap_or_default(),
-                arrival_body: sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
-                departure_epoch: leg.departure_epoch,
-                arrival_epoch: leg.arrival_epoch,
-                dsm_epoch,
-                alpha,
-                dsm_state_pre,
-                dsm_state_post,
-                dsm_delta_v,
-                tof_days: leg.tof_seconds / 86_400.0,
-                revolutions: leg.family.revolutions,
-                path: leg.family.path.as_str().to_owned(),
-                branch: leg.family.branch.as_str().to_owned(),
-                departure_state: leg.departure_state.to_vec(),
-                arrival_state: leg.arrival_state.to_vec(),
-                v_inf_dep: leg.v_inf_dep.to_vec(),
-                v_inf_arr: leg.v_inf_arr.to_vec(),
-                v_inf_dep_mag: norm3(leg.v_inf_dep),
-                v_inf_arr_mag: norm3(leg.v_inf_arr),
-                dsm_dv: leg.dsm_dv_mag,
-                feasible: leg.feasible,
-            }
-        })
-        .collect();
-
-    let flybys: Vec<MgaSolutionFlyby> = result
-        .flybys
-        .iter()
-        .enumerate()
-        .map(|(idx, flyby)| {
-            let fallback_body = ephemeris
-                .get(flyby.body_index)
-                .map(|body| normalize_body_id(&body.body_id))
-                .unwrap_or_default();
-            let body_id = sequence_body_ids
-                .get(idx + 1)
-                .cloned()
-                .unwrap_or(fallback_body);
-            let periapsis_altitude = ephemeris
-                .get(flyby.body_index)
-                .map(|body| flyby.periapsis_radius - body.radius_km);
-            let gamma_rad = if is_mgadsm { Some(flyby.gamma) } else { None };
-            MgaSolutionFlyby {
-                body: body_id,
-                body_index: flyby.body_index,
-                epoch: flyby.epoch,
-                body_state: flyby.body_state.to_vec(),
-                v_inf_in: flyby.v_inf_in.to_vec(),
-                v_inf_out: flyby.v_inf_out.to_vec(),
-                v_inf_in_mag: norm3(flyby.v_inf_in),
-                v_inf_out_mag: norm3(flyby.v_inf_out),
-                periapsis_radius_km: flyby.periapsis_radius,
-                periapsis_altitude_km: periapsis_altitude,
-                gamma_rad,
-                delta_v: flyby.delta_v,
-                turning_angle_rad: flyby.turning_angle,
-                turning_angle_deg: flyby.turning_angle.to_degrees(),
-                eccentricity: flyby.eccentricity,
-                semi_major_axis_km: flyby.semi_major_axis,
-                impact_parameter_km: flyby.impact_parameter,
-                feasible: flyby.feasible,
-            }
-        })
-        .collect();
-
-    MgaSolution {
-        trajectory_model: result.trajectory_model.as_str().to_owned(),
-        mission_mode: result.mission_mode.as_str().to_owned(),
-        feasible,
-        total_dv: result.total_dv,
-        onboard_dv: result.onboard_dv,
-        departure_dv: result.departure_dv,
-        arrival_dv: result.arrival_dv,
-        total_dsm_dv: result.total_dsm_dv,
-        launch_vinf: result.launch_vinf,
-        c3_departure: result.c3_departure,
-        v_inf_arrival: result.v_inf_arrival,
-        launch_epoch: result.t0,
-        tof_days,
-        total_tof_days,
-        encounter_epochs: Some(result.encounter_epochs.clone()),
-        decision,
-        legs,
-        flybys,
-        departure_state: result.departure_state.to_vec(),
-        arrival_state: result.arrival_state.to_vec(),
-    }
 }
 
 #[pyfunction]
@@ -508,57 +194,41 @@ fn solve_lambert_transfer(
     branch: &str,
     ctx: &PyContext,
 ) -> PyResult<LambertTransferSolution> {
-    let ctx = ctx.inner;
-    let registry = ctx.bodies();
-
-    let cb_name = match central_body {
-        Some(name) => name.to_owned(),
-        None => registry.infer_central_body(departure_body, arrival_body),
-    };
-
-    let dep = registry.get(departure_body).ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "departure body '{departure_body}' not found in registry"
-        ))
-    })?;
-    let arr = registry.get(arrival_body).ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "arrival body '{arrival_body}' not found in registry"
-        ))
-    })?;
-    let cb = registry.get(&cb_name).ok_or_else(|| {
-        PyValueError::new_err(format!("central body '{cb_name}' not found in registry"))
-    })?;
-
-    let dep_state = dep
-        .state_at(departure_et, cb, "ECLIPJ2000", &ctx)
-        .map_err(to_py_err)?;
-    let arr_state = arr
-        .state_at(arrival_et, cb, "ECLIPJ2000", &ctx)
-        .map_err(to_py_err)?;
-
-    let tof_seconds = arrival_et - departure_et;
-    let mu = cb.mu_km3_s2;
-
     let path = TransferPath::parse(path)
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
         .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
-
-    let request = LambertRequest::from_spec(LambertSpec {
-        r1: [dep_state[0], dep_state[1], dep_state[2]],
-        r2: [arr_state[0], arr_state[1], arr_state[2]],
-        tof_seconds,
+    let request = TransferRequest::from_spec(TransferSpec::lambert_body_lookup(
+        departure_body.into(),
+        arrival_body.into(),
+        departure_et,
+        arrival_et,
+        central_body.map(|body| body.to_string()),
         revolutions,
-        mu,
         prograde,
         path,
         branch,
-    })
+    ))
     .map_err(to_py_err)?;
-    let solution = py
-        .detach(move || LambertService::solve(request))
+    let result = py
+        .detach(move || TransferService::run_with_context(request, ctx.inner))
         .map_err(to_py_err)?;
+    let solution = result.lambert_solution().ok_or_else(|| {
+        PyValueError::new_err("transfer service did not return a Lambert solution")
+    })?;
+    let departure_state = result.resolved_departure_state().ok_or_else(|| {
+        PyValueError::new_err("transfer service did not return a departure state")
+    })?;
+    let arrival_state = result
+        .resolved_arrival_state()
+        .ok_or_else(|| PyValueError::new_err("transfer service did not return an arrival state"))?;
+    let mu = result.resolved_mu().ok_or_else(|| {
+        PyValueError::new_err("transfer service did not return a gravitational parameter")
+    })?;
+    let central_body = result
+        .resolved_central_body()
+        .ok_or_else(|| PyValueError::new_err("transfer service did not return a central body"))?
+        .to_owned();
 
     Ok(LambertTransferSolution {
         v1: solution.v1,
@@ -569,10 +239,10 @@ fn solve_lambert_transfer(
         path: path.as_str().to_owned(),
         branch: branch.as_str().to_owned(),
         revolutions,
-        departure_state: dep_state,
-        arrival_state: arr_state,
+        departure_state,
+        arrival_state,
         mu,
-        central_body: cb_name,
+        central_body,
     })
 }
 
@@ -603,64 +273,35 @@ fn solve_porkchop_transfer<'py>(
     branch: &str,
     ctx: &PyContext,
 ) -> PyResult<PorkchopResult> {
-    let ctx = ctx.inner;
-    let registry = ctx.bodies();
-
-    let cb_name = match central_body {
-        Some(name) => name.to_owned(),
-        None => registry.infer_central_body(departure_body, arrival_body),
-    };
-
-    let dep = registry.get(departure_body).ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "departure body '{departure_body}' not found in registry"
-        ))
-    })?;
-    let arr = registry.get(arrival_body).ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "arrival body '{arrival_body}' not found in registry"
-        ))
-    })?;
-    let cb = registry.get(&cb_name).ok_or_else(|| {
-        PyValueError::new_err(format!("central body '{cb_name}' not found in registry"))
-    })?;
-
     let deps_slice = departure_epochs.as_slice()?;
     let arrs_slice = arrival_epochs.as_slice()?;
-
-    let dep_states = dep
-        .states_at(deps_slice, cb, "ECLIPJ2000", &ctx)
-        .map_err(to_py_err)?;
-    let arr_states = arr
-        .states_at(arrs_slice, cb, "ECLIPJ2000", &ctx)
-        .map_err(to_py_err)?;
-
-    let mu = cb.mu_km3_s2;
-
     let path = TransferPath::parse(path)
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
         .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
-
-    let request = LambertPorkchopRequest {
-        departure_states: dep_states,
-        arrival_states: arr_states,
-        departures: deps_slice.to_vec(),
-        arrivals: arrs_slice.to_vec(),
-        mu,
+    let request = TransferRequest::from_spec(TransferSpec::lambert_porkchop_body_lookup(
+        departure_body.into(),
+        arrival_body.into(),
+        deps_slice.to_vec(),
+        arrs_slice.to_vec(),
+        central_body.map(|body| body.to_string()),
         revolutions,
         prograde,
         path,
         branch,
-    };
-    let solution = py
-        .detach(move || native_core::transfers::lambert::porkchop::solve_porkchop(request))
+    ))
+    .map_err(to_py_err)?;
+    let result = py
+        .detach(move || TransferService::run_with_context(request, ctx.inner))
         .map_err(to_py_err)?;
+    let solution = result.lambert_porkchop_solution().ok_or_else(|| {
+        PyValueError::new_err("transfer service did not return a porkchop solution")
+    })?;
 
     Ok(PorkchopResult {
-        c3_departure_flat: solution.c3_departure_grid,
-        v_inf_arrival_flat: solution.v_inf_arrival_grid,
-        tof_days_flat: solution.tof_days_grid,
+        c3_departure_flat: solution.c3_departure_grid.clone(),
+        v_inf_arrival_flat: solution.v_inf_arrival_grid.clone(),
+        tof_days_flat: solution.tof_days_grid.clone(),
         n_departures: solution.n_departures,
         n_arrivals: solution.n_arrivals,
         feasible_count: solution.feasible_count,
@@ -682,27 +323,28 @@ fn compute_flyby_transfer<'py>(
     beta: f64,
     ctx: &PyContext,
 ) -> PyResult<FlybyResult> {
-    let ctx = ctx.inner;
-    let registry = ctx.bodies();
-    let body_data = registry
-        .get(body)
-        .ok_or_else(|| PyValueError::new_err(format!("body '{body}' not found in registry")))?;
-
-    let r_p = periapsis_radius_km.unwrap_or_else(|| body_data.min_flyby_radius_km());
-    let mu = body_data.mu_km3_s2;
-
     let v_inf = read_vec3("v_inf_in", v_inf_in)?;
-    let result = unpowered_flyby(v_inf, r_p, beta, mu).map_err(to_py_err)?;
+    let request = TransferRequest::from_spec(TransferSpec::flyby_body_lookup(
+        body.into(),
+        v_inf,
+        periapsis_radius_km,
+        beta,
+    ))
+    .map_err(to_py_err)?;
+    let result = TransferService::run_with_context(request, ctx.inner).map_err(to_py_err)?;
+    let flyby = result
+        .flyby_result()
+        .ok_or_else(|| PyValueError::new_err("transfer service did not return a flyby result"))?;
 
     Ok(FlybyResult {
         v_inf_mag: norm3(v_inf),
-        v_inf_out: result.v_inf_out,
-        turning_angle_rad: result.turning_angle,
-        turning_angle_deg: result.turning_angle.to_degrees(),
-        eccentricity: result.eccentricity,
-        semi_major_axis_km: result.semi_major_axis,
-        periapsis_radius_km: result.periapsis_radius,
-        impact_parameter_km: result.impact_parameter,
+        v_inf_out: flyby.v_inf_out,
+        turning_angle_rad: flyby.turning_angle,
+        turning_angle_deg: flyby.turning_angle.to_degrees(),
+        eccentricity: flyby.eccentricity,
+        semi_major_axis_km: flyby.semi_major_axis,
+        periapsis_radius_km: flyby.periapsis_radius,
+        impact_parameter_km: flyby.impact_parameter,
     })
 }
 
@@ -717,41 +359,27 @@ fn compute_tisserand_grids_transfer<'py>(
     colors: Option<Vec<String>>,
     ctx: &PyContext,
 ) -> PyResult<Vec<TisserandBodyGrid>> {
-    let ctx = ctx.inner;
-    let registry = ctx.bodies();
-
-    let mut body_specs = Vec::with_capacity(body_names.len());
-    let mut body_colors = Vec::with_capacity(body_names.len());
-
-    for (idx, name) in body_names.iter().enumerate() {
-        let body_data = registry
-            .get(name)
-            .ok_or_else(|| PyValueError::new_err(format!("body '{name}' not found in registry")))?;
-
-        if body_data.physical.semi_major_axis_km <= 0.0 {
-            continue;
-        }
-
-        body_specs.push(TisserandBodySpec {
-            body_id: body_data.key.clone(),
-            semi_major_axis_km: body_data.physical.semi_major_axis_km,
-            mu_body: body_data.mu_km3_s2,
-            radius_km: body_data.radius_km,
-        });
-
-        let color = colors
-            .as_ref()
-            .and_then(|c| c.get(idx))
-            .cloned()
-            .unwrap_or_else(|| "#888888".to_owned());
-        body_colors.push(color);
-    }
-
-    let grids =
-        py.detach(move || compute_multi_body_grids(&body_specs, v_inf_range, n_vinf, n_points));
+    let request = TransferRequest::from_spec(TransferSpec::tisserand_body_lookup(
+        body_names.clone(),
+        v_inf_range,
+        n_vinf,
+        n_points,
+    ))
+    .map_err(to_py_err)?;
+    let result = py
+        .detach(move || TransferService::run_with_context(request, ctx.inner))
+        .map_err(to_py_err)?;
+    let grids = result
+        .tisserand_grids()
+        .ok_or_else(|| PyValueError::new_err("transfer service did not return Tisserand grids"))?;
 
     let mut out = Vec::new();
-    for (grid, color) in grids.iter().zip(body_colors.iter()) {
+    for (idx, grid) in grids.iter().enumerate() {
+        let color = colors
+            .as_ref()
+            .and_then(|palette| palette.get(idx))
+            .cloned()
+            .unwrap_or_else(|| "#888888".to_owned());
         let contours: Vec<TisserandContour> = grid
             .contour_lines
             .iter()
@@ -764,7 +392,7 @@ fn compute_tisserand_grids_transfer<'py>(
             .collect();
         out.push(TisserandBodyGrid {
             body_id: grid.body_id.clone(),
-            color: color.clone(),
+            color,
             contours,
         });
     }
@@ -827,100 +455,6 @@ fn solve_lambert_porkchop<'py>(
         best_v_inf_arrival: solution.best_v_inf_arrival,
         best_tof_days: solution.best_tof_days,
     })
-}
-
-/// Parse a list of body definition dicts from Python into Rust BodyEphemerisTable.
-///
-/// Each real-body dict must have: body_id (str), mu (float), radius_km (float),
-/// soi_radius_km (float), and min_flyby_altitude_km (float). `times`,
-/// `positions`, and `velocities` are optional table-sample fields for
-/// precomputed body states.
-fn parse_ephemeris_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphemerisTable>> {
-    let mut tables = Vec::with_capacity(py_list.len());
-    for item in py_list.iter() {
-        let d: &Bound<'_, PyDict> = item.cast()?;
-        tables.push(py_dict_to_body_ephemeris_table(d)?);
-    }
-    Ok(tables)
-}
-
-fn parse_custom_target(
-    dict: &Bound<'_, PyDict>,
-) -> PyResult<(MgaCustomTargetSpec, CustomTargetOrbit)> {
-    let body_id: String = dict
-        .get_item("body_id")?
-        .map(|value| value.extract())
-        .transpose()?
-        .unwrap_or_else(|| "custom_target".to_string());
-    let epoch: f64 = dict
-        .get_item("epoch")?
-        .ok_or_else(|| PyValueError::new_err("custom_target missing 'epoch'"))?
-        .extract()?;
-    let keplerian_vec: Vec<f64> = dict
-        .get_item("keplerian")?
-        .ok_or_else(|| PyValueError::new_err("custom_target missing 'keplerian'"))?
-        .extract()?;
-    if keplerian_vec.len() != 6 {
-        return Err(PyValueError::new_err(
-            "custom_target.keplerian must have exactly 6 elements",
-        ));
-    }
-    let mut keplerian = [0.0_f64; 6];
-    for (idx, value) in keplerian_vec.into_iter().enumerate() {
-        if !value.is_finite() {
-            return Err(PyValueError::new_err(
-                "custom_target.keplerian must contain only finite values",
-            ));
-        }
-        keplerian[idx] = value;
-    }
-    let mu: f64 = dict
-        .get_item("mu")?
-        .map(|value| value.extract())
-        .transpose()?
-        .unwrap_or(0.0);
-    let radius_km: f64 = dict
-        .get_item("radius_km")?
-        .map(|value| value.extract())
-        .transpose()?
-        .unwrap_or(0.0);
-    let min_flyby_altitude_km: f64 = dict
-        .get_item("min_flyby_altitude_km")?
-        .map(|value| value.extract())
-        .transpose()?
-        .unwrap_or(0.0);
-
-    let normalized = normalize_body_id(&body_id);
-    Ok((
-        MgaCustomTargetSpec {
-            body_id: normalized.clone(),
-            keplerian,
-            epoch,
-            mu,
-            radius_km,
-            min_flyby_altitude_km,
-        },
-        CustomTargetOrbit { epoch, keplerian },
-    ))
-}
-
-fn is_custom_target_name(name: &str, custom_target_body_id: Option<&str>) -> bool {
-    let normalized = normalize_body_id(name);
-    normalized == "custom_target"
-        || custom_target_body_id.is_some_and(|body_id| normalized == normalize_body_id(body_id))
-}
-
-fn build_mga_problem_definition(
-    sequence: SequenceSpec,
-    options: MgaOptimizeOptions,
-    variable_bounds: MgaVariableBounds,
-    constraints: MgaConstraintDefinition,
-    provider: SharedStateProvider,
-    custom_target: Option<&PyCustomTargetState>,
-) -> LeibnizResult<MgaProblemDefinition> {
-    let mut kernel: MgaKernelProblem = (sequence, options).into();
-    kernel.custom_target = custom_target.map(|target| target.spec.clone());
-    MgaProblemDefinition::new(kernel, variable_bounds, constraints, provider)
 }
 
 #[pyfunction]
@@ -1004,16 +538,12 @@ fn solve_mga_global<'py>(
     seed: u64,
 ) -> PyResult<MgaGlobalResult> {
     let ephemeris = parse_ephemeris_tables(ephemeris_tables)?;
-    let custom_target = custom_target
-        .map(parse_custom_target)
-        .transpose()?
-        .map(|(spec, orbit)| PyCustomTargetState {
-            spec,
-            orbit,
-            body_index: ephemeris.len(),
-        });
-    let (sequence, sequence_body_ids) =
-        sequence_from_indices(body_indices, &ephemeris, custom_target.as_ref())?;
+    let custom_target = custom_target.map(parse_custom_target_spec).transpose()?;
+    let (sequence, sequence_body_ids) = sequence_from_indices(
+        body_indices,
+        &ephemeris,
+        custom_target.as_ref().map(|target| target.body_id.as_str()),
+    )?;
     let trajectory_model = MgaTrajectoryModel::parse(trajectory_model)
         .ok_or_else(|| PyValueError::new_err("trajectory_model must be one of: mgadsm, mga"))?;
     let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
@@ -1037,11 +567,7 @@ fn solve_mga_global<'py>(
         gamma_bounds_per_flyby.as_deref(),
     )
     .map_err(to_py_err)?;
-    let provider: SharedStateProvider = Arc::new(PyExactStateProvider::new(
-        ephemeris.clone(),
-        custom_target.clone(),
-    ));
-    let problem = build_mga_problem_definition(
+    let problem = MgaProblemDefinition::from_explicit_ephemeris(
         sequence,
         MgaOptimizeOptions {
             trajectory_model,
@@ -1057,8 +583,8 @@ fn solve_mga_global<'py>(
             max_c3,
             max_arrival_vinf,
         },
-        provider.clone(),
-        custom_target.as_ref(),
+        ephemeris.clone(),
+        custom_target.clone(),
     )
     .map_err(to_py_err)?;
 
@@ -1273,16 +799,12 @@ fn solve_mga<'py>(
     seed: u64,
 ) -> PyResult<MgaOptimizeResult> {
     let ephemeris = parse_ephemeris_tables(ephemeris_tables)?;
-    let custom_target = custom_target
-        .map(parse_custom_target)
-        .transpose()?
-        .map(|(spec, orbit)| PyCustomTargetState {
-            spec,
-            orbit,
-            body_index: ephemeris.len(),
-        });
-    let (sequence_spec, sequence_body_ids) =
-        sequence_from_names(sequence, &ephemeris, custom_target.as_ref())?;
+    let custom_target = custom_target.map(parse_custom_target_spec).transpose()?;
+    let (sequence_spec, sequence_body_ids) = sequence_from_names(
+        sequence,
+        &ephemeris,
+        custom_target.as_ref().map(|target| target.body_id.as_str()),
+    )?;
     let trajectory_model = MgaTrajectoryModel::parse(trajectory_model)
         .ok_or_else(|| PyValueError::new_err("trajectory_model must be one of: mgadsm, mga"))?;
     let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
@@ -1314,11 +836,7 @@ fn solve_mga<'py>(
         gamma_bounds_per_flyby.as_deref(),
     )
     .map_err(to_py_err)?;
-    let provider: SharedStateProvider = Arc::new(PyExactStateProvider::new(
-        ephemeris.clone(),
-        custom_target.clone(),
-    ));
-    let problem = build_mga_problem_definition(
+    let problem = MgaProblemDefinition::from_explicit_ephemeris(
         sequence_spec,
         MgaOptimizeOptions {
             trajectory_model,
@@ -1334,8 +852,8 @@ fn solve_mga<'py>(
             max_c3,
             max_arrival_vinf,
         },
-        provider.clone(),
-        custom_target.as_ref(),
+        ephemeris.clone(),
+        custom_target.clone(),
     )
     .map_err(to_py_err)?;
 
@@ -1501,69 +1019,6 @@ fn solve_mga_transfer<'py>(
     ephemeris_n_samples: usize,
     ctx: &PyContext,
 ) -> PyResult<MgaOptimizeResult> {
-    let ctx = ctx.inner;
-    let registry = ctx.bodies();
-
-    // Normalize body names
-    let normalized: Vec<String> = sequence.iter().map(|s| normalize_body_id(s)).collect();
-    if normalized.len() < 2 {
-        return Err(PyValueError::new_err(
-            "sequence must have at least 2 bodies",
-        ));
-    }
-
-    // Resolve central body
-    let cb_name = match central_body {
-        Some(name) => name.to_ascii_lowercase(),
-        None => registry.infer_central_body(&normalized[0], &normalized[normalized.len() - 1]),
-    };
-    let cb = registry.get(&cb_name).ok_or_else(|| {
-        PyValueError::new_err(format!("central body '{cb_name}' not found in registry"))
-    })?;
-    let mu_central = mu_central.unwrap_or(cb.mu_km3_s2);
-
-    // Compute sample times: linspace from t_start to t_end
-    let t_start = t0_bounds[0];
-    let t_end = t0_bounds[0].max(t0_bounds[1]) + total_tof_upper_seconds;
-    let n_samples = ephemeris_n_samples.max(2);
-    let sample_times: Vec<f64> = (0..n_samples)
-        .map(|i| t_start + (t_end - t_start) * (i as f64) / ((n_samples - 1) as f64))
-        .collect();
-
-    let parsed_custom_target = custom_target.map(parse_custom_target).transpose()?;
-
-    // Collect unique body names (excluding "custom_target")
-    let unique_bodies: Vec<&str> = {
-        let mut seen = Vec::new();
-        for name in &normalized {
-            if !is_custom_target_name(
-                name,
-                parsed_custom_target
-                    .as_ref()
-                    .map(|(spec, _)| spec.body_id.as_str()),
-            ) && !seen.contains(&name.as_str())
-            {
-                seen.push(name.as_str());
-            }
-        }
-        seen
-    };
-
-    // Build ephemeris tables from registry + SPICE
-    let ephemeris = registry
-        .build_ephemeris_tables(&unique_bodies, &sample_times, &cb_name, "ECLIPJ2000", &ctx)
-        .map_err(to_py_err)?;
-    let custom_target = parsed_custom_target.map(|(spec, orbit)| PyCustomTargetState {
-        spec,
-        orbit,
-        body_index: ephemeris.len(),
-    });
-
-    // Build sequence spec from names
-    let (sequence_spec, sequence_body_ids) =
-        sequence_from_names(normalized, &ephemeris, custom_target.as_ref())?;
-
-    // Parse trajectory model and mission mode
     let trajectory_model = MgaTrajectoryModel::parse(trajectory_model)
         .ok_or_else(|| PyValueError::new_err("trajectory_model must be one of: mgadsm, mga"))?;
     let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
@@ -1571,59 +1026,6 @@ fn solve_mga_transfer<'py>(
             "mission_mode must be one of: orbit_insertion, total_dv_orbit_insertion, rendezvous, total_dv_rendezvous, asteroid_target, time2aus",
         )
     })?;
-
-    // Build bounds
-    let tof_bounds = seconds_bounds_from_days(tof_bounds_days);
-    let tof_bounds_per_leg = tof_bounds_per_leg_days.map(|bounds| {
-        bounds
-            .into_iter()
-            .map(seconds_bounds_from_days)
-            .collect::<Vec<_>>()
-    });
-    let total_tof_bounds = total_tof_bounds_days.map(seconds_bounds_from_days);
-    let variable_bounds = MgaVariableBounds::for_sequence(
-        trajectory_model,
-        &sequence_spec,
-        &ephemeris,
-        t0_bounds,
-        launch_vinf_bounds,
-        launch_dir_u_bounds,
-        launch_dir_v_bounds,
-        tof_bounds,
-        tof_bounds_per_leg.as_deref(),
-        alpha_bounds_per_leg.as_deref(),
-        rp_bounds_per_flyby.as_deref(),
-        gamma_bounds_per_flyby.as_deref(),
-    )
-    .map_err(to_py_err)?;
-
-    // Build provider and problem
-    let provider: SharedStateProvider = Arc::new(PyExactStateProvider::new(
-        ephemeris.clone(),
-        custom_target.clone(),
-    ));
-    let problem = build_mga_problem_definition(
-        sequence_spec,
-        MgaOptimizeOptions {
-            trajectory_model,
-            mission_mode,
-            departure_altitude_km: AltitudeKm::new(departure_altitude_km),
-            arrival_altitude_km: AltitudeKm::new(arrival_altitude_km),
-            arrival_eccentricity,
-            mu_central,
-        },
-        variable_bounds,
-        MgaConstraintDefinition {
-            total_tof_bounds,
-            max_c3,
-            max_arrival_vinf,
-        },
-        provider.clone(),
-        custom_target.as_ref(),
-    )
-    .map_err(to_py_err)?;
-
-    // Build algorithm options
     let algorithm_kind = MgaAlgorithmKind::parse(algorithm)
         .ok_or_else(|| PyValueError::new_err("algorithm must be one of: jde_sqp, mbh_sqp, sqp"))?;
     let sqp_options = SqpOptions {
@@ -1658,44 +1060,85 @@ fn solve_mga_transfer<'py>(
             seed,
         },
     };
+    let request = TransferRequest::from_spec(TransferSpec {
+        strategy: TransferStrategySpec::MgaNamedSequence {
+            sequence: sequence
+                .into_iter()
+                .map(|body| normalize_body_id(&body))
+                .collect(),
+            t0_bounds,
+            total_tof_upper_seconds,
+            central_body: central_body.map(|body| normalize_body_id(body)),
+            launch_vinf_bounds,
+            tof_bounds_days,
+            launch_dir_u_bounds,
+            launch_dir_v_bounds,
+            tof_bounds_per_leg_days,
+            alpha_bounds_per_leg,
+            rp_bounds_per_flyby,
+            gamma_bounds_per_flyby,
+            total_tof_bounds_days,
+            trajectory_model,
+            mission_mode,
+            custom_target: custom_target.map(parse_custom_target_spec).transpose()?,
+            departure_altitude_km,
+            arrival_altitude_km,
+            arrival_eccentricity,
+            max_c3,
+            max_arrival_vinf,
+            algorithm: algorithm_options,
+            mu_central,
+            ephemeris_n_samples,
+        },
+    })
+    .map_err(to_py_err)?;
+    let result = py
+        .detach(move || TransferService::run_with_context(request, ctx.inner))
+        .map_err(to_py_err)?;
+    let optimization = result.mga_optimization().ok_or_else(|| {
+        PyValueError::new_err("transfer service did not return an MGA optimization result")
+    })?;
+    let ephemeris = result.mga_ephemeris_tables().ok_or_else(|| {
+        PyValueError::new_err("transfer service did not retain MGA ephemeris metadata")
+    })?;
+    let sequence_body_ids = result.mga_sequence_body_ids().ok_or_else(|| {
+        PyValueError::new_err("transfer service did not retain MGA sequence identifiers")
+    })?;
 
-    // Optimize and collect results
-    let results = py.detach(move || optimize_problem_with_provider(&problem, &algorithm_options));
-    let mut feasible_results = results
+    let mut feasible_results = optimization
         .results
         .iter()
-        .filter(|result| result.feasible)
+        .filter(|candidate| candidate.feasible)
         .cloned()
         .collect::<Vec<_>>();
-    feasible_results.sort_by(|a, b| {
-        a.total_dv
-            .partial_cmp(&b.total_dv)
+    feasible_results.sort_by(|left, right| {
+        left.total_dv
+            .partial_cmp(&right.total_dv)
             .unwrap_or(Ordering::Equal)
     });
-
-    let solutions: Vec<MgaSolution> = feasible_results
+    let solutions = feasible_results
         .iter()
         .take(20)
-        .map(|r| build_mga_solution(r, &sequence_body_ids, &ephemeris, true))
-        .collect();
+        .map(|candidate| build_mga_solution(candidate, sequence_body_ids, ephemeris, true))
+        .collect::<Vec<_>>();
 
     Ok(MgaOptimizeResult {
-        sequence: sequence_body_ids,
+        sequence: sequence_body_ids.to_vec(),
         trajectory_model: trajectory_model.as_str().to_owned(),
         mission_mode: feasible_results
             .first()
-            .map(|r| r.mission_mode.as_str())
+            .map(|candidate| candidate.mission_mode.as_str())
             .unwrap_or(mission_mode.as_str())
             .to_owned(),
-        algorithm_used: results.algorithm_used,
+        algorithm_used: optimization.algorithm_used.clone(),
         solutions,
         best_dv: feasible_results
             .first()
-            .map(|r| r.total_dv)
+            .map(|candidate| candidate.total_dv)
             .unwrap_or(f64::INFINITY),
-        f_evals: results.f_evals,
-        family_assignments_considered: results.family_assignments_considered,
-        converged: results.converged && !feasible_results.is_empty(),
+        f_evals: optimization.f_evals,
+        family_assignments_considered: optimization.family_assignments_considered,
+        converged: optimization.converged && !feasible_results.is_empty(),
     })
 }
 
@@ -2134,134 +1577,208 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use native_core::transfers::mga::{BodyEphemerisTable, MgaCustomTargetSpec, MgaStateProvider};
+    use native_core::{
+        bodies::BodyRegistry, context::Context, errors::LeibnizResult, spice::SpiceBackend,
+    };
+    use numpy::{PyArray1, PyArrayMethods};
     use pyo3::{
         Python,
-        types::{PyDict, PyDictMethods, PyList, PyListMethods},
+        types::{PyAnyMethods, PyModule},
     };
 
-    use super::{
-        CustomTargetOrbit, PyCustomTargetState, PyExactStateProvider, parse_custom_target,
-        parse_ephemeris_tables, sequence_from_names,
-    };
+    use super::{register, solve_lambert, solve_lambert_transfer, solve_mga_transfer};
+    use crate::types::context::PyContext;
+
+    struct MockSpice;
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            fn absolute_state(body: &str, et: f64) -> LeibnizResult<[f64; 6]> {
+                match body {
+                    "10" => Ok([0.0; 6]),
+                    "3" | "399" => Ok([100_000.0 + et, 5_000.0, 0.0, 0.0, 30.0, 0.0]),
+                    "4" | "499" => Ok([10_000.0, 150_000.0 + 0.5 * et, 0.0, -20.0, 0.0, 0.0]),
+                    other => Err(native_core::errors::LeibnizError::validation(format!(
+                        "unsupported target {other}"
+                    ))),
+                }
+            }
+
+            let target_state = absolute_state(target, et)?;
+            let observer_state = absolute_state(observer, et)?;
+            Ok([
+                target_state[0] - observer_state[0],
+                target_state[1] - observer_state[1],
+                target_state[2] - observer_state[2],
+                target_state[3] - observer_state[3],
+                target_state[4] - observer_state[4],
+                target_state[5] - observer_state[5],
+            ])
+        }
+    }
+
+    fn test_context() -> PyContext {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(MockSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        PyContext {
+            inner: Context::new(spice, bodies),
+        }
+    }
 
     #[test]
-    fn parse_ephemeris_tables_rejects_missing_soi_radius_km_for_real_bodies() {
+    fn register_still_exports_transfer_entrypoints() {
         Python::initialize();
         Python::attach(|py| {
-            let table = PyDict::new(py);
-            table
-                .set_item("body_id", "earth")
-                .expect("body_id should be set");
-            table
-                .set_item("mu", 398_600.4418)
-                .expect("mu should be set");
-            table
-                .set_item("radius_km", 6_378.1366)
-                .expect("radius should be set");
-            table
-                .set_item("min_flyby_altitude_km", 300.0)
-                .expect("flyby altitude should be set");
+            let module = PyModule::new(py, "_test_transfers").unwrap();
+            register(&module.as_borrowed()).unwrap();
+            for name in [
+                "solve_lambert",
+                "solve_lambert_transfer",
+                "solve_porkchop_transfer",
+                "solve_mga_transfer",
+            ] {
+                assert!(module.getattr(name).is_ok(), "missing export {name}");
+            }
+        });
+    }
 
-            let tables = PyList::empty(py);
-            tables.append(&table).expect("table should append");
+    #[test]
+    fn solve_lambert_keeps_explicit_numeric_utility_context_free() {
+        Python::initialize();
+        Python::attach(|py| {
+            let r1 = PyArray1::from_vec(py, vec![7000.0, 0.0, 0.0]);
+            let r2 = PyArray1::from_vec(py, vec![0.0, 9000.0, 0.0]);
 
-            let err = parse_ephemeris_tables(&tables)
-                .expect_err("real body tables must require soi_radius_km");
-            assert!(
-                err.to_string().contains("soi_radius_km"),
-                "expected soi_radius_km schema error, got: {err}"
+            let result = solve_lambert(
+                py,
+                r1.readonly(),
+                r2.readonly(),
+                3600.0,
+                398600.4418,
+                0,
+                true,
+                "short",
+                "right",
+            )
+            .expect("explicit numeric Lambert should remain a direct utility");
+
+            assert_eq!(result.revolutions, 0);
+            assert_eq!(result.path, "short");
+        });
+    }
+
+    #[test]
+    fn solve_lambert_transfer_uses_named_body_service_boundary() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let result = solve_lambert_transfer(
+                py, "earth", "mars", 0.0, 86_400.0, None, 0, true, "short", "right", &ctx,
+            )
+            .expect("named-body Lambert should execute through the transfer service");
+
+            assert_eq!(result.central_body, "sun");
+            assert!(result.mu.is_finite());
+            assert!(result.departure_state.iter().all(|value| value.is_finite()));
+            assert!(result.arrival_state.iter().all(|value| value.is_finite()));
+        });
+    }
+
+    #[test]
+    fn solve_mga_transfer_runs_without_python_body_state_fallback() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let result = solve_mga_transfer(
+                py,
+                vec!["earth".into(), "mars".into()],
+                [0.0, 0.0],
+                120.0 * 86_400.0,
+                None,
+                [0.0, 20.0],
+                [30.0, 120.0],
+                [0.0, 1.0],
+                [0.0, 1.0],
+                None,
+                None,
+                None,
+                None,
+                None,
+                "mga",
+                "total_dv_orbit_insertion",
+                None,
+                200.0,
+                300.0,
+                0.0,
+                None,
+                None,
+                0,
+                true,
+                false,
+                true,
+                false,
+                1,
+                "sqp",
+                None,
+                0,
+                1,
+                false,
+                1,
+                5,
+                1.0e-5,
+                1,
+                0.01,
+                0,
+                8,
+                &ctx,
+            )
+            .expect("named-body MGA should run through the transfer service without Python fallback state lookup");
+
+            assert_eq!(
+                result.sequence,
+                vec!["earth".to_string(), "mars".to_string()]
             );
         });
-    }
-
-    #[test]
-    fn parse_custom_target_returns_core_spec_and_orbit_without_fake_body_table() {
-        Python::initialize();
-        Python::attach(|py| {
-            let target = PyDict::new(py);
-            target
-                .set_item("body_id", "Custom_Target")
-                .expect("body_id should be set");
-            target
-                .set_item("epoch", 1234.5)
-                .expect("epoch should be set");
-            target
-                .set_item("keplerian", vec![1.0, 0.1, 2.0, 3.0, 4.0, 5.0])
-                .expect("keplerian should be set");
-            target.set_item("mu", 7.0).expect("mu should be set");
-            target
-                .set_item("radius_km", 8.0)
-                .expect("radius should be set");
-            target
-                .set_item("min_flyby_altitude_km", 9.0)
-                .expect("flyby altitude should be set");
-
-            let (spec, orbit) =
-                parse_custom_target(&target).expect("custom target should convert cleanly");
-
-            assert_eq!(spec.body_id, "custom_target");
-            assert_eq!(spec.epoch, 1234.5);
-            assert_eq!(spec.keplerian, [1.0, 0.1, 2.0, 3.0, 4.0, 5.0]);
-            assert_eq!(spec.mu, 7.0);
-            assert_eq!(spec.radius_km, 8.0);
-            assert_eq!(spec.min_flyby_altitude_km, 9.0);
-
-            assert_eq!(orbit.epoch, 1234.5);
-            assert_eq!(orbit.keplerian, [1.0, 0.1, 2.0, 3.0, 4.0, 5.0]);
-        });
-    }
-
-    #[test]
-    fn custom_target_uses_explicit_state_slot_instead_of_fake_body_table() {
-        let ephemeris = vec![BodyEphemerisTable {
-            body_id: "earth".into(),
-            mu: 398_600.4418,
-            radius_km: 6_378.1366,
-            soi_radius_km: 924_000.0,
-            min_flyby_altitude_km: 300.0,
-            times: vec![],
-            positions: vec![],
-            velocities: vec![],
-        }];
-        let custom_target = PyCustomTargetState {
-            spec: MgaCustomTargetSpec {
-                body_id: "custom_target".into(),
-                keplerian: [1.0, 0.1, 2.0, 3.0, 4.0, 5.0],
-                epoch: 1234.5,
-                mu: 7.0,
-                radius_km: 8.0,
-                min_flyby_altitude_km: 9.0,
-            },
-            orbit: CustomTargetOrbit {
-                epoch: 1234.5,
-                keplerian: [1.0, 0.1, 2.0, 3.0, 4.0, 5.0],
-            },
-            body_index: 1,
-        };
-
-        let (sequence, body_ids) = sequence_from_names(
-            vec!["earth".into(), "custom_target".into()],
-            &ephemeris,
-            Some(&custom_target),
-        )
-        .expect("custom target should resolve as a distinct sequence slot");
-        assert_eq!(
-            body_ids,
-            vec!["earth".to_string(), "custom_target".to_string()]
-        );
-        assert_eq!(sequence.body_indices, vec![0, 1]);
-
-        let provider = PyExactStateProvider::new(ephemeris, Some(custom_target.clone()));
-        assert!(
-            provider.body(custom_target.body_index).is_err(),
-            "custom target must not masquerade as a real body ephemeris table"
-        );
-        assert_eq!(
-            provider
-                .state_at(custom_target.body_index, custom_target.spec.epoch)
-                .expect("custom target state should come from explicit custom-target handling"),
-            custom_target.orbit.state_at(custom_target.spec.epoch)
-        );
     }
 }
