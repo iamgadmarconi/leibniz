@@ -23,5 +23,5 @@ pub use service::ManeuverOrchestrator;
 pub use types::{
     BurnFrame, BurnTrigger, CrossingDirection, EventBodyRef, EventCondition, EventTrigger,
     FiniteBurnDuration, FiniteBurnSpec, FrameOriginRef, FrameReference, ImpulsiveBurnSpec,
-    ManeuverCommand, ManeuverLeg, ManeuverPlan, ManeuverTrajectory,
+    ManeuverCommand, ManeuverPlan,
 };

@@ -28,22 +28,19 @@ pub(crate) struct SegmentResult {
 pub(crate) fn propagate_segment(
     model: &dyn DynamicsModel,
     y0: &[f64],
-    t_start: f64,
-    t_end: f64,
+    t_eval: &[f64],
     integrator: IntegratorConfig,
-    steps: usize,
     event: Option<&mut EventFn<'_>>,
     event_options: &EventOptions,
 ) -> LeibnizResult<SegmentResult> {
     let dim = model.dim();
-    let t_eval = linspace(t_start, t_end, steps);
 
     let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
     let result = integrators::dispatch(
         integrator,
         &mut rhs_cb,
         y0,
-        &t_eval,
+        t_eval,
         false,
         event,
         event_options,

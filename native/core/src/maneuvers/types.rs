@@ -519,68 +519,68 @@ impl PartialEq<FrameReference> for BurnFrame {
 
 /// A single leg of a propagated maneuver trajectory (between two burns).
 #[derive(Debug, Clone, PartialEq)]
-pub struct ManeuverLeg {
+pub(crate) struct ManeuverLeg {
     /// Time points (seconds) for this leg.
-    pub times: Vec<f64>,
+    pub(crate) times: Vec<f64>,
     /// Flattened state vectors (length = times.len() * dim).
-    pub states_flat: Vec<f64>,
+    pub(crate) states_flat: Vec<f64>,
     /// Flattened derivatives aligned with `states_flat`.
-    pub derivatives_flat: Vec<f64>,
+    pub(crate) derivatives_flat: Vec<f64>,
 }
 
 /// Summary of a finite burn execution inside a maneuver sequence.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FiniteBurnExecution {
+pub(crate) struct FiniteBurnExecution {
     /// Command index within the original maneuver plan.
-    pub command_index: usize,
+    pub(crate) command_index: usize,
     /// Epoch at which the finite burn started.
-    pub start_time: f64,
+    pub(crate) start_time: f64,
     /// Epoch at which the finite burn ended.
-    pub end_time: f64,
+    pub(crate) end_time: f64,
     /// Actual integrated burn duration in seconds.
-    pub actual_duration_s: f64,
+    pub(crate) actual_duration_s: f64,
     /// Propellant consumed during the burn.
-    pub fuel_consumed_kg: f64,
+    pub(crate) fuel_consumed_kg: f64,
     /// Achieved inertial delta-v magnitude across the burn segment.
-    pub achieved_delta_v: f64,
+    pub(crate) achieved_delta_v: f64,
 }
 
 /// Result of propagating a trajectory with maneuvers.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ManeuverTrajectory {
+pub(crate) struct ManeuverTrajectory {
     /// Trajectory legs between burns.
-    pub legs: Vec<ManeuverLeg>,
+    pub(crate) legs: Vec<ManeuverLeg>,
     /// Symbolic burn commands that were applied.
-    pub burns: Vec<ImpulsiveBurnSpec>,
+    pub(crate) burns: Vec<ImpulsiveBurnSpec>,
     /// Execution epochs matching `burns` by index.
-    pub burn_epochs: Vec<f64>,
+    pub(crate) burn_epochs: Vec<f64>,
     /// Total delta-V (km/s).
-    pub total_delta_v: f64,
+    pub(crate) total_delta_v: f64,
     /// State vector after all propagation and burns are applied.
-    pub final_state: Vec<f64>,
+    pub(crate) final_state: Vec<f64>,
     /// Whether an event was detected during propagation.
-    pub event_hit: bool,
+    pub(crate) event_hit: bool,
     /// Time at which the event was detected (if any).
-    pub event_time: Option<f64>,
+    pub(crate) event_time: Option<f64>,
     /// State at the event crossing (if any).
-    pub event_state: Option<Vec<f64>>,
+    pub(crate) event_state: Option<Vec<f64>>,
     /// Edge direction of the event crossing (if any).
-    pub event_edge: Option<crate::events::EventEdge>,
+    pub(crate) event_edge: Option<crate::events::EventEdge>,
     /// Switching function value at the event crossing (if any).
-    pub event_value: Option<f64>,
+    pub(crate) event_value: Option<f64>,
     /// Accepted integration steps accumulated across maneuver segments.
-    pub accepted_steps: usize,
+    pub(crate) accepted_steps: usize,
     /// Rejected integration steps accumulated across maneuver segments.
-    pub rejected_steps: usize,
+    pub(crate) rejected_steps: usize,
     /// Indices of burns whose event triggers were never resolved.
-    pub unresolved_burns: Vec<usize>,
+    pub(crate) unresolved_burns: Vec<usize>,
     /// Metadata for executed finite burns.
-    pub finite_burns: Vec<FiniteBurnExecution>,
+    pub(crate) finite_burns: Vec<FiniteBurnExecution>,
 }
 
 impl ManeuverTrajectory {
     /// Convert to IntegrationResult for compatibility with integrator output format.
-    pub fn to_integration_result(&self) -> IntegrationResult {
+    pub(crate) fn to_integration_result(&self) -> IntegrationResult {
         let dim = self
             .legs
             .iter()

@@ -62,7 +62,7 @@ impl ManeuverOrchestrator {
     }
 
     /// Analyze a trajectory for fuel-optimality using primer vector theory.
-    pub fn analyze_primer(
+    pub(crate) fn analyze_primer(
         model: &dyn DynamicsModel,
         trajectory: &ManeuverTrajectory,
         spec: &primer::PrimerAnalysisSpec,
@@ -71,7 +71,7 @@ impl ManeuverOrchestrator {
     }
 
     /// Iteratively optimize a trajectory using primer vector theory.
-    pub fn optimize_primer(
+    pub(crate) fn optimize_primer(
         model: &dyn DynamicsModel,
         y0: &[f64],
         initial_plan: &ManeuverPlan,

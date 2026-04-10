@@ -161,8 +161,6 @@ impl ManeuverExecutionReport {
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PropagationResult {
-    pub(crate) accepted_steps: usize,
-    pub(crate) rejected_steps: usize,
     pub(crate) event_hit: bool,
     pub(crate) event_time: Option<f64>,
     pub(crate) event_state: Option<Vec<f64>>,
@@ -170,51 +168,11 @@ pub struct PropagationResult {
     pub(crate) event_value: Option<f64>,
     pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
     pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
-    pub(crate) resolved_maneuver_epochs: Vec<f64>,
     pub(crate) trajectory: Trajectory,
 }
 
 #[pymethods]
 impl PropagationResult {
-    #[getter]
-    fn times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.trajectory.inner.times().to_vec())
-    }
-
-    #[getter]
-    fn states<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        flat_to_pyarray2(
-            py,
-            self.trajectory.inner.states_flat().to_vec(),
-            self.trajectory.inner.n_points(),
-            self.trajectory.inner.dim(),
-        )
-    }
-
-    #[getter]
-    fn derivatives<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
-        self.trajectory
-            .inner
-            .derivatives_flat()
-            .map(|d| {
-                flat_to_pyarray2(
-                    py,
-                    d.to_vec(),
-                    self.trajectory.inner.n_points(),
-                    self.trajectory.inner.dim(),
-                )
-            })
-            .transpose()
-    }
-
-    #[getter]
-    fn accepted_steps(&self) -> usize {
-        self.accepted_steps
-    }
-    #[getter]
-    fn rejected_steps(&self) -> usize {
-        self.rejected_steps
-    }
     #[getter]
     fn event_hit(&self) -> bool {
         self.event_hit
@@ -246,18 +204,8 @@ impl PropagationResult {
     }
 
     #[getter]
-    fn dim(&self) -> usize {
-        self.trajectory.inner.dim()
-    }
-
-    #[getter]
     fn accel_diagnostics(&self) -> Option<AccelerationDiagnostics> {
         self.accel_diagnostics.clone()
-    }
-
-    #[getter]
-    fn resolved_maneuver_epochs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.resolved_maneuver_epochs.clone())
     }
 
     #[getter]
@@ -270,8 +218,6 @@ impl PropagationResult {
         let d = PyDict::new(py);
         let trajectory = Py::new(py, self.trajectory.clone())?;
         d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
-        d.set_item("accepted_steps", self.accepted_steps)?;
-        d.set_item("rejected_steps", self.rejected_steps)?;
         d.set_item("event_hit", self.event_hit)?;
         d.set_item("event_time", self.event_time)?;
         d.set_item("event_state", self.event_state(py))?;
@@ -282,12 +228,6 @@ impl PropagationResult {
         }
         if let Some(diag) = &self.accel_diagnostics {
             d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
-        }
-        if !self.resolved_maneuver_epochs.is_empty() {
-            d.set_item(
-                "resolved_maneuver_epochs",
-                self.resolved_maneuver_epochs(py),
-            )?;
         }
         Ok(d)
     }
@@ -305,8 +245,6 @@ impl PropagationResult {
     pub(crate) fn from_response(
         resp: native_core::propagation::service::PropagationResponse,
     ) -> Self {
-        let accepted_steps = resp.trajectory.metadata().accepted_steps;
-        let rejected_steps = resp.trajectory.metadata().rejected_steps;
         let event_hit = resp.event.is_some();
         let event_time = resp.event.as_ref().map(|e| e.time);
         let event_edge = resp.event.as_ref().map(|e| match e.edge {
@@ -317,8 +255,6 @@ impl PropagationResult {
         let event_value = resp.event.as_ref().map(|e| e.value);
         let event_state = resp.event.map(|e| e.state);
         Self {
-            accepted_steps,
-            rejected_steps,
             event_hit,
             event_time,
             event_state,
@@ -328,91 +264,10 @@ impl PropagationResult {
             accel_diagnostics: resp
                 .accel_diagnostics
                 .map(AccelerationDiagnostics::from_core),
-            resolved_maneuver_epochs: resp.resolved_maneuver_epochs,
             trajectory: Trajectory {
                 inner: resp.trajectory,
             },
         }
-    }
-}
-
-#[pyclass(from_py_object)]
-#[derive(Debug, Clone)]
-pub struct ManeuverResult {
-    pub(crate) propagation: PropagationResult,
-    pub(crate) resolved_maneuver_epochs: Vec<f64>,
-}
-
-#[pymethods]
-impl ManeuverResult {
-    #[getter]
-    fn times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        self.propagation.times(py)
-    }
-    #[getter]
-    fn states<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        self.propagation.states(py)
-    }
-    #[getter]
-    fn derivatives<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
-        self.propagation.derivatives(py)
-    }
-    #[getter]
-    fn accepted_steps(&self) -> usize {
-        self.propagation.accepted_steps
-    }
-    #[getter]
-    fn rejected_steps(&self) -> usize {
-        self.propagation.rejected_steps
-    }
-    #[getter]
-    fn event_hit(&self) -> bool {
-        self.propagation.event_hit
-    }
-    #[getter]
-    fn event_time(&self) -> Option<f64> {
-        self.propagation.event_time
-    }
-    #[getter]
-    fn event_state<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
-        self.propagation.event_state(py)
-    }
-    #[getter]
-    fn event_edge(&self) -> Option<String> {
-        self.propagation.event_edge.clone()
-    }
-    #[getter]
-    fn event_value(&self) -> Option<f64> {
-        self.propagation.event_value
-    }
-    #[getter]
-    fn maneuver_report(&self) -> Option<ManeuverExecutionReport> {
-        self.propagation.maneuver_report.clone()
-    }
-    #[getter]
-    fn dim(&self) -> usize {
-        self.propagation.trajectory.inner.dim()
-    }
-    #[getter]
-    fn resolved_maneuver_epochs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.resolved_maneuver_epochs.clone())
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = self.propagation.to_dict(py)?;
-        d.set_item(
-            "resolved_maneuver_epochs",
-            self.resolved_maneuver_epochs(py),
-        )?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "ManeuverResult(n_points={}, n_burns={})",
-            self.propagation.trajectory.inner.n_points(),
-            self.resolved_maneuver_epochs.len()
-        )
     }
 }
 

@@ -8,7 +8,7 @@ from .scenario import Scenario
 from .elements import CartesianElements, KeplerianElements, to_keplerian_series
 from .frames import Frames, GroundTrack
 from .planner import Planner
-from .propagator import Propagator
+from .propagator import PropagationResult, Propagator
 from .results import TrajectoryResult
 from .spacecraft import Spacecraft, SpacecraftState
 
@@ -99,27 +99,6 @@ class SimulationResult:
             return None
         raise ValueError(
             f"Multiple spacecraft have maneuver reports ({list(available.keys())}). "
-            f"Specify a name."
-        )
-
-    # -- Resolved maneuver epochs --------------------------------------------
-
-    def resolved_maneuver_epochs(self, name: Optional[str] = None) -> Optional[list[float]]:
-        """Get resolved burn epochs for a spacecraft (actual ET seconds when burns fired)."""
-        if name is not None:
-            result = self._propagation_results.get(name)
-            return None if result is None else result.resolved_maneuver_epochs
-        available = {
-            key: result.resolved_maneuver_epochs
-            for key, result in self._propagation_results.items()
-            if result.resolved_maneuver_epochs is not None
-        }
-        if len(available) == 1:
-            return next(iter(available.values()))
-        if not available:
-            return None
-        raise ValueError(
-            f"Multiple spacecraft have maneuver epochs ({list(available.keys())}). "
             f"Specify a name."
         )
 
@@ -310,7 +289,7 @@ class Simulation:
             for n in names
         ]
 
-        prop_results = self._propagator.propagate_batch(
+        batch_result = self._propagator.propagate_batch(
             self._scenario,
             spacecraft_list,
             states,
@@ -320,8 +299,21 @@ class Simulation:
             maneuver_plans_per_spacecraft=maneuver_plans,
         )
 
+        failures = [
+            (name, error)
+            for name, error in zip(names, batch_result.errors)
+            if error is not None
+        ]
+        if failures:
+            failure_text = ", ".join(f"{name}: {error}" for name, error in failures)
+            raise ValidationError(f"Simulation propagation failed for {failure_text}")
+
         return SimulationResult(
-            dict(zip(names, prop_results)),
+            {
+                name: result
+                for name, result in zip(names, batch_result.results)
+                if result is not None
+            },
             self._scenario,
             self._ctx,
         )

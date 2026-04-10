@@ -13,7 +13,7 @@ use crate::{
         providers::{ProviderCacheStats, ResolvedEnvironment},
     },
     errors::LeibnizResult,
-    integrators::{self, IntegrationResult, IntegratorMethod},
+    integrators::{IntegrationResult, IntegratorMethod},
     maneuvers::{
         PreparedBurnTrigger, PreparedEventTrigger, PreparedFiniteBurnDuration,
         PreparedFiniteCommand, PreparedImpulsiveCommand, PreparedManeuverCommand,
@@ -229,6 +229,40 @@ fn build_trajectory_owned(
 
 fn should_resample_maneuver_output_to_grid(trajectory: &Trajectory, t_eval: &[f64]) -> bool {
     t_eval.len() >= 2 && trajectory.times() != t_eval
+}
+
+fn segment_output_grid(
+    requested_t_eval: &[f64],
+    t_start: f64,
+    t_end: f64,
+    min_steps: usize,
+) -> Vec<f64> {
+    let mut times: Vec<f64> = requested_t_eval
+        .iter()
+        .copied()
+        .filter(|time| *time > t_start + 1.0e-12 && *time < t_end - 1.0e-12)
+        .collect();
+    times.insert(0, t_start);
+    times.push(t_end);
+
+    if times.len() < min_steps {
+        times.extend(crate::maneuvers::segment::linspace(
+            t_start, t_end, min_steps,
+        ));
+    }
+
+    times.sort_by(|left, right| left.total_cmp(right));
+    let mut deduped: Vec<f64> = Vec::with_capacity(times.len());
+    for time in times {
+        let should_push = match deduped.last().copied() {
+            Some(previous) => (time - previous).abs() > 1.0e-12,
+            None => true,
+        };
+        if should_push {
+            deduped.push(time);
+        }
+    }
+    deduped
 }
 
 fn delta_v_vector_mps(delta_v_kmps: [f64; 3]) -> [f64; 3] {
@@ -449,12 +483,14 @@ impl PropagationService {
         event: Option<crate::integrators::EventFn<'event>>,
         event_options: super::events::EventOptions,
     ) -> LeibnizResult<ManeuverTrajectory> {
+        let requested_t_eval = Self::custom_t_eval(t_span, steps_per_segment);
         let prepared_maneuvers =
             PreparedPropagation::prepare_custom_model_maneuver_plan(&maneuver_plan)?;
-        Ok(Self::execute_prepared_plan(
+        Ok(Self::execute_prepared_runtime(
             model,
             &prepared_maneuvers,
             y0,
+            &requested_t_eval,
             t_span,
             integrator,
             steps_per_segment,
@@ -468,62 +504,62 @@ impl PropagationService {
         run_observed(
             "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
-                if prepared.prepared_maneuvers.is_empty() {
-                    Self::run_continuous(prepared)
-                } else {
-                    let steps_per_segment = prepared.t_eval.len().max(2);
-                    let PreparedPropagation {
-                        y0,
-                        t_eval,
-                        integrator,
-                        event,
-                        event_options,
-                        dynamics,
-                        diagnostics,
-                        _maneuver_plan: _,
-                        prepared_maneuvers,
-                        epoch_et,
-                        origin,
-                    } = prepared;
-                    let t_start = t_eval[0];
-                    let t_end = t_eval[t_eval.len() - 1];
-                    let execution = Self::execute_prepared_plan(
-                        dynamics.model.as_ref(),
-                        &prepared_maneuvers,
-                        &y0,
-                        [t_start, t_end],
-                        integrator,
-                        steps_per_segment,
-                        event,
-                        event_options,
-                    )?;
-                    let maneuver_report =
-                        build_maneuver_report(&prepared_maneuvers, &execution.command_outcomes);
-                    let resolved_maneuver_epochs =
-                        derive_resolved_maneuver_epochs(&maneuver_report);
-                    let result = execution.trajectory.to_integration_result();
-                    let accel_diagnostics = collect_requested_accel_diagnostics(
-                        diagnostics,
-                        &result,
-                        dynamics.model.as_ref(),
-                    );
-                    let (mut trajectory, event) =
-                        build_trajectory_owned(result, dynamics.model.as_ref(), epoch_et, origin)?;
-                    if should_resample_maneuver_output_to_grid(&trajectory, &t_eval) {
-                        trajectory = trajectory.sample_at(&t_eval)?;
-                    }
-                    let provider_cache_stats = dynamics.environment.cache_stats();
-                    let egm_cache_stats = egm_cache_snapshot().stats;
-                    Ok(PropagationResponse {
-                        trajectory,
-                        event,
-                        maneuver_report: Some(maneuver_report),
-                        accel_diagnostics,
-                        resolved_maneuver_epochs,
-                        provider_cache_stats,
-                        egm_cache_stats,
-                    })
+                let steps_per_segment = prepared.t_eval.len().max(2);
+                let PreparedPropagation {
+                    y0,
+                    t_eval,
+                    integrator,
+                    event,
+                    event_options,
+                    dynamics,
+                    diagnostics,
+                    _maneuver_plan: _,
+                    prepared_maneuvers,
+                    epoch_et,
+                    origin,
+                } = prepared;
+                let t_start = t_eval[0];
+                let t_end = t_eval[t_eval.len() - 1];
+                let execution = Self::execute_prepared_runtime(
+                    dynamics.model.as_ref(),
+                    &prepared_maneuvers,
+                    &y0,
+                    &t_eval,
+                    [t_start, t_end],
+                    integrator,
+                    steps_per_segment,
+                    event,
+                    event_options,
+                )?;
+                let maneuver_report = (!prepared_maneuvers.is_empty()).then(|| {
+                    build_maneuver_report(&prepared_maneuvers, &execution.command_outcomes)
+                });
+                let resolved_maneuver_epochs = maneuver_report
+                    .as_ref()
+                    .map(derive_resolved_maneuver_epochs)
+                    .unwrap_or_default();
+                let result = execution.trajectory.to_integration_result();
+                let accel_diagnostics = collect_requested_accel_diagnostics(
+                    diagnostics,
+                    &result,
+                    dynamics.model.as_ref(),
+                );
+                let (mut trajectory, event) =
+                    build_trajectory_owned(result, dynamics.model.as_ref(), epoch_et, origin)?;
+                if should_resample_maneuver_output_to_grid(&trajectory, &t_eval) {
+                    trajectory = trajectory.sample_at(&t_eval)?;
                 }
+                let provider_cache_stats = dynamics.environment.cache_stats();
+                let egm_cache_stats = egm_cache_snapshot().stats;
+                Ok(PropagationResponse {
+                    trajectory,
+                    event,
+                    maneuver_report,
+                    accel_diagnostics,
+                    resolved_maneuver_epochs,
+                    provider_cache_stats,
+                    egm_cache_stats,
+                })
             },
         )
     }
@@ -539,37 +575,19 @@ impl PropagationService {
             .collect()
     }
 
-    fn execute_prepared_plan<'event>(
+    fn execute_prepared_runtime<'event>(
         coast_dynamics: &dyn crate::dynamics::DynamicsModel,
         plan: &PreparedManeuverPlan,
         y0: &[f64],
+        requested_t_eval: &[f64],
         t_span: [f64; 2],
         integrator: crate::integrators::IntegratorConfig,
         steps_per_segment: usize,
         mut user_event: Option<crate::integrators::EventFn<'event>>,
         user_event_options: super::events::EventOptions,
     ) -> LeibnizResult<PreparedPlanExecution> {
-        let dim = coast_dynamics.dim();
-        if y0.len() != dim {
-            return Err(crate::errors::LeibnizError::validation(format!(
-                "initial state length ({}) does not match model dimension ({dim})",
-                y0.len()
-            )));
-        }
-        if dim < 6 {
-            return Err(crate::errors::LeibnizError::validation(
-                "model dimension must be >= 6 for maneuver propagation",
-            ));
-        }
-
         let t_start = t_span[0];
         let t_end = t_span[1];
-        if t_end <= t_start {
-            return Err(crate::errors::LeibnizError::validation(
-                "t_span[1] must be greater than t_span[0]",
-            ));
-        }
-
         let steps = steps_per_segment.max(2);
         let mut current_state = y0.to_vec();
         let mut current_time = t_start;
@@ -655,19 +673,26 @@ impl PropagationService {
             let start_time = match &entry {
                 QueueEntry::Epoch { epoch, .. } => {
                     if *epoch < current_time - 1.0e-12 {
-                        return Err(crate::errors::LeibnizError::validation(format!(
-                            "maneuver command {command_index} starts at epoch {epoch}, which overlaps an earlier active segment ending at {current_time}"
-                        )));
+                        record_command_outcome(
+                            &mut command_outcomes,
+                            command_index,
+                            PreparedCommandOutcome::Skipped {
+                                message: Some(format!(
+                                    "maneuver command {command_index} fixed epoch {epoch} fell before the current execution time {current_time} after earlier declared commands resolved"
+                                )),
+                            },
+                        );
+                        continue;
                     }
 
                     if *epoch - current_time > 1.0e-14 {
+                        let segment_t_eval =
+                            segment_output_grid(requested_t_eval, current_time, *epoch, steps);
                         let leg = propagate_segment(
                             coast_dynamics,
                             &current_state,
-                            current_time,
-                            *epoch,
+                            &segment_t_eval,
                             integrator,
-                            steps,
                             user_event.as_mut(),
                             &user_event_options,
                         )?;
@@ -736,13 +761,17 @@ impl PropagationService {
                     }
 
                     if search_start - current_time > 1.0e-14 {
+                        let segment_t_eval = segment_output_grid(
+                            requested_t_eval,
+                            current_time,
+                            search_start,
+                            steps,
+                        );
                         let leg = propagate_segment(
                             coast_dynamics,
                             &current_state,
-                            current_time,
-                            search_start,
+                            &segment_t_eval,
                             integrator,
-                            steps,
                             user_event.as_mut(),
                             &user_event_options,
                         )?;
@@ -822,13 +851,13 @@ impl PropagationService {
                     }
 
                     if offset_time - current_time > 1.0e-14 {
+                        let segment_t_eval =
+                            segment_output_grid(requested_t_eval, current_time, offset_time, steps);
                         let leg = propagate_segment(
                             coast_dynamics,
                             &current_state,
-                            current_time,
-                            offset_time,
+                            &segment_t_eval,
                             integrator,
-                            steps,
                             user_event.as_mut(),
                             &user_event_options,
                         )?;
@@ -900,6 +929,7 @@ impl PropagationService {
                 PreparedManeuverCommand::Finite(finite) => {
                     let executed = Self::execute_finite_burn(
                         finite,
+                        requested_t_eval,
                         integrator,
                         steps,
                         user_event.as_mut(),
@@ -931,13 +961,12 @@ impl PropagationService {
         }
 
         if current_time < t_end - 1.0e-12 && !(hit_event && user_event_options.terminal) {
+            let segment_t_eval = segment_output_grid(requested_t_eval, current_time, t_end, steps);
             let leg = propagate_segment(
                 coast_dynamics,
                 &current_state,
-                current_time,
-                t_end,
+                &segment_t_eval,
                 integrator,
-                steps,
                 user_event.as_mut(),
                 &user_event_options,
             )?;
@@ -998,6 +1027,7 @@ impl PropagationService {
 
     fn execute_finite_burn(
         finite: &PreparedFiniteCommand,
+        requested_t_eval: &[f64],
         integrator: crate::integrators::IntegratorConfig,
         steps: usize,
         user_event: Option<&mut crate::integrators::EventFn<'_>>,
@@ -1031,13 +1061,12 @@ impl PropagationService {
             .unwrap_or(t_end),
         };
 
+        let segment_t_eval = segment_output_grid(requested_t_eval, start_time, finite_end, steps);
         let leg = propagate_segment(
             finite.dynamics.model.as_ref(),
             start_state,
-            start_time,
-            finite_end,
+            &segment_t_eval,
             integrator,
-            steps,
             user_event,
             user_event_options,
         )?;
@@ -1109,13 +1138,12 @@ impl PropagationService {
             xtol: 1.0e-12,
             gtol: 1.0e-12,
         };
+        let depletion_t_eval = crate::maneuvers::segment::linspace(start_time, t_end, steps);
         let leg = propagate_segment(
             finite.dynamics.model.as_ref(),
             start_state,
-            start_time,
-            t_end,
+            &depletion_t_eval,
             integrator,
-            steps,
             Some(&mut depletion_event),
             &depletion_options,
         )?;
@@ -1141,10 +1169,11 @@ impl PropagationService {
         } = prepared;
         let t_start = t_eval[0];
         let t_end = t_eval[t_eval.len() - 1];
-        Self::execute_prepared_plan(
+        Self::execute_prepared_runtime(
             dynamics.model.as_ref(),
             &prepared_maneuvers,
             &y0,
+            &t_eval,
             [t_start, t_end],
             integrator,
             steps_per_segment,
@@ -1152,44 +1181,6 @@ impl PropagationService {
             event_options,
         )
         .map(|execution| execution.trajectory)
-    }
-
-    fn run_continuous(mut prepared: PreparedPropagation) -> LeibnizResult<PropagationResponse> {
-        let mut rhs_cb =
-            |t: f64, y: &[f64], out: &mut [f64]| prepared.dynamics.model.rhs(t, y, out);
-        let result = integrators::dispatch(
-            prepared.integrator,
-            &mut rhs_cb,
-            &prepared.y0,
-            &prepared.t_eval,
-            prepared.diagnostics.return_accel_diagnostics,
-            prepared.event.as_mut(),
-            &prepared.event_options,
-        )?;
-        // Collect diagnostics before consuming the integration result (needs
-        // internal_times/internal_states_flat which are not kept on Trajectory).
-        let accel_diagnostics = collect_requested_accel_diagnostics(
-            prepared.diagnostics,
-            &result,
-            prepared.dynamics.model.as_ref(),
-        );
-        let (trajectory, event) = build_trajectory_owned(
-            result,
-            prepared.dynamics.model.as_ref(),
-            prepared.epoch_et,
-            prepared.origin,
-        )?;
-        let provider_cache_stats = prepared.dynamics.environment.cache_stats();
-        let egm_cache_stats = egm_cache_snapshot().stats;
-        Ok(PropagationResponse {
-            trajectory,
-            event,
-            maneuver_report: None,
-            accel_diagnostics,
-            resolved_maneuver_epochs: Vec::new(),
-            provider_cache_stats,
-            egm_cache_stats,
-        })
     }
 }
 
@@ -1635,6 +1626,11 @@ impl PreparedPropagation {
                 y0.len(),
                 model.dim()
             )));
+        }
+        if !maneuver_plan.is_empty() && model.dim() < 6 {
+            return Err(crate::errors::LeibnizError::validation(
+                "model dimension must be >= 6 for maneuver propagation",
+            ));
         }
         super::request::validate_t_eval(&t_eval)?;
         if matches!(integrator.method, IntegratorMethod::Fixed)
@@ -2215,20 +2211,53 @@ mod tests {
     }
 
     #[test]
-    fn custom_model_maneuver_helper_executes_prepared_impulses() {
-        let traj = PropagationService::propagate_maneuver_plan_with_custom_model(
+    fn custom_model_preparation_runs_impulses_through_canonical_response() {
+        let prepared = PropagationService::prepare_custom_model(
             Box::new(crate::dynamics::two_body::TwoBody::new(398600.4418)),
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
-            impulsive_plan(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
-            [0.0, 120.0],
+            crate::maneuvers::segment::linspace(0.0, 120.0, 8),
             integrator_config(),
-            8,
             NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+            impulsive_plan(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
         )
-        .expect("custom-model maneuver helper should run through the canonical service");
+        .expect("custom-model maneuver request should prepare");
+        let response = PropagationService::run(prepared)
+            .expect("custom-model maneuver request should run through the canonical service");
 
-        assert_eq!(traj.burns.len(), 1);
-        assert_eq!(traj.burn_epochs, vec![60.0]);
+        assert_eq!(response.resolved_maneuver_epochs, vec![60.0]);
+        assert_eq!(
+            response
+                .maneuver_report
+                .expect("custom-model maneuver run should report execution")
+                .outcomes[0]
+                .executed_epoch_et,
+            Some(60.0)
+        );
+    }
+
+    #[test]
+    fn custom_model_preparation_rejects_maneuvers_below_six_state_dimension() {
+        let err = match PropagationService::prepare_custom_model(
+            Box::new(
+                JitSystem::compile(&["y[2]", "y[3]", "-y[0]", "-y[1]"], &HashMap::new())
+                    .expect("four-state custom system should compile"),
+            ),
+            vec![1.0, 0.0, 0.0, 1.0],
+            vec![0.0, 1.0],
+            integrator_config(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+            impulsive_plan(vec![ImpulsiveBurnSpec::new(0.5, [0.0, 0.05, 0.0])]),
+        ) {
+            Ok(_) => panic!("maneuver preparation should reject sub-six-state custom models"),
+            Err(err) => err.to_string(),
+        };
+
+        assert!(
+            err.contains("model dimension must be >= 6"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -2902,6 +2931,93 @@ mod tests {
                 .iter()
                 .all(|epoch| epoch.is_nan())
         );
+    }
+
+    #[test]
+    fn declaration_order_skips_fixed_epoch_commands_after_late_event_resolution() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let r: f64 = 7000.0;
+        let v = (398600.4418 / r).sqrt() * 1.3;
+        let a = r / (2.0 - r * v * v / 398600.4418);
+        let period = 2.0 * std::f64::consts::PI * (a.powi(3) / 398600.4418).sqrt();
+        let t_eval: Vec<f64> = (0..=16)
+            .map(|index| 2.0 * period * index as f64 / 16.0)
+            .collect();
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            translational_spacecraft(),
+            SpacecraftState::from_state_vector(
+                TimeTag::EphemerisTime(0.0),
+                FrameSpec::physical("J2000"),
+                StateLayout::Translational6,
+                vec![r, 0.0, 0.0, 0.0, v, 0.0],
+            )
+            .expect("eccentric state should build"),
+            PropagationOptions::new(
+                t_eval,
+                IntegratorConfig {
+                    method: IntegratorMethod::Dop853,
+                    order: 4,
+                    rtol: 1.0e-12,
+                    atol: 1.0e-12,
+                    max_step: 120.0,
+                    min_step: 1.0e-12,
+                    max_steps: 10_000,
+                },
+                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                DiagnosticsOptions::default(),
+            )
+            .expect("propagation options should build"),
+            ManeuverPlan::new(vec![
+                ManeuverCommand::Impulsive(ImpulsiveBurnSpec::event_triggered(
+                    EventTrigger {
+                        condition: EventCondition::Apoapsis,
+                        occurrence: 1,
+                        window: None,
+                        offset: 0.0,
+                    },
+                    [0.0, 0.05, 0.0],
+                    BurnFrame::Inertial,
+                )),
+                ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(60.0, [0.0, 0.02, 0.0])),
+            ])
+            .expect("maneuver plan should build")
+            .into_inner(),
+        )
+        .expect("scenario request should build");
+
+        let response =
+            PropagationService::propagate(request, ctx).expect("maneuver propagation should run");
+        let report = response
+            .maneuver_report
+            .expect("maneuvered propagation should produce a maneuver report");
+
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[0].command_index, 0);
+        assert_eq!(report.outcomes[0].status, ManeuverOutcomeStatus::Executed);
+        assert_eq!(report.outcomes[1].command_index, 1);
+        assert_eq!(report.outcomes[1].status, ManeuverOutcomeStatus::Skipped);
+        assert_eq!(report.outcomes[1].scheduled_epoch_et, Some(60.0));
+        let first_epoch = report.outcomes[0]
+            .executed_epoch_et
+            .expect("event-triggered command should execute");
+        assert!(
+            first_epoch > 60.0,
+            "event-triggered command should resolve after the later fixed epoch"
+        );
+        assert!(response.resolved_maneuver_epochs[1].is_nan());
     }
 
     #[test]

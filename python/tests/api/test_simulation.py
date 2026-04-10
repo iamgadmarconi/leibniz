@@ -46,7 +46,7 @@ def _dummy_native_batch_results(
     count: int,
     *,
     num_points: int = 2,
-    resolved_maneuver_epochs: list[float] | None = None,
+    maneuver_report=None,
 ):
     trajectory = _native.Trajectory(
         np.array([0.0, 1.0], dtype=np.float64),
@@ -72,8 +72,7 @@ def _dummy_native_batch_results(
         event_value=None,
         trajectory=trajectory,
         accel_diagnostics=None,
-        maneuver_report=None,
-        resolved_maneuver_epochs=np.array(resolved_maneuver_epochs or [], dtype=np.float64),
+        maneuver_report=maneuver_report,
     )
     return SimpleNamespace(
         results=[native_result for _ in range(count)],
@@ -197,6 +196,22 @@ class TestSimulationWithBurns:
     def test_planner_maneuver_plan_flows_through_typed_batch_binding(self, monkeypatch):
         calls: dict[str, object] = {}
         captured_kwargs: dict[str, object] = {}
+        report = SimpleNamespace(
+            outcomes=[
+                SimpleNamespace(
+                    command_index=0,
+                    kind="impulsive",
+                    status="executed",
+                    scheduled_epoch_et=3000.0,
+                    executed_epoch_et=3000.0,
+                    delta_v_mps=np.array([0.0, 0.1, 0.0], dtype=np.float64),
+                    mass_delta_kg=None,
+                    message=None,
+                )
+            ],
+            total_delta_v_mps=100.0,
+            unresolved_command_count=0,
+        )
 
         def fake_propagate_batch_typed(requests, ctx, max_threads=None):
             calls["requests"] = requests
@@ -205,7 +220,7 @@ class TestSimulationWithBurns:
             return _dummy_native_batch_results(
                 1,
                 num_points=2,
-                resolved_maneuver_epochs=[3000.0],
+                maneuver_report=report,
             )
 
         original_to_native_spec = Spacecraft.to_native_spec
@@ -230,7 +245,8 @@ class TestSimulationWithBurns:
         assert isinstance(requests[0], _native.PyPropagationRequest)
         assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
         assert captured_kwargs["sat"] is True
-        assert result.resolved_maneuver_epochs() == [3000.0]
+        assert result.maneuver_report() is report
+        assert not hasattr(result, "resolved_maneuver_epochs")
 
     def test_maneuver_report_is_available_per_spacecraft(self, monkeypatch):
         report = SimpleNamespace(

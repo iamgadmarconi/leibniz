@@ -101,14 +101,6 @@ class PropagationResult:
         return getattr(self._native_result, "maneuver_report", None)
 
     @property
-    def accepted_steps(self) -> int:
-        return int(getattr(self._native_result, "accepted_steps", 0))
-
-    @property
-    def rejected_steps(self) -> int:
-        return int(getattr(self._native_result, "rejected_steps", 0))
-
-    @property
     def event_hit(self) -> bool:
         return bool(getattr(self._native_result, "event_hit", False))
 
@@ -128,25 +120,101 @@ class PropagationResult:
     def event_value(self):
         return getattr(self._native_result, "event_value", None)
 
-    @property
-    def resolved_maneuver_epochs(self) -> list[float] | None:
-        resolved_epochs = getattr(self._native_result, "resolved_maneuver_epochs", None)
-        if resolved_epochs is None:
-            return None
-        if hasattr(resolved_epochs, "tolist"):
-            resolved_epochs = resolved_epochs.tolist()
-        if not resolved_epochs:
-            return None
-        return [float(epoch) for epoch in resolved_epochs]
-
     def __repr__(self) -> str:
         diag = "with diagnostics" if self.acceleration_diagnostics else "no diagnostics"
-        maneuvers = (
-            f", {len(self.resolved_maneuver_epochs)} maneuvers"
-            if self.resolved_maneuver_epochs
-            else ""
-        )
+        report = self.maneuver_report
+        outcomes = getattr(report, "outcomes", None) if report is not None else None
+        maneuvers = f", {len(outcomes)} maneuver outcomes" if outcomes is not None else ""
         return f"PropagationResult({self.trajectory.n_points} points, {diag}{maneuvers})"
+
+
+class BatchPropagationResult:
+    """Thin Python wrapper over the canonical batch propagation envelope."""
+
+    def __init__(
+        self,
+        *,
+        native_result=None,
+        results: list[object | None],
+        errors: list[str | None],
+        wall_time_ms: float,
+        success_count: int,
+        failure_count: int,
+    ) -> None:
+        self._native_result = native_result
+        self._results = [
+            result if result is None or isinstance(result, PropagationResult) else PropagationResult(result)
+            for result in results
+        ]
+        self._errors = [None if error is None else str(error) for error in errors]
+        self._wall_time_ms = float(wall_time_ms)
+        self._success_count = int(success_count)
+        self._failure_count = int(failure_count)
+
+    @classmethod
+    def from_native(cls, native_result) -> BatchPropagationResult:
+        raw_results = list(getattr(native_result, "results", []))
+        raw_errors = list(getattr(native_result, "errors", []))
+        success_count = getattr(
+            native_result,
+            "success_count",
+            sum(result is not None for result in raw_results),
+        )
+        failure_count = getattr(
+            native_result,
+            "failure_count",
+            sum(result is None for result in raw_results),
+        )
+        wall_time_ms = getattr(native_result, "wall_time_ms", 0.0)
+        return cls(
+            native_result=native_result,
+            results=raw_results,
+            errors=raw_errors,
+            wall_time_ms=wall_time_ms,
+            success_count=success_count,
+            failure_count=failure_count,
+        )
+
+    @classmethod
+    def empty(cls) -> BatchPropagationResult:
+        return cls(
+            native_result=None,
+            results=[],
+            errors=[],
+            wall_time_ms=0.0,
+            success_count=0,
+            failure_count=0,
+        )
+
+    @property
+    def native(self):
+        return self._native_result
+
+    @property
+    def results(self) -> list[PropagationResult | None]:
+        return list(self._results)
+
+    @property
+    def errors(self) -> list[str | None]:
+        return list(self._errors)
+
+    @property
+    def wall_time_ms(self) -> float:
+        return self._wall_time_ms
+
+    @property
+    def success_count(self) -> int:
+        return self._success_count
+
+    @property
+    def failure_count(self) -> int:
+        return self._failure_count
+
+    def __repr__(self) -> str:
+        return (
+            f"BatchPropagationResult(success={self._success_count}, "
+            f"failure={self._failure_count})"
+        )
 
 class Propagator:
     """Stateless propagation engine.
@@ -204,7 +272,7 @@ class Propagator:
         maneuver_plan: ManeuverPlan | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
     ) -> PropagationResult:
-        results = self.propagate_batch(
+        batch_result = self.propagate_batch(
             scenario,
             [spacecraft],
             [state],
@@ -214,7 +282,11 @@ class Propagator:
             maneuver_plans_per_spacecraft=[maneuver_plan] if maneuver_plan else None,
             diagnostics=diagnostics,
         )
-        return results[0]
+        result = batch_result.results[0]
+        if result is None:
+            error_msg = batch_result.errors[0] or f"Propagation failed for '{spacecraft.name}'"
+            raise ValidationError(error_msg)
+        return result
 
     def propagate_batch(
         self,
@@ -227,9 +299,9 @@ class Propagator:
         ctx: Context,
         maneuver_plans_per_spacecraft: list[ManeuverPlan | None] | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
-    ) -> list[PropagationResult]:
+    ) -> BatchPropagationResult:
         if not spacecraft_list:
-            return []
+            return BatchPropagationResult.empty()
         if len(states) != len(spacecraft_list):
             raise ValidationError(
                 f"states length ({len(states)}) != spacecraft_list length ({len(spacecraft_list)})"
@@ -275,17 +347,8 @@ class Propagator:
                 )
             )
 
-        batch_result = _native.propagate_batch_typed(requests, ctx.native)
-
-        results: list[PropagationResult] = []
-        for idx, sc in enumerate(spacecraft_list):
-            native_result = batch_result.results[idx]
-            if native_result is None:
-                error_msg = batch_result.errors[idx]
-                raise ValidationError(f"Propagation failed for '{sc.name}': {error_msg}")
-            results.append(PropagationResult(native_result))
-
-        return results
+        native_batch_result = _native.propagate_batch_typed(requests, ctx.native)
+        return BatchPropagationResult.from_native(native_batch_result)
 
     # -- Introspection -------------------------------------------------------
 

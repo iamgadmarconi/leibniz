@@ -213,6 +213,16 @@ impl Trajectory {
     }
 
     #[getter]
+    fn accepted_steps(&self) -> usize {
+        self.inner.metadata().accepted_steps
+    }
+
+    #[getter]
+    fn rejected_steps(&self) -> usize {
+        self.inner.metadata().rejected_steps
+    }
+
+    #[getter]
     fn frame(&self) -> String {
         self.inner.frame().to_string()
     }
@@ -447,6 +457,12 @@ impl Trajectory {
         Ok(Trajectory { inner: result })
     }
 
+    /// Extract the inclusive knot window ``[t_start, t_end]``.
+    fn window(&self, t_start: f64, t_end: f64) -> PyResult<Trajectory> {
+        let result = self.inner.window(t_start, t_end).map_err(to_py_err)?;
+        Ok(Trajectory { inner: result })
+    }
+
     /// Interpolate the state at a single time value ``t``.
     ///
     /// Uses Hermite interpolation when derivative data is available.
@@ -474,6 +490,8 @@ impl Trajectory {
         d.set_item("state_layout", self.state_layout())?;
         d.set_item("units", self.units())?;
         d.set_item("dim", self.dim())?;
+        d.set_item("accepted_steps", self.accepted_steps())?;
+        d.set_item("rejected_steps", self.rejected_steps())?;
         Ok(d)
     }
 

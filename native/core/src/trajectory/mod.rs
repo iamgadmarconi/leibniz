@@ -251,6 +251,62 @@ impl Trajectory {
         self.typed_state_at_index(last_index)
     }
 
+    /// Return the inclusive knot window `[t_start, t_end]` as a new trajectory.
+    ///
+    /// Preserves frame, units, metadata, and any derivative rows that align
+    /// with the retained knots.
+    pub fn window(&self, t_start: f64, t_end: f64) -> LeibnizResult<Trajectory> {
+        if t_start > t_end {
+            return Err(LeibnizError::validation(format!(
+                "trajectory window requires t_start <= t_end, got {t_start} > {t_end}",
+            )));
+        }
+
+        let selected_indices: Vec<usize> = self
+            .times
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &time)| ((t_start..=t_end).contains(&time)).then_some(index))
+            .collect();
+
+        if selected_indices.is_empty() {
+            return Err(LeibnizError::validation(format!(
+                "no trajectory points fall within the requested window [{t_start}, {t_end}]",
+            )));
+        }
+
+        let mut window_times = Vec::with_capacity(selected_indices.len());
+        let mut window_states = Vec::with_capacity(selected_indices.len() * self.dim);
+        let mut window_derivatives = self
+            .derivatives_flat
+            .as_ref()
+            .map(|_| Vec::with_capacity(selected_indices.len() * self.dim));
+
+        for index in selected_indices {
+            window_times.push(self.times[index]);
+
+            let state_start = index * self.dim;
+            let state_end = state_start + self.dim;
+            window_states.extend_from_slice(&self.states_flat[state_start..state_end]);
+
+            if let (Some(source_derivatives), Some(target_derivatives)) =
+                (self.derivatives_flat.as_ref(), window_derivatives.as_mut())
+            {
+                target_derivatives.extend_from_slice(&source_derivatives[state_start..state_end]);
+            }
+        }
+
+        Trajectory::new(
+            window_times,
+            window_states,
+            self.dim,
+            self.frame.clone(),
+            self.units,
+            self.metadata.clone(),
+            window_derivatives,
+        )
+    }
+
     /// Consume the trajectory and return its owned parts.
     pub fn into_parts(
         self,
@@ -1135,6 +1191,47 @@ mod tests {
             final_state.to_state_vector(),
             traj.state_at_index(2).unwrap()
         );
+    }
+
+    #[test]
+    fn window_preserves_metadata_and_derivative_rows_for_the_selected_knots() {
+        let traj = sample_trajectory()
+            .with_derivatives(Some(vec![0.5; 18]))
+            .unwrap();
+
+        let windowed = traj
+            .window(0.5, 1.5)
+            .expect("window should keep knots inside the requested range");
+
+        assert_eq!(windowed.times(), &[1.0]);
+        assert_eq!(windowed.states_flat(), &[6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+        assert_eq!(
+            windowed
+                .derivatives_flat()
+                .expect("window should preserve derivatives"),
+            &[0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        );
+        assert_eq!(windowed.frame(), traj.frame());
+        assert_eq!(windowed.units(), traj.units());
+        assert_eq!(
+            windowed.metadata().accepted_steps,
+            traj.metadata().accepted_steps
+        );
+        assert_eq!(
+            windowed.metadata().rejected_steps,
+            traj.metadata().rejected_steps
+        );
+    }
+
+    #[test]
+    fn window_rejects_ranges_that_keep_no_knots() {
+        let traj = sample_trajectory();
+
+        let err = traj
+            .window(2.5, 3.0)
+            .expect_err("window should reject ranges that keep no knots");
+
+        assert!(err.to_string().contains("no trajectory points"));
     }
 
     #[test]

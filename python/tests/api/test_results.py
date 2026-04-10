@@ -116,6 +116,10 @@ class TestTrajectoryResultMetadata:
         cb = traj_result.central_body
         assert cb is None or isinstance(cb, str)
 
+    def test_step_counts_are_exposed_through_the_trajectory_wrapper(self, traj_result):
+        assert traj_result.accepted_steps >= 0
+        assert traj_result.rejected_steps >= 0
+
 
 # ---------------------------------------------------------------------------
 # Interpolation
@@ -311,6 +315,21 @@ class TestTrajectoryResultSlicing:
     def test_slice_preserves_data(self, traj_result):
         sliced = traj_result.slice(0, traj_result.duration)
         assert sliced.num_points == traj_result.num_points
+
+    def test_slice_delegates_to_native_window(self):
+        calls: list[tuple[float, float]] = []
+        sliced_native = object()
+
+        class FakeTrajectory:
+            def window(self, t_start: float, t_end: float):
+                calls.append((t_start, t_end))
+                return sliced_native
+
+        result = TrajectoryResult(FakeTrajectory())
+        sliced = result.slice(10.0, 20.0)
+
+        assert calls == [(10.0, 20.0)]
+        assert sliced.native is sliced_native
 
 
 # ---------------------------------------------------------------------------

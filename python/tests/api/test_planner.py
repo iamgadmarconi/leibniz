@@ -81,7 +81,7 @@ def _dummy_native_batch_result():
     native_result = SimpleNamespace(
         trajectory=trajectory,
         accel_diagnostics=None,
-        resolved_maneuver_epochs=np.array([3000.0], dtype=np.float64),
+        maneuver_report=None,
     )
     return SimpleNamespace(results=[native_result], errors=[None])
 

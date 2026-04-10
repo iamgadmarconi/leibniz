@@ -415,14 +415,17 @@ mod tests {
             .expect("custom scenario should build"),
             PySpacecraftSpec::from_parts("custom".into(), 500.0, 10.0, 2.2, 1.2, None)
                 .expect("spacecraft should build"),
-            Some(
-                PySpacecraftState::from_parts(
-                    vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                    "J2000".into(),
-                    Some(0.0),
+            Some(PySpacecraftState::from_core_state(
+                CoreSpacecraftState::arbitrary(
+                    TimeTag::EphemerisTime(0.0),
+                    CoreFrameSpec::physical("J2000"),
+                    [1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    None,
+                    Vec::new(),
                 )
-                .expect("state should build"),
-            ),
+                .expect("arbitrary custom state should build"),
+            )),
             test_options(vec![0.0, 0.1, 0.2]),
             None,
         )
@@ -770,6 +773,12 @@ mod tests {
             let has_times = payload
                 .contains("times")
                 .expect("dict membership should succeed");
+            let has_accepted_steps = payload
+                .contains("accepted_steps")
+                .expect("dict membership should succeed");
+            let has_rejected_steps = payload
+                .contains("rejected_steps")
+                .expect("dict membership should succeed");
 
             assert!(
                 trajectory.get_item("times").is_ok(),
@@ -778,6 +787,14 @@ mod tests {
             assert!(
                 !has_times,
                 "top-level flattened times should not be primary"
+            );
+            assert!(
+                !has_accepted_steps,
+                "top-level accepted_steps should move under trajectory metadata"
+            );
+            assert!(
+                !has_rejected_steps,
+                "top-level rejected_steps should move under trajectory metadata"
             );
         });
     }
@@ -793,7 +810,7 @@ mod tests {
             let result =
                 propagate_batch_typed(py, &list, &ctx, Some(1)).expect("custom batch should run");
 
-            assert_eq!(result.success_count, 1);
+            assert_eq!(result.success_count, 1, "errors: {:?}", result.errors);
             assert_eq!(result.failure_count, 0);
             let response = result.results[0]
                 .as_ref()
@@ -845,13 +862,13 @@ mod tests {
 
             assert_eq!(trajectory.n_points(), 4);
             assert_eq!(trajectory.times(), [0.0, 120.0, 240.0, 360.0]);
-            assert_eq!(response.resolved_maneuver_epochs, vec![180.0]);
             let report = response
                 .maneuver_report
                 .as_ref()
                 .expect("maneuver propagation should expose the canonical maneuver report");
             assert_eq!(report.outcomes.len(), 1);
             assert_eq!(report.unresolved_command_count, 0);
+            assert_eq!(report.outcomes[0].executed_epoch_et, Some(180.0));
         });
     }
 
