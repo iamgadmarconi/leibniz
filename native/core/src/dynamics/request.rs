@@ -34,7 +34,7 @@ impl Eq for ThrustForceConfig {}
 impl ThrustForceConfig {
     pub fn validate(&self) -> LeibnizResult<()> {
         self.propulsion.validate()?;
-        if self.throttles.len() != self.propulsion.thrusters.len() {
+        if self.throttles.len() != self.propulsion.thrusters().len() {
             return Err(crate::errors::LeibnizError::validation(
                 "thrust force throttles length must match propulsion thrusters length",
             ));

@@ -24,9 +24,10 @@ fn parse_state_layout(state_layout: Option<&str>) -> PyResult<StateLayout> {
         "translational6" => Ok(StateLayout::Translational6),
         "translational_mass7" => Ok(StateLayout::TranslationalMass7),
         "variational42" => Ok(StateLayout::Variational42),
+        "hamiltonian6" => Ok(StateLayout::Hamiltonian6),
         "arbitrary" => Ok(StateLayout::Arbitrary),
         other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown state_layout '{other}'; expected one of translational6, translational_mass7, variational42, arbitrary"
+            "unknown state_layout '{other}'; expected one of translational6, translational_mass7, variational42, hamiltonian6, arbitrary"
         ))),
     }
 }
@@ -36,6 +37,7 @@ fn state_layout_name(state_layout: StateLayout) -> &'static str {
         StateLayout::Translational6 => "translational6",
         StateLayout::TranslationalMass7 => "translational_mass7",
         StateLayout::Variational42 => "variational42",
+        StateLayout::Hamiltonian6 => "hamiltonian6",
         StateLayout::Arbitrary => "arbitrary",
     }
 }
@@ -44,6 +46,9 @@ fn translational_offsets(state_layout: StateLayout, projection: &str) -> PyResul
     match state_layout {
         StateLayout::Translational6 | StateLayout::TranslationalMass7 => Ok((0, 3)),
         StateLayout::Variational42 => Ok((36, 39)),
+        StateLayout::Hamiltonian6 => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{projection} requires translational state semantics, got hamiltonian6"
+        ))),
         StateLayout::Arbitrary => Err(pyo3::exceptions::PyValueError::new_err(format!(
             "{projection} requires a concrete translational state_layout, got arbitrary"
         ))),
@@ -342,13 +347,15 @@ impl Trajectory {
     /// Project the interpolated state onto position components at time ``t``.
     fn position_at<'py>(&self, py: Python<'py>, t: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let state = self.inner.state_at(t).map_err(to_py_err)?;
-        Ok(PyArray1::from_vec(py, state.position.to_vec()))
+        let (position, _) = state.translational_components().map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, position.to_vec()))
     }
 
     /// Project the interpolated state onto velocity components at time ``t``.
     fn velocity_at<'py>(&self, py: Python<'py>, t: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let state = self.inner.state_at(t).map_err(to_py_err)?;
-        Ok(PyArray1::from_vec(py, state.velocity.to_vec()))
+        let (_, velocity) = state.translational_components().map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, velocity.to_vec()))
     }
 
     /// Materialize the first trajectory knot as a typed spacecraft state.

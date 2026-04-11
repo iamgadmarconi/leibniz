@@ -37,12 +37,9 @@ type PropagationTransport = (
     Option<PyManeuverPlan>,
 );
 
-fn core_request_from_transport(
-    py: Python<'_>,
-    transport: PropagationTransport,
-) -> PyResult<PropagationRequest> {
+fn core_request_from_transport(transport: PropagationTransport) -> PyResult<PropagationRequest> {
     let (scenario, spacecraft, state, options, maneuver_plan) = transport;
-    let scenario = scenario.to_core_scenario(py)?;
+    let scenario = scenario.to_core_scenario()?;
     let spacecraft = spacecraft.to_core_spacecraft()?;
     let initial_state = state.to_core_state()?;
     let options = options.to_core_options()?;
@@ -162,13 +159,13 @@ fn propagate_batch_typed<'py>(
             tuple
                 .get_item(0)?
                 .extract::<PyRef<'_, PyScenarioSpec>>()?
-                .clone_ref(py),
+                .clone_ref(),
             tuple.get_item(1)?.extract()?,
             tuple.get_item(2)?.extract()?,
             tuple.get_item(3)?.extract()?,
             tuple.get_item(4)?.extract()?,
         );
-        rust_requests.push(core_request_from_transport(py, transport)?);
+        rust_requests.push(core_request_from_transport(transport)?);
     }
 
     let batch_response = py
@@ -254,6 +251,7 @@ mod tests {
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
         spice::SpiceBackend,
+        state_layout::StateLayout,
     };
     use pyo3::{
         prelude::*,
@@ -372,7 +370,6 @@ mod tests {
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::two_body(),
                 Some(vec!["earth".into()]),
-                None,
                 Some(0.0),
                 Some("earth".into()),
                 "J2000".into(),
@@ -384,6 +381,9 @@ mod tests {
                 vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
                 "J2000".into(),
                 Some(0.0),
+                "translational6",
+                "physical_cartesian",
+                "ephemeris_time",
             )
             .expect("state should build"),
             test_options(vec![0.0, 120.0, 240.0]),
@@ -396,7 +396,6 @@ mod tests {
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
                 Some(vec!["earth".into(), "moon".into()]),
-                None,
                 None,
                 None,
                 "EM_ROT".into(),
@@ -424,7 +423,6 @@ mod tests {
                 PyDynamicsSpec::nbody(),
                 Some(body_names),
                 Some(0.0),
-                Some(0.0),
                 Some(central_body.into()),
                 "J2000".into(),
                 None,
@@ -435,6 +433,9 @@ mod tests {
                 vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
                 "J2000".into(),
                 Some(0.0),
+                "translational6",
+                "physical_cartesian",
+                "ephemeris_time",
             )
             .expect("state should build"),
             test_options(vec![0.0, 60.0, 120.0]),
@@ -457,7 +458,6 @@ mod tests {
                     HashMap::new(),
                 ),
                 Some(vec!["earth".into()]),
-                None,
                 Some(0.0),
                 Some("earth".into()),
                 "J2000".into(),
@@ -467,17 +467,13 @@ mod tests {
             PySpacecraftSpec::from_parts("custom".into(), 500.0, 10.0, 2.2, 1.2, None, None)
                 .expect("spacecraft should build"),
             PySpacecraftState::from_core_state(
-                CoreSpacecraftState::arbitrary(
+                CoreSpacecraftState::from_state_vector(
                     TimeTag::EphemerisTime(0.0),
                     CoreFrameSpec::physical("J2000"),
-                    [1.0, 0.0, 0.0],
-                    [1.0, 0.0, 0.0],
-                    None,
-                    None,
-                    None,
-                    Vec::new(),
+                    StateLayout::Arbitrary,
+                    vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 )
-                .expect("arbitrary custom state should build"),
+                .expect("explicit custom raw state should build"),
             ),
             test_options(vec![0.0, 0.1, 0.2]),
             None,
@@ -496,7 +492,6 @@ mod tests {
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::two_body(),
                 Some(vec!["earth".into()]),
-                None,
                 Some(0.0),
                 Some("earth".into()),
                 "J2000".into(),
@@ -508,6 +503,9 @@ mod tests {
                 vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
                 "J2000".into(),
                 Some(0.0),
+                "translational6",
+                "physical_cartesian",
+                "ephemeris_time",
             )
             .expect("state should build"),
             test_options(vec![0.0, 120.0, 240.0, 360.0]),
@@ -565,7 +563,6 @@ mod tests {
                 PyScenarioSpec::from_parts(
                     PyDynamicsSpec::two_body(),
                     Some(vec!["earth".into()]),
-                    None,
                     Some(123.0),
                     Some("earth".into()),
                     "J2000".into(),
@@ -586,7 +583,7 @@ mod tests {
                 None,
             );
 
-            let err = match core_request_from_transport(py, transport) {
+            let err = match core_request_from_transport(transport) {
                 Ok(_) => panic!(
                     "relative-seconds transport state should not compare directly to scenario epoch_et"
                 ),
@@ -761,10 +758,13 @@ mod tests {
                 .extract()
                 .expect("state_layout should extract");
 
-            assert_eq!(position, expected.position);
-            assert_eq!(velocity, expected.velocity);
-            assert_eq!(mass_kg, expected.mass_kg);
-            assert_eq!(frame, expected.frame.name);
+            let (expected_position, expected_velocity) = expected
+                .translational_components()
+                .expect("expected state should be translational");
+            assert_eq!(position, expected_position);
+            assert_eq!(velocity, expected_velocity);
+            assert_eq!(mass_kg, expected.mass_kg());
+            assert_eq!(frame, expected.frame().name());
             assert_eq!(epoch, Some(120.0));
             assert!(additional_state.is_empty());
             assert_eq!(state_layout, "translational6");
@@ -829,10 +829,16 @@ mod tests {
                 .extract()
                 .expect("final velocity should extract");
 
-            assert_eq!(initial_position, expected_initial.position);
-            assert_eq!(initial_velocity, expected_initial.velocity);
-            assert_eq!(final_position, expected_final.position);
-            assert_eq!(final_velocity, expected_final.velocity);
+            let (expected_initial_position, expected_initial_velocity) = expected_initial
+                .translational_components()
+                .expect("expected initial state should be translational");
+            let (expected_final_position, expected_final_velocity) = expected_final
+                .translational_components()
+                .expect("expected final state should be translational");
+            assert_eq!(initial_position, expected_initial_position);
+            assert_eq!(initial_velocity, expected_initial_velocity);
+            assert_eq!(final_position, expected_final_position);
+            assert_eq!(final_velocity, expected_final_velocity);
         });
     }
 
@@ -876,8 +882,11 @@ mod tests {
                 .extract()
                 .expect("velocity should extract");
 
-            assert_eq!(position, expected.position);
-            assert_eq!(velocity, expected.velocity);
+            let (expected_position, expected_velocity) = expected
+                .translational_components()
+                .expect("expected knot state should be translational");
+            assert_eq!(position, expected_position);
+            assert_eq!(velocity, expected_velocity);
         });
     }
 

@@ -131,13 +131,14 @@ impl StateProvider for Trajectory {
     fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
         let sampled = self.sample_at(&[epoch_et])?;
         let state = sampled.typed_state_at_index(0)?;
+        let (position, velocity) = state.translational_components()?;
         Ok([
-            state.position[0],
-            state.position[1],
-            state.position[2],
-            state.velocity[0],
-            state.velocity[1],
-            state.velocity[2],
+            position[0],
+            position[1],
+            position[2],
+            velocity[0],
+            velocity[1],
+            velocity[2],
         ])
     }
 

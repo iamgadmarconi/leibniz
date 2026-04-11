@@ -430,14 +430,17 @@ mod tests {
             .trajectory
             .typed_state_at_index(state_index)
             .expect("replay epoch should materialize a typed spacecraft state");
+        let (position, velocity) = state
+            .translational_components()
+            .expect("planning replay should remain translational");
 
         [
-            state.position[0],
-            state.position[1],
-            state.position[2],
-            state.velocity[0],
-            state.velocity[1],
-            state.velocity[2],
+            position[0],
+            position[1],
+            position[2],
+            velocity[0],
+            velocity[1],
+            velocity[2],
         ]
     }
 

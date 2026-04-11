@@ -110,31 +110,44 @@ class SpacecraftState:
         )
 
     @classmethod
-    def arbitrary(
+    def from_state_vector(
         cls,
         state_vector: list[float],
         *,
         frame: str,
-        time_value: float,
+        time_value: float | None,
+        state_layout: str,
+        frame_semantics: str,
         time_tag: str,
-        frame_semantics: str = "physical_cartesian",
-        mass_kg: float | None = None,
-        attitude: list[float] | None = None,
-        angular_rate: list[float] | None = None,
-        additional_state: list[float] | None = None,
     ) -> SpacecraftState:
         return cls(
             _native.PySpacecraftState(
                 state_vector=list(state_vector),
                 frame=frame,
                 epoch=time_value,
-                state_layout="arbitrary",
+                state_layout=state_layout,
                 frame_semantics=frame_semantics,
                 time_tag=time_tag,
-                mass_kg=mass_kg,
-                attitude=attitude,
-                angular_rate=angular_rate,
-                additional_state=additional_state,
+            )
+        )
+
+    @classmethod
+    def hamiltonian(
+        cls,
+        state_vector: list[float],
+        *,
+        frame: str = "CANONICAL",
+        time_value: float,
+        time_tag: str = "relative_seconds",
+    ) -> SpacecraftState:
+        return cls(
+            _native.PySpacecraftState(
+                state_vector=list(state_vector),
+                frame=frame,
+                epoch=time_value,
+                state_layout="hamiltonian6",
+                frame_semantics="hamiltonian_canonical",
+                time_tag=time_tag,
             )
         )
 
@@ -172,6 +185,14 @@ class SpacecraftState:
     @property
     def velocity(self) -> list[float]:
         return list(self._native_state.velocity)
+
+    @property
+    def q(self) -> list[float]:
+        return list(self._native_state.q)
+
+    @property
+    def p(self) -> list[float]:
+        return list(self._native_state.p)
 
     @property
     def mass_kg(self) -> float | None:
@@ -220,13 +241,11 @@ class SpacecraftState:
                 *self.position,
                 *self.velocity,
             ]
+        if state_layout == "hamiltonian6":
+            return [*self.q, *self.p]
         values = [*self.position, *self.velocity]
         if self.mass_kg is not None:
             values.append(self.mass_kg)
-        if self.attitude is not None:
-            values.extend(self.attitude)
-        if self.angular_rate is not None:
-            values.extend(self.angular_rate)
         values.extend(self.additional_state)
         return values
 

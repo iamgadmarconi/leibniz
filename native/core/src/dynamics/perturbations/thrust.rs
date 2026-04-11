@@ -156,20 +156,15 @@ mod tests {
     };
 
     fn propulsion_system(fuel_mass_kg: f64) -> PropulsionSystem {
-        PropulsionSystem {
-            tanks: vec![FuelTank {
-                name: "main".into(),
-                fuel_mass_kg,
-            }],
-            thrusters: vec![ThrusterSpec {
-                name: "main".into(),
-                position_b: [0.0, 0.0, 0.0],
-                direction_b: [1.0, 0.0, 0.0],
-                max_thrust_n: 2000.0,
-                isp_s: 200.0,
-            }],
-            thruster_tank_map: vec![0],
-        }
+        PropulsionSystem::new(
+            vec![FuelTank::new("main", fuel_mass_kg).expect("fuel tank should build")],
+            vec![
+                ThrusterSpec::new("main", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2000.0, 200.0)
+                    .expect("thruster should build"),
+            ],
+            vec![0],
+        )
+        .expect("propulsion system should build")
     }
 
     fn thrust(reference_mass_kg: f64, fuel_mass_kg: f64) -> ThrustPerturbation {

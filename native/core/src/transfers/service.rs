@@ -281,13 +281,14 @@ fn translational_state_at_epoch(
             "{label} could not materialize a trajectory state at epoch {epoch_et}: {error}"
         ))
     })?;
+    let (position, velocity) = state.translational_components()?;
     Ok([
-        state.position[0],
-        state.position[1],
-        state.position[2],
-        state.velocity[0],
-        state.velocity[1],
-        state.velocity[2],
+        position[0],
+        position[1],
+        position[2],
+        velocity[0],
+        velocity[1],
+        velocity[2],
     ])
 }
 

@@ -1,4 +1,7 @@
+import inspect
+
 import leibniz._native as _native
+import pytest
 from leibniz.api.scenario import Scenario
 
 
@@ -11,3 +14,51 @@ def test_cr3bp_builder_populates_world_membership_before_native_conversion():
 
     assert isinstance(spec, _native.PyScenarioSpec)
     assert spec.dynamics.kind == "cr3bp"
+
+
+def test_native_scenario_spec_no_longer_accepts_nbody_epoch_alias():
+    with pytest.raises(TypeError):
+        _native.PyScenarioSpec(
+            dynamics=_native.PyDynamicsSpec.nbody(),
+            body_names=["earth", "moon"],
+            nbody_epoch=0.0,
+            epoch_et=0.0,
+            central_body="earth",
+            frame="J2000",
+        )
+
+
+def test_add_drag_is_declarative_only_and_does_not_expose_weather_policy():
+    parameter_names = inspect.signature(Scenario.add_drag).parameters
+    for name in (
+        "f107",
+        "f107a",
+        "ap",
+        "ap_history",
+        "weather_sample_times",
+        "f107_series",
+        "f107a_series",
+        "ap_series_flat",
+    ):
+        assert name not in parameter_names
+
+    scenario = (
+        Scenario(epoch=0.0)
+        .add_body("earth", central=True)
+        .set_two_body(body="earth")
+        .add_drag("earth", atmosphere="nrlmsis21")
+    )
+
+    perturbations = scenario.perturbations
+
+    assert len(perturbations) == 1
+    assert isinstance(perturbations[0], _native.ScenarioAtmosphericDrag)
+
+
+def test_nbody_builder_does_not_duplicate_world_metadata_on_python_dynamics():
+    scenario = Scenario(epoch=0.0).add_body("earth", central=True).add_body("moon").set_nbody()
+
+    assert scenario.dynamics is not None
+    assert not hasattr(scenario.dynamics, "bodies")
+    assert not hasattr(scenario.dynamics, "epoch")
+    assert not hasattr(scenario.dynamics, "frame")

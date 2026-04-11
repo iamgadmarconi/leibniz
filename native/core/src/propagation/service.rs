@@ -1226,12 +1226,14 @@ impl<'a> PreparedPropagation<'a> {
         let event = request.build_event_fn()?;
         let epoch_et = request.scenario_epoch_et();
         let (spacecraft, initial_state, _scenario, maneuver_plan, _options) = request.into_parts();
-        let reference_mass_kg = initial_state.mass_kg.or(Some(spacecraft.physical.mass_kg));
+        let reference_mass_kg = initial_state
+            .mass_kg()
+            .or(Some(spacecraft.physical().mass_kg()));
         let has_finite_burn = maneuver_plan
             .commands()
             .iter()
             .any(ManeuverCommand::is_finite);
-        let initial_state_layout = initial_state.state_layout;
+        let initial_state_layout = initial_state.state_layout();
         let mut y0 = inputs.y0;
         if has_finite_burn && y0.len() == 6 {
             let mass_kg = reference_mass_kg.ok_or_else(|| {
@@ -1318,12 +1320,12 @@ impl<'a> PreparedPropagation<'a> {
         finite_burn: &crate::maneuvers::types::FiniteBurnSpec,
         propulsion: &crate::spacecraft::PropulsionSystem,
     ) -> LeibnizResult<Vec<f64>> {
-        let mut throttles = vec![0.0; propulsion.thrusters.len()];
+        let mut throttles = vec![0.0; propulsion.thrusters().len()];
         for (thruster_name, throttle) in &finite_burn.thruster_throttles {
             let thruster_index = propulsion
-                .thrusters
+                .thrusters()
                 .iter()
-                .position(|thruster| thruster.name == *thruster_name)
+                .position(|thruster| thruster.name() == *thruster_name)
                 .ok_or_else(|| {
                     crate::errors::LeibnizError::validation(format!(
                         "maneuver command {command_index} references unknown thruster '{thruster_name}'"
@@ -1405,7 +1407,7 @@ impl<'a> PreparedPropagation<'a> {
                             "finite burn propagation requires a spacecraft specification",
                         )
                     })?;
-                    let propulsion = spacecraft.propulsion.clone().ok_or_else(|| {
+                    let propulsion = spacecraft.propulsion().cloned().ok_or_else(|| {
                         crate::errors::LeibnizError::validation(
                             "finite burn propagation requires spacecraft propulsion",
                         )
@@ -1809,20 +1811,19 @@ mod tests {
     }
 
     fn propulsive_spacecraft() -> Spacecraft {
-        translational_spacecraft().with_propulsion(PropulsionSystem {
-            tanks: vec![FuelTank {
-                name: "main".into(),
-                fuel_mass_kg: 10.0,
-            }],
-            thrusters: vec![ThrusterSpec {
-                name: "main".into(),
-                position_b: [0.0, 0.0, 0.0],
-                direction_b: [1.0, 0.0, 0.0],
-                max_thrust_n: 2000.0,
-                isp_s: 200.0,
-            }],
-            thruster_tank_map: vec![0],
-        })
+        translational_spacecraft()
+            .with_propulsion(
+                PropulsionSystem::new(
+                    vec![FuelTank::new("main", 10.0).expect("fuel tank should build")],
+                    vec![
+                        ThrusterSpec::new("main", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2000.0, 200.0)
+                            .expect("thruster should build"),
+                    ],
+                    vec![0],
+                )
+                .expect("propulsion system should build"),
+            )
+            .expect("spacecraft should accept propulsion")
     }
 
     fn inertial_translational_state() -> SpacecraftState {
@@ -2005,17 +2006,13 @@ mod tests {
             Vec::new(),
         )
         .expect("scenario-backed Hamiltonian dynamics should validate");
-        let state = SpacecraftState::arbitrary(
+        let state = SpacecraftState::hamiltonian(
             TimeTag::RelativeSeconds(0.0),
-            FrameSpec::physical("CANONICAL"),
+            FrameSpec::hamiltonian("CANONICAL"),
             [1.0, 0.0, 0.0],
             [0.0, 0.0, 0.0],
-            None,
-            None,
-            None,
-            Vec::new(),
         )
-        .expect("opaque Hamiltonian state should build");
+        .expect("hamiltonian state should build");
         let spec_request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             scenario,
             translational_spacecraft(),
@@ -2059,30 +2056,37 @@ mod tests {
         );
         assert_eq!(
             custom_response.trajectory.metadata().state_layout,
-            StateLayout::Arbitrary
+            StateLayout::Hamiltonian6
         );
         assert_eq!(
             spec_response.trajectory.metadata().state_layout,
-            StateLayout::Arbitrary
+            StateLayout::Hamiltonian6
         );
 
-        let state_err = spec_response
+        let materialized_state = spec_response
             .trajectory
             .state_at(0.05)
-            .expect_err("opaque Hamiltonian history should reject typed translational state");
-        assert!(state_err.to_string().contains("Arbitrary"));
+            .expect("hamiltonian history should materialize explicit canonical coordinates");
+        assert_eq!(materialized_state.state_layout(), StateLayout::Hamiltonian6);
+        let (q, p) = materialized_state
+            .hamiltonian_coordinates()
+            .expect("typed Hamiltonian state should expose q/p coordinates");
+        assert!(q.iter().all(|value| value.is_finite()));
+        assert!(p.iter().all(|value| value.is_finite()));
 
-        let interpolate_err = spec_response
+        let interpolated_state = spec_response
             .trajectory
             .interpolate_at(0.05)
-            .expect_err("opaque Hamiltonian history should reject translational point queries");
-        assert!(interpolate_err.to_string().contains("Arbitrary"));
+            .expect("hamiltonian point queries should return canonical raw state vectors");
+        assert_eq!(interpolated_state.len(), 6);
+        assert!((interpolated_state[0] - q[0]).abs() < 1.0e-12);
+        assert!((interpolated_state[3] - p[0]).abs() < 1.0e-12);
 
         let resampled = spec_response
             .trajectory
             .sample_at(&[0.0, 0.05, 0.1])
             .expect("resampling should preserve canonical trajectory ownership");
-        assert_eq!(resampled.metadata().state_layout, StateLayout::Arbitrary);
+        assert_eq!(resampled.metadata().state_layout, StateLayout::Hamiltonian6);
     }
 
     #[test]
@@ -2100,17 +2104,13 @@ mod tests {
             Vec::new(),
         )
         .expect("scenario-backed Hamiltonian dynamics should validate");
-        let state = SpacecraftState::arbitrary(
+        let state = SpacecraftState::hamiltonian(
             TimeTag::RelativeSeconds(0.0),
-            FrameSpec::physical("CANONICAL"),
+            FrameSpec::hamiltonian("CANONICAL"),
             [1.0, 0.0, 0.0],
             [0.0, 0.0, 0.0],
-            None,
-            None,
-            None,
-            Vec::new(),
         )
-        .expect("opaque Hamiltonian state should build");
+        .expect("hamiltonian state should build");
         let trigger = EventTrigger {
             condition: EventCondition::TrueAnomaly { angle_deg: 45.0 },
             occurrence: 1,
@@ -2170,17 +2170,13 @@ mod tests {
             Vec::new(),
         )
         .expect("scenario-backed Hamiltonian dynamics should validate");
-        let state = SpacecraftState::arbitrary(
+        let state = SpacecraftState::hamiltonian(
             TimeTag::RelativeSeconds(0.0),
-            FrameSpec::physical("CANONICAL"),
+            FrameSpec::hamiltonian("CANONICAL"),
             [1.0, 0.0, 0.0],
             [0.0, 0.0, 0.0],
-            None,
-            None,
-            None,
-            Vec::new(),
         )
-        .expect("opaque Hamiltonian state should build");
+        .expect("hamiltonian state should build");
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             scenario,
             translational_spacecraft(),
@@ -2210,7 +2206,7 @@ mod tests {
         assert_eq!(response.trajectory.frame().origin, FrameOrigin::Sun);
         assert_eq!(
             response.trajectory.metadata().state_layout,
-            StateLayout::Arbitrary
+            StateLayout::Hamiltonian6
         );
     }
 
@@ -2355,17 +2351,13 @@ mod tests {
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let spacecraft = translational_spacecraft();
-        let state = SpacecraftState::arbitrary(
+        let state = SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
-            [1.0, 2.0, 3.0],
-            [4.0, 5.0, 6.0],
-            None,
-            None,
-            None,
-            vec![7.0, 8.0],
+            StateLayout::Arbitrary,
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
         )
-        .expect("custom typed state should build");
+        .expect("explicit custom raw state should build");
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
                 DynamicsSpec::Custom {
@@ -2702,7 +2694,7 @@ mod tests {
             .expect("typed midpoint query should succeed");
 
         assert_eq!(
-            materialized.state_layout,
+            materialized.state_layout(),
             crate::state_layout::StateLayout::Translational6
         );
         assert_eq!(materialized.to_state_vector(), interpolated.states_flat());
@@ -3366,11 +3358,11 @@ mod tests {
             .final_state()
             .expect("final finite-burn state should materialize");
 
-        assert_eq!(final_state.state_layout, StateLayout::TranslationalMass7);
+        assert_eq!(final_state.state_layout(), StateLayout::TranslationalMass7);
         assert!(
-            final_state.mass_kg.expect("mass state should be present") < 500.0,
+            final_state.mass_kg().expect("mass state should be present") < 500.0,
             "finite burn should consume propellant, got {:?}",
-            final_state.mass_kg
+            final_state.mass_kg()
         );
     }
 
@@ -3436,11 +3428,11 @@ mod tests {
             .final_state()
             .expect("final finite-burn state should materialize");
 
-        assert_eq!(final_state.state_layout, StateLayout::TranslationalMass7);
+        assert_eq!(final_state.state_layout(), StateLayout::TranslationalMass7);
         assert!(
-            final_state.mass_kg.expect("mass state should be present") <= 490.0 + 1.0e-6,
+            final_state.mass_kg().expect("mass state should be present") <= 490.0 + 1.0e-6,
             "until-depletion burn should stop at dry mass, got {:?}",
-            final_state.mass_kg
+            final_state.mass_kg()
         );
     }
 

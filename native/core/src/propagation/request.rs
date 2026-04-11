@@ -164,7 +164,7 @@ impl PropagationRequest {
     fn model_dim(&self) -> LeibnizResult<usize> {
         let declared_dim = self.scenario_spec().expected_dim();
 
-        if self.initial_state.state_layout == crate::state_layout::StateLayout::TranslationalMass7
+        if self.initial_state.state_layout() == crate::state_layout::StateLayout::TranslationalMass7
             && declared_dim == 6
         {
             return Ok(7);
@@ -281,7 +281,7 @@ impl PropagationRequest {
         spacecraft.validate()?;
         initial_state.validate()?;
         if let Some(scenario_epoch) = scenario.epoch_et() {
-            match &initial_state.time {
+            match initial_state.time() {
                 crate::spacecraft::TimeTag::EphemerisTime(state_epoch) => {
                     if (scenario_epoch - state_epoch).abs() > f64::EPSILON {
                         return Err(LeibnizError::validation(
@@ -307,7 +307,7 @@ impl PropagationRequest {
         }
         if !scenario
             .frame()
-            .eq_ignore_ascii_case(&initial_state.frame.name)
+            .eq_ignore_ascii_case(initial_state.frame().name())
         {
             return Err(LeibnizError::validation(
                 "scenario frame must match spacecraft state frame",
@@ -316,10 +316,10 @@ impl PropagationRequest {
         if matches!(
             scenario.dynamics(),
             crate::scenario::DynamicsSpec::Hamiltonian { .. }
-        ) && initial_state.state_layout != crate::state_layout::StateLayout::Arbitrary
+        ) && initial_state.state_layout() != crate::state_layout::StateLayout::Hamiltonian6
         {
             return Err(LeibnizError::validation(
-                "hamiltonian scenario-backed propagation requires an arbitrary initial_state layout until a dedicated Hamiltonian state family exists",
+                "hamiltonian scenario-backed propagation requires a Hamiltonian6 initial_state layout",
             ));
         }
         let initial_state_vector = initial_state.to_state_vector();
@@ -336,7 +336,7 @@ impl PropagationRequest {
             None => {
                 return Err(LeibnizError::validation(format!(
                     "initial_state layout ({:?}) does not declare a fixed dimension",
-                    initial_state.state_layout
+                    initial_state.state_layout()
                 )));
             }
         };
@@ -413,6 +413,7 @@ mod tests {
         polynomial::{IndexTables, algebra::C64, ops},
         scenario::{BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        state_layout::StateLayout,
     };
 
     fn spacecraft() -> Spacecraft {
@@ -496,7 +497,7 @@ mod tests {
         )
         .expect("aggregate builder should compose a scenario-backed request");
 
-        assert_eq!(request.spacecraft.physical.mass_kg, 500.0);
+        assert_eq!(request.spacecraft.physical().mass_kg(), 500.0);
         assert_eq!(request.initial_state.to_state_vector(), vec![1.0; 6]);
         assert_eq!(request.scenario.epoch_et(), Some(0.0));
         assert_eq!(request.options.t_eval, vec![0.0, 1.0]);
@@ -600,17 +601,13 @@ mod tests {
 
     #[test]
     fn builder_rejects_state_dimension_mismatch() {
-        let initial_state = SpacecraftState::arbitrary(
+        let initial_state = SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            None,
-            None,
-            None,
-            vec![2.0, 3.0],
+            StateLayout::Arbitrary,
+            vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 3.0],
         )
-        .expect("arbitrary state should build");
+        .expect("explicit arbitrary state should build");
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state_unvalidated(
             two_body_scenario(1.0),
             spacecraft(),
@@ -649,22 +646,18 @@ mod tests {
     }
 
     #[test]
-    fn hamiltonian_scenario_request_accepts_arbitrary_initial_state() {
+    fn hamiltonian_scenario_request_accepts_explicit_hamiltonian_initial_state() {
         let (jac_h, clmo) = harmonic_oscillator_payload();
         let spacecraft = Spacecraft::new(
             PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
                 .expect("physical properties should build"),
         )
         .expect("spacecraft should build");
-        let initial_state = SpacecraftState::arbitrary(
+        let initial_state = SpacecraftState::hamiltonian(
             TimeTag::RelativeSeconds(0.0),
-            FrameSpec::physical("CANONICAL"),
+            FrameSpec::hamiltonian("CANONICAL"),
             [1.0, 0.0, 0.0],
             [0.0, 0.0, 0.0],
-            None,
-            None,
-            None,
-            Vec::new(),
         )
         .expect("state should build");
         let scenario = ScenarioSpec::new(
@@ -761,7 +754,7 @@ mod tests {
             Err(err) => err.to_string(),
         };
 
-        assert!(err.contains("arbitrary"), "unexpected error: {err}");
+        assert!(err.contains("Hamiltonian6"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1052,15 +1045,11 @@ mod tests {
             )
             .expect("hamiltonian scenario should build"),
             spacecraft(),
-            SpacecraftState::arbitrary(
+            SpacecraftState::hamiltonian(
                 TimeTag::RelativeSeconds(0.0),
-                FrameSpec::physical("CANONICAL"),
+                FrameSpec::hamiltonian("CANONICAL"),
                 [1.0, 0.0, 0.0],
                 [0.0, 0.0, 0.0],
-                None,
-                None,
-                None,
-                Vec::new(),
             )
             .expect("hamiltonian state should build"),
             options(
@@ -1201,17 +1190,13 @@ mod tests {
 
     #[test]
     fn custom_scenario_accepts_typed_arbitrary_state_without_legacy_y0() {
-        let initial_state = SpacecraftState {
-            time: TimeTag::EphemerisTime(0.0),
-            frame: FrameSpec::physical("J2000"),
-            state_layout: crate::state_layout::StateLayout::Arbitrary,
-            position: [1.0, 2.0, 3.0],
-            velocity: [4.0, 5.0, 6.0],
-            mass_kg: None,
-            attitude: None,
-            angular_rate: None,
-            additional_state: vec![7.0, 8.0],
-        };
+        let initial_state = SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            crate::state_layout::StateLayout::Arbitrary,
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        )
+        .expect("explicit arbitrary state should build");
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Custom {
                 equations: vec![

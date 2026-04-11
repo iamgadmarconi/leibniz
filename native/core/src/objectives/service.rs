@@ -60,7 +60,7 @@ impl PlanningService {
         }
         if !scenario
             .frame()
-            .eq_ignore_ascii_case(&initial_state.frame.name)
+            .eq_ignore_ascii_case(initial_state.frame().name())
         {
             return Err(LeibnizError::validation(
                 "scenario frame must match spacecraft state frame",
@@ -185,10 +185,10 @@ fn planning_integrator() -> IntegratorConfig {
 }
 
 fn initial_state_epoch(initial_state: &SpacecraftState) -> f64 {
-    match initial_state.time {
+    match initial_state.time() {
         TimeTag::EphemerisTime(epoch)
         | TimeTag::RelativeSeconds(epoch)
-        | TimeTag::Nondimensional(epoch) => epoch,
+        | TimeTag::Nondimensional(epoch) => *epoch,
     }
 }
 
@@ -349,13 +349,14 @@ fn extract_replayed_state(
             ))
         })?;
     let state = response.trajectory.typed_state_at_index(state_index)?;
+    let (position, velocity) = state.translational_components()?;
     let flat_state = [
-        state.position[0],
-        state.position[1],
-        state.position[2],
-        state.velocity[0],
-        state.velocity[1],
-        state.velocity[2],
+        position[0],
+        position[1],
+        position[2],
+        velocity[0],
+        velocity[1],
+        velocity[2],
     ];
 
     translational_state_prefix(&flat_state)
